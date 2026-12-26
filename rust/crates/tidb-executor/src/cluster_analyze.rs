@@ -224,7 +224,7 @@ where
         resource_group,
         in_restricted_sql: statement.auto_analyze,
         runtime_stats: &statement.runtime_stats,
-        kv_vars: statement.eval_context.kv_vars(),
+        eval_context: &statement.eval_context,
     };
     let (built, count) = exec.analyze_index_pushdown(progress)?;
     Ok(AnalyzeReport {

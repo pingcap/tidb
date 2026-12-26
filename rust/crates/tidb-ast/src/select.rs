@@ -475,20 +475,7 @@ fn restore_lock(out: &mut String, lock: &Option<SelectLock>, context: &RestoreCo
             if i > 0 {
                 out.push_str(", ");
             }
-            // Go `TableName.Restore`: an unqualified name takes the default
-            // database.
-            if let [name] = path.as_slice() {
-                if let Some(database) = context.default_db_for_table(name, false) {
-                    out.push_str(&back_quote(database));
-                    out.push('.');
-                }
-            }
-            for (j, part) in path.iter().enumerate() {
-                if j > 0 {
-                    out.push('.');
-                }
-                out.push_str(&back_quote(part));
-            }
+            restore_table_name(path, out, context);
         }
     }
     match lock.wait {

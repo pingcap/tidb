@@ -554,7 +554,8 @@ fn observation_batch_dml_scratch_success_waits_for_durable_failure() {
     assert_eq!(summary_execution_count(sql), before + 1);
     let (_, digest) = normalize_statement_digest(sql);
     let (_, rows) = tests_support::query_text(&mut session, &format!("SELECT SUM_ERRORS,AVG_AFFECTED_ROWS FROM information_schema.STATEMENTS_SUMMARY WHERE DIGEST='{digest}'"));
-    assert_eq!(rows, [["1", "0"]]);
+    // Go's `StmtCtx.AffectedRows()` keeps the row counted before the commit failed.
+    assert_eq!(rows, [["1", "1"]]);
 }
 
 #[test]

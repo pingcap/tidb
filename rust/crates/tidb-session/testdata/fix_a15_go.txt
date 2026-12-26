@@ -1,0 +1,113 @@
+## account_statements_read_the_stored_accounts
+create database if not exists CaseDb
+create table if not exists CaseDb.TabT(ColA int,b int)
+drop user if exists ca1,ca2,ca3,ca4
+create user ca1
+grant select,insert,select(ColA) on casedb.tabt to ca1
+revoke select on CASEDB.TABT from ca1
+revoke insert on CASEDB.TABT from ca1
+revoke select(cola) on casedb.TABT from ca1
+=> ERR 1105 There is no such grant defined for user 'ca1' on host '%' on table casedb.TABT
+select db,table_name,table_priv,column_priv from mysql.tables_priv where user='ca1'
+=> RS 
+grant select,update on casedb.* to ca1
+revoke select on CASEDB.* from ca1
+revoke update on CASEDB.* from ca1
+revoke update on CASEDB.* from ca1
+=> ERR 1105 There is no such grant defined for user 'ca1' on host '%' on database CASEDB
+revoke insert on CASEDB.TABT from ca1
+=> ERR 1105 There is no such grant defined for user 'ca1' on host '%' on table CASEDB.TABT
+revoke insert on CASEDB.nope from ca1
+=> ERR 1105 There is no such grant defined for user 'ca1' on host '%' on table CASEDB.nope
+grant create on casedb.Nope to ca1
+revoke create on casedb.NOPE from ca1
+revoke create on casedb.Nope from ca1
+=> ERR 1105 There is no such grant defined for user 'ca1' on host '%' on table casedb.Nope
+revoke select(zz) on casedb.tabt from ca1
+=> ERR 1105 There is no such grant defined for user 'ca1' on host '%' on table casedb.tabt
+rename user current_user() to ca9
+=> ERR 1396 Operation RENAME USER failed for @ TO ca9@% old did not exist
+rename user ca1 to ca2, ca2 to ca3, nosuch to ca4
+=> ERR 1396 Operation RENAME USER failed for nosuch@% TO ca4@% old did not exist
+rename user ca1 to ca2, ca2 to ca3
+rename user ca3 to ca3
+=> ERR 1396 Operation RENAME USER failed for ca3@% TO ca3@% new did exist
+select user from mysql.user where user like 'ca_'
+=> RS ca3
+create role cr1
+insert into mysql.user (host,user) values ('%','ca4')
+grant cr1 to ca4
+set default role cr1 to ca4
+set password for ca4='x'
+select plugin,length(authentication_string) from mysql.user where user='ca4'
+=> RS NULL|41
+set password for ca4='y' retain current password
+alter user ca4 identified by 'z'
+revoke cr1 from ca4
+delete from mysql.user where user='ca4'
+grant cr1 to ca4
+=> ERR 1396 Operation GRANT ROLE failed for ca4@%
+grant select on *.* to ca4
+=> ERR 1410 You are not allowed to create a user with GRANT
+set default role all to ca4
+=> ERR 1396 Operation SET DEFAULT ROLE failed for ca4@%
+set password for ca4='q'
+=> ERR 1133 Can't find any matching row in the user table
+revoke cr1 from ca4
+=> ERR 1396 Operation REVOKE ROLE failed for ca4@%
+drop user if exists ca4
+drop user ca3
+drop role cr1
+## a_statement_without_a_plan_resets_what_the_next_one_reads
+create table lp (a int primary key, b int, key ib(b))
+insert into lp values (1,1),(2,2),(3,3)
+prepare st from 'select * from lp where b=?'
+set @p=1
+execute st using @p
+=> RS 1|1
+execute st using @p
+=> RS 1|1
+select @@last_plan_from_cache
+=> RS 1
+execute st using @p
+=> RS 1|1
+begin
+select @@last_plan_from_cache
+=> RS 0
+execute st using @p
+=> RS 1|1
+execute st using @p
+=> RS 1|1
+commit
+select @@last_plan_from_cache
+=> RS 0
+execute st using @p
+=> RS 1|1
+alter table lp comment 'x'
+select @@last_plan_from_cache
+=> RS 0
+create session binding for select * from lp where b=1 using select * from lp use index(ib) where b=1
+select * from lp where b=1
+=> RS 1|1
+select @@last_plan_from_binding
+=> RS 1
+select * from lp where b=1
+=> RS 1|1
+analyze table lp
+select @@last_plan_from_binding
+=> RS 0
+select * from lp where b=1
+=> RS 1|1
+begin
+select * from lp where b=1
+=> RS 1|1
+savepoint s
+select @@last_plan_from_binding
+=> RS 0
+select * from lp
+=> RS 1|1;2|2;3|3
+select found_rows()
+=> RS 3
+deallocate prepare st
+select @@last_sql_use_alloc
+=> RS 1

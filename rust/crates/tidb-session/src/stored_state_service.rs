@@ -34,7 +34,7 @@ pub trait AccountService {
     /// and applies its meaning to before its rows are written.
     fn load_accounts(&self) -> Result<tidb_privilege::PrivilegeRegistry, DriverError>;
     /// Go `GetSysSession` from the domain's pool: the session the statement's
-    /// `BEGIN PESSIMISTIC` .. `COMMIT` and row writes run on.
+    /// transaction and row writes run on.
     fn system_session(&self) -> Result<Box<dyn crate::user_table::AccountSqlSession>, DriverError>;
     /// Go `Domain.NotifyUpdatePrivilege(users)` after the statement
     /// committed: the live privilege cache reloads those users' rows and
@@ -60,15 +60,55 @@ pub trait PendingSysvarChange {
 }
 
 impl Session {
+    /// Whether the account statement's executor passes its own ctx to the
+    /// system session (`executeAlterUser`, `executeSetPwd`,
+    /// `setDefaultRoleForCurrentUser`); the others start from
+    /// `context.Background()`.
+    fn runs_account_sql_on_statement_ctx(&self, stmt: &tidb_ast::Stmt) -> bool {
+        match stmt {
+            tidb_ast::Stmt::Admin(admin) => matches!(admin.as_ref(), tidb_ast::AdminStmt::AlterUser(_)),
+            tidb_ast::Stmt::Session(session) => match session.as_ref() {
+                tidb_ast::SessionStmt::SetPassword(_) => true,
+                tidb_ast::SessionStmt::SetDefaultRole(set) => match (set.users.as_slice(), self.vars.user.as_deref()) {
+                    ([target], Some(user)) => target.user == user.username && target.host == user.auth_hostname,
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// How the account statement's executor opens its transaction. One that
+    /// changes a row by what it read of it either locks the row at the read
+    /// (`executeAlterUser`, `executeSetPwd` and `executeRenameUser`, the
+    /// first two reading committed data) or fails at COMMIT when another
+    /// statement changed the row meanwhile (the optimistic `begin`).
+    fn account_transaction_opening(stmt: &tidb_ast::Stmt) -> &'static [&'static str] {
+        const LOCK_LATEST: &[&str] = &["set tx_isolation = 'READ-COMMITTED'", "BEGIN PESSIMISTIC"];
+        match stmt {
+            tidb_ast::Stmt::Admin(admin) => match admin.as_ref() {
+                tidb_ast::AdminStmt::AlterUser(_) => LOCK_LATEST,
+                tidb_ast::AdminStmt::RenameUser { .. } => &["BEGIN PESSIMISTIC"],
+                _ => &["begin"],
+            },
+            tidb_ast::Stmt::Session(session) if matches!(session.as_ref(), tidb_ast::SessionStmt::SetPassword(_)) => {
+                LOCK_LATEST
+            }
+            _ => &["begin"],
+        }
+    }
+
     /// Go's account executors (`SimpleExec`'s user, role and password arms,
     /// `GrantExec`, `RevokeExec`) over the domain's privilege tables: the
-    /// executor takes a system session, runs its SQL in one pessimistic
+    /// executor takes a system session, runs its SQL in one
     /// transaction against the stored accounts, commits, then
     /// `NotifyUpdatePrivilege`. The executor's checks and reads go to the live privilege cache,
     /// as Go's `privilege.GetPrivilegeManager` does. Without domain services (an
     /// in-process session) the executor runs on the session's own registry.
     pub(crate) fn with_account_service<T>(
         &mut self,
+        stmt: &tidb_ast::Stmt,
         run: impl FnOnce(&mut Session) -> Result<T, DriverError>,
     ) -> Result<T, DriverError> {
         let Some(service) = self
@@ -78,8 +118,13 @@ impl Session {
         else {
             return run(self);
         };
-        let mut system = service.system_session()?;
-        system.execute("BEGIN PESSIMISTIC")?;
+        let mut system = crate::user_table::AccountSql {
+            system: service.system_session()?,
+            ctx: self.statement_ctx_details().filter(|_| self.runs_account_sql_on_statement_ctx(stmt)),
+        };
+        for sql in Self::account_transaction_opening(stmt) {
+            system.execute(sql)?;
+        }
         self.account_sql = Some(system);
         self.pending_privilege_users = None;
         let applied = run(self);

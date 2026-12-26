@@ -14,7 +14,7 @@
 
 //! The source-owned `CREATE VIEW` AST and canonical restore boundary.
 
-use crate::util::{back_quote, push_name_path};
+use crate::util::back_quote;
 use crate::{QueryStmt, ViewAlgorithm, ViewCheckOption, ViewSecurity};
 
 /// A `CREATE [OR REPLACE] [ALGORITHM = ...] VIEW` definition.
@@ -49,7 +49,7 @@ pub struct CreateViewStmt {
 }
 
 impl CreateViewStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("CREATE ");
         if self.or_replace {
             out.push_str("OR REPLACE ");
@@ -73,7 +73,7 @@ impl CreateViewStmt {
         out.push_str(" SQL SECURITY ");
         out.push_str(self.security.sql());
         out.push_str(" VIEW ");
-        push_name_path(out, &self.name);
+        crate::select::restore_table_name(&self.name, out, context);
         if !self.columns.is_empty() {
             out.push_str(" (");
             for (index, column) in self.columns.iter().enumerate() {
@@ -85,7 +85,7 @@ impl CreateViewStmt {
             out.push(')');
         }
         out.push_str(" AS ");
-        self.query.restore_into(out);
+        self.query.restore_into_with_context(out, context);
         // Go restores the clause for anything that is not CASCADED, spelling
         // the scope with `ViewCheckOption.String()`, which answers "CASCADED"
         // for a value it has no constant for.
@@ -116,9 +116,9 @@ pub struct AlterViewStmt {
 impl AlterViewStmt {
     /// Restores `ALTER VIEW name [(cols)] AS query`, matching go's
     /// `AlterViewStmt.Restore`.
-    pub fn restore_into(&self, out: &mut String) {
+    pub fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("ALTER VIEW ");
-        push_name_path(out, &self.name);
+        crate::select::restore_table_name(&self.name, out, context);
         if !self.columns.is_empty() {
             out.push_str(" (");
             for (index, column) in self.columns.iter().enumerate() {
@@ -130,7 +130,7 @@ impl AlterViewStmt {
             out.push(')');
         }
         out.push_str(" AS ");
-        self.query.restore_into(out);
+        self.query.restore_into_with_context(out, context);
     }
 }
 

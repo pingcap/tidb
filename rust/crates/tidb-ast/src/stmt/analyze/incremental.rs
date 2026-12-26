@@ -36,7 +36,7 @@ pub struct AnalyzeIncrementalStmt {
 }
 
 impl AnalyzeIncrementalStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("ANALYZE ");
         if self.no_write_to_binlog {
             out.push_str("NO_WRITE_TO_BINLOG ");
@@ -44,6 +44,7 @@ impl AnalyzeIncrementalStmt {
         out.push_str("INCREMENTAL TABLE ");
         restore_analyze_body(
             out,
+            context,
             &self.tables,
             &self.partitions,
             &self.target,

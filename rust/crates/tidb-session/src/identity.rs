@@ -1645,6 +1645,15 @@ impl Session {
         self.advisory_locks.set_owner(connection_id);
     }
 
+    /// Go never calls `SetConnectionID` on a session TiDB opened for itself:
+    /// its `ConnectionID` is zero. The domain still knows the session by the
+    /// id it was opened under (its schema pins, process entry and advisory
+    /// locks).
+    pub(crate) fn clear_connection_id(&mut self) {
+        self.vars.connection_id = Some(0);
+        self.session_memory.set_connection_id(0);
+    }
+
     /// Charges bytes retained by `COM_STMT_SEND_LONG_DATA` against the same
     /// persistent session tracker Go stores in `SessionVars.MemTracker`.
     ///

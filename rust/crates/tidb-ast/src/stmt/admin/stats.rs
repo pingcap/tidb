@@ -40,13 +40,13 @@ pub struct DropStatsStmt {
 }
 
 impl DropStatsStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("DROP STATS ");
         for (index, table) in self.tables.iter().enumerate() {
             if index > 0 {
                 out.push_str(", ");
             }
-            push_name_path(out, table);
+            crate::select::restore_table_name(table, out, context);
         }
         if self.global {
             out.push_str(" GLOBAL");

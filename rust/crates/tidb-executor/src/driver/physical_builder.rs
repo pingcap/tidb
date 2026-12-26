@@ -8633,6 +8633,7 @@ pub(super) fn open_show(
 ) -> Result<super::RecordSet, DriverError> {
     super::begin_run_stmt_region();
     prepare_execution_plan(physical, catalog, ctx)?;
+    crate::explain::publish_physical_process_info(ctx, physical, catalog)?;
     let root = build(physical, catalog, ctx)?;
     let columns = physical_result_columns(forwarded_output_names(physical), root.schema());
     let output_names = forwarded_output_names_shared(physical);
@@ -8652,6 +8653,7 @@ pub(crate) fn execute_for_explain(
     explain_fields: &[tidb_datatype::FieldType],
 ) -> Result<(), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
+    crate::explain::publish_physical_process_info(ctx, physical, catalog)?;
     let mut state = BuildState {
         projection_workers_allowed: true,
         ..BuildState::default()

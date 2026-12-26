@@ -4610,6 +4610,8 @@ fn placement_policies_reach_the_cluster_catalog() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1143)).unwrap();
     session.node_conn().execute_write("USE test").unwrap();
+    // CREATE TABLE waits for the regions it scatters.
+    session.node_conn().execute_write("SET @@tidb_scatter_region = 'table'").unwrap();
     session
         .node_conn()
         .execute_write("CREATE PLACEMENT POLICY ppa FOLLOWERS=4")
@@ -7512,6 +7514,8 @@ fn a_create_tables_split_policy_splits_by_converted_bounds() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1144)).unwrap();
     session.node_conn().execute_write("USE test").unwrap();
+    // CREATE TABLE waits for the regions it scatters.
+    session.node_conn().execute_write("SET @@tidb_scatter_region = 'table'").unwrap();
     session
         .node_conn()
         .execute_write("CREATE TABLE t_lit (id BIGINT PRIMARY KEY) SPLIT BETWEEN ('0') AND ('10000') REGIONS 4")

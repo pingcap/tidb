@@ -313,20 +313,7 @@ pub(super) fn on_truncate_table(
     }
     // Go `preSplitAndScatterTable(w.sess.Context, jobCtx.store, tblInfo,
     // job.GetSystemVars(TiDBScatterRegion))`.
-    if let Some(store) = txn.region_store() {
-        let scatter_scope = active
-            .job
-            .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
-            .map(|scope| scope.to_utf8_lossy_go())
-            .unwrap_or_default();
-        crate::pre_split::pre_split_and_scatter_table(
-            store.as_ref(),
-            &info,
-            &scatter_scope,
-            &tidb_timeutil::system_location().into(),
-            crate::pre_split::SPLIT_REGION_TIMEOUT,
-        );
-    }
+    crate::pre_split::pre_split_and_scatter_by_job(txn.region_store().as_ref(), &active.job, &info, None);
     // Create the new affinity groups first (critical: a failure cancels).
     // A cancelled job's `deleteAffinityGroupsOfCancelledJob` deletes the
     // replacement groups, including groups PD created before it failed. The

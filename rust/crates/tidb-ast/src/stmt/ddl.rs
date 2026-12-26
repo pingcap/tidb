@@ -13,7 +13,7 @@
 
 //! Data-definition statements and their shared restore boundary.
 
-use crate::util::{back_quote, push_name_path};
+use crate::util::back_quote;
 use crate::CleanupTableLockStmt;
 use crate::{
     AlterSequenceStmt, AlterTableStmt, CreateIndexStmt, CreateSequenceStmt,
@@ -310,26 +310,12 @@ impl DdlStmt {
         }
     }
 
-    /// Appends the ordinary canonical SQL used by [`crate::Stmt::restore`].
-    /// Context-sensitive callers enter through [`Self::restore_into_with_context`].
-    pub(crate) fn restore_into(&self, out: &mut String) {
-        match self {
-            Self::CreateTable(table) => table.restore_into(out),
-            Self::CreateView(view) => view.restore_into(out),
-            Self::AlterView(view) => view.restore_into(out),
-            Self::CreateIndex(index) => index.restore_into(out),
-            Self::DropIndex(index) => index.restore_into(out),
-            Self::AlterTable(table) => table.restore_into(out),
-            _ => self.restore_into_with_context(out, &RestoreContext::default()),
-        }
-    }
-
     /// Appends this DDL statement using the shared AST restore context.
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         match self {
             Self::CreateTable(table) => table.restore_into_with_context(out, context),
-            Self::CreateView(view) => view.restore_into(out),
-            Self::AlterView(view) => view.restore_into(out),
+            Self::CreateView(view) => view.restore_into(out, context),
+            Self::AlterView(view) => view.restore_into(out, context),
             Self::CreateIndex(index) => index.restore_into_with_context(out, context),
             Self::DropIndex(index) => index.restore_into_with_context(out, context),
             Self::CreateDatabase {
@@ -405,20 +391,20 @@ impl DdlStmt {
                 statement.restore_into_with_mode(out, mode);
             }
             Self::AlterTable(table) => table.restore_into_with_context(out, context),
-            Self::RenameTable(table) => table.restore_into(out),
+            Self::RenameTable(table) => table.restore_into(out, context),
             Self::LockTables(locks) => {
                 out.push_str("LOCK TABLES ");
                 for (index, lock) in locks.iter().enumerate() {
                     if index > 0 {
                         out.push_str(", ");
                     }
-                    push_name_path(out, &lock.table);
+                    crate::select::restore_table_name(&lock.table, out, context);
                     out.push(' ');
                     out.push_str(lock.lock_type.sql());
                 }
             }
             Self::UnlockTables => out.push_str("UNLOCK TABLES"),
-            Self::DropTable(table) => table.restore_into(out),
+            Self::DropTable(table) => table.restore_into(out, context),
             Self::DropView { if_exists, names } => {
                 out.push_str("DROP VIEW ");
                 if *if_exists {
@@ -428,7 +414,7 @@ impl DdlStmt {
                     if index > 0 {
                         out.push_str(", ");
                     }
-                    push_name_path(out, name);
+                    crate::select::restore_table_name(name, out, context);
                 }
             }
             Self::DropDatabase { if_exists, name } => {
@@ -451,20 +437,20 @@ impl DdlStmt {
             Self::DropResourceGroup(statement) => statement.restore_into(out),
             Self::CreateResourceGroup(statement) => statement.restore_into(out),
             Self::AlterResourceGroup(statement) => statement.restore_into(out),
-            Self::CreateMaskingPolicy(statement) => statement.restore_into(out),
-            Self::CreateMaterializedView(statement) => statement.restore_into(out),
-            Self::CreateMaterializedViewLog(statement) => statement.restore_into(out),
-            Self::AlterMaterializedView(statement) => statement.restore_into(out),
-            Self::AlterMaterializedViewLog(statement) => statement.restore_into(out),
-            Self::DropMaterializedView(statement) => statement.restore_into(out),
-            Self::DropMaterializedViewLog(statement) => statement.restore_into(out),
+            Self::CreateMaskingPolicy(statement) => statement.restore_into(out, context),
+            Self::CreateMaterializedView(statement) => statement.restore_into(out, context),
+            Self::CreateMaterializedViewLog(statement) => statement.restore_into(out, context),
+            Self::AlterMaterializedView(statement) => statement.restore_into(out, context),
+            Self::AlterMaterializedViewLog(statement) => statement.restore_into(out, context),
+            Self::DropMaterializedView(statement) => statement.restore_into(out, context),
+            Self::DropMaterializedViewLog(statement) => statement.restore_into(out, context),
             Self::TruncateTable(name) => {
                 out.push_str("TRUNCATE TABLE ");
-                push_name_path(out, name);
+                crate::select::restore_table_name(name, out, context);
             }
-            Self::CreateSequence(sequence) => sequence.restore_into(out),
-            Self::AlterSequence(sequence) => sequence.restore_into(out),
-            Self::DropSequence(sequence) => sequence.restore_into(out),
+            Self::CreateSequence(sequence) => sequence.restore_into(out, context),
+            Self::AlterSequence(sequence) => sequence.restore_into(out, context),
+            Self::DropSequence(sequence) => sequence.restore_into(out, context),
             Self::FlashbackDatabase(statement) => {
                 out.push_str("FLASHBACK DATABASE ");
                 out.push_str(&back_quote(&statement.name));
@@ -476,7 +462,7 @@ impl DdlStmt {
             Self::RecoverTable(statement) => {
                 out.push_str("RECOVER TABLE ");
                 if let Some(table) = &statement.table {
-                    push_name_path(out, table);
+                    crate::select::restore_table_name(table, out, context);
                     if statement.job_num > 0 {
                         out.push(' ');
                         out.push_str(&statement.job_num.to_string());
@@ -494,7 +480,7 @@ impl DdlStmt {
                         if index > 0 {
                             out.push_str(", ");
                         }
-                        push_name_path(out, table);
+                        crate::select::restore_table_name(table, out, context);
                     }
                 } else if !statement.database_name.is_empty() {
                     out.push_str("DATABASE ");
@@ -516,12 +502,13 @@ impl DdlStmt {
             }
             Self::FlashbackTable(statement) => {
                 out.push_str("FLASHBACK TABLE ");
-                push_name_path(
-                    out,
+                crate::select::restore_table_name(
                     statement
                         .table
                         .as_ref()
                         .expect("FLASHBACK TABLE requires a table"),
+                    out,
+                    context,
                 );
                 if !statement.new_name.is_empty() {
                     out.push_str(" TO ");
@@ -538,16 +525,16 @@ impl DdlStmt {
                     if index > 0 {
                         out.push_str(", ");
                     }
-                    push_name_path(out, table);
+                    crate::select::restore_table_name(table, out, context);
                 }
             }
             Self::RepairTable(statement) => {
                 out.push_str("ADMIN REPAIR TABLE ");
-                push_name_path(out, &statement.table);
+                crate::select::restore_table_name(&statement.table, out, context);
                 out.push(' ');
                 statement.create.restore_into_with_context(out, context);
             }
-            Self::CleanupTableLock(cleanup) => cleanup.restore_into(out),
+            Self::CleanupTableLock(cleanup) => cleanup.restore_into(out, context),
         }
     }
 }

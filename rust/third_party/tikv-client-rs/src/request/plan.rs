@@ -348,7 +348,7 @@ pub(crate) struct DispatchEnv<Req: KvRequest> {
     /// Source request context captured before this dispatch may move into a
     /// fan-out task. It supplies client events and TiKV trace metadata.
     pub(crate) trace_context: crate::trace::TraceContext,
-    /// The `with_exec_details` scope's `ExecDetails` captured when the
+    /// The statement ctx's `ExecDetails` captured when the
     /// request was built, for shards sent from spawned tasks.
     pub(crate) exec_details: Option<Arc<crate::util::ExecDetails>>,
     /// Optional client-go-compatible resource-group controller applied before
@@ -2937,7 +2937,16 @@ where
     ) -> futures::future::BoxFuture<'a, Result<<Self as Plan>::Result>> {
         Box::pin(async move {
             if let Some((config, reason, error)) = region_miss {
-                match backoff.backoff(config, reason).await {
+                // client-go `MayBackoffForRegionError`: "for the real
+                // EpochNotMatch error, don't backoff and retry immediately."
+                let moved = matches!(&error, Error::RegionError(error)
+                    if error.epoch_not_match.is_some() && !crate::retry::is_fake_region_error(Some(error)));
+                let backed_off = if moved && plan.follows_moved_region_at_once() {
+                    Ok(true)
+                } else {
+                    backoff.backoff(config, reason).await
+                };
+                match backed_off {
                     // Before the shards are cut: a retried prewrite's carry
                     // no transaction size (`actionPrewrite.retry`).
                     Ok(true) => plan.start_round(false),

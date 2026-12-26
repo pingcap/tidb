@@ -298,6 +298,10 @@ impl TxnContext for SessionTxnContext<'_> {
         self.session.sql_for_log()
     }
 
+    fn phase_durations(&self) -> tidb_variable::phase_durations::SessionPhaseDurations {
+        self.session.phase_durations()
+    }
+
     fn tso_counters(&self) -> Arc<tidb_sessiontxn::failpoint::TsoCounters> {
         Arc::clone(self.session.tso_counters())
     }
@@ -837,11 +841,14 @@ impl TxnManager {
         let resource_group = resource_group.to_owned();
         let counters = Arc::clone(session.tso_counters());
         let last_commit_ts = Arc::clone(&session.last_commit_ts_cell);
+        let phase_durations = session.phase_durations();
         let opener: TransactionOpener = Box::new(move |options| {
-            let transaction =
-                transactions.begin(pessimistic, fair_locking, &resource_group, options.clone())?;
+            let begin = tidb_goruntime::time::Instant::now();
+            let transaction = transactions.begin(pessimistic, fair_locking, &resource_group, options.clone());
             // Go `txnFuture.wait`.
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
+            phase_durations.set_duration_wait_ts(begin.elapsed());
+            let transaction = transaction?;
             check_start_ts(transaction.start_ts(), &last_commit_ts)?;
             current_tso.publish(transaction.start_ts());
             if let Some(observer) = observer {
@@ -907,17 +914,17 @@ impl TxnManager {
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
             session.tso_counters().tso_request_count_inc();
         }
-        let transaction = self
-            .transactions
-            .begin(
-                pessimistic,
-                fair_locking,
-                resource_group,
-                Self::statement_transaction_options(session),
-            )
-            .map_err(SqlQueryError::unknown)?;
+        let begin = tidb_goruntime::time::Instant::now();
+        let transaction = self.transactions.begin(
+            pessimistic,
+            fair_locking,
+            resource_group,
+            Self::statement_transaction_options(session),
+        );
         // Go `txnFuture.wait`.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
+        session.phase_durations().set_duration_wait_ts(begin.elapsed());
+        let transaction = transaction.map_err(SqlQueryError::unknown)?;
         check_start_ts(transaction.start_ts(), &session.last_commit_ts_cell).map_err(SqlQueryError::unknown)?;
         transaction.bind_mutation_buffer(&self.buffer);
         session.current_tso().publish(transaction.start_ts());

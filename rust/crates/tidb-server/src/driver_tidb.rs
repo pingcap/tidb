@@ -336,6 +336,9 @@ impl QuerySession for Session {
     ) -> Result<(), SqlQueryError> {
         self.node_conn().finish_local_infile(file)
     }
+    fn refuse_local_infile(&mut self, error: SqlQueryError) -> SqlQueryError {
+        self.node_conn().refuse_local_infile(error)
+    }
     /// Go `clientConn.useDB`: the first statement of ``use `name` ``, run as
     /// any other statement.
     fn select_database(&mut self, name: &str) -> Result<(), SqlQueryError> {

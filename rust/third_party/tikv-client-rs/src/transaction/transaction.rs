@@ -5757,11 +5757,15 @@ impl<PdC: PdClient> Transaction<PdC> {
         crate::go::run_sync(move || self.rollback_blocking())
     }
 
-    /// [`Self::rollback`] on the caller's goroutine.
+    /// [`Self::rollback`] on the caller's goroutine, under
+    /// `context.Background()` as client-go's `KVTxn.Rollback` and the
+    /// committer's `cleanup`: the statement that ends the transaction is
+    /// charged neither KV waits nor request units.
     pub fn rollback_blocking(&mut self) -> Result<()> {
-        if let Some(statement) = self.statement_trace_context() {
-            return crate::go::block_on(self.rollback_with_statement(statement));
-        }
+        crate::trace::with_trace_context_blocking(crate::trace::TraceContext::new(), || self.rollback_in_background())
+    }
+
+    fn rollback_in_background(&mut self) -> Result<()> {
         // A transaction that already started committing may have placed prewrite
         // (2PC) locks; use the persisted flag so the committer rolls those back
         // with `BatchRollback` rather than `PessimisticRollback` (which cannot
@@ -5832,7 +5836,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.rpc_interceptor.clone(),
             self.resource_group_name.clone(),
             self.resource_control.clone(),
-            self.ru_details.clone(),
+            None,
             self.lock_resolver_context().clone(),
             self.pipelined_state.clone(),
             self.buffer.get_write_size() as u64,
@@ -5898,15 +5902,6 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
         self.set_status(TransactionStatus::Rolledback);
         Some(Ok(()))
-    }
-
-    /// [`Self::rollback`] under its statement ctx. The future is built on the
-    /// heap in this frame, so the common path keeps `rollback`'s own stack use.
-    fn rollback_with_statement(
-        &mut self,
-        statement: crate::trace::TraceContext,
-    ) -> futures::future::BoxFuture<'_, Result<()>> {
-        Box::pin(crate::trace::with_trace_context(statement, self.rollback()))
     }
 
     /// Get the start timestamp of this transaction.
@@ -22736,6 +22731,95 @@ mod tests {
             "{:?}",
             stats.detail.backoff_types
         );
+    }
+
+    /// client-go `KVTxn.Rollback` unlocks under `context.Background()`: the
+    /// statement that ends the transaction is not charged for it, the one
+    /// that locked is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_rollback_is_not_charged_to_the_statement() {
+        let charged = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&charged);
+        let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
+            let charged = crate::util::current_stmt_exec_details().is_some();
+            if request.is::<kvrpcpb::PessimisticLockRequest>() {
+                seen.lock().unwrap().push(("lock", charged));
+                return Ok(Box::<kvrpcpb::PessimisticLockResponse>::default() as Box<dyn Any>);
+            }
+            assert!(request.is::<kvrpcpb::PessimisticRollbackRequest>());
+            seen.lock().unwrap().push(("rollback", charged));
+            Ok(Box::<kvrpcpb::PessimisticRollbackResponse>::default() as Box<dyn Any>)
+        })));
+        let mut transaction = Transaction::new(
+            Timestamp::from_version(1),
+            rpc,
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::None),
+            Keyspace::Disable,
+        );
+        let statement =
+            crate::util::context_with_exec_details(&crate::trace::TraceContext::new(), Arc::default());
+        crate::trace::with_trace_context(statement, async {
+            let mut context = LockContext::new(2, 0, SystemTime::now());
+            transaction.lock_keys_with_context(&mut context, [vec![1]]).await.unwrap();
+            transaction.rollback().await.unwrap();
+        })
+        .await;
+        assert_eq!(*charged.lock().unwrap(), [("lock", true), ("rollback", false)]);
+    }
+
+    /// client-go `MayBackoffForRegionError`: a store that sends the regions
+    /// that took over is asked again at once; one that sends none is slept on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_pessimistic_lock_follows_a_moved_region_at_once() {
+        for moved in [true, false] {
+            let mut current = MockPdClient::region2();
+            current.region.region_epoch.get_or_insert_default().version += 1;
+            let pd_slot = Arc::new(Mutex::new(None::<Arc<MockPdClient>>));
+            let captured_pd_slot = Arc::clone(&pd_slot);
+            let answered = Arc::new(AtomicBool::new(false));
+            let rpc = Arc::new(MockPdClient::with_client_and_regions(
+                MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
+                    assert!(request.is::<kvrpcpb::PessimisticLockRequest>());
+                    if answered.swap(true, Ordering::SeqCst) {
+                        return Ok(Box::<kvrpcpb::PessimisticLockResponse>::default() as Box<dyn Any>);
+                    }
+                    let pd = captured_pd_slot.lock().unwrap();
+                    pd.as_ref().unwrap().replace_regions(vec![current.clone()]);
+                    let codec = crate::request::ApiV1Codec::new(crate::request::KeyMode::Txn);
+                    let mut region = current.region.clone();
+                    (region.start_key, region.end_key) =
+                        codec.encode_region_range(&region.start_key, &region.end_key);
+                    Ok(Box::new(kvrpcpb::PessimisticLockResponse {
+                        region_error: Some(Box::new(crate::proto::errorpb::Error {
+                            epoch_not_match: Some(crate::proto::errorpb::EpochNotMatch {
+                                current_regions: if moved { vec![region] } else { Vec::new() },
+                            }),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }) as Box<dyn Any>)
+                }),
+                vec![MockPdClient::region2()],
+            ));
+            *pd_slot.lock().unwrap() = Some(Arc::clone(&rpc));
+            let mut transaction = Transaction::new(
+                Timestamp::from_version(1),
+                rpc,
+                TransactionOptions::new_pessimistic()
+                    .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                    .drop_check(CheckLevel::None),
+                Keyspace::Disable,
+            );
+            let mut context = LockContext::new(2, 0, SystemTime::now());
+            transaction.lock_keys_with_context(&mut context, [vec![20]]).await.unwrap();
+            transaction.set_status(TransactionStatus::Rolledback);
+
+            let stats = context.stats.expect("lock_keys fills the stats");
+            assert_eq!(stats.lock_rpc_count, 2, "moved: {moved}");
+            assert_eq!(stats.backoff_time_ns == 0, moved, "{:?}", stats.detail.backoff_types);
+        }
     }
 
     /// client-go's 2PC batch executor gives each concurrent batch a forked

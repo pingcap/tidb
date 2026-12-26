@@ -7140,11 +7140,9 @@ impl StmtContext {
         }
     }
 
-    /// Publishes the fields derived from the retained physical tree before
-    /// executor construction.
     /// The plan and collector statement RU reads at the finish (Go's
-    /// `a.Plan` and `StmtCtx.RuntimeStatsColl`) of a statement that publishes
-    /// no physical plan, such as ANALYZE.
+    /// `a.Plan` and `StmtCtx.RuntimeStatsColl`) of a statement whose
+    /// published plan says less, such as ANALYZE.
     pub fn record_statement_ru_plan(&self, plan: tidb_stmtctx::StoredPlan, runtime_stats_coll: Option<tidb_stmtctx::StoredPlan>) {
         if let Some(sink) = self.process_plan_info() {
             let mut cell = sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7165,6 +7163,7 @@ impl StmtContext {
             // plan, its brief binary plan and its `RuntimeStatsColl`, so
             // `EXPLAIN FOR CONNECTION` can still query it.
             if plan.plan.is_none()
+                && !plan.explain_marker
                 && cell.previous_plan.is_some()
                 && !cell.previous_brief_binary_plan.is_empty()
             {

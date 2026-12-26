@@ -875,14 +875,8 @@ pub fn build_and_optimize_logical_plan_round(
 ) -> Result<(LogicalPlan, PhysicalPlan, f64), PlanError> {
     use std::sync::atomic::Ordering;
     let ctx = parts.ctx;
-    // Go `buildLogicalPlan`: `RewritePhaseInfo.Reset()`, then
-    // `DurationRewrite` is the time `builder.Build` took.
-    ctx.phase_durations().reset_rewrite_phase_info();
-    let begin_rewrite = tidb_goruntime::time::Instant::now();
     let (plan, found_rows_plan, opt_flag, built_visits, table_mode_check_tables) =
-        build_logical_plan(parts, query, None)?;
-    ctx.phase_durations()
-        .set_duration_rewrite(begin_rewrite.elapsed());
+        crate::statement_plan::timed_build(ctx, || build_logical_plan(parts, query, None))?;
     // Go `buildAndOptimizeLogicalPlanRound`: `CheckPrivilege` and
     // `CheckTableLock` over `builder.GetVisitInfo()`, once for the statement,
     // after the build (whose errors, and whose evaluated subqueries', come
@@ -1283,11 +1277,17 @@ impl SqlBinding {
         if !self.pending() {
             return;
         }
-        ctx.append_planner_note(format!("Using the bindSQL: {}", self.bind_sql));
+        ctx.append_planner_note(self.used_note());
         if let Some(warning) = self.replaced_hints_warning() {
             ctx.append_warning_parts(1105, &warning);
         }
         self.settle();
+    }
+
+    /// The note of a statement planned with this binding.
+    #[must_use]
+    pub fn used_note(&self) -> String {
+        format!("Using the bindSQL: {}", self.bind_sql)
     }
 
     /// Go `optimizeNoCache` once the binding's hints gave no plan: the

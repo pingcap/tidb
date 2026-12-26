@@ -509,7 +509,7 @@ pub struct Session {
     catalog: SharedCatalog,
     /// The system session an account statement's executor runs its
     /// `mysql.*` SQL on while the statement runs (Go `GetSysSession`).
-    account_sql: Option<Box<dyn crate::user_table::AccountSqlSession>>,
+    account_sql: Option<crate::user_table::AccountSql>,
     /// The statement its node compiled ahead of the executor that runs it
     /// ([`Session::compile_statement`]), which that executor's own compile
     /// takes instead of building and checking the plan again.
@@ -595,9 +595,9 @@ pub struct Session {
     tso_counters: std::sync::Arc<tidb_sessiontxn::failpoint::TsoCounters>,
     pending_observation_parse: Option<(String, Duration)>,
     pending_statement_exec_details: Option<observation::PendingStatementExecDetails>,
-    /// The `util.ExecDetailsKey` value of the ctx a Go testkit
-    /// `MustQueryWithContext` hands `ExecuteStmt`, for the next statement.
-    ctx_exec_details: Option<Arc<tikv_client::util::ExecDetails>>,
+    /// The `util.ExecDetailsKey` and `util.RUDetailsCtxKey` values of the
+    /// ctx a caller hands `ExecuteStmt`, for the next statement.
+    ctx_exec_details: Option<user_table::StatementCtxDetails>,
     /// Go `SessionVars.PrevTraceID` and the running statement's own.
     stmt_trace_ids: session_traceevent::StmtTraceIds,
     /// Go `TxnCtx.StatementCount`.
@@ -2045,13 +2045,10 @@ impl Session {
         self.vars.last_txn_info_value()
     }
 
-    /// The plan the last executed statement published (for `TRACE`).
-    pub fn published_plan(&self) -> Option<std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>> {
-        let cell = self
-            .process_plan_info
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cell.plan.as_ref().and_then(tidb_stmtctx::StoredPlan::get)
+    /// The plan of the statement that just ended, until the next one starts.
+    #[cfg(test)]
+    pub(crate) fn last_statement_plan(&self) -> Option<std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>> {
+        self.statement_handles.deferred_plans.plans().iter().rev().find_map(tidb_stmtctx::StoredPlan::get)
     }
 
     /// Go `recordLastDDLInfo`: the query of a DDL job this session waited for
@@ -3409,20 +3406,23 @@ impl Session {
         // Go's `ResetContextOfStmt` promotes the PRECEDING statement's
         // publication into the `Prev*` fields the next statement reads, so
         // the promotion happens at the boundary, once, for every statement.
-        // Go promotes `FoundInPlanCache` into `PrevFoundInPlanCache` in
-        // `ResetContextOfStmt`, at the same boundary as the other `Prev*`
-        // fields above -- which is why `select @@last_plan_from_cache`
-        // reports the PRECEDING statement rather than itself.
-        self.vars.prev_found_in_plan_cache = std::mem::take(&mut self.vars.found_in_plan_cache);
+        // A routed statement opened its boundary with its observation.
+        if self.routed_statement_observation_depth == 0 {
+            self.promote_plan_origin();
+        }
         // Go `ExchangeChunkStatus`, at the same `ResetContextOfStmt` boundary.
         self.vars.pre_use_chunk_alloc =
             self.use_chunk_alloc.swap(false, std::sync::atomic::Ordering::Relaxed);
         self.reset_chunk_allocator();
-        // Go promotes `FoundInBinding` at the same boundary, which is why
-        // `select @@last_plan_from_binding` reports the statement BEFORE it
-        // rather than itself (that SELECT matches no binding of its own).
-        self.vars.prev_found_in_binding = std::mem::take(&mut self.vars.found_in_binding);
         Ok(())
+    }
+
+    /// Go `ResetContextOfStmt` promotes `FoundInPlanCache` and
+    /// `FoundInBinding` into their `Prev*` fields, which is why
+    /// `select @@last_plan_from_cache` reports the statement BEFORE it.
+    pub(crate) fn promote_plan_origin(&mut self) {
+        self.vars.prev_found_in_plan_cache = std::mem::take(&mut self.vars.found_in_plan_cache);
+        self.vars.prev_found_in_binding = std::mem::take(&mut self.vars.found_in_binding);
     }
 
     /// Go `ExecuteStmt`'s `ResetContextOfStmt` for a binary EXECUTE: it runs
@@ -4543,6 +4543,12 @@ pub(crate) struct StatementHandles {
     /// Whether the last observed statement failed in Go's `Compile`, before
     /// `ExecStmt.Exec` sets `StmtCtx.StmtType`.
     compile_failed: bool,
+    /// Go `SessionVars.DurationCompile` of the running statement, whose
+    /// compile may end before its observation begins.
+    duration_compile: std::time::Duration,
+    /// Go `StmtCtx.GetExtraWarnings`: what only the statement's slow-log
+    /// entry reports.
+    extra_warnings: Vec<SqlWarn>,
     /// The compile of the statement about to run is already in Go's
     /// `SessionExecuteCompileDuration`.
     compile_observed: bool,
@@ -4800,6 +4806,8 @@ impl Default for StatementHandles {
             staged_preprocess: None,
             prepared_binding: None,
             spent_observation: None,
+            duration_compile: std::time::Duration::ZERO,
+            extra_warnings: Vec::new(),
             restricted_sql_issuer_refreshed: std::cell::Cell::new(None),
         }
     }

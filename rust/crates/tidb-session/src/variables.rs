@@ -447,6 +447,8 @@ impl Session {
         self.in_no_delay_executor = true;
         // Go `ResetContextOfStmt`'s `sc.StmtType = "Set"` for this statement.
         self.vars.stmt_type_is_set = true;
+        // Go `handleNoDelayExecutor`'s `TryNewCacheChunk`, before the SET runs.
+        self.mark_result_write_alloc();
         let result = tidb_executor::set::execute_set(self, &ctx, &plan);
         self.vars.stmt_type_is_set = false;
         // Go's SET evaluates under the statement's own context, so what the

@@ -399,6 +399,16 @@ pub fn physical_show_plan(
         .map(|physical| (crate::common_plans::Plan::Physical(physical), visits))
 }
 
+/// Go `buildLogicalPlan`'s `RewritePhaseInfo`: reset before `builder.Build`,
+/// its `DurationRewrite` the time a build that succeeded took.
+pub(crate) fn timed_build<T, E>(ctx: &StmtContext, build: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    ctx.phase_durations().reset_rewrite_phase_info();
+    let begin_rewrite = tidb_goruntime::time::Instant::now();
+    let built = build()?;
+    ctx.phase_durations().set_duration_rewrite(begin_rewrite.elapsed());
+    Ok(built)
+}
+
 /// Go `buildSet` for a `SET` statement: the plan and its visit infos.
 pub fn set_plan(
     hooks: &dyn crate::optimize::PlanningHooks,
@@ -428,11 +438,13 @@ pub fn set_plan(
         registry: &registry,
         session_ctx: None,
     };
-    parts.build(None, None, |builder| {
-        let crate::common_plans::Plan::Set(plan) = builder.build_set(set)? else {
-            unreachable!("buildSet answers a Set plan");
-        };
-        Ok((plan, builder.visit_info.clone()))
+    timed_build(ctx, || {
+        parts.build(None, None, |builder| {
+            let crate::common_plans::Plan::Set(plan) = builder.build_set(set)? else {
+                unreachable!("buildSet answers a Set plan");
+            };
+            Ok((plan, builder.visit_info.clone()))
+        })
     })
 }
 
@@ -494,9 +506,11 @@ pub fn statement_plan(
         registry: &registry,
         session_ctx: Some(session_ctx),
     };
-    let (mut plan, visits, opt_flag) = parts.build(None, None, |builder| {
-        let plan = builder.build_stmt(stmt)?;
-        Ok((plan, builder.visit_info.clone(), builder.get_opt_flag()))
+    let (mut plan, visits, opt_flag) = timed_build(ctx, || {
+        parts.build(None, None, |builder| {
+            let plan = builder.build_stmt(stmt)?;
+            Ok((plan, builder.visit_info.clone(), builder.get_opt_flag()))
+        })
     })?;
     if let crate::common_plans::Plan::ImportInto(import) = &mut plan {
         if let Some(select) = import.select_plan.take() {
@@ -904,17 +918,15 @@ pub fn insert_plan(
         registry: &registry,
         session_ctx: None,
     };
-    if insert.source.is_some() {
-        ctx.phase_durations().reset_rewrite_phase_info();
-    }
+    // Go `buildLogicalPlan`: `builder.Build` of an INSERT optimizes its source
+    // too.
+    ctx.phase_durations().reset_rewrite_phase_info();
     let begin_rewrite = std::time::Instant::now();
     let (built, visits) = parts.build(insert.source.as_deref(), None, |builder| {
         let built = builder.build_insert(
             insert,
             |builder, logical, opt_flag| {
                 ctx.set_block_as_names(builder.statement_block_as_names());
-                ctx.phase_durations()
-                    .set_duration_rewrite(begin_rewrite.elapsed());
                 ctx.phase_durations().begin_optimize();
                 if ctx.enable_alternative_logical_plans()
                     && opt_flag & flags::PUSH_DOWN_TOPN != 0
@@ -968,6 +980,7 @@ pub fn insert_plan(
             (std::mem::take(&mut builder.visit_info), std::mem::take(&mut builder.table_mode_check_tables)),
         ))
     })?;
+    ctx.phase_durations().set_duration_rewrite(begin_rewrite.elapsed());
     let (visits, table_mode_check_tables) = visits;
     parts.keep_scalar_subqueries();
     let registered = registry.borrow().clone();

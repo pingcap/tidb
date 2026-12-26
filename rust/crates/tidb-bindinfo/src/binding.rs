@@ -559,3 +559,25 @@ pub fn match_sql_binding_core<C: BindingMatchContext + ?Sized>(
         };
     Some((hints, bind_sql))
 }
+
+/// Go `RestoreDBForBinding(stmt, "db")` of every kind of statement
+/// (`testdata/restore_db_for_binding_go.txt`, printed by Go master).
+#[cfg(test)]
+#[test]
+fn restore_db_for_binding_names_every_table_as_go_does() {
+    let recorded = include_str!("../testdata/restore_db_for_binding_go.txt");
+    let mut lines = recorded.lines();
+    let mut differences = Vec::new();
+    while let Some(sql) = lines.next() {
+        let go = lines.next().and_then(|line| line.strip_prefix("=> ")).expect("an answer follows its statement");
+        let stmt = tidb_parser::parse(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        let rust = tidb_parser::util_parser::restore_with_default_db(&stmt, "db", sql);
+        // The text is read only through its digest (Go
+        // `NormalizeDigestForBinding`), which ignores letter case and spacing.
+        let digest = |text: &str| tidb_parser::normalize_digest_for_binding(text).0;
+        if digest(&rust) != digest(go) {
+            differences.push(format!("{sql}\n  go:   {go}\n  rust: {rust}"));
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}

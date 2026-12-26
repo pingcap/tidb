@@ -1336,6 +1336,10 @@ impl<'s> ClusterServerSession<'s> {
         self.session.begin_routed_statement_observation(sql, stmt);
         self.session.observe_precompiled_privilege_tables();
         let result = execute(self);
+        if result.is_ok() {
+            // Go `handleNoDelayExecutor`'s `TryNewCacheChunk`.
+            self.session.mark_result_write_alloc();
+        }
         self.session.finish_routed_statement_observation_with_error(
             result.is_ok(),
             result.as_ref().map_or(0, |outcome| outcome.affected_rows),
@@ -1379,6 +1383,7 @@ impl<'s> ClusterServerSession<'s> {
         let traced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             tidb_executor::trace::trace_exec_next(&mut self.reborrow(), trace)
         }));
+        self.session.forget_traced_plan();
         self.session.finish_routed_statement_observation_with_error(matches!(&traced, Ok(Ok(_))), 0, None);
         self.session.nested_chunk_alloc = nested;
         self.session.connection_writes_results = writes;
@@ -1389,6 +1394,9 @@ impl<'s> ClusterServerSession<'s> {
             Err(panic) => std::panic::resume_unwind(panic),
         };
         let columns = crate::domain::pipeline_session::select_fields(&columns);
+        // Go `recordSet.Next` counts TRACE's own rows over those of the
+        // statement it ran.
+        tidb_executor::record_set::RecordSetSession::set_found_rows(&mut *self.session, result_rows.len() as u64);
         Ok(QueryResult::new(Box::new(
             crate::domain::pipeline_session::MaterializedResultSetSource::new(columns, result_rows)
                 .with_write_chunk(chunk),
@@ -1561,11 +1569,10 @@ impl<'s> ClusterServerSession<'s> {
                 let path = prepare_cluster_load_stats_parsed(stmt)
                     .map(|statement| statement.path)
                     .unwrap_or_default();
-                let data = self
-                    .session
-                    .read_client_local_file(&path)
-                    .map_err(map_error)?;
-                self.run_load_stats(&data)
+                self.observe_routed_write(sql, stmt, |node| {
+                    let data = node.session.read_client_local_file(&path).map_err(map_error)?;
+                    node.run_load_stats(&data)
+                })
             }
             StatementRoute::FlushStatsDelta { objects, cluster, sql: restored } => {
                 self.observe_routed_write(sql, stmt, |node| node.run_flush_stats_delta(&objects, cluster, &restored))
@@ -1664,7 +1671,7 @@ impl<'s> ClusterServerSession<'s> {
             let found = loaded.table_info_by_id(*id);
             if let Some(table) = found {
                 tidb_ddl::pre_split::pre_split_and_scatter_table(
-                    regions.as_ref(),
+                    &regions,
                     &table.read(),
                     &scatter_scope,
                     &session_zone,
@@ -2235,6 +2242,16 @@ impl<'s> ClusterServerSession<'s> {
         })?;
         self.node.ok_packet = self.execute_local_infile_parsed(&parked.sql, &parked.stmt, &parked.path, &file)?;
         Ok(())
+    }
+
+    /// Go `handleFileTransInConn` for a client that cannot send files: the
+    /// parked statement ends with `error` (`ExecStmt.FinishExecuteStmt`).
+    pub fn refuse_local_infile(&mut self, error: SqlQueryError) -> SqlQueryError {
+        let Some(parked) = self.node.parked_local_infile.take() else {
+            return error;
+        };
+        self.observe_routed_write(&parked.sql, &parked.stmt, |_| Err(error))
+            .expect_err("the transfer was refused")
     }
 
     /// Go `QueryCtx.SetCurrentDB` (`COM_INIT_DB`).
@@ -2955,6 +2972,17 @@ impl<'s> ClusterServerSession<'s> {
             self.session.clear_local_infile();
             return outcome;
         }
+        self.observe_routed_write(sql, stmt, |node| node.handle_file_trans_in_conn(stmt, path, file))
+    }
+
+    /// Go `handleFileTransInConn`'s handlers of the statements that parse
+    /// the client's file whole.
+    fn handle_file_trans_in_conn(
+        &mut self,
+        stmt: &Stmt,
+        path: &str,
+        file: &std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
+    ) -> Result<WriteOutcome, SqlQueryError> {
         // Go `getDataFromPath`.
         let data = &tidb_executor::load_data::get_data_from_path(&**file, path)
             .map_err(|error| SqlQueryError::unknown(error.to_string()))?[..];
@@ -3840,7 +3868,11 @@ impl crate::user_table::AccountSqlSession for AccountSystemSession {
     fn execute(
         &mut self,
         sql: &str,
+        ctx: Option<crate::user_table::StatementCtxDetails>,
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_driver_error::DriverError> {
+        if let Some(ctx) = ctx {
+            self.0.enter_statement_ctx(ctx);
+        }
         self.0
             .node_conn()
             .execute_internal(sql)

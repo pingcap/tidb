@@ -437,6 +437,9 @@ pub struct ProcessPlanInfo {
     /// an `Explain` plan, or the plan of a statement this port runs without a
     /// physical one (SET, USE, DDL, transaction control).
     pub explain_marker: bool,
+    /// The statement's own plan is Go's `Explain`, whose target the
+    /// published one is.
+    pub in_explain: bool,
     /// [`Self::explain_marker`] of the previous statement.
     pub previous_explain: bool,
     /// Go `StatementContext.GetUsedStatsInfo(false)`: the statistics planning used,
@@ -468,6 +471,12 @@ impl EvictedPlans {
     /// Holds `plan` until [`Self::clear`].
     pub fn push(&mut self, plan: Option<StoredPlan>) {
         self.plans.extend(plan);
+    }
+
+    /// The plans held.
+    #[must_use]
+    pub fn plans(&self) -> &[StoredPlan] {
+        &self.plans
     }
 
     /// Frees everything held.
@@ -526,6 +535,7 @@ impl ProcessPlanInfo {
             stmt_runtime_stats_coll,
             statement_memory,
             explain_marker,
+            in_explain,
             previous_explain,
             used_stats,
             is_sync_stats_failed,
@@ -561,6 +571,7 @@ impl ProcessPlanInfo {
         *max_execution_time = 0;
         *execution_started = None;
         *explain_marker = false;
+        *in_explain = false;
         *used_stats = Default::default();
         *is_sync_stats_failed = false;
         *plan_source = None;
@@ -597,6 +608,7 @@ impl Default for ProcessPlanInfo {
             stmt_runtime_stats_coll: Default::default(),
             statement_memory: Default::default(),
             explain_marker: Default::default(),
+            in_explain: Default::default(),
             previous_explain: Default::default(),
             used_stats: Default::default(),
             is_sync_stats_failed: Default::default(),

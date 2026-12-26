@@ -8152,6 +8152,7 @@ dependencies = [
  "tidb-codec",
  "tidb-config",
  "tidb-config-configtypes",
+ "tidb-config-deploymode",
  "tidb-config-kerneltype",
  "tidb-context",
  "tidb-copr",
@@ -14514,6 +14515,7 @@ dependencies = [
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-unistore",
+ "tidb-variable",
  "tikv-client",
 ]
 

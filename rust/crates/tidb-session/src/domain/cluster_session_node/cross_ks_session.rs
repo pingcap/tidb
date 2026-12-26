@@ -114,6 +114,7 @@ pub(crate) fn create_cross_ks_session_over(
     session.set_restricted_sql(true);
     session.enable_privilege_bypass();
     session.set_connection_id(connection_id);
+    session.clear_connection_id();
     session.set_info_schema(loaded.clone());
     session.set_plan_cache_schema_version(loaded.schema_meta_version() as u64);
     session.set_global_vars_accessor(Arc::new(target.global_vars.clone()));

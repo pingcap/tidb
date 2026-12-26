@@ -192,7 +192,10 @@ impl Session {
         self.vars.request_source_type = std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_DIST_TASK);
         // Go `ContextWithInitializedExecDetails`: the caller reads what the
         // query's requests received.
-        self.ctx_exec_details = Some(std::sync::Arc::clone(query.exec_details));
+        self.ctx_exec_details = Some(crate::user_table::StatementCtxDetails {
+            exec_details: std::sync::Arc::clone(query.exec_details),
+            ru_details: std::sync::Arc::default(),
+        });
         self.context_with_initialized_exec_details(query.import_sql);
         let domain = self
             .domain_services()

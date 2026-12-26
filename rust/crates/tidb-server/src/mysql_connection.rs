@@ -3247,15 +3247,15 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                     }
                                     if engine.take_local_infile_request().is_some() {
                                         if capabilities & CLIENT_LOCAL_FILES == 0 {
-                                            let StmtRetry::Answer(error) = stmt_retry_after_error(
-                                                engine,
-                                                SqlQueryError::from(tidb_terror::MysqlError::from_terror(
+                                            let refused = engine.refuse_local_infile(SqlQueryError::from(
+                                                tidb_terror::MysqlError::from_terror(
                                                     &tidb_server_err::servererr_errors::ERR_NOT_ALLOWED_COMMAND
                                                         .gen_with_stack_by_args(&[]),
-                                                )),
-                                                false,
-                                                retried,
-                                            ) else {
+                                                ),
+                                            ));
+                                            let StmtRetry::Answer(error) =
+                                                stmt_retry_after_error(engine, refused, false, retried)
+                                            else {
                                                 unreachable!("a file transfer is never re-run");
                                             };
                                             end_stmt_retry(engine, &mut was_retrying);

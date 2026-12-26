@@ -166,7 +166,7 @@ fn mpp_fragment_to_pb_is_gos_to_the_byte() {
     ];
     for (sql, go_hexes) in cases {
         rows(&mut session, sql);
-        let plan = session.published_plan().unwrap_or_else(|| panic!("{sql} publishes its plan"));
+        let plan = session.last_statement_plan().unwrap_or_else(|| panic!("{sql} has a plan"));
         let reader = find_reader(&plan).unwrap_or_else(|| panic!("{sql} reads through a TableReader"));
         let table_plan = reader.table_plan.as_ref().expect("the reader has a table plan");
         let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
@@ -480,7 +480,7 @@ fn mpp_virtual_column_scan_to_pb_is_gos_to_the_byte() {
             "      └─TableFullScan_12|10000.00|mpp[tiflash]|table:t2|keep order:false, stats:pseudo",
         ]
     );
-    let plan = session.published_plan().expect("the explain publishes its plan");
+    let plan = session.last_statement_plan().expect("the EXPLAIN has a plan");
     let reader = find_reader(&plan).expect("a TableReader");
     let table_plan = reader.table_plan.as_ref().expect("the reader has a table plan");
     let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
@@ -646,7 +646,7 @@ fn tiflash_late_materialization_explains_costs_and_to_pbs_as_go() {
             "      └─TableFullScan_11|10.00|929218.00|mpp[tiflash]|table:a|pushed down filter:eq(test.t.s, 0), keep order:false, stats:pseudo",
         ]
     );
-    let plan = session.published_plan().expect("the explain publishes its plan");
+    let plan = session.last_statement_plan().expect("the EXPLAIN has a plan");
     let reader = find_reader(&plan).expect("a TableReader");
     let table_plan = reader.table_plan.as_ref().expect("the reader has a table plan");
     let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
@@ -703,7 +703,7 @@ fn tiflash_selection_sends_integer_builtin_types_as_go() {
             "      └─TableFullScan_11|10000.00|1466687.32|mpp[tiflash]|table:t|keep order:false, stats:pseudo",
         ]
     );
-    let plan = session.published_plan().expect("the explain publishes its plan");
+    let plan = session.last_statement_plan().expect("the EXPLAIN has a plan");
     let reader = find_reader(&plan).expect("a TableReader");
     let table_plan = reader.table_plan.as_ref().expect("the reader has a table plan");
     let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
@@ -849,7 +849,7 @@ fn mpp_null_eq_join_to_pb() {
         }),
         "{plan:?}"
     );
-    let published = session.published_plan().expect("the explain publishes its plan");
+    let published = session.last_statement_plan().expect("the EXPLAIN has a plan");
     let join = find_hash_join(&published).expect("a HashJoin");
     let PhysicalPlan::HashJoin(hash_join) = join else { unreachable!() };
     assert_eq!(hash_join.is_null_eq, [true]);

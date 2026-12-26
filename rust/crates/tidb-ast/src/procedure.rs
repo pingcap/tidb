@@ -123,7 +123,7 @@ pub enum ProcedureDeclaration {
 }
 
 impl ProcedureDeclaration {
-    fn restore_into(&self, out: &mut String) {
+    fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("DECLARE ");
         match self {
             Self::Variable { names, ty, default } => {
@@ -143,7 +143,7 @@ impl ProcedureDeclaration {
             Self::Cursor { name, query } => {
                 out.push_str(&name.to_ascii_uppercase());
                 out.push_str(" CURSOR FOR ");
-                query.restore_into(out);
+                query.restore_into_with_context(out, context);
             }
             Self::Handler {
                 action,
@@ -162,7 +162,7 @@ impl ProcedureDeclaration {
                     condition.restore_into(out);
                 }
                 out.push(' ');
-                body.restore_into(out);
+                body.restore_into(out, context);
             }
         }
     }
@@ -178,11 +178,11 @@ pub struct ProcedureWhen {
 }
 
 impl ProcedureWhen {
-    fn restore_into(&self, out: &mut String) {
+    fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("WHEN ");
         self.expression.restore_into(out);
         out.push_str(" THEN ");
-        restore_statement_list(out, &self.statements);
+        restore_statement_list(out, context, &self.statements);
     }
 }
 
@@ -264,7 +264,7 @@ pub enum ProcedureStatement {
 }
 
 impl ProcedureStatement {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         match self {
             Self::Block {
                 declarations,
@@ -272,10 +272,10 @@ impl ProcedureStatement {
             } => {
                 out.push_str("BEGIN ");
                 for declaration in declarations {
-                    declaration.restore_into(out);
+                    declaration.restore_into(out, context);
                     out.push(';');
                 }
-                restore_statement_list(out, statements);
+                restore_statement_list(out, context, statements);
                 out.push_str(" END");
             }
             Self::If {
@@ -289,11 +289,11 @@ impl ProcedureStatement {
                     }
                     condition.restore_into(out);
                     out.push_str(" THEN ");
-                    restore_statement_list(out, statements);
+                    restore_statement_list(out, context, statements);
                 }
                 if !else_statements.is_empty() {
                     out.push_str("ELSE ");
-                    restore_statement_list(out, else_statements);
+                    restore_statement_list(out, context, else_statements);
                 }
                 out.push_str("END IF");
             }
@@ -305,18 +305,18 @@ impl ProcedureStatement {
                 out.push_str("CASE ");
                 value.restore_into(out);
                 out.push(' ');
-                restore_when_and_else(out, when, else_statements);
+                restore_when_and_else(out, context, when, else_statements);
             }
             Self::SearchedCase {
                 when,
                 else_statements,
             } => {
                 out.push_str("CASE ");
-                restore_when_and_else(out, when, else_statements);
+                restore_when_and_else(out, context, when, else_statements);
             }
             Self::Repeat { body, condition } => {
                 out.push_str("REPEAT ");
-                restore_statement_list(out, body);
+                restore_statement_list(out, context, body);
                 out.push_str("UNTIL ");
                 condition.restore_into(out);
                 out.push_str(" END REPEAT");
@@ -325,7 +325,7 @@ impl ProcedureStatement {
                 out.push_str("WHILE ");
                 condition.restore_into(out);
                 out.push_str(" DO ");
-                restore_statement_list(out, body);
+                restore_statement_list(out, context, body);
                 out.push_str("END WHILE");
             }
             Self::OpenCursor(name) => {
@@ -350,7 +350,7 @@ impl ProcedureStatement {
             Self::Label { name, statement } => {
                 out.push_str(&back_quote(name));
                 out.push_str(": ");
-                statement.restore_into(out);
+                statement.restore_into(out, context);
                 out.push(' ');
                 out.push_str(&back_quote(name));
             }
@@ -360,29 +360,30 @@ impl ProcedureStatement {
                 out.push_str(&double_quotes(name));
                 out.push('\'');
             }
-            Self::Sql(statement) => statement.restore_into(out),
+            Self::Sql(statement) => statement.restore_into_with_context(out, context),
         }
     }
 }
 
-fn restore_statement_list(out: &mut String, statements: &[ProcedureStatement]) {
+fn restore_statement_list(out: &mut String, context: &crate::RestoreContext, statements: &[ProcedureStatement]) {
     for statement in statements {
-        statement.restore_into(out);
+        statement.restore_into(out, context);
         out.push(';');
     }
 }
 
 fn restore_when_and_else(
     out: &mut String,
+    context: &crate::RestoreContext,
     when: &[ProcedureWhen],
     else_statements: &[ProcedureStatement],
 ) {
     for arm in when {
-        arm.restore_into(out);
+        arm.restore_into(out, context);
     }
     if !else_statements.is_empty() {
         out.push_str(" ELSE ");
-        restore_statement_list(out, else_statements);
+        restore_statement_list(out, context, else_statements);
     }
     out.push_str(" END CASE");
 }
@@ -401,7 +402,7 @@ pub struct CreateProcedureStmt {
 }
 
 impl CreateProcedureStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("CREATE PROCEDURE ");
         if self.if_not_exists {
             out.push_str("IF NOT EXISTS ");
@@ -415,7 +416,7 @@ impl CreateProcedureStmt {
             parameter.restore_into(out);
         }
         out.push_str(") ");
-        self.body.restore_into(out);
+        self.body.restore_into(out, context);
     }
 }
 

@@ -2331,20 +2331,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
             );
             // Go `preSplitAndScatterTable` with the job's scatter scope
             // (`ScatterOff` when unset).
-            if let Some(store) = txn.region_store() {
-                let scatter_scope = active
-                    .job
-                    .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
-                    .map(|scope| scope.to_utf8_lossy_go())
-                    .unwrap_or_default();
-                crate::pre_split::pre_split_and_scatter_table(
-                    store.as_ref(),
-                    &info,
-                    &scatter_scope,
-                    &tidb_timeutil::system_location().into(),
-                    crate::pre_split::SPLIT_REGION_TIMEOUT,
-                );
-            }
+            crate::pre_split::pre_split_and_scatter_by_job(txn.region_store().as_ref(), &active.job, &info, None);
         }
         // Go `onSetTableFlashReplica`.
         ActionType::ACTION_SET_TI_FLASH_REPLICA => {

@@ -140,7 +140,12 @@ impl Session {
     pub(crate) fn note_prepared_binding(&mut self, binding: &SqlBinding) {
         let cached = self.vars.found_in_plan_cache;
         self.vars.found_in_binding |= cached || binding.pending();
-        if let Some(warning) = binding.replaced_hints_warning().filter(|_| !cached) {
+        if cached || !binding.pending() {
+            return;
+        }
+        let note = binding.used_note();
+        self.statement_handles.extra_warnings.push(crate::SqlWarn::with_code(crate::WarningLevel::Note, 1105, note));
+        if let Some(warning) = binding.replaced_hints_warning() {
             self.append_warning(crate::WarningLevel::Warning, 1105, warning);
         }
     }
@@ -179,6 +184,7 @@ impl Session {
         let _fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
         let use_plan_baselines = self.vars.use_plan_baselines();
         self.vars.set_use_plan_baselines(false);
+        let published = self.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let explained = self.bind_variables(&mut hinted).and_then(|()| {
             let explain = tidb_ast::ExplainStmt {
                 analyze: false,
@@ -189,6 +195,7 @@ impl Session {
         });
         self.vars.set_use_plan_baselines(use_plan_baselines);
         self.truncate_warnings(warnings);
+        *self.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = published;
         explained.map(|_| ())
     }
 

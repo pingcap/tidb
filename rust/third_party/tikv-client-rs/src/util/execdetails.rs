@@ -1,7 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::fmt;
-use std::future::Future;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -136,26 +135,9 @@ impl ExecDetails {
     }
 }
 
-static CURRENT_EXEC_DETAILS: crate::go::TaskLocal<Arc<ExecDetails>> = crate::go::TaskLocal::new();
-
-pub async fn with_exec_details<F>(details: Arc<ExecDetails>, future: F) -> F::Output
-where
-    F: Future,
-{
-    CURRENT_EXEC_DETAILS.scope(details, future).await
-}
-
-pub(crate) fn current_exec_details() -> Option<Arc<ExecDetails>> {
-    CURRENT_EXEC_DETAILS.try_with(Arc::clone).ok()
-}
-
-/// client-go `ctx.Value(util.ExecDetailsKey)` for the current task: the
-/// statement's `ExecDetails` in the active trace context, else the one a
-/// [`with_exec_details`] scope installed.
+/// client-go `ctx.Value(util.ExecDetailsKey)` of the active trace context.
 pub(crate) fn current_stmt_exec_details() -> Option<Arc<ExecDetails>> {
-    crate::trace::with_active_trace_context(|context| exec_details_from_context(context).cloned())
-        .flatten()
-        .or_else(current_exec_details)
+    crate::trace::with_active_trace_context(|context| exec_details_from_context(context).cloned()).flatten()
 }
 
 #[derive(Default)]

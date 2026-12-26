@@ -544,7 +544,7 @@ pub trait ExplainCompile: super::CompilerSession {
         let Some(execution) = execution else {
             return Ok(None);
         };
-        for warning in execution.take_planning_warnings() {
+        for warning in execution.take_planning_warnings().warnings {
             self.append_sql_warning(warning);
         }
         let planned = execution.with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, .. }| {

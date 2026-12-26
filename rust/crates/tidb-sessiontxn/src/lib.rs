@@ -175,6 +175,9 @@ pub trait TxnContext: isolation::ProviderSessionVars {
     fn enable_redact_log(&self) -> &str;
     /// The running statement's text as a log may carry it.
     fn sql_for_log(&self) -> String;
+    /// Go `SessionVars`' phase durations, whose `DurationWaitTS` the waits
+    /// for a statement's timestamp add to.
+    fn phase_durations(&self) -> tidb_variable::phase_durations::SessionPhaseDurations;
     /// Go `pkg/sessiontxn/failpoint.go`'s session counters.
     fn tso_counters(&self) -> std::sync::Arc<failpoint::TsoCounters>;
 }

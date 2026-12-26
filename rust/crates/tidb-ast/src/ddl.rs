@@ -296,20 +296,6 @@ pub struct DropIndexStmt {
 }
 
 impl DropIndexStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
-        out.push_str("DROP INDEX ");
-        if self.if_exists {
-            out.push_str("IF EXISTS ");
-        }
-        out.push_str(&back_quote(&self.name));
-        out.push_str(" ON ");
-        push_name_path(out, &self.table);
-        if self.online != IndexOnlineDdl::default() {
-            out.push(' ');
-            self.online.restore_into(out);
-        }
-    }
-
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         out.push_str("DROP INDEX ");
         if self.if_exists {
@@ -319,7 +305,7 @@ impl DropIndexStmt {
         }
         out.push_str(&back_quote(&self.name));
         out.push_str(" ON ");
-        push_name_path(out, &self.table);
+        crate::select::restore_table_name(&self.table, out, context);
         if self.online != IndexOnlineDdl::default() {
             out.push(' ');
             self.online.restore_into(out);
@@ -339,15 +325,15 @@ pub struct RenameTableStmt {
 }
 
 impl RenameTableStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("RENAME TABLE ");
         for (i, (old, new)) in self.pairs.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
-            push_name_path(out, old);
+            crate::select::restore_table_name(old, out, context);
             out.push_str(" TO ");
-            push_name_path(out, new);
+            crate::select::restore_table_name(new, out, context);
         }
     }
 }
@@ -386,7 +372,7 @@ pub enum DropTemporary {
 }
 
 impl DropTableStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str(match self.temporary {
             DropTemporary::None => "DROP TABLE ",
             DropTemporary::Local => "DROP TEMPORARY TABLE ",
@@ -399,7 +385,7 @@ impl DropTableStmt {
             if i > 0 {
                 out.push_str(", ");
             }
-            push_name_path(out, name);
+            crate::select::restore_table_name(name, out, context);
         }
     }
 }
@@ -510,31 +496,6 @@ pub struct CreateIndexStmt {
 }
 
 impl CreateIndexStmt {
-    /// Appends the ordinary canonical SQL used by default restoration.
-    pub(crate) fn restore_into(&self, out: &mut String) {
-        out.push_str("CREATE ");
-        out.push_str(self.kind.sql());
-        out.push(' ');
-        if self.if_not_exists {
-            out.push_str("IF NOT EXISTS ");
-        }
-        out.push_str(&back_quote(&self.name));
-        out.push_str(" ON ");
-        push_name_path(out, &self.table);
-        out.push(' ');
-        push_index_parts(out, &self.parts);
-        let options = self.options.restore();
-        if !self.options.is_empty_for_statement_restore() {
-            out.push(' ');
-            out.push_str(&options);
-        }
-        let online = self.online.restore();
-        if !online.is_empty() {
-            out.push(' ');
-            out.push_str(&online);
-        }
-    }
-
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         out.push_str("CREATE ");
         out.push_str(self.kind.sql());
@@ -546,7 +507,7 @@ impl CreateIndexStmt {
         }
         out.push_str(&back_quote(&self.name));
         out.push_str(" ON ");
-        push_name_path(out, &self.table);
+        crate::select::restore_table_name(&self.table, out, context);
         out.push(' ');
         push_index_parts(out, &self.parts);
         let options = self.options.restore_with_context(context);
@@ -682,7 +643,7 @@ pub struct SplitRegionStmt {
 }
 
 impl SplitRegionStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("SPLIT ");
         if self.region_for {
             out.push_str("REGION FOR ");
@@ -691,7 +652,7 @@ impl SplitRegionStmt {
             out.push_str("PARTITION ");
         }
         out.push_str("TABLE ");
-        push_name_path(out, &self.table);
+        crate::select::restore_table_name(&self.table, out, context);
         if !self.partitions.is_empty() {
             out.push_str(" PARTITION(");
             for (index, partition) in self.partitions.iter().enumerate() {
@@ -767,20 +728,6 @@ impl AlterTableStmt {
         )
     }
 
-    /// Appends the ordinary canonical SQL used by default restoration.
-    pub(crate) fn restore_into(&self, out: &mut String) {
-        out.push_str("ALTER TABLE ");
-        push_name_path(out, &self.name);
-        for (index, action) in self.actions.iter().enumerate() {
-            if index == 0 || action.uses_space_separator() {
-                out.push(' ');
-            } else {
-                out.push_str(", ");
-            }
-            action.restore_into(out);
-        }
-    }
-
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         if context.flags().has_tidb_special_comment() && self.is_affinity_policy_statement() {
             let mut body = String::new();
@@ -814,7 +761,7 @@ impl AlterTableStmt {
             return;
         }
         out.push_str("ALTER TABLE ");
-        push_name_path(out, &self.name);
+        crate::select::restore_table_name(&self.name, out, context);
         let mut restored = 0;
         for action in &self.actions {
             if action.is_suppressed(context) {
@@ -1150,7 +1097,7 @@ impl AlterTableAction {
             }
             AlterTableAction::RenameTable { new_name } => {
                 out.push_str("RENAME AS ");
-                push_name_path(out, new_name);
+                crate::select::restore_table_name(new_name, out, context);
             }
             AlterTableAction::SetTableOptions { options } => {
                 // `AlterTableSpec.Restore` special-cases exactly the
@@ -1602,9 +1549,9 @@ pub struct CompactTableStmt {
 
 impl CompactTableStmt {
     /// Go `CompactTableStmt.Restore`.
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("ALTER TABLE ");
-        push_name_path(out, &self.table);
+        crate::select::restore_table_name(&self.table, out, context);
         out.push_str(" COMPACT");
         if !self.partition_names.is_empty() {
             out.push_str(" PARTITION ");
@@ -2953,7 +2900,7 @@ mod tests {
 
     fn restore(statement: DropIndexStmt) -> String {
         let mut sql = String::new();
-        statement.restore_into(&mut sql);
+        statement.restore_into_with_context(&mut sql, &crate::RestoreContext::default());
         sql
     }
 

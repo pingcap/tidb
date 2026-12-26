@@ -109,6 +109,7 @@ impl PessimisticRCTxnContextProvider {
             let stmt_ts = Arc::clone(&self.stmt_ts);
             let oracle = cx.oracle();
             let counters = cx.tso_counters();
+            let phase_durations = cx.phase_durations();
             let rc_check_ts = self.rc_check_ts;
             let source: tidb_domain_core::cluster_transactions::ForUpdateTsSource = Arc::new(move || {
                 prepare_stmt_ts(&stmt_ts, rc_check_ts, Some(&oracle));
@@ -118,7 +119,7 @@ impl PessimisticRCTxnContextProvider {
                     .replace(StmtTsFuture::Constant);
                 match future {
                     Some(StmtTsFuture::Oracle(wait)) => {
-                        let ts = wait()?;
+                        let ts = super::wait_ts(wait, &phase_durations)?;
                         // Go `getOracleFuture`.
                         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/waitTsoOfOracleFuture")
                             .is_some()

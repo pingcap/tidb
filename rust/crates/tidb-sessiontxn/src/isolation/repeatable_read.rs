@@ -116,6 +116,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
             let source = super::for_update_ts_source(
                 Arc::clone(&self.optimize_for_not_fetching_latest_ts),
                 cx.oracle(),
+                cx.phase_durations(),
             );
             self.txn
                 .deferred_statement_snapshot(locking, source)
@@ -412,6 +413,9 @@ mod tests {
         }
         fn sql_for_log(&self) -> String {
             String::new()
+        }
+        fn phase_durations(&self) -> tidb_variable::phase_durations::SessionPhaseDurations {
+            Default::default()
         }
         fn tso_counters(&self) -> Arc<crate::failpoint::TsoCounters> {
             Arc::default()

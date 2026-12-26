@@ -14,7 +14,7 @@
 
 //! `CREATE`/`ALTER TABLE` table-option AST payload and restore boundary.
 
-use crate::util::{back_quote, double_quotes, push_name_path};
+use crate::util::{back_quote, double_quotes};
 use crate::{Expr, RestoreContext};
 
 const FEATURE_AFFINITY: &str = "affinity";
@@ -280,7 +280,7 @@ impl TableOption {
                     if index > 0 {
                         out.push(',');
                     }
-                    push_name_path(out, table);
+                    crate::select::restore_table_name(table, out, context);
                 }
                 out.push(')');
             }

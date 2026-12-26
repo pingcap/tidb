@@ -174,7 +174,7 @@ impl crate::Session {
         self.vars.statement_insert_id = ctx
             .published_last_insert_id()
             .unwrap_or_else(|| ctx.given_insert_id());
-        self.statement_message = ctx.message();
+        self.publish_statement_info(&ctx);
         let (affected, _) = result?;
         Ok(StmtOutput::Affected(affected))
     }

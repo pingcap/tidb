@@ -58,6 +58,13 @@ pub(super) fn require_auth_plugin(plugin: &str) -> Result<(), DriverError> {
     ))
 }
 
+/// Go `effectiveAuthPlugin`: the plugin a `mysql.user` row authenticates
+/// with; one without a plugin uses the server's default.
+fn effective_auth_plugin(plugin: &str, default_plugin: &str) -> String {
+    let named = [plugin, default_plugin].into_iter().find(|plugin| !plugin.is_empty());
+    named.unwrap_or(tidb_mysql::consts::AuthNativePassword).to_owned()
+}
+
 /// Go's executor arms, over the session [`super::account_tables::AccountSession`] gives them.
 pub trait AccountPasswordExec: super::account::AccountExec {
     /// Go `SimpleExec.checkSandboxMode`: one of the specs gives the session's
@@ -92,8 +99,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
         &self,
         current_plugin: &str,
         spec: &tidb_ast::CreateUserSpec,
-        user: &str,
-        host: &str,
+        alter_current_user: bool,
         has_other_stmt_options: bool,
         effective: &dyn Fn(&str) -> String,
     ) -> Result<bool, DriverError> {
@@ -103,7 +109,6 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             None => (false, false),
         };
         let spec_dual_requested = spec_retain || spec_discard;
-            let alter_current_user = spec.user.current_user || self.is_own_account(user, host);
             // Go's `alterPassword`: a bare self password change --
             // `IDENTIFIED BY` with no plugin change and no statement-level
             // option -- which MySQL allows without CREATE USER.
@@ -224,15 +229,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             .session_vars()
             .get_global("default_authentication_plugin")
             .unwrap_or_default();
-        let effective = |plugin: &str| -> String {
-            if !plugin.is_empty() {
-                plugin.to_owned()
-            } else if default_plugin.is_empty() {
-                tidb_mysql::consts::AuthNativePassword.to_owned()
-            } else {
-                default_plugin.clone()
-            }
-        };
+        let effective = |plugin: &str| effective_auth_plugin(plugin, &default_plugin);
         // Go `executeAlterUser` evaluates both checks before the account loop.
         let privileges = (
             self.has_dynamic_privilege("SYSTEM_USER", false),
@@ -255,14 +252,16 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 Some(tidb_ast::AlterUserDualPassword::DiscardOld) => (false, true),
                 None => (false, false),
             };
-            let (user, host) = self.resolve_account(&spec.user)?;
+            let (mut user, host) = self.resolve_account(&spec.user)?;
+            // Go `alterCurrentUser`, of the name as written.
+            let alter_current_user = spec.user.current_user || self.is_own_account(&user, &host);
             // Go reads the row before the privilege gate, and reports a
             // missing account after it.
-            let row = self.user_exists_internal(&user, &host)?;
+            let row = self.user_exists_internal_with_retry_variants(&mut user, &host)?;
             let exists = row.is_some();
             let (current_plugin, current_auth_string) = row.unwrap_or_default();
             let need_admin_check =
-                self.alter_user_admin_gate(&current_plugin, spec, &user, &host, has_other_stmt_options, &effective)?;
+                self.alter_user_admin_gate(&current_plugin, spec, alter_current_user, has_other_stmt_options, &effective)?;
             if !exists {
                 failed_users.push(format!("'{user}'@'{host}'"));
                 continue;
@@ -827,11 +826,6 @@ pub trait AccountPasswordExec: super::account::AccountExec {
         &mut self,
         set_password: &tidb_ast::SetPasswordStmt,
     ) -> Result<(), DriverError> {
-        let Some(registry) = self.privilege_registry().cloned() else {
-            return Err(DriverError::unsupported(
-                "SET PASSWORD requires a server front end with a privilege registry",
-            ));
-        };
         let (user, host) = match &set_password.user {
             Some(spec) => self.resolve_account(spec)?,
             None => self.own_account()?,
@@ -867,14 +861,16 @@ pub trait AccountPasswordExec: super::account::AccountExec {
         {
             return Err(DriverError::from(tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&["APPLICATION_PASSWORD_ADMIN".into()])));
         }
-        let Some(plugin) = registry.plugin(&user, &host) else {
+        let Some((plugin, current_auth_string)) = self.user_exists_internal(&user, &host)? else {
             return Err(DriverError::from(tidb_exeerrors::ERR_PASSWORD_NO_MATCH.gen_with_stack_by_args(&[])));
         };
-        let current_auth_string = registry.auth_string(&user, &host).unwrap_or_default();
+        // The resolved plugin drives both the RETAIN check and the encoding
+        // below: the privilege cache authenticates a row without a plugin as
+        // the default one. The plugin column itself is left untouched.
+        let default_plugin = self.session_vars().get_global("default_authentication_plugin").unwrap_or_default();
+        let plugin = effective_auth_plugin(&plugin, &default_plugin);
         // Go's RETAIN validation for SET PASSWORD: plugin capability, then
-        // "the new password must be non-empty". The registry's plugin column
-        // is always concrete, so `effectiveAuthPlugin`'s legacy empty-column
-        // resolution has nothing to resolve here.
+        // "the new password must be non-empty".
         if set_password.retain_current_password {
             if !tidb_mysql::is_auth_plugin_clear_text(&plugin) {
                 return Err(DriverError::from(tidb_terror::MysqlError::unknown(format!("Dual password is not supported for users authenticating with plugin '{}'", plugin))));

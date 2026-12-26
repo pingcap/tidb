@@ -222,7 +222,7 @@ pub(super) fn restore_alter_action(
             out.push_str("EXCHANGE PARTITION ");
             out.push_str(&back_quote(partition));
             out.push_str(" WITH TABLE ");
-            push_name_path(out, table);
+            crate::select::restore_table_name(table, out, context);
             if !with_validation {
                 out.push_str(" WITHOUT VALIDATION");
             }

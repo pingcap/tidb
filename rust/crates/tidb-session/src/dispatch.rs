@@ -1196,9 +1196,7 @@ impl Session {
         self.statement_retargets_txn_resource_group = false;
         self.publish_statement_resource_group();
         self.begin_cached_prepared_query_boundary();
-        for warning in execution.take_planning_warnings() {
-            self.append_sql_warning(warning);
-        }
+        self.append_planning_warnings(execution.take_planning_warnings());
         self.stmt_ctx_shared.set_short_point_get(false);
         // Checked once the cached plan opens: a plan that falls back (a stale
         // read's included) compiles again on the statement path, which sets
@@ -1283,9 +1281,7 @@ impl Session {
         let output = execution
             .with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, .. }| {
                 self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
-                for warning in execution.take_planning_warnings() {
-                    self.append_sql_warning(warning);
-                }
+                self.append_planning_warnings(execution.take_planning_warnings());
                 self.hints_from_cached_plan = execution.cache_hit();
                 self.prepare_parsed_statement_with_optional_physical_plan(
                     sql,
@@ -1397,9 +1393,7 @@ impl Session {
                 if execution.reads_masked_column() {
                     self.stmt_ctx_shared.set_redact_diagnostics();
                 }
-                for warning in execution.take_planning_warnings() {
-                    self.append_sql_warning(warning);
-                }
+                self.append_planning_warnings(execution.take_planning_warnings());
                 self.hints_from_cached_plan = execution.cache_hit();
                 let staged = self.stage_cached_dml_preprocess(preprocessed, statement, &parameters);
                 // Without SEM the funnel's steps before its walk change
@@ -2316,7 +2310,7 @@ impl Session {
                         .filter(|&id| id > 0)
                         .unwrap_or_else(|| ctx.given_insert_id());
                 }
-                self.statement_message = ctx.message();
+                self.publish_statement_info(&ctx);
                 // Go `ExecuteStmt`: "Compiling evaluates the subqueries and
                 // constants of the statement" -- `RedactExecError(err)`.
                 return Err(tidb_executor::adapter::redact_exec_error(&ctx, error));
@@ -2371,7 +2365,7 @@ impl Session {
                     .filter(|&id| id > 0)
                     .unwrap_or_else(|| ctx.given_insert_id());
                 // Go `InsertExec.setMessage`'s `Records: ...` text.
-                self.statement_message = ctx.message();
+                self.publish_statement_info(&ctx);
                 result.map(|(affected, _)| StmtOutput::Affected(affected))
             }
             (DmlStmt::Update(update), CompiledDmlPlan::Update(plan)) => {
@@ -2381,7 +2375,7 @@ impl Session {
                     })
                 });
                 self.drain_eval_warnings(&ctx);
-                self.statement_message = ctx.message();
+                self.publish_statement_info(&ctx);
                 result.map(StmtOutput::Affected)
             }
             (DmlStmt::Delete(delete), CompiledDmlPlan::Delete(plan)) => {
@@ -2393,7 +2387,7 @@ impl Session {
                 self.drain_eval_warnings(&ctx);
                 // Go's info is the statement context's message, which a
                 // DELETE's foreign-key cascade `UPDATE` sets.
-                self.statement_message = ctx.message();
+                self.publish_statement_info(&ctx);
                 result.map(StmtOutput::Affected)
             }
             _ => unreachable!("a compiled DML statement and its plan agree"),
@@ -2814,6 +2808,8 @@ impl Session {
                     return self.execute_prepared_statement(name, using).map(ControlFlow::Break);
                 }
                 SessionStmt::Deallocate(name) => {
+                    // Go `handleNoDelayExecutor`'s `TryNewCacheChunk`.
+                    self.mark_result_write_alloc();
                     self.deallocate_prepared_statement(name)?;
                     return Ok(ControlFlow::Break(PendingExecution::Complete(StmtOutput::Affected(0))));
                 }
@@ -3106,9 +3102,7 @@ impl Session {
                         .inspect_err(|_| settle_binding(binding))?
                     {
                         let cache_hit = execution.cache_hit();
-                        for warning in execution.take_planning_warnings() {
-                            self.append_sql_warning(warning);
-                        }
+                        self.append_planning_warnings(execution.take_planning_warnings());
                         let schema_version = execution.schema_version();
                         // Go `PlanCacheParams`: the cached plan's markers read
                         // this statement's literals.
@@ -3211,7 +3205,7 @@ impl Session {
                             .filter(|&id| id > 0)
                             .unwrap_or_else(|| ctx.given_insert_id());
                         // Go `InsertExec.setMessage`'s `Records: ...` text.
-                        self.statement_message = ctx.message();
+                        self.publish_statement_info(&ctx);
                         // Go `ExecStmt.Exec`: `RedactExecError`.
                         let (affected, _) =
                             result.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))?;
@@ -3240,7 +3234,7 @@ impl Session {
                             })
                         });
                         self.drain_eval_warnings(&ctx);
-                        self.statement_message = ctx.message();
+                        self.publish_statement_info(&ctx);
                         // Go `ExecStmt.Exec`: `RedactExecError`.
                         output.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))
                     }
@@ -3271,7 +3265,7 @@ impl Session {
                         // Go's info is the statement context's message, which
                         // a DELETE's foreign-key cascade `UPDATE` sets
                         // (`UpdateExec.setMessage` from its `Close`).
-                        self.statement_message = ctx.message();
+                        self.publish_statement_info(&ctx);
                         // Go `ExecStmt.Exec`: `RedactExecError`.
                         output.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))
                     }
@@ -3895,9 +3889,10 @@ impl Session {
 impl tidb_executor::builder::BuildSession for Session {
     fn with_account_service(
         &mut self,
+        stmt: &Stmt,
         run: &mut dyn FnMut(&mut Self) -> Result<Option<StmtOutput>, DriverError>,
     ) -> Result<Option<StmtOutput>, DriverError> {
-        Session::with_account_service(self, |session| run(session))
+        Session::with_account_service(self, stmt, |session| run(session))
     }
 
     fn is_account_statement(&self, stmt: &Stmt) -> bool {

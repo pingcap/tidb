@@ -14,7 +14,7 @@
 
 //! Backup/restore AST transcreated from `pkg/parser/ast/misc.go`'s BRIE nodes.
 
-use crate::util::{back_quote, double_quotes, push_name_path, redact_url};
+use crate::util::{back_quote, double_quotes, redact_url};
 
 /// Backup/restore operation kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,7 +154,7 @@ pub struct BrieStmt {
 }
 
 impl BrieStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str(self.kind.sql());
         match self.kind {
             BrieKind::Backup | BrieKind::Restore => {
@@ -164,7 +164,7 @@ impl BrieStmt {
                         if index > 0 {
                             out.push_str(", ");
                         }
-                        push_name_path(out, table);
+                        crate::select::restore_table_name(table, out, context);
                     }
                 } else if !self.schemas.is_empty() {
                     out.push_str(" DATABASE ");
@@ -210,7 +210,7 @@ impl BrieStmt {
         let mut redacted = self.clone();
         redacted.storage = redact_url(&redacted.storage);
         let mut out = String::new();
-        redacted.restore_into(&mut out);
+        redacted.restore_into(&mut out, &crate::RestoreContext::default());
         out
     }
 }

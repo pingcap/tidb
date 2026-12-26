@@ -45,14 +45,27 @@ pub trait ProviderSessionVars {
 pub(crate) fn for_update_ts_source(
     keep: std::sync::Arc<std::sync::atomic::AtomicBool>,
     oracle: crate::Oracle,
+    phase_durations: tidb_variable::phase_durations::SessionPhaseDurations,
 ) -> tidb_domain_core::cluster_transactions::ForUpdateTsSource {
     std::sync::Arc::new(move || {
         if keep.load(std::sync::atomic::Ordering::Acquire) {
             Ok(None)
         } else {
-            (oracle())().map(Some)
+            wait_ts(oracle(), &phase_durations).map(Some)
         }
     })
+}
+
+/// Go `getForUpdateTs`'s and `getStmtTS`'s wait for the statement's
+/// timestamp, which `DurationWaitTS` adds up.
+pub(crate) fn wait_ts(
+    future: crate::OracleFuture,
+    phase_durations: &tidb_variable::phase_durations::SessionPhaseDurations,
+) -> Result<u64, String> {
+    let start = tidb_goruntime::time::Instant::now();
+    let ts = future()?;
+    phase_durations.add_duration_wait_ts(start.elapsed());
+    Ok(ts)
 }
 
 /// Go `basePessimisticTxnContextProvider.OnPessimisticStmtEnd`: the

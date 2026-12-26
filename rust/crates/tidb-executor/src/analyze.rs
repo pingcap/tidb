@@ -179,6 +179,31 @@ impl std::ops::Deref for AnalyzeEvalContext {
     }
 }
 
+impl AnalyzeEvalContext {
+    /// Go `AnalyzeColumnsExec.buildResp` and
+    /// `AnalyzeIndexExec.fetchAnalyzeResult`: the built request carries the
+    /// statement's resource group tagger and explicit request source, and
+    /// `distsql.Analyze` sends it under the statement's ctx, whose request
+    /// units and KV waits it charges.
+    pub(crate) fn build_request(
+        &self,
+        builder: &mut tidb_distsql::RequestBuilder,
+        cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
+    ) -> Result<tidb_kv::TransportRequest, String> {
+        let kv_context = self.statement_kv_context().map(|cell| cell.get()).unwrap_or_default();
+        if let Some(tagger) = &kv_context.resource_group_tagger {
+            builder.set_resource_group_tagger(tagger.tag_builder());
+        }
+        Ok(builder
+            .set_explicit_request_source_type(self.request_source().explicit_source_type.clone())
+            .build_transport_request(cancellation)
+            .map_err(|error| format!("{error:?}"))?
+            .with_variables(std::sync::Arc::clone(&self.kv_vars().0))
+            .with_rpc_interceptor(self.rpc_interceptor())
+            .with_kv_context(kv_context))
+    }
+}
+
 impl From<crate::StmtContext> for AnalyzeEvalContext {
     fn from(context: crate::StmtContext) -> Self {
         Self(context)

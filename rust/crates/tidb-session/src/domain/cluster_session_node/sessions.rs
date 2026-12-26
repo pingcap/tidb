@@ -202,6 +202,9 @@ impl DomainSessions for Domain {
             );
         }
         self.attach_connection(session, context.connection_id, guard);
+        if identity.is_internal() {
+            session.clear_connection_id();
+        }
         Ok(opened)
     }
 
@@ -545,13 +548,19 @@ pub(crate) struct ClusterStatsSessionState {
 
 pub(crate) struct SystemSessionExecution<'a, 's> {
     session: &'a mut ClusterServerSession<'s>,
+    /// The id the domain knows the session by.
+    node_connection_id: u64,
+    /// Go `SessionVars.ConnectionID`, zero for an internal session.
     connection_id: u64,
 }
 
 impl Drop for SystemSessionExecution<'_, '_> {
     fn drop(&mut self) {
-        self.session.node.connection_id = self.connection_id;
-        self.session.session.set_connection_id(self.connection_id);
+        self.session.node.connection_id = self.node_connection_id;
+        self.session.session.set_connection_id(self.node_connection_id);
+        if self.connection_id == 0 {
+            self.session.session.clear_connection_id();
+        }
     }
 }
 
@@ -697,7 +706,8 @@ impl ClusterStatsSessionState {
         };
         let result = self.with_session(|session| {
             let execution = SystemSessionExecution {
-                connection_id: session.node.connection_id,
+                node_connection_id: session.node.connection_id,
+                connection_id: session.session.connection_id(),
                 session,
             };
             if option.track_sys_proc.is_some() {

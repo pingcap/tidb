@@ -1,0 +1,260 @@
+select * from t
+=> SELECT * FROM `db`.`t`
+select t.a, t.* from t where t.b in (select b from s)
+=> SELECT `t`.`a`,`t`.* FROM `db`.`t` WHERE `t`.`b` IN (SELECT `b` FROM `db`.`s`)
+select * from t as x join s using (a)
+=> SELECT * FROM `db`.`t` AS `x` JOIN `db`.`s` USING (`a`)
+select * from t partition (p0) use index (i) tablesample regions()
+=> SELECT * FROM `db`.`t` PARTITION(`p0`) USE INDEX (`i`) TABLESAMPLE REGION ()
+select * from t as of timestamp '2020-01-01 00:00:00'
+=> SELECT * FROM `db`.`t` AS OF TIMESTAMP '2020-01-01 00:00:00'
+with c as (select * from t) select * from c join s on c.a = s.a
+=> WITH `c` AS (SELECT * FROM `db`.`t`) SELECT * FROM `c` JOIN `db`.`s` ON `c`.`a` = `s`.`a`
+with recursive c as (select 1 as n union all select n + 1 from c where n < 3) select * from c, t
+=> WITH RECURSIVE `c` AS (SELECT 1 AS `n` UNION ALL SELECT `n` + 1 FROM `c` WHERE `n` < 3) SELECT * FROM (`c`) JOIN `db`.`t`
+select * from (select * from t) d
+=> SELECT * FROM (SELECT * FROM `db`.`t`) AS `d`
+select /*+ use_index(t, i) */ * from t for update of t
+=> SELECT /*+ use_index(`t` `i`)*/ * FROM `db`.`t` for update OF `db`.`t`
+select * from t union all select * from s order by a limit 1
+=> SELECT * FROM `db`.`t` UNION ALL SELECT * FROM `db`.`s` ORDER BY `a` LIMIT 1
+select nextval(seq), lastval(seq), setval(seq, 5)
+=> SELECT nextval(`db`.`seq`),lastval(`db`.`seq`),setval(`db`.`seq`, 5)
+table t
+=> TABLE `db`.`t`
+insert into t values (1)
+=> insert into db.t values (1)
+insert into t (a) select a from s on duplicate key update a = t.a + 1
+=> INSERT INTO `db`.`t` (`a`) SELECT `a` FROM `db`.`s` ON DUPLICATE KEY UPDATE `a`=`t`.`a` + 1
+insert into t set a = 1
+=> INSERT INTO `db`.`t` SET `a`=1
+replace into t values (1)
+=> replace into db.t values (1)
+update t set a = 1 where b = 2
+=> UPDATE `db`.`t` SET `a`=1 WHERE `b` = 2
+update t, s set t.a = s.a where t.b = s.b
+=> UPDATE (`db`.`t`) JOIN `db`.`s` SET `t`.`a`=`s`.`a` WHERE `t`.`b` = `s`.`b`
+delete from t where a = 1
+=> DELETE FROM `db`.`t` WHERE `a` = 1
+delete t, s from t join s on t.a = s.a
+=> DELETE `db`.`t`,`db`.`s` FROM `db`.`t` JOIN `db`.`s` ON `t`.`a` = `s`.`a`
+delete from t, s using t join s
+=> DELETE FROM `db`.`t`,`db`.`s` USING `db`.`t` JOIN `db`.`s`
+create table t (a int, b int references s (b))
+=> CREATE TABLE `db`.`t` (`a` int,`b` int REFERENCES `db`.`s`(`b`))
+create table t like s
+=> CREATE TABLE `db`.`t` LIKE `db`.`s`
+create table t select * from s
+=> CREATE TABLE `db`.`t` AS SELECT * FROM `db`.`s`
+create table t (a int, foreign key (a) references s (a) on delete cascade)
+=> CREATE TABLE `db`.`t` (`a` int,CONSTRAINT FOREIGN KEY (`a`) REFERENCES `db`.`s`(`a`) ON DELETE CASCADE)
+create temporary table t (a int)
+=> CREATE TEMPORARY TABLE `db`.`t` (`a` int)
+create global temporary table t (a int) on commit delete rows
+=> CREATE GLOBAL TEMPORARY TABLE `db`.`t` (`a` int) ON COMMIT DELETE ROWS
+create view v as select * from t
+=> CREATE ALGORITHM = UNDEFINED DEFINER = current_user SQL SECURITY DEFINER VIEW `db`.`v` AS SELECT * FROM `db`.`t`
+create view v (x) as select a from t with check option
+=> CREATE ALGORITHM = UNDEFINED DEFINER = current_user SQL SECURITY DEFINER VIEW `db`.`v` (`x`) AS SELECT `a` FROM `db`.`t`
+create index i on t (a)
+=> CREATE INDEX `i` ON `db`.`t` (`a`)
+create unique index i on t (a, (b + 1))
+=> CREATE UNIQUE INDEX `i` ON `db`.`t` (`a`, (`b` + 1))
+create sequence seq start 1
+=> CREATE SEQUENCE `db`.`seq` START WITH 1
+create database d
+=> CREATE DATABASE `d`
+create or replace view v as with c as (select * from t) select * from c
+=> CREATE OR REPLACE ALGORITHM = UNDEFINED DEFINER = current_user SQL SECURITY DEFINER VIEW `db`.`v` AS WITH `c` AS (SELECT * FROM `db`.`t`) SELECT * FROM `c`
+alter table t add column z int
+=> ALTER TABLE `db`.`t` ADD COLUMN `z` int
+alter table t add constraint fk foreign key (a) references s (a)
+=> ALTER TABLE `db`.`t` ADD CONSTRAINT `fk` FOREIGN KEY (`a`) REFERENCES `db`.`s`(`a`)
+alter table t rename to s
+=> ALTER TABLE `db`.`t` RENAME AS `db`.`s`
+alter table t exchange partition p0 with table s
+=> ALTER TABLE `db`.`t` EXCHANGE PARTITION `p0` WITH TABLE `db`.`s`
+alter table t drop index i, add index j (b)
+=> ALTER TABLE `db`.`t` DROP INDEX `i`, ADD INDEX `j`(`b`)
+alter table t partition by hash (a) partitions 4
+=> ALTER TABLE `db`.`t` PARTITION BY HASH (`a`) PARTITIONS 4
+alter table t attributes = 'x'
+=> ALTER TABLE `db`.`t` ATTRIBUTES='x'
+alter table t cache
+=> ALTER TABLE `db`.`t` CACHE
+alter sequence seq increment 2
+=> ALTER SEQUENCE `db`.`seq` INCREMENT BY 2
+alter database d character set utf8mb4
+=> ALTER DATABASE `d` CHARACTER SET = utf8mb4
+drop table t, s
+=> DROP TABLE `db`.`t`, `db`.`s`
+drop view v
+=> DROP VIEW `db`.`v`
+drop index i on t
+=> DROP INDEX `i` ON `db`.`t`
+drop sequence seq
+=> DROP SEQUENCE `db`.`seq`
+drop database d
+=> DROP DATABASE `d`
+rename table t to s, s to u
+=> RENAME TABLE `db`.`t` TO `db`.`s`, `db`.`s` TO `db`.`u`
+truncate table t
+=> TRUNCATE TABLE `db`.`t`
+analyze table t, s
+=> ANALYZE TABLE `db`.`t`,`db`.`s`
+analyze table t partition p0 index i
+=> ANALYZE TABLE `db`.`t` PARTITION `p0` INDEX `i`
+analyze table t update histogram on a
+=> ANALYZE TABLE `db`.`t` UPDATE HISTOGRAM ON `a`
+explain select * from t
+=> EXPLAIN FORMAT = 'row' SELECT * FROM `db`.`t`
+explain analyze select * from t join s using (a)
+=> EXPLAIN ANALYZE SELECT * FROM `db`.`t` JOIN `db`.`s` USING (`a`)
+explain format = 'brief' update t set a = 1
+=> EXPLAIN FORMAT = 'brief' UPDATE `db`.`t` SET `a`=1
+explain t
+=> DESC `db`.`t`
+explain t a
+=> DESC `db`.`t` `a`
+desc t
+=> DESC `db`.`t`
+trace select * from t
+=> TRACE SELECT * FROM `db`.`t`
+show columns from t
+=> SHOW COLUMNS IN `db`.`t`
+show full columns from t from d
+=> SHOW FULL COLUMNS IN `db`.`t` IN `d`
+show index from t
+=> SHOW INDEX IN `db`.`t`
+show create table t
+=> SHOW CREATE TABLE `db`.`t`
+show create view v
+=> SHOW CREATE VIEW `db`.`v`
+show create sequence seq
+=> SHOW CREATE SEQUENCE `db`.`seq`
+show tables
+=> SHOW TABLES
+show tables from d
+=> SHOW TABLES IN `d`
+show table status
+=> SHOW TABLE STATUS
+show table t regions
+=> SHOW TABLE `db`.`t` REGIONS
+show table t index i regions
+=> SHOW TABLE `db`.`t` INDEX `i` REGIONS
+show table t next_row_id
+=> SHOW TABLE `db`.`t` NEXT_ROW_ID
+show table t partition (p0) distributions
+=> SHOW TABLE `db`.`t` PARTITION(`p0`) DISTRIBUTIONS
+show stats_meta where table_name = 't'
+=> SHOW STATS_META WHERE `table_name` = 't'
+show stats_histograms
+=> SHOW STATS_HISTOGRAMS
+split table t between (0) and (100) regions 10
+=> SPLIT TABLE `db`.`t` BETWEEN (0) AND (100) REGIONS 10
+split table t index i by (1), (2)
+=> SPLIT TABLE `db`.`t` INDEX `i` BY (1),(2)
+admin check table t, s
+=> ADMIN CHECK TABLE `db`.`t`, `db`.`s`
+admin check index t i
+=> ADMIN CHECK INDEX `db`.`t` i
+admin check index t i (1, 5)
+=> ADMIN CHECK INDEX `db`.`t` i (1,5)
+admin checksum table t, s
+=> ADMIN CHECKSUM TABLE `db`.`t`, `db`.`s`
+admin recover index t i
+=> ADMIN RECOVER INDEX `db`.`t` i
+admin cleanup index t i
+=> ADMIN CLEANUP INDEX `db`.`t` i
+admin cleanup table lock t
+=> ADMIN CLEANUP TABLE LOCK `db`.`t`
+admin repair table t create table t (a int)
+=> ADMIN REPAIR TABLE `db`.`t` CREATE TABLE `db`.`t` (`a` int)
+admin show t next_row_id
+=> ADMIN SHOW `db`.`t` NEXT_ROW_ID
+admin show ddl jobs
+=> ADMIN SHOW DDL JOBS
+lock tables t read, s write
+=> LOCK TABLES `db`.`t` READ, `db`.`s` WRITE
+unlock tables
+=> UNLOCK TABLES
+lock stats t, s
+=> LOCK STATS `db`.`t`, `db`.`s`
+unlock stats t
+=> UNLOCK STATS `db`.`t`
+lock stats t partition p0
+=> LOCK STATS `db`.`t` PARTITION(`p0`)
+load data infile 'x' into table t
+=> LOAD DATA INFILE 'x' INTO TABLE `db`.`t`
+load stats 'x'
+=> LOAD STATS 'x'
+import into t from 'x'
+=> IMPORT INTO `db`.`t` FROM 'x'
+drop stats t
+=> DROP STATS `db`.`t`
+drop stats t partition p0
+=> DROP STATS `db`.`t` PARTITION `p0`
+recover table t
+=> RECOVER TABLE `db`.`t`
+recover table by job 1
+=> RECOVER TABLE BY JOB 1
+flashback table t to s
+=> FLASHBACK TABLE `db`.`t` TO `s`
+flush tables t
+=> FLUSH TABLES `db`.`t`
+create global binding for select * from t using select * from t use index (i)
+=> CREATE GLOBAL BINDING FOR SELECT * FROM `db`.`t` USING SELECT * FROM `db`.`t` USE INDEX (`i`)
+create session binding for update t set a = 1 using update t use index (i) set a = 1
+=> CREATE SESSION BINDING FOR UPDATE `db`.`t` SET `a`=1 USING UPDATE `db`.`t` USE INDEX (`i`) SET `a`=1
+drop global binding for select * from t
+=> DROP GLOBAL BINDING FOR SELECT * FROM `db`.`t`
+drop session binding for select * from t using select * from t use index (i)
+=> DROP SESSION BINDING FOR SELECT * FROM `db`.`t` USING SELECT * FROM `db`.`t` USE INDEX (`i`)
+prepare st from 'select * from t'
+=> PREPARE `st` FROM 'select * from t'
+execute st
+=> EXECUTE `st`
+batch on a limit 5 delete from t
+=> BATCH ON `a` LIMIT 5 DELETE FROM `db`.`t`
+batch on t.a limit 5 update t set a = a + 1
+=> BATCH ON `t`.`a` LIMIT 5 UPDATE `db`.`t` SET `a`=`a` + 1
+grant select on t to u
+=> GRANT Select ON `t` TO `u`@`%`
+grant select on d.t to u
+=> GRANT Select ON `d`.`t` TO `u`@`%`
+grant select (a) on t to u
+=> GRANT Select (`a`) ON `t` TO `u`@`%`
+revoke select on t from u
+=> REVOKE Select ON `t` FROM `u`@`%`
+call p(1)
+=> CALL `p`(1)
+alter table t compact
+=> ALTER TABLE `db`.`t` COMPACT
+alter table t set tiflash replica 1
+=> ALTER TABLE `db`.`t` SET TIFLASH REPLICA 1
+create materialized view log on t (a)
+=> CREATE MATERIALIZED VIEW LOG ON `db`.`t` (`a`)
+create materialized view mv (a, c) refresh fast as select a, count(1) from t group by a
+=> CREATE MATERIALIZED VIEW `db`.`mv` (`a`, `c`) REFRESH FAST AS SELECT `a`,count(1) FROM `db`.`t` GROUP BY `a`
+drop materialized view mv
+=> DROP MATERIALIZED VIEW `db`.`mv`
+drop materialized view log on t
+=> DROP MATERIALIZED VIEW LOG ON `db`.`t`
+refresh materialized view mv complete in place
+=> REFRESH MATERIALIZED VIEW `db`.`mv` COMPLETE IN PLACE
+alter materialized view mv refresh next now()
+=> ALTER MATERIALIZED VIEW `db`.`mv` REFRESH NEXT now()
+purge materialized view log on t
+=> PURGE MATERIALIZED VIEW LOG ON `db`.`t`
+create masking policy m on t (a) as a
+=> CREATE MASKING POLICY `m` ON `db`.`t` (`a`) AS `a`
+distribute table t partition (p0) rule = 'leader-scatter' engine = 'tikv'
+=> DISTRIBUTE TABLE `db`.`t` PARTITION(`p0`) RULE = 'leader-scatter' ENGINE = 'tikv'
+do (select a from t)
+=> DO (SELECT `a` FROM `db`.`t`)
+set @a = (select max(a) from t)
+=> SET @`a`=(SELECT max(`a`) FROM `db`.`t`)
+do 1
+=> DO 1
+begin
+=> START TRANSACTION

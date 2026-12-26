@@ -1438,6 +1438,16 @@ pub struct PlanCacheStmt {
     pub resolved_tables: Mutex<Option<(tidb_infoschema::CatalogImage, Arc<ResolvedTables>)>>,
 }
 
+/// What planning a statement for the plan cache warned of, for the statement
+/// context its execution resets.
+#[derive(Clone, Debug, Default)]
+pub struct PlanningWarnings {
+    /// Go `StmtCtx.GetWarnings`.
+    pub warnings: Vec<tidb_context::SqlWarn>,
+    /// Go `StmtCtx.GetExtraWarnings`.
+    pub extra_warnings: Vec<tidb_context::SqlWarn>,
+}
+
 /// What [`PlanCacheStmt::get_plan_from_plan_cache`] hands an execution: the
 /// entry it rebuilt or the plan `generateNewPlan` made.
 #[derive(Debug)]
@@ -1453,7 +1463,7 @@ pub struct PlanFromCache {
     /// The schema version the entry is keyed by.
     pub schema_version: u64,
     /// The warnings a cache miss's planning raised.
-    pub planning_warnings: Vec<tidb_context::SqlWarn>,
+    pub planning_warnings: PlanningWarnings,
     /// Go `StmtCtx.ReadsMaskedColumn` as the lookup's planning or
     /// `checkCachedMaskingPolicyAccess` left it, for the statement context
     /// the execution resets (Go plans and runs under one `StmtCtx`).
@@ -1704,7 +1714,10 @@ impl PlanCacheStmt {
                 cache_hit: true,
                 schema_version,
                 // The rebuild converted the parameters to the key types again.
-                planning_warnings: ctx.map(StmtContext::take_local_warnings).unwrap_or_default(),
+                planning_warnings: PlanningWarnings {
+                    warnings: ctx.map(StmtContext::take_local_warnings).unwrap_or_default(),
+                    extra_warnings: Vec::new(),
+                },
                 reads_masked_column: ctx.is_some_and(StmtContext::reads_masked_column),
             }));
         }
@@ -1728,7 +1741,10 @@ impl PlanCacheStmt {
             generation,
             cache_hit: false,
             schema_version,
-            planning_warnings: ctx.take_warnings(),
+            planning_warnings: PlanningWarnings {
+                warnings: ctx.take_warnings(),
+                extra_warnings: ctx.take_extra_warnings(),
+            },
             reads_masked_column: ctx.reads_masked_column(),
         }))
     }
@@ -1899,7 +1915,7 @@ pub struct PlanCacheExecution {
     cache_hit: bool,
     cached_plan: Arc<tidb_goruntime::sync::Mutex<CachedPlan>>,
     generation: u64,
-    planning_warnings: tidb_goruntime::sync::Mutex<Vec<tidb_context::SqlWarn>>,
+    planning_warnings: tidb_goruntime::sync::Mutex<PlanningWarnings>,
     /// See [`PlanFromCache::reads_masked_column`].
     reads_masked_column: bool,
 }
@@ -2139,7 +2155,7 @@ impl PlanCacheExecution {
     }
 
     /// Takes the warnings planning the cached plan raised, which EXECUTE reports.
-    pub fn take_planning_warnings(&self) -> Vec<tidb_context::SqlWarn> {
+    pub fn take_planning_warnings(&self) -> PlanningWarnings {
         std::mem::take(
             &mut *self
                 .planning_warnings
@@ -2152,8 +2168,8 @@ impl PlanCacheExecution {
     /// this plan (Go `optimizeNoCache`'s with a binding) warned of.
     pub(crate) fn prepend_planning_warnings(&self, mut warnings: Vec<tidb_context::SqlWarn>) {
         let mut planning = self.planning_warnings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        warnings.append(&mut planning);
-        *planning = warnings;
+        warnings.append(&mut planning.warnings);
+        planning.warnings = warnings;
     }
 
     /// The immutable statement whose schema identity gates this execution.

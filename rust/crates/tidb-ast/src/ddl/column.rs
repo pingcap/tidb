@@ -362,7 +362,7 @@ impl ColumnOption {
     /// `ast.ColumnOption.Restore`.
     pub fn restore(&self) -> String {
         let mut out = String::new();
-        self.restore_into(&mut out);
+        self.restore_into(&mut out, &crate::RestoreContext::default());
         out
     }
 
@@ -373,7 +373,7 @@ impl ColumnOption {
         out
     }
 
-    fn restore_into(&self, out: &mut String) {
+    fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         match self {
             ColumnOption::InlineKey(key) => key.restore_into(out),
             ColumnOption::NotNull => out.push_str("NOT NULL"),
@@ -408,7 +408,7 @@ impl ColumnOption {
                 out.push_str(name);
             }
             ColumnOption::Check(check) => check.restore_into(out),
-            ColumnOption::Reference(reference) => reference.restore_into(out),
+            ColumnOption::Reference(reference) => reference.restore_into(out, context),
             ColumnOption::ColumnFormat(format) => {
                 out.push_str("COLUMN_FORMAT ");
                 out.push_str(format.keyword());
@@ -452,7 +452,7 @@ impl ColumnOption {
                     restore_auto_random(out, option)
                 });
             }
-            _ => self.restore_into(out),
+            _ => self.restore_into(out, context),
         }
     }
 }

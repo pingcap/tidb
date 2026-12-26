@@ -35,7 +35,7 @@ pub trait BuildSession:
 {
     /// Go's account executors (`SimpleExec`'s user, role and password arms,
     /// `GrantExec`, `RevokeExec`) over the domain's privilege tables: a
-    /// system session's pessimistic transaction around `run`, then
+    /// system session's transaction around `run`, then
     /// `NotifyUpdatePrivilege`.
     ///
     /// # Errors
@@ -43,6 +43,7 @@ pub trait BuildSession:
     /// `run`'s, or the system session's.
     fn with_account_service(
         &mut self,
+        stmt: &Stmt,
         run: &mut dyn FnMut(&mut Self) -> Result<Option<StmtOutput>, DriverError>,
     ) -> Result<Option<StmtOutput>, DriverError>;
     /// Whether `stmt` is an account statement (its executor writes the
@@ -102,7 +103,7 @@ pub trait ExecutorBuild: BuildSession {
             // The account statements' executors write the domain's
             // privilege tables.
             Plan::Simple(_) if self.is_account_statement(stmt) => self
-                .with_account_service(&mut |session| crate::simple::exec::SimpleExec::simple_next(session, stmt)),
+                .with_account_service(stmt, &mut |session| crate::simple::exec::SimpleExec::simple_next(session, stmt)),
             // Go `ImportIntoActionExec`.
             Plan::Simple(_)
                 if matches!(stmt, Stmt::Admin(admin) if matches!(&**admin, tidb_ast::AdminStmt::CancelImportJob(_))) =>

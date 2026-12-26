@@ -16,7 +16,7 @@
 //! `CreateMaterializedViewStmt` .. `DropMaterializedViewLogStmt`, and
 //! `ast/misc.go`'s purge, cancel, refresh and compare statements).
 
-use crate::util::{back_quote, double_quotes, push_name_path};
+use crate::util::{back_quote, double_quotes};
 use crate::{Expr, NodeBox, QueryStmt, TableOption};
 
 /// Writes Go's `ctx.WriteString`: a single-quoted, escaped string.
@@ -110,12 +110,12 @@ pub struct CreateMaterializedViewStmt {
 
 impl CreateMaterializedViewStmt {
     /// Go `CreateMaterializedViewStmt.Restore`.
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("CREATE MATERIALIZED VIEW ");
         if self.if_not_exists {
             out.push_str("IF NOT EXISTS ");
         }
-        push_name_path(out, &self.view_name);
+        crate::select::restore_table_name(&self.view_name, out, context);
         out.push(' ');
         push_column_list(out, &self.cols);
         if !self.comment.is_empty() {
@@ -135,7 +135,7 @@ impl CreateMaterializedViewStmt {
             push_string(out, &self.attributes);
         }
         out.push_str(" AS ");
-        self.select.restore_into(out);
+        self.select.restore_into_with_context(out, context);
     }
 }
 
@@ -189,13 +189,13 @@ pub struct CreateMaterializedViewLogStmt {
 
 impl CreateMaterializedViewLogStmt {
     /// Go `CreateMaterializedViewLogStmt.Restore`.
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("CREATE MATERIALIZED VIEW LOG ");
         if self.if_not_exists {
             out.push_str("IF NOT EXISTS ");
         }
         out.push_str("ON ");
-        push_name_path(out, &self.table);
+        crate::select::restore_table_name(&self.table, out, context);
         out.push(' ');
         push_column_list(out, &self.cols);
         for option in &self.options {
@@ -257,9 +257,9 @@ pub struct AlterMaterializedViewStmt {
 
 impl AlterMaterializedViewStmt {
     /// Go `AlterMaterializedViewStmt.Restore`.
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("ALTER MATERIALIZED VIEW ");
-        push_name_path(out, &self.view_name);
+        crate::select::restore_table_name(&self.view_name, out, context);
         out.push(' ');
         for (i, action) in self.actions.iter().enumerate() {
             if i > 0 {
@@ -304,9 +304,9 @@ pub struct AlterMaterializedViewLogStmt {
 
 impl AlterMaterializedViewLogStmt {
     /// Go `AlterMaterializedViewLogStmt.Restore`.
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("ALTER MATERIALIZED VIEW LOG ON ");
-        push_name_path(out, &self.table);
+        crate::select::restore_table_name(&self.table, out, context);
         out.push(' ');
         for (i, action) in self.actions.iter().enumerate() {
             if i > 0 {
@@ -328,12 +328,12 @@ pub struct DropMaterializedViewStmt {
 
 impl DropMaterializedViewStmt {
     /// Go `DropMaterializedViewStmt.Restore`.
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("DROP MATERIALIZED VIEW ");
         if self.if_exists {
             out.push_str("IF EXISTS ");
         }
-        push_name_path(out, &self.view_name);
+        crate::select::restore_table_name(&self.view_name, out, context);
     }
 }
 
@@ -348,13 +348,13 @@ pub struct DropMaterializedViewLogStmt {
 
 impl DropMaterializedViewLogStmt {
     /// Go `DropMaterializedViewLogStmt.Restore`.
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("DROP MATERIALIZED VIEW LOG ");
         if self.if_exists {
             out.push_str("IF EXISTS ");
         }
         out.push_str("ON ");
-        push_name_path(out, &self.table);
+        crate::select::restore_table_name(&self.table, out, context);
     }
 }
 
@@ -367,9 +367,9 @@ pub struct PurgeMaterializedViewLogStmt {
 
 impl PurgeMaterializedViewLogStmt {
     /// Go `PurgeMaterializedViewLogStmt.Restore`.
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("PURGE MATERIALIZED VIEW LOG ON ");
-        push_name_path(out, &self.table);
+        crate::select::restore_table_name(&self.table, out, context);
     }
 }
 
@@ -462,10 +462,17 @@ pub struct RefreshMaterializedViewStmt {
 }
 
 impl RefreshMaterializedViewStmt {
+    /// Restores this statement to canonical SQL.
+    pub fn restore(&self) -> String {
+        let mut out = String::new();
+        self.restore_into(&mut out, &crate::RestoreContext::default());
+        out
+    }
+
     /// Go `RefreshMaterializedViewStmt.Restore`.
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("REFRESH MATERIALIZED VIEW ");
-        push_name_path(out, &self.view_name);
+        crate::select::restore_table_name(&self.view_name, out, context);
         if self.with_async_mode {
             out.push_str(" WITH ASYNC MODE");
         }
@@ -501,9 +508,9 @@ pub struct RefreshMaterializedViewImplementStmt {
 
 impl RefreshMaterializedViewImplementStmt {
     /// Go `RefreshMaterializedViewImplementStmt.Restore`.
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("IMPLEMENT FOR ");
-        self.refresh_stmt.restore_into(out);
+        self.refresh_stmt.restore_into(out, context);
         out.push_str(" USING TIMESTAMP ");
         out.push_str(&self.last_successful_refresh_read_tso.to_string());
         if self.target_refresh_read_tso > 0 {
@@ -530,14 +537,14 @@ pub struct CompareMaterializedViewStmt {
 
 impl CompareMaterializedViewStmt {
     /// Go `CompareMaterializedViewStmt.Restore`.
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("COMPARE MATERIALIZED VIEW ");
-        push_name_path(out, &self.view_name);
+        crate::select::restore_table_name(&self.view_name, out, context);
         out.push_str(" AS OF TIMESTAMP ");
         self.as_of.restore_into(out);
         if let Some(output) = &self.output_table {
             out.push_str(" OUTPUT INTO TABLE ");
-            push_name_path(out, output);
+            crate::select::restore_table_name(output, out, context);
         }
     }
 }

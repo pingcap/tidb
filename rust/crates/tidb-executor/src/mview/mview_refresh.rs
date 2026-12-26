@@ -1570,9 +1570,10 @@ pub trait MviewRefreshExec: MvSession {
                         registered_mlog_ids: window.3,
                     }),
                 )));
-                let sql = implement.restore();
+                // Go `ExecuteInternalStmt(kctx, implementStmt)`: a statement
+                // that was never parsed has no text.
                 let (affected_rows, _) = self.observe_mv_refresh_step(step, || {
-                    refresh.run_ordinary_write(&sql, &implement)
+                    refresh.run_ordinary_write("", &implement)
                         .map_err(|error| DriverError::Mysql(error.into()))
                 })?;
                 self.emit_mv_refresh_step_plan_rows(step, refresh);

@@ -16,7 +16,6 @@
 //! consistency-repair payloads, mirroring Go's `CleanupTableLockStmt` and the
 //! admin check statements in `pkg/parser/ast/misc.go`.
 
-use super::*;
 
 /// The two `ADMIN CHECK` forms that share a prefix but have different
 /// physical-index contracts in TiDB.
@@ -51,7 +50,7 @@ pub struct AdminCheckHandleRange {
 }
 
 impl AdminCheckStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         match self {
             Self::Table { tables } => {
                 out.push_str("ADMIN CHECK TABLE ");
@@ -59,7 +58,7 @@ impl AdminCheckStmt {
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    push_name_path(out, table);
+                    crate::select::restore_table_name(table, out, context);
                 }
             }
             Self::Index {
@@ -68,7 +67,7 @@ impl AdminCheckStmt {
                 handle_ranges,
             } => {
                 out.push_str("ADMIN CHECK INDEX ");
-                push_name_path(out, table);
+                crate::select::restore_table_name(table, out, context);
                 // Go restores AdminStmt.Index as a bare identifier even when
                 // the input index name used backticks.
                 out.push(' ');
@@ -100,13 +99,13 @@ pub struct AdminChecksumStmt {
 }
 
 impl AdminChecksumStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("ADMIN CHECKSUM TABLE ");
         for (index, table) in self.tables.iter().enumerate() {
             if index > 0 {
                 out.push_str(", ");
             }
-            push_name_path(out, table);
+            crate::select::restore_table_name(table, out, context);
         }
     }
 }
@@ -130,28 +129,28 @@ pub struct CleanupTableLockStmt {
 }
 
 impl CleanupTableLockStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("ADMIN CLEANUP TABLE LOCK ");
         for (index, table) in self.tables.iter().enumerate() {
             if index > 0 {
                 out.push_str(", ");
             }
-            push_name_path(out, table);
+            crate::select::restore_table_name(table, out, context);
         }
     }
 }
 
 impl AdminRecoverIndexStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("ADMIN RECOVER INDEX ");
-        push_name_path(out, &self.table);
+        crate::select::restore_table_name(&self.table, out, context);
         out.push(' ');
         out.push_str(&self.index);
     }
 
-    pub(crate) fn restore_cleanup_into(&self, out: &mut String) {
+    pub(crate) fn restore_cleanup_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("ADMIN CLEANUP INDEX ");
-        push_name_path(out, &self.table);
+        crate::select::restore_table_name(&self.table, out, context);
         out.push(' ');
         out.push_str(&self.index);
     }

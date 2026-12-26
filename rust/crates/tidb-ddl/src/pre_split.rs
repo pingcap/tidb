@@ -68,7 +68,7 @@ fn log_pre_split_failure(msg: &str, table: &TableInfo, region_count: usize, erro
 /// partition of the table. `scatter_scope` is the session's
 /// `tidb_scatter_region`.
 pub fn pre_split_and_scatter_table(
-    store: &dyn RegionStore,
+    store: &std::sync::Arc<dyn RegionStore>,
     table: &TableInfo,
     scatter_scope: &str,
     session_zone: &tidb_datatype::SessionTimeZone,
@@ -88,13 +88,36 @@ pub fn pre_split_and_scatter_table(
     pre_split_and_scatter(store, table, &partitions, scatter_scope, session_zone, timeout);
 }
 
+/// Go `preSplitAndScatter(w.sess.Context, jobCtx.store, tblInfo, ...)` of a
+/// DDL worker: the scatter scope is the one the job carries (`ScatterOff`
+/// when unset); `partitions` are the job's new ones, every one when `None`.
+pub(crate) fn pre_split_and_scatter_by_job(
+    store: Option<&std::sync::Arc<dyn RegionStore>>,
+    job: &tidb_model::Job,
+    table: &TableInfo,
+    partitions: Option<&[i64]>,
+) {
+    let Some(store) = store else {
+        return;
+    };
+    let scatter_scope = job
+        .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
+        .map(|scope| scope.to_utf8_lossy_go())
+        .unwrap_or_default();
+    let zone = tidb_timeutil::system_location().into();
+    match partitions {
+        Some(partitions) => pre_split_and_scatter(store, table, partitions, &scatter_scope, &zone, SPLIT_REGION_TIMEOUT),
+        None => pre_split_and_scatter_table(store, table, &scatter_scope, &zone, SPLIT_REGION_TIMEOUT),
+    }
+}
+
 /// Go `preSplitAndScatter`: the table's regions, or only the given
 /// partitions' when there are any.
 /// `session_zone` is the session's zone (Go `ctx.GetSessionVars().Location()`),
 /// in which a split policy stored without its own zone is applied; `timeout`
 /// is its `GetSplitRegionTimeout()`.
 pub fn pre_split_and_scatter(
-    store: &dyn RegionStore,
+    store: &std::sync::Arc<dyn RegionStore>,
     table: &TableInfo,
     partitions: &[i64],
     scatter_scope: &str,
@@ -111,14 +134,27 @@ pub fn pre_split_and_scatter(
     if crate::ENABLE_SPLIT_TABLE_REGION.load(std::sync::atomic::Ordering::Relaxed) == 0 && !has_region_split_config {
         return;
     }
-    // Go runs the split in the background when nothing is scattered; the
-    // regions it leaves are the same.
-    if partitions.is_empty() {
-        split_table_region(store, table, scatter_scope, session_zone, timeout);
+    let pre_split = {
+        let (store, table) = (std::sync::Arc::clone(store), table.clone());
+        let (partitions, scope, zone) = (partitions.to_vec(), scatter_scope.to_owned(), session_zone.clone());
+        move || {
+            if partitions.is_empty() {
+                split_table_region(&*store, &table, &scope, &zone, timeout);
+            } else {
+                split_partition_table_region(&*store, &table, &partitions, &scope, &zone, timeout);
+            }
+        }
+    };
+    if scatter_scope != SCATTER_OFF {
+        pre_split();
     } else {
-        split_partition_table_region(store, table, partitions, scatter_scope, session_zone, timeout);
+        // Go `go preSplit()`.
+        drop(tidb_goruntime::goroutine::go(pre_split).expect("start the region pre-split"));
     }
 }
+
+/// Go `vardef.ScatterOff`.
+const SCATTER_OFF: &str = "";
 
 /// Go `vardef.ScatterTable`.
 pub(crate) const SCATTER_TABLE: &str = "table";
@@ -572,6 +608,48 @@ mod tests {
         fn load_regions_in_key_range(&self, _: &[u8], _: &[u8]) -> Result<Vec<tidb_kv::region_map::RegionMeta>, String> {
             Ok(Vec::new())
         }
+    }
+
+    /// Go `preSplitAndScatter`: `go preSplit()` when nothing is scattered, so
+    /// the statement does not wait for the splits; in place otherwise.
+    #[test]
+    fn a_pre_split_that_scatters_nothing_runs_in_the_background() {
+        #[derive(Debug)]
+        struct SlowStore {
+            split: Mutex<std::sync::mpsc::Receiver<()>>,
+            done: std::sync::mpsc::Sender<bool>,
+        }
+        impl RegionStore for SlowStore {
+            fn split_regions(&self, _: &tidb_gocontext::Context, _: Vec<Vec<u8>>, scatter: bool, _: Option<i64>) -> (Vec<u64>, Option<String>) {
+                // Waits until the test lets every split go on.
+                let _ = self.split.lock().unwrap().recv();
+                self.done.send(scatter).unwrap();
+                (Vec::new(), None)
+            }
+            fn wait_scatter_region_finish(&self, _: &tidb_gocontext::Context, _: u64, _: i64) -> Result<(), String> {
+                Ok(())
+            }
+            fn check_region_in_scattering(&self, _: u64) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn load_regions_in_key_range(&self, _: &[u8], _: &[u8]) -> Result<Vec<tidb_kv::region_map::RegionMeta>, String> {
+                Ok(Vec::new())
+            }
+        }
+        let (table, _) =
+            build_split_policy_test_table_info("create table t (a int) shard_row_id_bits = 2 pre_split_regions = 2");
+        let (allow, split) = std::sync::mpsc::channel::<()>();
+        let (done, finished) = std::sync::mpsc::channel();
+        let store: std::sync::Arc<dyn RegionStore> = std::sync::Arc::new(SlowStore { split: Mutex::new(split), done });
+        let zone = SessionTimeZone::utc_ref();
+
+        pre_split_and_scatter_table(&store, &table, "", zone, SPLIT_REGION_TIMEOUT);
+        assert!(finished.try_recv().is_err(), "the split is still waiting");
+        drop(allow);
+        assert_eq!(finished.recv_timeout(Duration::from_secs(60)), Ok(false));
+
+        pre_split_and_scatter_table(&store, &table, "table", zone, SPLIT_REGION_TIMEOUT);
+        assert!(finished.try_iter().any(|scatter| scatter), "a scattering split ends before the statement");
     }
 
     /// Go `TestSplitRegionScatterConfig`'s "partitioned table keeps physical

@@ -162,6 +162,23 @@ impl Session {
             // dedups at the error door's retain filter instead.
             self.append_sql_warning(warning);
         }
+        self.statement_handles.extra_warnings.append(&mut ctx.take_extra_warnings());
+    }
+
+    /// What the executor left in its statement's `StmtCtx` (Go
+    /// `SetMessage`, `AddAffectedRows`), a failed one's included.
+    pub(crate) fn publish_statement_info(&mut self, ctx: &tidb_sessionctx::StmtContext) {
+        self.statement_message = ctx.message();
+        self.statement_affected_rows = ctx.affected_rows();
+    }
+
+    /// What planning for the plan cache warned of, before the execution's own
+    /// statement context began.
+    pub(crate) fn append_planning_warnings(&mut self, mut planning: tidb_planner::plan_cache::PlanningWarnings) {
+        for warning in planning.warnings {
+            self.append_sql_warning(warning);
+        }
+        self.statement_handles.extra_warnings.append(&mut planning.extra_warnings);
     }
 
     /// Moves the thread's constant-fold stash into the statement warning

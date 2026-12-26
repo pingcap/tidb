@@ -295,10 +295,14 @@ impl ChecksumTableExec {
                 explicit_request_source_type,
                 statement: ctx.statement_memory(),
                 rpc_interceptor: ctx.rpc_interceptor(),
-                kv_context: ctx
-                    .statement_kv_context()
-                    .map(|context| context.get())
-                    .unwrap_or_default(),
+                // Go `handleChecksumRequest` sends under `context.TODO()`: the
+                // statement is charged neither request units nor KV waits.
+                kv_context: tidb_kv::StatementKvContext {
+                    caller_context: None,
+                    ru_details: None,
+                    exec_details: None,
+                    ..ctx.statement_kv_context().map(|context| context.get()).unwrap_or_default()
+                },
                 kv_vars: ctx.kv_vars().clone(),
             },
         }

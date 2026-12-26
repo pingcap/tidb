@@ -841,7 +841,7 @@ pub(super) fn on_add_table_partition(
                 partition.adding_definitions = Default::default();
                 adding.iter().map(|definition| definition.id).collect::<Vec<_>>()
             };
-            pre_split_by_job(txn, active, &info, &adding_ids);
+            crate::pre_split::pre_split_and_scatter_by_job(txn.region_store().as_ref(), &active.job, &info, Some(&adding_ids));
             {
                 let mut partition = partition.write();
                 partition.ddl_state = SchemaState::NONE;
@@ -867,32 +867,6 @@ pub(super) fn on_add_table_partition(
         }
         state => Err(invalid_partition_state(state)),
     }
-}
-
-/// [`crate::pre_split::pre_split_and_scatter`] with the scatter scope the job
-/// carries.
-fn pre_split_by_job(
-    txn: &JobTxn<'_>,
-    active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    info: &TableInfo,
-    partition_ids: &[i64],
-) {
-    let Some(store) = txn.region_store() else {
-        return;
-    };
-    let scatter_scope = active
-        .job
-        .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
-        .map(|scope| scope.to_utf8_lossy_go())
-        .unwrap_or_default();
-    crate::pre_split::pre_split_and_scatter(
-        store.as_ref(),
-        info,
-        partition_ids,
-        &scatter_scope,
-        &tidb_timeutil::system_location().into(),
-        crate::pre_split::SPLIT_REGION_TIMEOUT,
-    );
 }
 
 /// Go `rollbackLikeDropPartition`, for an ADD PARTITION and a partition
@@ -1357,7 +1331,8 @@ pub(super) fn on_truncate_table_partition(
                     &info,
                     label_rules::PartitionLabelJob::Truncate,
                 )?;
-                pre_split_by_job(txn, active, &info, &get_partition_ids_from_definitions(&new_definitions));
+                let ids = get_partition_ids_from_definitions(&new_definitions);
+                crate::pre_split::pre_split_and_scatter_by_job(txn.region_store().as_ref(), &active.job, &info, Some(&ids));
             }
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncatePartFail1").is_some_and(|val| val.bool()) {
                 active.job.error_count += tidb_vardef::ddl_error_count_limit() / 2;

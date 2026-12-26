@@ -15,7 +15,7 @@
 //! `ANALYZE TABLE` payloads and restore translated from
 //! `pkg/parser/ast/stats.go`.
 
-use crate::util::{back_quote, push_name_path};
+use crate::util::back_quote;
 
 #[path = "analyze/incremental.rs"]
 mod incremental;
@@ -114,7 +114,7 @@ impl AnalyzeOption {
 }
 
 impl AnalyzeTableStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("ANALYZE ");
         if self.no_write_to_binlog {
             out.push_str("NO_WRITE_TO_BINLOG ");
@@ -122,6 +122,7 @@ impl AnalyzeTableStmt {
         out.push_str("TABLE ");
         restore_analyze_body(
             out,
+            context,
             &self.tables,
             &self.partitions,
             &self.target,
@@ -132,6 +133,7 @@ impl AnalyzeTableStmt {
 
 pub(crate) fn restore_analyze_body(
     out: &mut String,
+    context: &crate::RestoreContext,
     tables: &[crate::NamePath],
     partitions: &[String],
     target: &AnalyzeTarget,
@@ -141,7 +143,7 @@ pub(crate) fn restore_analyze_body(
         if i > 0 {
             out.push(',');
         }
-        push_name_path(out, table);
+        crate::select::restore_table_name(table, out, context);
     }
     if !partitions.is_empty() {
         out.push_str(" PARTITION ");

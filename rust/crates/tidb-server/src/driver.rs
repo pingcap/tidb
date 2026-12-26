@@ -147,6 +147,12 @@ pub trait QuerySession {
         ))
     }
 
+    /// Go `handleFileTransInConn` for a client without `ClientLocalFiles`:
+    /// the parked statement ends with `error`, which is answered.
+    fn refuse_local_infile(&mut self, error: SqlQueryError) -> SqlQueryError {
+        error
+    }
+
     /// Records a COM_QUERY parse failure on the session's warning buffer:
     /// go `session.go:1955-1968` opens a FRESH warning context on a parse
     /// failure and appends the syntax error into it, so `SHOW WARNINGS`

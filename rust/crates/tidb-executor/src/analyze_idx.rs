@@ -56,8 +56,8 @@ pub(crate) struct AnalyzeIndexExec<'a, S: StoreClient> {
     pub(crate) in_restricted_sql: bool,
     /// Go `distsql.Analyze`'s `dctx` collector and `e.planID`.
     pub(crate) runtime_stats: &'a crate::analyze::AnalyzeRuntimeStats,
-    /// Go `SessionVars.KVVars`.
-    pub(crate) kv_vars: &'a tidb_kv::KvVars,
+    /// Go `ctx` and `e.ctx`, as the request reads them.
+    pub(crate) eval_context: &'a crate::analyze::AnalyzeEvalContext,
 }
 
 /// What `buildStatsFromResult` merges from the responses.
@@ -196,10 +196,8 @@ impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
             }])
             .set_concurrency(self.concurrency)
             .set_resource_group_name(self.resource_group);
-        let transport_request = builder
-            .build_transport_request(self.cancellation.clone())
-            .map_err(|e| error(format!("{e:?}")))?
-            .with_variables(std::sync::Arc::clone(&self.kv_vars.0));
+        let transport_request =
+            self.eval_context.build_request(&mut builder, self.cancellation.clone()).map_err(error)?;
         let mut result = runtime
             .analyze(
                 &transport_request,

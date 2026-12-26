@@ -181,9 +181,10 @@ impl Session {
         }
     }
 
-    /// Go `ExecuteStmt`'s `SessionExecuteCompileDuration` of a statement that
-    /// compiled.
-    pub(crate) fn observe_compile_duration(&self, compiled: std::time::Duration) {
+    /// Go `ExecuteStmt`'s `DurationCompile` and `SessionExecuteCompileDuration`
+    /// of a statement that compiled.
+    pub(crate) fn observe_compile_duration(&mut self, compiled: std::time::Duration) {
+        self.statement_handles.duration_compile = compiled;
         tidb_metrics::session::observe_compile_duration(compiled.as_secs_f64(), self.vars.restricted_sql);
     }
 

@@ -85,6 +85,7 @@ tidb-dxf-handle = { path = "../tidb-dxf-handle" }
 tidb-dxf-storage = { path = "../tidb-dxf-storage" }
 tidb-go-url = { path = "../tidb-go-url" }
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }
+tidb-config-deploymode = { path = "../tidb-config-deploymode" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-domain-affinity = { path = "../tidb-domain-affinity" }
 tidb-domain-infosync = { path = "../tidb-domain-infosync" }

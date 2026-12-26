@@ -33,6 +33,9 @@ pub struct StatementObservation {
     /// The statement's text, normalized form and digest, which everything
     /// that observes the statement shares.
     pub source: Arc<tidb_sessionctx::StatementSource>,
+    /// [`restore_stmt_text_for_slow_log_when_empty_sql`] of a statement
+    /// that has no text; empty for every other one.
+    pub text_when_empty_sql: String,
     /// Go `SensitiveStmtNode.SecureText`, which every consumer of a
     /// password-bearing statement's text reads instead of the text.
     pub secure_text: Option<String>,
@@ -47,8 +50,6 @@ pub struct StatementObservation {
     /// Go `checkPlanReplayerContinuesCaptureValidStmt`: a SELECT, DELETE,
     /// UPDATE, INSERT or EXECUTE.
     pub plan_replayer_continues_capture_valid: bool,
-    /// Whether the statement ran on a routed (non-local) execution path.
-    pub routed: bool,
     /// Go `StmtCtx.OriginalTableHints`: the table hints the statement wrote,
     /// after the query-block handler took the view hints out.
     pub original_table_hints: Vec<tidb_ast::Hint>,
@@ -102,6 +103,10 @@ pub struct StatementPhases {
     pub execution_started: bool,
     /// The tables the statement read or wrote, for the statement summary.
     pub tables: Vec<tidb_stmtsummary::statement_summary::TableEntry>,
+    /// The statement plans another one (EXPLAIN, TRACE, CREATE BINDING): Go
+    /// `buildLogicalPlan` ends with the outer builder's visit infos, which
+    /// name no table.
+    pub plans_another_statement: bool,
     /// Entries of the statements before this one, whose names the next
     /// entry is written over: a statement on the same table as the last one
     /// copies no name.
@@ -235,6 +240,9 @@ impl StatementPhases {
         while let Some(entry) = self.tables.pop() {
             self.spare_tables.push(entry);
         }
+        if self.plans_another_statement {
+            return;
+        }
         for (db, table) in names {
             // Go `GetDBTableInfo` makes an entry for a pair its map has not
             // seen.
@@ -307,6 +315,50 @@ pub enum StatementBinding {
         /// The statement.
         stmt: Arc<tidb_ast::Stmt>,
     },
+}
+
+/// Go `restoreStmtTextForSlowLogWhenEmptySQL`: the text of the internal
+/// statement a materialized view's refresh runs, which has none of its own.
+pub fn restore_stmt_text_for_slow_log_when_empty_sql(stmt: &tidb_ast::Stmt) -> String {
+    match stmt {
+        tidb_ast::Stmt::Admin(admin) => match admin.as_ref() {
+            tidb_ast::AdminStmt::RefreshMaterializedViewImplement(implement) => {
+                format!("IMPLEMENT FOR {} USING TIMESTAMP", implement.refresh_stmt.restore())
+            }
+            _ => String::new(),
+        },
+        _ => String::new(),
+    }
+}
+
+/// Go `TestRestoreRefreshMaterializedViewStmtForSlowLog`.
+#[cfg(test)]
+#[test]
+fn test_restore_refresh_materialized_view_stmt_for_slow_log() {
+    let implement = |sql: &str, last_successful_refresh_read_tso| {
+        let tidb_ast::Stmt::Admin(mut admin) = tidb_parser::parse(sql).expect("parses") else { panic!("{sql}") };
+        let tidb_ast::AdminStmt::RefreshMaterializedView(refresh_stmt) = &*admin else { panic!("{sql}") };
+        *admin = tidb_ast::AdminStmt::RefreshMaterializedViewImplement(Box::new(
+            tidb_ast::RefreshMaterializedViewImplementStmt {
+                refresh_stmt: (**refresh_stmt).clone(),
+                last_successful_refresh_read_tso,
+                target_refresh_read_tso: 0,
+                mlog_retained_lower_tso: 0,
+                registered_mlog_ids: Vec::new(),
+            },
+        ));
+        tidb_ast::Stmt::Admin(admin)
+    };
+    assert_eq!(
+        restore_stmt_text_for_slow_log_when_empty_sql(&implement("refresh materialized view mv complete in place", 0)),
+        "IMPLEMENT FOR REFRESH MATERIALIZED VIEW `mv` COMPLETE IN PLACE USING TIMESTAMP"
+    );
+    assert_eq!(
+        restore_stmt_text_for_slow_log_when_empty_sql(&implement("refresh materialized view test.mv fast", 123456789)),
+        "IMPLEMENT FOR REFRESH MATERIALIZED VIEW `test`.`mv` FAST USING TIMESTAMP"
+    );
+    let select = tidb_parser::parse("select 1").expect("parses");
+    assert_eq!(restore_stmt_text_for_slow_log_when_empty_sql(&select), "");
 }
 
 impl StatementBinding {
@@ -646,11 +698,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         // Go `getEncodedPlan` / `getBinaryPlan` as the slow log writes them.
         let (encoded_plan, summary_binary_plan) =
             plan.plan_source.as_ref().map(crate::PlanSource::render).unwrap_or_default();
-        let plan_digest = if observation.routed {
-            String::new()
-        } else {
-            plan.facts().plan_digest.to_string()
-        };
+        let plan_digest = plan.facts().plan_digest.to_string();
         let mem_max = self.statement_mem_max();
         let disk_max = self.statement_disk_max();
         let durations = self.session_phase_durations().snapshot();
@@ -702,15 +750,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             // Go's `SetSlowLogItems`: the statement's index names,
             // deduplicated in first-use order.
             let mut seen = std::collections::HashSet::new();
-            let names: Vec<&str> = if observation.routed {
-                Vec::new()
-            } else {
-                plan.facts().index_names
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|name| seen.insert(*name))
-                    .collect()
-            };
+            let names: Vec<&str> =
+                plan.facts().index_names.iter().map(String::as_str).filter(|name| seen.insert(*name)).collect();
             if names.is_empty() {
                 String::new()
             } else {
@@ -725,8 +766,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             None if self.statement_began_txn() => 0,
             None => self.txn_start_and_for_update_ts().0,
         };
-        let (storage_kv, storage_mpp) =
-            if observation.routed { (false, false) } else { (plan.facts().is_tikv, plan.facts().is_tiflash) };
+        let (storage_kv, storage_mpp) = (plan.facts().is_tikv, plan.facts().is_tiflash);
         let login = self
             .session_vars()
             .user
@@ -741,10 +781,13 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 keyspace_name
             },
             keyspace_id: self.observed_keyspace_id(),
-            sql: tidb_variable::slow_log::format_sql(
-                &self.text_to_log(observation, true),
-                self.query_log_max_len(),
-            ),
+            sql: {
+                let mut text = self.text_to_log(observation, true);
+                if text.is_empty() {
+                    text.clone_from(&observation.text_when_empty_sql);
+                }
+                tidb_variable::slow_log::format_sql(&text, self.query_log_max_len())
+            },
             digest: observation.source.digest.to_string(),
             time_total: elapsed,
             index_names,
@@ -754,10 +797,10 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             is_explicit_txn: self.in_txn() || self.statement_ended_txn_start_ts().is_some(),
             // Go `stmtCtx.WaitLockLeaseTime > 0`.
             is_write_cache_table: !self.wait_lock_lease_time().is_zero(),
-            is_sync_stats_failed: !observation.routed && plan.is_sync_stats_failed,
+            is_sync_stats_failed: plan.is_sync_stats_failed,
             prepared: observation.prepared,
-            plan_from_cache: !observation.routed && self.session_vars().found_in_plan_cache,
-            plan_from_binding: !observation.routed && self.session_vars().found_in_binding,
+            plan_from_cache: self.session_vars().found_in_plan_cache,
+            plan_from_binding: self.session_vars().found_in_binding,
             has_more_results: false,
             prev_stmt: if observation.label == "Commit" {
                 self.session_vars().prev_stmt_text
@@ -767,8 +810,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             } else {
                 String::new()
             },
-            plan: if !observation.routed
-                && !encoded_plan.is_empty()
+            plan: if !encoded_plan.is_empty()
                 && self.instance_switch_on(tidb_vardef::tidb_vars::TIDB_RECORD_PLAN_IN_SLOW_LOG)
             {
                 format!(
@@ -781,8 +823,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 String::new()
             },
             plan_digest,
-            binary_plan: if !observation.routed
-                && !summary_binary_plan.is_empty()
+            binary_plan: if !summary_binary_plan.is_empty()
                 && tidb_variable::sysvar::generate_binary_plan()
             {
                 format!(
@@ -813,11 +854,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             mem_arbitration: self.statement_mem_arbitration(),
             disk_max,
             session_connect_attrs: self.connection_attributes().clone(),
-            used_stats: if observation.routed {
-                std::collections::BTreeMap::new()
-            } else {
-                plan.used_stats.snapshot()
-            },
+            used_stats: plan.used_stats.snapshot(),
             rewrite_info: durations.rewrite_phase_info,
             kv_exec_detail: Some(kv_exec_detail),
             write_sql_resp_total: phases.write_sql_resp,
@@ -1119,12 +1156,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         // `updatePrevStmt` (`PrevStmt`, formatted by `formatSQL` when read):
         // the text a log may carry under `tidb_redact_log`.
         *self.previous_summary_statement() = Some(Arc::clone(log_text));
-        let plan_facts = if observation.routed {
-            None
-        } else {
-            let plan = self.process_plan_info_cell().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            plan.plan_facts.clone()
-        };
+        let plan_facts =
+            self.process_plan_info_cell().lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_facts.clone();
         // Go's `planDigest` of a plan that is no `Point_Get`.
         if let Some(facts) = plan_facts.as_ref().filter(|_| tidb_traceevent::flight_recorder_started()) {
             if !facts.plan_digest.is_empty() {
@@ -1157,9 +1190,9 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             total_latency: elapsed,
             parse_latency: phases.parse,
             compile_latency: phases.compile,
-            plan_in_cache: !observation.routed && self.session_vars().found_in_plan_cache,
+            plan_in_cache: self.session_vars().found_in_plan_cache,
             plan_cache_unqualified: &self.plan_cache_unqualified(),
-            plan_in_binding: !observation.routed && self.session_vars().found_in_binding,
+            plan_in_binding: self.session_vars().found_in_binding,
             mem_max: self.statement_mem_max(),
             mem_arbitration: self.statement_mem_arbitration(),
             disk_max: self.statement_disk_max(),
@@ -1217,9 +1250,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         let fast = with_details(fast, &exec_detail, cop_tasks.as_ref());
         // The plan facts the summary keeps, not a copy of the whole
         // process-row plan (its rendered texts and stats among them).
-        let (index_names, plan_source) = if observation.routed {
-            Default::default()
-        } else {
+        let (index_names, plan_source) = {
             let plan = self.process_plan_info_cell().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (Arc::clone(&plan.facts().index_names), plan.plan_source.clone())
         };
@@ -1286,9 +1317,9 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             cpu_usages: fast.cpu_usages,
             plan_cache_unqualified: fast.plan_cache_unqualified.into(),
             lazy_info: &LazyStatement {
-                records_hints: !observation.routed && !fast.is_internal,
+                records_hints: !fast.is_internal,
                 // Go `getEncodedPlan`: the statement's own hints of these kinds.
-                statement_hints: if observation.routed || fast.is_internal {
+                statement_hints: if fast.is_internal {
                     Vec::new()
                 } else {
                     observation
@@ -1316,7 +1347,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 current_db: &self.session_vars().current_db,
                 sql: log_text,
                 plan_digest: fast.plan_digest,
-                binary_plan_enabled: !observation.routed && tidb_variable::sysvar::generate_binary_plan(),
+                binary_plan_enabled: tidb_variable::sysvar::generate_binary_plan(),
                 plan_source,
                 rendered_plan: std::sync::OnceLock::new(),
             },
@@ -1584,7 +1615,7 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
             update_network_traffic_stats_and_metrics(observation, &plan);
             self.check_plan_replayer_capture(observation, &plan, txn_ts);
             self.log_slow_query(observation, elapsed, succeeded, result_rows, &plan, phases, statement_ru_total);
-            let is_tiflash = !observation.routed && plan.facts().is_tiflash;
+            let is_tiflash = plan.facts().is_tiflash;
             drop(plan);
             if is_tiflash {
                 count_tiflash_query(succeeded, error.as_deref());

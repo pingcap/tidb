@@ -90,6 +90,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
             dctx: statement_context.dist_sql_stats(),
             plan_id: i64::from(plan.id),
         };
+        crate::explain::publish_analyze_process_info(&statement_context, plan, &self.catalog_ignoring_poison())?;
         statement_context.record_statement_ru_plan(
             crate::StoredPlan::new(Arc::new(plan.clone())),
             statement_context
@@ -111,7 +112,14 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
                 local_temporary_tables.push(tbl_info.clone());
             }
         }
+        let started = tidb_goruntime::time::Instant::now();
         let analyzed = service.execute(plan, &vars);
+        if let Some(basic) = statement_context
+            .executor_runtime_stats_source()
+            .and_then(|stats| stats.basic_runtime_stats(i64::from(plan.id)))
+        {
+            basic.record_next(started.elapsed(), 0);
+        }
         let report = match analyzed {
             Ok(report) => report,
             Err(error) => {
