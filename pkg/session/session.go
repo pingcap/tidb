@@ -530,18 +530,16 @@ func (s *session) TxnInfo() *txninfo.TxnInfo {
 		return nil
 	}
 
-	processInfo := s.ShowProcess()
-	if processInfo == nil {
-		// Internal sessions can write user tables without a process-list entry.
-		// Their access set is still needed by database read-only draining.
-		processInfo = &sessmgr.ProcessInfo{}
+	// Transaction scans need only the identity, even when a plan is pending.
+	// Internal sessions without a process-list entry still need their access set.
+	txnInfo.ProcessInfo = &txninfo.ProcessInfo{RelatedTableIDs: make(map[int64]struct{})}
+	s.processInfo.mu.Lock()
+	if pi := s.processInfo.current; pi != nil {
+		txnInfo.ProcessInfo.ConnectionID = pi.ID
+		txnInfo.ProcessInfo.Username = pi.User
+		txnInfo.ProcessInfo.CurrentDB = pi.DB
 	}
-	txnInfo.ProcessInfo = &txninfo.ProcessInfo{
-		ConnectionID:    processInfo.ID,
-		Username:        processInfo.User,
-		CurrentDB:       processInfo.DB,
-		RelatedTableIDs: make(map[int64]struct{}),
-	}
+	s.processInfo.mu.Unlock()
 	s.GetSessionVars().GetRelatedTableForMDL().Range(func(key, _ any) bool {
 		txnInfo.ProcessInfo.RelatedTableIDs[key.(int64)] = struct{}{}
 		return true
@@ -2253,10 +2251,7 @@ func (s *session) getAdvisoryLockOwner() uint64 {
 	if ownerID := s.advisoryLockOwnerID.Load(); ownerID != 0 {
 		return ownerID
 	}
-	ownerID := uint64(0)
-	if processInfo := s.ShowProcess(); processInfo != nil {
-		ownerID = processInfo.ID
-	}
+	ownerID, _, _ := s.ProcessInfoIDAndStmtCtx()
 	if ownerID == 0 {
 		// Keep fallback IDs even and above uint32, outside both GCID formats.
 		// The counter is process-local, so these IDs are not globally unique.
@@ -5689,6 +5684,18 @@ func (s *session) ProcessInfoTimeAndTimeout() (time.Time, uint64) {
 
 func (s *session) ShowProcess() *sessmgr.ProcessInfo {
 	return s.processInfo.publish()
+}
+
+// ProcessInfoIDAndStmtCtx lets connection metadata scans read the current
+// process ID and statement context without publishing or compressing a plan.
+func (s *session) ProcessInfoIDAndStmtCtx() (uint64, *stmtctx.StatementContext, bool) {
+	info := &s.processInfo
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	if info.current == nil {
+		return 0, nil, false
+	}
+	return info.current.ID, info.current.StmtCtx, true
 }
 
 // GetStartTSFromSession returns the startTS in the session `se`

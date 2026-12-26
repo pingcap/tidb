@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -30,14 +31,17 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/keyspace"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/extstore"
 	"github.com/pingcap/tidb/pkg/server/internal/packetio"
 	"github.com/pingcap/tidb/pkg/server/internal/testutil"
 	"github.com/pingcap/tidb/pkg/server/internal/util"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
+	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
 	"github.com/pingcap/tidb/pkg/util/arena"
@@ -121,6 +125,7 @@ func TestIssue46197(t *testing.T) {
 
 type processListSession struct {
 	sessionapi.Session
+	info *sessmgr.ProcessInfo
 	show func() *sessmgr.ProcessInfo
 }
 
@@ -128,18 +133,43 @@ func (s *processListSession) ShowProcess() *sessmgr.ProcessInfo {
 	return s.show()
 }
 
+func (s *processListSession) ProcessInfoIDAndStmtCtx() (uint64, *stmtctx.StatementContext, bool) {
+	if s.info == nil {
+		return 0, nil, false
+	}
+	return s.info.ID, s.info.StmtCtx, true
+}
+
 func TestGetUserProcessList(t *testing.T) {
-	cc := &clientConn{}
+	cc := &clientConn{
+		connectionID: 1,
+		attrs:        map[string]string{"name": "client"},
+		tlsConnState: &tls.ConnectionState{Version: tls.VersionTLS12},
+	}
 	server := &Server{clients: map[uint64]*clientConn{1: cc}}
-	info := &sessmgr.ProcessInfo{ID: 1}
-	cc.SetCtx(&TiDBContext{Session: &processListSession{show: func() *sessmgr.ProcessInfo {
+	info := &sessmgr.ProcessInfo{ID: 1, StmtCtx: stmtctx.NewStmtCtx()}
+	info.StmtCtx.SetPlan(&core.DDL{Statement: &ast.FlashBackToTimestampStmt{}})
+	se := &processListSession{info: info, show: func() *sessmgr.ProcessInfo {
 		// Publishing a plan can require compression. Connection registration
 		// and removal must still be able to take the write lock.
 		require.True(t, server.rwlock.TryLock())
 		server.rwlock.Unlock()
 		return info
-	}}})
+	}}
+	cc.SetCtx(&TiDBContext{Session: se})
 	require.Same(t, info, server.ShowProcessList()[info.ID])
+
+	se.show = func() *sessmgr.ProcessInfo {
+		t.Fatal("metadata scans must not publish or compress the plan")
+		return nil
+	}
+	require.Equal(t, cc.attrs, server.GetConAttrs(nil)[info.ID])
+	require.Contains(t, server.GetStatusVars(), info.ID)
+	server.KillNonFlashbackClusterConn()
+	require.NotEqual(t, int32(connStatusWaitShutdown), cc.getStatus())
+	se.info = nil
+	require.Empty(t, server.GetConAttrs(nil))
+	require.Empty(t, server.GetStatusVars())
 }
 
 func TestGetConAttrs(t *testing.T) {
@@ -220,6 +250,9 @@ func TestGetConAttrs(t *testing.T) {
 	queryConn := newConn(102, "gw-kill-query")
 	server.KillWithNormalCloseMsg(queryConn.connectionID, true, false, false, normalCloseMsg)
 	require.Empty(t, server.GetNormalClosedConn(keyspaceName, "gw-kill-query"))
+
+	server.KillNonFlashbackClusterConn()
+	require.Equal(t, int32(connStatusWaitShutdown), queryConn.getStatus())
 }
 
 type eofObservedConn struct {

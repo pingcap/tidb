@@ -330,6 +330,8 @@ func TestProcessInfoPlanSnapshot(t *testing.T) {
 		s := &session{sessionVars: variable.NewSessionVars(nil)}
 		s.sessionVars.StmtCtx.InitMemTracker(memory.LabelForSQLText, -1)
 		s.sessionVars.StmtCtx.InitDiskTracker(memory.LabelForSQLText, -1)
+		s.sessionVars.ConnectionID = 17
+		s.sessionVars.CurrentDB = "test"
 		s.pctx = newPlanContextImpl(s)
 		plan := physicalop.PhysicalUnionAll{}.Init(s.pctx, &property.StatsInfo{RowCount: float64(width)}, 0)
 		children := make([]base.PhysicalPlan, width)
@@ -350,6 +352,18 @@ func TestProcessInfoPlanSnapshot(t *testing.T) {
 			require.Equal(t, want, info.pending.BriefBinaryPlan)
 		}
 
+		// Metadata readers must leave the plan pending for the first observer.
+		id, sc, ok := s.ProcessInfoIDAndStmtCtx()
+		require.True(t, ok)
+		require.Equal(t, uint64(17), id)
+		require.Same(t, s.sessionVars.StmtCtx, sc)
+		s.txn.mu.TxnInfo.StartTS = 42
+		txn := s.TxnInfo()
+		require.NotNil(t, txn)
+		require.Equal(t, uint64(17), txn.ProcessInfo.ConnectionID)
+		require.Equal(t, "test", txn.ProcessInfo.CurrentDB)
+		require.Same(t, &info.pending, info.current)
+
 		// Queries without a new plan carry the previous one forward.
 		// Race the first observer against that handover and other observers.
 		const readers = 4
@@ -357,7 +371,9 @@ func TestProcessInfoPlanSnapshot(t *testing.T) {
 		for range readers {
 			go func() {
 				for range 100 {
-					if s.ShowProcess().BriefBinaryPlan != want {
+					gotID, gotSC, found := s.ProcessInfoIDAndStmtCtx()
+					if !found || gotID != id || gotSC != sc ||
+						s.TxnInfo().ProcessInfo.ConnectionID != id || s.ShowProcess().BriefBinaryPlan != want {
 						done <- false
 						return
 					}
@@ -380,6 +396,9 @@ func TestProcessInfoPlanSnapshot(t *testing.T) {
 		require.Zero(t, current.CurTxnStartTS)
 		s.ForgetLastStatement()
 		require.Nil(t, s.ShowProcess())
+		_, _, ok = s.ProcessInfoIDAndStmtCtx()
+		require.False(t, ok)
+		require.Zero(t, s.TxnInfo().ProcessInfo.ConnectionID)
 	}
 }
 
