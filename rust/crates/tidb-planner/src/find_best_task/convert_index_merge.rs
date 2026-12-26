@@ -188,7 +188,7 @@ fn convert_to_partial_table_scan(
     let (mut ts, row_count) = get_original_physical_table_scan(ds, prop, path, order.matched(), ctx);
     // Go `overwritePartialTableScanSchema`.
     let handle_columns = partial_handle_columns(ds, ctx)?;
-    ts.columns = schema_column_infos(ds, &handle_columns);
+    ts.columns = schema_column_infos(ds, &handle_columns).into();
     let schema = tidb_expr::schema::Schema::new(handle_columns);
     // Only the filters over what the scan reads remain effective.
     let conditions: SharedConditions = std::mem::take(&mut ts.filter_condition)
@@ -746,7 +746,7 @@ mod tests {
                     info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
                     info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
                     info
-                })],
+                })].into(),
             index_merge_hints: vec![Default::default()],
             common_handle_cols: vec![a.clone()],
             pushed_down_conds: vec![tidb_expr::new_function_base(

@@ -372,7 +372,7 @@ pub(super) fn convert_to_table_scan(
             ds.base.base.schema().and_then(|schema| schema.columns.iter().find(|column| column.virtual_expr.is_some()));
         if let Some(column) = virtual_column {
             if let Some(sink) = ctx.mpp_warning_sink {
-                sink.raise_mpp_warning(&format!(
+                sink.raise_mpp_warning(format_args!(
                     "MPP mode may be blocked because column `{}` is a virtual column which is not supported now.",
                     column.orig_name
                 ));

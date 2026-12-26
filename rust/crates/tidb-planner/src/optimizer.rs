@@ -1884,7 +1884,7 @@ mod statistics_initialization_tests {
                 ..tidb_model::ColumnInfo::default()
             };
             info
-        })];
+        })].into();
         let mut column = Column::new(1, field_type.clone());
         column.id = 1;
         column.index = 0;
@@ -2123,7 +2123,7 @@ mod statistics_initialization_tests {
                 ..tidb_model::ColumnInfo::default()
             };
             info
-        })];
+        })].into();
         let mut column = Column::new(1, field_type.clone());
         column.id = 1;
         column.index = 0;

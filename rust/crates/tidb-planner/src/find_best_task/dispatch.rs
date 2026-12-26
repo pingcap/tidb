@@ -999,7 +999,7 @@ fn exhaust_physical_plans(
             if prop.is_flash_prop() {
                 if let Some(sink) = ctx.mpp_warning_sink {
                     sink.raise_mpp_warning(
-                        "MPP mode may be blocked because operator `UnionScan` is not supported now.",
+                        format_args!("MPP mode may be blocked because operator `UnionScan` is not supported now."),
                     );
                 }
                 return Ok((Vec::new(), true));
@@ -1020,7 +1020,7 @@ fn exhaust_physical_plans(
             if !prop.is_sort_item_empty() || prop.is_flash_prop() {
                 if let Some(sink) = ctx.mpp_warning_sink {
                     sink.raise_mpp_warning(
-                        "MPP mode may be blocked because operator `MaxOneRow` is not supported now.",
+                        format_args!("MPP mode may be blocked because operator `MaxOneRow` is not supported now."),
                     );
                 }
             }
@@ -1733,7 +1733,7 @@ fn exhaust_physical_plans(
             {
                 if let Some(sink) = ctx.mpp_warning_sink {
                     sink.raise_mpp_warning(
-                        "MPP mode may be blocked because operator `Apply` is not supported now.",
+                        format_args!("MPP mode may be blocked because operator `Apply` is not supported now."),
                     );
                 }
                 return Ok((Vec::new(), true));
@@ -2138,7 +2138,7 @@ fn can_self_be_pushed_to_cop(plan: &LogicalPlan, tiflash: bool, ctx: &DispatchCo
         }
         other => {
             if let Some(sink) = ctx.mpp_warning_sink {
-                sink.raise_mpp_warning(&format!(
+                sink.raise_mpp_warning(format_args!(
                     "MPP mode may be blocked because operator `{}` is not supported now.",
                     other.tp()
                 ));
@@ -3064,7 +3064,7 @@ mod cross_estimate_dispatch_tests {
                         };
                         info
                     }),
-            ],
+            ].into(),
             table_columns: std::sync::Arc::new(vec![handle, filtered]),
             handle_cols: vec![Column::new(1, FieldType::new(FieldTypeCode::LongLong))],
             handle_is_int: true,
@@ -3946,8 +3946,8 @@ mod tests {
             &tidb_exprctx::NoColumns
         }
 
-        fn raise_mpp_warning(&self, message: &str) {
-            self.0.borrow_mut().push(message.to_owned());
+        fn raise_mpp_warning(&self, message: std::fmt::Arguments<'_>) {
+            self.0.borrow_mut().push(message.to_string());
         }
 
         fn set_hint_warning(&self, message: &str) {
@@ -4476,7 +4476,7 @@ mod tests {
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { pk_is_handle: true, ..tidb_model::TableInfo::default() })),
                 base,
                 handle_is_int: true,
-                columns: vec![handle_column_info()],
+                columns: vec![handle_column_info()].into(),
                 handle_cols: vec![handle],
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
@@ -4643,7 +4643,7 @@ mod tests {
                             };
                             info
                         }),
-                ],
+                ].into(),
                 pushed_down_conds: conds.into(),
                 all_possible_access_paths: paths,
                 ..DataSource::default()
@@ -4899,7 +4899,7 @@ mod tests {
                         };
                         info
                     }),
-            ],
+            ].into(),
             common_handle_cols: vec![b, c],
             common_handle_lens: vec![UNSPECIFIED_LENGTH; 2],
             pushed_down_conds: vec![cond].into(),
@@ -5012,7 +5012,7 @@ mod tests {
                         };
                         info
                     }),
-            ],
+            ].into(),
             ..DataSource::default()
         };
         let index = tidb_model::GoShared::new(tidb_model::IndexInfo {
@@ -5217,7 +5217,7 @@ mod tests {
                             };
                             info
                         }),
-                ],
+                ].into(),
                 all_possible_access_paths: vec![
                     AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
                     AccessPath { idx_cols, ..AccessPath::index_path(index_0.clone()) }.into(),
@@ -5354,7 +5354,7 @@ mod tests {
                         ..tidb_model::ColumnInfo::default()
                     };
                     info
-                })],
+                })].into(),
             all_possible_access_paths: vec![tidb_planner_util::path::AccessPath::index_path(index_0.clone()).into()],
             ..DataSource::default()
         };
@@ -5589,7 +5589,7 @@ mod tests {
                         };
                         info
                     }),
-            ],
+            ].into(),
             pushed_down_conds: vec![tidb_expr::new_function_base(
                 &tidb_exprctx::NoColumns,
                 "eq",
@@ -5746,7 +5746,7 @@ mod tests {
                 base,
                 physical_table_id: 5,
                 handle_is_int: true,
-                columns: vec![handle_column_info()],
+                columns: vec![handle_column_info()].into(),
                 handle_cols: vec![handle],
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()

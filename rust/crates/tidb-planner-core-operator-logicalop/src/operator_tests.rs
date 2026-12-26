@@ -1213,7 +1213,7 @@ fn data_source_build_key_info_adds_the_int_primary_key() {
                 info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
                 info
             }),
-    ];
+    ].into();
     let mut output = schema(&[1, 2]);
     source.build_key_info(&mut output, Vec::new());
     assert_eq!(output.pk_or_uk.len(), 1);
@@ -1285,7 +1285,7 @@ fn data_source_unique_index_keys_keep_nullability_and_pruning_semantics() {
                 info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
                 info
             }),
-    ];
+    ].into();
     source.set_table_indices(vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
         columns: vec![
             tidb_model::IndexColumn {

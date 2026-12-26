@@ -135,6 +135,7 @@ use tidb_infoschema::table_source::SourceTable;
 use super::handle_col_helper::HandleCols;
 use super::marker::MarkerKind;
 use super::{
+    table_field_name,
     lower_name_matches, snapshot_schema_and_names, PlanBuilder, EXTRA_COMMIT_TS_NAME,
     EXTRA_HANDLE_NAME,
 };
@@ -1931,7 +1932,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 "{}.{}.{}",
                 source.db_name, source.table_name(), EXTRA_PHYS_TBL_ID_NAME
             );
-            let name = self.table_field_name(
+            let name = table_field_name(
                 &source.db_name,
                 &source.table_name(),
                 source

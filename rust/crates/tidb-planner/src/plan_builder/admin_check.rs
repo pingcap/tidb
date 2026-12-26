@@ -30,7 +30,7 @@ use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalTableDual};
 use tidb_planner_core_operator_physicalop::task::{CopTask, Task};
 use tidb_planner_core_operator_physicalop::{PhysicalIndexScan, PhysicalPlan, PhysicalTableScan};
 
-use super::PlanBuilder;
+use super::{table_field_name, PlanBuilder};
 use crate::resolve_indices::ResolveIndices;
 use tidb_exprctx::Columns;
 use tidb_infoschema::table_source::TableSource;
@@ -286,7 +286,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             table_as_name: Some(tbl_info.name.original().to_owned().into()),
             db_name: db_name.to_owned().into(),
             table_name: tbl_info.name.original().to_owned().into(),
-            columns: idx_col_infos.clone(),
+            columns: idx_col_infos.clone().into(),
             physical_table_id: physical_id,
             is_partition,
             tbl_col_hists: Some(tbl_col_hists),
@@ -368,7 +368,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut names = Vec::new();
         for col in tbl_info.cols().iter_deref() {
             let col = col.read();
-            let name = self.table_field_name(db_name, &table_name, &table_name, col.name.original(), false, false);
+            let name = table_field_name(db_name, &table_name, &table_name, col.name.original(), false, false);
             let mut column = Column::new(self.column_ids.alloc(), col.field_type.clone());
             column.id = col.id;
             column.index = col.offset;

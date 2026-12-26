@@ -1321,7 +1321,7 @@ mod reader_plan_memo_tests {
         use std::sync::Arc;
         use tidb_kv::store_type::StoreType;
         let mut scan = PhysicalTableScan::default();
-        scan.columns = vec![tidb_model::GoShared::new(tidb_model::ColumnInfo::default())];
+        scan.columns = vec![tidb_model::GoShared::new(tidb_model::ColumnInfo::default())].into();
         let columns = scan.columns.clone();
         let plan = PhysicalPlan::TableScan(PlanBox::new(scan));
         let memo = ReaderPlanMemo::default();

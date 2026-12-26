@@ -551,7 +551,7 @@ fn a_pushed_equality_charges_gos_pseudo_rate() {
                 ..tidb_model::ColumnInfo::default()
             };
             info
-        })];
+        })].into();
     op.pushed_down_conds = vec![Expression::ScalarFunction(eq_condition_to_constant(1, 7).into())].into();
     attach_pseudo_collection(op);
 
@@ -581,7 +581,7 @@ fn two_pseudo_bounds_form_one_column_range() {
                 ..tidb_model::ColumnInfo::default()
             };
             info
-        })];
+        })].into();
     op.pushed_down_conds = vec![
         Expression::ScalarFunction(comparison_condition_to_constant("ge", 1, 1).into()),
         Expression::ScalarFunction(comparison_condition_to_constant("le", 1, 3).into()),
@@ -643,7 +643,7 @@ fn pseudo_column_range_quota_changes_statistics_cover() {
                     ..tidb_model::ColumnInfo::default()
                 };
                 info
-            })];
+            })].into();
         op.pushed_down_conds = vec![
             Expression::ScalarFunction(comparison_condition_to_constant("ge", 1, 1).into()),
             Expression::ScalarFunction(comparison_condition_to_constant("le", 1, 3).into()),
@@ -742,7 +742,7 @@ fn deriving_a_data_source_fills_each_index_path_row_count_from_its_collection() 
                 ..tidb_model::ColumnInfo::default()
             };
             info
-        })];
+        })].into();
     op.set_table_indices(vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
         id: 8,
         name: tidb_ast::CiString::new("ia"),
@@ -810,7 +810,7 @@ fn deriving_an_index_path_records_the_index_in_the_used_stats_ledger() {
                     ..tidb_model::ColumnInfo::default()
                 };
                 info
-            })];
+            })].into();
         op.set_table_indices(vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
             id: 8,
             name: tidb_ast::CiString::new("ia"),

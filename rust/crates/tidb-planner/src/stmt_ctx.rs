@@ -398,7 +398,7 @@ mod tests {
         let explain = StmtContext::for_query()
             .with_optimizer_cost_env(env.clone())
             .with_in_explain_stmt(true);
-        explain.raise_warning_when_mpp_enforced("explain refusal");
+        explain.raise_warning_when_mpp_enforced(format_args!("explain refusal"));
         assert_eq!(
             explain.take_warnings().iter().map(tidb_context::SqlWarn::parts).collect::<Vec<_>>(),
             vec![(
@@ -410,7 +410,7 @@ mod tests {
         assert!(explain.take_extra_warnings().is_empty());
 
         let ordinary = StmtContext::for_query().with_optimizer_cost_env(env);
-        ordinary.raise_warning_when_mpp_enforced("ordinary refusal");
+        ordinary.raise_warning_when_mpp_enforced(format_args!("ordinary refusal"));
         assert!(ordinary.take_warnings().is_empty());
         assert_eq!(
             ordinary.take_extra_warnings().iter().map(tidb_context::SqlWarn::parts).collect::<Vec<_>>(),
@@ -422,7 +422,7 @@ mod tests {
         );
 
         let unenforced = StmtContext::for_query();
-        unenforced.raise_warning_when_mpp_enforced("ignored refusal");
+        unenforced.raise_warning_when_mpp_enforced(format_args!("ignored refusal"));
         assert!(unenforced.take_warnings().is_empty());
         assert!(unenforced.take_extra_warnings().is_empty());
     }

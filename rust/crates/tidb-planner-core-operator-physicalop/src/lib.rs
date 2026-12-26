@@ -1539,7 +1539,7 @@ pub struct PhysicalTableScan {
     /// Go `Table`: the scanned table's `*model.TableInfo`.
     pub table: Option<tidb_model::GoShared<tidb_model::TableInfo>>,
     /// Go `Columns`: the scanned columns' `*model.ColumnInfo`s.
-    pub columns: Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>,
+    pub columns: tidb_hack::shared::Shared<Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>>,
     /// Go `HandleIdx`: the handle columns' offsets in `Columns`, which only
     /// an `ADMIN CHECK` lookup's table scan sets
     /// (`buildPhysicalIndexLookUpReader`).
@@ -5270,7 +5270,7 @@ fn try_to_get_mpp_windows(
     use tidb_planner_property::MppPartitionType;
     let raise = |message: &str| {
         if let Some(sink) = warnings {
-            sink.raise_mpp_warning(message);
+            sink.raise_mpp_warning(format_args!("{message}"));
         }
     };
     let report = enforce::push_down_reporter(warnings);

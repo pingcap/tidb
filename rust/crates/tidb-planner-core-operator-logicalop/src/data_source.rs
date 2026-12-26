@@ -212,7 +212,7 @@ pub struct DataSource {
     /// predicates used for execution.
     pub dynamic_partition_access: Option<tidb_planner_core_access::DynamicPartitionAccessObject>,
     /// Go `Columns`, in schema order.
-    pub columns: Vec<DataSourceColumn>,
+    pub columns: tidb_hack::shared::Shared<Vec<DataSourceColumn>>,
     /// Go `TblCols`: the original table columns before logical pruning.
     /// Physical table-scan costing uses this complete row width even when
     /// the scan only returns a narrow projected schema.
@@ -1424,7 +1424,7 @@ impl DataSource {
                 && !expr_used[i]
                 && !(self.contain_expr_prefix_uk && is_shard_column(&schema.columns[i]))
         });
-        let origin_columns = if empties { self.columns.clone() } else { Vec::new() };
+        let origin_columns = if empties { self.columns.clone() } else { Default::default() };
         let origin_first = empties
             .then(|| Some((schema.columns.first()?.clone(), origin_columns.first()?.clone())))
             .flatten();
@@ -1542,7 +1542,8 @@ impl DataSource {
         let mut schema = self.base.base.schema()?.clone();
         for col in &keys {
             if !schema.contains(col) {
-                self.columns.push(self.stored_column_info(col));
+                let info = self.stored_column_info(col);
+                self.columns.push(info);
                 schema.columns.push(col.clone());
             }
             if let Some(required) = &mut self.cols_requiring_full_len {

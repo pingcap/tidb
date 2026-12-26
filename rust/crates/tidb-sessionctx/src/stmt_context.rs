@@ -8530,14 +8530,15 @@ impl StmtContext {
     /// Go `SessionVars.RaiseWarningWhenMPPEnforced`: only an actually
     /// enforced MPP statement raises, and EXPLAIN routes to ordinary warnings
     /// while every other statement uses the extra-warning handler.
-    pub fn raise_warning_when_mpp_enforced(&self, message: &str) {
+    pub fn raise_warning_when_mpp_enforced(&self, message: std::fmt::Arguments<'_>) {
         if !self.cost_session.mpp_enforced {
             return;
         }
+        let message = message.to_string();
         if self.in_explain_stmt {
-            self.append_warning_parts(1105, message);
+            self.append_warning_parts(1105, &message);
         } else {
-            self.append_extra_warning_parts(1105, message);
+            self.append_extra_warning_parts(1105, &message);
         }
     }
 
