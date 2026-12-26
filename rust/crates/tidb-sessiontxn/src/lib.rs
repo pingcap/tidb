@@ -171,6 +171,10 @@ pub trait TxnContext: isolation::ProviderSessionVars {
     fn lock_wait_start_time(&self) -> std::time::SystemTime;
     /// Go `SessionVars.LockWaitTimeout`, in milliseconds.
     fn lock_wait_timeout(&self) -> u64;
+    /// Go `SessionVars.EnableRedactLog`.
+    fn enable_redact_log(&self) -> &str;
+    /// The running statement's text as a log may carry it.
+    fn sql_for_log(&self) -> String;
     /// Go `pkg/sessiontxn/failpoint.go`'s session counters.
     fn tso_counters(&self) -> std::sync::Arc<failpoint::TsoCounters>;
 }

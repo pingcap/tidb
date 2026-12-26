@@ -13,6 +13,7 @@ use std::sync::Arc;
 use tidb_gocontext::Context;
 use tidb_ingestor_ingestctrl::{local::{Backend, Ingestor}, region_job::RemoteImportClient};
 use tidb_log::{Field, Value};
+use tidb_logutil::{bg_logger, zap_error};
 use tidb_model::Job;
 
 /// Go `ResignOwnerForTest`: the DDL scheduler resigns its ownership once
@@ -26,7 +27,8 @@ pub struct BackendCtxBuilder<S: tikv_client::PdClient> {
     job: Job,
     import_ts: u64,
     physical_id: i64,
-    checkpoint_storage: Option<Arc<dyn CheckpointStorage>>,
+    /// The storage, and the subtask of a distributed task (Go `useDistTask`).
+    checkpoint_storage: Option<(Arc<dyn CheckpointStorage>, Option<i64>)>,
     distributed_lock: Option<DistributedLock>,
     check_dup: bool,
 }
@@ -61,11 +63,8 @@ impl<S: tikv_client::PdClient> BackendCtxBuilder<S> {
         physical_id: i64,
     ) -> Self {
         self.physical_id = physical_id;
-        self.checkpoint_storage = Some(Arc::new(NormalCheckpointStorage {
-            sess_pool,
-            job_id: self.job.id,
-            physical_id,
-        }));
+        let storage = NormalCheckpointStorage { sess_pool, job_id: self.job.id, physical_id };
+        self.checkpoint_storage = Some((Arc::new(storage), None));
         self
     }
     /// Go `BackendCtxBuilder.WithDistTaskCheckpointManagerParam`.
@@ -75,7 +74,8 @@ impl<S: tikv_client::PdClient> BackendCtxBuilder<S> {
         physical_id: i64,
     ) -> Self {
         self.physical_id = physical_id;
-        self.checkpoint_storage = Some(Arc::new(storage));
+        let subtask_id = storage.subtask_id;
+        self.checkpoint_storage = Some((Arc::new(storage), Some(subtask_id)));
         self
     }
     /// Go `BackendCtxBuilder.ForDuplicateCheck`.
@@ -105,15 +105,19 @@ impl<S: tikv_client::PdClient> BackendCtxBuilder<S> {
         });
         let checkpoint = self
             .checkpoint_storage
-            .map(|storage| {
-                CheckpointManager::new(
-                    storage,
-                    self.physical_id,
-                    &path,
-                    env::instance_addr(),
-                    oracle,
-                )
-                .map(Arc::new)
+            .map(|(storage, subtask_id)| {
+                CheckpointManager::new(&self.ctx, storage, self.physical_id, &path, env::instance_addr(), oracle)
+                    .map(Arc::new)
+                    .inspect_err(|error| {
+                        let job_id = Field::new("jobID", Value::I64(self.job.id));
+                        match subtask_id {
+                            Some(subtask_id) => bg_logger().warn(
+                                "create distributed task checkpoint manager failed",
+                                &[job_id, Field::new("subtaskID", Value::I64(subtask_id)), zap_error(error)],
+                            ),
+                            None => bg_logger().warn("create checkpoint manager failed", &[job_id, zap_error(error)]),
+                        }
+                    })
             })
             .transpose()?;
         let mut injected = MockNewBackendContext {
@@ -133,6 +137,7 @@ impl<S: tikv_client::PdClient> BackendCtxBuilder<S> {
             .ok_or_else(|| Error::Other("ingest environment is not initialized".into()))?;
         let backend = backend.ok_or_else(|| Error::Other("missing local ingest backend".into()))?;
         Ok(LitBackendCtx::new(
+            self.ctx,
             self.job.id,
             backend,
             resources.mem_root.clone(),

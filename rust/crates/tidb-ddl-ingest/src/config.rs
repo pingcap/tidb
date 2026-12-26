@@ -59,10 +59,11 @@ pub fn try_aggressive_memory(mem_root: &MemRootImpl, cfg: &BackendConfig) -> boo
     default_mem + mem_root.current_usage() <= mem_root.max_memory_quota()
 }
 /// Go `CopReadBatchSize`.
-pub fn cop_read_batch_size(hint_size: usize, ddl_reorg_batch_size: usize) -> usize {
+pub fn cop_read_batch_size(hint_size: usize) -> usize {
     if hint_size > 0 {
         hint_size
     } else {
-        10 * ddl_reorg_batch_size
+        // Fewer coprocessor requests for the same handle range.
+        10 * tidb_vardef::get_ddl_reorg_batch_size() as usize
     }
 }

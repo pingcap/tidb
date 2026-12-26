@@ -1088,6 +1088,7 @@ fn do_partition_reorg_work(
             job_id: active.job.id,
             schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
+            priority: active.job.priority,
             stage,
             table: Box::new(info.clone_like_go()),
             index_ids,

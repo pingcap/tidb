@@ -21,7 +21,7 @@
 
 use std::borrow::Cow;
 
-use crate::tidb_vars::{OFF, ON};
+use crate::tidb_vars::{OFF, ON, WARN};
 
 /// Returns the source canonical ON/OFF spelling for a boolean.
 #[must_use]
@@ -66,6 +66,24 @@ pub fn on_off_to_true_false(value: &str) -> Cow<'_, str> {
 #[must_use]
 pub fn tidb_opt_on(value: &str) -> bool {
     value.eq_ignore_ascii_case(ON) || value == "1"
+}
+
+/// Go `OffInt`.
+pub const OFF_INT: i64 = 0;
+/// Go `OnInt`.
+pub const ON_INT: i64 = 1;
+/// Go `WarnInt`.
+pub const WARN_INT: i64 = 2;
+
+/// Go `TiDBOptOnOffWarn`: the three-state mode used by `MultiStmtMode` and
+/// `NoopFunctionsMode`. Anything that is not exactly `ON` or `WARN` is off.
+#[must_use]
+pub fn tidb_opt_on_off_warn(opt: &str) -> i64 {
+    match opt {
+        _ if opt == WARN => WARN_INT,
+        _ if opt == ON => ON_INT,
+        _ => OFF_INT,
+    }
 }
 
 #[cfg(test)]

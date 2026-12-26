@@ -97,7 +97,7 @@ impl EtcdOps for FakeEtcd {
             .map(|(k, (v, _))| (k.clone(), v.clone()))
             .collect())
     }
-    fn delete(&self, key: &str) -> Result<(), String> {
+    fn delete(&self, key: &str, _: std::time::Duration) -> Result<(), String> {
         self.keys.lock().unwrap().remove(key);
         Ok(())
     }
@@ -209,7 +209,7 @@ fn topology_repairs_itself_after_key_loss() {
     let ttl_key = format!("{}/ttl", syncer.topology_prefix());
 
     // Go deletes the non-TTL (leaseless) key and restarts the syncer.
-    fake.delete(&info_key).unwrap();
+    fake.delete(&info_key, std::time::Duration::from_secs(1)).unwrap();
     syncer.restart_topology().expect("restart");
 
     let topology = get_topology_from_etcd(&syncer, &fake);
@@ -228,7 +228,7 @@ fn topology_repairs_itself_after_key_loss() {
 
     // Check ttl key: present, then deleted, then rewritten by aliveness.
     assert!(ttl_key_exists(&syncer, &fake));
-    fake.delete(&ttl_key).unwrap();
+    fake.delete(&ttl_key, std::time::Duration::from_secs(1)).unwrap();
     syncer.update_topology_aliveness().expect("ttl refresh");
     assert!(ttl_key_exists(&syncer, &fake));
 }
@@ -505,7 +505,7 @@ fn cluster_metadata_composes_retrievers_and_retains_warnings_on_failure() {
     assert!(session
         .run("SELECT * FROM information_schema.cluster_info")
         .is_err());
-    fake.delete("/topology/tiproxy/broken/info").unwrap();
+    fake.delete("/topology/tiproxy/broken/info", std::time::Duration::from_secs(1)).unwrap();
     assert_eq!(
         row_text(session.run("SELECT COUNT(*) FROM information_schema.cluster_info")),
         [["7"]]

@@ -352,7 +352,7 @@ impl ResultSetStream {
     /// Go's `DumpTextRow` writes numeric and temporal text into the connection
     /// buffer and transfers string/blob bytes through `ResultEncoder`. Keeping
     /// that ownership boundary here avoids a temporary `Vec` for every scalar
-    /// cell while preserving the checked `format_datum_text` type matrix.
+    /// cell while preserving the checked `append_datum_text_owned` type matrix.
     pub fn row_packet_datums_owned(
         &mut self,
         row: Vec<Datum>,
@@ -559,56 +559,19 @@ fn datum_text_capacity(datum: &Datum) -> usize {
 
 pub(crate) fn finish_cell_prefix(payload: &mut Vec<u8>, prefix_start: usize, value_start: usize) {
     let value_len = payload.len() - value_start;
-    let prefix = length_encoded_prefix(value_len);
+    let (prefix, prefix_len) = tidb_server_internal_dump::length_encoded_int(value_len as u64);
     let reserved = value_start - prefix_start;
-    if prefix.len > reserved {
-        let extra = prefix.len - reserved;
+    if prefix_len > reserved {
+        let extra = prefix_len - reserved;
         let old_len = payload.len();
         payload.reserve(extra);
         payload.resize(old_len + extra, 0);
         payload.copy_within(value_start..old_len, value_start + extra);
-    } else if prefix.len < reserved {
-        payload.copy_within(value_start.., prefix_start + prefix.len);
-        payload.truncate(payload.len() - (reserved - prefix.len));
+    } else if prefix_len < reserved {
+        payload.copy_within(value_start.., prefix_start + prefix_len);
+        payload.truncate(payload.len() - (reserved - prefix_len));
     }
-    payload[prefix_start..prefix_start + prefix.len].copy_from_slice(&prefix.bytes[..prefix.len]);
-}
-
-struct LengthEncodedPrefix {
-    bytes: [u8; 9],
-    len: usize,
-}
-
-fn length_encoded_prefix(value: usize) -> LengthEncodedPrefix {
-    let value = value as u64;
-    let mut prefix = LengthEncodedPrefix {
-        bytes: [0; 9],
-        len: 0,
-    };
-    match value {
-        0..=250 => {
-            prefix.bytes[0] = value as u8;
-            prefix.len = 1;
-        }
-        251..=0xffff => {
-            prefix.bytes[0] = 0xfc;
-            prefix.bytes[1..3].copy_from_slice(&(value as u16).to_le_bytes());
-            prefix.len = 3;
-        }
-        0x1_0000..=0xff_ffff => {
-            prefix.bytes[0] = 0xfd;
-            prefix.bytes[1] = value as u8;
-            prefix.bytes[2] = (value >> 8) as u8;
-            prefix.bytes[3] = (value >> 16) as u8;
-            prefix.len = 4;
-        }
-        _ => {
-            prefix.bytes[0] = 0xfe;
-            prefix.bytes[1..9].copy_from_slice(&value.to_le_bytes());
-            prefix.len = 9;
-        }
-    }
-    prefix
+    payload[prefix_start..prefix_start + prefix_len].copy_from_slice(&prefix[..prefix_len]);
 }
 
 impl TextRowWriter<'_> {

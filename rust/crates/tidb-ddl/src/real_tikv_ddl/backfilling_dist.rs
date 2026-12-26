@@ -132,6 +132,7 @@ pub(super) fn reorg_for_task(meta: &BackfillTaskMeta, table: tidb_model::TableIn
         job_id: meta.job.id,
         schema_name: meta.job.schema_name.clone(),
         query: meta.job.query.clone(),
+        priority: meta.job.priority,
         stage: ReorgStageRequest::Init,
         table: Box::new(table),
         index_ids: meta.ele_ids.clone().unwrap_or_default(),
@@ -279,9 +280,9 @@ fn generate_read_index_plan<S: StoreClient>(
     let backfiller = ddl.new_backfiller();
     let mut metas = Vec::new();
     for id in &reorg.physical_ids {
-        let range = reorg_transaction(
+        let range = run_in_new_txn(
             &ddl.opener,
-            &crate::job_ctx::backfill_request_source(reorg.job_id),
+            &NewTxnOptions::of_job(reorg),
             |_, snapshot, buffer, _| {
                 Ok((
                     table_range(backfiller.as_ref(), reorg, *id, snapshot, buffer)?,
@@ -1146,11 +1147,7 @@ fn update_import_resource(
 
 /// Go `encodeTempIndexRange(physicalID, idxID, idxID)`.
 fn encode_temp_index_range(physical_id: i64, index_id: i64) -> (Vec<u8>, Vec<u8>) {
-    let temp_id = tidb_tablecodec::table_key::TEMP_INDEX_PREFIX | index_id;
-    (
-        tidb_tablecodec::table_key::encode_index_seek_key(physical_id, temp_id, &[]),
-        tidb_tablecodec::table_key::encode_index_seek_key(physical_id, temp_id, &[255]),
-    )
+    tidb_tablecodec::get_table_index_key_range(physical_id, tidb_tablecodec::table_key::TEMP_INDEX_PREFIX | index_id)
 }
 
 /// Go `calculateTempIndexRegionBatch`.
@@ -1844,9 +1841,9 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
         if let Some(etcd) = &self.ddl.etcd {
             let etcd = etcd.clone();
             builder = builder.with_import_distributed_lock(
-                Arc::new(move |id| {
+                Arc::new(move |ctx, id| {
                     tidb_owner::acquire_distributed_lock(
-                        &tidb_owner::Context::background(),
+                        ctx,
                         etcd.clone(),
                         &format!("/tidb/distributeLock/{id}"),
                         10,

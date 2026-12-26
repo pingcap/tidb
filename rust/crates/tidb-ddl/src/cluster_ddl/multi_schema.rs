@@ -615,9 +615,13 @@ fn run_sub_job_step(
     // is captured into its result; the parent's outcome is restored.
     let prev_outcome =
         txn.session().step_ctx.step_outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let started = std::time::Instant::now();
     let planned = super::recover_ddl_action(|| {
         run_sub_job_step_body(txn, catalog, &mut proxy, seq, start_ts, outcomes, worker)
     });
+    if !matches!(&planned, Ok((step, _)) if step.reorg.is_some()) {
+        super::observe_run_one_job_step(&proxy.job, matches!(&planned, Ok((_, Some(_)))), started);
+    }
     let outcome = std::mem::replace(
         &mut *txn.session().step_ctx.step_outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
         prev_outcome,
@@ -651,6 +655,7 @@ fn run_sub_job_step_body(
     if proxy.job.type_ != ActionType::ACTION_MULTI_SCHEMA_CHANGE {
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", &mut ());
     }
+    super::log_run_one_job_step(&proxy.job);
     if proxy.job.real_start_ts == 0 {
         proxy.job.real_start_ts = start_ts;
     }

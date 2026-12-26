@@ -17,15 +17,12 @@
 
 use serde::Serialize;
 
-use crate::go_runtime::{GoShared, GoSharedPointerSlice};
-use tidb_goruntime::go_runtime::GoSliceElementLayout;
-use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::job::PersistedRawJson;
 use crate::serde_helpers::{
     go_json_field_matches, ignore_unknown, impl_go_json_deserialize, impl_go_json_merge_object,
-    NullNoopSeed, OptionSharedScalarSeed, SharedPointerSliceSeed, SharedStringSliceSeed,
+    NullNoopSeed,
 };
-use crate::serde_shared_slices::SharedObjectSliceSeed;
+use tidb_goruntime::go_runtime::GoSharedSlice;
 
 /// Go `EngineAttribute`: the JSON form of a table's `ENGINE_ATTRIBUTE`.
 ///
@@ -63,8 +60,8 @@ pub fn parse_engine_attribute_from_string(input: &str) -> Result<EngineAttribute
     if input.is_empty() {
         return Ok(EngineAttribute::default());
     }
-    crate::go_json_scanner::check_valid(input.as_bytes())?;
-    if let Some(kind) = crate::go_json_scanner::non_object_kind(input) {
+    tidb_goruntime::go_json_scanner::check_valid(input.as_bytes()).map_err(|error| error.to_string())?;
+    if let Some(kind) = tidb_goruntime::go_json_scanner::non_object_kind(input) {
         return Err(format!(
             "json: cannot unmarshal {kind} into Go value of type model.EngineAttribute"
         ));
@@ -79,46 +76,22 @@ pub const STORAGE_CLASS_TIER_IA: &str = "IA";
 /// The default storage-class tier (Go `StorageClassTierDefault`).
 pub const STORAGE_CLASS_TIER_DEFAULT: &str = STORAGE_CLASS_TIER_STANDARD;
 
-/// Go `StorageClassDef`: the tier and scope definition of a storage class.
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(default)]
+/// Go `StorageClassDef`: the tier and scope definition of a storage class,
+/// as `decodeStorageClassDef` (package ddl) reads it. Go's
+/// `StorageClassSettings` is a list of these.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StorageClassDef {
     /// The tier name.
     pub tier: String,
     /// Scope: the partition/table names this applies to.
-    #[serde(default)]
-    pub names_in: GoSharedSlice<String>,
+    pub names_in: Vec<String>,
     /// Scope: an upper bound.
-    pub less_than: Option<GoShared<String>>,
+    pub less_than: Option<String>,
     /// Scope: an explicit value set.
-    #[serde(default)]
-    pub values_in: GoSharedSlice<String>,
+    pub values_in: Vec<String>,
     /// The transition rules.
-    #[serde(default)]
-    pub transitions: GoSharedSlice<StorageClassTransitRule>,
+    pub transitions: Vec<StorageClassTransitRule>,
 }
-
-impl_go_json_merge_object!(StorageClassDef, destination, map, key, {
-    if go_json_field_matches(&key, "tier") {
-        map.next_value_seed(NullNoopSeed(&mut destination.tier))?;
-    } else if go_json_field_matches(&key, "names_in") {
-        map.next_value_seed(SharedStringSliceSeed(&mut destination.names_in))?;
-    } else if go_json_field_matches(&key, "less_than") {
-        map.next_value_seed(OptionSharedScalarSeed(&mut destination.less_than))?;
-    } else if go_json_field_matches(&key, "values_in") {
-        map.next_value_seed(SharedStringSliceSeed(&mut destination.values_in))?;
-    } else if go_json_field_matches(&key, "transitions") {
-        map.next_value_seed(SharedObjectSliceSeed::new(
-            &mut destination.transitions,
-            32,
-            GoSliceElementLayout::PointerBearing,
-        ))?;
-    } else {
-        ignore_unknown(&mut map)?;
-    }
-});
-
-impl_go_json_deserialize!(StorageClassDef);
 
 impl StorageClassDef {
     /// Go `HasNoScopeDef`: whether no scope (names/less-than/values) is set.
@@ -128,27 +101,8 @@ impl StorageClassDef {
     }
 }
 
-/// Go `StorageClassSettings`: a set of storage-class definitions.
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(default)]
-pub struct StorageClassSettings {
-    /// The definitions.
-    #[serde(default)]
-    pub defs: GoSharedPointerSlice<StorageClassDef>,
-}
-
-impl_go_json_merge_object!(StorageClassSettings, destination, map, key, {
-    if go_json_field_matches(&key, "defs") {
-        map.next_value_seed(SharedPointerSliceSeed(&mut destination.defs))?;
-    } else {
-        ignore_unknown(&mut map)?;
-    }
-});
-
-impl_go_json_deserialize!(StorageClassSettings);
-
 /// Go `StorageClassTransitRule`: when a tier transition happens.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(default)]
 pub struct StorageClassTransitRule {
     /// The tier to transition to.
@@ -322,136 +276,17 @@ mod tests {
 
     #[test]
     fn has_no_scope_def() {
-        let mut d = StorageClassDef::default();
-        assert!(d.has_no_scope_def());
-        d.names_in = vec!["p0".to_owned()].into();
-        assert!(!d.has_no_scope_def());
-
-        let d = StorageClassDef {
-            less_than: Some(GoShared::new("100".to_owned())),
-            ..Default::default()
-        };
-        assert!(!d.has_no_scope_def());
-
-        let zero = serde_json::to_value(StorageClassDef::default()).unwrap();
-        assert_eq!(zero["names_in"], serde_json::Value::Null);
-        assert_eq!(zero["values_in"], serde_json::Value::Null);
-        assert_eq!(zero["transitions"], serde_json::Value::Null);
-        let allocated_json = serde_json::json!({
-            "names_in": [],
-            "values_in": [],
-            "transitions": []
-        });
-        let allocated: StorageClassDef = serde_json::from_str(&allocated_json.to_string()).unwrap();
-        assert!(allocated.names_in.is_allocated());
-        assert!(allocated.names_in.is_empty());
-        assert!(allocated.values_in.is_allocated());
-        assert!(allocated.values_in.is_empty());
-        assert!(allocated.transitions.is_allocated());
-        assert!(allocated.transitions.is_empty());
-
-        let settings = serde_json::to_value(StorageClassSettings::default()).unwrap();
-        assert_eq!(settings["defs"], serde_json::Value::Null);
-        let settings_json = serde_json::json!({"defs": []});
-        let settings: StorageClassSettings =
-            serde_json::from_str(&settings_json.to_string()).unwrap();
-        assert!(settings.defs.is_allocated());
-        assert!(settings.defs.is_empty());
-
-        // Go fills omitted scalar fields with their zero values and preserves
-        // nil entries in []*StorageClassDef.
-        let settings_json = serde_json::json!({"defs": [null, {}]});
-        let settings: StorageClassSettings =
-            serde_json::from_str(&settings_json.to_string()).unwrap();
-        assert!(settings.defs.get(0).is_none());
-        assert_eq!(settings.defs.get(1).unwrap().read().tier, "");
-
-        let transition_json = serde_json::json!({});
-        let transition: StorageClassTransitRule =
-            serde_json::from_str(&transition_json.to_string()).unwrap();
-        assert_eq!(transition.tier, "");
-        assert_eq!(transition.after_days, 0);
-    }
-
-    #[test]
-    fn storage_class_objects_continue_after_recoverable_field_errors() {
-        use crate::serde_helpers::GoJsonMerge;
-
-        let mut definition = StorageClassDef {
-            tier: "before".to_owned(),
-            ..Default::default()
-        };
-        let mut decoder = serde_json::Deserializer::from_str(
-            r#"{"tier":1,"names_in":[null,"ok"],"less_than":"later","TIER":"final"}"#,
-        );
-        assert!(definition.go_json_merge(&mut decoder).is_err());
-        assert_eq!(definition.tier, "final");
-        assert_eq!(
-            definition.names_in.snapshot(),
-            vec![String::new(), "ok".to_owned()]
-        );
-        assert_eq!(
-            definition
-                .less_than
-                .as_ref()
-                .map(|value| value.read().clone()),
-            Some("later".to_owned())
-        );
-
-        let definition: StorageClassDef = serde_json::from_str(
-            r#"{"transitions":[null,{"TIER":"IA","after_days":null,"after_seconds":2}]}"#,
-        )
-        .unwrap();
-        let transitions = definition.transitions.snapshot();
-        assert_eq!(transitions.len(), 2);
-        assert_eq!(transitions[0].tier, "");
-        assert_eq!(transitions[0].after_days, 0);
-        assert_eq!(transitions[1].tier, "IA");
-        assert_eq!(transitions[1].after_days, 0);
-        assert_eq!(transitions[1].after_seconds, 2);
-
-        let settings: StorageClassSettings =
-            serde_json::from_str(r#"{"defs":[{"tier":"first"}],"DEFS":[null,{"tier":"last"}]}"#)
-                .unwrap();
-        assert!(settings.defs.get(0).is_none());
-        assert_eq!(settings.defs.get(1).unwrap().read().tier, "last");
-    }
-
-    #[test]
-    fn storage_class_struct_copies_preserve_source_aliases() {
-        let less_than = GoShared::new("100".to_owned());
-        let names = GoSharedSlice::from_vec(vec!["p0".to_owned()]);
-        let transitions = GoSharedSlice::from_vec(vec![StorageClassTransitRule {
-            tier: "IA".to_owned(),
-            ..Default::default()
-        }]);
-        let definition = StorageClassDef {
-            names_in: names.clone(),
-            less_than: Some(less_than.clone()),
-            transitions: transitions.clone(),
-            ..Default::default()
-        };
-        let copied = definition.clone();
-        assert!(copied.names_in.backing_ptr_eq(&names));
-        assert!(copied.less_than.as_ref().unwrap().ptr_eq(&less_than));
-        assert!(copied.transitions.backing_ptr_eq(&transitions));
-        copied.names_in.set(0, "changed".to_owned());
-        copied
-            .less_than
-            .as_ref()
-            .unwrap()
-            .write()
-            .replace_range(.., "200");
-        assert_eq!(names.get(0), "changed");
-        assert_eq!(&*less_than.read(), "200");
-
-        let pointee = GoShared::new(definition);
-        let settings = StorageClassSettings {
-            defs: GoSharedPointerSlice::from_handles(vec![None, Some(pointee.clone())]),
-        };
-        let copied = settings.clone();
-        assert!(copied.defs.backing_ptr_eq(&settings.defs));
-        assert!(copied.defs.get(1).unwrap().ptr_eq(&pointee));
+        assert!(StorageClassDef::default().has_no_scope_def());
+        for def in [
+            StorageClassDef { names_in: vec!["p0".to_owned()], ..Default::default() },
+            StorageClassDef { less_than: Some("100".to_owned()), ..Default::default() },
+            StorageClassDef { values_in: vec!["1".to_owned()], ..Default::default() },
+        ] {
+            assert!(!def.has_no_scope_def());
+        }
+        // Go fills omitted scalar fields with their zero values.
+        let transition: StorageClassTransitRule = serde_json::from_str("{}").unwrap();
+        assert_eq!(transition, StorageClassTransitRule::default());
     }
 
     #[test]

@@ -330,6 +330,8 @@ fn test_global_sort_basic() {
     // Go: "streaming should be enabled with global sort".
     let streaming = streaming.lock().unwrap();
     assert!(!streaming.is_empty() && streaming.iter().all(|enabled| *enabled), "{streaming:?}");
+    // Go clears only its process: each of its test packages has its own cluster.
+    tk.must_exec("set @@global.tidb_cloud_storage_uri = '';");
 }
 
 /// Go `TestGlobalSortMultiSchemaChange`.
@@ -536,6 +538,8 @@ fn test_global_sort_duplicate_err_msg() {
         tk.must_exec("drop table if exists t");
     }
     tk.must_exec("set @@session.tidb_scatter_region = ''");
+    // Go clears only its process: each of its test packages has its own cluster.
+    tk.must_exec("set @@global.tidb_cloud_storage_uri = '';");
 }
 
 /// Go `TestGlobalSortAddIndexRecoverFromRetryableError`: when meeting a

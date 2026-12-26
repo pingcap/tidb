@@ -8,4 +8,5 @@ unrecorded	tidb_memory_arbitrator_root_pool	with the global memory arbitrator (g
 unrecorded	tidb_memory_arbitrator_task_exec	with the global memory arbitrator (go-shape-refactors-execplan.md P1b)
 unrecorded	tidb_memory_arbitrator_waiting_task	with the global memory arbitrator (go-shape-refactors-execplan.md P1b)
 unrecorded	tidb_memory_arbitrator_work_mode	with the global memory arbitrator (go-shape-refactors-execplan.md P1b)
+unrecorded	tidb_server_critical_error_total	Go raises terror.ErrCritical nowhere, so its one record site (handleDispatchError) never runs
 undefined	tidb_tikvclient_pessimistic_lock_keys_duration	recorded by the client: client_go_metrics::observe_pessimistic_lock_keys_duration

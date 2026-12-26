@@ -566,6 +566,7 @@ impl Session {
                 pessimistic_lock_resource_group_tagger,
                 commit_details,
                 request_source_type,
+                txn_priority,
                 // The session sets its transaction's group per statement
                 // itself (`SessionTransaction::set_resource_group_name`).
                 resource_group_name,
@@ -587,6 +588,7 @@ impl Session {
                 (true, _) => *request_source_type = Some(source_type.clone()),
                 (false, _) => *request_source_type = None,
             }
+            *txn_priority = None;
             *resource_group_name = None;
             *context_shared_lock_upgrade = allow_shared_lock_upgrade;
         });

@@ -131,10 +131,8 @@ fn buffer_error(error: Box<dyn std::error::Error + Send + Sync>) -> StorageError
 
 impl NativeMemBuffer {
     fn is_untouched(&self) -> bool {
-        self.bound.is_none()
-            && self.pending_hook.is_none()
-            && self.local.get().is_none()
-            && self.pending_stages.load(Ordering::Relaxed) == 0
+        self.pending_hook.is_none()
+            && self.pending().is_some_and(|stages| stages.load(Ordering::Relaxed) == 0)
     }
 
     fn local(&self) -> &tikv_client::transaction::unionstore::MemDb {
@@ -966,10 +964,18 @@ impl MutationBuffer {
     /// its own (`NewMemDB` in `NewTiKVTxn`); it never `Reset`s one, so the
     /// footprint hook does not fire at the end. The bound MemDB stays with its
     /// native owner (only this boundary may detach it, as the cleanup also
-    /// runs after that owner is consumed), and the local one is replaced.
+    /// runs after that owner is consumed), and the local one is replaced. A
+    /// buffer without a MemDB only ends its stages, and keeps the footprint
+    /// hook of the transaction to come.
     pub fn reset(&self) {
-        let untouched = self.state().memdb.is_untouched();
-        if !untouched {
+        let pending = match self.read_state().memdb.pending() {
+            Some(stages) => {
+                stages.store(0, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        };
+        if !pending {
             self.store_state(BufferState::default());
         }
         self.idx_name_cache.clear();
@@ -2852,6 +2858,17 @@ mod tests {
         buffer.reset();
         assert!(Arc::ptr_eq(&before, &buffer.owned_state()));
         assert!(buffer.state().memdb.is_untouched());
+
+        // The hook of a transaction that wrote nothing serves the next one,
+        // also when the statement's stage is still open.
+        buffer.set_memory_footprint_change_hook(Arc::new(|_| {}));
+        let before = buffer.owned_state();
+        let checkpoint = buffer.checkpoint();
+        buffer.reset();
+        assert_eq!(buffer.state().memdb.stage_count(), 0);
+        buffer.release(checkpoint);
+        assert!(Arc::ptr_eq(&before, &buffer.owned_state()));
+        assert!(buffer.memory_hook_is_set());
 
         buffer
             .set(Key::from_bytes(b"k1".to_vec()), b"v1".to_vec())

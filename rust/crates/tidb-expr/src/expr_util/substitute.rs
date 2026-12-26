@@ -26,7 +26,7 @@
 use super::builder::{is_cast_name, tiny_int_type, FunctionBuildError, FunctionBuilder};
 use super::extract::set_expr_column_in_operand;
 use super::traits::check_collation_strictness;
-use crate::collation_derive::{check_and_derive_collation_from_exprs, coercibility_of};
+use crate::collation_derive::{check_and_derive_collation_from_exprs, coercibility_of, collation_info_mut, ret_type_mut};
 use crate::constant::Constant;
 use tidb_exprctx::context::{Columns, EvalError};
 use crate::expression::Expression;
@@ -371,10 +371,8 @@ fn substitute_cast_or_grouping(
     // Go: `e.SetCoercibility(v.Coercibility())` and
     // `e.GetType(ctx).SetFlag(flag)`.
     let coercibility = coercibility_of(expr);
-    if let Some(collation) = collation_info_of_mut(&mut rebuilt) {
-        collation.set_coercibility(coercibility);
-    }
-    if let (Some(flags), Some(ret_type)) = (original_flags, static_type_mut(&mut rebuilt)) {
+    collation_info_mut(&mut rebuilt).set_coercibility(coercibility);
+    if let (Some(flags), Some(ret_type)) = (original_flags, ret_type_mut(&mut rebuilt)) {
         ret_type.set_flag(flags);
     }
     SubstituteOutcome {
@@ -844,31 +842,6 @@ pub(super) fn eval_once(
     expr.eval(ctx, chunk.get_row(0))
 }
 
-/// The `collationInfo` of whichever node kind `expr` is, for the
-/// `SetCoercibility` calls Go makes on a rebuilt node.
-fn collation_info_of_mut(
-    expr: &mut Expression,
-) -> Option<&mut crate::expr_collation::CollationInfo> {
-    match expr {
-        Expression::Column(c) => Some(&mut c.collation),
-        Expression::Constant(c) => Some(&mut c.collation),
-        Expression::CorrelatedColumn(c) => Some(&mut c.column.collation),
-        Expression::ScalarFunction(c) => Some(&mut c.collation),
-        Expression::ScalarSubQuery(c) => Some(&mut c.constant.collation),
-    }
-}
-
-/// The mutable result type of any node kind, for the `SetFlag` calls Go makes.
-fn static_type_mut(expr: &mut Expression) -> Option<&mut FieldType> {
-    match expr {
-        Expression::Column(c) => c.ret_type.as_deref_mut(),
-        Expression::Constant(c) => c.ret_type.as_deref_mut(),
-        Expression::CorrelatedColumn(c) => c.column.ret_type.as_deref_mut(),
-        Expression::ScalarFunction(c) => c.ret_type.as_deref_mut(),
-        Expression::ScalarSubQuery(c) => c.constant.ret_type.as_deref_mut(),
-    }
-}
-
 #[cfg(test)]
 mod native_cast_tests {
     use super::*;
@@ -908,8 +881,7 @@ mod native_cast_tests {
                     false,
                 )
                 .unwrap();
-                collation_info_of_mut(&mut original)
-                    .unwrap()
+                collation_info_mut(&mut original)
                     .set_coercibility(Coercibility::EXPLICIT);
                 let mut flags = original.static_type().unwrap().flags();
                 // A literal's type is NOT NULL unless it is NULL; Go master
@@ -970,7 +942,7 @@ mod native_cast_tests {
             false,
         )
         .unwrap();
-        let info = collation_info_of_mut(&mut original).unwrap();
+        let info = collation_info_mut(&mut original);
         info.set_explicit_charset(true);
         info.set_coercibility(Coercibility::EXPLICIT);
         let replacement =

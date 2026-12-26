@@ -120,6 +120,8 @@ impl tidb_kv::NewTxnStorage for CounterTxnStorage<'_> {
     fn begin(&mut self) -> Result<CounterTxn, MysqlError> {
         let _untraced = tidb_tracing::with_thread_span(None);
         let mut transaction = self.opener.begin().map_err(|error| MysqlError::of_cause(&*error))?;
+        // Go `meta.NewMutator(txn)`.
+        transaction.set_write_level(tidb_kv::TxnWriteLevel::META_MUTATOR);
         if let Some(stats) = self.stats {
             transaction.set_snapshot_runtime_stats(stats.snapshot_handle());
         }

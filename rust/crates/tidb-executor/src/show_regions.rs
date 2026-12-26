@@ -153,7 +153,7 @@ impl KeyDecoder {
             return format!(
                 "t_{id}_i_{}_{}",
                 self.index_id,
-                hex(&key[self.index_prefix.len()..])
+                tidb_goruntime::go_hex::encode_to_string(&key[self.index_prefix.len()..])
             );
         }
         if !self.record_prefix.is_empty() && key.starts_with(&self.record_prefix) {
@@ -170,34 +170,26 @@ impl KeyDecoder {
                     };
                 }
             }
-            return format!("t_{id}_r_{}", hex(rest));
+            return format!("t_{id}_r_{}", tidb_goruntime::go_hex::encode_to_string(rest));
         }
         if !self.table_prefix.is_empty() && key.starts_with(&self.table_prefix) {
             let rest = &key[self.table_prefix.len()..];
             let Some(rest) = rest.strip_prefix(b"_i") else {
-                return format!("t_{id}_{}", hex(rest));
+                return format!("t_{id}_{}", tidb_goruntime::go_hex::encode_to_string(rest));
             };
             if let Ok((tail, index_id)) = decode_int(rest) {
-                return format!("t_{id}_i_{index_id}_{}", hex(tail));
+                return format!("t_{id}_i_{index_id}_{}", tidb_goruntime::go_hex::encode_to_string(tail));
             }
-            return format!("t_{id}_i__{}", hex(rest));
+            return format!("t_{id}_i__{}", tidb_goruntime::go_hex::encode_to_string(rest));
         }
         if let Some(rest) = key.strip_prefix(b"t") {
             if let Ok((tail, table_id)) = decode_int(rest) {
-                return format!("t_{table_id}_{}", hex(tail));
+                return format!("t_{table_id}_{}", tidb_goruntime::go_hex::encode_to_string(tail));
             }
-            return format!("t_{}", hex(rest));
+            return format!("t_{}", tidb_goruntime::go_hex::encode_to_string(rest));
         }
-        hex(key)
+        tidb_goruntime::go_hex::encode_to_string(key)
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    bytes.iter().fold(String::new(), |mut out, byte| {
-        let _ = write!(out, "{byte:02x}");
-        out
-    })
 }
 
 /// Go `getRegionMeta`: the regions not seen yet, with their keys decoded.

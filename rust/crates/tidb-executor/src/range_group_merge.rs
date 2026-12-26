@@ -154,9 +154,7 @@ where
     fn push(&mut self, element: HeapRow) -> Result<(), ExecError> {
         let by_items = &self.by_items;
         let mut error = None;
-        self.heap.push(element);
-        let last = self.heap.len() - 1;
-        go_heap::up(&mut self.heap, last, &mut |left, right| {
+        go_heap::push(&mut self.heap, element, &mut |left, right| {
             ordering_is_less(less_row(by_items, &left.key, &right.key), &mut error)
         });
         error.map_or(Ok(()), Err)

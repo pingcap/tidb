@@ -12,10 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `boundary:` Go's `encoding/json` `checkValid` (`scanner.go`), the pass
-//! `json.Unmarshal` runs before decoding. TiDB forwards its `SyntaxError`
-//! text to users (for example `ErrEngineAttributeInvalidFormat`), so the
-//! messages here are Go's own, byte for byte.
+//! Go's `encoding/json` syntax scanner (`scanner.go`): `json.Valid`, and
+//! `checkValid`, the pass `json.Unmarshal` runs before decoding. TiDB forwards
+//! its `SyntaxError` text to users (for example
+//! `ErrEngineAttributeInvalidFormat`), so the messages are Go's, byte for byte.
+//!
+//! The scanner checks syntax only: string contents are any bytes from 0x20 up
+//! (no UTF-8 or surrogate validation), and nesting is capped at Go's
+//! `maxNestingDepth`.
+
+use std::fmt;
 
 const MAX_NESTING_DEPTH: usize = 10_000;
 
@@ -88,15 +94,48 @@ fn quote_char(c: u8) -> String {
     }
 }
 
+/// Go `json.SyntaxError`, whose text is written only when it is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyntaxError {
+    /// The text ends inside a value.
+    UnexpectedEnd,
+    /// More than `maxNestingDepth` open objects and arrays.
+    ExceededMaxDepth,
+    /// A character the grammar has no place for.
+    InvalidCharacter {
+        /// The character.
+        c: u8,
+        /// Where the scanner met it.
+        context: &'static str,
+        /// The character a literal such as `true` continues with.
+        expecting: Option<u8>,
+    },
+}
+
+impl fmt::Display for SyntaxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::UnexpectedEnd => f.write_str("unexpected end of JSON input"),
+            Self::ExceededMaxDepth => f.write_str("exceeded max depth"),
+            Self::InvalidCharacter { c, context, expecting } => {
+                write!(f, "invalid character {} {context}", quote_char(c))?;
+                expecting.map_or(Ok(()), |next| write!(f, " (expecting {})", quote_char(next)))
+            }
+        }
+    }
+}
+
+impl std::error::Error for SyntaxError {}
+
 impl Scanner {
-    fn error(c: u8, context: &str) -> String {
-        format!("invalid character {} {context}", quote_char(c))
+    const fn error(c: u8, context: &'static str) -> SyntaxError {
+        SyntaxError::InvalidCharacter { c, context, expecting: None }
     }
 
-    fn push(&mut self, parse: Parse) -> Result<(), String> {
+    fn push(&mut self, parse: Parse) -> Result<(), SyntaxError> {
         self.stack.push(parse);
         if self.stack.len() > MAX_NESTING_DEPTH {
-            return Err("exceeded max depth".to_owned());
+            return Err(SyntaxError::ExceededMaxDepth);
         }
         Ok(())
     }
@@ -110,7 +149,7 @@ impl Scanner {
         };
     }
 
-    fn begin_value(&mut self, c: u8) -> Result<(), String> {
+    fn begin_value(&mut self, c: u8) -> Result<(), SyntaxError> {
         if is_space(c) {
             return Ok(());
         }
@@ -135,7 +174,7 @@ impl Scanner {
         Ok(())
     }
 
-    fn end_value(&mut self, c: u8) -> Result<(), String> {
+    fn end_value(&mut self, c: u8) -> Result<(), SyntaxError> {
         let Some(&parse) = self.stack.last() else {
             self.state = State::EndTop;
             return self.step(c);
@@ -163,7 +202,7 @@ impl Scanner {
         Ok(())
     }
 
-    fn step(&mut self, c: u8) -> Result<(), String> {
+    fn step(&mut self, c: u8) -> Result<(), SyntaxError> {
         match self.state {
             State::BeginValue => self.begin_value(c),
             State::BeginValueOrEmpty => {
@@ -296,10 +335,7 @@ impl Scanner {
             }
             State::Literal(rest, at, context) => {
                 if c != rest[at] {
-                    return Err(Self::error(
-                        c,
-                        &format!("{context} (expecting {})", quote_char(rest[at])),
-                    ));
+                    return Err(SyntaxError::InvalidCharacter { c, context, expecting: Some(rest[at]) });
                 }
                 self.state = if at + 1 == rest.len() {
                     State::EndValue
@@ -311,9 +347,6 @@ impl Scanner {
         }
     }
 }
-
-/// The `SyntaxError` message of a text that ends inside a value.
-pub const UNEXPECTED_END: &str = "unexpected end of JSON input";
 
 /// What Go's `UnmarshalTypeError.Value` calls the top-level value of a valid
 /// JSON `text` that is not an object: `None` for an object and for `null`,
@@ -330,8 +363,11 @@ pub fn non_object_kind(text: &str) -> Option<&'static str> {
 }
 
 /// Go `checkValid`: `Ok` for one well-formed JSON value, otherwise the
-/// `SyntaxError` message `json.Unmarshal` would return.
-pub fn check_valid(data: &[u8]) -> Result<(), String> {
+/// `SyntaxError` `json.Unmarshal` returns.
+///
+/// # Errors
+/// The first place the text leaves JSON's grammar.
+pub fn check_valid(data: &[u8]) -> Result<(), SyntaxError> {
     let mut scanner = Scanner {
         state: State::BeginValue,
         stack: Vec::new(),
@@ -348,12 +384,19 @@ pub fn check_valid(data: &[u8]) -> Result<(), String> {
     if scanner.state == State::EndTop {
         return Ok(());
     }
-    Err(UNEXPECTED_END.to_owned())
+    Err(SyntaxError::UnexpectedEnd)
+}
+
+/// Go `json.Valid`: whether `data` is exactly one JSON value, surrounding
+/// whitespace aside.
+#[must_use]
+pub fn valid(data: &[u8]) -> bool {
+    check_valid(data).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::check_valid;
+    use super::{check_valid, valid};
 
     #[test]
     fn messages_match_go() {
@@ -401,10 +444,66 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                check_valid(input.as_bytes()).err().unwrap_or_default(),
+                check_valid(input.as_bytes()).err().map(|error| error.to_string()).unwrap_or_default(),
                 expected,
                 "{input}"
             );
         }
+    }
+
+    /// Every case was answered by Go's own `json.Valid` (go1.27), including
+    /// the depth cap and the string-content rules TiDB's `JSON_VALID`
+    /// inherits.
+    #[test]
+    fn matches_go_json_valid() {
+        for text in [
+            "1",
+            "-0",
+            "0.5e+10",
+            "1E-2",
+            "\"x\"",
+            "true",
+            "false",
+            "null",
+            " [ ] ",
+            "{}",
+            "{\"a\": [1, {\"b\": null}]}",
+            "\"\\u00e9\\n\"",
+            "\"\\ud800\"",
+            "[[]]",
+        ] {
+            assert!(valid(text.as_bytes()), "{text}");
+        }
+        for text in [
+            "",
+            " ",
+            "01",
+            "1.",
+            ".5",
+            "-",
+            "1e",
+            "+1",
+            "tru",
+            "nul",
+            "[1,]",
+            "{\"a\":1,}",
+            "{1:2}",
+            "[1 2]",
+            "\"a",
+            "\"\\x\"",
+            "\"\\u12\"",
+            "1 2",
+            "{\"a\"}",
+            "[}",
+        ] {
+            assert!(!valid(text.as_bytes()), "{text}");
+        }
+        // Raw bytes from 0x20 up, valid UTF-8 or not, may sit in a string.
+        assert!(valid(b"\"\xff\xfe\""));
+        assert!(!valid(b"\"\x01\""));
+        let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(valid(deep(200).as_bytes()));
+        assert!(valid(deep(10000).as_bytes()));
+        assert!(!valid(deep(10001).as_bytes()));
     }
 }

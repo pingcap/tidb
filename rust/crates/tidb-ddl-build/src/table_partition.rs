@@ -1183,11 +1183,7 @@ pub fn hex_if_non_print(value: &str) -> String {
     let unwrapped = unwrap_from_single_quotes(value);
     // Go `hex.EncodeToString` emits LOWERCASE digits, so the literal reads
     // `0x7f` and not `0x7F`. Captured against a recorded TiDB catalog read.
-    let mut hex = String::from("0x");
-    for byte in unwrapped.as_bytes() {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    hex
+    format!("0x{}", tidb_goruntime::go_hex::encode_to_string(unwrapped.as_bytes()))
 }
 
 /// Go's ` COMMENT '<c>'` tail on a partition definition
@@ -1941,12 +1937,7 @@ fn stored_value_text(datum: &Datum, field_type: Option<&FieldType>) -> Result<St
             match (binary, bytes) {
                 // Go emits the hex only for a NON-EMPTY binary value.
                 (true, Some(bytes)) if !bytes.is_empty() => {
-                    let mut hex = String::with_capacity(bytes.len() * 2 + 10);
-                    hex.push_str("_binary 0x");
-                    for byte in bytes {
-                        hex.push_str(&format!("{byte:02x}"));
-                    }
-                    Ok(hex)
+                    Ok(format!("_binary 0x{}", tidb_goruntime::go_hex::encode_to_string(bytes)))
                 }
                 _ => rendered(),
             }

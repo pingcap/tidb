@@ -211,6 +211,8 @@ pub trait SessionContext: tidb_syssession::SessionContext + std::any::Any {
     /// # Errors
     /// The variable rejects the value.
     fn set_system_var(&self, name: &str, value: &str) -> Result<()>;
+    /// Go `GetSessionVars().SQLKiller`, reachable while a statement runs.
+    fn sql_killer(&self) -> Arc<tidb_sqlkiller::SqlKiller>;
     /// Go `GetStore().GetKeyspace()`: the keyspace of the session's store.
     fn store_keyspace(&self) -> String;
     /// Go `GetStore()`, through its metadata transaction interface.

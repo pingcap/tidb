@@ -40,7 +40,7 @@ use tidb_vardef::defaults::{
     DEF_TIDB_REDACT_LOG, DEF_TIMESTAMP,
 };
 use tidb_vardef::tidb_vars::{
-    DIV_PRECISION_INCREMENT, ON, TIDB_ENABLE_NOOP_FUNCS, TIDB_REDACT_LOG, TIDB_SYSDATE_IS_NOW, WARN,
+    DIV_PRECISION_INCREMENT, TIDB_ENABLE_NOOP_FUNCS, TIDB_REDACT_LOG, TIDB_SYSDATE_IS_NOW,
 };
 
 use tidb_exprctx::{
@@ -80,23 +80,7 @@ pub const WINDOWING_USE_HIGH_PRECISION: &str = "windowing_use_high_precision";
 /// boundary: Go `vardef.GroupConcatMaxLen`, from the unported `vardef/sysvar.go`.
 pub const GROUP_CONCAT_MAX_LEN: &str = "group_concat_max_len";
 
-/// boundary: Go `variable.OffInt`.
-pub const OFF_INT: i64 = 0;
-/// boundary: Go `variable.OnInt`.
-pub const ON_INT: i64 = 1;
-/// boundary: Go `variable.WarnInt`.
-pub const WARN_INT: i64 = 2;
-
-/// boundary: Go `variable.TiDBOptOnOffWarn`. `tidb-session` ports it as
-/// `varsutil::tidb_opt_on_off_warn`, but that crate sits above this one.
-#[must_use]
-pub fn tidb_opt_on_off_warn(opt: &str) -> i64 {
-    match opt {
-        _ if opt == WARN => WARN_INT,
-        _ if opt == ON => ON_INT,
-        _ => OFF_INT,
-    }
-}
+pub use tidb_vardef::option_values::{tidb_opt_on_off_warn, OFF_INT, ON_INT, WARN_INT};
 
 /// The error carried by the fallible paths of this package: a current-time
 /// function's failure and `LoadSystemVars`'s parse failures.
@@ -738,7 +722,7 @@ impl SessionVarsSnapshot for SessionVars {
     }
 
     fn sysdate_is_now(&self) -> bool {
-        tidb_opt_on(&session_value(self, TIDB_SYSDATE_IS_NOW))
+        tidb_vardef::option_values::tidb_opt_on(&session_value(self, TIDB_SYSDATE_IS_NOW))
     }
 
     fn noop_funcs_mode(&self) -> i64 {
@@ -746,17 +730,12 @@ impl SessionVarsSnapshot for SessionVars {
     }
 
     fn windowing_use_high_precision(&self) -> bool {
-        tidb_opt_on(&session_value(self, WINDOWING_USE_HIGH_PRECISION))
+        tidb_vardef::option_values::tidb_opt_on(&session_value(self, WINDOWING_USE_HIGH_PRECISION))
     }
 
     fn group_concat_max_len(&self) -> u64 {
         session_value(self, GROUP_CONCAT_MAX_LEN).parse().unwrap_or(DEF_GROUP_CONCAT_MAX_LEN)
     }
-}
-
-/// Go `TiDBOptOn`.
-fn tidb_opt_on(value: &str) -> bool {
-    value.eq_ignore_ascii_case("ON") || value == "1"
 }
 
 /// Go `newSessionVarsWithSystemVariables`: `variable.NewSessionVars(nil)`

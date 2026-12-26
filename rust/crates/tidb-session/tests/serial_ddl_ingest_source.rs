@@ -1096,6 +1096,47 @@ fn test_add_index_set_internal_sessions() {
     }
 }
 
+/// Go `tableScanWorker.getChunk`: a running scan takes a new batch size at
+/// its next chunk, not at its next task.
+#[test]
+fn a_running_table_scan_takes_a_new_batch_size() {
+    // The mock ingest backend does not run on the NextGen kernel.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let _serial = serial();
+    let mut tk = TestKit::new();
+    let _backend = inject_mock_backend_ctx();
+    tk.must_exec("set global tidb_enable_dist_task = 0;");
+    tk.must_exec("set @@tidb_ddl_reorg_worker_cnt = 1;");
+    tk.must_exec("set @@tidb_ddl_reorg_batch_size = 32;");
+    tk.must_exec("create table t (a int primary key, b int);");
+    let rows = (0..100).map(|i| format!("({i}, {i})")).collect::<Vec<_>>().join(",");
+    tk.must_exec(&format!("insert into t values {rows};"));
+
+    let reorg_meta = Arc::new(tidb_goruntime::sync::Mutex::new(None));
+    let _scan = {
+        let reorg_meta = reorg_meta.clone();
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/scanRecordExec", move |arg| {
+            let meta = arg.downcast_ref::<tidb_model::GoShared<tidb_model::DDLReorgMeta>>().unwrap();
+            *reorg_meta.lock().unwrap() = Some(meta.clone());
+        })
+    };
+    let chunks = Arc::new(AtomicUsize::new(0));
+    let _chunk = {
+        let chunks = chunks.clone();
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeGetChunk", move |_| {
+            if chunks.fetch_add(1, Ordering::SeqCst) == 1 {
+                reorg_meta.lock().unwrap().as_ref().unwrap().read().set_batch_size(256);
+            }
+        })
+    };
+    tk.must_exec("alter table t add index idx(b);");
+    // 32 rows, then the other 68; it was 32, 32, 32 and 4.
+    assert_eq!(chunks.load(Ordering::SeqCst), 2);
+    tk.must_exec("admin check table t;");
+}
+
 /// Go `initJobReorgMetaFromVariables`: DXF without fast reorganization is
 /// refused (`ErrUnsupportedDistTask`), as realtikv
 /// `TestAddIndexInvalidDistTaskVariableSetting` checks on TiKV.

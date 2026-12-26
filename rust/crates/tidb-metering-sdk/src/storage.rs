@@ -220,20 +220,10 @@ fn run<T>(
     ctx: &Context,
     future: impl std::future::Future<Output = opendal::Result<T>>,
 ) -> Result<T, String> {
-    if let Some(error) = ctx.err() {
-        return Err(error.to_string());
-    }
-    RUNTIME.go_block_on(async {
-        tokio::pin!(future);
-        loop {
-            tokio::select! {
-                result = &mut future => return result.map_err(|error| format!("object storage: {}", error.kind())),
-                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
-                    if let Some(error) = ctx.err() {return Err(error.to_string());}
-                }
-            }
-        }
-    })
+    RUNTIME
+        .go_block_on(ctx.under(future))
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("object storage: {}", error.kind()))
 }
 impl ObjectStorageProvider for CloudProvider {
     /// Go `S3Provider.Upload`, `OSSProvider.Upload`, `AzureProvider.Upload`.

@@ -241,20 +241,15 @@ pub struct TiDbStoreReader {
     pub ddl_owner_server_id: Option<Arc<dyn Fn() -> Result<u64, String> + Send + Sync>>,
 }
 
-/// Go `kvRangeBuilderFromRangeAndPartition`'s `TableHandleRangesToKVRanges`
-/// for one physical table.
-fn table_handle_ranges_to_kv_ranges(
+/// Go `kvRangeBuilderFromRangeAndPartition`'s ranges of one physical table.
+fn physical_table_kv_ranges(
     time_zone: &tidb_datatype::SessionTimeZone,
     tid: i64,
     is_common_handle: bool,
     ranges: &[tidb_ranger::types::Range],
 ) -> Result<Vec<tidb_kv::KeyRange>, ExecError> {
-    let ranges = if is_common_handle {
-        tidb_distsql::common_handle_ranges_to_kv_ranges(Some(time_zone), tid, ranges)
-    } else {
-        tidb_distsql::table_ranges_to_kv_ranges(tid, ranges)
-    };
-    ranges.map_err(|error| ExecError::Internal(format!("{error:?}").into()))
+    tidb_distsql::table_handle_ranges_to_kv_ranges(Some(time_zone), tid, is_common_handle, ranges)
+        .map_err(|error| ExecError::Internal(format!("{error:?}").into()))
 }
 
 /// Go `TableReaderExecutor` over the `kv.TiKV` store, or over the
@@ -983,7 +978,7 @@ impl TableReaderExecutor {
         let partitions = self.partitions.as_deref().unwrap_or_default();
         let mut kv_reqs = Vec::with_capacity(partitions.len());
         for &pid in partitions {
-            let key_ranges = table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?;
+            let key_ranges = physical_table_kv_ranges(zone, pid, self.is_common_handle, ranges)?;
             let mut dag = dag.request.clone();
             update_executor_table_id(&mut dag, &[pid])?;
             kv_reqs.push(KvReq { dag: dag.into(), key_ranges, key_range_hints: Vec::new(), partition_id_and_ranges: Vec::new() });
@@ -1003,7 +998,7 @@ impl TableReaderExecutor {
         let pids = self.partitions.clone().unwrap_or_default();
         let mut partition_id_and_ranges = Vec::with_capacity(pids.len());
         for &pid in &pids {
-            let key_ranges = table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?;
+            let key_ranges = physical_table_kv_ranges(zone, pid, self.is_common_handle, ranges)?;
             partition_id_and_ranges.push(tidb_kv::PartitionIdAndRanges { id: pid, key_ranges });
         }
         let mut dag = dag.request.clone();
@@ -1022,7 +1017,7 @@ impl TableReaderExecutor {
         let zone = &statement.time_zone;
         let mut key_ranges = Vec::new();
         for &pid in self.partitions.as_deref().unwrap_or(std::slice::from_ref(&self.physical_table_id)) {
-            key_ranges.extend(table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?);
+            key_ranges.extend(physical_table_kv_ranges(zone, pid, self.is_common_handle, ranges)?);
         }
         Ok(KvReq { dag: TableReadDag::Prepared(&dag.encoded), key_ranges, key_range_hints: Vec::new(), partition_id_and_ranges: Vec::new() })
     }

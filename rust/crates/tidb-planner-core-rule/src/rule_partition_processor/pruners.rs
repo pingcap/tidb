@@ -736,33 +736,7 @@ fn scalar_interval(range: &Range) -> Option<ScalarInterval> {
 
 use std::cmp::Ordering;
 
-/// Go `types.CompareInt` (`pkg/types/compare.go`): compare two 64-bit
-/// integers that may independently be signed or unsigned.
-///
-/// The two mixed cases are the whole point. When only one side is unsigned,
-/// Go decides by whether the signed side is negative or the unsigned side
-/// exceeds `i64::MAX`; casting both to one type instead answers the opposite
-/// way for exactly the values that matter.
-fn compare_int(left: i64, left_unsigned: bool, right: i64, right_unsigned: bool) -> Ordering {
-    match (left_unsigned, right_unsigned) {
-        (true, true) => (left as u64).cmp(&(right as u64)),
-        (true, false) => {
-            if right < 0 || (left as u64) > i64::MAX as u64 {
-                Ordering::Greater
-            } else {
-                left.cmp(&right)
-            }
-        }
-        (false, true) => {
-            if left < 0 || (right as u64) > i64::MAX as u64 {
-                Ordering::Less
-            } else {
-                left.cmp(&right)
-            }
-        }
-        (false, false) => left.cmp(&right),
-    }
-}
+use tidb_datatype::int_ordering;
 
 fn scalar_in_interval(
     value: i64,
@@ -774,7 +748,7 @@ fn scalar_in_interval(
     // column's; each endpoint carries its own. Go compares the two with
     // `types.CompareInt` rather than casting both to one type.
     let lower_ok = low.0.is_none_or(|bound| {
-        let order = compare_int(value, unsigned, bound, low.2);
+        let order = int_ordering(value, unsigned, bound, low.2);
         if low.1 {
             order == Ordering::Greater
         } else {
@@ -782,7 +756,7 @@ fn scalar_in_interval(
         }
     });
     let upper_ok = high.0.is_none_or(|bound| {
-        let order = compare_int(value, unsigned, bound, high.2);
+        let order = int_ordering(value, unsigned, bound, high.2);
         if high.1 {
             order == Ordering::Less
         } else {
@@ -1208,6 +1182,11 @@ mod tests {
         ).unwrap()
     }
 
+    fn constant_condition(value: Datum) -> tidb_expr::expression::Expression {
+        let field_type = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Double);
+        tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(value, field_type))
+    }
+
     fn cond(name: &str, column: &tidb_expr::column::Column, value: i64) -> tidb_expr::expression::Expression {
         condition(name, column, Datum::Int(value), false)
     }
@@ -1491,6 +1470,16 @@ mod tests {
                 "a < 2 or a >= 15",
                 vec![logic("or", vec![cond("lt", &a, 2), cond("ge", &a, 15)])],
                 vec![0, 4, 5],
+            ),
+            (
+                "a < 2 or 0.0",
+                vec![logic("or", vec![cond("lt", &a, 2), constant_condition(Datum::Real(0.0))])],
+                vec![0],
+            ),
+            (
+                "a < 2 or null",
+                vec![logic("or", vec![cond("lt", &a, 2), constant_condition(Datum::Null)])],
+                vec![0, 1, 2, 3, 4, 5],
             ),
             ("a is null", vec![is_null(&a)], vec![0]),
             (
@@ -1989,27 +1978,27 @@ use tidb_charset::Collation;
     #[test]
     fn compare_int_matches_gos_four_signedness_cases() {
         // (false, false): plain signed.
-        assert_eq!(compare_int(-5, false, 3, false), Ordering::Less);
-        assert_eq!(compare_int(3, false, 3, false), Ordering::Equal);
+        assert_eq!(int_ordering(-5, false, 3, false), Ordering::Less);
+        assert_eq!(int_ordering(3, false, 3, false), Ordering::Equal);
 
         // (true, true): both read as unsigned, so the bit pattern of -1 is
         // the largest value there is.
-        assert_eq!(compare_int(-1, true, 3, true), Ordering::Greater);
+        assert_eq!(int_ordering(-1, true, 3, true), Ordering::Greater);
 
         // (false, true): a NEGATIVE signed side is always smaller...
-        assert_eq!(compare_int(-5, false, 3, true), Ordering::Less);
+        assert_eq!(int_ordering(-5, false, 3, true), Ordering::Less);
         // ...and so is any signed value when the unsigned side is above
         // i64::MAX. This is the case that made pruning wrong: the bound 10
         // is BELOW the constant 18446744073709551615, whose bit pattern as
         // i64 is -1.
-        assert_eq!(compare_int(10, false, -1, true), Ordering::Less);
+        assert_eq!(int_ordering(10, false, -1, true), Ordering::Less);
         // Neither special condition holds, so it is an ordinary comparison.
-        assert_eq!(compare_int(10, false, 3, true), Ordering::Greater);
+        assert_eq!(int_ordering(10, false, 3, true), Ordering::Greater);
 
         // (true, false): the mirror image.
-        assert_eq!(compare_int(3, true, -5, false), Ordering::Greater);
-        assert_eq!(compare_int(-1, true, 10, false), Ordering::Greater);
-        assert_eq!(compare_int(3, true, 10, false), Ordering::Less);
+        assert_eq!(int_ordering(3, true, -5, false), Ordering::Greater);
+        assert_eq!(int_ordering(-1, true, 10, false), Ordering::Greater);
+        assert_eq!(int_ordering(3, true, 10, false), Ordering::Less);
     }
 
     /// The whole point of carrying the second flag: a partition bound and a
@@ -2021,7 +2010,7 @@ use tidb_charset::Collation;
         // the predicate `a < 18446744073709551615`, whose constant arrives as
         // an unsigned datum. Go keeps every partition, because the bound is
         // below the constant.
-        let bound_below_constant = compare_int(10, false, -1, true);
+        let bound_below_constant = int_ordering(10, false, -1, true);
         assert_eq!(bound_below_constant, Ordering::Less);
 
         // Reading the constant with the COLUMN's signedness instead -- what
@@ -2125,49 +2114,46 @@ fn go_sort_search(n: usize, mut predicate: impl FnMut(usize) -> bool) -> usize {
     low
 }
 
-/// Go `RangeColumnsPruner` for a table partitioned by ONE column. Go prunes
-/// that shape by its predicates rather than through the ranger
-/// (`PartitionRangeForCNFExpr`, `rule_partition_processor.go:1372`): the
-/// ranger does not yet handle a predicate whose collation differs from the
-/// column's, which `partitionRangeForExpr` must refuse to prune.
-struct SingleRangeColumnsPruner<'a, B: ?Sized> {
-    less_than: &'a [Vec<tidb_table::partition_routing::RangeColumnBound>],
-    bound_type: &'a tidb_datatype::FieldType,
-    column: &'a tidb_expr::column::Column,
-    builder: &'a B,
-    ctx: &'a dyn tidb_exprctx::Columns,
+/// Go `opposite`: the comparison with its operands exchanged.
+fn opposite(op: &str) -> &str {
+    match op {
+        "lt" => "gt",
+        "gt" => "lt",
+        "le" => "ge",
+        "ge" => "le",
+        same => same,
+    }
 }
 
-impl<B> SingleRangeColumnsPruner<'_, B>
-where
-    B: tidb_expr::expr_util::builder::FunctionBuilder + ?Sized,
-{
+/// Go `partitionRangePruner`, with the walk over a condition that both of its
+/// implementations share.
+trait PartitionRangePruner {
+    fn partitions(&self) -> usize;
+
+    fn part_col(&self) -> &tidb_expr::column::Column;
+
+    /// `column IN (constants)`.
+    fn range_for_in(&self, args: &[tidb_expr::expression::Expression]) -> PartitionRangeOr;
+
+    /// Go `partitionRangeForExpr`; `None` is Go's `ok == false`.
+    fn partition_range_for_expr(&self, expr: &tidb_expr::expression::Expression) -> Option<(usize, usize)>;
+
+    /// Go `fullRange`.
     fn full(&self) -> PartitionRangeOr {
-        PartitionRangeOr::full(self.less_than.len())
+        PartitionRangeOr::full(self.partitions())
     }
 
     fn is_part_col(&self, expr: &tidb_expr::expression::Expression) -> bool {
-        matches!(expr, tidb_expr::expression::Expression::Column(column) if column.id == self.column.id)
+        matches!(expr, tidb_expr::expression::Expression::Column(column) if column.id == self.part_col().id)
     }
 
     /// Go `PartitionRangeForCNFExpr`.
-    fn range_for_cnf(
-        &self,
-        exprs: &[tidb_expr::expression::Expression],
-        mut result: PartitionRangeOr,
-    ) -> PartitionRangeOr {
-        for expr in exprs {
-            result = self.range_for_expr(expr, result);
-        }
-        result
+    fn range_for_cnf(&self, exprs: &[tidb_expr::expression::Expression], result: PartitionRangeOr) -> PartitionRangeOr {
+        exprs.iter().fold(result, |result, expr| self.range_for_expr(expr, result))
     }
 
     /// Go `PartitionRangeForExpr`.
-    fn range_for_expr(
-        &self,
-        expr: &tidb_expr::expression::Expression,
-        result: PartitionRangeOr,
-    ) -> PartitionRangeOr {
+    fn range_for_expr(&self, expr: &tidb_expr::expression::Expression, result: PartitionRangeOr) -> PartitionRangeOr {
         if let tidb_expr::expression::Expression::ScalarFunction(op) = expr {
             match op.func_name.lowercase() {
                 "and" => return self.range_for_cnf(&op.args, result),
@@ -2185,6 +2171,32 @@ where
             Some((start, end)) => result.intersection_range(start, end),
             None => result,
         }
+    }
+}
+
+/// Go `RangeColumnsPruner` for a table partitioned by ONE column. Go prunes
+/// that shape by its predicates rather than through the ranger
+/// (`PartitionRangeForCNFExpr`, `rule_partition_processor.go:1372`): the
+/// ranger does not yet handle a predicate whose collation differs from the
+/// column's, which `partitionRangeForExpr` must refuse to prune.
+struct SingleRangeColumnsPruner<'a, B: ?Sized> {
+    less_than: &'a [Vec<tidb_table::partition_routing::RangeColumnBound>],
+    bound_type: &'a tidb_datatype::FieldType,
+    column: &'a tidb_expr::column::Column,
+    builder: &'a B,
+    ctx: &'a dyn tidb_exprctx::Columns,
+}
+
+impl<B> PartitionRangePruner for SingleRangeColumnsPruner<'_, B>
+where
+    B: tidb_expr::expr_util::builder::FunctionBuilder + ?Sized,
+{
+    fn partitions(&self) -> usize {
+        self.less_than.len()
+    }
+
+    fn part_col(&self) -> &tidb_expr::column::Column {
+        self.column
     }
 
     /// Go `partitionRangeColumnForInExpr`.
@@ -2238,14 +2250,7 @@ where
         let constant = match (left, right) {
             (tidb_expr::expression::Expression::Column(_), tidb_expr::expression::Expression::Constant(constant)) => constant,
             (tidb_expr::expression::Expression::Constant(constant), tidb_expr::expression::Expression::Column(_)) => {
-                // Go `opposite`.
-                op_name = match op_name {
-                    "lt" => "gt",
-                    "gt" => "lt",
-                    "le" => "ge",
-                    "ge" => "le",
-                    same => same,
-                };
+                op_name = opposite(op_name);
                 constant
             }
             _ => return Some((0, length)),
@@ -2278,7 +2283,9 @@ where
         }
         Some(self.prune_use_binary_search(op_name, constant))
     }
+}
 
+impl<B: ?Sized> SingleRangeColumnsPruner<'_, B> {
     /// Go `RangeColumnsPruner.pruneUseBinarySearch`.
     fn prune_use_binary_search(
         &self,
@@ -2372,50 +2379,13 @@ struct DataForPrune {
     unsigned: bool,
 }
 
-impl ScalarRangePruner<'_> {
-    fn full(&self) -> PartitionRangeOr {
-        PartitionRangeOr::full(self.less_than.len())
+impl PartitionRangePruner for ScalarRangePruner<'_> {
+    fn partitions(&self) -> usize {
+        self.less_than.len()
     }
 
-    fn is_part_col(&self, expr: &tidb_expr::expression::Expression) -> bool {
-        matches!(expr, tidb_expr::expression::Expression::Column(column) if column.id == self.column.id)
-    }
-
-    /// Go `PartitionRangeForCNFExpr`.
-    fn range_for_cnf(
-        &self,
-        exprs: &[tidb_expr::expression::Expression],
-        mut result: PartitionRangeOr,
-    ) -> PartitionRangeOr {
-        for expr in exprs {
-            result = self.range_for_expr(expr, result);
-        }
-        result
-    }
-
-    /// Go `PartitionRangeForExpr`.
-    fn range_for_expr(
-        &self,
-        expr: &tidb_expr::expression::Expression,
-        result: PartitionRangeOr,
-    ) -> PartitionRangeOr {
-        if let tidb_expr::expression::Expression::ScalarFunction(op) = expr {
-            match op.func_name.lowercase() {
-                "and" => return self.range_for_cnf(&op.args, result),
-                "or" if op.args.len() == 2 => {
-                    // Go `partitionRangeForOrExpr`.
-                    let left = self.range_for_expr(&op.args[0], self.full());
-                    let right = self.range_for_expr(&op.args[1], self.full());
-                    return result.intersection(left.union(right));
-                }
-                "in" => return result.intersection(self.range_for_in(&op.args)),
-                _ => {}
-            }
-        }
-        match self.partition_range_for_expr(expr) {
-            Some((start, end)) => result.intersection_range(start, end),
-            None => result,
-        }
+    fn part_col(&self) -> &tidb_expr::column::Column {
+        self.column
     }
 
     /// Go `partitionRangeForInExpr`.
@@ -2462,14 +2432,16 @@ impl ScalarRangePruner<'_> {
     ) -> Option<(usize, usize)> {
         if let tidb_expr::expression::Expression::Constant(constant) = expr {
             // A constant false expression.
-            if matches!(constant.value, Datum::Int(0) | Datum::UInt(0)) {
+            if constant.value.to_bool().is_ok_and(|converted| converted.value == 0 && converted.event.is_none()) {
                 return Some((0, 0));
             }
         }
         let data = self.extract_data_for_prune(expr)?;
         Some(self.prune_use_binary_search(&data))
     }
+}
 
+impl ScalarRangePruner<'_> {
     /// Go `RangePruner.extractDataForPrune`: the expression has to be
     /// `f(x) op const`.
     fn extract_data_for_prune(
@@ -2506,14 +2478,7 @@ impl ScalarRangePruner<'_> {
             matches!(right, Expression::Constant(_)).then_some(right)
         } else if self.is_part_col(right) {
             matches!(left, Expression::Constant(_)).then(|| {
-                // Go `opposite`.
-                op_name = match op_name {
-                    "lt" => "gt",
-                    "gt" => "lt",
-                    "le" => "ge",
-                    "ge" => "le",
-                    same => same,
-                };
+                op_name = opposite(op_name);
                 left
             })
         } else {
@@ -2579,7 +2544,7 @@ impl ScalarRangePruner<'_> {
         let compare = |ith: usize, value: i64| -> Ordering {
             match self.less_than[ith] {
                 RangeBound::MaxValue => Ordering::Greater,
-                RangeBound::Value(bound) => compare_int(bound, self.unsigned, value, data.unsigned),
+                RangeBound::Value(bound) => int_ordering(bound, self.unsigned, value, data.unsigned),
             }
         };
         let (start, end) = match data.op {

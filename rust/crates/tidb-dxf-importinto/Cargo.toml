@@ -75,6 +75,7 @@ tidb-util = { path = "../tidb-util" }
 prometheus = { version = "0.14", default-features = false }
 tikv-client.workspace = true
 chrono.workspace = true
+tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 
 [dev-dependencies]
 tidb-codec = { path = "../tidb-codec" }

@@ -972,6 +972,19 @@ mod tests {
 
     use super::*;
 
+    /// Every expected text was produced by Go's own `json.Indent(.., "", "  ")`.
+    #[test]
+    fn go_json_indent_with_two_spaces() {
+        assert_eq!(go_json_indent("[]", "", "  "), "[]");
+        assert_eq!(go_json_indent("{}", "", "  "), "{}");
+        assert_eq!(go_json_indent("1", "", "  "), "1");
+        assert_eq!(go_json_indent("\"a, b: [c]\"", "", "  "), "\"a, b: [c]\"");
+        assert_eq!(
+            go_json_indent(r#"{"a": [1, {}], "b\"": []}"#, "", "  "),
+            "{\n  \"a\": [\n    1,\n    {}\n  ],\n  \"b\\\"\": []\n}"
+        );
+    }
+
     #[test]
     fn utf8_positions_count_each_truncated_byte_as_a_rune() {
         let input = "aé界🙂";

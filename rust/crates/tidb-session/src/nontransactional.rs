@@ -1289,13 +1289,7 @@ fn value_literal(datum: &Datum, field_type: &FieldType) -> Option<Expr> {
         Datum::Decimal(value) => Expr::Decimal(tidb_ast::ToSmolStr::to_smolstr(&value)),
         Datum::BinaryLiteral(value) => {
             if field_type.is_unsigned() {
-                Expr::Hex(
-                    value
-                        .as_bytes()
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect(),
-                )
+                Expr::Hex(tidb_goruntime::go_hex::encode_to_string(value.as_bytes()).into())
             } else {
                 Expr::Decimal(value.to_bit_literal_string(true).into())
             }

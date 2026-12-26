@@ -28,6 +28,7 @@ use std::sync::atomic::Ordering;
 use super::*;
 use tidb_hack::{GoCaseCompare, GoToUpper};
 use tidb_hack::go_to_upper;
+use tidb_log::{Field, Value};
 
 fn compare_host(left: &str, right: &str) -> Comparison {
     if left == "%" || right == "%" {
@@ -1494,66 +1495,16 @@ impl PrivilegeRegistry {
         peer: Option<&TlsPeerIdentity>,
     ) -> bool {
         let _view = self.read_view();
-        let rows = self.global_priv.lock().unwrap();
-        let Some(row) = rows
+        // Go `matchGlobalPriv`.
+        let row = self
+            .global_priv
+            .lock()
+            .unwrap()
             .iter()
             .filter(|row| row.user == user && host_matches(&row.host, host))
             .min_by(|left, right| compare_host(&left.host, &right.host))
-        else {
-            return true;
-        };
-        let Some(policy) = global_ssl_type(&row.priv_json) else {
-            return false;
-        };
-        if policy != SslType::Specified {
-            return policy.admits_verified(is_tls, verified_client);
-        }
-        if !is_tls || !verified_client {
-            return false;
-        }
-        let Some(peer) = peer else {
-            return false;
-        };
-        let Ok(fields) = serde_json::from_str::<GlobalPrivJsonFields>(&row.priv_json) else {
-            return false;
-        };
-        let value = |key| {
-            fields
-                .0
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-        };
-        for (key, given) in [
-            ("ssl_cipher", peer.cipher.as_str()),
-            ("x509_issuer", peer.issuer.as_str()),
-            ("x509_subject", peer.subject.as_str()),
-        ] {
-            let required = value(key);
-            if !required.is_empty() && required != given {
-                return false;
-            }
-        }
-        let san = value("san");
-        if san.is_empty() {
-            return true;
-        }
-        let Ok(required) = parse_and_check_san(san) else {
-            return false;
-        };
-        required.iter().all(|(kind, alternatives)| {
-            peer.sans.get(kind).is_some_and(|given| {
-                alternatives.iter().any(|required| {
-                    given.iter().any(|given| {
-                        if kind == "URI" {
-                            match_uri_with_wildcard(required, given)
-                        } else {
-                            required == given
-                        }
-                    })
-                })
-            })
-        })
+            .cloned();
+        row.is_none_or(|row| check_ssl(&row, is_tls, verified_client, peer))
     }
 
     // The caller holds the user lock through publication/retirement.
@@ -2388,4 +2339,87 @@ pub fn global_priv_require_str(priv_json: &str) -> String {
         }
         policy => policy.show_create_user_clause().into(),
     }
+}
+
+/// Go `UserPrivileges.checkSSL`.
+fn check_ssl(
+    row: &crate::loaded::LoadedGlobalPriv,
+    is_tls: bool,
+    verified_client: bool,
+    peer: Option<&TlsPeerIdentity>,
+) -> bool {
+    let account = [Field::string("user", &*row.user), Field::string("host", &*row.host)];
+    let logger = tidb_logutil::bg_logger();
+    let refuse = |message: &str| {
+        logger.info(message, &account);
+        false
+    };
+    let Some(policy) = global_ssl_type(&row.priv_json) else {
+        return refuse("ssl check failure, due to broken global_priv record");
+    };
+    match policy {
+        SslType::None => return true,
+        SslType::Any => return is_tls || refuse("ssl check failure, require ssl but not use ssl"),
+        SslType::X509 if !is_tls => return refuse("ssl check failure, require x509 but not use ssl"),
+        SslType::X509 => return verified_client || refuse("ssl check failure, require x509 but no verified cert"),
+        SslType::Specified if !is_tls => {
+            return refuse("ssl check failure, require subject/issuer/cipher but not use ssl")
+        }
+        SslType::Specified => {}
+    }
+    let Ok(GlobalPrivJsonFields(fields)) = serde_json::from_str(&row.priv_json) else {
+        return refuse("ssl check failure, due to broken global_priv record");
+    };
+    let value = |key| fields.get(key).and_then(serde_json::Value::as_str).unwrap_or("");
+    let differs = |message: &str, required: &str, given: &str| {
+        let differs = !required.is_empty() && required != given;
+        if differs {
+            logger
+                .with_fields(&account)
+                .info(message, &[Field::string("require", required), Field::string("given", given)]);
+        }
+        differs
+    };
+    let Some(peer) = peer.filter(|_| verified_client) else {
+        return refuse("ssl check failure, require issuer/subject/SAN but no verified cert");
+    };
+    if differs("ssl check failure for cipher", value("ssl_cipher"), &peer.cipher) {
+        return false;
+    }
+    let issuer = !differs("ssl check failure for issuer", value("x509_issuer"), &peer.issuer);
+    let subject = !differs("ssl check failure for subject", value("x509_subject"), &peer.subject);
+    issuer && subject && check_cert_san(&account, value("san"), peer)
+}
+
+/// Go `checkCertSAN`.
+fn check_cert_san(account: &[Field], san: &str, peer: &TlsPeerIdentity) -> bool {
+    if san.is_empty() {
+        return true;
+    }
+    let Ok(required) = parse_and_check_san(san) else {
+        return false;
+    };
+    required.iter().all(|(kind, alternatives)| {
+        let given = peer.sans.get(kind).map(Vec::as_slice).unwrap_or_default();
+        let matched = alternatives.iter().any(|required| {
+            given.iter().any(|given| {
+                if kind == "URI" {
+                    match_uri_with_wildcard(required, given)
+                } else {
+                    required == given
+                }
+            })
+        });
+        if !matched {
+            tidb_logutil::bg_logger().with_fields(account).info(
+                "ssl check failure for subject",
+                &[
+                    Field::string("require", san),
+                    Field::new("given", Value::Array(given.iter().cloned().map(Value::Str).collect())),
+                    Field::string("type", &**kind),
+                ],
+            );
+        }
+        matched
+    })
 }

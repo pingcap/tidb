@@ -275,7 +275,7 @@ fn query_range(
     ];
     // Go's Prometheus `api.Client` sends over `api.DefaultRoundTripper`,
     // `http.DefaultTransport`'s proxy and dialer.
-    let client = tidb_store_driver_txn::cluster_http::default_transport_client_builder()
+    let client = tidb_go_httpproxy::default_transport_client_builder()
         .map_err(QueryError::Other)?
         .build()
         .map_err(other)?;

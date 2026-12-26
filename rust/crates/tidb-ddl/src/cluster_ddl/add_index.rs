@@ -43,6 +43,8 @@ pub struct AddIndexReorg {
     pub schema_name: tidb_goruntime::GoString,
     /// Go `job.Query`, which the reorganization's workers attach to Top SQL.
     pub query: tidb_goruntime::GoString,
+    /// Go `job.Priority`, the priority of the reorganization's reads and writes.
+    pub priority: i64,
     /// What to do.
     pub stage: ReorgStageRequest,
     /// The table as the job sees it, the indexes being added among its own.
@@ -2127,6 +2129,7 @@ pub(super) fn do_reorg_work_for_create_index(
             job_id: active.job.id,
             schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
+            priority: active.job.priority,
             stage,
             table: Box::new(info.clone_like_go()),
             index_ids: indexes.iter().map(|index| index.read().id).collect(),

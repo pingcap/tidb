@@ -32,29 +32,13 @@
 use std::collections::BTreeSet;
 
 use tidb_vardef::tidb_vars::{
-    ASSERTION_FAST_STR, ASSERTION_STRICT_STR, ON, TIDB_ANALYZE_SKIP_COLUMN_TYPES, WARN,
+    ASSERTION_FAST_STR, ASSERTION_STRICT_STR, TIDB_ANALYZE_SKIP_COLUMN_TYPES,
 };
 
 use crate::VarError;
 use tidb_hack::go_to_lower;
 
-/// Go `OffInt`.
-pub const OFF_INT: i64 = 0;
-/// Go `OnInt`.
-pub const ON_INT: i64 = 1;
-/// Go `WarnInt`.
-pub const WARN_INT: i64 = 2;
-
-/// Go `TiDBOptOnOffWarn`: the three-state mode used by `MultiStmtMode` and
-/// `NoopFunctionsMode`. Anything that is not exactly `ON` or `WARN` is off.
-#[must_use]
-pub fn tidb_opt_on_off_warn(opt: &str) -> i64 {
-    match opt {
-        _ if opt == WARN => WARN_INT,
-        _ if opt == ON => ON_INT,
-        _ => OFF_INT,
-    }
-}
+pub use tidb_vardef::option_values::{tidb_opt_on_off_warn, OFF_INT, ON_INT, WARN_INT};
 
 /// Go `AssertionLevel`: how much assertion runs during transactions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]

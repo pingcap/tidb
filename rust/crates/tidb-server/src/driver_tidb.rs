@@ -144,6 +144,10 @@ impl QuerySession for Session {
         self.record_parse_failure_coded(error.code, error.message.clone(), error.identity);
     }
 
+    fn compile_failed(&self) -> bool {
+        Session::compile_failed(self)
+    }
+
     fn sql_cpu_usages(&self) -> Option<std::sync::Arc<tidb_ppcpuusage::SqlCpuUsages>> {
         Some(std::sync::Arc::clone(Session::sql_cpu_usages(self)))
     }

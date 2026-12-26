@@ -21,8 +21,10 @@ use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_error::pessimistic_lock_error::ERR_WRITE_CONFLICT;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
+use tidb_metrics::server::RC_CHECK_TS_CONFLICT_TOTAL;
 
 /// Go `PessimisticRCTxnContextProvider`: every statement reads at its own
 /// timestamp (`getStmtTS`), a future its first read or lock resolves --
@@ -37,6 +39,9 @@ pub struct PessimisticRCTxnContextProvider {
     /// What `updateForUpdateTS` fetched after a lock error, promoted by
     /// `OnStmtRetry`.
     latest_for_update_ts: Option<u64>,
+    /// Go `checkTSInWriteStmt`: the plan advisor kept the last oracle
+    /// timestamp for this statement.
+    check_ts_in_write_stmt: Arc<AtomicBool>,
     /// Go `stmtState`: the statement's timestamp future, shared with the
     /// plan advisor (which prepares it at warm-up or makes it the constant
     /// one) and with the deferred snapshot (whose first read waits for it).
@@ -82,6 +87,7 @@ impl PessimisticRCTxnContextProvider {
             txn,
             retry_ts: None,
             latest_for_update_ts: None,
+            check_ts_in_write_stmt: Arc::default(),
             stmt_ts: Arc::default(),
             oracle: None,
             tso_counters: Arc::default(),
@@ -188,6 +194,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         (!retrying).then(|| {
             Arc::new(RCPlanAdvisor {
                 rc_write_check_ts,
+                check_ts_in_write_stmt: Arc::clone(&self.check_ts_in_write_stmt),
                 future: crate::txn_future(&*self.txn),
                 stmt_ts: Arc::clone(&self.stmt_ts),
                 oracle: self.oracle.clone(),
@@ -210,6 +217,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         self.rc_check_ts = cx.rc_check_ts();
         self.retry_ts = None;
         self.latest_for_update_ts = None;
+        self.check_ts_in_write_stmt.store(false, Ordering::Relaxed);
         // Go `getStmtTS` sets the statement's timestamp on the snapshot.
         self.txn.reset_statement_reads();
         // Go `prepareStmt(!p.isTxnPrepared)`.
@@ -232,6 +240,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         if self.latest_for_update_ts.is_none() {
             super::repeatable_read::update_for_update_ts(&*self.txn, cx, &mut self.latest_for_update_ts)?;
         }
+        self.check_ts_in_write_stmt.store(false, Ordering::Relaxed);
         self.retry_ts = self.latest_for_update_ts.take();
         self.txn.reset_statement_reads();
         // Go `prepareStmt(false)`.
@@ -251,7 +260,10 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
     ) -> Result<StmtErrorAction, SqlQueryError> {
         match point {
             StmtErrorHandlePoint::AfterPessimisticLock => {
-                super::repeatable_read::check_lock_wait_timeout(cx, &error)?;
+                super::repeatable_read::prepare_lock_error_retry(&*self.txn, cx, &error)?;
+                if error.code == ERR_WRITE_CONFLICT && self.check_ts_in_write_stmt.load(Ordering::Relaxed) {
+                    RC_CHECK_TS_CONFLICT_TOTAL.with_label_values(&["write_check"]).inc();
+                }
                 super::repeatable_read::update_for_update_ts(&*self.txn, cx, &mut self.latest_for_update_ts)?;
                 retry_ready()
             }
@@ -261,6 +273,14 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
             StmtErrorHandlePoint::AfterQuery
                 if error.code == ERR_WRITE_CONFLICT && cx.rc_check_ts() =>
             {
+                RC_CHECK_TS_CONFLICT_TOTAL.with_label_values(&["read_check"]).inc();
+                tidb_logutil::bg_logger().info(
+                    "RC read with ts checking has failed, retry RC read",
+                    &[
+                        tidb_log::Field::string("sql", cx.sql_for_log()),
+                        tidb_logutil::zap_error(error.error_string()),
+                    ],
+                );
                 retry_ready()
             }
             StmtErrorHandlePoint::AfterQuery => no_idea(),
@@ -275,6 +295,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
 pub struct RCPlanAdvisor {
     /// Go `SessionVars.RcWriteCheckTS`.
     pub rc_write_check_ts: bool,
+    check_ts_in_write_stmt: Arc<AtomicBool>,
     future: Option<crate::WeakTxnFuture>,
     stmt_ts: Arc<Mutex<Option<StmtTsFuture>>>,
     oracle: Option<crate::Oracle>,
@@ -311,6 +332,7 @@ impl tidb_sessionctx::TxnPlanAdvisor for RCPlanAdvisor {
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/tsoUseConstantFuture").is_some() {
                 self.tso_counters.tso_use_constant_count_inc();
             }
+            self.check_ts_in_write_stmt.store(true, Ordering::Relaxed);
             *stmt_ts = Some(StmtTsFuture::Constant);
         }
         use_last_oracle_ts

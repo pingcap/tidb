@@ -742,7 +742,7 @@ mod tests {
     }
 
     fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        tidb_goruntime::go_hex::encode_to_string(&bytes)
     }
 
     fn reply(id: i64, app_tag: u8, code: i64, extra: &[Vec<u8>]) -> Vec<u8> {

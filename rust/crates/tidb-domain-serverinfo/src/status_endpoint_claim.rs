@@ -344,7 +344,7 @@ mod tests {
         fn get_prefix(&self, _: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
             Ok(Vec::new())
         }
-        fn delete(&self, _: &str) -> Result<(), String> {
+        fn delete(&self, _: &str, _: std::time::Duration) -> Result<(), String> {
             Ok(())
         }
         fn put(&self, _: &str, _: &[u8]) -> Result<(), String> {

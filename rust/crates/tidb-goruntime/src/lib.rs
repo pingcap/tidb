@@ -29,6 +29,7 @@ pub mod go_filepath;
 pub mod go_heap;
 pub mod go_hex;
 pub mod go_json;
+pub mod go_json_scanner;
 pub mod go_pdqsort;
 pub mod worker_pool;
 pub mod wait_group;

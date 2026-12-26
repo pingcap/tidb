@@ -2971,6 +2971,7 @@ pub(super) fn on_create_materialized_view(
                         job_id: active.job.id,
                         schema_name: active.job.schema_name.clone(),
                         query: active.job.query.clone(),
+                        priority: active.job.priority,
                         stage: super::add_index::ReorgStageRequest::BuildMaterializedView(Box::new(build)),
                         table: Box::new(mview.clone_like_go()),
                         index_ids: Vec::new(),

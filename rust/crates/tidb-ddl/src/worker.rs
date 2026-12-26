@@ -627,10 +627,7 @@ pub(crate) fn sql_worker_thread(name: impl Into<String>) -> tidb_goruntime::go::
         .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
 }
 
-/// zap `zap.Error(err)`.
-pub(crate) fn zap_error(error: impl std::fmt::Display) -> tidb_log::Field {
-    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))
-}
+pub(crate) use tidb_logutil::zap_error;
 
 /// Go `jobV2FirstVer`: every TiDB at or above it runs job version 2.
 const JOB_V2_FIRST_VER: (u64, u64, u64) = (8, 4, 0);
@@ -1497,9 +1494,7 @@ where
                                 running_count.dec();
                                 pool.put();
                                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterDDLWorkerReturned", &mut { reorg_job });
-                                tidb_metrics::ddl::DDL_WORKER_OPERATION_DURATION
-                                    .with_label_values(&["run_job", "*", "*"])
-                                    .observe(start.elapsed().as_secs_f64());
+                                tidb_metrics::ddl::observe_ddl_worker_operation("run_job", "*", "*", start);
                             }
                         });
                         match worker {

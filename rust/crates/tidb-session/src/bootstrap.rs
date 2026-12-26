@@ -565,7 +565,7 @@ pub(crate) fn old_password_upgrade(pass: &str) -> Result<String, String> {
     let hash2 = tidb_parser::auth::sha1_hash(&hash1);
     let newpass = format!(
         "*{}",
-        hash2.iter().map(|byte| format!("{byte:02X}")).collect::<String>()
+        tidb_goruntime::go_hex::encode_uppercase_to_string(&hash2)
     );
     Ok(newpass)
 }
@@ -577,10 +577,7 @@ mod tests {
     #[test]
     fn old_password_upgrade_follows_go() {
         let pwd = "abc";
-        let oldpwd = tidb_parser::auth::sha1_hash(pwd.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02X}"))
-            .collect::<String>();
+        let oldpwd = tidb_goruntime::go_hex::encode_uppercase_to_string(&tidb_parser::auth::sha1_hash(pwd.as_bytes()));
         let newpwd = super::old_password_upgrade(&oldpwd).unwrap();
         assert_eq!(newpwd, "*0D3CED9BEC10A777AEC23CCC353A8C08A633045E");
     }

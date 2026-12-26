@@ -812,7 +812,12 @@ impl Syncer for EtcdSyncer {
     fn close(&self) {
         // Go `removeSelfVersionPath`.
         let removed = observed(&DDL_DEPLOY_SYNCER_DURATION, &[SYNCER_CLEAR], || {
-            delete_key_from_etcd(self.etcd.as_ref(), KEY_OP_DEFAULT_RETRY_CNT, &self.self_schema_ver_path)
+            delete_key_from_etcd(
+                self.etcd.as_ref(),
+                KEY_OP_DEFAULT_RETRY_CNT,
+                KEY_OP_DEFAULT_TIMEOUT,
+                &self.self_schema_ver_path,
+            )
         });
         if let Err(error) = removed {
             ddl_logger().error("remove self version path failed", &[zap_error(error)]);
@@ -1268,7 +1273,7 @@ mod tests {
         fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
             Ok(self.get_prefix_with_rev(prefix)?.0)
         }
-        fn delete(&self, key: &str) -> Result<(), String> {
+        fn delete(&self, key: &str, _: std::time::Duration) -> Result<(), String> {
             self.delete_raw(key);
             Ok(())
         }

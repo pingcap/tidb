@@ -282,7 +282,16 @@ impl Plan {
         } else {
             target_node_cpu_cnt
         };
-        self.thread_cnt = self.thread_cnt.min(limit);
+        if self.thread_cnt > limit {
+            tidb_log::info(
+                "adjust IMPORT INTO thread count",
+                &[
+                    tidb_log::Field::new("before", tidb_log::Value::I64(self.thread_cnt as i64)),
+                    tidb_log::Field::new("after", tidb_log::Value::I64(limit as i64)),
+                ],
+            );
+            self.thread_cnt = limit;
+        }
         if self.is_global_sort() {
             self.disable_tikv_import_mode = true;
         }
@@ -1113,7 +1122,21 @@ fn estimate_format_size_expansion_ratio(
     if row_size == 0.0 || rows == 0 {
         return Ok(2.0);
     }
-    Ok(((row_size * rows as f64) / file_size as f64).max(1.0))
+    let ratio = (row_size * rows as f64) / file_size as f64;
+    if ratio < 1.0 {
+        tidb_log::info(
+            "estimated size expansion ratio is less than 1.0, normalized to 1.0",
+            &[
+                tidb_log::Field::string("filePath", file_path),
+                tidb_log::Field::new("rows", tidb_log::Value::I64(rows as i64)),
+                tidb_log::Field::new("rowSize", tidb_log::Value::F64(row_size)),
+                tidb_log::Field::new("fileSize", tidb_log::Value::I64(file_size)),
+                tidb_log::Field::new("estimatedRatio", tidb_log::Value::F64(ratio)),
+            ],
+        );
+        return Ok(1.0);
+    }
+    Ok(ratio)
 }
 
 /// Go `maxSampledCompressedFiles`.
@@ -1151,8 +1174,20 @@ impl CompressionEstimator {
         if let Some(v) = self.ratio.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&tp) {
             return *v;
         }
-        let Ok(mut ratio) = tidb_lightning_mydump::sample_file_compress_ratio(ctx, file_meta, store) else {
-            return 1.0;
+        let mut ratio = match tidb_lightning_mydump::sample_file_compress_ratio(ctx, file_meta, store) {
+            Ok(ratio) => ratio,
+            Err(error) => {
+                tidb_log::error(
+                    "fail to calculate data file compress ratio",
+                    &[
+                        tidb_log::Field::string("category", "loader"),
+                        tidb_log::Field::string("path", &file_meta.path),
+                        tidb_log::Field::string("type", file_meta.r#type.to_string()),
+                        tidb_logutil::zap_error(error),
+                    ],
+                );
+                return 1.0;
+            }
         };
         let mut records = self.records.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut ratios = self.ratio.write().unwrap_or_else(std::sync::PoisonError::into_inner);

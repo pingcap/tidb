@@ -20,10 +20,7 @@
 use tidb_datatype::Datum;
 
 use crate::pseudo::{
-    pseudo_row_count_by_index_ranges as estimate_pseudo_index_ranges,
-    pseudo_row_count_by_scalar_ranges, pseudo_row_count_by_signed_int_ranges,
-    pseudo_row_count_by_unsigned_int_ranges, Range, PseudoBoundKind, ScalarRange,
-    SignedIntRange, UnsignedIntRange,
+    pseudo_row_count_by_index_ranges as estimate_pseudo_index_ranges, PseudoBoundKind, Range, ScalarRange,
 };
 
 fn bound_kind(datum: &Datum) -> PseudoBoundKind {
@@ -35,27 +32,8 @@ fn bound_kind(datum: &Datum) -> PseudoBoundKind {
     }
 }
 
-/// Go `statistics.convertDatumToScalar`'s NUMERIC arms; non-numeric
-/// kinds answer `None` and their column reads as unbounded (the string
-/// byte-prefix projection follows with `statistics/scalar.go`).
-fn datum_to_scalar(datum: &Datum) -> Option<f64> {
-    match datum {
-        Datum::Int(v) => Some(*v as f64),
-        Datum::UInt(v) => Some(*v as f64),
-        Datum::Real(v) | Datum::Float32(v) => Some(*v),
-        Datum::Decimal(d) => Some(d.to_f64()),
-        _ => None,
-    }
-}
-
 /// Go `getPseudoRowCountByIndexRanges` (`cardinality/pseudo.go:173`,
-/// unexported) over this port's range model.
-#[must_use]
-pub fn get_pseudo_row_count_by_index_ranges(ranges: &tidb_ranger::types::Ranges, table_row_count: f64) -> f64 {
-    pseudo_count_by_index_ranges(ranges, table_row_count, None)
-}
-
-/// The same Go index-range estimator with the index's declared unique
+/// unexported) over this port's range model, with the index's declared unique
 /// column count. A fully bound unique key estimates one row; passing
 /// `None` preserves the ordinary secondary-index behavior.
 #[must_use]
@@ -98,106 +76,6 @@ pub fn pseudo_count_by_index_ranges(
         });
     }
     estimate_pseudo_index_ranges(&index_ranges, table_row_count, unique_columns)
-}
-
-/// Go `getPseudoRowCountByColumnRanges` (`cardinality/pseudo.go:210`)
-/// over one ordinary (non-handle) pseudo column. Unlike an index point,
-/// an equality is not unique: it estimates `RealtimeCount / 1000`.
-#[must_use]
-pub fn get_pseudo_row_count_by_column_ranges(
-    ranges: &tidb_ranger::types::Ranges,
-    table_row_count: f64,
-) -> f64 {
-    let mapped = ranges
-        .iter()
-        .filter_map(|ran| {
-            // Go indexes `ran.LowVal[0]` and `ran.HighVal[0]` directly.
-            let low_datum = ran.low_val.first().expect("range bound missing low value");
-            let high_datum = ran
-                .high_val
-                .first()
-                .expect("range bound missing high value");
-            let low_kind = bound_kind(low_datum);
-            let high_kind = bound_kind(high_datum);
-            let low = datum_to_scalar(low_datum).unwrap_or(0.0);
-            let high = datum_to_scalar(high_datum).unwrap_or_else(|| {
-                if low_datum == high_datum {
-                    low
-                } else {
-                    low + 1.0
-                }
-            });
-            Some(ScalarRange {
-                low,
-                high,
-                low_kind,
-                high_kind,
-            })
-        })
-        .collect::<Vec<_>>();
-    pseudo_row_count_by_scalar_ranges(&mapped, table_row_count)
-}
-
-/// Go's int-handle pseudo estimate: `getPseudoRowCountBySignedIntRanges`
-/// and `getPseudoRowCountByUnsignedIntRanges` (`cardinality/pseudo.go:101`
-/// and `:137`, both unexported), chosen by the handle's signedness as Go's
-/// `GetRowCountByIntColumnRanges` chooses between them.
-#[must_use]
-pub fn pseudo_count_by_int_ranges(
-    ranges: &tidb_ranger::types::Ranges,
-    table_row_count: f64,
-    unsigned: bool,
-) -> f64 {
-    if unsigned {
-        let mapped: Vec<UnsignedIntRange> = ranges
-            .iter()
-            .map(|ran| UnsignedIntRange {
-                low: match ran.low_val.first() {
-                    Some(Datum::UInt(v)) => *v,
-                    Some(Datum::Int(v)) => (*v).max(0) as u64,
-                    _ => 0,
-                },
-                high: match ran.high_val.first() {
-                    Some(Datum::UInt(v)) => *v,
-                    Some(Datum::Int(v)) => (*v).max(0) as u64,
-                    _ => u64::MAX,
-                },
-                low_kind: ran
-                    .low_val
-                    .first()
-                    .map_or(PseudoBoundKind::MinNotNull, bound_kind),
-                high_kind: ran
-                    .high_val
-                    .first()
-                    .map_or(PseudoBoundKind::MaxValue, bound_kind),
-            })
-            .collect();
-        return pseudo_row_count_by_unsigned_int_ranges(&mapped, table_row_count);
-    }
-    let mapped: Vec<SignedIntRange> = ranges
-        .iter()
-        .map(|ran| SignedIntRange {
-            low: match ran.low_val.first() {
-                Some(Datum::Int(v)) => *v,
-                Some(Datum::UInt(v)) => (*v).min(i64::MAX as u64) as i64,
-                _ => i64::MIN,
-            },
-            high: match ran.high_val.first() {
-                Some(Datum::Int(v)) => *v,
-                Some(Datum::UInt(v)) => (*v).min(i64::MAX as u64) as i64,
-                _ => i64::MAX,
-            },
-            low_kind: ran
-                .low_val
-                .first()
-                .map_or(PseudoBoundKind::MinNotNull, bound_kind),
-            high_kind: ran
-                .high_val
-                .first()
-                .map_or(PseudoBoundKind::MaxValue, bound_kind),
-        })
-        .collect();
-    pseudo_row_count_by_signed_int_ranges(&mapped, table_row_count)
 }
 
 #[cfg(test)]

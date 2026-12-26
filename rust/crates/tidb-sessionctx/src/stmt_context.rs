@@ -1029,9 +1029,6 @@ struct StmtCells {
     /// (`EXPLAIN ANALYZE` of an INSERT/UPDATE/DELETE), which the result
     /// set's terminal OK packet reports.
     affected_rows: std::sync::atomic::AtomicU64,
-    /// Go `StmtCtx.IsTiFlash` as `buildDataSource` sets it: MPP is allowed
-    /// and a table the statement reads has an available TiFlash replica.
-    is_tiflash: AtomicBool,
     /// Go `StmtCtx.UseDynamicPruneMode = false`, set while building a data
     /// source when a partitioned table has no global statistics: the rest of
     /// this statement prunes statically.
@@ -1112,7 +1109,6 @@ impl StmtCells {
             updated_rows: Default::default(),
             plans_fk_cascade: Default::default(),
             affected_rows: Default::default(),
-            is_tiflash: Default::default(),
             dynamic_prune_disabled: std::sync::atomic::AtomicBool::new(false),
             ddl_query_rewrite: Default::default(),
             hypo_tiflash_replica_writes: Default::default(),
@@ -1162,7 +1158,6 @@ impl StmtCells {
         *self.updated_rows.get_mut() = 0;
         self.plans_fk_cascade.store(false, std::sync::atomic::Ordering::Relaxed);
         *self.affected_rows.get_mut() = 0;
-        *self.is_tiflash.get_mut() = false;
         self.dynamic_prune_disabled.store(false, std::sync::atomic::Ordering::Relaxed);
         *self.ddl_query_rewrite.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.hypo_tiflash_replica_writes.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
@@ -6078,11 +6073,6 @@ impl StmtContext {
         self.handles.sql_cpu_usages.as_ref()
     }
 
-    /// Go `buildDataSource`: `StmtCtx.IsTiFlash.Store(true)`.
-    pub fn mark_is_tiflash(&self) {
-        self.cells.is_tiflash.store(true, Ordering::Relaxed);
-    }
-
     /// Go `StmtCtx.IsSyncStatsFailed`.
     #[must_use]
     pub fn sync_stats_failed(&self) -> bool {
@@ -7368,7 +7358,6 @@ impl StmtContext {
         // can add a used-statistics status.
         plan.used_stats = tidb_stmtctx::process_plan::UsedStatsSource::new(Arc::clone(&self.used_stats_info));
         plan.is_sync_stats_failed = self.sync_stats_failed();
-        plan.is_tiflash = self.cells.is_tiflash.load(Ordering::Relaxed);
         plan.runaway_rule_kill_action = self.runaway_rule_kill_action();
         self.publish_process_plan_info(plan);
     }

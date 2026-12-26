@@ -788,6 +788,9 @@ pub struct SessionVars {
     /// Go `SessionVars.RequestSourceType`: the source the session's requests
     /// carry, the running statement's label (`session.setRequestSource`).
     pub request_source_type: std::borrow::Cow<'static, str>,
+    /// Go `SessionVars.DiskFullOpt`: whether the session's next transaction may
+    /// write to a store whose disk is almost full.
+    pub disk_full_opt: tikv_client::proto::kvrpcpb::DiskFullOpt,
     /// Go `SessionVars.TLSConnectionState`: the connection's negotiated TLS
     /// state, `None` for a connection without TLS.
     pub tls_connection_state: Option<TlsConnectionState>,
@@ -1062,32 +1065,10 @@ impl Clone for FirstReadGlobals {
     }
 }
 
-/// Resolves the validated `time_zone` text into the statement-facing zone
-/// type. Go's `timeutil.ParseTimeZone` preserves the original `+HH:MM` name
-/// on the session location even though the DAGR request later sends an empty
-/// name for fixed offsets; retaining that text here keeps both behaviors.
+/// Go `timeutil.ParseTimeZone` of the validated `time_zone` text; SYSTEM is
+/// the process-wide `SystemLocation`.
 fn resolve_session_time_zone_value(written: &str) -> tidb_datatype::SessionTimeZone {
-    use tidb_datatype::SessionTimeZone;
-
-    if !written.eq_ignore_ascii_case("SYSTEM") {
-        // Go `timeutil.ParseTimeZone`: an IANA name, else a `+HH:MM[:SS]`
-        // offset in Go's duration grammar (seconds kept, `+00:00:30`).
-        match tidb_timeutil::parse_time_zone(written) {
-            Ok(tidb_timeutil::TimeZone::Named(zone)) => return SessionTimeZone::Named(zone),
-            Ok(tidb_timeutil::TimeZone::Fixed { offset_secs, .. }) => {
-                return SessionTimeZone::Fixed {
-                    name: written.to_owned().into(),
-                    offset_secs,
-                };
-            }
-            Ok(tidb_timeutil::TimeZone::Local) | Err(_) => {}
-        }
-    }
-
-    // SYSTEM is TiDB's process-wide SystemLocation, not an offset snapshot.
-    // Preserve a resolved IANA zone (and therefore DST), with the process
-    // local zone as the same fallback Go uses.
-    tidb_timeutil::system_location().into()
+    tidb_timeutil::parse_time_zone(written).unwrap_or_else(|_| tidb_timeutil::system_location()).into()
 }
 
 /// Go `crypto/tls.ConnectionState`, the fields TiDB reads.
@@ -1112,6 +1093,41 @@ fn new_session_systems() -> HashMap<String, String> {
         ("collation_connection".to_owned(), collation.to_owned()),
     ])
 }
+
+/// The variables whose `SessionVars` field `NewSessionVars` leaves at Go's
+/// zero value, with that value as text; see
+/// [`SessionVars::mark_common_global_loaded`], which sets the ones whose
+/// zero no text spells.
+const UNLOADED_SESSION_VARS: &[(&str, &str)] = &[
+    ("tidb_analyze_partition_concurrency", "0"),
+    ("tidb_analyze_skip_column_types", ""),
+    ("tidb_batch_pending_tiflash_count", "0"),
+    ("tidb_constraint_check_in_place_pessimistic", "OFF"),
+    ("tidb_enable_chunk_rpc", "OFF"),
+    ("tidb_enable_exchange_partition", "OFF"),
+    ("tidb_enable_fast_table_check", "OFF"),
+    ("tidb_enable_inl_join_inner_multi_pattern", "OFF"),
+    ("tidb_enable_non_prepared_plan_cache_for_dml", "OFF"),
+    ("tidb_enable_paging", "OFF"),
+    ("tidb_enable_parallel_hashagg_spill", "OFF"),
+    ("tidb_enable_pipelined_window_function", "OFF"),
+    ("tidb_enable_plan_cache_for_param_limit", "OFF"),
+    ("tidb_enable_plan_cache_for_subquery", "OFF"),
+    ("tidb_enable_plan_replayer_capture", "OFF"),
+    ("tidb_enable_strict_double_type_check", "OFF"),
+    ("tidb_enable_strict_not_null_check", "OFF"),
+    ("tidb_lock_unchanged_keys", "OFF"),
+    ("tidb_opt_advanced_join_hint", "OFF"),
+    ("tidb_opt_prefix_index_single_scan", "OFF"),
+    ("tidb_opt_range_max_count", "0"),
+    ("tidb_opt_range_max_size", "0"),
+    ("tidb_plan_cache_invalidation_on_fresh_stats", "OFF"),
+    ("tidb_plan_cache_max_plan_size", "0"),
+    ("tidb_plan_cache_skip_stats_on_binding", "OFF"),
+    ("tidb_runtime_filter_mode", "OFF"),
+    ("tidb_store_batch_size", "0"),
+    ("tidb_track_aggregate_memory_usage", "OFF"),
+];
 
 /// What [`SessionVars::save_snapshot_state`] keeps.
 #[derive(Debug)]
@@ -1139,6 +1155,7 @@ impl Default for SessionVars {
             internal_sql_scan_user_table: false,
             ttl_job_id: String::new(),
             request_source_type: std::borrow::Cow::Borrowed(""),
+            disk_full_opt: tikv_client::proto::kvrpcpb::DiskFullOpt::NotAllowedOnFull,
             tls_connection_state: None,
             compression_algorithm: tidb_mysql::consts::CompressionNone,
             compression_level: 0,
@@ -1396,6 +1413,7 @@ impl SessionVars {
             return Err(crate::variable_errors::ERR_MAX_PREPARED_STMT_COUNT_REACHED
                 .gen_with_stack_by_args(&[max.into()]));
         }
+        tidb_metrics::server::PREPARED_STMTS.set(count);
         self.prepared_stmt_entries += 1;
         Ok(())
     }
@@ -1404,14 +1422,19 @@ impl SessionVars {
     pub fn remove_prepared_stmt(&mut self) {
         if self.prepared_stmt_entries > 0 {
             self.prepared_stmt_entries -= 1;
-            PREPARED_STMT_COUNT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            let before = PREPARED_STMT_COUNT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            tidb_metrics::server::PREPARED_STMTS.set(before - 1);
         }
     }
 
     /// Go `SessionVars.WithdrawAllPreparedStmt`, at session close.
     pub fn withdraw_all_prepared_stmt(&mut self) {
         let entries = std::mem::take(&mut self.prepared_stmt_entries);
-        PREPARED_STMT_COUNT.fetch_sub(entries, std::sync::atomic::Ordering::SeqCst);
+        if entries == 0 {
+            return;
+        }
+        let before = PREPARED_STMT_COUNT.fetch_sub(entries, std::sync::atomic::Ordering::SeqCst);
+        tidb_metrics::server::PREPARED_STMTS.set(before - entries);
     }
 
     /// Go `GetSession`'s `tidb_last_txn_info` getter.
@@ -1704,13 +1727,25 @@ impl SessionVars {
         self.sql_mode
     }
 
-    /// Go `getSessionFactoryInternal`'s `sessionVars.CommonGlobalLoaded =
-    /// true` on a pooled internal session: the global tier is never copied
-    /// in, so its typed `SQLMode` keeps `NewSessionVars`'s zero value
-    /// (`mysql.ModeNone`) while `@@sql_mode` still reads its default.
+    /// Go `sessionVars.CommonGlobalLoaded = true` on an internal session: the
+    /// global tier is never copied in, so every field `NewSessionVars` leaves
+    /// to that copy keeps Go's zero value (`SQLMode` `ModeNone`, `TxnMode`
+    /// empty, `EnablePaging` false).
     pub fn mark_common_global_loaded(&mut self) {
         self.common_global_loaded = true;
         self.sql_mode = tidb_mysql::ModeNone;
+        self.txn_mode = tidb_vardef::txn_mode::SessionTxnMode::Optimistic;
+        self.div_precision_increment = 0;
+        self.replica_closest_read_threshold = 0;
+        self.load_based_replica_read_threshold = 0;
+        self.enable_prepared_plan_cache = false;
+        for (name, value) in UNLOADED_SESSION_VARS {
+            // A session setting made before this call is the session's own.
+            if !self.systems.contains_key(*name) {
+                self.set_system_var_without_validation(name, (*value).to_owned())
+                    .expect("an unset session variable takes its zero value");
+            }
+        }
     }
 
     /// Go `SessionVars.MaxAllowedPacket`, parsed by the sysvar hook when the
@@ -3044,14 +3079,7 @@ impl SessionVars {
     }
 }
 
-/// Go `BoolToOnOff`.
-pub(crate) fn bool_to_on_off(value: bool) -> &'static str {
-    if value {
-        "ON"
-    } else {
-        "OFF"
-    }
-}
+pub(crate) use tidb_vardef::option_values::bool_to_on_off;
 
 /// Go `SysVar.SetSession` bodies: each variable's typed session field, set
 /// from the value about to be stored (`sysvar.go`).
@@ -3582,6 +3610,17 @@ mod global_initial_value_tests {
 mod typed_session_field_tests {
     use super::SessionVars;
     use tidb_vardef::txn_mode::SessionTxnMode;
+
+    /// Go `timeutil.ParseTimeZone`: an offset is `time.FixedZone("", ofst)`,
+    /// a zone without a name.
+    #[test]
+    fn an_offset_time_zone_has_no_name() {
+        let zone = super::resolve_session_time_zone_value("+08:00");
+        assert!(
+            matches!(&zone, tidb_datatype::SessionTimeZone::Fixed { name, offset_secs: 28800 } if name.is_empty()),
+            "{zone:?}"
+        );
+    }
 
     /// Go keeps `TxnMode`, `RetryLimit`, `BatchInsert`, `lowResolutionTSO`,
     /// `ReadConsistency` and `PlanCacheStrategy` as typed fields their

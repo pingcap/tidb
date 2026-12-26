@@ -450,9 +450,12 @@ fn plan_facts(
     let (normalized_plan, plan_digest) = normalize_flat_plan(statement_context, physical, catalog);
     let (mut table_ids, mut index_names) = (smallvec::SmallVec::new(), smallvec::SmallVec::new());
     collect_executor_process_fields(physical, catalog, &mut table_ids, &mut index_names);
+    let (is_tikv, is_tiflash) = crate::exec_stmt_observation::plan_storage_flags(physical);
     tidb_stmtctx::process_plan::CachedPlanFacts {
         normalized_plan,
         plan_digest,
+        is_tikv,
+        is_tiflash,
         table_ids: tidb_stmtctx::process_plan::CachedPlanFacts::table_ids_of(&table_ids),
         index_names: tidb_stmtctx::process_plan::CachedPlanFacts::index_names_of(index_names),
     }

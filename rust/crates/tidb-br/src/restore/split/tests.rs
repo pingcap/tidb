@@ -946,6 +946,16 @@ impl ScanRegions for RecordingSplitClient {
     }
 }
 
+impl SplitAndScatter for RecordingSplitClient {
+    fn split_keys_and_scatter(&self, _: &Context, keys: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
+        self.calls.lock().unwrap().push((keys.to_vec(), true));
+        Ok(Vec::new())
+    }
+    fn wait_regions_scattered(&self, _: &Context, _: &[RegionInfo]) -> (usize, Result<()>) {
+        (0, Ok(()))
+    }
+}
+
 impl SplitClient for RecordingSplitClient {
     fn get_store(&self, _: &Context, _: u64) -> Result<metapb::Store> {
         unimplemented!()
@@ -955,10 +965,6 @@ impl SplitClient for RecordingSplitClient {
     }
     fn get_region_by_id(&self, _: &Context, _: u64) -> Result<Option<RegionInfo>> {
         unimplemented!()
-    }
-    fn split_keys_and_scatter(&self, _: &Context, keys: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
-        self.calls.lock().unwrap().push((keys.to_vec(), true));
-        Ok(Vec::new())
     }
     fn split_keys(&self, _: &Context, keys: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
         self.calls.lock().unwrap().push((keys.to_vec(), false));
@@ -991,9 +997,6 @@ impl SplitClient for RecordingSplitClient {
     }
     fn set_stores_label(&self, _: &Context, _: &[u64], _: &str, _: &str) -> Result<()> {
         unimplemented!()
-    }
-    fn wait_regions_scattered(&self, _: &Context, _: &[RegionInfo]) -> (usize, Result<()>) {
-        (0, Ok(()))
     }
 }
 

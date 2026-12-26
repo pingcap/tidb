@@ -30,6 +30,7 @@
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+use tidb_goruntime::go_heap;
 
 mod analyze;
 mod eval_context;
@@ -947,47 +948,11 @@ fn go_topn_heap_finish(
     };
     let ordering =
         |a: &[tidb_datatype::Datum], b: &[tidb_datatype::Datum]| ordering_in(a, b, false);
-    // `heap_less(i, j)`: `topNHeap.Less` returns true when row i's key sorts
-    // AFTER row j's (`ret > 0`), making the root the worst retained row.
-    let heap_less =
-        |heap: &[(Vec<tidb_datatype::Datum>, Vec<tidb_datatype::Datum>)], i: usize, j: usize| {
-            ordering_in(&heap[i].1, &heap[j].1, true) == std::cmp::Ordering::Greater
-        };
-    let heap_up =
-        |heap: &mut Vec<(Vec<tidb_datatype::Datum>, Vec<tidb_datatype::Datum>)>, mut j: usize| {
-            while j > 0 {
-                let i = (j - 1) / 2;
-                if i == j || !heap_less(heap, j, i) {
-                    break;
-                }
-                heap.swap(i, j);
-                j = i;
-            }
-        };
-    let heap_down =
-        |heap: &mut Vec<(Vec<tidb_datatype::Datum>, Vec<tidb_datatype::Datum>)>,
-         i0: usize,
-         n: usize| {
-            let mut i = i0;
-            loop {
-                let j1 = 2 * i + 1;
-                if j1 >= n {
-                    break;
-                }
-                let mut j = j1;
-                let j2 = j1 + 1;
-                if j2 < n && heap_less(heap, j2, j1) {
-                    j = j2;
-                }
-                if !heap_less(heap, j, i) {
-                    break;
-                }
-                heap.swap(i, j);
-                i = j;
-            }
-            i > i0
-        };
-    let mut heap: Vec<(Vec<tidb_datatype::Datum>, Vec<tidb_datatype::Datum>)> = Vec::new();
+    // `topNHeap.Less` returns true when row a's key sorts AFTER row b's
+    // (`ret > 0`), making the root the worst retained row.
+    type KeyedRow = (Vec<tidb_datatype::Datum>, Vec<tidb_datatype::Datum>);
+    let mut heap_less = |a: &KeyedRow, b: &KeyedRow| ordering_in(&a.1, &b.1, true) == std::cmp::Ordering::Greater;
+    let mut heap: Vec<KeyedRow> = Vec::new();
     for candidate in topn_rows {
         if heap.len() == limit {
             // `tryToAddRow`'s full case: park the candidate at index
@@ -995,18 +960,13 @@ fn go_topn_heap_finish(
             // (a tie keeps the incumbent), then drop the tail.
             heap.push(candidate);
             let tail = heap.len() - 1;
-            if heap_less(&heap, 0, tail) {
+            if heap_less(&heap[0], &heap[tail]) {
                 heap.swap(0, tail);
-                if !heap_down(&mut heap, 0, tail) {
-                    heap_up(&mut heap, 0);
-                }
+                go_heap::fix(&mut heap[..tail], 0, &mut heap_less);
             }
             heap.truncate(tail);
         } else {
-            // `heap.Push`: append, then sift up.
-            heap.push(candidate);
-            let last = heap.len() - 1;
-            heap_up(&mut heap, last);
+            go_heap::push(&mut heap, candidate, &mut heap_less);
         }
     }
     // `topNProcessor.Finish`: `sort.Sort(&ctx.heap.topNSorter)` over the

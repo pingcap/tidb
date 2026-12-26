@@ -7508,11 +7508,7 @@ fn build_partial_worker_kv_ranges(
                         );
                         // Go `TableHandleRangesToKVRanges` of each part.
                         let to_kv = |ranges: &[tidb_ranger::types::Range]| {
-                            if table_info.is_common_handle {
-                                tidb_distsql::common_handle_ranges_to_kv_ranges(Some(&zone), pid, ranges)
-                            } else {
-                                tidb_distsql::table_ranges_to_kv_ranges(pid, ranges)
-                            }
+                            tidb_distsql::table_handle_ranges_to_kv_ranges(Some(&zone), pid, table_info.is_common_handle, ranges)
                         };
                         let mut combined = to_kv(&first).map_err(encoding)?;
                         combined.extend(to_kv(&second).map_err(encoding)?);

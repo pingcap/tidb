@@ -505,8 +505,8 @@ impl BaseFuncDesc {
             if ec.collation.is_empty() {
                 if ec.charset == conn_charset {
                     ec.collation = tidb_charset::CharsetName::from(conn_collation);
-                } else if let Some(coll) = default_collation_for_charset(&ec.charset) {
-                    ec.collation = tidb_charset::CharsetName::from(coll);
+                } else if let Ok(coll) = tidb_charset::charset::default_collation_name(&ec.charset) {
+                    ec.collation = tidb_charset::CharsetName::from(&*coll);
                 } else {
                     ec.collation = tidb_charset::CharsetName::from(conn_collation);
                 }
@@ -797,21 +797,6 @@ pub(super) const NO_NEED_CAST_AGG_FUNCS: &[&str] = &[
     names::JSON_ARRAYAGG,
     names::JSON_OBJECTAGG,
 ];
-
-/// Go `charset.GetDefaultCollation(cs)`, restricted to the charsets this
-/// workspace's collation table can name. `None` is Go's error return, which
-/// `typeInfer4GroupConcat` treats as "fall back to the connection collation".
-fn default_collation_for_charset(charset: &str) -> Option<String> {
-    match charset {
-        "utf8mb4" => Some("utf8mb4_bin".to_owned()),
-        "utf8" => Some("utf8_bin".to_owned()),
-        "binary" => Some("binary".to_owned()),
-        "latin1" => Some("latin1_bin".to_owned()),
-        "ascii" => Some("ascii_bin".to_owned()),
-        "gbk" => Some("gbk_chinese_ci".to_owned()),
-        _ => None,
-    }
-}
 
 /// Go `aggFuncDesc.Args[1].EvalInt(ctx, chunk.Row{})` of APPROX_PERCENTILE's
 /// constant percentage, read by `typeInfer4ApproxPercentile` and

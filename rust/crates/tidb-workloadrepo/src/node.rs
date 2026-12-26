@@ -21,7 +21,6 @@ use std::sync::Arc;
 
 use tidb_session::domain::cluster_session_node::DomainSessions as _;
 use tidb_domain_core::domain::Domain;
-use tidb_session::domain::session_api::SessionContext;
 use tidb_domain::global_sysvars::GlobalSysvars;
 use tidb_session::Session;
 use tidb_terror::MysqlError;
@@ -123,7 +122,6 @@ pub fn register_sysvar_hooks(globals: &GlobalSysvars, worker: &Arc<Worker>) {
 /// Go `dom.SysSessionPool()` as the repository draws its system sessions.
 pub struct WorkloadRepositorySessionPool {
     factory: std::sync::Weak<Domain>,
-    next_connection_id: std::sync::atomic::AtomicU64,
 }
 
 impl WorkloadRepositorySessionPool {
@@ -131,34 +129,18 @@ impl WorkloadRepositorySessionPool {
     pub fn new(factory: &Arc<Domain>) -> Self {
         Self {
             factory: Arc::downgrade(factory),
-            next_connection_id: std::sync::atomic::AtomicU64::new(1_u64 << 62),
         }
     }
 }
 
 impl crate::SessionPool for WorkloadRepositorySessionPool {
     fn get(&self) -> Result<Box<dyn crate::RepositorySession>, String> {
-        use std::sync::atomic::Ordering;
-
         let factory = self
             .factory
             .upgrade()
             .ok_or_else(|| "cluster session factory is stopped".to_owned())?;
-        let connection_id = self.next_connection_id.fetch_add(1, Ordering::Relaxed);
         let session = factory
-            .open_session(SessionContext {
-                connection_id,
-                peer_addr: tidb_session::domain::peer_address::PeerAddress::Tcp(
-                "127.0.0.1:0".parse().expect("loopback socket address"),
-            ),
-                identity: tidb_session::domain::configured_user_store::AuthenticatedIdentity::internal(),
-                client_capability: 0,
-                tls_state: None,
-                compression_algorithm: tidb_mysql::consts::CompressionNone,
-                compression_level: 0,
-                cancellation: tidb_session::domain::session_api::ConnectionCancellation::default(),
-                close: tidb_session::domain::session_api::ConnectionClose::default(),
-            })
+            .open_system_session()
             .map_err(|error| error.message)?;
         Ok(Box::new(WorkloadRepositorySession { session }))
     }

@@ -322,6 +322,10 @@ pub struct CachedPlanFacts {
     pub table_ids: Arc<[i64]>,
     /// Go `StmtCtx.IndexNames`.
     pub index_names: Arc<[String]>,
+    /// Go `StmtCtx.IsTiKV`: the plan's executors read TiKV.
+    pub is_tikv: bool,
+    /// Go `StmtCtx.IsTiFlash`.
+    pub is_tiflash: bool,
 }
 
 impl CachedPlanFacts {
@@ -437,9 +441,6 @@ pub struct ProcessPlanInfo {
     pub used_stats: UsedStatsSource,
     /// Go `StmtCtx.IsSyncStatsFailed`.
     pub is_sync_stats_failed: bool,
-    /// Go `StmtCtx.IsTiFlash` as the planner set it (`buildDataSource`);
-    /// the executor builder's readers add theirs from the plan.
-    pub is_tiflash: bool,
     /// Go `getEncodedPlan` and `getBinaryPlan`: the statement's encoded and
     /// binary plans, rendered when the slow log or the statement summary asks,
     /// after the statement ran, so they carry its runtime statistics.
@@ -524,7 +525,6 @@ impl ProcessPlanInfo {
             previous_explain,
             used_stats,
             is_sync_stats_failed,
-            is_tiflash,
             plan_source,
             runaway_rule_kill_action,
         } = self;
@@ -558,7 +558,6 @@ impl ProcessPlanInfo {
         *explain_marker = false;
         *used_stats = Default::default();
         *is_sync_stats_failed = false;
-        *is_tiflash = false;
         *plan_source = None;
         *runaway_rule_kill_action = None;
     }
@@ -595,7 +594,6 @@ impl Default for ProcessPlanInfo {
             previous_explain: Default::default(),
             used_stats: Default::default(),
             is_sync_stats_failed: Default::default(),
-            is_tiflash: Default::default(),
             plan_source: Default::default(),
             runaway_rule_kill_action: Default::default(),
         }

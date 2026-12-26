@@ -20,11 +20,6 @@ use tidb_privilege_ldap::{LDAP_SASL_AUTH_IMPL, LDAP_SIMPLE_AUTH_IMPL};
 use crate::error::VarError;
 use crate::vars::SessionVars;
 
-/// Go `TiDBOptOn`.
-fn tidb_opt_on(value: &str) -> bool {
-    value.eq_ignore_ascii_case("ON") || value == "1"
-}
-
 /// Go `strconv.ParseInt(s, 10, 64)` of a validated integer.
 fn parse_int(value: &str) -> Result<i64, VarError> {
     tidb_go_strconv::parse_int(value, 10, 64)
@@ -55,7 +50,7 @@ ldap_set_global! {
         Ok(())
     };
     sasl_tls => |s| {
-        LDAP_SASL_AUTH_IMPL.set_enable_tls(tidb_opt_on(s));
+        LDAP_SASL_AUTH_IMPL.set_enable_tls(tidb_vardef::option_values::tidb_opt_on(s));
         Ok(())
     };
     sasl_ca_path => |s| LDAP_SASL_AUTH_IMPL.set_ca_path(s).map_err(tidb_terror::MysqlError::unknown);
@@ -100,7 +95,7 @@ ldap_set_global! {
         Ok(())
     };
     simple_tls => |s| {
-        LDAP_SIMPLE_AUTH_IMPL.set_enable_tls(tidb_opt_on(s));
+        LDAP_SIMPLE_AUTH_IMPL.set_enable_tls(tidb_vardef::option_values::tidb_opt_on(s));
         Ok(())
     };
     simple_ca_path => |s| LDAP_SIMPLE_AUTH_IMPL.set_ca_path(s).map_err(tidb_terror::MysqlError::unknown);

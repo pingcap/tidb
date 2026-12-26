@@ -27,7 +27,7 @@ use tidb_ddl_label::{LabelCodec, LabelRulePatch, Rule};
 use crate::label_manager::{filter_rules_by_keyspace, LabelRuleManager};
 use tikv_client::pd_http;
 
-use tidb_store_driver_txn::cluster_http::block_on_pd_http;
+use tidb_kv::driver::tikv_store::block_on_pd;
 
 /// Go `PDLabelManager`: PD's region-label rules through `pdHTTPCli`.
 pub struct PdLabelManager {
@@ -87,7 +87,7 @@ fn from_pd_label_rule(label_rule: &pd_http::LabelRule) -> Result<Rule, String> {
 
 impl LabelRuleManager for PdLabelManager {
     fn put_label_rule(&self, rule: &Rule) -> Result<(), String> {
-        block_on_pd_http(
+        block_on_pd(
             self.pd_http_client
                 .set_region_label_rule(&to_pd_label_rule(rule)),
         )
@@ -103,11 +103,11 @@ impl LabelRuleManager for PdLabelManager {
                 .collect(),
             delete_rules: patch.delete_rules.snapshot(),
         };
-        block_on_pd_http(self.pd_http_client.patch_region_label_rules(&patch))
+        block_on_pd(self.pd_http_client.patch_region_label_rules(&patch))
     }
 
     fn get_all_label_rules(&self, codec: &dyn LabelCodec) -> Result<Vec<Rule>, String> {
-        let label_rules = block_on_pd_http(self.pd_http_client.get_all_region_label_rules())?;
+        let label_rules = block_on_pd(self.pd_http_client.get_all_region_label_rules())?;
         let rules = label_rules
             .iter()
             .map(from_pd_label_rule)
@@ -117,7 +117,7 @@ impl LabelRuleManager for PdLabelManager {
 
     fn get_label_rules(&self, rule_ids: &[String]) -> Result<BTreeMap<String, Rule>, String> {
         let label_rules =
-            block_on_pd_http(self.pd_http_client.get_region_label_rules_by_ids(rule_ids))?;
+            block_on_pd(self.pd_http_client.get_region_label_rules_by_ids(rule_ids))?;
         label_rules
             .iter()
             .map(|label_rule| Ok((label_rule.id.clone(), from_pd_label_rule(label_rule)?)))

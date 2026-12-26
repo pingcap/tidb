@@ -28,6 +28,7 @@ tidb-config = { path = "../tidb-config" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-hack = { path = "../tidb-hack" }
+tidb-util = { path = "../tidb-util" }
 tidb-kvcache = { path = "../tidb-kvcache" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }

@@ -90,6 +90,7 @@ pub(crate) use tidb_session::domain::native_password;
 pub(crate) use tidb_domain_core::node_config;
 pub mod peer_rpc;
 pub(crate) use tidb_session::domain::pipeline_session;
+mod metrics_push;
 mod query_metrics;
 pub(crate) use tidb_session::domain::real_tikv_node;
 use tidb_session::domain::resultset_source;
@@ -257,6 +258,7 @@ fn run_node_with_log(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
     let memory_arbitrator = MemoryArbitratorAuthority::open(&config)?;
     tidb_resourcemanager::instance_resource_manager().start();
     let _resource_manager_cleanup = ResourceManagerCleanup;
+    tidb_metrics::metricsutil::register_metrics();
     server_metrics::init();
     install_server_boot_gauges();
     // Go's per-package metric inits run from pkg/metrics' RegisterMetrics and
@@ -280,6 +282,11 @@ fn run_node_with_log(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
     tidb_topsql_reporter_metrics::init_metrics_vars();
     let _statement_observation_cleanup = start_statement_observation();
     tidb_metrics::client_go_metrics::init_dashboard_series();
+    {
+        // Go `setupMetrics`.
+        let status = &tidb_config::config_tree::config::get_global_config().status;
+        metrics_push::push_metric(status.metrics_addr.clone(), std::time::Duration::from_secs(status.metrics_interval as u64));
+    }
     if config.store_kind == node_config::StoreKind::Unistore {
         // Go `createStoreDDLOwnerMgrAndDomain`: `kv.StandAloneTiDB = true`.
         tidb_kv::set_standalone_tidb(true);

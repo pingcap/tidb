@@ -441,9 +441,9 @@ pub fn table_rows(
     }
     if name.go_lower_eq("COLLATION_CHARACTER_SET_APPLICABILITY") {
         return Ok(Some(
-            SUPPORTED_COLLATIONS
+            tidb_datatype::supported_collations()
                 .iter()
-                .map(|c| vec![text(c.name), text(c.charset)])
+                .map(|c| vec![text(&c.name), text(&c.charset_name)])
                 .collect(),
         ));
     }
@@ -2339,140 +2339,6 @@ fn numeric_precision_of(field_type: &FieldType, flen: i64) -> i64 {
     }
 }
 
-/// One row of Go's collation registry (`parser/charset/charset.go`'s
-/// `collations` table), restricted to the names `collate.newCollatorMap`
-/// registers minus the hidden `utf8mb4_zh_pinyin_tidb_as_cs` — exactly Go's
-/// `GetSupportedCollations()` under new collation, already name-sorted.
-struct SupportedCollation {
-    name: &'static str,
-    charset: &'static str,
-    id: i64,
-    sortlen: i64,
-    pad_space: bool,
-}
-
-impl SupportedCollation {
-    /// Whether this collation is its charset's default — DERIVED from the
-    /// datatype registry, which applies Go's `collate.switchDefaultCollation`
-    /// at startup (under new collation, `gbk`/`gb18030` default to their
-    /// `_chinese_ci` collations, NOT the literal `_bin` ones in
-    /// `CharacterSetInfos`). A literal here was a THIRD spelling of that
-    /// switch, and it was wrong the first time it was read — probe 23
-    /// caught `SHOW CHARACTER SET` and this memtable disagreeing.
-    fn is_default(&self) -> bool {
-        tidb_charset::Collation::from_name(self.name)
-            .is_some_and(|collation| collation.charset().default_collation() == collation)
-    }
-}
-
-const SUPPORTED_COLLATIONS: &[SupportedCollation] = &[
-    SupportedCollation {
-        name: "ascii_bin",
-        charset: "ascii",
-        id: 65,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "binary",
-        charset: "binary",
-        id: 63,
-        sortlen: 1,
-        pad_space: false,
-    },
-    SupportedCollation {
-        name: "gb18030_bin",
-        charset: "gb18030",
-        id: 249,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "gb18030_chinese_ci",
-        charset: "gb18030",
-        id: 248,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "gbk_bin",
-        charset: "gbk",
-        id: 87,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "gbk_chinese_ci",
-        charset: "gbk",
-        id: 28,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "latin1_bin",
-        charset: "latin1",
-        id: 47,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "utf8_bin",
-        charset: "utf8",
-        id: 83,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "utf8_general_ci",
-        charset: "utf8",
-        id: 33,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "utf8_unicode_ci",
-        charset: "utf8",
-        id: 192,
-        sortlen: 8,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "utf8mb4_0900_ai_ci",
-        charset: "utf8mb4",
-        id: 255,
-        sortlen: 0,
-        pad_space: false,
-    },
-    SupportedCollation {
-        name: "utf8mb4_0900_bin",
-        charset: "utf8mb4",
-        id: 309,
-        sortlen: 1,
-        pad_space: false,
-    },
-    SupportedCollation {
-        name: "utf8mb4_bin",
-        charset: "utf8mb4",
-        id: 46,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "utf8mb4_general_ci",
-        charset: "utf8mb4",
-        id: 45,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "utf8mb4_unicode_ci",
-        charset: "utf8mb4",
-        id: 224,
-        sortlen: 8,
-        pad_space: true,
-    },
-];
-
 /// Go `setDataFromCharacterSets` (`infoschema_reader.go:1804`) over
 /// `charset.CharacterSetInfos`, name-sorted as `GetSupportedCharsets` sorts.
 fn character_sets_rows() -> Vec<Vec<Datum>> {
@@ -3028,17 +2894,17 @@ fn resource_group_row(group: &tidb_model::ResourceGroupInfo) -> Vec<Datum> {
 /// the fixed "Yes"; IS_DEFAULT is empty rather than "No" for a non-default
 /// collation — Go's own spelling.
 fn collations_rows() -> Vec<Vec<Datum>> {
-    SUPPORTED_COLLATIONS
+    tidb_datatype::supported_collations()
         .iter()
         .map(|c| {
             vec![
-                text(c.name),
-                text(c.charset),
-                Datum::Int(c.id),
-                text(if c.is_default() { "Yes" } else { "" }),
+                text(&c.name),
+                text(&c.charset_name),
+                Datum::Int(i64::from(c.id)),
+                text(if c.is_default { "Yes" } else { "" }),
                 text("Yes"),
-                Datum::Int(c.sortlen),
-                text(if c.pad_space { "PAD SPACE" } else { "NO PAD" }),
+                Datum::Int(c.sortlen as i64),
+                text(&c.pad_attribute),
             ]
         })
         .collect()

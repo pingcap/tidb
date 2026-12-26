@@ -272,20 +272,53 @@ pub(super) fn reorg_transaction_at<S, T>(
 where
     S: StoreClient,
 {
-    run_in_new_txn(opener, source, start_ts, 0, true, work)
+    run_in_new_txn(opener, &NewTxnOptions { start_ts, ..NewTxnOptions::new(source.clone()) }, work)
 }
 
-/// Go `kv.RunInNewTxn(ctx, store, retryable, f)`: a commit write conflict
-/// retries the whole transaction only when `retryable`; otherwise it is
-/// the caller's (`ClusterDdlError::ConcurrentSchemaChange`, Go
-/// `kv.IsTxnRetryableError`). `txn_source` is the transaction's
-/// `kv.TxnSource`.
-fn run_in_new_txn<S, T>(
+/// How [`run_in_new_txn`] opens its transactions.
+pub(super) struct NewTxnOptions {
+    /// Go `kv.WithInternalSourceType`.
+    pub(super) source: tidb_kv::RequestSource,
+    /// The start timestamp of a transaction a pooled session opened.
+    pub(super) start_ts: Option<u64>,
+    /// Go `kv.TxnSource`.
+    pub(super) txn_source: u64,
+    /// Whether a commit write conflict retries the whole transaction;
+    /// otherwise it is the caller's (`ClusterDdlError::ConcurrentSchemaChange`,
+    /// Go `kv.IsTxnRetryableError`).
+    pub(super) retryable: bool,
+    /// Go `kv.Priority` and `SetDiskFullOpt`.
+    pub(super) level: tidb_kv::TxnWriteLevel,
+}
+
+impl NewTxnOptions {
+    pub(super) fn new(source: tidb_kv::RequestSource) -> Self {
+        Self {
+            source,
+            start_ts: None,
+            txn_source: 0,
+            retryable: true,
+            level: tidb_kv::TxnWriteLevel::default(),
+        }
+    }
+
+    /// The transactions of `reorg`'s job, at the job's priority
+    /// (`job.Priority`).
+    pub(super) fn of_job(reorg: &AddIndexReorg) -> Self {
+        Self {
+            level: tidb_kv::TxnWriteLevel {
+                priority: tidb_kv::Priority::from_raw(reorg.priority as isize),
+                ..Default::default()
+            },
+            ..Self::new(crate::job_ctx::backfill_request_source(reorg.job_id))
+        }
+    }
+}
+
+/// Go `kv.RunInNewTxn(ctx, store, retryable, f)`.
+pub(super) fn run_in_new_txn<S, T>(
     opener: &Arc<TikvStorage<S>>,
-    source: &tidb_kv::RequestSource,
-    start_ts: Option<u64>,
-    txn_source: u64,
-    retryable: bool,
+    txn: &NewTxnOptions,
     mut work: impl FnMut(
         &mut SnapshotMetaSnapshot,
         Arc<dyn ClusterSnapshot>,
@@ -302,16 +335,17 @@ where
         let mut options = tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions::from(
             tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
         )
-        .with_request_source(source.clone());
+        .with_request_source(txn.source.clone())
+        .with_write_level(txn.level);
         // Go `updateTxnEntrySizeLimitIfNeeded`: the GLOBAL limit, not the
         // session's, bounds a backfill transaction's entries.
         let options_entry_limit = tidb_vardef::TXN_ENTRY_SIZE_LIMIT.load(std::sync::atomic::Ordering::SeqCst);
         options.entry_size_limit = options_entry_limit;
-        let mut transaction = match start_ts {
+        let mut transaction = match txn.start_ts {
             Some(start_ts) => SessionTransaction::begin_at(Arc::clone(opener), start_ts, options)?,
             None => SessionTransaction::begin(Arc::clone(opener), options)?,
         };
-        transaction.set_txn_source(txn_source);
+        transaction.set_txn_source(txn.txn_source);
         let start_ts = transaction.start_ts();
         attempts.began(start_ts);
         // The batch writes into the transaction's MemDB, which took Go
@@ -351,7 +385,7 @@ where
             Ok(_) => return Ok(value),
             Err(error) => {
                 let cause = classify_session_ddl_commit_error(0, error);
-                if retryable
+                if txn.retryable
                     && matches!(cause, ClusterDdlError::ConcurrentSchemaChange { .. })
                     && attempt + 1 < tidb_kv::MAX_RETRY_COUNT
                 {
@@ -451,7 +485,7 @@ where
     // before the reorganization's version, which is this transaction's
     // start timestamp.
     crate::delay_for_async_commit();
-    let result = reorg_transaction(opener, &crate::job_ctx::backfill_request_source(reorg.job_id), |meta, snapshot, buffer, start_ts| {
+    let result = run_in_new_txn(opener, &NewTxnOptions::of_job(reorg), |meta, snapshot, buffer, start_ts| {
         let handle = if reorg.merging {
             // Go `checkIfTempIndexReorgWorkCanSkip`.
             let empty = match tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/skipReorgWorkForTempIndex") {
@@ -1116,7 +1150,7 @@ where
                 }
             });
             // Go `updateReorgInfo`: the next partition's range, persisted.
-            let range = reorg_transaction(opener, &crate::job_ctx::backfill_request_source(reorg.job_id), |_, snapshot, buffer, _| {
+            let range = run_in_new_txn(opener, &NewTxnOptions::of_job(reorg), |_, snapshot, buffer, _| {
                 Ok((
                     table_range(backfiller, reorg, *physical_id, snapshot, buffer)?,
                     Vec::new(),
@@ -1246,7 +1280,7 @@ where
                 .flatten()
             };
             let range_end_key = |start: &[u8], end: &[u8]| {
-                reorg_transaction(opener, &crate::job_ctx::backfill_request_source(reorg.job_id), |_, snapshot, buffer, _| {
+                run_in_new_txn(opener, &NewTxnOptions::of_job(reorg), |_, snapshot, buffer, _| {
                     let answer = backfiller.reorg_add_index(
                         reorg,
                         AddIndexReorgWork::RangeEndKey { start, end },
@@ -1366,15 +1400,19 @@ where
     {
         panic!("panic test");
     }
-    let source = crate::job_ctx::backfill_request_source(reorg.job_id);
+    let mut txn = NewTxnOptions::of_job(reorg);
+    txn.retryable = merge_index.is_none();
+    if reorg.clean_up_global_index {
+        // Go `cleanUpIndexWorker.BackfillData`: it frees space.
+        txn.level.disk_full_opt = tikv_client::proto::kvrpcpb::DiskFullOpt::AllowedOnAlmostFull;
+    }
     // Go `updateColumnWorker.BackfillData`: TiCDC does not want a column
     // change's rewritten rows.
-    let mut txn_source = 0;
     if reorg.column.is_some() {
-        tidb_kv::set_lossy_ddl_reorg_source(&mut txn_source, tidb_kv::LOSSY_DDL_COLUMN_REORG_SOURCE)
+        tidb_kv::set_lossy_ddl_reorg_source(&mut txn.txn_source, tidb_kv::LOSSY_DDL_COLUMN_REORG_SOURCE)
             .expect("the column reorg source is in range");
     }
-    let step = run_in_new_txn(opener, &source, None, txn_source, merge_index.is_none(), |_, snapshot, buffer, _| {
+    let step = run_in_new_txn(opener, &txn, |_, snapshot, buffer, _| {
         if !reorg_runnable(step_cancelled, check_owner)? {
             return Ok((BatchStep::Interrupted, Vec::new()));
         }

@@ -72,7 +72,7 @@ pub fn get_mvcc_by_key(store: &dyn RegionStore, key: Option<&[u8]>, decode_mvcc_
         return String::new();
     };
     let region_id = get_region_id_by_key(store, key);
-    let decode_key: String = key.iter().map(|byte| format!("{byte:02X}")).collect();
+    let decode_key = tidb_goruntime::go_hex::encode_uppercase_to_string(key);
 
     // Go `json.Marshal(map[string]any)`: the keys in sorted order, "mvcc"
     // the response struct in its field order.

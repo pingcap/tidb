@@ -400,6 +400,10 @@ where
         TikvTxn::set_request_source(self, source);
     }
 
+    fn set_write_level(&mut self, level: tidb_kv::TxnWriteLevel) {
+        TikvTxn::set_write_level(self, level);
+    }
+
     fn set_snapshot_runtime_stats(&mut self, stats: tidb_kv::SnapshotRuntimeStatsHandle) {
         TikvTxn::set_snapshot_runtime_stats(self, Some(stats.0));
     }

@@ -483,6 +483,9 @@ impl<S: PdClient> TikvTxn<S> {
                 .request_source_type
                 .clone_from(&context.request_source_type);
         }
+        if let Some(priority) = context.txn_priority {
+            self.set_priority(priority);
+        }
         if self.applied_kv_context.resource_group_name == context.resource_group_name {
             return false;
         }
@@ -497,6 +500,20 @@ impl<S: PdClient> TikvTxn<S> {
         self.set_request_source_internal(source.internal);
         self.set_request_source_type(source.source_type.clone());
         self.set_explicit_request_source_type(source.explicit_source_type.clone());
+    }
+    /// Go `KVTxn.SetPriority` (`getTiKVPriority`) and `KVTxn.SetDiskFullOpt`.
+    pub fn set_write_level(&mut self, level: tidb_kv::TxnWriteLevel) {
+        self.set_priority(level.priority);
+        self.kv_txn.inner_mut().set_disk_full_option(level.disk_full_opt);
+    }
+    /// Go `txn.SetOption(kv.Priority, ...)`.
+    fn set_priority(&mut self, priority: tidb_kv::Priority) {
+        let priority = match priority {
+            tidb_kv::Priority::High => tikv_client::Priority::High,
+            tidb_kv::Priority::Low => tikv_client::Priority::Low,
+            _ => tikv_client::Priority::Normal,
+        };
+        self.kv_txn.inner_mut().set_priority(priority);
     }
     /// Go `KVTxn.SetRequestSourceInternal`.
     pub fn set_request_source_internal(&mut self, internal: bool) {
@@ -1122,6 +1139,15 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn retry_fair_locking(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if self.is_statement_locking() {
             self.retry_statement_locking().map_err(|error| self.extract_key_err(error))?;
+        }
+        Ok(())
+    }
+    /// Go `KVTxn.CancelFairLocking`: the locks taken fairly go, and fair
+    /// locking ends until it is started again.
+    pub fn cancel_fair_locking(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.fair_locking = false;
+        if self.is_statement_locking() {
+            self.cancel_statement_locking().map_err(|error| self.extract_key_err(error))?;
         }
         Ok(())
     }

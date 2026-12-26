@@ -17,6 +17,7 @@ tidb-logutil = { path = "../tidb-logutil" }
 hashbrown.workspace = true
 tikv-client.workspace = true
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-stringutil = { path = "../tidb-stringutil" }
 chrono = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }

@@ -197,6 +197,9 @@ pub fn cluster_session_stack(
     let users = node_accounts(config, global_vars);
     // Go `domain_sysvars.go`: the TSO and follower sysvars tune the store's
     // PD client (`store.GetPDClient().UpdateOption`).
+    if let Some(id) = authority.tikv_store().store().keyspace().context_keyspace_id() {
+        tidb_metrics::metricsutil::set_keyspace_id(id);
+    }
     if let Some(options) = authority.tikv_store().store().pd_client().pd_options() {
         users
             .global_vars()

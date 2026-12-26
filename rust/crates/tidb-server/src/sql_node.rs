@@ -932,7 +932,12 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
     }
 
     fn run_accept_loop(self, limit: Option<usize>) -> Result<(), SqlNodeError> {
-        self.run_accept_loop_with(limit, prepare_accepted_stream)
+        // Go `Server.Run`, and `closeListener` once every worker is done.
+        let event = |name| tidb_metrics::server::EVENT_TOTAL.with_label_values(&[name]).inc();
+        event("server-start");
+        let result = self.run_accept_loop_with(limit, prepare_accepted_stream);
+        event("server-stop");
+        result
     }
 
     fn run_accept_loop_with<P>(

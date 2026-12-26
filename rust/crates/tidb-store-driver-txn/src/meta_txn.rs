@@ -115,11 +115,6 @@ pub struct MetaTxn<S: StoreClient> {
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     start_ts: u64,
     timeout: Duration,
-    /// Whether `meta.NewMutator` configured this transaction. Go applies
-    /// `PriorityHigh` and `DiskFullOpt_AllowedOnAlmostFull`; the live
-    /// transaction exposes neither knob, so the request is recorded where a
-    /// later transport option can read it rather than silently dropped.
-    configured_for_meta: bool,
 }
 
 impl<S> MetaTxn<S>
@@ -133,14 +128,7 @@ where
             writes: BTreeMap::new(),
             start_ts,
             timeout,
-            configured_for_meta: false,
         }
-    }
-
-    /// Whether `meta.NewMutator` has configured this transaction.
-    #[must_use]
-    pub fn configured_for_meta(&self) -> bool {
-        self.configured_for_meta
     }
 
     fn live(&mut self) -> Result<&mut LiveTransaction<S>, MetaError> {
@@ -188,8 +176,11 @@ where
         self.start_ts
     }
 
+    /// Go `NewMutator`'s `txn.SetOption` and `txn.SetDiskFullOpt`.
     fn configure_meta_mutator(&mut self) {
-        self.configured_for_meta = true;
+        if let Some(transaction) = self.transaction.as_mut() {
+            transaction.set_write_level(tidb_kv::TxnWriteLevel::META_MUTATOR);
+        }
     }
 }
 

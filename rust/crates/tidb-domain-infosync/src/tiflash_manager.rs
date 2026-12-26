@@ -18,6 +18,7 @@
 //! (`DeleteTiFlashPlacementRules`) and the replica poller's group config
 //! (`SetTiFlashGroupConfig`).
 
+use tidb_kv::driver::tikv_store::block_on_pd;
 use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::Mutex;
 
@@ -154,20 +155,16 @@ impl TiFlashReplicaManagerCtx {
     }
 }
 
-fn block_on<T: Send>(request: impl std::future::Future<Output = tikv_client::Result<T>> + Send) -> Result<T, String> {
-    tidb_store_driver_txn::cluster_http::block_on_pd_http(request)
-}
-
 impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
     fn set_tiflash_group_config(&self) -> Result<(), String> {
-        let group_config = block_on(
+        let group_config = block_on_pd(
             self.pd_http_client
                 .get_placement_rule_group_by_id(tidb_placement::TIFLASH_RULE_GROUP_ID),
         )?;
         if group_config.index == tidb_placement::RULE_INDEX_TIFLASH && !group_config.r#override {
             return Ok(());
         }
-        block_on(self.pd_http_client.set_placement_rule_group(&pd_http::RuleGroup {
+        block_on_pd(self.pd_http_client.set_placement_rule_group(&pd_http::RuleGroup {
             id: tidb_placement::TIFLASH_RULE_GROUP_ID.to_owned(),
             index: tidb_placement::RULE_INDEX_TIFLASH,
             r#override: false,
@@ -180,9 +177,9 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
         let rule = &encode_rule(self.codec, rule);
         self.set_tiflash_group_config()?;
         if rule.count == 0 {
-            return block_on(self.pd_http_client.delete_placement_rule(&rule.group_id, &rule.id));
+            return block_on_pd(self.pd_http_client.delete_placement_rule(&rule.group_id, &rule.id));
         }
-        block_on(self.pd_http_client.set_placement_rule(rule))
+        block_on_pd(self.pd_http_client.set_placement_rule(rule))
     }
 
     /// Go `doSetPlacementRuleBatch`: the group config, then one batch where
@@ -201,11 +198,11 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
                 delete_by_id_prefix: false,
             })
             .collect();
-        block_on(self.pd_http_client.set_placement_rule_in_batch(&rule_ops))
+        block_on_pd(self.pd_http_client.set_placement_rule_in_batch(&rule_ops))
     }
 
     fn get_placement_rule(&self, table_id: i64) -> Result<pd_http::Rule, String> {
-        block_on(
+        block_on_pd(
             self.pd_http_client
                 .get_placement_rule(tidb_placement::TIFLASH_RULE_GROUP_ID, &encode_rule_id(self.codec, make_rule_id(table_id))),
         )
@@ -218,11 +215,11 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
         let key_ranges: Vec<_> = table_ids
             .iter()
             .map(|&table_id| {
-                let (start, end) = table_region_range(self.codec, table_id);
+                let (start, end) = tiflash_region_range(self.codec, table_id);
                 pd_http::new_key_range(start, end)
             })
             .collect();
-        block_on(self.pd_http_client.accelerate_schedule_in_batch(&key_ranges))
+        block_on_pd(self.pd_http_client.accelerate_schedule_in_batch(&key_ranges))
     }
 
     fn update_tiflash_progress_cache(&self, table_id: i64, progress: f64) {
@@ -242,7 +239,7 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
     }
 
     fn get_stores_stat(&self) -> Result<pd_http::StoresInfo, String> {
-        block_on(self.pd_http_client.get_stores())
+        block_on_pd(self.pd_http_client.get_stores())
     }
 
     fn sync_tiflash_table_schema(&self, table_id: i64, stores: &[pd_http::StoreInfo]) -> Result<(), String> {
@@ -253,8 +250,8 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
     }
 
     fn get_region_count_from_pd(&self, table_id: i64) -> Result<i64, String> {
-        let (start, end) = table_region_range(self.codec, table_id);
-        block_on(
+        let (start, end) = tiflash_region_range(self.codec, table_id);
+        block_on_pd(
             self.pd_http_client
                 .get_region_status_by_key_range(&pd_http::new_key_range(start, end), true),
         )
@@ -1383,7 +1380,7 @@ fn encode_rule_id(codec: tikv_client::request::Keyspace, rule_id: String) -> Str
 
 /// The record range of `table_id` as PD's region APIs take it:
 /// `EncodeRegionRange` over `GenTableRecordPrefix` .. `EncodeTablePrefix(id+1)`.
-fn table_region_range(codec: tikv_client::request::Keyspace, table_id: i64) -> (Vec<u8>, Vec<u8>) {
+fn tiflash_region_range(codec: tikv_client::request::Keyspace, table_id: i64) -> (Vec<u8>, Vec<u8>) {
     codec.encode_region_range(
         &tidb_tablecodec::table_key::gen_table_record_prefix(table_id),
         &tidb_tablecodec::table_key::encode_table_prefix(table_id + 1),
@@ -1456,7 +1453,7 @@ mod tests {
         tidb_codec::encode_bytes(&mut start, &v2.start_key);
         let mut end = Vec::new();
         tidb_codec::encode_bytes(&mut end, &v2.end_key);
-        assert_eq!(super::table_region_range(codec, 100), (start, end));
+        assert_eq!(super::tiflash_region_range(codec, 100), (start, end));
     }
 
     #[test]

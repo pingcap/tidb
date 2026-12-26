@@ -65,9 +65,10 @@ pub mod labels {
     pub const UNDETERMINED: &str = "undetermined";
 }
 
-/// Go `metrics.PacketIOCounter`.
-pub static PACKET_IO_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    crate::register(IntCounterVec::new(
+/// Go `metrics.PacketIOCounter`, sharded per thread: every connection counts
+/// every packet.
+pub static PACKET_IO_BYTES: LazyLock<tikv_client::metrics::ShardedCounterVec> = LazyLock::new(|| {
+    crate::register(tikv_client::metrics::ShardedCounterVec::new(
         Opts::new(
             "tidb_server_packet_io_bytes",
             "Counters of packet IO bytes.",
@@ -427,8 +428,8 @@ pub static PD_API_EXECUTION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| 
 });
 
 /// Go `metrics.PDAPIRequestCounter`.
-pub static PD_API_REQUEST_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    crate::register(IntCounterVec::new(
+pub static PD_API_REQUEST_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_server_pd_api_request_total",
             "Counter of the pd http api requests",

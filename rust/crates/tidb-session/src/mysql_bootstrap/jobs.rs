@@ -413,6 +413,8 @@ pub(crate) fn execute_on<S: tidb_store_driver_txn::transaction::StoreClient>(
         &mut |overlay, _, last, sql, view| {
             if !started {
                 let mut txn = opener.begin().map_err(|e| error(e.to_string()))?;
+                // Go `meta.NewMutator(txn)`.
+                txn.set_write_level(tidb_kv::TxnWriteLevel::META_MUTATOR);
                 txn.stage_mutations(overlay.net_mutations()?).map_err(|e| error(e.to_string()))?;
                 txn.commit(&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0)
                     .map_err(|e| error(tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*e).message))?;

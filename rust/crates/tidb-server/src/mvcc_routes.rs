@@ -35,7 +35,7 @@ struct MvccKv {
 }
 
 fn upper_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02X}")).collect()
+    tidb_goruntime::go_hex::encode_uppercase_to_string(&bytes)
 }
 
 fn to_json(value: &impl Serialize) -> Result<String, String> {

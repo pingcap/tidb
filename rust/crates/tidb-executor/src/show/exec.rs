@@ -60,11 +60,6 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     fn require_visible_database(&self, database: &str) -> Result<(), DriverError>;
     /// Go `ErrNoDB` for an unqualified name with no current database.
     fn require_current_database(&self) -> Result<&str, DriverError>;
-    /// Go `buildShow`'s SHOW CREATE privilege check.
-    fn require_show_create_privilege(&self, database: &str, table_name: &str)
-        -> Result<(), DriverError>;
-    /// Go `buildShow`'s SELECT check on the `mysql` stats table.
-    fn require_show_stats_privilege(&self, table: &str) -> Result<(), DriverError>;
     /// Go `infoschema`'s `TableSizeStats` image: the statement's catalog
     /// with the table-size cache folded in.
     fn table_storage_statistics_catalog(&mut self) -> Result<crate::SessionExtendedInfoSchema, DriverError>;
@@ -450,7 +445,6 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         let want_sequence = contents.tp == tidb_ast::ShowStmtType::CreateSequence;
         let (database, table_name) =
             (contents.db_name.clone(), contents.table_name.clone().unwrap_or_default());
-        self.require_show_create_privilege(&database, &table_name)?;
         let ctx = self.statement_context(false);
         // A view answers either spelling with the same row, which
         // is Go's own behaviour; only `SHOW CREATE VIEW` on a base
@@ -652,14 +646,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             | T::Profiles
             | T::OpenTables
             | T::Plugins => Vec::new(),
-            T::Backups => {
-                crate::brie::require_brie_privilege(self, tidb_ast::BrieKind::Backup)?;
-                crate::brie::GLOBAL_BRIE_QUEUE.fetch_show_brie(tidb_ast::BrieKind::Backup)
-            },
-            T::Restores => {
-                crate::brie::require_brie_privilege(self, tidb_ast::BrieKind::Restore)?;
-                crate::brie::GLOBAL_BRIE_QUEUE.fetch_show_brie(tidb_ast::BrieKind::Restore)
-            },
+            T::Backups => crate::brie::GLOBAL_BRIE_QUEUE.fetch_show_brie(tidb_ast::BrieKind::Backup),
+            T::Restores => crate::brie::GLOBAL_BRIE_QUEUE.fetch_show_brie(tidb_ast::BrieKind::Restore),
             T::Tables => {
                 // Go `fetchShowTables` reads `e.is`, the statement's
                 // infoschema (a `tidb_snapshot` one included), and lists no
@@ -705,10 +693,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 ))
             }
             // Go `ShowExec.fetchShowStatsMeta` (`executor/show_stats.go:36`).
-            T::StatsMeta => {
-                self.require_show_stats_privilege("stats_meta")?;
-                self.stats_meta_rows(leaf.extractor.as_deref())?
-            }
+            T::StatsMeta => self.stats_meta_rows(leaf.extractor.as_deref())?,
             T::StatsHealthy => self.stats_healthy_rows(leaf.extractor.as_deref())?,
             T::ColumnStatsUsage => self.column_stats_usage_rows()?,
             T::HistogramsInFlight => {
@@ -768,18 +753,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             // Go `fetchShowDistributionJobs`.
             T::DistributionJobs => crate::distribute::fetch_show_distribution_jobs(contents.distribution_job_id)?,
             T::StatsTopN => self.stats_topn_rows()?,
-            T::StatsBuckets => {
-                self.require_show_stats_privilege("stats_buckets")?;
-                self.stats_buckets_rows()?
-            }
-            T::StatsHistograms => {
-                self.require_show_stats_privilege("stats_histograms")?;
-                self.stats_histograms_rows()?
-            }
-            T::StatsLocked => {
-                self.require_show_stats_privilege("stats_table_locked")?;
-                self.stats_locked_rows()?
-            }
+            T::StatsBuckets => self.stats_buckets_rows()?,
+            T::StatsHistograms => self.stats_histograms_rows()?,
+            T::StatsLocked => self.stats_locked_rows()?,
             T::CreateUser => {
                 let spec = contents
                     .user
@@ -1684,7 +1660,6 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 let path = [show.db_name.clone(), show.table_name.clone().unwrap_or_default()];
                 let path = path.as_slice();
                 let (database, table_name) = self.placement_table_name(path)?;
-                self.require_show_create_privilege(&database, &table_name)?;
                 self.with_catalog_mut(|catalog| {
                     let (database, entry_name, entry) =
                         placement_table(catalog, &database, &table_name)?;
@@ -1697,7 +1672,6 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 let table = table.as_slice();
                 let partition = &show.partition;
                 let (database, table_name) = self.placement_table_name(table)?;
-                self.require_show_create_privilege(&database, &table_name)?;
                 self.with_catalog_mut(|catalog| {
                     let (database, entry_name, entry) =
                         placement_table(catalog, &database, &table_name)?;

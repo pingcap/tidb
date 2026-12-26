@@ -1534,40 +1534,14 @@ fn schedule_tasks(
     drop(rows_tx); // task done: close rowsCh
 }
 
-/// Go `util.ReadLine`: one line up to `maxLineSize`; `Err("EOF")` mirrors
-/// `io.EOF`.
+/// Go `readLine`; `Err("EOF")` is Go's `io.EOF`.
 fn read_line<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
-    let mut line = Vec::new();
-    let read = reader
-        .read_until(b'\n', &mut line)
-        .map_err(|e| e.to_string())?;
-    if read == 0 {
-        return Err("EOF".to_owned());
-    }
-    if line.last() == Some(&b'\n') {
-        line.pop();
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-    }
-    if line.len() > MAX_LINE_SIZE {
-        return Err(format!("single line length exceeds limit: {MAX_LINE_SIZE}"));
-    }
-    Ok(line)
+    tidb_util::misc::read_line(reader, MAX_LINE_SIZE)?.ok_or_else(|| "EOF".to_owned())
 }
 
-/// Go `util.ReadLines`: `count` lines; a trailing short read with at least
-/// one line collected is not an error.
+/// Go `readLines`; `Err("EOF")` is Go's `io.EOF`.
 fn read_lines<R: BufRead>(reader: &mut R, count: usize) -> Result<Vec<Vec<u8>>, String> {
-    let mut lines = Vec::with_capacity(count);
-    for _ in 0..count {
-        match read_line(reader) {
-            Ok(line) => lines.push(line),
-            Err(error) if error == "EOF" && !lines.is_empty() => return Ok(lines),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(lines)
+    tidb_util::misc::read_lines(reader, count, MAX_LINE_SIZE)?.ok_or_else(|| "EOF".to_owned())
 }
 
 trait SeekReadStart {

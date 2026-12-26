@@ -31,6 +31,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Utc};
+use tidb_hack::raw_bytes::{bytes_to_str, str_to_bytes};
 use tidb_datatype::{
     core_time_from_datetime, BinaryJSON, Datum, FieldType, SessionTimeZone, Time, TimeType,
 };
@@ -119,26 +120,11 @@ pub fn parse_time(s: &str) -> Result<DateTime<FixedOffset>, String> {
     }
 }
 
-/// Go `util.ReadLine` through `getOneLine`: one line without its `\n` or
-/// `\r\n`; `None` at the end of the input.
-fn read_line(reader: &mut dyn BufRead) -> Result<Option<String>, String> {
-    let mut buf = Vec::new();
-    let read = reader
-        .read_until(b'\n', &mut buf)
-        .map_err(|error| error.to_string())?;
-    if read == 0 {
-        return Ok(None);
-    }
-    if buf.last() == Some(&b'\n') {
-        buf.pop();
-        if buf.last() == Some(&b'\r') {
-            buf.pop();
-        }
-    }
-    if buf.len() > MAX_LINE_SIZE {
-        return Err(format!("single line length exceeds limit: {MAX_LINE_SIZE}"));
-    }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+/// Go `getOneLine`: one line; `None` at the end of the input. A byte that is
+/// not UTF-8 is carried as its `raw_bytes` escape.
+fn get_one_line(reader: &mut dyn BufRead) -> Result<Option<String>, String> {
+    let line = tidb_util::misc::read_line(reader, MAX_LINE_SIZE)?;
+    Ok(line.map(|line| bytes_to_str(&line).into_owned()))
 }
 
 /// Opens a log file for line reading, decompressing a `.gz` rotation.
@@ -161,7 +147,7 @@ fn go_open_error(path: &str, error: &std::io::Error) -> String {
 fn file_start_time(path: &str, compressed: bool) -> Result<Option<DateTime<FixedOffset>>, String> {
     let mut reader = open_reader(path, compressed)?;
     for _ in 0..128 {
-        let Some(line) = read_line(reader.as_mut())? else {
+        let Some(line) = get_one_line(reader.as_mut())? else {
             // Go's `io.EOF`, which the caller skips without a warning.
             return Ok(None);
         };
@@ -215,7 +201,7 @@ fn read_last_lines(file: &mut std::fs::File, end_cursor: u64) -> Result<(Vec<Str
         }
     }
     let tail = &lines[first_non_newline..];
-    Ok((split_slow_log_lines(&String::from_utf8_lossy(tail)), tail.len()))
+    Ok((split_slow_log_lines(&bytes_to_str(tail)), tail.len()))
 }
 
 /// Go `splitSlowLogLines`.
@@ -469,14 +455,14 @@ fn parse_user_or_host_value(value: &str) -> String {
 
 /// Go `parsePlan`: the decoded `tidb_decode_plan('...')` payload, or the raw
 /// text when it does not decode.
-fn parse_plan(plan: &str) -> String {
+fn parse_plan(plan: &str) -> Vec<u8> {
     if plan.len() <= SLOW_LOG_PLAN_PREFIX.len() + SLOW_LOG_PLAN_SUFFIX.len() {
-        return plan.to_owned();
+        return str_to_bytes(plan).into_owned();
     }
     let inner = &plan[SLOW_LOG_PLAN_PREFIX.len()..plan.len() - SLOW_LOG_PLAN_SUFFIX.len()];
     match tidb_plancodec::decode_plan(inner) {
-        Ok(decoded) => String::from_utf8_lossy(&decoded).into_owned(),
-        Err(_) => inner.to_owned(),
+        Ok(decoded) => decoded,
+        Err(_) => str_to_bytes(inner).into_owned(),
     }
 }
 
@@ -810,7 +796,7 @@ impl Parser<'_> {
                 ColumnKind::Float => Datum::Real(
                     tidb_go_strconv::parse_float(value).map_err(|(_, error)| error.to_string())?,
                 ),
-                ColumnKind::Text => Datum::new_string_datum(value),
+                ColumnKind::Text => Datum::new_string_datum(str_to_bytes(value).into_owned()),
                 ColumnKind::Int => Datum::Int(
                     tidb_go_strconv::parse_int(value, 10, 64).map_err(|(_, error)| error.to_string())?,
                 ),
@@ -950,7 +936,7 @@ impl Parser<'_> {
         if let Some(index) = self.in_memory_original_query_index {
             if let Some(unredacted_queries) = crate::slow_query_cache::global_unredacted_queries(keys) {
                 for (row, query) in rows.iter_mut().zip(unredacted_queries) {
-                    row[index] = Datum::new_string_datum(query);
+                    row[index] = Datum::new_string_datum(str_to_bytes(&query).into_owned());
                 }
             }
         }
@@ -1103,7 +1089,7 @@ const PARSE_SLOW_LOG_BATCH_SIZE: usize = 64;
 
 /// Go `calculateLogSize`.
 fn calculate_log_size(log: &[(String, usize)]) -> i64 {
-    log.iter().map(|(line, _)| line.len() as i64).sum()
+    log.iter().map(|(line, _)| str_to_bytes(line).len() as i64).sum()
 }
 
 /// Go `calculateDatumsSize`.
@@ -1148,7 +1134,7 @@ impl<'a> BatchReader<'a> {
                     self.file_line = 0;
                 }
                 let reader = self.reader.as_mut().expect("opened above");
-                let Some(line) = read_line(reader.as_mut())? else {
+                let Some(line) = get_one_line(reader.as_mut())? else {
                     self.reader = None;
                     continue;
                 };
@@ -1336,7 +1322,7 @@ fn load_compressed_blocks(path: &str) -> Result<Vec<Vec<String>>, String> {
     let mut blocks = Vec::new();
     let mut block = Vec::new();
     let mut has_start_flag = false;
-    while let Some(line) = read_line(reader.as_mut())? {
+    while let Some(line) = get_one_line(reader.as_mut())? {
         if line.starts_with(SLOW_LOG_START_PREFIX_STR) {
             if has_start_flag {
                 block.clear();
@@ -1501,6 +1487,31 @@ mod tests {
             "{stats}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Go's strings hold any bytes: a statement a latin1 client sent comes
+    /// back from the slow log as it was.
+    #[test]
+    fn a_statements_raw_bytes_survive_the_slow_log() {
+        let dir = std::env::temp_dir().join(format!("slow-query-raw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tidb-slow.log");
+        let mut log = b"# Time: 2026-11-05T10:00:00.000000+08:00\n# Prev_stmt: set @a = '\xe9'\nselect 'caf\xe9';\n".to_vec();
+        std::fs::write(&path, &log).unwrap();
+        let columns = tidb_infoschema::infoschema_meta::table_schema("SLOW_QUERY").unwrap();
+        let checker = SlowLogChecker { has_process_priv: true, ..Default::default() };
+        let tz = SessionTimeZone::utc_ref();
+        let tracker = tidb_memory::Tracker::new(1, -1);
+        let read = retrieve_slow_query_rows(&columns, &checker, tz, path.to_str().unwrap(), Some(&tracker), 0, false, 1).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let value = |name: &str| {
+            let index = columns.iter().position(|(column, _)| column.eq_ignore_ascii_case(name)).unwrap();
+            read.rows[0][index].clone()
+        };
+        assert_eq!(value("Query"), Datum::new_string_datum(b"select 'caf\xe9';".to_vec()));
+        assert_eq!(value("Prev_stmt"), Datum::new_string_datum(b"set @a = '\xe9'".to_vec()));
+        log.retain(|byte| *byte != b'\n');
+        assert_eq!(tracker.max_consumed(), log.len() as i64 + calculate_datums_size(&read.rows));
     }
 
     #[test]

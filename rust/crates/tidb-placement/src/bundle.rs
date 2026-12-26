@@ -247,14 +247,14 @@ pub fn new_bundle_from_sugar_options(
         ));
     }
 
-    let primary_region = go_trim_space(&options.primary_region);
+    let primary_region = options.primary_region.trim();
 
     let mut regions: Vec<String> = Vec::new();
-    let trimmed_regions = go_trim_space(&options.regions);
+    let trimmed_regions = options.regions.trim();
     if !trimmed_regions.is_empty() {
         regions = trimmed_regions
             .split(',')
-            .map(|region| go_trim_space(region).to_owned())
+            .map(|region| region.trim().to_owned())
             .collect();
     }
 
@@ -369,11 +369,6 @@ pub fn new_bundle_from_sugar_options(
         rules,
         ..Bundle::default()
     })
-}
-
-/// Go `strings.TrimSpace` over the Unicode space set Go uses.
-fn go_trim_space(value: &str) -> &str {
-    value.trim_matches(|character: char| character.is_whitespace())
 }
 
 /// Go `newBundleFromOptions`: non-exported functionality function, do not use

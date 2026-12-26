@@ -15,6 +15,7 @@ test = false
 workspace = true
 
 [dependencies]
+uuid = { version = "1", features = ["v4"] }
 tidb-stringutil = { path = "../tidb-stringutil" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-set = { path = "../tidb-set" }

@@ -55,9 +55,7 @@ fn heap_less<T: HeapElem>(a: &MergeHeapElem<T>, b: &MergeHeapElem<T>) -> bool {
 
 /// Go `heap.Push`.
 fn heap_push<T: HeapElem>(h: &mut Vec<MergeHeapElem<T>>, x: MergeHeapElem<T>) {
-    h.push(x);
-    let n = h.len() - 1;
-    go_heap::up(h, n, &mut heap_less);
+    go_heap::push(h, x, &mut heap_less);
 }
 
 /// Go `openAndGetFirstElem`: opens the readers concurrently and reads each

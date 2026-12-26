@@ -28,7 +28,6 @@ mod flusher;
 pub mod manager;
 pub mod record;
 mod syncer;
-mod ttlcache;
 
 pub use checker::Checker;
 pub use manager::{ExitSignal, Manager, MANUAL_SOURCE, MAX_WAIT_DURATION};

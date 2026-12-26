@@ -13,24 +13,11 @@ pub struct RealTiKvSessionTimeZone {
 
 impl Default for RealTiKvSessionTimeZone {
     fn default() -> Self {
-        Self::from_timeutil(tidb_timeutil::system_location())
+        Self { zone: tidb_timeutil::system_location().into() }
     }
 }
 
 impl RealTiKvSessionTimeZone {
-    fn from_timeutil(zone: tidb_timeutil::TimeZone) -> Self {
-        let zone = match zone {
-            tidb_timeutil::TimeZone::Local => tidb_datatype::SessionTimeZone::Local,
-            tidb_timeutil::TimeZone::Named(zone) => {
-                tidb_datatype::SessionTimeZone::Named(zone)
-            }
-            tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-                tidb_datatype::SessionTimeZone::Fixed { name: name.into(), offset_secs }
-            }
-        };
-        Self { zone }
-    }
-
     /// The shared zone used by reads and writes.
     pub fn zone(&self) -> tidb_datatype::SessionTimeZone {
         self.zone.clone()
@@ -38,9 +25,7 @@ impl RealTiKvSessionTimeZone {
 
     /// Parses the complete Go `timeutil.ParseTimeZone` domain.
     pub fn parse(value: &str) -> Result<Self, tidb_terror::TerrorError> {
-        Ok(Self::from_timeutil(tidb_timeutil::parse_time_zone(
-            value,
-        )?))
+        Ok(Self { zone: tidb_timeutil::parse_time_zone(value)?.into() })
     }
 }
 

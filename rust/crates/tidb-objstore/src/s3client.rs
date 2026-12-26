@@ -178,7 +178,7 @@ pub(crate) struct S3Client {
 }
 
 /// Go `noSuchKey`.
-const NO_SUCH_KEY: &str = "NoSuchKey";
+pub(crate) const NO_SUCH_KEY: &str = "NoSuchKey";
 
 impl S3Client {
     /// Signs `request` as the storage's service checks it: SigV4, or KS3's V2.
@@ -288,69 +288,34 @@ impl S3Client {
         Ok((status, body))
     }
 
-    /// Go `s3Client.CheckBucketExistence` (`HeadBucket`),
-    /// `CheckListObjects` (`ListObjectsV2`, V1 for KS3, one key under the
-    /// prefix), `CheckGetObject` (a random key, `NoSuchKey` meaning the
-    /// permission is there) and `CheckPutAndDeleteObject`.
-    pub(crate) fn check_permission(
+    /// The request of a permission check: `HeadBucket`, `ListObjectsV2` (V1
+    /// for KS3) or `GetObject` of `key`. Its status and body.
+    pub(crate) async fn permission_request(
         &self,
-        ctx: &tidb_gocontext::Context,
         perm: crate::storeapi::Permission,
-        prefix: &crate::storeapi::BucketPrefix,
-        op: &opendal::Operator,
-    ) -> Result<()> {
+        prefix: &str,
+        key: &str,
+    ) -> Result<(u16, Vec<u8>)> {
         use crate::storeapi::Permission as P;
-        if matches!(perm, P::PutObject | P::PutAndDeleteObject) {
-            let key = crate::s3_transport::protect_key(prefix.object_key(&format!("perm-check/{}", uuid::Uuid::new_v4())));
-            let put = crate::cloud::run(ctx, op.write(&key, b"check".to_vec())).map(|_| ());
-            // Go deletes the probe even when the put failed.
-            let delete = crate::cloud::run(ctx, op.delete(&key));
-            return put.and(delete);
-        }
-        let bucket = reqwest::Url::parse(&self.endpoint).map_err(|_| Error::other("invalid S3 bucket URL"))?;
-        let (method, url) = match perm {
-            P::AccessBuckets => (reqwest::Method::HEAD, bucket),
+        let mut url = reqwest::Url::parse(&self.endpoint).map_err(|_| Error::other("invalid S3 bucket URL"))?;
+        let method = match perm {
+            P::AccessBuckets => reqwest::Method::HEAD,
             P::ListObjects => {
-                let mut url = bucket;
                 if !self.ks3 {
                     url.query_pairs_mut().append_pair("list-type", "2");
                 }
-                url.query_pairs_mut().append_pair("max-keys", "1").append_pair("prefix", prefix.prefix_str());
-                (reqwest::Method::GET, url)
+                url.query_pairs_mut().append_pair("max-keys", "1").append_pair("prefix", prefix);
+                reqwest::Method::GET
             }
             _ => {
-                let mut url = bucket;
-                let key = prefix.object_key(&format!("perm-check/{}", uuid::Uuid::new_v4()));
-                let path = format!("{}/{}", url.path().trim_end_matches('/'), opendal::raw::percent_encode_path(&key));
+                let path = format!("{}/{}", url.path().trim_end_matches('/'), opendal::raw::percent_encode_path(key));
                 url.set_path(&path);
-                (reqwest::Method::GET, url)
+                reqwest::Method::GET
             }
         };
-        let check = self.send_check(method, url);
-        crate::error::check_ctx(ctx)?;
-        let (status, body) = crate::cloud::RUNTIME.go_block_on(async {
-            tokio::pin!(check);
-            loop {
-                tokio::select! {
-                    result = &mut check => return result,
-                    () = tokio::time::sleep(std::time::Duration::from_millis(20)) => crate::error::check_ctx(ctx)?,
-                }
-            }
-        })?;
-        if (200..300).contains(&status) {
-            return Ok(());
-        }
-        #[derive(serde::Deserialize)]
-        struct ServiceError {
-            #[serde(rename = "Code")]
-            code: String,
-        }
-        let code = quick_xml::de::from_reader::<_, ServiceError>(body.as_slice()).map(|e| e.code).unwrap_or_default();
-        if perm == P::GetObject && code == NO_SUCH_KEY {
-            return Ok(());
-        }
-        Err(Error::other(if code.is_empty() { format!("HTTP {status}") } else { format!("{code}: HTTP {status}") }))
+        self.send_check(method, url).await
     }
+
     /// Go `s3Client.CopyObject`: a server-side copy of `from_key` in
     /// `from_bucket` to `to_key` in this bucket, under this storage's SSE
     /// settings (a copy does not keep the source's encryption). The service's

@@ -702,7 +702,6 @@ use tidb_charset::Collation;
         catalog: &SessionExtendedInfoSchema,
         required: Option<&std::collections::HashSet<String>>,
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
-        use std::fmt::Write as _;
         use tidb_datatype::Datum;
 
         if !self.has_process {
@@ -721,14 +720,7 @@ use tidb_charset::Collation;
                 tidb_resourcegrouptag::decode_resource_group_tag(&wait.resource_group_tag)
                     .ok()
                     .flatten()
-                    .map(|bytes| {
-                        let mut hex = String::with_capacity(bytes.len() * 2);
-                        for byte in bytes {
-                            write!(&mut hex, "{byte:02x}")
-                                .expect("writing hexadecimal to String cannot fail");
-                        }
-                        hex
-                    })
+                    .map(|bytes| tidb_goruntime::go_hex::encode_to_string(&bytes))
             })
             .collect();
         let texts = if required.is_none_or(|set| set.contains("SQL_DIGEST_TEXT")) {
@@ -756,11 +748,7 @@ use tidb_charset::Collation;
             .zip(key_info)
             .zip(digests)
             .map(|((wait, key_info), digest)| {
-                let mut key_hex = String::with_capacity(wait.key.len() * 2);
-                for byte in &wait.key {
-                    write!(&mut key_hex, "{byte:02X}")
-                        .expect("writing hexadecimal to String cannot fail");
-                }
+                let key_hex = tidb_goruntime::go_hex::encode_uppercase_to_string(&wait.key);
                 let digest_text = digest
                     .as_ref()
                     .and_then(|digest| texts.get(digest))

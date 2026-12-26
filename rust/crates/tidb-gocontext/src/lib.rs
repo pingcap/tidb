@@ -76,8 +76,10 @@ struct Cancellation {
     err: Option<(CtxError, Option<Cause>)>,
     done: Option<Done>,
     children: HashMap<usize, Weak<Inner>>,
-    // Async `<-ctx.Done()` waiters, woken on cancellation.
-    wakers: Vec<std::task::Waker>,
+    // Async `<-ctx.Done()` waiters by the number of their `DoneFuture`, woken
+    // on cancellation.
+    wakers: Vec<(u64, std::task::Waker)>,
+    last_waiter: u64,
     timer: Option<Instant>,
 }
 
@@ -120,7 +122,7 @@ impl Inner {
             if let Some(done) = &mut state.done {
                 done.tx.take();
             }
-            for waker in state.wakers.drain(..) {
+            for (_, waker) in state.wakers.drain(..) {
                 waker.wake();
             }
             (std::mem::take(&mut state.children), state.timer.take())
@@ -235,13 +237,26 @@ impl std::fmt::Debug for Context {
 /// [`Context::done_async`]'s future.
 pub struct DoneFuture {
     inner: Option<Arc<Inner>>,
+    /// Its entry among the context's waiters; zero before the first poll.
+    waiter: u64,
+}
+
+/// A wait that ends leaves nothing on a context that outlives it.
+impl Drop for DoneFuture {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.as_ref().filter(|_| self.waiter != 0) {
+            let mut state = inner.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.wakers.retain(|(waiter, _)| *waiter != self.waiter);
+        }
+    }
 }
 
 impl std::future::Future for DoneFuture {
     type Output = ();
 
     fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        let Some(inner) = &self.inner else {
+        let this = self.get_mut();
+        let Some(inner) = &this.inner else {
             return std::task::Poll::Pending;
         };
         inner.arm_timers();
@@ -252,8 +267,12 @@ impl std::future::Future for DoneFuture {
         if state.err.is_some() {
             return std::task::Poll::Ready(());
         }
-        if !state.wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
-            state.wakers.push(cx.waker().clone());
+        if this.waiter == 0 {
+            state.last_waiter += 1;
+            this.waiter = state.last_waiter;
+            state.wakers.push((this.waiter, cx.waker().clone()));
+        } else if let Some((_, waker)) = state.wakers.iter_mut().find(|(waiter, _)| *waiter == this.waiter) {
+            waker.clone_from(cx.waker());
         }
         std::task::Poll::Pending
     }
@@ -423,7 +442,30 @@ impl Context {
     /// Go `<-ctx.Done()` in async code: resolves once the context ends;
     /// `Background()`'s never does.
     pub fn done_async(&self) -> DoneFuture {
-        DoneFuture { inner: self.inner.clone() }
+        DoneFuture { inner: self.inner.clone(), waiter: 0 }
+    }
+
+    /// A call Go passes `ctx` to: `call`'s output, or `ctx.Err()` once the
+    /// context ends, which drops `call`. A context that has ended starts
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// The context ended first.
+    pub async fn under<T>(&self, call: impl std::future::Future<Output = T>) -> Result<T, CtxError> {
+        if let Some(error) = self.err() {
+            return Err(error);
+        }
+        use std::future::Future as _;
+        let mut call = std::pin::pin!(call);
+        let mut done = std::pin::pin!(self.done_async());
+        std::future::poll_fn(|cx| match call.as_mut().poll(cx) {
+            std::task::Poll::Ready(output) => std::task::Poll::Ready(Ok(output)),
+            std::task::Poll::Pending => {
+                done.as_mut().poll(cx).map(|()| Err(self.err().unwrap_or(CtxError::Canceled)))
+            }
+        })
+        .await
     }
 
     /// Lock-free check whether this context has already been canceled
@@ -508,6 +550,30 @@ mod tests {
         assert_eq!(scan.value::<Key, u8>(), Some(&7));
         cancel.cancel();
         assert_eq!(scan.err(), Some(CtxError::Canceled));
+    }
+
+    /// A call under a context answers its output, or the context's error once
+    /// that ends, and leaves no waiter on a context that lives on.
+    #[test]
+    fn a_call_ends_with_its_context() {
+        use std::future::{pending, Future};
+        use std::task::{Context as Task, Poll, Waker};
+        let mut task = Task::from_waker(Waker::noop());
+        let (ctx, cancel) = Context::with_cancel(&Context::background());
+        let waiters = || ctx.inner.as_ref().unwrap().state.lock().unwrap().wakers.len();
+        {
+            let mut call = std::pin::pin!(ctx.under(pending::<()>()));
+            assert!(call.as_mut().poll(&mut task).is_pending());
+            assert!(call.as_mut().poll(&mut task).is_pending());
+            assert_eq!(waiters(), 1);
+        }
+        assert_eq!(waiters(), 0);
+        assert_eq!(std::pin::pin!(ctx.under(async { 7 })).poll(&mut task), Poll::Ready(Ok(7)));
+        let mut call = std::pin::pin!(ctx.under(pending::<()>()));
+        assert!(call.as_mut().poll(&mut task).is_pending());
+        cancel.cancel();
+        assert_eq!(call.as_mut().poll(&mut task), Poll::Ready(Err(CtxError::Canceled)));
+        assert_eq!(std::pin::pin!(ctx.under(async { 7 })).poll(&mut task), Poll::Ready(Err(CtxError::Canceled)));
     }
 
     /// Async `<-ctx.Done()`: pending while the context lives, ready once

@@ -725,15 +725,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             None if self.statement_began_txn() => 0,
             None => self.txn_start_and_for_update_ts().0,
         };
-        let (storage_kv, storage_mpp) = match &plan.plan {
-            Some(stored) if !observation.routed => {
-                let (tikv, tiflash) = stored
-                    .get::<tidb_planner_core_operator_physicalop::PhysicalPlan>()
-                    .map_or((false, false), |plan| plan_storage_flags(&plan));
-                (tikv, tiflash || plan.is_tiflash)
-            }
-            _ => (false, false),
-        };
+        let (storage_kv, storage_mpp) =
+            if observation.routed { (false, false) } else { (plan.facts().is_tikv, plan.facts().is_tiflash) };
         let login = self
             .session_vars().login_user
             .as_deref()
@@ -1182,8 +1175,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 tikv_cpu_time: self.sql_tikv_cpu_time(),
                 tidb_cpu_time: self.sql_tidb_cpu_time(),
             },
-            storage_kv: false,
-            storage_mpp: false,
+            storage_kv: plan_facts.as_ref().is_some_and(|facts| facts.is_tikv),
+            storage_mpp: plan_facts.as_ref().is_some_and(|facts| facts.is_tiflash),
             // Read from the statement's details, under their lock.
             exec_detail: &no_details,
             cop_tasks: None,
@@ -1235,6 +1228,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         ctx.stmt_type = observation.label.clone();
         ctx.tables = tables;
         ctx.index_names = index_names;
+        ctx.is_tikv = fast.storage_kv.into();
+        ctx.is_tiflash = fast.storage_mpp.into();
         ctx.add_affected_rows(fast.affected_rows);
         ctx.set_warning_count(u32::try_from(fast.warning_count).unwrap_or(u32::MAX));
         // The variables as parsed for this variable-table generation, not a
@@ -1346,7 +1341,7 @@ fn with_details<'a>(
 /// TiKV table reader, an index reader, index lookup or index merge reader, a
 /// point or batch point get, or a table sample reads TiKV; a TiFlash table
 /// reader reads TiFlash.
-fn plan_storage_flags(plan: &tidb_planner_core_operator_physicalop::PhysicalPlan) -> (bool, bool) {
+pub(crate) fn plan_storage_flags(plan: &tidb_planner_core_operator_physicalop::PhysicalPlan) -> (bool, bool) {
     use tidb_planner_core_operator_physicalop::PhysicalPlan;
     use tidb_kv::store_type::StoreType;
     let (mut tikv, mut tiflash) = (false, false);
@@ -1590,7 +1585,11 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
             update_network_traffic_stats_and_metrics(observation, &plan);
             self.check_plan_replayer_capture(observation, &plan, txn_ts);
             self.log_slow_query(observation, elapsed, succeeded, result_rows, &plan, phases, statement_ru_total);
+            let is_tiflash = !observation.routed && plan.facts().is_tiflash;
             drop(plan);
+            if is_tiflash {
+                count_tiflash_query(succeeded, error.as_deref());
+            }
             self.update_prev_stmt(&log_text);
             self.record_last_query_info(observation, error, statement_ru_total);
             self.record_affected_rows_2_metrics(&observation.label, affected_rows);
@@ -1714,6 +1713,19 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
 }
 
 /// Go `ExecStmt.updateNetworkTrafficStatsAndMetrics`.
+/// Go `FinishExecuteStmt`'s `TiFlashQueryTotalCounter`: a failure is counted
+/// under its code (`ExecuteErrorToLabel`), which starts the error's text.
+#[cold]
+fn count_tiflash_query(succeeded: bool, error: Option<&str>) {
+    let (label, result) = if succeeded {
+        ("", tidb_metrics::server::labels::OK)
+    } else {
+        let code = error.and_then(|text| text.strip_prefix('[')).and_then(|text| text.split_once(']'));
+        (code.map_or("unknown", |(code, _)| code), tidb_metrics::server::labels::ERROR)
+    };
+    tidb_metrics::server::TIFLASH_QUERY_TOTAL.with_label_values(&[label, result]).inc();
+}
+
 fn update_network_traffic_stats_and_metrics(observation: &StatementObservation, plan: &crate::ProcessPlanInfo) {
     use tidb_metrics::executor as metrics;
     let has_mpp_traffic = update_mpp_network_traffic(&observation.exec_details, plan);

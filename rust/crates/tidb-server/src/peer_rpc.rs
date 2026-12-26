@@ -507,7 +507,7 @@ mod tests {
                 .cloned()
                 .collect())
         }
-        fn delete(&self, _: &str) -> Result<(), String> {
+        fn delete(&self, _: &str, _: std::time::Duration) -> Result<(), String> {
             Err("read-only discovery".into())
         }
         fn put(&self, _: &str, _: &[u8]) -> Result<(), String> {
@@ -2655,7 +2655,7 @@ mod tests {
         session.run("SET @@time_zone='+00:00'").unwrap();
 
         fn hex(bytes: &[u8]) -> String {
-            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+            tidb_goruntime::go_hex::encode_to_string(&bytes)
         }
         const PREFIX: &str = "74c00000000000002f5f72";
         // (query, key ranges after the record prefix, scan column ids, Desc,

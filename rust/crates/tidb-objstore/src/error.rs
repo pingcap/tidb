@@ -117,9 +117,12 @@ impl From<Error> for std::io::Error {
 
 /// Go `ctx.Err()` as a storage error.
 pub(crate) fn check_ctx(ctx: &tidb_gocontext::Context) -> Result<()> {
-    match ctx.err() {
-        Some(error) => Err(Error::new(ErrorKind::Canceled, error.to_string())),
-        None => Ok(()),
+    ctx.err().map_or(Ok(()), |error| Err(error.into()))
+}
+
+impl From<tidb_gocontext::CtxError> for Error {
+    fn from(error: tidb_gocontext::CtxError) -> Self {
+        Self::new(ErrorKind::Canceled, error.to_string())
     }
 }
 

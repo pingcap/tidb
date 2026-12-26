@@ -201,6 +201,53 @@ pub fn is_global_unicast(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Go `ReadLine`: one line without its `\n` or `\r\n`; `None` is Go's
+/// `io.EOF`.
+///
+/// # Errors
+/// The read failed, or the line is longer than `max_line_size`.
+pub fn read_line<R: std::io::BufRead + ?Sized>(reader: &mut R, max_line_size: usize) -> Result<Option<Vec<u8>>, String> {
+    let mut line = Vec::new();
+    // The two bytes of a line end and one byte that is too many.
+    let limit = max_line_size as u64 + 3;
+    let read = std::io::BufRead::read_until(&mut std::io::Read::take(&mut *reader, limit), b'\n', &mut line)
+        .map_err(|error| error.to_string())?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+    }
+    if line.len() > max_line_size {
+        return Err(format!("single line length exceeds limit: {max_line_size}"));
+    }
+    Ok(Some(line))
+}
+
+/// Go `ReadLines`: up to `count` lines; `None` when the input ended before
+/// the first.
+///
+/// # Errors
+/// As [`read_line`].
+pub fn read_lines<R: std::io::BufRead + ?Sized>(
+    reader: &mut R,
+    count: usize,
+    max_line_size: usize,
+) -> Result<Option<Vec<Vec<u8>>>, String> {
+    let mut lines = Vec::with_capacity(count);
+    for _ in 0..count {
+        match read_line(reader, max_line_size)? {
+            Some(line) => lines.push(line),
+            None if lines.is_empty() => return Ok(None),
+            None => break,
+        }
+    }
+    Ok(Some(lines))
+}
+
 #[cfg(test)]
 mod local_ip_tests {
     use super::is_global_unicast;
@@ -629,5 +676,34 @@ mod run_with_retry_tests {
         });
         assert!(err.is_err());
         assert_eq!(cnt, 1);
+    }
+}
+
+#[cfg(test)]
+mod read_line_tests {
+    use super::{read_line, read_lines};
+
+    #[test]
+    fn lines_end_and_stop_as_in_go() {
+        let mut input: &[u8] = b"a\r\n\nb\xff\nlast\r";
+        let mut next = || read_line(&mut input, 8).unwrap();
+        assert_eq!(next().as_deref(), Some(&b"a"[..]));
+        assert_eq!(next().as_deref(), Some(&b""[..]));
+        assert_eq!(next().as_deref(), Some(&b"b\xff"[..]));
+        assert_eq!(next().as_deref(), Some(&b"last\r"[..]));
+        assert_eq!(next(), None);
+        let long = |text: &str| read_line(&mut text.as_bytes(), 3);
+        assert_eq!(long("abc\r\n").unwrap().as_deref(), Some(&b"abc"[..]));
+        assert_eq!(long("abcd\n").unwrap_err(), "single line length exceeds limit: 3");
+        assert_eq!(long("abcdefgh").unwrap_err(), "single line length exceeds limit: 3");
+    }
+
+    #[test]
+    fn a_short_input_yields_the_lines_it_has() {
+        let mut input: &[u8] = b"a\nb\nc\n";
+        let lines = |list: &[&str]| Some(list.iter().map(|line| line.as_bytes().to_vec()).collect::<Vec<_>>());
+        assert_eq!(read_lines(&mut input, 2, 8).unwrap(), lines(&["a", "b"]));
+        assert_eq!(read_lines(&mut input, 2, 8).unwrap(), lines(&["c"]));
+        assert_eq!(read_lines(&mut input, 2, 8).unwrap(), None);
     }
 }

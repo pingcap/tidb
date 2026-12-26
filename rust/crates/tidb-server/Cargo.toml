@@ -17,6 +17,7 @@ foldhash.workspace = true
 tidb-resourcemanager-pool-workerpool = { path = "../tidb-resourcemanager-pool-workerpool" }
 tidb-stats-handle-cache = { path = "../tidb-stats-handle-cache" }
 tidb-go-http = { path = "../tidb-go-http" }
+base64 = { workspace = true }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-go-url = { path = "../tidb-go-url" }

@@ -332,7 +332,7 @@ mod tests {
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect())
         }
-        fn delete(&self, _: &str) -> Result<(), String> {
+        fn delete(&self, _: &str, _: std::time::Duration) -> Result<(), String> {
             unreachable!()
         }
         fn put(&self, _: &str, _: &[u8]) -> Result<(), String> {

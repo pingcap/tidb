@@ -358,14 +358,14 @@ fn create_mgr_client_for_starter(
 }
 
 /// Go `Security.ToTLSConfig` for the manager's HTTP client: `None` without a
-/// cluster CA.
+/// cluster CA. Go gives this transport no proxy.
 fn cluster_tls_client_builder(
     security: &tidb_pd_client::ClusterSecurity,
 ) -> Result<Option<reqwest::blocking::ClientBuilder>, String> {
     if !security.is_tls_enabled() {
         return Ok(None);
     }
-    tidb_store_driver_txn::cluster_http::with_cluster_tls(reqwest::blocking::Client::builder(), security)
+    tidb_store_driver_txn::cluster_http::with_cluster_tls(reqwest::blocking::Client::builder().no_proxy(), security)
         .map(Some)
 }
 

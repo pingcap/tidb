@@ -280,12 +280,7 @@ pub struct ClusterApproximateTableCountProvider {
     pub transactions: Arc<dyn ClusterTransactions>,
     /// Go `domain.GetAnalyzeStatsHandle(sctx).SPool()`'s owner.
     domain: Arc<std::sync::OnceLock<Weak<Domain>>>,
-    /// The cached counts.
-    pub cache: Arc<Mutex<tidb_pdhelper::ApproximateTableCountCache>>,
-    /// Wakes the cache cleanup worker.
-    pub cleanup_tx: tidb_goruntime::chan::Sender<bool>,
-    /// The cache cleanup worker, joined on drop.
-    pub cleanup_worker: Mutex<Option<tidb_goruntime::proc::JoinHandle<()>>>,
+    helper: tidb_pdhelper::PDHelper,
 }
 
 impl ClusterApproximateTableCountProvider {
@@ -293,46 +288,10 @@ impl ClusterApproximateTableCountProvider {
         transactions: Arc<dyn ClusterTransactions>,
         domain: Arc<std::sync::OnceLock<Weak<Domain>>>,
     ) -> Self {
-        let cache = Arc::new(Mutex::new(
-            tidb_pdhelper::ApproximateTableCountCache::new(
-                1_048_576,
-                Duration::from_secs(30),
-            ),
-        ));
-        let (cleanup_tx, cleanup_rx) = tidb_goruntime::chan::bounded(1);
-        let cleanup_cache = Arc::clone(&cache);
-        let cleanup_worker = tidb_goruntime::go::Builder::new()
-            .name("pd-helper-cleanup".to_owned())
-            .spawn(move || loop {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                let wait = cleanup_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .next_expiration_delay(now)
-                    .max(Duration::from_micros(1));
-                match cleanup_rx.recv_timeout(wait) {
-                    Ok(true) | Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => break,
-                    Ok(false) => {}
-                    Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default();
-                        cleanup_cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .delete_expired(now);
-                    }
-                }
-            })
-            .expect("PD helper cleanup worker must start");
         Self {
             transactions,
             domain,
-            cache,
-            cleanup_tx,
-            cleanup_worker: Mutex::new(Some(cleanup_worker)),
+            helper: tidb_pdhelper::PDHelper::default().start(),
         }
     }
 
@@ -368,20 +327,6 @@ impl ClusterApproximateTableCountProvider {
     }
 }
 
-impl Drop for ClusterApproximateTableCountProvider {
-    fn drop(&mut self) {
-        let _ = self.cleanup_tx.send(true);
-        if let Some(worker) = self
-            .cleanup_worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let _ = worker.join();
-        }
-    }
-}
-
 impl tidb_pdhelper::ApproximateTableCountProvider
     for ClusterApproximateTableCountProvider
 {
@@ -393,46 +338,23 @@ impl tidb_pdhelper::ApproximateTableCountProvider
         table: &str,
         partition: &str,
     ) -> (f64, bool) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let key = tidb_pdhelper::approximate_table_count_key(
-            physical_id,
-            database,
-            table,
-            partition,
-        );
-        if let Some(count) = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key, now)
-        {
-            return (count, true);
-        }
-        // Go's concurrent cache releases its lock before invoking PD or
-        // restricted SQL, so concurrent misses may load the same key twice.
-        let mut region_stats = self.transactions.record_region_stats(ctx, physical_id);
-        // Go `getApproximateTableCountFromStorage`'s
-        // `calcSampleRateByStorageCount`: PD answers one region of a million
-        // keys.
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/pdhelper/calcSampleRateByStorageCount").is_some() {
-            region_stats = Ok(Some(tidb_pdhelper::RegionCountStats { count: 1, storage_keys: 1_000_000 }));
-        }
-        let loaded = match region_stats {
-            Ok(Some(stats)) if stats.count > 2 => (stats.storage_keys as f64, true),
-            Ok(Some(_)) => {
-                self.count_table_rows(ctx, database, table, partition)
-                    .map_or((0.0, false), |count| (count as f64, true))
+        self.helper.get_approximate_table_count_from_storage(physical_id, database, table, partition, || {
+            let mut region_stats = self.transactions.record_region_stats(ctx, physical_id);
+            // Go `getApproximateTableCountFromStorage`'s
+            // `calcSampleRateByStorageCount`: PD answers one region of a million
+            // keys.
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/pdhelper/calcSampleRateByStorageCount").is_some() {
+                region_stats = Ok(Some(tidb_pdhelper::RegionCountStats { count: 1, storage_keys: 1_000_000 }));
             }
-            Ok(None) | Err(_) => (0.0, false),
-        };
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, now, loaded.0);
-        let _ = self.cleanup_tx.try_send(false);
-        loaded
+            match region_stats {
+                Ok(Some(stats)) if stats.count > 2 => (stats.storage_keys as f64, true),
+                Ok(Some(_)) => {
+                    self.count_table_rows(ctx, database, table, partition)
+                        .map_or((0.0, false), |count| (count as f64, true))
+                }
+                Ok(None) | Err(_) => (0.0, false),
+            }
+        })
     }
 }
 
@@ -1155,7 +1077,7 @@ impl Domain {
                     .or_else(|| value.parse::<u64>().ok()).ok_or_else(|| "invalid schema cache size".to_owned())?;
                 let key = tidb_structure::encode_string_data_key(tidb_tablecodec::table_key::META_PREFIX, tidb_meta::key::SCHEMA_CACHE_SIZE);
                 crate::cluster_transactions::ClusterKvStorage(transactions.clone()).run_in_new_write_txn(
-                    tidb_kv::INTERNAL_TXN_DDL, &mut |_, txn| txn.set(key.clone().into(), bytes.to_string().into_bytes())
+                    tidb_kv::INTERNAL_TXN_DDL, tidb_kv::TxnWriteLevel::META_MUTATOR, &mut |_, txn| txn.set(key.clone().into(), bytes.to_string().into_bytes())
                 ).map_err(|error| error.to_string())?;
                 if bytes > 0 { data.set_cache_capacity(bytes); }
                 Ok(())

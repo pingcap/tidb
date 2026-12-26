@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use tidb_logutil::zap_error;
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -31,11 +32,6 @@ use crate::SchemaChangeEvent;
 /// "ddl-notifier")`.
 fn notifier_logger() -> Logger {
     with_category(&bg_logger(), "ddl-notifier")
-}
-
-/// zap `zap.Error(err)`.
-fn zap_error(error: &NotifierError) -> Field {
-    Field::new("error", Value::Str(error.to_string()))
 }
 
 /// Go `notifier.ErrNotReadyRetryLater` plus ordinary handler/store failures.

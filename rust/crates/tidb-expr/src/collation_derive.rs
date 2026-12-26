@@ -76,7 +76,7 @@ fn is_type_bit(ft: &FieldType) -> bool {
 }
 
 /// The embedded `collationInfo` of any expression node.
-fn collation_info_of(expr: &Expression) -> &CollationInfo {
+pub(crate) fn collation_info_of(expr: &Expression) -> &CollationInfo {
     match expr {
         Expression::Column(c) => &c.collation,
         Expression::Constant(c) => &c.collation,
@@ -88,7 +88,7 @@ fn collation_info_of(expr: &Expression) -> &CollationInfo {
 }
 
 /// The embedded `collationInfo` of any expression node, mutably.
-fn collation_info_mut(expr: &mut Expression) -> &mut CollationInfo {
+pub(crate) fn collation_info_mut(expr: &mut Expression) -> &mut CollationInfo {
     match expr {
         Expression::Column(c) => &mut c.collation,
         Expression::Constant(c) => &mut c.collation,
@@ -99,7 +99,7 @@ fn collation_info_mut(expr: &mut Expression) -> &mut CollationInfo {
 }
 
 /// The result type of any expression node, mutably.
-fn ret_type_mut(expr: &mut Expression) -> Option<&mut FieldType> {
+pub(crate) fn ret_type_mut(expr: &mut Expression) -> Option<&mut FieldType> {
     match expr {
         Expression::Column(c) => c.ret_type.as_deref_mut(),
         Expression::Constant(c) => c.ret_type.as_deref_mut(),

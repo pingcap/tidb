@@ -20,7 +20,6 @@
 //! `tidb_executor`.
 
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
-use tidb_privilege::PrivilegeTypeExt;
 use crate::*;
 use tidb_executor::show::exec::ShowExec;
 
@@ -131,71 +130,6 @@ impl tidb_executor::show::exec::ShowExec for Session {
             return Err(DriverError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
         }
         Ok(&self.vars.current_db)
-    }
-
-    /// Go `buildShow` for SHOW CREATE TABLE/SEQUENCE/VIEW: a view needs SHOW
-    /// VIEW, anything else any privilege but CREATE TEMPORARY TABLES (a
-    /// local temporary table any at all), each refused as its own command
-    /// denied on the lower-cased name. A missing table is checked as a table.
-    fn require_show_create_privilege(
-        &self,
-        database: &str,
-        table_name: &str,
-    ) -> Result<(), DriverError> {
-        let Some((_, user, host)) = self.privilege_context() else {
-            return Ok(());
-        };
-        let is_view = self.lock_catalog()?.is_view_in(database, table_name);
-        let (granted, command) = if is_view {
-            (
-                self.has_scoped_privilege(
-                    database,
-                    table_name,
-                    tidb_mysql::ShowViewPriv,
-                ),
-                "SHOW VIEW",
-            )
-        } else {
-            let mut mask = tidb_privilege::all_priv_mask();
-            if !self.is_local_temporary_table(database, table_name) {
-                mask &= !tidb_mysql::CreateTMPTablePriv.bit();
-            }
-            (
-                self.has_any_scoped_privilege(database, table_name, mask),
-                "SHOW",
-            )
-        };
-        if granted {
-            return Ok(());
-        }
-        Err(DriverError::from(
-            tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
-                command.into(),
-                user.to_owned().into(),
-                host.to_owned().into(),
-                (tidb_hack::go_to_lower(table_name)).into(),
-            ]),
-        ))
-    }
-
-    /// Go `buildShow` (`planbuilder.go:3632`) for SHOW STATS_META,
-    /// STATS_HISTOGRAMS, STATS_BUCKETS and STATS_LOCKED: SELECT on the
-    /// `mysql` table the parser names, refused as the `SHOW` command.
-    fn require_show_stats_privilege(&self, table: &str) -> Result<(), DriverError> {
-        if self.has_scoped_privilege("mysql", table, tidb_mysql::SelectPriv) {
-            return Ok(());
-        }
-        let Some((_, user, host)) = self.privilege_context() else {
-            return Ok(());
-        };
-        Err(DriverError::from(
-            tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
-                "SHOW".into(),
-                user.to_owned().into(),
-                host.to_owned().into(),
-                table.to_owned().into(),
-            ]),
-        ))
     }
 
     /// The catalog `SHOW TABLE STATUS` reads its size columns from (Go runs

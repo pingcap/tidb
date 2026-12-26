@@ -587,6 +587,13 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         }
     }
 
+    fn cancel_fair_locking(&self) -> Result<(), String> {
+        match self.shared.state().open.as_ref() {
+            Some(transaction) => transaction.cancel_fair_locking(),
+            None => Ok(()),
+        }
+    }
+
     fn deferred_statement_snapshot(
         &self,
         locking: bool,

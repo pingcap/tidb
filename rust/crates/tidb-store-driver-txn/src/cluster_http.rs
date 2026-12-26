@@ -16,7 +16,7 @@
 //! internal requests -- status ports of TiDB, TiKV and TiFlash -- with the
 //! cluster TLS settings. PD's HTTP API goes through the store's PD HTTP
 //! client instead (Go `store.GetPDHTTPClient()`), driven by
-//! [`block_on_pd_http`].
+//! [`block_on_pd`].
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -72,26 +72,6 @@ pub fn global_cluster_security() -> tidb_pd_client::ClusterSecurity {
     )
 }
 
-/// A client over Go's `http.DefaultTransport`, whose `Proxy` is
-/// `ProxyFromEnvironment`: `HTTP_PROXY` / `HTTPS_PROXY` (upper case first)
-/// minus `NO_PROXY`, never for a loopback host -- and never the operating
-/// system's proxy settings, which reqwest's `system-proxy` feature (enabled
-/// in this build through other crates) would otherwise read.
-pub fn default_transport_client_builder() -> Result<reqwest::blocking::ClientBuilder, String> {
-    proxy_from_environment(|key| std::env::var(key).ok())
-}
-
-/// [`default_transport_client_builder`] over the environment `getenv` reads.
-fn proxy_from_environment(
-    getenv: impl Fn(&str) -> Option<String>,
-) -> Result<reqwest::blocking::ClientBuilder, String> {
-    let mut builder = reqwest::blocking::Client::builder().no_proxy();
-    if let Some(proxy) = tidb_go_httpproxy::from_environment(getenv).map_err(str::to_owned)? {
-        builder = builder.proxy(proxy);
-    }
-    Ok(builder)
-}
-
 /// Go `initInternalClient`: `http.DefaultTransport` without cluster TLS, a
 /// bare `http.Transport` (no proxy at all) with it. It is a goroutine
 /// client ([`tidb_go_http`]): no tokio runtime of its own.
@@ -124,19 +104,7 @@ pub fn with_cluster_tls_go(
     builder: tidb_go_http::ClientBuilder,
     security: &tidb_pd_client::ClusterSecurity,
 ) -> Result<tidb_go_http::ClientBuilder, String> {
-    if !security.is_tls_enabled() {
-        return Ok(builder);
-    }
-    let ca = std::fs::read(security.ca_path()).map_err(|error| error.to_string())?;
-    let identity = if !security.cert_path().is_empty() && !security.key_path().is_empty() {
-        Some((
-            std::fs::read(security.cert_path()).map_err(|error| error.to_string())?,
-            std::fs::read(security.key_path()).map_err(|error| error.to_string())?,
-        ))
-    } else {
-        None
-    };
-    Ok(builder.cluster_tls(ca, identity))
+    builder.cluster_tls_files(security.ca_path(), security.cert_path(), security.key_path())
 }
 
 /// Go `Security.ToTLSConfig` on an HTTP client: the cluster CA as its only
@@ -169,18 +137,6 @@ pub fn with_cluster_tls(
         }
     }
     Ok(builder)
-}
-
-/// Runs one request of the node's PD HTTP client (Go `pdhttp.Client`, which
-/// `KVStore.GetPDHTTPClient` hands out) from synchronous code, on the store
-/// runtime its connections live on.
-pub fn block_on_pd_http<T, F>(request: F) -> Result<T, String>
-where
-    F: std::future::Future<Output = tikv_client::Result<T>> + Send,
-    T: Send,
-{
-    tidb_kv::driver::tikv_store::block_on_store_runtime(request)?
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

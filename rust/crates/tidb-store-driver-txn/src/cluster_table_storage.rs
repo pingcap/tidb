@@ -950,6 +950,20 @@ impl<S: StoreClient> SessionTransaction<S> {
         self.pessimistic
     }
 
+    /// Go `KVTxn.IsReadOnly`: nothing written and nothing locked yet.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        let state = self
+            .shared.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*state {
+            SessionTransactionState::Optimistic(transaction)
+            | SessionTransactionState::Pessimistic { transaction, .. } => transaction.kv_txn.inner().is_read_only(),
+            SessionTransactionState::Finished => true,
+        }
+    }
+
     /// Go `TransactionContext.forUpdateTS` as client-go keeps it: the
     /// pessimistic transaction's current for-update timestamp, zero for an
     /// optimistic or finished transaction.
@@ -999,6 +1013,26 @@ impl<S: StoreClient> SessionTransaction<S> {
         match &mut *state {
             SessionTransactionState::Pessimistic { transaction, .. } => transaction
                 .retry_fair_locking()
+                .map_err(|error| StorageError::Backend(lock_error_to_sql_error(error.as_ref()).message)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Go `KVTxn.CancelFairLocking`: releases the locks the statement took
+    /// fairly; its later locks are taken without fair locking.
+    ///
+    /// # Errors
+    ///
+    /// The client could not end the fair-locking scope.
+    pub fn cancel_fair_locking(&self) -> Result<(), StorageError> {
+        let mut state = self
+            .shared.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.set_fair_locking(false);
+        match &mut *state {
+            SessionTransactionState::Pessimistic { transaction, .. } => transaction
+                .cancel_fair_locking()
                 .map_err(|error| StorageError::Backend(lock_error_to_sql_error(error.as_ref()).message)),
             _ => Ok(()),
         }

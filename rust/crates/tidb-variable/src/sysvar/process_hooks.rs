@@ -29,7 +29,7 @@ fn on(value: &str) -> bool {
 
 /// Go `BoolToOnOff`.
 fn on_off(value: bool) -> String {
-    if value { "ON" } else { "OFF" }.to_owned()
+    tidb_vardef::option_values::bool_to_on_off(value).to_owned()
 }
 
 macro_rules! set_global {
@@ -350,21 +350,6 @@ get_global! {
         tidb_vardef::circuit_breaker_pd_metadata_error_rate_threshold_ratio().to_string();
 }
 
-/// Go `fmt.Sprintf("%g", v)` for a ratio: the shortest representation,
-/// in exponent form (`1e-05`) below 1e-4.
-fn go_g(v: f64) -> String {
-    if v != 0.0 && v.abs() < 1e-4 {
-        let formatted = format!("{v:e}");
-        let (mantissa, exponent) = formatted.split_once('e').expect("exponent form");
-        let (sign, digits) = match exponent.strip_prefix('-') {
-            Some(digits) => ('-', digits),
-            None => ('+', exponent),
-        };
-        return format!("{mantissa}e{sign}{digits:0>2}");
-    }
-    v.to_string()
-}
-
 /// Go `mysql.Priority2Str`.
 fn priority_to_str(priority: i32) -> String {
     match priority {
@@ -379,7 +364,7 @@ fn priority_to_str(priority: i32) -> String {
 
 get_global! {
     get_tidb_enable_resource_control => on_off(tidb_vardef::ENABLE_RESOURCE_CONTROL.load(SeqCst));
-    get_tidb_memory_usage_alarm_ratio => go_g(tidb_vardef::memory_usage_alarm_ratio());
+    get_tidb_memory_usage_alarm_ratio => tidb_go_strconv::format_float(tidb_vardef::memory_usage_alarm_ratio(), b'g', -1, 64);
     get_tidb_force_priority => priority_to_str(tidb_vardef::FORCE_PRIORITY.load(SeqCst));
 }
 

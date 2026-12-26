@@ -5218,7 +5218,13 @@ name = "tidb-copr-metrics"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
+ "tidb-intest",
  "tidb-jemalloc",
+ "tidb-logutil",
+ "tidb-metrics",
+ "tidb-tracing",
+ "tikv-client",
 ]
 
 [[package]]
@@ -5486,6 +5492,7 @@ dependencies = [
  "tidb-stats",
  "tidb-store-driver-error",
  "tidb-store-driver-txn",
+ "tidb-store-helper",
  "tidb-structure",
  "tidb-systimemon",
  "tidb-table",
@@ -8169,6 +8176,7 @@ dependencies = [
  "tidb-format",
  "tidb-globalconn",
  "tidb-go-http",
+ "tidb-go-httpproxy",
  "tidb-go-net",
  "tidb-go-strconv",
  "tidb-go-time-layout",
@@ -9595,6 +9603,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "percent-encoding",
  "rustls",
  "rustls-pemfile",
  "rustls-platform-verifier",
@@ -10246,6 +10255,7 @@ dependencies = [
  "tidb-pd-client",
  "tidb-plancodec",
  "tidb-printer",
+ "tidb-promutil",
  "tidb-proto",
  "tidb-ranger",
  "tidb-redact",
@@ -10474,6 +10484,7 @@ dependencies = [
  "tidb-logutil",
  "tidb-memory",
  "tidb-metaservice",
+ "tidb-metrics",
  "tidb-model",
  "tidb-mysql",
  "tidb-paging",
@@ -10676,6 +10687,8 @@ dependencies = [
  "tidb-ingestor-errdef",
  "tidb-intest",
  "tidb-jemalloc",
+ "tidb-lightning-log",
+ "tidb-log",
  "tidb-logutil",
  "tidb-memory",
  "tidb-model",
@@ -10886,6 +10899,7 @@ dependencies = [
  "tidb-config-configtypes",
  "tidb-dev-unify",
  "tidb-goruntime",
+ "tidb-hack",
  "tidb-jemalloc",
 ]
 
@@ -11215,12 +11229,18 @@ dependencies = [
  "prometheus",
  "serde",
  "serde_json",
+ "tidb-config",
+ "tidb-config-deploymode",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-goruntime",
+ "tidb-intest",
  "tidb-jemalloc",
  "tidb-lightning-metric",
+ "tidb-logutil",
  "tidb-promutil",
  "tidb-terror",
+ "tidb-tracing",
  "tikv-client",
 ]
 
@@ -11254,6 +11274,7 @@ dependencies = [
  "tidb-parser-types",
  "tidb-planner-cascades-base",
  "tidb-sqlkiller",
+ "tidb-stringutil",
  "tidb-terror",
  "tidb-tracing",
 ]
@@ -11438,12 +11459,15 @@ dependencies = [
  "tidb-go-zoneinfo",
  "tidb-gocontext",
  "tidb-goruntime",
+ "tidb-intest",
  "tidb-jemalloc",
+ "tidb-logutil",
  "tidb-objstore-endpoint",
  "tidb-objstore-recording",
  "tidb-objstore-s3like",
  "tidb-oss-sdk",
  "tidb-proto",
+ "tidb-tracing",
  "tokio",
  "url",
  "uuid",
@@ -11476,9 +11500,12 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-go-url",
  "tidb-goruntime",
+ "tidb-intest",
  "tidb-jemalloc",
+ "tidb-logutil",
  "tidb-metrics",
  "tidb-proto",
+ "tidb-tracing",
 ]
 
 [[package]]
@@ -11683,7 +11710,6 @@ name = "tidb-pdhelper"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
- "tidb-codec",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -11697,8 +11723,9 @@ dependencies = [
  "tidb-memory",
  "tidb-spill-storage",
  "tidb-sqlkiller",
- "tidb-tablecodec",
+ "tidb-store-helper",
  "tidb-tracing",
+ "tidb-ttlcache",
  "tikv-client",
  "tokio",
 ]
@@ -12132,8 +12159,11 @@ dependencies = [
  "prometheus",
  "tidb-dev-unify",
  "tidb-goruntime",
+ "tidb-intest",
  "tidb-jemalloc",
+ "tidb-logutil",
  "tidb-metrics",
+ "tidb-tracing",
 ]
 
 [[package]]
@@ -12562,6 +12592,7 @@ dependencies = [
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-util",
+ "uuid",
 ]
 
 [[package]]
@@ -12853,6 +12884,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-fastrand",
  "tidb-go-time-layout",
+ "tidb-go-url",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-infoschema",
@@ -12865,6 +12897,7 @@ dependencies = [
  "tidb-mathutil",
  "tidb-memory",
  "tidb-memoryusagealarm",
+ "tidb-metrics",
  "tidb-mysql",
  "tidb-parser",
  "tidb-plancodec",
@@ -13126,8 +13159,11 @@ dependencies = [
  "tidb-failpoint",
  "tidb-gocontext",
  "tidb-goruntime",
+ "tidb-intest",
  "tidb-jemalloc",
+ "tidb-logutil",
  "tidb-objstore",
+ "tidb-tracing",
 ]
 
 [[package]]
@@ -13193,6 +13229,7 @@ dependencies = [
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-ttl",
+ "tidb-ttlcache",
  "tikv-client",
 ]
 
@@ -13223,7 +13260,6 @@ dependencies = [
 name = "tidb-resourcemanager"
 version = "0.0.0"
 dependencies = [
- "getrandom 0.4.3",
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
@@ -13586,7 +13622,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
- "tidb-go-strconv",
+ "tidb-go-semver",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",
@@ -13635,6 +13671,7 @@ dependencies = [
  "async-trait",
  "axum",
  "backtrace",
+ "base64",
  "chrono",
  "difftest-result-tests",
  "flate2",
@@ -14383,10 +14420,12 @@ dependencies = [
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
+ "tidb-log",
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",
  "tidb-memoryusagealarm",
+ "tidb-metrics",
  "tidb-plancodec",
  "tidb-planner",
  "tidb-planner-core-operator-physicalop",
@@ -14432,8 +14471,10 @@ dependencies = [
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
+ "tidb-log",
  "tidb-logutil",
  "tidb-memory",
+ "tidb-metrics",
  "tidb-parser",
  "tidb-ppcpuusage",
  "tidb-session-cursor",
@@ -14931,6 +14972,7 @@ dependencies = [
  "tidb-sqlkiller",
  "tidb-stats",
  "tidb-stats-handle-util",
+ "tidb-stringutil",
  "tidb-systimemon",
  "tidb-table",
  "tidb-traceevent",
@@ -15821,6 +15863,7 @@ dependencies = [
  "tidb-spill-storage",
  "tidb-sqlkiller",
  "tidb-tracing",
+ "tidb-util",
  "tikv-client",
 ]
 
@@ -16240,6 +16283,7 @@ dependencies = [
  "tidb-sqlescape",
  "tidb-sqlexec",
  "tidb-sqlkiller",
+ "tidb-store-driver-error",
  "tidb-stringutil",
  "tidb-table",
  "tidb-tablecodec",
@@ -16547,6 +16591,7 @@ version = "0.0.0"
 dependencies = [
  "reqwest",
  "tidb-dev-unify",
+ "tidb-go-httpproxy",
  "tidb-go-url",
  "tidb-jemalloc",
 ]
@@ -16579,6 +16624,7 @@ dependencies = [
  "tidb-dbterror",
  "tidb-dev-unify",
  "tidb-errno",
+ "tidb-go-httpproxy",
  "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
@@ -16601,7 +16647,6 @@ name = "tidb-timer"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "getrandom 0.4.3",
  "tidb-cgroup",
  "tidb-config-configtypes",
  "tidb-copr",
@@ -16635,6 +16680,7 @@ dependencies = [
  "tidb-timeutil",
  "tidb-traceevent",
  "tidb-tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -16861,8 +16907,11 @@ dependencies = [
  "prometheus",
  "tidb-dev-unify",
  "tidb-goruntime",
+ "tidb-intest",
  "tidb-jemalloc",
+ "tidb-logutil",
  "tidb-metrics",
+ "tidb-tracing",
 ]
 
 [[package]]
@@ -17068,8 +17117,11 @@ dependencies = [
  "prometheus",
  "tidb-dev-unify",
  "tidb-goruntime",
+ "tidb-intest",
  "tidb-jemalloc",
+ "tidb-logutil",
  "tidb-metrics",
+ "tidb-tracing",
 ]
 
 [[package]]
@@ -17127,6 +17179,15 @@ dependencies = [
  "tidb-ttl-client",
  "tidb-ttl-metrics",
  "tidb-vardef",
+]
+
+[[package]]
+name = "tidb-ttlcache"
+version = "0.0.0"
+dependencies = [
+ "tidb-dev-unify",
+ "tidb-goruntime",
+ "tidb-jemalloc",
 ]
 
 [[package]]

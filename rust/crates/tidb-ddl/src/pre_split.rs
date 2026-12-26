@@ -24,6 +24,7 @@
 use tidb_tablecodec::table_key::{
     encode_row_key_with_handle, encode_table_index_prefix, gen_table_prefix, RecordHandle,
 };
+use tidb_logutil::zap_error;
 use std::time::Duration;
 
 use tidb_gocontext::Context;
@@ -61,11 +62,6 @@ fn log_pre_split_failure(msg: &str, table: &TableInfo, region_count: usize, erro
             zap_error(error),
         ],
     );
-}
-
-/// zap `zap.Error(err)`.
-fn zap_error(error: &str) -> Field {
-    Field::new("error", Value::Str(error.to_owned()))
 }
 
 /// Go `preSplitAndScatterTable`: [`pre_split_and_scatter`] over every

@@ -21,6 +21,7 @@
 //! TiDB and TiProxy serve the diagnostics service on their status address;
 //! every other component serves it on its client address.
 
+use tidb_goruntime::go_heap;
 use tidb_br::errors::GrpcStatus;
 use tidb_goruntime::proc::GoBlockOn as _;
 use std::future::Future;
@@ -184,69 +185,12 @@ struct LogStreamResult {
 }
 
 /// Go `logResponseHeap.Less`.
-fn less(h: &[LogStreamResult], i: usize, j: usize) -> bool {
-    let (lhs, rhs) = (h[i].messages[0].time, h[j].messages[0].time);
+fn less(a: &LogStreamResult, b: &LogStreamResult) -> bool {
+    let (lhs, rhs) = (a.messages[0].time, b.messages[0].time);
     if lhs != rhs {
         return lhs < rhs;
     }
-    h[i].typ < h[j].typ
-}
-
-/// Go `container/heap` `up`.
-fn heap_up(h: &mut [LogStreamResult], mut j: usize) {
-    while j > 0 {
-        let i = (j - 1) / 2; // parent
-        if i == j || !less(h, j, i) {
-            break;
-        }
-        h.swap(i, j);
-        j = i;
-    }
-}
-
-/// Go `container/heap` `down`.
-fn heap_down(h: &mut [LogStreamResult], i0: usize, n: usize) -> bool {
-    let mut i = i0;
-    loop {
-        let j1 = 2 * i + 1;
-        if j1 >= n {
-            break;
-        }
-        let mut j = j1; // left child
-        let j2 = j1 + 1;
-        if j2 < n && less(h, j2, j1) {
-            j = j2; // = 2*i + 2  // right child
-        }
-        if !less(h, j, i) {
-            break;
-        }
-        h.swap(i, j);
-        i = j;
-    }
-    i > i0
-}
-
-/// Go `heap.Init`.
-fn heap_init(h: &mut [LogStreamResult]) {
-    let n = h.len();
-    for i in (0..n / 2).rev() {
-        heap_down(h, i, n);
-    }
-}
-
-/// Go `heap.Pop`.
-fn heap_pop(h: &mut Vec<LogStreamResult>) -> LogStreamResult {
-    let n = h.len() - 1;
-    h.swap(0, n);
-    heap_down(h, 0, n);
-    h.pop().expect("non-empty heap")
-}
-
-/// Go `heap.Push`.
-fn heap_push(h: &mut Vec<LogStreamResult>, x: LogStreamResult) {
-    h.push(x);
-    let n = h.len() - 1;
-    heap_up(h, n);
+    a.typ < b.typ
 }
 
 impl ClusterDiagnosticsClient {
@@ -425,13 +369,13 @@ impl ClusterDiagnosticsClient {
                 }),
             }
         }
-        heap_init(&mut heap);
+        go_heap::init(&mut heap, &mut less);
 
         // Merge the results
         let mut final_rows = Vec::new();
         let text = |value: &str| Datum::Bytes(value.as_bytes().to_vec());
         while !heap.is_empty() {
-            let mut min_time_item = heap_pop(&mut heap);
+            let mut min_time_item = go_heap::pop(&mut heap, &mut less).expect("non-empty heap");
             let head_message = min_time_item
                 .messages
                 .pop_front()
@@ -455,12 +399,12 @@ impl ClusterDiagnosticsClient {
                     Some(Ok(messages)) => {
                         if !messages.is_empty() {
                             min_time_item.messages = messages.into();
-                            heap_push(&mut heap, min_time_item);
+                            go_heap::push(&mut heap, min_time_item, &mut less);
                         }
                     }
                 }
             } else {
-                heap_push(&mut heap, min_time_item);
+                go_heap::push(&mut heap, min_time_item, &mut less);
             }
         }
         final_rows
@@ -508,9 +452,9 @@ mod tests {
             result(1, "pd", vec![message(1, "a")]),
             result(2, "tidb", vec![message(3, "b")]),
         ];
-        heap_init(&mut heap);
+        go_heap::init(&mut heap, &mut less);
         let order: Vec<String> = std::iter::from_fn(|| {
-            (!heap.is_empty()).then(|| heap_pop(&mut heap).messages[0].message.clone())
+            (!heap.is_empty()).then(|| go_heap::pop(&mut heap, &mut less).expect("non-empty heap").messages[0].message.clone())
         })
         .collect();
         assert_eq!(order, ["a", "b", "c"]);

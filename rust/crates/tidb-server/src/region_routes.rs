@@ -124,7 +124,7 @@ fn create_range_detail(start: &[u8], end: &[u8]) -> RangeDetail {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    tidb_goruntime::go_hex::encode_to_string(&bytes)
 }
 
 /// Go `RegionDetail`: its `RangeDetail` is embedded, so its fields come
@@ -411,7 +411,12 @@ fn table_response(
             // Go `handleDiskUsageRequest`: `GetPDRegionStats(ctx, id, false).StorageSize`.
             let client = tidb_store_helper::try_get_pdhttp_client(store)
                 .ok_or_else(|| tidb_store_helper::PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
-            let stats = tidb_store_helper::get_pd_region_stats(&client, store.keyspace(), meta.id)?;
+            let stats = tidb_kv::driver::tikv_store::block_on_pd(tidb_store_helper::get_pd_region_stats(
+                &client,
+                store.keyspace(),
+                meta.id,
+                false,
+            ))?;
             to_json(&stats.storage_size)
         }
     }

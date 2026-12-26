@@ -174,13 +174,7 @@ pub fn encode_password_bytes(password: &[u8]) -> String {
     }
     let stage_one = sha1_hash(password);
     let stage_two = sha1_hash(&stage_one);
-    let mut encoded = String::with_capacity(41);
-    encoded.push('*');
-    for byte in stage_two {
-        use fmt::Write as _;
-        let _ = write!(encoded, "{byte:02X}");
-    }
-    encoded
+    format!("*{}", tidb_goruntime::go_hex::encode_uppercase_to_string(&stage_two))
 }
 
 /// Encodes a UTF-8 plaintext password using the source byte algorithm.
@@ -652,10 +646,7 @@ mod tests {
         ];
         for (input, expected_hex) in cases {
             let digest = sm3_hash(input);
-            let actual_hex = digest
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
+            let actual_hex = tidb_goruntime::go_hex::encode_to_string(&digest);
             assert_eq!(actual_hex, expected_hex);
         }
     }

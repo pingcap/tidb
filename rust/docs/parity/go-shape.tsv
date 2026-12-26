@@ -20,7 +20,7 @@ long	tidb-ddl-build::merge_temp_index_batch	171
 long	tidb-ddl-build::update_column_batch	179
 long	tidb-ddl::build_alter_table_spec	871
 long	tidb-ddl::check_modify_generated_column	176
-long	tidb-ddl::commit_cluster_ddl_phase	210
+long	tidb-ddl::commit_cluster_ddl_phase	202
 long	tidb-ddl::dispatch_persisted_action	245
 long	tidb-ddl::new_with_min_job_id_refresher	170
 long	tidb-ddl::on_rename_table	213
@@ -34,7 +34,7 @@ long	tidb-ddl::recover_table_by_job_or_name	168
 long	tidb-ddl::reorg_add_index	187
 long	tidb-ddl::reorganize_partitions_job	219
 long	tidb-ddl::run_local_reorg	253
-long	tidb-ddl::transit_one_job_step_and_wait_sync	162
+long	tidb-ddl::transit_one_job_step_and_wait_sync	160
 long	tidb-domain-core::new	156
 long	tidb-execdetails::fmt	183
 long	tidb-executor-join::build_table	178
@@ -66,7 +66,7 @@ long	tidb-executor::run_update_with_physical	175
 long	tidb-executor::session_statement_context_over	290
 long	tidb-executor::show_create_rows	167
 long	tidb-executor::tables_rows	195
-long	tidb-executor::write_slow_log	291
+long	tidb-executor::write_slow_log	284
 long	tidb-expr::cast_to_time_value_in	203
 long	tidb-expr::derive_collation_with_arg_tps	187
 long	tidb-expr::eval	376
@@ -173,10 +173,9 @@ merged	tidb-ddl::do_reorg_work_for_create_index	4
 merged	tidb-ddl::on_refresh_materialized_view_complete_out_of_place_cutover	5
 merged	tidb-ddl::plan_persisted_alter_table_job_step	15
 merged	tidb-ddl::plan_persisted_create_tables_job_step	4
-merged	tidb-ddl::plan_persisted_ddl_job_with	8
+merged	tidb-ddl::plan_persisted_ddl_job_with	7
 merged	tidb-ddl::run_add_index_reorg	4
 merged	tidb-ddl::run_local_reorg	5
-merged	tidb-ddl::transit_one_job_step_and_wait_sync	4
 merged	tidb-ddl::write_physical_table_record	4
 merged	tidb-executor-join::build_table	4
 merged	tidb-executor::admin_next	7

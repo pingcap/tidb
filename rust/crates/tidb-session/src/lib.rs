@@ -4467,6 +4467,7 @@ impl Session {
                     source_type: self.vars.request_source_type.clone(),
                     explicit_source_type: self.vars.explicit_request_source_type().to_owned(),
                 });
+                options.write_level.disk_full_opt = self.vars.disk_full_opt;
                 return options;
             }
         }
@@ -4564,7 +4565,8 @@ pub(crate) struct StatementHandles {
     published_resource_group: std::cell::RefCell<(String, tidb_goruntime::proc::Priority)>,
     /// The query counter of the last statement's resource group.
     resource_group_queries: std::cell::RefCell<Option<(String, tikv_client::metrics::ShardedCounter)>>,
-    /// Whether the last observed statement failed in Go's `Compile`.
+    /// Whether the last observed statement failed in Go's `Compile`, before
+    /// `ExecStmt.Exec` sets `StmtCtx.StmtType`.
     compile_failed: bool,
     /// Go `SetOptionsOnTxnActive`'s values read off the session variables,
     /// kept for the variable-table generation (and restricted flag) they

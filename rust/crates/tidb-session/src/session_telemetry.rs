@@ -186,6 +186,13 @@ impl Session {
         self.successful_compiles
     }
 
+    /// Whether Go `StmtCtx.StmtType` is still empty when the statement's
+    /// metrics are recorded: it failed to compile.
+    #[must_use]
+    pub fn compile_failed(&self) -> bool {
+        self.statement_handles.compile_failed
+    }
+
     /// [`Self::count_stmt_node`]'s labels, taken before the statement is
     /// planned; [`tidb_executor::compiler::count_stmt_node::StmtNodeCount::record`]
     /// charges them once `Compile` succeeded.

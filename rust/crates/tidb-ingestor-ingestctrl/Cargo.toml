@@ -70,6 +70,7 @@ tidb-resourcemanager-poolmanager = { path = "../tidb-resourcemanager-poolmanager
 tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
 
 [dev-dependencies]
+tidb-promutil = { path = "../tidb-promutil" }
 flate2.workspace = true
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tempfile.workspace = true

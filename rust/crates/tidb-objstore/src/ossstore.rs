@@ -36,8 +36,6 @@ use crate::storeapi::{BucketPrefix, Options, Permission};
 /// Go `defaultRegion`.
 const DEFAULT_REGION: &str = "cn-hangzhou";
 
-/// Go `noSuchKey`.
-const NO_SUCH_KEY: &str = "NoSuchKey";
 
 /// The OSS SDK V4 signer under `opendal`'s OSS service: Go's `client`
 /// upload options (the storage class on an upload) and its signature.
@@ -192,20 +190,6 @@ fn trim_oss_region_id(region: &str) -> &str {
     region.strip_prefix("oss-").unwrap_or(region)
 }
 
-/// Runs `future` on the storage runtime, stopping when `ctx` is done.
-fn run_ctx<T>(ctx: &Context, future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    check_ctx(ctx)?;
-    RUNTIME.go_block_on(async {
-        tokio::pin!(future);
-        loop {
-            tokio::select! {
-                result = &mut future => return result,
-                () = tokio::time::sleep(Duration::from_millis(10)) => check_ctx(ctx)?,
-            }
-        }
-    })
-}
-
 /// A signed GET of `target` (`key` names the object, empty for a bucket
 /// request): its status and body.
 async fn signed_get(client: &OssClient, target: url::Url, bucket: &str, key: &str) -> Result<(u16, Vec<u8>)> {
@@ -240,67 +224,29 @@ async fn signed_get(client: &OssClient, target: url::Url, bucket: &str, key: &st
     Ok((status, body))
 }
 
-/// Go `s3like.CheckPermissions` over the OSS `client`'s checks.
-fn check_permissions(ctx: &Context, client: &OssClient, storage: &CloudStorage, perms: &[Permission]) -> Result<()> {
-    let bucket = storage.bucket.as_str();
-    for perm in perms {
-        let result = match perm {
-            // Go `IsBucketExist`: the SDK's GetBucketAcl.
-            Permission::AccessBuckets => run_ctx(ctx, async {
-                let mut target = client.object_url(&client.data_endpoint, bucket, "")?;
-                target.set_query(Some("acl"));
-                match signed_get(client, target, bucket, "").await? {
-                    (status, _) if (200..300).contains(&status) => Ok(()),
-                    (status, _) => Err(Error::other(format!("HTTP {status}"))),
-                }
-            }),
-            Permission::ListObjects => run_ctx(ctx, async {
-                let mut target = client.object_url(&client.data_endpoint, bucket, "")?;
-                target
-                    .query_pairs_mut()
-                    .append_pair("list-type", "2")
-                    .append_pair("max-keys", "1")
-                    .append_pair("prefix", storage.bucket_prefix.prefix_str());
-                match signed_get(client, target, bucket, "").await? {
-                    (status, _) if (200..300).contains(&status) => Ok(()),
-                    (status, _) => Err(Error::other(format!("HTTP {status}"))),
-                }
-            }),
-            Permission::GetObject => run_ctx(ctx, async {
-                let key = storage.bucket_prefix.object_key(&format!("perm-check/{}", uuid::Uuid::new_v4()));
-                let target = client.object_url(&client.data_endpoint, bucket, &key)?;
-                match signed_get(client, target, bucket, &key).await? {
-                    (status, _) if (200..300).contains(&status) => Ok(()),
-                    (status, body) => {
-                        #[derive(serde::Deserialize)]
-                        struct ServiceError {
-                            #[serde(rename = "Code")]
-                            code: String,
-                        }
-                        if quick_xml::de::from_reader::<_, ServiceError>(body.as_slice()).is_ok_and(|e| e.code == NO_SUCH_KEY) {
-                            return Ok(());
-                        }
-                        Err(Error::other(format!("HTTP {status}")))
-                    }
-                }
-            }),
-            Permission::PutObject | Permission::PutAndDeleteObject => {
-                let key = storage.bucket_prefix.object_key(&format!("perm-check/{}", uuid::Uuid::new_v4()));
-                let key = crate::s3_transport::protect_key(key);
-                let put = cloud::run(ctx, storage.op.write(&key, b"check".to_vec())).map(|_| ());
-                // Go deletes the probe object even when the put failed.
-                let delete = cloud::run(ctx, storage.op.delete(&key));
-                put.and(delete)
-            }
-        };
-        result.map_err(|e| {
-            berrors::annotate(
-                berrors::ERR_STORAGE_INVALID_PERMISSION,
-                format!("check permission failed due to permission {}: {e}", perm.as_str()),
-            )
-        })?;
+/// The request of a permission check: the SDK's GetBucketAcl (Go
+/// `IsBucketExist`), ListObjectsV2 or GetObject of `key`.
+pub(crate) async fn permission_request(
+    client: &OssClient,
+    bucket: &str,
+    perm: Permission,
+    prefix: &str,
+    key: &str,
+) -> Result<(u16, Vec<u8>)> {
+    let key = if perm == Permission::GetObject { key } else { "" };
+    let mut target = client.object_url(&client.data_endpoint, bucket, key)?;
+    match perm {
+        Permission::AccessBuckets => target.set_query(Some("acl")),
+        Permission::ListObjects => {
+            target
+                .query_pairs_mut()
+                .append_pair("list-type", "2")
+                .append_pair("max-keys", "1")
+                .append_pair("prefix", prefix);
+        }
+        _ => {}
     }
-    Ok(())
+    signed_get(client, target, bucket, key).await
 }
 
 /// Go `NewOSSStorage`.
@@ -344,7 +290,7 @@ pub(crate) fn new_oss_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<
     // Go `GetBucketLocation`, then the region check.
     let mut location = probe.object_url(&endpoint, bucket, "")?;
     location.set_query(Some("location"));
-    let detected = run_ctx(ctx, async {
+    let detected = cloud::run_client(ctx, async {
         let (status, body) = signed_get(&probe, location, bucket, "").await?;
         if !(200..300).contains(&status) {
             return Err(Error::other(format!("HTTP {status}")));
@@ -411,9 +357,7 @@ pub(crate) fn new_oss_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<
         access_rec: opts.access_recording.clone(),
         client: CloudClient::Oss(probe),
     };
-    if let CloudClient::Oss(client) = &storage.client {
-        check_permissions(ctx, client, &storage, &opts.check_permissions)?;
-    }
+    cloud::check_permissions(ctx, &storage, &opts.check_permissions)?;
     if !static_keys {
         RUNTIME
             .go_block_on(credentials.start_refresh())

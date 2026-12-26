@@ -466,10 +466,7 @@ pub(super) fn json_pretty(
     let Some(document) = document(vals, arg_types)? else {
         return Ok(Datum::Null);
     };
-    Ok(Datum::new_string_datum(tidb_datatype::json_scanner::indent(
-        &document.to_string(),
-        "  ",
-    )))
+    Ok(Datum::new_string_datum(tidb_stringutil::go_json_indent(&document.to_string(), "", "  ")))
 }
 
 #[cfg(test)]

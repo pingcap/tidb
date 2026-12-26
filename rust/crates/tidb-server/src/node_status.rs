@@ -1220,13 +1220,10 @@ mod tests {
             .table_info_by_name("test", "mv")
             .map(|(_, table)| table.read().id)
             .unwrap();
-        let key: String = tidb_tablecodec::table_key::encode_row_key_with_handle(
+        let key: String = tidb_goruntime::go_hex::encode_uppercase_to_string(&tidb_tablecodec::table_key::encode_row_key_with_handle(
             table_id,
             &tidb_tablecodec::table_key::RecordHandle::Int(1),
-        )
-        .iter()
-        .map(|byte| format!("{byte:02X}"))
-        .collect();
+        ));
 
         let by_key = json("/mvcc/key/test/mv/1");
         assert_eq!(by_key["key"], key);
@@ -1376,10 +1373,7 @@ mod tests {
         let table_id = table.read().id;
         let index_id = table.read().indices.iter_deref().find(|index| index.read().name.original() == "idx_ab").unwrap().read().id;
         let key = deleted["key"].as_str().unwrap();
-        let prefix: String = tidb_tablecodec::table_key::encode_table_index_prefix(table_id, index_id)
-            .iter()
-            .map(|byte| format!("{byte:02X}"))
-            .collect();
+        let prefix: String = tidb_goruntime::go_hex::encode_uppercase_to_string(&tidb_tablecodec::table_key::encode_table_index_prefix(table_id, index_id));
         assert!(key.starts_with(&prefix), "{key}");
 
         check("admin check table tidb.delete_row").unwrap();
@@ -1397,13 +1391,10 @@ mod tests {
         );
         check_with(true, "admin check table tidb.delete_idx").unwrap_err();
         let (_, table) = factory.catalog_snapshot().table_info_by_name("tidb", "delete_row").unwrap();
-        let key: String = tidb_tablecodec::table_key::encode_row_key_with_handle(
+        let key: String = tidb_goruntime::go_hex::encode_uppercase_to_string(&tidb_tablecodec::table_key::encode_row_key_with_handle(
             table.read().id,
             &tidb_tablecodec::table_key::RecordHandle::Int(1),
-        )
-        .iter()
-        .map(|byte| format!("{byte:02X}"))
-        .collect();
+        ));
         assert_eq!(deleted["key"], key);
 
         // Go `PointGetExecutor.Next` / `BatchPointGetExec.initialize`: a
@@ -1604,10 +1595,10 @@ mod tests {
         );
         expected.push(tidb_codec::INT_FLAG);
         tidb_codec::encode_int(&mut expected, 1);
-        assert_eq!(idx1_key, expected.iter().map(|byte| format!("{byte:02X}")).collect::<String>());
+        assert_eq!(idx1_key, tidb_goruntime::go_hex::encode_uppercase_to_string(&expected));
         let both = json("/mvcc/index/tidb/test/idx1/1?a=1&b=2");
         tidb_tablecodec::index_key_to_temp_index_key(&mut expected).unwrap();
-        assert_eq!(both[1]["key"], expected.iter().map(|byte| format!("{byte:02X}")).collect::<String>());
+        assert_eq!(both[1]["key"], tidb_goruntime::go_hex::encode_uppercase_to_string(&expected));
 
         // Go `TestGetTableMVCC`'s decode and clustered forms.
         let decoded = json("/mvcc/key/tidb/test/1?decode=true");
@@ -1718,7 +1709,7 @@ mod tests {
         assert!(json("/regions/meta").as_array().is_some_and(|metas| !metas.is_empty()));
 
         let ranges = json("/tables/test/rt/ranges");
-        let hex = |key: Vec<u8>| key.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let hex = |key: Vec<u8>| tidb_goruntime::go_hex::encode_to_string(&key);
         assert_eq!(ranges["table"]["start_key_hex"], hex(tidb_tablecodec::table_key::encode_table_prefix(table_id)));
         assert_eq!(ranges["record"]["end_key_hex"], hex(tidb_tablecodec::table_key::encode_table_prefix(table_id + 1)));
         assert_eq!(

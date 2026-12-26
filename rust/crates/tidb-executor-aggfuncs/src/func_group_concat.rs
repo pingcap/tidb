@@ -532,10 +532,8 @@ impl TopNRows {
 
     /// Go `heap.Push`.
     fn push(&mut self, row: SortRow) {
-        self.rows.push(row);
         let (desc, collators) = (&self.desc, &self.collators);
-        let last = self.rows.len() - 1;
-        go_heap::up(&mut self.rows, last, &mut |a, b| Self::less(desc, collators, a, b));
+        go_heap::push(&mut self.rows, row, &mut |a, b| Self::less(desc, collators, a, b));
     }
 
     /// Go `heap.Pop`.

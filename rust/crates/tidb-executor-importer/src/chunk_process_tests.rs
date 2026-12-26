@@ -262,12 +262,20 @@ impl tidb_ingestor_ingestctrl::region_job::ImportClient for RecordingImportClien
     }
 }
 
-impl tidb_ingestor_ingestctrl::localhelper::SplitClient for RecordingImportClient {
-    fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> tidb_ingestor_ingestctrl::Result<Vec<u64>> {
+impl tidb_br::restore::split::SplitAndScatter for RecordingImportClient {
+    fn split_keys_and_scatter(
+        &self,
+        _: &Context,
+        _: &[Vec<u8>],
+    ) -> tidb_br::errors::Result<Vec<tidb_br::restore::split::RegionInfo>> {
         Ok(Vec::new())
     }
-    fn wait_regions_scattered(&self, _: &Context, _: &[u64]) -> tidb_ingestor_ingestctrl::Result<usize> {
-        Ok(0)
+    fn wait_regions_scattered(
+        &self,
+        _: &Context,
+        _: &[tidb_br::restore::split::RegionInfo],
+    ) -> (usize, tidb_br::errors::Result<()>) {
+        (0, Ok(()))
     }
 }
 

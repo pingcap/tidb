@@ -11,6 +11,7 @@ description = "TiDB pkg/tidbmanager: the client of the TiDB manager server (Rust
 workspace = true
 
 [dependencies]
+tidb-go-httpproxy = { path = "../tidb-go-httpproxy" }
 tidb-go-url = { path = "../tidb-go-url" }
 reqwest = { workspace = true, features = ["blocking"] }
 

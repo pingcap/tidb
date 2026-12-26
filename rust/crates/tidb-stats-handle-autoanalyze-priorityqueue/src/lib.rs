@@ -20,7 +20,6 @@ use tidb_jemalloc as _;
 
 use chrono::{DateTime, FixedOffset, Timelike, Utc};
 use serde::{ser::SerializeMap, Serialize, Serializer};
-use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use tidb_goruntime::chan::{Receiver, RecvTimeoutError, Sender};
@@ -136,22 +135,7 @@ where
             }
         )));
     }
-    let absolute = value.abs();
-    let encoded = if absolute != 0.0 && !(1e-6..1e21).contains(&absolute) {
-        let scientific = format!("{value:e}");
-        let (mantissa, exponent) = scientific
-            .split_once('e')
-            .expect("Rust lower-exponential formatting always has an exponent");
-        let exponent = exponent
-            .parse::<i32>()
-            .expect("Rust lower-exponential formatting has an integer exponent");
-        format!("{mantissa}e{exponent:+}")
-    } else {
-        value.to_string()
-    };
-    RawValue::from_string(encoded)
-        .map_err(serde::ser::Error::custom)?
-        .serialize(serializer)
+    tidb_stringutil::serialize_go_float(value, serializer)
 }
 
 /// Rust ownership form of Go's three concrete `AnalysisJob` implementations.

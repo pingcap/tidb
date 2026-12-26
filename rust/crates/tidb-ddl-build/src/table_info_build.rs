@@ -4102,11 +4102,9 @@ fn stage_column_default(
 /// A Go string as meta JSON writes it: each byte that is not UTF-8 (carried
 /// as a `tidb_hack::raw_bytes` escape) becomes U+FFFD.
 fn go_json_text(text: &str) -> String {
-    if tidb_hack::raw_bytes::contains_escapes(text) {
-        tidb_goruntime::decode_go_utf8_lossy(tidb_hack::raw_bytes::str_to_bytes(text).as_ref())
-    } else {
-        text.to_owned()
-    }
+    let mut text = text.to_owned();
+    tidb_table::tables::table_meta::go_json_text_round_trip(&mut text);
+    text
 }
 
 /// Go `checkDefaultValue` followed by `ColumnInfo.SetDefaultValue`, after the

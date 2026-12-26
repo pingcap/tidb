@@ -3,7 +3,7 @@ func	pkg/bindinfo	8
 func	pkg/config/deploymode	1
 func	pkg/ddl	274
 func	pkg/ddl/copr	14
-func	pkg/ddl/ingest	8
+func	pkg/ddl/ingest	5
 func	pkg/ddl/jobsubmit	3
 func	pkg/ddl/notifier	1
 func	pkg/ddl/schematracker	17
@@ -61,7 +61,7 @@ func	pkg/infoschema/issyncer	7
 func	pkg/infoschema/perfschema	1
 func	pkg/ingestor/globalsort	3
 func	pkg/ingestor/ingestcli	2
-func	pkg/ingestor/ingestctrl	50
+func	pkg/ingestor/ingestctrl	49
 func	pkg/ingestor/ingestmetric	1
 func	pkg/ingestor/simplesst	3
 func	pkg/kv	7
@@ -77,7 +77,7 @@ func	pkg/meta	11
 func	pkg/meta/autoid	4
 func	pkg/meta/model	2
 func	pkg/metrics	29
-func	pkg/metrics/common	2
+func	pkg/metrics/common	1
 func	pkg/mvservice	12
 func	pkg/objstore	21
 func	pkg/objstore/ossstore	10
@@ -107,7 +107,7 @@ func	pkg/planner/util	21
 func	pkg/planner/util/utilfuncp	3
 func	pkg/plugin	8
 func	pkg/plugin/conn_ip_example	3
-func	pkg/privilege/privileges	31
+func	pkg/privilege/privileges	30
 func	pkg/resourcegroup/runaway	1
 func	pkg/resourcemanager	1
 func	pkg/resourcemanager/pool/spool	1
@@ -117,7 +117,6 @@ func	pkg/server	34
 func	pkg/server/handler/optimizor	2
 func	pkg/server/handler/tikvhandler	10
 func	pkg/server/internal/column	1
-func	pkg/server/internal/dump	1
 func	pkg/server/internal/packetio	9
 func	pkg/server/internal/resultset	2
 func	pkg/server/internal/testserverclient	9
@@ -150,7 +149,7 @@ func	pkg/store	2
 func	pkg/store/copr	24
 func	pkg/store/driver	3
 func	pkg/store/driver/options	1
-func	pkg/store/driver/txn	7
+func	pkg/store/driver/txn	6
 func	pkg/store/helper	3
 func	pkg/structure	5
 func	pkg/table	18
@@ -196,7 +195,7 @@ func	pkg/util/intset	1
 func	pkg/util/logutil	18
 func	pkg/util/mathutil	1
 func	pkg/util/memory	18
-func	pkg/util/metricsutil	3
+func	pkg/util/metricsutil	1
 func	pkg/util/mvmap	1
 func	pkg/util/partialjson	1
 func	pkg/util/plancodec	5
@@ -226,7 +225,7 @@ test	pkg/config/configtypes	1
 test	pkg/config/deploymode	3
 test	pkg/config/diagnosticmode	4
 test	pkg/config/kerneltype	2
-test	pkg/ddl	489
+test	pkg/ddl	488
 test	pkg/ddl/copr	1
 test	pkg/ddl/ingest	2
 test	pkg/ddl/jobsubmit	6
@@ -464,7 +463,7 @@ test	pkg/util/httputil	2
 test	pkg/util/intset	1
 test	pkg/util/logutil	1
 test	pkg/util/memory	5
-test	pkg/util/metricsutil	5
+test	pkg/util/metricsutil	2
 test	pkg/util/mviewutil	1
 test	pkg/util/paging	1
 test	pkg/util/plancodec	3

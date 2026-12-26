@@ -143,20 +143,13 @@ impl GcSessionFactory for NodeGcSessions {
             .ok_or_else(|| GcError::new("cluster session factory is stopped"))
             .and_then(|factory| {
                 factory
-                    .open_session(SessionContext {
-                        connection_id: self.next_connection_id.fetch_add(1, Ordering::Relaxed),
-                        peer_addr: tidb_session::domain::peer_address::PeerAddress::Tcp(
-                "127.0.0.1:0".parse().expect("loopback socket address"),
-            ),
-                        identity: tidb_session::domain::configured_user_store::AuthenticatedIdentity::internal(),
-                        client_capability: 0,
-                        tls_state: None,
-                        compression_algorithm: tidb_mysql::consts::CompressionNone,
-                        compression_level: 0,
-                        cancellation: tidb_session::domain::session_api::ConnectionCancellation::default(),
-                        close: tidb_session::domain::session_api::ConnectionClose::default(),
+                    .open_session(SessionContext::internal(self.next_connection_id.fetch_add(1, Ordering::Relaxed)))
+                    .map(|mut session| {
+                        let vars = session.vars_mut();
+                        vars.mark_common_global_loaded();
+                        vars.disk_full_opt = tikv_client::proto::kvrpcpb::DiskFullOpt::AllowedOnAlmostFull;
+                        SystemSqlExecutor::new(session)
                     })
-                    .map(SystemSqlExecutor::new)
                     .map_err(|error| GcError::new(error.message))
             });
         Box::new(NodeGcSession {

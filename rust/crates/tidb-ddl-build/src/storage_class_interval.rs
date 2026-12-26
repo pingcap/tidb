@@ -24,7 +24,8 @@ use tidb_model::TableInfo;
 use tidb_table::partition_routing::PartitionKind;
 use tidb_terror::MysqlError;
 
-use crate::storage_class::{StorageClassDef, StorageClassPartitionKey};
+use crate::storage_class::StorageClassPartitionKey;
+use tidb_model::StorageClassDef;
 
 /// Go `storageClassInterval`: a parsed `INTERVAL <n> <unit>` value of
 /// `less_than`.
@@ -358,16 +359,16 @@ pub fn convert_storage_class_interval_to_less_than(
 /// # Errors
 /// An invalid interval, a tier other than IA, or transitions beside it.
 pub fn check_storage_class_interval_def(def: &StorageClassDef) -> Result<(), MysqlError> {
-    let Some(less_than) = def.less_than() else {
+    let Some(less_than) = def.less_than.as_deref() else {
         return Ok(());
     };
     if parse_storage_class_interval(less_than)?.is_none() {
         return Ok(());
     }
-    if def.tier() != tidb_model::engine_attribute::STORAGE_CLASS_TIER_IA {
+    if def.tier != tidb_model::engine_attribute::STORAGE_CLASS_TIER_IA {
         return Err(invalid_spec("'less_than' interval only supports tier 'IA'"));
     }
-    if !def.transitions().is_empty() {
+    if !def.transitions.is_empty() {
         return Err(invalid_spec("can not specify 'less_than' interval and 'transitions' together"));
     }
     Ok(())
@@ -422,7 +423,7 @@ pub fn check_storage_class_less_than_partition_key(engine_attribute: &str, tb_in
         Ok(built)
     };
     for def in &defs {
-        let Some(less_than) = def.less_than() else {
+        let Some(less_than) = def.less_than.as_deref() else {
             continue;
         };
         let Some(interval) = parse_storage_class_interval(less_than)? else {
@@ -471,7 +472,7 @@ pub fn check_storage_class_interval_compatibility(engine_attribute: &str) -> Res
         return Ok(());
     };
     let has_interval = defs.iter().any(|def| {
-        def.less_than()
+        def.less_than.as_deref()
             .is_some_and(|less_than| !matches!(parse_storage_class_interval(less_than), Ok(None)))
     });
     if !has_interval {
@@ -563,7 +564,7 @@ mod tests {
                     let tier = evaluator
                         .matching_def(definition)
                         .unwrap()
-                        .map_or(tidb_model::engine_attribute::STORAGE_CLASS_TIER_DEFAULT, |def| def.tier());
+                        .map_or(tidb_model::engine_attribute::STORAGE_CLASS_TIER_DEFAULT, |def| &*def.tier);
                     (definition.name.lowercase().to_owned(), tier.to_owned())
                 })
                 .collect()

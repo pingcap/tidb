@@ -788,10 +788,6 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
             .and_then(|value| value.downcast_ref::<Arc<dyn Fn(String) + Send + Sync + 'static>>())
             .cloned()
     }
-
-    fn observe_parse_duration(&self, seconds: f64, internal: bool) {
-        tidb_metrics::session::observe_parse_duration(seconds, internal);
-    }
 }
 
 

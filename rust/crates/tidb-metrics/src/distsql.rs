@@ -25,10 +25,11 @@
 
 use prometheus::{CounterVec, HistogramOpts, HistogramVec, Opts};
 use std::sync::LazyLock;
+use tikv_client::metrics::ShardedCounterVec;
 
 /// Go `DistSQLCoprCacheCounter` (`pkg/metrics`).
-pub static COPR_CACHE: LazyLock<CounterVec> = LazyLock::new(|| {
-    crate::register(CounterVec::new(
+pub static COPR_CACHE: LazyLock<ShardedCounterVec> = LazyLock::new(|| {
+    crate::register(ShardedCounterVec::new(
         Opts::new(
             "tidb_distsql_copr_cache",
             "coprocessor cache hit, evict and miss number",

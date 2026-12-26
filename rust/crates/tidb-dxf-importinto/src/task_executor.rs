@@ -1272,7 +1272,9 @@ fn storage_driver_err(e: tidb_dxf_storage::StorageError) -> tidb_driver_error::D
 
 impl table_import::ChecksumSession for SessionChecksum<'_> {
     fn exec_sql(&self, sql: &str) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_driver_error::DriverError> {
-        tidb_sqlexec::exec_sql(self.ctx, self.se.sql_executor().as_ref(), sql, &[])
+        // Go `util.WithInternalSourceType(checkCtx, tidbkv.InternalImportInto)`.
+        let ctx = tidb_dxf_storage::with_internal_source_type(self.ctx, tidb_kv::INTERNAL_IMPORT_INTO);
+        tidb_sqlexec::exec_sql(&ctx, self.se.sql_executor().as_ref(), sql, &[])
             .map_err(tidb_driver_error::sql_exec_driver_error)
     }
     fn set_system_var(&self, name: &str, value: &str) -> Result<(), tidb_driver_error::DriverError> {
@@ -1287,6 +1289,9 @@ impl table_import::ChecksumSession for SessionChecksum<'_> {
     }
     fn set_distsql_scan_concurrency(&self, n: usize) {
         let _ = self.se.set_system_var("tidb_distsql_scan_concurrency", &n.to_string());
+    }
+    fn sql_killer(&self) -> Arc<tidb_sqlkiller::SqlKiller> {
+        self.se.sql_killer()
     }
 }
 
@@ -1412,7 +1417,7 @@ impl PostProcessStepExecutor {
             |se| {
                 let session = SessionChecksum { ctx: &ctx, se };
                 table_import::verify_checksum(&ctx, plan, &final_checksum, logger, || {
-                    table_import::remote_checksum_table_by_sql(&session, plan, logger)
+                    table_import::remote_checksum_table_by_sql(&ctx, &session, plan, logger)
                 })
             },
         )

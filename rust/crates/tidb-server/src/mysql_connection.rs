@@ -33,7 +33,6 @@ use crate::prepared_statement::split_prepared_statement_execute;
 use crate::command::Command;
 use tidb_protocol::CompressionAlgorithm;
 use tidb_protocol::PacketError;
-use tidb_protocol::PacketIoReader;
 use tidb_protocol::PacketIoWriter;
 use tidb_protocol::PacketReader;
 use crate::prepared_statement::PreparedParameterType;
@@ -1446,7 +1445,7 @@ fn read_handshake_response<R: std::io::Read, O: ConnectionPacketOutput + ?Sized>
     socket: &ClientSocket,
     sequence: u8,
 ) -> Result<Vec<u8>, MysqlConnectionError> {
-    let error = match reader.read_packet() {
+    let error = match crate::packet_io::count_read(reader.read_packet()) {
         Ok(payload) => return Ok(payload),
         Err(error) => error,
     };
@@ -1520,14 +1519,12 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         server_version: tidb_mysql::runtime_versions().server_version,
         auth_plugin: server_plugin.clone(),
     };
-    output
-        .write_all(
-            &handshake
-                .encode_packet()
-                .map_err(|error| MysqlConnectionError::Handshake(error.to_string()))?,
-        )
-        .map_err(MysqlConnectionError::Io)?;
+    let packet = handshake
+        .encode_packet()
+        .map_err(|error| MysqlConnectionError::Handshake(error.to_string()))?;
+    output.write_all(&packet).map_err(MysqlConnectionError::Io)?;
     output.flush().map_err(MysqlConnectionError::Io)?;
+    crate::packet_io::count_written(packet.len());
 
     let peer_addr = match runtime.proxy_protocol {
         None => peer_addr,
@@ -3242,6 +3239,9 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                             StmtRetry::Answer(error) => error,
                                         };
                                         end_stmt_retry(engine, &mut was_retrying);
+                                        if engine.compile_failed() {
+                                            command_metrics.sql_type = "general";
+                                        }
                                         write_query_error_at(
                                             output,
                                             sequence,
@@ -5022,7 +5022,7 @@ impl<R: std::io::Read> AuthPacketReader for PacketReader<R> {
         PacketReader::set_sequence(self, sequence);
     }
     fn read_packet(&mut self) -> Result<Vec<u8>, PacketError> {
-        PacketReader::read_packet(self)
+        crate::packet_io::count_read(PacketReader::read_packet(self))
     }
 }
 
@@ -5041,24 +5041,6 @@ impl AuthPacketReader for PacketIo {
     }
     fn read_packet(&mut self) -> Result<Vec<u8>, PacketError> {
         PacketIo::read_packet(self)
-    }
-}
-
-impl<R: std::io::Read> AuthPacketReader for PacketIoReader<R> {
-    fn sequence(&self) -> u8 {
-        PacketIoReader::sequence(self)
-    }
-    fn set_sequence(&mut self, sequence: u8) {
-        PacketIoReader::set_sequence(self, sequence);
-    }
-    fn compressed_sequence(&self) -> Option<u8> {
-        PacketIoReader::compressed_sequence(self)
-    }
-    fn set_compressed_sequence(&mut self, sequence: u8) {
-        PacketIoReader::set_compressed_sequence(self, sequence);
-    }
-    fn read_packet(&mut self) -> Result<Vec<u8>, PacketError> {
-        PacketIoReader::read_packet(self)
     }
 }
 

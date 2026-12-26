@@ -26,7 +26,7 @@ use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
 use std::time::Duration;
 
-use tidb_domain_serverinfo::serverinfo::{KEY_OP_DEFAULT_RETRY_CNT, KEY_OP_DEFAULT_TIMEOUT};
+use tidb_domain_serverinfo::serverinfo::KEY_OP_DEFAULT_TIMEOUT;
 use tidb_domain_serverinfo::serverinfo_syncer::EtcdOps;
 use tidb_domain_serverinfo::status_endpoint_claim::{ObservedStatusEndpointClaim, StatusEndpointClaimCreate};
 use tidb_pd_client::EtcdClient;
@@ -110,13 +110,9 @@ impl EtcdOps for EtcdClientOps {
             .map_err(|error| error.to_string())
     }
 
-    fn delete(&self, key: &str) -> Result<(), String> {
+    fn delete(&self, key: &str, timeout: Duration) -> Result<(), String> {
         self.client
-            .delete_with_retry(
-                key.as_bytes(),
-                KEY_OP_DEFAULT_RETRY_CNT,
-                KEY_OP_DEFAULT_TIMEOUT,
-            )
+            .delete_with_timeout(key.as_bytes(), timeout)
             .map_err(|error| error.to_string())
     }
 

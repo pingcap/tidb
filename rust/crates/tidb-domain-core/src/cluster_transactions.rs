@@ -399,9 +399,8 @@ pub trait OpenClusterTransaction: Send {
         Some(self.start_ts())
     }
 
-    /// Go `KVTxn.IsReadOnly` for a transaction that cannot hold a write or
-    /// a lock (one opened only to read at MaxTS): its commit does nothing
-    /// (Go `doCommit` returns before committing).
+    /// Go `KVTxn.IsReadOnly`: the transaction wrote and locked nothing, so
+    /// its commit does nothing (Go `doCommit` returns before committing).
     fn is_read_only(&self) -> bool {
         false
     }
@@ -514,6 +513,12 @@ pub trait OpenClusterTransaction: Send {
 
     /// Go `KVTxn.RetryFairLocking` (`OnStmtRetry` in fair-locking mode).
     fn retry_fair_locking(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Go `KVTxn.CancelFairLocking`: releases the locks the statement took
+    /// fairly and leaves fair locking until the next statement starts.
+    fn cancel_fair_locking(&self) -> Result<(), String> {
         Ok(())
     }
 
@@ -1044,6 +1049,7 @@ where
             .block_on(tidb_pdhelper::load_record_region_stats(
                 ctx,
                 &pd_http_client,
+                store.store().keyspace(),
                 table_id,
                 self.timeout,
             ))
@@ -1259,6 +1265,10 @@ where
         SessionTransaction::start_ts(self)
     }
 
+    fn is_read_only(&self) -> bool {
+        SessionTransaction::is_read_only(self)
+    }
+
     fn opened_at(&self) -> std::time::Instant {
         // The exec type's INHERENT method (fields take precedence in method
         // position, and the inherent method terminates the dispatch chain
@@ -1334,6 +1344,10 @@ where
 
     fn retry_fair_locking(&self) -> Result<(), String> {
         SessionTransaction::retry_fair_locking(self).map_err(|error| error.to_string())
+    }
+
+    fn cancel_fair_locking(&self) -> Result<(), String> {
+        SessionTransaction::cancel_fair_locking(self).map_err(|error| error.to_string())
     }
 
     fn deferred_statement_snapshot(
@@ -1571,6 +1585,7 @@ impl tidb_kv::storage::KvStorage for ClusterKvStorage {
     fn run_in_new_write_txn(
         &self,
         source_type: &str,
+        level: tidb_kv::TxnWriteLevel,
         f: &mut dyn FnMut(u64, &dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         let context = tidb_kv::RunInNewTxnContext {
@@ -1580,7 +1595,7 @@ impl tidb_kv::storage::KvStorage for ClusterKvStorage {
                 ..tidb_kv::RequestSource::default()
             }),
         };
-        tidb_kv::run_in_new_txn(&context, &mut ClusterWriteTxnStorage(Arc::clone(&self.0)), true, |txn| {
+        tidb_kv::run_in_new_txn(&context, &mut ClusterWriteTxnStorage { transactions: Arc::clone(&self.0), level }, true, |txn| {
             f(txn.start_ts, &mut txn.storage).map_err(ClusterWriteTxnError)
         })
         .map_err(|error| error.0)
@@ -1670,7 +1685,10 @@ impl tidb_kv::NewTxnTransaction for ClusterWriteTxn {
 }
 
 /// The attempts of [`tidb_kv::storage::KvStorage::run_in_new_write_txn`].
-struct ClusterWriteTxnStorage(Arc<dyn ClusterTransactions>);
+struct ClusterWriteTxnStorage {
+    transactions: Arc<dyn ClusterTransactions>,
+    level: tidb_kv::TxnWriteLevel,
+}
 
 impl tidb_kv::NewTxnStorage for ClusterWriteTxnStorage {
     type Transaction = ClusterWriteTxn;
@@ -1680,14 +1698,15 @@ impl tidb_kv::NewTxnStorage for ClusterWriteTxnStorage {
         // Go's internal transactions run in the default resource group, with
         // `Storage.Begin`'s plain options.
         let transaction = self
-            .0
+            .transactions
             .begin(
                 false,
                 false,
                 "default",
                 SessionTransactionOptions::from(
                     tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-                ),
+                )
+                .with_write_level(self.level),
             )
             .map_err(|error| ClusterWriteTxnError(StorageError::Backend(error)))?;
         let start_ts = transaction.start_ts();

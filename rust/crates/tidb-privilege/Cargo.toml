@@ -9,8 +9,10 @@ description = "Go pkg/privilege/privileges (the privilege cache and account poli
 
 [dependencies]
 tidb-go-time-layout = { path = "../tidb-go-time-layout" }
+tidb-go-url = { path = "../tidb-go-url" }
 foldhash.workspace = true
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-metrics = { path = "../tidb-metrics" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-vardef = { path = "../tidb-vardef" }
 tidb-exeerrors = { path = "../tidb-exeerrors" }

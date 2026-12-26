@@ -361,7 +361,13 @@ fn append_escaped_text(out: &mut String, text: &str) {
     out.push_str(&text[start..]);
 }
 
+// Go `safeAddStringWithQuote`. A `raw_bytes` escape is one byte of a Go
+// string that is not UTF-8.
 fn append_string_with_quote(out: &mut String, s: &str) {
+    if tidb_hack::raw_bytes::contains_escapes(s) {
+        append_byte_string_with_quote(out, &tidb_hack::raw_bytes::str_to_bytes(s));
+        return;
+    }
     if need_double_quotes(s.as_bytes()) {
         append_json_str(out, s);
     } else {

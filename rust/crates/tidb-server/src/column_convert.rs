@@ -16,7 +16,6 @@
 //! column definition of a resolved result field.
 
 use tidb_datatype::FieldTypeCode;
-use tidb_charset::Charset;
 use tidb_charset::Collation;
 use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata, NOT_FIXED_DEC};
 use tidb_model::go_any::GoAnyView;
@@ -178,15 +177,7 @@ fn max_bytes_per_character(collation: Collation) -> u32 {
 /// new-collation compatibility switch: Go's charset constants do not change
 /// when that switch changes.
 fn charset_default_collation_id(collation: Collation) -> u16 {
-    match collation.charset() {
-        Charset::Binary => 63,
-        Charset::Ascii => 65,
-        Charset::Latin1 => 47,
-        Charset::Utf8 => 83,
-        Charset::Utf8Mb4 => 46,
-        Charset::Gbk => 28,
-        Charset::Gb18030 => 248,
-    }
+    u16::from(tidb_mysql::charset_name_to_id(collation.charset().name()))
 }
 
 fn default_field_length(code: FieldTypeCode) -> u32 {

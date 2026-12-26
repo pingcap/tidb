@@ -354,6 +354,7 @@ impl TableScanOperator {
                         cp_op: cp_op.clone(),
                         reorg_meta: reorg_meta.clone(),
                         hint_batch_size,
+                        chunk_capacity: tidb_ddl_ingest::config::cop_read_batch_size(hint_batch_size),
                         total_count: Arc::clone(&total_count),
                         collector: Arc::clone(&collector),
                     }) as Box<dyn Worker<TableScanTask, IndexRecordChunk, OperatorError>>)
@@ -421,6 +422,8 @@ struct TableScanWorker<S: StoreClient> {
     cp_op: Option<Arc<dyn BackendCtx>>,
     reorg_meta: Option<tidb_model::GoShared<tidb_model::DDLReorgMeta>>,
     hint_batch_size: usize,
+    /// The rows of the last chunk (Go `chk.Capacity()`).
+    chunk_capacity: usize,
     total_count: Arc<AtomicI64>,
     collector: Arc<dyn Collector>,
 }
@@ -456,13 +459,25 @@ impl<S: StoreClient + 'static> Worker<TableScanTask, IndexRecordChunk, OperatorE
 }
 
 impl<S: StoreClient + 'static> TableScanWorker<S> {
-    /// Go `tableScanWorker.getChunk`'s capacity: the job's current batch
-    /// size, which `TaskMetaModified` updates in place.
-    fn batch_size(&self) -> usize {
-        self.reorg_meta.as_ref().map_or(self.hint_batch_size, |meta| {
-            meta.read().get_batch_size(crate::index::reorg_defaults()).max(1) as usize
-        })
-        .max(1)
+    /// Go `tableScanWorker.getChunk`: the rows of the next chunk are the
+    /// job's current batch size, which `TaskMetaModified` updates in place.
+    fn get_chunk_capacity(
+        reorg_meta: Option<&tidb_model::GoShared<tidb_model::DDLReorgMeta>>,
+        hint_batch_size: usize,
+        chunk_capacity: &mut usize,
+    ) -> usize {
+        let hint = reorg_meta.map_or(hint_batch_size, |meta| {
+            meta.read().get_batch_size(crate::index::reorg_defaults()).max(0) as usize
+        });
+        let target_cap = tidb_ddl_ingest::config::cop_read_batch_size(hint);
+        if *chunk_capacity != target_cap {
+            *chunk_capacity = target_cap;
+            tidb_logutil::bg_logger().info(
+                "adjust ddl job config success",
+                &[tidb_log::Field::new("current batch size", tidb_log::Value::I64(target_cap as i64))],
+            );
+        }
+        target_cap
     }
 
     /// Go `tableScanWorker.scanRecords` in `wrapInBeginRollback`: the task's
@@ -519,7 +534,8 @@ impl<S: StoreClient + 'static> TableScanWorker<S> {
         if let Some(start_ts) = start_ts.as_mut() {
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/wrapInBeginRollbackStartTS", start_ts);
         }
-        let batch_size = self.batch_size();
+        let hint_batch_size = self.hint_batch_size;
+        let chunk_capacity = &mut self.chunk_capacity;
         let mut results = Vec::new();
         let scan = Arc::clone(&self.scan);
         let ctx = Arc::clone(&self.ctx);
@@ -557,7 +573,7 @@ impl<S: StoreClient + 'static> TableScanWorker<S> {
                             physical_id: scan.physical_id,
                             start: &start,
                             end: &task.end,
-                            batch_size,
+                            batch_size: Self::get_chunk_capacity(reorg_meta.as_ref(), hint_batch_size, chunk_capacity),
                         };
                         let fetched = scan.backfiller.reorg_add_index(&scan.reorg, work, snapshot.clone(), buffer);
                         if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockScanRecordPartialError") {

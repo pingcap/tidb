@@ -15,6 +15,7 @@
 //! Go `subscriber.go`: each schema change's statistics statements.
 
 use tidb_ddl_notifier::SchemaChangeEvent;
+use tidb_logutil::zap_error;
 use tidb_log::{Field, Value};
 use tidb_model::partition::{PartitionDefinition, PartitionInfo};
 use tidb_model::table_info::TableInfo;
@@ -505,6 +506,3 @@ fn stats_error(message: &str) -> SqlExecError {
     Box::new(std::io::Error::other(message.to_owned()))
 }
 
-fn zap_error(error: &SqlExecError) -> Field {
-    tidb_logutil::zap_error(error)
-}

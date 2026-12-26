@@ -572,6 +572,17 @@ fn split_for_one_subtask(
         loop {
             let g = splitter.split_one_ranges_group().map_err(global_sort_error)?;
             let end_key = if g.end_key_of_group.is_empty() { kv_meta.end_key.clone() } else { g.end_key_of_group.clone() };
+            tidb_log::debug(
+                "kv range as subtask",
+                &[
+                    tidb_log::Field::string("kvGroup", kv_group),
+                    tidb_log::Field::string("startKey", hex::encode(&start_key)),
+                    tidb_log::Field::string("endKey", hex::encode(&end_key)),
+                    int_field("dataFiles", g.data_files.len() as i64),
+                    int_field("rangeJobKeys", g.interior_range_job_keys.len() as i64),
+                    int_field("regionSplitKeys", g.interior_region_split_keys.len() as i64),
+                ],
+            );
             if start_key >= end_key {
                 return Err(plain(format!(
                     "invalid kv range, startKey: {}, endKey: {}",

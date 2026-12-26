@@ -372,7 +372,7 @@ pub(crate) fn adaptive_anlayze_dist_sql_concurrency(
     };
     let pd_cli = pd_cli.with_caller_id("tidb-store-helper");
     let count = (|| -> Result<u64, String> {
-        let stores_stat = tidb_store_driver_txn::cluster_http::block_on_pd_http(async {
+        let stores_stat = tidb_kv::driver::tikv_store::block_on_pd(async {
             tokio::time::timeout(timeout, pd_cli.get_stores())
                 .await
                 .unwrap_or_else(|_| {

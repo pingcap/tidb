@@ -15,7 +15,6 @@
 //! Transcreation of Go `pkg/ttl/sqlbuilder/sql.go`: the SQL text TTL sends to
 //! scan expired rows and to delete them.
 
-use std::fmt::Write as _;
 
 use tidb_parser_format::{RestoreCtx, RestoreFlags, RestoreWriter};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
@@ -56,12 +55,7 @@ impl From<crate::cache::CacheError> for SqlBuilderError {
 
 /// Go `writeHex`.
 fn write_hex<W: RestoreWriter>(ctx: &mut RestoreCtx<W>, datum: &Datum) {
-    let mut text = String::from("x'");
-    for byte in datum.go_bytes() {
-        let _ = write!(&mut text, "{byte:02x}");
-    }
-    text.push('\'');
-    ctx.write_plain(&text);
+    ctx.write_plain(&format!("x'{}'", tidb_goruntime::go_hex::encode_to_string(datum.go_bytes())));
 }
 
 /// Go `writeDatum`.

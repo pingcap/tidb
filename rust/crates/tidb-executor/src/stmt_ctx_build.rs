@@ -755,39 +755,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// 654320955ns, which is why the truncating readers report `.654320`
     /// while the rounding ones report `.654321`.
     fn statement_clock(&self, zone: &crate::SessionTimeZone) -> (i64, u32, i32) {
-        use crate::SessionTimeZone;
-        let pinned = self.read_statement_vars(|vars| vars.timestamp);
-        let utc = chrono::Utc::now();
-        let (seconds, nanos) = match pinned {
-            #[expect(clippy::cast_possible_truncation, reason = "Go's int64(seconds)")]
-            #[expect(clippy::cast_sign_loss, reason = "@@timestamp's MinValue is 0")]
-            Some(timestamp) => (
-                timestamp.trunc() as i64,
-                (timestamp.fract() * 1e9) as u32 % 1_000_000_000,
-            ),
-            None => (utc.timestamp(), utc.timestamp_subsec_nanos()),
-        };
-        let offset = match zone {
-            SessionTimeZone::Local => {
-                use chrono::TimeZone;
-                let at = chrono::DateTime::from_timestamp(seconds, nanos)
-                    .unwrap_or(utc)
-                    .naive_utc();
-                chrono::Offset::fix(&chrono::Local.offset_from_utc_datetime(&at)).local_minus_utc()
-            }
-            SessionTimeZone::Fixed { offset_secs, .. } => *offset_secs,
-            SessionTimeZone::Named(zone) => {
-                use chrono::TimeZone;
-                // A named zone's offset is a property of the INSTANT (DST), so
-                // it has to be taken at the statement's own instant -- the
-                // pinned one when `@@timestamp` fixes the clock.
-                let at = chrono::DateTime::from_timestamp(seconds, nanos)
-                    .unwrap_or(utc)
-                    .naive_utc();
-                chrono::Offset::fix(&zone.offset_from_utc_datetime(&at)).local_minus_utc()
-            }
-        };
-        (seconds, nanos, offset)
+        tidb_tblctx::resolve_statement_clock(self.read_statement_vars(|vars| vars.timestamp), zone)
     }
 
     /// The evaluation context for one statement, which is Go's
@@ -854,14 +822,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// is this session's, which is the whole point: a front end must not lex
     /// with a mode of its own.
     fn parse_statement(&self, sql: &str) -> Result<tidb_ast::Stmt, DriverError> {
-        let started = std::time::Instant::now();
-        let stmt = self.parse(sql);
-        // Go observes the parse histogram only after a successful parse
-        // (`session.Parse` returns on the error path before observing).
-        if stmt.is_ok() {
-            self.observe_parse_duration(started.elapsed().as_secs_f64(), false);
-        }
-        stmt
+        self.parse(sql)
     }
 
     /// Parses `sql` with the session's parser configuration.
@@ -2894,8 +2855,6 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn current_resource_group(&self) -> &str;
     /// Session primitive.
     fn breakpoint_notify_func(&self) -> Option<Arc<dyn Fn(String) + Send + Sync + 'static>>;
-    /// Go `session.ExecuteStmt`'s parse observation (`session.go:2611`).
-    fn observe_parse_duration(&self, seconds: f64, internal: bool);
 }
 
 /// An adapter over `update_col_stats_usage`: Go `session.UpdateColStatsUsage` over the session's collector: every

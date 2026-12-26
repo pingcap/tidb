@@ -243,7 +243,8 @@ pub fn pseudo_row_count_by_signed_int_ranges(
     clamp_to_table(row_count, table_row_count)
 }
 
-/// Estimates unsigned integer ranges using the source pseudo rates.
+/// Go `getPseudoRowCountByUnsignedIntRanges`: unsigned integer ranges at the
+/// source pseudo rates.
 #[must_use]
 pub fn pseudo_row_count_by_unsigned_int_ranges(
     ranges: &[UnsignedIntRange],
@@ -282,8 +283,8 @@ pub fn pseudo_row_count_by_unsigned_int_ranges(
     clamp_to_table(row_count, table_row_count)
 }
 
-/// Estimates generic normalized scalar ranges using equality/less/between
-/// markers.  The caller performs any source Datum/collation comparison before
+/// Go `getPseudoRowCountByColumnRanges`: normalized scalar ranges by their
+/// equality/less/between markers.  The caller performs any source Datum/collation comparison before
 /// constructing this numeric range; no comparison/session error is invented.
 #[must_use]
 pub fn pseudo_row_count_by_scalar_ranges(ranges: &[ScalarRange], table_row_count: f64) -> f64 {

@@ -357,16 +357,8 @@ impl MppTaskGeneratorContext for GeneratorContext<'_> {
         is_common_handle: bool,
         ranges: &[tidb_ranger::types::Range],
     ) -> Result<Vec<KeyRange>, PlanError> {
-        let ranges = if is_common_handle {
-            tidb_distsql::common_handle_ranges_to_kv_ranges(
-                Some(&self.statement.time_zone),
-                tid,
-                ranges,
-            )
-        } else {
-            tidb_distsql::table_ranges_to_kv_ranges(tid, ranges)
-        };
-        ranges.map_err(|err| PlanError::internal(format!("{err:?}")))
+        tidb_distsql::table_handle_ranges_to_kv_ranges(Some(&self.statement.time_zone), tid, is_common_handle, ranges)
+            .map_err(|err| PlanError::internal(format!("{err:?}")))
     }
 
     /// Go `partitionPruning` (`fragment.go`): the partitions

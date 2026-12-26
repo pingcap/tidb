@@ -155,6 +155,12 @@ pub trait QuerySession {
     /// warning buffer.
     fn record_parse_failure(&mut self, _error: &SqlQueryError) {}
 
+    /// Whether the statement failed to compile, so Go `StmtCtx.StmtType` is
+    /// empty and its metrics are labeled `general`.
+    fn compile_failed(&self) -> bool {
+        false
+    }
+
     /// Go `OnStmtErrorForNextAction(StmtErrAfterQuery, error)`, which the
     /// connection asks for every failed statement: `Ok(true)` for
     /// `StmtActionRetryReady`, or the classification's own error. Default:

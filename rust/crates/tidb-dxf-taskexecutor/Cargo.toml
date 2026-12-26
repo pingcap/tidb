@@ -44,6 +44,7 @@ tidb-logutil = { path = "../tidb-logutil" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-objstore = { path = "../tidb-objstore" }
 tidb-vardef = { path = "../tidb-vardef" }
+tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

@@ -412,6 +412,7 @@ pub(super) fn on_exchange_table_partition(
                         job_id: active.job.id,
                         schema_name: active.job.schema_name.clone(),
                         query: active.job.query.clone(),
+                        priority: active.job.priority,
                         stage: ReorgStageRequest::CheckExchangePartition(Box::new(check)),
                         table: Box::new(standalone.clone_like_go()),
                         index_ids: Vec::new(),

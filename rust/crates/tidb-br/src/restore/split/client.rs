@@ -15,9 +15,12 @@
 //! Go `br/pkg/restore/split/client.go`: `SplitClient` over PD, with
 //! TiKV's `SplitRegion` RPC for the split itself.
 //!
-//! Keyspace-aware (`CodecPDClient`) splitting and raw KV splitting have no
-//! SQL caller here and are not ported: keys are memcomparable-encoded as a
-//! classic cluster's PD stores them.
+//! Go's `NewCodecAwareClient` is [`new_client`] too: a `CodecPDClient` takes
+//! keys without the keyspace prefix, and Go's split client strips the prefix
+//! before the call and puts it back afterwards. The [`PdClient`] here answers
+//! in PD's own key space, so the keys, which carry their prefix, only need
+//! the memcomparable encoding. Raw KV splitting has no SQL caller and is not
+//! ported.
 
 use tidb_goruntime::proc::GoBlockOn as _;
 use std::collections::{HashMap, HashSet};
@@ -65,8 +68,27 @@ pub trait ScanRegions: Send + Sync {
     ) -> Result<Vec<RegionInfo>>;
 }
 
+/// The operations of Go `SplitClient` that lightning's ingest uses beside
+/// [`ScanRegions`].
+pub trait SplitAndScatter: ScanRegions {
+    /// Go `SplitKeysAndScatter`: the new regions to wait for.
+    ///
+    /// # Errors
+    /// The split's error after its retries.
+    fn split_keys_and_scatter(
+        &self,
+        ctx: &Context,
+        sorted_split_keys: &[Vec<u8>],
+    ) -> Result<Vec<RegionInfo>>;
+    /// Go `WaitRegionsScattered`: how many regions are still not scattered.
+    ///
+    /// # Errors
+    /// A non-retryable PD error, or `ctx` done.
+    fn wait_regions_scattered(&self, ctx: &Context, regions: &[RegionInfo]) -> (usize, Result<()>);
+}
+
 /// Go `SplitClient`, the operations snapshot restore uses.
-pub trait SplitClient: ScanRegions {
+pub trait SplitClient: SplitAndScatter {
     /// Go `GetStore`.
     ///
     /// # Errors
@@ -82,15 +104,6 @@ pub trait SplitClient: ScanRegions {
     /// # Errors
     /// PD's error.
     fn get_region_by_id(&self, ctx: &Context, region_id: u64) -> Result<Option<RegionInfo>>;
-    /// Go `SplitKeysAndScatter`: the new regions to wait for.
-    ///
-    /// # Errors
-    /// The split's error after its retries.
-    fn split_keys_and_scatter(
-        &self,
-        ctx: &Context,
-        sorted_split_keys: &[Vec<u8>],
-    ) -> Result<Vec<RegionInfo>>;
     /// Go `SplitKeys`.
     ///
     /// # Errors
@@ -142,11 +155,6 @@ pub trait SplitClient: ScanRegions {
         label_key: &str,
         label_value: &str,
     ) -> Result<()>;
-    /// Go `WaitRegionsScattered`: how many regions are still not scattered.
-    ///
-    /// # Errors
-    /// A non-retryable PD error, or `ctx` done.
-    fn wait_regions_scattered(&self, ctx: &Context, regions: &[RegionInfo]) -> (usize, Result<()>);
 }
 
 /// Go `WithOnSplit`'s callback: the keys of each split batch.
@@ -830,7 +838,11 @@ impl PdSplitClient {
                 )?;
                 tidb_log::info(
                     "paginate scan regions",
-                    &[Field::new("count", Value::I64(regions.len() as i64))],
+                    &[
+                        Field::new("count", Value::I64(regions.len() as i64)),
+                        crate::logutil::key("start", &scan_start),
+                        crate::logutil::key("end", &scan_end),
+                    ],
                 );
                 let all_split_keys: &[Vec<u8>] = if retry_keys.is_empty() {
                     sorted_split_keys
@@ -1018,95 +1030,13 @@ impl ScanRegions for PdSplitClient {
     }
 }
 
-impl SplitClient for PdSplitClient {
-    fn get_store(&self, ctx: &Context, store_id: u64) -> Result<metapb::Store> {
-        let mut cache = self.store_cache.lock().unwrap();
-        if let Some(s) = cache.get(&store_id) {
-            return Ok(s.clone());
-        }
-        let store = self.client.get_store(ctx, store_id)?;
-        cache.insert(store_id, store.clone());
-        Ok(store)
-    }
-
-    fn get_region(&self, ctx: &Context, key: &[u8]) -> Result<Option<RegionInfo>> {
-        Ok(self.client.get_region(ctx, key)?.map(|r| RegionInfo {
-            region: r.meta,
-            leader: r.leader,
-            ..Default::default()
-        }))
-    }
-
-    fn get_region_by_id(&self, ctx: &Context, region_id: u64) -> Result<Option<RegionInfo>> {
-        Ok(self
-            .client
-            .get_region_by_id(ctx, region_id)?
-            .map(RegionInfo::from))
-    }
-
+impl SplitAndScatter for PdSplitClient {
     fn split_keys_and_scatter(
         &self,
         ctx: &Context,
         sorted_split_keys: &[Vec<u8>],
     ) -> Result<Vec<RegionInfo>> {
         self.split_keys_impl(ctx, sorted_split_keys, true)
-    }
-
-    fn split_keys(&self, ctx: &Context, sorted_split_keys: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
-        self.split_keys_impl(ctx, sorted_split_keys, false)
-    }
-
-    fn split_wait_and_scatter(
-        &self,
-        ctx: &Context,
-        region: &RegionInfo,
-        keys: &[Vec<u8>],
-    ) -> Result<Vec<RegionInfo>> {
-        self.split_wait_and_maybe_scatter(ctx, region, keys, true)
-    }
-
-    fn get_operator(&self, ctx: &Context, region_id: u64) -> Result<pdpb::GetOperatorResponse> {
-        self.client.get_operator(ctx, region_id)
-    }
-
-    fn get_placement_rule(
-        &self,
-        _: &Context,
-        group_id: &str,
-        rule_id: &str,
-    ) -> Result<pd_http::Rule> {
-        let http = self.http()?.clone();
-        let (g, r) = (group_id.to_owned(), rule_id.to_owned());
-        self.block_on(async move { http.get_placement_rule(&g, &r).await })
-    }
-
-    fn set_placement_rule(&self, _: &Context, rule: &pd_http::Rule) -> Result<()> {
-        let http = self.http()?.clone();
-        let rule = rule.clone();
-        self.block_on(async move { http.set_placement_rule(&rule).await })
-    }
-
-    fn delete_placement_rule(&self, _: &Context, group_id: &str, rule_id: &str) -> Result<()> {
-        let http = self.http()?.clone();
-        let (g, r) = (group_id.to_owned(), rule_id.to_owned());
-        self.block_on(async move { http.delete_placement_rule(&g, &r).await })
-    }
-
-    fn set_stores_label(
-        &self,
-        _: &Context,
-        stores: &[u64],
-        label_key: &str,
-        label_value: &str,
-    ) -> Result<()> {
-        let http = self.http()?.clone();
-        for &id in stores {
-            let http = http.clone();
-            let labels: std::collections::HashMap<String, String> =
-                [(label_key.to_owned(), label_value.to_owned())].into();
-            self.block_on(async move { http.set_store_labels(id as i64, &labels).await })?;
-        }
-        Ok(())
     }
 
     fn wait_regions_scattered(&self, ctx: &Context, regions: &[RegionInfo]) -> (usize, Result<()>) {
@@ -1203,5 +1133,89 @@ impl SplitClient for PdSplitClient {
             &mut BackoffMayNotCountBackoffer::new(),
         );
         (need_recheck.len(), res)
+    }
+}
+
+impl SplitClient for PdSplitClient {
+    fn get_store(&self, ctx: &Context, store_id: u64) -> Result<metapb::Store> {
+        let mut cache = self.store_cache.lock().unwrap();
+        if let Some(s) = cache.get(&store_id) {
+            return Ok(s.clone());
+        }
+        let store = self.client.get_store(ctx, store_id)?;
+        cache.insert(store_id, store.clone());
+        Ok(store)
+    }
+
+    fn get_region(&self, ctx: &Context, key: &[u8]) -> Result<Option<RegionInfo>> {
+        Ok(self.client.get_region(ctx, key)?.map(|r| RegionInfo {
+            region: r.meta,
+            leader: r.leader,
+            ..Default::default()
+        }))
+    }
+
+    fn get_region_by_id(&self, ctx: &Context, region_id: u64) -> Result<Option<RegionInfo>> {
+        Ok(self
+            .client
+            .get_region_by_id(ctx, region_id)?
+            .map(RegionInfo::from))
+    }
+
+    fn split_keys(&self, ctx: &Context, sorted_split_keys: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
+        self.split_keys_impl(ctx, sorted_split_keys, false)
+    }
+
+    fn split_wait_and_scatter(
+        &self,
+        ctx: &Context,
+        region: &RegionInfo,
+        keys: &[Vec<u8>],
+    ) -> Result<Vec<RegionInfo>> {
+        self.split_wait_and_maybe_scatter(ctx, region, keys, true)
+    }
+
+    fn get_operator(&self, ctx: &Context, region_id: u64) -> Result<pdpb::GetOperatorResponse> {
+        self.client.get_operator(ctx, region_id)
+    }
+
+    fn get_placement_rule(
+        &self,
+        _: &Context,
+        group_id: &str,
+        rule_id: &str,
+    ) -> Result<pd_http::Rule> {
+        let http = self.http()?.clone();
+        let (g, r) = (group_id.to_owned(), rule_id.to_owned());
+        self.block_on(async move { http.get_placement_rule(&g, &r).await })
+    }
+
+    fn set_placement_rule(&self, _: &Context, rule: &pd_http::Rule) -> Result<()> {
+        let http = self.http()?.clone();
+        let rule = rule.clone();
+        self.block_on(async move { http.set_placement_rule(&rule).await })
+    }
+
+    fn delete_placement_rule(&self, _: &Context, group_id: &str, rule_id: &str) -> Result<()> {
+        let http = self.http()?.clone();
+        let (g, r) = (group_id.to_owned(), rule_id.to_owned());
+        self.block_on(async move { http.delete_placement_rule(&g, &r).await })
+    }
+
+    fn set_stores_label(
+        &self,
+        _: &Context,
+        stores: &[u64],
+        label_key: &str,
+        label_value: &str,
+    ) -> Result<()> {
+        let http = self.http()?.clone();
+        for &id in stores {
+            let http = http.clone();
+            let labels: std::collections::HashMap<String, String> =
+                [(label_key.to_owned(), label_value.to_owned())].into();
+            self.block_on(async move { http.set_store_labels(id as i64, &labels).await })?;
+        }
+        Ok(())
     }
 }

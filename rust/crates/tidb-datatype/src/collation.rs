@@ -1250,7 +1250,7 @@ mod tests {
     }
 
     fn digest(bytes: &[u8]) -> String {
-        Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+        tidb_goruntime::go_hex::encode_to_string(&Sha256::digest(bytes))
     }
 
     /// `pkg/util/collate/ucadata/unicode_ci_data_test.go::TestUnicode0400IsTheSame`.

@@ -68,7 +68,7 @@ impl Error {
     }
 
     fn url(method: &Method, url: &str, cause: impl fmt::Display) -> Self {
-        Self(format!("{} \"{url}\": {cause}", go_method(method)))
+        Self(format!("{} \"{}\": {cause}", go_method(method), strip_password(url)))
     }
 }
 
@@ -88,6 +88,17 @@ fn go_method(method: &Method) -> String {
         out.push(if i == 0 { c } else { c.to_ascii_lowercase() });
     }
     out
+}
+
+/// Go `stripPassword`: the URL with its password shown as `***`.
+fn strip_password(url: &str) -> std::borrow::Cow<'_, str> {
+    match Url::parse(url) {
+        Ok(mut parsed) if parsed.password().is_some() => {
+            let _ = parsed.set_password(Some("***"));
+            parsed.to_string().into()
+        }
+        _ => url.into(),
+    }
 }
 
 /// How a [`Client`] is configured before [`ClientBuilder::build`].
@@ -136,6 +147,17 @@ impl ClientBuilder {
         self.roots = Some(ca);
         self.identity = identity;
         self
+    }
+
+    /// [`Self::cluster_tls`] with the PEM files a cluster's security settings
+    /// name; without a CA the builder is unchanged (Go's nil `tls.Config`).
+    pub fn cluster_tls_files(self, ca: &str, cert: &str, key: &str) -> Result<Self, String> {
+        if ca.is_empty() {
+            return Ok(self);
+        }
+        let read = |path: &str| std::fs::read(path).map_err(|error| error.to_string());
+        let identity = if cert.is_empty() || key.is_empty() { None } else { Some((read(cert)?, read(key)?)) };
+        Ok(self.cluster_tls(read(ca)?, identity))
     }
 
     /// The client.
@@ -313,7 +335,9 @@ impl Client {
             let request = http::Request::builder().method(method.clone());
             // An HTTP request through a proxy names the whole URL (absolute form).
             let request = if proxy.is_some() && !https {
-                request.uri(url.as_str())
+                let mut target = url.clone();
+                let _ = target.set_username("").and_then(|()| target.set_password(None));
+                request.uri(target.as_str())
             } else {
                 let mut target = url.path().to_owned();
                 if let Some(query) = url.query() {
@@ -333,8 +357,14 @@ impl Client {
             if !request_headers.contains_key(http::header::USER_AGENT) {
                 request_headers.insert(http::header::USER_AGENT, HeaderValue::from_static(USER_AGENT));
             }
+            // Go `send`: the URL's user info unless the caller authorizes.
+            if !request_headers.contains_key(http::header::AUTHORIZATION) {
+                if let Some(authorization) = basic_authorization(url) {
+                    request_headers.insert(http::header::AUTHORIZATION, authorization);
+                }
+            }
             if let (Some(proxy), false) = (&proxy, https) {
-                if let Some(authorization) = proxy_authorization(proxy) {
+                if let Some(authorization) = basic_authorization(proxy) {
                     request_headers.insert("proxy-authorization", authorization);
                 }
             }
@@ -499,7 +529,7 @@ async fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
 async fn tunnel(socket: &mut TcpStream, host: &str, port: u16, proxy: &Url) -> Result<(), String> {
     let target = format!("{host}:{port}");
     let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
-    if let Some(authorization) = proxy_authorization(proxy) {
+    if let Some(authorization) = basic_authorization(proxy) {
         request.push_str("Proxy-Authorization: ");
         request.push_str(authorization.to_str().unwrap_or_default());
         request.push_str("\r\n");
@@ -525,13 +555,15 @@ async fn tunnel(socket: &mut TcpStream, host: &str, port: u16, proxy: &Url) -> R
     }
 }
 
-/// Go `Transport`'s `Proxy-Authorization` from the proxy URL's user info.
-fn proxy_authorization(proxy: &Url) -> Option<HeaderValue> {
-    if proxy.username().is_empty() {
+/// The `Authorization` (Go `send`) or `Proxy-Authorization` (Go
+/// `Transport`) of a URL's user info.
+fn basic_authorization(url: &Url) -> Option<HeaderValue> {
+    if url.username().is_empty() && url.password().is_none() {
         return None;
     }
-    let credentials = format!("{}:{}", proxy.username(), proxy.password().unwrap_or_default());
-    let encoded = tidb_goruntime::go_base64::encode_to_string(credentials.as_ref());
+    let decoded = |text: &str| percent_encoding::percent_decode_str(text).collect::<Vec<u8>>();
+    let credentials = [decoded(url.username()), decoded(url.password().unwrap_or_default())].join(&b':');
+    let encoded = tidb_goruntime::go_base64::encode_to_string(&credentials);
     HeaderValue::from_str(&format!("Basic {encoded}")).ok()
 }
 

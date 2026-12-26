@@ -52,9 +52,6 @@
 //! - **`pkg/parser/mysql.TiDBReleaseVersion`** is a Go package *variable* the
 //!   tests assign. [`tidb_mysql::TIDB_RELEASE_VERSION`] is a constant, so
 //!   [`set_tidb_release_version`] provides the same overridable value.
-//! - **`github.com/coreos/go-semver/semver`** is not a workspace dependency and
-//!   no `semver` crate is vendored, so a private package type hand-rolls the
-//!   parse and ordering `validateSEMConfig` needs.
 //! - **`pkg/objstore`** is used for `objstore.IsLocal(u)` at two call sites and
 //!   is inlined together with the scheme half of
 //!   Go's `net/url.Parse` that feeds it.

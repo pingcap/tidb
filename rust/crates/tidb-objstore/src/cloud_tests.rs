@@ -310,6 +310,23 @@ fn s3_failure_names_the_services_code() {
     assert_eq!(error.to_string(), "failed to get region of bucket b: HeadBucket: api error Forbidden: HTTP 403");
 }
 
+/// A refused permission check names the service's code, for OSS as for S3.
+#[test]
+fn a_refused_oss_permission_names_the_services_code() {
+    let (endpoint, _) = serve(|_, request| {
+        if request.line.contains("location") {
+            answer("200 OK", "", "<LocationConstraint>oss-cn-test</LocationConstraint>")
+        } else {
+            answer("403 Forbidden", "", "<Error><Code>AccessDenied</Code><Message>no</Message></Error>")
+        }
+    });
+    let s3 = S3 { provider: "alibaba".into(), region: "cn-test".into(), ..s3_backend(&endpoint) };
+    let opts = Options { check_permissions: vec![crate::storeapi::Permission::ListObjects], ..Options::default() };
+    let Err(error) = open(s3, &opts).0 else { panic!("a refused permission check") };
+    let error = error.to_string();
+    assert!(error.contains("AccessDenied: HTTP 403"), "{error}");
+}
+
 /// Go sends `prefix + name` as it is (`storeapi.BucketPrefix.ObjectKey`).
 #[test]
 fn s3_keys_are_sent_as_they_are() {

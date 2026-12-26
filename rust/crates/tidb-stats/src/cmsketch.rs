@@ -28,7 +28,9 @@ use std::{
 };
 use tidb_goruntime::sync::RwLock;
 
-use crate::protobuf_varint::{encode_varint, read_varint, VarintError};
+use crate::protobuf_varint::{
+    encode_varint, read_bytes, read_repeated_varint, read_tag, read_varint, skip_field, WireError,
+};
 use crate::{estimate::calculate_estimate_ndv, scalar_geometry::common_prefix_length};
 use tidb_goruntime::go_pdqsort::go_sort_func_by;
 use tidb_datatype::Datum;
@@ -1406,11 +1408,12 @@ impl fmt::Display for CodecError {
 
 impl std::error::Error for CodecError {}
 
-impl From<VarintError> for CodecError {
-    fn from(error: VarintError) -> Self {
+impl From<WireError> for CodecError {
+    fn from(error: WireError) -> Self {
         match error {
-            VarintError::UnexpectedEof => Self::UnexpectedEof,
-            VarintError::Overflow => Self::VarintOverflow,
+            WireError::UnexpectedEof => Self::UnexpectedEof,
+            WireError::Overflow => Self::VarintOverflow,
+            WireError::InvalidWireType(wire) => Self::InvalidWireType(wire),
         }
     }
 }
@@ -1497,90 +1500,13 @@ fn encode_cmsketch_proto(sketch: Option<&CmsSketch>, topn: Option<&TopN>) -> Vec
     output
 }
 
-fn read_bytes<'a>(input: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], CodecError> {
-    let length =
-        usize::try_from(read_varint(input, cursor)?).map_err(|_| CodecError::VarintOverflow)?;
-    let end = cursor
-        .checked_add(length)
-        .ok_or(CodecError::UnexpectedEof)?;
-    let bytes = input.get(*cursor..end).ok_or(CodecError::UnexpectedEof)?;
-    *cursor = end;
-    Ok(bytes)
-}
-
-fn read_tag(input: &[u8], cursor: &mut usize) -> Result<(i32, u8), CodecError> {
-    let tag = read_varint(input, cursor)?;
-    // The generated gogoprotobuf decoder converts the decoded field number to
-    // int32 before rejecting non-positive tags.
-    let field = (tag >> 3) as i32;
-    let wire = (tag & 7) as u8;
-    if field <= 0 {
-        return Err(CodecError::InvalidWireType(wire));
-    }
-    Ok((field, wire))
-}
-
-fn skip_field(input: &[u8], cursor: &mut usize, mut wire: u8) -> Result<(), CodecError> {
-    // This intentionally mirrors generated skipAnalyze: groups are balanced
-    // only by depth. The generated code neither compares the closing field
-    // number with the opener nor validates nested field numbers while it is
-    // skipping an unknown group.
-    let mut depth = 0_u32;
-    loop {
-        match wire {
-            0 => {
-                read_varint(input, cursor)?;
-            }
-            1 => {
-                *cursor = cursor.checked_add(8).ok_or(CodecError::UnexpectedEof)?;
-                if *cursor > input.len() {
-                    return Err(CodecError::UnexpectedEof);
-                }
-            }
-            2 => {
-                read_bytes(input, cursor)?;
-            }
-            3 => depth += 1,
-            4 => {
-                if depth == 0 {
-                    return Err(CodecError::InvalidWireType(wire));
-                }
-                depth -= 1;
-            }
-            5 => {
-                *cursor = cursor.checked_add(4).ok_or(CodecError::UnexpectedEof)?;
-                if *cursor > input.len() {
-                    return Err(CodecError::UnexpectedEof);
-                }
-            }
-            wire => return Err(CodecError::InvalidWireType(wire)),
-        }
-        if depth == 0 {
-            return Ok(());
-        }
-        wire = (read_varint(input, cursor)? & 7) as u8;
-    }
-}
-
 fn decode_row(input: &[u8]) -> Result<Vec<u32>, CodecError> {
     let mut counters = Vec::new();
     let mut cursor = 0;
     while cursor < input.len() {
         let (field, wire) = read_tag(input, &mut cursor)?;
         match field {
-            1 if wire == 0 => counters.push(read_varint(input, &mut cursor)? as u32),
-            1 if wire == 2 => {
-                // Although the generated tipb marshaler currently emits one
-                // unpacked varint per counter, protobuf permits packed
-                // repeated scalars and the authoritative Go unmarshaler
-                // accepts both forms.
-                let packed = read_bytes(input, &mut cursor)?;
-                let mut packed_cursor = 0;
-                while packed_cursor < packed.len() {
-                    counters.push(read_varint(packed, &mut packed_cursor)? as u32);
-                }
-            }
-            1 => return Err(CodecError::InvalidWireType(wire)),
+            1 => read_repeated_varint(wire, input, &mut cursor, |counter| counters.push(counter as u32))?,
             _ => skip_field(input, &mut cursor, wire)?,
         }
     }

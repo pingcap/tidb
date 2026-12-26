@@ -51,6 +51,7 @@ tidb-vardef = { path = "../tidb-vardef" }
 tidb-syssession = { path = "../tidb-syssession", optional = true }
 tidb-sqlexec = { path = "../tidb-sqlexec", optional = true }
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi", optional = true }
+tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

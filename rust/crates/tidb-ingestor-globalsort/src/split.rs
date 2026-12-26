@@ -286,7 +286,5 @@ impl RangeSplitter {
 
 /// Go `heap.Push`.
 fn go_heap_push(h: &mut Vec<ExhaustedHeapElem>, x: ExhaustedHeapElem) {
-    h.push(x);
-    let n = h.len() - 1;
-    go_heap::up(h, n, &mut exhausted_less);
+    go_heap::push(h, x, &mut exhausted_less);
 }

@@ -4,7 +4,7 @@ use crate::{
     Error, Result,
     checkpoint::CheckpointManager,
     disk_root::{DiskRootImpl, ResourceTracker},
-    engine::EngineInfo,
+    engine::{alloc_mem_failed_err, EngineInfo},
     mem_root::MemRootImpl,
 };
 use std::collections::HashMap;
@@ -16,6 +16,8 @@ use tidb_ingestor_ingestctrl::{
     disk_quota::check_disk_quota,
     local::Backend,
 };
+use tidb_log::{Field, Value};
+use tidb_logutil::{bg_logger, zap_error};
 
 /// Go `ForceSyncFlagForTest`: every chunk flushes and imports.
 pub static FORCE_SYNC_FLAG_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -32,9 +34,10 @@ impl UnregisterOpt {
     pub const CHECK_DUP: Self = Self(4);
 }
 /// Go `owner.AcquireDistributedLock`'s returned release function.
-pub type DistributedLock = Arc<dyn Fn(i64) -> Result<Box<dyn FnOnce() + Send>> + Send + Sync>;
+pub type DistributedLock = Arc<dyn Fn(&Context, i64) -> Result<Box<dyn FnOnce() + Send>> + Send + Sync>;
 /// Go `litBackendCtx`.
 pub struct LitBackendCtx {
+    ctx: Context,
     job_id: i64,
     backend: Arc<Backend>,
     engines: Mutex<HashMap<i64, Arc<EngineInfo>>>,
@@ -53,6 +56,7 @@ pub struct LitBackendCtx {
 impl LitBackendCtx {
     /// Go `newBackendContext` and `BackendCtxBuilder.Build` registration.
     pub fn new(
+        ctx: Context,
         job_id: i64,
         backend: Arc<Backend>,
         mem_root: Arc<MemRootImpl>,
@@ -63,6 +67,7 @@ impl LitBackendCtx {
         distributed_lock: Option<DistributedLock>,
     ) -> Arc<Self> {
         let bc = Arc::new(Self {
+            ctx,
             job_id,
             backend,
             engines: Mutex::new(HashMap::new()),
@@ -111,9 +116,7 @@ impl LitBackendCtx {
             .mem_root
             .check_consume((index_ids.len() * std::mem::size_of::<EngineInfo>()) as i64)
         {
-            return Err(Error::Database(
-                tidb_dbterror::ERR_INGEST_FAILED.fast_gen_by_args(&["memory used up".into()]),
-            ));
+            return Err(alloc_mem_failed_err(&self.mem_root, self.log_job_id(), index_ids_field(index_ids)));
         }
         let mut opened: Vec<Arc<EngineInfo>> = Vec::new();
         for (i, id) in index_ids.iter().enumerate() {
@@ -126,6 +129,10 @@ impl LitBackendCtx {
             let engine = match self.backend.open_engine(uuid, self.get_import_ts()) {
                 Ok(e) => e,
                 Err(e) => {
+                    bg_logger().warn(
+                        "build ingest engine failed",
+                        &[self.log_job_id(), Field::new("index ID", Value::I64(*id)), zap_error(&e)],
+                    );
                     for e in opened {
                         let _ = e.close(true);
                     }
@@ -133,6 +140,7 @@ impl LitBackendCtx {
                 }
             };
             opened.push(Arc::new(EngineInfo::new(
+                self.job_id,
                 *id,
                 uniques[i],
                 uuid,
@@ -145,7 +153,19 @@ impl LitBackendCtx {
             engines.insert(e.index_id, e.clone());
         }
         *self.table.lock().unwrap() = Some(table.clone_like_go());
+        bg_logger().info(
+            "open an engine for index reorg task",
+            &[
+                self.log_job_id(),
+                index_ids_field(index_ids),
+                Field::new("current memory usage", Value::I64(self.mem_root.current_usage())),
+                Field::new("memory limitation", Value::I64(self.mem_root.max_memory_quota())),
+            ],
+        );
         Ok(opened)
+    }
+    fn log_job_id(&self) -> Field {
+        Field::new("job ID", Value::I64(self.job_id))
     }
     /// Go `litBackendCtx.IngestIfQuotaExceeded`.
     pub fn ingest_if_quota_exceeded(
@@ -202,7 +222,7 @@ impl LitBackendCtx {
     }
     fn flush_engines(&self) -> Result<()> {
         for e in self.engines.lock().unwrap().values() {
-            e.flush()?;
+            e.flush().inspect_err(|error| bg_logger().error("flush error", &[zap_error(error)]))?;
         }
         Ok(())
     }
@@ -220,52 +240,59 @@ impl LitBackendCtx {
         let _release = Release(
             self.distributed_lock
                 .as_ref()
-                .map(|acquire| acquire(self.job_id))
+                .map(|acquire| acquire(&self.ctx, self.job_id))
                 .transpose()?,
         );
         locked();
-        for e in self.engines.lock().unwrap().values() {
-            let generation = e.flushed_generation();
-            self.backend
-                .set_ts_before_import_engine(e.uuid, self.get_import_ts())?;
-            if let Err(error) =
-                self.backend
-                    .import_engine(ctx, e.uuid, 96 * 1024 * 1024 * 10, 960000)
-            {
-                let table = self.table.lock().unwrap();
-                let error = Error::from(error);
-                return Err(
-                    match table.as_ref().and_then(|table| {
-                        table
-                            .indices
-                            .iter_deref()
-                            .find(|i| i.read().id == e.index_id)
-                            .map(|index| (table, index))
-                    }) {
-                        Some((table, index)) => {
-                            crate::util::try_convert_to_key_exists_err(error, &index.read(), table)
-                        }
-                        None => error,
-                    },
-                );
-            }
-            let reset = if tidb_failpoint::eval(
-                "github.com/pingcap/tidb/pkg/ddl/ingest/mockResetEngineFailed",
-            )
-            .is_some()
-            {
-                Err(tidb_ingestor_ingestctrl::Error::Other(
-                    "mock reset engine failed".into(),
-                ))
-            } else {
-                self.backend.reset_engine_skip_alloc_ts(e.uuid, generation)
-            };
-            if let Err(err) = reset {
-                let _ = e.close(true);
-                return Err(err.into());
-            }
-        }
+        self.unsafe_import_and_reset_all_engines(ctx)?;
         self.advance_watermark(true)
+    }
+    /// Go `litBackendCtx.unsafeImportAndResetAllEngines`.
+    fn unsafe_import_and_reset_all_engines(&self, ctx: &Context) -> Result<()> {
+        for e in self.engines.lock().unwrap().values() {
+            self.unsafe_import_and_reset(ctx, e).map_err(|error| {
+                let table = self.table.lock().unwrap();
+                let index = table
+                    .as_ref()
+                    .and_then(|table| table.indices.iter_deref().find(|i| i.read().id == e.index_id).map(|index| (table, index)));
+                let error = match index {
+                    Some((table, index)) => crate::util::try_convert_to_key_exists_err(error, &index.read(), table),
+                    None => error,
+                };
+                bg_logger().error("import error", &[zap_error(&error)]);
+                error
+            })?;
+        }
+        Ok(())
+    }
+    /// Go `litBackendCtx.unsafeImportAndReset`.
+    fn unsafe_import_and_reset(&self, ctx: &Context, e: &EngineInfo) -> Result<()> {
+        let logger = bg_logger().with_fields(&[Field::string("engineUUID", uuid::Uuid::from_bytes(e.uuid).to_string())]);
+        let index_id = || Field::new("index ID", Value::I64(e.index_id));
+        let usage_info = || Field::string("usage info", self.disk_root.usage_info());
+        logger.info("do a partial import data into the storage", &[index_id(), usage_info()]);
+        let generation = e.flushed_generation();
+        let ingest_ts = self.get_import_ts();
+        logger.info(
+            "set ingest ts before import",
+            &[Field::new("jobID", Value::I64(self.job_id)), Field::new("ts", Value::U64(ingest_ts))],
+        );
+        self.backend
+            .set_ts_before_import_engine(e.uuid, ingest_ts)
+            .inspect_err(|_| logger.error("set TS failed", &[index_id()]))?;
+        self.backend
+            .import_engine(ctx, e.uuid, 96 * 1024 * 1024 * 10, 960000)
+            .inspect_err(|_| logger.error("ingest data into storage error", &[index_id(), usage_info()]))?;
+        // TS will be set before local backend import: a reset allocates none.
+        let mut reset = self.backend.reset_engine_skip_alloc_ts(e.uuid, generation);
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/ingest/mockResetEngineFailed", |_| {
+            reset = Err(tidb_ingestor_ingestctrl::Error::Other("mock reset engine failed".into()));
+        });
+        reset.map_err(|error| {
+            logger.error("reset engine failed", &[index_id()]);
+            let _ = e.close(true);
+            error.into()
+        })
     }
     /// Go `litBackendCtx.FinishAndUnregisterEngines`.
     pub fn finish_and_unregister_engines(&self, ctx: &Context, opt: UnregisterOpt) -> Result<()> {
@@ -301,26 +328,24 @@ impl LitBackendCtx {
         let Some(index) = table.indices.iter_deref().find(|i| i.read().id == index_id) else {
             return Ok(());
         };
-        let mut ids = vec![table.id];
-        if let Some(partition) = table.get_partition_info() {
-            ids.extend(partition.read().definitions.snapshot().iter().map(|d| d.id));
-        }
-        // Go's duplicate tasks are encoded with the store's codec
-        // (`EncodeRange`), as the engine's keys are.
-        let codec = self.backend.get_tikv_codec();
-        for id in ids {
-            let start = tidb_tablecodec::table_key::encode_index_seek_key(id, index_id, &[]);
-            let end = tidb_kv::Key::from_bytes(start.clone())
-                .prefix_next()
-                .as_bytes()
-                .to_vec();
-            self.backend
-                .collect_remote_duplicate_rows(ctx, &codec(&start), &codec(&end), self.init_ts)
-                .map_err(|error| {
-                    crate::util::try_convert_to_key_exists_err(error.into(), &index.read(), table)
-                })?;
-        }
-        Ok(())
+        // Go `handleErrorAfterCollectRemoteDuplicateRows`.
+        let handle_error = |error: tidb_ingestor_ingestctrl::Error| {
+            let [table_name, index_id] =
+                [Field::string("table", table.name.original()), Field::new("index ID", Value::I64(index_id))];
+            match crate::util::try_convert_to_key_exists_err(error.into(), &index.read(), table) {
+                duplicate @ Error::Database(_) => {
+                    bg_logger().error("remote duplicate index key exist", &[table_name, index_id]);
+                    duplicate
+                }
+                error => {
+                    bg_logger().error("start remote duplicate checking", &[zap_error(&error), table_name, index_id]);
+                    error
+                }
+            }
+        };
+        self.backend
+            .collect_remote_duplicate_rows(ctx, table, index_id, self.init_ts)
+            .map_err(handle_error)
     }
     /// Go `litBackendCtx.GetLocalBackend`.
     pub fn get_local_backend(&self) -> &Arc<Backend> {
@@ -383,6 +408,14 @@ impl LitBackendCtx {
         if let Some(checkpoint) = &self.checkpoint {
             checkpoint.close();
         }
+        bg_logger().info(
+            "close one backend for DDL job",
+            &[
+                Field::new("jobID", Value::I64(self.job_id)),
+                Field::new("current memory usage", Value::I64(self.mem_root.current_usage())),
+                Field::new("max memory quota", Value::I64(self.mem_root.max_memory_quota())),
+            ],
+        );
         self.disk_root.remove(self.job_id);
     }
 }
@@ -391,6 +424,10 @@ impl ResourceTracker for LitBackendCtx {
         let (_, _, disk_used, mem_used) = check_disk_quota(self.backend.as_ref(), i64::MAX);
         (disk_used as u64, mem_used as u64)
     }
+}
+/// Go `zap.Int64s("index IDs", indexIDs)`.
+fn index_ids_field(index_ids: &[i64]) -> Field {
+    Field::new("index IDs", Value::Array(index_ids.iter().map(|id| Value::I64(*id)).collect()))
 }
 struct BackendTracker(std::sync::Weak<LitBackendCtx>);
 impl ResourceTracker for BackendTracker {

@@ -53,7 +53,6 @@ mod field_name;
 mod field_type;
 mod fsp;
 mod json_path;
-pub mod json_scanner;
 mod mydecimal;
 mod mysql_time;
 mod numeric_helper;
@@ -123,7 +122,7 @@ pub use collation::{
     substitute_missing_collation_to_default, supported_collations, CollationError, Collator,
     WildcardPattern, DEFAULT_LEN,
 };
-pub use compare::{compare_int, vec_compare_ii, vec_compare_iu, vec_compare_ui, vec_compare_uu};
+pub use compare::{compare_int, int_ordering, vec_compare_ii, vec_compare_iu, vec_compare_ui, vec_compare_uu};
 pub use conversion_context::{
     ConversionContext, ConversionFlags, ConversionLocation, DateModes, DEFAULT_STATEMENT_FLAGS,
     STRICT_FLAGS,

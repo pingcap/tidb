@@ -1030,15 +1030,6 @@ impl InitStats<'_> {
         );
         let statistics = statistic_table.as_deref();
         let row_count = crate::stats::stats_table::realtime_row_count(statistics);
-        // Go `buildDataSource`: a table with an available TiFlash replica
-        // marks the statement as reading TiFlash whenever MPP is allowed.
-        if source.has_available_tiflash_replica()
-            && crate::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(self.context)
-                .session
-                .mpp_allowed
-        {
-            self.context.mark_is_tiflash();
-        }
         // Go `initStats`: the statement's `UsedStatsInfo` entry for this
         // source's physical table, `PseudoVersion` (0) for a pseudo table.
         if self.record_used_stats {

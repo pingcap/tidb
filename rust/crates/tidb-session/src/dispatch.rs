@@ -1246,7 +1246,7 @@ impl Session {
             self.observed_compile_duration()
                 .unwrap_or_else(|| started.elapsed())
                 .as_secs_f64(),
-            false,
+            self.vars.restricted_sql,
         );
         self.vars.found_in_plan_cache = cache_hit;
         let query = PendingQuery::new(record_set, stmt_ctx);
@@ -2005,7 +2005,7 @@ impl Session {
                 self.observed_compile_duration()
                     .unwrap_or_else(|| started.elapsed())
                     .as_secs_f64(),
-                false,
+                self.vars.restricted_sql,
             );
         }
         result

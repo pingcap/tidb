@@ -136,7 +136,7 @@ pub(crate) fn tidb_encode_key(values: &[Datum], index: bool, ctx: &dyn crate::Co
         values: &values[names..],
     };
     match encode(ctx, &*priv_checker, &*is, &args) {
-        Ok(key) => Ok(Datum::new_string_datum(key.iter().map(|byte| format!("{byte:02x}")).collect::<String>())),
+        Ok(key) => Ok(Datum::new_string_datum(tidb_goruntime::go_hex::encode_to_string(&key))),
         Err(tidb_exprctx::EncodeKeyError::Eval(error)) => Err(error),
         // Go `ErrTableaccessDenied.FastGenByArgs("SELECT",
         // sv.User.AuthUsername, sv.User.AuthHostname, tblName)`.
@@ -192,7 +192,7 @@ pub(crate) fn tidb_mvcc_info(key: &Datum, ctx: &dyn crate::Columns) -> Result<Da
     if tidb_tablecodec::table_key::is_index_key(&encoded_key) && !tidb_tablecodec::table_key::is_temp_index_key(&encoded_key) {
         tidb_tablecodec::index_key_to_temp_index_key(&mut encoded_key)
             .map_err(|error| EvalError::Raw(format!("{error:?}")))?;
-        let hex_str: String = encoded_key.iter().map(|byte| format!("{byte:02x}")).collect();
+        let hex_str: String = tidb_goruntime::go_hex::encode_to_string(&encoded_key);
         let (res, has_info) = get_mvcc(&encoded_key)?;
         if has_info {
             mvcc_info.push(entry(&hex_str, &res));
@@ -1480,7 +1480,7 @@ use tidb_charset::Collation;
     }
 
     fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        tidb_goruntime::go_hex::encode_to_string(&bytes)
     }
 
     /// Go `builtinTiDBMVCCInfoSig.evalString`: the key's record, and an

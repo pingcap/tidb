@@ -146,6 +146,11 @@ impl crate::Session {
             .statement_context_ignoring(true, !restrictive)
             .with_statement_priority(tidb_executor::stmt_ctx_build::statement_priority(stmt))
             .with_statement_class(tidb_sessionctx::StatementClass::LoadData);
+        // Go `LoadDataWorker.checkAndInsertOneBatch`: LOW_PRIORITY lowers both
+        // the reads and the commit of the transaction it writes in.
+        if ctx.statement_priority() == tidb_ast::StatementPriority::Low {
+            self.statement_kv_context.update(|context| context.txn_priority = Some(tidb_kv::Priority::Low));
+        }
         let current_db = self.vars.current_db.clone();
         let result = self.with_staged_catalog(|catalog| {
             let source = match (&controller, &builder) {

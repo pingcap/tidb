@@ -450,7 +450,7 @@ mod tests {
                 .map(|(key, (value, _))| (key.clone(), value.clone()))
                 .collect())
         }
-        fn delete(&self, key: &str) -> Result<(), String> {
+        fn delete(&self, key: &str, _: std::time::Duration) -> Result<(), String> {
             self.keys.lock().unwrap().remove(key);
             Ok(())
         }

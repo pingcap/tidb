@@ -26,11 +26,12 @@
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+use tidb_kv::driver::tikv_store::block_on_pd;
 
 use std::collections::{BTreeMap, HashMap};
 
 use tidb_tablecodec::table_key::{
-    decode_key_head, decode_record_key, encode_index_seek_key, encode_table_prefix,
+    decode_key_head, decode_record_key, encode_table_prefix,
     get_table_handle_key_range, KeyHead, RecordHandle, TABLE_PREFIX, TABLE_SPLIT_KEY_LEN,
 };
 use tidb_kv::region_map::RegionStore;
@@ -47,17 +48,6 @@ pub fn try_get_pdhttp_client(store: &dyn RegionStore) -> Option<pd_http::Client>
     store
         .pd_http_client()
         .map(|client| client.with_caller_id("tidb-store-helper"))
-}
-
-/// Runs one PD HTTP request from synchronous code on the store runtime the
-/// client's connections live on; a failure is Go's plain error text.
-pub fn block_on_pd<T, F>(request: F) -> Result<T, String>
-where
-    F: std::future::Future<Output = Result<T, tikv_client::Error>> + Send,
-    T: Send,
-{
-    tidb_kv::driver::tikv_store::block_on_store_runtime(request)?
-        .map_err(|error| error.to_string())
 }
 
 /// Go `kv.Key.PrefixNext`.
@@ -82,25 +72,32 @@ pub fn get_regions_by_table_prefix(
     keyspace: Keyspace,
     table_id: i64,
 ) -> Result<pd_http::RegionsInfo, String> {
-    let start = encode_table_prefix(table_id);
-    let end = prefix_next(&start);
-    let (start_key, end_key) = keyspace.encode_region_range(&start, &end);
-    let key_range = pd_http::KeyRange::new(start_key, end_key);
+    let key_range = table_region_range(keyspace, table_id, false);
     block_on_pd(client.get_regions_by_key_range(&key_range, -1))
 }
 
-/// Go `Helper.GetPDRegionStats` with `noIndexStats` false: PD's region
-/// statistics for the table's whole `t{id}` prefix.
-pub fn get_pd_region_stats(
+/// The regions of a table, or of its rows alone, as PD keys them: through
+/// the store's codec, so in its keyspace.
+fn table_region_range(keyspace: Keyspace, table_id: i64, no_index_stats: bool) -> pd_http::KeyRange {
+    let start = if no_index_stats {
+        tidb_tablecodec::table_key::gen_table_record_prefix(table_id)
+    } else {
+        encode_table_prefix(table_id)
+    };
+    let (start_key, end_key) = keyspace.encode_region_range(&start, &prefix_next(&start));
+    pd_http::KeyRange::new(start_key, end_key)
+}
+
+/// Go `Helper.GetPDRegionStats`: PD's region statistics for the table's
+/// whole `t{id}` prefix, or for its rows alone with `no_index_stats`.
+pub async fn get_pd_region_stats(
     client: &pd_http::Client,
     keyspace: Keyspace,
     table_id: i64,
-) -> Result<pd_http::RegionStats, String> {
-    let start = encode_table_prefix(table_id);
-    let end = prefix_next(&start);
-    let (start_key, end_key) = keyspace.encode_region_range(&start, &end);
-    let key_range = pd_http::KeyRange::new(start_key, end_key);
-    block_on_pd(client.get_region_status_by_key_range(&key_range, false))
+    no_index_stats: bool,
+) -> Result<pd_http::RegionStats, tikv_client::Error> {
+    let key_range = table_region_range(keyspace, table_id, no_index_stats);
+    client.get_region_status_by_key_range(&key_range, false).await
 }
 
 /// One partition of a [`HelperTable`]: Go `model.PartitionDefinition`'s ID
@@ -208,11 +205,7 @@ fn new_table_info_with_key_range(
     let physical_id = partition.map_or(table.id, |partition| partition.id);
     let (start, end) = match index {
         None => get_table_handle_key_range(physical_id),
-        // Go `tablecodec.GetTableIndexKeyRange`.
-        Some(index) => (
-            encode_index_seek_key(physical_id, index.id, &[]),
-            encode_index_seek_key(physical_id, index.id, &[255]),
-        ),
+        Some(index) => tidb_tablecodec::get_table_index_key_range(physical_id, index.id),
     };
     let (start, end) = keyspace.encode_region_range(&start, &end);
     TableInfoWithKeyRange {
@@ -737,6 +730,34 @@ pub fn fetch_region_table_index(
 mod tests {
     use super::*;
 
+    /// Go `GetPDRegionStats` asks for the range `Store.GetCodec()` encodes: a
+    /// keyspace's keys are not the bare table's.
+    #[test]
+    fn a_tables_regions_are_asked_for_in_its_keyspace() {
+        let encoded = |keyspace: Option<u32>, key: &[u8]| {
+            let mut raw = Vec::new();
+            if let Some(id) = keyspace {
+                raw.push(b'x');
+                raw.extend_from_slice(&id.to_be_bytes()[1..]);
+            }
+            raw.extend_from_slice(key);
+            let mut out = Vec::new();
+            tidb_codec::encode_bytes(&mut out, &raw);
+            out
+        };
+        for (keyspace, id) in [(Keyspace::Disable, None), (Keyspace::Enable { keyspace_id: 42 }, Some(42))] {
+            for (no_index_stats, prefix) in [
+                (true, tidb_tablecodec::table_key::gen_table_record_prefix(7)),
+                (false, encode_table_prefix(7)),
+            ] {
+                assert_eq!(
+                    table_region_range(keyspace, 7, no_index_stats),
+                    pd_http::KeyRange::new(encoded(id, &prefix), encoded(id, &prefix_next(&prefix))),
+                );
+            }
+        }
+    }
+
     fn region(id: i64, start_key: &str, end_key: &str) -> pd_http::RegionInfo {
         pd_http::RegionInfo {
             id,
@@ -890,7 +911,7 @@ mod tests {
     /// the first table whose range it covers.
     #[test]
     fn hot_region_frames_find_table_index() {
-        let start = encode_index_seek_key(100, 1, &[]);
+        let start = tidb_tablecodec::table_key::encode_index_seek_key(100, 1, &[]);
         let end = encode_table_prefix(102);
         let mut hot_range = new_region_frame_range(&start, &end).unwrap();
         assert_eq!(hot_range.first.table_id, 100);

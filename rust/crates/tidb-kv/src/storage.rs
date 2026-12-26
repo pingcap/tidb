@@ -56,7 +56,7 @@ pub trait KvStorage: Send + Sync + fmt::Debug {
     /// a new optimistic transaction, `f` reading its snapshot at its start
     /// ts and buffering its writes, which commit when `f` returns; a
     /// retryable failure starts another attempt (Go's backoff loop), under
-    /// `source_type` (`kv.WithInternalSourceType`).
+    /// `source_type` (`kv.WithInternalSourceType`) and at `level`.
     ///
     /// # Errors
     ///
@@ -64,6 +64,7 @@ pub trait KvStorage: Send + Sync + fmt::Debug {
     fn run_in_new_write_txn(
         &self,
         _source_type: &str,
+        _level: crate::TxnWriteLevel,
         _f: &mut dyn FnMut(u64, &dyn TableStorage) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         Err(StorageError::Backend("this storage runs no new write transaction".to_owned()))

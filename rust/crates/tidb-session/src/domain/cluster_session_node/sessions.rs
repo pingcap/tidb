@@ -128,41 +128,8 @@ impl DomainSessions for Domain {
         // Apart from client connections and the advanced pool's range.
         static NEXT_SYSTEM_CONNECTION_ID: AtomicU64 = AtomicU64::new(1_u64 << 62);
         let connection_id = NEXT_SYSTEM_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
-        let mut session = self.open_session_over(SessionContext {
-            connection_id,
-            peer_addr: crate::domain::peer_address::PeerAddress::Tcp(
-                "127.0.0.1:0".parse().expect("loopback socket address"),
-            ),
-            identity: crate::domain::configured_user_store::AuthenticatedIdentity::internal(),
-            client_capability: 0,
-            tls_state: None,
-            compression_algorithm: tidb_mysql::consts::CompressionNone,
-            compression_level: 0,
-            cancellation: crate::domain::session_api::ConnectionCancellation::default(),
-            close: crate::domain::session_api::ConnectionClose::default(),
-        }, transactions, buffer)?;
-        // Go `getSessionFactoryInternal`: what a pooled internal session is
-        // given in place of the global tier.
-        for (name, value) in [
-            ("autocommit", "1".to_owned()),
-            ("max_execution_time", "0".to_owned()),
-            ("tidb_dml_max_execution_time", "0".to_owned()),
-            (
-                "max_allowed_packet",
-                tidb_config::config_tree::config::get_max_allowed_packet().to_string(),
-            ),
-            ("tidb_constraint_check_in_place_pessimistic", "ON".to_owned()),
-            // Internal session uses default format to prevent memory leak
-            // problem (Go `EnableChunkRPC = false`).
-            ("tidb_enable_chunk_rpc", "OFF".to_owned()),
-        ] {
-            session
-                .vars
-                .set_system(name, value)
-                .map_err(SqlQueryError::from)?;
-        }
-        session.vars.mark_common_global_loaded();
-        session.set_restricted_sql(true);
+        let mut session = self.open_session_over(SessionContext::internal(connection_id), transactions, buffer)?;
+        init_pooled_session(&mut session)?;
         Ok(session)
     }
 
@@ -1000,6 +967,25 @@ impl tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext for ClusterSt
     }
 }
 
+impl ClusterStatsSessionContext {
+    /// Go `Server.StoreInternalSession` and `DeleteInternalSession`; a
+    /// cross-keyspace session is its coordinator's.
+    fn set_registered(&self, registered: bool) {
+        let own = self.with_session(|session| {
+            let Some(target) = &session.node.cross_ks_store else { return Ok(true) };
+            match registered {
+                true => target.coordinator.store_internal_session(session.node.connection_id),
+                false => target.coordinator.delete_internal_session(session.node.connection_id),
+            }
+            Ok(false)
+        });
+        let was_registered = self.state.registered.swap(registered, std::sync::atomic::Ordering::SeqCst);
+        if was_registered != registered && matches!(own, Ok(true)) {
+            tidb_metrics::server::INTERNAL_SESSIONS.add(if registered { 1 } else { -1 });
+        }
+    }
+}
+
 impl tidb_syssession::SessionContext for ClusterStatsSessionContext {
     fn close(&self) {
         <Self as tidb_syssession::SessionContext>::unregister_internal_session(self);
@@ -1039,23 +1025,11 @@ impl tidb_syssession::SessionContext for ClusterStatsSessionContext {
     }
 
     fn register_internal_session(&self) {
-        let _ = self.with_session(|session| {
-            if let Some(target)=&session.node.cross_ks_store {target.coordinator.store_internal_session(session.node.connection_id);}
-            Ok(())
-        });
-        self.state
-            .registered
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.set_registered(true);
     }
 
     fn unregister_internal_session(&self) {
-        let _ = self.with_session(|session| {
-            if let Some(target)=&session.node.cross_ks_store {target.coordinator.delete_internal_session(session.node.connection_id);}
-            Ok(())
-        });
-        self.state
-            .registered
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.set_registered(false);
     }
 
     fn contains_internal_session(&self) -> bool {
@@ -1512,11 +1486,17 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
     /// session's statements read the session's zone directly.
     fn set_statement_timezone_to_session_location(&self) {}
 
-    /// Go `DiskFullOpt_AllowedOnAlmostFull`: this node sends no disk-full
-    /// option with its requests.
-    fn allow_on_almost_full(&self) {}
+    fn allow_on_almost_full(&self) {
+        self.with_session_vars(&mut |vars| {
+            vars.disk_full_opt = tikv_client::proto::kvrpcpb::DiskFullOpt::AllowedOnAlmostFull;
+        });
+    }
 
-    fn clear_disk_full_option(&self) {}
+    fn clear_disk_full_option(&self) {
+        self.with_session_vars(&mut |vars| {
+            vars.disk_full_opt = tikv_client::proto::kvrpcpb::DiskFullOpt::NotAllowedOnFull;
+        });
+    }
 
     fn register_internal_session(&self) {
         <Self as tidb_syssession::SessionContext>::register_internal_session(self);
@@ -1661,6 +1641,32 @@ pub(crate) fn cluster_stats_session(
         .expect("the domain's pool holds the session package's sessions")
 }
 
+/// Go `getSessionFactoryInternal`: what a pooled internal session is given in
+/// place of the global tier.
+fn init_pooled_session(session: &mut Session) -> Result<(), SqlQueryError> {
+    for (name, value) in [
+        ("autocommit", "1".to_owned()),
+        ("max_execution_time", "0".to_owned()),
+        ("tidb_dml_max_execution_time", "0".to_owned()),
+        (
+            "max_allowed_packet",
+            tidb_config::config_tree::config::get_max_allowed_packet().to_string(),
+        ),
+        ("tidb_constraint_check_in_place_pessimistic", "ON".to_owned()),
+        // Internal session uses default format to prevent memory leak
+        // problem (Go `EnableChunkRPC = false`).
+        ("tidb_enable_chunk_rpc", "OFF".to_owned()),
+    ] {
+        session
+            .vars
+            .set_system(name, value)
+            .map_err(SqlQueryError::from)?;
+    }
+    session.vars.mark_common_global_loaded();
+    session.set_restricted_sql(true);
+    Ok(())
+}
+
 /// Go `createSessionFunc` for the domain's system-session pool: one internal
 /// session over the store, which [`Domain::new`] receives as its
 /// `sys_session_opener`.
@@ -1669,22 +1675,10 @@ pub fn open_pool_session(
     connection_id: u64,
 ) -> Result<Arc<dyn tidb_domain_core::sys_session::DomainSysSession>, String> {
     let global_vars = domain.global_vars.clone();
-    let mut session = domain
-        .open_session(SessionContext {
-            connection_id,
-            peer_addr: crate::domain::peer_address::PeerAddress::Tcp(
-                "127.0.0.1:0".parse().expect("loopback socket address"),
-            ),
-            identity: crate::domain::configured_user_store::AuthenticatedIdentity::internal(),
-            client_capability: 0,
-            tls_state: None,
-            compression_algorithm: tidb_mysql::consts::CompressionNone,
-            compression_level: 0,
-            cancellation: crate::domain::session_api::ConnectionCancellation::default(),
-            close: crate::domain::session_api::ConnectionClose::default(),
-        })
+    let session = domain
+        .open_session(SessionContext::internal(connection_id))
+        .and_then(|mut session| init_pooled_session(&mut session).map(|()| session))
         .map_err(|error| error.message)?;
-    session.vars.mark_common_global_loaded();
     Ok(Arc::new(ClusterStatsSessionContext::new(session, global_vars)))
 }
 

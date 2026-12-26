@@ -587,7 +587,12 @@ impl crate::streamhelper::MetaStore for EtcdOpsMetaStore {
         self.put(key, value)
     }
     fn delete(&self, key: &[u8]) -> Result<()> {
-        self.0.delete(&String::from_utf8_lossy(key)).map_err(errors::errorf)
+        self.0
+            .delete(
+                &String::from_utf8_lossy(key),
+                tidb_domain_serverinfo::serverinfo::KEY_OP_DEFAULT_TIMEOUT,
+            )
+            .map_err(errors::errorf)
     }
     fn watch_prefix(
         &self,

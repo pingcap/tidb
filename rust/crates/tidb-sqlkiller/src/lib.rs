@@ -257,6 +257,23 @@ impl SqlKiller {
         }
     }
 
+    /// Runs `f`, and interrupts the session's statement when `done` closes
+    /// before it returns: some executors stop only on the kill signal.
+    pub fn interrupt_when<R>(&self, done: Receiver<()>, f: impl FnOnce() -> R) -> R {
+        let (stop, stopped) = tidb_goruntime::chan::bounded::<()>(0);
+        tidb_goruntime::thread::scope(|scope| {
+            scope.spawn(move || {
+                tidb_goruntime::select! {
+                    recv(done) -> _ => self.send_kill_signal(KillSignal::QueryInterrupted),
+                    recv(stopped) -> _ => {}
+                }
+            });
+            // Dropped on every way out, a panic included, which ends the watch.
+            let _stop = stop;
+            f()
+        })
+    }
+
     /// Gets the current kill signal.
     pub fn get_kill_signal(&self) -> KillSignal {
         KillSignal(self.signal.load(SeqCst))

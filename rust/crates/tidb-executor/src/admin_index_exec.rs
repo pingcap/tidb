@@ -361,7 +361,7 @@ impl RecoverIndexExec {
             let mut result = BackfillResult::default();
             let mut failure = None;
             let storage = Arc::clone(&self.admin.kv_storage);
-            let outcome = storage.run_in_new_write_txn(tidb_kv::INTERNAL_TXN_ADMIN, &mut |start_ts, store| {
+            let outcome = storage.run_in_new_write_txn(tidb_kv::INTERNAL_TXN_ADMIN, tidb_kv::TxnWriteLevel::default(), &mut |start_ts, store| {
                 match self.backfill_index_in_txn(start_ts, store, current_handle.as_ref()) {
                     Ok(batch) => {
                         result = batch;
@@ -632,7 +632,12 @@ impl CleanupIndexExec {
         loop {
             let mut failure = None;
             let storage = Arc::clone(&self.admin.kv_storage);
-            let outcome = storage.run_in_new_write_txn(tidb_kv::INTERNAL_TXN_ADMIN, &mut |start_ts, store| {
+            // It frees space, so an almost full disk takes it.
+            let level = tidb_kv::TxnWriteLevel {
+                disk_full_opt: tikv_client::proto::kvrpcpb::DiskFullOpt::AllowedOnAlmostFull,
+                ..Default::default()
+            };
+            let outcome = storage.run_in_new_write_txn(tidb_kv::INTERNAL_TXN_ADMIN, level, &mut |start_ts, store| {
                 let attempt = self
                     .fetch_index(start_ts)
                     .and_then(|()| self.batch_get_record(store))

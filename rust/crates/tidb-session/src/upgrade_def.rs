@@ -1120,27 +1120,19 @@ fn import_config_option(
     must_execute(s, &sql, &[])
 }
 
-fn bool_to_on_off(b: bool) -> &'static str {
-    if b {
-        "ON"
-    } else {
-        "OFF"
-    }
-}
-
 fn upgrade_to_ver90(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let config = tidb_config::config_tree::config::get_global_config();
-    import_config_option(s, "enable-batch-dml", vardef::TIDB_ENABLE_BATCH_DML, bool_to_on_off(config.enable_batch_dml))?;
+    import_config_option(s, "enable-batch-dml", vardef::TIDB_ENABLE_BATCH_DML, tidb_vardef::option_values::bool_to_on_off(config.enable_batch_dml))?;
     import_config_option(s, "mem-quota-query", vardef::TIDB_MEM_QUOTA_QUERY, &config.mem_quota_query.to_string())?;
     import_config_option(s, "query-log-max-len", vardef::TIDB_QUERY_LOG_MAX_LEN, &config.log.query_log_max_len.to_string())?;
     import_config_option(s, "committer-concurrency", vardef::TIDB_COMMITTER_CONCURRENCY, &config.performance.committer_concurrency.to_string())?;
-    import_config_option(s, "run-auto-analyze", vardef::TIDB_ENABLE_AUTO_ANALYZE, bool_to_on_off(config.performance.run_auto_analyze))?;
+    import_config_option(s, "run-auto-analyze", vardef::TIDB_ENABLE_AUTO_ANALYZE, tidb_vardef::option_values::bool_to_on_off(config.performance.run_auto_analyze))?;
     import_config_option(s, "oom-action", vardef::TIDB_MEM_OOM_ACTION, &config.oom_action)
 }
 
 fn upgrade_to_ver91(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let config = tidb_config::config_tree::config::get_global_config();
-    import_config_option(s, "prepared-plan-cache.enable", vardef::TIDB_ENABLE_PREP_PLAN_CACHE, bool_to_on_off(config.prepared_plan_cache.enabled))?;
+    import_config_option(s, "prepared-plan-cache.enable", vardef::TIDB_ENABLE_PREP_PLAN_CACHE, tidb_vardef::option_values::bool_to_on_off(config.prepared_plan_cache.enabled))?;
 
     import_config_option(s, "prepared-plan-cache.capacity", vardef::TIDB_PREP_PLAN_CACHE_SIZE, &(config.prepared_plan_cache.capacity as i64).to_string())?;
 
@@ -1149,7 +1141,7 @@ fn upgrade_to_ver91(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 
 fn upgrade_to_ver93(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let config = tidb_config::config_tree::config::get_global_config();
-    import_config_option(s, "oom-use-tmp-storage", vardef::TIDB_ENABLE_TMP_STORAGE_ON_OOM, bool_to_on_off(config.oom_use_tmp_storage))
+    import_config_option(s, "oom-use-tmp-storage", vardef::TIDB_ENABLE_TMP_STORAGE_ON_OOM, tidb_vardef::option_values::bool_to_on_off(config.oom_use_tmp_storage))
 }
 
 fn upgrade_to_ver94(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -2038,7 +2030,7 @@ fn upgrade_to_ver284(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
             return Ok(());
         };
 
-        let enable = bool_to_on_off(!tidb_vardef::option_values::tidb_opt_on(&row.get_string(0)));
+        let enable = tidb_vardef::option_values::bool_to_on_off(!tidb_vardef::option_values::tidb_opt_on(&row.get_string(0)));
         exec_sql(
             s,
             "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);",

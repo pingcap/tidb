@@ -91,8 +91,6 @@ pkg/ddl	ddl_tiflash_api.go	Fatal	TiFlashManagement init failed
 pkg/ddl	ddl_tiflash_api.go	Info	table has no TiFlash replica
 pkg/ddl	ddl_tiflash_api.go	Warn	refreshTiFlashPlacementRules returns error
 pkg/ddl	ddl_workerpool.go	Info	closing workerPool
-pkg/ddl	delete_range.go	Error	add job into delete-range table failed
-pkg/ddl	delete_range.go	Info	add job into delete-range table
 pkg/ddl	delete_range.go	Info	insert into delete-range indices
 pkg/ddl	delete_range.go	Info	insert into delete-range table
 pkg/ddl	delete_range.go	Info	start delRange emulator
@@ -165,24 +163,17 @@ pkg/ddl	job_scheduler.go	Info	no worker available now
 pkg/ddl	job_scheduler.go	Info	resume physical table ID from checkpoint
 pkg/ddl	job_scheduler.go	Info	scheduleLoop quit due to context canceled
 pkg/ddl	job_scheduler.go	Info	scheduleLoop quit due to context done
-pkg/ddl	job_scheduler.go	Info	the job have schema version un-synced
 pkg/ddl	job_scheduler.go	Info	the owner sets owner operator value
-pkg/ddl	job_scheduler.go	Info	transit one job step failed
-pkg/ddl	job_scheduler.go	Warn	check MDL info failed
 pkg/ddl	job_scheduler.go	Warn	scheduleLoop failed, retrying
 pkg/ddl	job_scheduler.go	Warn	start worker watch channel closed
-pkg/ddl	job_submitter.go	Info	add DDL jobs
-pkg/ddl	job_submitter.go	Warn	add DDL jobs failed
 pkg/ddl	job_worker.go	Debug	cancel DDL job
 pkg/ddl	job_worker.go	Debug	paused DDL job 
 pkg/ddl	job_worker.go	Debug	pausing DDL job 
 pkg/ddl	job_worker.go	Info	DDL job is cancelled normally
 pkg/ddl	job_worker.go	Info	DDL worker closed
-pkg/ddl	job_worker.go	Info	finish DDL job
 pkg/ddl	job_worker.go	Info	job is cancelled
 pkg/ddl	job_worker.go	Info	job is paused
 pkg/ddl	job_worker.go	Info	meet something wrong before update DDL job, shouldn't update raw args
-pkg/ddl	job_worker.go	Info	run one job step
 pkg/ddl	job_worker.go	Info	schema version doesn't change
 pkg/ddl	job_worker.go	Warn	DDL job error count exceed the limit, cancelling it now
 pkg/ddl	job_worker.go	Warn	run DDL job error
@@ -228,8 +219,6 @@ pkg/ddl	rollingback.go	Warn	rollback DDL job error count exceed the limit, cance
 pkg/ddl	sanity_check.go	Error	decode job's delete range count failed
 pkg/ddl	sanity_check.go	Error	query delete range count failed
 pkg/ddl	schema.go	Warn	drop schema TTL external workload compensation failed
-pkg/ddl	schema_version.go	Info	wait schema version synced encounter error
-pkg/ddl	schema_version.go	Info	wait schema version synced success
 pkg/ddl	schema_version.go	Warn	get current version failed
 pkg/ddl	schema_version.go	Warn	get global version failed
 pkg/ddl	storage_class.go	Info	storage class: set partition storage class
@@ -251,25 +240,7 @@ pkg/ddl	table.go	Info	TiFlash replica available
 pkg/ddl	table.go	Info	TiFlash replica become unavailable
 pkg/ddl	table.go	Warn	failed to delete retired table TiFlash sync progress after materialized view cutover
 pkg/ddl	table.go	Warn	truncate TTL external workload compensation failed
-pkg/ddl/ingest	backend.go	Error	import error
-pkg/ddl/ingest	backend.go	Error	set TS failed
-pkg/ddl/ingest	backend.go	Info	set ingest ts before import
-pkg/ddl/ingest	backend_mgr.go	Warn	create checkpoint manager failed
-pkg/ddl/ingest	backend_mgr.go	Warn	create distributed task checkpoint manager failed
-pkg/ddl/ingest	checkpoint.go	Error	periodically update checkpoint failed
-pkg/ddl/ingest	checkpoint.go	Error	update checkpoint failed
-pkg/ddl/ingest	checkpoint.go	Info	checkpoint manager closed
-pkg/ddl/ingest	checkpoint.go	Info	checkpoint not found
-pkg/ddl/ingest	checkpoint.go	Info	checkpoint physical table ID mismatch
-pkg/ddl/ingest	checkpoint.go	Info	create checkpoint manager
-pkg/ddl/ingest	checkpoint.go	Info	finish a index ingest task
-pkg/ddl/ingest	checkpoint.go	Info	resume checkpoint
-pkg/ddl/ingest	checkpoint.go	Warn	advance watermark get ts failed
-pkg/ddl/ingest	checkpoint.go	Warn	finish chunk for unknown task
-pkg/ddl/ingest	checkpoint.go	Warn	lower watermark of flushed key is less than imported key
 pkg/ddl/ingest	disk_root.go	Info	local sort disk space check passed
-pkg/ddl/ingest	engine.go	Warn	engine is not open, skipping flush
-pkg/ddl/ingest	env.go	Warn	get total memory fail
 pkg/ddl/ingest	mock.go	Info	mock backend context close
 pkg/ddl/ingest	mock.go	Info	mock backend ctx collect remote duplicate rows
 pkg/ddl/ingest	mock.go	Info	mock backend ctx register
@@ -397,7 +368,6 @@ pkg/dxf/framework/metering	metering.go	Warn	failed to write metering data
 pkg/dxf/framework/metering	metering.go	Warn	metering writer closed
 pkg/dxf/framework/scheduler	autoscaler.go	Warn	pd client is nil, cannot calculate max node count
 pkg/dxf/framework/scheduler	autoscaler.go	Warn	store does not implement tikv.Storage interface
-pkg/dxf/importinto	planner.go	Debug	kv range as subtask
 pkg/dxf/importinto	scheduler.go	Warn	close etcd client failed
 pkg/dxf/importinto	scheduler.go	Warn	failed to update task meta
 pkg/dxf/importinto	task_executor.go	Warn	close importer failed
@@ -505,7 +475,6 @@ pkg/executor	revoke.go	Error	rollback error occur at grant privilege
 pkg/executor	select.go	Info	limit executor close takes a long time
 pkg/executor	select.go	Warn	Failed to restore the variable after SET_VAR hint
 pkg/executor	select.go	Warn	ResetContextOfStmt panicked
-pkg/executor	set.go	Debug	set session var
 pkg/executor	set.go	Info	load snapshot info schema
 pkg/executor	set.go	Warn	failed to load effective external workload GC life time
 pkg/executor	set.go	Warn	failed to parse effective external workload GC life time
@@ -552,9 +521,6 @@ pkg/executor/aggregate	agg_hash_executor.go	Warn	Memory tracker's counter is inv
 pkg/executor/aggregate	agg_util.go	Warn	panic in Open(), close base executor and throw exception again
 pkg/executor/importer	engine_process.go	Warn	close encoder failed
 pkg/executor/importer	engine_process.go	Warn	close parser failed
-pkg/executor/importer	import.go	Error	fail to calculate data file compress ratio
-pkg/executor/importer	import.go	Info	adjust IMPORT INTO thread count
-pkg/executor/importer	import.go	Info	estimated size expansion ratio is less than 1.0, normalized to 1.0
 pkg/executor/importer	sampler.go	Warn	close encoder failed
 pkg/executor/importer	sampler.go	Warn	close parser failed
 pkg/executor/importer	table_import.go	Info	close etcd client error
@@ -654,17 +620,11 @@ pkg/ingestor/globalsort	merge_v2.go	Warn	read all data failed
 pkg/ingestor/globalsort	merge_v2.go	Warn	split one ranges group failed
 pkg/ingestor/globalsort	merge_v2.go	Warn	write one row to writer failed
 pkg/ingestor/ingestcli	client.go	Debug	calling ingest
-pkg/ingestor/ingestctrl	checksum.go	Info	increase tidb_backoff_weight
-pkg/ingestor/ingestctrl	checksum.go	Warn	failed to update service safe point, checksum may fail if gc triggered
-pkg/ingestor/ingestctrl	checksum.go	Warn	fetch tso from pd failed and retrying
-pkg/ingestor/ingestctrl	checksum.go	Warn	recover tidb_backoff_weight failed
-pkg/ingestor/ingestctrl	duplicate.go	Debug	collect duplicate rows from region completed
 pkg/ingestor/ingestctrl	duplicate.go	Debug	deleteDuplicateRows will delete key
 pkg/ingestor/ingestctrl	duplicate.go	Debug	getLatestValue
 pkg/ingestor/ingestctrl	duplicate.go	Debug	got tblInfo from tbl
 pkg/ingestor/ingestctrl	duplicate.go	Debug	number of KV pairs deleted
 pkg/ingestor/ingestctrl	duplicate.go	Info	collect duplicate rows from local duplicate db
-pkg/ingestor/ingestctrl	duplicate.go	Info	collect duplicate rows from tikv
 pkg/ingestor/ingestctrl	duplicate.go	Panic	[detect-dupe] there are still some key ranges that haven't been processed, which is unexpected
 pkg/ingestor/ingestctrl	duplicate.go	Warn	can not found row data corresponding to the handle
 pkg/ingestor/ingestctrl	duplicate.go	Warn	delete duplicate rows encounter error
@@ -690,16 +650,9 @@ pkg/ingestor/ingestctrl	engine_mgr.go	Warn	remove duplicate db file failed
 pkg/ingestor/ingestctrl	engine_properties.go	Warn	decodeRangeProperties failed
 pkg/ingestor/ingestctrl	engine_properties.go	Warn	get sst table properties failed
 pkg/ingestor/ingestctrl	local.go	Debug	import write
-pkg/ingestor/ingestctrl	local.go	Info	multi ingest not support
-pkg/ingestor/ingestctrl	local.go	Warn	check multi failed all retry, fallback to false
-pkg/ingestor/ingestctrl	local.go	Warn	check multi ingest support failed
 pkg/ingestor/ingestctrl	local.go	Warn	create import client failed
-pkg/ingestor/ingestctrl	local.go	Warn	failed to parse available
-pkg/ingestor/ingestctrl	local.go	Warn	failed to parse capacity
 pkg/ingestor/ingestctrl	local.go	Warn	get import client failed
 pkg/ingestor/ingestctrl	local_unix.go	Info	Set the maximum number of open file descriptors(rlimit)
-pkg/ingestor/ingestctrl	rate_limiter_param.go	Info	loaded value from meta store
-pkg/ingestor/ingestctrl	rate_limiter_param.go	Info	meta kv not found in meta store, initialized to default and persisted
 pkg/ingestor/ingestctrl	region_job.go	Debug	new region job
 pkg/ingestor/simplesst	byte_reader.go	Warn	encounter (0, ErrUnexpectedEOF) during during read, retry it
 pkg/meta/autoid	autoid.go	Debug	alloc N signed ID
@@ -899,15 +852,6 @@ pkg/privilege/privileges	privileges.go	Error	the password from the mysql.user ta
 pkg/privilege/privileges	privileges.go	Error	the password from the mysql.user table does not match the definition of a tidb_sm3_password
 pkg/privilege/privileges	privileges.go	Error	user password from the mysql.user table not like a known hash format
 pkg/privilege/privileges	privileges.go	Info	authenticated using retained (secondary) password
-pkg/privilege/privileges	privileges.go	Info	ssl check failure for cipher
-pkg/privilege/privileges	privileges.go	Info	ssl check failure for issuer
-pkg/privilege/privileges	privileges.go	Info	ssl check failure for subject
-pkg/privilege/privileges	privileges.go	Info	ssl check failure, due to broken global_priv record
-pkg/privilege/privileges	privileges.go	Info	ssl check failure, require issuer/subject/SAN but no verified cert
-pkg/privilege/privileges	privileges.go	Info	ssl check failure, require ssl but not use ssl
-pkg/privilege/privileges	privileges.go	Info	ssl check failure, require subject/issuer/cipher but not use ssl
-pkg/privilege/privileges	privileges.go	Info	ssl check failure, require x509 but no verified cert
-pkg/privilege/privileges	privileges.go	Info	ssl check failure, require x509 but not use ssl
 pkg/privilege/privileges	privileges.go	Warn	Failed socket auth
 pkg/privilege/privileges	privileges.go	Warn	decode password string failed
 pkg/privilege/privileges	privileges.go	Warn	get authUser privilege record fail
@@ -1058,7 +1002,6 @@ pkg/session	session.go	Warn	Unknown resource group from hint
 pkg/session	session.go	Warn	cannot find table by id
 pkg/session	session.go	Warn	clean cached plan failed
 pkg/session	session.go	Warn	compile SQL failed
-pkg/session	session.go	Warn	parse SQL failed
 pkg/session	session.go	Warn	prepare stmt dedup cache rebuild failed, fallback to full prepare
 pkg/session	session.go	Warn	run statement failed
 pkg/session	session.go	Warn	set session states error, no privilege to set resource group, skip changing resource group
@@ -1090,11 +1033,6 @@ pkg/sessiontxn/internal	txn.go	Info	Try to create a new txn inside a transaction
 pkg/sessiontxn/isolation	base.go	Error	check session lastCommitTS failed
 pkg/sessiontxn/isolation	optimistic.go	Debug	init txnStartTS with MaxUint64
 pkg/sessiontxn/isolation	optimistic.go	Error	failed init txnStartTS with MaxUint64
-pkg/sessiontxn/isolation	readcommitted.go	Debug	pessimistic write conflict, retry statement
-pkg/sessiontxn/isolation	readcommitted.go	Info	RC read with ts checking has failed, retry RC read
-pkg/sessiontxn/isolation	readcommitted.go	Info	single statement deadlock, retry statement
-pkg/sessiontxn/isolation	repeatable_read.go	Debug	pessimistic write conflict, retry statement
-pkg/sessiontxn/isolation	repeatable_read.go	Info	single statement deadlock, retry statement
 pkg/sessiontxn/isolation	repeatable_read.go	Warn	UpdateForUpdateTS failed
 pkg/standby	standby.go	Error	failed to shutdown standby http server
 pkg/standby	standby.go	Error	failed to write response

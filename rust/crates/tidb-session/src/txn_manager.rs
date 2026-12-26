@@ -290,6 +290,14 @@ impl TxnContext for SessionTxnContext<'_> {
         self.session.vars().lock_wait_timeout()
     }
 
+    fn enable_redact_log(&self) -> &str {
+        self.session.vars().enable_redact_log()
+    }
+
+    fn sql_for_log(&self) -> String {
+        self.session.sql_for_log()
+    }
+
     fn tso_counters(&self) -> Arc<tidb_sessiontxn::failpoint::TsoCounters> {
         Arc::clone(self.session.tso_counters())
     }
@@ -1077,6 +1085,10 @@ impl TxnManager {
             .filter(|_| session.current_tso().value() != 0)
             .map(|txn| EndedTxn { pessimistic: txn.is_pessimistic(), created: txn.opened_at(), start_ts });
         let outcome = self.commit_autocommit_txn(session, hooks, &mut commit_trace);
+        // Go `doCommit` ends a valid transaction with `ClearDiskFullOpt`.
+        if ended.is_some() {
+            session.vars.disk_full_opt = Default::default();
+        }
         if let Some(commit_trace) = commit_trace {
             commit_trace.finish(session, &outcome);
         }
@@ -1136,14 +1148,11 @@ impl TxnManager {
         hooks: &CommitHooksSource<'_>,
         commit_trace: &mut Option<CommitTrace>,
     ) -> Result<(), SqlQueryError> {
-        // Go `doCommitWithRetry` returns for `!txn.Valid()` and `doCommit`
-        // for `txn.IsReadOnly()`: a lazy transaction no statement activated,
-        // or one that cannot write (a point read at MaxTS), commits nothing,
-        // so it takes the path of no transaction at all rather than the
-        // commit's checks, lease renewal and delta publication.
+        // Go `doCommitWithRetry` returns for `!txn.Valid()`, a transaction
+        // no statement activated.
         let transaction = self
             .take_implicit()
-            .filter(|transaction| !transaction.is_read_only() || !self.buffer.is_empty());
+            .filter(|transaction| transaction.start_ts_if_active().is_some() || !self.buffer.is_empty());
         // Go's autocommit `CommitTxn`, which a failed commit has run too.
         session.set_txn_isolation_level_one_shot_state_for_next_txn();
         let Some(mut transaction) = transaction else {
@@ -1157,7 +1166,18 @@ impl TxnManager {
         };
         let write_details = self.buffer_write_details();
         self.autocommit_txn_bytes = write_details.0.unsigned_abs();
-        *commit_trace = CommitTrace::start(session, &*transaction, self.buffer.is_pipelined(), write_details.0);
+        let pipelined = self.buffer.is_pipelined();
+        *commit_trace = CommitTrace::start(session, &*transaction, pipelined, write_details.0);
+        // Go `doCommit` returns for `txn.IsReadOnly()`: every read
+        // statement's transaction ends here, without the commit's checks,
+        // lease renewal and write details.
+        if transaction.is_read_only() && write_details.1 == 0 && !pipelined {
+            // Go `changeToInvalid` drops the transaction with its MemDB.
+            self.buffer.reset();
+            session.publish_table_delta();
+            session.finish_txn_fair_locking(true);
+            return Ok(());
+        }
         // Go `autoCommitAfterStmt` -> `LazyTxn.Commit`: the transaction is
         // committing from here on.
         session.update_transaction_state(TxnRunningState::Committing);
@@ -1281,7 +1301,12 @@ impl TxnManager {
         TTL_INSERT_ROWS_COUNT.inc_by(session.txn_writes.take_insert_ttl_rows_count() as f64);
         let start_ts = session.txn_ctx_start_ts();
         let mut commit_trace = None;
+        let valid = session.current_tso().value() != 0;
         let result = self.commit_once(session, hooks, &mut commit_trace);
+        // Go `doCommit` ends a valid transaction with `ClearDiskFullOpt`.
+        if valid {
+            session.vars.disk_full_opt = Default::default();
+        }
         if let Some(commit_trace) = commit_trace {
             commit_trace.finish(session, &result);
         }
@@ -1391,9 +1416,9 @@ impl TxnManager {
         // Go `doCommit` leaves a read-only transaction uncommitted.
         if !transaction.is_read_only() || !self.buffer.is_empty() {
             session.update_transaction_state(TxnRunningState::Committing);
+            // Go `LazyTxn.Commit`, after publishing TxnCommitting.
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSlowCommit");
         }
-        // Go `LazyTxn.Commit`, after publishing TxnCommitting.
-        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSlowCommit");
         let commit_result = Self::commit_lazy_txn(transaction, &self.buffer, temporary.is_some());
         drop(renew);
         Session::finish_temporary_data_commit(temporary, commit_result.is_ok());

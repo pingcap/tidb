@@ -254,6 +254,23 @@ impl Session {
         Ok(std::mem::take(&mut self.warnings))
     }
 
+    /// The failed parse's log, which Go `ParseWithParams` cuts to 500 bytes
+    /// of an internal statement.
+    #[cold]
+    fn log_parse_failure(&self, sql: &str, error: &DriverError) {
+        let mut end = if self.vars.restricted_sql { sql.len().min(500) } else { sql.len() };
+        while !sql.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.logger().warn(
+            "parse SQL failed",
+            &[
+                tidb_logutil::zap_error(error.clone().to_mysql_error().error_string()),
+                tidb_log::Field::string("SQL", tidb_redact::string(self.vars.enable_redact_log(), &sql[..end])),
+            ],
+        );
+    }
+
     /// [`Self::parse_at_statement_boundary`] for a statement that exists as a
     /// tree (Go `ExecuteStmt` of a built node); `sql` is its text.
     pub fn reset_context_of_parsed_stmt(&mut self, sql: &str, stmt: &Stmt) -> Result<(), DriverError> {
@@ -287,10 +304,13 @@ impl Session {
                         error.compatibility_message(sql),
                     )),
                 };
+                self.log_parse_failure(sql, &mapped);
                 return Err(mapped);
             }
         };
-        self.record_observation_parse(sql, parse_started.elapsed());
+        let parse_duration = parse_started.elapsed();
+        tidb_metrics::session::observe_parse_duration(parse_duration.as_secs_f64(), self.vars.restricted_sql);
+        self.record_observation_parse(sql, parse_duration);
         self.observe_statement_node(&stmt, false);
         self.reset_text_prepared_params(&stmt);
         self.install_statement_warning_state(&stmt, previous);

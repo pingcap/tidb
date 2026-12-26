@@ -5451,3 +5451,74 @@ fn test_add_query_metrics() {
     node.shutdown.shutdown();
     node.server.join().unwrap();
 }
+
+/// Go `PacketIO`: a packet read counts its payload, one written its payload
+/// and header; `Server.Run` and `Server.kill` count their events.
+#[test]
+fn a_connection_counts_its_packet_bytes_and_a_server_its_events() {
+    let node = serve_node(std::time::Duration::from_secs(10));
+    let (mut client, mut reader) = client_with_capabilities(node.address, 1 << 16);
+    let bytes = |way| counter_value("tidb_server_packet_io_bytes", &[("type", way)]);
+    let sql = "select 1 as counted";
+    let before = (bytes("In"), bytes("Out"));
+    send_query(&mut client, sql);
+    reader.set_sequence(1);
+    let mut answer = 0;
+    // The column count, the column, the row and the OK packet that ends them.
+    for _ in 0..4 {
+        answer += reader.read_packet().unwrap().len() + 4;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while bytes("Out") - before.1 < answer as f64 {
+        assert!(std::time::Instant::now() < deadline, "{} of {answer} bytes counted", bytes("Out") - before.1);
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!((bytes("In") - before.0, bytes("Out") - before.1), (sql.len() as f64 + 1.0, answer as f64));
+
+    let events = |name| counter_value("tidb_server_event_total", &[("type", name)]);
+    assert_eq!((events("server-start"), events("kill")), (1.0, 0.0));
+    send_query(&mut client, "select connection_id()");
+    reader.set_sequence(1);
+    let packets: Vec<_> = (0..4).map(|_| reader.read_packet().unwrap()).collect();
+    let id = std::str::from_utf8(&packets[2][1..]).unwrap();
+    send_query(&mut client, &format!("kill tidb query {id}"));
+    reader.set_sequence(1);
+    reader.read_packet().unwrap();
+    assert_eq!(events("kill"), 1.0);
+}
+
+/// Go `addQueryMetrics` labels the duration by `StmtCtx.StmtType`, which
+/// `ExecStmt.Exec` sets: a statement that does not compile is `general`, one
+/// that fails while it runs keeps its type.
+#[test]
+fn a_statement_that_does_not_compile_is_measured_as_general() {
+    let node = serve_node(std::time::Duration::from_secs(10));
+    let (mut client, mut reader) = client_with_capabilities(node.address, 1 << 16);
+    let count = |sql_type: &str| -> u64 {
+        prometheus::gather()
+            .iter()
+            .filter(|family| family.name() == "tidb_server_handle_command_duration_seconds")
+            .flat_map(|family| family.get_metric())
+            .filter(|metric| metric.get_label().iter().any(|pair| pair.name() == "sql_type" && pair.value() == sql_type))
+            .map(|metric| metric.get_histogram().get_sample_count())
+            .sum()
+    };
+    run_write(&mut client, &mut reader, "create table test.compile_label (id int primary key)");
+    run_write(&mut client, &mut reader, "insert into test.compile_label values (1)");
+    for (sql, label) in [
+        ("select * from test.no_such_table", "general"),
+        ("insert into test.no_such_table values (1)", "general"),
+        ("insert into test.compile_label values (1)", "Insert"),
+        ("set @@sql_mode = 'nope'", "Set"),
+    ] {
+        let before = count(label);
+        send_query(&mut client, sql);
+        reader.set_sequence(1);
+        assert_eq!(reader.read_packet().unwrap()[0], 0xff, "{sql}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while count(label) == before {
+            assert!(std::time::Instant::now() < deadline, "{sql} is not measured as {label}");
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}

@@ -109,3 +109,17 @@ fn a_panic_in_the_delivery_of_a_job_does_not_lose_it() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
+
+/// Go `TestDropTableOnTiKVDiskFull`: dropping a table frees space, so an
+/// almost full store still takes its transactions.
+#[test]
+fn test_drop_table_on_tikv_disk_full() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table test_disk_full_drop_table(a int);");
+    let _full = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcTiKVAllowedOnAlmostFull",
+        "return(true)",
+    );
+    tk.must_exec("drop table test_disk_full_drop_table;");
+}

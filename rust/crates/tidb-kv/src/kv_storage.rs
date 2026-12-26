@@ -42,6 +42,9 @@ pub trait Transaction: Send {
     /// kv.ExplicitRequestSourceType, ...)`.
     fn set_request_source(&mut self, source: &crate::RequestSource);
 
+    /// Go `SetOption(kv.Priority, ...)` and `SetDiskFullOpt(...)`.
+    fn set_write_level(&mut self, level: crate::TxnWriteLevel);
+
     /// Go `SetOption(kv.CollectRuntimeStats, stats)`: the snapshot's reads
     /// also collect their RPCs into `stats`.
     fn set_snapshot_runtime_stats(&mut self, stats: crate::SnapshotRuntimeStatsHandle);

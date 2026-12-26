@@ -247,12 +247,9 @@ fn an_unsigned_bigint_column_reads_a_signed_datum_as_unsigned() {
         flag: UNSIGNED_FLAG,
         ..TextColumn::new(TYPE_LONGLONG)
     };
-    assert_eq!(
-        tidb_format_textrow::format_datum_text(column, &tidb_datatype::Datum::Int(4)).unwrap(),
-        Some(b"4".to_vec())
-    );
-    assert_eq!(
-        tidb_format_textrow::format_datum_text(column, &tidb_datatype::Datum::Int(-1)).unwrap(),
-        Some(b"18446744073709551615".to_vec())
-    );
+    for (value, text) in [(4, "4"), (-1, "18446744073709551615")] {
+        let mut buffer = Vec::new();
+        tidb_format_textrow::append_datum_text_owned(&mut buffer, column, tidb_datatype::Datum::Int(value)).unwrap();
+        assert_eq!(String::from_utf8(buffer).unwrap(), text);
+    }
 }

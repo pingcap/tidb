@@ -54,7 +54,6 @@ use tidb_proto::mvccpb::{event::EventType, KeyValue};
 use tonic::Status;
 
 use crate::etcd_rpc::{self, Connection};
-use tidb_log::{Field, Value};
 use tokio::sync::watch;
 
 use crate::ClusterSecurity;
@@ -68,9 +67,7 @@ pub const ETCD_WATCH_PATH: &str = "/etcdserverpb.Watch/Watch";
 
 /// Go `pkg/util/etcd.KeyOpDefaultTimeout`.
 pub const KEY_OP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
-/// Go `pkg/util/etcd.KeyOpDefaultRetryCnt`.
-pub const KEY_OP_DEFAULT_RETRY_CNT: usize = 5;
-/// Go `pkg/util/etcd.KeyOpRetryInterval`.
+/// Go `KeyOpRetryInterval`.
 pub const KEY_OP_RETRY_INTERVAL: Duration = Duration::from_millis(30);
 
 /// The etcd worker, command, watch and lease-session goroutines' stack
@@ -932,20 +929,6 @@ impl EtcdClient {
         response.recv().unwrap_or(Err(EtcdError::Closed))
     }
 
-    /// Deletes one key with Go's bounded retry contract.
-    ///
-    /// Each attempt gets its own timeout, and failures are logged before the
-    /// next attempt. A zero retry count performs no operation, matching
-    /// `errors.Trace(nil)` in Go's `DeleteKeyFromEtcd`.
-    pub fn delete_with_retry(
-        &self,
-        key: &[u8],
-        retry_cnt: usize,
-        timeout: Duration,
-    ) -> Result<(), EtcdError> {
-        retry_delete(key, retry_cnt, || self.delete_with_timeout(key, timeout))
-    }
-
     /// Deletes every key under the prefix -- Go's
     /// `DeleteKeysWithPrefixFromEtcd`.
     pub fn delete_prefix(&self, prefix: &[u8]) -> Result<(), EtcdError> {
@@ -1390,33 +1373,6 @@ fn etcd_key_value(kv: KeyValue) -> EtcdKeyValue {
         mod_revision: kv.mod_revision,
         lease: kv.lease,
     }
-}
-
-fn retry_delete<F>(key: &[u8], retry_cnt: usize, mut delete: F) -> Result<(), EtcdError>
-where
-    F: FnMut() -> Result<(), EtcdError>,
-{
-    let mut last_error = None;
-    for attempt in 0..retry_cnt {
-        match delete() {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                tidb_logutil::bg_logger().warn(
-                    "etcd-cli delete key failed",
-                    &[
-                        Field::new("key", Value::Str(String::from_utf8_lossy(key).into_owned())),
-                        Field::new("error", Value::Str(error.to_string())),
-                        Field::new("retryCnt", Value::I64(attempt as i64)),
-                    ],
-                );
-                last_error = Some(error);
-                if attempt + 1 < retry_cnt {
-                    tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
-                }
-            }
-        }
-    }
-    last_error.map_or(Ok(()), Err)
 }
 
 /// Runs one call against the first endpoint that answers.
@@ -1913,72 +1869,6 @@ mod tests {
     #[test]
     fn util_etcd_retry_constants_match_go() {
         assert_eq!(KEY_OP_DEFAULT_TIMEOUT, Duration::from_secs(2));
-        assert_eq!(KEY_OP_DEFAULT_RETRY_CNT, 5);
-        assert_eq!(KEY_OP_RETRY_INTERVAL, Duration::from_millis(30));
-    }
-
-    #[test]
-    fn delete_retry_repeats_until_success_and_preserves_zero_count_contract() {
-        let mut attempts = 0;
-        let result = retry_delete(b"k", 3, || {
-            attempts += 1;
-            if attempts == 3 {
-                Ok(())
-            } else {
-                Err(EtcdError::Closed)
-            }
-        });
-        assert_eq!(result, Ok(()));
-        assert_eq!(attempts, 3);
-
-        let mut called = false;
-        assert_eq!(
-            retry_delete(b"k", 0, || {
-                called = true;
-                Ok(())
-            }),
-            Ok(())
-        );
-        assert!(!called);
-    }
-
-    /// Points the global logger at a fresh file and returns the file.
-    fn capture_log(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "tidb-{name}-{}-{}.log",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut file = tidb_logutil::new_file_log_config(300);
-        file.filename = path.to_string_lossy().into_owned();
-        let config = tidb_logutil::new_log_config("info", "text", "", "", file, false);
-        tidb_logutil::init_logger(&config).unwrap();
-        path
-    }
-
-    /// Go `DeleteKeyFromEtcd` logs each failed attempt with its 0-based count.
-    #[test]
-    fn delete_retry_logs_each_failed_attempt_like_go() {
-        let path = capture_log("etcd-delete");
-        let _ = retry_delete(b"/tidb/ddl/all_schema_versions/1", 2, || {
-            Err(EtcdError::Closed)
-        });
-        let content = std::fs::read_to_string(&path).unwrap();
-        assert!(content.contains("[WARN] [etcd.rs:"), "{content}");
-        for retry in 0..2 {
-            assert!(
-                content.contains(&format!(
-                    "[\"etcd-cli delete key failed\"] \
-                     [key=/tidb/ddl/all_schema_versions/1] \
-                     [error=\"the etcd client is closed\"] [retryCnt={retry}]\n"
-                )),
-                "{content}"
-            );
-        }
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]

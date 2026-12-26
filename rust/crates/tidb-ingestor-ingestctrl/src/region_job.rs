@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tidb_br::logutil;
 pub use tidb_br::restore::split::RegionInfo;
+use tidb_br::restore::split::SplitAndScatter;
 use tidb_driver_error::panic_recovery::{as_std_error, ErrorGroupWithRecover};
 use tidb_goruntime::sync::Mutex;
 use tidb_ingestor_engineapi::{IngestData, Range};
@@ -86,21 +87,14 @@ impl<S: tikv_client::PdClient> Drop for RemoteWriteStream<'_, S> {
     }
 }
 
-/// Runs an RPC under `ctx`: it is dropped, and answers `ctx.Err()`, when
-/// `ctx` ends first.
+/// Runs an RPC under `ctx` ([`Context::under`]).
 async fn under_ctx<T>(ctx: &Context, call: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    tokio::select! {
-        biased;
-        result = call => result,
-        () = ctx.done_async() => {
-            Err(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled).into())
-        }
-    }
+    ctx.under(call).await?
 }
 
 /// Go `importClientFactory` and `split.SplitClient` operations used by jobs.
 /// The production implementation below uses PD and the generated ImportSST client.
-pub trait ImportClient: Send + Sync + crate::localhelper::SplitClient + tidb_br::restore::split::ScanRegions {
+pub trait ImportClient: Send + Sync + SplitAndScatter {
     /// Go `ImportSST.Write` to one peer, including the metadata first.
     fn write(&self, store_id: u64, requests: Vec<sst::WriteRequest>) -> Result<sst::WriteResponse>;
     /// Go `importClientFactory.create` and `ImportSST.Write`: the write stream
@@ -196,8 +190,14 @@ pub trait ImportClient: Send + Sync + crate::localhelper::SplitClient + tidb_br:
         Err(Error::Other("this import client cannot switch TiKV mode".into()))
     }
 }
-/// Go `importClientFactory`, over the connected store's PD client and runtime.
+/// Go lightning `config.DefaultRegionSplitBatchSize`, the
+/// `BackendConfig.RegionSplitBatchSize` of every backend TiDB opens.
+const DEFAULT_REGION_SPLIT_BATCH_SIZE: usize = 4096;
+
+/// Go `importClientFactory`, over the connected store's PD client and runtime,
+/// and `Backend.splitCli`.
 pub struct RemoteImportClient<S: tikv_client::PdClient> {
+    split_cli: tidb_br::restore::split::PdSplitClient,
     store: tidb_kv::driver::tikv_store::TikvStore<S>,
     security: tidb_pd_client::ClusterSecurity,
     support_multi_ingest: std::sync::OnceLock<bool>,
@@ -210,7 +210,19 @@ impl<S: tikv_client::PdClient> RemoteImportClient<S> {
         store: tidb_kv::driver::tikv_store::TikvStore<S>,
         security: tidb_pd_client::ClusterSecurity,
     ) -> Self {
+        // Go `split.NewCodecAwareClient(..., config.RegionSplitBatchSize,
+        // config.RegionSplitConcurrency)`, the latter GOMAXPROCS.
+        let split_cli = tidb_br::restore::split::new_client(
+            Arc::new(tidb_br::pdclient::TikvPdClient::new(store.clone())),
+            store.pd_http_client(),
+            security.clone(),
+            Arc::clone(store.runtime()),
+            DEFAULT_REGION_SPLIT_BATCH_SIZE,
+            tidb_goruntime::proc::gomaxprocs(),
+            None,
+        );
         Self {
+            split_cli,
             store,
             security,
             support_multi_ingest: std::sync::OnceLock::new(),
@@ -282,36 +294,12 @@ impl<S: tikv_client::PdClient> tidb_br::restore::split::ScanRegions for RemoteIm
             .collect())
     }
 }
-impl<S: tikv_client::PdClient> crate::localhelper::SplitClient for RemoteImportClient<S> {
-    /// Go `SplitClient.SplitKeysAndScatter`, through TiKV's split RPC and PD scatter.
-    fn split_keys_and_scatter(&self, ctx: &Context, keys: &[Vec<u8>]) -> Result<Vec<u64>> {
-        if let Some(error) = ctx.err() {
-            return Err(error.into());
-        }
-        // Go's codec-aware split client takes the engine's encoded keys.
-        let keys = keys.to_vec();
-        let (ids, result) = self
-            .store
-            .block_on(tidb_kv::rpc::with_client_ctx(ctx, self.store.store().split_regions(keys, true, None)));
-        result.map_err(|error| ctx.err().map_or_else(|| Error::Source(Arc::new(error)), Error::from))?;
-        Ok(ids)
+impl<S: tikv_client::PdClient> SplitAndScatter for RemoteImportClient<S> {
+    fn split_keys_and_scatter(&self, ctx: &Context, keys: &[Vec<u8>]) -> tidb_br::errors::Result<Vec<RegionInfo>> {
+        self.split_cli.split_keys_and_scatter(ctx, keys)
     }
-    /// Go `SplitClient.WaitRegionsScattered`.
-    fn wait_regions_scattered(&self, ctx: &Context, regions: &[u64]) -> Result<usize> {
-        let mut remaining = regions.len();
-        for id in regions {
-            if let Some(error) = ctx.err() {
-                return Err(error.into());
-            }
-            if self
-                .store
-                .block_on(tidb_kv::rpc::with_client_ctx(ctx, self.store.store().wait_scatter_region_finish(*id, 120_000)))
-                .is_ok()
-            {
-                remaining -= 1;
-            }
-        }
-        Ok(remaining)
+    fn wait_regions_scattered(&self, ctx: &Context, regions: &[RegionInfo]) -> (usize, tidb_br::errors::Result<()>) {
+        self.split_cli.wait_regions_scattered(ctx, regions)
     }
 }
 impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
@@ -1273,14 +1261,14 @@ mod tests {
             Ok(sst::WriteResponse { metas: self.2, ..Default::default() })
         }
     }
-    impl crate::localhelper::SplitClient for MockImportClient {
+    impl tidb_br::restore::split::SplitAndScatter for MockImportClient {
         /// Go `split.SplitClient.SplitKeysAndScatter`.
-        fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> Result<Vec<u64>> {
+        fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> tidb_br::errors::Result<Vec<crate::region_job::RegionInfo>> {
             Ok(Vec::new())
         }
         /// Go `split.SplitClient.WaitRegionsScattered`.
-        fn wait_regions_scattered(&self, _: &Context, _: &[u64]) -> Result<usize> {
-            Ok(0)
+        fn wait_regions_scattered(&self, _: &Context, _: &[crate::region_job::RegionInfo]) -> (usize, tidb_br::errors::Result<()>) {
+            (0, Ok(()))
         }
     }
     impl tidb_br::restore::split::ScanRegions for MockImportClient {

@@ -45,6 +45,7 @@
 
 use super::builder::FunctionBuilder;
 use super::substitute::{eval_once, SubstituteError, SubstituteOptions};
+use crate::collation_derive::{coercibility_of, collation_info_mut, collation_info_of, ret_type_mut};
 use crate::constant::Constant;
 use crate::expression::Expression;
 use crate::scalar_function::{is_unfoldable_function, ScalarFunction};
@@ -105,14 +106,13 @@ pub fn fold_constant_with(
     let (mut folded, _) = fold_constant_inner(expr, ctx, opts);
 
     // Keep the original coercibility, charset, collation and repertoire.
-    let coercibility = crate::collation_derive::coercibility_of(expr);
+    let coercibility = coercibility_of(expr);
     let (charset, collation) = charset_and_collation_of(expr);
-    let repertoire = repertoire_of(expr);
-    if let Some(info) = collation_info_of_mut(&mut folded) {
-        info.set_coercibility(coercibility);
-        info.set_repertoire(repertoire);
-    }
-    if let Some(ret_type) = static_type_mut(&mut folded) {
+    let repertoire = collation_info_of(expr).repertoire();
+    let info = collation_info_mut(&mut folded);
+    info.set_coercibility(coercibility);
+    info.set_repertoire(repertoire);
+    if let Some(ret_type) = ret_type_mut(&mut folded) {
         ret_type.set_charset_name(charset);
         ret_type.set_collation_name(collation);
     }
@@ -425,7 +425,7 @@ fn if_null_fold_handler(
     // collation must become the SECOND argument's, since that is the value
     // that will actually be returned.
     let mut result = folded;
-    if let (Some(src), Some(dst)) = (args[1].static_type().cloned(), static_type_mut(&mut result)) {
+    if let (Some(src), Some(dst)) = (args[1].static_type().cloned(), ret_type_mut(&mut result)) {
         dst.set_charset_name(src.charset_name());
         dst.set_collation_name(src.collation_name());
     }
@@ -467,7 +467,7 @@ fn case_when_handler(
                         .ret_type
                         .as_deref()
                         .map(tidb_datatype::FieldType::decimal),
-                    static_type_mut(&mut folded),
+                    ret_type_mut(&mut folded),
                 ) {
                     ret_type.set_decimal(decimal);
                 }
@@ -487,7 +487,7 @@ fn case_when_handler(
                     .ret_type
                     .as_deref()
                     .map(tidb_datatype::FieldType::decimal),
-                static_type_mut(&mut folded),
+                ret_type_mut(&mut folded),
             ) {
                 ret_type.set_decimal(decimal);
             }
@@ -502,36 +502,4 @@ fn charset_and_collation_of(expr: &Expression) -> (String, String) {
         || (String::new(), String::new()),
         |t| (t.charset_name().to_owned(), t.collation_name().to_owned()),
     )
-}
-
-fn repertoire_of(expr: &Expression) -> crate::expr_collation::Repertoire {
-    match expr {
-        Expression::Column(c) => c.collation.repertoire(),
-        Expression::Constant(c) => c.collation.repertoire(),
-        Expression::CorrelatedColumn(c) => c.column.collation.repertoire(),
-        Expression::ScalarFunction(c) => c.collation.repertoire(),
-        Expression::ScalarSubQuery(c) => c.constant.collation.repertoire(),
-    }
-}
-
-fn collation_info_of_mut(
-    expr: &mut Expression,
-) -> Option<&mut crate::expr_collation::CollationInfo> {
-    match expr {
-        Expression::Column(c) => Some(&mut c.collation),
-        Expression::Constant(c) => Some(&mut c.collation),
-        Expression::CorrelatedColumn(c) => Some(&mut c.column.collation),
-        Expression::ScalarFunction(c) => Some(&mut c.collation),
-        Expression::ScalarSubQuery(c) => Some(&mut c.constant.collation),
-    }
-}
-
-fn static_type_mut(expr: &mut Expression) -> Option<&mut tidb_datatype::FieldType> {
-    match expr {
-        Expression::Column(c) => c.ret_type.as_deref_mut(),
-        Expression::Constant(c) => c.ret_type.as_deref_mut(),
-        Expression::CorrelatedColumn(c) => c.column.ret_type.as_deref_mut(),
-        Expression::ScalarFunction(c) => c.ret_type.as_deref_mut(),
-        Expression::ScalarSubQuery(c) => c.constant.ret_type.as_deref_mut(),
-    }
 }

@@ -813,12 +813,7 @@ pub fn wrap_key_2_string(key: &[u8]) -> String {
     if key.is_empty() {
         return "''".to_owned();
     }
-    let mut text = String::with_capacity(2 + key.len() * 2);
-    text.push_str("0x");
-    for byte in key {
-        text.push_str(&format!("{byte:02x}"));
-    }
-    text
+    format!("0x{}", tidb_goruntime::go_hex::encode_to_string(key))
 }
 
 /// Go `insertDDLJobs2Table`: one `insert into mysql.tidb_ddl_job` for every

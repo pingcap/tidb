@@ -21,7 +21,6 @@ use std::sync::Arc;
 
 use tidb_gocontext::Context;
 use tidb_proto::metapb;
-use tikv_client::PdClient as _;
 
 use crate::errors::{self, Result};
 
@@ -178,25 +177,25 @@ pub fn from_client_error(err: tikv_client::Error) -> errors::Error {
 }
 
 /// [`PdClient`] over the node's TiKV store's PD client.
-pub struct TikvPdClient {
-    store: tidb_kv::driver::tikv_store::TikvStore,
+pub struct TikvPdClient<S: tikv_client::PdClient = tikv_client::PdRpcClient> {
+    store: tidb_kv::driver::tikv_store::TikvStore<S>,
 }
 
-impl TikvPdClient {
+impl<S: tikv_client::PdClient> TikvPdClient<S> {
     /// The PD client of `store`.
     #[must_use]
-    pub fn new(store: tidb_kv::driver::tikv_store::TikvStore) -> Self {
+    pub fn new(store: tidb_kv::driver::tikv_store::TikvStore<S>) -> Self {
         Self { store }
     }
 
     /// The store the client was built from.
     #[must_use]
-    pub fn store(&self) -> &tidb_kv::driver::tikv_store::TikvStore {
+    pub fn store(&self) -> &tidb_kv::driver::tikv_store::TikvStore<S> {
         &self.store
     }
 }
 
-impl PdClient for TikvPdClient {
+impl<S: tikv_client::PdClient> PdClient for TikvPdClient<S> {
     fn get_cluster_id(&self, _: &Context) -> u64 {
         self.store.cluster_id()
     }

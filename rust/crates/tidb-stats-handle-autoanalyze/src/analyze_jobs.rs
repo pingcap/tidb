@@ -17,8 +17,7 @@
 //! `DeleteAnalyzeJobs` and the corrupted-job cleanups, plus the
 //! `dataForAnalyzeStatusHelper` read.
 
-
-
+use tidb_logutil::zap_error;
 
 /// Pinned Go `BatchUpdateAnalyzeJobSQL`'s failure reason.
 pub const CORRUPTED_ANALYZE_JOB_FAILURE: &str =
@@ -87,10 +86,6 @@ where
         let pool = self.pool.as_ref().ok_or_else(|| "the node's domain is closed".to_owned())?;
         tidb_stats_handle_util::call_with_sctx(pool.as_ref(), f, &[]).map_err(|error| error.to_string())
     }
-}
-
-fn zap_error(error: impl std::fmt::Display) -> tidb_log::Field {
-    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))
 }
 
 /// Go `failpoint.Inject("DebugAnalyzeJobOperations", ...)`: logs the job

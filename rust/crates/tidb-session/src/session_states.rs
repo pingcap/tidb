@@ -452,10 +452,11 @@ fn binding_time_to_json(text: &str) -> Value {
 pub fn parse_session_states(text: &str) -> Result<SessionStates, DriverError> {
     // Go decodes with a `json.Decoder`, which reports a text that ends early
     // as `io.ErrUnexpectedEOF`.
-    tidb_model::go_json_scanner::check_valid(text.as_bytes()).map_err(|error| {
-        invalid_state(if error == tidb_model::go_json_scanner::UNEXPECTED_END { "unexpected EOF" } else { error.as_str() })
+    tidb_goruntime::go_json_scanner::check_valid(text.as_bytes()).map_err(|error| match error {
+        tidb_goruntime::go_json_scanner::SyntaxError::UnexpectedEnd => invalid_state("unexpected EOF"),
+        error => invalid_state(error),
     })?;
-    if let Some(kind) = tidb_model::go_json_scanner::non_object_kind(text) {
+    if let Some(kind) = tidb_goruntime::go_json_scanner::non_object_kind(text) {
         return Err(invalid_state(format_args!(
             "json: cannot unmarshal {kind} into Go value of type sessionstates.SessionStates"
         )));

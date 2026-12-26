@@ -207,6 +207,7 @@ members = [
     "crates/tidb-store",
     "crates/tidb-store-helper",
     "crates/tidb-pdhelper",
+    "crates/tidb-ttlcache",
     "crates/tidb-lock",
     "crates/tidb-sessmgr",
     "crates/tidb-txninfo",

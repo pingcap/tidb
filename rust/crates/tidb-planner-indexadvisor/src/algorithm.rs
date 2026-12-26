@@ -545,30 +545,7 @@ fn temp_index_name(columns: &[Column]) -> String {
     if name.len() <= 64 {
         return name;
     }
-    format!("idx_{}", random_uuid())
-}
-
-/// A version-4 UUID's text, from the process's random hasher state.
-fn random_uuid() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let mut bytes = [0_u8; 16];
-    for half in 0..2 {
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u8(half);
-        bytes[half as usize * 8..half as usize * 8 + 8]
-            .copy_from_slice(&hasher.finish().to_be_bytes());
-    }
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
+    format!("idx_{}", uuid::Uuid::new_v4())
 }
 
 /// Go `chooseBestIndexSet`. `None` when there is no set to choose from.

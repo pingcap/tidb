@@ -7,20 +7,16 @@ license.workspace = true
 repository.workspace = true
 description = "TiDB pkg/executor/internal/pdhelper: the approximate table-count cache ANALYZE reads from PD (Rust)."
 
-[lib]
-# No unit tests: no test harness to compile, link and run.
-test = false
-
 [lints]
 workspace = true
 
 [dependencies]
+tidb-store-helper = { path = "../tidb-store-helper" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-goruntime = { path = "../tidb-goruntime" }
-tidb-tablecodec = { path = "../tidb-tablecodec" }
+tidb-ttlcache = { path = "../tidb-ttlcache" }
 tokio = { workspace = true }
 tikv-client = { workspace = true }
-tidb-codec = { path = "../tidb-codec" }
 tidb-kv = { path = "../tidb-kv" }
 
 [dev-dependencies]

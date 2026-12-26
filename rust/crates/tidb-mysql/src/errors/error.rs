@@ -195,25 +195,10 @@ impl From<bool> for FormatArg {
 }
 
 macro_rules! float_format_arg {
-    ($($type:ty => $go_name:literal),+ $(,)?) => {$(
+    ($($type:ty => ($go_name:literal, $bits:literal)),+ $(,)?) => {$(
         impl From<$type> for FormatArg {
             fn from(value: $type) -> Self {
-                let display = if value.is_nan() {
-                    "NaN".to_owned()
-                } else if value == <$type>::INFINITY {
-                    "+Inf".to_owned()
-                } else if value == <$type>::NEG_INFINITY {
-                    "-Inf".to_owned()
-                } else if value != 0.0 && (value.abs() >= 1e6 || value.abs() < 1e-4) {
-                    let scientific = format!("{value:e}");
-                    let (mantissa, exponent) = scientific
-                        .split_once('e')
-                        .expect("Rust scientific formatting contains e");
-                    let exponent = exponent.parse::<i32>().expect("numeric exponent");
-                    format!("{mantissa}e{exponent:+03}")
-                } else {
-                    value.to_string()
-                };
+                let display = tidb_go_strconv::format_float(f64::from(value), b'g', -1, $bits);
                 Self {
                     kind: FormatKind::Float,
                     ..Self::new(display.clone(), display, $go_name)
@@ -222,7 +207,7 @@ macro_rules! float_format_arg {
         }
     )+};
 }
-float_format_arg! { f32 => "float32", f64 => "float64" }
+float_format_arg! { f32 => ("float32", 32), f64 => ("float64", 64) }
 
 impl From<char> for FormatArg {
     fn from(value: char) -> Self {

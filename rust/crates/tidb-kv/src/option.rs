@@ -438,6 +438,9 @@ pub struct StatementKvContext {
     /// Go `txn.SetOption(kv.RequestSourceType, ...)` for the statement that
     /// runs (`session.setRequestSource`, the DDL worker's `prepareTxn`).
     pub request_source_type: Option<std::borrow::Cow<'static, str>>,
+    /// Go `txn.SetOption(kv.Priority, ...)` by the statement that runs
+    /// (`LOAD DATA LOW_PRIORITY`); the transaction keeps it afterwards.
+    pub txn_priority: Option<crate::Priority>,
     /// Go `txn.SetOption(kv.ResourceGroupName, ...)` for the statement that
     /// runs (the DDL worker's `prepareTxn`).
     pub resource_group_name: Option<String>,

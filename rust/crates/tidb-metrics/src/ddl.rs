@@ -117,6 +117,11 @@ pub static DDL_WORKER_OPERATION_DURATION: LazyLock<HistogramVec> = LazyLock::new
     ))
 });
 
+/// Go `DDLWorkerHistogram.WithLabelValues(operation, action, result).Observe(time.Since(start).Seconds())`.
+pub fn observe_ddl_worker_operation(operation: &str, action: &str, result: &str, start: std::time::Instant) {
+    DDL_WORKER_OPERATION_DURATION.with_label_values(&[operation, action, result]).observe(start.elapsed().as_secs_f64());
+}
+
 /// Go `DeploySyncerHistogram` (`pkg/metrics/ddl.go`): 1ms ~ 524s buckets.
 pub static DDL_DEPLOY_SYNCER_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     crate::register(HistogramVec::new(

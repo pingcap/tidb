@@ -332,9 +332,11 @@ fn cell_bytes(
     // `table_is_empty` is Go's `ColumnInfo.Table == ""`, which decides
     // whether a DOUBLE/FLOAT's FIXED decimal precision is honoured.
     let column = tidb_format_textrow::TextColumn::from_field_type(field_type, table_is_empty);
-    match tidb_format_textrow::format_datum_text(column, value) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => b"NULL".to_vec(),
+    let mut text = Vec::new();
+    match tidb_format_textrow::append_datum_text_owned(&mut text, column, value.clone()) {
+        Ok(tidb_format_textrow::OwnedDatumText::Bytes(bytes)) => bytes,
+        Ok(tidb_format_textrow::OwnedDatumText::Plain) => text,
+        Ok(tidb_format_textrow::OwnedDatumText::Null) => b"NULL".to_vec(),
         // A value the protocol cannot render is not something to paper over
         // with a different spelling: fall back to what the datum says, which
         // is what this did for every cell before.

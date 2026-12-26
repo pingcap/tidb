@@ -879,18 +879,5 @@ pub trait LoadDataExec: crate::show::exec::ShowExec {
 
     /// Everything Go checks before `LoadDataExec.Open`: the table, the
     /// privileges, then the executor builder and `NewLoadDataWorker`.
-    fn prepare_load_data(&mut self, load: &LoadDataStmt) -> Result<PreparedLoadData, DriverError> {
-        let current_db = self.session_vars().current_db.clone();
-        let env = self.load_data_env();
-        let privileges = match load.table.as_slice() {
-            [schema, table] => self.load_data_privileges(schema, table, load.on_duplicate),
-            [table] if !current_db.is_empty() => {
-                self.load_data_privileges(&current_db, table, load.on_duplicate)
-            }
-            _ => Ok(()),
-        };
-        self.with_catalog_mut(|catalog| {
-            build_load_data(load, catalog, &current_db, &env, |_, _| privileges)
-        })
-    }
+    fn prepare_load_data(&mut self, load: &LoadDataStmt) -> Result<PreparedLoadData, DriverError>;
 }

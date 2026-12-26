@@ -807,3 +807,21 @@ pub struct SessionContext {
     pub close: ConnectionClose,
 }
 
+impl SessionContext {
+    /// A session TiDB opens for itself: no client, no user.
+    #[must_use]
+    pub fn internal(connection_id: u64) -> Self {
+        Self {
+            connection_id,
+            peer_addr: crate::domain::peer_address::PeerAddress::Tcp(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
+            identity: AuthenticatedIdentity::internal(),
+            client_capability: 0,
+            tls_state: None,
+            compression_algorithm: tidb_mysql::consts::CompressionNone,
+            compression_level: 0,
+            cancellation: ConnectionCancellation::default(),
+            close: ConnectionClose::default(),
+        }
+    }
+}
+

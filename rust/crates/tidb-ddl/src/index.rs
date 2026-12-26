@@ -1,5 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ddl/index.go`'s distributed add-index task controls.
+use tidb_logutil::zap_error;
 use tidb_model::GoShared;
 
 /// Go `MockDMLExecution`: the hook the `mockDMLExecution` failpoint calls
@@ -280,7 +281,7 @@ fn estimate_row_size_from_region<S: tikv_client::PdClient>(
     let (start, end) = store.store().keyspace().encode_region_range(&sk, &ek);
     // We use the second region to prevent the influence of the front and back tables.
     let region_limit = 3;
-    let region_infos = tidb_store_driver_txn::cluster_http::block_on_pd_http(
+    let region_infos = tidb_kv::driver::tikv_store::block_on_pd(
         pd_cli.get_regions_by_key_range(&tikv_client::pd_http::KeyRange::new(start, end), region_limit),
     )?;
     if region_infos.regions.len() != region_limit as usize {
@@ -294,11 +295,6 @@ fn estimate_row_size_from_region<S: tikv_client::PdClient>(
         return Err("zero approximate size".to_owned());
     }
     Ok(((size_in_mib as u64) * (1 << 20)) as i64 / sample.approximate_keys)
-}
-
-/// zap `zap.Error(err)`.
-fn zap_error(error: &dyn std::fmt::Display) -> Field {
-    Field::new("error", Value::Str(error.to_string()))
 }
 
 /// Go `adjustConcurrency`.

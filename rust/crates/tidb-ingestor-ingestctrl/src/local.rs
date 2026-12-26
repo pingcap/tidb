@@ -918,22 +918,39 @@ impl Ingestor {
         )
     }
 
-    /// Go `DupeController.CollectRemoteDuplicateRows` for an index key range.
+    /// Go `DupeController.CollectRemoteDuplicateRows` with `ErrorOnDup`:
+    /// looks for conflicting versions of the index's keys (of every key when
+    /// `index_id` is 0) that were committed since `min_commit_ts`.
+    ///
+    /// # Errors
+    /// [`Error::Duplicate`] for a conflict, or a failed check.
     pub fn collect_remote_duplicate_rows(
         &self,
         ctx: &Context,
-        start: &[u8],
-        end: &[u8],
+        table: &tidb_model::TableInfo,
+        index_id: i64,
         min_commit_ts: u64,
     ) -> Result<()> {
-        crate::duplicate::collect_remote_duplicate_rows(
-            ctx,
-            self.importer.as_ref(),
-            &self.cfg,
-            start,
-            end,
-            min_commit_ts,
-        )
+        let task = tidb_lightning_log::begin_logutil_task(
+            tidb_logutil::bg_logger().with_fields(&[Field::string("table", table.name.lowercase())]),
+            "[detect-dupe] collect remote duplicate keys",
+        );
+        let detector = crate::duplicate::DupeDetector { table, index_id, codec: self.get_tikv_codec() };
+        let result = detector.build_dup_tasks().and_then(|tasks| {
+            crate::duplicate::collect_duplicate_rows_from_tikv(
+                ctx,
+                self.importer.as_ref(),
+                &self.cfg,
+                tasks,
+                min_commit_ts,
+            )
+        });
+        task.end(
+            tidb_log::Level::Error,
+            result.as_ref().err().map(|error| error as &(dyn std::error::Error + 'static)),
+            &[],
+        );
+        result
     }
 }
 /// Go's local `Engine` as `engineapi.Engine`, with the region split size and
@@ -1207,19 +1224,19 @@ fn is_version_since_8(version: &str) -> bool {
 
 /// Go `checkDiskAvail`; unknown heartbeat sizes are best-effort skips.
 pub fn check_disk_avail(store: &tikv_client::pd_http::StoreInfo) -> Result<()> {
-    let parse = |name: &'static str, text: &str| {
+    let parse = |message: &str, name: &'static str, text: &str| {
         tidb_config_configtypes::ram_in_bytes(text)
             .inspect_err(|error| {
-                tidb_log::warn(&format!("failed to parse {name}"), &[Field::string(name, text), tidb_logutil::zap_error(error)]);
+                tidb_log::warn(message, &[Field::string(name, text), tidb_logutil::zap_error(error)]);
             })
             .ok()
     };
     // PD will return a zero value StoreInfo if heartbeat is not received after
     // startup, skip temporarily.
-    let Some(capacity) = parse("capacity", &store.status.capacity).filter(|n| *n > 0) else {
+    let Some(capacity) = parse("failed to parse capacity", "capacity", &store.status.capacity).filter(|n| *n > 0) else {
         return Ok(());
     };
-    let Some(available) = parse("available", &store.status.available) else {
+    let Some(available) = parse("failed to parse available", "available", &store.status.available) else {
         return Ok(());
     };
     if available.saturating_mul(100) / capacity < 10 {
@@ -1269,7 +1286,7 @@ pub fn check_ti_flash_version(
         .filter(|(db, table, has_data)| {
             *has_data && replicas.contains(&(db.clone(), table.clone()))
         })
-        .map(|(db, table, _)| format!("`{}`.`{}`", db.replace('`', "``"), table.replace('`', "``")))
+        .map(|(db, table, _)| tidb_lightning_common::unique_table(db, table))
         .collect();
     if !conflicts.is_empty() {
         return Err(Error::Other(format!(
@@ -1387,16 +1404,34 @@ pub fn check_multi_ingest_support(
                         .downcast_ref::<tonic::Status>()
                         .is_some_and(|status| status.code() == tonic::Code::Unimplemented)
                     {
+                        tidb_log::info(
+                            "multi ingest not support",
+                            &[Field::string("unsupported store", format!("{store:?}"))],
+                        );
                         return Ok(false);
                     }
+                    tidb_log::warn(
+                        "check multi ingest support failed",
+                        &[
+                            tidb_logutil::zap_error(&error),
+                            Field::string("store", &store.address),
+                            Field::new("retry", tidb_log::Value::I64(attempt)),
+                        ],
+                    );
                     last_error = Some(error);
                 }
             }
         }
         if let Some(error) = last_error {
-            return if has_tiflash { Err(error) } else { Ok(false) };
+            // Without a TiFlash store the import can do without multi-ingest.
+            if has_tiflash {
+                return Err(error);
+            }
+            tidb_log::warn("check multi failed all retry, fallback to false", &[tidb_logutil::zap_error(error)]);
+            return Ok(false);
         }
     }
+    tidb_log::info("multi ingest support", &[]);
     Ok(true)
 }
 
@@ -1682,6 +1717,8 @@ mod external_tests {
             consume: &mut (dyn FnMut(sst::DuplicateDetectResponse) -> Result<()> + Send),
         ) -> Result<()> {
             let region = request.context.unwrap().region_id;
+            let _running = Running::start(self);
+            tidb_goruntime::proc::sleep(self.write_time);
             self.detects.lock().unwrap().push((region, request.start_key, request.end_key));
             let answer = {
                 let mut answers = self.detect_answers.lock().unwrap();
@@ -1697,12 +1734,12 @@ mod external_tests {
         }
     }
 
-    impl crate::localhelper::SplitClient for TwoRegions {
-        fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> Result<Vec<u64>> {
+    impl tidb_br::restore::split::SplitAndScatter for TwoRegions {
+        fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> tidb_br::errors::Result<Vec<crate::region_job::RegionInfo>> {
             Ok(Vec::new())
         }
-        fn wait_regions_scattered(&self, _: &Context, _: &[u64]) -> Result<usize> {
-            Ok(0)
+        fn wait_regions_scattered(&self, _: &Context, _: &[crate::region_job::RegionInfo]) -> (usize, tidb_br::errors::Result<()>) {
+            (0, Ok(()))
         }
     }
 
@@ -1838,6 +1875,38 @@ mod external_tests {
         tidb_ingestor_engineapi::Engine::close(&mut engine).unwrap();
     }
 
+    fn dup_task(start: usize, end: usize) -> crate::duplicate::DupTask {
+        crate::duplicate::DupTask { start_key: key(start), end_key: key(end), table_id: 1, index_info: None }
+    }
+
+    /// Go `collectDuplicateRowsFromTiKV`: tasks run side by side, but all
+    /// their regions share one pool; the first error ends the other tasks.
+    #[test]
+    fn duplicate_detection_tasks_share_a_region_pool() {
+        let detect = |concurrency, answers| {
+            let cli = TwoRegions {
+                write_time: std::time::Duration::from_millis(50),
+                detect_answers: StdMutex::new(answers),
+                ..Default::default()
+            };
+            let cfg = config(std::path::Path::new("unused"), concurrency);
+            // Six tasks over both regions.
+            let tasks = (0..6).map(|i| dup_task(i, 100 - i)).collect();
+            let result =
+                crate::duplicate::collect_duplicate_rows_from_tikv(&Context::background(), &cli, &cfg, tasks, 0);
+            (result, cli.most_running.into_inner(), cli.detects.into_inner().unwrap().len())
+        };
+        let (result, most_running, detects) = detect(4, vec![]);
+        result.unwrap();
+        assert_eq!((most_running, detects), (4, 12));
+
+        let pair = |value: &[u8]| sst::KvPair { key: key(10), value: value.to_vec(), ..Default::default() };
+        let conflict = sst::DuplicateDetectResponse { pairs: vec![pair(b"a"), pair(b"b")], ..Default::default() };
+        let (result, _, detects) = detect(1, vec![(1, conflict)]);
+        assert!(matches!(result, Err(Error::Duplicate { .. })));
+        assert!(detects <= 2, "{detects}");
+    }
+
     /// Go `processRemoteDupTask`: only the regions that failed are asked
     /// again, a region error does not use up an attempt, a store that keeps
     /// failing ends the task at the fifth attempt without progress, and a
@@ -1848,7 +1917,7 @@ mod external_tests {
             let cli = TwoRegions { detect_answers: StdMutex::new(answers), ..Default::default() };
             let cfg = config(std::path::Path::new("unused"), 2);
             let ctx = Context::background();
-            let result = crate::duplicate::collect_remote_duplicate_rows(&ctx, &cli, &cfg, &key(0), &key(100), 0);
+            let result = crate::duplicate::collect_duplicate_rows_from_tikv(&ctx, &cli, &cfg, vec![dup_task(0, 100)], 0);
             let mut detects = cli.detects.into_inner().unwrap();
             detects[..2].sort();
             (result, detects)

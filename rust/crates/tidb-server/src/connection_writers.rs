@@ -39,23 +39,9 @@ use tidb_variable::wire_status::WireStatus;
 
 /// Writes an OK packet with the Go-compatible length-encoded info string.
 fn push_lenenc_u64_buf(buf: &mut [u8], pos: &mut usize, value: u64) {
-    if value < 251 {
-        buf[*pos] = value as u8;
-        *pos += 1;
-    } else if value < (1 << 16) {
-        buf[*pos] = 0xfc;
-        buf[*pos + 1..*pos + 3].copy_from_slice(&(value as u16).to_le_bytes());
-        *pos += 3;
-    } else if value < (1 << 24) {
-        buf[*pos] = 0xfd;
-        let b = value.to_le_bytes();
-        buf[*pos + 1..*pos + 4].copy_from_slice(&b[..3]);
-        *pos += 4;
-    } else {
-        buf[*pos] = 0xfe;
-        buf[*pos + 1..*pos + 9].copy_from_slice(&value.to_le_bytes());
-        *pos += 9;
-    }
+    let (bytes, len) = tidb_server_internal_dump::length_encoded_int(value);
+    buf[*pos..*pos + len].copy_from_slice(&bytes[..len]);
+    *pos += len;
 }
 
 pub(crate) fn write_affected_rows_ok_with_info<O: ConnectionPacketOutput + ?Sized>(
@@ -419,6 +405,7 @@ impl ConnectionPacketOutput for ClientStream {
         let mut writer = PacketWriter::with_sequence(self, sequence);
         writer.write_packet(payload)?;
         writer.flush()?;
+        crate::packet_io::count_written(payload.len() + 4);
         Ok(writer.sequence())
     }
 }
@@ -451,6 +438,7 @@ impl<W: Write + ClientErrorRecorder> ConnectionPacketOutput for PacketIoWriter<W
     fn write_packet(&mut self, sequence: u8, payload: &[u8]) -> Result<u8, MysqlConnectionError> {
         self.set_sequence(sequence);
         self.write_packet(payload)?;
+        crate::packet_io::count_written(payload.len() + 4);
         let next_sequence = self.sequence();
         self.flush()?;
         Ok(next_sequence)
@@ -504,6 +492,7 @@ impl<'a, W: Write> TcpResultSetSink<'a, W> {
             return Ok(());
         }
         let result = self.output.flush();
+        crate::packet_io::count_written(self.pending_bytes);
         self.pending_bytes = 0;
         result.map_err(|error| SinkWriteError {
             message: error.to_string(),

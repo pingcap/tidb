@@ -355,9 +355,7 @@ impl SchemaVersionManager {
                 Ok(())
             },
         );
-        tidb_metrics::ddl::DDL_WORKER_OPERATION_DURATION
-            .with_label_values(&["incr_schema_ver", "*", "*"])
-            .observe(start.elapsed().as_secs_f64());
+        tidb_metrics::ddl::observe_ddl_worker_operation("incr_schema_ver", "*", "*", start);
         result.map(|()| schema_version)
     }
 
@@ -374,9 +372,7 @@ impl SchemaVersionManager {
         while held.is_some() {
             held = self.unlocked.wait(held).unwrap_or_else(PoisonError::into_inner);
         }
-        tidb_metrics::ddl::DDL_WORKER_OPERATION_DURATION
-            .with_label_values(&["lock_schema_ver", "*", "*"])
-            .observe(start.elapsed().as_secs_f64());
+        tidb_metrics::ddl::observe_ddl_worker_operation("lock_schema_ver", "*", "*", start);
         *held = Some(Instant::now());
         self.lock_owner.store(job_id, Ordering::SeqCst);
     }
@@ -390,9 +386,7 @@ impl SchemaVersionManager {
         self.lock_owner.store(0, Ordering::SeqCst);
         let mut held = self.schema_version_mu.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(lock_start) = held.take() {
-            tidb_metrics::ddl::DDL_WORKER_OPERATION_DURATION
-                .with_label_values(&["lock_ver_duration", "*", "*"])
-                .observe(lock_start.elapsed().as_secs_f64());
+            tidb_metrics::ddl::observe_ddl_worker_operation("lock_ver_duration", "*", "*", lock_start);
         }
         drop(held);
         self.unlocked.notify_one();

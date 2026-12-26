@@ -67,18 +67,9 @@ fn service_error(message: &str) -> Option<String> {
     Some(format!("api error {code}: {}", field("message").unwrap_or_default()))
 }
 
-/// Runs `future` on the storage runtime, stopping when `ctx` is done.
+/// [`run_client`] for a request `opendal` sends.
 pub(crate) fn run<T>(ctx: &Context, future: impl std::future::Future<Output = opendal::Result<T>>) -> Result<T> {
-    check_ctx(ctx)?;
-    RUNTIME.go_block_on(async {
-        tokio::pin!(future);
-        loop {
-            tokio::select! {
-                result = &mut future => return result.map_err(|e| native_error(&e)),
-                () = tokio::time::sleep(Duration::from_millis(20)) => check_ctx(ctx)?,
-            }
-        }
-    })
+    run_client(ctx, async { future.await.map_err(|e| native_error(&e)) })
 }
 
 /// Go `azblobChunkSize`: an Azure writer's block size when the writer option
@@ -802,19 +793,10 @@ pub(crate) fn is_gcs_s3_compatible(s3: &S3) -> bool {
     host == GCS_ENDPOINT || host.strip_suffix(GCS_ENDPOINT).is_some_and(|rest| rest.ends_with('.'))
 }
 
-/// Runs one of the hand-made clients' requests on the storage runtime,
-/// stopping when `ctx` is done.
+/// Runs a client's request on the storage runtime, stopping when `ctx` is
+/// done.
 pub(crate) fn run_client<T>(ctx: &Context, future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    check_ctx(ctx)?;
-    RUNTIME.go_block_on(async {
-        tokio::pin!(future);
-        loop {
-            tokio::select! {
-                result = &mut future => return result,
-                () = tokio::time::sleep(Duration::from_millis(20)) => check_ctx(ctx)?,
-            }
-        }
-    })
+    RUNTIME.go_block_on(ctx.under(future))?
 }
 
 /// Go `NewGCSStorage`.
@@ -1045,17 +1027,23 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
     Ok(storage)
 }
 
-/// Go `s3like.CheckPermissions` over `s3Client` (and KS3's
-/// `permissionCheckFnKS3`), as `NewS3Storage` / `NewKS3Storage` run it: each
+/// The error code of a service's XML refusal, empty when it names none.
+pub(crate) fn service_error_code(body: &[u8]) -> String {
+    #[derive(serde::Deserialize)]
+    struct ServiceError {
+        #[serde(rename = "Code")]
+        code: String,
+    }
+    quick_xml::de::from_reader::<_, ServiceError>(body).map(|e| e.code).unwrap_or_default()
+}
+
+/// Go `s3like.CheckPermissions` over `s3Client` and OSS's client (and KS3's
+/// `permissionCheckFnKS3`), as the storages' constructors run it: each
 /// permission one request whose status decides, in the caller's order. Go's
 /// GCS and Azure storages check nothing.
-fn check_permissions(ctx: &Context, storage: &CloudStorage, perms: &[storeapi::Permission]) -> Result<()> {
-    let CloudClient::S3(client) = &storage.client else {
-        return Ok(());
-    };
+pub(crate) fn check_permissions(ctx: &Context, storage: &CloudStorage, perms: &[storeapi::Permission]) -> Result<()> {
     for perm in perms {
-        let result = client.check_permission(ctx, *perm, &storage.bucket_prefix, &storage.op);
-        result.map_err(|e| {
+        check_permission(ctx, storage, *perm).map_err(|e| {
             let message = if storage.flavor == Flavor::Ks3 {
                 format!("check permission {} failed due to {e}", perm.as_str())
             } else {
@@ -1065,4 +1053,35 @@ fn check_permissions(ctx: &Context, storage: &CloudStorage, perms: &[storeapi::P
         })?;
     }
     Ok(())
+}
+
+/// Go `CheckBucketExistence`, `CheckListObjects` (one key under the prefix),
+/// `CheckGetObject` (a random key, `NoSuchKey` meaning the permission is
+/// there) and `CheckPutAndDeleteObject`.
+fn check_permission(ctx: &Context, storage: &CloudStorage, perm: storeapi::Permission) -> Result<()> {
+    use storeapi::Permission as P;
+    let key = storage.bucket_prefix.object_key(&format!("perm-check/{}", uuid::Uuid::new_v4()));
+    if matches!(perm, P::PutObject | P::PutAndDeleteObject) {
+        let key = protect_key(key);
+        let put = run(ctx, storage.op.write(&key, b"check".to_vec())).map(|_| ());
+        // Go deletes the probe even when the put failed.
+        let delete = run(ctx, storage.op.delete(&key));
+        return put.and(delete);
+    }
+    let prefix = storage.bucket_prefix.prefix_str();
+    let (status, body) = match &storage.client {
+        CloudClient::S3(client) => run_client(ctx, client.permission_request(perm, prefix, &key))?,
+        CloudClient::Oss(client) => {
+            run_client(ctx, crate::ossstore::permission_request(client, &storage.bucket, perm, prefix, &key))?
+        }
+        CloudClient::Gcs(_) | CloudClient::Azure(_) => return Ok(()),
+    };
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    let code = service_error_code(&body);
+    if perm == P::GetObject && code == crate::s3client::NO_SUCH_KEY {
+        return Ok(());
+    }
+    Err(Error::other(if code.is_empty() { format!("HTTP {status}") } else { format!("{code}: HTTP {status}") }))
 }

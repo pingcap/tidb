@@ -2902,3 +2902,31 @@ fn an_mpp_tasks_expression_error() {
         );
     }
 }
+
+/// Go `StmtCtx.IsTiKV` and `IsTiFlash`, which the executor builder marks:
+/// the statement summary's STORAGE_KV and STORAGE_MPP, and the queries
+/// `TiFlashQueryTotalCounter` counts.
+#[test]
+fn a_statement_reports_the_storage_it_reads() {
+    let (stack, mut session) = tiflash_session(2, 2190);
+    rows(&mut session, "create table storage_of (a int primary key, b int)");
+    rows(&mut session, "alter table storage_of set tiflash replica 1");
+    replica_available(&stack, &mut session, "storage_of");
+    rows(&mut session, "insert into storage_of values (1, 1), (2, 2)");
+    let counted = || tidb_metrics::server::TIFLASH_QUERY_TOTAL.with_label_values(&["", "ok"]).get();
+    for (engine, sql, digest, expected) in [
+        ("tikv", "select sum(b) from storage_of", "select sum ( `b` ) from `storage_of`", ["1", "0"]),
+        ("tikv", "select b from storage_of where a = 1", "select `b` from `storage_of` where `a` = ?", ["1", "0"]),
+        ("tiflash", "select max(b) from storage_of", "select max ( `b` ) from `storage_of`", ["0", "1"]),
+        ("tikv", "select 7 + 7", "select ? + ?", ["0", "0"]),
+    ] {
+        rows(&mut session, &format!("set @@tidb_isolation_read_engines = '{engine}, tidb'"));
+        let before = counted();
+        rows(&mut session, sql);
+        assert_eq!(counted() - before, u64::from(engine == "tiflash"), "{sql}");
+        let summary = format!(
+            "select storage_kv, storage_mpp from information_schema.statements_summary where digest_text = '{digest}'"
+        );
+        assert_eq!(displayed(rows(&mut session, &summary)), [expected], "{sql}");
+    }
+}

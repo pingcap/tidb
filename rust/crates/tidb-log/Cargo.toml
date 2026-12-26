@@ -8,6 +8,7 @@ description = "Transcreation of the pinned pingcap/log module (unified log forma
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-hack = { path = "../tidb-hack" }
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 chrono = { workspace = true }
 flate2 = { workspace = true }

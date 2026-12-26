@@ -30,23 +30,31 @@ pub const NULL_MARKER: u8 = 0xfb;
 /// integer.
 #[inline]
 pub fn append_length_encoded_int(buffer: &mut Vec<u8>, value: u64) {
-    match value {
-        0..=250 => buffer.push(value as u8),
-        251..=0xffff => {
-            buffer.push(0xfc);
-            buffer.extend_from_slice(&(value as u16).to_le_bytes());
-        }
-        0x1_0000..=0xff_ffff => {
-            buffer.push(0xfd);
-            buffer.push(value as u8);
-            buffer.push((value >> 8) as u8);
-            buffer.push((value >> 16) as u8);
-        }
-        _ => {
-            buffer.push(0xfe);
-            buffer.extend_from_slice(&value.to_le_bytes());
-        }
+    if value <= 250 {
+        buffer.push(value as u8);
+        return;
     }
+    let (bytes, len) = length_encoded_int(value);
+    buffer.extend_from_slice(&bytes[..len]);
+}
+
+/// Go `dump.LengthEncodedInt` on the stack: the bytes and how many are used.
+#[inline]
+#[must_use]
+pub fn length_encoded_int(value: u64) -> ([u8; 9], usize) {
+    let mut bytes = [0; 9];
+    let (marker, len) = match value {
+        0..=250 => {
+            bytes[0] = value as u8;
+            return (bytes, 1);
+        }
+        251..=0xffff => (0xfc, 3),
+        0x1_0000..=0xff_ffff => (0xfd, 4),
+        _ => (0xfe, 9),
+    };
+    bytes[0] = marker;
+    bytes[1..len].copy_from_slice(&value.to_le_bytes()[..len - 1]);
+    (bytes, len)
 }
 
 /// Appends an optional byte string in MySQL's length-encoded form.

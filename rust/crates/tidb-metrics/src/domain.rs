@@ -25,13 +25,14 @@
 //! Copyright note: metric names, help strings, and label schemas are
 //! transcribed from the Apache-2.0-licensed pingcap/tidb source tree.
 
-use prometheus::{Counter, CounterVec, Gauge, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, Opts};
+use prometheus::{Counter, CounterVec, Gauge, Histogram, HistogramOpts, HistogramVec, Opts};
 use std::sync::LazyLock;
 use tikv_client::metrics::{ShardedHistogram, ShardedHistogramVec};
 
-/// Go `InfoCacheCounters` (`pkg/metrics`).
-pub static INFOCACHE_COUNTERS: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    crate::register(IntCounterVec::new(
+/// Go `InfoCacheCounters` (`pkg/metrics`), sharded per thread: every
+/// statement reads the latest schema.
+pub static INFOCACHE_COUNTERS: LazyLock<tikv_client::metrics::ShardedCounterVec> = LazyLock::new(|| {
+    crate::register(tikv_client::metrics::ShardedCounterVec::new(
         Opts::new(
             "tidb_domain_infocache_counters",
             "Counters of infoCache: get/hit.",
@@ -41,27 +42,27 @@ pub static INFOCACHE_COUNTERS: LazyLock<IntCounterVec> = LazyLock::new(|| {
 });
 
 /// Counts latest-schema cache lookup attempts.
-pub static INFOCACHE_GET_LATEST: LazyLock<IntCounter> =
+pub static INFOCACHE_GET_LATEST: LazyLock<tikv_client::metrics::ShardedCounter> =
     LazyLock::new(|| INFOCACHE_COUNTERS.with_label_values(&["get", "latest"]));
 
 /// Counts schema-version cache lookup attempts.
-pub static INFOCACHE_GET_VERSION: LazyLock<IntCounter> =
+pub static INFOCACHE_GET_VERSION: LazyLock<tikv_client::metrics::ShardedCounter> =
     LazyLock::new(|| INFOCACHE_COUNTERS.with_label_values(&["get", "version"]));
 
 /// Counts snapshot-timestamp cache lookup attempts.
-pub static INFOCACHE_GET_TS: LazyLock<IntCounter> =
+pub static INFOCACHE_GET_TS: LazyLock<tikv_client::metrics::ShardedCounter> =
     LazyLock::new(|| INFOCACHE_COUNTERS.with_label_values(&["get", "ts"]));
 
 /// Counts latest-schema cache lookup hits.
-pub static INFOCACHE_HIT_LATEST: LazyLock<IntCounter> =
+pub static INFOCACHE_HIT_LATEST: LazyLock<tikv_client::metrics::ShardedCounter> =
     LazyLock::new(|| INFOCACHE_COUNTERS.with_label_values(&["hit", "latest"]));
 
 /// Counts schema-version cache lookup hits.
-pub static INFOCACHE_HIT_VERSION: LazyLock<IntCounter> =
+pub static INFOCACHE_HIT_VERSION: LazyLock<tikv_client::metrics::ShardedCounter> =
     LazyLock::new(|| INFOCACHE_COUNTERS.with_label_values(&["hit", "version"]));
 
 /// Counts snapshot-timestamp cache lookup hits.
-pub static INFOCACHE_HIT_TS: LazyLock<IntCounter> =
+pub static INFOCACHE_HIT_TS: LazyLock<tikv_client::metrics::ShardedCounter> =
     LazyLock::new(|| INFOCACHE_COUNTERS.with_label_values(&["hit", "ts"]));
 
 /// Go `InfoSchemaV2CacheCounter` (`pkg/metrics`).

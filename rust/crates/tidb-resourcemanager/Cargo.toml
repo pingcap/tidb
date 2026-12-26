@@ -21,7 +21,6 @@ tidb-resourcemanager-scheduler = { path = "../tidb-resourcemanager-scheduler" }
 tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
 tidb-cpu = { path = "../tidb-cpu" }
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
-getrandom.workspace = true
 tracing = "0.1"
 
 [dev-dependencies]

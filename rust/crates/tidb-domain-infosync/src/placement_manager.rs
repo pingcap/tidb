@@ -56,7 +56,7 @@ impl PdPlacementManager {
 
 impl PlacementManager for PdPlacementManager {
     fn get_rule_bundle(&self, name: &str) -> Result<Bundle, String> {
-        let group_bundle = tidb_store_driver_txn::cluster_http::block_on_pd_http(
+        let group_bundle = tidb_kv::driver::tikv_store::block_on_pd(
             self.pd_http_client.get_placement_rule_bundle_by_group(name),
         )?;
         // Go's `(*placement.Bundle)(groupBundle)` cast, its ID the name.
@@ -77,7 +77,7 @@ impl PlacementManager for PdPlacementManager {
             .map(|bundle| serde_json::to_value(bundle).and_then(serde_json::from_value))
             .collect::<Result<Vec<pd_http::GroupBundle>, _>>()
             .map_err(|error| error.to_string())?;
-        tidb_store_driver_txn::cluster_http::block_on_pd_http(
+        tidb_kv::driver::tikv_store::block_on_pd(
             self.pd_http_client.set_placement_rule_bundles(&rule_bundles, true),
         )
     }

@@ -4,6 +4,7 @@
 //! `ShowExec` rows of `SHOW IMPORT JOBS` / `SHOW IMPORT GROUPS`
 //! (`fetchShowImportJobs`, `fetchShowImportGroups`, `FillOneImportJobInfo`).
 
+use tidb_br::utils::misc::enclose_name;
 use tidb_datatype::Datum;
 use tidb_dxf_importinto::runtime_info::RuntimeInfo;
 use tidb_executor_importer::job::{self as importer_job, JobInfo};
@@ -75,11 +76,6 @@ fn to_mysql_time(t: chrono::DateTime<chrono::FixedOffset>, zone: &tidb_datatype:
 
 fn time_or_null(t: Option<&tidb_datatype::Time>) -> Datum {
     t.filter(|t| !t.is_zero()).map_or(Datum::Null, |t| Datum::Time(*t))
-}
-
-/// Go `utils.EncloseName`.
-fn enclose_name(name: &str) -> String {
-    format!("`{}`", name.replace('`', "``"))
 }
 
 /// Go `FillOneImportJobInfo`.

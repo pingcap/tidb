@@ -4,18 +4,13 @@ use crate::{Error, Result, rate_limiter::IngestLimiter};
 use std::collections::HashMap;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
+use tidb_br::restore::split::SplitAndScatter;
 use tidb_gocontext::Context;
+use tidb_log::{Field, Value};
 use tidb_proto::{import_sstpb as sst, metapb};
 
 /// Go `coarseGrainedSplitKeysThreshold`.
 pub const COARSE_GRAINED_SPLIT_KEYS_THRESHOLD: usize = 64;
-/// Go `split.SplitClient` operations used by `Backend`.
-pub trait SplitClient: Send + Sync {
-    /// Go `SplitClient.SplitKeysAndScatter`.
-    fn split_keys_and_scatter(&self, ctx: &Context, keys: &[Vec<u8>]) -> Result<Vec<u64>>;
-    /// Go `SplitClient.WaitRegionsScattered`.
-    fn wait_regions_scattered(&self, ctx: &Context, regions: &[u64]) -> Result<usize>;
-}
 /// Go `getCoarseGrainedSplitKeys`.
 pub fn get_coarse_grained_split_keys(keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
     if keys.is_empty() {
@@ -31,7 +26,7 @@ pub fn get_coarse_grained_split_keys(keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
 /// Go `Backend.splitAndScatterRegionInBatches`.
 pub fn split_and_scatter_region_in_batches(
     ctx: &Context,
-    client: &dyn SplitClient,
+    client: &dyn SplitAndScatter,
     keys: &[Vec<u8>],
     mut batch_count: usize,
     max_per_sec: f64,
@@ -57,7 +52,7 @@ pub fn split_and_scatter_region_in_batches(
 /// Go `Backend.splitAndScatterRegionInBatchesWithLimiter`.
 fn split_and_scatter_region_in_batches_with_limiter(
     ctx: &Context,
-    client: &dyn SplitClient,
+    client: &dyn SplitAndScatter,
     keys: &[Vec<u8>],
     batch_count: usize,
     limiter: &IngestLimiter,
@@ -74,14 +69,32 @@ fn split_and_scatter_region_in_batches_with_limiter(
 /// scatter is best effort, as regions can be imported before scattering ends.
 pub fn split_and_scatter_region_by_ranges(
     ctx: &Context,
-    client: &dyn SplitClient,
+    client: &dyn SplitAndScatter,
     keys: &[Vec<u8>],
 ) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
     }
-    let regions = client.split_keys_and_scatter(ctx, keys)?;
-    let _ = client.wait_regions_scattered(ctx, &regions);
+    let begin = Instant::now();
+    let regions = client.split_keys_and_scatter(ctx, keys).map_err(Error::Source)?;
+    let start = Instant::now();
+    let (un_scattered, result) = client.wait_regions_scattered(ctx, &regions);
+    let count = |name, count: usize| Field::new(name, Value::I64(count as i64));
+    let take = Field::new("take", Value::Duration(start.elapsed().as_nanos() as i64));
+    if un_scattered == 0 {
+        tidb_log::info("waiting for scattering regions done", &[count("regions", regions.len()), take]);
+    } else {
+        let mut fields =
+            vec![count("unScatteredCount", un_scattered), count("allRegionCount", regions.len()), take];
+        fields.extend(result.err().map(tidb_logutil::zap_error));
+        tidb_log::info("waiting for scattering regions timeout", &fields);
+    }
+    if let Some(metrics) = tidb_lightning_metric::from_context(ctx) {
+        metrics
+            .sst_seconds_histogram
+            .with_label_values(&[tidb_lightning_metric::SST_PROCESS_SPLIT])
+            .observe(begin.elapsed().as_secs_f64());
+    }
     Ok(())
 }
 /// Go `beforeEnd`.
@@ -227,24 +240,30 @@ pub fn estimate_compaction_threshold2(total_raw_file_size: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tidb_br::restore::split::RegionInfo;
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Split {
         calls: AtomicUsize,
         fail: bool,
     }
-    impl SplitClient for Split {
+    impl tidb_br::restore::split::ScanRegions for Split {
+        fn scan_regions(&self, _: &Context, _: &[u8], _: &[u8], _: usize) -> tidb_br::errors::Result<Vec<RegionInfo>> {
+            unreachable!()
+        }
+    }
+    impl SplitAndScatter for Split {
         /// Go `SplitClient.SplitKeysAndScatter`.
-        fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> Result<Vec<u64>> {
+        fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> tidb_br::errors::Result<Vec<RegionInfo>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail {
-                Err(Error::Other("mock split error".into()))
+                Err(tidb_br::errors::errorf("mock split error"))
             } else {
-                Ok(vec![1])
+                Ok(vec![RegionInfo::default()])
             }
         }
         /// Go `SplitClient.WaitRegionsScattered`.
-        fn wait_regions_scattered(&self, _: &Context, _: &[u64]) -> Result<usize> {
-            Ok(0)
+        fn wait_regions_scattered(&self, _: &Context, _: &[RegionInfo]) -> (usize, tidb_br::errors::Result<()>) {
+            (0, Ok(()))
         }
     }
     /// Go `TestGetCoarseGrainedSplitKeys key fixture`.
@@ -266,7 +285,12 @@ mod tests {
             };
             let (ctx, _cancel) =
                 Context::with_timeout(&Context::background(), Duration::from_millis(100));
+            let metrics = std::sync::Arc::new(tidb_lightning_metric::Metrics::new(tidb_promutil::new_default_factory().as_ref()));
+            let ctx = tidb_lightning_metric::with_metric(&ctx, std::sync::Arc::clone(&metrics));
             let result = split_and_scatter_region_in_batches(&ctx, &client, &keys(n), 50, rate);
+            // Only a split that succeeded is timed.
+            let timed = metrics.sst_seconds_histogram.with_label_values(&[tidb_lightning_metric::SST_PROCESS_SPLIT]);
+            assert_eq!(timed.get_sample_count(), if fail { 0 } else { expected as u64 });
             assert_eq!(result.is_err(), fail || rate > 0.0);
             if fail {
                 assert!(result.unwrap_err().to_string().contains("mock split error"));

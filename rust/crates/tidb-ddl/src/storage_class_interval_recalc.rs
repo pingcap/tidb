@@ -108,15 +108,15 @@ pub(crate) fn eval_storage_class_interval_changes(
     }
     for (i, part) in partitions.iter().enumerate() {
         let def = evaluator.matching_def(part)?;
-        let new_tier = def.map_or(STORAGE_CLASS_TIER_DEFAULT, |def| def.tier());
+        let new_tier = def.map_or(STORAGE_CLASS_TIER_DEFAULT, |def| &*def.tier);
         let old_tier = normalized_storage_class_transition_target(&part.storage_class_tier);
         let new_tier = normalized_storage_class_transition_target(new_tier);
         if old_tier == STORAGE_CLASS_TIER_STANDARD && new_tier == STORAGE_CLASS_TIER_IA {
             let def = def.expect("only a definition moves a partition to IA");
             changes.to_ia.push(StorageClassIntervalMove {
                 partition: i,
-                tier: def.tier().to_owned(),
-                transitions: def.transitions().to_vec(),
+                tier: def.tier.clone(),
+                transitions: def.transitions.clone(),
             });
         }
     }

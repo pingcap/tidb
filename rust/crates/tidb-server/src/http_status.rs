@@ -1432,7 +1432,7 @@ fn route_response_with_context(
         )
     } else if route == "/metrics" {
         let mut body = prometheus::TextEncoder::new()
-            .encode_to_string(&prometheus::gather())
+            .encode_to_string(&tidb_metrics::metricsutil::gather())
             .expect("registered metrics encode as Prometheus text");
         // rust-prometheus omits registered vectors without children; Go exposes
         // their HELP/TYPE headers. Both client and server use their shared owners.

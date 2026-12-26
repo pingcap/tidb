@@ -24,6 +24,9 @@ use tidb_datatype::Datum;
 use tidb_model::{ActionType, Job, JobState};
 
 use tidb_ddl_build::plan_error::DdlPlanError;
+use tidb_ddl_logutil::ddl_logger;
+use tidb_log::{Field, Value};
+use tidb_logutil::zap_error;
 
 /// Go `batchInsertDeleteRangeSize` (`defaultBatchInsertDeleteRangeSize`,
 /// aa35ae3bb3d): drop schema records its tables in batches of this many.
@@ -499,20 +502,26 @@ pub trait DelRangeExecWrapper {
 /// worker's pool, each in its own transaction, stamped with the store's
 /// current timestamp.
 pub struct SessionDelRangeExecWrapper<'a> {
-    sctx: &'a dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    sess_pool: &'a dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    sctx: tidb_ddl_session::DdlSession,
     ts: u64,
     params_list: Vec<(i64, i64, String, String, u64)>,
 }
 
 impl<'a> SessionDelRangeExecWrapper<'a> {
-    /// Go `newDelRangeExecWrapper`.
-    #[must_use]
-    pub fn new(sctx: &'a dyn tidb_ddl_build::session_pool::DdlSessionPool) -> Self {
-        Self {
-            sctx,
+    /// Go `newDelRangeExecWrapper` of the pool's next session, which may
+    /// write to a store whose disk is almost full.
+    ///
+    /// # Errors
+    ///
+    /// The session's failure to open.
+    pub fn new(sess_pool: &'a dyn tidb_ddl_build::session_pool::DdlSessionPool) -> Result<Self, DdlPlanError> {
+        Ok(Self {
+            sess_pool,
+            sctx: sess_pool.open_sql_session().map_err(DdlPlanError::from_mysql_error)?,
             ts: 0,
             params_list: Vec::new(),
-        }
+        })
     }
 }
 
@@ -520,7 +529,7 @@ impl DelRangeExecWrapper for SessionDelRangeExecWrapper<'_> {
     fn update_tso_for_job(&mut self) -> Result<(), DdlPlanError> {
         // Go `getNowTSO`.
         self.ts = self
-            .sctx
+            .sess_pool
             .current_version()
             .map_err(DdlPlanError::from_mysql_error)?;
         Ok(())
@@ -560,8 +569,15 @@ impl DelRangeExecWrapper for SessionDelRangeExecWrapper<'_> {
                 ]
             })
             .collect();
+        let ctx = tikv_client::util::with_internal_source_type(
+            &tikv_client::trace::TraceContext::new(),
+            tidb_kv::INTERNAL_TXN_DDL,
+        );
         self.sctx
-            .exec_restricted_sql_with(sql, &args)
+            .session()
+            .get_sql_executor()
+            .execute_internal(&ctx, sql, &args)
+            .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
             .map_err(DdlPlanError::from_mysql_error)?;
         Ok(())
     }
@@ -774,7 +790,13 @@ pub fn add_del_range_job(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     job: &Job,
 ) -> Result<(), DdlPlanError> {
-    let mut wrapper = SessionDelRangeExecWrapper::new(sess_pool);
-    add_del_range_job_internal(&mut wrapper, job)
+    let mut wrapper = SessionDelRangeExecWrapper::new(sess_pool)?;
+    let fields = [Field::new("jobID", Value::I64(job.id)), Field::string("jobType", job.type_.to_string())];
+    if let Err(error) = add_del_range_job_internal(&mut wrapper, job) {
+        ddl_logger().with_fields(&fields).error("add job into delete-range table failed", &[zap_error(&error)]);
+        return Err(error);
+    }
+    ddl_logger().info("add job into delete-range table", &fields);
+    Ok(())
 }
 

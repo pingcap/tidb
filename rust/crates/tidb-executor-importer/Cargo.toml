@@ -73,6 +73,7 @@ chrono = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 
 [dev-dependencies]
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }

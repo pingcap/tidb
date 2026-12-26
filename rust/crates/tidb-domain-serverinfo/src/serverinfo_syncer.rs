@@ -57,6 +57,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tidb_goruntime::sync::Mutex;
 
 use tidb_gocontext::{CancelFunc, Context};
@@ -68,7 +69,8 @@ use tidb_util::etcd::{
 };
 
 use crate::serverinfo::{
-    ServerInfo, TopologyInfo, KEY_OP_DEFAULT_RETRY_CNT, SERVER_INFORMATION_PATH, TOPOLOGY_INFORMATION_PATH,
+    ServerInfo, TopologyInfo, KEY_OP_DEFAULT_RETRY_CNT, KEY_OP_DEFAULT_TIMEOUT, SERVER_INFORMATION_PATH,
+    TOPOLOGY_INFORMATION_PATH,
     TOPOLOGY_SESSION_TTL,
 };
 use crate::status_endpoint_claim::{
@@ -135,7 +137,7 @@ fn delete_owner_key_by_id(etcd: &dyn EtcdOps, owner_path: &str, id: &str) {
     let stale = entries.iter().find(|(_, value)| tidb_owner::split_owner_values(value).0 == id.as_bytes());
     if let Some((key, _)) = stale {
         bg_logger().info("deleting stale owner key", &[tidb_log::Field::string("key", key), tidb_log::Field::string("staleID", id)]);
-        if let Err(error) = etcd.delete(key) {
+        if let Err(error) = etcd.delete(key, OWNER_KEY_OP_TIMEOUT) {
             bg_logger().warn("failed to delete stale owner key", &[tidb_log::Field::string("key", key), zap_error(&error)]);
         }
     }
@@ -197,8 +199,20 @@ fn delete_with_retry(
 }
 
 /// Go `etcd.DeleteKeyFromEtcd`.
-pub fn delete_key_from_etcd(etcd: &dyn EtcdOps, retry_cnt: usize, key: &str) -> Result<(), String> {
-    delete_with_retry(&bg_logger(), retry_cnt, |key| etcd.delete(key), "etcd-cli delete key failed", "key", key)
+pub fn delete_key_from_etcd(
+    etcd: &dyn EtcdOps,
+    retry_cnt: usize,
+    timeout: Duration,
+    key: &str,
+) -> Result<(), String> {
+    delete_with_retry(
+        &bg_logger(),
+        retry_cnt,
+        |key| etcd.delete(key, timeout),
+        "etcd-cli delete key failed",
+        "key",
+        key,
+    )
 }
 
 /// Go `ddl/util.PutKVToEtcd`: puts `key` under `lease` unless that is `None`,
@@ -237,6 +251,9 @@ pub fn put_kv_to_etcd(
     }
     result
 }
+
+/// Go `etcd.KeyOpDefaultTimeout`, what `owner/manager.go` cleans up under.
+const OWNER_KEY_OP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Go `etcd.KeyOpRetryInterval`.
 pub const KEY_OP_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(30);
@@ -290,8 +307,8 @@ pub trait EtcdOps: LeaseClient {
         let _ = key;
         Err("this etcd client cannot read a key's lease".to_owned())
     }
-    /// `KV.DeleteRange` of one key.
-    fn delete(&self, key: &str) -> Result<(), String>;
+    /// `KV.DeleteRange` of one key, once, within `timeout`.
+    fn delete(&self, key: &str, timeout: Duration) -> Result<(), String>;
     /// `KV.Put` with NO lease -- the topology `/info` key's spelling.
     fn put(&self, key: &str, value: &[u8]) -> Result<(), String>;
     /// `KV.DeleteRange` over `[prefix, prefix+1)`.
@@ -422,7 +439,9 @@ impl Syncer {
                 "/tidb/server/minstartts/{}",
                 self.get_local_server_info().static_info.id
             );
-            if let Err(error) = etcd.delete(&key) {
+            if let Err(error) =
+                delete_key_from_etcd(etcd.as_ref(), KEY_OP_DEFAULT_RETRY_CNT, KEY_OP_DEFAULT_TIMEOUT, &key)
+            {
                 bg_logger().warn("remove minStartTS failed", &[zap_error(&error)]);
             }
         }
@@ -662,7 +681,7 @@ impl Syncer {
             }
         }
         let path = &self.server_info_path;
-        if let Err(error) = delete_key_from_etcd(etcd.as_ref(), KEY_OP_DEFAULT_RETRY_CNT, path) {
+        if let Err(error) = delete_key_from_etcd(etcd.as_ref(), KEY_OP_DEFAULT_RETRY_CNT, KEY_OP_DEFAULT_TIMEOUT, path) {
             bg_logger().error("remove server info failed", &[zap_error(&error)]);
         }
     }
@@ -894,7 +913,7 @@ impl Syncer {
             delete_owner_key_by_id(etcd.as_ref(), DDL_OWNER_KEY, &id);
             // Delete the stale server info.
             let path = server_info_key_path(&id);
-            if let Err(error) = delete_key_from_etcd(etcd.as_ref(), KEY_OP_DEFAULT_RETRY_CNT, &path) {
+            if let Err(error) = delete_key_from_etcd(etcd.as_ref(), KEY_OP_DEFAULT_RETRY_CNT, KEY_OP_DEFAULT_TIMEOUT, &path) {
                 bg_logger().warn("failed to delete stale server info", &[tidb_log::Field::string("path", &path), zap_error(&error)]);
             }
         }
@@ -1105,6 +1124,8 @@ mod tests {
         failing_keepalives: AtomicI64,
         /// How many of the next reads, writes and grants fail.
         failures: AtomicI64,
+        /// Every delete asked for, with its timeout.
+        deletes: Mutex<Vec<(String, Duration)>>,
         keys: Mutex<Vec<(String, Vec<u8>, i64)>>,
         leases: Mutex<Vec<i64>>,
         revoked: Mutex<Vec<i64>>,
@@ -1156,6 +1177,21 @@ mod tests {
         }
     }
 
+    /// Go `etcd.DeleteKeyFromEtcd`: one delete an attempt, each within the
+    /// caller's timeout, until one succeeds.
+    #[test]
+    fn a_key_is_deleted_in_as_many_attempts_as_asked() {
+        let etcd = FakeEtcd::default();
+        let attempt = ("k".to_owned(), KEY_OP_DEFAULT_TIMEOUT);
+        etcd.failures.store(2, Ordering::SeqCst);
+        delete_key_from_etcd(&etcd, 5, KEY_OP_DEFAULT_TIMEOUT, "k").unwrap();
+        assert_eq!(*etcd.deletes.lock().unwrap(), vec![attempt.clone(); 3]);
+        etcd.failures.store(9, Ordering::SeqCst);
+        delete_key_from_etcd(&etcd, 5, KEY_OP_DEFAULT_TIMEOUT, "k").unwrap_err();
+        assert_eq!(*etcd.deletes.lock().unwrap(), vec![attempt; 8]);
+        delete_key_from_etcd(&etcd, 0, KEY_OP_DEFAULT_TIMEOUT, "k").unwrap();
+    }
+
     impl EtcdOps for FakeEtcd {
         fn put_with_lease(&self, key: &str, value: &[u8], lease: i64) -> Result<(), String> {
             self.call()?;
@@ -1177,7 +1213,8 @@ mod tests {
                 .collect())
         }
 
-        fn delete(&self, key: &str) -> Result<(), String> {
+        fn delete(&self, key: &str, timeout: std::time::Duration) -> Result<(), String> {
+            self.deletes.lock().unwrap().push((key.to_owned(), timeout));
             self.call()?;
             self.keys
                 .lock()
@@ -1551,7 +1588,7 @@ mod tests {
         // The lease is gone, and the entry with it -- what etcd does when
         // a session expires.
         etcd.expired.lock().unwrap().push(first);
-        etcd.delete("/tidb/server/info/uuid-1").unwrap();
+        etcd.delete("/tidb/server/info/uuid-1", KEY_OP_DEFAULT_TIMEOUT).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let lease = loop {
             if let Some((_, lease)) = etcd.value("/tidb/server/info/uuid-1") {

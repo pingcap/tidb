@@ -11,6 +11,7 @@ description = "TiDB util/logutil/consistency: Go pkg/util/logutil/consistency (R
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 serde_json.workspace = true
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-dbterror = { path = "../tidb-dbterror" }

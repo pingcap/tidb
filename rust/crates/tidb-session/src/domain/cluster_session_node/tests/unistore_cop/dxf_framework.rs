@@ -27,9 +27,55 @@ use tidb_dxf_testutil as testutil;
 /// count to 8, the node resource's default.
 fn init_table_test() -> (UnistoreClusterStack, Arc<TaskManager>) {
     let (stack, _users) = dxf_cop_backed_stack();
-    let gm = Arc::new(TaskManager::new(stack.factory.dxf_session_pool()));
+    let gm = Arc::new(TaskManager::new(Arc::new(ClientSessions(stack.factory.dxf_session_pool()))));
     set_task_manager(Some(Arc::clone(&gm)));
     (stack, gm)
+}
+
+/// Go `getResourcePool`: testkit sessions, whose transactions are a client's,
+/// pessimistic, where a domain pool session's are optimistic.
+struct ClientSessions(Arc<tidb_domain_core::sys_session::DxfSessionPool>);
+
+impl ClientSessions {
+    fn client(session: &tidb_syssession::Session<dyn tidb_dxf_storage::SessionContext>) -> tidb_sqlexec::Result<()> {
+        session.with_session_context(|context| {
+            context.set_system_var("tidb_txn_mode", "pessimistic").map_err(|error| tidb_sqlexec::SqlExecError::from(error.to_string()))
+        })
+    }
+}
+
+impl tidb_syssession::Pool<dyn tidb_dxf_storage::SessionContext> for ClientSessions {
+    fn get(&self) -> tidb_syssession::Result<tidb_syssession::Session<dyn tidb_dxf_storage::SessionContext>> {
+        let session = tidb_syssession::Pool::get(&*self.0)?;
+        Self::client(&session).unwrap();
+        Ok(session)
+    }
+
+    fn put(&self, session: &tidb_syssession::Session<dyn tidb_dxf_storage::SessionContext>) {
+        tidb_syssession::Pool::put(&*self.0, session);
+    }
+
+    fn with_session(
+        &self,
+        callback: &mut dyn FnMut(&tidb_syssession::Session<dyn tidb_dxf_storage::SessionContext>) -> tidb_sqlexec::Result<()>,
+    ) -> tidb_sqlexec::Result<()> {
+        tidb_syssession::Pool::with_session(&*self.0, &mut |session| {
+            Self::client(session)?;
+            callback(session)
+        })
+    }
+
+    fn with_force_block_gc_session(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+        callback: &mut dyn FnMut(&tidb_syssession::Session<dyn tidb_dxf_storage::SessionContext>) -> tidb_sqlexec::Result<()>,
+    ) -> tidb_sqlexec::Result<()> {
+        tidb_syssession::Pool::with_force_block_gc_session(&*self.0, cancelled, callback)
+    }
+
+    fn close(&self) {
+        tidb_syssession::Pool::close(&*self.0);
+    }
 }
 
 /// Go `time.Unix(time.Now().Unix(), 0)`.

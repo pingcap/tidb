@@ -20,12 +20,35 @@
 //! probe watches (`crate::buffered_read_conn`).
 
 use std::io;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use tidb_protocol::{CompressionAlgorithm, PacketError, PacketIoReader};
+use tikv_client::metrics::ShardedCounter;
 
 use crate::buffered_read_conn::{BufferedReadConn, ConnLiveness, SharedReadConn};
 use crate::mysql_tls::ClientStream;
+
+/// Go `server_metrics.InPacketBytes`.
+static IN_PACKET_BYTES: LazyLock<ShardedCounter> =
+    LazyLock::new(|| tidb_metrics::server::PACKET_IO_BYTES.with_label_values(&["In"]));
+
+/// Go `server_metrics.OutPacketBytes`.
+static OUT_PACKET_BYTES: LazyLock<ShardedCounter> =
+    LazyLock::new(|| tidb_metrics::server::PACKET_IO_BYTES.with_label_values(&["Out"]));
+
+/// Go `ReadPacket` counts the payload.
+pub(crate) fn count_read(packet: Result<Vec<u8>, PacketError>) -> Result<Vec<u8>, PacketError> {
+    if let Ok(payload) = &packet {
+        IN_PACKET_BYTES.inc_by(payload.len() as u64);
+    }
+    packet
+}
+
+/// Go `WritePacket` counts the payload and one header.
+pub(crate) fn count_written(bytes: usize) {
+    OUT_PACKET_BYTES.inc_by(bytes as u64);
+}
 
 /// Go `PacketIO`'s read half once `StartReadLoop` has run.
 pub(crate) struct PacketIo {
@@ -52,7 +75,7 @@ impl PacketIo {
     pub(crate) fn read_packet(&mut self) -> Result<Vec<u8>, PacketError> {
         // Go `readOnePacket`'s `SetReadDeadline(now + readTimeout)`.
         self.conn.lock().set_read_deadline(self.read_timeout.map(|timeout| Instant::now() + timeout));
-        self.decoder.read_packet()
+        count_read(self.decoder.read_packet())
     }
 
     /// Go `SetReadTimeout`: every packet read waits at most `timeout`.

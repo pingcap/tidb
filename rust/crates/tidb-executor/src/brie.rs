@@ -614,7 +614,7 @@ pub fn build_brie(
     Ok(exec)
 }
 
-/// Go `PlanBuilder.buildSimple` / `buildShow`: BRIE dynamic visit privileges.
+/// Go `PlanBuilder.buildSimple`: the BRIE statements' dynamic privilege.
 pub fn require_brie_privilege(
     session: &(impl crate::sessionctx::SessionContext + ?Sized),
     kind: BrieKind,

@@ -133,9 +133,7 @@ pub static TXN_STATE_ENTERING_COUNT: LazyLock<tikv_client::metrics::ShardedCount
 });
 
 /// Go `session.Parse`'s observation: the parse histogram is charged under
-/// `LblInternal` for internal sessions and `LblGeneral` otherwise. The
-/// session tier has no internal-session doors yet, so every current caller
-/// passes `false`.
+/// `LblInternal` for internal sessions and `LblGeneral` otherwise.
 static SESSION_PARSE_GENERAL: LazyLock<tikv_client::metrics::ShardedHistogram> =
     LazyLock::new(|| SESSION_PARSE.with_label_values(&["general"]));
 static SESSION_PARSE_INTERNAL: LazyLock<tikv_client::metrics::ShardedHistogram> =

@@ -34,7 +34,7 @@ use crate::errors::{self, Result};
 use crate::metautil;
 use crate::restore::import_client::ImporterClient;
 use crate::restore::restorer::{BackupFileSet, BalancedFileImporter, FileImporter};
-use crate::restore::split::{RegionInfo, ScanRegions, SplitClient};
+use crate::restore::split::{RegionInfo, ScanRegions, SplitAndScatter, SplitClient};
 use crate::restore_utils::{get_rewrite_rules, CreatedTable, RewriteRules, WRITE_CF_NAME};
 
 fn enc(k: &[u8]) -> Vec<u8> {
@@ -123,6 +123,15 @@ impl ScanRegions for FakeSplitClient {
     }
 }
 
+impl SplitAndScatter for FakeSplitClient {
+    fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
+        Ok(Vec::new())
+    }
+    fn wait_regions_scattered(&self, _: &Context, _: &[RegionInfo]) -> (usize, Result<()>) {
+        (0, Ok(()))
+    }
+}
+
 impl SplitClient for FakeSplitClient {
     fn get_store(&self, _: &Context, id: u64) -> Result<metapb::Store> {
         Ok(metapb::Store {
@@ -135,9 +144,6 @@ impl SplitClient for FakeSplitClient {
     }
     fn get_region_by_id(&self, _: &Context, _: u64) -> Result<Option<RegionInfo>> {
         unimplemented!()
-    }
-    fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
-        Ok(Vec::new())
     }
     fn split_keys(&self, _: &Context, _: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
         Ok(Vec::new())
@@ -169,9 +175,6 @@ impl SplitClient for FakeSplitClient {
     }
     fn set_stores_label(&self, _: &Context, _: &[u64], _: &str, _: &str) -> Result<()> {
         unimplemented!()
-    }
-    fn wait_regions_scattered(&self, _: &Context, _: &[RegionInfo]) -> (usize, Result<()>) {
-        (0, Ok(()))
     }
 }
 

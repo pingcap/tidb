@@ -182,11 +182,11 @@ mod tests {
         }
     }
 
-    impl crate::localhelper::SplitClient for Stores {
-        fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> crate::Result<Vec<u64>> {
+    impl tidb_br::restore::split::SplitAndScatter for Stores {
+        fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> tidb_br::errors::Result<Vec<crate::region_job::RegionInfo>> {
             unreachable!()
         }
-        fn wait_regions_scattered(&self, _: &Context, _: &[u64]) -> crate::Result<usize> {
+        fn wait_regions_scattered(&self, _: &Context, _: &[crate::region_job::RegionInfo]) -> (usize, tidb_br::errors::Result<()>) {
             unreachable!()
         }
     }

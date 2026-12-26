@@ -239,17 +239,7 @@ pub fn do_bootstrap_sql_file(domain: &Arc<Domain>) -> Result<(), (&'static str, 
     // Go `createSession(store)`: unlike a pooled session it loads the global
     // variables, so the statements run under the global `sql_mode`.
     let session = domain
-        .open_session(super::SessionContext {
-            connection_id: 0,
-            peer_addr: crate::domain::peer_address::PeerAddress::Tcp(([127, 0, 0, 1], 0).into()),
-            identity: crate::domain::configured_user_store::AuthenticatedIdentity::internal(),
-            client_capability: 0,
-            tls_state: None,
-            compression_algorithm: tidb_mysql::consts::CompressionNone,
-            compression_level: 0,
-            cancellation: crate::domain::session_api::ConnectionCancellation::default(),
-            close: crate::domain::session_api::ConnectionClose::default(),
-        })
+        .open_session(super::SessionContext::internal(0))
         .map_err(|error| ("open session", error.message))?;
     let session = super::ClusterStatsSessionContext::new(session, domain.global_vars.clone());
     session.state.adopt_request_source_type(tidb_kv::INTERNAL_TXN_BOOTSTRAP);

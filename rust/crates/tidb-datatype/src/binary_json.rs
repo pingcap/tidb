@@ -1622,7 +1622,7 @@ impl BinaryJSON {
                 // 10000) and only then refuses one deeper than 100;
                 // `serde_json` stops at 128 levels instead.
                 if error.to_string().contains("recursion limit exceeded") {
-                    return Err(if crate::json_scanner::valid(text.as_bytes()) {
+                    return Err(if tidb_goruntime::go_json_scanner::valid(text.as_bytes()) {
                         BinaryJSONError::TooDeep
                     } else {
                         BinaryJSONError::InvalidText
@@ -4152,7 +4152,7 @@ fn integer_zeros(text: &str) -> Cow<'_, str> {
 /// The first number of a valid document that `strconv.ParseFloat` finds out of
 /// range, which is where Go's decoded `json.Number` fails to convert.
 fn number_out_of_range(text: &str) -> Option<&str> {
-    if !crate::json_scanner::valid(text.as_bytes()) {
+    if !tidb_goruntime::go_json_scanner::valid(text.as_bytes()) {
         return None;
     }
     let bytes = text.as_bytes();
@@ -5228,7 +5228,7 @@ mod tests {
                         ch
                     })
                     .collect();
-                assert_eq!(BinaryJSON::parse(&text).is_ok(), crate::json_scanner::valid(text.as_bytes()), "{text}");
+                assert_eq!(BinaryJSON::parse(&text).is_ok(), tidb_goruntime::go_json_scanner::valid(text.as_bytes()), "{text}");
             }
         }
     }

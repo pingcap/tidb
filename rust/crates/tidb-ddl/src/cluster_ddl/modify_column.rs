@@ -1384,6 +1384,7 @@ fn check_request(
             job_id: active.job.id,
             schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
+            priority: active.job.priority,
             stage: ReorgStageRequest::Check(ColumnDataCheck {
                 schema: target.schema.clone(),
                 table: Box::new(target.info.clone_like_go()),
@@ -3523,6 +3524,7 @@ fn do_reorg_work_for_modify_column(
             job_id: active.job.id,
             schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
+            priority: active.job.priority,
             stage,
             table: Box::new(target.info.clone_like_go()),
             index_ids: Vec::new(),

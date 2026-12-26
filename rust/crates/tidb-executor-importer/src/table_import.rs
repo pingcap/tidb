@@ -250,12 +250,20 @@ fn no_import_service<T>() -> tidb_ingestor_ingestctrl::Result<T> {
     Err(tidb_ingestor_ingestctrl::Error::Other("the store helper has no TiKV import service".into()))
 }
 
-impl tidb_ingestor_ingestctrl::localhelper::SplitClient for StoreHelper {
-    fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> tidb_ingestor_ingestctrl::Result<Vec<u64>> {
-        no_import_service()
+impl tidb_br::restore::split::SplitAndScatter for StoreHelper {
+    fn split_keys_and_scatter(
+        &self,
+        _: &Context,
+        _: &[Vec<u8>],
+    ) -> tidb_br::errors::Result<Vec<tidb_br::restore::split::RegionInfo>> {
+        no_import_service().map_err(|error| Arc::new(error) as _)
     }
-    fn wait_regions_scattered(&self, _: &Context, _: &[u64]) -> tidb_ingestor_ingestctrl::Result<usize> {
-        no_import_service()
+    fn wait_regions_scattered(
+        &self,
+        _: &Context,
+        regions: &[tidb_br::restore::split::RegionInfo],
+    ) -> (usize, tidb_br::errors::Result<()>) {
+        (regions.len(), no_import_service().map_err(|error| Arc::new(error) as _))
     }
 }
 
@@ -562,11 +570,15 @@ pub trait ChecksumSession {
     fn distsql_scan_concurrency(&self) -> usize;
     /// Go `GetSessionVars().SetDistSQLScanConcurrency(n)`.
     fn set_distsql_scan_concurrency(&self, n: usize);
+    /// Go `GetSessionVars().SQLKiller`.
+    fn sql_killer(&self) -> Arc<tidb_sqlkiller::SqlKiller>;
 }
 
 /// Go `RemoteChecksumTableBySQL`: `ADMIN CHECKSUM TABLE`, retried up to 3
 /// times on a retryable error with the scan concurrency halved each time.
+/// The statement is interrupted when `ctx` ends.
 pub fn remote_checksum_table_by_sql(
+    ctx: &Context,
     se: &dyn ChecksumSession,
     plan: &super::Plan,
     logger: &Logger,
@@ -574,6 +586,7 @@ pub fn remote_checksum_table_by_sql(
     use tidb_ingestor_ingestctrl::checksum::{RemoteChecksum, MIN_DISTSQL_SCAN_CONCURRENCY};
     let table_name = plan.table_info.as_ref().map(|t| t.name.lowercase().to_owned()).unwrap_or_default();
     let sql = format!("ADMIN CHECKSUM TABLE {}", tidb_lightning_common::unique_table(&plan.db_name, &table_name));
+    let killer = se.sql_killer();
     let backup = se.distsql_scan_concurrency();
     let mut factor = 1;
     let mut result = Err(super::import::plain("checksum not run"));
@@ -591,7 +604,7 @@ pub fn remote_checksum_table_by_sql(
                 &[Field::new("concurrency", Value::I64(new_concurrency as i64))],
             );
             se.set_distsql_scan_concurrency(new_concurrency);
-            let rows = se.exec_sql(&sql)?;
+            let rows = killer.interrupt_when(ctx.done(), || se.exec_sql(&sql))?;
             let row = rows.first().ok_or_else(|| super::import::plain("empty checksum result"))?;
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/importer/errWhenChecksum").is_some() {
                 return Err(super::import::plain(
@@ -725,7 +738,7 @@ pub fn post_process(
         "post process",
     );
     let result = rebase_allocator_bases(rebaser, max_ids, plan, logger).map_err(VerifyChecksumError::from).and_then(|()| {
-        verify_checksum(ctx, plan, &local_checksum.merged_checksum(), logger, || remote_checksum_table_by_sql(se, plan, logger))
+        verify_checksum(ctx, plan, &local_checksum.merged_checksum(), logger, || remote_checksum_table_by_sql(ctx, se, plan, logger))
     });
     task.end(tidb_log::Level::Error, result.as_ref().err().map(VerifyChecksumError::as_std), &[]);
     result
@@ -894,11 +907,7 @@ impl LoadDataController {
     /// Go `FullTableName`: `` `db`.`table` ``.
     #[must_use]
     pub fn full_table_name(&self) -> String {
-        format!(
-            "`{}`.`{}`",
-            self.plan.db_name.replace('`', "``"),
-            self.table.read_meta().name.original().replace('`', "``")
-        )
+        tidb_lightning_common::unique_table(&self.plan.db_name, self.table.read_meta().name.original())
     }
 
     /// Go `getParser`: the chunk's parser, past the ignored lines of a

@@ -180,46 +180,6 @@ pub fn fetch_show_tables(
         .collect())
 }
 
-/// The collations `SHOW COLLATION` reports, in mock TiDB's own capture order
-/// (alphabetical by collation name). `Utf8Mb4ZhPinyinTiDbAsCs` is
-/// deliberately excluded: it is a reserved stub collation, and Go's own
-/// `SHOW COLLATION` capture omits it too.
-pub const SHOW_COLLATION_ROWS: &[tidb_charset::Collation] = &[
-    tidb_charset::Collation::AsciiBin,
-    tidb_charset::Collation::Binary,
-    tidb_charset::Collation::Gb18030Bin,
-    tidb_charset::Collation::Gb18030ChineseCi,
-    tidb_charset::Collation::GbkBin,
-    tidb_charset::Collation::GbkChineseCi,
-    tidb_charset::Collation::Latin1Bin,
-    tidb_charset::Collation::Utf8Bin,
-    tidb_charset::Collation::Utf8GeneralCi,
-    tidb_charset::Collation::Utf8UnicodeCi,
-    tidb_charset::Collation::Utf8Mb40900AiCi,
-    tidb_charset::Collation::Utf8Mb40900Bin,
-    tidb_charset::Collation::Utf8Mb4Bin,
-    tidb_charset::Collation::Utf8Mb4GeneralCi,
-    tidb_charset::Collation::Utf8Mb4UnicodeCi,
-];
-
-/// Whether `collation` is the one `SHOW COLLATION` marks `Default`.
-///
-/// Go reads `Collation.IsDefault`, which `switchDefaultCollation` keeps in
-/// step with the owning charset's default collation, so this is exactly
-/// "`collation` is its charset's default" and is derived rather than listed.
-/// An explicit list here was a second place for the `gbk`/`gb18030` default to
-/// be spelled, and it carried a doc claim -- that
-/// [`tidb_charset::Charset::default_collation`] returns the `_bin`
-/// collations for those charsets -- that was already untrue when read.
-fn is_default_show_collation(collation: tidb_charset::Collation, utf8mb4_default: &str) -> bool {
-    // Go `isUTF8MB4AndDefaultCollation`: utf8mb4's default is the session's
-    // `default_collation_for_utf8mb4`.
-    if collation.charset() == tidb_charset::Charset::Utf8Mb4 {
-        return collation.name() == utf8mb4_default;
-    }
-    collation.charset().default_collation() == collation
-}
-
 /// The session's `default_collation_for_utf8mb4`, which Go's
 /// `isUTF8MB4AndDefaultCollation` and `GetSupportedCharsets` read.
 fn utf8mb4_default_collation(ctx: &dyn SessionContext) -> String {
@@ -274,32 +234,25 @@ pub fn fetch_show_engines() -> Vec<Vec<Datum>> {
 pub fn fetch_show_collation(ctx: &dyn SessionContext, extractor: Extractor<'_>) -> Vec<Vec<Datum>> {
     let utf8mb4_default = utf8mb4_default_collation(ctx);
     let mut rows = Vec::new();
-    for &collation in SHOW_COLLATION_ROWS {
-        let name = collation.name();
+    for collation in tidb_datatype::supported_collations() {
+        let name = &collation.name;
+        // Go `isUTF8MB4AndDefaultCollation`: utf8mb4's default is the session's.
+        let is_default = if collation.charset_name == "utf8mb4" {
+            *name == utf8mb4_default
+        } else {
+            collation.is_default
+        };
         if !extractor_admits(extractor, &tidb_hack::go_to_lower(name), name) {
             continue;
         }
-        let (sortlen, pad_attribute): (i64, &str) = match collation {
-            tidb_charset::Collation::Utf8UnicodeCi
-            | tidb_charset::Collation::Utf8Mb4UnicodeCi => (8, "PAD SPACE"),
-            tidb_charset::Collation::Utf8Mb40900AiCi => (0, "NO PAD"),
-            tidb_charset::Collation::Binary | tidb_charset::Collation::Utf8Mb40900Bin => {
-                (1, "NO PAD")
-            }
-            _ => (1, "PAD SPACE"),
-        };
         rows.push(vec![
             Datum::Bytes(name.as_bytes().to_vec()),
-            Datum::Bytes(collation.charset().name().as_bytes().to_vec()),
-            Datum::Int(i64::from(collation.id())),
-            Datum::Bytes(if is_default_show_collation(collation, &utf8mb4_default) {
-                b"Yes".to_vec()
-            } else {
-                Vec::new()
-            }),
+            Datum::Bytes(collation.charset_name.into_bytes()),
+            Datum::Int(i64::from(collation.id)),
+            Datum::Bytes(if is_default { b"Yes".to_vec() } else { Vec::new() }),
             Datum::Bytes(b"Yes".to_vec()),
-            Datum::Int(sortlen),
-            Datum::Bytes(pad_attribute.as_bytes().to_vec()),
+            Datum::Int(collation.sortlen as i64),
+            Datum::Bytes(collation.pad_attribute.into_bytes()),
         ]);
     }
     rows

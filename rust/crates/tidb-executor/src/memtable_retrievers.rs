@@ -199,7 +199,7 @@ pub fn data_for_tikv_store_status(
         )));
     };
     let stores_stat =
-        store_helper::block_on_pd(client.get_stores()).map_err(|error| plain_error(&error))?;
+        tidb_kv::driver::tikv_store::block_on_pd(client.get_stores()).map_err(|error| plain_error(&error))?;
     tikv_store_status_rows_from(&stores_stat, sem_redacts).map_err(|error| plain_error(&error))
 }
 
@@ -322,7 +322,7 @@ pub fn fetch_show_placement_labels(
 ) -> Result<Vec<Vec<Datum>>, String> {
     let client = store_helper::try_get_pdhttp_client(store)
         .ok_or_else(|| PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
-    let stores_stat = store_helper::block_on_pd(client.get_stores())?;
+    let stores_stat = tidb_kv::driver::tikv_store::block_on_pd(client.get_stores())?;
     let mut builder = ShowPlacementLabelsResultBuilder::default();
     for row in tikv_store_status_rows_from(&stores_stat, false)? {
         if let Some(Datum::Json(bj)) = row.get(4) {
@@ -361,7 +361,7 @@ pub fn tikv_region_peers_rows(
         // them; `store_map` filters out the peers on other stores.
         store_map.insert(*store_id as i64);
         let store_regions_info =
-            store_helper::block_on_pd(client.get_regions_by_store_id(*store_id))
+            tidb_kv::driver::tikv_store::block_on_pd(client.get_regions_by_store_id(*store_id))
                 .map_err(|error| plain_error(&error))?;
         for region_info in store_regions_info.regions {
             // `region_map` removes duplicate regions.
@@ -385,7 +385,7 @@ pub fn tikv_region_peers_rows(
             // With store IDs the target region came from them; otherwise it
             // is fetched from PD.
             None if extractor.store_ids.is_empty() => regions_info.push(
-                store_helper::block_on_pd(client.get_region_by_id(*region_id))
+                tidb_kv::driver::tikv_store::block_on_pd(client.get_region_by_id(*region_id))
                     .map_err(|error| plain_error(&error))?,
             ),
             None => {}
@@ -681,7 +681,7 @@ pub fn tidb_hot_regions_history_rows(
             let mut request = request.clone();
             request.hot_region_types = vec![typ.clone()];
             let result = match &client {
-                Some(client) => store_helper::block_on_pd(
+                Some(client) => tidb_kv::driver::tikv_store::block_on_pd(
                     client
                         .with_target_url(format!("{scheme}://{address}"))
                         .get_history_hot_regions(&request),
@@ -844,7 +844,12 @@ pub fn table_storage_stats_rows(
         let tbl_ids =
             std::iter::once(tbl.id).chain(tbl.partitions.iter().map(|partition| partition.id));
         for table_id in tbl_ids {
-            let stats = store_helper::get_pd_region_stats(&client, store.keyspace(), table_id)
+            let stats = tidb_kv::driver::tikv_store::block_on_pd(store_helper::get_pd_region_stats(
+                &client,
+                store.keyspace(),
+                table_id,
+                false,
+            ))
                 .map_err(|error| plain_error(&error))?;
             let peer_count = stats.store_peer_count.values().sum::<i64>();
             rows.push(vec![

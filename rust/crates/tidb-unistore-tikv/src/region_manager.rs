@@ -824,7 +824,7 @@ impl MockRegionManager {
 
 /// Go `hex.EncodeToString`.
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    tidb_goruntime::go_hex::encode_to_string(&bytes)
 }
 
 #[cfg(test)]

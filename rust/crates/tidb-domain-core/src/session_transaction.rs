@@ -126,6 +126,7 @@ pub fn set_options_on_txn_active(vars: &tidb_variable::SessionVars) -> SessionTr
         source_type: vars.request_source_type.clone(),
         explicit_source_type: vars.explicit_request_source_type().to_owned(),
     });
+    options.write_level.disk_full_opt = vars.disk_full_opt;
     // Go `LazyTxn`'s activation: "overwrite entry size limit by sys var".
     options.entry_size_limit = get_at(&IDX_ENTRY_SIZE_LIMIT)
         .as_ref()
@@ -159,6 +160,7 @@ pub fn options_from_values(
         kill_signal: None,
         commit_ts_upper_bound_check: None,
         request_source: None,
+        write_level: tidb_kv::TxnWriteLevel::default(),
         background_goroutine_lifecycle_hooks: None,
         commit_hook: None,
     }

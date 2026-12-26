@@ -16,7 +16,6 @@
 
 use prost::Message;
 use tidb_copr::copr_cache::build_copr_cache_key;
-use tidb_copr_metrics::copr_cache_metric_snapshot;
 use tidb_copr::copr_cache::CoprCache;
 use tidb_copr::copr_cache::CoprCacheAdmission;
 use tidb_copr::copr_cache::CoprCacheConfig;
@@ -282,7 +281,9 @@ fn test_cache_value_len() {
 
 #[test]
 fn test_get_set_and_live_request_response_lifecycle() {
-    let metrics_before = copr_cache_metric_snapshot();
+    // Go `DistSQLCoprCacheCounter`, as `/metrics` shows it.
+    let counted = |label| tidb_metrics::distsql::COPR_CACHE.with_label_values(&[label]).get();
+    let (miss_before, hit_before) = (counted("miss"), counted("hit"));
     let cache = cache();
     assert!(cache.get(b"foo").is_none());
     assert!(cache.set(
@@ -376,12 +377,11 @@ fn test_get_set_and_live_request_response_lifecycle() {
     );
     assert_eq!(hit.data.as_ref(), b"cached");
     assert_eq!(hit.range.unwrap().start.as_ref(), b"m");
-    let metrics_after = copr_cache_metric_snapshot();
     // The counters are process-global like Go's Prometheus vectors. Other
     // parallel tests can only increase them, so assert the lifecycle's
     // monotonic minimum rather than an exact isolated delta.
-    assert!(metrics_after.miss >= metrics_before.miss + 1);
-    assert!(metrics_after.hit >= metrics_before.hit + 1);
+    assert!(counted("miss") >= miss_before + 1.0);
+    assert!(counted("hit") >= hit_before + 1.0);
 
     let stale_region = cache
         .prepare_request(&mut request, request_context(8, 101))

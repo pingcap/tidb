@@ -82,7 +82,7 @@ pub(super) fn json_unquote(v: &Datum) -> Result<Datum, EvalError> {
 /// before its MySQL escape decoder runs.
 pub(crate) fn json_unquote_quoted_content(bytes: &[u8]) -> Result<&[u8], EvalError> {
     debug_assert!(matches!(bytes, [b'"', .., b'"']));
-    if !tidb_datatype::json_scanner::valid(bytes) {
+    if !tidb_goruntime::go_json_scanner::valid(bytes) {
         return Err(EvalError::Json(JsonError::InvalidText));
     }
     Ok(&bytes[1..bytes.len() - 1])

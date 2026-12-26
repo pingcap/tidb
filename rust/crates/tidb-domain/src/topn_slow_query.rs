@@ -28,6 +28,7 @@
 //! lives above this crate) is kept as what its only reader, `ADMIN SHOW
 //! SLOW`, takes from it: its `String()` and its remote-read statistics.
 
+use tidb_goruntime::go_heap;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
@@ -83,69 +84,20 @@ struct SlowQueryHeap {
     data: Vec<Box<SlowQueryInfo>>,
 }
 
+/// Go `slowQueryHeap.Less`.
+fn less(a: &Box<SlowQueryInfo>, b: &Box<SlowQueryInfo>) -> bool {
+    a.duration < b.duration
+}
+
 impl SlowQueryHeap {
-    fn less(&self, i: usize, j: usize) -> bool {
-        self.data[i].duration < self.data[j].duration
-    }
-
-    /// Go `heap.Push` + `up`.
+    /// Go `heap.Push`.
     fn push(&mut self, info: Box<SlowQueryInfo>) {
-        self.data.push(info);
-        self.up(self.data.len() - 1);
+        go_heap::push(&mut self.data, info, &mut less);
     }
 
-    /// Go `heap.Pop`: swap root and last, sift down, pop.
+    /// Go `heap.Pop`.
     fn pop(&mut self) -> Option<Box<SlowQueryInfo>> {
-        if self.data.is_empty() {
-            return None;
-        }
-        let last = self.data.len() - 1;
-        self.data.swap(0, last);
-        let popped = self.data.pop();
-        if !self.data.is_empty() {
-            self.down(0, self.data.len());
-        }
-        popped
-    }
-
-    fn up(&mut self, mut j: usize) {
-        while j > 0 {
-            let i = (j - 1) / 2;
-            if i == j || !self.less(j, i) {
-                break;
-            }
-            self.data.swap(i, j);
-            j = i;
-        }
-    }
-
-    fn down(&mut self, i0: usize, n: usize) -> bool {
-        let mut i = i0;
-        loop {
-            let j1 = 2 * i + 1;
-            if j1 >= n {
-                break;
-            }
-            let mut j = j1;
-            let j2 = j1 + 1;
-            if j2 < n && self.less(j2, j1) {
-                j = j2;
-            }
-            if !self.less(j, i) {
-                break;
-            }
-            self.data.swap(i, j);
-            i = j;
-        }
-        i > i0
-    }
-
-    /// Go `heap.Init`.
-    fn init(&mut self) {
-        let n = self.data.len();
-        for i in (0..n / 2).rev() {
-            self.down(i, n);
-        }
+        go_heap::pop(&mut self.data, &mut less)
     }
 
     /// Go `RemoveExpired`: keep the entries whose `start + period` is still
@@ -157,7 +109,7 @@ impl SlowQueryHeap {
         if self.data.len() == before {
             return;
         }
-        self.init();
+        go_heap::init(&mut self.data, &mut less);
     }
 
     /// Go `Query`: sort ascending (the sorted array still satisfies the

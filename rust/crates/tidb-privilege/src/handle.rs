@@ -159,6 +159,7 @@ impl PrivilegeRegistry {
             .iter()
             .cloned()
             .collect();
+        tidb_metrics::server::ACTIVE_USERS.set(user_list.len() as i64);
         self.update_users(&user_list)
     }
 

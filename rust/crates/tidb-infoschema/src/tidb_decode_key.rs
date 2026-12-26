@@ -15,7 +15,6 @@
 use tidb_goruntime::go_hex::decode_string;
 use std::collections::HashMap;
 
-use std::fmt::Write as _;
 
 use serde_json::{Map, Number, Value};
 use tidb_tablecodec::table_key::{decode_index_key, decode_key_head, decode_record_key, KeyHead};
@@ -199,7 +198,7 @@ fn decode_record(
     if table.common_handle_offsets.is_empty() {
         return Err(format!(
             "primary key not found when decoding record key: {}",
-            uppercase_hex(key)
+            tidb_goruntime::go_hex::encode_uppercase_to_string(key)
         )
         .into());
     }
@@ -214,7 +213,7 @@ fn decode_record(
         let column = table.columns.get(*offset).ok_or_else(|| {
             format!(
                 "column not found when decoding record key: {}",
-                uppercase_hex(key)
+                tidb_goruntime::go_hex::encode_uppercase_to_string(key)
             )
         })?;
         // Go `DecodeHandleToDatumMap`: the handle holds only the sort key.
@@ -239,7 +238,7 @@ fn decode_index(
 ) -> Result<Map<String, Value>, String> {
     let index_id = match decode_key_head(key) {
         Ok(KeyHead::Index { index_id, .. }) => index_id,
-        _ => return Err(format!("invalid record/index key: {}", uppercase_hex(key))),
+        _ => return Err(format!("invalid record/index key: {}", tidb_goruntime::go_hex::encode_uppercase_to_string(key))),
     };
     let mut output = Map::new();
     if let Some(table) = table {
@@ -250,7 +249,7 @@ fn decode_index(
             .ok_or_else(|| {
                 format!(
                     "index not found when decoding index key: {}",
-                    uppercase_hex(key)
+                    tidb_goruntime::go_hex::encode_uppercase_to_string(key)
                 )
             })?;
         let columns = index
@@ -294,7 +293,7 @@ fn decode_index(
     }
 
     let (_, _, values) =
-        decode_index_key(key).map_err(|_| format!("invalid index key: {}", uppercase_hex(key)))?;
+        decode_index_key(key).map_err(|_| format!("invalid index key: {}", tidb_goruntime::go_hex::encode_uppercase_to_string(key)))?;
     output.insert("index_id".to_owned(), Value::Number(Number::from(index_id)));
     output.insert("index_vals".to_owned(), Value::String(values.join(", ")));
     output.insert(
@@ -339,7 +338,7 @@ fn datum_json(datum: &Datum) -> Result<Value, String> {
 /// Go `tablecodec.DecodeRecordKey`'s `errInvalidRecordKey` text: the key and,
 /// for a common handle, why its first undecodable column fails.
 fn invalid_record_key(key: &[u8]) -> String {
-    let mut message = format!("invalid record key - \"{}\"", uppercase_hex(key).to_lowercase());
+    let mut message = format!("invalid record key - \"{}\"", tidb_goruntime::go_hex::encode_uppercase_to_string(key).to_lowercase());
     let mut encoded = key.get((tidb_tablecodec::table_key::RECORD_ROW_KEY_LEN - 8)..).unwrap_or_default();
     while let Some(flag) = encoded.first() {
         match tidb_codec::decode_one(encoded) {
@@ -358,15 +357,7 @@ fn invalid_record_key(key: &[u8]) -> String {
 }
 
 fn invalid_key(key: &[u8]) -> String {
-    format!("invalid key: {}", uppercase_hex(key))
-}
-
-fn uppercase_hex(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(&mut output, "{byte:02X}").expect("writing to a String cannot fail");
-    }
-    output
+    format!("invalid key: {}", tidb_goruntime::go_hex::encode_uppercase_to_string(key))
 }
 
 #[cfg(test)]

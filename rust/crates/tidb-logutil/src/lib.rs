@@ -179,7 +179,8 @@ impl tidb_log::Core for SlowLogCore {
     }
     fn write(&self, entry: &Entry, _fields: &[Field]) -> Result<(), String> {
         let encoded = format!("# Time: {}\n{}\n", format_slow_log_time(&entry.time), entry.message);
-        self.output.write(encoded.as_bytes()).map_err(|error| error.to_string())?;
+        // Go writes the message's bytes, whether they are UTF-8 or not.
+        self.output.write(&tidb_hack::raw_bytes::str_to_bytes(&encoded)).map_err(|error| error.to_string())?;
         if entry.level > Level::Error {
             let _ = self.output.sync();
         }
@@ -1044,6 +1045,25 @@ mod tests {
         assert!(!shares_sink("slow_query", "general"));
         let _ = std::fs::remove_file(&filename);
         let _ = std::fs::remove_file(&shared_dedicated_file);
+    }
+
+    /// The bytes and texts are what Go's loggers write for the same string.
+    #[test]
+    fn a_byte_that_is_not_utf8_is_logged_as_in_go() {
+        let _g = guard();
+        let slow = temp_file("raw_slow.log");
+        let general = temp_file("raw_general.log");
+        let file_cfg = FileLogConfig { filename: general.clone(), max_size: 4096, ..Default::default() };
+        let conf = new_log_config("info", DEFAULT_LOG_FORMAT, &slow, "", file_cfg, false);
+        init_logger(&conf).unwrap();
+        let sql = tidb_hack::raw_bytes::bytes_to_str(b"select 'caf\xe9'");
+        slow_query_logger().info(&sql, &[]);
+        bg_logger().info("raw", &[Field::new("sql", Value::Str(sql.to_string())), Field::new("word", Value::Str(sql[8..].to_owned()))]);
+        let written = std::fs::read(&slow).unwrap();
+        assert!(written.ends_with(b"select 'caf\xe9'\n"), "{written:?}");
+        let written = String::from_utf8(std::fs::read(&general).unwrap()).unwrap();
+        assert!(written.contains(r#"[sql="select 'caf\ufffd'"] [word=caf\ufffd']"#), "{written}");
+        let _ = (std::fs::remove_file(&slow), std::fs::remove_file(&general));
     }
 
     #[test]

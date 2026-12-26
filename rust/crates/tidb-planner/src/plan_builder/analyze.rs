@@ -232,7 +232,7 @@ impl Default for AnalyzePlanVars {
             enable_ddl_analyze_exec_opt: false,
             analyze_skip_column_types: BTreeSet::new(),
             persist_analyze_options: true,
-            analyze_column_options: tidb_vardef::tidb_vars::DEF_TIDB_ANALYZE_COLUMN_OPTIONS.to_owned(),
+            analyze_column_options: tidb_vardef::defaults::DEF_TIDB_ANALYZE_COLUMN_OPTIONS.to_owned(),
         }
     }
 }

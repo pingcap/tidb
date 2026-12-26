@@ -2536,6 +2536,8 @@ pub struct DdlJobSchemaState {
     /// Go `stepOutcome.panicked` of the step that ran last: the job waits
     /// before its next step, whether or not this one could be saved.
     pub(crate) step_panicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// When the step began, for Go's `DDLWorkerHistogram`.
+    pub(crate) step_started: std::time::Instant,
 }
 
 impl DdlJobSchemaState {
@@ -2551,6 +2553,7 @@ impl DdlJobSchemaState {
             step_kv_context: None,
             info_cache: None,
             step_panicked: Default::default(),
+            step_started: std::time::Instant::now(),
         }
     }
 }
@@ -3003,7 +3006,12 @@ fn recover_schema_before_step<S: MetaSnapshot>(
             }
             Ok(_) => {}
             Err(tidb_ddl_systable::SystemTableManagerError::NotFound) => {}
-            Err(error) => return Err(DdlPlanError::Encode(error.to_string())),
+            Err(error) => {
+                tidb_ddl_logutil::ddl_logger()
+                    .with_fields(&[tidb_log::Field::new("jobID", tidb_log::Value::I64(ddl_job_id))])
+                    .warn("check MDL info failed", &[tidb_logutil::zap_error(&error)]);
+                return Err(DdlPlanError::Encode(error.to_string()));
+            }
         }
         Some(info)
     } else {
@@ -3041,6 +3049,21 @@ fn recover_schema_before_step<S: MetaSnapshot>(
         None
     };
     Ok((mdl_info, None))
+}
+
+/// Go `runOneJobStep`'s log line.
+fn log_run_one_job_step(job: &Job) {
+    if job.type_ != ActionType::ACTION_MULTI_SCHEMA_CHANGE {
+        tidb_ddl_logutil::ddl_logger()
+            .with_fields(&[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id))])
+            .info("run one job step", &[tidb_log::Field::string("job", job.to_string())]);
+    }
+}
+
+/// Go `runOneJobStep`'s deferred `DDLWorkerHistogram` sample.
+fn observe_run_one_job_step(job: &Job, failed: bool, started: std::time::Instant) {
+    let result = if failed { "err" } else { "ok" };
+    tidb_metrics::ddl::observe_ddl_worker_operation("run_one_step", &job.type_.to_string(), result, started);
 }
 
 // All persisted actions share the queue, MDL recovery and history owner.
@@ -3139,6 +3162,10 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
     // Go `transitOneJobStep`, before `runOneJobStep`.
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", &mut active.job);
 
+    // A step resumed after its reorganization logged itself when it began.
+    if schema_state.reorg.is_empty() {
+        log_run_one_job_step(&active.job);
+    }
     // Go processJobPausingRequest runs before action dispatch. The pause
     // signal is control flow, not an action error: keep the prior error and
     // undecoded raw args, and never publish a schema or move to history.
@@ -3306,6 +3333,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         );
     }
     step.run_error = outcome.err;
+    observe_run_one_job_step(&active.job, step.run_error.is_some(), schema_state.step_started);
     // Go resets the action's transaction before handleJobDone on cancellation.
     // This also covers rollback handlers that cancel without a fresh error.
     // An outcome finalizes the job only when it says so.
@@ -3509,6 +3537,13 @@ fn finish_persisted_ddl_job(
             &[],
         )
         .map_err(DdlPlanError::from_mysql_error)?;
+    tidb_ddl_logutil::ddl_logger().info(
+        "finish DDL job",
+        &[
+            tidb_log::Field::new("jobID", tidb_log::Value::I64(active.job.id)),
+            tidb_log::Field::string("job", active.job.to_string()),
+        ],
+    );
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterFinishDDLJob", &mut active.job);
     add_history_ddl_job(session, start_ts, &mut active.job, encoded, &mut mutations)?;
     Ok(PersistedDdlJobStep {

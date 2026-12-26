@@ -51,6 +51,10 @@ impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_QUERY)
     }
 
+    fn sql_killer(&self) -> std::sync::Arc<tidb_sqlkiller::SqlKiller> {
+        self.with_session(|session| Ok(session.session.sql_killer())).expect("a pooled system session is open")
+    }
+
     /// Go `session.GetStore().GetKeyspace`: the opened store owns the identity.
     fn store_keyspace(&self) -> String {
         self.with_session(|session| Ok(session.node.cross_ks_store.as_ref().map_or_else(||session.node.domain().store_keyspace().to_owned(), |store|store.keyspace.clone())))

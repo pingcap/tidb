@@ -265,21 +265,23 @@ const PD_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 struct GoHttpTransport(tidb_go_http::Client);
 
 fn pd_http_transport(tls: Option<&tikv_client::SecurityManager>) -> Result<GoHttpTransport, String> {
-    let builder = tidb_go_http::ClientBuilder::new().timeout(PD_HTTP_TIMEOUT);
+    pd_http_transport_from(tls, |key| std::env::var(key).ok())
+}
+
+/// [`pd_http_transport`] over the environment `getenv` reads: Go clones its
+/// default transport for TLS too, so the environment's proxy applies.
+fn pd_http_transport_from(
+    tls: Option<&tikv_client::SecurityManager>,
+    getenv: impl Fn(&str) -> Option<String>,
+) -> Result<GoHttpTransport, String> {
+    let builder = tidb_go_http::ClientBuilder::new().timeout(PD_HTTP_TIMEOUT).proxy_from(getenv)?;
     let builder = match tls.filter(|tls| tls.tls_configured()) {
         Some(tls) => {
             let (ca, cert, key) = tls.tls_paths();
-            let ca = std::fs::read(ca.ok_or("TLS is not configured")?).map_err(|error| error.to_string())?;
-            let identity = match (cert, key) {
-                (Some(cert), Some(key)) => Some((
-                    std::fs::read(cert).map_err(|error| error.to_string())?,
-                    std::fs::read(key).map_err(|error| error.to_string())?,
-                )),
-                _ => None,
-            };
-            builder.cluster_tls(ca, identity)
+            let text = |path: Option<&std::path::Path>| path.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
+            builder.cluster_tls_files(&text(ca), &text(cert), &text(key))?
         }
-        None => builder.proxy_from_environment()?,
+        None => builder,
     };
     builder.build().map(GoHttpTransport)
 }
@@ -351,7 +353,13 @@ impl TikvStore {
         // TLS transport with the cluster CA, else `DefaultTransport`), as a
         // goroutine client: no tokio runtime behind PD's HTTP API.
         let http = pd_http_transport(tls_config.as_ref())?;
-        let opts = vec![pd_http::with_http_client(pd_http::HttpClient::with_transport(Arc::new(http)))];
+        let opts = vec![
+            pd_http::with_http_client(pd_http::HttpClient::with_transport(Arc::new(http))),
+            pd_http::with_metrics(
+                tidb_metrics::server::PD_API_REQUEST_TOTAL.clone(),
+                tidb_metrics::server::PD_API_EXECUTION_DURATION.clone(),
+            ),
+        ];
         let pd_http_client = pd_http::new_client_with_service_discovery(
             "tikv-driver",
             store.pd_client().get_service_discovery(),
@@ -800,6 +808,16 @@ where
     Ok(block_on_runtime(&runtime, operation))
 }
 
+/// Runs one PD HTTP request from synchronous code on the store runtime its
+/// client's connections live on; a failure is Go's plain error text.
+pub fn block_on_pd<T, F>(request: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = tikv_client::Result<T>> + Send,
+    T: Send,
+{
+    block_on_store_runtime(request)?.map_err(|error| error.to_string())
+}
+
 /// Go `servicediscovery.NewMockServiceDiscovery`: a fixed member list, none
 /// of them the leader, whose membership checks do nothing.
 struct MockServiceDiscovery {
@@ -1003,5 +1021,29 @@ mod cluster_tls_tests {
             Vec::new(),
         );
         assert!(security.to_tls_config().expect("the key pair loads").is_some());
+    }
+}
+
+#[cfg(test)]
+mod pd_http_transport_tests {
+    use std::io::{BufRead, BufReader};
+
+    /// Go `pd.WithTLSConfig` clones `http.DefaultTransport`, so PD requests
+    /// take the environment's proxy with cluster TLS too.
+    #[test]
+    fn a_tls_pd_request_goes_through_the_proxy() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(listener.accept().unwrap().0).read_line(&mut line).unwrap();
+            line
+        });
+        let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/tikv-client-rs/tests/fixtures/config-cert.pem");
+        let security = tikv_client::SecurityManager::load_ca(ca).unwrap();
+        let transport =
+            super::pd_http_transport_from(Some(&security), |key| (key == "HTTPS_PROXY").then(|| proxy.clone())).unwrap();
+        transport.0.get("https://pd.example:2379/pd/api/v1/version").send().unwrap_err();
+        assert_eq!(seen.join().unwrap().trim_end(), "CONNECT pd.example:2379 HTTP/1.1");
     }
 }

@@ -839,10 +839,13 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
             }
             // Go `handlePessimisticDML` / `handlePessimisticSelectForUpdate`:
             // `OnPessimisticStmtStart` before the statement executes (a no-op
-            // for an optimistic provider).
-            if let Err(error) = self.provider_pessimistic_stmt_start() {
-                let _ = self.finish_statement_snapshot();
-                break Err(error);
+            // for an optimistic provider). A retry goes on under the same
+            // start: one that left fair locking stays out of it.
+            if retries.count() == 0 {
+                if let Err(error) = self.provider_pessimistic_stmt_start() {
+                    let _ = self.finish_statement_snapshot();
+                    break Err(error);
+                }
             }
             let start_time = std::time::Instant::now();
             let outcome = self.run_execution(run, resource_group, read_ts);

@@ -36,6 +36,7 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 tikv-client.workspace = true
 tidb-autoid = { path = "../tidb-autoid" }
 tidb-kv = { path = "../tidb-kv" }
+tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 chrono = { workspace = true }
 tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 crc32fast = { workspace = true }

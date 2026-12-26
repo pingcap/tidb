@@ -128,7 +128,7 @@ fn datum_sql_literal(datum: &Datum) -> Result<String, DriverError> {
         Datum::Bytes(value) => tidb_sqlescape::escape_sql_text("%?", &[SqlArg::Bytes(Some(value))])
             .map_err(|error| plain(error.to_string()))?,
         Datum::BinaryLiteral(value) | Datum::Bit(value) => {
-            format!("x'{}'", value.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+            format!("x'{}'", tidb_goruntime::go_hex::encode_to_string(&value.as_bytes()))
         }
         Datum::Duration(value) => quoted(value.to_string().as_bytes())?,
         Datum::Enum(value, _) => quoted(value.name_bytes())?,

@@ -246,6 +246,8 @@ fn add_batch_ddl_jobs<S: StoreClient>(
         add_batch_ddl_jobs(recalc_job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map, server_state);
         return;
     }
+    let start = std::time::Instant::now();
+    let fast_create = tidb_vardef::ENABLE_FAST_CREATE_TABLE.load(std::sync::atomic::Ordering::SeqCst);
     if !recalc_job_ws.is_empty() {
         // Go `SubmitBatch` admits every job the submitter writes. Rust's DDL
         // builders admit theirs before delivering them; the recalculator's
@@ -257,11 +259,10 @@ fn add_batch_ddl_jobs<S: StoreClient>(
             }
             return;
         }
-        insert_ddl_jobs(job_ws, opener, sess_pool, ddl_job_done_ch_map);
+        insert_ddl_jobs(job_ws, opener, sess_pool, ddl_job_done_ch_map, fast_create, start);
         return;
     }
     job_ws = other_job_ws;
-    let fast_create = tidb_vardef::ENABLE_FAST_CREATE_TABLE.load(std::sync::atomic::Ordering::SeqCst);
     if fast_create {
         match merge_create_table_jobs(job_ws) {
             Ok(merged) => job_ws = merged,
@@ -274,7 +275,7 @@ fn add_batch_ddl_jobs<S: StoreClient>(
             }
         }
     }
-    insert_ddl_jobs(job_ws, opener, sess_pool, ddl_job_done_ch_map);
+    insert_ddl_jobs(job_ws, opener, sess_pool, ddl_job_done_ch_map, fast_create, start);
 }
 
 /// Go `addBatchDDLJobs2Table`'s write of an admitted batch.
@@ -283,6 +284,8 @@ fn insert_ddl_jobs<S: StoreClient>(
     opener: &Arc<TikvStorage<S>>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     ddl_job_done_ch_map: &DdlJobDoneChMap,
+    fast_create: bool,
+    start: std::time::Instant,
 ) {
     let mut specs: Vec<JobSpec> = job_ws
         .iter_mut()
@@ -294,9 +297,31 @@ fn insert_ddl_jobs<S: StoreClient>(
         &mut specs,
         |specs| Some(ddl_job_done_ch_map.register_job_done_channels(specs)),
     );
+    let mut jobs = String::new();
     for (job_w, spec) in job_ws.iter_mut().zip(specs) {
         job_w.spec = spec;
         job_w.notify_result(&result);
+        jobs.push_str(&job_w.spec.job.to_string());
+        jobs.push_str("; ");
+        tidb_metrics::ddl::observe_ddl_worker_operation(
+            "add_job",
+            &job_w.spec.job.type_.to_string(),
+            tidb_metrics::ret_label(&result),
+            start,
+        );
+    }
+    let jobs = tidb_log::Field::string("jobs", jobs);
+    match result {
+        Err(error) => tidb_ddl_logutil::ddl_logger()
+            .warn("add DDL jobs failed", &[jobs, tidb_logutil::zap_error(error)]),
+        Ok(()) => tidb_ddl_logutil::ddl_logger().info(
+            "add DDL jobs",
+            &[
+                tidb_log::Field::new("batch count", tidb_log::Value::I64(job_ws.len() as i64)),
+                jobs,
+                tidb_log::Field::new("fast_create", tidb_log::Value::Bool(fast_create)),
+            ],
+        ),
     }
 }
 

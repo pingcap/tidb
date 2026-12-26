@@ -292,7 +292,8 @@ impl<T: Serialize> Serialize for GoPointerSlice<T> {
     }
 }
 
-pub(crate) struct RawObjectMembers<'de>(pub(crate) Vec<(String, &'de RawValue)>);
+/// A JSON object's members in the order of the text.
+pub struct RawObjectMembers<'de>(pub Vec<(String, &'de RawValue)>);
 
 pub(crate) struct RawArrayMembers<'de>(pub(crate) Vec<&'de RawValue>);
 
@@ -1621,18 +1622,7 @@ impl serde_json::ser::Formatter for GoFloatFormatter {
         writer: &mut W,
         value: f64,
     ) -> std::io::Result<()> {
-        let magnitude = value.abs();
-        if magnitude != 0.0 && !(1e-6..1e21).contains(&magnitude) {
-            // Go emits a signed exponent with no padding: 1e+21, 1e-07 -> 1e-7.
-            let exponential = format!("{value:e}");
-            let (mantissa, exponent) = exponential.split_once('e').unwrap_or((&exponential, "0"));
-            let (sign, digits) = exponent
-                .strip_prefix('-')
-                .map_or(('+', exponent), |rest| ('-', rest));
-            write!(writer, "{mantissa}e{sign}{digits}")
-        } else {
-            write!(writer, "{value}")
-        }
+        writer.write_all(tidb_stringutil::go_json_float(value).as_bytes())
     }
 
     fn write_raw_fragment<W: std::io::Write + ?Sized>(

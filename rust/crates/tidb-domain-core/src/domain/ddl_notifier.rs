@@ -143,15 +143,7 @@ fn cluster_session(
 }
 
 fn bytes_literal(bytes: &[u8]) -> String {
-    let mut literal = String::with_capacity(bytes.len() * 2 + 3);
-    literal.push_str("X'");
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for byte in bytes {
-        literal.push(HEX[usize::from(byte >> 4)] as char);
-        literal.push(HEX[usize::from(byte & 0x0f)] as char);
-    }
-    literal.push('\'');
-    literal
+    format!("X'{}'", tidb_goruntime::go_hex::encode_uppercase_to_string(bytes))
 }
 
 fn run_auto_analyze(global_vars: &tidb_domain::global_sysvars::GlobalSysvars) -> bool {

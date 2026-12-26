@@ -21,6 +21,9 @@ tidb-stmtctx = { path = "../tidb-stmtctx" }
 tidb-execdetails = { path = "../tidb-execdetails" }
 tidb-txninfo = { path = "../tidb-txninfo" }
 tidb-memory = { path = "../tidb-memory" }
+tidb-log = { path = "../tidb-log" }
+tidb-logutil = { path = "../tidb-logutil" }
+tidb-metrics = { path = "../tidb-metrics" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 chrono = { workspace = true }
 tidb-datatype = { path = "../tidb-datatype" }

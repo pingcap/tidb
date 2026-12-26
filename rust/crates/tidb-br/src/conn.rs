@@ -220,25 +220,18 @@ pub fn handle_tikv_address(store: &metapb::Store, http_prefix: &str) -> Result<S
 
 use tidb_go_net::join_host_port_str;
 
-/// Go `httputil.NewClient(tlsConf)`: a client for TiKV's status ports.
+/// Go `httputil.NewClient(tlsConf)`: a client for TiKV's status ports, over
+/// Go's default transport (its proxy included).
 ///
 /// # Errors
-/// The TLS files cannot be read.
+/// The TLS files cannot be read, or the environment's proxy is invalid.
 pub fn new_http_client(security: &tidb_pd_client::ClusterSecurity) -> Result<tidb_go_http::Client> {
-    let mut builder = tidb_go_http::ClientBuilder::new();
-    if security.is_tls_enabled() {
-        let ca = std::fs::read(security.ca_path()).map_err(|e| errors::errorf(e.to_string()))?;
-        let identity = if security.cert_path().is_empty() || security.key_path().is_empty() {
-            None
-        } else {
-            Some((
-                std::fs::read(security.cert_path()).map_err(|e| errors::errorf(e.to_string()))?,
-                std::fs::read(security.key_path()).map_err(|e| errors::errorf(e.to_string()))?,
-            ))
-        };
-        builder = builder.cluster_tls(ca, identity);
-    }
-    builder.build().map_err(errors::errorf)
+    tidb_go_http::ClientBuilder::new()
+        .timeout(std::time::Duration::from_secs(30))
+        .proxy_from_environment()
+        .and_then(|builder| builder.cluster_tls_files(security.ca_path(), security.cert_path(), security.key_path()))
+        .and_then(tidb_go_http::ClientBuilder::build)
+        .map_err(errors::errorf)
 }
 
 /// Go `util.GetConfigFromTiKVStores`: `f` over each up store's `/config`

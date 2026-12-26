@@ -127,7 +127,7 @@ fn validate_json_schema(schema: &JsonSchema, document: &Datum) -> Result<Datum, 
 pub(super) fn json_valid_string(value: &Datum) -> Result<Datum, EvalError> {
     let text = crate::arg_eval_type::eval_string_bytes(value)?;
     Ok(text.map_or(Datum::Null, |text| {
-        Datum::Int(i64::from(tidb_datatype::json_scanner::valid(text)))
+        Datum::Int(i64::from(tidb_goruntime::go_json_scanner::valid(text)))
     }))
 }
 
