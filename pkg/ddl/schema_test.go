@@ -1132,3 +1132,136 @@ func TestSchemaReadOnlyBlockFKCascadeOnDuplicateKeyUpdateAndReplace(t *testing.T
 	tk.MustQuery("select * from ro_fk_parent_replace.parent").Check(testkit.Rows("1 100"))
 	tk.MustQuery("select * from ro_fk_child_replace.child").Check(testkit.Rows("1 1"))
 }
+
+func TestForeignKeyReadOnlyChild(t *testing.T) {
+	enableReadOnlyDDLFp(t)
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create database rw")
+	tk.MustExec("use rw")
+	tk.MustExec("create database ro")
+	tk.MustExec("create table p(id int primary key, a int)")
+	tk.MustExec("create table other(id int)")
+	tk.MustExec("create table ro.c(pid int, foreign key(pid) references rw.p(id))")
+	tk.MustExec("alter database ro read only = 1")
+	admin := testkit.NewTestKit(t, store)
+	admin.MustExec("create user writer")
+	admin.MustExec("grant all privileges on *.* to writer")
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "writer", Hostname: "%"}, nil, nil, nil))
+	for _, sql := range []string{
+		"rename table p to q",
+		"rename table p to q, other to other2",
+		"alter table p change id k int",
+		"alter table p change id k int, add column b int",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			tk.MustGetErrCode(sql, errno.ErrSchemaInReadOnlyMode)
+		})
+	}
+	for _, tc := range []struct {
+		sql    string
+		action model.ActionType
+	}{
+		{"alter table rw.p rename column id to k", model.ActionModifyColumn},
+		{"alter table rw.p rename column id to id2, add column extra int", model.ActionMultiSchemaChange},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			var covered atomic.Bool
+			checkTargets := func(job *model.Job) {
+				if job.Type != tc.action {
+					return
+				}
+				var parent, child bool
+				for _, target := range job.InvolvingSchemaInfo {
+					if target.Mode != model.ExclusiveInvolving {
+						continue
+					}
+					switch {
+					case target.Database == "rw" && target.Table == "p":
+						parent = true
+					case target.Database == "ro" && target.Table == "c":
+						child = true
+					}
+				}
+				covered.Store(parent && child)
+			}
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", checkTargets)
+			tk.MustGetErrCode(tc.sql, errno.ErrSchemaInReadOnlyMode)
+			require.True(t, covered.Load())
+		})
+	}
+	// Simulate a job built before the child existed. Check that it originally
+	// covered the child, then remove it to exercise cancellation after the
+	// owner has staged the parent renames in its transaction.
+	t.Run("stale rename scope", func(t *testing.T) {
+		var moved atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRenameLabelRules", func() {
+			moved.Store(true)
+		})
+		var covered atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type != model.ActionRenameTables || job.IsDone() {
+				return
+			}
+			for i, target := range job.InvolvingSchemaInfo {
+				if target.Database == "ro" && target.Table == "c" && target.Mode == model.ExclusiveInvolving {
+					covered.Store(true)
+					job.InvolvingSchemaInfo = append(job.InvolvingSchemaInfo[:i], job.InvolvingSchemaInfo[i+1:]...)
+					break
+				}
+			}
+		})
+		tk.MustGetErrCode("rename table p to q, other to other2", errno.ErrSchemaInReadOnlyMode)
+		require.False(t, moved.Load())
+		require.True(t, covered.Load())
+		tk.MustQuery("select id from other").Check(testkit.Rows())
+	})
+	tk.MustExec("alter table p change a a2 int")
+	check := func(parent, col string) {
+		tk.MustQuery("select referenced_table_name, referenced_column_name from information_schema.key_column_usage where table_schema='ro' and table_name='c' and referenced_table_name is not null").Check(testkit.Rows(parent + " " + col))
+		tk.MustQuery("select " + col + " from " + parent).Check(testkit.Rows())
+	}
+	check("p", "id")
+	// A rename chain that restores the original name leaves the child untouched.
+	tk.MustExec("rename table p to tmp, tmp to p")
+	admin.MustExec("grant restricted_replica_writer_admin on *.* to writer")
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "writer", Hostname: "%"}, nil, nil, nil))
+	tk.MustExec("rename table rw.p to rw.q")
+	tk.MustExec("alter table rw.q change id k int")
+	check("q", "k")
+
+	t.Run("late child", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		other := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create database ro_late")
+		tk.MustExec("create table p_late(id int unique)")
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob", func() {
+			other.MustExec("create table ro_late.c(pid int, foreign key(pid) references test.p_late(id))")
+			other.MustExec("alter database ro_late read only = 1")
+		})
+		// Simulate a child created after the job's write targets were collected.
+		var sawFlag atomic.Bool
+		var jobID atomic.Int64
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type == model.ActionModifyColumn {
+				job.InvolvingSchemaInfo = nil
+				jobID.Store(job.ID)
+				info, err := meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetTable(job.SchemaID, job.TableID)
+				if err == nil && mysql.HasPreventNullInsertFlag(info.Columns[0].GetFlag()) {
+					sawFlag.Store(true)
+				}
+			}
+		})
+		tk.MustGetErrCode("alter table p_late change id k int not null", errno.ErrSchemaInReadOnlyMode)
+		require.True(t, sawFlag.Load())
+		history, err := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, err)
+		require.Equal(t, model.JobStateRollbackDone, history.State)
+		// Rollback must remove the temporary NULL write restriction.
+		tk.MustExec("insert into p_late(id) values (null)")
+		tk.MustQuery("select referenced_column_name from information_schema.key_column_usage " +
+			"where table_schema='ro_late' and table_name='c' and referenced_table_name is not null").
+			Check(testkit.Rows("id"))
+	})
+}

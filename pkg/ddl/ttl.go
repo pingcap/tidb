@@ -167,9 +167,13 @@ func checkTTLInfoValid(schema ast.CIStr, tblInfo *model.TableInfo, foreignKeyChe
 	}
 
 	if foreignKeyCheckIs != nil {
-		// checks even when the foreign key check is not enabled, to keep safe
-		if referredFK := checkTableHasForeignKeyReferred(foreignKeyCheckIs, schema.L, tblInfo.Name.L, nil, true); referredFK != nil {
-			return dbterror.ErrUnsupportedTTLReferencedByFK
+		// Existing references still block TTL when foreign key enforcement is disabled.
+		if err := validateFK(foreignKeyCheckIs, nil, fkOpIsolate{
+			schema: schema.L,
+			tbl:    tblInfo,
+			action: model.ActionAlterTTLInfo,
+		}); err != nil {
+			return err
 		}
 	}
 

@@ -111,6 +111,9 @@ type jobContext struct {
 	// multiSchemaDiff accumulates related-table updates while sub-jobs cross
 	// the non-revertible boundary in the same transaction.
 	multiSchemaDiff *model.SchemaDiff
+	// FK parents participate in schema synchronization without being written.
+	fkParents   []schemaIDAndTableInfo
+	extraMDLIDs []int64
 	// DXF propagates add-index reorganization RU v2 through recordDistTaskRU ->
 	// reorgCtx.ru -> reorgFnResult.ru -> stageReorgResultRU -> pendingReorgRU ->
 	// accountPendingReorgRU -> Job.RU, reading the workload from the task meta.
@@ -380,7 +383,7 @@ func (w *worker) updateDDLJob(jobCtx *jobContext, job *model.Job, updateRawArgs 
 }
 
 // registerMDLInfo registers metadata lock info.
-func (w *worker) registerMDLInfo(job *model.Job, ver int64) error {
+func (w *worker) registerMDLInfo(job *model.Job, ver int64, extraIDs []int64) error {
 	if !vardef.IsMDLEnabled() {
 		return nil
 	}
@@ -396,6 +399,19 @@ func (w *worker) registerMDLInfo(job *model.Job, ver int64) error {
 	}
 	ownerID := w.ownerManager.ID()
 	ids := rows[0].GetString(0)
+	if len(extraIDs) > 0 {
+		seen := make(map[string]struct{})
+		for _, id := range strings.Split(ids, ",") {
+			seen[id] = struct{}{}
+		}
+		for _, tableID := range extraIDs {
+			id := fmt.Sprint(tableID)
+			if _, ok := seen[id]; !ok {
+				ids += "," + id
+				seen[id] = struct{}{}
+			}
+		}
+	}
 	var sql string
 	if metadef.IsSystemRelatedDB(strings.ToLower(job.SchemaName)) {
 		// DDLs that modify system tables could only happen in upgrade process,
@@ -715,6 +731,8 @@ func (w *worker) transitOneJobStep(
 		})
 		return 0, w.handleJobDone(jobCtx, job, true)
 	}
+	jobCtx.fkParents = nil
+	jobCtx.extraMDLIDs = nil
 	failpoint.InjectCall("beforeRunOneJobStep", job)
 
 	start := time.Now()
@@ -763,7 +781,7 @@ func (w *worker) commitActiveJobStep(
 	panicked bool,
 ) (int64, error) {
 	job := jobW.Job
-	err := w.registerMDLInfo(job, schemaVer)
+	err := w.registerMDLInfo(job, schemaVer, jobCtx.extraMDLIDs)
 	if err != nil {
 		w.sess.Rollback()
 		return 0, err
@@ -957,6 +975,7 @@ func (w *worker) runOneJobStep(
 	job *model.Job,
 ) (res runStepResult) {
 	entryState := job.State
+	entrySchemaState := job.SchemaState
 	prevStepOutcome := jobCtx.stepOutcome
 	jobCtx.stepOutcome = nil
 	defer func() {
@@ -1035,7 +1054,8 @@ func (w *worker) runOneJobStep(
 				}
 				return runStepResult{ver: ver, err: w.countForError(jobCtx, job, err)}
 			}
-			job.CheckSchemaReadOnly = false
+			// Rewrites can discover children created after submission.
+			job.CheckSchemaReadOnly = mayUpdateForeignKeyChildren(job)
 		}
 		if jobCtx.shouldPollDDLJob() {
 			failpoint.InjectCall("beforePollDDLJob")
@@ -1125,6 +1145,7 @@ func (w *worker) runOneJobStep(
 
 	// Save errors in job if any, so that others can know errors happened.
 	if err != nil {
+		err = handleFKError(job, entrySchemaState, err)
 		err = w.countForError(jobCtx, job, err)
 	}
 	return runStepResult{ver: ver, updateRawArgs: updateRawArgs, err: err}

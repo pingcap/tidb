@@ -107,6 +107,8 @@ var allTestCase = []testCancelJob{
 	// Create table.
 	{"create table test_create_table(a int)", true, model.StateNone, true, false, nil},
 	{"create table test_create_table(a int)", false, model.StatePublic, false, true, nil},
+	{"create table test_create_fk_table(a int, foreign key (a) references test_fk_parent(a))", true, model.StateNone, true, false, []string{"create table if not exists test_fk_parent(a int primary key)", "drop table if exists test_create_fk_table"}},
+	{"create table test_create_fk_table(a int, foreign key (a) references test_fk_parent(a))", false, model.StateDeleteOnly, true, true, []string{"create table if not exists test_fk_parent(a int primary key)", "drop table if exists test_create_fk_table"}},
 	// Drop table.
 	{"drop table test_create_table", true, model.StatePublic, true, false, nil},
 	{"drop table test_create_table", false, model.StateWriteOnly, true, true, []string{"create table if not exists test_create_table(a int)"}},
@@ -336,6 +338,14 @@ func TestCancelVariousJobs(t *testing.T) {
 		runCase := func() {
 			i.Store(int64(j))
 			msg := fmt.Sprintf("sql: %s, state: %s", tc.sql, tc.cancelState)
+			checkCancel := func() {
+				if tc.cancelState == model.StateDeleteOnly && strings.HasPrefix(tc.sql, "create table") {
+					require.True(t, canceled.Load(), msg)
+				}
+				if canceled.Load() {
+					require.Equal(t, tc.expectCancelled, cancelResult.Load(), msg)
+				}
+			}
 			if tc.onJobBefore {
 				resetHook()
 				for _, prepareSQL := range tc.prepareSQL {
@@ -351,9 +361,7 @@ func TestCancelVariousJobs(t *testing.T) {
 					tk.MustExec(tc.sql)
 				}
 				waitDDLWorkerExited()
-				if canceled.Load() {
-					require.Equal(t, tc.expectCancelled, cancelResult.Load(), msg)
-				}
+				checkCancel()
 			}
 			if tc.onJobUpdate {
 				resetHook()
@@ -370,9 +378,7 @@ func TestCancelVariousJobs(t *testing.T) {
 					tk.MustExec(tc.sql)
 				}
 				waitDDLWorkerExited()
-				if canceled.Load() {
-					require.Equal(t, tc.expectCancelled, cancelResult.Load(), msg)
-				}
+				checkCancel()
 			}
 		}
 		if !requiresStarterForFullText(tc) {

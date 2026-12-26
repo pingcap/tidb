@@ -340,6 +340,14 @@ func SetSchemaDiffForMultiInfos(diff *model.SchemaDiff, multiInfos ...schemaIDAn
 	}
 }
 
+// Sub-jobs that share a version can discover additional tables after its allocation.
+func (jobCtx *jobContext) addRelatedTables(diff *model.SchemaDiff, infos ...schemaIDAndTableInfo) {
+	SetSchemaDiffForMultiInfos(diff, infos...)
+	for _, info := range infos {
+		jobCtx.extraMDLIDs = append(jobCtx.extraMDLIDs, info.tblInfo.ID)
+	}
+}
+
 // updateSchemaVersion increments the schema version by 1 and sets SchemaDiff.
 func updateSchemaVersion(jobCtx *jobContext, job *model.Job, multiInfos ...schemaIDAndTableInfo) (int64, error) {
 	var err error
@@ -395,7 +403,8 @@ func updateSchemaVersion(jobCtx *jobContext, job *model.Job, multiInfos ...schem
 	if err != nil {
 		return 0, err
 	}
-	SetSchemaDiffForMultiInfos(diff, multiInfos...)
+	jobCtx.addRelatedTables(diff, multiInfos...)
+	jobCtx.addRelatedTables(diff, jobCtx.fkParents...)
 	err = jobCtx.metaMut.SetSchemaDiff(diff)
 	return schemaVersion, errors.Trace(err)
 }

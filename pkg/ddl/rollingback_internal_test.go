@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -48,10 +49,15 @@ func TestCancelQueuedAddIndexKeepsExistingIndex(t *testing.T) {
 			err = kv.RunInNewTxn(context.Background(), store, true, func(_ context.Context, txn kv.Transaction) error {
 				m := meta.NewMutator(txn)
 				require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 1, Name: ast.NewCIStr("test")}))
-				require.NoError(t, m.CreateTableOrView(1, &model.TableInfo{
+				tbl := &model.TableInfo{
 					ID: 2, Name: ast.NewCIStr("t"), State: model.StatePublic, Indices: []*model.IndexInfo{index},
-				}))
-				jobCtx := &jobContext{metaMut: m, schemaVersionManager: newSchemaVersionManager(store)}
+				}
+				require.NoError(t, m.CreateTableOrView(1, tbl))
+				cache := infoschema.NewCache(nil, 1)
+				cache.Insert(infoschema.MockInfoSchema([]*model.TableInfo{tbl}), 0)
+				jobCtx := &jobContext{
+					metaMut: m, schemaVersionManager: newSchemaVersionManager(store), infoCache: cache,
+				}
 				defer jobCtx.unlockSchemaVersion(jobCtx, job.ID)
 				_, cancelErr := convertNotReorgAddIdxJob2RollbackJob(jobCtx, job, dbterror.ErrCancelledDDLJob)
 				require.True(t, dbterror.ErrCancelledDDLJob.Equal(cancelErr), "%v", cancelErr)

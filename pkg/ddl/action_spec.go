@@ -190,7 +190,7 @@ func buildActionSpecs() *[256]actionSpec {
 		},
 		model.ActionCreateTable: {
 			runStep:    (*worker).onCreateTable,
-			cancelStep: cancelDirectly,
+			cancelStep: cancelAtStateNone,
 			gc:         noActionGC,
 		},
 		model.ActionDropTable: {

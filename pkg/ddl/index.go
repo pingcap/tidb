@@ -929,7 +929,6 @@ func onRenameIndex(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	renameHiddenColumns(tblInfo, from, to)
 
 	if ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true); err != nil {
-		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
 	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
@@ -971,7 +970,6 @@ func onAlterIndexVisibility(sctx sessionctx.Context, jobCtx *jobContext, job *mo
 
 	setIndexVisibility(tblInfo, from, invisible)
 	if ver, err = updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, true); err != nil {
-		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
 	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
@@ -2583,13 +2581,6 @@ func checkDropIndex(sctx sessionctx.Context, infoCache *infoschema.InfoCache, t 
 			return nil, nil, false, errors.Trace(err)
 		}
 
-		// The atomic commit batch applies earlier DROP FOREIGN KEY clauses.
-		// Check the supporting index when its drop starts, skipping cancellation.
-		if job.MultiSchemaInfo == nil || job.IsRollingback() || (!job.MultiSchemaInfo.Revertible && !job.IsCancelling()) {
-			if err := checkIndexNeededInForeignKeyInOwner(infoCache, job, job.SchemaName, tblInfo, indexInfo); err != nil {
-				return nil, nil, false, errors.Trace(err)
-			}
-		}
 		indexInfos = append(indexInfos, indexInfo)
 	}
 	effectiveBaseTableInfo := buildEffectiveBaseTableInfoForDropIndexMViewMinMaxConstraints(

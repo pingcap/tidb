@@ -440,26 +440,25 @@ func collectSubJob(m *model.MultiSchemaInfo, jobW *JobWrapper) {
 }
 
 func appendInvolvingSchemaInfo(dst []model.InvolvingSchemaInfo, src ...model.InvolvingSchemaInfo) []model.InvolvingSchemaInfo {
-	for _, info := range src {
-		found := false
-		for i := range dst {
-			if dst[i].Database != info.Database ||
-				dst[i].Table != info.Table ||
-				dst[i].Policy != info.Policy ||
-				dst[i].ResourceGroup != info.ResourceGroup {
+	type key struct {
+		database, table, policy, resourceGroup, affinityTableGroup string
+	}
+	index := make(map[key]int, len(dst)+len(src))
+	result := dst[:0]
+	for _, entries := range [][]model.InvolvingSchemaInfo{dst, src} {
+		for _, info := range entries {
+			k := key{info.Database, info.Table, info.Policy, info.ResourceGroup, info.AffinityTableGroup}
+			if i, ok := index[k]; ok {
+				if info.Mode == model.ExclusiveInvolving {
+					result[i].Mode = model.ExclusiveInvolving
+				}
 				continue
 			}
-			if dst[i].Mode == model.SharedInvolving && info.Mode == model.ExclusiveInvolving {
-				dst[i].Mode = model.ExclusiveInvolving
-			}
-			found = true
-			break
-		}
-		if !found {
-			dst = append(dst, info)
+			index[k] = len(result)
+			result = append(result, info)
 		}
 	}
-	return dst
+	return result
 }
 
 func mergeAddIndex(info *model.MultiSchemaInfo) {

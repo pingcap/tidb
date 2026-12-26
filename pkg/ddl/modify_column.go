@@ -172,7 +172,7 @@ func initializeChangingIndexes(
 	return nil
 }
 
-func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
 	args, err := model.GetModifyColumnArgs(job)
 	defer func() {
 		failpoint.InjectCall("getModifyColumnType", args.ModifyColumnType)
@@ -187,8 +187,25 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return ver, errors.Trace(err)
 	}
 
+	// A failed step restores the entry flags in KV even if precheck cleared them in memory.
+	hadModifyFlag := hasModifyFlag(oldCol)
+	defer func() {
+		if err != nil && hadModifyFlag && job.SchemaState == model.StateNone && !job.IsRollingback() &&
+			(isFKError(err) || job.IsCancelled()) && args.ModifyColumnType != model.ModifyTypeNone {
+			job.State = model.JobStateRollingback
+		}
+	}()
+
 	// The column found by name may not be the one checked when the job was submitted.
 	if job.SchemaState == model.StateNone && !job.IsRollingback() {
+		if err := validateOwnerFK(jobCtx, job, fkOpModifyCol{
+			schema: job.SchemaName,
+			tbl:    tblInfo,
+			oldCol: oldCol,
+			newCol: args.Column,
+		}); err != nil {
+			return ver, err
+		}
 		if err := checkGeometryModify(oldCol, args.Column); err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
@@ -546,7 +563,7 @@ func (w *worker) finishModifyColumnWithoutReorg(
 		return ver, errors.Trace(err)
 	}
 
-	childTableInfos, err := adjustForeignKeyChildTableInfoAfterModifyColumn(jobCtx.infoCache, jobCtx.metaMut, job, tblInfo, newCol, oldCol)
+	childTableInfos, err := rewriteAfterColumnRename(jobCtx, job, tblInfo, oldCol.Name, newCol.Name)
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
@@ -560,8 +577,6 @@ func (w *worker) finishModifyColumnWithoutReorg(
 	multiInfos := append(childTableInfos, mvRelatedInfos...)
 	ver, err = updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, true, multiInfos...)
 	if err != nil {
-		// Modified the type definition of 'null' to 'not null' before this, so rollBack the job when an error occurs.
-		job.State = model.JobStateRollingback
 		return ver, errors.Trace(err)
 	}
 
@@ -1266,22 +1281,9 @@ func adjustTableInfoAfterModifyColumn(
 	tblInfo.Columns[oldCol.Offset] = newCol
 	tblInfo.MoveColumnInfo(oldCol.Offset, destOffset)
 	updateNewIdxColsNameOffset(tblInfo.Indices, oldCol.Name, newCol)
-	updateFKInfoWhenModifyColumn(tblInfo, oldCol.Name, newCol.Name)
+
 	updateTTLInfoWhenModifyColumn(tblInfo, oldCol.Name, newCol.Name)
 	return nil
-}
-
-func updateFKInfoWhenModifyColumn(tblInfo *model.TableInfo, oldCol, newCol ast.CIStr) {
-	if oldCol.L == newCol.L {
-		return
-	}
-	for _, fk := range tblInfo.ForeignKeys {
-		for i := range fk.Cols {
-			if fk.Cols[i].L == oldCol.L {
-				fk.Cols[i] = newCol
-			}
-		}
-	}
 }
 
 func updateTTLInfoWhenModifyColumn(tblInfo *model.TableInfo, oldCol, newCol ast.CIStr) {
@@ -1293,45 +1295,6 @@ func updateTTLInfoWhenModifyColumn(tblInfo *model.TableInfo, oldCol, newCol ast.
 			tblInfo.TTLInfo.ColumnName = newCol
 		}
 	}
-}
-
-func adjustForeignKeyChildTableInfoAfterModifyColumn(infoCache *infoschema.InfoCache, t *meta.Mutator, job *model.Job, tblInfo *model.TableInfo, newCol, oldCol *model.ColumnInfo) ([]schemaIDAndTableInfo, error) {
-	if !vardef.EnableForeignKey.Load() || newCol.Name.L == oldCol.Name.L {
-		return nil, nil
-	}
-	is := infoCache.GetLatest()
-	referredFKs := is.GetTableReferredForeignKeys(job.SchemaName, tblInfo.Name.L)
-	if len(referredFKs) == 0 {
-		return nil, nil
-	}
-	fkh := newForeignKeyHelper()
-	fkh.addLoadedTable(job.SchemaName, tblInfo.Name.L, job.SchemaID, tblInfo)
-	for _, referredFK := range referredFKs {
-		info, err := fkh.getTableFromStorage(is, t, referredFK.ChildSchema, referredFK.ChildTable)
-		if err != nil {
-			if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
-				continue
-			}
-			return nil, err
-		}
-		fkInfo := model.FindFKInfoByName(info.tblInfo.ForeignKeys, referredFK.ChildFKName.L)
-		if fkInfo == nil {
-			continue
-		}
-		for i := range fkInfo.RefCols {
-			if fkInfo.RefCols[i].L == oldCol.Name.L {
-				fkInfo.RefCols[i] = newCol.Name
-			}
-		}
-	}
-	infoList := make([]schemaIDAndTableInfo, 0, len(fkh.loaded))
-	for _, info := range fkh.loaded {
-		if info.tblInfo.ID == tblInfo.ID {
-			continue
-		}
-		infoList = append(infoList, info)
-	}
-	return infoList, nil
 }
 
 // checkModifyColumnData checks the values of the old column data
@@ -1637,11 +1600,15 @@ func (w *worker) doModifyColumnTypeWithData(
 			moveIndexInfoToDest(tblInfo, changingCol, oldIdxInfos, changingIdxInfos)
 			updateModifyingCols(oldCol, changingCol)
 
-			job.SchemaState = model.StatePublic
-			ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
+			children, err := rewriteAfterColumnRename(jobCtx, job, tblInfo, args.OldColumnName, colName)
+			if err != nil {
+				return ver, err
+			}
+			ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true, children...)
 			if err != nil {
 				return ver, errors.Trace(err)
 			}
+			job.SchemaState = model.StatePublic
 		}
 	case model.StatePublic:
 		oldIdxInfos := buildRelatedIndexInfos(tblInfo, oldCol.ID)
@@ -1860,11 +1827,15 @@ func (w *worker) doModifyColumnIndexReorg(
 					}
 				}
 			}
-			job.SchemaState = model.StatePublic
-			ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
+			children, err := rewriteAfterColumnRename(jobCtx, job, tblInfo, args.OldColumnName, colName)
+			if err != nil {
+				return ver, err
+			}
+			ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true, children...)
 			if err != nil {
 				return ver, errors.Trace(err)
 			}
+			job.SchemaState = model.StatePublic
 		}
 	case model.StatePublic:
 		if len(oldIdxInfos) == 0 {
@@ -2475,10 +2446,6 @@ func GetModifiableColumnJob(
 		return nil, err
 	}
 
-	if err = checkModifyColumnWithForeignKeyConstraint(is, schema.Name.L, t.Meta(), col.ColumnInfo, newCol.ColumnInfo); err != nil {
-		return nil, errors.Trace(err)
-	}
-
 	// Copy index related options to the new spec.
 	indexFlags := col.FieldType.GetFlag() & (mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag)
 	newCol.FieldType.AddFlag(indexFlags)
@@ -2490,6 +2457,17 @@ func GetModifiableColumnJob(
 	if err = processModifyColumnOptions(sctx, newCol, specNewColumn.Options, col.GeneratedExprString); err != nil {
 		return nil, errors.Trace(err)
 	}
+	if is != nil {
+		if err = validateFK(is, nil, fkOpModifyCol{
+			schema: schema.Name.L,
+			tbl:    t.Meta(),
+			oldCol: col.ColumnInfo,
+			newCol: newCol.ColumnInfo,
+		}); err != nil {
+			return nil, errors.Trace(err)
+		}
+	}
+
 	if err = checkGeometryColumn(newCol.ColumnInfo); err != nil {
 		return nil, errors.Trace(err)
 	}

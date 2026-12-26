@@ -268,9 +268,6 @@ func checkDropColumn(jobCtx *jobContext, job *model.Job) (*model.TableInfo, *mod
 		job.State = model.JobStateCancelled
 		return nil, nil, nil, false, errors.Trace(err)
 	}
-	if err = checkDropColumnWithForeignKeyConstraintInOwner(jobCtx.infoCache, job, tblInfo, colName.L); err != nil {
-		return nil, nil, nil, false, errors.Trace(err)
-	}
 	if err = checkDropColumnWithTTLConfig(tblInfo, colName.L); err != nil {
 		return nil, nil, nil, false, errors.Trace(err)
 	}
@@ -1205,7 +1202,6 @@ func updateColumnDefaultValue(jobCtx *jobContext, job *model.Job, newCol *model.
 
 	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 	if err != nil {
-		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
 
@@ -1249,18 +1245,6 @@ func listIndicesWithColumn(colName string, indices []*model.IndexInfo) []*model.
 		}
 	}
 	return ret
-}
-
-// GetColumnForeignKeyInfo returns the wanted foreign key info
-func GetColumnForeignKeyInfo(colName string, fkInfos []*model.FKInfo) *model.FKInfo {
-	for _, fkInfo := range fkInfos {
-		for _, col := range fkInfo.Cols {
-			if col.L == colName {
-				return fkInfo
-			}
-		}
-	}
-	return nil
 }
 
 // AllocateColumnID allocates next column ID from TableInfo.

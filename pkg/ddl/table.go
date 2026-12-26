@@ -138,7 +138,14 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 				job.State = model.JobStateCancelled
 				return ver, errors.Trace(err)
 			}
-			err = checkDropTableHasForeignKeyReferredInOwner(jobCtx.infoCache, job, args)
+			err = validateOwnerFK(jobCtx, job, fkOpDrop{
+				action:  job.Type,
+				fkCheck: args.FKCheck,
+				targets: []ast.Ident{{
+					Schema: ast.NewCIStr(job.SchemaName),
+					Name:   ast.NewCIStr(job.TableName),
+				}},
+			})
 			if err != nil {
 				return ver, err
 			}
@@ -291,7 +298,11 @@ func (w *worker) onRecoverTable(jobCtx *jobContext, job *model.Job) (ver int64, 
 	}
 	var snapshotMeta meta.Reader = meta.NewReader(w.store.GetSnapshot(kv.NewVersion(recoverInfo.SnapshotTS)))
 	failpoint.InjectCall("recoverTableForeignKeySnapshot", recoverInfo, &snapshotMeta)
-	if err = checkRecoverTableForeignKeys(jobCtx.infoCache.GetLatest(), job.SchemaName, recoverInfo, snapshotMeta); err != nil {
+	if err = validateOwnerFK(jobCtx, nil, fkOpRecover{
+		schema: job.SchemaName,
+		info:   recoverInfo,
+		snap:   snapshotMeta,
+	}); err != nil {
 		// Keep transient snapshot failures retryable by the owner.
 		if isPermanentRecoverTableForeignKeyError(err) {
 			job.State = model.JobStateCancelled
@@ -764,7 +775,14 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 	}
 	// Copy the old tableInfo for later usage.
 	oldTblInfo := tblInfo.Clone()
-	err = checkTruncateTableHasForeignKeyReferredInOwner(jobCtx.infoCache, job, tblInfo, args.FKCheck)
+	err = validateOwnerFK(jobCtx, job, fkOpDrop{
+		action:  job.Type,
+		fkCheck: args.FKCheck,
+		targets: []ast.Ident{{
+			Schema: ast.NewCIStr(job.SchemaName),
+			Name:   tblInfo.Name,
+		}},
+	})
 	if err != nil {
 		return ver, err
 	}
@@ -1100,7 +1118,6 @@ func (w *worker) onShardRowID(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 	}
 	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 	if err != nil {
-		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
 	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
@@ -1155,18 +1172,24 @@ func (w *worker) onRenameTable(jobCtx *jobContext, job *model.Job) (ver int64, _
 		return ver, errors.Trace(err)
 	}
 	oldTableName := tblInfo.Name
-	ver, err = checkAndRenameTables(jobCtx, metaMut, job, tblInfo, args)
+	prepareRename(tblInfo, args)
+	mut, err := newFKMutator(jobCtx, job)
+	if err != nil {
+		return ver, err
+	}
+	mut.addRenamed(oldSchemaName, oldTableName, newSchemaID, tblInfo)
+	err = mut.rewriteAfterRename()
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
-	fkh := newForeignKeyHelper()
-	err = adjustForeignKeyChildTableInfoAfterRenameTable(jobCtx.infoCache, metaMut,
-		job, &fkh, tblInfo, oldSchemaName, oldTableName, tableName, newSchemaID)
-	if err != nil {
-		return ver, errors.Trace(err)
+	if err := checkAndRenameTables(metaMut, job, tblInfo, args); err != nil {
+		return ver, err
+	}
+	if err := mut.persistRenamedChildren(); err != nil {
+		return ver, err
 	}
 	// Update masking policy names after table rename.
-	is := jobCtx.infoCache.GetLatest()
+	is := mut.is
 	newDB, ok := is.SchemaByID(newSchemaID)
 	if !ok {
 		job.State = model.JobStateCancelled
@@ -1176,7 +1199,10 @@ func (w *worker) onRenameTable(jobCtx *jobContext, job *model.Job) (ver int64, _
 		oldSchemaName, newDB.Name, oldTableName, tableName); err != nil {
 		return ver, errors.Wrapf(err, "failed to update masking policy names after table rename")
 	}
-	ver, err = updateSchemaVersion(jobCtx, job, fkh.getLoadedTables()...)
+	if err = renameLabelRules(jobCtx, job, tblInfo, args, oldTableName); err != nil {
+		return ver, errors.Trace(err)
+	}
+	ver, err = updateSchemaVersion(jobCtx, job, mut.dirtyTables()...)
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
@@ -1196,33 +1222,51 @@ func (w *worker) onRenameTables(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return finishJobRenameTables(jobCtx, job)
 	}
 
-	fkh := newForeignKeyHelper()
+	mut, err := newFKMutator(jobCtx, job)
+	if err != nil {
+		return ver, err
+	}
 	metaMut := jobCtx.metaMut
-	is := jobCtx.infoCache.GetLatest()
+	is := mut.is
+	renamed := make([]*model.TableInfo, 0, len(args.RenameTableInfos))
 	firstRenameByTableID := make(map[int64]*model.RenameTableArgs)
 	finalRenameByTableID := make(map[int64]*model.RenameTableArgs)
-	renamedTableByID := make(map[int64]schemaIDAndTableInfo)
 	for _, info := range args.RenameTableInfos {
 		job.TableID = info.TableID
 		job.TableName = info.OldTableName.L
-		tblInfo, err := GetTableInfoAndCancelFaultJob(metaMut, job, info.OldSchemaID)
-		if err != nil {
-			return ver, errors.Trace(err)
-		}
-		ver, err := checkAndRenameTables(jobCtx, metaMut, job, tblInfo, info)
-		if err != nil {
-			return ver, errors.Trace(err)
-		}
-		if _, ok := firstRenameByTableID[info.TableID]; !ok {
+		// Stage each hop so validation sees only final destinations before any metadata writes.
+		var tblInfo *model.TableInfo
+		if first, ok := firstRenameByTableID[info.TableID]; ok {
+			prev := mut.renamed[fkTable{first.OldSchemaName.L, first.OldTableName.L}]
+			if prev.schemaID != info.OldSchemaID || prev.tblInfo.Name.L != info.OldTableName.L {
+				job.State = model.JobStateCancelled
+				return ver, infoschema.ErrTableNotExists.GenWithStackByArgs(info.OldSchemaName, info.OldTableName)
+			}
+			tblInfo = prev.tblInfo.Clone()
+		} else {
+			tblInfo, err = GetTableInfoAndCancelFaultJob(metaMut, job, info.OldSchemaID)
+			if err != nil {
+				return ver, errors.Trace(err)
+			}
 			firstRenameByTableID[info.TableID] = info
 		}
+		prepareRename(tblInfo, info)
+		renamed = append(renamed, tblInfo)
 		finalRenameByTableID[info.TableID] = info
-		renamedTableByID[info.TableID] = schemaIDAndTableInfo{schemaID: info.NewSchemaID, tblInfo: tblInfo}
+		first := firstRenameByTableID[info.TableID]
+		mut.addRenamed(first.OldSchemaName, first.OldTableName, info.NewSchemaID, tblInfo)
 	}
-	err = adjustForeignKeyChildTableInfoAfterRenameTables(
-		is, metaMut, &fkh, firstRenameByTableID, finalRenameByTableID, renamedTableByID)
+	err = mut.rewriteAfterRename()
 	if err != nil {
 		return ver, errors.Trace(err)
+	}
+	for i, info := range args.RenameTableInfos {
+		if err := checkAndRenameTables(metaMut, job, renamed[i], info); err != nil {
+			return ver, err
+		}
+	}
+	if err := mut.persistRenamedChildren(); err != nil {
+		return ver, err
 	}
 	// A table can be renamed more than once in one statement. Policy rows are
 	// keyed by table ID, so write each table's final schema and table name once.
@@ -1239,7 +1283,13 @@ func (w *worker) onRenameTables(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
-	ver, err = updateSchemaVersion(jobCtx, job, fkh.getLoadedTables()...)
+	// Replay in statement order so chained renames read the preceding PD update.
+	for i, info := range args.RenameTableInfos {
+		if err = renameLabelRules(jobCtx, job, renamed[i], info, info.OldTableName); err != nil {
+			return ver, errors.Trace(err)
+		}
+	}
+	ver, err = updateSchemaVersion(jobCtx, job, mut.dirtyTables()...)
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
@@ -1247,29 +1297,7 @@ func (w *worker) onRenameTables(jobCtx *jobContext, job *model.Job) (ver int64, 
 	return ver, nil
 }
 
-func checkAndRenameTables(jobCtx *jobContext, t *meta.Mutator, job *model.Job, tblInfo *model.TableInfo, args *model.RenameTableArgs) (ver int64, _ error) {
-	err := t.DropTableOrView(args.OldSchemaID, tblInfo.ID)
-	if err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
-	}
-
-	failpoint.Inject("renameTableErr", func(val failpoint.Value) {
-		if valStr, ok := val.(string); ok {
-			if args.NewTableName.L == valStr {
-				job.State = model.JobStateCancelled
-				failpoint.Return(ver, errors.New("occur an error after renaming table"))
-			}
-		}
-	})
-
-	oldTableName := tblInfo.Name
-	tableRuleID, partRuleIDs, oldRuleIDs, oldRules, err := getOldLabelRules(jobCtx.store.GetCodec(), tblInfo, args.OldSchemaName.L, oldTableName.L)
-	if err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Wrapf(err, "failed to get old label rules from PD")
-	}
-
+func prepareRename(tblInfo *model.TableInfo, args *model.RenameTableArgs) {
 	if tblInfo.AutoIDSchemaID == 0 && args.NewSchemaID != args.OldSchemaID {
 		// The auto id is referenced by a schema id + table id
 		// Table ID is not changed between renames, but schema id can change.
@@ -1286,122 +1314,55 @@ func checkAndRenameTables(jobCtx *jobContext, t *meta.Mutator, job *model.Job, t
 	// Renaming preserves the table ID, so advance its revision to invalidate
 	// cached plans that depend on the previous name-to-ID binding.
 	tblInfo.Revision++
+}
+
+func checkAndRenameTables(t *meta.Mutator, job *model.Job, tblInfo *model.TableInfo, args *model.RenameTableArgs) error {
+	err := t.DropTableOrView(args.OldSchemaID, tblInfo.ID)
+	if err != nil {
+		job.State = model.JobStateCancelled
+		return errors.Trace(err)
+	}
+
+	failpoint.Inject("renameTableErr", func(val failpoint.Value) {
+		if valStr, ok := val.(string); ok {
+			if args.NewTableName.L == valStr {
+				job.State = model.JobStateCancelled
+				failpoint.Return(errors.New("occur an error after renaming table"))
+			}
+		}
+	})
+
 	err = t.CreateTableOrView(args.NewSchemaID, tblInfo)
 	if err != nil {
 		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
+		return errors.Trace(err)
 	}
 
-	newDBInfo, err := t.GetDatabase(args.NewSchemaID)
-	if err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
-	}
-	err = updateLabelRules(jobCtx.store.GetCodec(), newDBInfo.Name.L, tblInfo, oldRules, tableRuleID, partRuleIDs, oldRuleIDs, tblInfo.ID)
-	if err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Wrapf(err, "failed to update the label rule to PD")
-	}
-
-	return ver, nil
-}
-
-func adjustForeignKeyChildTableInfoAfterRenameTable(
-	infoCache *infoschema.InfoCache, t *meta.Mutator, job *model.Job,
-	fkh *foreignKeyHelper, tblInfo *model.TableInfo,
-	oldSchemaName, oldTableName, newTableName ast.CIStr, newSchemaID int64) error {
-	if !vardef.EnableForeignKey.Load() {
-		return nil
-	}
-	is := infoCache.GetLatest()
-	newDB, ok := is.SchemaByID(newSchemaID)
-	if !ok {
-		job.State = model.JobStateCancelled
-		return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(fmt.Sprintf("schema-ID: %v", newSchemaID))
-	}
-	referredFKs := is.GetTableReferredForeignKeys(oldSchemaName.L, oldTableName.L)
-	if len(referredFKs) == 0 {
-		return nil
-	}
-	fkh.addLoadedTable(oldSchemaName.L, oldTableName.L, newDB.ID, tblInfo)
-	err := adjustReferredForeignKeysAfterRename(is, t, fkh, referredFKs, newDB.Name, newTableName)
-	if err != nil {
-		return err
-	}
-	return updateLoadedForeignKeyTables(t, fkh)
-}
-
-func adjustForeignKeyChildTableInfoAfterRenameTables(
-	is infoschema.InfoSchema,
-	t *meta.Mutator,
-	fkh *foreignKeyHelper,
-	firstRenameByTableID, finalRenameByTableID map[int64]*model.RenameTableArgs,
-	renamedTableByID map[int64]schemaIDAndTableInfo,
-) error {
-	if !vardef.EnableForeignKey.Load() {
-		return nil
-	}
-
-	// The InfoSchema referred-FK map describes table names before the statement.
-	// Register each renamed object under its original name, but point to the
-	// TableInfo at its final location so child tables renamed earlier in the same
-	// statement are updated in place.
-	for tableID, firstRename := range firstRenameByTableID {
-		renamedTable := renamedTableByID[tableID]
-		fkh.addLoadedTable(firstRename.OldSchemaName.L, firstRename.OldTableName.L,
-			renamedTable.schemaID, renamedTable.tblInfo)
-	}
-
-	for tableID, firstRename := range firstRenameByTableID {
-		referredFKs := is.GetTableReferredForeignKeys(firstRename.OldSchemaName.L, firstRename.OldTableName.L)
-		if len(referredFKs) == 0 {
-			continue
-		}
-		finalRename := finalRenameByTableID[tableID]
-		newDB, ok := is.SchemaByID(finalRename.NewSchemaID)
-		if !ok {
-			return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(fmt.Sprintf("schema-ID: %v", finalRename.NewSchemaID))
-		}
-		if err := adjustReferredForeignKeysAfterRename(
-			is, t, fkh, referredFKs, newDB.Name, finalRename.NewTableName); err != nil {
-			return err
-		}
-	}
-	return updateLoadedForeignKeyTables(t, fkh)
-}
-
-func adjustReferredForeignKeysAfterRename(
-	is infoschema.InfoSchema,
-	t *meta.Mutator,
-	fkh *foreignKeyHelper,
-	referredFKs []*model.ReferredFKInfo,
-	newSchemaName, newTableName ast.CIStr,
-) error {
-	for _, referredFK := range referredFKs {
-		childTableInfo, err := fkh.getTableFromStorage(is, t, referredFK.ChildSchema, referredFK.ChildTable)
-		if err != nil {
-			if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
-				continue
-			}
-			return err
-		}
-		childFKInfo := model.FindFKInfoByName(childTableInfo.tblInfo.ForeignKeys, referredFK.ChildFKName.L)
-		if childFKInfo == nil {
-			continue
-		}
-		childFKInfo.RefSchema = newSchemaName
-		childFKInfo.RefTable = newTableName
-	}
 	return nil
 }
 
-func updateLoadedForeignKeyTables(t *meta.Mutator, fkh *foreignKeyHelper) error {
-	for _, info := range fkh.loaded {
-		err := updateTable(t, info.schemaID, info.tblInfo, false)
-		if err != nil {
-			return err
-		}
+func renameLabelRules(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo,
+	args *model.RenameTableArgs, oldName ast.CIStr) error {
+	codec := jobCtx.store.GetCodec()
+	tableRuleID, partRuleIDs, oldRuleIDs, oldRules, err := getOldLabelRules(
+		codec, tblInfo, args.OldSchemaName.L, oldName.L)
+	if err != nil {
+		job.State = model.JobStateCancelled
+		return errors.Wrapf(err, "failed to get old label rules from PD")
 	}
+	newDBInfo, err := jobCtx.metaMut.GetDatabase(args.NewSchemaID)
+	if err != nil {
+		job.State = model.JobStateCancelled
+		return errors.Trace(err)
+	}
+	failpoint.InjectCall("beforeRenameLabelRules")
+	err = updateLabelRules(codec, newDBInfo.Name.L, tblInfo, oldRules,
+		tableRuleID, partRuleIDs, oldRuleIDs, tblInfo.ID)
+	if err != nil {
+		job.State = model.JobStateCancelled
+		return errors.Wrapf(err, "failed to update the label rule to PD")
+	}
+
 	return nil
 }
 
@@ -1869,10 +1830,17 @@ func updateVersionAndTableInfo(jobCtx *jobContext, job *model.Job, tblInfo *mode
 		default:
 		}
 	})
-	if shouldUpdateVer && (job.MultiSchemaInfo == nil || !job.MultiSchemaInfo.SkipVersion) {
-		ver, err = updateSchemaVersion(jobCtx, job, multiInfos...)
-		if err != nil {
+	if shouldUpdateVer {
+		// Multi-schema sub-jobs share a schema version, but each can break an FK invariant.
+		failpoint.InjectCall("beforeValidateTableFKTransition", job, tblInfo)
+		if err = validateTableFKTransition(jobCtx, job, tblInfo); err != nil {
 			return 0, errors.Trace(err)
+		}
+		if job.MultiSchemaInfo == nil || !job.MultiSchemaInfo.SkipVersion {
+			ver, err = updateSchemaVersion(jobCtx, job, multiInfos...)
+			if err != nil {
+				return 0, errors.Trace(err)
+			}
 		}
 	}
 
@@ -1894,7 +1862,7 @@ func updateVersionAndTableInfo(jobCtx *jobContext, job *model.Job, tblInfo *mode
 		}
 	}
 	if jobCtx.multiSchemaDiff != nil {
-		SetSchemaDiffForMultiInfos(jobCtx.multiSchemaDiff, multiInfos...)
+		jobCtx.addRelatedTables(jobCtx.multiSchemaDiff, multiInfos...)
 	}
 	return ver, nil
 }
