@@ -29,6 +29,13 @@ func TestNormalize(t *testing.T) {
 		expect string
 	}{
 		// Generic normalization rules
+		{"SAVEPOINT s111111_x111;", "savepoint ?"},
+		{"savepoint s111112_x111", "savepoint ?"},
+		{"RELEASE SAVEPOINT `s-1`", "release savepoint ?"},
+		{"release savepoint s1; ", "release savepoint ? ;"},
+		{"rollback to s1", "rollback to ?"},
+		{"rollback to savepoint s2", "rollback to savepoint ?"},
+		{"select savepoint from t", "select savepoint from `t`"},
 		{"select _utf8mb4'123'", "select (_charset) ?"},
 		{"select * from b where id in (_utf8mb4'123')", "select * from `b` where `id` in ( (_charset) ? )"},
 		{"select * from b where id in (_utf8mb4'123', _binary'34')", "select * from `b` where `id` in ( ... )"},
