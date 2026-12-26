@@ -1551,6 +1551,7 @@ explain format = brief select /*+ use_index_merge(t) */ * from t where
 a = 5 and
 (1 member of (j1) or b = 3 or b = 4 and json_overlaps(j2, '[3,4,5]') or d = 10)
 order by e desc limit 10;
+<<<<<<< HEAD
 id	estRows	task	access object	operator info
 Limit	8.00	root		offset:0, count:10
 └─Selection	8.00	root		or(or(json_memberof(cast(1, json BINARY), planner__core__indexmerge_path.t.j1), eq(planner__core__indexmerge_path.t.b, 3)), or(and(eq(planner__core__indexmerge_path.t.b, 4), json_overlaps(planner__core__indexmerge_path.t.j2, cast("[3,4,5]", json BINARY))), eq(planner__core__indexmerge_path.t.d, 10)))
@@ -1562,3 +1563,197 @@ Limit	8.00	root		offset:0, count:10
       ├─IndexRangeScan(Build)	10.00	cop[tikv]	table:t, index:idx2(d, e, c)	range:[10,10], keep order:true, desc, stats:pseudo
       └─Selection(Probe)	0.01	cop[tikv]		eq(planner__core__indexmerge_path.t.a, 5)
         └─TableRowIDScan	10.30	cop[tikv]	table:t	keep order:false, stats:pseudo
+=======
+id	task	access object	operator info
+Limit	root		offset:0, count:10
+└─Selection	root		or(or(json_memberof(cast(1, json BINARY), planner__core__indexmerge_path.t.j1), eq(planner__core__indexmerge_path.t.b, 3)), or(and(eq(planner__core__indexmerge_path.t.b, 4), json_overlaps(planner__core__indexmerge_path.t.j2, cast("[3,4,5]", json BINARY))), eq(planner__core__indexmerge_path.t.d, 10)))
+  └─Projection	root		planner__core__indexmerge_path.t.a, planner__core__indexmerge_path.t.b, planner__core__indexmerge_path.t.c, planner__core__indexmerge_path.t.d, planner__core__indexmerge_path.t.e, planner__core__indexmerge_path.t.j1, planner__core__indexmerge_path.t.j2
+    └─IndexMerge	root		type: union
+      ├─IndexRangeScan(Build)	cop[tikv]	table:t, index:mvi1(cast(`j1` as unsigned array), a, e)	range:[1 5,1 5], keep order:true, desc, stats:pseudo
+      ├─IndexRangeScan(Build)	cop[tikv]	table:t, index:idx1(a, b, e)	range:[5 3,5 3], keep order:true, desc, stats:pseudo
+      ├─IndexRangeScan(Build)	cop[tikv]	table:t, index:idx1(a, b, e)	range:[5 4,5 4], keep order:true, desc, stats:pseudo
+      ├─IndexRangeScan(Build)	cop[tikv]	table:t, index:idx2(d, e, c)	range:[10,10], keep order:true, desc, stats:pseudo
+      └─Selection(Probe)	cop[tikv]		eq(planner__core__indexmerge_path.t.a, 5)
+        └─TableRowIDScan	cop[tikv]	table:t	keep order:false, stats:pseudo
+drop table if exists t;
+create table t(a int, b int, c int, index idx_ac(a, c), index idx_bc(b, c));
+insert into t values(1, 1, 100), (1, 2, 50), (1, 3, 150), (6, 6, 10), (7, 7, 20), (8, 8, 30), (9, 9, 5);
+explain format='plan_tree' select /*+ use_index_merge(t, idx_ac, idx_bc) */ * from t where a = 1 or b > 5 order by c limit 3;
+id	task	access object	operator info
+TopN	root		planner__core__indexmerge_path.t.c, offset:0, count:3
+└─IndexMerge	root		type: union
+  ├─Limit(Build)	cop[tikv]		offset:0, count:3
+  │ └─IndexRangeScan	cop[tikv]	table:t, index:idx_ac(a, c)	range:[1,1], keep order:true, stats:pseudo
+  ├─TopN(Build)	cop[tikv]		planner__core__indexmerge_path.t.c, offset:0, count:3
+  │ └─IndexRangeScan	cop[tikv]	table:t, index:idx_bc(b, c)	range:(5,+inf], keep order:false, stats:pseudo
+  └─TopN(Probe)	cop[tikv]		planner__core__indexmerge_path.t.c, offset:0, count:3
+    └─TableRowIDScan	cop[tikv]	table:t	keep order:false, stats:pseudo
+select /*+ use_index_merge(t, idx_ac, idx_bc) */ * from t where a = 1 or b > 5 order by c limit 3;
+a	b	c
+9	9	5
+6	6	10
+7	7	20
+explain format='plan_tree' select /*+ use_index_merge(t, idx_ac, idx_bc) */ * from t where a = 1 or b > 5 order by c limit 3 offset 1;
+id	task	access object	operator info
+TopN	root		planner__core__indexmerge_path.t.c, offset:1, count:3
+└─IndexMerge	root		type: union
+  ├─Limit(Build)	cop[tikv]		offset:0, count:4
+  │ └─IndexRangeScan	cop[tikv]	table:t, index:idx_ac(a, c)	range:[1,1], keep order:true, stats:pseudo
+  ├─TopN(Build)	cop[tikv]		planner__core__indexmerge_path.t.c, offset:0, count:4
+  │ └─IndexRangeScan	cop[tikv]	table:t, index:idx_bc(b, c)	range:(5,+inf], keep order:false, stats:pseudo
+  └─TopN(Probe)	cop[tikv]		planner__core__indexmerge_path.t.c, offset:0, count:4
+    └─TableRowIDScan	cop[tikv]	table:t	keep order:false, stats:pseudo
+select /*+ use_index_merge(t, idx_ac, idx_bc) */ * from t where a = 1 or b > 5 order by c limit 3 offset 1;
+a	b	c
+6	6	10
+7	7	20
+8	8	30
+drop table if exists t1;
+create table t1(a int, b int, c int, d int, e int, index iea(e,a), index ieb(e,b), index iec(e,c), index ied(e,d));
+explain format = 'plan_tree' select /*+ use_index_merge(t1) */ * from t1 where e = 1 and (a in (1,2,3) or b in (2,3,4) or c in (3,4,5));
+id	task	access object	operator info
+IndexMerge	root		type: union
+├─IndexRangeScan(Build)	cop[tikv]	table:t1, index:iea(e, a)	range:[1 1,1 1], [1 2,1 2], [1 3,1 3], keep order:false, stats:pseudo
+├─IndexRangeScan(Build)	cop[tikv]	table:t1, index:ieb(e, b)	range:[1 2,1 2], [1 3,1 3], [1 4,1 4], keep order:false, stats:pseudo
+├─IndexRangeScan(Build)	cop[tikv]	table:t1, index:iec(e, c)	range:[1 3,1 3], [1 4,1 4], [1 5,1 5], keep order:false, stats:pseudo
+└─TableRowIDScan(Probe)	cop[tikv]	table:t1	keep order:false, stats:pseudo
+explain format = 'plan_tree' select /*+ use_index_merge(t1) */ * from t1 where e = 1 and (a in (1,2,3) or b in (2,3,4) or c in (3,4,5)) limit 3;
+id	task	access object	operator info
+IndexMerge	root		type: union, limit embedded(offset:0, count:3)
+├─Limit(Build)	cop[tikv]		offset:0, count:3
+│ └─IndexRangeScan	cop[tikv]	table:t1, index:iea(e, a)	range:[1 1,1 1], [1 2,1 2], [1 3,1 3], keep order:false, stats:pseudo
+├─Limit(Build)	cop[tikv]		offset:0, count:3
+│ └─IndexRangeScan	cop[tikv]	table:t1, index:ieb(e, b)	range:[1 2,1 2], [1 3,1 3], [1 4,1 4], keep order:false, stats:pseudo
+├─Limit(Build)	cop[tikv]		offset:0, count:3
+│ └─IndexRangeScan	cop[tikv]	table:t1, index:iec(e, c)	range:[1 3,1 3], [1 4,1 4], [1 5,1 5], keep order:false, stats:pseudo
+└─TableRowIDScan(Probe)	cop[tikv]	table:t1	keep order:false, stats:pseudo
+drop table if exists t;
+create table t(
+id bigint primary key, a int, b int, c int, d int, s varchar(100), j json,
+index idx_j_id((cast(j as signed array)), id),
+index idx_j_c_d((cast(j as signed array)), c, d),
+index idx_a_j_c(a, (cast(j as signed array)), c),
+index idx_j_s((cast(j as signed array)), s(10)));
+explain format='plan_tree' select /*+ use_index_merge(t, idx_j_id) */ * from t where (1 member of (j)) and id > 100 order by id limit 10;
+id	task	access object	operator info
+IndexMerge	root		type: union, limit embedded(offset:0, count:10)
+├─Limit(Build)	cop[tikv]		offset:0, count:10
+│ └─IndexRangeScan	cop[tikv]	table:t, index:idx_j_id(cast(`j` as signed array), id)	range:(1 100,1 +inf], keep order:true, stats:pseudo
+└─TableRowIDScan(Probe)	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='plan_tree' select /*+ use_index_merge(t, idx_j_id) */ * from t where (1 member of (j)) and id >= 100 and id < 200;
+id	task	access object	operator info
+IndexMerge	root		type: union
+├─IndexRangeScan(Build)	cop[tikv]	table:t, index:idx_j_id(cast(`j` as signed array), id)	range:[1 100,1 200), keep order:false, stats:pseudo
+└─TableRowIDScan(Probe)	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='plan_tree' select /*+ use_index_merge(t, idx_j_id) */ id from t where (1 member of (j)) and 100 < id;
+id	task	access object	operator info
+Projection	root		planner__core__indexmerge_path.t.id
+└─IndexMerge	root		type: union
+  └─IndexRangeScan(Build)	cop[tikv]	table:t, index:idx_j_id(cast(`j` as signed array), id)	range:(1 100,1 +inf], keep order:false, stats:pseudo
+explain format='plan_tree' select /*+ use_index_merge(t, idx_j_id) */ id from t where json_contains(j, '[1, 2]') and id > 100;
+id	task	access object	operator info
+Projection	root		planner__core__indexmerge_path.t.id
+└─IndexMerge	root		type: intersection
+  ├─IndexRangeScan(Build)	cop[tikv]	table:t, index:idx_j_id(cast(`j` as signed array), id)	range:(1 100,1 +inf], keep order:false, stats:pseudo
+  ├─IndexRangeScan(Build)	cop[tikv]	table:t, index:idx_j_id(cast(`j` as signed array), id)	range:(2 100,2 +inf], keep order:false, stats:pseudo
+  └─TableRowIDScan(Probe)	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='plan_tree' select /*+ use_index_merge(t, idx_j_id) */ id from t where json_overlaps(j, '[1, 2]') and id > 100;
+id	task	access object	operator info
+Projection	root		planner__core__indexmerge_path.t.id
+└─Selection	root		json_overlaps(planner__core__indexmerge_path.t.j, cast("[1, 2]", json BINARY))
+  └─IndexMerge	root		type: union
+    ├─IndexRangeScan(Build)	cop[tikv]	table:t, index:idx_j_id(cast(`j` as signed array), id)	range:(1 100,1 +inf], keep order:false, stats:pseudo
+    ├─IndexRangeScan(Build)	cop[tikv]	table:t, index:idx_j_id(cast(`j` as signed array), id)	range:(2 100,2 +inf], keep order:false, stats:pseudo
+    └─TableRowIDScan(Probe)	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='plan_tree' select /*+ use_index_merge(t, idx_j_c_d) */ * from t where (1 member of (j)) and c > 5 and d = 1;
+id	task	access object	operator info
+IndexMerge	root		type: union
+├─Selection(Build)	cop[tikv]		eq(planner__core__indexmerge_path.t.d, 1)
+│ └─IndexRangeScan	cop[tikv]	table:t, index:idx_j_c_d(cast(`j` as signed array), c, d)	range:(1 5,1 +inf], keep order:false, stats:pseudo
+└─TableRowIDScan(Probe)	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='plan_tree' select /*+ use_index_merge(t, idx_j_c_d) */ * from t where (1 member of (j)) and c = 5 and d > 1;
+id	task	access object	operator info
+IndexMerge	root		type: union
+├─IndexRangeScan(Build)	cop[tikv]	table:t, index:idx_j_c_d(cast(`j` as signed array), c, d)	range:(1 5 1,1 5 +inf], keep order:false, stats:pseudo
+└─TableRowIDScan(Probe)	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='plan_tree' select /*+ use_index_merge(t, idx_a_j_c) */ * from t where a = 1 and (1 member of (j)) and c <= 5;
+id	task	access object	operator info
+IndexMerge	root		type: union
+├─IndexRangeScan(Build)	cop[tikv]	table:t, index:idx_a_j_c(a, cast(`j` as signed array), c)	range:[1 1 -inf,1 1 5], keep order:false, stats:pseudo
+└─TableRowIDScan(Probe)	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='plan_tree' select /*+ use_index_merge(t, idx_a_j_c) */ * from t where a > 1 and (1 member of (j)) and c = 5;
+id	task	access object	operator info
+TableReader	root		data:Selection
+└─Selection	cop[tikv]		eq(planner__core__indexmerge_path.t.c, 5), gt(planner__core__indexmerge_path.t.a, 1), json_memberof(cast(1, json BINARY), planner__core__indexmerge_path.t.j)
+  └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='plan_tree' select /*+ use_index_merge(t, idx_j_s) */ * from t where (1 member of (j)) and s > 'abc';
+id	task	access object	operator info
+IndexMerge	root		type: union
+├─IndexRangeScan(Build)	cop[tikv]	table:t, index:idx_j_s(cast(`j` as signed array), s)	range:[1,1], keep order:false, stats:pseudo
+└─Selection(Probe)	cop[tikv]		gt(planner__core__indexmerge_path.t.s, "abc")
+  └─TableRowIDScan	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='plan_tree' select /*+ use_index_merge(t, idx_j_id) */ id from t where (1 member of (j)) and id > a;
+id	task	access object	operator info
+Projection	root		planner__core__indexmerge_path.t.id
+└─IndexMerge	root		type: union
+  ├─IndexRangeScan(Build)	cop[tikv]	table:t, index:idx_j_id(cast(`j` as signed array), id)	range:[1,1], keep order:false, stats:pseudo
+  └─Selection(Probe)	cop[tikv]		gt(planner__core__indexmerge_path.t.id, planner__core__indexmerge_path.t.a)
+    └─TableRowIDScan	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='plan_tree' select /*+ use_index_merge(t, idx_a_j_c) */ * from t where a > 1 and a in (2,3) and (1 member of (j));
+id	task	access object	operator info
+IndexMerge	root		type: union
+├─Selection(Build)	cop[tikv]		gt(planner__core__indexmerge_path.t.a, 1)
+│ └─IndexRangeScan	cop[tikv]	table:t, index:idx_a_j_c(a, cast(`j` as signed array), c)	range:[2 1,2 1], [3 1,3 1], keep order:false, stats:pseudo
+└─TableRowIDScan(Probe)	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='plan_tree' select /*+ use_index_merge(t, idx_a_j_c) */ * from t where a in (2,3) and a > 1 and (1 member of (j));
+id	task	access object	operator info
+IndexMerge	root		type: union
+├─Selection(Build)	cop[tikv]		gt(planner__core__indexmerge_path.t.a, 1)
+│ └─IndexRangeScan	cop[tikv]	table:t, index:idx_a_j_c(a, cast(`j` as signed array), c)	range:[2 1,2 1], [3 1,3 1], keep order:false, stats:pseudo
+└─TableRowIDScan(Probe)	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='plan_tree' select /*+ use_index_merge(t, idx_a_j_c) */ * from t where a > 1 and a in (2,3) and (1 member of (j)) and (2 member of (j));
+id	task	access object	operator info
+IndexMerge	root		type: intersection
+├─Selection(Build)	cop[tikv]		gt(planner__core__indexmerge_path.t.a, 1)
+│ └─IndexRangeScan	cop[tikv]	table:t, index:idx_a_j_c(a, cast(`j` as signed array), c)	range:[2 1,2 1], [3 1,3 1], keep order:false, stats:pseudo
+├─Selection(Build)	cop[tikv]		gt(planner__core__indexmerge_path.t.a, 1)
+│ └─IndexRangeScan	cop[tikv]	table:t, index:idx_a_j_c(a, cast(`j` as signed array), c)	range:[2 2,2 2], [3 2,3 2], keep order:false, stats:pseudo
+└─TableRowIDScan(Probe)	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='plan_tree' select /*+ use_index_merge(t, idx_a_j_c) */ * from t where a in (2,3) and a > 1 and (1 member of (j)) and (2 member of (j));
+id	task	access object	operator info
+IndexMerge	root		type: intersection
+├─Selection(Build)	cop[tikv]		gt(planner__core__indexmerge_path.t.a, 1)
+│ └─IndexRangeScan	cop[tikv]	table:t, index:idx_a_j_c(a, cast(`j` as signed array), c)	range:[2 1,2 1], [3 1,3 1], keep order:false, stats:pseudo
+├─Selection(Build)	cop[tikv]		gt(planner__core__indexmerge_path.t.a, 1)
+│ └─IndexRangeScan	cop[tikv]	table:t, index:idx_a_j_c(a, cast(`j` as signed array), c)	range:[2 2,2 2], [3 2,3 2], keep order:false, stats:pseudo
+└─TableRowIDScan(Probe)	cop[tikv]	table:t	keep order:false, stats:pseudo
+drop table if exists t75007, t75007c;
+create table t75007 (a int, b int, c int, e varchar(20), key ia(a, c), key ib(b, c));
+insert into t75007 values (1,5,3,'1'),(7,2,1,'2'),(1,2,2,'0'),(4,4,4,'3');
+explain format='plan_tree' select /*+ use_index_merge(t75007, ia, ib) */ * from t75007 where (a = 1 or b = 2) and lower(left(e, 9)) order by c;
+id	task	access object	operator info
+Selection	root		lower(left(planner__core__indexmerge_path.t75007.e, 9))
+└─Projection	root		planner__core__indexmerge_path.t75007.a, planner__core__indexmerge_path.t75007.b, planner__core__indexmerge_path.t75007.c, planner__core__indexmerge_path.t75007.e
+  └─IndexMerge	root		type: union
+    ├─IndexRangeScan(Build)	cop[tikv]	table:t75007, index:ia(a, c)	range:[1,1], keep order:true, stats:pseudo
+    ├─IndexRangeScan(Build)	cop[tikv]	table:t75007, index:ib(b, c)	range:[2,2], keep order:true, stats:pseudo
+    └─TableRowIDScan(Probe)	cop[tikv]	table:t75007	keep order:false, stats:pseudo
+select /*+ use_index_merge(t75007, ia, ib) */ * from t75007 where (a = 1 or b = 2) and lower(left(e, 9)) order by c;
+a	b	c	e
+7	2	1	2
+1	5	3	1
+create table t75007c (id varchar(10) primary key clustered, a int, b int, c int, e varchar(20), key ia(a, c), key ib(b, c));
+insert into t75007c values ('p',1,5,3,'1'),('q',7,2,1,'2'),('r',1,2,2,'0'),('s',4,4,4,'3');
+explain format='plan_tree' select /*+ use_index_merge(t75007c, ia, ib) */ a, b, c, e from t75007c where (a = 1 or b = 2) and lower(left(e, 9)) order by c;
+id	task	access object	operator info
+Selection	root		lower(left(planner__core__indexmerge_path.t75007c.e, 9))
+└─Projection	root		planner__core__indexmerge_path.t75007c.a, planner__core__indexmerge_path.t75007c.b, planner__core__indexmerge_path.t75007c.c, planner__core__indexmerge_path.t75007c.e
+  └─IndexMerge	root		type: union
+    ├─IndexRangeScan(Build)	cop[tikv]	table:t75007c, index:ia(a, c)	range:[1,1], keep order:true, stats:pseudo
+    ├─IndexRangeScan(Build)	cop[tikv]	table:t75007c, index:ib(b, c)	range:[2,2], keep order:true, stats:pseudo
+    └─TableRowIDScan(Probe)	cop[tikv]	table:t75007c	keep order:false, stats:pseudo
+select /*+ use_index_merge(t75007c, ia, ib) */ a, b, c, e from t75007c where (a = 1 or b = 2) and lower(left(e, 9)) order by c;
+a	b	c	e
+7	2	1	2
+1	5	3	1
+>>>>>>> 7840a91d36c (planner: keep the handle column for ordered IndexMerge with root filters (#75008))
