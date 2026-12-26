@@ -5870,6 +5870,18 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// statement's transaction without building the committer's rollback
     /// future.
     pub fn rollback_without_committer(&mut self) -> Option<Result<()>> {
+        let ended = self.abandon()?;
+        if ended.is_ok() {
+            drop(crate::stats::txn_command_timer("rollback", self.commit_settings.request_source.is_internal()));
+        }
+        Some(ended)
+    }
+
+    /// Lets go of a transaction with no committer, as a Go caller that drops
+    /// its last reference does: unlike [`Self::rollback_without_committer`]
+    /// this is no `Rollback` call and observes none. `None` when there is
+    /// something to clean up.
+    pub fn abandon(&mut self) -> Option<Result<()>> {
         if self.prewritten || self.is_pipelined() || self.aggressive_locking.is_some() {
             return None;
         }
@@ -5884,7 +5896,6 @@ impl<PdC: PdClient> Transaction<PdC> {
         ) {
             return Some(Err(crate::error::StaticError::InvalidTransaction.into()));
         }
-        let _timer = crate::stats::txn_command_timer("rollback", self.commit_settings.request_source.is_internal());
         self.set_status(TransactionStatus::Rolledback);
         Some(Ok(()))
     }

@@ -242,3 +242,52 @@ fn handle_task_once_error_fails_the_coprocessor_read() {
     };
     assert!(error.to_string().contains("mock handleTaskOnce error"), "{error}");
 }
+
+/// client-go counts a `Rollback` or `Commit` call by its caller: a session
+/// drops a transaction that only read (Go `doCommit`) without either.
+#[test]
+fn a_transaction_that_only_read_ends_without_a_rollback() {
+    fn counted() -> (u64, u64) {
+        let count = |command: &str| {
+            tikv_client::metrics::global_metrics()
+                .histogram_vec("TiKVTxnCmdHistogram")
+                .expect("client-go's histogram")
+                .with_label_values(&[command, "general"])
+                .get_sample_count()
+        };
+        (count("rollback"), count("commit"))
+    }
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 1061);
+    exec_all(&mut tk, &["create table rb(a int primary key, b int)", "insert into rb values (1,1)"]);
+    let mut differences = Vec::new();
+    // Go master's counts, read from its `/metrics`.
+    for (statements, expected) in [
+        ("select * from rb", (0, 0)),
+        ("select * from rb where a=1", (0, 0)),
+        ("update rb set b=2 where a=9", (0, 0)),
+        ("insert into rb values(1,1)", (0, 1)),
+        ("begin;select * from rb;commit", (0, 0)),
+        ("begin;select * from rb;rollback", (1, 0)),
+        ("begin;rollback", (1, 0)),
+        ("begin;select * from rb where a=1 for update;commit", (0, 1)),
+        ("begin;insert into rb values(3,3);rollback", (1, 0)),
+        ("begin;update rb set b=5 where a=77;commit", (0, 1)),
+        ("select * from rb for update", (0, 0)),
+        ("update rb set b=b where a=1", (0, 0)),
+        ("begin optimistic;select * from rb;commit", (0, 0)),
+        ("set autocommit=0;select * from rb;commit;set autocommit=1", (0, 0)),
+        ("begin;select * from rb;begin;commit", (0, 0)),
+    ] {
+        let before = counted();
+        for statement in statements.split(';') {
+            let _ = tk.run(statement);
+        }
+        let after = counted();
+        let counts = (after.0 - before.0, after.1 - before.1);
+        if counts != expected {
+            differences.push(format!("{statements}: {counts:?}, in Go {expected:?}"));
+        }
+    }
+    assert!(differences.is_empty(), "{differences:#?}");
+}

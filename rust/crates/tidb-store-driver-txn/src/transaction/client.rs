@@ -1251,7 +1251,11 @@ impl<S: PdClient> Drop for TikvTxn<S> {
             if self.is_statement_locking() {
                 let _ = self.cancel_statement_locking();
             }
-            let _ = self.kv_finish_without_writes();
+            // Go drops a transaction that ended without a commit or rollback
+            // (`doCommit` for a read-only one).
+            if self.kv_txn.inner_mut().abandon().is_none() {
+                let _ = self.kv_finish_without_writes();
+            }
         }
     }
 }

@@ -701,6 +701,15 @@ impl<S: StoreClient> SessionTransactionState<S> {
             Self::Finished => {}
         }
     }
+
+    fn is_read_only(&self) -> bool {
+        match self {
+            Self::Optimistic(transaction) | Self::Pessimistic { transaction, .. } => {
+                transaction.kv_txn.inner().is_read_only()
+            }
+            Self::Finished => true,
+        }
+    }
 }
 
 /// Go `basePessimisticTxnContextProvider.OnPessimisticStmtStart`: the
@@ -953,15 +962,10 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// Go `KVTxn.IsReadOnly`: nothing written and nothing locked yet.
     #[must_use]
     pub fn is_read_only(&self) -> bool {
-        let state = self
-            .shared.state
+        self.shared.state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &*state {
-            SessionTransactionState::Optimistic(transaction)
-            | SessionTransactionState::Pessimistic { transaction, .. } => transaction.kv_txn.inner().is_read_only(),
-            SessionTransactionState::Finished => true,
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_read_only()
     }
 
     /// Go `TransactionContext.forUpdateTS` as client-go keeps it: the
@@ -1320,7 +1324,7 @@ impl<S: StoreClient> SessionTransaction<S> {
                 .shared.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            finish_session_transaction(&mut state).map_err(storage_sql_error)?;
+            leave_session_transaction(&mut state).map_err(storage_sql_error)?;
             return Ok(0);
         }
         let mutations = extra;
@@ -1399,13 +1403,23 @@ fn finish_session_transaction<S: StoreClient>(
     }
 }
 
+/// Ends a transaction nobody rolls back: Go `doCommit` drops one that only read
+/// without a `Rollback`.
+fn leave_session_transaction<S: StoreClient>(state: &mut SessionTransactionState<S>) -> Result<(), StorageError> {
+    if state.is_read_only() {
+        *state = SessionTransactionState::Finished;
+        return Ok(());
+    }
+    finish_session_transaction(state)
+}
+
 impl<S: StoreClient> Drop for SessionTransaction<S> {
     fn drop(&mut self) {
         let mut state = self
             .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = finish_session_transaction(&mut state);
+        let _ = leave_session_transaction(&mut state);
     }
 }
 
