@@ -1381,18 +1381,6 @@ impl fmt::Debug for BinaryJSON {
     }
 }
 
-/// Lossless logical tree used by binary JSON operations.
-///
-/// Container structure is decoded, while every scalar remains an exact
-/// `type code + payload` value. This preserves opaque and temporal tags across
-/// extract/modify/merge operations without inventing a serde sentinel format.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum JSONNode {
-    Scalar(BinaryJSON),
-    Array(Vec<JSONNode>),
-    Object(Vec<(String, JSONNode)>),
-}
-
 /// Raw MySQL value embedded in binary JSON.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Opaque {
@@ -1714,12 +1702,13 @@ impl BinaryJSON {
         decode_value(self.type_code, &self.value, 0)
     }
 
-    pub(crate) fn to_node(&self) -> Result<JSONNode, BinaryJSONError> {
-        decode_node(self.view(), 0)
-    }
-
-    pub(crate) fn from_node(node: &JSONNode) -> Result<Self, BinaryJSONError> {
-        encode_node(node, 0)
+    /// This value with a canonical layout: itself, or a copy whose object keys
+    /// are in order. Every operation walks this one form.
+    pub(crate) fn canonicalized(&self) -> Result<Cow<'_, Self>, BinaryJSONError> {
+        if self.canonical_view().is_some() {
+            return Ok(Cow::Borrowed(self));
+        }
+        self.view().canonical_copy(0).map(Cow::Owned)
     }
 
     pub(crate) fn view(&self) -> BinaryJSONRef<'_> {
@@ -2863,6 +2852,42 @@ impl<'a> BinaryJSONRef<'a> {
         }
     }
 
+    /// Re-encodes a valid value with its object keys in order. Of a repeated
+    /// key the first member is kept.
+    pub(crate) fn canonical_copy(self, depth: usize) -> Result<BinaryJSON, BinaryJSONError> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(BinaryJSONError::TooDeep);
+        }
+        let mut copy = match self.type_code {
+            JSON_TYPE_CODE_ARRAY => {
+                let array = self.container()?;
+                let values = (0..array.count)
+                    .map(|index| array.child(index)?.canonical_copy(depth + 1))
+                    .collect::<Result<Vec<_>, _>>()?;
+                encode_view_array(values.iter().map(BinaryJSON::view))?
+            }
+            JSON_TYPE_CODE_OBJECT => {
+                let object = self.container()?;
+                let mut members = (0..object.count)
+                    .map(|index| {
+                        let key = object.key(index)?;
+                        simdutf8::basic::from_utf8(key).map_err(|_| BinaryJSONError::InvalidBinary)?;
+                        Ok((key, object.child(index)?.canonical_copy(depth + 1)?))
+                    })
+                    .collect::<Result<Vec<_>, BinaryJSONError>>()?;
+                members.sort_by_key(|(key, _)| *key);
+                members.dedup_by_key(|(key, _)| *key);
+                encode_sorted_object_views(members.iter().map(|(key, value)| (*key, value.view())))?
+            }
+            _ => {
+                self.validate_scalar()?;
+                self.copy()
+            }
+        };
+        copy.layout = OnceLock::from(BinaryLayout::Canonical);
+        Ok(copy)
+    }
+
     pub(crate) fn copy(self) -> BinaryJSON {
         BinaryJSON {
             type_code: self.type_code,
@@ -3338,7 +3363,7 @@ fn typed_payload_size(
             if reusable_typed_binary(value, depth)? {
                 value.value.len()
             } else {
-                let value = encode_node(&value.to_node()?, depth)?;
+                let value = value.view().canonical_copy(depth)?;
                 let bytes = value.value.len();
                 normalized.push(value);
                 bytes
@@ -3456,7 +3481,7 @@ fn encode_typed_value(value: &BinaryJSONValue) -> Result<BinaryJSON, BinaryJSONE
             return if reusable_typed_binary(value, 0)? {
                 Ok(value.clone())
             } else {
-                encode_node(&value.to_node()?, 0)
+                value.view().canonical_copy(0)
             };
         }
         Time(value) => return Ok(BinaryJSON::from_time(*value)),
@@ -3634,9 +3659,9 @@ impl BinaryJSON {
             return formatter.write_str(format_float64(value, &mut Vec::new()).ok_or(fmt::Error)?);
         }
         if matches!(self.type_code, JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT) {
-            return match self.to_node() {
-                Ok(node) => formatter.write_str(&format_node(&node)),
-                Err(_) => Ok(()),
+            return match self.known_layout() {
+                Some(layout) if layout.is_valid() => format_json_ref(self.view(), formatter, &mut Vec::new()),
+                _ => Ok(()),
             };
         }
         match self.to_value() {
@@ -4447,61 +4472,14 @@ fn compare_binary_json_fallback(left: &BinaryJSON, right: &BinaryJSON) -> Orderi
     if matches!(left.type_code, JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT)
         && left.type_code == right.type_code
     {
-        return match (left.to_node(), right.to_node()) {
-            (Ok(left), Ok(right)) => compare_container_nodes(&left, &right),
+        return match (left.canonicalized(), right.canonicalized()) {
+            (Ok(left), Ok(right)) => compare_json_refs(left.view(), right.view()),
             _ => Ordering::Equal,
         };
     }
     match (left.to_value(), right.to_value()) {
         (Ok(left), Ok(right)) => compare_json_value(&left, &right),
         _ => left.value.cmp(&right.value),
-    }
-}
-
-fn compare_container_nodes(left: &JSONNode, right: &JSONNode) -> Ordering {
-    match (left, right) {
-        (JSONNode::Array(left), JSONNode::Array(right)) => left
-            .iter()
-            .zip(right)
-            .map(|(left, right)| compare_nodes(left, right))
-            .find(|ordering| !ordering.is_eq())
-            .unwrap_or_else(|| left.len().cmp(&right.len())),
-        (JSONNode::Object(left), JSONNode::Object(right)) => {
-            let count = left.len().cmp(&right.len());
-            if !count.is_eq() {
-                return count;
-            }
-            let mut left = left.iter().collect::<Vec<_>>();
-            let mut right = right.iter().collect::<Vec<_>>();
-            left.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            right.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            left.into_iter()
-                .zip(right)
-                .find_map(|((left_key, left_value), (right_key, right_value))| {
-                    let key = left_key.as_bytes().cmp(right_key.as_bytes());
-                    if !key.is_eq() {
-                        return Some(key);
-                    }
-                    let value = compare_nodes(left_value, right_value);
-                    (!value.is_eq()).then_some(value)
-                })
-                .unwrap_or(Ordering::Equal)
-        }
-        _ => Ordering::Equal,
-    }
-}
-
-fn compare_nodes(left: &JSONNode, right: &JSONNode) -> Ordering {
-    match (left, right) {
-        (JSONNode::Scalar(left), JSONNode::Scalar(right)) => compare_binary_json(left, right),
-        (JSONNode::Array(_), JSONNode::Array(_)) | (JSONNode::Object(_), JSONNode::Object(_)) => {
-            compare_container_nodes(left, right)
-        }
-        _ => {
-            let left = BinaryJSON::from_node(left).expect("decoded JSON node must re-encode");
-            let right = BinaryJSON::from_node(right).expect("decoded JSON node must re-encode");
-            json_precedence(left.view()).cmp(&json_precedence(right.view()))
-        }
     }
 }
 
@@ -4621,66 +4599,6 @@ fn compare_json_number(left: &Number, right: &Number) -> Ordering {
     }
 }
 
-fn encode_node(node: &JSONNode, depth: usize) -> Result<BinaryJSON, BinaryJSONError> {
-    if depth > MAX_JSON_DEPTH {
-        return Err(BinaryJSONError::TooDeep);
-    }
-    match node {
-        JSONNode::Scalar(value) => Ok(value.clone()),
-        JSONNode::Array(values) => {
-            let values = values
-                .iter()
-                .map(|value| encode_node(value, depth + 1))
-                .collect::<Result<Vec<_>, _>>()?;
-            encode_binary_array(&values)
-        }
-        JSONNode::Object(values) => {
-            let values = values
-                .iter()
-                .map(|(key, value)| Ok((key.as_str(), encode_node(value, depth + 1)?)))
-                .collect::<Result<Vec<_>, BinaryJSONError>>()?;
-            encode_binary_object(&values)
-        }
-    }
-}
-
-pub(crate) fn decode_node(value: BinaryJSONRef<'_>, depth: usize) -> Result<JSONNode, BinaryJSONError> {
-    if depth > MAX_JSON_DEPTH {
-        return Err(BinaryJSONError::TooDeep);
-    }
-    match value.type_code {
-        JSON_TYPE_CODE_ARRAY => {
-            let container = value.container()?;
-            let mut values = Vec::with_capacity(container.count);
-            for index in 0..container.count {
-                values.push(decode_node(container.child(index)?, depth + 1)?);
-            }
-            Ok(JSONNode::Array(values))
-        }
-        JSON_TYPE_CODE_OBJECT => {
-            let container = value.container()?;
-            let mut values = Vec::with_capacity(container.count);
-            for index in 0..container.count {
-                let key = std::str::from_utf8(container.key(index)?)
-                    .map_err(|_| BinaryJSONError::InvalidBinary)?;
-                values.push((
-                    key.to_owned(),
-                    decode_node(container.child(index)?, depth + 1)?,
-                ));
-            }
-            Ok(JSONNode::Object(values))
-        }
-        _ => {
-            value.validate_scalar()?;
-            Ok(JSONNode::Scalar(value.copy()))
-        }
-    }
-}
-
-fn encode_binary_array(values: &[BinaryJSON]) -> Result<BinaryJSON, BinaryJSONError> {
-    encode_view_array(values.iter().map(BinaryJSON::view))
-}
-
 pub(crate) fn encode_view_array<'a>(
     values: impl ExactSizeIterator<Item = BinaryJSONRef<'a>> + Clone,
 ) -> Result<BinaryJSON, BinaryJSONError> {
@@ -4706,12 +4624,6 @@ pub(crate) fn encode_view_array<'a>(
         value: Bytes::from(output),
         layout: OnceLock::new(),
     })
-}
-
-fn encode_binary_object(values: &[(&str, BinaryJSON)]) -> Result<BinaryJSON, BinaryJSONError> {
-    let mut values = values.to_vec();
-    values.sort_unstable_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-    encode_sorted_object_views(values.iter().map(|(key, value)| (key.as_bytes(), value.view())))
 }
 
 pub(crate) fn encode_sorted_object_views<'a>(
@@ -5173,28 +5085,6 @@ fn format_value(value: &Value) -> String {
                     .join(", ")
             )
         }
-    }
-}
-
-fn format_node(value: &JSONNode) -> String {
-    match value {
-        JSONNode::Scalar(value) => value.to_string(),
-        JSONNode::Array(values) => format!(
-            "[{}]",
-            values
-                .iter()
-                .map(format_node)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        JSONNode::Object(values) => format!(
-            "{{{}}}",
-            values
-                .iter()
-                .map(|(key, value)| format!("{}: {}", json_marshal_string_to(key), format_node(value)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
     }
 }
 
@@ -5982,12 +5872,12 @@ mod tests {
         assert_eq!(binary.element_depth().unwrap(), 101);
         assert_eq!(binary.to_string(), text);
         assert_eq!(
-            BinaryJSON::from_node(&binary.to_node().unwrap()).unwrap(),
+            binary.view().canonical_copy(0).unwrap(),
             binary
         );
         let started = std::time::Instant::now();
         for _ in 0..100 {
-            binary.to_node().unwrap();
+            binary.view().canonical_copy(0).unwrap();
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
@@ -6101,16 +5991,10 @@ mod tests {
             ]),
         )]));
         let value = BinaryJSON::from_typed_value(&input).unwrap();
-        assert_eq!(
-            value.to_node().unwrap(),
-            JSONNode::Object(vec![(
-                "values".to_owned(),
-                JSONNode::Array(vec![
-                    JSONNode::Scalar(literal(JSON_LITERAL_TRUE)),
-                    JSONNode::Scalar(BinaryJSON::from_opaque(opaque)),
-                ]),
-            )])
-        );
+        let values = value.object_get("values").unwrap().unwrap();
+        assert_eq!(values.element_count().unwrap(), 2);
+        assert_eq!(values.array_get(0).unwrap().unwrap(), literal(JSON_LITERAL_TRUE));
+        assert_eq!(values.array_get(1).unwrap().unwrap(), BinaryJSON::from_opaque(opaque));
     }
 
     #[test]
@@ -6613,12 +6497,7 @@ mod tests {
             type_code: 233,
             bytes: vec![b'9'],
         });
-        let container = BinaryJSON::from_node(&JSONNode::Array(vec![
-            JSONNode::Scalar(encoded_time),
-            JSONNode::Scalar(encoded_duration),
-            JSONNode::Scalar(display),
-        ]))
-        .unwrap();
+        let container = encode_view_array([&encoded_time, &encoded_duration, &display].into_iter().map(BinaryJSON::view)).unwrap();
         assert_eq!(
             container.to_string(),
             r#"["2020-02-03 04:05:06.123456", "12:34:56.123456", "base64:type233:OQ=="]"#
