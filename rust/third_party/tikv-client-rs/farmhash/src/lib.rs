@@ -1,30 +1,10 @@
-// Copyright 2026 PingCAP, Inc.
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+//! The parts of `github.com/dgryski/go-farm` (Google's FarmHash) that TiKV,
+//! client-go and TiDB use, ported line by line: [`fingerprint64`] names a key
+//! in the deadlock detector's messages, [`hash64`] feeds
+//! `APPROX_COUNT_DISTINCT`. The `farmhash` crate of crates.io answers
+//! differently for inputs of 128, 192, 256 ... bytes.
 
-//! A faithful port of `github.com/dgryski/go-farm`'s `Hash64`, the pure-Go
-//! transliteration of Google's FarmHash (the `farmhashna`/`farmhashxo`/
-//! `farmhashuo` families) that `APPROX_COUNT_DISTINCT` hashes its encoded
-//! argument tuple through (Go `func_count_distinct.go`'s
-//! `farm.Hash64(encodedBytes)`).
-//!
-//! Only `Hash64` (and the internal helpers it calls) is ported: the crate
-//! never calls `Hash64WithSeed(s)`, `Hash128`, or the 32-bit family, so those
-//! are left out rather than carried as untested dead code.
-//!
-//! Every routine below is a line-by-line transliteration of the
-//! corresponding Go function so the arithmetic -- including the exact rotate
-//! amounts, magic constants, and byte offsets -- matches bit for bit.
+#![forbid(unsafe_code)]
 
 const K0: u64 = 0xc3a5_c85c_97cb_3127;
 const K1: u64 = 0xb492_b66f_be98_f273;
@@ -194,7 +174,9 @@ fn xo_hash_len65to96(s: &[u8]) -> u64 {
     .wrapping_mul(mul1)
 }
 
-fn na_hash64(s: &[u8]) -> u64 {
+/// Go `farm.Fingerprint64` (`naHash64`): the hash TiKV stores in
+/// `deadlock_key_hash`.
+pub fn fingerprint64(s: &[u8]) -> u64 {
     let slen = s.len();
     let seed: u64 = 81;
     if slen <= 32 {
@@ -329,7 +311,7 @@ fn uo_h(x: u64, y: u64, mul: u64, r: u32) -> u64 {
 fn hash64_with_seeds(s: &[u8], seed0: u64, seed1: u64) -> u64 {
     let slen = s.len();
     if slen <= 64 {
-        return hash_len16(na_hash64(s).wrapping_sub(seed0), seed1);
+        return hash_len16(fingerprint64(s).wrapping_sub(seed0), seed1);
     }
 
     // For strings over 64 bytes we loop.
@@ -441,7 +423,7 @@ fn hash64_with_seeds(s: &[u8], seed0: u64, seed1: u64) -> u64 {
 
 fn uo_hash64(s: &[u8]) -> u64 {
     if s.len() <= 64 {
-        return na_hash64(s);
+        return fingerprint64(s);
     }
     hash64_with_seeds(s, 81, 0)
 }
@@ -466,7 +448,7 @@ pub fn hash64(s: &[u8]) -> u64 {
     } else if slen <= 96 {
         xo_hash_len65to96(s)
     } else if slen <= 256 {
-        na_hash64(s)
+        fingerprint64(s)
     } else {
         uo_hash64(s)
     }
@@ -475,6 +457,9 @@ pub fn hash64(s: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[global_allocator]
+    static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
     // Expected values captured from Go `farm.Hash64` (module
     // `github.com/dgryski/go-farm v0.0.0-20240924180020-3414d57e47da`) via a
@@ -520,5 +505,32 @@ the quick brown fox jumps over the lazy dog once more for good measure.";
             huge.extend_from_slice(format!("segment-{i:03}-").as_bytes());
         }
         assert_eq!(hash64(&huge), 0xc94d_ca0c_4996_8af0);
+    }
+
+    #[test]
+    fn fingerprints_match_client_go_farmhash() {
+        for (len, expected) in [
+            (0, 11_160_318_154_034_397_263),
+            (1, 4_787_810_249_829_893_994),
+            (3, 3_979_540_680_440_595_841),
+            (4, 14_708_324_829_907_283_305),
+            (7, 10_810_953_559_526_984_053),
+            (8, 9_029_840_561_075_318_013),
+            (16, 15_579_719_139_305_551_062),
+            (17, 6_692_022_265_393_568_454),
+            (32, 11_543_571_239_247_179_175),
+            (33, 9_480_451_918_888_261_270),
+            (64, 4_226_431_515_964_725),
+            (65, 18_101_669_290_602_532_278),
+            (127, 15_496_381_160_035_339_524),
+            (128, 3_742_283_891_066_476_345),
+            (129, 14_054_188_206_783_653_085),
+        ] {
+            let input = (0..len)
+                .map(|index| (index * 37 + 11) as u8)
+                .collect::<Vec<_>>();
+            assert_eq!(fingerprint64(&input), expected, "length {len}");
+        }
+        assert_eq!(fingerprint64(b"a"), 12_917_804_110_809_363_939);
     }
 }

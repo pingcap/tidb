@@ -1529,12 +1529,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "farmhash"
-version = "1.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f35ce9c8fb9891c75ceadbc330752951a4e369b50af10775955aeb9af3eee34b"
-
-[[package]]
 name = "fastrand"
 version = "2.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6211,7 +6205,6 @@ dependencies = [
  "event-listener",
  "event-listener-strategy",
  "fail",
- "farmhash",
  "fastrand",
  "ff",
  "find-msvc-tools",
@@ -6451,6 +6444,7 @@ dependencies = [
  "thrift",
  "tidb-jemalloc",
  "tikv-client",
+ "tikv-client-farmhash",
  "tikv-client-kvproto",
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
@@ -8365,6 +8359,7 @@ dependencies = [
  "tidb-terror",
  "tidb-traceevent",
  "tidb-tracing",
+ "tikv-client-farmhash",
 ]
 
 [[package]]
@@ -10508,6 +10503,7 @@ dependencies = [
  "tidb-util-serviceurl",
  "tidb-vardef",
  "tikv-client",
+ "tikv-client-farmhash",
  "tokio",
  "tokio-rustls",
  "tonic",
@@ -17875,7 +17871,6 @@ dependencies = [
  "derive-new",
  "either",
  "fail",
- "farmhash",
  "flate2",
  "futures",
  "h2",
@@ -17904,6 +17899,7 @@ dependencies = [
  "smallvec",
  "take_mut",
  "thiserror 2.0.19",
+ "tikv-client-farmhash",
  "tikv-client-kvproto",
  "tokio",
  "tonic",
@@ -17911,6 +17907,10 @@ dependencies = [
  "unistore",
  "url",
 ]
+
+[[package]]
+name = "tikv-client-farmhash"
+version = "0.1.0"
 
 [[package]]
 name = "tikv-client-kvproto"
@@ -18354,10 +18354,10 @@ checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 name = "unistore"
 version = "0.1.0"
 dependencies = [
- "farmhash",
  "serde",
  "serde_json",
  "thiserror 2.0.19",
+ "tikv-client-farmhash",
 ]
 
 [[package]]

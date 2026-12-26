@@ -53,6 +53,7 @@ tidb-proto = { path = "../tidb-proto" }
 tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-vardef = { path = "../tidb-vardef" }
 tikv-client.workspace = true
+farmhash = { path = "../../third_party/tikv-client-rs/farmhash", package = "tikv-client-farmhash" }
 tokio.workspace = true
 tonic.workspace = true
 rustls.workspace = true

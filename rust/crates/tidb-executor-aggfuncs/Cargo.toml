@@ -11,6 +11,7 @@ description = "TiDB pkg/executor/aggfuncs (Rust)."
 workspace = true
 
 [dependencies]
+farmhash = { path = "../../third_party/tikv-client-rs/farmhash", package = "tikv-client-farmhash" }
 smallvec.workspace = true
 tidb-hack = { path = "../tidb-hack" }
 tidb-chunk = { path = "../tidb-chunk" }

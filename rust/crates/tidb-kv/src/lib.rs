@@ -48,7 +48,6 @@ pub mod tikv_errors;
 mod counter;
 pub mod driver;
 mod error;
-mod farmhash;
 mod fault_injection;
 pub mod gc_state;
 mod handle;

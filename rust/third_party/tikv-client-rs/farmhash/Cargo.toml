@@ -1,0 +1,16 @@
+[package]
+name = "tikv-client-farmhash"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93.0"
+license = "Apache-2.0"
+authors = ["The TiKV Project Authors"]
+repository = "https://github.com/tikv/client-rust"
+description = "go-farm's 64-bit hashes, which TiKV, client-go and TiDB agree on"
+publish = false
+
+[lib]
+name = "farmhash"
+
+[dev-dependencies]
+tikv-jemallocator = "0.7"

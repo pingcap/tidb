@@ -107,7 +107,6 @@ errno = { version = "=0.3.14", features = ["std"] }
 event-listener = { version = "=5.4.2", features = ["parking", "std"] }
 event-listener-strategy = { version = "=0.5.4", default-features = false, features = ["std"] }
 fail = { path = "../../third_party/patched/fail", default-features = false, features = ["failpoints"] }
-farmhash = { version = "=1.1.5", default-features = false }
 ff = { version = "=0.14.0", default-features = false }
 findshlibs = { version = "=0.10.2", default-features = false }
 flate2 = { version = "=1.1.10", features = ["any_impl", "any_zlib", "miniz_oxide", "runtime_detection", "rust_backend", "zlib-rs"] }
@@ -300,6 +299,7 @@ tempfile = { version = "=3.27.0", features = ["getrandom"] }
 thiserror = { version = "=2.0.19", features = ["std"] }
 thrift = { version = "=0.23.0", default-features = false }
 tikv-client = { path = "../../third_party/tikv-client-rs", features = ["failpoints", "prometheus"] }
+tikv-client-farmhash = { path = "../../third_party/tikv-client-rs/farmhash", default-features = false }
 tikv-client-kvproto = { path = "../../third_party/tikv-client-rs/kvproto", default-features = false }
 tikv-jemalloc-sys = { version = "=0.7.1", features = ["background_threads_runtime_support", "profiling", "stats"] }
 tikv-jemallocator = { version = "=0.7.0", features = ["background_threads_runtime_support", "profiling"] }
