@@ -806,3 +806,82 @@ func TestMaterializedViewShadowTableExpiration(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckExchangePartitionTableDefCompatibleSourcePartialIndex(t *testing.T) {
+	newCol := func(id int64, name string, offset int) *model.ColumnInfo {
+		col := &model.ColumnInfo{
+			ID:     id,
+			Name:   ast.NewCIStr(name),
+			Offset: offset,
+			State:  model.StatePublic,
+		}
+		col.FieldType = *types.NewFieldType(mysql.TypeLong)
+		return col
+	}
+
+	makePair := func(sourceCond, targetCond string) (*model.TableInfo, *model.TableInfo) {
+		pt := &model.TableInfo{
+			Name: ast.NewCIStr("h1_pt"),
+			Columns: []*model.ColumnInfo{
+				newCol(1, "id", 0),
+				newCol(2, "v", 1),
+				newCol(3, "w", 2),
+			},
+			Indices: []*model.IndexInfo{
+				{
+					ID:                  1,
+					Name:                ast.NewCIStr("iv"),
+					Tp:                  ast.IndexTypeBtree,
+					State:               model.StatePublic,
+					ConditionExprString: sourceCond,
+					Columns: []*model.IndexColumn{
+						{Name: ast.NewCIStr("v"), Offset: 1, Length: types.UnspecifiedLength},
+					},
+				},
+			},
+			Partition: &model.PartitionInfo{
+				Type:   ast.PartitionTypeRange,
+				Expr:   "`w`",
+				Enable: true,
+				Definitions: []model.PartitionDefinition{
+					{ID: 10, Name: ast.NewCIStr("p0"), LessThan: []string{"100"}},
+				},
+			},
+		}
+		nt := &model.TableInfo{
+			Name: ast.NewCIStr("h1_nt"),
+			Columns: []*model.ColumnInfo{
+				newCol(1, "id", 0),
+				newCol(2, "v", 1),
+				newCol(3, "w", 2),
+			},
+			Indices: []*model.IndexInfo{
+				{
+					ID:                  1,
+					Name:                ast.NewCIStr("iv"),
+					Tp:                  ast.IndexTypeBtree,
+					State:               model.StatePublic,
+					ConditionExprString: targetCond,
+					Columns: []*model.IndexColumn{
+						{Name: ast.NewCIStr("v"), Offset: 1, Length: types.UnspecifiedLength},
+					},
+				},
+			},
+		}
+		return pt, nt
+	}
+
+	t.Run("partitioned table has partial index", func(t *testing.T) {
+		pt, nt := makePair("v > 10", "")
+		err := checkExchangePartitionTableDefCompatible(pt, nt)
+		require.Error(t, err)
+		require.True(t, dbterror.ErrTablesDifferentMetadata.Equal(err), "unexpected error: %v", err)
+	})
+
+	t.Run("both tables have partial index", func(t *testing.T) {
+		pt, nt := makePair("v > 10", "v > 10")
+		err := checkExchangePartitionTableDefCompatible(pt, nt)
+		require.Error(t, err)
+		require.True(t, dbterror.ErrTablesDifferentMetadata.Equal(err), "unexpected error: %v", err)
+	})
+}
