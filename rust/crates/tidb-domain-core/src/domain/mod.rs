@@ -810,9 +810,9 @@ pub struct Domain {
     /// Go `runawayManager` and its loops.
     runaway: std::sync::OnceLock<runaway_owner::RunawayRuntime>,
     /// Go `Domain.resourceGroupsController`'s runtime state lookup, which
-    /// this domain's statements read (`GetDistSQLCtx`).
+    /// this domain's statements read (`GetDistSQLCtx`), without a lock.
     resource_group_runtime_state:
-        tidb_goruntime::sync::RwLock<Option<tidb_sessionctx::ResourceGroupRuntimeState>>,
+        arc_swap::ArcSwapOption<tidb_sessionctx::ResourceGroupRuntimeState>,
     /// Go `Domain.GetRUVersion`: this domain's controller's RU version,
     /// read several times per statement. Publish the provider atomically
     /// so point reads need no domain lock. The outer Arc holds the sized
@@ -1221,7 +1221,7 @@ impl Domain {
             plan_replayer: std::sync::OnceLock::new(),
             extract_task_handle: std::sync::OnceLock::new(),
             runaway: std::sync::OnceLock::new(),
-            resource_group_runtime_state: tidb_goruntime::sync::RwLock::new(None),
+            resource_group_runtime_state: arc_swap::ArcSwapOption::empty(),
             ru_version_provider: arc_swap::ArcSwapOption::empty(),
             ttl_job_manager: std::sync::OnceLock::new(),
             mv_service: std::sync::OnceLock::new(),
@@ -2073,10 +2073,7 @@ impl Domain {
         &self,
         state: tidb_sessionctx::ResourceGroupRuntimeState,
     ) {
-        *self
-            .resource_group_runtime_state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
+        self.resource_group_runtime_state.store(Some(Arc::new(state)));
     }
 
     /// Go `dom.ResourceGroupsController()`'s runtime state lookup; `None`
@@ -2084,10 +2081,7 @@ impl Domain {
     pub fn resource_group_runtime_state(
         &self,
     ) -> Option<tidb_sessionctx::ResourceGroupRuntimeState> {
-        self.resource_group_runtime_state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.resource_group_runtime_state.load().as_deref().cloned()
     }
 
     /// Installs (replacing any earlier one) Go `Domain.GetRUVersion`'s

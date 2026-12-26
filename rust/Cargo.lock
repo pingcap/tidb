@@ -10538,6 +10538,7 @@ dependencies = [
 name = "tidb-kv"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "bytes",
  "chrono",

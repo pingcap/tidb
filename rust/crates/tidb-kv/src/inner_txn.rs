@@ -25,6 +25,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock};
+use arc_swap::ArcSwap;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
@@ -38,17 +39,18 @@ pub static GLOBAL_INNER_TXN_START_TS: LazyLock<PerKeyspace<InnerTxnStartTsBox>> 
 
 /// One `T` per keyspace ID (the store's codec keyspace ID, `u32::MAX` for an
 /// API-V1 store), and one [`Self::shared`] by every keyspace. An entry lives
-/// as long as the process: a keyspace's is tiny and may be opened again.
+/// as long as the process: a keyspace's is tiny and may be opened again. Every
+/// transaction reads one, so that takes no lock; a new entry copies the map.
 #[derive(Debug)]
 pub struct PerKeyspace<T> {
-    entries: Mutex<HashMap<u32, Arc<T>>>,
+    entries: ArcSwap<HashMap<u32, Arc<T>>>,
     shared: Arc<T>,
 }
 
 impl<T: Default> Default for PerKeyspace<T> {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: ArcSwap::default(),
             shared: Arc::default(),
         }
     }
@@ -66,13 +68,17 @@ impl<T: Default> PerKeyspace<T> {
     /// Keyspace `keyspace_id`'s entry, created on first use.
     #[must_use]
     pub fn of(&self, keyspace_id: u32) -> Arc<T> {
-        Arc::clone(
-            self.entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(keyspace_id)
-                .or_default(),
-        )
+        if let Some(entry) = self.entries.load().get(&keyspace_id) {
+            return Arc::clone(entry);
+        }
+        let new = Arc::default();
+        self.entries.rcu(|entries| {
+            let mut next = HashMap::clone(entries);
+            next.entry(keyspace_id).or_insert_with(|| Arc::clone(&new));
+            next
+        });
+        // Another caller's, if it came first.
+        Arc::clone(&self.entries.load()[&keyspace_id])
     }
 
     /// Keyspace `keyspace_id`'s entry, or the shared one for a holder that
@@ -86,13 +92,7 @@ impl<T: Default> PerKeyspace<T> {
     /// keyspaces.
     #[must_use]
     pub fn all(&self) -> Vec<Arc<T>> {
-        let mut all: Vec<_> = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect();
+        let mut all: Vec<_> = self.entries.load().values().cloned().collect();
         all.push(self.shared());
         all
     }
@@ -538,6 +538,31 @@ mod tests {
         assert!(!box_.contains(ts1));
         assert!(!box_.contains(ts2));
         assert!(!box_.contains(ts3));
+    }
+
+    /// Threads that ask for a new keyspace's entry at once get the same one,
+    /// also while other keyspaces' are added: a transaction that another
+    /// entry held would not hold back the keyspace's GC.
+    #[test]
+    fn a_keyspace_has_one_entry() {
+        let active = PerKeyspace::<ActiveStartTs>::default();
+        for round in 0..200 {
+            let barrier = std::sync::Barrier::new(4);
+            let same: Vec<_> = std::thread::scope(|scope| {
+                let ask = |thread| {
+                    let (active, barrier) = (&active, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let _ = active.of(1_000 + round * 4 + thread);
+                        active.of(round)
+                    })
+                };
+                let threads: Vec<_> = (0..4).map(ask).collect();
+                threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+            });
+            assert!(same.iter().all(|entry| Arc::ptr_eq(entry, &active.of(round))));
+        }
+        assert_eq!(active.all().len(), 200 * 5 + 1);
     }
 
     /// Design §6.5: one keyspace's min-start-ts report reads its own
