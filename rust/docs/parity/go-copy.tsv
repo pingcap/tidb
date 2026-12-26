@@ -501,7 +501,6 @@ name	eval_expire_time	2
 name	eval_int	3	Go's EvalInt of three receivers: a function argument, an aggregate's argument, a key constant
 name	expr_from_schema	2
 name	expressions_to_pb_list	2
-name	extract_value	2
 name	fetch_table_values	2
 name	find_column_info	2
 name	find_field_name_in	2
@@ -1033,7 +1032,6 @@ same	tidb-executor::new_chunk@record_set.rs tidb-executor::new_chunk@staticrecor
 same	tidb-executor::require_create_user_privilege tidb-executor::require_drop_user_privilege	87
 same	tidb-executor::role_identity@account.rs tidb-executor::role_identity@simple.rs	42
 same	tidb-expr::column_equals tidb-expr::equals	114
-same	tidb-expr::eval_expression_once tidb-expr::eval_once	33
 same	tidb-expr::get_function@builtin_cast.rs tidb-expr::get_function@builtin_cast.rs	73
 same	tidb-expr::get_function@builtin_ilike.rs tidb-expr::get_function@builtin_like.rs	51
 same	tidb-expr::get_function@builtin_math.rs tidb-expr::get_function@builtin_math.rs	67
@@ -1581,7 +1579,6 @@ words	tidb-datatype::memory_usage tidb-planner-core-operator-physicalop::ci_str_
 words	tidb-datatype::offset_now tidb-timeutil::zone	10
 words	tidb-datatype::parse_time tidb-expr::parse	5
 words	tidb-datatype::remove_leading_zeros@codec.rs tidb-datatype::remove_leading_zeros@mydecimal.rs	4
-words	tidb-datatype::selected_indices tidb-datatype::walk_indices	10
 words	tidb-datatype::truncated_wrong_value_error tidb-store-driver-error::catalog_error	7
 words	tidb-dbterror::std_err_msg tidb-terror::std_err_msg	8
 words	tidb-ddl-build::build_list_columns_values tidb-ddl-build::build_range_columns_bounds	24

@@ -694,6 +694,7 @@ fn merge_object_pair(
     encode_sorted_object_views(entries.iter().map(|(key, value)| (*key, value.view())))
 }
 
+/// Go `mergeBinaryObject`: the values of a key both objects have are merged.
 fn merge_preserve_objects(objects: &[BinaryJSONRef<'_>]) -> Result<BinaryJSON, BinaryJSONError> {
     match objects {
         [object] => return encode_sorted_object_views(object_entries(Some(*object))?),

@@ -80,7 +80,9 @@ impl ConsistentHash {
         false
     }
 
-    /// Go `RemoveNode`: removes a real node and all its virtual nodes.
+    /// Go `RemoveNode`: removes a real node and all its virtual nodes. Go calls
+    /// it from its test only.
+    #[cfg(test)]
     pub fn remove_node(&mut self, node: &str) {
         if self.data.remove(node).is_none() {
             return;
