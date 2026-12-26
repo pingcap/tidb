@@ -40,13 +40,13 @@ use super::{BasePhysicalPlan, PhysicalPlan, PhysicalTableScan};
 use tidb_planner_property::{ColumnSortItem, MppPartitionColumn, PhysicalProperty};
 
 /// Go `emptyPhysicalTableScanSize`.
-pub const GO_EMPTY_PHYSICAL_TABLE_SCAN_SIZE: i64 = 672;
+pub const GO_EMPTY_PHYSICAL_TABLE_SCAN_SIZE: i64 = 712;
 /// Go `emptyPhysicalIndexScanSize`.
-pub const GO_EMPTY_PHYSICAL_INDEX_SCAN_SIZE: i64 = 568;
+pub const GO_EMPTY_PHYSICAL_INDEX_SCAN_SIZE: i64 = 608;
 /// Go `emptyPointGetPlanSize`.
-pub const GO_EMPTY_POINT_GET_PLAN_SIZE: i64 = 480;
+pub const GO_EMPTY_POINT_GET_PLAN_SIZE: i64 = 504;
 /// Go `emptyBatchPointGetPlanSize`.
-pub const GO_EMPTY_BATCH_POINT_GET_PLAN_SIZE: i64 = 544;
+pub const GO_EMPTY_BATCH_POINT_GET_PLAN_SIZE: i64 = 568;
 /// Go `model.EmptyColumnInfoSize`.
 pub const GO_EMPTY_COLUMN_INFO_SIZE: i64 = 344;
 /// Go `pushedDownLimitSize`.
@@ -62,6 +62,11 @@ fn ci_str_memory_usage(name: &str) -> i64 {
 
 fn exprs_memory_usage(exprs: &[Expression]) -> i64 {
     exprs.iter().map(Expression::memory_usage).sum()
+}
+
+/// Go `maskingExprsMemoryUsage`.
+fn masking_exprs_memory_usage(exprs: Option<&Vec<Expression>>) -> i64 {
+    exprs.map_or(0, |exprs| exprs.len() as i64 * SIZE_OF_INTERFACE + exprs_memory_usage(exprs))
 }
 
 fn columns_memory_usage(columns: &[Column]) -> i64 {
@@ -350,12 +355,14 @@ pub(super) fn go_node_memory_usage(node: &PhysicalPlan) -> i64 {
                 + (point_plan_name_count(&op.base) + 1) * SIZE_OF_POINTER
                 + names_memory_usage_without_slots(&op.base)
                 + point_plan_keys_usage(op.range_rebuild.as_ref(), op.index_id.is_none(), false)
+                + masking_exprs_memory_usage(op.masking_exprs.as_ref())
         }
         PhysicalPlan::BatchPointGet(op) => {
             GO_EMPTY_BATCH_POINT_GET_PLAN_SIZE
                 + op.base.go_simple_schema_producer_memory_usage()
                 + point_plan_db_name_len(&op.base)
                 + point_plan_keys_usage(op.range_rebuild.as_ref(), op.index_id.is_none(), true)
+                + masking_exprs_memory_usage(op.masking_exprs.as_ref())
         }
         PhysicalPlan::CTE(op) => {
             op.base.go_schema_producer_memory_usage() + ci_str_memory_usage(&op.cte_as_name)
