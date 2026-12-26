@@ -18,6 +18,7 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/planctx"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/pingcap/tidb/pkg/util/ranger/context"
@@ -69,7 +70,19 @@ func canBeImpliedFromExprs(
 	pre expression.Expression,
 	filters []expression.Expression,
 ) bool {
-	sf := pre.(*expression.ScalarFunction)
+	if constant, ok := pre.(*expression.Constant); ok {
+		// Constant folding can simplify the partial-index predicate when it is
+		// implied by the column definition, e.g. `a IS NOT NULL` for a NOT NULL
+		// column. A true constant is implied by any filter; a false or NULL
+		// constant is not implied without an additional proof.
+		evalCtx := rangerctx.ExprCtx.GetEvalCtx()
+		value, isNull, err := constant.EvalInt(evalCtx, chunk.Row{})
+		return err == nil && !isNull && value != 0
+	}
+	sf, ok := pre.(*expression.ScalarFunction)
+	if !ok {
+		return false
+	}
 
 	if sf.FuncName.L == ast.UnaryNot {
 		nf, ok := sf.GetArgs()[0].(*expression.ScalarFunction)
