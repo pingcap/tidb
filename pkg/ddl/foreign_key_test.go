@@ -475,6 +475,10 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		return tk
 	}
 
+	tableInfo := func(t *testing.T, table string) *model.TableInfo {
+		t.Helper()
+		return getClonedTableInfoFromDomain(t, "test", table, dom)
+	}
 	t.Run("ConcurrentCrossDatabaseRename", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, store)
 		other := testkit.NewTestKit(t, store)
@@ -513,26 +517,30 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 	})
 
 	const beforeStep = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"
-	t.Run("ModifyColumnLookupRetry", func(t *testing.T) {
-		tk := newSession(t)
-		tk.MustExec("create table p(a varchar(10) primary key)")
-		tk.MustExec("create table c(a varchar(10), foreign key(a) references p(a))")
+	checkRetry := func(t *testing.T, target, evict string, run func()) {
+		t.Helper()
 		ok, v2 := infoschema.IsV2(dom.InfoSchema())
 		require.True(t, ok)
 		var injected, retried atomic.Bool
 		testfailpoint.EnableCall(t, beforeStep, func(job *model.Job) {
-			if job.Type != model.ActionModifyColumn {
+			if job.TableName != target && job.Type != model.ActionCreateTables {
 				return
 			}
 			if injected.CompareAndSwap(false, true) {
-				v2.EvictTable(ast.NewCIStr("test"), ast.NewCIStr("p"))
+				v2.EvictTable(ast.NewCIStr("test"), ast.NewCIStr(evict))
 				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/infoschema/mockLoadTableInfoError", "1*return(true)")
 			} else if job.Error != nil && strings.Contains(job.Error.Error(), "mockLoadTableInfoError") {
 				retried.Store(true)
 			}
 		})
-		tk.MustExec("alter table c modify column a varchar(20)")
+		run()
 		require.True(t, retried.Load())
+	}
+	t.Run("ModifyColumnLookupRetry", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table p(a varchar(10) primary key)")
+		tk.MustExec("create table c(a varchar(10), foreign key(a) references p(a))")
+		checkRetry(t, "c", "p", func() { tk.MustExec("alter table c modify column a varchar(20)") })
 		tk.MustQuery("select character_maximum_length from information_schema.columns " +
 			"where table_schema='test' and table_name='c' and column_name='a'").Check(testkit.Rows("20"))
 	})
@@ -570,17 +578,15 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		require.NotNil(t, historyJob)
 		require.Equal(t, model.JobStateRollbackDone, historyJob.State)
 
-		tbl, err := dom.InfoSchema().TableByName(
-			context.Background(), ast.NewCIStr("test"), ast.NewCIStr("c"))
-		require.NoError(t, err)
-		require.Len(t, tbl.Meta().Columns, 1)
-		col := tbl.Meta().Columns[0]
+		tbl := tableInfo(t, "c")
+		require.Len(t, tbl.Columns, 1)
+		col := tbl.Columns[0]
 		require.Equal(t, "d", col.Name.L)
 		require.Equal(t, mysql.TypeNewDecimal, col.GetType())
 		require.Equal(t, 10, col.GetFlen())
 		require.Equal(t, 2, col.GetDecimal())
-		require.Len(t, tbl.Meta().Indices, 1)
-		require.Equal(t, "d", tbl.Meta().Indices[0].Name.L)
+		require.Len(t, tbl.Indices, 1)
+		require.Equal(t, "d", tbl.Indices[0].Name.L)
 	})
 
 	for _, fallback := range []bool{true, false} {
@@ -635,11 +641,13 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 			tk.MustExec("insert into c values(null,null)")
 		})
 	}
+	createSetNullPair := func(tk *testkit.TestKit) {
+		tk.MustExec("create table p(id int primary key)")
+		tk.MustExec("create table c(id int, pid int, key(pid), constraint fk foreign key(pid) references p(id) on delete set null)")
+	}
 	t.Run("ModifyColumnStateNoneRollback", func(t *testing.T) {
 		tk := newSession(t)
-		tk.MustExec("create table p(id int primary key)")
-		tk.MustExec("create table c(id int, pid int, key(pid), " +
-			"constraint fk foreign key(pid) references p(id) on delete set null)")
+		createSetNullPair(tk)
 		tk.MustExec("set global tidb_enable_foreign_key=0")
 		defer tk.MustExec("set global tidb_enable_foreign_key=1")
 
@@ -677,15 +685,12 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 
 	t.Run("AddPrimaryKeyWithSetNullForeignKey", func(t *testing.T) {
 		tk := newSession(t)
-		tk.MustExec("create table p(id int primary key)")
-		tk.MustExec("create table c(id int, pid int, key(pid), " +
-			"constraint fk foreign key (pid) references p(id) on delete set null)")
+		createSetNullPair(tk)
+		tk.MustGetDBError("alter table c modify pid int not null", infoschema.ErrForeignKeyColumnNotNull)
 		tk.MustGetErrCode("alter table c add primary key (pid)", 1830)
-		tbl, err := dom.InfoSchema().TableByName(
-			context.Background(), ast.NewCIStr("test"), ast.NewCIStr("c"))
-		require.NoError(t, err)
-		require.Len(t, tbl.Meta().Indices, 1)
-		require.Equal(t, "pid", tbl.Meta().Indices[0].Name.L)
+		tbl := tableInfo(t, "c")
+		require.Len(t, tbl.Indices, 1)
+		require.Equal(t, "pid", tbl.Indices[0].Name.L)
 		tk.MustExec("insert into c values (1, null)")
 	})
 
@@ -702,15 +707,13 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		for _, objects := range []string{"p, p, c", "p, c, c", "p, c, p, c", "P, p, C", "p, missing, p, c"} {
 			createPair(tk)
 			tk.MustExec("drop table if exists " + objects)
-			tk.MustQuery("show tables like 'p'").Check(testkit.Rows())
-			tk.MustQuery("show tables like 'c'").Check(testkit.Rows())
+			tk.MustQuery("show tables where Tables_in_test in ('p','c')").Check(testkit.Rows())
 		}
 	})
 
 	t.Run("ForeignKeyRenameCase", func(t *testing.T) {
 		tk := newSession(t)
-		tk.MustExec("create table p(id int primary key)")
-		tk.MustExec("create table c(pid int, foreign key(pid) references p(id))")
+		createPair(tk)
 		tk.MustGetErrCode("rename table p to P", 1050)
 		tk.MustExec("rename table p to tmp, tmp to P")
 		tk.MustQuery("select referenced_table_name from information_schema.key_column_usage " +
@@ -739,7 +742,6 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		const targets = "show tables where Tables_in_test in ('a', 'b', 'unrelated')"
 		tk.MustQuery(targets).Sort().Check(testkit.Rows("a", "b", "unrelated"))
 		tk.MustExec("set foreign_key_checks=0")
-		defer tk.MustExec("set foreign_key_checks=1")
 		tk.MustExec(drop)
 		tk.MustQuery(targets).Check(testkit.Rows())
 
@@ -758,9 +760,9 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		for _, sql := range []string{"drop table p,c", "drop table if exists p,c"} {
 			for _, recreate := range []bool{false, true} {
 				createPair(tk)
-				called := false
+				var called atomic.Bool
 				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterPlanForeignKeyDrop", func() {
-					called = true
+					called.Store(true)
 					other.MustExec("rename table c to c2")
 					if recreate {
 						other.MustExec("create table c(id int primary key)")
@@ -768,7 +770,7 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 				})
 				err := tk.ExecToErr(sql)
 				testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterPlanForeignKeyDrop")
-				require.True(t, called)
+				require.True(t, called.Load())
 				require.Error(t, err, "%s recreate=%v", sql, recreate)
 				tk.MustQuery("select * from p").Check(testkit.Rows("1"))
 				tk.MustQuery("select * from c2").Check(testkit.Rows("1 1"))
@@ -777,88 +779,155 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 			}
 		}
 	})
-}
 
-// Without MDL the transaction must remain open until the schema change finishes.
-func waitForFKSchemaSync(t *testing.T, observer *testkit.TestKit, table string, mdl bool, done <-chan error) bool {
-	t.Helper()
-	var registered bool
-	require.Eventually(t, func() bool {
-		if len(done) > 0 {
-			return true
+	t.Run("Cross-schema cascade", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create database moved")
+		defer tk.MustExec("drop database moved")
+		const parent = "create table p(id int primary key)"
+		tk.MustExec(parent)
+		tk.MustExec("create table c(id int primary key,pid int,foreign key(pid) references p(id) on delete cascade)")
+		tk.MustExec("insert into p values(1)")
+		tk.MustExec("insert into c values(1,1),(2,1)")
+		tk.MustExec("rename table p to moved.p")
+		fk := tableInfo(t, "c").ForeignKeys[0]
+		require.Equal(t, "moved", fk.RefSchema.L)
+		require.Equal(t, "p", fk.RefTable.L)
+		tk.MustGetErrCode("insert into c values(3,99)", 1452)
+		// Reusing the old name must not redirect the cascade.
+		tk.MustExec(parent)
+		tk.MustExec("insert into p values(1)")
+		tk.MustExec("delete from p where id=1")
+		tk.MustQuery("select * from c order by id").Check(testkit.Rows("1 1", "2 1"))
+		tk.MustExec("delete from moved.p where id=1")
+		tk.MustQuery("select * from c").Check(testkit.Rows())
+		tk.MustExec("drop table c")
+		tk.MustExec("create table c(id int primary key,pid int,foreign key(pid) references c(id))")
+		tk.MustExec("insert into c values(1,null),(2,1)")
+		tk.MustExec("alter table c rename to moved.c")
+		require.Equal(t, "moved", getClonedTableInfoFromDomain(t, "moved", "c", dom).ForeignKeys[0].RefSchema.L)
+		tk.MustGetErrCode("delete from moved.c where id=1", 1451)
+		tk.MustGetErrCode("insert into moved.c values(3,99)", 1452)
+	})
+	t.Run("Reorg rename", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table p(id int primary key,code char(10),unique(code))")
+		tk.MustExec("create table c(id int primary key,pcode char(10),foreign key(pcode) references p(code))")
+		tk.MustExec("insert into p values(1,'abc')")
+		tk.MustExec("insert into c values(10,'abc')")
+		tk.MustExec("alter table p change code code_v2 char(20)")
+		require.Equal(t, "code_v2", tableInfo(t, "c").ForeignKeys[0].RefCols[0].L)
+		tk.MustExec("alter table c change pcode pcode_v2 char(20)")
+		fk := tableInfo(t, "c").ForeignKeys[0]
+		require.Equal(t, "pcode_v2", fk.Cols[0].L)
+		require.Equal(t, "code_v2", fk.RefCols[0].L)
+		tk.MustGetErrCode("insert into c values(11,'missing')", 1452)
+		tk.MustGetErrCode("delete from p where id=1", 1451)
+	})
+	t.Run("Supporting primary key and exchange", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table p(id int primary key)")
+		tk.MustExec("create table c(id int primary key)")
+		tk.MustExec("alter table c add foreign key(id) references p(id)")
+		require.Empty(t, tableInfo(t, "c").Indices)
+		tk.MustExec("create table c2(id int primary key,key dup_idx(id))")
+		tk.MustExec("alter table c2 drop index dup_idx, add foreign key(id) references p(id)")
+		child := tableInfo(t, "c2")
+		require.Empty(t, child.Indices)
+		require.Len(t, child.ForeignKeys, 1)
+		tk.MustExec("insert into p values(1)")
+		tk.MustExec("insert into c values(1)")
+		tk.MustExec("create table tmp(id int primary key) partition by range(id) (partition p0 values less than (100))")
+		for _, table := range []string{"p", "c"} {
+			tk.MustGetDBError("alter table "+table+" partition by hash(id) partitions 2", infoschema.ErrForeignKeyOnPartitioned)
+			tk.MustGetDBError("alter table tmp exchange partition p0 with table "+table, dbterror.ErrPartitionExchangeForeignKey)
+			tk.MustQuery("select * from " + table).Check(testkit.Rows("1"))
 		}
-		if !mdl {
-			return false
+	})
+	t.Run("AddForeignKeyParentDiff", func(t *testing.T) {
+		tk, other := newSession(t), testkit.NewTestKit(t, store)
+		latest := func() *model.SchemaDiff {
+			diff, err := meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetSchemaDiff(dom.InfoSchema().SchemaMetaVersion())
+			require.NoError(t, err)
+			require.NotNil(t, diff)
+			return diff
 		}
-		// MustQuery compares two information_schema reads, but registration can occur between them.
-		rows := observer.MustQueryWithContext(context.Background(), `
-     select 1 from mysql.tidb_mdl_info m join information_schema.tables t
-     on find_in_set(t.tidb_table_id,m.table_ids)
-     where t.table_schema='test' and t.table_name=?`, table).Rows()
-		registered = len(rows) > 0
-		return registered
-	}, 20*time.Second, 20*time.Millisecond)
-	return registered
-}
-
-func TestAddForeignKeyParentDML(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	mdlModes := []bool{true}
-	if kerneltype.IsClassic() {
-		mdlModes = []bool{true, false}
-	}
-	for _, mdl := range mdlModes {
-		for _, msc := range []bool{false, true} {
-			t.Run("mdl="+strconv.FormatBool(mdl)+"/msc="+strconv.FormatBool(msc), func(t *testing.T) {
-				a := testkit.NewTestKit(t, store)
-				b := testkit.NewTestKit(t, store)
-				observer := testkit.NewTestKit(t, store)
-				if kerneltype.IsClassic() {
-					a.MustExec("set global tidb_enable_metadata_lock=" + strconv.FormatBool(mdl))
-					defer a.MustExec("set global tidb_enable_metadata_lock=1")
-				}
-				a.MustExec("use test")
-				b.MustExec("use test")
-				defer a.MustExec("drop table if exists c, p")
-				a.MustExec("create table p(id int primary key)")
-				if msc {
-					a.MustExec("create table c(pid int)")
-				} else {
-					a.MustExec("create table c(pid int, key(pid))")
-				}
-				a.MustExec("insert into p values(1)")
-				a.MustExec("insert into c values(1)")
-				a.MustExec("begin pessimistic")
-				a.MustQuery("select * from p").Check(testkit.Rows("1"))
-				a.MustExec("delete from p where id=1")
-				done := make(chan error, 1)
-				go func() {
-					_, err := b.Exec("alter table c add constraint fk foreign key(pid) references p(id)")
-					done <- err
-				}()
-				waitForFKSchemaSync(t, observer, "p", mdl, done)
-				_, commitErr := a.Exec("commit")
-				ddlErr := <-done
-				if commitErr == nil {
-					require.ErrorContains(t, ddlErr, "1452")
-				} else {
-					require.NoError(t, ddlErr)
-					require.Contains(t, commitErr.Error(), "8028")
-				}
-				if ddlErr == nil {
-					a.MustQuery("select count(*) from c join p on pid=id").Check(testkit.Rows("1"))
-				}
+		tk.MustExec("create table p(id int primary key)")
+		tk.MustExec("create table c(id int primary key,pid int,key(pid))")
+		original := tableInfo(t, "p").ID
+		const hook = "github.com/pingcap/tidb/pkg/ddl/beforeSubmitAddForeignKey"
+		testfailpoint.EnableCall(t, hook, func() { other.MustExec("truncate table test.p") })
+		tk.MustExec("alter table c add constraint fk foreign key(pid) references p(id)")
+		testfailpoint.Disable(t, hook)
+		current := tableInfo(t, "p").ID
+		require.NotEqual(t, original, current)
+		diff := latest()
+		require.Equal(t, model.ActionAddForeignKey, diff.Type)
+		require.Len(t, diff.AffectedOpts, 1)
+		require.Equal(t, current, diff.AffectedOpts[0].TableID)
+		require.Equal(t, diff.SchemaID, diff.AffectedOpts[0].SchemaID)
+		tk.MustExec("alter table c add foreign key(pid) references c(id)")
+		require.Empty(t, latest().AffectedOpts)
+		tk.MustExec("set foreign_key_checks=0")
+		tk.MustExec("alter table c add foreign key(pid) references missing(id)")
+		require.Empty(t, latest().AffectedOpts)
+	})
+	t.Run("Partial index rollback", func(t *testing.T) {
+		tk, other := newSession(t), testkit.NewTestKit(t, store)
+		tk.MustExec("create table p(id int primary key)")
+		tk.MustExec("create table c(id int primary key,pid int,marker int,key unsafe_idx(pid) where marker is not null)")
+		// Reproduce a legacy FK backed only by a partial index (#71405).
+		child := tableInfo(t, "c")
+		name := ast.NewCIStr
+		child.MaxForeignKeyID = 1
+		child.ForeignKeys = []*model.FKInfo{{
+			ID: 1, Name: name("fk"), State: model.StatePublic, Version: model.FKVersion1,
+			RefSchema: name("test"), RefTable: name("p"), RefCols: []ast.CIStr{name("id")}, Cols: []ast.CIStr{name("pid")},
+		}}
+		db, ok := dom.InfoSchema().SchemaByName(name("test"))
+		require.True(t, ok)
+		ctx := kv.WithInternalSourceType(t.Context(), kv.InternalTxnDDL)
+		require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
+			m := meta.NewMutator(txn)
+			if err := m.UpdateTable(db.ID, child); err != nil {
+				return err
+			}
+			ver, err := m.GenSchemaVersion()
+			if err != nil {
+				return err
+			}
+			return m.SetSchemaDiff(&model.SchemaDiff{
+				Version: ver, Type: model.ActionAddForeignKey,
+				SchemaID: db.ID, TableID: child.ID,
 			})
+		}))
+		require.NoError(t, dom.Reload())
+		var cancelled atomic.Bool
+		testfailpoint.EnableCall(t, beforeStep, func(job *model.Job) {
+			if job.TableName != "c" || job.Type != model.ActionMultiSchemaChange {
+				return
+			}
+			for _, sub := range job.MultiSchemaInfo.SubJobs {
+				if sub.Type == model.ActionAddIndex && sub.SchemaState == model.StateDeleteOnly && cancelled.CompareAndSwap(false, true) {
+					other.MustExec("admin cancel ddl jobs " + strconv.FormatInt(job.ID, 10))
+				}
+			}
+		})
+		tk.MustGetDBError("alter table c add index idx_good(pid), add column extra int", dbterror.ErrCancelledDDLJob)
+		require.True(t, cancelled.Load())
+		indices := tableInfo(t, "c").Indices
+		require.Len(t, indices, 1)
+		require.Equal(t, "unsafe_idx", indices[0].Name.L)
+	})
+	tk := newSession(t)
+	t.Run("Column compatibility", func(t *testing.T) {
+		tk.MustExec("create table p_sign(a int primary key,s varchar(10) collate utf8mb4_bin,key(s))")
+		tk.MustExec("create table c_sign(a int,s varchar(10) collate utf8mb4_bin,foreign key(a) references p_sign(a),foreign key(s) references p_sign(s))")
+		for _, table := range []string{"c_sign", "p_sign"} {
+			modify := "alter table " + table + " modify column "
+			tk.MustGetDBError(modify+"a int unsigned", dbterror.ErrFKIncompatibleColumns)
+			tk.MustGetDBError(modify+"s varchar(10) collate utf8mb4_general_ci", dbterror.ErrFKIncompatibleColumns)
 		}
-	}
-	testkit.NewTestKit(t, store).MustQuery("select @@global.tidb_enable_metadata_lock").Check(testkit.Rows("1"))
-}
-
-func TestForeignKeyPublication(t *testing.T) {
-	store, dom := testkit.CreateMockStoreAndDomain(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-	t.Run("Self", func(t *testing.T) {
 		tk.MustExec("create table self_fk(a varchar(10) charset utf8 primary key,b varchar(10) charset utf8,key(b),foreign key(b) references self_fk(a))")
 		tk.MustExec("alter table self_fk convert to character set utf8mb4 collate utf8mb4_bin")
 		tk.MustGetErrCode("alter table self_fk modify b int", 3780)
@@ -875,6 +944,7 @@ func TestForeignKeyPublication(t *testing.T) {
 	t.Run("Landing", func(t *testing.T) {
 		tk.MustExec("set foreign_key_checks=0")
 		tk.MustExec("create table landing_child(pid int,foreign key(pid) references landing(id))")
+		tk.MustExec("create table dangling(pid int,foreign key(pid) references absent(id))")
 		tk.MustExec("set foreign_key_checks=1")
 		tk.MustExec("create table part_t(id int primary key) partition by hash(id) partitions 2")
 		tk.MustExec("create table ttl_t(id int primary key,d datetime) ttl=d + interval 1 day")
@@ -899,6 +969,8 @@ func TestForeignKeyPublication(t *testing.T) {
 		tk.MustExec("set global tidb_enable_foreign_key=0")
 		defer tk.MustExec("set global tidb_enable_foreign_key=1")
 		require.ErrorIs(t, tk.ExecToErr("rename table landing to tmp, part_t to landing"), infoschema.ErrForeignKeyOnPartitioned)
+		require.ErrorIs(t, tk.ExecToErr("create table absent(id int primary key) partition by hash(id) partitions 2"), infoschema.ErrForeignKeyOnPartitioned)
+		require.ErrorIs(t, tk.ExecToErr("create table absent(id int primary key, d datetime) ttl=d + interval 1 day"), dbterror.ErrUnsupportedTTLReferencedByFK)
 	})
 	t.Run("Swap", func(t *testing.T) {
 		tk.MustExec("create table swap_p(a int unique,b int unique)")
@@ -909,15 +981,6 @@ func TestForeignKeyPublication(t *testing.T) {
 		tk.MustExec("insert into swap_c values(1,2)")
 		tk.MustExec("insert into swap_p values(1,2)")
 		tk.MustGetErrCode("insert into swap_p values(1,3)", 1452)
-	})
-	t.Run("Disabled", func(t *testing.T) {
-		tk.MustExec("set foreign_key_checks=0")
-		tk.MustExec("create table dangling(pid int,foreign key(pid) references absent(id))")
-		tk.MustExec("set foreign_key_checks=1")
-		tk.MustExec("set global tidb_enable_foreign_key=0")
-		defer tk.MustExec("set global tidb_enable_foreign_key=1")
-		require.ErrorIs(t, tk.ExecToErr("create table absent(id int primary key) partition by hash(id) partitions 2"), infoschema.ErrForeignKeyOnPartitioned)
-		require.ErrorIs(t, tk.ExecToErr("create table absent(id int primary key, d datetime) ttl=d + interval 1 day"), dbterror.ErrUnsupportedTTLReferencedByFK)
 	})
 	t.Run("SetNull", func(t *testing.T) {
 		tk.MustExec("create table nullable(id int primary key,pid int,foreign key(pid) references nullable(id) on delete set null)")
@@ -973,40 +1036,41 @@ func TestForeignKeyPublication(t *testing.T) {
 	})
 	tk.MustExec("create table retry_fk(id int, key(id), a int, key i(a))")
 	tk.MustExec("create table retry_child(pid int,foreign key(pid) references retry_fk(id))")
-	checkRetry := func(t *testing.T, table string, run func()) {
-		t.Helper()
-		ok, v2 := infoschema.IsV2(dom.InfoSchema())
-		require.True(t, ok)
-		var injected, retried atomic.Bool
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
-			if job.TableName != "retry_fk" && job.Type != model.ActionCreateTables {
-				return
-			}
-			if injected.CompareAndSwap(false, true) {
-				v2.EvictTable(ast.NewCIStr("test"), ast.NewCIStr(table))
-				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/infoschema/mockLoadTableInfoError", "1*return(true)")
-			} else if job.Error != nil && strings.Contains(job.Error.Error(), "mockLoadTableInfoError") {
-				retried.Store(true)
-			}
-		})
-		run()
-		require.True(t, retried.Load())
-	}
 	t.Run("Batch", func(t *testing.T) {
-		child, err := dom.InfoSchema().TableInfoByName(ast.NewCIStr("test"), ast.NewCIStr("retry_child"))
-		require.NoError(t, err)
-		batch := child.Clone()
+		batch := tableInfo(t, "retry_child")
 		batch.Name = ast.NewCIStr("batch_fk")
 		tk.Session().SetValue(sessionctx.QueryString, "skip")
-		checkRetry(t, "retry_fk", func() {
+		checkRetry(t, "retry_fk", "retry_fk", func() {
 			require.NoError(t, dom.DDLExecutor().BatchCreateTableWithInfo(tk.Session(), ast.NewCIStr("test"), []*model.TableInfo{batch}, ddl.WithOnExist(ddl.OnExistError)))
 		})
 	})
 	for _, sql := range []string{"rename index i to j", "alter index j invisible", "alter column a set default 2", "shard_row_id_bits=2", "modify a int default 3"} {
 		t.Run(sql, func(t *testing.T) {
-			checkRetry(t, "retry_child", func() { tk.MustExec("alter table retry_fk " + sql) })
+			checkRetry(t, "retry_fk", "retry_child", func() { tk.MustExec("alter table retry_fk " + sql) })
 		})
 	}
+}
+
+// Without MDL the transaction must remain open until the schema change finishes.
+func waitForFKSchemaSync(t *testing.T, observer *testkit.TestKit, table string, mdl bool, done <-chan error) bool {
+	t.Helper()
+	var registered bool
+	require.Eventually(t, func() bool {
+		if len(done) > 0 {
+			return true
+		}
+		if !mdl {
+			return false
+		}
+		// MustQuery compares two information_schema reads, but registration can occur between them.
+		rows := observer.MustQueryWithContext(context.Background(), `
+     select 1 from mysql.tidb_mdl_info m join information_schema.tables t
+     on find_in_set(t.tidb_table_id,m.table_ids)
+     where t.table_schema='test' and t.table_name=?`, table).Rows()
+		registered = len(rows) > 0
+		return registered
+	}, 20*time.Second, 20*time.Millisecond)
+	return registered
 }
 
 func TestForeignKeyRelatedMDL(t *testing.T) {
@@ -1015,9 +1079,23 @@ func TestForeignKeyRelatedMDL(t *testing.T) {
 	if kerneltype.IsClassic() {
 		modes = append(modes, false)
 	}
+	const create = "create table c(pid int,constraint fk foreign key(pid) references p(id) on delete cascade)"
+	const addFK = "alter table c add constraint fk foreign key(pid) references p(id)"
 	for _, mdl := range modes {
-		for _, op := range []string{"create", "drop", "rename", "change", "msc drop", "msc change"} {
-			if !mdl && op != "create" {
+		for _, tc := range []struct {
+			op, locked, childDDL, sql string
+		}{
+			{"create", "p", "", create},
+			{"add", "p", "create table c(pid int,key(pid))", addFK},
+			{"msc add", "p", "create table c(pid int)", addFK},
+			{"drop", "p", create, "alter table c drop foreign key fk"},
+			{"rename", "c", create, "rename table p to p2"},
+			{"change", "c", create, "alter table p change id id2 int"},
+			{"msc drop", "p", create, "alter table c add column extra int, drop foreign key fk"},
+			{"msc change", "c", create, "alter table p add column extra int, change id id2 int"},
+		} {
+			op, locked := tc.op, tc.locked
+			if !mdl && tc.childDDL == create {
 				continue
 			}
 			t.Run(op+"/mdl="+strconv.FormatBool(mdl), func(t *testing.T) {
@@ -1031,29 +1109,13 @@ func TestForeignKeyRelatedMDL(t *testing.T) {
 				defer a.MustExec("drop table if exists c,p,p2")
 				a.MustExec("create table p(id int primary key)")
 				a.MustExec("insert into p values(1)")
-				sql := "create table c(pid int,constraint fk foreign key(pid) references p(id) on delete cascade)"
-				locked := "p"
-				if op != "create" {
-					a.MustExec(sql)
+				if tc.childDDL != "" {
+					a.MustExec(tc.childDDL)
 					a.MustExec("insert into c values(1)")
-					switch op {
-					case "msc drop":
-						sql = "alter table c add column extra int, drop foreign key fk"
-					case "msc change":
-						locked = "c"
-						sql = "alter table p add column extra int, change id id2 int"
-					case "drop":
-						sql = "alter table c drop foreign key fk"
-					case "rename":
-						locked = "c"
-						sql = "rename table p to p2"
-					case "change":
-						locked = "c"
-						sql = "alter table p change id id2 int"
-					}
 				}
+				checkSkipVersion := op == "msc drop" || op == "msc change"
 				var skippedJobID atomic.Int64
-				if strings.HasPrefix(op, "msc ") {
+				if checkSkipVersion {
 					testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeValidateTableFKTransition", func(job *model.Job, _ *model.TableInfo) {
 						if (job.Type == model.ActionDropForeignKey || job.Type == model.ActionModifyColumn) && job.MultiSchemaInfo != nil && job.MultiSchemaInfo.SkipVersion {
 							skippedJobID.Store(job.ID)
@@ -1068,19 +1130,30 @@ func TestForeignKeyRelatedMDL(t *testing.T) {
 				}
 				done := make(chan error, 1)
 				go func() {
-					_, err := b.Exec(sql)
+					_, err := b.Exec(tc.sql)
 					done <- err
 				}()
 				registered := waitForFKSchemaSync(t, observer, locked, mdl, done)
 				_, commitErr := a.Exec("commit")
-				require.NoError(t, <-done)
+				ddlErr := <-done
+				if tc.sql == addFK {
+					if commitErr == nil {
+						require.ErrorContains(t, ddlErr, "1452")
+					} else {
+						require.NoError(t, ddlErr)
+						require.ErrorContains(t, commitErr, "8028")
+						a.MustQuery("select count(*) from c join p on pid=id").Check(testkit.Rows("1"))
+					}
+					return
+				}
+				require.NoError(t, ddlErr)
 				if mdl {
 					require.True(t, registered)
 					require.NoError(t, commitErr)
 				} else {
 					require.ErrorContains(t, commitErr, "8028")
 				}
-				if strings.HasPrefix(op, "msc ") {
+				if checkSkipVersion {
 					require.Positive(t, skippedJobID.Load())
 					history, err := ddl.GetHistoryJobByID(a.Session(), skippedJobID.Load())
 					require.NoError(t, err)
@@ -1088,35 +1161,33 @@ func TestForeignKeyRelatedMDL(t *testing.T) {
 					require.NoError(t, err)
 					require.NotNil(t, diff)
 					require.Equal(t, model.ActionMultiSchemaChange, diff.Type)
-					related, err := dom.InfoSchema().TableInfoByName(ast.NewCIStr("test"), ast.NewCIStr(locked))
-					require.NoError(t, err)
-					var found bool
+					related := getClonedTableInfoFromDomain(t, "test", locked, dom)
+					found := false
 					for _, opt := range diff.AffectedOpts {
-						if opt.TableID == related.ID {
-							found = true
-							break
-						}
+						found = found || opt.TableID == related.ID
 					}
 					require.True(t, found, "missing %s in schema diff", locked)
 				}
-				if op == "create" {
+				switch op {
+				case "create":
 					if mdl {
 						a.MustGetErrCode("insert into c values(1)", 1452)
 					} else {
 						a.MustExec("insert into c values(1)")
 					}
 					a.MustQuery("select count(*) from c left join p on pid=id where id is null").Check(testkit.Rows("0"))
-				} else if op == "msc change" {
+				case "msc change":
 					a.MustQuery("select referenced_column_name from information_schema.key_column_usage where table_schema='test' and table_name='c' and constraint_name='fk'").Check(testkit.Rows("id2"))
 					a.MustExec("delete from p where id2=1")
 					a.MustQuery("select * from c").Check(testkit.Rows())
-				} else if op == "msc drop" {
+				case "msc drop":
 					a.MustExec("delete from p where id=1")
 					a.MustQuery("select pid from c").Check(testkit.Rows("1"))
-				} else if op == "drop" {
+				case "drop":
 					a.MustQuery("select * from c").Check(testkit.Rows())
 				}
 			})
 		}
 	}
+	testkit.NewTestKit(t, store).MustQuery("select @@global.tidb_enable_metadata_lock").Check(testkit.Rows("1"))
 }

@@ -381,77 +381,6 @@ func TestActionFKPolicies(t *testing.T) {
 	require.True(t, mayUpdateForeignKeyChildren(job))
 }
 
-func TestForeignKeyStateUsesConstraintIdentity(t *testing.T) {
-	target := &model.FKInfo{Name: ast.NewCIStr("target"), State: model.StateWriteOnly}
-	other := &model.FKInfo{Name: ast.NewCIStr("other"), State: model.StatePublic}
-	tbl := &model.TableInfo{ForeignKeys: []*model.FKInfo{target, other}}
-	for _, state := range []model.SchemaState{model.StateWriteReorganization, model.StatePublic} {
-		require.NoError(t, setForeignKeyState(tbl, ast.NewCIStr("TARGET"), state))
-		require.Equal(t, state, target.State)
-		require.Equal(t, model.StatePublic, other.State)
-	}
-	require.Error(t, setForeignKeyState(tbl, ast.NewCIStr("missing"), model.StateNone))
-	require.Equal(t, model.StatePublic, target.State)
-	require.Equal(t, model.StatePublic, other.State)
-}
-
-func TestForeignKeyLifecycle(t *testing.T) {
-	defer vardef.EnableForeignKey.Store(vardef.EnableForeignKey.Load())
-	vardef.EnableForeignKey.Store(true)
-	tbl := &model.TableInfo{ID: 1, Name: ast.NewCIStr("p")}
-	is := &recoverTableForeignKeyInfoSchema{
-		InfoSchema: infoschema.MockInfoSchema([]*model.TableInfo{tbl}),
-	}
-	t.Run("MissingRenameSchema", func(t *testing.T) {
-		cache := infoschema.NewCache(nil, 1)
-		cache.Insert(is, 0)
-		job := &model.Job{Type: model.ActionRenameTable, State: model.JobStateRunning}
-		mut, err := newFKMutator(&jobContext{infoCache: cache}, job)
-		require.NoError(t, err)
-		mut.addRenamed(ast.NewCIStr("test"), tbl.Name, 999, tbl)
-		err = mut.rewriteAfterRename()
-		require.True(t, isFKError(err))
-		require.ErrorIs(t, err, infoschema.ErrDatabaseNotExists)
-		require.Equal(t, model.JobStateRunning, job.State)
-		require.ErrorIs(t, handleFKError(job, model.StateNone, err), infoschema.ErrDatabaseNotExists)
-		require.Equal(t, model.JobStateCancelled, job.State)
-	})
-	partition := infoschema.ErrForeignKeyOnPartitioned
-	exchange := dbterror.ErrPartitionExchangeForeignKey
-	for _, tc := range []struct {
-		child                    string
-		outgoing                 []*model.FKInfo
-		ttl, partition, exchange error
-	}{
-		{"missing", nil, nil, nil, nil},
-		{"p", nil, dbterror.ErrUnsupportedTTLReferencedByFK, partition, exchange},
-		{"", []*model.FKInfo{{Version: model.FKVersion0}}, nil, nil, exchange},
-		{"", []*model.FKInfo{{Version: model.FKVersion1}}, nil, partition, exchange},
-	} {
-		is.referred = nil
-		if tc.child != "" {
-			is.referred = []*model.ReferredFKInfo{{
-				ChildSchema: ast.NewCIStr("test"),
-				ChildTable:  ast.NewCIStr(tc.child),
-			}}
-		}
-		tbl.ForeignKeys = tc.outgoing
-		for _, enabled := range []bool{true, false} {
-			vardef.EnableForeignKey.Store(enabled)
-			validate := func(action model.ActionType) error {
-				return validateFK(is, nil, fkOpIsolate{
-					schema: "test",
-					tbl:    tbl,
-					action: action,
-				})
-			}
-			require.ErrorIs(t, validate(model.ActionAlterTTLInfo), tc.ttl)
-			require.ErrorIs(t, validate(model.ActionAlterTablePartitioning), tc.partition)
-			require.ErrorIs(t, validate(model.ActionExchangeTablePartition), tc.exchange)
-		}
-	}
-}
-
 type fkLookupFailure struct {
 	infoschema.InfoSchema
 	err error
@@ -492,6 +421,37 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 	ref := &model.ReferredFKInfo{
 		ChildSchema: name("test"), ChildTable: child.Name, ChildFKName: name("fk"), Cols: []ast.CIStr{col.Name},
 	}
+
+	cache := infoschema.NewCache(nil, 1)
+	cache.Insert(is, 0)
+	ctx := &jobContext{infoCache: cache}
+	db, ok := is.SchemaByName(name("test"))
+	require.True(t, ok)
+	t.Run("Constraint identity", func(t *testing.T) {
+		target := &model.FKInfo{Name: name("target"), State: model.StateWriteOnly}
+		other := &model.FKInfo{Name: name("other"), State: model.StatePublic}
+		tbl := &model.TableInfo{ForeignKeys: []*model.FKInfo{target, other}}
+		for _, state := range []model.SchemaState{model.StateWriteReorganization, model.StatePublic} {
+			require.NoError(t, setForeignKeyState(tbl, name("TARGET"), state))
+			require.Equal(t, state, target.State)
+			require.Equal(t, model.StatePublic, other.State)
+		}
+		require.Error(t, setForeignKeyState(tbl, name("missing"), model.StateNone))
+		require.Equal(t, model.StatePublic, target.State)
+		require.Equal(t, model.StatePublic, other.State)
+	})
+	t.Run("MissingRenameSchema", func(t *testing.T) {
+		job := &model.Job{Type: model.ActionRenameTable, State: model.JobStateRunning}
+		mut, err := newFKMutator(ctx, job)
+		require.NoError(t, err)
+		mut.addRenamed(db.Name, parent.Name, 999, parent)
+		err = mut.rewriteAfterRename()
+		require.True(t, isFKError(err))
+		require.ErrorIs(t, err, infoschema.ErrDatabaseNotExists)
+		require.Equal(t, model.JobStateRunning, job.State)
+		require.ErrorIs(t, handleFKError(job, model.StateNone, err), infoschema.ErrDatabaseNotExists)
+		require.Equal(t, model.JobStateCancelled, job.State)
+	})
 	t.Run("Same index loses coverage", func(t *testing.T) {
 		for _, tp := range []byte{mysql.TypeVarchar, mysql.TypeBlob} {
 			p, c := parent.Clone(), child.Clone()
@@ -511,30 +471,66 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			}
 		}
 	})
-	t.Run("Incoming eligibility", func(t *testing.T) {
-		is.referred = []*model.ReferredFKInfo{ref}
-		defer func() { is.referred = nil }()
+
+	t.Run("Eligibility and lifecycle", func(t *testing.T) {
 		defer vardef.EnableForeignKey.Store(true)
-		for _, tc := range []struct {
-			tbl  model.TableInfo
-			want error
-		}{
-			{model.TableInfo{}, nil},
-			{model.TableInfo{Partition: &model.PartitionInfo{Enable: true}}, infoschema.ErrForeignKeyOnPartitioned},
-			{model.TableInfo{TTLInfo: &model.TTLInfo{}}, dbterror.ErrUnsupportedTTLReferencedByFK},
-			{model.TableInfo{TempTableType: model.TempTableGlobal}, infoschema.ErrCannotAddForeign},
-			{model.TableInfo{View: &model.ViewInfo{}}, infoschema.ErrCannotAddForeign},
-			{model.TableInfo{Sequence: &model.SequenceInfo{}}, infoschema.ErrCannotAddForeign},
-			{model.TableInfo{MaterializedView: &model.MaterializedViewInfo{}}, infoschema.ErrCannotAddForeign},
-			{model.TableInfo{MaterializedViewLog: &model.MaterializedViewLogInfo{}}, infoschema.ErrCannotAddForeign},
-			{model.TableInfo{MaterializedViewShadow: &model.MaterializedViewShadowInfo{}}, infoschema.ErrCannotAddForeign},
-		} {
-			tc.tbl.Name, tc.tbl.Columns, tc.tbl.Indices = parent.Name, parent.Columns, parent.Indices
-			for _, enabled := range []bool{true, false} {
-				vardef.EnableForeignKey.Store(enabled)
-				require.ErrorIs(t, validateFK(is, nil, fkOpAdd{schema: "test", tbl: &tc.tbl}), tc.want)
+		defer func() { is.referred = nil }()
+		partition, ttl := infoschema.ErrForeignKeyOnPartitioned, dbterror.ErrUnsupportedTTLReferencedByFK
+		exchange, invalid := dbterror.ErrPartitionExchangeForeignKey, infoschema.ErrCannotAddForeign
+		checkLifecycle := func(tbl *model.TableInfo, wantTTL, wantPartition, wantExchange error) {
+			t.Helper()
+			validate := func(action model.ActionType) error {
+				return validateFK(is, nil, fkOpIsolate{schema: "test", tbl: tbl, action: action})
+			}
+			require.ErrorIs(t, validate(model.ActionAlterTTLInfo), wantTTL)
+			require.ErrorIs(t, validate(model.ActionAlterTablePartitioning), wantPartition)
+			require.ErrorIs(t, validate(model.ActionExchangeTablePartition), wantExchange)
+		}
+		legacy := child.Clone()
+		legacy.ForeignKeys[0].Version = model.FKVersion0
+		stale := *ref
+		stale.ChildTable = name("missing")
+		for _, enabled := range []bool{true, false} {
+			vardef.EnableForeignKey.Store(enabled)
+			is.referred = nil
+			checkLifecycle(legacy, nil, nil, exchange)
+			checkLifecycle(child, nil, partition, exchange)
+			is.referred = []*model.ReferredFKInfo{&stale}
+			checkLifecycle(parent, nil, nil, nil)
+			is.referred = []*model.ReferredFKInfo{ref}
+			for _, tc := range []struct {
+				tbl               model.TableInfo
+				asParent, asChild error
+			}{
+				{model.TableInfo{}, nil, nil},
+				{model.TableInfo{Partition: &model.PartitionInfo{Enable: true}}, partition, partition},
+				{model.TableInfo{TTLInfo: &model.TTLInfo{}}, ttl, nil},
+				{model.TableInfo{TempTableType: model.TempTableGlobal}, invalid, invalid},
+				{model.TableInfo{View: &model.ViewInfo{}}, invalid, invalid},
+				{model.TableInfo{Sequence: &model.SequenceInfo{}}, invalid, invalid},
+				{model.TableInfo{MaterializedView: &model.MaterializedViewInfo{}}, invalid, invalid},
+				{model.TableInfo{MaterializedViewLog: &model.MaterializedViewLogInfo{}}, invalid, invalid},
+				{model.TableInfo{MaterializedViewShadow: &model.MaterializedViewShadowInfo{}}, invalid, invalid},
+			} {
+				tbl := &tc.tbl
+				tbl.Name, tbl.Columns, tbl.Indices = parent.Name, parent.Columns, parent.Indices
+				require.ErrorIs(t, checkFKTableEligibility(tbl, true), tc.asParent)
+				require.ErrorIs(t, checkFKTableEligibility(tbl, false), tc.asChild)
+				checkLifecycle(tbl, ttl, partition, exchange)
+				require.ErrorIs(t, validateFK(is, nil, fkOpAdd{schema: "test", tbl: tbl}), tc.asParent)
 			}
 		}
+		// The owner must still reject these transitions with FK enforcement disabled.
+		vardef.EnableForeignKey.Store(false)
+		job := &model.Job{Type: model.ActionAlterTTLInfo, SchemaName: "test"}
+		next := parent.Clone()
+		next.TTLInfo = &model.TTLInfo{}
+		require.ErrorIs(t, validateTableFKTransition(ctx, job, next), ttl)
+		is.referred = nil
+		next = child.Clone()
+		next.Partition = &model.PartitionInfo{Enable: true}
+		job.Type = model.ActionAlterTablePartitioning
+		require.ErrorIs(t, validateTableFKTransition(ctx, job, next), partition)
 	})
 	t.Run("Incoming lookups", func(t *testing.T) {
 		is.referred = []*model.ReferredFKInfo{ref}
@@ -546,8 +542,27 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			schema: "test", snap: reader,
 			info: &model.RecoverTableInfo{TableInfo: child, OldSchemaName: "test", OldTableName: "old", SnapshotTS: 1},
 		}))
-		db, ok := is.SchemaByName(name("test"))
-		require.True(t, ok)
+
+		runningJob := func(action model.ActionType) *model.Job {
+			return &model.Job{
+				Type: action, State: model.JobStateRunning,
+				SchemaState: model.StateWriteOnly,
+			}
+		}
+		checkLookup := func(op fkOp, action model.ActionType) {
+			t.Helper()
+			for _, cause := range []error{transient, errors.Trace(transient)} {
+				failure := fkLookupFailure{InfoSchema: is, err: cause}
+				job := runningJob(action)
+				require.Samef(t, cause, validateFK(failure, nil, op), "%T", op)
+				err := validateFK(failure, job, op)
+				require.Samef(t, cause, err, "%T", op)
+				require.False(t, isFKError(err))
+				require.False(t, isPermanentRecoverTableForeignKeyError(err))
+				require.Same(t, cause, handleFKError(job, job.SchemaState, err))
+				require.Equal(t, model.JobStateRunning, job.State)
+			}
+		}
 		for _, op := range []fkOp{
 			fkOpRename{{"test", "old"}: {schemaID: db.ID, tblInfo: parent}},
 			fkOpAdd{schema: "test", tbl: parent},
@@ -560,14 +575,43 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			fkOpRecoverSchema{schema: "test", oldSchema: "test", tables: []*model.RecoverTableInfo{info}},
 			fkOpTransition{schema: "test", oldTbl: parent, newTbl: parent.Clone()},
 		} {
-			failure := fkLookupFailure{InfoSchema: is, err: errors.Trace(errors.New("transient read"))}
-			err := validateFK(failure, nil, op)
-			require.Samef(t, failure.err, err, "%T", op)
-			require.Samef(t, failure.err, validateFK(failure, &model.Job{}, op), "%T", op)
-			require.False(t, isFKError(err))
-			require.False(t, isPermanentRecoverTableForeignKeyError(err))
-			failure.err = infoschema.ErrTableNotExists
-			require.NoError(t, validateFK(failure, nil, op))
+			checkLookup(op, model.ActionNone)
+			require.NoError(t, validateFK(fkLookupFailure{is, infoschema.ErrTableNotExists}, nil, op), "%T", op)
+		}
+		checkLookup(fkOpAdd{schema: "test", tbl: parent, fkCheck: true}, model.ActionCreateTable)
+		checkLookup(fkOpDrop{action: model.ActionDropSchema, ctx: t.Context(), schema: db.Name, fkCheck: true}, model.ActionDropSchema)
+		stale := &recoverTableForeignKeyInfoSchema{
+			InfoSchema: infoschema.MockInfoSchema([]*model.TableInfo{parent}),
+			referred:   is.referred,
+		}
+		require.NoError(t, (fkValidator{fkGraph: fkGraph{stale}}).validateIncoming("test", parent))
+		require.NoError(t, validateFK(stale, nil, fkOpRecover{schema: "test", info: info}))
+		other, err := (fkGraph{is: stale.InfoSchema}).oppositeColumn(fkEdge{child: ref}, 0)
+		require.NoError(t, err)
+		require.Nil(t, other)
+		for _, old := range []*model.TableInfo{parent, child} {
+			if old == child {
+				is.referred = nil
+			}
+			next := old.Clone()
+			next.Columns[0].SetFlen(20)
+			op := fkOpTransition{schema: "test", oldTbl: old, newTbl: next}
+			checkLookup(op, model.ActionModifyColumn)
+			require.NoError(t, validateFK(is, runningJob(model.ActionModifyColumn), op))
+		}
+		add := fkOpAdd{schema: "test", tbl: child, edge: child.ForeignKeys[0]}
+		for _, enabled := range []bool{false, true} {
+			add.fkCheck = enabled
+			checkLookup(add, model.ActionAddForeignKey)
+			for _, missing := range []error{infoschema.ErrTableNotExists, infoschema.ErrDatabaseNotExists} {
+				err := validateFK(fkLookupFailure{is, missing}, &model.Job{Type: model.ActionAddForeignKey}, add)
+				if enabled {
+					require.True(t, isFKError(err))
+					require.ErrorIs(t, err, infoschema.ErrForeignKeyCannotOpenParent)
+				} else {
+					require.NoError(t, err)
+				}
+			}
 		}
 	})
 	t.Run("OwnerFKSnapshot", func(t *testing.T) {
@@ -578,8 +622,6 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 		require.NoError(t, err)
 		defer txn.Rollback()
 		m := meta.NewMutator(txn)
-		db, ok := is.SchemaByName(name("test"))
-		require.True(t, ok)
 		require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: db.ID, Name: db.Name}))
 		cache := infoschema.NewCache(nil, 1)
 		cache.Insert(&recoverTableForeignKeyInfoSchema{
@@ -645,110 +687,6 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 		got := appendInvolvingSchemaInfo(dst, append(children, group, shared, first, affinity1, affinity2, affinity1)...)
 		require.Equal(t, []model.InvolvingSchemaInfo{second, policy, first, group, affinity1, affinity2}, got)
 	})
-	t.Run("RetryRelatedTableLookup", func(t *testing.T) {
-		failure := fkLookupFailure{
-			InfoSchema: is,
-			err:        errors.New("transient metadata read"),
-		}
-		for _, old := range []*model.TableInfo{parent, child} {
-			is.referred = nil
-			if old == parent {
-				is.referred = []*model.ReferredFKInfo{ref}
-			}
-			next := old.Clone()
-			next.Columns[0].SetFlen(20)
-			op := fkOpTransition{
-				schema: "test",
-				oldTbl: old,
-				newTbl: next,
-			}
-			job := &model.Job{
-				Type:        model.ActionModifyColumn,
-				State:       model.JobStateRunning,
-				SchemaState: model.StateWriteOnly,
-			}
-			require.Same(t, failure.err, validateFK(failure, nil, op))
-			err := validateFK(failure, job, op)
-			require.False(t, isFKError(err))
-			require.Same(t, failure.err, err)
-			require.Same(t, failure.err, handleFKError(job, job.SchemaState, err))
-			require.Equal(t, model.JobStateRunning, job.State)
-			require.NoError(t, validateFK(is, job, op))
-		}
-	})
-	t.Run("AddAndDropLookupErrors", func(t *testing.T) {
-		failure := fkLookupFailure{
-			InfoSchema: is,
-			err:        errors.New("transient metadata read"),
-		}
-		add := fkOpAdd{
-			schema:  "test",
-			tbl:     child,
-			edge:    child.ForeignKeys[0],
-			fkCheck: true,
-		}
-		drop := fkOpDrop{
-			action:  model.ActionDropSchema,
-			ctx:     t.Context(),
-			schema:  name("test"),
-			fkCheck: true,
-		}
-		job := &model.Job{Type: model.ActionDropSchema}
-		require.Same(t, failure.err, validateFK(failure, job, drop))
-		job = &model.Job{Type: model.ActionAddForeignKey}
-		for _, enabled := range []bool{false, true} {
-			add.fkCheck = enabled
-			require.Same(t, failure.err, validateFK(failure, job, add))
-		}
-		is.referred = []*model.ReferredFKInfo{ref}
-		defer func() { is.referred = nil }()
-		create := fkOpAdd{
-			schema:  "test",
-			tbl:     parent,
-			fkCheck: true,
-		}
-		require.Same(t, failure.err, validateFK(failure, &model.Job{Type: model.ActionCreateTable}, create))
-		require.Same(t, failure.err, validateFK(failure, nil, fkOpIsolate{
-			schema: "test",
-			tbl:    parent,
-			action: model.ActionAlterTTLInfo,
-		}))
-		require.Same(t, failure.err, validateFK(failure, nil, fkOpDrop{
-			targets: []ast.Ident{{Schema: name("test"), Name: parent.Name}},
-			action:  model.ActionDropTable,
-			fkCheck: true,
-		}))
-		err := validateFK(failure, nil, fkOpRecover{
-			schema: "test",
-			info:   &model.RecoverTableInfo{TableInfo: parent},
-		})
-		require.Same(t, failure.err, err)
-		require.False(t, isPermanentRecoverTableForeignKeyError(err))
-		for _, missing := range []error{infoschema.ErrTableNotExists, infoschema.ErrDatabaseNotExists} {
-			failure.err = missing
-			add.fkCheck = true
-			err := validateFK(failure, job, add)
-			require.True(t, isFKError(err))
-			require.ErrorIs(t, err, infoschema.ErrForeignKeyCannotOpenParent)
-			add.fkCheck = false
-			require.NoError(t, validateFK(failure, job, add))
-		}
-	})
-	t.Run("missing child table", func(t *testing.T) {
-		stale := &recoverTableForeignKeyInfoSchema{InfoSchema: infoschema.MockInfoSchema([]*model.TableInfo{parent}), referred: []*model.ReferredFKInfo{ref}}
-		require.NoError(t, (fkValidator{fkGraph: fkGraph{stale}}).validateIncoming("test", parent))
-		require.NoError(t, validateFK(stale, nil, fkOpRecover{
-			schema: "test",
-			info:   &model.RecoverTableInfo{TableInfo: parent},
-		}))
-		graph := fkGraph{is: infoschema.MockInfoSchema([]*model.TableInfo{parent})}
-		other, err := graph.oppositeColumn(fkEdge{child: ref}, 0)
-		require.NoError(t, err)
-		require.Nil(t, other)
-	})
-	cache := infoschema.NewCache(nil, 1)
-	cache.Insert(is, 0)
-	ctx := &jobContext{infoCache: cache}
 	check := func(t *testing.T, old, next *model.TableInfo, want error) {
 		t.Helper()
 		is.referred = nil
@@ -756,11 +694,8 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			is.referred = []*model.ReferredFKInfo{ref}
 		}
 		job := &model.Job{State: model.JobStateRunning}
-		err := validateFK(is, job, fkOpTransition{
-			schema: "test",
-			oldTbl: old,
-			newTbl: next,
-		})
+		op := fkOpTransition{schema: "test", oldTbl: old, newTbl: next}
+		err := validateFK(is, job, op)
 		require.ErrorIs(t, err, want)
 		require.Equal(t, want != nil, isFKError(err))
 		require.Equal(t, model.JobStateRunning, job.State)
@@ -771,20 +706,6 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 		next.Indices = nil
 		check(t, parent, next, dbterror.ErrDropIndexNeededInForeignKey)
 		require.Equal(t, parent.Name.L, is.table)
-	})
-	t.Run("Disabled", func(t *testing.T) {
-		defer vardef.EnableForeignKey.Store(true)
-		ttl := parent.Clone()
-		ttl.TTLInfo = &model.TTLInfo{}
-		check(t, parent, ttl, dbterror.ErrUnsupportedTTLReferencedByFK)
-		vardef.EnableForeignKey.Store(false)
-		job := &model.Job{Type: model.ActionAlterTTLInfo, SchemaName: "test"}
-		require.ErrorIs(t, validateTableFKTransition(ctx, job, ttl), dbterror.ErrUnsupportedTTLReferencedByFK)
-		is.referred = nil
-		partition := child.Clone()
-		partition.Partition = &model.PartitionInfo{Enable: true}
-		job = &model.Job{Type: model.ActionAlterTablePartitioning, SchemaName: "test"}
-		require.ErrorIs(t, validateTableFKTransition(ctx, job, partition), infoschema.ErrForeignKeyOnPartitioned)
 	})
 	t.Run("FailureState", func(t *testing.T) {
 		is.referred = nil
@@ -862,6 +783,12 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			next := old.Clone()
 			next.Comment = "unchanged FK"
 			check(t, old, next, nil)
+
+			if old == parent {
+				ttl := old.Clone()
+				ttl.TTLInfo = &model.TTLInfo{}
+				check(t, old, ttl, dbterror.ErrUnsupportedTTLReferencedByFK)
+			}
 			next.Partition = &model.PartitionInfo{Enable: true}
 			check(t, old, next, infoschema.ErrForeignKeyOnPartitioned)
 			job := &model.Job{State: model.JobStateRollingback}
