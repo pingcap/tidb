@@ -16,6 +16,7 @@ package subquery
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -456,4 +457,79 @@ func TestSemiJoinRewriteDistinctKeys(t *testing.T) {
 	tk.MustQuery("explain format='brief' " + query).CheckContain("semi join")
 	tk.MustQuery("show warnings").CheckAt([]int{1}, testkit.Rows("1815"))
 	tk.MustQuery(query).Sort().Check(testkit.Rows("A", "a"))
+
+	// Byte-identical inner keys are merged before the join. Keys that are only
+	// equal under the collation stay separate, so the outer handle is still grouped.
+	tk.MustExec("create table bl (id int primary key, k varchar(10) collate utf8mb4_general_ci, k2 varchar(10) collate utf8mb4_unicode_ci, n int, key(k))")
+	tk.MustExec("create table br (k varchar(10) collate utf8mb4_general_ci, k2 varchar(10) collate utf8mb4_unicode_ci, n int, key(k))")
+	tk.MustExec("insert into bl values (1,'hot','x',1), (2,'HOT ','X',2), (3,'cold','x',3), (4,null,'x',4), (5,'hot',null,5)")
+	tk.MustExec("insert into br values ('hot','x',1), ('hot','x',1), ('Hot','x',2), ('hot ','X ',3), ('hot',null,4), (null,'x',5), (null,'x',5)")
+	for _, tc := range []struct {
+		where    string
+		groupBy  string
+		joinRows string
+		rows     []string
+	}{
+		// 'hot', 'Hot' and 'hot ' remain, for each of the three matching outer rows.
+		{"r.k=bl.k", "hex(test.br.k)", "9", []string{"1", "2", "5"}},
+		{"r.k<=>bl.k", "hex(test.br.k)", "10", []string{"1", "2", "4", "5"}},
+		{"r.k=bl.k and r.k2=bl.k2", "hex(test.br.k2)", "6", []string{"1", "2"}},
+		{"r.k=bl.k and r.n=bl.n", "hex(test.br.k)", "", []string{"1", "2"}},
+		{"r.k=bl.k and r.n>1", "hex(test.br.k)", "9", []string{"1", "2", "5"}},
+	} {
+		query = "select id from bl where exists (select /*+ semi_join_rewrite() */ 1 from br r where " + tc.where + ")"
+		plan = tk.MustQuery("explain format='brief' " + query)
+		plan.CheckContain("inner join")
+		plan.CheckContain("group by:test.bl.id")
+		plan.CheckContain(tc.groupBy)
+		tk.MustQuery(query).Sort().Check(testkit.Rows(tc.rows...))
+		tk.MustQuery(strings.Replace(query, "/*+ semi_join_rewrite() */ ", "", 1)).Sort().Check(testkit.Rows(tc.rows...))
+		if tc.joinRows != "" {
+			found := false
+			for _, row := range tk.MustQuery("explain analyze " + query).Rows() {
+				if strings.Contains(row[0].(string), "Join") {
+					require.Equal(t, tc.joinRows, row[2], tc.where)
+					found = true
+				}
+			}
+			require.True(t, found, tc.where)
+		}
+	}
+
+	// The byte keys of values longer in bytes than the column length are not truncated.
+	tk.MustExec("insert into bl values (6,'ééééé1','x',6)")
+	tk.MustExec("insert into br values ('ééééé1','x',6)")
+	query = "select id from bl where exists (select /*+ semi_join_rewrite() */ 1 from br r where r.k=bl.k)"
+	tk.MustQuery(query).Sort().Check(testkit.Rows("1", "2", "5", "6"))
+	tk.MustQuery("show warnings").Check(testkit.Rows())
+	tk.MustExec("delete from bl where id=6")
+
+	// Rules that push the grouping below a projection rebuild its expressions. The
+	// byte keys must stay complete, or values that the join tells apart are merged.
+	tk.MustExec("create table pl (id int primary key, k varchar(10) collate utf8mb4_bin)")
+	tk.MustExec("create table pr (k varchar(10) collate utf8mb4_general_ci)")
+	tk.MustExec("insert into pl values (1,'éééééa'), (2,'éééééA')")
+	tk.MustExec("insert into pr values ('éééééa'), ('éééééA')")
+	for _, pushDown := range []string{"off", "on"} {
+		tk.MustExec("set tidb_opt_agg_push_down=" + pushDown)
+		query = "select count(*) from pl where exists (select /*+ semi_join_rewrite() */ 1 from (select concat(k) k from pr) d where d.k=pl.k)"
+		tk.MustQuery(query).Check(testkit.Rows("2"))
+		tk.MustQuery(strings.Replace(query, "/*+ semi_join_rewrite() */ ", "", 1)).Check(testkit.Rows("2"))
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+	}
+	tk.MustExec("set tidb_opt_agg_push_down=off")
+
+	// A correlated non-equality condition still blocks the rewrite.
+	query = "select id from bl where exists (select /*+ semi_join_rewrite() */ 1 from br r where r.k=bl.k and r.n>bl.n)"
+	tk.MustQuery("explain format='brief' " + query).CheckContain("semi join")
+	tk.MustQuery(query).Sort().Check(testkit.Rows("1", "2"))
+
+	// The collation matches this malformed probe with every inner key, so the
+	// outer handle must still be grouped to return each row once.
+	// Without an index on k, the probe is evaluated by comparison.
+	tk.MustExec("create table bn (k varchar(10) collate utf8mb4_general_ci)")
+	tk.MustExec("insert into bn select k from br")
+	probe := "(_utf8mb4 0xff collate utf8mb4_general_ci)"
+	query = "select id from bl where " + probe + " in (select /*+ semi_join_rewrite() */ k from bn)"
+	tk.MustQuery(query).Sort().Check(testkit.Rows("1", "2", "3", "4", "5"))
 }
