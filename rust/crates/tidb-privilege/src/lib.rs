@@ -85,7 +85,7 @@ mod password_history;
 mod password_lock;
 mod privs;
 mod registry_ops;
-pub use registry_ops::{global_priv_require_str, host_matches};
+pub use registry_ops::{compare_host, global_priv_require_str, host_matches};
 mod tls_policy;
 pub mod connection_verification;
 pub mod verification;
@@ -96,7 +96,7 @@ use tls_policy::match_uri_with_wildcard;
 pub use tls_policy::{check_support_x509_name_oneline, parse_and_check_san, x509_name_online};
 pub use tls_policy::{certificate_uri, TlsPeerIdentity};
 
-pub use export::*;
+use export::*;
 pub use password::*;
 pub use password_lock::*;
 pub use privs::*;

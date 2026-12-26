@@ -456,7 +456,7 @@ fn password_history_checks_native_and_salted_credentials_before_publication() {
         session
             .run("ALTER USER history_user IDENTIFIED BY 'second'")
             .unwrap();
-        let before = registry.export();
+        let before = tidb_privilege::load::cluster_image_from_registry(&registry);
         for sql in [
             "ALTER USER history_user IDENTIFIED BY 'first'",
             "SET PASSWORD FOR history_user = 'first'",
@@ -464,7 +464,7 @@ fn password_history_checks_native_and_salted_credentials_before_publication() {
             let error = session.run(sql).unwrap_err().to_mysql_error();
             assert_eq!(error.code, 3638, "{plugin}: {sql}");
             assert_eq!(error.message, "Cannot use these credentials for 'history_user@%' because they contradict the password history policy.");
-            assert_eq!(registry.export(), before);
+            assert_eq!(tidb_privilege::load::cluster_image_from_registry(&registry), before);
         }
         session.run("SET PASSWORD FOR history_user = ''").unwrap();
         // Go checks the encoded string: salted plugins encode empty plaintext

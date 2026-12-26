@@ -30,7 +30,11 @@ use tidb_hack::{GoCaseCompare, GoToUpper};
 use tidb_hack::go_to_upper;
 use tidb_log::{Field, Value};
 
-fn compare_host(left: &str, right: &str) -> Comparison {
+/// Go `compareHost` (`pkg/privilege/privileges/cache.go`): `%` and the empty
+/// string are catch-alls and come last, patterns that end in `%` come after the
+/// others, and of two of them the longer first.
+#[must_use]
+pub fn compare_host(left: &str, right: &str) -> Comparison {
     if left == "%" || right == "%" {
         return match (left == "%", right == "%") {
             (true, true) => Comparison::Equal,
@@ -184,19 +188,19 @@ impl PrivilegeRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_db(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<DbPrivKey, u64>> {
+    pub(super) fn lock_db(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<DbPrivKey, u64>> {
         self.db_privs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_table(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<TablePrivKey, u64>> {
+    pub(super) fn lock_table(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<TablePrivKey, u64>> {
         self.table_privs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_column(&self) -> tidb_goruntime::sync::MutexGuard<'_, Vec<ColumnPrivRecord>> {
+    pub(super) fn lock_column(&self) -> tidb_goruntime::sync::MutexGuard<'_, Vec<ColumnPrivRecord>> {
         self.column_privs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -250,19 +254,19 @@ impl PrivilegeRegistry {
             })
     }
 
-    fn lock_dynamic(&self) -> tidb_goruntime::sync::MutexGuard<'_, AccountMap<DynamicPrivs>> {
+    pub(super) fn lock_dynamic(&self) -> tidb_goruntime::sync::MutexGuard<'_, AccountMap<DynamicPrivs>> {
         self.dynamic_privs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_role_edges(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<Account, BTreeSet<Account>>> {
+    pub(super) fn lock_role_edges(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<Account, BTreeSet<Account>>> {
         self.role_edges
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_default_roles(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<Account, BTreeSet<Account>>> {
+    pub(super) fn lock_default_roles(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<Account, BTreeSet<Account>>> {
         self.default_roles
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1971,140 +1975,6 @@ impl PrivilegeRegistry {
     #[must_use]
     pub fn accounts_with_dynamic_privs(&self) -> Vec<(String, String)> {
         self.lock_dynamic().keys().cloned().collect()
-    }
-
-    /// This whole account table, row by row -- the exact inverse of the
-    /// [`Self::replace_from`] a cluster load publishes.
-    ///
-    /// A node whose registry is a *read* of somebody else's `mysql.*` needs
-    /// this to write a change back: the statement handlers above have already
-    /// validated and applied it here, and the persist step's whole job is
-    /// making the stored rows say the same thing. Exporting the table rather
-    /// than each statement's delta is what keeps the two halves from becoming
-    /// two implementations of `GRANT`.
-    ///
-    /// Every row shape mirrors the `mysql.*` table it came from, so a caller
-    /// can map it back one-to-one without re-deciding anything.
-    #[must_use]
-    pub fn export(&self) -> RegistryExport {
-        let mut users: Vec<ExportedUser> = self
-            .lock()
-            .iter()
-            .map(|((user, host), record)| ExportedUser {
-                user: user.clone(),
-                host: host.clone(),
-                auth_string: record.auth_string.clone(),
-                plugin: record.plugin.clone(),
-                account_locked: record.is_role,
-                password_expired: record.password_expired,
-                password_lifetime: record.password_lifetime,
-                max_user_connections: record.max_user_connections,
-                password_last_changed: record
-                    .password_last_changed
-                    .map(tidb_datatype::Time::go_raw),
-                password_reuse_history: record.password_reuse_history,
-                password_reuse_time: record.password_reuse_time,
-                token_issuer: record.auth_token_issuer.clone(),
-                user_attributes: record.export_attributes(),
-                privileges: printed_privileges(record.privs),
-            })
-            .collect();
-        users.sort_by(|left, right| (&left.host, &left.user).cmp(&(&right.host, &right.user)));
-
-        let mut db_grants: Vec<ExportedScopedGrant> = self
-            .lock_db()
-            .iter()
-            .map(|((user, host, database), mask)| ExportedScopedGrant {
-                user: user.clone(),
-                host: host.clone(),
-                database: database.clone(),
-                table: String::new(),
-                column: String::new(),
-                privileges: printed_privileges(*mask),
-            })
-            .collect();
-        db_grants.sort();
-
-        let mut table_grants: Vec<ExportedScopedGrant> = self
-            .lock_table()
-            .iter()
-            .map(
-                |((user, host, database, table), mask)| ExportedScopedGrant {
-                    user: user.clone(),
-                    host: host.clone(),
-                    database: database.clone(),
-                    table: table.clone(),
-                    column: String::new(),
-                    privileges: printed_privileges(*mask),
-                },
-            )
-            .collect();
-        table_grants.sort();
-
-        let mut column_grants: Vec<ExportedScopedGrant> = self
-            .lock_column()
-            .iter()
-            .map(|record| ExportedScopedGrant {
-                user: record.user.clone(),
-                host: record.host.clone(),
-                database: record.database.clone(),
-                table: record.table.clone(),
-                column: record.column.clone(),
-                privileges: printed_privileges(record.privs),
-            })
-            .collect();
-        column_grants.sort();
-
-        let mut dynamic_grants: Vec<ExportedDynamicGrant> = self
-            .lock_dynamic()
-            .iter()
-            .flat_map(|((user, host), privs)| {
-                privs
-                    .iter()
-                    .map(|(name, grantable)| ExportedDynamicGrant {
-                        user: user.clone(),
-                        host: host.clone(),
-                        privilege: name.clone(),
-                        with_grant_option: *grantable,
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        dynamic_grants.sort();
-
-        let mut role_edges: Vec<(Account, Account)> = self
-            .lock_role_edges()
-            .iter()
-            .flat_map(|(grantee, roles)| {
-                roles
-                    .iter()
-                    .map(|role| (role.clone(), grantee.clone()))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        role_edges.sort();
-
-        let mut default_roles: Vec<(Account, Account)> = self
-            .lock_default_roles()
-            .iter()
-            .flat_map(|(account, roles)| {
-                roles
-                    .iter()
-                    .map(|role| (account.clone(), role.clone()))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        default_roles.sort();
-
-        RegistryExport {
-            users,
-            db_grants,
-            table_grants,
-            column_grants,
-            dynamic_grants,
-            role_edges,
-            default_roles,
-        }
     }
 }
 

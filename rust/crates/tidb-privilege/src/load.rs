@@ -16,6 +16,7 @@
 //! table from the rows `crate::loaded::load_privileges`
 //! read out of `mysql.*`.
 
+use crate::export::printed_privileges;
 use crate::PrivilegeTypeExt;
 use crate::loaded::{
     ClusterPrivileges, LoadedColumnGrant, LoadedDbGrant, LoadedDefaultRole, LoadedDynamicGrant,
@@ -275,114 +276,115 @@ fn account(user: &str, host: &str) -> Account {
 ///   `mysql.tables_priv` declares, so it round-trips through the loader.
 ///
 /// Everything else is the registry's own state, spelled as the loader reads
-/// it. [`unwritable_account_rows`] is the guard that keeps this from being
-/// asked to write a table it could not have loaded faithfully.
+/// it. The mock store seeds its `mysql.*` rows from it, and tests compare
+/// registries by it.
 #[must_use]
 pub fn cluster_image_from_registry(registry: &PrivilegeRegistry) -> ClusterPrivileges {
-    let exported = registry.export();
+    fn sorted<T, K: Ord>(rows: impl Iterator<Item = T>, key: impl Fn(&T) -> K) -> Vec<T> {
+        let mut rows: Vec<T> = rows.collect();
+        rows.sort_by_cached_key(key);
+        rows
+    }
+    let set_elements = |mask| printed_privileges(mask).into_iter().map(set_element).collect();
     ClusterPrivileges {
         global_priv: registry.global_priv_rows(),
-        users: exported
-            .users
-            .into_iter()
-            .map(|user| LoadedUser {
-                host: user.host,
-                user: user.user,
-                authentication_string: user.auth_string,
-                plugin: if user.plugin.is_empty() {
-                    DEFAULT_AUTH_PLUGIN.to_owned()
-                } else {
-                    user.plugin
-                },
-                account_locked: user.account_locked,
-                password_expired: user.password_expired,
-                password_lifetime: user.password_lifetime,
-                max_user_connections: user.max_user_connections,
-                password_last_changed: user
-                    .password_last_changed
-                    .map(tidb_datatype::Time::from_go_raw_like_go),
-                password_reuse_history: user.password_reuse_history,
-                password_reuse_time: user.password_reuse_time,
-                token_issuer: user.token_issuer,
-                password_locking: crate::account_policy::PasswordLocking::from_attributes(
-                    user.user_attributes.as_deref(),
-                )
-                .expect("registry produces valid policy"),
-                user_attributes: user.user_attributes,
-                privileges: user.privileges,
-            })
-            .collect(),
-        db_grants: exported
-            .db_grants
-            .into_iter()
-            .map(|grant| LoadedDbGrant {
-                host: grant.host,
-                user: grant.user,
-                database: grant.database,
-                privileges: grant.privileges,
-            })
-            .collect(),
-        table_grants: exported
-            .table_grants
-            .into_iter()
-            .map(|grant| LoadedTableGrant {
-                host: grant.host,
-                user: grant.user,
-                database: grant.database,
-                table: grant.table,
-                privileges: grant
-                    .privileges
-                    .iter()
-                    .map(|name| set_element(name))
-                    .collect(),
-            })
-            .collect(),
-        column_grants: exported
-            .column_grants
-            .into_iter()
-            .map(|grant| LoadedColumnGrant {
-                host: grant.host,
-                user: grant.user,
-                database: grant.database,
-                table: grant.table,
-                column: grant.column,
-                privileges: grant
-                    .privileges
-                    .iter()
-                    .map(|name| set_element(name))
-                    .collect(),
-            })
-            .collect(),
-        dynamic_grants: exported
-            .dynamic_grants
-            .into_iter()
-            .map(|grant| LoadedDynamicGrant {
-                host: grant.host,
-                user: grant.user,
-                privilege: grant.privilege,
-                with_grant_option: grant.with_grant_option,
-            })
-            .collect(),
-        role_edges: exported
-            .role_edges
-            .into_iter()
-            .map(|(role, grantee)| LoadedRoleEdge {
-                role_user: role.0,
-                role_host: role.1,
-                grantee_user: grantee.0,
-                grantee_host: grantee.1,
-            })
-            .collect(),
-        default_roles: exported
-            .default_roles
-            .into_iter()
-            .map(|(owner, role)| LoadedDefaultRole {
-                user: owner.0,
-                host: owner.1,
-                role_user: role.0,
-                role_host: role.1,
-            })
-            .collect(),
+        users: sorted(
+            registry.lock().iter().map(|((user, host), record)| {
+                let user_attributes = record.export_attributes();
+                LoadedUser {
+                    host: host.clone(),
+                    user: user.clone(),
+                    authentication_string: record.auth_string.clone(),
+                    plugin: if record.plugin.is_empty() {
+                        DEFAULT_AUTH_PLUGIN.to_owned()
+                    } else {
+                        record.plugin.clone()
+                    },
+                    account_locked: record.is_role,
+                    password_expired: record.password_expired,
+                    password_lifetime: record.password_lifetime,
+                    max_user_connections: record.max_user_connections,
+                    password_last_changed: record.password_last_changed,
+                    password_reuse_history: record.password_reuse_history,
+                    password_reuse_time: record.password_reuse_time,
+                    token_issuer: record.auth_token_issuer.clone(),
+                    password_locking: crate::account_policy::PasswordLocking::from_attributes(
+                        user_attributes.as_deref(),
+                    )
+                    .expect("registry produces valid policy"),
+                    user_attributes,
+                    privileges: printed_privileges(record.privs),
+                }
+            }),
+            |row| (row.host.clone(), row.user.clone()),
+        ),
+        db_grants: sorted(
+            registry.lock_db().iter().map(|((user, host, database), mask)| LoadedDbGrant {
+                host: host.clone(),
+                user: user.clone(),
+                database: database.clone(),
+                privileges: printed_privileges(*mask),
+            }),
+            |row| (row.user.clone(), row.host.clone(), row.database.clone()),
+        ),
+        table_grants: sorted(
+            registry.lock_table().iter().map(|((user, host, database, table), mask)| LoadedTableGrant {
+                host: host.clone(),
+                user: user.clone(),
+                database: database.clone(),
+                table: table.clone(),
+                privileges: set_elements(*mask),
+            }),
+            |row| (row.user.clone(), row.host.clone(), row.database.clone(), row.table.clone()),
+        ),
+        column_grants: sorted(
+            registry.lock_column().iter().map(|record| LoadedColumnGrant {
+                host: record.host.clone(),
+                user: record.user.clone(),
+                database: record.database.clone(),
+                table: record.table.clone(),
+                column: record.column.clone(),
+                privileges: set_elements(record.privs),
+            }),
+            |row| {
+                (row.user.clone(), row.host.clone(), row.database.clone(), row.table.clone(), row.column.clone())
+            },
+        ),
+        dynamic_grants: sorted(
+            registry.lock_dynamic().iter().flat_map(|((user, host), privs)| {
+                privs.iter().map(|(name, grantable)| LoadedDynamicGrant {
+                    host: host.clone(),
+                    user: user.clone(),
+                    privilege: name.clone(),
+                    with_grant_option: *grantable,
+                })
+            }),
+            |row| (row.user.clone(), row.host.clone(), row.privilege.clone()),
+        ),
+        role_edges: sorted(
+            registry.lock_role_edges().iter().flat_map(|(grantee, roles)| {
+                roles.iter().map(|role| LoadedRoleEdge {
+                    role_user: role.0.clone(),
+                    role_host: role.1.clone(),
+                    grantee_user: grantee.0.clone(),
+                    grantee_host: grantee.1.clone(),
+                })
+            }),
+            |row| {
+                (row.role_user.clone(), row.role_host.clone(), row.grantee_user.clone(), row.grantee_host.clone())
+            },
+        ),
+        default_roles: sorted(
+            registry.lock_default_roles().iter().flat_map(|(owner, roles)| {
+                roles.iter().map(|role| LoadedDefaultRole {
+                    user: owner.0.clone(),
+                    host: owner.1.clone(),
+                    role_user: role.0.clone(),
+                    role_host: role.1.clone(),
+                })
+            }),
+            |row| (row.user.clone(), row.host.clone(), row.role_user.clone(), row.role_host.clone()),
+        ),
     }
 }
 

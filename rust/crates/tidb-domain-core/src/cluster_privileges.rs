@@ -33,43 +33,17 @@ use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
-use tidb_privilege::cluster_privilege_load::ClusterPrivileges;
 #[cfg(test)]
-use tidb_privilege::load::cluster_image_from_registry;
+use tidb_privilege::{
+    cluster_privilege_load::ClusterPrivileges,
+    load::{cluster_image_from_registry, registry_from_cluster},
+};
 use tidb_privilege::cluster_privilege_load::{PrivilegeTableRows, PrivilegeTables};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool;
 use tidb_syssession::mysql_system_tables::{SystemTableError, SystemTableView};
 
 use tidb_privilege::PrivilegeRegistry;
 
-
-use tidb_privilege::load::registry_from_cluster;
-
-/// The cluster rows a registry built by [`registry_from_cluster`] would not
-/// carry, as sentences.
-///
-/// A node that writes its account table BACK into `mysql.*` writes what the
-/// registry holds, so anything the load dropped would be dropped from the
-/// cluster too. That is a silent privilege loss, and the only safe answer is
-/// to refuse the write: this reports every reason to, and an empty answer is
-/// the licence to proceed.
-#[must_use]
-pub fn unwritable_account_rows(loaded: &ClusterPrivileges) -> Vec<String> {
-    let reasons: Vec<String> = registry_from_cluster(loaded)
-        .skipped
-        .into_iter()
-        .map(|grant| {
-            format!(
-                "{} grants {} to {}, which this node does not model",
-                grant.source, grant.privilege, grant.account
-            )
-        })
-        .collect();
-    reasons
-}
-
-/// Creates one account row, preserving the distinction Go encodes in
-/// `Account_locked`: a locked, passwordless row IS a role.
 /// Keeps a node's live [`PrivilegeRegistry`] following the cluster's own
 /// `mysql.*` on a cadence, so a `GRANT`/`CREATE USER`/`DROP USER` a Go node
 /// commits reaches this node without a restart.
@@ -816,7 +790,7 @@ mod tests {
         assert!(built
             .registry
             .has_global_priv("", "localhost", tidb_mysql::SelectPriv));
-        assert!(unwritable_account_rows(&loaded).is_empty());
+        assert!(built.skipped.is_empty());
         assert_eq!(cluster_image_from_registry(&built.registry), loaded);
     }
 
