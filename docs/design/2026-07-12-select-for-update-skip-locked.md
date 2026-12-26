@@ -410,7 +410,11 @@ Executor:
   `SelectLockExec` therefore asks the child for the rows the output needs at first
   and doubles that number each time a lock call skipped rows: 40 skipped rows cost
   6 lock calls (1, 2, 4, 8, 16 and 32 candidates) instead of 41 in a trial
-  implementation.
+  implementation. In the queue benchmark in index order with a trial
+  implementation (index lookup, one region, hold time 10 ms, 32 workers,
+  `LIMIT 1`), this gave 642 rows/s with 5.9 lock requests per transaction, against
+  357 rows/s with 18.7 lock requests when the number does not grow. The same
+  statement in primary-key order gave 1279 rows/s.
   One lock call takes at most 32 candidates, or as many as the output still
   requires if that is more. TiKV takes the latches of all keys of a request,
   including the keys after the limit, so the requests of concurrent queue pops wait
@@ -712,7 +716,16 @@ where a request carries fewer keys (see Transaction Client).
   machine with one TiKV, one region and one run per condition; requests of 45 to 60
   keys (`LIMIT 10`) were as good, and the throughput fell from 96 keys on with 32
   workers. Whether TiKV could take the latches of the keys after the limit later
-  or not at all is not examined.
+  or not at all is not examined. With the limit, `LIMIT 10` in primary-key order
+  with 32 workers gave 6936 rows/s against 8133 before (one run each), so the
+  limit may have to grow with the rows the statement needs.
+- Whether `SelectLockExec` should ask the child for 32 rows in the first call
+  instead of growing the number. In index order with 32 workers and `LIMIT 1`
+  this gave 773 rows/s with 2.0 lock requests per transaction against 642 with
+  5.9; with `LIMIT 10` there was no difference (4078 against 4120). The cost of
+  reading 32 rows when no row is locked is not measured. Index order stays below
+  primary-key order (1279 rows/s) also with 2.0 lock requests; the cause of the
+  rest of the difference is not examined.
 - Whether candidates in index order on several regions can be locked with fewer
   requests. One option is to lock a window of candidates in parallel without a
   limit and to roll back the locks beyond the rows needed; other transactions
