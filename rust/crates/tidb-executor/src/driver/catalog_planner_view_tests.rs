@@ -225,7 +225,7 @@
     /// copy, and the shared autocommit catalog) writing the SAME table id
     /// must never mix up which write staged which record key. Go answers
     /// this with two entirely separate membuffers; here it is two entirely
-    /// separate [`crate::kv_table::StagedWrites`] handles, one per
+    /// separate [`tidb_kv::staged_writes::StagedWrites`] handles, one per
     /// [`crate::StmtContext`] -- state that was never on the `TableCommon` (or
     /// any catalog-owned cache of it) to begin with, so a copy-on-write
     /// detach of the table entry has nothing to invalidate.

@@ -17,8 +17,20 @@
 
 use tidb_codec::encode_int;
 use tidb_tablecodec::table_key::encode_row_key;
-use tidb_distsql::{signed_handle_ranges_to_kv_ranges, KvRequestBuildError, SignedHandleRange};
+use tidb_datatype::Datum;
+use tidb_distsql::table_ranges_to_kv_ranges;
 use tidb_kv::Key;
+use tidb_ranger::types::Range;
+
+fn range(low: i64, high: i64, low_exclude: bool, high_exclude: bool) -> Range {
+    Range {
+        low_val: vec![Datum::Int(low)].into(),
+        high_val: vec![Datum::Int(high)].into(),
+        collators: Default::default(),
+        low_exclude,
+        high_exclude,
+    }
+}
 
 fn row_key(table_id: i64, value: i64, prefix_next: bool) -> Vec<u8> {
     let mut encoded = Vec::new();
@@ -33,10 +45,10 @@ fn row_key(table_id: i64, value: i64, prefix_next: bool) -> Vec<u8> {
 fn inclusive_point_and_open_boundaries_match_encode_handle_key() {
     let table_id = 42;
     let ranges = [
-        SignedHandleRange::inclusive(-7, -7).unwrap(),
-        SignedHandleRange::new(0, 9, true, true).unwrap(),
+        range(-7, -7, false, false),
+        range(0, 9, true, true),
     ];
-    let encoded = signed_handle_ranges_to_kv_ranges(table_id, &ranges);
+    let encoded = table_ranges_to_kv_ranges(table_id, &ranges).unwrap();
 
     assert_eq!(encoded[0].start_key, row_key(table_id, -7, false));
     assert_eq!(encoded[0].end_key, row_key(table_id, -7, true));
@@ -47,10 +59,10 @@ fn inclusive_point_and_open_boundaries_match_encode_handle_key() {
 #[test]
 fn signed_extremes_and_not_equal_keep_two_ordered_ranges() {
     let ranges = [
-        SignedHandleRange::new(i64::MIN, 0, false, true).unwrap(),
-        SignedHandleRange::new(0, i64::MAX, true, false).unwrap(),
+        range(i64::MIN, 0, false, true),
+        range(0, i64::MAX, true, false),
     ];
-    let encoded = signed_handle_ranges_to_kv_ranges(7, &ranges);
+    let encoded = table_ranges_to_kv_ranges(7, &ranges).unwrap();
 
     assert_eq!(encoded.len(), 2);
     assert_eq!(encoded[0].start_key, row_key(7, i64::MIN, false));
@@ -58,21 +70,4 @@ fn signed_extremes_and_not_equal_keep_two_ordered_ranges() {
     assert_eq!(encoded[1].start_key, row_key(7, 0, true));
     assert_eq!(encoded[1].end_key, row_key(7, i64::MAX, true));
     assert!(encoded[0].end_key < encoded[1].start_key);
-}
-
-#[test]
-fn contradiction_is_an_empty_range_list_not_an_invalid_key() {
-    assert!(signed_handle_ranges_to_kv_ranges(1, &[]).is_empty());
-    assert_eq!(
-        SignedHandleRange::new(5, 4, false, false),
-        Err(KvRequestBuildError::RangeEncoding)
-    );
-    assert_eq!(
-        SignedHandleRange::new(5, 5, true, false),
-        Err(KvRequestBuildError::RangeEncoding)
-    );
-    assert_eq!(
-        SignedHandleRange::new(5, 5, false, true),
-        Err(KvRequestBuildError::RangeEncoding)
-    );
 }

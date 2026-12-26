@@ -66,8 +66,6 @@ code	tidb-executor::build_mem_index_lookup_reader tidb-executor::build_mem_index
 code	tidb-executor::extract_task_handles tidb-executor::extract_task_handles	144
 code	tidb-executor::fetch_node tidb-infoschema-perfschema::data_for_remote_profile	67
 code	tidb-executor::flush_stats_delta_objects tidb-stats-handle-storage::physical_table_ids	54
-code	tidb-executor::index_ranges_cursor_for_physical_ids tidb-table::index_entry_records_for_check	45
-code	tidb-executor::index_ranges_cursor_for_physical_ids tidb-table::unique_batch_index_keys	42
 code	tidb-executor::query_range tidb-tidbmanager::free	45
 code	tidb-executor::resolve_drop_stats tidb-session::non_transactional_table	45
 code	tidb-executor::run_create_table_on_with tidb-infoschema-perfschema::run_create_system_table_in	56
@@ -1432,8 +1430,6 @@ type	tidb-ddl-serverstate::WatchResponse tidb-pd-client::WatchResponse	5
 type	tidb-ddl::MultiSchemaNames tidb-model::MultiSchemaInfo	9
 type	tidb-ddl::RecordedObjStore tidb-dxf-importinto::RecordedObjStore	4
 type	tidb-distsql::PagingConfig tidb-kv::Paging	4
-type	tidb-distsql::SignedHandleRange tidb-planner-cardinality::ColumnRange	4
-type	tidb-distsql::SignedHandleRange tidb-planner-cardinality::IndexRangeShape	4
 type	tidb-domain-affinity::AffinityGroup tikv-client-rs::AffinityGroup	5
 type	tidb-domain-affinity::AffinityGroupState tikv-client-rs::AffinityGroupState	4
 type	tidb-domain-infosync::ResourceManagerClient tikv-client-rs::ResourceGroupProvider	5
@@ -1475,6 +1471,7 @@ type	tidb-kv::KvIterator tikv-client-rs::KvIterator	5
 type	tidb-kv::RequestSource tikv-client-rs::RequestSource	3
 type	tidb-kv::SnapshotInterceptor tidb-store-driver-txn::SnapshotInterceptor	4
 type	tidb-kv::StorageIterator tidb-structure::RawKvIterator	4
+type	tidb-kv::StorageIterator tikv-client-rs::KvIterator	5	the object-safe form of kv.Iterator over StorageError; the client's own trait returns its error text and flags
 type	tidb-kv::StoreType tidb-planner-cardinality::RowSizeStore	4
 type	tidb-metering-sdk::MeteringData tidb-metering-sdk::PageMeteringData	5
 type	tidb-model::TraceInfo tidb-tracing::TraceInfo	3
@@ -1598,8 +1595,6 @@ words	tidb-ddl-build::find_column_info tidb-model::find_column_info	3
 words	tidb-ddl-build::get_range_value tidb-table::convert_column_value	11
 words	tidb-ddl-build::key_partition_type_allowed tidb-ddl::is_col_type_allowed_as_partitioning_col	8
 words	tidb-ddl-build::range_columns_bound_increases tidb-ddl-build::range_columns_bounds_equal	12
-words	tidb-ddl-build::reorg_row_decoder tidb-executor::row_decoder_projected	8
-words	tidb-ddl-build::reorg_row_decoder tidb-executor::row_decoder_recomputed	7
 words	tidb-ddl-build::validate tidb-ddl::extract_auto_random_bits_from_col_def	22
 words	tidb-ddl-build::validate_global_index_with_generated_columns tidb-ddl-build::warn_global_index_needs_manual_analyze	5
 words	tidb-ddl-ingest::create_dir tidb-disk::create_dir_all_0750	6
@@ -1655,7 +1650,6 @@ words	tidb-executor::datum_i64 tidb-mvservice::datum_i64	6
 words	tidb-executor::decode_index_cmsketch tidb-stats-handle-storage::cmsketch_from_json	14
 words	tidb-executor::default tidb-stats::default	5
 words	tidb-executor::format_analyze_remaining_seconds tidb-executor::go_uptime_string	4
-words	tidb-executor::global_entry_is_wanted tidb-executor::global_partition_ordinal	9
 words	tidb-executor::handle_generation_truncate tidb-table::handle_raw_cast_error	15
 words	tidb-executor::histogram_from_proto tidb-stats-handle-storage::histogram_from_json	12
 words	tidb-executor::index_writable tidb-table::is_index_writable	3

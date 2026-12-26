@@ -502,7 +502,6 @@ impl PointGetExecutor {
             }
             return Ok(());
         };
-        self.table.note_keys_read(1).map_err(ExecError::from)?;
         let decode_context = self.decode_context.as_ref().ok_or_else(released)?;
         self.output.append_row(&mut None, &self.table, partition, decode_context, req, &handle, &value)?;
         self.produced.set(self.produced.get() + 1);

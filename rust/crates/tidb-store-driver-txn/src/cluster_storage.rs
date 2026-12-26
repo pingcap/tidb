@@ -2161,9 +2161,6 @@ struct MergedIterator {
     batch_position: usize,
     staged: Vec<(Key, Option<Vec<u8>>)>,
     staged_position: usize,
-    /// Snapshot pairs emitted or shadowed by a staged write so far: the keys
-    /// a coprocessor scan of the same range would have processed.
-    snapshot_consumed: u64,
     /// The pair `key`/`value` report, which the seam hands out as borrows.
     current: Option<(Key, Vec<u8>)>,
     empty_key: Key,
@@ -2187,7 +2184,6 @@ impl MergedIterator {
             batch_position: 0,
             staged: if empty { Vec::new() } else { staged },
             staged_position: 0,
-            snapshot_consumed: 0,
             current: None,
             empty_key: Key::default(),
         };
@@ -2244,7 +2240,6 @@ impl MergedIterator {
             if order != std::cmp::Ordering::Greater {
                 let (key, value) = self.batch[self.batch_position].clone();
                 self.batch_position += 1;
-                self.snapshot_consumed += 1;
                 if order == std::cmp::Ordering::Less {
                     self.current = Some((Key::from_bytes(key), value));
                     return Ok(());
@@ -2286,10 +2281,6 @@ impl StorageIterator for MergedIterator {
             return Err(tidb_kv::storage::scanner_iterator_invalid());
         }
         self.advance()
-    }
-
-    fn snapshot_entries_consumed(&self) -> Option<u64> {
-        Some(self.snapshot_consumed)
     }
 
     fn close(&mut self) {

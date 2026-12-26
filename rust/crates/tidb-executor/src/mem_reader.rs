@@ -67,7 +67,7 @@
 //! * [`tidb_executor_internal_exec::predicate_pushdown::ScanFilterProbe`] is Go
 //!   `expression.EvalBool(ctx, m.conditions, mutableRow.ToRow())` -- it owns
 //!   the scratch chunk that Go's `chunk.MutRowFromTypes` owns.
-//! * [`crate::kv_table::TableHandle`] is Go `kv.Handle`. Go's
+//! * [`tidb_table::tables::TableHandle`] is Go `kv.Handle`. Go's
 //!   `kv.PartitionHandle` is [`MemHandle`] here, a handle plus an optional
 //!   partition id, because `TableHandle` deliberately has no partition arm.
 //!   `kv.NewHandleMap` is then a plain [`BTreeMap`].
@@ -127,7 +127,7 @@ use tidb_table::tables::TableHandle;
 use tidb_terror::MysqlError;
 
 /// A half-open `[start, end)` key interval, the crate's spelling of Go
-/// `kv.KeyRange` (see [`crate::handle_range::record_key_ranges`]).
+/// `kv.KeyRange`.
 pub type MemKeyRange = (Key, Key);
 
 /// What a memory-buffer read can fail with.

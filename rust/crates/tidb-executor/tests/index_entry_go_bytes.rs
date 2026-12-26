@@ -27,7 +27,6 @@
 //! its own reader perfectly and still hands a Go reader -- an index-only
 //! scan, `ADMIN CHECK INDEX`, a DDL backfill -- corrupted data.
 
-use tidb_executor::KvTableReader;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -35,7 +34,6 @@ use tidb_goruntime::sync::Mutex;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_charset::Collation;
 use tidb_kv::storage::{StorageError, StorageIterator, TableStorage};
-use tidb_ranger::types::Range;
 use tidb_table::tables::Index;
 use tidb_table::tables::TableCommon;
 use tidb_kv::Key;
@@ -250,8 +248,8 @@ fn one_captured_mode_drives_both_kv_index_key_and_value() {
         Collation::Utf8Mb4GeneralCi,
     )];
 
-    let legacy_handle = legacy.insert_row(&mut legacy_store, &row, &tidb_exprctx::NoColumns).unwrap();
-    let modern_handle = modern.insert_row(&mut modern_store, &row, &tidb_exprctx::NoColumns).unwrap();
+    legacy.insert_row(&mut legacy_store, &row, &tidb_exprctx::NoColumns).unwrap();
+    modern.insert_row(&mut modern_store, &row, &tidb_exprctx::NoColumns).unwrap();
     let (legacy_key, legacy_value) = only_index_entry(&legacy_written);
     let (modern_key, modern_value) = only_index_entry(&modern_written);
 
@@ -261,29 +259,6 @@ fn one_captured_mode_drives_both_kv_index_key_and_value() {
         "the restored-data value follows the same mode"
     );
     assert_entry("unique_general_ci_A", &modern_written);
-
-    let point = Range {
-        low_val: row.to_vec().into(),
-        high_val: row.to_vec().into(),
-        collators: row
-            .iter()
-            .map(|value| value.collation().unwrap_or(tidb_charset::Collation::Binary))
-            .collect(),
-        low_exclude: false,
-        high_exclude: false,
-    };
-    assert_eq!(legacy_handle, modern_handle);
-    let zone = tidb_datatype::SessionTimeZone::utc();
-    assert_eq!(
-        legacy.scan_index_range(&mut legacy_store, 1, &point, &zone).unwrap(),
-        vec![legacy_handle],
-        "legacy range bounds use the legacy entry's key format"
-    );
-    assert_eq!(
-        modern.scan_index_range(&mut modern_store, 1, &point, &zone).unwrap(),
-        vec![modern_handle],
-        "new-collation range bounds use the new entry's key format"
-    );
 }
 
 /// The same column under a NON-unique index: the handle moves into the key,

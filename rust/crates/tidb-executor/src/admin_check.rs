@@ -149,7 +149,7 @@ fn check_record_and_index_in(
     let idx_meta = index.read().clone();
     let index_id = idx_meta.id;
     let zone = context.zone().clone();
-    let decoder = crate::KvTableReader::row_decoder_recomputed(table, context).map_err(decode)?;
+    let decoder = table.row_decoder_recomputed(context).map_err(decode)?;
     let prefix = tidb_tablecodec::table_key::gen_table_record_prefix(physical_id);
     let upper = tidb_kv::Key::from_bytes(prefix.clone()).prefix_next();
     let mut iterator = store

@@ -28,7 +28,6 @@ use tidb_kv::Key;
 use tidb_store_driver_txn::txn_error::extract_key_exists_err_from_index;
 
 use tidb_table::tables::index_entries::convert_handle;
-use tidb_table::tables::row_decoder::RowDecoder;
 use tidb_table::tables::{Index, TableCommon, KvTableError, RowDecodeContext, TableHandle};
 use tidb_tablecodec::{TEMP_INDEX_KEY_TYPE_DELETE, TEMP_INDEX_KEY_TYPE_MERGE};
 
@@ -38,23 +37,6 @@ mod merge_tests;
 pub use crate::backfilling::ReorgBatch;
 
 /// Go `kv.Key.Next`.
-/// The decoder Go's `fetchRowColVals` decodes a batch's records with: every
-/// column of the table's current shape.
-pub(crate) fn reorg_row_decoder(
-    table: &TableCommon,
-    context: &RowDecodeContext,
-) -> Result<RowDecoder, KvTableError> {
-    RowDecoder::for_table_read(
-        table.columns_arc().clone(),
-        table.pk_handle_offset(),
-        table.common_handle_offsets().to_vec(),
-        table.common_handle_prefix_lengths().to_vec(),
-        None,
-        table.use_new_collation(),
-        context.clone(),
-    )
-}
-
 fn key_next(key: &[u8]) -> Vec<u8> {
     Key::from(key).next().into_bytes()
 }
@@ -260,7 +242,7 @@ impl KvTableBackfill for TableCommon {
         ),
         KvTableError,
     > {
-        let decoder = reorg_row_decoder(self, decode_context)?;
+        let decoder = self.row_decoder(None, decode_context)?;
         let mut rows: Vec<(Vec<u8>, TableHandle, Vec<tidb_datatype::Datum>)> = Vec::new();
         let mut task_done = false;
         let mut read_bytes = 0u64;
@@ -747,7 +729,7 @@ impl KvTableBackfill for TableCommon {
             .original()
             .to_owned();
         let zone = decode_context.zone().clone();
-        let decoder = reorg_row_decoder(self, decode_context)?;
+        let decoder = self.row_decoder(None, decode_context)?;
         let types: std::collections::BTreeMap<i64, tidb_datatype::FieldType> = self
             .deletable_columns()
             .iter()

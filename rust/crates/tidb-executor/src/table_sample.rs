@@ -19,7 +19,6 @@
 
 use std::sync::Arc;
 
-use crate::KvTableReader;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType};
 use tidb_driver_error::ExecError;
@@ -165,12 +164,17 @@ impl TableRegionSampler {
             else {
                 return Err(ExecError::internal("a sampled range names no physical table"));
             };
-            let sampled = table
-                .first_snapshot_row_in_range(&**store, &range.start, &range.end, &self.decode_context)
-                .map_err(|error| ExecError::internal(format!("table bytes failed to decode: {error:?}")))?;
-            let Some((handle, row)) = sampled else {
+            let decode = |error: tidb_table::tables::KvTableError| ExecError::internal(format!("table bytes failed to decode: {error:?}"));
+            let Some((key, value)) = store
+                .snapshot_first(&tidb_kv::Key::from_bytes(range.start.clone()), &tidb_kv::Key::from_bytes(range.end.clone()))
+                .map_err(|error| decode(error.into()))?
+            else {
                 continue;
             };
+            let (handle, row) = table
+                .row_decoder_recomputed(&self.decode_context)
+                .and_then(|decoder| decoder.decode_record(key.as_bytes(), &value))
+                .map_err(decode)?;
             for (output, source) in self.output_columns.iter().copied().enumerate() {
                 match source {
                     SampleOutputColumn::Stored(source) => {

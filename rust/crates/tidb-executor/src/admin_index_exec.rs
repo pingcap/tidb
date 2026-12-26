@@ -410,7 +410,7 @@ impl RecoverIndexExec {
         let zone = tidb_exprctx::Columns::time_zone(&self.admin.ctx);
         let width = self.table.read_meta().columns.len();
         let decoder = if self.contains_gened_col_or_partial_index {
-            Some(crate::KvTableReader::row_decoder_recomputed(&self.table, &crate::RowDecodeContext::for_query(&self.admin.ctx)).map_err(kv_error)?)
+            Some(self.table.row_decoder_recomputed(&crate::RowDecodeContext::for_query(&self.admin.ctx)).map_err(kv_error)?)
         } else {
             None
         };

@@ -74,7 +74,7 @@ pub use table_meta::{
 pub use index_entries::index_key_bounds;
 use table_meta::NonPublicIndex;
 
-use tidb_kv::storage::{StorageError, StorageIterator, TableStorage};
+use tidb_kv::storage::{StorageError, TableStorage};
 use tidb_autoid::AutoIdAllocator;
 use row_decoder::fill_handle_columns;
 pub use row_decoder::{ChunkDecoder, fill_row_checksum};
@@ -582,10 +582,6 @@ pub struct TableCommon {
     /// planner rewrite `(v MEMBER OF (source))` onto this index's stored
     /// element keys.
     mv_key_part_sources: std::collections::BTreeMap<i64, String>,
-    /// The statement budget a reader's own copy counts its scanned keys
-    /// against (see [`Self::count_keys_read`]); `None` on catalog tables and
-    /// on reads Go serves outside the coprocessor.
-    keys_read: Option<tidb_kv::keys_read::KeysReadBudget>,
     /// Go `TableInfo.PKIsHandle`: the offset of the single integer primary-key
     /// column whose value IS the row handle, when the table has one.
     pub(crate) pk_handle_offset: Option<usize>,
@@ -796,15 +792,7 @@ impl PointRowDecoder {
             .map_err(KvTableError::from_row_package);
         }
         if self.general.is_none() {
-            self.general = Some(RowDecoder::for_table_read(
-                table.public_columns.clone(),
-                table.pk_handle_offset,
-                table.common_handle_offsets.clone(),
-                table.common_handle_prefix_lengths.clone(),
-                self.wanted.as_deref(),
-                table.use_new_collation,
-                context.clone(),
-            )?);
+            self.general = Some(table.row_decoder(self.wanted.as_deref(), context)?);
         }
         Ok(self
             .general
@@ -894,69 +882,6 @@ pub struct RowConflict {
     /// The candidate's key that collided (Go `keyValueWithDupInfo.newKey`):
     /// its record key, or the unique index entry's key.
     pub key: Vec<u8>,
-}
-
-/// A reader's range iterator under a statement budget: each entry it moves
-/// past is one key its scan processed, unistore's `tableScanExec` /
-/// `indexScanExec` row count. Over a staged overlay only the snapshot's
-/// entries count (see [`StorageIterator::snapshot_entries_consumed`]): Go's
-/// `UnionScan` merges the transaction's own rows in TiDB, and the coprocessor
-/// under it never processed them.
-struct KeysReadIterator {
-    inner: Box<dyn StorageIterator>,
-    budget: tidb_kv::keys_read::KeysReadBudget,
-    /// The snapshot entries already charged to `budget`.
-    charged: u64,
-}
-
-impl KeysReadIterator {
-    fn charge_snapshot_entries(&mut self, consumed: u64) -> Result<(), StorageError> {
-        let fresh = consumed.saturating_sub(self.charged);
-        self.charged = self.charged.max(consumed);
-        if fresh > 0 {
-            self.budget.add(fresh)?;
-        }
-        Ok(())
-    }
-}
-
-impl StorageIterator for KeysReadIterator {
-    fn valid(&self) -> bool {
-        self.inner.valid()
-    }
-
-    fn key(&self) -> &Key {
-        self.inner.key()
-    }
-
-    fn value(&self) -> &[u8] {
-        self.inner.value()
-    }
-
-    fn next(&mut self) -> Result<(), StorageError> {
-        let Some(consumed) = self.inner.snapshot_entries_consumed() else {
-            self.budget.add(1)?;
-            return self.inner.next();
-        };
-        // The entries up to the one being moved past, then -- once the range
-        // is exhausted -- any the advance consumed behind staged tombstones.
-        self.charge_snapshot_entries(consumed)?;
-        self.inner.next()?;
-        if !self.inner.valid() {
-            if let Some(consumed) = self.inner.snapshot_entries_consumed() {
-                self.charge_snapshot_entries(consumed)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn snapshot_entries_consumed(&self) -> Option<u64> {
-        self.inner.snapshot_entries_consumed()
-    }
-
-    fn close(&mut self) {
-        self.inner.close();
-    }
 }
 
 mod cache_size;
@@ -1305,7 +1230,6 @@ impl TableCommon {
             derived: TableDerived::default(),
             writable_offsets: std::borrow::Cow::Borrowed(&[]),
             mv_key_part_sources: std::collections::BTreeMap::new(),
-            keys_read: None,
             pk_handle_offset: None,
             indexes: Arc::clone(&EMPTY_INDEXES),
             nonpublic_indexes: Arc::clone(&EMPTY_NONPUBLIC_INDEXES),
@@ -1946,40 +1870,32 @@ impl TableCommon {
         self.row_id = None;
     }
 
-    /// Opens one scan range, counting the keys it moves past when this copy
-    /// carries a statement budget.
-    pub fn scan_iterator(
-        &self,
-        store: &dyn TableStorage,
-        low: &Key,
-        high: &Key,
-        descending: bool,
-    ) -> Result<Box<dyn StorageIterator>, tidb_kv::storage::StorageError> {
-        let iterator = if descending {
-            store.iter_reverse(Some(high), Some(low))?
-        } else {
-            store.iter(Some(low), Some(high))?
-        };
-        Ok(match &self.keys_read {
-            Some(budget) => Box::new(KeysReadIterator {
-                inner: iterator,
-                budget: budget.clone(),
-                charged: 0,
-            }),
-            None => iterator,
-        })
+    /// A decoder of the stored columns at `keep` (every column when `None`),
+    /// with virtual generated columns computed.
+    pub fn row_decoder(&self, keep: Option<&[usize]>, context: &RowDecodeContext) -> Result<RowDecoder, KvTableError> {
+        RowDecoder::for_table_read(
+            self.columns_arc().clone(),
+            self.pk_handle_offset(),
+            self.common_handle_offsets().to_vec(),
+            self.common_handle_prefix_lengths().to_vec(),
+            keep,
+            self.use_new_collation(),
+            context.clone(),
+        )
     }
 
-    /// Adds the rows a handle lookup found, the keys Go's table-side
-    /// coprocessor scan processes.
-    pub fn note_keys_read(&self, keys: u64) -> Result<(), tidb_kv::storage::StorageError> {
-        match &self.keys_read {
-            Some(budget) if keys > 0 => budget.add(keys),
-            _ => Ok(()),
-        }
+    /// A decoder over the whole schema that recomputes the generated columns
+    /// from the decoded row.
+    pub fn row_decoder_recomputed(&self, context: &RowDecodeContext) -> Result<RowDecoder, KvTableError> {
+        RowDecoder::for_recomputed_read(
+            self.columns_arc().clone(),
+            self.pk_handle_offset(),
+            self.common_handle_offsets().to_vec(),
+            self.common_handle_prefix_lengths().to_vec(),
+            self.use_new_collation(),
+            context.clone(),
+        )
     }
-
-
 
     /// Go `TableInfo.TempTableType`.
     #[must_use]

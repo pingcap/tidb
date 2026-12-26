@@ -15,7 +15,6 @@
 //! The cluster storage seam (`tidb_store_driver_txn::cluster_storage`) under the tables
 //! the executor builds over it.
 
-use crate::KvTableReader;
 use tidb_kv::cluster_storage::*;
 use tidb_store_driver_txn::cluster_storage::*;
 use tidb_store_driver_txn::cluster_storage_test_util::*;
@@ -693,10 +692,10 @@ use tidb_kv::Key;
                 }
                 assert_eq!(
                     table
-                        .get_row_by_handle(
+                        .read_row(
                             &*crate::statement_store(&ctx),
                             &TableHandle::Int(1),
-                            &ctx.session_zone(),
+                            &tidb_table::tables::RowDecodeContext::for_query(&ctx),
                         )
                         .unwrap(),
                     Some(old.to_vec())

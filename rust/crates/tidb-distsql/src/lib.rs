@@ -38,7 +38,6 @@ pub mod query_runtime;
 mod request_builder;
 mod select_iter;
 pub mod select_response;
-mod signed_handle_range;
 mod table_handle_ranges;
 mod transport;
 
@@ -65,7 +64,6 @@ pub use request_builder::{
     GLOBAL_REPLICA_SCOPE,
 };
 pub use select_iter::SelectResultRow;
-pub use signed_handle_range::{signed_handle_ranges_to_kv_ranges, SignedHandleRange};
 pub use table_handle_ranges::table_handles_to_kv_ranges;
 use tidb_kv::IsolationLevel;
 use tidb_tiflash::ReplicaRead;

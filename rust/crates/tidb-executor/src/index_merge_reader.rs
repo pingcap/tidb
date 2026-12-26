@@ -42,7 +42,7 @@
 //!
 //! # Reuse rather than restatement
 //!
-//! * [`crate::kv_table::TableHandle`] identifies local row handles. Union
+//! * [`tidb_table::tables::TableHandle`] identifies local row handles. Union
 //!   deduplicates through the shared [`tidb_kv::HandleMap`]; intersection uses the
 //!   shared [`tidb_kv::MemAwareHandleMap`] with Go's checkpoint accounting.
 //! * [`FinalTableReader`] holds Go's `buildFinalTableReader` inputs: a
@@ -53,7 +53,7 @@
 //!   order-by heap calls it rather than growing a second comparator.
 //! * Range building and key encoding are NOT here at all -- a partial path
 //!   arrives as a [`PartialHandleSource`] that has already done that work
-//!   through [`crate::index_range`] / [`crate::kv_table`].
+//!   through [`crate::index_range`] / [`tidb_table::tables`].
 //!
 //! # Sequential here, worker-parallel there
 //!
@@ -134,7 +134,6 @@
 //!   itself. It is refused here for the same reason.
 
 #[allow(unused_imports)]
-use crate::RowDecodeContextExt;
 use tidb_goruntime::go_heap;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(test)]
@@ -1521,7 +1520,7 @@ mod tests {
         IndexMergeReaderExecutor::new(
             ExecutorMeta::new(Schema::new(Vec::new()), 1, 32, 1024),
             TableCommon::new(1, Vec::new()),
-            RowDecodeContext::for_test_query_utc(),
+            RowDecodeContext::for_query(&crate::StmtContext::for_query()),
             partials,
             intersection,
         )

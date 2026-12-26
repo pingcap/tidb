@@ -55,7 +55,6 @@ pub mod executor_errors;
 mod expression_codec_fn;
 pub mod inspection_profile;
 pub mod admin_errors;
-pub mod handle_range;
 pub mod exec_stmt_observation;
 pub mod adapter;
 pub mod sessionctx;
@@ -155,7 +154,8 @@ use tidb_distsql::split_ranges_across_int64_boundary;
 pub mod import_into;
 pub mod mview;
 pub mod index_merge_reader;
-pub mod kv_table;
+#[cfg(test)]
+mod kv_table;
 pub mod limit;
 pub mod calc_found_rows;
 pub mod load_data;
@@ -243,7 +243,6 @@ use tidb_driver_error::ExecError;
 pub use foreign_key::update_fk_check_lock_stats;
 pub use explain::{brief_binary_plan, calculate_plan_digest, gen_brief_plan, record_relevant_opt_vars_and_fixes, AnalyzedWrite, explain_analyze_delete_stmt, explain_analyze_insert_stmt, explain_connection_brief_plan, explain_connection_plan, query_plan_cost, explain_analyze_physical_plan, explain_analyze_select_stmt, explain_analyze_set_opr_stmt, explain_analyze_update_stmt, explain_delete_stmt, explain_insert_stmt, explain_mview_complete_delta_apply, explain_mview_delta_merge, explain_physical_plan, explain_select_stmt, explain_set_opr_stmt, explain_update_stmt, process_plan_info};
 use tidb_sessionctx::explain_format::ExplainFormat;
-pub use kv_table::{KvTableReader, RowDecodeContextExt};
 
 /// An adapter over `txn_store`: Go `sctx.Txn()`: the store the statement's session reads and writes
 /// through. Every statement runs over one -- a session's transaction, or a

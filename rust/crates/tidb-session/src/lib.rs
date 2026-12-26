@@ -774,7 +774,7 @@ pub struct Session {
     connection_attributes: std::collections::BTreeMap<String, String>,
     /// Go `txn.GetMemBuffer()`: the current transaction's (or, in autocommit,
     /// the current statement's) staged-write tracker. See
-    /// [`tidb_executor::kv_table::StagedWrites`].
+    /// [`tidb_kv::staged_writes::StagedWrites`].
     ///
     /// Reset by replacing the whole handle with a fresh, empty one at every
     /// transaction/statement boundary that starts clean (`open_txn_ctx`

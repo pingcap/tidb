@@ -17,6 +17,27 @@ use super::*;
 use tidb_tablecodec::table_key::{get_table_handle_key_range, RecordHandle};
 use tidb_datatype::{FieldType, FieldTypeCode};
 
+/// Go `tables.IterRecords`: the table's records in key order.
+fn scan_records(table: &TableCommon, store: &dyn TableStorage) -> Vec<(TableHandle, Vec<Datum>)> {
+    let decoder = table
+        .row_decoder_recomputed(&RowDecodeContext::for_query(&crate::StmtContext::for_query()))
+        .unwrap();
+    let mut records = Vec::new();
+    for physical_id in table.record_physical_ids() {
+        let prefix = Key::from_bytes(tidb_tablecodec::table_key::gen_table_record_prefix(physical_id));
+        let mut iterator = store.iter(Some(&prefix), Some(&prefix.prefix_next())).unwrap();
+        while iterator.valid() {
+            records.push(decoder.decode_record(iterator.key().as_bytes(), iterator.value()).unwrap());
+            iterator.next().unwrap();
+        }
+    }
+    records
+}
+
+fn scan_rows(table: &TableCommon, store: &dyn TableStorage) -> Vec<Vec<Datum>> {
+    scan_records(table, store).into_iter().map(|(_, row)| row).collect()
+}
+
 fn long() -> FieldType {
     FieldType::new(FieldTypeCode::LongLong)
 }
@@ -144,9 +165,7 @@ fn writable_check_constraints_guard_insert_and_update() {
                 && error.message == "Check constraint 'positive_a' is violated."
     ));
     assert_eq!(
-        table
-            .scan_rows_with_context(&mut store, &RowDecodeContext::for_test_query_utc())
-            .expect("scan preserved rows")[0][0],
+        scan_rows(&table, &store)[0][0],
         Datum::Int(1),
         "failed UPDATE must leave the original row"
     );
@@ -655,9 +674,7 @@ fn update_rewrites_only_index_entries_whose_bytes_change() {
         .unwrap();
     let after_untouched = table.index_entries_for_check(&mut store, 1).unwrap();
     assert_eq!(after_untouched, before, "untouched index stayed as it was");
-    let rows = table
-        .scan_rows_with_handles_with_context(&mut store, &RowDecodeContext::for_test_query_utc())
-        .unwrap();
+    let rows = scan_records(&table, &store);
     assert_eq!(rows[0].1[2], Datum::Int(11), "the row itself did update");
 
     // Update the INDEXED column: the entry moves to the new key.
@@ -796,9 +813,7 @@ fn a_nonpublic_index_is_written_by_its_backfill_state() {
         table.insert_row(&mut store, &row, &tidb_exprctx::NoColumns).unwrap();
         // No reader sees an index a DDL has not made public.
         assert!(table.index_entries_for_check(&mut store, 1).is_err());
-        let handle = table
-            .scan_rows_with_handles_with_context(&mut store, &RowDecodeContext::for_test_query_utc())
-            .unwrap()[0]
+        let handle = scan_records(&table, &store)[0]
             .0
             .clone();
         let zone = tidb_datatype::SessionTimeZone::utc();
@@ -929,9 +944,7 @@ fn test_unique_index_multiple_null_entries() {
         .insert_row(&mut store, &[Datum::Int(2), Datum::Null], &tidb_exprctx::NoColumns)
         .unwrap();
     assert_eq!(
-        table
-            .scan_rows_with_context(&mut store, &RowDecodeContext::for_test_query_utc())
-            .unwrap()
+        scan_rows(&table, &store)
             .len(),
         2
     );
@@ -999,9 +1012,7 @@ fn test_iter_records() {
         .insert_row(&mut store, &[Datum::Int(2), Datum::Null], &tidb_exprctx::NoColumns)
         .unwrap();
 
-    let rows = table
-        .scan_rows_with_handles_with_context(&mut store, &RowDecodeContext::for_test_query_utc())
-        .unwrap();
+    let rows = scan_records(&table, &store);
     assert_eq!(rows.len(), 2);
     assert_eq!(
         rows[0],
@@ -1032,9 +1043,7 @@ fn scan_reports_the_handles_the_key_codec_wrote() {
             .unwrap(),
         );
     }
-    let scanned: Vec<TableHandle> = t
-        .scan_rows_with_handles_with_context(&mut store, &RowDecodeContext::for_test_query_utc())
-        .unwrap()
+    let scanned: Vec<TableHandle> = scan_records(&t, &store)
         .into_iter()
         .map(|(handle, _)| handle)
         .collect();
@@ -1046,9 +1055,7 @@ fn scan_reports_the_handles_the_key_codec_wrote() {
         &crate::StmtContext::for_dml(false, false, false),
     )
     .unwrap();
-    let rows = t
-        .scan_rows_with_handles_with_context(&mut store, &RowDecodeContext::for_test_query_utc())
-        .unwrap();
+    let rows = scan_records(&t, &store);
     assert_eq!(rows.len(), 3, "update replaced in place, it did not append");
     assert_eq!(rows[1].0, handles[1]);
     assert_eq!(rows[1].1[0], Datum::Int(99));
@@ -1057,9 +1064,7 @@ fn scan_reports_the_handles_the_key_codec_wrote() {
         &crate::StmtContext::for_dml(false, false, false),
     )
     .unwrap();
-    let after: Vec<TableHandle> = t
-        .scan_rows_with_handles_with_context(&mut store, &RowDecodeContext::for_test_query_utc())
-        .unwrap()
+    let after: Vec<TableHandle> = scan_records(&t, &store)
         .into_iter()
         .map(|(handle, _)| handle)
         .collect();
@@ -1084,9 +1089,7 @@ fn scan_covers_the_whole_table_and_stops_at_its_range() {
         )
         .unwrap();
 
-    let rows = t
-        .scan_rows_with_context(&mut store, &RowDecodeContext::for_test_query_utc())
-        .unwrap();
+    let rows = scan_rows(&t, &store);
     assert_eq!(
         rows.len(),
         3,
@@ -1094,9 +1097,7 @@ fn scan_covers_the_whole_table_and_stops_at_its_range() {
     );
     assert_eq!(rows[2][0], Datum::Int(2));
     assert_eq!(
-        neighbour
-            .scan_rows_with_context(&mut store, &RowDecodeContext::for_test_query_utc())
-            .unwrap()
+        scan_rows(&neighbour, &store)
             .len(),
         1
     );
@@ -1114,9 +1115,7 @@ fn insert_encodes_real_bytes_and_scan_decodes() {
         .unwrap();
     assert_eq!(store.key_count(), 2);
 
-    let rows = t
-        .scan_rows_with_context(&mut store, &RowDecodeContext::for_test_query_utc())
-        .unwrap();
+    let rows = scan_rows(&t, &store);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0][0], Datum::Int(7));
     assert_eq!(rows[1][0], Datum::Int(8));
@@ -1221,9 +1220,7 @@ fn a_short_common_handle_indexes_under_the_key_the_delete_path_computes() {
     // The handle a WRITE derives from the row and the handle a READ
     // derives from the record key must be the same handle, or every
     // index entry the write filed is unreachable.
-    let scanned = t
-        .scan_rows_with_handles_with_context(&mut store, &RowDecodeContext::for_test_query_utc())
-        .unwrap();
+    let scanned = scan_records(&t, &store);
     assert_eq!(scanned.len(), 1);
     assert_eq!(scanned[0].0, written, "the write and the read disagree");
 

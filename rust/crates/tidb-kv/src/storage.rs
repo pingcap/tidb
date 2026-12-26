@@ -149,15 +149,6 @@ pub trait StorageIterator: Send {
     fn next(&mut self) -> Result<(), StorageError>;
     /// Releases the iterator (Go `Iterator.Close`).
     fn close(&mut self);
-    /// How many of the store snapshot's entries this cursor has consumed so
-    /// far, when it merges a transaction's staged writes over that snapshot
-    /// (Go's `UnionScan` over a coprocessor reader). Only those entries are
-    /// keys a coprocessor scan processes (`ScanDetail.ProcessedKeys`); a
-    /// staged row is merged in TiDB. `None` for a cursor with no staged
-    /// overlay, every entry of which is a snapshot entry.
-    fn snapshot_entries_consumed(&self) -> Option<u64> {
-        None
-    }
 }
 
 impl<I> StorageIterator for I

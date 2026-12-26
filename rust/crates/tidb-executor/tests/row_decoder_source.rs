@@ -14,8 +14,6 @@
 
 //! Material contracts from `pkg/util/rowDecoder`.
 
-use tidb_kv::storage::TableStorage as _;
-use tidb_executor::KvTableReader;
 use tidb_datatype::{
     CoreTime, Datum, Decimal, FieldType, FieldTypeCode, FieldTypeFlags, MySqlDuration,
     SessionTimeZone, Time, TimeType,
@@ -40,6 +38,22 @@ fn column(id: i64, name: &str, field_type: FieldType) -> tidb_table::column::Col
         default_value: None,
         origin_default: None,
     }
+}
+
+/// The table's one stored row, decoded for the columns at `keep`.
+fn only_row(
+    table: &TableCommon,
+    store: &dyn tidb_kv::storage::TableStorage,
+    keep: Option<&[usize]>,
+    context: &RowDecodeContext,
+) -> Vec<Datum> {
+    let decoder = table.row_decoder(keep, context).unwrap();
+    let prefix = tidb_kv::Key::from_bytes(tidb_tablecodec::table_key::gen_table_record_prefix(table.table_id()));
+    let mut iterator = store.iter(Some(&prefix), Some(&prefix.prefix_next())).unwrap();
+    let (_, row) = decoder.decode_record(iterator.key().as_bytes(), iterator.value()).unwrap();
+    iterator.next().unwrap();
+    assert!(!iterator.valid(), "one stored row");
+    row
 }
 
 fn parse_generated_expr(text: &str) -> tidb_ast::Expr {
@@ -456,12 +470,7 @@ fn restored_common_handle_value_wins_over_its_lossy_sort_key_even_when_fast_path
     table
         .insert_row(&mut store, &[Datum::new_string_datum("abc"), Datum::Int(9)], &statement)
         .unwrap();
-    let (_, stored) = table
-        .row_cursor_with_context(&*store.clone_box(), &RowDecodeContext::for_query(&statement))
-        .unwrap()
-        .next_row()
-        .unwrap()
-        .expect("stored common-handle row");
+    let stored = only_row(&table, &store, None, &RowDecodeContext::for_query(&statement));
     assert_eq!(stored[0].go_bytes(), b"abc");
     assert_eq!(stored[1], Datum::Int(9));
 
@@ -475,12 +484,8 @@ fn restored_common_handle_value_wins_over_its_lossy_sort_key_even_when_fast_path
     old_collation_table
         .insert_row(&mut old_collation_table_store, &[Datum::new_string_datum("abc"), Datum::Int(10)], &statement)
         .unwrap();
-    let (_, stored) = old_collation_table
-        .row_cursor_with_context(&mut *old_collation_table_store.clone_box(), &RowDecodeContext::for_query(&statement))
-        .unwrap()
-        .next_row()
-        .unwrap()
-        .expect("old-collation common-handle row");
+    let stored =
+        only_row(&old_collation_table, &old_collation_table_store, None, &RowDecodeContext::for_query(&statement));
     assert_eq!(stored[0].go_bytes(), b"abc");
     assert_eq!(stored[1], Datum::Int(10));
 }
@@ -529,20 +534,9 @@ fn projected_row_decoder_keeps_common_handle_component_positions() {
             &statement,
         )
         .unwrap();
-    let mut cursor = table
-        .row_cursor_projected_with_context(&*store.clone_box(), 
-            Some(&[1]),
-            None,
-            &RowDecodeContext::for_query(&statement),
-        )
-        .unwrap();
-    let (_, projected) = cursor
-        .next_row()
-        .unwrap()
-        .expect("stored common-handle row");
+    let projected = only_row(&table, &store, Some(&[1]), &RowDecodeContext::for_query(&statement));
     assert_eq!(projected.len(), 1);
     assert_eq!(projected[0].go_bytes(), b"abc");
-    assert!(cursor.next_row().unwrap().is_none());
 }
 
 #[test]
@@ -927,18 +921,8 @@ fn legacy_generated_enum_set_cursor_preserves_members_and_declared_collation() {
                 .insert_row(&mut store, &[Datum::new_string_datum("a"), Datum::Null], &statement)
                 .unwrap();
             let context = RowDecodeContext::for_query(&statement);
-            let (_, row) = table
-                .row_cursor_with_context(&*store.clone_box(), &context)
-                .unwrap()
-                .next_row()
-                .unwrap()
-                .unwrap();
-            let (_, projected) = table
-                .row_cursor_projected_with_context(&*store.clone_box(), Some(&[1]), None, &context)
-                .unwrap()
-                .next_row()
-                .unwrap()
-                .unwrap();
+            let row = only_row(&table, &store, None, &context);
+            let projected = only_row(&table, &store, Some(&[1]), &context);
             assert_eq!(projected, vec![row[1].clone()]);
             assert_eq!(
                 row[1].collation(),
