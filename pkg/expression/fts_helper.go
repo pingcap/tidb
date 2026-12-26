@@ -325,9 +325,8 @@ func DecodeFTSQueryClause(expr tipb.Expr) (QueryClause, error) {
 
 // FTSQueryPBMatchesScoringExpr reports whether candidate is the sole scoring
 // expression in root. Logical-AND nodes are traversed recursively so nested
-// CNF branches can contain the scoring expression. Non-matching sibling
-// branches are marked as filters, and the result is true only for exactly one
-// match.
+// CNF branches can contain the scoring expression. Only generated SQL filters
+// may be its siblings. An explicit second match requires FTS_SCORE().
 func FTSQueryPBMatchesScoringExpr(root *tipb.Expr, candidate tipb.Expr) bool {
 	matchCount, ok := matchFTSQueryPBAndMarkFilters(root, &candidate)
 	return ok && matchCount == 1
@@ -349,7 +348,7 @@ func matchFTSQueryPBAndMarkFilters(root, candidate *tipb.Expr) (int, bool) {
 		if !ok {
 			return 0, false
 		}
-		if childCount == 0 && !setFTSQueryPBScoreMode(child, FtsScoreModeFilter) {
+		if childCount == 0 && !markFTSQueryPBFilter(child) {
 			return 0, false
 		}
 		count += childCount
@@ -357,21 +356,30 @@ func matchFTSQueryPBAndMarkFilters(root, candidate *tipb.Expr) (int, bool) {
 	return count, true
 }
 
-func setFTSQueryPBScoreMode(expr *tipb.Expr, scoreMode string) bool {
+// Check the leaves even below OR and NOT. A prohibited match is still an
+// explicit part of a compound query, although it contributes no score.
+func ftsQueryPBFilterOnly(expr *tipb.Expr) bool {
 	if expr == nil {
 		return false
 	}
 	if expr.Sig == tipb.ScalarFuncSig_FTSMatchWord {
 		clause, err := DecodeFTSQueryClause(*expr)
-		if err != nil {
+		return err == nil && clause.ScoreMode == FtsScoreModeFilter
+	}
+	for _, child := range expr.Children {
+		if !ftsQueryPBFilterOnly(child) {
 			return false
 		}
-		clause.ScoreMode = normalizeFTSScoreMode(scoreMode)
-		encoded, err := json.Marshal(&clause)
-		if err != nil {
-			return false
-		}
-		expr.Val = encoded
+	}
+	return true
+}
+
+func markFTSQueryPBFilter(expr *tipb.Expr) bool {
+	// AND children have already been checked recursively by the matcher.
+	if expr.Sig != tipb.ScalarFuncSig_LogicalAnd && !ftsQueryPBFilterOnly(expr) {
+		return false
+	}
+	if expr.Sig == tipb.ScalarFuncSig_FTSMatchWord {
 		return true
 	}
 	encoded, err := json.Marshal(struct {
@@ -379,7 +387,7 @@ func setFTSQueryPBScoreMode(expr *tipb.Expr, scoreMode string) bool {
 		ScoreMode string `json:"score_mode"`
 	}{
 		Version:   FTSQueryClauseVersion,
-		ScoreMode: normalizeFTSScoreMode(scoreMode),
+		ScoreMode: FtsScoreModeFilter,
 	})
 	if err != nil {
 		return false

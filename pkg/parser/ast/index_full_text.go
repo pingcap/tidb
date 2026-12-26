@@ -42,6 +42,8 @@ const (
 	// FullTextParserTypeMultilingualV1 is a parser for multilingual texts
 	// The value matches with the supported tokenizer in Libclara.
 	FullTextParserTypeMultilingualV1 FullTextParserType = "MULTILINGUAL_V1"
+	// FullTextParserTypeJapaneseV1 uses Lindera for Japanese text.
+	FullTextParserTypeJapaneseV1 FullTextParserType = "JAPANESE_V1"
 	// FullTextParserTypeNgramV1 is an Ngram parser.
 	// The value matches the parser type stored in CSE metadata.
 	FullTextParserTypeNgramV1 FullTextParserType = "NGRAM_V1"
@@ -82,6 +84,8 @@ func (t FullTextParserType) SQLName() string {
 		return "STANDARD"
 	case FullTextParserTypeMultilingualV1:
 		return "MULTILINGUAL"
+	case FullTextParserTypeJapaneseV1:
+		return "JAPANESE"
 	case FullTextParserTypeNgramV1:
 		return "NGRAM"
 	case FullTextParserTypeExactV1:
@@ -100,6 +104,8 @@ func GetFullTextParserTypeBySQLName(name string) FullTextParserType {
 		return FullTextParserTypeStandardV1
 	case "MULTILINGUAL":
 		return FullTextParserTypeMultilingualV1
+	case "JAPANESE":
+		return FullTextParserTypeJapaneseV1
 	case "NGRAM":
 		return FullTextParserTypeNgramV1
 	case "EXACT":
@@ -122,6 +128,8 @@ func GetFullTextParserTypeByName(name string) FullTextParserType {
 		return FullTextParserTypeStandardV1
 	case FullTextParserTypeMultilingualV1:
 		return FullTextParserTypeMultilingualV1
+	case FullTextParserTypeJapaneseV1:
+		return FullTextParserTypeJapaneseV1
 	case FullTextParserTypeNgramV1:
 		return FullTextParserTypeNgramV1
 	case FullTextParserTypeExactV1:

@@ -431,7 +431,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		planColumnID := ds.SCtx().GetSessionVars().PlanColumnID.Load()
 
 		err := resolveFTS(ds)
-		require.ErrorContains(t, err, "scored pure-negative FTS match expression is not supported")
+		require.ErrorContains(t, err, "must require a positive full-text match")
 		requireExpressionSliceIdentity(t, []expression.Expression{predicate}, ds.AllConds)
 		requireExpressionSliceIdentity(t, []expression.Expression{predicate}, ds.PushedDownConds)
 		require.Equal(t, pathSnapshot, *path)
@@ -592,6 +592,33 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Empty(t, ds.FTSQueryInfo().ColumnNames)
 	})
 
+	t.Run("match word binds Japanese independently of the default analyzer", func(t *testing.T) {
+		ds, path, columnInfo := newDataSource()
+		path.Index.FullTextInfo = &ast.FullTextIndexInfo{IndexFields: []ast.FullTextIndexFieldInfo{
+			{ColumnID: columnInfo.ID, IndexFieldOption: ast.FullTextIndexFieldOption{
+				AnalyzerType: ast.FullTextParserTypeMultilingualV1, EnableBM25: true,
+			}},
+			{ColumnID: columnInfo.ID, IndexFieldOption: ast.FullTextIndexFieldOption{
+				AnalyzerType: ast.FullTextParserTypeJapaneseV1, EnableBM25: true,
+			}},
+		}}
+		column := ds.Schema().Columns[0]
+		match := expression.NewFunctionInternal(ds.SCtx().GetExprCtx(), ast.FTSMatchWord,
+			types.NewFieldType(mysql.TypeDouble), expression.NewStrConst("東京"),
+			column, column, mustFTSParserArg(t, "", "JAPANESE"))
+		ds.AllConds = []expression.Expression{match}
+		ds.PushedDownConds = ds.AllConds
+
+		require.NoError(t, resolveFTS(ds))
+		require.NotNil(t, ds.FTSQueryInfo())
+		clause := decodeQueryClause(t, ds.FTSQueryInfo())
+		require.Equal(t, "東京", clause.Query)
+		require.Equal(t, []expression.QueryField{
+			{ColID: columnInfo.ID, IndexField: "MULTILINGUAL_V1"},
+			{ColID: columnInfo.ID, IndexField: "JAPANESE_V1"},
+		}, clause.Fields)
+	})
+
 	t.Run("match word rejects an explicit exact analyzer", func(t *testing.T) {
 		ds, _, _, _ := newMultiColumnFTSDataSource("STANDARD", "EXACT")
 
@@ -621,7 +648,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		)
 		compound := expression.NewFunctionInternal(
 			ds.SCtx().GetExprCtx(),
-			ast.LogicOr,
+			ast.LogicAnd,
 			types.NewFieldType(mysql.TypeTiny),
 			matchWord,
 			exactMatch,
@@ -637,7 +664,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Len(t, ds.FTSQueryInfo().MatchExpr, 1)
 
 		root := ds.FTSQueryInfo().MatchExpr[0]
-		require.Equal(t, tipb.ScalarFuncSig_LogicalOr, root.Sig)
+		require.Equal(t, tipb.ScalarFuncSig_LogicalAnd, root.Sig)
 		var rootMetadata struct {
 			Version uint `json:"version"`
 		}
@@ -1163,8 +1190,8 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		})
 	}
 
-	t.Run("distinct direct predicates consume neither", func(t *testing.T) {
-		ds, canonical, columnInfo := newDataSource()
+	t.Run("distinct direct predicates share one query and score column", func(t *testing.T) {
+		ds, canonical, _ := newDataSource()
 		second := newFTSExpr(ds, "world")
 		ds.AllConds = append(ds.AllConds, second)
 		ds.PushedDownConds = append(ds.PushedDownConds, second)
@@ -1172,9 +1199,23 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.NoError(t, resolveFTS(ds))
 		require.Len(t, ds.AllConds, 2)
 		require.Len(t, ds.PushedDownConds, 2)
-		require.Nil(t, ds.FTSQueryInfo())
+		require.NotNil(t, ds.FTSQueryInfo())
+		require.Len(t, ds.FTSQueryInfo().MatchExpr, 1)
+		root := ds.FTSQueryInfo().MatchExpr[0]
+		require.Equal(t, tipb.ScalarFuncSig_LogicalAnd, root.Sig)
+		require.Len(t, root.Children, 2)
+		for i, query := range []string{"hello", "world"} {
+			clause, err := expression.DecodeFTSQueryClause(*root.Children[i])
+			require.NoError(t, err)
+			require.Equal(t, query, clause.Query)
+			require.Equal(t, expression.FtsScoreModeInherit, clause.ScoreMode)
+		}
+		require.NoError(t, resolveFTS(ds))
 		require.Equal(t, []*util.AccessPath{canonical}, ds.PossibleAccessPaths)
-		require.Equal(t, []*model.ColumnInfo{columnInfo}, ds.Columns)
+		requireExpressionSliceIdentity(t, ds.AllConds, canonical.AccessConds)
+		require.Empty(t, canonical.TableFilters)
+		require.Len(t, ds.Columns, 2)
+		require.Equal(t, model.VirtualColFTSScoreID, ds.Columns[1].ID)
 	})
 
 	t.Run("data sources resolve independently", func(t *testing.T) {
@@ -1960,9 +2001,16 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 
 	t.Run("logical trees are rebuilt only when every leaf is covered", func(t *testing.T) {
 		exact := newScalar(ast.EQ, exactColumn, expression.NewStrConst("hello"))
-		numeric := newScalar(ast.EQ, numberColumn, expression.NewInt64Const(42))
+		number := numberColumn.Clone().(*expression.Column)
+		number.RetType = numberColumn.RetType.Clone()
+		numeric := newScalar(ast.EQ, number, expression.NewInt64Const(42))
 		input := newScalar(ast.LogicAnd, exact, newScalar(ast.UnaryNot, numeric))
 		rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
+		require.False(t, ok)
+		require.Nil(t, rebuilt)
+
+		number.RetType.AddFlag(mysql.NotNullFlag)
+		rebuilt, ok = bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.True(t, ok)
 		require.NotSame(t, input, rebuilt)
 

@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -88,6 +89,31 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 	tk.MustExec("insert into t1 values (1, 'this is title', 'this is body')")
 	dom := domain.GetDomain(tk.Session())
 	testkit.SetTiFlashReplica(t, dom, "test", "t1")
+	t.Run("score projection over an empty result", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		const query = "select id, fts_match_word('hello', title) as score from t1 where "
+		const match = "fts_match_word('hello', title)"
+		for _, predicate := range []string{match + " and false", "1 = 0 and " + match, match + " and null"} {
+			rs, err := tk.Exec(query + predicate)
+			require.NoError(t, err)
+			fields := rs.Fields()
+			tk.ResultSetToResult(rs, predicate).Check(testkit.Rows())
+			require.Len(t, fields, 2)
+			require.Equal(t, "id", fields[0].ColumnAsName.O)
+			require.Equal(t, "score", fields[1].ColumnAsName.O)
+			require.Equal(t, expression.NewFTSScoreFieldType().GetType(), fields[1].Column.GetType())
+		}
+		for _, predicate := range []string{
+			"false",
+			"fts_match_word('other', title) and false",
+			"false and fts_match_word('hello', body)",
+			match + " and fts_match_word('other', body) and false",
+			"(" + match + " or id = 1) and false",
+		} {
+			tk.MustContainErrMsg(query+predicate, "matching 'FTS_MATCH_WORD()' in WHERE")
+		}
+	})
 	t.Run("score request matches the pruned scan schema", func(t *testing.T) {
 		const match = "fts_match_word('starter', title)"
 		for _, tc := range []struct {
@@ -98,6 +124,13 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			{"select * from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeNoScore},
 			{"select " + match + " from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeWithScore},
 			{"select id from t1 where " + match + " order by " + match + " desc limit 1", tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select id from t1 where " + match + " and fts_match_word('second', title)", tipb.FTSQueryType_FTSQueryTypeNoScore},
+			{"select id, " + match + " as score from t1 where " + match + " limit 3", tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select id, " + match + " as score from t1 where " + match + " order by " + match + " desc limit 3", tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select fts_score(), " + match + " from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select fts_score() from t1 where " + match + " or fts_match_word('second', title)", tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select id from t1 where " + match + " order by fts_score() desc", tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select id from (select id, fts_score() as s from t1 where " + match + ") t", tipb.FTSQueryType_FTSQueryTypeNoScore},
 		} {
 			tk.MustQuery("explain " + tc.sql)
 			explain, ok := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*core.Explain)
@@ -117,6 +150,9 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			require.NotEmpty(t, scan.Columns)
 			hasScore := scan.Columns[len(scan.Columns)-1].ID == model.VirtualColFTSScoreID
 			require.Equal(t, tc.want == tipb.FTSQueryType_FTSQueryTypeWithScore, hasScore, tc.sql)
+			for _, col := range scan.Columns[:len(scan.Columns)-1] {
+				require.NotEqual(t, model.VirtualColFTSScoreID, col.ID, tc.sql)
+			}
 		}
 	})
 	tk.MustExec(`create table t_multi(
@@ -129,6 +165,92 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		)
 	)`)
 	testkit.SetTiFlashReplica(t, dom, "test", "t_multi")
+	t.Run("boolean matches and total score", func(t *testing.T) {
+		const (
+			a      = "fts_match_word('apple', a with parser standard)"
+			b      = "fts_match_word('berry', b with parser ngram)"
+			c      = "fts_match_word('citrus', a)"
+			d      = "fts_match_word('date', b)"
+			both   = a + " and " + b
+			either = a + " or " + b
+		)
+		tk.MustContainErrMsg("explain select id, fts_score() from t_multi where "+a+" and not ("+b+" or d='tenant')", "nullable")
+		abbreviate := strings.NewReplacer(
+			"apple IN test.t_multi.a", "A",
+			"berry IN test.t_multi.b", "B",
+			"citrus IN test.t_multi.a", "C",
+			"date IN test.t_multi.b", "D",
+		)
+		for _, tc := range []struct{ predicate, tree string }{
+			{both, "(A AND B)"},
+			{a + " and not " + b, "(A AND NOT(B))"},
+			{a + " and (" + b + " or " + c + ")", "(A AND (B OR C))"},
+			{"(" + both + ") or " + c, "((A AND B) OR C)"},
+			{"(" + either + ") and (" + c + " or " + d + ")", "((A OR B) AND (C OR D))"},
+			{a + " and (" + b + " or not " + c + ")", "(A AND (B OR NOT(C)))"},
+			{"(" + both + ") or (" + c + " and not " + d + ")", "((A AND B) OR (C AND NOT(D)))"},
+			{a + " and " + a, "(A AND A)"},
+			{a + " or " + a, "(A OR A)"},
+			{a + " and not (" + b + " and not " + c + ")", "(A AND NOT((B AND NOT(C))))"},
+			{"d = 'tenant' and " + both, "(A AND (B AND filter(tenant IN test.t_multi.d)))"},
+		} {
+			t.Run(tc.predicate, func(t *testing.T) {
+				plan := strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery(
+					"explain format='brief' select id, fts_score() as score from t_multi where "+tc.predicate+" order by score desc limit 10",
+				).Rows()), "\n")
+				require.Contains(t, abbreviate.Replace(plan), "ftsIndex:top10 "+tc.tree+"->_FTS_SCORE")
+			})
+		}
+		for _, tc := range []struct {
+			query    string
+			pushTopK bool
+		}{
+			{both + " order by fts_score() desc limit 7 offset 3", true},
+			{both + " and d = 'tenant' order by fts_score() desc limit 10", true},
+			{both + " and d not in ('other', 'tenant') order by fts_score() desc limit 10", false},
+			{both + " and id > 5 order by fts_score() desc limit 10", false},
+			{both + " and length(c) > 5 order by fts_score() desc limit 10", false},
+			{both + " and b like 'abcd%wxyz' order by fts_score() desc limit 10", false},
+			{both + " order by fts_score() asc limit 10", false},
+			{both + " order by fts_score() desc, id limit 10", false},
+			{either + " order by fts_score() desc", false},
+		} {
+			plan := strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery(
+				"explain format='brief' select id from t_multi where "+tc.query,
+			).Rows()), "\n")
+			require.Contains(t, plan, "->_FTS_SCORE", tc.query)
+			require.Equal(t, tc.pushTopK, strings.Contains(plan, "ftsIndex:top10 "), tc.query)
+			explain := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*core.Explain)
+			require.Equal(t, 1, explain.TargetPlan.Schema().Len(), tc.query)
+		}
+		tk.MustContainErrMsg("explain select "+a+", "+b+" from t_multi where "+either, "must match the one in WHERE")
+		tk.MustContainErrMsg("explain select id from t_multi where "+either+" order by "+a+" + "+b+" desc limit 10", "FTS_MATCH_WORD()")
+		for _, predicate := range []string{both, either, a + " and not " + b} {
+			tk.MustContainErrMsg("explain select "+a+" from t_multi where "+predicate, "must match the one in WHERE")
+			tk.MustContainErrMsg("explain select id from t_multi where "+predicate+" order by "+a+" desc limit 1", "must match the one in WHERE")
+		}
+		for _, predicate := range []string{
+			a + " or not " + b,
+			"(" + a + " or not " + b + ") and (" + c + " or not " + d + ")",
+			"not " + a + " and d = 'tenant'",
+			a + " or d = 'tenant'",
+		} {
+			tk.MustContainErrMsg("explain select id from t_multi where "+predicate, "positive")
+		}
+		for _, sql := range []string{
+			"select fts_score() from t_multi",
+			"select id from t_multi order by fts_score() desc limit 1",
+			"select fts_score() from (select id from t_multi where " + a + ") x",
+			"select id from t_multi where " + a + " and fts_score() > 1",
+		} {
+			tk.MustContainErrMsg("explain "+sql, "FTS_SCORE()")
+		}
+		tk.MustContainErrMsg("explain select fts_score(1) from t_multi where "+a, "Incorrect parameter count")
+		inner := "(select id, b, fts_score() as score from t_multi where " + a + ") x"
+		tk.MustContainErrMsg("explain select score from "+inner+" where "+b, "different query blocks")
+		tk.MustQuery("explain select score from " + inner + " where id > 1")
+		tk.MustQuery("select fts_score() from t_multi where " + both + " and false").Check(testkit.Rows())
+	})
 	// An explicit COLLATE can override the column's bytewise equality.
 	for _, predicate := range []string{
 		"d = 'ABC' collate utf8mb4_general_ci",
@@ -211,9 +333,9 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		errContains string
 	}{
 		{"select * from t1 where fts_match_word('hello', title) or id=1", "does not cover column"},
-		{"select * from t1 where not fts_match_word('hello', title)", "scored pure-negative FTS match expression is not supported"},
+		{"select * from t1 where not fts_match_word('hello', title)", "must require a positive full-text match"},
 		{"select * from t1 where fts_match_word('hello', title)=1", "matching current TiFlash full-text index path"},
-		{"select * from t1 where fts_match_word('hello', title) and fts_match_word('world', title)", "must be used alone"},
+		{"select * from t1 where fts_match_word('hello', title) and fts_match_word('world', body)", "does not cover column"},
 		{"select count(*) from t1 group by fts_match_word('hello', title)", "GROUP BY"},
 		{"select sum(fts_match_word('hello', title)) from t1", "aggregate function arguments"},
 		{"select sum(fts_match_word('hello', title)) over () from t1", "requires a matching 'FTS_MATCH_WORD()' in WHERE"},

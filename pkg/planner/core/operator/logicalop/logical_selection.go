@@ -29,6 +29,7 @@ import (
 	fd "github.com/pingcap/tidb/pkg/planner/funcdep"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/intset"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
@@ -97,6 +98,14 @@ func (p *LogicalSelection) PredicatePushDown(predicates []expression.Expression)
 	exprCtx := p.SCtx().GetExprCtx()
 	stmtCtx := p.SCtx().GetSessionVars().StmtCtx
 	predicates = constraint.DeleteTrueExprs(exprCtx, stmtCtx, predicates)
+	// Pushing an outer match through the WHERE that defines FTS_SCORE()
+	// would silently add its contribution to the inner query's score.
+	if stmtCtx.FTSFunctionIsUsed && slices.ContainsFunc(predicates, expression.ContainsFullTextSearchFn) {
+		if ds, ok := p.Children()[0].(*DataSource); ok && ds.FTSScoreColumn() != nil &&
+			slices.ContainsFunc(p.Conditions, expression.ContainsFullTextSearchFn) {
+			return nil, nil, plannererrors.ErrWrongUsage.FastGen("FTS_SCORE() cannot combine full-text predicates from different query blocks")
+		}
+	}
 	// Apply predicate simplification to the conditions. because propagateConstant has been dealed in the ConstantPropagationSolver
 	// so we don't need to do it again.
 	p.Conditions = ruleutil.ApplyPredicateSimplification(p.SCtx(), p.Conditions, false, nil)

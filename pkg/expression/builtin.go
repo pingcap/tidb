@@ -1015,6 +1015,7 @@ var funcs = map[string]functionClass{
 
 	// fts functions
 	ast.FTSMatchWord:         &ftsMatchWordFunctionClass{baseFunctionClass: baseFunctionClass{ast.FTSMatchWord, 2, -1}},
+	ast.FTSScore:             &ftsScoreFunctionClass{baseFunctionClass{ast.FTSScore, 0, 0}},
 	ast.FTSMysqlMatchAgainst: &ftsMysqlMatchAgainstFunctionClass{baseFunctionClass{ast.FTSMysqlMatchAgainst, 2, -1}},
 
 	// TiDB internal function.
