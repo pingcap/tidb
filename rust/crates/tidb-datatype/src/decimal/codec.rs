@@ -42,7 +42,7 @@ pub(super) const CODEC_WORD_BUF_LEN: usize = 9;
 /// Largest value one 1e9 word holds (Go `wordMax` = `wordBase - 1`).
 const CODEC_WORD_MAX: i32 = 999_999_999;
 /// `mysql.MaxDecimalScale`.
-pub(super) const CODEC_MAX_DECIMAL_SCALE: i32 = 30;
+pub(crate) const CODEC_MAX_DECIMAL_SCALE: i32 = 30;
 /// Bytes needed to store `k` decimal digits packed into one partial word.
 const DIG2BYTES: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
 static DIGIT_TRIPLETS: [[u8; 3]; 1000] = {

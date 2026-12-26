@@ -41,7 +41,7 @@ use smallvec::SmallVec;
 
 use tidb_goruntime::go_unicode::trim_space;
 
-use crate::decimal::codec::{self, MyDecimalWords};
+use crate::decimal::codec::{self, MyDecimalWords, CODEC_MAX_DECIMAL_SCALE};
 use crate::decimal::{DecimalCodecError, INLINE_DECIMAL_DIGITS};
 
 /// Go `maxWordBufLen`: a `MyDecimal` holds 9 words.
@@ -1487,10 +1487,11 @@ impl MyDecimal {
     }
 
     /// Pins `resultFrac` for a boundary-clamped cell: Go producers stamp it
-    /// from the target/visible scale (never above `digitsFrac`), while
-    /// `FromString` stamps `digitsFrac` itself.
+    /// from the target/visible scale, while `FromString` stamps `digitsFrac`
+    /// itself. Only a product cut to the nine words has a `resultFrac` above
+    /// its `digitsFrac`.
     pub(crate) fn set_result_frac(&mut self, result_frac: i8) {
-        debug_assert!(result_frac >= 0 && result_frac <= self.digits_frac);
+        debug_assert!(result_frac >= 0 && result_frac <= self.digits_frac.max(CODEC_MAX_DECIMAL_SCALE as i8));
         self.result_frac = result_frac;
     }
 
