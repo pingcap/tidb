@@ -215,6 +215,18 @@ func attach2Task4PhysicalHashJoin(pp base.PhysicalPlan, tasks ...base.Task) base
 	}
 	rTask := tasks[1].ConvertToRootTask(p.SCtx())
 	lTask := tasks[0].ConvertToRootTask(p.SCtx())
+	if p.KeepProbeOrder {
+		// The join is only worth ordering when its probe side delivers the order as it
+		// reads, from an index or the primary key. A probe side that sorts reads all of
+		// its rows first, so the join could not stop it early.
+		probe := lTask.Plan()
+		if p.InnerChildIdx == 0 {
+			probe = rTask.Plan()
+		}
+		if planContainsSort(probe) {
+			return base.InvalidTask
+		}
+	}
 	p.SetChildren(lTask.Plan(), rTask.Plan())
 	task := &physicalop.RootTask{}
 	task.SetPlan(p)
@@ -226,6 +238,42 @@ func attach2Task4PhysicalHashJoin(pp base.PhysicalPlan, tasks ...base.Task) base
 	}
 	task.Warnings.CopyFrom(&rTask.(*physicalop.RootTask).Warnings, &lTask.(*physicalop.RootTask).Warnings)
 	return task
+}
+
+// planContainsSort reports whether a Sort or TopN runs anywhere in the plan, either in
+// TiDB or pushed down to the storage layer.
+func planContainsSort(p base.PhysicalPlan) bool {
+	if p == nil {
+		return false
+	}
+	var pushedDown []base.PhysicalPlan
+	switch x := p.(type) {
+	case *physicalop.PhysicalSort, *physicalop.PhysicalTopN:
+		return true
+	case *physicalop.PhysicalTableReader:
+		pushedDown = x.TablePlans
+	case *physicalop.PhysicalIndexReader:
+		pushedDown = x.IndexPlans
+	case *physicalop.PhysicalIndexLookUpReader:
+		pushedDown = append(append(pushedDown, x.IndexPlans...), x.TablePlans...)
+	case *physicalop.PhysicalIndexMergeReader:
+		for _, partial := range x.PartialPlans {
+			pushedDown = append(pushedDown, partial...)
+		}
+		pushedDown = append(pushedDown, x.TablePlans...)
+	}
+	for _, cop := range pushedDown {
+		switch cop.(type) {
+		case *physicalop.PhysicalSort, *physicalop.PhysicalTopN:
+			return true
+		}
+	}
+	for _, child := range p.Children() {
+		if planContainsSort(child) {
+			return true
+		}
+	}
+	return false
 }
 
 func attach2TaskForTiFlash4PhysicalHashJoin(pp base.PhysicalPlan, tasks ...base.Task) base.Task {

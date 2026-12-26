@@ -990,3 +990,33 @@ func TestMoveInfoSchemaToFront(t *testing.T) {
 		}
 	}
 }
+
+// TestLimitOrderedProbeLookupBatch checks that an index lookup feeding the probe side of
+// an order-preserving hash join, directly or through projections, gets its lookup batch
+// capped at one chunk, and that other probe sides are left alone.
+func TestLimitOrderedProbeLookupBatch(t *testing.T) {
+	sctx := mock.NewContext()
+	newLookup := func(size int) *IndexLookUpExecutor {
+		return &IndexLookUpExecutor{
+			BaseExecutorV2:             exec.NewBaseExecutorV2(sctx.GetSessionVars(), nil, 1),
+			indexLookUpExecutorContext: indexLookUpExecutorContext{indexLookupSize: size},
+		}
+	}
+	lookup := newLookup(20000)
+	limitOrderedProbeLookupBatch(lookup, 1024)
+	require.Equal(t, 1024, lookup.indexLookupSize)
+
+	lookup = newLookup(20000)
+	limitOrderedProbeLookupBatch(buildProjectionExec(sctx, nil, buildProjectionExec(sctx, nil, lookup, 0), 0), 1024)
+	require.Equal(t, 1024, lookup.indexLookupSize)
+
+	// A batch that is already smaller is kept.
+	lookup = newLookup(256)
+	limitOrderedProbeLookupBatch(lookup, 1024)
+	require.Equal(t, 256, lookup.indexLookupSize)
+
+	// Only projections are looked through.
+	lookup = newLookup(20000)
+	limitOrderedProbeLookupBatch(&LimitExec{BaseExecutor: exec.NewBaseExecutor(sctx, nil, 2, lookup)}, 1024)
+	require.Equal(t, 20000, lookup.indexLookupSize)
+}

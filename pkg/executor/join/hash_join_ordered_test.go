@@ -15,13 +15,90 @@
 package join
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 )
+
+// nextCountingExec is a probe side that returns no rows and counts how often it is read.
+type nextCountingExec struct {
+	exec.BaseExecutor
+	calls atomic.Int32
+}
+
+func (e *nextCountingExec) Next(context.Context, *chunk.Chunk) error {
+	e.calls.Add(1)
+	return nil
+}
+
+// TestPacedProbeFetchWaitsForBuild checks that the probe fetcher of an order-preserving
+// join neither opens nor reads its probe side before the build is done, while an ordinary
+// fetcher reads its first chunk during the build. Opening a reader starts its scan and the
+// first read starts an index lookup's workers, and both would then read ahead for as long
+// as the build takes.
+func TestPacedProbeFetchWaitsForBuild(t *testing.T) {
+	for _, paced := range []bool{true, false} {
+		probe := &nextCountingExec{BaseExecutor: exec.NewBaseExecutor(mock.NewContext(), nil, 1)}
+		hashJoinCtx := &hashJoinCtxBase{
+			closeCh:       make(chan struct{}),
+			buildFinished: make(chan error, 1),
+			joinResultCh:  make(chan *hashjoinWorkerResult, 1),
+		}
+		fetcher := &probeSideTupleFetcherBase{
+			ProbeSideExec:      probe,
+			probeChkResourceCh: make(chan *probeChkResource, 1),
+		}
+		fetcher.probeChkResourceCh <- &probeChkResource{
+			chk:  chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}, 32),
+			dest: make(chan *chunk.Chunk, 1),
+		}
+		var opened, readsAtOpen atomic.Int32
+		if paced {
+			fetcher.pace = &probeFetchPace{rows: 32, window: 1, maxWindow: 1, drained: &atomic.Int64{}, notify: make(chan struct{}, 1)}
+			fetcher.openProbeSide = func(context.Context) error {
+				opened.Add(1)
+				readsAtOpen.Store(probe.calls.Load())
+				return nil
+			}
+		}
+		notEmpty := func() bool { return false }
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			fetcher.fetchProbeSideChunks(context.Background(), 1024, notEmpty, notEmpty, true, false, false, hashJoinCtx)
+		}()
+		if paced {
+			select {
+			case <-done:
+				require.FailNow(t, "the fetcher returned before the build finished")
+			case <-time.After(50 * time.Millisecond):
+			}
+			require.Zero(t, probe.calls.Load(), "the probe side was read before the build finished")
+			require.Zero(t, opened.Load(), "the probe side was opened before the build finished")
+		} else {
+			require.Eventually(t, func() bool { return probe.calls.Load() == 1 }, 10*time.Second, time.Millisecond)
+		}
+		hashJoinCtx.buildFinished <- nil
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "the fetcher is still running after the build finished")
+		}
+		require.Equal(t, int32(1), probe.calls.Load())
+		if paced {
+			require.Equal(t, int32(1), opened.Load())
+			require.Zero(t, readsAtOpen.Load(), "the probe side was read before it was opened")
+		}
+	}
+}
 
 // TestNextOrderedResultUnblockedByClose checks that Close, which may run at the same time
 // as Next, releases a Next that waits for ordered probe results. A probe worker that sees

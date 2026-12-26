@@ -699,6 +699,15 @@ type HashJoinV2Exec struct {
 	prepared  bool
 	inRestore bool
 
+	// lazyProbeOpen is set by Open for an order-preserving join: only the build side is
+	// opened there, and the probe fetcher opens the probe side once the build is done.
+	// A reader starts scanning when it is opened, so opening the probe side early would
+	// let it read ahead for the whole build, rows that a join stopping early never uses.
+	// probeSideOpened records whether the fetcher got that far, so that Close leaves a
+	// probe side that was never opened alone.
+	lazyProbeOpen   bool
+	probeSideOpened atomic.Bool
+
 	// curOrderedOut is the result channel the main thread is draining when the join
 	// keeps the probe order, nil between probe chunks.
 	curOrderedOut chan *hashjoinWorkerResult
@@ -771,6 +780,9 @@ func (e *HashJoinV2Exec) Close() error {
 	if e.spillHelper != nil {
 		e.spillHelper.close()
 	}
+	if e.lazyProbeOpen && !e.probeSideOpened.Load() {
+		return exec.Close(e.BuildWorkers[0].BuildSideExec)
+	}
 	err := e.BaseExecutor.Close()
 	return err
 }
@@ -778,7 +790,21 @@ func (e *HashJoinV2Exec) Close() error {
 // Open implements the Executor Open interface.
 func (e *HashJoinV2Exec) Open(ctx context.Context) error {
 	e.hashStateStats = nil
-	if err := e.BaseExecutor.Open(ctx); err != nil {
+	e.lazyProbeOpen = e.KeepProbeOrder
+	e.probeSideOpened.Store(false)
+	e.ProbeSideTupleFetcher.openProbeSide = nil
+	var err error
+	if e.lazyProbeOpen {
+		probeSideExec := e.ProbeSideTupleFetcher.ProbeSideExec
+		e.ProbeSideTupleFetcher.openProbeSide = func(ctx context.Context) error {
+			e.probeSideOpened.Store(true)
+			return exec.Open(ctx, probeSideExec)
+		}
+		err = exec.Open(ctx, e.BuildWorkers[0].BuildSideExec)
+	} else {
+		err = e.BaseExecutor.Open(ctx)
+	}
+	if err != nil {
 		e.closeCh = nil
 		e.prepared = false
 		return err

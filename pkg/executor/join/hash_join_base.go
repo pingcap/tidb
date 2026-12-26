@@ -68,6 +68,9 @@ type probeSideTupleFetcherBase struct {
 
 	// pace, when set, limits how far the fetcher reads ahead of the consumer.
 	pace *probeFetchPace
+	// openProbeSide, when set, opens ProbeSideExec. The fetcher calls it once the build
+	// is done and before the first probe read.
+	openProbeSide func(ctx context.Context) error
 	// beforeDispatch, when set, is called in fetch order just before a probe chunk is
 	// handed to the join worker that owns the chunk. Returning false stops the fetcher.
 	beforeDispatch func(workerID uint) bool
@@ -206,6 +209,27 @@ func (fetcher *probeSideTupleFetcherBase) getProbeSideResource(shouldLimitProbeF
 // and sends the chunks to multiple channels which will be read by multiple join workers.
 func (fetcher *probeSideTupleFetcherBase) fetchProbeSideChunks(ctx context.Context, maxChunkSize int, isBuildEmpty isBuildSideEmpty, checkSpill isSpillTriggered, canSkipIfBuildEmpty, needScanAfterProbeDone, shouldLimitProbeFetchSize bool, hashJoinCtx *hashJoinCtxBase) {
 	hasWaitedForBuild := false
+	if fetcher.pace != nil {
+		// An ordinary join reads its first probe chunk while the build runs, so that an
+		// empty probe side is noticed early. A paced fetcher belongs to an
+		// order-preserving join, which reads only a part of its probe side. The first
+		// read starts the probe child, and a child with background workers, an index
+		// lookup for one, would read ahead for as long as the build takes and compete
+		// with it for the store. So the probe side is not touched before the build is
+		// done, and it is opened only then too, since a reader starts scanning on open.
+		skipProbe, buildSuccess := wait4BuildSide(isBuildEmpty, checkSpill, canSkipIfBuildEmpty, needScanAfterProbeDone, hashJoinCtx)
+		fetcher.buildSuccess = buildSuccess
+		if skipProbe {
+			return
+		}
+		hasWaitedForBuild = true
+		if fetcher.openProbeSide != nil {
+			if err := fetcher.openProbeSide(ctx); err != nil {
+				hashJoinCtx.joinResultCh <- &hashjoinWorkerResult{err: err}
+				return
+			}
+		}
+	}
 	for {
 		probeSideResource := fetcher.getProbeSideResource(shouldLimitProbeFetchSize, maxChunkSize, hashJoinCtx)
 		if probeSideResource == nil {

@@ -1418,6 +1418,12 @@ func TestOrderPreservingHashJoinRejected(t *testing.T) {
 			sql:  "select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a = build.a order by probe.b limit 10",
 		},
 		{
+			// The probe side is a derived table that needs a TopN of its own, so it
+			// cannot deliver the order as it reads and the join could not stop it early.
+			name: "probe side needs a TopN",
+			sql:  "select /*+ hash_join(p, build) */ p.a from (select a, b from probe order by a limit 5000) p join build on p.a = build.a order by p.a limit 10",
+		},
+		{
 			// Without a limit the probe side is read to the end anyway, so there is
 			// nothing to gain from keeping its order.
 			name: "no limit",
@@ -1440,6 +1446,23 @@ func TestOrderPreservingHashJoinRejected(t *testing.T) {
 			requireOrderedBy(t, tk.MustQuery(tc.sql).Rows(), 0)
 		})
 	}
+}
+
+// TestOrderPreservingHashJoinEmptyBuild runs an order-preserving join whose build side is
+// empty. The join then finishes without ever opening its probe side, and must still close
+// cleanly and work when the statement is run again.
+func TestOrderPreservingHashJoinEmptyBuild(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	orderPreservingHashJoinData(t, tk)
+	q := "select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a = build.a and build.c < 0 order by probe.b limit 10"
+	require.Contains(t, tk.MustQuery("explain "+q).String(), "keep probe order:true")
+	for range 3 {
+		tk.MustQuery(q).Check(testkit.Rows())
+	}
+	q = "select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a = build.a order by probe.b limit 10"
+	require.Contains(t, tk.MustQuery("explain "+q).String(), "keep probe order:true")
+	require.Len(t, tk.MustQuery(q).Rows(), 10)
 }
 
 // TestOrderPreservingHashJoinOuterBuild makes sure a build side that is also the outer
