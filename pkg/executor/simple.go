@@ -1728,7 +1728,8 @@ func authenticatedUserNameAndHost(user *auth.UserIdentity) (username string, hos
 	if user == nil {
 		return "", ""
 	}
-	if user.AuthUsername != "" && user.AuthHostname != "" {
+	// An anonymous account has an empty AuthUsername but still has a matched host.
+	if user.AuthHostname != "" {
 		return user.AuthUsername, user.AuthHostname
 	}
 	return user.Username, user.Hostname
@@ -2382,6 +2383,28 @@ func (e *SimpleExec) executeGrantRole(ctx context.Context, s *ast.GrantRoleStmt)
 func (e *SimpleExec) executeRenameUser(s *ast.RenameUserStmt) error {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
 	var failedUser string
+	// Resolve CURRENT_USER against the authenticated account without rewriting the statement.
+	pairs := slices.Clone(s.UserToUsers)
+	for i, pair := range pairs {
+		if !pair.OldUser.CurrentUser && !pair.NewUser.CurrentUser {
+			continue
+		}
+		user := e.Ctx().GetSessionVars().User
+		if user == nil {
+			return errors.New("Session user is empty")
+		}
+		name, host := authenticatedUserNameAndHost(user)
+		current := &auth.UserIdentity{Username: name, Hostname: host}
+		resolved := *pair
+		if pair.OldUser.CurrentUser {
+			resolved.OldUser = current
+		}
+		if pair.NewUser.CurrentUser {
+			resolved.NewUser = current
+		}
+		pairs[i] = &resolved
+	}
+
 	sysSession, err := e.GetSysSession()
 	defer e.ReleaseSysSession(ctx, sysSession)
 	if err != nil {
@@ -2392,7 +2415,7 @@ func (e *SimpleExec) executeRenameUser(s *ast.RenameUserStmt) error {
 	if _, err := sqlExecutor.ExecuteInternal(ctx, "BEGIN PESSIMISTIC"); err != nil {
 		return err
 	}
-	for _, userToUser := range s.UserToUsers {
+	for _, userToUser := range pairs {
 		oldUser, newUser := userToUser.OldUser, userToUser.NewUser
 		if err := keyspace.GetUsernamePolicy().ValidateUsername(newUser.Username); err != nil {
 			return err
@@ -2494,8 +2517,8 @@ func (e *SimpleExec) executeRenameUser(s *ast.RenameUserStmt) error {
 		return err
 	}
 
-	userList := make([]string, 0, len(s.UserToUsers)*2)
-	for _, users := range s.UserToUsers {
+	userList := make([]string, 0, len(pairs)*2)
+	for _, users := range pairs {
 		userList = append(userList, users.OldUser.Username)
 		userList = append(userList, users.NewUser.Username)
 	}
