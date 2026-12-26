@@ -112,8 +112,9 @@ pub trait ForwardIter {
 }
 
 /// Go `IngestData`: the KV pairs a region job writes and ingests. The keys
-/// are not encoded by the TiKV codec.
-pub trait IngestData: Send + Sync {
+/// are not encoded by the TiKV codec. `Any` is Go's type assertion to the
+/// concrete data (`data.(*globalsort.MemoryIngestData)`).
+pub trait IngestData: Send + Sync + std::any::Any {
     /// Go `GetFirstAndLastKey` in `[lower, upper)`; an empty bound is
     /// unbounded. `None` when there is no pair in the range.
     ///
@@ -145,10 +146,8 @@ pub struct DataAndRanges {
 pub trait Engine: Send + std::any::Any {
     /// Go `ID`.
     fn id(&self) -> String;
-    /// Go `LoadIngestData`: hands every batch of loaded data to `out`. Go
-    /// sends them to a channel the region job generator reads; here `out`
-    /// is called on the loading thread, so a batch is ingested before the
-    /// next one is loaded.
+    /// Go `LoadIngestData`: hands every batch of loaded data to `out`, which
+    /// is Go's send to the channel the region job generators read.
     ///
     /// # Errors
     /// Loading failed, or `out` did.

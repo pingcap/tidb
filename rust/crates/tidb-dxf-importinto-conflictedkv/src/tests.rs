@@ -36,6 +36,9 @@ type TxnResult<T> = std::result::Result<T, tidb_kv::Error>;
 struct MemStore {
     data: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
     ts: AtomicU64,
+    /// A transaction refuses its second deletion.
+    refuse_deletes: bool,
+    rollbacks: AtomicU64,
 }
 
 struct MemTxn {
@@ -104,6 +107,9 @@ impl Transaction for MemTxn {
         Err(unsupported())
     }
     fn stage(&mut self, mutation: BufferMutation) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.store.refuse_deletes && !self.staged.is_empty() {
+            return Err("entry too large".into());
+        }
         self.staged.push(mutation);
         Ok(())
     }
@@ -126,7 +132,8 @@ impl Transaction for MemTxn {
         Ok(self.start_ts + 1)
     }
     fn rollback(self: Box<Self>) -> TxnResult<()> {
-        Err(unsupported())
+        self.store.rollbacks.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -496,6 +503,29 @@ fn deleter() {
         assert!(traffic.read.load(Ordering::SeqCst) > 0);
         assert!(traffic.write.load(Ordering::SeqCst) > 0);
     }
+}
+
+/// Go `deleteBufferedKeys`: a deletion the transaction refuses is the
+/// deleter's error, and the transaction is rolled back.
+#[test]
+fn a_refused_deletion_is_rolled_back() {
+    let (meta, tbl) = table("tc");
+    let store = SharedStore(Arc::new(MemStore { refuse_deletes: true, ..Default::default() }));
+    let mut conflicted = None;
+    for p in row_pairs(&mut encoder(&meta, &tbl), 1, 1, 1).pairs {
+        if index_id(&p.key).is_none() {
+            conflicted = Some(KVPair { key: p.key.clone(), value: p.val.clone() });
+        }
+        store.0.data.lock().unwrap().insert(p.key, p.val);
+    }
+    let rows = store.0.data.lock().unwrap().clone();
+    let storage: Arc<dyn Storage> = Arc::new(store.clone());
+    let deleter =
+        Deleter::new(tbl.clone(), tidb_logutil::bg_logger(), storage, &[], "data", encoder(&meta, &tbl), None, None);
+    let error = deleter.run(&Context::background(), &receiver(conflicted.into_iter().collect())).unwrap_err();
+    assert!(error.to_string().contains("entry too large"), "{error}");
+    assert_eq!(store.0.rollbacks.load(Ordering::SeqCst), 1);
+    assert_eq!(*store.0.data.lock().unwrap(), rows);
 }
 
 /// Go `TestCollectResultMerge`.

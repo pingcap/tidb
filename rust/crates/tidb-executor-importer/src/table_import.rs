@@ -63,7 +63,7 @@ enum Ingest {
     /// Go `backend`: local sort, over local engines.
     Backend(Backend),
     /// Go `ingestor`: global sort, over external engines.
-    Ingestor(Ingestor),
+    Ingestor(Arc<Ingestor>),
 }
 
 /// What [`TableImporter::import_selected_rows`] leaves for `PostProcess`.
@@ -259,11 +259,19 @@ impl tidb_ingestor_ingestctrl::localhelper::SplitClient for StoreHelper {
     }
 }
 
-impl tidb_ingestor_ingestctrl::region_job::ImportClient for StoreHelper {
-    fn get_region(&self, _: &[u8]) -> tidb_ingestor_ingestctrl::Result<tidb_ingestor_ingestctrl::region_job::RegionInfo> {
-        no_import_service()
+impl tidb_br::restore::split::ScanRegions for StoreHelper {
+    fn scan_regions(
+        &self,
+        _: &Context,
+        _: &[u8],
+        _: &[u8],
+        _: usize,
+    ) -> tidb_br::errors::Result<Vec<tidb_br::restore::split::RegionInfo>> {
+        no_import_service().map_err(|error| Arc::new(error) as _)
     }
-    fn invalidate_region(&self, _: &tidb_ingestor_ingestctrl::region_job::RegionInfo) {}
+}
+
+impl tidb_ingestor_ingestctrl::region_job::ImportClient for StoreHelper {
     fn write(
         &self,
         _: u64,
@@ -394,7 +402,7 @@ impl TableImporter {
 
     /// Go `Ingestor`: the ingest controller shared by local and global sort.
     #[must_use]
-    pub fn ingestor(&self) -> &Ingestor {
+    pub fn ingestor(&self) -> &Arc<Ingestor> {
         match &self.ingest {
             Ingest::Backend(backend) => backend,
             Ingest::Ingestor(ingestor) => ingestor,

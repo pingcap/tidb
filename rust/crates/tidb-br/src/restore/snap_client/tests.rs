@@ -34,7 +34,7 @@ use crate::errors::{self, Result};
 use crate::metautil;
 use crate::restore::import_client::ImporterClient;
 use crate::restore::restorer::{BackupFileSet, BalancedFileImporter, FileImporter};
-use crate::restore::split::{RegionInfo, SplitClient};
+use crate::restore::split::{RegionInfo, ScanRegions, SplitClient};
 use crate::restore_utils::{get_rewrite_rules, CreatedTable, RewriteRules, WRITE_CF_NAME};
 
 fn enc(k: &[u8]) -> Vec<u8> {
@@ -82,36 +82,7 @@ struct FakeSplitClient {
     max_flight: Option<i32>,
 }
 
-impl SplitClient for FakeSplitClient {
-    fn get_store(&self, _: &Context, id: u64) -> Result<metapb::Store> {
-        Ok(metapb::Store {
-            id,
-            ..Default::default()
-        })
-    }
-    fn get_region(&self, _: &Context, _: &[u8]) -> Result<Option<RegionInfo>> {
-        unimplemented!()
-    }
-    fn get_region_by_id(&self, _: &Context, _: u64) -> Result<Option<RegionInfo>> {
-        unimplemented!()
-    }
-    fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
-        Ok(Vec::new())
-    }
-    fn split_keys(&self, _: &Context, _: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
-        Ok(Vec::new())
-    }
-    fn split_wait_and_scatter(
-        &self,
-        _: &Context,
-        _: &RegionInfo,
-        _: &[Vec<u8>],
-    ) -> Result<Vec<RegionInfo>> {
-        unimplemented!()
-    }
-    fn get_operator(&self, _: &Context, _: u64) -> Result<pdpb::GetOperatorResponse> {
-        unimplemented!()
-    }
+impl ScanRegions for FakeSplitClient {
     fn scan_regions(
         &self,
         _: &Context,
@@ -149,6 +120,38 @@ impl SplitClient for FakeSplitClient {
             }
         }
         Ok(out)
+    }
+}
+
+impl SplitClient for FakeSplitClient {
+    fn get_store(&self, _: &Context, id: u64) -> Result<metapb::Store> {
+        Ok(metapb::Store {
+            id,
+            ..Default::default()
+        })
+    }
+    fn get_region(&self, _: &Context, _: &[u8]) -> Result<Option<RegionInfo>> {
+        unimplemented!()
+    }
+    fn get_region_by_id(&self, _: &Context, _: u64) -> Result<Option<RegionInfo>> {
+        unimplemented!()
+    }
+    fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
+        Ok(Vec::new())
+    }
+    fn split_keys(&self, _: &Context, _: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
+        Ok(Vec::new())
+    }
+    fn split_wait_and_scatter(
+        &self,
+        _: &Context,
+        _: &RegionInfo,
+        _: &[Vec<u8>],
+    ) -> Result<Vec<RegionInfo>> {
+        unimplemented!()
+    }
+    fn get_operator(&self, _: &Context, _: u64) -> Result<pdpb::GetOperatorResponse> {
+        unimplemented!()
     }
     fn get_placement_rule(
         &self,

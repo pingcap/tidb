@@ -1,5 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ingestor/ingestctrl`.
+#![recursion_limit = "256"]
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
@@ -76,6 +77,27 @@ impl From<serde_json::Error> for Error {
     /// Go `errors.Trace`.
     fn from(e: serde_json::Error) -> Self {
         Self::Other(e.to_string())
+    }
+}
+impl From<tidb_gocontext::CtxError> for Error {
+    /// Go `ctx.Err()` returned as it is.
+    fn from(e: tidb_gocontext::CtxError) -> Self {
+        Self::Source(std::sync::Arc::new(e))
+    }
+}
+impl From<crate::rate_limiter::AcquireError> for Error {
+    /// Go `errors.Trace`.
+    fn from(e: crate::rate_limiter::AcquireError) -> Self {
+        match e {
+            crate::rate_limiter::AcquireError::Context(e) => e.into(),
+            e => Self::Source(std::sync::Arc::new(e)),
+        }
+    }
+}
+impl From<tidb_resourcemanager_pool_workerpool::PanicError> for Error {
+    /// The worker pool's error of a panicked task.
+    fn from(e: tidb_resourcemanager_pool_workerpool::PanicError) -> Self {
+        Self::Source(std::sync::Arc::new(e))
     }
 }
 /// Go ingest operation result.

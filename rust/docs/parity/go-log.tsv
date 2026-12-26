@@ -649,12 +649,6 @@ pkg/infoschema/issyncer	syncer.go	Info	session manager is nil
 pkg/infoschema/issyncer	syncer.go	Info	use this schema and update ts
 pkg/infoschema/issyncer	syncer.go	Warn	loading schema takes a long time
 pkg/infoschema/issyncer	syncer.go	Warn	reload schema in loop, schema syncer need rewatch
-pkg/ingestor/globalsort	engine.go	Info	context done when updating resource, skip update resource
-pkg/ingestor/globalsort	engine.go	Info	load data finished, skip update resource
-pkg/ingestor/globalsort	engine.go	Info	load ingest data batch size changed
-pkg/ingestor/globalsort	engine.go	Info	update resource for external engine
-pkg/ingestor/globalsort	engine.go	Info	wait for downstream to release loaded data before retrying read
-pkg/ingestor/globalsort	engine.go	Info	waiting ingest data batch size change
 pkg/ingestor/globalsort	merge_v2.go	Info	sort one group in MergeOverlappingFiles
 pkg/ingestor/globalsort	merge_v2.go	Warn	read all data failed
 pkg/ingestor/globalsort	merge_v2.go	Warn	split one ranges group failed
@@ -665,20 +659,15 @@ pkg/ingestor/ingestctrl	checksum.go	Warn	failed to update service safe point, ch
 pkg/ingestor/ingestctrl	checksum.go	Warn	fetch tso from pd failed and retrying
 pkg/ingestor/ingestctrl	checksum.go	Warn	recover tidb_backoff_weight failed
 pkg/ingestor/ingestctrl	duplicate.go	Debug	collect duplicate rows from region completed
-pkg/ingestor/ingestctrl	duplicate.go	Debug	collect duplicate rows from region failed due to region error
 pkg/ingestor/ingestctrl	duplicate.go	Debug	deleteDuplicateRows will delete key
 pkg/ingestor/ingestctrl	duplicate.go	Debug	getLatestValue
 pkg/ingestor/ingestctrl	duplicate.go	Debug	got tblInfo from tbl
 pkg/ingestor/ingestctrl	duplicate.go	Debug	number of KV pairs deleted
-pkg/ingestor/ingestctrl	duplicate.go	Error	all attempts to process the remote dupTask have failed
 pkg/ingestor/ingestctrl	duplicate.go	Info	collect duplicate rows from local duplicate db
 pkg/ingestor/ingestctrl	duplicate.go	Info	collect duplicate rows from tikv
 pkg/ingestor/ingestctrl	duplicate.go	Panic	[detect-dupe] there are still some key ranges that haven't been processed, which is unexpected
 pkg/ingestor/ingestctrl	duplicate.go	Warn	can not found row data corresponding to the handle
-pkg/ingestor/ingestctrl	duplicate.go	Warn	collect duplicate rows from region failed
 pkg/ingestor/ingestctrl	duplicate.go	Warn	delete duplicate rows encounter error
-pkg/ingestor/ingestctrl	duplicate.go	Warn	process remote dupTask encounters error, retrying
-pkg/ingestor/ingestctrl	duplicate.go	Warn	process remote dupTask encounters region error, retrying
 pkg/ingestor/ingestctrl	duplicate.go	Warn	skip identical index duplicates
 pkg/ingestor/ingestctrl	duplicate.go	Warn	skipping resolution due to selected algorithm. this table will become inconsistent!
 pkg/ingestor/ingestctrl	engine.go	Debug	closing local engine
@@ -700,13 +689,7 @@ pkg/ingestor/ingestctrl	engine_mgr.go	Warn	iterate duplicate db failed
 pkg/ingestor/ingestctrl	engine_mgr.go	Warn	remove duplicate db file failed
 pkg/ingestor/ingestctrl	engine_properties.go	Warn	decodeRangeProperties failed
 pkg/ingestor/ingestctrl	engine_properties.go	Warn	get sst table properties failed
-pkg/ingestor/ingestctrl	job_worker.go	Info	experiencing a wait timeout while writing to TiKV
-pkg/ingestor/ingestctrl	job_worker.go	Warn	meet retryable error when ingesting, will handle the job later
-pkg/ingestor/ingestctrl	job_worker.go	Warn	meet retryable error when writing to TiKV
 pkg/ingestor/ingestctrl	local.go	Debug	import write
-pkg/ingestor/ingestctrl	local.go	Error	scan region failed
-pkg/ingestor/ingestctrl	local.go	Info	generate region jobs
-pkg/ingestor/ingestctrl	local.go	Info	import engine ranges
 pkg/ingestor/ingestctrl	local.go	Info	multi ingest not support
 pkg/ingestor/ingestctrl	local.go	Warn	check multi failed all retry, fallback to false
 pkg/ingestor/ingestctrl	local.go	Warn	check multi ingest support failed
@@ -714,19 +697,10 @@ pkg/ingestor/ingestctrl	local.go	Warn	create import client failed
 pkg/ingestor/ingestctrl	local.go	Warn	failed to parse available
 pkg/ingestor/ingestctrl	local.go	Warn	failed to parse capacity
 pkg/ingestor/ingestctrl	local.go	Warn	get import client failed
-pkg/ingestor/ingestctrl	local.go	Warn	split and scatter failed in retry
 pkg/ingestor/ingestctrl	local_unix.go	Info	Set the maximum number of open file descriptors(rlimit)
 pkg/ingestor/ingestctrl	rate_limiter_param.go	Info	loaded value from meta store
 pkg/ingestor/ingestctrl	rate_limiter_param.go	Info	meta kv not found in meta store, initialized to default and persisted
-pkg/ingestor/ingestctrl	region_job.go	Debug	get metas after write kv stream to tikv
-pkg/ingestor/ingestctrl	region_job.go	Debug	ingest meta
-pkg/ingestor/ingestctrl	region_job.go	Debug	keys within region is empty, skip doIngest
 pkg/ingestor/ingestctrl	region_job.go	Debug	new region job
-pkg/ingestor/ingestctrl	region_job.go	Debug	write to kv
-pkg/ingestor/ingestctrl	region_job.go	Error	lastRetryableErr should not be nil
-pkg/ingestor/ingestctrl	region_job.go	Error	missing key in storeLoadMap
-pkg/ingestor/ingestctrl	region_job.go	Info	put job back to jobCh to retry later
-pkg/ingestor/ingestctrl	region_job.go	Info	write to tikv partial finish
 pkg/ingestor/simplesst	byte_reader.go	Warn	encounter (0, ErrUnexpectedEOF) during during read, retry it
 pkg/meta/autoid	autoid.go	Debug	alloc N signed ID
 pkg/meta/autoid	autoid.go	Debug	alloc unsigned ID

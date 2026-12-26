@@ -49,7 +49,6 @@ code	tidb-domain::reset tidb-variable::set_system	69
 code	tidb-domain::reset_instance tidb-variable::set_system	69
 code	tidb-domain::write tidb-variable::set_system	69
 code	tidb-dxf-importinto-conflictedkv::table_handle tidb-executor::table_handle_of	44
-code	tidb-dxf-importinto::run tidb-dxf-importinto::run	156
 code	tidb-dxf-scheduler::collect_loop tidb-dxf-taskexecutor::handle_tasks_loop	41
 code	tidb-dxf-scheduler::on_pausing tidb-dxf-scheduler::on_resuming	108
 code	tidb-dxf-scheduler::on_pausing tidb-dxf-scheduler::on_reverting	117
@@ -98,7 +97,6 @@ code	tidb-infoschema::partition_definitions tidb-planner-core-operator-logicalop
 code	tidb-infoschema::set_table_indices tidb-planner-core-operator-logicalop::set_table_indices	68
 code	tidb-infoschema::update_partition_definitions tidb-planner-core-operator-logicalop::update_partition_definitions	98
 code	tidb-infoschema::update_table_info tidb-planner-core-operator-logicalop::update_table_info	48
-code	tidb-ingestor-ingestctrl::collect_remote_duplicate_rows tidb-ingestor-ingestctrl::do_ingest	114
 code	tidb-kv::first tidb-store-driver-txn::first	43
 code	tidb-logutil-consistency::decode_row_mvcc_data tidb-store-driver-txn::extract_key_exists_err_from_handle	42
 code	tidb-model::decode_add_primary_key_v1 tidb-model::decode_single_add_index_v1	121
@@ -268,8 +266,6 @@ idle	tidb-infoschema::try_get_in	10
 idle	tidb-ingestor-ingestctrl::build_dup_tasks	60
 idle	tidb-ingestor-ingestctrl::check_ti_flash_version	23
 idle	tidb-ingestor-ingestctrl::estimate_compaction_threshold2	4
-idle	tidb-ingestor-ingestctrl::new_region_jobs	25
-idle	tidb-ingestor-ingestctrl::reset_engine	6
 idle	tidb-ingestor-ingestctrl::split_local_dup_task_by_keys	23
 idle	tidb-ingestor-simplesst::set_prop_keys_distance	4
 idle	tidb-ingestor-simplesst::set_prop_size_distance	4
@@ -292,7 +288,6 @@ idle	tidb-lightning-membuf::try_add_bytes	7
 idle	tidb-lightning-metric::record_engine_count	10
 idle	tidb-lightning-metric::record_table_count	10
 idle	tidb-lightning-mydump::new_reader_opener	11
-idle	tidb-lightning-verification::data_and_index_sum_kvs	12
 idle	tidb-logutil::log_env_variables	10
 idle	tidb-logutil::new_file_log_config	6
 idle	tidb-logutil::with_trace_fields	12
@@ -408,7 +403,6 @@ idle	tidb-table::get_add_record_opt_keep_record_id	8
 idle	tidb-table::get_create_idx_opt	6
 idle	tidb-table::get_indexed_value	10
 idle	tidb-table::with_backfill_source	4
-idle	tidb-table::with_ctx	4
 idle	tidb-tablecodec::cut_common_handle	15
 idle	tidb-tablecodec::decode_index_kv_ex	20
 idle	tidb-tablecodec::decode_temp_index_value	11
@@ -721,7 +715,6 @@ near	tidb-datatype::naive_datetime tidb-planner::datum_to_unix_nanos	66
 near	tidb-datatype::naive_datetime tidb-planner::decode_to_time	66
 near	tidb-datatype::naive_datetime tidb-timer-tablestore::result_datum	66
 near	tidb-datatype::naive_datetime tidb-ttl::sql_args	65
-near	tidb-datatype::to_chunk_my_decimal tidb-datatype::to_my_decimal	46
 near	tidb-ddl-build::build_partition_expression tidb-table::build_stored_expression	132
 near	tidb-ddl-build::list_columns_type_allowed tidb-ddl::is_col_type_allowed_as_partitioning_col	29
 near	tidb-ddl-build::partition_comment_text tidb-parser-format::output_format	71
@@ -754,7 +747,6 @@ near	tidb-domain::get tidb-domain::get_by_registry_index	185
 near	tidb-dumpformat-parquetfile::byte_array_datum tidb-dumpformat-parquetfile::fixed_len_byte_array_datum	51
 near	tidb-dxf-importinto::generate_collect_conflicts_specs tidb-dxf-importinto::generate_conflict_resolution_specs	82
 near	tidb-dxf-importinto::run tidb-dxf-importinto::run_subtask	49	two step executors' RunSubtask in Go
-near	tidb-dxf-importinto::switch_tikv_2_normal_mode tidb-dxf-importinto::switch_tikv_mode	58
 near	tidb-dxf-scheduler::answer tidb-dxf-scheduler::answer_with_task	89
 near	tidb-dxf-scheduler::answer tidb-dxf-scheduler::get_cleanup_tasks	78
 near	tidb-dxf-scheduler::answer tidb-dxf-scheduler::take	31
@@ -984,7 +976,6 @@ same	tidb-datatype::truncate tidb-expr::go_truncate_float	64
 same	tidb-datatype::vec_compare_ii tidb-datatype::vec_compare_uu	73
 same	tidb-ddl-build::find_column_by_name tidb-model::find_column_by_name	30
 same	tidb-ddl-ingest::filter_processing_job_ids_sql tidb-unistore-cophandler::go_byte_slice	37
-same	tidb-ddl-ingest::flush_engines tidb-ingestor-ingestctrl::flush_all_engines	34
 same	tidb-ddl::close@backfilling_operators.rs tidb-ddl::close@backfilling_operators.rs	54
 same	tidb-ddl::get_batch_table_scan_task tidb-ddl::get_batch_temp_index_scan_task	96
 same	tidb-ddl::get_split_idx_physical_start_and_other_idx_keys tidb-util-regionsplit::get_split_idx_physical_start_and_other_idx_keys	65
@@ -1010,13 +1001,7 @@ same	tidb-domain-core::stats tidb-stats-handle-syncload::stats	44
 same	tidb-domain-core::stats@cluster_privileges.rs tidb-domain-core::stats@cluster_sysvar_seam.rs	44
 same	tidb-domain-core::with_context@telemetry.rs tidb-domain-core::with_context@workload_learning.rs	33
 same	tidb-domain::stores@cluster_discovery.rs tidb-domain::stores@cluster_discovery.rs	67
-same	tidb-dxf-importinto::cleanup@collect_conflicts.rs tidb-dxf-importinto::cleanup@conflict_resolution.rs	46
-same	tidb-dxf-importinto::cleanup@collect_conflicts.rs tidb-dxf-importinto::cleanup@task_executor.rs	46
-same	tidb-dxf-importinto::cleanup@conflict_resolution.rs tidb-dxf-importinto::cleanup@task_executor.rs	46
-same	tidb-dxf-importinto::cleanup@task_executor.rs tidb-dxf-importinto::cleanup@task_executor.rs	46
-same	tidb-dxf-importinto::init@collect_conflicts.rs tidb-dxf-importinto::init@conflict_resolution.rs	60
-same	tidb-dxf-importinto::init@collect_conflicts.rs tidb-dxf-importinto::init@task_executor.rs	60
-same	tidb-dxf-importinto::init@conflict_resolution.rs tidb-dxf-importinto::init@task_executor.rs	60
+same	tidb-dxf-importinto::init@collect_conflicts.rs tidb-dxf-importinto::init@conflict_resolution.rs	52
 same	tidb-dxf-scheduler::assert_satisfied@mock.rs tidb-dxf-scheduler::assert_satisfied@mock.rs	43
 same	tidb-dxf-storage::get_all_subtasks tidb-dxf-storage::get_all_tasks	46
 same	tidb-dxf-storage::get_task_bases_in_states tidb-dxf-storage::get_tasks_in_states	78
@@ -1208,7 +1193,6 @@ text	can't drop reserved resource group	2
 text	can't use directory as log file name	2
 text	cannot set RU mode and Raw mode options at the same time	2
 text	cannot set read timestamp to a future time, readTS	2
-text	close external engine failed	2
 text	cluster CA contains no certificates	2
 text	cluster session factory is stopped	4
 text	column index is outside the input row	2
@@ -1335,7 +1319,6 @@ tiny	tidb-domain::create_file tidb-session::create_file	27
 tiny	tidb-domain::exec_restricted_stmt tidb-session::exec_restricted_stmt	25
 tiny	tidb-driver-error::fmt tidb-table::fmt	19
 tiny	tidb-dxf-example::fmt tidb-dxf-taskexecutor::fmt	16
-tiny	tidb-dxf-importinto::cleanup_engine tidb-executor-importer::close_and_cleanup_engine	27
 tiny	tidb-dxf-scheduler::get_task tidb-dxf-taskexecutor::get_task	18
 tiny	tidb-dxf-scheduler::set_extension tidb-dxf-taskexecutor::set_extension	21
 tiny	tidb-dxf-scheduler::store_task tidb-dxf-taskexecutor::store_task	21
@@ -1419,13 +1402,10 @@ type	tidb-ddl-build::StorageClassDef tidb-model::StorageClassDef	5
 type	tidb-ddl-serverstate::WatchResponse tidb-pd-client::WatchResponse	5
 type	tidb-dxf-execute::SubtaskSummary tidb-dxf-execute::SubtaskSummaryJson	6
 type	tidb-dxf-importinto::CollectConflictsStepExecutor tidb-dxf-importinto::ConflictResolutionStepExecutor	7	Go collectConflictsStepExecutor and conflictResolutionStepExecutor
-type	tidb-dxf-importinto::CollectConflictsStepExecutor tidb-dxf-importinto::WriteAndIngestStepExecutor	6
-type	tidb-dxf-importinto::ConflictResolutionStepExecutor tidb-dxf-importinto::WriteAndIngestStepExecutor	6
 type	tidb-executor-mviewdeltamergeagg::MergeWriterStats tidb-executor::DeltaMergeWriterStats	6
 type	tidb-executor::IndexMergeRuntimeStat tidb-executor::IndexMergeRuntimeStatSnapshot	6
 type	tidb-go-semver::Version tidb-sem-v2::SemVersion	5
 type	tidb-infoschema-issyncer::CatalogReloadStats tidb-infoschema-issyncer::StatCounters	6
-type	tidb-ingestor-globalsort::EngineConfig tidb-lightning-backend::ExternalEngineConfig	13
 type	tidb-model::Wire tidb-parser::UserIdentity	6
 type	tidb-mvservice::ExecutorCounters tidb-mvservice::TaskExecutorReportCache	6
 type	tidb-planner-core-operator-physicalop::DeleteTablePos tidb-planner::PendingTable	6

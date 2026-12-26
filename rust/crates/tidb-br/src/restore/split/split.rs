@@ -23,7 +23,7 @@ use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_redact::{key, key_owned};
 
-use super::client::SplitClient;
+use super::client::{ScanRegions, SplitClient};
 use super::region::RegionInfo;
 use crate::errors::{self, Error, Result};
 use crate::utils::backoff::{BackoffStrategy, RetryState};
@@ -220,8 +220,7 @@ impl<C: SplitClient> RegionSplitter<C> {
 }
 
 fn epoch_text(r: &RegionInfo) -> String {
-    let e = r.region.region_epoch.unwrap_or_default();
-    format!("conf_ver:{} version:{} ", e.conf_ver, e.version)
+    crate::logutil::region_epoch_text(r.region.region_epoch.as_ref())
 }
 
 fn batch_scan_err(msg: String) -> Error {
@@ -320,7 +319,7 @@ fn retry_with<B: BackoffStrategy>(
 /// nothing to choose.
 fn scan_regions_limit_with_retry(
     ctx: &Context,
-    client: &dyn SplitClient,
+    client: &dyn ScanRegions,
     start_key: &[u8],
     end_key: &[u8],
     limit: usize,
@@ -355,7 +354,7 @@ fn scan_regions_limit_with_retry(
 /// [`errors::ERR_INVALID_RANGE`], or the last attempt's error.
 pub fn paginate_scan_region(
     ctx: &Context,
-    client: &dyn SplitClient,
+    client: &dyn ScanRegions,
     start_key: &[u8],
     end_key: &[u8],
     limit: usize,

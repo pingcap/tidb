@@ -49,8 +49,24 @@ const SPLIT_REGION_MAX_RETRY_TIME: usize = 4;
 pub(crate) static MAX_BATCH_SPLIT_SIZE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(6 << 20);
 
+/// Go `SplitClient.ScanRegions`: all that [`super::split::paginate_scan_region`]
+/// needs of a client.
+pub trait ScanRegions: Send + Sync {
+    /// Go `ScanRegions`.
+    ///
+    /// # Errors
+    /// PD's error.
+    fn scan_regions(
+        &self,
+        ctx: &Context,
+        key: &[u8],
+        end_key: &[u8],
+        limit: usize,
+    ) -> Result<Vec<RegionInfo>>;
+}
+
 /// Go `SplitClient`, the operations snapshot restore uses.
-pub trait SplitClient: Send + Sync {
+pub trait SplitClient: ScanRegions {
     /// Go `GetStore`.
     ///
     /// # Errors
@@ -95,17 +111,6 @@ pub trait SplitClient: Send + Sync {
     /// # Errors
     /// PD's error.
     fn get_operator(&self, ctx: &Context, region_id: u64) -> Result<pdpb::GetOperatorResponse>;
-    /// Go `ScanRegions`.
-    ///
-    /// # Errors
-    /// PD's error.
-    fn scan_regions(
-        &self,
-        ctx: &Context,
-        key: &[u8],
-        end_key: &[u8],
-        limit: usize,
-    ) -> Result<Vec<RegionInfo>>;
     /// Go `GetPlacementRule`.
     ///
     /// # Errors
@@ -986,6 +991,33 @@ impl PdSplitClient {
     }
 }
 
+impl ScanRegions for PdSplitClient {
+    fn scan_regions(
+        &self,
+        ctx: &Context,
+        key: &[u8],
+        end_key: &[u8],
+        limit: usize,
+    ) -> Result<Vec<RegionInfo>> {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/restore/split/no-leader-error")
+            .is_some()
+        {
+            tidb_log::debug("failpoint no-leader-error injected.", &[]);
+            return Err(errors::grpc(tonic::Status::unavailable("not leader")));
+        }
+        Ok(self
+            .client
+            .scan_regions(ctx, key, end_key, limit)?
+            .into_iter()
+            .map(|r| RegionInfo {
+                region: r.meta,
+                leader: r.leader,
+                ..Default::default()
+            })
+            .collect())
+    }
+}
+
 impl SplitClient for PdSplitClient {
     fn get_store(&self, ctx: &Context, store_id: u64) -> Result<metapb::Store> {
         let mut cache = self.store_cache.lock().unwrap();
@@ -1035,31 +1067,6 @@ impl SplitClient for PdSplitClient {
 
     fn get_operator(&self, ctx: &Context, region_id: u64) -> Result<pdpb::GetOperatorResponse> {
         self.client.get_operator(ctx, region_id)
-    }
-
-    fn scan_regions(
-        &self,
-        ctx: &Context,
-        key: &[u8],
-        end_key: &[u8],
-        limit: usize,
-    ) -> Result<Vec<RegionInfo>> {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/restore/split/no-leader-error")
-            .is_some()
-        {
-            tidb_log::debug("failpoint no-leader-error injected.", &[]);
-            return Err(errors::grpc(tonic::Status::unavailable("not leader")));
-        }
-        Ok(self
-            .client
-            .scan_regions(ctx, key, end_key, limit)?
-            .into_iter()
-            .map(|r| RegionInfo {
-                region: r.meta,
-                leader: r.leader,
-                ..Default::default()
-            })
-            .collect())
     }
 
     fn get_placement_rule(

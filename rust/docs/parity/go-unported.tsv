@@ -59,9 +59,9 @@ func	pkg/inference/embedding/tidbcloud	5
 func	pkg/infoschema	66
 func	pkg/infoschema/issyncer	7
 func	pkg/infoschema/perfschema	1
-func	pkg/ingestor/globalsort	9
+func	pkg/ingestor/globalsort	3
 func	pkg/ingestor/ingestcli	2
-func	pkg/ingestor/ingestctrl	57
+func	pkg/ingestor/ingestctrl	50
 func	pkg/ingestor/ingestmetric	1
 func	pkg/ingestor/simplesst	3
 func	pkg/kv	7
@@ -226,7 +226,7 @@ test	pkg/config/configtypes	1
 test	pkg/config/deploymode	3
 test	pkg/config/diagnosticmode	4
 test	pkg/config/kerneltype	2
-test	pkg/ddl	490
+test	pkg/ddl	489
 test	pkg/ddl/copr	1
 test	pkg/ddl/ingest	2
 test	pkg/ddl/jobsubmit	6
@@ -257,7 +257,7 @@ test	pkg/dxf/operator	1
 test	pkg/errno	3
 test	pkg/executor	364
 test	pkg/executor/aggfuncs	44
-test	pkg/executor/importer	27
+test	pkg/executor/importer	26
 test	pkg/executor/internal/applycache	1
 test	pkg/executor/internal/exec	2
 test	pkg/executor/internal/mpp	2
@@ -292,9 +292,9 @@ test	pkg/infoschema/internal	1
 test	pkg/infoschema/issyncer	4
 test	pkg/infoschema/isvalidator	1
 test	pkg/infoschema/perfschema	2
-test	pkg/ingestor/globalsort	42
+test	pkg/ingestor/globalsort	38
 test	pkg/ingestor/ingestcli	9
-test	pkg/ingestor/ingestctrl	17
+test	pkg/ingestor/ingestctrl	16
 test	pkg/ingestor/simplesst	46
 test	pkg/kv	1
 test	pkg/lightning/backend	14

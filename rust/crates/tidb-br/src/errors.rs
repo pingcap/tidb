@@ -54,15 +54,7 @@ pub fn annotatef(err: &TerrorError, message: impl Into<String>) -> Error {
     annotate(new(err), message)
 }
 
-/// Go `errors.Cause`: the innermost error of the chain.
-#[must_use]
-pub fn cause<'a>(err: &'a (dyn StdError + 'static)) -> &'a (dyn StdError + 'static) {
-    let mut e = err;
-    while let Some(next) = e.source() {
-        e = next;
-    }
-    e
-}
+pub use tidb_terror::root_cause as cause;
 
 /// Go `Is`: whether a normalized error with `is`'s ID is in `err`'s chain.
 #[must_use]

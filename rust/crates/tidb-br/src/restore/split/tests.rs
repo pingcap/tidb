@@ -940,6 +940,12 @@ struct RecordingSplitClient {
     calls: Mutex<Vec<(Vec<Vec<u8>>, bool)>>,
 }
 
+impl ScanRegions for RecordingSplitClient {
+    fn scan_regions(&self, _: &Context, _: &[u8], _: &[u8], _: usize) -> Result<Vec<RegionInfo>> {
+        unimplemented!()
+    }
+}
+
 impl SplitClient for RecordingSplitClient {
     fn get_store(&self, _: &Context, _: u64) -> Result<metapb::Store> {
         unimplemented!()
@@ -967,9 +973,6 @@ impl SplitClient for RecordingSplitClient {
         unimplemented!()
     }
     fn get_operator(&self, _: &Context, _: u64) -> Result<pdpb::GetOperatorResponse> {
-        unimplemented!()
-    }
-    fn scan_regions(&self, _: &Context, _: &[u8], _: &[u8], _: usize) -> Result<Vec<RegionInfo>> {
         unimplemented!()
     }
     fn get_placement_rule(

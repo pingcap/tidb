@@ -20,7 +20,7 @@ pub mod region;
 pub mod split;
 
 pub use client::{
-    check_region_epoch, new_client, pd_error_can_retry, OnSplit, PdSplitClient, SplitClient,
+    check_region_epoch, new_client, pd_error_can_retry, OnSplit, PdSplitClient, ScanRegions, SplitClient,
 };
 pub use region::RegionInfo;
 pub use split::*;

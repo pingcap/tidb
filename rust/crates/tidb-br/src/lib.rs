@@ -90,6 +90,7 @@ pub mod conn;
 pub mod errors;
 pub mod gc;
 pub mod glue;
+pub mod logutil;
 pub mod metareader;
 pub mod operation;
 pub mod pdclient;

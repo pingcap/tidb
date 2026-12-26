@@ -78,7 +78,6 @@ long	tidb-expr::new	510
 long	tidb-expr::scalar_expr_supported_by_tikv	159
 long	tidb-go-jsonschema::validate	248
 long	tidb-infoschema-issyncer::apply_schema_diff	176
-long	tidb-ingestor-ingestctrl::do_import	199
 long	tidb-model::get_args_v1	155
 long	tidb-model::projection	263
 long	tidb-mysql::binary_float_hex	158
@@ -138,7 +137,7 @@ long	tidb-server::handle_other_command	397
 long	tidb-server::handle_stmt_execute	342
 long	tidb-server::new_cluster_domain	371
 long	tidb-server::route_response_with_context	189
-long	tidb-server::run_cluster_session_node_with_spill	159
+long	tidb-server::run_cluster_session_node_with_spill	152
 long	tidb-server::run_connection_commands	249
 long	tidb-server::run_unistore_cluster_session	154
 long	tidb-server::serve_connection_inner	563

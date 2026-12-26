@@ -1,12 +1,24 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ingestor/ingestctrl/local.go` and `engine_mgr.go`.
-use crate::region_job::ImportClient;
+use crate::job_worker::RegionJobBaseWorker;
+use crate::rate_limiter::IngestLimiter;
+use crate::region_job::{
+    Dispatcher, ImportClient, JobTracker, RegionInfo, RegionJob, RegionJobRetryer, StoreBalancer, recovered_error,
+    send_region_jobs, short_error,
+};
 use tidb_proto::import_sstpb as sst;
 use crate::{Error, Result, engine::Engine};
 use std::path::PathBuf;
 use std::sync::Arc;
+use tidb_br::logutil;
+use tidb_driver_error::panic_recovery::ErrorGroupWithRecover;
+use tidb_goruntime::chan::{Receiver, Sender, bounded};
 use tidb_goruntime::sync::Mutex;
 use tidb_gocontext::Context;
+use tidb_ingestor_engineapi::Range;
+use tidb_log::{Field, Value};
+use tidb_resourcemanager_pool_workerpool::WorkerPool;
+use tidb_resourcemanager_poolmanager::Channel;
 
 /// Go `BackendConfig`, local-sort settings used by DDL.
 #[derive(Clone)]
@@ -91,13 +103,15 @@ impl crate::engine_mgr::StoreHelper for Arc<dyn ImportClient> {
 }
 
 /// Go `Ingestor`: writes engines and ingests them into TiKV; it manages no
-/// local engine.
+/// local engine. Its job workers share it, as they share Go's pointer.
 pub struct Ingestor {
     /// Go backend configuration.
     pub cfg: BackendConfig,
-    importer: Arc<dyn ImportClient>,
-    write_limiter: crate::localhelper::StoreWriteLimiter,
-    collector: Mutex<Option<crate::region_job::Collector>>,
+    pub(crate) importer: Arc<dyn ImportClient>,
+    pub(crate) write_limiter: crate::localhelper::StoreWriteLimiter,
+    /// Go `ingestLimiter`, made anew for every imported engine.
+    pub(crate) ingest_limiter: Mutex<Arc<IngestLimiter>>,
+    pub(crate) collector: Mutex<Option<crate::region_job::Collector>>,
     /// Go `metrics`: the common metrics of the context it was created under.
     metrics: Option<Arc<tidb_lightning_metric::Common>>,
     /// Go `ShouldCheckTiKV`, which imports and ADD INDEX set, once
@@ -107,13 +121,13 @@ pub struct Ingestor {
 
 /// Go `Backend`: an ingestor with the local engines it manages.
 pub struct Backend {
-    ingestor: Ingestor,
+    ingestor: Arc<Ingestor>,
     engine_mgr: crate::engine_mgr::EngineManager,
 }
 
 impl std::ops::Deref for Backend {
-    type Target = Ingestor;
-    fn deref(&self) -> &Ingestor {
+    type Target = Arc<Ingestor>;
+    fn deref(&self) -> &Arc<Ingestor> {
         &self.ingestor
     }
 }
@@ -131,7 +145,7 @@ impl Backend {
         Self::over(Ingestor::new_for_test(ctx, cfg, store_helper))
     }
 
-    fn over(ingestor: Ingestor) -> Result<Self> {
+    fn over(ingestor: Arc<Ingestor>) -> Result<Self> {
         let engine_mgr = crate::engine_mgr::EngineManager::new(
             ingestor.cfg.clone(),
             Arc::new(Arc::clone(&ingestor.importer)),
@@ -255,7 +269,7 @@ impl Ingestor {
     ///
     /// # Errors
     /// A store does not support multi-ingest, or could not be asked.
-    pub fn new(ctx: &Context, cfg: BackendConfig, importer: Arc<dyn ImportClient>) -> Result<Self> {
+    pub fn new(ctx: &Context, cfg: BackendConfig, importer: Arc<dyn ImportClient>) -> Result<Arc<Self>> {
         importer.check_multi_ingest_support(ctx)?;
         let check_tikv_space = !tikv_side_check_free_space(importer.as_ref());
         Ok(Self::over(ctx, cfg, importer, check_tikv_space))
@@ -264,19 +278,20 @@ impl Ingestor {
     /// Go `NewIngestorForTest`: an ingestor over `store_helper`, without PD or
     /// the multi-ingest probe.
     #[must_use]
-    pub fn new_for_test(ctx: &Context, cfg: BackendConfig, store_helper: Arc<dyn ImportClient>) -> Self {
+    pub fn new_for_test(ctx: &Context, cfg: BackendConfig, store_helper: Arc<dyn ImportClient>) -> Arc<Self> {
         Self::over(ctx, cfg, store_helper, false)
     }
 
-    fn over(ctx: &Context, cfg: BackendConfig, importer: Arc<dyn ImportClient>, check_tikv_space: bool) -> Self {
-        Self {
+    pub(crate) fn over(ctx: &Context, cfg: BackendConfig, importer: Arc<dyn ImportClient>, check_tikv_space: bool) -> Arc<Self> {
+        Arc::new(Self {
             cfg,
             importer,
             write_limiter: crate::localhelper::StoreWriteLimiter::new(0),
+            ingest_limiter: Mutex::new(Arc::new(IngestLimiter::new(Context::background(), 0, 0.0))),
             collector: Mutex::new(None),
             metrics: tidb_lightning_metric::get_common_metric(ctx),
             check_tikv_space,
-        }
+        })
     }
 
     /// Go `Backend.GetTiKVCodec`: the store's key codec, which the local
@@ -298,7 +313,7 @@ impl Ingestor {
     /// # Errors
     /// The engine's data failed to split, write or ingest.
     pub fn ingest_external_engine(
-        &self,
+        self: &Arc<Self>,
         ctx: &Context,
         e: &mut tidb_ingestor_globalsort::Engine,
         region_split_size: u64,
@@ -332,7 +347,7 @@ impl Ingestor {
 
     /// Go `Ingestor.ingestEngine`.
     fn ingest_engine(
-        &self,
+        self: &Arc<Self>,
         ctx: &Context,
         e: &mut dyn tidb_ingestor_engineapi::Engine,
         region_split_size: u64,
@@ -404,6 +419,10 @@ impl Ingestor {
             )
         });
 
+        let max_req_in_flight = crate::rate_limiter_param::get_max_ingest_concurrency();
+        let max_req_per_sec = crate::rate_limiter_param::get_max_ingest_per_sec();
+        *self.ingest_limiter.lock().unwrap() =
+            Arc::new(IngestLimiter::new(ctx.clone(), max_req_in_flight as usize, max_req_per_sec));
         tidb_log::info(
             "start import engine",
             &[
@@ -411,11 +430,8 @@ impl Ingestor {
                 tidb_log::Field::new("region ranges", tidb_log::Value::I64(split_keys.len() as i64 - 1)),
                 tidb_log::Field::new("count", tidb_log::Value::I64(lf_length)),
                 tidb_log::Field::new("size", tidb_log::Value::I64(lf_total_size)),
-                tidb_log::Field::new(
-                    "maxReqInFlight",
-                    tidb_log::Value::I64(crate::rate_limiter_param::get_max_ingest_concurrency()),
-                ),
-                tidb_log::Field::new("maxReqPerSec", tidb_log::Value::F64(crate::rate_limiter_param::get_max_ingest_per_sec())),
+                tidb_log::Field::new("maxReqInFlight", tidb_log::Value::I64(max_req_in_flight)),
+                tidb_log::Field::new("maxReqPerSec", tidb_log::Value::F64(max_req_per_sec)),
             ],
         );
         tidb_failpoint::inject_call(
@@ -423,9 +439,6 @@ impl Ingestor {
             &mut (),
         );
         let result = self.do_import(ctx, e, &split_keys, region_split_size, region_split_keys);
-        if let Some(error) = result.as_ref().err().filter(|error| !tidb_lightning_log::is_context_canceled_error(Some(*error))) {
-            tidb_log::error("do import meets error", &[tidb_logutil::zap_error(error)]);
-        }
         stop_switch.cancel();
         if let Some(switching) = switching {
             let _ = switching.join();
@@ -446,18 +459,31 @@ impl Ingestor {
         Ok(())
     }
 
-    /// Go `Backend.doImport` and `prepareAndSendJob`: the regions split and
-    /// scattered at `split_keys` when the engine needs more than one, then
-    /// the region jobs of every loaded range.
-    fn do_import(
+    /// Go `Ingestor.prepareAndSendJob`: splits and scatters the regions at
+    /// `split_keys` when the engine needs more than one, then sends the region
+    /// jobs of all the engine's data to `jobs`.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_and_send_job(
         &self,
         ctx: &Context,
         engine: &mut dyn tidb_ingestor_engineapi::Engine,
         split_keys: &[Vec<u8>],
         region_split_size: u64,
         region_split_keys: usize,
+        jobs: Sender<RegionJob>,
+        job_wg: &JobTracker,
     ) -> Result<()> {
         let (lf_total_size, lf_length) = engine.kv_statistics();
+        let split_ranges_batch = crate::rate_limiter_param::get_max_batch_split_ranges() as usize;
+        let max_ranges_per_sec = crate::rate_limiter_param::get_max_split_range_per_sec();
+        tidb_log::info(
+            "import engine ranges",
+            &[
+                Field::new("len(regionSplitKeys)", Value::I64(split_keys.len() as i64)),
+                Field::new("splitRangesBatch", Value::I64(split_ranges_batch as i64)),
+                Field::new("splitRangePerSec", Value::F64(max_ranges_per_sec)),
+            ],
+        );
         // if all the kv can fit in one region, skip split regions. TiDB will split one region for
         // the table when table is created.
         let need_split = split_keys.len() > 2
@@ -466,49 +492,357 @@ impl Ingestor {
             || tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/forceSplitRegion")
                 .is_some();
         if need_split {
-            let mut last_error = None;
-            for attempt in 0..MAX_RETRY_TIMES {
-                if tidb_failpoint::eval(
-                    "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/skipSplitAndScatter",
-                )
-                .is_some()
-                {
-                    last_error = None;
-                    break;
-                }
-                match self.split_and_scatter_region_in_batches(
-                    ctx,
-                    split_keys,
-                    crate::rate_limiter_param::get_max_batch_split_ranges() as usize,
-                    crate::rate_limiter_param::get_max_split_range_per_sec(),
-                ) {
-                    Ok(()) => {
-                        last_error = None;
-                        break;
-                    }
-                    Err(error) => last_error = Some(error),
-                }
-                if ctx.sleep(std::time::Duration::from_secs((10u64 << attempt.min(4)).min(120))) {
-                    return Err(Error::Other(ctx.err().unwrap().to_string()));
-                }
+            let task = tidb_lightning_log::wrap_logutil(tidb_logutil::bg_logger())
+                .with(&[Field::string("uuid", engine.id())])
+                .begin(tidb_log::Level::Info, "split and scatter ranges");
+            let split = self.split_and_scatter_with_retry(ctx, &engine.id(), split_keys, split_ranges_batch, max_ranges_per_sec)?;
+            task.end(tidb_log::Level::Error, split.as_ref().err().map(|error| error as _), &[]);
+            split?;
+        }
+        self.generate_and_send_job(ctx, engine, region_split_size, region_split_keys as u64, jobs, job_wg)
+    }
+
+    /// The retry loop of Go `prepareAndSendJob`: the outcome of the split, or
+    /// an error when `ctx` ended between two attempts.
+    fn split_and_scatter_with_retry(
+        &self,
+        ctx: &Context,
+        engine_id: &str,
+        split_keys: &[Vec<u8>],
+        batch_count: usize,
+        max_per_sec: f64,
+    ) -> Result<Result<()>> {
+        let mut back_off_time = std::time::Duration::from_secs(10);
+        let max_backoff_time = std::time::Duration::from_secs(120);
+        let mut result = Ok(());
+        for retry in 0..MAX_RETRY_TIMES {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/skipSplitAndScatter").is_some() {
+                break;
             }
-            if let Some(error) = last_error {
-                return Err(error);
+            result = self.split_and_scatter_region_in_batches(ctx, split_keys, batch_count, max_per_sec);
+            let Some(error) = result.as_ref().err() else { break };
+            if tidb_lightning_log::is_context_canceled_error(Some(error)) {
+                break;
+            }
+            tidb_log::warn(
+                "split and scatter failed in retry",
+                &[Field::string("engine ID", engine_id), short_error(error), Field::new("retry", Value::I64(retry as i64))],
+            );
+            if ctx.sleep(back_off_time) {
+                return Err(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled).into());
+            }
+            back_off_time = (back_off_time * 2).min(max_backoff_time);
+        }
+        Ok(result)
+    }
+
+    /// Go `Ingestor.generateAndSendJob`: scans the regions of every batch of
+    /// data the engine loads and sends their jobs to `jobs`.
+    fn generate_and_send_job(
+        &self,
+        ctx: &Context,
+        engine: &mut dyn tidb_ingestor_engineapi::Engine,
+        region_split_size: u64,
+        region_split_keys: u64,
+        jobs: Sender<RegionJob>,
+        job_wg: &JobTracker,
+    ) -> Result<()> {
+        let (error_group, eg_ctx) = ErrorGroupWithRecover::with_ctx(ctx, recovered_error);
+        let (group, eg_ctx) = (&error_group, &eg_ctx);
+        let (data_and_range_sender, data_and_ranges) = bounded(0);
+        // currently external engine will generate a large IngestData, se we lower the
+        // concurrency to pass backpressure to the LoadIngestData goroutine to avoid OOM
+        let conn = if is_external(engine) { 1 } else { self.cfg.worker_concurrency.get() };
+        tidb_goruntime::thread::scope(|scope| {
+            for _ in 0..conn {
+                let (data_and_ranges, jobs) = (data_and_ranges.clone(), jobs.clone());
+                scope.spawn(move || {
+                    group.run(|| self.generate_jobs(eg_ctx, &data_and_ranges, region_split_size, region_split_keys, &jobs, job_wg));
+                });
+            }
+            scope.spawn(move || {
+                // Closed after the group knows a failure, so the generators
+                // see it before the end of the data.
+                let sender = data_and_range_sender;
+                group.run(|| {
+                    engine
+                        .load_ingest_data(eg_ctx, &mut |batch| {
+                            tidb_goruntime::select! {
+                                recv(eg_ctx.done()) -> _ => {
+                                    Err(Box::new(eg_ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled)) as _)
+                                },
+                                send(sender, batch) -> _ => Ok(()),
+                            }
+                        })
+                        .map_err(crate::region_job::engine_error)
+                });
+            });
+        });
+        error_group.wait()
+    }
+
+    /// One job generator of Go `generateAndSendJob`.
+    fn generate_jobs(
+        &self,
+        ctx: &Context,
+        data_and_ranges: &Receiver<tidb_ingestor_engineapi::DataAndRanges>,
+        region_split_size: u64,
+        region_split_keys: u64,
+        jobs: &Sender<RegionJob>,
+        job_wg: &JobTracker,
+    ) -> Result<()> {
+        loop {
+            let batch = tidb_goruntime::select! {
+                recv(ctx.done()) -> _ => return Ok(()),
+                recv(data_and_ranges) -> batch => batch,
+            };
+            let Ok(batch) = batch else { return Ok(()) };
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/beforeGenerateJob", |_| {});
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/sendDummyJob").is_some() {
+                // this is used to trigger worker failure, used together
+                // with WriteToTiKVNotEnoughDiskSpace
+                let dummy = RegionJob::new(RegionInfo::default(), None, Range::default(), 0, 0, None);
+                send_region_jobs(ctx, job_wg, vec![dummy], jobs);
+                tidb_goruntime::proc::sleep(std::time::Duration::from_secs(5));
+            }
+            match self.generate_job_for_range(ctx, &batch.data, &batch.sorted_ranges, region_split_size, region_split_keys) {
+                Ok(new_jobs) => {
+                    if !send_region_jobs(ctx, job_wg, new_jobs, jobs) {
+                        // if the context is canceled, it means worker has error.
+                        return Ok(());
+                    }
+                }
+                Err(error) if tidb_lightning_log::is_context_canceled_error(Some(&error)) => return Ok(()),
+                Err(error) => return Err(error),
             }
         }
-        let collector = self.collector.lock().unwrap().clone();
-        crate::region_job::do_import(
-            ctx,
-            engine,
-            self.importer.as_ref(),
-            &self.cfg,
+    }
+
+    /// Go `Ingestor.generateJobForRange`: scans the regions the data of
+    /// `sorted_job_ranges` is in, and makes a job of every part of a range in
+    /// one region.
+    pub(crate) fn generate_job_for_range(
+        &self,
+        ctx: &Context,
+        data: &Arc<dyn tidb_ingestor_engineapi::IngestData>,
+        sorted_job_ranges: &[Range],
+        region_split_size: u64,
+        region_split_keys: u64,
+    ) -> Result<Vec<RegionJob>> {
+        let start_of_all_ranges = &sorted_job_ranges[0].start;
+        let end_of_all_ranges = &sorted_job_ranges[sorted_job_ranges.len() - 1].end;
+        let pairs =
+            data.get_first_and_last_key(start_of_all_ranges, end_of_all_ranges).map_err(crate::region_job::engine_error)?;
+        let Some((start_key, pair_end)) = pairs else {
+            let external = (&**data as &dyn std::any::Any).is::<tidb_ingestor_globalsort::MemoryIngestData>();
+            let log = if external { tidb_log::warn } else { tidb_log::info };
+            log(
+                "There is no pairs in range",
+                &[
+                    logutil::key("startOfAllRanges", start_of_all_ranges),
+                    logutil::key("endOfAllRanges", end_of_all_ranges),
+                ],
+            );
+            return Ok(Vec::new());
+        };
+        let end_key = next_key(&pair_end);
+        let scan: &dyn tidb_br::restore::split::ScanRegions = &*self.importer;
+        let regions = tidb_br::restore::split::paginate_scan_region(ctx, scan, &start_key, &end_key, SCAN_REGION_LIMIT)
+            .map_err(|error| {
+                let error = Error::Source(error);
+                tidb_log::error(
+                    "scan region failed",
+                    &[short_error(&error), logutil::key("startKey", &start_key), logutil::key("endKey", &end_key)],
+                );
+                error
+            })?;
+        let jobs = crate::region_job::new_region_jobs(
+            &regions,
+            Some(data),
+            sorted_job_ranges,
             region_split_size,
             region_split_keys,
-            &self.write_limiter,
-            collector.as_ref(),
-            self.check_tikv_space,
             self.metrics.as_ref(),
-        )
+        );
+        let hex_field = |name, key: &[u8]| Field::string(name, hex::encode(key));
+        tidb_log::info(
+            "generate region jobs",
+            &[
+                Field::new("len(jobs)", Value::I64(jobs.len() as i64)),
+                hex_field("startOfAllRanges", start_of_all_ranges),
+                hex_field("endOfAllRanges", end_of_all_ranges),
+                hex_field("startKeyOfFirstRegion", &regions[0].region.start_key),
+                hex_field("endKeyOfLastRegion", &regions[regions.len() - 1].region.end_key),
+            ],
+        );
+        Ok(jobs)
+    }
+
+    /// Go `Ingestor.newRegionJobWorker` for a block-storage engine.
+    fn new_region_job_worker(
+        self: &Arc<Self>,
+        ctx: &Context,
+        after_run_job_fn: Option<Arc<dyn Fn(&[tidb_proto::metapb::Peer]) + Send + Sync>>,
+    ) -> RegionJobBaseWorker {
+        let ingestor = || Arc::clone(self);
+        let (writer, ingester, checker, generator) = (ingestor(), ingestor(), ingestor(), ingestor());
+        RegionJobBaseWorker {
+            ctx: ctx.clone(),
+            write_fn: Arc::new(move |ctx, job| writer.do_write(ctx, job)),
+            ingest_fn: Arc::new(move |ctx, job| ingester.ingest(ctx, job)),
+            pre_run_job_fn: Arc::new(move |ctx, job| {
+                crate::job_worker::pre_run_job(&*checker.importer, checker.check_tikv_space, ctx, job)
+            }),
+            after_run_job_fn,
+            regenerate_jobs_fn: Arc::new(move |ctx, job| {
+                generator.generate_job_for_range(
+                    ctx,
+                    job.ingest_data.as_ref().expect("a region job has its ingest data"),
+                    std::slice::from_ref(&job.key_range),
+                    job.region_split_size,
+                    job.region_split_keys,
+                )
+            }),
+        }
+    }
+
+    /// Go `getRegionJobWorkerPool`: the pool whose workers take jobs from
+    /// `source` and give them to `results`.
+    fn region_job_worker_pool(
+        self: &Arc<Self>,
+        worker_ctx: &Context,
+        balancer: Option<&Arc<StoreBalancer>>,
+        source: Channel<RegionJob>,
+        results: Channel<RegionJob>,
+    ) -> Arc<WorkerPool<RegionJob, RegionJob, Error>> {
+        let after_execute_job = balancer.map(|balancer| {
+            let balancer = Arc::clone(balancer);
+            Arc::new(move |peers: &[tidb_proto::metapb::Peer]| balancer.release_store_load(peers)) as Arc<_>
+        });
+        tidb_metrics::globalsort::GLOBAL_SORT_INGEST_WORKER_CNT.with_label_values(&["execute job"]).set(0.0);
+        let worker = self.new_region_job_worker(worker_ctx, after_execute_job);
+        let pool = WorkerPool::new(
+            "regionJobWorkerPool".to_owned(),
+            tidb_resourcemanager_util::Component::DistTask,
+            self.cfg.worker_concurrency.get() as isize,
+            move || Some(Box::new(worker.clone()) as _),
+            Vec::new(),
+        );
+        pool.set_result_sender(results);
+        pool.set_task_receiver(source);
+        pool
+    }
+
+    /// Go `Ingestor.doImport`: writes and ingests all the engine's data.
+    ///
+    /// ```text
+    ///  ┌─────────────────┐                   ┌─────────────┐   ┌────────────┐
+    ///  │prepareAndSendJob├───jobToWorkerCh──→│storeBalancer├──→│ workerpool │
+    ///  └─────────────────┘         ↑         └─────────────┘   └─────┬──────┘
+    ///                              │            (optional)           ↓
+    ///                              │                          jobFromWorkerCh
+    ///                              │                                 │
+    ///                              │                                 ↓
+    ///                     ┌────────┴─────────┐                ┌──────┴────────┐
+    ///                     │ regionJobRetryer │←───────────────┤  dispatcher   │──→done
+    ///                     └──────────────────┘                └───────────────┘
+    /// ```
+    ///
+    /// Every job holds a reference of `job_wg` until it is done, so that waits
+    /// for all of them. In the happy path `prepare_and_send_job` ends first;
+    /// when all jobs are done the worker pool is closed, and one by one each
+    /// component sees its input closed and ends. An error of any component
+    /// ends the group's context, which ends the others.
+    pub(crate) fn do_import(
+        self: &Arc<Self>,
+        ctx: &Context,
+        engine: &mut dyn tidb_ingestor_engineapi::Engine,
+        split_keys: &[Vec<u8>],
+        region_split_size: u64,
+        region_split_keys: usize,
+    ) -> Result<()> {
+        let (group, worker_ctx) = ErrorGroupWithRecover::with_ctx(ctx, recovered_error);
+        // Unbuffered, so jobs will not be owned by the channels.
+        let (job_to_worker, worker_jobs) = bounded(0);
+        let job_from_worker = Channel::bounded(0);
+        let job_wg = JobTracker::default();
+        // storeBalancer does not have backpressure, it should not be used with external
+        // engine to avoid OOM.
+        let balancer = (engine as &dyn std::any::Any).is::<LocalEngine>().then(|| Arc::new(StoreBalancer::default()));
+        let source = if balancer.is_some() {
+            Channel::bounded(0)
+        } else {
+            Channel::from_parts(job_to_worker.clone(), worker_jobs.clone())
+        };
+        let retryer = RegionJobRetryer::new(&worker_ctx, job_to_worker.clone());
+        let dispatcher = Dispatcher::new(&worker_ctx, job_from_worker.receiver(), &retryer);
+        // Workers must use the pool's context so an error cancels their
+        // in-flight work before the release waits for them to exit.
+        let wctx = tidb_resourcemanager_pool_workerpool::Context::with_parent_receiver(worker_ctx.done());
+        let (job_ctx, cancel_jobs) = Context::with_cancel(&worker_ctx);
+        let pool = self.region_job_worker_pool(&job_ctx, balancer.as_ref(), source.clone(), job_from_worker);
+        if let Some(external) = (engine as &dyn std::any::Any).downcast_ref::<tidb_ingestor_globalsort::Engine>() {
+            external.resource().set_worker_pool(Arc::clone(&pool) as _);
+        }
+        pool.start(Arc::clone(&wctx));
+
+        tidb_goruntime::thread::scope(|scope| {
+            if let Some(balancer) = &balancer {
+                let output = source.sender().expect("the balancer's output is open");
+                let (group, worker_ctx) = (&group, &worker_ctx);
+                scope.spawn(move || group.run(|| balancer.run(worker_ctx, worker_jobs, output)));
+            }
+            scope.spawn(|| {
+                group.run(|| {
+                    retryer.run();
+                    // the worker pool and the job generation report only business
+                    // errors, and the dispatcher doesn't always notify the parent's.
+                    ctx.err().map_or(Ok(()), |error| Err(error.into()))
+                });
+            });
+            scope.spawn(|| group.run(|| dispatcher.run()));
+            scope.spawn(|| {
+                group.run(|| {
+                    tidb_goruntime::select! {
+                        recv(wctx.cancelled()) -> _ => {},
+                        recv(worker_ctx.done()) -> _ => {},
+                    }
+                    cancel_jobs.cancel();
+                    tidb_failpoint::inject_call(
+                        "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/beforeReleaseRegionJobWorkerPool",
+                        &mut (),
+                    );
+                    pool.release();
+                    let operator_err = wctx.operator_error();
+                    if operator_err.is_none() && worker_ctx.err().is_none() {
+                        dispatcher.mark_all_jobs_succeeded();
+                    }
+                    operator_err.map_or(Ok(()), Err)
+                });
+            });
+            group.run(|| {
+                self.prepare_and_send_job(
+                    &worker_ctx,
+                    engine,
+                    split_keys,
+                    region_split_size,
+                    region_split_keys,
+                    job_to_worker,
+                    &job_wg,
+                )?;
+                job_wg.wait(&worker_ctx);
+                if let Some(balancer) = balancer.as_ref().filter(|_| worker_ctx.err().is_none() && wctx.operator_error().is_none()) {
+                    tidb_intest::assert_with_message(balancer.no_load(), "every store's load is released");
+                }
+                wctx.cancel();
+                wctx.operator_error().map_or(Ok(()), Err)
+            });
+        });
+        let result = group.wait();
+        if let Some(error) = result.as_ref().err().filter(|error| !tidb_lightning_log::is_context_canceled_error(Some(*error))) {
+            tidb_log::error("do import meets error", &[tidb_logutil::zap_error(error)]);
+        }
+        result
     }
 
     /// Go `Backend.forceTableSplitRange`: asks every TiKV to force-partition
@@ -873,10 +1207,19 @@ fn is_version_since_8(version: &str) -> bool {
 
 /// Go `checkDiskAvail`; unknown heartbeat sizes are best-effort skips.
 pub fn check_disk_avail(store: &tikv_client::pd_http::StoreInfo) -> Result<()> {
-    let Some(capacity) = tidb_config_configtypes::ram_in_bytes(&store.status.capacity).ok().filter(|n| *n > 0) else {
+    let parse = |name: &'static str, text: &str| {
+        tidb_config_configtypes::ram_in_bytes(text)
+            .inspect_err(|error| {
+                tidb_log::warn(&format!("failed to parse {name}"), &[Field::string(name, text), tidb_logutil::zap_error(error)]);
+            })
+            .ok()
+    };
+    // PD will return a zero value StoreInfo if heartbeat is not received after
+    // startup, skip temporarily.
+    let Some(capacity) = parse("capacity", &store.status.capacity).filter(|n| *n > 0) else {
         return Ok(());
     };
-    let Some(available) = tidb_config_configtypes::ram_in_bytes(&store.status.available).ok() else {
+    let Some(available) = parse("available", &store.status.available) else {
         return Ok(());
     };
     if available.saturating_mul(100) / capacity < 10 {
@@ -1135,6 +1478,14 @@ mod multi_ingest_tests {
     }
 }
 
+/// Whether the engine is Go's external `*globalsort.Engine`.
+fn is_external(engine: &dyn tidb_ingestor_engineapi::Engine) -> bool {
+    (engine as &dyn std::any::Any).is::<tidb_ingestor_globalsort::Engine>()
+}
+
+/// Go `scanRegionLimit`.
+const SCAN_REGION_LIMIT: usize = 128;
+
 /// Go `maxRetryTimes`.
 pub(crate) const MAX_RETRY_TIMES: u64 = 20;
 
@@ -1201,6 +1552,7 @@ fn call_on_stores(stores: &[(u64, String)], message: &str, call: impl Fn(u64) ->
 #[cfg(test)]
 mod external_tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tidb_goruntime::sync::Mutex as StdMutex;
     use tidb_ingestor_engineapi::OnDuplicateKey;
     use tidb_proto::{import_sstpb as sst, metapb};
@@ -1215,6 +1567,36 @@ mod external_tests {
         writes: StdMutex<Vec<Write>>,
         stores: Vec<metapb::Store>,
         asked: StdMutex<Vec<String>>,
+        /// The bounds of each region scan.
+        scans: StdMutex<Vec<(Vec<u8>, Vec<u8>)>>,
+        /// How long a write takes at least.
+        write_time: std::time::Duration,
+        /// Writes wait while it is set.
+        hold: AtomicBool,
+        /// The writes running now, and the most there were at once.
+        running: AtomicUsize,
+        most_running: AtomicUsize,
+        /// The region and range of each duplicate detection.
+        detects: StdMutex<Vec<(u64, Vec<u8>, Vec<u8>)>>,
+        /// What the next detections of a region receive.
+        detect_answers: StdMutex<Vec<(u64, sst::DuplicateDetectResponse)>>,
+    }
+
+    /// A running write.
+    struct Running<'a>(&'a TwoRegions);
+
+    impl<'a> Running<'a> {
+        fn start(regions: &'a TwoRegions) -> Self {
+            let now = regions.running.fetch_add(1, Ordering::SeqCst) + 1;
+            regions.most_running.fetch_max(now, Ordering::SeqCst);
+            Self(regions)
+        }
+    }
+
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            self.0.running.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     /// Go `TestGetRegionSplitSizeKeys`, with a next-gen TiFlash compute node
@@ -1235,6 +1617,23 @@ mod external_tests {
         assert_eq!(*cli.asked.lock().unwrap(), ["172.16.102.1:20180", "172.16.102.2:20180", "172.16.102.3:20180"]);
     }
 
+    impl tidb_br::restore::split::ScanRegions for TwoRegions {
+        fn scan_regions(&self, _: &Context, key: &[u8], end_key: &[u8], _: usize) -> tidb_br::errors::Result<Vec<RegionInfo>> {
+            self.scans.lock().unwrap().push((key.to_vec(), end_key.to_vec()));
+            let peer = metapb::Peer { id: 1, store_id: 1, ..Default::default() };
+            let split = b"key-00060";
+            Ok([(1, vec![], split.to_vec()), (2, split.to_vec(), vec![])]
+                .into_iter()
+                .filter(|(_, start, end)| (end.is_empty() || key < end.as_slice()) && (end_key.is_empty() || start.as_slice() < end_key))
+                .map(|(id, start_key, end_key)| RegionInfo {
+                    leader: Some(peer),
+                    region: metapb::Region { id, start_key, end_key, peers: vec![peer], ..Default::default() },
+                    ..Default::default()
+                })
+                .collect())
+        }
+    }
+
     impl ImportClient for TwoRegions {
         fn all_stores(&self, _: &Context) -> Result<Vec<metapb::Store>> {
             Ok(self.stores.clone())
@@ -1247,17 +1646,12 @@ mod external_tests {
                 Err(Error::Other("invalid connection".into()))
             }
         }
-        fn get_region(&self, key: &[u8]) -> Result<crate::region_job::RegionInfo> {
-            let peer = metapb::Peer { id: 1, store_id: 1, ..Default::default() };
-            let (id, start, end) =
-                if key < b"key-00060".as_slice() { (1, vec![], b"key-00060".to_vec()) } else { (2, b"key-00060".to_vec(), vec![]) };
-            Ok(crate::region_job::RegionInfo {
-                leader: Some(peer),
-                region: metapb::Region { id, start_key: start, end_key: end, peers: vec![peer], ..Default::default() },
-            })
-        }
-        fn invalidate_region(&self, _: &crate::region_job::RegionInfo) {}
         fn write(&self, _: u64, requests: Vec<sst::WriteRequest>) -> Result<sst::WriteResponse> {
+            let _running = Running::start(self);
+            tidb_goruntime::proc::sleep(self.write_time);
+            while self.hold.load(Ordering::SeqCst) {
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
+            }
             let mut metas = Vec::new();
             let mut pairs = Vec::new();
             for r in requests {
@@ -1284,10 +1678,16 @@ mod external_tests {
         fn duplicate_detect(
             &self,
             _: u64,
-            _: sst::DuplicateDetectRequest,
-            _: &mut (dyn FnMut(sst::DuplicateDetectResponse) -> Result<()> + Send),
+            request: sst::DuplicateDetectRequest,
+            consume: &mut (dyn FnMut(sst::DuplicateDetectResponse) -> Result<()> + Send),
         ) -> Result<()> {
-            Ok(())
+            let region = request.context.unwrap().region_id;
+            self.detects.lock().unwrap().push((region, request.start_key, request.end_key));
+            let answer = {
+                let mut answers = self.detect_answers.lock().unwrap();
+                answers.iter().position(|(id, _)| *id == region).map(|i| answers.remove(i).1)
+            };
+            answer.map_or(Ok(()), consume)
         }
         fn api_version(&self) -> i32 {
             0
@@ -1306,18 +1706,40 @@ mod external_tests {
         }
     }
 
-    /// Go `IngestExternalEngine`: sorted files from 3 overlapping writers, split into
-    /// range jobs, are written region by region with duplicates removed, and
-    /// the imported count is verified against the loaded one.
-    #[test]
-    fn ingest_external_engine_writes_region_by_region() {
+    fn key(n: usize) -> Vec<u8> {
+        format!("key-{n:05}").into_bytes()
+    }
+
+    fn config(dir: &std::path::Path, worker_concurrency: usize) -> BackendConfig {
+        BackendConfig {
+            local_store_dir: dir.join("sort"),
+            resource_group_name: String::new(),
+            task_type: String::new(),
+            worker_concurrency: worker_concurrency.into(),
+            mem_table_size: 1024,
+            local_writer_mem_cache_size: 1024,
+            dupe_detect_enabled: false,
+            kv_write_batch_size: 16 * 1024,
+            should_check_write_stall: false,
+            checkpoint_enabled: false,
+            pause_pd_scheduler_scope: String::new(),
+            raft_kv2_switch_mode_duration: std::time::Duration::ZERO,
+        }
+    }
+
+    /// An external engine of `writers`' pairs, one sorted file each, with the
+    /// job keys `job_keys`, or those a splitter chooses.
+    fn external_engine(
+        dir: &std::path::Path,
+        writers: &[Vec<(Vec<u8>, String)>],
+        job_keys: Option<Vec<Vec<u8>>>,
+        concurrency: usize,
+    ) -> tidb_ingestor_globalsort::Engine {
         let ctx = Context::background();
-        let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn tidb_objstore::storeapi::Storage> =
-            Arc::new(tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap());
+            Arc::new(tidb_objstore::LocalStorage::new(dir.to_str().unwrap()).unwrap());
         let meta = Arc::new(StdMutex::new(tidb_ingestor_globalsort::SortedKVMeta::default()));
-        let mut want = std::collections::BTreeMap::<String, Vec<String>>::new();
-        for w in 0..3 {
+        for (w, pairs) in writers.iter().enumerate() {
             let sink = Arc::clone(&meta);
             let mut writer = tidb_ingestor_simplesst::WriterBuilder::new()
                 .set_prop_size_distance(64)
@@ -1328,10 +1750,8 @@ mod external_tests {
                     sink.lock().unwrap().merge_summary(s)
                 }))
                 .build(Arc::clone(&store), "1/2", &format!("w{w}"));
-            for i in 0..90 {
-                let (k, v) = (format!("key-{:05}", (i * 11 + w * 5) % 120), format!("v-{w}-{i}"));
-                writer.write_row(&ctx, k.as_bytes(), v.as_bytes()).unwrap();
-                want.entry(k).or_default().push(v);
+            for (k, v) in pairs {
+                writer.write_row(&ctx, k, v.as_bytes()).unwrap();
             }
             writer.close(&ctx).unwrap();
         }
@@ -1351,36 +1771,19 @@ mod external_tests {
         let group = splitter.split_one_ranges_group().unwrap();
         splitter.close().unwrap();
         assert!(group.end_key_of_group.is_empty());
-        let mut job_keys = vec![meta.start_key.clone()];
-        job_keys.extend(group.interior_range_job_keys);
-        job_keys.push(meta.end_key.clone());
-        let client = Arc::new(TwoRegions::default());
-        let ingestor = Ingestor::new(
-            &Context::background(),
-            BackendConfig {
-                local_store_dir: dir.path().join("sort"),
-                resource_group_name: String::new(),
-                task_type: String::new(),
-                worker_concurrency: 3.into(),
-                mem_table_size: 1024,
-                local_writer_mem_cache_size: 1024,
-                dupe_detect_enabled: false,
-                kv_write_batch_size: 16 * 1024,
-                should_check_write_stall: false,
-                checkpoint_enabled: false,
-                pause_pd_scheduler_scope: String::new(),
-                raft_kv2_switch_mode_duration: std::time::Duration::ZERO,
-            },
-            client.clone(),
-        )
-        .unwrap();
-        let mut engine = tidb_ingestor_globalsort::Engine::new(
+        let job_keys = job_keys.unwrap_or_else(|| {
+            let mut job_keys = vec![meta.start_key.clone()];
+            job_keys.extend(group.interior_range_job_keys);
+            job_keys.push(meta.end_key.clone());
+            job_keys
+        });
+        tidb_ingestor_globalsort::Engine::new(
             tidb_ingestor_globalsort::EngineConfig {
-                ext_store: Arc::clone(&store),
+                ext_store: store,
                 data_files: group.data_files,
                 stat_files: group.stat_files,
-                start_key: meta.start_key.clone(),
-                end_key: meta.end_key.clone(),
+                start_key: meta.start_key,
+                end_key: meta.end_key,
                 job_keys: job_keys.clone(),
                 split_keys: job_keys,
                 total_file_size: 100,
@@ -1390,9 +1793,33 @@ mod external_tests {
                 on_dup: OnDuplicateKey::Remove,
                 file_prefix: "1/3".into(),
             },
-            3,
+            concurrency,
             42,
-        );
+        )
+    }
+
+    /// One writer of the keys `0..count`.
+    fn sorted_rows(count: usize) -> [Vec<(Vec<u8>, String)>; 1] {
+        [(0..count).map(|n| (key(n), format!("value{n:06}"))).collect()]
+    }
+
+    /// Go `IngestExternalEngine`: sorted files from 3 overlapping writers, split into
+    /// range jobs, are written region by region with duplicates removed, and
+    /// the imported count is verified against the loaded one.
+    #[test]
+    fn ingest_external_engine_writes_region_by_region() {
+        let ctx = Context::background();
+        let dir = tempfile::tempdir().unwrap();
+        let writers: Vec<Vec<_>> = (0..3)
+            .map(|w| (0..90).map(|i| (key((i * 11 + w * 5) % 120), format!("v-{w}-{i}"))).collect())
+            .collect();
+        let mut want = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for (k, v) in writers.iter().flatten() {
+            want.entry(String::from_utf8(k.clone()).unwrap()).or_default().push(v.clone());
+        }
+        let client = Arc::new(TwoRegions::default());
+        let ingestor = Ingestor::new(&ctx, config(dir.path(), 3), client.clone()).unwrap();
+        let mut engine = external_engine(dir.path(), &writers, None, 3);
         ingestor.ingest_external_engine(&ctx, &mut engine, 96 << 20, 7).unwrap();
         let unique: Vec<(String, String)> =
             want.into_iter().filter(|(_, v)| v.len() == 1).map(|(k, mut v)| (k, v.remove(0))).collect();
@@ -1409,5 +1836,139 @@ mod external_tests {
         assert_eq!(written, unique);
         assert_eq!(tidb_ingestor_engineapi::Engine::imported_statistics(&engine).1, unique.len() as i64);
         tidb_ingestor_engineapi::Engine::close(&mut engine).unwrap();
+    }
+
+    /// Go `processRemoteDupTask`: only the regions that failed are asked
+    /// again, a region error does not use up an attempt, a store that keeps
+    /// failing ends the task at the fifth attempt without progress, and a
+    /// conflict is final.
+    #[test]
+    fn a_duplicate_detection_asks_the_failed_regions_again() {
+        let detect = |answers: Vec<(u64, sst::DuplicateDetectResponse)>| {
+            let cli = TwoRegions { detect_answers: StdMutex::new(answers), ..Default::default() };
+            let cfg = config(std::path::Path::new("unused"), 2);
+            let ctx = Context::background();
+            let result = crate::duplicate::collect_remote_duplicate_rows(&ctx, &cli, &cfg, &key(0), &key(100), 0);
+            let mut detects = cli.detects.into_inner().unwrap();
+            detects[..2].sort();
+            (result, detects)
+        };
+        let region_error = || sst::DuplicateDetectResponse {
+            region_error: Some(Box::new(tidb_proto::errorpb::Error {
+                message: "epoch not match".to_owned(),
+                epoch_not_match: Some(Default::default()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let key_error = || sst::DuplicateDetectResponse {
+            key_error: Some(sst::Error { message: "locked".to_owned(), ..Default::default() }),
+            ..Default::default()
+        };
+        let first = (1, key(0), key(60));
+        let second = (2, key(60), key(100));
+
+        let (result, detects) = detect(vec![(2, region_error()); 9]);
+        result.unwrap();
+        assert_eq!(detects.len(), 11);
+        assert_eq!(detects[0], first);
+        assert!(detects[1..].iter().all(|d| *d == second), "{detects:?}");
+
+        // The first attempt finishes the first region; five more do not
+        // finish the second.
+        let (result, detects) = detect(vec![(2, key_error()); 9]);
+        assert!(result.unwrap_err().to_string().contains("locked"));
+        assert_eq!(detects.len(), 2 + 5);
+
+        let pair = |value: &[u8]| sst::KvPair { key: key(70), value: value.to_vec(), ..Default::default() };
+        let conflict = sst::DuplicateDetectResponse { pairs: vec![pair(b"a"), pair(b"b")], ..Default::default() };
+        let (result, detects) = detect(vec![(2, conflict)]);
+        assert!(matches!(result, Err(Error::Duplicate { .. })));
+        assert_eq!(detects, [first, second]);
+    }
+
+    /// Go `TestExternalEngine`: the engine loads two job ranges at a time;
+    /// the regions of each batch are scanned once, and each range is a job.
+    #[test]
+    fn test_external_engine() {
+        let _batch = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ingestor/globalsort/LoadIngestDataBatchSize",
+            "return(2)",
+        );
+        let ctx = Context::background();
+        let dir = tempfile::tempdir().unwrap();
+        let job_keys: Vec<_> = [0, 20, 30, 50, 60, 80, 90].into_iter().map(key).chain([next_key(&key(99))]).collect();
+        let mut engine = external_engine(dir.path(), &sorted_rows(100), Some(job_keys), 2);
+        let client = Arc::new(TwoRegions::default());
+        let ingestor = Ingestor::new(&ctx, config(dir.path(), 2), client.clone()).unwrap();
+        ingestor.ingest_external_engine(&ctx, &mut engine, 96 << 20, 960_000).unwrap();
+        assert!(!dir.path().join("sort").exists());
+
+        let writes = std::mem::take(&mut *client.writes.lock().unwrap());
+        let mut jobs: Vec<Vec<_>> = writes.into_iter().map(|(_, pairs)| pairs).collect();
+        jobs.sort();
+        assert_eq!(jobs.iter().map(Vec::len).collect::<Vec<_>>(), [20, 10, 20, 10, 20, 10, 10]);
+        let want: Vec<_> =
+            (0..100).map(|n| (String::from_utf8(key(n)).unwrap(), format!("value{n:06}"))).collect();
+        assert_eq!(jobs.concat(), want);
+        let scans = [(0, 29), (30, 59), (60, 89), (90, 99)].map(|(first, last)| (key(first), next_key(&key(last))));
+        assert_eq!(*client.scans.lock().unwrap(), scans);
+    }
+
+    /// Go `doImport`: "storeBalancer does not have backpressure, it should not
+    /// be used with external engine to avoid OOM". While the only worker is
+    /// busy, one batch waits to be sent and no more are turned into jobs.
+    #[test]
+    fn a_busy_worker_holds_back_an_external_engine() {
+        let _batch = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ingestor/globalsort/LoadIngestDataBatchSize",
+            "return(1)",
+        );
+        let ctx = Context::background();
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = external_engine(dir.path(), &sorted_rows(80), Some((0..=8).map(|n| key(n * 10)).collect()), 1);
+        let client = Arc::new(TwoRegions { hold: true.into(), ..Default::default() });
+        let ingestor = Ingestor::new(&ctx, config(dir.path(), 1), client.clone()).unwrap();
+        let scans = || client.scans.lock().unwrap().len();
+        let waiting = tidb_goruntime::thread::scope(|scope| {
+            let import = scope.spawn(|| ingestor.ingest_external_engine(&ctx, &mut engine, 96 << 20, 960_000));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while scans() < 2 && std::time::Instant::now() < deadline {
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
+            }
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
+            let waiting = scans();
+            client.hold.store(false, Ordering::SeqCst);
+            import.join().unwrap().unwrap();
+            waiting
+        });
+        assert_eq!((waiting, scans()), (2, 8));
+    }
+
+    /// Go `EngineResource.UpdateResource`: the workers of a running import
+    /// follow a changed concurrency.
+    #[test]
+    fn a_running_external_import_takes_a_new_concurrency() {
+        let _tick = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ingestor/globalsort/fastHandleConcurrencyChangeTicker",
+            "return",
+        );
+        let ctx = Context::background();
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = external_engine(dir.path(), &sorted_rows(80), Some((0..=40).map(|n| key(n * 2)).collect()), 1);
+        let resource = Arc::clone(engine.resource());
+        let client = Arc::new(TwoRegions { write_time: std::time::Duration::from_millis(30), ..Default::default() });
+        let ingestor = Ingestor::new(&ctx, config(dir.path(), 1), client.clone()).unwrap();
+        tidb_goruntime::thread::scope(|scope| {
+            let import = scope.spawn(|| ingestor.ingest_external_engine(&ctx, &mut engine, 96 << 20, 960_000));
+            while client.writes.lock().unwrap().len() < 3 {
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(client.most_running.load(Ordering::SeqCst), 1);
+            resource.update_resource(&ctx, 3, 1 << 30).unwrap();
+            import.join().unwrap().unwrap();
+        });
+        assert_eq!(client.most_running.load(Ordering::SeqCst), 3);
+        assert_eq!(resource.worker_concurrency(), 3);
     }
 }

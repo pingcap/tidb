@@ -1,24 +1,19 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ingestor/ingestctrl/region_job.go`: peer writes and leader ingest.
-use crate::{
-    Error, Result, local::BackendConfig, rate_limiter::IngestLimiter,
-    rate_limiter_param,
-};
+use crate::{Error, Result, local::Ingestor};
 use std::collections::HashMap;
-use tidb_goruntime::sync::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
+use tidb_br::logutil;
+pub use tidb_br::restore::split::RegionInfo;
+use tidb_driver_error::panic_recovery::{as_std_error, ErrorGroupWithRecover};
+use tidb_goruntime::sync::Mutex;
+use tidb_ingestor_engineapi::{IngestData, Range};
+use tidb_log::Field;
 use tidb_gocontext::Context;
 use tidb_proto::{errorpb, import_sstpb as sst, kvrpcpb, metapb};
 use tikv_client::request::{EncodeKeyspace, KeyMode, Keyspace};
 
-/// Go `split.RegionInfo`.
-#[derive(Clone, Debug)]
-pub struct RegionInfo {
-    /// Region metadata with raw logical range bounds.
-    pub region: metapb::Region,
-    /// Current leader.
-    pub leader: Option<metapb::Peer>,
-}
 /// Go `sst.ImportSST_WriteClient`: the write stream to one store. Dropping it
 /// before it is closed gives up the write.
 pub trait WriteStream {
@@ -98,18 +93,14 @@ async fn under_ctx<T>(ctx: &Context, call: impl std::future::Future<Output = Res
         biased;
         result = call => result,
         () = ctx.done_async() => {
-            Err(Error::Source(std::sync::Arc::new(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled))))
+            Err(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled).into())
         }
     }
 }
 
 /// Go `importClientFactory` and `split.SplitClient` operations used by jobs.
 /// The production implementation below uses PD and the generated ImportSST client.
-pub trait ImportClient: Send + Sync + crate::localhelper::SplitClient {
-    /// Go `SplitClient.GetRegion`.
-    fn get_region(&self, key: &[u8]) -> Result<RegionInfo>;
-    /// Go region-cache invalidation before rescanning changed peers or epochs.
-    fn invalidate_region(&self, region: &RegionInfo);
+pub trait ImportClient: Send + Sync + crate::localhelper::SplitClient + tidb_br::restore::split::ScanRegions {
     /// Go `ImportSST.Write` to one peer, including the metadata first.
     fn write(&self, store_id: u64, requests: Vec<sst::WriteRequest>) -> Result<sst::WriteResponse>;
     /// Go `importClientFactory.create` and `ImportSST.Write`: the write stream
@@ -191,6 +182,13 @@ pub trait ImportClient: Send + Sync + crate::localhelper::SplitClient {
     fn stores_info(&self) -> Result<Vec<tikv_client::pd_http::StoreInfo>> {
         Err(Error::Other("this import client has no PD HTTP client".into()))
     }
+    /// Go `pdHTTPCli.GetStore`.
+    fn store_info(&self, _: &Context, store_id: u64) -> Result<tikv_client::pd_http::StoreInfo> {
+        self.stores_info()?
+            .into_iter()
+            .find(|store| store.store.id as u64 == store_id)
+            .ok_or_else(|| Error::Other(format!("store {store_id} not found")))
+    }
     /// Go `tikv.SwitchMode`: `ImportSST.SwitchMode` on the store at
     /// `address` over a new connection.
     fn switch_mode(&self, address: &str, request: sst::SwitchModeRequest) -> Result<()> {
@@ -261,18 +259,41 @@ impl<S: tikv_client::PdClient> RemoteImportClient<S> {
         Ok(sst::import_sst_client::ImportSstClient::new(channel).max_decoding_message_size(usize::MAX))
     }
 }
+impl<S: tikv_client::PdClient> tidb_br::restore::split::ScanRegions for RemoteImportClient<S> {
+    /// Go `SplitClient.ScanRegions`: PD's regions in the engine's key space,
+    /// the store's codec without the memcomparable encoding.
+    fn scan_regions(&self, ctx: &Context, key: &[u8], end_key: &[u8], limit: usize) -> tidb_br::errors::Result<Vec<RegionInfo>> {
+        let pd = self.store.store().pd_client();
+        let ranges = vec![tidb_proto::pdpb::KeyRange { start_key: key.to_vec(), end_key: end_key.to_vec() }];
+        let regions = self
+            .store
+            .block_on(under_ctx(ctx, async move {
+                pd.batch_scan_regions(ranges, limit, tikv_client::RegionScanOptions::default())
+                    .await
+                    .map_err(|e| Error::Source(Arc::new(e)))
+            }))
+            .map_err(|e| Arc::new(e) as tidb_br::errors::Error)?;
+        Ok(regions
+            .into_iter()
+            .map(|region| {
+                let region = region.into_data();
+                RegionInfo { region: region.region, leader: region.leader, ..Default::default() }
+            })
+            .collect())
+    }
+}
 impl<S: tikv_client::PdClient> crate::localhelper::SplitClient for RemoteImportClient<S> {
     /// Go `SplitClient.SplitKeysAndScatter`, through TiKV's split RPC and PD scatter.
     fn split_keys_and_scatter(&self, ctx: &Context, keys: &[Vec<u8>]) -> Result<Vec<u64>> {
         if let Some(error) = ctx.err() {
-            return Err(Error::Other(error.to_string()));
+            return Err(error.into());
         }
         // Go's codec-aware split client takes the engine's encoded keys.
         let keys = keys.to_vec();
         let (ids, result) = self
             .store
             .block_on(tidb_kv::rpc::with_client_ctx(ctx, self.store.store().split_regions(keys, true, None)));
-        result.map_err(|error| Error::Other(error.to_string()))?;
+        result.map_err(|error| ctx.err().map_or_else(|| Error::Source(Arc::new(error)), Error::from))?;
         Ok(ids)
     }
     /// Go `SplitClient.WaitRegionsScattered`.
@@ -280,7 +301,7 @@ impl<S: tikv_client::PdClient> crate::localhelper::SplitClient for RemoteImportC
         let mut remaining = regions.len();
         for id in regions {
             if let Some(error) = ctx.err() {
-                return Err(Error::Other(error.to_string()));
+                return Err(error.into());
             }
             if self
                 .store
@@ -310,6 +331,16 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
             .map_err(|e| Error::Other(e.to_string()))?;
         Ok(stores.stores)
     }
+    /// Go `pdHTTPCli.GetStore`.
+    fn store_info(&self, ctx: &Context, store_id: u64) -> Result<tikv_client::pd_http::StoreInfo> {
+        let pd = self
+            .store
+            .pd_http_client()
+            .ok_or_else(|| Error::Other("pd http client is not available".into()))?;
+        self.store.block_on(under_ctx(ctx, async move {
+            pd.get_store(store_id).await.map_err(|e| Error::Source(Arc::new(e)))
+        }))
+    }
     /// Go `tikv.SwitchMode` over a new connection to the store.
     fn switch_mode(&self, address: &str, request: sst::SwitchModeRequest) -> Result<()> {
         let mut client = self.connect(address)?;
@@ -323,7 +354,7 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
     /// Go `pdCli.GetAllStores(ctx, opt.WithExcludeTombstone())`.
     fn all_stores(&self, ctx: &Context) -> Result<Vec<metapb::Store>> {
         if let Some(error) = ctx.err() {
-            return Err(Error::Other(error.to_string()));
+            return Err(error.into());
         }
         let pd = self.store.store().pd_client();
         let stores = self
@@ -405,35 +436,6 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
             .get_timestamp_async()
             .wait()
             .map_err(|e| Error::Other(e.to_string()))
-    }
-    /// Go `split.SplitClient.GetRegion`.
-    fn get_region(&self, key: &[u8]) -> Result<RegionInfo> {
-        let pd = self.store.store().pd_client();
-        // The engine's key, already encoded (Go's codec-aware split client
-        // keeps regions in that space, `encodeRegionKeys`).
-        let key = tikv_client::Key::from(key.to_vec());
-        let region = self
-            .store
-            .block_on(async move { pd.region_for_key(&key).await })
-            .map_err(|e| Error::Source(std::sync::Arc::new(e)))?
-            .into_data();
-        let metadata = region.region;
-        Ok(RegionInfo {
-            region: metadata,
-            leader: region.leader,
-        })
-    }
-    /// Go `Backend.generateJobForRange region-cache invalidation`.
-    fn invalidate_region(&self, region: &RegionInfo) {
-        let epoch = region.region.region_epoch.unwrap_or_default();
-        let ver = tikv_client::RegionVerId {
-            id: region.region.id,
-            conf_ver: epoch.conf_ver,
-            ver: epoch.version,
-        };
-        let pd = self.store.store().pd_client();
-        self.store
-            .block_on(async move { pd.invalidate_region_cache(ver).await });
     }
     /// Go `ImportSST.Write`.
     fn write(&self, id: u64, requests: Vec<sst::WriteRequest>) -> Result<sst::WriteResponse> {
@@ -563,7 +565,7 @@ pub fn new_write_request(
     }
 }
 /// An engine error as a backend error: the backend's own error as it was, a
-/// Go `*errors.Error` kept as one.
+/// Go `*errors.Error` kept as one, any other with its cause.
 pub(crate) fn engine_error(e: tidb_ingestor_engineapi::Error) -> Error {
     let e = match e.downcast::<Error>() {
         Ok(e) => return *e,
@@ -572,534 +574,395 @@ pub(crate) fn engine_error(e: tidb_ingestor_engineapi::Error) -> Error {
     if let Some(t) = e.downcast_ref::<tidb_terror::TerrorError>() {
         return Error::Ingest(t.clone());
     }
-    match e.downcast_ref::<tidb_ingestor_simplesst::Error>() {
-        Some(tidb_ingestor_simplesst::Error::Terror(t)) => return Error::Ingest(t.clone()),
-        // Go keeps `ErrFoundDuplicateKeys`'s key and value arguments.
-        Some(dup @ tidb_ingestor_simplesst::Error::FoundDuplicateKeys { .. }) => {
-            return Error::Source(std::sync::Arc::new(dup.clone()));
-        }
-        _ => {}
+    if let Some(tidb_ingestor_simplesst::Error::Terror(t)) = e.downcast_ref::<tidb_ingestor_simplesst::Error>() {
+        return Error::Ingest(t.clone());
     }
-    Error::Other(e.to_string())
+    Error::Source(Arc::from(e))
 }
 
 /// Go `execute.Collector.Processed`: the bytes and pairs written.
-pub type Collector = std::sync::Arc<dyn Fn(i64, i64) + Send + Sync>;
+pub type Collector = Arc<dyn Fn(i64, i64) + Send + Sync>;
 
-/// Go `blkStoreRegionJobWorker.preRunJob`: every store of the job's region has
-/// room.
-fn pre_run_job(client: &dyn ImportClient, check_tikv_space: bool, job: &RegionJob<'_>) -> Result<()> {
-    if tidb_failpoint::eval(
-        "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/WriteToTiKVNotEnoughDiskSpace",
-    )
-    .is_some()
-    {
-        return Err(Error::Ingest(tidb_ingestor_errdef::ERR_KV_DISK_FULL.gen_with_stack("the remaining storage capacity of TiKV is less than 10%; please increase the storage capacity of TiKV and try again")));
-    }
-    if check_tikv_space {
-        let region = &job.region.as_ref().expect("a region job has its region").region;
-        match client.stores_info() {
-            Ok(stores) => {
-                for peer in &region.peers {
-                    if let Some(store) = stores.iter().find(|store| store.store.id as u64 == peer.store_id) {
-                        crate::local::check_disk_avail(store)?;
-                    }
-                }
-            }
-            Err(error) => tidb_log::warn(
-                "failed to get StoreInfo from pd http api",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
-            ),
-        }
-    }
-    Ok(())
-}
-
-/// Go `Backend.doImport` after `prepareAndSendJob`'s split and scatter: the
-/// region jobs of every range `engine` loads (`generateAndSendJob`), run by
-/// the job workers through the store balancer, the dispatcher and the
-/// retryer, over the backend's per-store write limiter.
-#[allow(clippy::too_many_arguments)]
-pub fn do_import(
-    ctx: &Context,
-    engine: &mut dyn tidb_ingestor_engineapi::Engine,
-    client: &dyn ImportClient,
-    cfg: &BackendConfig,
-    split_size: u64,
-    split_keys: usize,
-    write_limiter: &crate::localhelper::StoreWriteLimiter,
-    collector: Option<&Collector>,
-    check_tikv_space: bool,
-    metrics: Option<&std::sync::Arc<tidb_lightning_metric::Common>>,
-) -> Result<()> {
-    let parent = ctx;
-    let (ctx, cancel) = Context::with_cancel(ctx);
-    let limiter = IngestLimiter::new(
-        ctx.clone(),
-        rate_limiter_param::get_max_ingest_concurrency() as usize,
-        rate_limiter_param::get_max_ingest_per_sec(),
-    );
-    let tracker = JobTracker::default();
-    let generating = tracker.acquire();
-    let errors = Mutex::new(None);
-    let fail = |error: Error| {
-        errors.lock().unwrap().get_or_insert(error);
-        cancel.cancel();
-    };
-    let (to_jobs, jobs) = tidb_goruntime::chan::bounded(0);
-    let (to_worker, worker_jobs) = tidb_goruntime::chan::bounded(0);
-    let (from_worker, done_jobs) = tidb_goruntime::chan::bounded(0);
-    let retryer = RegionJobRetryer::new(&ctx, to_jobs.clone());
-    let balancer = StoreBalancer::default();
-    // Go `doWrite`: if region-split-size <= 96MiB, we bump the threshold a bit
-    // to avoid too many retry split, because the range-properties is not 100%
-    // accurate.
-    let region_max_size = if split_size <= SPLIT_REGION_SIZE { split_size * 4 / 3 } else { split_size };
-    let write = |ctx: &Context, job: &mut RegionJob<'_>| {
-        let data = job.ingest_data.clone().expect("a region job has its ingest data");
-        let mut iter = data.new_iter(&job.key_range.0, &job.key_range.1).map_err(engine_error)?;
-        let mut pairs = Vec::new();
-        let mut bytes = 0;
-        let mut remaining = None;
-        while let Some((key, value)) = iter.next_pair().map_err(engine_error)? {
-            if !pairs.is_empty() && (bytes >= region_max_size || pairs.len() >= split_keys) {
-                remaining = Some(key);
-                break;
-            }
-            bytes += (key.len() + value.len()) as u64;
-            pairs.push(sst::Pair {
-                key,
-                value,
-                ..Default::default()
-            });
-        }
-        if pairs.is_empty() {
-            return Ok(TiKVWriteResult {
-                empty_job: true,
-                ..Default::default()
-            });
-        }
-        let region = job.region.as_ref().unwrap();
-        let mut result = do_write(
-            ctx,
-            client,
-            cfg,
-            region,
-            pairs,
-            data.get_ts(),
-            write_limiter,
-            collector,
-        )
-        .inspect_err(|_| client.invalidate_region(region))?;
-        result.remaining_start_key = remaining;
-        Ok(result)
-    };
-    let ingest = |ctx: &Context, job: &mut RegionJob<'_>| {
-        let region = job.region.as_ref().unwrap();
-        self::ingest(
-            ctx,
-            client,
-            cfg,
-            &limiter,
-            region,
-            &mut job.write_result.as_mut().unwrap().sst_meta,
-        )
-        .inspect_err(|error| {
-            if get_next_stage_on_ingest_error(error) == JobStage::NeedRescan {
-                client.invalidate_region(region);
-            }
-        })
-    };
-    let pre = |_: &Context, job: &mut RegionJob<'_>| pre_run_job(client, check_tikv_space, job);
-    let after = |peers: &[metapb::Peer]| balancer.release_store_load(peers);
-    let regenerate = |ctx: &Context, job: &RegionJob<'static>| {
-        generate_region_jobs(
-            ctx,
-            job.ingest_data.as_ref().expect("a region job has its ingest data"),
-            client,
-            &job.key_range,
-            split_size,
-            split_keys as u64,
-            metrics,
-        )
-    };
-    tidb_metrics::globalsort::GLOBAL_SORT_INGEST_WORKER_CNT.with_label_values(&["execute job"]).set(0.0);
-    let worker = crate::job_worker::RegionJobBaseWorker {
-        ctx: ctx.clone(),
-        write_fn: &write,
-        ingest_fn: &ingest,
-        pre_run_job_fn: &pre,
-        after_run_job_fn: Some(&after),
-        regenerate_jobs_fn: &regenerate,
-    };
-    tidb_goruntime::thread::scope(|scope| {
-        scope.spawn(|| retryer.run());
-        scope.spawn(|| balancer.run(&ctx, jobs, to_worker));
-        scope.spawn(|| {
-            if let Err(error) = (Dispatcher {
-                ctx: ctx.clone(),
-                input: done_jobs,
-                retryer: &retryer,
-            })
-            .run()
-            {
-                fail(error);
-            }
-        });
-        for _ in 0..cfg.worker_concurrency.get().max(1) {
-            let input = worker_jobs.clone();
-            let output = from_worker.clone();
-            let worker = &worker;
-            let fail = &fail;
-            let ctx = &ctx;
-            scope.spawn(move || loop {
-                let job = tidb_goruntime::select! { recv(ctx.done()) -> _ => return,recv(input) -> job => match job { Ok(job) => job,Err(_) => return } };
-                let result = worker.handle_task(job,&mut |job| { tidb_goruntime::select! { recv(ctx.done()) -> _ => {},send(output,job) -> _ => {} } });
-                if let Err(error) = result { fail(error);return; }
-            });
-        }
-        let generated = engine.load_ingest_data(&ctx, &mut |batch| {
-            tidb_failpoint::inject(
-                "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/beforeGenerateJob",
-                |_| {},
-            );
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/sendDummyJob")
-                .is_some()
-            {
-                let dummy = RegionJob::new(
-                    RegionInfo {
-                        region: metapb::Region::default(),
-                        leader: None,
-                    },
-                    None,
-                    vec![],
-                    vec![],
-                    0,
-                    0,
-                );
-                send_region_jobs(&ctx, &tracker, vec![dummy], &to_jobs);
-                ctx.sleep(Duration::from_secs(5));
-            }
-            // Go `generateJobForRange`: nothing to ingest in the batch.
-            let ranges = &batch.sorted_ranges;
-            let (start_of_all, end_of_all) = (&ranges[0].start, &ranges[ranges.len() - 1].end);
-            if batch.data.get_first_and_last_key(start_of_all, end_of_all)?.is_none() {
-                tidb_log::warn(
-                    "There is no pairs in range",
-                    &[
-                        tidb_log::Field::new("startOfAllRanges", tidb_log::Value::Str(hex::encode(start_of_all))),
-                        tidb_log::Field::new("endOfAllRanges", tidb_log::Value::Str(hex::encode(end_of_all))),
-                    ],
-                );
-                return Ok(());
-            }
-            let data: std::sync::Arc<dyn tidb_ingestor_engineapi::IngestData> = batch.data;
-            for range in ranges {
-                let jobs = generate_region_jobs(
-                    &ctx,
-                    &data,
-                    client,
-                    &(range.start.clone(), range.end.clone()),
-                    split_size,
-                    split_keys as u64,
-                    metrics,
-                )?;
-                send_region_jobs(&ctx, &tracker, jobs, &to_jobs);
-            }
-            Ok(())
-        });
-        let generated = generated.map_err(engine_error);
-        if let Err(error) = generated {
-            fail(error);
-        }
-        drop(generating);
-        tracker.wait(&ctx);
-        cancel.cancel();
-    });
-    // The receivers own any buffered jobs not accepted before cancellation.
-    drop(worker_jobs);
-    drop(from_worker);
-    drop(to_jobs);
-    if let Some(error) = errors.into_inner().unwrap() {
-        return Err(error);
-    }
-    // Go master: the workers report only business errors and the worker
-    // context also ends on a normal exit, so the parent's cancellation is the
-    // retryer goroutine's return -- a cancelled import never reads as done.
-    if let Some(error) = parent.err() {
-        return Err(Error::Source(std::sync::Arc::new(error)));
-    }
-    Ok(())
-}
-/// Go `Backend.generateAndSendJob`: ref every job before publishing any job;
-/// ownership releases unsent references on cancellation.
-fn send_region_jobs<'a>(
-    ctx: &Context,
-    tracker: &JobTracker,
-    mut jobs: Vec<RegionJob<'a>>,
-    output: &tidb_goruntime::chan::Sender<RegionJob<'a>>,
-) {
-    for job in &mut jobs {
-        job.completion = Some(tracker.acquire());
-    }
-    for job in jobs {
-        tidb_goruntime::select! {
-            recv(ctx.done()) -> _ => return,
-            send(output, job) -> result => if result.is_err() { return; },
-        }
-    }
-}
-
-/// Go `Backend.generateJobForIngestData`, scanning fresh region metadata for
-/// both initial jobs and a stale region's remaining range.
-fn generate_region_jobs<'a>(
-    ctx: &Context,
-    data: &std::sync::Arc<dyn tidb_ingestor_engineapi::IngestData + 'a>,
-    client: &dyn ImportClient,
-    range: &(Vec<u8>, Vec<u8>),
-    size: u64,
-    keys: u64,
-    metrics: Option<&std::sync::Arc<tidb_lightning_metric::Common>>,
-) -> Result<Vec<RegionJob<'a>>> {
-    let mut jobs = Vec::new();
-    let mut start = range.0.clone();
-    while crate::localhelper::before_end(&start, &range.1) {
-        if let Some(error) = ctx.err() {
-            return Err(Error::Source(std::sync::Arc::new(error)));
-        }
-        let mut region = None;
-        let mut error = None;
-        for attempt in 0..20 {
-            match client.get_region(&start) {
-                Ok(found) => {
-                    region = Some(found);
-                    break;
-                }
-                Err(err) => error = Some(err),
-            }
-            if attempt != 19 && ctx.sleep(Duration::from_secs(1)) {
-                return Err(Error::Source(std::sync::Arc::new(ctx.err().unwrap())));
-            }
-        }
-        let region = region.ok_or_else(|| error.unwrap())?;
-        let end = if region.region.end_key.is_empty() {
-            range.1.clone()
-        } else if range.1.is_empty() {
-            region.region.end_key.clone()
-        } else {
-            region.region.end_key.clone().min(range.1.clone())
-        };
-        if !end.is_empty() && end <= start {
-            return Err(Error::Other("region does not contain ingest key".into()));
-        }
-        let mut job = RegionJob::new(
-            region,
-            Some(std::sync::Arc::clone(data)),
-            start,
-            end.clone(),
-            size,
-            keys,
-        );
-        job.metrics = metrics.cloned();
-        jobs.push(job);
-        if end.is_empty() {
-            break;
-        }
-        start = end;
-    }
-    Ok(jobs)
-}
 /// Go `config.SplitRegionSize`.
 const SPLIT_REGION_SIZE: u64 = 96 << 20;
 
-/// Go `Backend.doWrite`, writing all peers at once and retaining the leader SST metadata.
-fn do_write(
-    ctx: &Context,
-    client: &dyn ImportClient,
-    cfg: &BackendConfig,
-    region: &RegionInfo,
-    pairs: Vec<sst::Pair>,
-    ts: u64,
-    write_limiter: &crate::localhelper::StoreWriteLimiter,
-    collector: Option<&Collector>,
-) -> Result<TiKVWriteResult> {
-    if ts == 0 {
-        return Err(Error::Other("data commitTS is 0".into()));
-    }
-    let leader = region.leader.as_ref().ok_or_else(|| {
-        Error::Ingest(
-            tidb_ingestor_errdef::ERR_NO_LEADER
-                .gen_with_stack_by_args(&[(region.region.id as i64).into()]),
-        )
-    })?;
-    let mut first = Vec::new();
-    // Go `doWrite`: the stored keys, which the engine's writers encoded.
-    tidb_codec::encode_bytes(&mut first, &pairs[0].key);
-    let mut last = Vec::new();
-    tidb_codec::encode_bytes(&mut last, &pairs[pairs.len() - 1].key);
-    let meta = sst::SstMeta {
-        uuid: uuid::Uuid::new_v4().as_bytes().to_vec(),
-        region_id: region.region.id,
-        region_epoch: region.region.region_epoch,
-        range: Some(sst::Range {
-            start: first,
-            end: last,
-        }),
-        api_version: client.api_version(),
-        ..Default::default()
-    };
-    let mut meta = meta;
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/changeEpochVersion", |val| {
-        let epoch = meta.region_epoch.get_or_insert_with(Default::default);
-        let i = val.int();
-        if i >= 0 {
-            epoch.version += i as u64;
-        } else {
-            epoch.conf_ver = epoch.conf_ver.wrapping_sub(i.unsigned_abs());
+/// zap `zap.Reflect("metas", metas)` and the like, for a debug log.
+fn reflect(name: &'static str, value: &impl std::fmt::Debug) -> Field {
+    Field::string(name, format!("{value:?}"))
+}
+
+/// The write streams of one job, one for each peer of its region.
+struct PeerStreams<'a> {
+    ingestor: &'a Ingestor,
+    region: &'a metapb::Region,
+    commit_ts: u64,
+    context: Option<kvrpcpb::Context>,
+    streams: Vec<Box<dyn WriteStream + 'a>>,
+}
+
+impl<'a> PeerStreams<'a> {
+    /// The part of Go `doWrite` that opens a stream to every peer and binds
+    /// `meta` to it.
+    fn open(ctx: &Context, ingestor: &'a Ingestor, region: &'a metapb::Region, meta: sst::SstMeta) -> Result<Self> {
+        let request = new_write_request(meta, &ingestor.cfg.resource_group_name, &ingestor.cfg.task_type);
+        let mut streams = Vec::with_capacity(region.peers.len());
+        for peer in &region.peers {
+            let annotate_err = |error, msg| annotate_err(error, region, peer, msg);
+            let mut stream =
+                ingestor.importer.open_write(ctx, peer.store_id).map_err(|error| annotate_err(error, "when create client"))?;
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/mockWritePeerErr").is_some() {
+                return Err(annotate_err(Error::Other("mock write peer error".into()), "when open write stream"));
+            }
+            stream.send(ctx, request.clone()).map_err(|error| annotate_err(error, "when send meta"))?;
+            streams.push(stream);
         }
-    });
-    // Annotates the error with peer/store/region info to help debug.
-    let annotate_err = |error: Error, peer: &metapb::Peer, msg: &str| {
-        let message = format!(
-            "peer {}, store {}, region {}, epoch {}, {msg}",
-            peer.id,
-            peer.store_id,
-            region.region.id,
-            region_epoch_text(region.region.region_epoch.as_ref()),
-        );
-        Error::Source(std::sync::Arc::new(tidb_terror::annotate(std::sync::Arc::new(error), message)))
-    };
-    let peers = &region.region.peers;
-    let request = new_write_request(meta, &cfg.resource_group_name, &cfg.task_type);
-    let mut clients = Vec::with_capacity(peers.len());
-    for peer in peers {
-        let mut stream =
-            client.open_write(ctx, peer.store_id).map_err(|error| annotate_err(error, peer, "when create client"))?;
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/mockWritePeerErr").is_some() {
-            return Err(annotate_err(Error::Other("mock write peer error".into()), peer, "when open write stream"));
-        }
-        stream.send(ctx, request.clone()).map_err(|error| annotate_err(error, peer, "when send meta"))?;
-        clients.push(stream);
+        Ok(Self { ingestor, region, commit_ts: 0, context: request.context, streams })
     }
-    let mut flush_kvs = |pairs: Vec<sst::Pair>, size: usize| -> Result<()> {
+
+    /// Go `doWrite`'s `flushKVs`: sends the pairs, of `size` bytes, to every
+    /// peer.
+    fn flush_kvs(&mut self, ctx: &Context, pairs: Vec<sst::Pair>, size: usize) -> Result<()> {
         let count = pairs.len();
         let batch = sst::WriteRequest {
-            context: request.context.clone(),
-            chunk: Some(sst::write_request::Chunk::Batch(sst::WriteBatch { commit_ts: ts, pairs })),
+            context: self.context.clone(),
+            chunk: Some(sst::write_request::Chunk::Batch(sst::WriteBatch { commit_ts: self.commit_ts, pairs })),
         };
-        for (stream, peer) in clients.iter_mut().zip(peers) {
-            write_limiter.wait_n(ctx, peer.store_id, size)?;
-            stream.send(ctx, batch.clone()).map_err(|error| annotate_err(error, peer, "when send data"))?;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/shortWaitNTimeout", |val| {
+            // Add 20 to make sure the ctx is timed out.
+            tidb_goruntime::proc::sleep(Duration::from_millis(val.int().max(0) as u64 + 20));
+        });
+        for (stream, peer) in self.streams.iter_mut().zip(&self.region.peers) {
+            self.ingestor.write_limiter.wait_n(ctx, peer.store_id, size)?;
+            stream.send(ctx, batch.clone()).map_err(|error| annotate_err(error, self.region, peer, "when send data"))?;
         }
+        let collector = self.ingestor.collector.lock().unwrap().clone();
         if let Some(collector) = collector {
             collector(size as i64, count as i64);
         }
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/afterFlushKVs", |_| {
+            tidb_log::info(&format!("afterFlushKVs count={count},size={size}"), &[]);
+        });
         Ok(())
-    };
-    let count = pairs.len() as u64;
-    let mut total_bytes = 0;
-    let mut batch = Vec::new();
-    let mut size = 0;
-    for pair in pairs {
-        let kv_size = pair.key.len() + pair.value.len();
-        size += kv_size;
-        total_bytes += kv_size as u64;
-        batch.push(pair);
-        if size >= cfg.kv_write_batch_size {
-            flush_kvs(std::mem::take(&mut batch), size)?;
-            size = 0;
-        }
     }
-    if !batch.is_empty() {
-        flush_kvs(batch, size)?;
-    }
-    let mut metas = Vec::new();
-    for (stream, peer) in clients.into_iter().zip(peers) {
-        let response =
-            stream.close_and_recv(ctx).map_err(|error| annotate_err(error, peer, "when close write stream"))?;
-        if let Some(error) = response.error {
-            let error = Error::Other(format!("resp error: {}", error.message));
-            return Err(annotate_err(error, peer, "when close write stream"));
-        }
-        if peer.id == leader.id {
-            metas = response.metas;
-        }
-    }
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/NoLeader", |_| {
-        tidb_log::warn("enter failpoint NoLeader", &[]);
-        metas.clear();
-    });
-    // If there is no leader currently, we don't forward the stage to wrote
-    // and let caller handle the retry.
-    if metas.is_empty() {
-        tidb_log::warn(
-            "write to tikv no leader",
-            &[
-                tidb_log::Field::new("region_id", tidb_log::Value::U64(region.region.id)),
-                tidb_log::Field::new("leader_id", tidb_log::Value::U64(leader.id)),
-            ],
-        );
-        return Err(Error::Source(std::sync::Arc::new(tidb_terror::annotate(
-            std::sync::Arc::new(
-                tidb_ingestor_errdef::ERR_NO_LEADER.gen_with_stack_by_args(&[(region.region.id as i64).into()]),
-            ),
-            format!("write to tikv with no leader returned, expected leader id {}", leader.id),
-        ))));
-    }
-    Ok(TiKVWriteResult {
-        count,
-        total_bytes,
-        sst_meta: metas,
-        ..Default::default()
-    })
-}
-/// Go `metapb.RegionEpoch.String`, the compact protobuf text.
-fn region_epoch_text(epoch: Option<&metapb::RegionEpoch>) -> String {
-    let Some(epoch) = epoch else { return "<nil>".to_owned() };
-    let mut text = String::new();
-    for (name, value) in [("conf_ver", epoch.conf_ver), ("version", epoch.version)] {
-        if value != 0 {
-            text.push_str(&format!("{name}:{value} "));
-        }
-    }
-    text
-}
 
-/// Go `Ingestor.ingest`: ingests the written SSTs, again when a request
-/// itself failed. An error a store answered with is the caller's to handle.
-fn ingest(
-    ctx: &Context,
-    client: &dyn ImportClient,
-    cfg: &BackendConfig,
-    limiter: &IngestLimiter,
-    region: &RegionInfo,
-    metas: &mut Vec<sst::SstMeta>,
-) -> Result<()> {
-    if metas.is_empty() {
-        return Ok(());
-    }
-    let mut last_retried_err = None;
-    for retry in 0..crate::local::MAX_RETRY_TIMES {
-        match do_ingest(ctx, client, cfg, limiter, region, metas) {
-            Ok(None) => return Ok(()),
-            Ok(Some(error)) => return Err(new_ingest_api_error(error, region, metas)),
-            Err(error) => {
-                if ctx.err() == Some(tidb_gocontext::CtxError::Canceled) {
-                    return Err(error);
-                }
-                tidb_log::warn(
-                    "meet underlying error, will retry ingest",
-                    &[
-                        tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                        tidb_log::Field::new("region_id", tidb_log::Value::U64(region.region.id)),
-                        tidb_log::Field::new("retry", tidb_log::Value::U64(retry)),
-                    ],
-                );
-                last_retried_err = Some(error);
+    /// Closes every stream and returns the SSTs the peer `leader_id` wrote.
+    fn close(self, ctx: &Context, leader_id: u64) -> Result<Vec<sst::SstMeta>> {
+        let mut leader_peer_metas = Vec::new();
+        for (stream, peer) in self.streams.into_iter().zip(&self.region.peers) {
+            let annotate_err = |error| annotate_err(error, self.region, peer, "when close write stream");
+            let response = stream.close_and_recv(ctx).map_err(annotate_err)?;
+            if let Some(error) = response.error {
+                return Err(annotate_err(Error::Other(format!("resp error: {}", error.message))));
+            }
+            if peer.id == leader_id {
+                leader_peer_metas = response.metas;
+                tidb_log::debug("get metas after write kv stream to tikv", &[reflect("metas", &leader_peer_metas)]);
             }
         }
+        Ok(leader_peer_metas)
     }
-    last_retried_err.map_or(Ok(()), Err)
+}
+
+/// Go `doWrite`'s `annotateErr`: the error with the peer, store and region it
+/// is about, to help debug.
+fn annotate_err(error: Error, region: &metapb::Region, peer: &metapb::Peer, msg: &str) -> Error {
+    let message = format!(
+        "peer {}, store {}, region {}, epoch {}, {msg}",
+        peer.id,
+        peer.store_id,
+        region.id,
+        logutil::region_epoch_text(region.region_epoch.as_ref()),
+    );
+    Error::Source(Arc::new(tidb_terror::annotate(Arc::new(error), message)))
+}
+
+impl Ingestor {
+    /// The SST metadata of a write of `[first_key, last_key]` to `region`.
+    fn new_sst_meta(&self, region: &metapb::Region, first_key: &[u8], last_key: &[u8]) -> sst::SstMeta {
+        let (mut start, mut end) = (Vec::new(), Vec::new());
+        tidb_codec::encode_bytes(&mut start, first_key);
+        tidb_codec::encode_bytes(&mut end, last_key);
+        let mut meta = sst::SstMeta {
+            uuid: uuid::Uuid::new_v4().as_bytes().to_vec(),
+            region_id: region.id,
+            region_epoch: region.region_epoch,
+            range: Some(sst::Range { start, end }),
+            api_version: self.importer.api_version(),
+            ..Default::default()
+        };
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/changeEpochVersion", |val| {
+            let epoch = meta.region_epoch.get_or_insert_with(Default::default);
+            let i = val.int();
+            if i >= 0 {
+                epoch.version += i as u64;
+            } else {
+                epoch.conf_ver = epoch.conf_ver.wrapping_sub(i.unsigned_abs());
+            }
+        });
+        meta
+    }
+
+    /// Go `Ingestor.doWrite`: writes the job's pairs to all peers of its
+    /// region, up to the region's size, and keeps the leader's SST metadata.
+    pub(crate) fn do_write(&self, ctx: &Context, job: &RegionJob) -> Result<TiKVWriteResult> {
+        let begin = std::time::Instant::now();
+        let RegionInfo { region, leader, .. } = job.region.as_ref().expect("a region job has its region");
+        let data = job.ingest_data.as_ref().expect("a region job has its ingest data");
+        let (start, end) = (&job.key_range.start, &job.key_range.end);
+        let Some((first_key, last_key)) = data.get_first_and_last_key(start, end).map_err(engine_error)? else {
+            tidb_log::debug(
+                "keys within region is empty, skip doIngest",
+                &[
+                    logutil::key("start", start),
+                    logutil::key("regionStart", &region.start_key),
+                    logutil::key("end", end),
+                    logutil::key("regionEnd", &region.end_key),
+                ],
+            );
+            return Ok(TiKVWriteResult { empty_job: true, ..Default::default() });
+        };
+        let meta = self.new_sst_meta(region, &first_key, &last_key);
+        let leader_id = leader.map_or(0, |leader| leader.id);
+        let mut streams = PeerStreams::open(ctx, self, region, meta.clone())?;
+        streams.commit_ts = data.get_ts();
+        if streams.commit_ts == 0 {
+            return Err(Error::Other("data commitTS is 0".into()));
+        }
+
+        // if region-split-size <= 96MiB, we bump the threshold a bit to avoid too many retry split
+        // because the range-properties is not 100% accurate
+        let region_max_size = if job.region_split_size <= SPLIT_REGION_SIZE {
+            job.region_split_size * 4 / 3
+        } else {
+            job.region_split_size
+        };
+        let (mut pairs, mut size) = (Vec::new(), 0);
+        let mut result = TiKVWriteResult::default();
+        let mut iter = data.new_iter(start, end).map_err(engine_error)?;
+        while let Some((key, value)) = iter.next_pair().map_err(engine_error)? {
+            let kv_size = key.len() + value.len();
+            pairs.push(sst::Pair { key, value, ..Default::default() });
+            size += kv_size;
+            result.count += 1;
+            result.total_bytes += kv_size as u64;
+            if size >= self.cfg.kv_write_batch_size {
+                let next = Vec::with_capacity(pairs.len());
+                streams.flush_kvs(ctx, std::mem::replace(&mut pairs, next), size)?;
+                size = 0;
+            }
+            if result.total_bytes >= region_max_size || result.count >= job.region_split_keys {
+                // we will shrink the key range of this job to real written range
+                if let Some((remaining, _)) = iter.next_pair().map_err(engine_error)? {
+                    tidb_log::info(
+                        "write to tikv partial finish",
+                        &[
+                            Field::new("count", tidb_log::Value::I64(result.count as i64)),
+                            Field::new("size", tidb_log::Value::I64(result.total_bytes as i64)),
+                            logutil::key("startKey", start),
+                            logutil::key("endKey", end),
+                            logutil::key("remainStart", &remaining),
+                            logutil::region(region),
+                            logutil::leader(leader.as_ref()),
+                            Field::new("commitTS", tidb_log::Value::U64(streams.commit_ts)),
+                        ],
+                    );
+                    result.remaining_start_key = Some(remaining);
+                }
+                break;
+            }
+        }
+        if !pairs.is_empty() {
+            streams.flush_kvs(ctx, pairs, size)?;
+        }
+        result.sst_meta = streams.close(ctx, leader_id)?;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/NoLeader", |_| {
+            tidb_log::warn("enter failpoint NoLeader", &[]);
+            result.sst_meta.clear();
+        });
+        let written = [
+            Field::new("kv_pairs", tidb_log::Value::I64(result.count as i64)),
+            Field::new("total_bytes", tidb_log::Value::I64(result.total_bytes as i64)),
+        ];
+        // if there is no leader currently, we don't forward the stage to wrote and let caller
+        // handle the retry.
+        if result.sst_meta.is_empty() {
+            let [kv_pairs, total_bytes] = written;
+            tidb_log::warn(
+                "write to tikv no leader",
+                &[
+                    logutil::region(region),
+                    logutil::leader(leader.as_ref()),
+                    Field::new("leader_id", tidb_log::Value::U64(leader_id)),
+                    logutil::sst_meta(&meta),
+                    kv_pairs,
+                    total_bytes,
+                ],
+            );
+            return Err(Error::Source(Arc::new(tidb_terror::annotate(
+                Arc::new(tidb_ingestor_errdef::ERR_NO_LEADER.gen_with_stack_by_args(&[(region.id as i64).into()])),
+                format!("write to tikv with no leader returned, expected leader id {leader_id}"),
+            ))));
+        }
+        let take_time = begin.elapsed();
+        let [kv_pairs, total_bytes] = written;
+        tidb_log::debug(
+            "write to kv",
+            &[
+                reflect("region", job.region.as_ref().unwrap()),
+                Field::new("leader", tidb_log::Value::U64(leader_id)),
+                reflect("meta", &meta),
+                reflect("return metas", &result.sst_meta),
+                kv_pairs,
+                total_bytes,
+                Field::new("takeTime", tidb_log::Value::Duration(take_time.as_nanos() as i64)),
+            ],
+        );
+        if let Some(metrics) = tidb_lightning_metric::from_context(ctx) {
+            metrics
+                .sst_seconds_histogram
+                .with_label_values(&[tidb_lightning_metric::SST_PROCESS_WRITE])
+                .observe(take_time.as_secs_f64());
+        }
+        Ok(result)
+    }
+
+    /// Go `Ingestor.ingest`: ingests the written SSTs, again when a request
+    /// itself failed. An error a store answered with is the caller's to handle.
+    pub(crate) fn ingest(&self, ctx: &Context, job: &mut RegionJob) -> Result<()> {
+        let begin = std::time::Instant::now();
+        if job.write_result.as_ref().is_none_or(|written| written.sst_meta.is_empty()) {
+            return Ok(());
+        }
+        let mut last_retried_err = None;
+        for retry in 0..crate::local::MAX_RETRY_TIMES {
+            let answered = self.do_ingest(ctx, job);
+            let region = job.region.as_ref().expect("a region job has its region");
+            let metas = &job.write_result.as_ref().unwrap().sst_meta;
+            match answered {
+                Ok(None) => {
+                    if let Some(metrics) = tidb_lightning_metric::from_context(ctx) {
+                        metrics
+                            .sst_seconds_histogram
+                            .with_label_values(&[tidb_lightning_metric::SST_PROCESS_INGEST])
+                            .observe(begin.elapsed().as_secs_f64());
+                    }
+                    return Ok(());
+                }
+                Ok(Some(error)) => return Err(new_ingest_api_error(error, region, metas)),
+                Err(error) => {
+                    if tidb_lightning_log::is_context_canceled_error(Some(&error)) {
+                        return Err(error);
+                    }
+                    tidb_metrics::ddl::RETRYABLE_ERROR_COUNT.with_label_values(&[&error.to_string()]).inc();
+                    tidb_log::warn(
+                        "meet underlying error, will retry ingest",
+                        &[
+                            tidb_logutil::zap_error(&error),
+                            logutil::sst_metas(metas),
+                            logutil::region(&region.region),
+                            logutil::leader(region.leader.as_ref()),
+                            Field::new("retry", tidb_log::Value::I64(retry as i64)),
+                        ],
+                    );
+                    last_retried_err = Some(error);
+                }
+            }
+        }
+        last_retried_err.map_or(Ok(()), Err)
+    }
+
+    /// Go `Ingestor.checkWriteStall`: whether TiKV is busy, asked of every
+    /// peer with an empty `MultiIngest`. Returns the busy store's error.
+    fn check_write_stall(&self, ctx: &Context, region: &RegionInfo) -> Result<Option<errorpb::Error>> {
+        for peer in &region.region.peers {
+            let response = self.importer.multi_ingest(ctx, peer.store_id, sst::MultiIngestRequest::default())?;
+            if let Some(error) = response.error.filter(|e| e.server_is_busy.is_some()) {
+                return Ok(Some(error));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Go `Ingestor.doIngest`: ingests the job's SSTs in batches, taking each
+    /// ingested one off the list. Returns the error a store answered with.
+    fn do_ingest(&self, ctx: &Context, job: &mut RegionJob) -> Result<Option<errorpb::Error>> {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/diskFullOnIngest").is_some() {
+            return Ok(Some(errorpb::Error {
+                message: "propose failed: tikv disk full, cmd diskFullOpt={:?}, leader diskUsage={:?}".into(),
+                disk_full: Some(errorpb::DiskFull { store_id: vec![1], ..Default::default() }),
+                ..Default::default()
+            }));
+        }
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/doIngestFailed").is_some() {
+            return Err(Error::Other("injected error".into()));
+        }
+        let region = job.region.as_ref().expect("a region job has its region");
+        let metas = &mut job.write_result.as_mut().expect("a written job has its result").sst_meta;
+        let limiter = Arc::clone(&self.ingest_limiter.lock().unwrap());
+        let support_multi_ingest = self.importer.supports_multi_ingest();
+        if self.cfg.should_check_write_stall && limiter.no_limit() && support_multi_ingest {
+            if let Some(busy) = self.check_write_stall(ctx, region)? {
+                return Ok(Some(busy));
+            }
+        }
+        while !metas.is_empty() {
+            if let Some(error) = ctx.err() {
+                return Err(error.into());
+            }
+            let count = if support_multi_ingest { metas.len().min(limiter.burst().max(1)) } else { 1 };
+            let ingest_metas = &metas[..count];
+            tidb_log::debug("ingest meta", &[reflect("meta", &ingest_metas)]);
+            if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/FailIngestMeta") {
+                return Ok(fail_ingest_meta(region, &val.string()));
+            }
+            let Some(leader) = region.leader else {
+                return Err(Error::Source(tidb_br::errors::annotatef(
+                    &tidb_br::errors::ERR_PD_LEADER_NOT_FOUND,
+                    format!("region id {} has no leader", region.region.id),
+                )));
+            };
+            let request_context = kvrpcpb::Context {
+                region_id: region.region.id,
+                region_epoch: region.region.region_epoch,
+                peer: Some(leader),
+                resource_control_context: Some(kvrpcpb::ResourceControlContext {
+                    resource_group_name: self.cfg.resource_group_name.clone(),
+                    ..Default::default()
+                }),
+                request_source: format!("internal_lightning_{}", self.cfg.task_type),
+                ..Default::default()
+            };
+            limiter.acquire(leader.store_id, count)?;
+            let response = if support_multi_ingest {
+                let request = sst::MultiIngestRequest { context: Some(request_context), ssts: ingest_metas.to_vec() };
+                self.importer.multi_ingest(ctx, leader.store_id, request)
+            } else {
+                let request = sst::IngestRequest { context: Some(request_context), sst: Some(ingest_metas[0].clone()) };
+                self.importer.ingest(ctx, leader.store_id, request)
+            };
+            limiter.release(leader.store_id, count);
+            if let Some(error) = response?.error {
+                return Ok(Some(error));
+            }
+            metas.drain(..count);
+        }
+        Ok(None)
+    }
+}
+
+/// The answer the failpoint `FailIngestMeta` gives.
+fn fail_ingest_meta(region: &RegionInfo, kind: &str) -> Option<errorpb::Error> {
+    match kind {
+        "notleader" => Some(errorpb::Error {
+            not_leader: Some(errorpb::NotLeader { region_id: region.region.id, leader: region.leader }),
+            ..Default::default()
+        }),
+        "epochnotmatch" => Some(errorpb::Error {
+            epoch_not_match: Some(errorpb::EpochNotMatch { current_regions: vec![region.region.clone()] }),
+            ..Default::default()
+        }),
+        _ => None,
+    }
 }
 
 /// Go `ingestcli.NewIngestAPIError` with `extractRegionFromErr`: the store's
@@ -1129,102 +992,9 @@ fn extract_region_from_err(
     let current = current_regions.iter().find(|current| crate::localhelper::inside_region(current, metas))?;
     let store = region.leader?.store_id;
     let leader = current.peers.iter().find(|peer| peer.store_id == store)?;
-    Some(RegionInfo { region: current.clone(), leader: Some(*leader) })
+    Some(RegionInfo { region: current.clone(), leader: Some(*leader), ..Default::default() })
 }
 
-/// Go `Backend.doIngest`: remove successfully imported SSTs before retrying.
-/// Returns the error a store answered with.
-fn do_ingest(
-    ctx: &Context,
-    client: &dyn ImportClient,
-    cfg: &BackendConfig,
-    limiter: &IngestLimiter,
-    region: &RegionInfo,
-    metas: &mut Vec<sst::SstMeta>,
-) -> Result<Option<errorpb::Error>> {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/diskFullOnIngest")
-        .is_some()
-    {
-        return Ok(Some(errorpb::Error {
-            message: "propose failed: tikv disk full, cmd diskFullOpt={:?}, leader diskUsage={:?}"
-                .into(),
-            disk_full: Some(errorpb::DiskFull {
-                store_id: vec![1],
-                ..Default::default()
-            }),
-            ..Default::default()
-        }));
-    }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/doIngestFailed")
-        .is_some()
-    {
-        return Err(Error::Other("injected error".into()));
-    }
-    if cfg.should_check_write_stall && limiter.no_limit() && client.supports_multi_ingest() {
-        for peer in &region.region.peers {
-            let response =
-                client.multi_ingest(ctx, peer.store_id, sst::MultiIngestRequest::default())?;
-            if let Some(error) = response.error.filter(|e| e.server_is_busy.is_some()) {
-                return Ok(Some(error));
-            }
-        }
-    }
-    let leader = region.leader.as_ref().ok_or_else(|| {
-        Error::Ingest(
-            tidb_ingestor_errdef::ERR_NO_LEADER
-                .gen_with_stack_by_args(&[(region.region.id as i64).into()]),
-        )
-    })?;
-    let request_context = kvrpcpb::Context {
-        region_id: region.region.id,
-        region_epoch: region.region.region_epoch,
-        peer: Some(*leader),
-        resource_control_context: Some(kvrpcpb::ResourceControlContext {
-            resource_group_name: cfg.resource_group_name.clone(),
-            ..Default::default()
-        }),
-        request_source: format!("internal_lightning_{}", cfg.task_type),
-        ..Default::default()
-    };
-    while !metas.is_empty() {
-        if let Some(e) = ctx.err() {
-            return Err(Error::Source(std::sync::Arc::new(e)));
-        }
-        let count = if client.supports_multi_ingest() {
-            metas.len().min(limiter.burst().max(1))
-        } else {
-            1
-        };
-        limiter
-            .acquire(leader.store_id, count)
-            .map_err(|e| Error::Source(std::sync::Arc::new(e)))?;
-        let response = if client.supports_multi_ingest() {
-            client.multi_ingest(
-                ctx,
-                leader.store_id,
-                sst::MultiIngestRequest {
-                    context: Some(request_context.clone()),
-                    ssts: metas[..count].to_vec(),
-                },
-            )
-        } else {
-            client.ingest(
-                ctx,
-                leader.store_id,
-                sst::IngestRequest {
-                    context: Some(request_context.clone()),
-                    sst: Some(metas[0].clone()),
-                },
-            )
-        };
-        limiter.release(leader.store_id, count);
-        if let Some(error) = response?.error {
-            return Ok(Some(error));
-        }
-        metas.drain(..count);
-    }
-    Ok(None)
-}
 /// Go `jobStageTp`, the retry boundary after an import failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobStage {
@@ -1236,6 +1006,17 @@ pub enum JobStage {
     NeedRescan,
     /// Go `ingested`.
     Ingested,
+}
+impl std::fmt::Display for JobStage {
+    /// Go `jobStageTp.String`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::RegionScanned => "regionScanned",
+            Self::Wrote => "wrote",
+            Self::NeedRescan => "needRescan",
+            Self::Ingested => "ingested",
+        })
+    }
 }
 /// Go `getNextStageOnIngestError` (without a replacement region).
 pub fn get_next_stage_on_ingest_error(error: &Error) -> JobStage {
@@ -1326,29 +1107,32 @@ fn get_ingest_failed_msg(error: &errorpb::Error) -> String {
 mod tests {
     use super::*;
     use crate::engine::Engine;
+    use crate::local::{BackendConfig, LocalEngine};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use tidb_ingestor_engineapi::Engine as _;
     /// Go `doImport` over a local engine, as `ImportEngine` hands it.
     fn do_import(
         ctx: &Context,
-        engine: &std::sync::Arc<Engine>,
-        client: &dyn ImportClient,
+        engine: &Arc<Engine>,
+        client: &Arc<MockImportClient>,
         cfg: &BackendConfig,
         split_size: u64,
         split_keys: usize,
     ) -> Result<()> {
-        let mut local = crate::local::LocalEngine::new(std::sync::Arc::clone(engine), split_size, split_keys)?;
-        super::do_import(
-            ctx,
-            &mut local,
-            client,
-            cfg,
-            split_size,
-            split_keys,
-            &crate::localhelper::StoreWriteLimiter::new(0),
-            None,
-            false,
-            None,
-        )
+        let local = LocalEngine::new(Arc::clone(engine), split_size, split_keys)?;
+        let ingestor = Ingestor::new_for_test(ctx, cfg.clone(), Arc::clone(client) as _);
+        import_local(ctx, &ingestor, local, split_size, split_keys)
+    }
+    /// Go `Ingestor.doImport` of `local`'s own split keys.
+    fn import_local(
+        ctx: &Context,
+        ingestor: &Arc<Ingestor>,
+        mut local: LocalEngine,
+        split_size: u64,
+        split_keys: usize,
+    ) -> Result<()> {
+        let keys = local.get_region_split_keys().map_err(engine_error)?;
+        ingestor.do_import(ctx, &mut local, &keys, split_size, split_keys)
     }
     /// Go `region_job_test.go:TestNewWriteRequest`.
     #[test]
@@ -1499,43 +1283,41 @@ mod tests {
             Ok(0)
         }
     }
-    impl ImportClient for MockImportClient {
-        /// Go `split.SplitClient.GetRegion`.
-        fn get_region(&self, key: &[u8]) -> Result<RegionInfo> {
+    impl tidb_br::restore::split::ScanRegions for MockImportClient {
+        /// Go `testSplitClient.ScanRegions`.
+        fn scan_regions(&self, ctx: &Context, key: &[u8], end_key: &[u8], limit: usize) -> tidb_br::errors::Result<Vec<RegionInfo>> {
+            if let Some(error) = ctx.err() {
+                return Err(Arc::new(error));
+            }
             let scan = self.scans.fetch_add(1, Ordering::SeqCst);
             if self.region_fail_after.is_some_and(|count| scan >= count) {
-                return Err(Error::Other("meet error when generateJobForRange".into()));
+                return Err(tidb_br::errors::errorf("meet error when generateJobForRange"));
             }
-            let end_key = self
-                .region_boundaries
-                .iter()
-                .find(|end| end.as_slice() > key)
-                .cloned()
-                .unwrap_or_default();
-            let offset = if self.changed_peers.load(Ordering::SeqCst) {
-                10
-            } else {
-                0
-            };
+            let offset = if self.changed_peers.load(Ordering::SeqCst) { 10 } else { 0 };
             let peers = (1 + offset..=3 + offset)
-                .map(|id| metapb::Peer {
-                    id,
-                    store_id: id,
+                .map(|id| metapb::Peer { id, store_id: id, ..Default::default() })
+                .collect::<Vec<_>>();
+            let starts = std::iter::once(&[][..]).chain(self.region_boundaries.iter().map(Vec::as_slice));
+            let ends = self.region_boundaries.iter().map(Vec::as_slice).chain([&[][..]]);
+            Ok(starts
+                .zip(ends)
+                .filter(|(start, end)| (end.is_empty() || key < *end) && (end_key.is_empty() || *start < end_key))
+                .take(limit)
+                .map(|(start, end)| RegionInfo {
+                    leader: Some(peers[0]),
+                    region: metapb::Region {
+                        id: 1,
+                        peers: peers.clone(),
+                        start_key: start.to_vec(),
+                        end_key: end.to_vec(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 })
-                .collect::<Vec<_>>();
-            Ok(RegionInfo {
-                leader: Some(peers[0]),
-                region: metapb::Region {
-                    id: 1,
-                    peers,
-                    end_key,
-                    ..Default::default()
-                },
-            })
+                .collect())
         }
-        /// Go `Backend.generateJobForRange region-cache invalidation`.
-        fn invalidate_region(&self, _: &RegionInfo) {}
+    }
+    impl ImportClient for MockImportClient {
         /// Go `GetStoresInfo`.
         fn stores_info(&self) -> Result<Vec<tikv_client::pd_http::StoreInfo>> {
             Ok(self.stores.clone())
@@ -1672,12 +1454,12 @@ mod tests {
             )
             .unwrap();
         engine.flush().unwrap();
-        let client = MockImportClient {
+        let client = Arc::new(MockImportClient {
             writes: Mutex::new(vec![]),
             ingests: Mutex::new(vec![]),
             busy: AtomicBool::new(true),
             ..Default::default()
-        };
+        });
         let cfg = BackendConfig {
             local_store_dir: dir.path().into(),
             resource_group_name: String::new(),
@@ -1711,7 +1493,7 @@ mod tests {
     fn a_failed_ingest_request_is_sent_again() {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_of(dir.path(), 1, 1);
-        let client = MockImportClient { broken_ingests: 2.into(), ..Default::default() };
+        let client = Arc::new(MockImportClient { broken_ingests: 2.into(), ..Default::default() });
         do_import(&Context::background(), &engine, &client, &import_test_config(dir.path()), 96 << 20, 960_000).unwrap();
         assert_eq!(*client.writes.lock().unwrap(), [1, 2, 3]);
         assert_eq!(*client.ingests.lock().unwrap(), [1, 1, 1]);
@@ -1722,12 +1504,68 @@ mod tests {
     fn each_batch_goes_to_every_peer_in_turn() {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_of(dir.path(), 2, 16);
-        let client = MockImportClient { sent: Some(Mutex::default()), ..Default::default() };
+        let client = Arc::new(MockImportClient { sent: Some(Mutex::default()), ..Default::default() });
         let mut cfg = import_test_config(dir.path());
         cfg.kv_write_batch_size = 16;
         do_import(&Context::background(), &engine, &client, &cfg, 96 << 20, 960_000).unwrap();
         let sent = client.sent.as_ref().unwrap().lock().unwrap();
         let want: Vec<_> = ["meta", "batch", "batch", "close"].into_iter().flat_map(|m| (1..=3).map(move |id| (id, m))).collect();
+        assert_eq!(*sent, want);
+    }
+    /// Two pairs, which log each reading beside the messages of the streams.
+    struct LoggedData(Arc<MockImportClient>);
+    /// The pairs of [`LoggedData`] still to be read.
+    struct LoggedIter<'a>(&'a LoggedData, std::vec::IntoIter<tidb_ingestor_engineapi::Pair>);
+    impl tidb_ingestor_engineapi::ForwardIter for LoggedIter<'_> {
+        fn next_pair(&mut self) -> std::result::Result<Option<tidb_ingestor_engineapi::Pair>, tidb_ingestor_engineapi::Error> {
+            self.0.0.sent.as_ref().unwrap().lock().unwrap().push((0, "read"));
+            Ok(self.1.next())
+        }
+    }
+    impl IngestData for LoggedData {
+        fn get_first_and_last_key(
+            &self,
+            _: &[u8],
+            _: &[u8],
+        ) -> std::result::Result<Option<tidb_ingestor_engineapi::Pair>, tidb_ingestor_engineapi::Error> {
+            Ok(Some((b"a".to_vec(), b"b".to_vec())))
+        }
+        fn new_iter<'a>(
+            &'a self,
+            _: &[u8],
+            _: &[u8],
+        ) -> std::result::Result<Box<dyn tidb_ingestor_engineapi::ForwardIter + 'a>, tidb_ingestor_engineapi::Error> {
+            let pairs = [b"a", b"b"].map(|key| (key.to_vec(), vec![7; 16]));
+            Ok(Box::new(LoggedIter(self, Vec::from(pairs).into_iter())))
+        }
+        fn get_ts(&self) -> u64 {
+            42
+        }
+        fn finish(&self, _: i64, _: i64) {}
+    }
+    /// Go `doWrite`'s `flushKVs`: a batch is sent as soon as it is read, so a
+    /// job's pairs are never all in memory.
+    #[test]
+    fn a_write_sends_each_batch_before_it_reads_the_next() {
+        let client = Arc::new(MockImportClient { sent: Some(Mutex::default()), ..Default::default() });
+        let ctx = Context::background();
+        let mut cfg = import_test_config(std::path::Path::new("unused"));
+        cfg.kv_write_batch_size = 16;
+        let ingestor = Ingestor::new_for_test(&ctx, cfg, Arc::clone(&client) as _);
+        let data = Arc::new(LoggedData(Arc::clone(&client)));
+        let job = RegionJob::new(region_of(1), Some(data), Range::default(), 96 << 20, 960_000, None);
+        ingestor.do_write(&ctx, &job).unwrap();
+        let sent = client.sent.as_ref().unwrap().lock().unwrap();
+        let to_all = |message| (1..=3).map(move |id| (id, message));
+        let read = || std::iter::once((0, "read"));
+        let want: Vec<_> = to_all("meta")
+            .chain(read())
+            .chain(to_all("batch"))
+            .chain(read())
+            .chain(to_all("batch"))
+            .chain(read())
+            .chain(to_all("close"))
+            .collect();
         assert_eq!(*sent, want);
     }
     /// Go `doWrite`'s `regionMaxSize`: with a split size of at most 96 MiB a
@@ -1736,24 +1574,14 @@ mod tests {
     fn a_region_of_100_mib_is_written_at_once() {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_of(dir.path(), 100, 1 << 20);
-        let client = MockImportClient { sent: Some(Mutex::default()), ..Default::default() };
+        let client = Arc::new(MockImportClient { sent: Some(Mutex::default()), ..Default::default() });
         // The range holds more than the split size, as when the engine's
         // range properties underestimate it.
         assert_eq!(engine.get_region_split_keys(192 << 20, 960_000).unwrap().len(), 2);
-        let mut local = crate::local::LocalEngine::new(engine, 192 << 20, 960_000).unwrap();
-        super::do_import(
-            &Context::background(),
-            &mut local,
-            &client,
-            &import_test_config(dir.path()),
-            96 << 20,
-            960_000,
-            &crate::localhelper::StoreWriteLimiter::new(0),
-            None,
-            false,
-            None,
-        )
-        .unwrap();
+        let ctx = Context::background();
+        let local = LocalEngine::new(engine, 192 << 20, 960_000).unwrap();
+        let ingestor = Ingestor::new_for_test(&ctx, import_test_config(dir.path()), Arc::clone(&client) as _);
+        import_local(&ctx, &ingestor, local, 96 << 20, 960_000).unwrap();
         let closes = client.sent.as_ref().unwrap().lock().unwrap().iter().filter(|(_, m)| *m == "close").count();
         assert_eq!(closes, 3, "one write to each peer");
     }
@@ -1768,24 +1596,15 @@ mod tests {
             store: MetaStore { id: id as _, address: format!("tikv{id}"), ..Default::default() },
             status: StoreStatus { capacity: "100 GB".into(), available: available.into(), ..Default::default() },
         };
-        let client = MockImportClient {
+        let client = Arc::new(MockImportClient {
             stores: vec![store(1, "50 GB"), store(2, "4 GB"), store(3, "50 GB")],
             ..Default::default()
-        };
+        });
         let import = |check_tikv_space| {
-            let mut local = crate::local::LocalEngine::new(std::sync::Arc::clone(&engine), 96 << 20, 960_000).unwrap();
-            super::do_import(
-                &Context::background(),
-                &mut local,
-                &client,
-                &import_test_config(dir.path()),
-                96 << 20,
-                960_000,
-                &crate::localhelper::StoreWriteLimiter::new(0),
-                None,
-                check_tikv_space,
-                None,
-            )
+            let ctx = Context::background();
+            let local = LocalEngine::new(Arc::clone(&engine), 96 << 20, 960_000).unwrap();
+            let ingestor = Ingestor::over(&ctx, import_test_config(dir.path()), Arc::clone(&client) as _, check_tikv_space);
+            import_local(&ctx, &ingestor, local, 96 << 20, 960_000)
         };
         let error = import(true).unwrap_err().to_string();
         assert!(error.contains("the remaining storage capacity of TiKV(tikv2) is less than 10%"), "{error}");
@@ -1820,10 +1639,10 @@ mod tests {
             .append_rows(0, &[(b"a".to_vec(), b"a".to_vec(), vec![])])
             .unwrap();
         engine.flush().unwrap();
-        let client = MockImportClient {
+        let client = Arc::new(MockImportClient {
             not_leader: AtomicBool::new(true),
             ..Default::default()
-        };
+        });
         let mut cfg = import_test_config(dir.path());
         cfg.should_check_write_stall = true;
         do_import(
@@ -1858,10 +1677,10 @@ mod tests {
             )
             .unwrap();
         engine.flush().unwrap();
-        let client = MockImportClient {
+        let client = Arc::new(MockImportClient {
             not_leader: AtomicBool::new(true),
             ..Default::default()
-        };
+        });
         do_import(
             &Context::background(),
             &engine,
@@ -1878,29 +1697,31 @@ mod tests {
         assert_eq!(*client.ingests.lock().unwrap(), [1, 11, 11]);
         assert_eq!(engine.imported_statistics(), (6, 2));
     }
+    /// Region `base` with a leader and two followers on the stores after `base`.
+    fn region_of(base: u64) -> RegionInfo {
+        let peers: Vec<_> = (0..3).map(|i| metapb::Peer { id: base + i, store_id: base + i, ..Default::default() }).collect();
+        RegionInfo {
+            leader: Some(peers[0]),
+            region: metapb::Region { id: base, peers, ..Default::default() },
+            ..Default::default()
+        }
+    }
     /// Go `TestMultiIngest`'s unsupported-cluster fallback through `doIngest`:
     /// single-SST imports remove completed entries and bypass MultiIngest probes.
     #[test]
     fn test_multi_ingest_fallback() {
-        let client = MockImportClient {
+        let client = Arc::new(MockImportClient {
             single_ingest: true,
             ..Default::default()
-        };
+        });
         let mut cfg = import_test_config(std::path::Path::new("unused"));
         cfg.should_check_write_stall = true;
         let ctx = Context::background();
-        let limiter = IngestLimiter::new(ctx.clone(), 0, 0.0);
-        let mut metas = vec![sst::SstMeta::default(); 3];
-        do_ingest(
-            &ctx,
-            &client,
-            &cfg,
-            &limiter,
-            &client.get_region(&[]).unwrap(),
-            &mut metas,
-        )
-        .unwrap();
-        assert!(metas.is_empty());
+        let ingestor = Ingestor::new_for_test(&ctx, cfg, Arc::clone(&client) as _);
+        let mut job = RegionJob::new(region_of(1), None, Range::default(), 0, 0, None);
+        job.write_result = Some(TiKVWriteResult { sst_meta: vec![sst::SstMeta::default(); 3], ..Default::default() });
+        assert!(ingestor.do_ingest(&ctx, &mut job).unwrap().is_none());
+        assert!(job.write_result.unwrap().sst_meta.is_empty());
         assert_eq!(*client.ingests.lock().unwrap(), [1, 1, 1]);
     }
     /// Go `TestCtxCancelIsIgnored`: cancellation from a failed worker must not
@@ -1927,10 +1748,10 @@ mod tests {
             engine.get_region_split_keys(1, 1).unwrap(),
             [vec![b'a'], vec![b'b'], vec![b'c', 0]]
         );
-        let client = MockImportClient {
+        let client = Arc::new(MockImportClient {
             region_boundaries: vec![vec![b'b'], vec![b'c']],
             ..Default::default()
-        };
+        });
         let error = do_import(
             &Context::background(),
             &engine,
@@ -1965,7 +1786,7 @@ mod tests {
             .append_rows(0, &[(b"a".to_vec(), b"a".to_vec(), vec![])])
             .unwrap();
         engine.flush().unwrap();
-        let client = MockImportClient::default();
+        let client = Arc::new(MockImportClient::default());
         let error = do_import(
             &Context::background(),
             &engine,
@@ -1983,32 +1804,16 @@ mod tests {
     /// annotated with the expected leader, a retryable error).
     #[test]
     fn do_write_change_epoch_version_and_no_leader() {
-        let client = MockImportClient::default();
-        let cfg = import_test_config(std::path::Path::new("unused"));
+        let dir = tempfile::tempdir().unwrap();
         let ctx = Context::background();
-        let write_limiter = crate::localhelper::StoreWriteLimiter::new(0);
-        let peers: Vec<_> = (1..=3)
-            .map(|i| metapb::Peer {
-                id: i,
-                store_id: i,
-                ..Default::default()
-            })
-            .collect();
-        let region = RegionInfo {
-            region: metapb::Region {
-                id: 7,
-                peers: peers.clone(),
-                region_epoch: Some(metapb::RegionEpoch { conf_ver: 5, version: 9 }),
-                ..Default::default()
-            },
-            leader: Some(peers[1]),
-        };
-        let pairs = [sst::Pair {
-            key: b"a".to_vec(),
-            value: b"a".to_vec(),
-            ..Default::default()
-        }];
-        let write = || do_write(&ctx, &client, &cfg, &region, pairs.to_vec(), 42, &write_limiter, None);
+        let ingestor =
+            Ingestor::new_for_test(&ctx, import_test_config(dir.path()), Arc::new(MockImportClient::default()) as _);
+        let mut region = region_of(1);
+        region.region.region_epoch = Some(metapb::RegionEpoch { conf_ver: 5, version: 9 });
+        region.leader = Some(region.region.peers[1]);
+        let data = engine_of(dir.path(), 1, 1);
+        let job = RegionJob::new(region, Some(data as _), Range::default(), 96 << 20, 960_000, None);
+        let write = || ingestor.do_write(&ctx, &job);
         for (terms, epoch) in [("return(3)", (5, 12)), ("return(-2)", (3, 9))] {
             let _fp = tidb_failpoint::enable_for_test(
                 "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/changeEpochVersion",
@@ -2032,58 +1837,32 @@ mod tests {
     /// 21/22/23 still ingests, and the unfinished range retains its retry count.
     #[test]
     fn test_check_peers_busy() {
-        let client = MockImportClient {
+        let client = Arc::new(MockImportClient {
             busy: AtomicBool::new(true),
             busy_store: Some(12),
             ..Default::default()
-        };
+        });
         let mut cfg = import_test_config(std::path::Path::new("unused"));
         cfg.should_check_write_stall = true;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::open(dir.path().join("engine"), 42, false, 1024).unwrap());
+        let rows = [b'a', b'b'].map(|key| (vec![key], vec![key], vec![]));
+        engine.append_rows(0, &rows).unwrap();
+        engine.flush().unwrap();
         let ctx = Context::background();
-        let limiter = IngestLimiter::new(ctx.clone(), 0, 0.0);
-        let write_limiter = crate::localhelper::StoreWriteLimiter::new(0);
+        let ingestor = Ingestor::new_for_test(&ctx, cfg, Arc::clone(&client) as _);
         let mut retry = None;
-        for (base, start, end) in [(10, b'a', b'b'), (20, b'b', b'c')] {
-            let peers: Vec<_> = (1..=3)
-                .map(|i| metapb::Peer {
-                    id: base + i,
-                    store_id: base + i,
-                    ..Default::default()
-                })
-                .collect();
-            let region = RegionInfo {
-                region: metapb::Region {
-                    id: base,
-                    peers: peers.clone(),
-                    ..Default::default()
-                },
-                leader: Some(peers[0]),
-            };
-            let mut result = do_write(
-                &ctx,
-                &client,
-                &cfg,
-                &region,
-                vec![sst::Pair {
-                    key: vec![start],
-                    value: vec![start],
-                    ..Default::default()
-                }],
-                42,
-                &write_limiter,
-                None,
-            )
-            .unwrap();
-            let mut job = RegionJob::new(region.clone(), None, vec![start], vec![end], 0, 0);
+        for (base, start, end) in [(11, b'a', b'b'), (21, b'b', b'c')] {
+            let range = Range { start: vec![start], end: vec![end] };
+            let mut job = RegionJob::new(region_of(base), Some(engine.clone() as _), range, 96 << 20, 960_000, None);
             job.retry_count = 20;
+            job.write_result = Some(ingestor.do_write(&ctx, &job).unwrap());
             job.stage = JobStage::Wrote;
-            if let Err(error) =
-                ingest(&ctx, &client, &cfg, &limiter, &region, &mut result.sst_meta)
-            {
+            if let Err(error) = ingestor.ingest(&ctx, &mut job) {
                 job.last_retryable_error = Some(error);
                 retry = Some(job);
             } else {
-                assert!(result.sst_meta.is_empty());
+                assert!(job.write_result.unwrap().sst_meta.is_empty());
             }
         }
         assert_eq!(*client.writes.lock().unwrap(), [11, 12, 13, 21, 22, 23]);
@@ -2093,18 +1872,14 @@ mod tests {
         drop(tx);
         let (out, _) = tidb_goruntime::chan::bounded(0);
         let retryer = RegionJobRetryer::new(&ctx, out);
-        Dispatcher {
-            ctx,
-            input: rx,
-            retryer: &retryer,
-        }
-        .run()
-        .unwrap();
+        let dispatcher = Dispatcher::new(&ctx, rx, &retryer);
+        dispatcher.mark_all_jobs_succeeded();
+        dispatcher.run().unwrap();
         let queue = retryer.queue.lock().unwrap();
         let job = &queue.2.first_key_value().unwrap().1;
         assert_eq!(job.stage, JobStage::Wrote);
         assert_eq!(job.retry_count, 21);
-        assert_eq!(job.key_range, (b"a".to_vec(), b"b".to_vec()));
+        assert_eq!(job.key_range, Range { start: b"a".to_vec(), end: b"b".to_vec() });
     }
     /// Go `TestDoImport`: write retry, partial writes, ingest/write rescans,
     /// initial-generation failure, rescan-generation failure and fatal write.
@@ -2117,10 +1892,10 @@ mod tests {
             .into();
         engine.append_rows(0, &rows).unwrap();
         engine.flush().unwrap();
-        let client = MockImportClient {
+        let client = Arc::new(MockImportClient {
             region_boundaries: vec![b"b".to_vec(), b"c".to_vec(), b"c2".to_vec(), b"d".to_vec()],
             ..Default::default()
-        };
+        });
         for (key, message) in [
             (b"a".as_slice(), "RequestTooNew"),
             (b"c2".as_slice(), "is not fully replicated"),
@@ -2161,17 +1936,19 @@ mod tests {
                 .values()
                 .all(|errors| errors.is_empty())
         );
+        // The scan itself retries, twice at each of its two levels here.
+        tidb_br::restore::split::WAIT_REGION_ONLINE_ATTEMPT_TIMES.store(2, Ordering::SeqCst);
         for rescan in [false, true] {
-            let client = MockImportClient {
+            let client = Arc::new(MockImportClient {
                 region_fail_after: Some(usize::from(rescan)),
                 not_leader: AtomicBool::new(rescan),
                 ..Default::default()
-            };
+            });
             let error =
                 do_import(&Context::background(), &engine, &client, &cfg, 1, 960_000).unwrap_err();
-            assert_eq!(error.to_string(), "meet error when generateJobForRange");
+            assert!(error.to_string().contains("meet error when generateJobForRange"), "{error}");
         }
-        let client = MockImportClient::default();
+        let client = Arc::new(MockImportClient::default());
         client
             .write_errors
             .lock()
@@ -2198,7 +1975,7 @@ mod tests {
             if !mid_flight {
                 cancel.cancel();
             }
-            let result = do_import(&parent, &engine, &MockImportClient::default(), &cfg, 1, 960_000);
+            let result = do_import(&parent, &engine, &Arc::new(MockImportClient::default()), &cfg, 1, 960_000);
             let error = result.expect_err("a cancelled import is not done");
             assert!(error.to_string().contains("context canceled"), "mid_flight={mid_flight}: {error}");
         }
@@ -2222,7 +1999,7 @@ mod tests {
             )
         };
         tidb_goruntime::thread::scope(|scope| {
-            let import = scope.spawn(|| do_import(&parent, &engine, &MockImportClient::default(), &cfg, 1, 960_000));
+            let import = scope.spawn(|| do_import(&parent, &engine, &Arc::new(MockImportClient::default()), &cfg, 1, 960_000));
             started.recv_timeout(Duration::from_secs(10)).expect("a region job worker starts");
             cancel.cancel();
             let error = import.join().unwrap().expect_err("a cancelled import is not done");
@@ -2374,18 +2151,20 @@ pub struct TiKVWriteResult {
     /// Go `sstMeta`.
     pub sst_meta: Vec<sst::SstMeta>,
 }
-/// Go `regionJob`; Rust's lifetime keeps the ingest data alive through retries.
-pub struct RegionJob<'a> {
-    /// Go `keyRange`.
-    pub key_range: (Vec<u8>, Vec<u8>),
+/// Go `regionJob`: the data of one key range to write to and ingest into one
+/// region.
+pub struct RegionJob {
+    /// Go `keyRange`: it may change while the job runs, after partial data is
+    /// written or the region splits.
+    pub key_range: Range,
     /// Go `region`.
     pub region: Option<RegionInfo>,
-    /// Go `stage`.
+    /// Go `stage`, changed only by [`RegionJob::convert_stage_to`].
     pub stage: JobStage,
-    /// Go `writeResult`.
+    /// Go `writeResult`, available in the wrote and ingested stages.
     pub write_result: Option<TiKVWriteResult>,
     /// Go `ingestData`.
-    pub ingest_data: Option<std::sync::Arc<dyn tidb_ingestor_engineapi::IngestData + 'a>>,
+    pub ingest_data: Option<Arc<dyn IngestData>>,
     /// Go `regionSplitSize`.
     pub region_split_size: u64,
     /// Go `regionSplitKeys`.
@@ -2397,32 +2176,33 @@ pub struct RegionJob<'a> {
     /// Go `lastRetryableErr`.
     pub last_retryable_error: Option<Error>,
     /// Go `metrics`.
-    pub(crate) metrics: Option<std::sync::Arc<tidb_lightning_metric::Common>>,
-    pub(crate) completion: Option<JobRef>,
+    pub(crate) metrics: Option<Arc<tidb_lightning_metric::Common>>,
+    /// Go `ref` until `done`: dropping the job releases it.
+    pub(crate) job_ref: Option<JobRef>,
 }
-impl<'a> RegionJob<'a> {
+impl RegionJob {
     /// Go `newRegionJob`.
     pub fn new(
         region: RegionInfo,
-        data: Option<std::sync::Arc<dyn tidb_ingestor_engineapi::IngestData + 'a>>,
-        start: Vec<u8>,
-        end: Vec<u8>,
-        size: u64,
-        keys: u64,
+        data: Option<Arc<dyn IngestData>>,
+        key_range: Range,
+        region_split_size: u64,
+        region_split_keys: u64,
+        metrics: Option<&Arc<tidb_lightning_metric::Common>>,
     ) -> Self {
         Self {
-            key_range: (start, end),
+            key_range,
             region: Some(region),
             stage: JobStage::RegionScanned,
             write_result: None,
             ingest_data: data,
-            region_split_size: size,
-            region_split_keys: keys,
+            region_split_size,
+            region_split_keys,
             retry_count: 0,
             wait_until: std::time::Instant::now(),
             last_retryable_error: None,
-            metrics: None,
-            completion: None,
+            metrics: metrics.cloned(),
+            job_ref: None,
         }
     }
     /// Go `regionJob.convertStageTo`.
@@ -2432,42 +2212,74 @@ impl<'a> RegionJob<'a> {
             JobStage::RegionScanned => self.write_result = None,
             JobStage::NeedRescan => self.region = None,
             JobStage::Ingested => {
-                if let (Some(data), Some(result)) = (&self.ingest_data, self.write_result.as_ref()) {
-                    data.finish(result.total_bytes as i64, result.count as i64);
+                // when writing is skipped because key range is empty
+                let Some(written) = &self.write_result else { return };
+                if let Some(data) = &self.ingest_data {
+                    data.finish(written.total_bytes as i64, written.count as i64);
                 }
-                if let (Some(metrics), Some(result)) = (&self.metrics, self.write_result.as_ref()) {
+                if let Some(metrics) = &self.metrics {
                     metrics
                         .bytes_counter
                         .with_label_values(&[tidb_lightning_metric::STATE_IMPORTED])
-                        .inc_by(result.total_bytes as f64);
+                        .inc_by(written.total_bytes as f64);
                 }
             }
             JobStage::Wrote => {}
         }
     }
 }
-/// Go `newRegionJobs`. RegionInfo already contains decoded logical bounds.
-pub fn new_region_jobs<'a>(
-    regions: &[RegionInfo],
-    data: Option<std::sync::Arc<dyn tidb_ingestor_engineapi::IngestData + 'a>>,
-    ranges: &[(Vec<u8>, Vec<u8>)],
-    size: u64,
-    keys: u64,
-) -> Vec<RegionJob<'a>> {
-    let mut jobs = Vec::new();
-    for range in ranges {
-        for region in regions {
-            let start = range.0.clone().max(region.region.start_key.clone());
-            let end = if region.region.end_key.is_empty() {
-                range.1.clone()
-            } else if range.1.is_empty() {
-                region.region.end_key.clone()
-            } else {
-                range.1.clone().min(region.region.end_key.clone())
-            };
-            if crate::localhelper::before_end(&start, &end) {
-                jobs.push(RegionJob::new(region.clone(), data.clone(), start, end, size, keys));
-            }
+impl tidb_resourcemanager_pool_workerpool::TaskMayPanic<Error> for RegionJob {
+    /// Go `regionJob.RecoverArgs`.
+    fn recover_args(&self) -> (String, String, Option<Error>) {
+        ("regionJob".into(), "regionJob".into(), None)
+    }
+}
+
+/// Go `newRegionJobs`: the jobs of `sorted_job_ranges` in `sorted_regions`,
+/// whose bounds are already decoded.
+pub fn new_region_jobs(
+    sorted_regions: &[RegionInfo],
+    data: Option<&Arc<dyn IngestData>>,
+    sorted_job_ranges: &[Range],
+    region_split_size: u64,
+    region_split_keys: u64,
+    metrics: Option<&Arc<tidb_lightning_metric::Common>>,
+) -> Vec<RegionJob> {
+    let mut jobs = Vec::with_capacity(sorted_regions.len().max(sorted_job_ranges.len()) * 2);
+    let mut regions = sorted_regions.iter();
+    let Some(mut region) = regions.next() else { return jobs };
+    for job_range in sorted_job_ranges {
+        let mut push = |region: &RegionInfo, end: &[u8]| {
+            let start = job_range.start.clone().max(region.region.start_key.clone());
+            jobs.push(RegionJob::new(
+                region.clone(),
+                data.cloned(),
+                Range { start, end: end.to_vec() },
+                region_split_size,
+                region_split_keys,
+                metrics,
+            ));
+        };
+        // build the job and move to next region for these cases:
+        //
+        // --region--)           or   -----region--)
+        // -------job range--)        --job range--)
+        while !crate::localhelper::before_end(&job_range.end, &region.region.end_key) {
+            push(region, &region.region.end_key);
+            let Some(next) = regions.next() else { return jobs };
+            region = next;
+        }
+        // now we can make sure
+        //
+        //               --region--)
+        // --job range--)
+        //
+        // only need to handle the case that job range has remaining part after above loop:
+        //
+        //            [----region--)
+        // --job range--)
+        if region.region.start_key < job_range.end {
+            push(region, &job_range.end);
         }
     }
     jobs
@@ -2499,22 +2311,18 @@ mod job_tests {
                         end_key: if keys[1] == 0 { vec![] } else { vec![keys[1]] },
                         ..Default::default()
                     },
-                    leader: None,
+                    ..Default::default()
                 })
                 .collect();
-            let ranges: Vec<_> = ranges
-                .windows(2)
-                .map(|keys| (vec![keys[0]], vec![keys[1]]))
-                .collect();
-            let jobs = new_region_jobs(&regions, None, &ranges, 0, 0);
+            let ranges_of = |keys: &[u8]| -> Vec<_> {
+                keys.windows(2).map(|keys| Range { start: vec![keys[0]], end: vec![keys[1]] }).collect()
+            };
+            let jobs = new_region_jobs(&regions, None, &ranges_of(&ranges), 0, 0, None);
             assert_eq!(
                 jobs.into_iter()
                     .map(|job| job.key_range)
                     .collect::<Vec<_>>(),
-                expected
-                    .windows(2)
-                    .map(|keys| (vec![keys[0]], vec![keys[1]]))
-                    .collect::<Vec<_>>()
+                ranges_of(&expected)
             );
         }
     }
@@ -2535,7 +2343,7 @@ mod job_tests {
             range: Some(sst::Range { start, end: vec![2] }),
             ..Default::default()
         };
-        let job_region = RegionInfo { region: region(1), leader: Some(leader) };
+        let job_region = RegionInfo { region: region(1), leader: Some(leader), ..Default::default() };
         let error = errorpb::Error {
             epoch_not_match: Some(errorpb::EpochNotMatch { current_regions: vec![region(2)] }),
             ..Default::default()
@@ -2547,21 +2355,21 @@ mod job_tests {
 
 /// Go `regionJobRetryer`; owned jobs replace Go's reference-counted queue.
 /// The queue lock is never held while delivering a job to a blocked worker.
-pub struct RegionJobRetryer<'a> {
+pub struct RegionJobRetryer {
     ctx: Context,
     cancel: tidb_gocontext::CancelFunc,
     queue: Mutex<(
         bool,
         u64,
-        std::collections::BTreeMap<(std::time::Instant, u64), RegionJob<'a>>,
+        std::collections::BTreeMap<(std::time::Instant, u64), RegionJob>,
     )>,
     reload: tidb_goruntime::chan::Sender<()>,
     wake: tidb_goruntime::chan::Receiver<()>,
-    output: Mutex<Option<tidb_goruntime::chan::Sender<RegionJob<'a>>>>,
+    output: Mutex<Option<tidb_goruntime::chan::Sender<RegionJob>>>,
 }
-impl<'a> RegionJobRetryer<'a> {
+impl RegionJobRetryer {
     /// Go `newRegionJobRetryer`.
-    pub fn new(ctx: &Context, output: tidb_goruntime::chan::Sender<RegionJob<'a>>) -> Self {
+    pub fn new(ctx: &Context, output: tidb_goruntime::chan::Sender<RegionJob>) -> Self {
         let (ctx, cancel) = Context::with_cancel(ctx);
         let (reload, wake) = tidb_goruntime::chan::bounded(1);
         Self {
@@ -2574,7 +2382,7 @@ impl<'a> RegionJobRetryer<'a> {
         }
     }
     /// Go `regionJobRetryer.push`, returning ownership when the queue is closed.
-    pub fn push(&self, job: RegionJob<'a>) -> std::result::Result<(), RegionJob<'a>> {
+    pub fn push(&self, job: RegionJob) -> std::result::Result<(), RegionJob> {
         let mut queue = self.queue.lock().unwrap();
         if queue.0 {
             return Err(job);
@@ -2631,55 +2439,121 @@ impl<'a> RegionJobRetryer<'a> {
         queue.2.clear();
     }
 }
-/// Go `dispatcher`: stage-driven completion and capped exponential retries.
-pub struct Dispatcher<'a, 'b> {
+/// Go `maxRetryBackoffSecond`.
+const MAX_RETRY_BACKOFF_SECOND: u64 = 30;
+
+/// Go `dispatcher`: hands the jobs the workers are done with to the retryer,
+/// or ends them.
+pub struct Dispatcher<'a> {
     /// Go `workerCtx`.
-    pub ctx: Context,
+    ctx: Context,
+    /// Go `allJobsSucceeded`, which tells the normal closing of the result
+    /// channel from an error's cleanup: closed when the sender is taken.
+    all_jobs_succeeded: Mutex<Option<tidb_goruntime::chan::Sender<()>>>,
+    succeeded: tidb_goruntime::chan::Receiver<()>,
     /// Go `jobFromWorkerCh`.
-    pub input: tidb_goruntime::chan::Receiver<RegionJob<'a>>,
+    input: tidb_goruntime::chan::Receiver<RegionJob>,
     /// Go `retryer`.
-    pub retryer: &'b RegionJobRetryer<'a>,
+    retryer: &'a RegionJobRetryer,
 }
-impl Dispatcher<'_, '_> {
+impl<'a> Dispatcher<'a> {
+    /// Go `newDispatcher`.
+    pub fn new(ctx: &Context, input: tidb_goruntime::chan::Receiver<RegionJob>, retryer: &'a RegionJobRetryer) -> Self {
+        let (sender, succeeded) = tidb_goruntime::chan::bounded(0);
+        Self { ctx: ctx.clone(), all_jobs_succeeded: Mutex::new(Some(sender)), succeeded, input, retryer }
+    }
+
+    /// Go `dispatcher.markAllJobsSucceeded`.
+    pub fn mark_all_jobs_succeeded(&self) {
+        self.all_jobs_succeeded.lock().unwrap().take();
+    }
+
     /// Go `dispatcher.run`.
     pub fn run(&self) -> Result<()> {
+        let ended = || Err(self.ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled).into());
         loop {
-            let mut job = tidb_goruntime::select! { recv(self.ctx.done()) -> _ => return Ok(()),recv(self.input) -> job => match job { Ok(job) => job,Err(_) => { self.retryer.close();return Ok(()); } } };
-            match job.stage {
-                JobStage::RegionScanned | JobStage::Wrote => {
-                    job.retry_count += 1;
-                    if job.retry_count > crate::local::MAX_WRITE_AND_INGEST_RETRY_TIMES.load(std::sync::atomic::Ordering::SeqCst) {
-                        return Err(job
-                            .last_retryable_error
-                            .take()
-                            .unwrap_or_else(|| Error::Other("retry limit exceeded".into())));
-                    }
-                    let mut backoff =
-                        Duration::from_secs((1_u64 << job.retry_count.min(5)).min(30));
-                    tidb_failpoint::inject_call(
-                        "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/adjustRegionJobRetryBackoff",
-                        &mut backoff,
-                    );
-                    job.wait_until = std::time::Instant::now() + backoff;
-                    let _ = self.retryer.push(job);
+            let job = tidb_goruntime::select! {
+                recv(self.ctx.done()) -> _ => return ended(),
+                recv(self.input) -> job => job,
+            };
+            let Ok(job) = job else {
+                tidb_failpoint::inject_call(
+                    "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/beforeWaitForRegionJobWorkerPoolOutcome",
+                    &mut (),
+                );
+                tidb_goruntime::select! {
+                    recv(self.ctx.done()) -> _ => return ended(),
+                    recv(self.succeeded) -> _ => {}
                 }
+                self.retryer.close();
+                return Ok(());
+            };
+            match job.stage {
+                JobStage::RegionScanned | JobStage::Wrote => self.retry(job)?,
                 JobStage::Ingested => {}
                 JobStage::NeedRescan => panic!("should not reach here"),
             }
         }
     }
+
+    /// `dispatcher.run`'s retry of a job that is not ingested yet.
+    fn retry(&self, mut job: RegionJob) -> Result<()> {
+        let field = |name, text: String| Field::string(name, text);
+        job.retry_count += 1;
+        if job.retry_count > crate::local::MAX_WRITE_AND_INGEST_RETRY_TIMES.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(last_err) = job.last_retryable_error.take() {
+                return Err(last_err);
+            }
+            let last_err = Error::Other("retry limit exceeded".into());
+            tidb_log::error(
+                "lastRetryableErr should not be nil",
+                &[
+                    logutil::key("startKey", &job.key_range.start),
+                    logutil::key("endKey", &job.key_range.end),
+                    field("stage", job.stage.to_string()),
+                    tidb_logutil::zap_error(&last_err),
+                ],
+            );
+            return Err(last_err);
+        }
+        // max retry backoff time: 2+4+8+16+30*26=810s
+        let mut backoff = Duration::from_secs((1_u64 << job.retry_count.min(5)).min(MAX_RETRY_BACKOFF_SECOND));
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/adjustRegionJobRetryBackoff",
+            &mut backoff,
+        );
+        job.wait_until = std::time::Instant::now() + backoff;
+        let mut fields = vec![
+            logutil::key("startKey", &job.key_range.start),
+            logutil::key("endKey", &job.key_range.end),
+            field("stage", job.stage.to_string()),
+            Field::new("retryCount", tidb_log::Value::I64(job.retry_count as i64)),
+            Field::string("waitUntil", tidb_log::format_time(&(chrono::Local::now() + backoff).fixed_offset())),
+        ];
+        fields.extend(job.last_retryable_error.as_ref().map(short_error));
+        tidb_log::info("put job back to jobCh to retry later", &fields);
+        // A closed retryer (a worker failed) gives the job back, which ends it.
+        drop(self.retryer.push(job));
+        Ok(())
+    }
 }
-struct BalanceState<'a> {
-    jobs: std::collections::BTreeMap<u64, RegionJob<'a>>,
+
+/// Go `log.ShortError` of a backend error.
+pub(crate) fn short_error(error: &Error) -> Field {
+    Field::string("error", error.to_string())
+}
+
+struct BalanceState {
+    jobs: std::collections::BTreeMap<u64, RegionJob>,
     next: u64,
     load: HashMap<u64, usize>,
 }
 /// Go `storeBalancer`; a single mutex makes selection and peer-load accounting
 /// atomic, including repeated peer store IDs.
-pub struct StoreBalancer<'a> {
-    state: Mutex<BalanceState<'a>>,
+pub struct StoreBalancer {
+    state: Mutex<BalanceState>,
 }
-impl<'a> Default for StoreBalancer<'a> {
+impl Default for StoreBalancer {
     /// Go `newStoreBalancer`.
     fn default() -> Self {
         Self {
@@ -2691,9 +2565,9 @@ impl<'a> Default for StoreBalancer<'a> {
         }
     }
 }
-impl<'a> StoreBalancer<'a> {
+impl StoreBalancer {
     /// Go `storeBalancer.runReadToWorkerCh` queue insertion.
-    pub fn push(&self, job: RegionJob<'a>) {
+    pub fn push(&self, job: RegionJob) {
         let mut state = self.state.lock().unwrap();
         let id = state.next;
         state.next += 1;
@@ -2704,7 +2578,7 @@ impl<'a> StoreBalancer<'a> {
         self.state.lock().unwrap().jobs.len()
     }
     /// Go `storeBalancer.pickJob`.
-    pub fn pick_job(&self) -> Option<RegionJob<'a>> {
+    pub fn pick_job(&self) -> Option<RegionJob> {
         let mut state = self.state.lock().unwrap();
         let id = *state
             .jobs
@@ -2732,54 +2606,104 @@ impl<'a> StoreBalancer<'a> {
     pub fn release_store_load(&self, peers: &[metapb::Peer]) {
         let mut state = self.state.lock().unwrap();
         for peer in peers {
-            if let Some(load) = state.load.get_mut(&peer.store_id) {
-                assert!(*load > 0);
-                *load -= 1;
-            }
+            let Some(load) = state.load.get_mut(&peer.store_id) else {
+                tidb_intest::assert_with_message(false, format!("missing key in storeLoadMap. key: {}", peer.store_id));
+                tidb_log::error("missing key in storeLoadMap", &[Field::new("storeID", tidb_log::Value::U64(peer.store_id))]);
+                continue;
+            };
+            *load -= 1;
         }
     }
-    /// Go `storeBalancer.run`: read while the delivery worker is blocked.
+    /// Whether no store has a job being processed.
+    pub(crate) fn no_load(&self) -> bool {
+        self.state.lock().unwrap().load.values().all(|load| *load == 0)
+    }
+    /// Go `storeBalancer.run`. Neither side fails except by a panic, so it
+    /// makes use of the error group.
     pub fn run(
         &self,
         ctx: &Context,
-        input: tidb_goruntime::chan::Receiver<RegionJob<'a>>,
-        output: tidb_goruntime::chan::Sender<RegionJob<'a>>,
-    ) {
-        let (wake_tx, wake) = tidb_goruntime::chan::bounded(1);
-        let (ctx, cancel) = Context::with_cancel(ctx);
+        input: tidb_goruntime::chan::Receiver<RegionJob>,
+        output: tidb_goruntime::chan::Sender<RegionJob>,
+    ) -> Result<()> {
+        let (group, ctx) = ErrorGroupWithRecover::with_ctx(ctx, recovered_error);
+        let (send_ctx, cancel_send) = Context::with_cancel(&ctx);
+        let (wake_sender, wake) = tidb_goruntime::chan::bounded(1);
         tidb_goruntime::thread::scope(|scope| {
-            scope.spawn(|| loop {
-                tidb_goruntime::select! {
-                    recv(ctx.done()) -> _ => return,
-                    recv(wake) -> _ => {}
-                }
-                while let Some(job) = self.pick_job() {
-                    let peers = job.region.as_ref().map(|r| r.region.peers.clone()).unwrap_or_default();
-                    tidb_goruntime::select! {
-                        recv(ctx.done()) -> _ => { self.release_store_load(&peers);return; },
-                        send(output,job) -> sent => if sent.is_err() { self.release_store_load(&peers);cancel.cancel();return; }
-                    }
-                }
+            scope.spawn(|| {
+                group.run(|| {
+                    self.run_send_to_worker(&send_ctx, &wake, output);
+                    Ok(())
+                });
             });
-            loop {
-                tidb_goruntime::select! {
-                    recv(ctx.done()) -> _ => break,
-                    recv(input) -> job => match job {
-                        Ok(job) => { self.push(job);let _ = wake_tx.try_send(()); },
-                        Err(_) => break,
-                    }
+            group.run(|| {
+                self.run_read_to_worker_ch(&ctx, input, &wake_sender);
+                cancel_send.cancel();
+                Ok(())
+            });
+        });
+        group.wait()?;
+        self.state.lock().unwrap().jobs.clear();
+        Ok(())
+    }
+    /// Go `storeBalancer.runReadToWorkerCh`.
+    fn run_read_to_worker_ch(
+        &self,
+        ctx: &Context,
+        input: tidb_goruntime::chan::Receiver<RegionJob>,
+        wake_send_to_worker: &tidb_goruntime::chan::Sender<()>,
+    ) {
+        loop {
+            tidb_goruntime::select! {
+                recv(ctx.done()) -> _ => return,
+                recv(input) -> job => {
+                    let Ok(job) = job else { return };
+                    self.push(job);
+                    let _ = wake_send_to_worker.try_send(());
                 }
             }
-            cancel.cancel();
-        });
-        self.state.lock().unwrap().jobs.clear();
+        }
+    }
+    /// Go `storeBalancer.runSendToWorker`.
+    fn run_send_to_worker(
+        &self,
+        ctx: &Context,
+        wake: &tidb_goruntime::chan::Receiver<()>,
+        output: tidb_goruntime::chan::Sender<RegionJob>,
+    ) {
+        loop {
+            tidb_goruntime::select! {
+                recv(ctx.done()) -> _ => return,
+                recv(wake) -> _ => {}
+            }
+            // after the job is picked and before the job is sent to worker, the score may
+            // have changed so we should pick again to get the optimal job. However for
+            // simplicity we don't do it. The optimal job will be picked in the next round.
+            while let Some(job) = self.pick_job() {
+                let peers = job.region.as_ref().map(|r| r.region.peers.clone()).unwrap_or_default();
+                let sent = tidb_goruntime::select! {
+                    recv(ctx.done()) -> _ => false,
+                    send(output, job) -> sent => sent.is_ok(),
+                };
+                if !sent {
+                    self.release_store_load(&peers);
+                    return;
+                }
+            }
+        }
     }
 }
+
+/// A recovered panic of the pipeline as its error.
+pub(crate) fn recovered_error(error: tidb_driver_error::ExecError) -> Error {
+    Error::Source(Arc::from(as_std_error(error)))
+}
+
 #[cfg(test)]
 mod scheduling_tests {
     use super::*;
     /// Go `TestStoreBalancerPick region-job fixture`.
-    fn job(id: u64, stores: &[u64]) -> RegionJob<'static> {
+    fn job(id: u64, stores: &[u64]) -> RegionJob {
         RegionJob::new(
             RegionInfo {
                 region: metapb::Region {
@@ -2795,13 +2719,13 @@ mod scheduling_tests {
                         .collect(),
                     ..Default::default()
                 },
-                leader: None,
+                ..Default::default()
             },
             None,
-            vec![],
-            vec![],
+            Range::default(),
             0,
             0,
+            None,
         )
     }
     /// Go `TestRegionJobRetryer`, wake earlier deadline, blocked-send push,
@@ -2871,11 +2795,12 @@ mod scheduling_tests {
         let (out, _rx) = tidb_goruntime::chan::bounded(0);
         let b = StoreBalancer::default();
         tidb_goruntime::thread::scope(|scope| {
-            scope.spawn(|| b.run(&ctx, rx, out));
+            let running = scope.spawn(|| b.run(&ctx, rx, out));
             for n in 0..20 {
                 tx.send(job(n, &[n % 10])).unwrap();
             }
             cancel.cancel();
+            assert!(running.join().unwrap().is_ok());
         });
         assert_eq!(b.job_len(), 0);
         assert!(b.state.lock().unwrap().load.values().all(|n| *n == 0));
@@ -2914,6 +2839,30 @@ mod scheduling_tests {
             }
         });
     }
+}
+
+/// The sending half of Go `generateAndSendJob`: ref all jobs before sending
+/// any, so that an early one ending does not end the wait for the others.
+/// Returns whether every job was sent; `ctx` ending drops the rest.
+pub(crate) fn send_region_jobs(
+    ctx: &Context,
+    job_wg: &JobTracker,
+    mut jobs: Vec<RegionJob>,
+    output: &tidb_goruntime::chan::Sender<RegionJob>,
+) -> bool {
+    for job in &mut jobs {
+        job.job_ref = Some(job_wg.acquire());
+    }
+    for job in jobs {
+        let sent = tidb_goruntime::select! {
+            recv(ctx.done()) -> _ => false,
+            send(output, job) -> sent => sent.is_ok(),
+        };
+        if !sent {
+            return false;
+        }
+    }
+    true
 }
 
 /// Go `regionJob.ref/done` and `jobWg`, with scoped ownership instead of
@@ -2961,19 +2910,16 @@ impl Drop for JobRef {
 mod job_reference_tests {
     use super::*;
     /// Go `TestRefAllJobsBeforeSending` job ranges, including empty jobs.
-    fn jobs(count: usize) -> Vec<RegionJob<'static>> {
+    fn jobs(count: usize) -> Vec<RegionJob> {
         (0..count)
             .map(|index| {
                 RegionJob::new(
-                    RegionInfo {
-                        region: metapb::Region::default(),
-                        leader: None,
-                    },
+                    RegionInfo::default(),
                     None,
-                    vec![b'a' + index as u8],
-                    vec![b'b' + index as u8],
+                    Range { start: vec![b'a' + index as u8], end: vec![b'b' + index as u8] },
                     0,
                     0,
+                    None,
                 )
             })
             .collect()

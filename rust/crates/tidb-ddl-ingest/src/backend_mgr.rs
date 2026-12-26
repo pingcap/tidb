@@ -237,7 +237,7 @@ pub fn create_ingestor<S: tikv_client::PdClient>(
     let security = tidb_store_driver_txn::cluster_http::global_cluster_security();
     let ingestor = Ingestor::new(ctx, cfg, Arc::new(RemoteImportClient::new(store, security)))?;
     ingestor.update_write_speed_limit(meta.get_max_write_speed());
-    Ok(Arc::new(ingestor))
+    Ok(ingestor)
 }
 
 /// Go `zap.String("keyspaceName", cfg.KeyspaceName)`.

@@ -172,7 +172,7 @@ impl StoreWriteLimiter {
                     return Ok(());
                 }
                 if let Some(e) = ctx.err() {
-                    return Err(Error::Other(e.to_string()));
+                    return Err(e.into());
                 }
                 let limit = state.limit as f64;
                 let burst = state.burst as f64;
@@ -192,7 +192,9 @@ impl StoreWriteLimiter {
                     weight,
                 )
             };
-            if !delay.is_zero() && ctx.sleep(delay) {
+            // Go `rate.Limiter.WaitN` fails at once when the deadline comes first.
+            let too_late = ctx.deadline().is_some_and(|deadline| deadline < Instant::now() + delay);
+            if !delay.is_zero() && (too_late || ctx.sleep(delay)) {
                 let mut state = self.state.lock().unwrap();
                 let limit = state.limit as f64;
                 let burst = state.burst as f64;
@@ -204,7 +206,10 @@ impl StoreWriteLimiter {
                         .min(burst);
                     bucket.last = now;
                 }
-                return Err(Error::Other(ctx.err().unwrap().to_string()));
+                if too_late {
+                    return Err(Error::Other(format!("rate: Wait(n={weight}) would exceed context deadline")));
+                }
+                return Err(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled).into());
             }
             n -= weight;
             if n == 0 {

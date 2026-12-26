@@ -186,15 +186,24 @@ struct RecordingImportClient {
     ingest_error: Option<tidb_proto::errorpb::Error>,
 }
 
-impl tidb_ingestor_ingestctrl::region_job::ImportClient for RecordingImportClient {
-    fn get_region(&self, _: &[u8]) -> tidb_ingestor_ingestctrl::Result<tidb_ingestor_ingestctrl::region_job::RegionInfo> {
+impl tidb_br::restore::split::ScanRegions for RecordingImportClient {
+    fn scan_regions(
+        &self,
+        _: &Context,
+        _: &[u8],
+        _: &[u8],
+        _: usize,
+    ) -> tidb_br::errors::Result<Vec<tidb_br::restore::split::RegionInfo>> {
         let peer = tidb_proto::metapb::Peer { id: 1, store_id: 1, ..Default::default() };
-        Ok(tidb_ingestor_ingestctrl::region_job::RegionInfo {
+        Ok(vec![tidb_br::restore::split::RegionInfo {
             leader: Some(peer),
             region: tidb_proto::metapb::Region { id: 1, peers: vec![peer], ..Default::default() },
-        })
+            ..Default::default()
+        }])
     }
-    fn invalidate_region(&self, _: &tidb_ingestor_ingestctrl::region_job::RegionInfo) {}
+}
+
+impl tidb_ingestor_ingestctrl::region_job::ImportClient for RecordingImportClient {
     fn write(
         &self,
         _: u64,
@@ -409,6 +418,32 @@ fn a_global_sort_importer_limits_writes_and_has_no_sort_dir() {
     assert!(new_importer("").is_err());
     let ti = new_importer("s3://b/sort").unwrap();
     assert_eq!(ti.ingestor().get_write_speed_limit(), 10 << 20);
+    ti.close();
+}
+
+/// Go `TestStartDiskQuotaCheck`: ending the check of a local import stops its
+/// goroutine and returns. The importer has the store's codec.
+#[test]
+fn test_start_disk_quota_check() {
+    let line = include_str!("../testdata/import_into_chunk_go.jsonl").lines().next().unwrap();
+    let rec: Value = serde_json::from_str(line).unwrap();
+    let meta = tidb_meta::value::parse_table_info(rec["table_info"].to_string().as_bytes(), 0).unwrap();
+    let table = tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).unwrap();
+    let mut plan = Plan::new_import_plan(&import("import into t from select * from s"), 2, "").unwrap();
+    plan.table_info = Some(meta);
+    let ctrl = LoadDataController::new(plan, table, ASTArgs::default()).unwrap();
+    let ctx = Context::background();
+    let keyspace = vec![b'x', 0, 0, 1];
+    let ti = super::table_import::TableImporter::new_for_test(&ctx, ctrl, "test-disk-quota", keyspace).map(Arc::new).unwrap();
+    assert!(ti.backend().is_some());
+    assert_eq!(ti.ingestor().get_tikv_codec()(b"k"), [b'x', 0, 0, 1, b'k']);
+    let (done, stopped) = tidb_goruntime::chan::bounded(1);
+    let check = ti.start_disk_quota_check(&ctx);
+    tidb_goruntime::goroutine::spawn(move || {
+        drop(check);
+        done.send(()).unwrap();
+    });
+    stopped.recv_timeout(std::time::Duration::from_secs(5)).expect("the check ends at once, not at its next round");
     ti.close();
 }
 

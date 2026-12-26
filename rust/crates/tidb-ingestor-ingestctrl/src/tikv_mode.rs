@@ -134,11 +134,19 @@ mod tests {
         switched: Mutex<Vec<(String, i32, usize)>>,
     }
 
-    impl ImportClient for Stores {
-        fn get_region(&self, _: &[u8]) -> crate::Result<crate::region_job::RegionInfo> {
+    impl tidb_br::restore::split::ScanRegions for Stores {
+        fn scan_regions(
+            &self,
+            _: &Context,
+            _: &[u8],
+            _: &[u8],
+            _: usize,
+        ) -> tidb_br::errors::Result<Vec<crate::region_job::RegionInfo>> {
             unreachable!()
         }
-        fn invalidate_region(&self, _: &crate::region_job::RegionInfo) {}
+    }
+
+    impl ImportClient for Stores {
         fn write(&self, _: u64, _: Vec<sst::WriteRequest>) -> crate::Result<sst::WriteResponse> {
             unreachable!()
         }

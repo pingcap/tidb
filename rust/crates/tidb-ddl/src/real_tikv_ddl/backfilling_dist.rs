@@ -972,6 +972,8 @@ struct CloudImportStepExecutor<S: StoreClient> {
     ingestor: Mutex<Option<Arc<tidb_ingestor_ingestctrl::local::Ingestor>>>,
     /// Go `metric`: the job's registered ingest metrics.
     metrics: Mutex<Option<Arc<tidb_lightning_metric::Common>>>,
+    /// Go `engine`: the resource of the engine a running subtask imports.
+    engine: Mutex<Option<Arc<tidb_ingestor_globalsort::EngineResource>>>,
     summary: Arc<SubtaskSummary>,
 }
 
@@ -1047,12 +1049,14 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
             res.cpu.capacity().max(1) as usize,
             ts,
         );
+        *self.engine.lock().unwrap() = Some(Arc::clone(engine.resource()));
         let mut result = ingestor.ingest_external_engine(
             ctx,
             &mut engine,
             SPLIT_REGION_SIZE,
             SPLIT_REGION_KEYS,
         );
+        self.engine.lock().unwrap().take();
         if let Err(error) = tidb_ingestor_engineapi::Engine::close(&mut engine) {
             tidb_ddl_logutil::ddl_logger().warn(
                 "close external engine failed",
@@ -1060,7 +1064,7 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
             );
         }
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockCloudImportRunSubtaskError").is_some() {
-            result = Err(tidb_ingestor_ingestctrl::Error::Other("context deadline exceeded".into()));
+            result = Err(tidb_gocontext::CtxError::DeadlineExceeded.into());
         }
         let Err(error) = result else {
             return Ok(());
@@ -1110,14 +1114,34 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
         Ok(())
     }
 
-    /// Go `cloudImportExecutor.ResourceModified` resizes the running
-    /// engine and the ingestor's worker concurrency. The ported engine's
-    /// concurrency and memory are fixed when they are
-    /// created, so a new resource applies from the next subtask.
-    fn resource_modified(&self, _: &Context, _: &StepResource) -> tidb_dxf_execute::Result<()> {
+    /// Go `cloudImportExecutor.ResourceModified`: changes the concurrency for
+    /// ingest.
+    fn resource_modified(&self, ctx: &Context, new: &StepResource) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("cloud import executor update resource", &[]);
-        Ok(())
+        let ingestor =
+            self.ingestor.lock().unwrap().clone().ok_or_else(|| std::io::Error::other("ingestor not found"))?;
+        let engine = self.engine.lock().unwrap().clone();
+        update_import_resource(ctx, &ingestor.cfg.worker_concurrency, engine.as_deref(), new)
     }
+}
+
+/// The change of Go `cloudImportExecutor.ResourceModified`: `engine`, which is
+/// being imported, and then the ingestor's `worker_concurrency` take `new`.
+fn update_import_resource(
+    ctx: &Context,
+    worker_concurrency: &tidb_ingestor_ingestctrl::local::WorkerConcurrency,
+    engine: Option<&tidb_ingestor_globalsort::EngineResource>,
+    new: &StepResource,
+) -> tidb_dxf_execute::Result<()> {
+    let new_concurrency = new.cpu.capacity();
+    if new_concurrency == worker_concurrency.get() as i64 {
+        return Ok(());
+    }
+    // let framework retry
+    let engine = engine.ok_or_else(|| std::io::Error::other("engine not started"))?;
+    engine.update_resource(ctx, new_concurrency as i32, new.mem.capacity())?;
+    worker_concurrency.set(new_concurrency as usize);
+    Ok(())
 }
 
 /// Go `encodeTempIndexRange(physicalID, idxID, idxID)`.
@@ -1529,6 +1553,7 @@ impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S
                 job: meta.job,
                 ingestor: Mutex::new(None),
                 metrics: Mutex::new(None),
+                engine: Mutex::new(None),
                 summary: Arc::new(SubtaskSummary::default()),
             })),
             _ => Err(plain(format!(
@@ -2047,6 +2072,21 @@ mod cloud_storage_uri_tests {
 #[cfg(test)]
 mod modification_tests {
     use super::*;
+
+    /// Go `TestCloudImportResourceModifiedUsesIngestor`.
+    #[test]
+    fn test_cloud_import_resource_modified_uses_ingestor() {
+        let ctx = Context::background();
+        let concurrency = tidb_ingestor_ingestctrl::local::WorkerConcurrency::from(4);
+        let resource = |cpu| StepResource {
+            cpu: tidb_dxf::Allocatable::new(cpu),
+            mem: tidb_dxf::Allocatable::new(1 << 30),
+        };
+        update_import_resource(&ctx, &concurrency, None, &resource(4)).unwrap();
+        let error = update_import_resource(&ctx, &concurrency, None, &resource(8)).unwrap_err();
+        assert_eq!(error.to_string(), "engine not started");
+        assert_eq!(concurrency.get(), 4);
+    }
 
     /// A paused task whose job runs is resumed, never counted as finished;
     /// a task still pausing is waited for.
