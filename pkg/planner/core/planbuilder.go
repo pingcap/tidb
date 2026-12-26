@@ -818,7 +818,9 @@ func (b *PlanBuilder) Build(ctx context.Context, node *resolve.NodeW) (p base.Pl
 	case *ast.RecommendIndexStmt:
 		return b.buildRecommendIndex(x)
 	}
-	return nil, plannererrors.ErrUnsupportedType.GenWithStack("Unsupported type %T", node.Node)
+	// Return a MySQL-compatible diagnostic without exposing internal Go types
+	// (such as *resolve.NodeW) or unredacted SQL text.
+	return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("this statement")
 }
 
 func (b *PlanBuilder) buildSetConfig(ctx context.Context, v *ast.SetConfigStmt) (base.Plan, error) {
