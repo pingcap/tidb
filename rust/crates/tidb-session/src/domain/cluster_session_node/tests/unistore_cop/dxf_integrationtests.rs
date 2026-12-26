@@ -967,6 +967,10 @@ fn test_modify_task_concurrency_and_meta() {
             let (once, task_mgr) = (std::sync::Once::new(), Arc::clone(&c.task_mgr));
             tidb_failpoint::enable_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/afterRefreshTask", move |task| {
                 let task: &Task = task.downcast_mut::<Arc<Task>>().unwrap();
+                // k3's scheduler may still be on its last refresh.
+                if task.base.key != "k4" {
+                    return;
+                }
                 once.call_once(|| {
                     assert_eq!(task.base.state, TASK_STATE_MODIFYING);
                     let mut task_clone = task.clone();

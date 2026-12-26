@@ -272,6 +272,9 @@ fn test_tiflash_reorg_partition() {
 
     done.store(false, Ordering::SeqCst);
     let regions = tk.session().mock_region_manager_for_test();
+    // Go `s.store.GetRegionCache().PDClient()`: it encodes the keys, with the
+    // keyspace's prefix under NextGen.
+    let pd_cli = tk.session().region_store();
     let hook = {
         let done = Arc::clone(&done);
         let regions = Arc::clone(&regions);
@@ -290,11 +293,7 @@ fn test_tiflash_reorg_partition() {
                     let stores = regions.get_all_stores();
                     for definition in definitions.iter() {
                         let (start_key, end_key) = tidb_tablecodec::table_key::get_table_handle_key_range(definition.id);
-                        // Go's PD client encodes the keys (client-go's codec PD client).
-                        let (mut start, mut end) = (Vec::new(), Vec::new());
-                        tidb_codec::encode_bytes(&mut start, &start_key);
-                        tidb_codec::encode_bytes(&mut end, &end_key);
-                        for (region, _) in regions.scan_regions(&start, &end, 0) {
+                        for region in pd_cli.pd_batch_scan_regions(&start_key, &end_key).unwrap() {
                             // similar as storeHasEngineTiFlashLabel
                             for store in &stores {
                                 if store.labels.iter().any(|label| {

@@ -779,12 +779,22 @@ fn must_absent(tid: i64) {
     assert!(tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(tid).is_none(), "{tid}'s progress is not cached");
 }
 
+/// Keeps the replica poller out of the way of a test that writes the progress
+/// cache itself: a round that listed a table before its truncate caches its
+/// progress again after it. Go's one second between rounds hides that.
+fn pause_tiflash_poller() {
+    tidb_ddl::tiflash_replica_manager::set_poll_tiflash_interval(Duration::from_secs(10));
+    // The round that was already due at the shorter interval.
+    wait_poll_rounds(0);
+}
+
 /// Go `TestTiFlashProgress`.
 #[test]
 fn test_tiflash_progress() {
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use tidb_domain_infosync::tiflash_manager::{delete_tiflash_table_sync_progress, update_tiflash_progress_cache};
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
+    pause_tiflash_poller();
     tiflash.set_not_available(true);
     tk.must_exec("create database tiflash_d");
     tk.must_exec("create table tiflash_d.t(z int)");
@@ -828,6 +838,7 @@ fn test_tiflash_progress_for_partition_table() {
     };
     let meta = table_meta(&tk, "tiflash_d", "t");
     wait_poll_rounds(ROUND_TO_BE_AVAILABLE);
+    pause_tiflash_poller();
     let p0 = first_partition(&tk);
     must_exist(p0);
     delete_tiflash_table_sync_progress(&meta);
