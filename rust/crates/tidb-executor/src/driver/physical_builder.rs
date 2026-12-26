@@ -4502,6 +4502,37 @@ fn unique_index_point_values(
     keep_order: bool,
     desc: bool,
 ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
+    Ok(unique_index_point_values_with_partitions(
+        table,
+        index_id,
+        ranges,
+        None,
+        ctx,
+        skip_null,
+        keep_order,
+        desc,
+    )?
+    .0)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn unique_index_point_values_with_partitions(
+    table: &crate::TableCommon,
+    index_id: i64,
+    ranges: &tidb_ranger::types::Ranges,
+    partition_ids: Option<&[i64]>,
+    ctx: &crate::StmtContext,
+    skip_null: bool,
+    keep_order: bool,
+    desc: bool,
+) -> Result<(Vec<Vec<tidb_datatype::Datum>>, Option<Vec<i64>>), DriverError> {
+    if let Some(ids) = partition_ids {
+        if ids.len() != ranges.len() {
+            return Err(DriverError::unsupported(
+                "batch point partition routes lost alignment",
+            ));
+        }
+    }
     let index = table
         .plan_indexes()
         .find(|index| index.read().id == index_id)
@@ -4514,19 +4545,20 @@ fn unique_index_point_values(
     let mut encoded_values = Vec::with_capacity(ranges.len());
     let mut seen = std::collections::HashSet::with_capacity(ranges.len());
     let mut kept_null = false;
-    for range in ranges {
+    for (i, range) in ranges.iter().enumerate() {
         let mut values = point_range_values(range)?.to_vec();
         if values.len() != index.column_offsets.len() {
             return Err(DriverError::unsupported(
                 "a retained point-get key has the wrong unique-index width",
             ));
         }
+        let partition_id = partition_ids.map(|ids| ids[i]);
         if values.iter().any(tidb_datatype::Datum::is_null)
             || !cast_index_values_for_key(table, &index.column_offsets, &mut values, ctx)?
         {
             if !skip_null && !kept_null {
                 kept_null = true;
-                encoded_values.push((None, vec![tidb_datatype::Datum::Null; values.len()]));
+                encoded_values.push((None, vec![tidb_datatype::Datum::Null; values.len()], partition_id));
             }
             continue;
         }
@@ -4536,7 +4568,7 @@ fn unique_index_point_values(
                 DriverError::unsupported("a retained unique point-get key cannot be encoded")
             })?;
         if seen.insert(encoded.clone()) {
-            encoded_values.push((Some(encoded), values));
+            encoded_values.push((Some(encoded), values, partition_id));
         }
     }
     if keep_order {
@@ -4549,10 +4581,15 @@ fn unique_index_point_values(
             }
         });
     }
-    Ok(encoded_values
-        .into_iter()
-        .map(|(_, values)| values)
-        .collect())
+    let mut values_out = Vec::with_capacity(encoded_values.len());
+    let mut routes_out = partition_ids.map(|_| Vec::with_capacity(encoded_values.len()));
+    for (_, values, partition_id) in encoded_values {
+        values_out.push(values);
+        if let (Some(routes), Some(id)) = (&mut routes_out, partition_id) {
+            routes.push(id);
+        }
+    }
+    Ok((values_out, routes_out))
 }
 
 /// The physical table a point get reads, or `None` when Go's
@@ -5368,10 +5405,14 @@ fn build_batch_point_get(
         ExecutorMeta::new_shared(schema, i64::from(plan.base().base.id()), capacity, capacity)
             .with_alloc_pool(ctx.chunk_allocator());
     if let Some(index_id) = batch.index_id {
-        let index_values = unique_index_point_values(
+        let common_handle_routes = crate::point_get::is_common_handle_read(&table, index_id)
+            .then_some(batch.partition_ids.as_deref())
+            .flatten();
+        let (index_values, partition_ids) = unique_index_point_values_with_partitions(
             &table,
             index_id,
             &batch.ranges,
+            common_handle_routes,
             ctx,
             true,
             batch.keep_order,
@@ -5388,6 +5429,7 @@ fn build_batch_point_get(
                 output,
                 point_row_decode_context(&table, catalog, ctx),
             )
+            .with_partition_ids(partition_ids)
             .with_partition_names(allowed)
             .with_lock(point_lock(&table, batch.lock, batch.select_lock, ctx))
             .with_masking(batch.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())))
