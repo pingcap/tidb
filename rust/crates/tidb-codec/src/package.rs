@@ -133,14 +133,14 @@ pub fn decode_as_date_time<'a, TZ: TimeZone>(
 ) -> Result<(&'a [u8], Datum), CodecError> {
     let (&flag, payload) = input
         .split_first()
-        .ok_or(CodecError::InvalidEncoding("empty key"))?;
+        .ok_or(CodecError::InvalidEncoding("invalid encoded key"))?;
     if flag == NIL_FLAG {
         return Ok((payload, Datum::Null));
     }
     let (remain, packed) = match flag {
         UINT_FLAG => decode_uint(payload)?,
         UVARINT_FLAG => decode_uvarint(payload)?,
-        _ => return Err(CodecError::InvalidEncoding("invalid datetime datum flag")),
+        _ => return Err(CodecError::InvalidKeyFlag(flag)),
     };
     let mut value = Time::from_packed_uint(packed, kind, 0)
         .map_err(|_| CodecError::InvalidEncoding("invalid packed MySQL time"))?;
@@ -156,18 +156,21 @@ pub fn decode_as_date_time<'a, TZ: TimeZone>(
 
 /// Source `DecodeAsFloat32`.
 pub fn decode_as_float32(input: &[u8]) -> Result<(&[u8], Datum), CodecError> {
-    let (remain, value) = decode_one(input)?;
-    match value {
-        Datum::Real(value) => Ok((remain, Datum::new_float32_from_f64(value))),
-        _ => Err(CodecError::InvalidEncoding("expected float datum")),
+    let (&flag, payload) = input
+        .split_first()
+        .ok_or(CodecError::InvalidEncoding("invalid encoded key"))?;
+    if flag != FLOAT_FLAG {
+        return Err(CodecError::InvalidFloat32Flag(flag));
     }
+    let (remain, value) = decode_float(payload)?;
+    Ok((remain, Datum::new_float32_from_f64(value)))
 }
 
 /// Source `CutColumnID`.
 pub fn cut_column_id(input: &[u8]) -> Result<(&[u8], i64), CodecError> {
     let (_, payload) = input
         .split_first()
-        .ok_or(CodecError::InvalidEncoding("empty key"))?;
+        .ok_or(CodecError::InvalidEncoding("invalid encoded key"))?;
     decode_varint(payload)
 }
 

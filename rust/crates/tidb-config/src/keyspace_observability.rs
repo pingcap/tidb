@@ -28,7 +28,7 @@ const SLOW_LOG_FIELD_PREFIX: &str = "Keyspace_meta_";
 #[serde(default)]
 pub struct KeyspaceObservability {
     /// Field mappings.
-    #[serde(rename = "fields")]
+    #[serde(rename = "fields", skip_serializing_if = "crate::config_tree::marshal::omit_empty", with = "crate::config_tree::marshal::nil_slice")]
     pub fields: Vec<KeyspaceObservabilityField>,
 }
 
@@ -37,19 +37,19 @@ pub struct KeyspaceObservability {
 #[serde(default)]
 pub struct KeyspaceObservabilityField {
     /// Keyspace metadata key.
-    #[serde(rename = "source")]
+    #[serde(rename = "source", skip_serializing_if = "crate::config_tree::marshal::omit_empty")]
     pub source: String,
     /// Metric label output (must start with `keyspace_meta_`).
-    #[serde(rename = "metric-label")]
+    #[serde(rename = "metric-label", skip_serializing_if = "crate::config_tree::marshal::omit_empty")]
     pub metric_label: String,
     /// Slow log field output (must start with `Keyspace_meta_`).
-    #[serde(rename = "slow-log-field")]
+    #[serde(rename = "slow-log-field", skip_serializing_if = "crate::config_tree::marshal::omit_empty")]
     pub slow_log_field: String,
     /// Statement log field output.
-    #[serde(rename = "stmt-log-field")]
+    #[serde(rename = "stmt-log-field", skip_serializing_if = "crate::config_tree::marshal::omit_empty")]
     pub stmt_log_field: String,
     /// Whether the metadata entry must exist.
-    #[serde(rename = "required")]
+    #[serde(rename = "required", skip_serializing_if = "crate::config_tree::marshal::omit_empty")]
     pub required: bool,
 }
 

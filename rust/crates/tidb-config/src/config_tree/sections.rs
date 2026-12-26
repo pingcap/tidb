@@ -19,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::marshal::AtomicBool;
+use super::marshal::{json_hidden, omit_empty, AtomicBool};
 use tidb_config_configtypes::ByteSize;
 
 /// Go `RUReportModeResult`: statement RU v2 metrics report total, SQL-type
@@ -37,9 +37,9 @@ pub struct RuV2Config {
     #[serde(rename = "report-mode")]
     pub report_mode: String,
     /// Go `RUFormula` (`ru_formula`): the statement RU formulas, read at
-    /// startup only. Go tags it `json:"-"`; the one TOML encoding, the plan
-    /// replayer's `config.toml`, writes the default formulas itself.
-    #[serde(rename = "ru_formula", skip_serializing)]
+    /// startup only. The plan replayer's `config.toml` carries the default
+    /// formulas instead.
+    #[serde(rename = "ru_formula", skip_serializing_if = "json_hidden")]
     pub ru_formula: RuFormula,
     /// Go's embedded `ruv2.StmtWeights` (`stmt-weights`): convert RU v2 raw
     /// work units to RU; finite and non-negative, zero disables a charge.
@@ -136,7 +136,7 @@ impl Default for PessimisticTxn {
 }
 
 /// Plugin config (Go `Plugin`).
-#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Plugin {
     /// Plugin directory.
@@ -145,6 +145,12 @@ pub struct Plugin {
     /// Plugins to load.
     #[serde(rename = "load")]
     pub load: String,
+}
+
+impl Default for Plugin {
+    fn default() -> Self {
+        Plugin { dir: "/data/deploy/plugin".to_owned(), load: String::new() }
+    }
 }
 
 /// TopSQL config (Go `TopSQL`).
@@ -177,7 +183,7 @@ pub struct Experimental {
     #[serde(rename = "allow-enable-foreign-key-check-in-shared-lock")]
     pub allow_enable_foreign_key_check_in_shared_lock: bool,
     /// Whether the charset feature is enabled (json-hidden in Go).
-    #[serde(rename = "enable-new-charset", skip_serializing)]
+    #[serde(rename = "enable-new-charset", skip_serializing_if = "json_hidden")]
     pub enable_new_charset: bool,
 }
 
@@ -206,15 +212,15 @@ pub struct Standby {
 pub struct HostedEmbedding {
     /// Whether the hosted embedding service is enabled. It is only valid for
     /// Starter deploy mode and only takes effect for NextGen kernels.
-    #[serde(rename = "enabled", skip_serializing_if = "std::ops::Not::not")]
+    #[serde(rename = "enabled", skip_serializing_if = "omit_empty")]
     pub enabled: bool,
     /// The service's base URL; TiDB appends
     /// `/api/v1/inference/embeddings/<billing-id>` to it. Empty fails
     /// hosted embedding requests without preventing TiDB from starting.
-    #[serde(rename = "api-endpoint", skip_serializing_if = "String::is_empty")]
+    #[serde(rename = "api-endpoint", skip_serializing_if = "omit_empty")]
     pub api_endpoint: String,
     /// The path of the Bearer API key file.
-    #[serde(rename = "api-key-path", skip_serializing_if = "String::is_empty")]
+    #[serde(rename = "api-key-path", skip_serializing_if = "omit_empty")]
     pub api_key_path: String,
 }
 
@@ -230,7 +236,7 @@ impl HostedEmbedding {
 #[serde(default)]
 pub struct StarterParams {
     /// Export identifier from standby activation.
-    #[serde(rename = "export-id", skip_serializing_if = "String::is_empty")]
+    #[serde(rename = "export-id", skip_serializing_if = "omit_empty")]
     pub export_id: String,
     /// Path to a starter-only JSON manifest of versioned SQL. Its bootstrap
     /// blocks define the complete starter state for a cluster without a
@@ -238,21 +244,17 @@ pub struct StarterParams {
     /// versions. Unlike `initialize-sql-file`, which runs only after the core
     /// cluster bootstrap, this manifest also initializes existing clusters
     /// and applies later upgrades.
-    #[serde(rename = "bootstrap-file", skip_serializing_if = "String::is_empty")]
+    #[serde(rename = "bootstrap-file", skip_serializing_if = "omit_empty")]
     pub bootstrap_file: String,
     /// Whether Starter graceful shutdown notifies the TiDB manager.
-    #[serde(rename = "enable-manager-notifier", skip_serializing_if = "is_false")]
+    #[serde(rename = "enable-manager-notifier", skip_serializing_if = "omit_empty")]
     pub enable_manager_notifier: bool,
     /// TiDB manager address for the shutdown notifier.
-    #[serde(rename = "manager-addr", skip_serializing_if = "String::is_empty")]
+    #[serde(rename = "manager-addr", skip_serializing_if = "omit_empty")]
     pub manager_addr: String,
     /// Max total real source data size for IMPORT INTO (0 = unlimited).
-    #[serde(rename = "max-import-data-size")]
+    #[serde(rename = "max-import-data-size", skip_serializing_if = "omit_empty")]
     pub max_import_data_size: ByteSize,
-}
-
-fn is_false(b: &bool) -> bool {
-    !*b
 }
 
 /// Plan cache config (Go `PlanCache`; currently unused in defaults).
@@ -313,7 +315,7 @@ pub struct OpenTracingSampler {
     #[serde(rename = "max-operations")]
     pub max_operations: i64,
     /// Sampling refresh interval (nanoseconds).
-    #[serde(rename = "sampling-refresh-interval")]
+    #[serde(rename = "sampling-refresh-interval", with = "super::marshal::duration")]
     pub sampling_refresh_interval: i64,
 }
 
@@ -337,7 +339,7 @@ pub struct OpenTracingReporter {
     #[serde(rename = "queue-size")]
     pub queue_size: i64,
     /// Buffer flush interval (nanoseconds).
-    #[serde(rename = "buffer-flush-interval")]
+    #[serde(rename = "buffer-flush-interval", with = "super::marshal::duration")]
     pub buffer_flush_interval: i64,
     /// Whether to log spans.
     #[serde(rename = "log-spans")]

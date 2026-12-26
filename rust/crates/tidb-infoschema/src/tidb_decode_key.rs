@@ -340,13 +340,9 @@ fn datum_json(datum: &Datum) -> Result<Value, String> {
 fn invalid_record_key(key: &[u8]) -> String {
     let mut message = format!("invalid record key - \"{}\"", tidb_goruntime::go_hex::encode_uppercase_to_string(key).to_lowercase());
     let mut encoded = key.get((tidb_tablecodec::table_key::RECORD_ROW_KEY_LEN - 8)..).unwrap_or_default();
-    while let Some(flag) = encoded.first() {
+    while !encoded.is_empty() {
         match tidb_codec::decode_one(encoded) {
             Ok((remain, _)) => encoded = remain,
-            Err(tidb_codec::CodecError::InvalidEncoding("unknown datum flag")) => {
-                message.push_str(&format!(" invalid encoded key flag {flag}"));
-                break;
-            }
             Err(error) => {
                 message.push_str(&format!(" {error}"));
                 break;

@@ -34,6 +34,7 @@ workspace = true
 
 [dependencies]
 bytes.workspace = true
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-goruntime = { path = "../tidb-goruntime" }

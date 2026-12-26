@@ -248,7 +248,7 @@ pub struct Config {
     pub enable_telemetry: bool,
     #[serde(rename = "labels")]
     pub labels: std::collections::HashMap<String, String>,
-    #[serde(rename = "error-msg-extension")]
+    #[serde(rename = "error-msg-extension", with = "super::marshal::nil_slice")]
     pub error_message_extensions: Vec<ErrorMessageExtension>,
     #[serde(rename = "keyspace-observability")]
     pub keyspace_observability: KeyspaceObservability,

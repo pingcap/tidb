@@ -122,7 +122,7 @@ pub fn set_global_vars(config: &NodeConfig, globals: &GlobalSysvars) {
         u64::try_from(config.commit_timeout.as_millis()).unwrap_or(u64::MAX),
         std::sync::atomic::Ordering::Relaxed,
     );
-    tikv_client::set_region_cache_ttl_secs(i64::from(source.tikv_client.region_cache_ttl));
+    tikv_client::set_region_cache_ttl_secs(source.tikv_client.region_cache_ttl as i64);
     // Go `tikv.SetStoreLivenessTimeout`; the value was checked with the
     // configuration.
     if let Ok(timeout) = source.tikv_client.store_liveness_timeout_duration() {

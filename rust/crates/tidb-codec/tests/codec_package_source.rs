@@ -468,11 +468,11 @@ fn decode_byte_cells_preserves_selection_suffix_and_errors() {
     let bad_padding = [BYTES_FLAG, 0, 0, 0, 0, 0, 0, 0, 1, 247];
     assert_eq!(
         decode_one_to_chunk(&bad_padding, &mut chunk, 0, &field, Some(&Utc)),
-        Err(CodecError::InvalidEncoding("invalid bytes padding")),
+        Err(CodecError::InvalidPaddingByte([0, 0, 0, 0, 0, 0, 0, 1, 247])),
     );
     assert_eq!(
         decode_one_to_chunk(&[COMPACT_BYTES_FLAG, 4, 0xff], &mut chunk, 0, &field, Some(&Utc)),
-        Err(CodecError::InsufficientBytes),
+        Err(CodecError::InsufficientCompactBytes(2)),
     );
     let selection: Vec<_> = (0..16).collect();
     assert_eq!(chunk.sel(), Some(selection.as_slice()));
@@ -701,7 +701,7 @@ fn test_decode_range_restores_index_field_types() {
     assert_eq!(error.remainder, &encoded[4 * 9..]);
     assert_eq!(
         error.error,
-        CodecError::InvalidEncoding("invalid length of index columns")
+        CodecError::InvalidEncoding("invalid length of index's columns")
     );
 
     let mut invalid_terminal = encode_key(&[Datum::Int(1)]).unwrap();
@@ -711,7 +711,7 @@ fn test_decode_range_restores_index_field_types() {
     assert_eq!(error.remainder, &[0x42]);
     assert_eq!(
         error.error,
-        CodecError::InvalidEncoding("invalid encoded range flag")
+        CodecError::InvalidKeyFlag(0x42)
     );
 }
 

@@ -132,9 +132,9 @@ fn decode_long_uvarint(input: &[u8]) -> Result<(&[u8], u64), CodecError> {
     // is incomplete until an eleventh byte arrives, as in Go binary.Uvarint.
     match input.get(9).copied() {
         Some(byte @ 0..=1) => Ok((&input[10..], value | (u64::from(byte) << 63))),
-        Some(2..=0x7f) => Err(CodecError::InvalidEncoding("varint larger than 64 bits")),
+        Some(2..=0x7f) => Err(CodecError::InvalidEncoding("value larger than 64 bits")),
         Some(_) if input.len() > 10 => {
-            Err(CodecError::InvalidEncoding("varint larger than 64 bits"))
+            Err(CodecError::InvalidEncoding("value larger than 64 bits"))
         }
         _ => Err(CodecError::InsufficientBytes),
     }
@@ -196,9 +196,7 @@ fn append_comparable_word(buffer: &mut Vec<u8>, tag: u8, value: u64, length: usi
 pub fn decode_comparable_uvarint(input: &[u8]) -> Result<(&[u8], u64), CodecError> {
     let (&tag, remain) = input.split_first().ok_or(CodecError::InsufficientBytes)?;
     if tag < NEGATIVE_TAG_END {
-        return Err(CodecError::InvalidEncoding(
-            "negative tag for unsigned integer",
-        ));
+        return Err(CodecError::InvalidEncoding("invalid bytes to decode value"));
     }
     if tag <= POSITIVE_TAG_START {
         return Ok((remain, u64::from(tag - NEGATIVE_TAG_END)));
@@ -228,14 +226,10 @@ pub fn decode_comparable_varint(input: &[u8]) -> Result<(&[u8], i64), CodecError
     }
     remain = &remain[length..];
     if tag > POSITIVE_TAG_START && value > i64::MAX as u64 {
-        return Err(CodecError::InvalidEncoding(
-            "positive comparable varint overflow",
-        ));
+        return Err(CodecError::InvalidEncoding("invalid bytes to decode value"));
     }
     if tag < NEGATIVE_TAG_END && value <= i64::MAX as u64 {
-        return Err(CodecError::InvalidEncoding(
-            "invalid negative comparable varint",
-        ));
+        return Err(CodecError::InvalidEncoding("invalid bytes to decode value"));
     }
     Ok((remain, value as i64))
 }

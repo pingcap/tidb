@@ -915,7 +915,7 @@ fn index_key_decode_borrows_common_handle_fields_and_validates_the_first_field()
     assert!(matches!(
         decode_index_kv_refs(true, &key_with_handle, &[0], 1, HandleStatus::Default, &[]),
         Err(TableIndexError::Codec(
-            tidb_codec::CodecError::InvalidEncoding("invalid bytes padding")
+            tidb_codec::CodecError::InvalidPaddingByte(_)
         ))
     ));
 }
@@ -1246,7 +1246,6 @@ fn clustered_v1_bin_padding_restores_memcomparable_bytes() {
 
 #[test]
 fn clustered_v1_zero_bin_padding_still_validates_the_terminal_group() {
-    use tidb_codec::CodecError;
     use tidb_tablecodec::{decode_index_kv_refs, TableIndexError, TableRowError};
 
     let columns = [ColumnInfo {
@@ -1270,16 +1269,15 @@ fn clustered_v1_zero_bin_padding_still_validates_the_terminal_group() {
 
     let marker = encoded.len() - 1;
     for (offset, byte, message) in [
-        (marker - 1, 1, "invalid bytes padding"),
-        (marker, 0, "invalid bytes marker"),
+        (marker - 1, 1, "invalid padding byte"),
+        (marker, 0, "invalid marker byte"),
     ] {
         let mut malformed = encoded.clone();
         malformed[offset] = byte;
         let key = encode_index_seek_key(1, 1, &malformed);
         assert!(matches!(
             decode_index_kv_refs(true, &key, &value, 1, HandleStatus::NotNeeded, &columns),
-            Err(TableIndexError::Row(TableRowError::Codec(CodecError::InvalidEncoding(error))))
-                if error == message
+            Err(TableIndexError::Row(TableRowError::Codec(error))) if error.to_string().starts_with(message)
         ));
     }
 }

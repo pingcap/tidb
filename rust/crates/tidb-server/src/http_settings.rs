@@ -279,7 +279,7 @@ mod tests {
             .set_instance("tidb_check_mb4_value_in_utf8", "ON".into())
             .unwrap();
         let json: serde_json::Value = serde_json::from_str(&settings.read().unwrap()).unwrap();
-        assert_eq!(json["instance"]["tidb_check_mb4_value_in_utf8"], "true");
+        assert_eq!(json["instance"]["tidb_check_mb4_value_in_utf8"], true);
     }
 
     #[test]

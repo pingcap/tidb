@@ -24,6 +24,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+pub mod toml_form;
+
 use std::fmt;
 
 pub use tidb_goruntime::go_duration::format_go_duration;

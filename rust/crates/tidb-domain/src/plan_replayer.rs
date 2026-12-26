@@ -2355,9 +2355,9 @@ mod dump_seed_tests {
 /// # Errors
 /// Whatever the TOML serializer reports.
 pub fn build_config_toml() -> Result<String, toml::ser::Error> {
-    let config = toml::to_string(&*tidb_config::config_tree::config::get_global_config())?;
-    let formula = toml::to_string(&tidb_config::config_tree::sections::RuFormula::default())?;
-    Ok(format!("{config}\n[ru-v2.ru_formula]\n{formula}"))
+    let mut config = (*tidb_config::config_tree::config::get_global_config()).clone();
+    config.ru_v2.ru_formula = tidb_config::config_tree::sections::RuFormula::default();
+    tidb_config::config_tree::to_toml(&config)
 }
 
 /// Go `dumpMeta`'s file body: `printer.GetTiDBInfo()` verbatim.

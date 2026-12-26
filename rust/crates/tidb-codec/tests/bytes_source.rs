@@ -121,15 +121,15 @@ fn bytes_codec_source_error_rows_and_descending_twins_fail() {
         (&[0, 0, 0, 0, 0, 0, 0, 247], CodecError::InsufficientBytes),
         (
             &[0, 0, 0, 0, 0, 0, 0, 0, 246],
-            CodecError::InvalidEncoding("invalid bytes marker"),
+            CodecError::InvalidMarkerByte([0, 0, 0, 0, 0, 0, 0, 0, 246]),
         ),
         (
             &[0, 0, 0, 0, 0, 0, 0, 1, 247],
-            CodecError::InvalidEncoding("invalid bytes padding"),
+            CodecError::InvalidPaddingByte([0, 0, 0, 0, 0, 0, 0, 1, 247]),
         ),
         (
             &[1, 2, 3, 4, 5, 6, 7, 8, 0],
-            CodecError::InvalidEncoding("invalid bytes marker"),
+            CodecError::InvalidMarkerByte([1, 2, 3, 4, 5, 6, 7, 8, 0]),
         ),
         (
             &[1, 2, 3, 4, 5, 6, 7, 8, 255, 1],
@@ -145,14 +145,21 @@ fn bytes_codec_source_error_rows_and_descending_twins_fail() {
         ),
         (
             &[1, 2, 3, 4, 5, 6, 7, 8, 255, 1, 2, 3, 4, 5, 6, 7, 8, 0],
-            CodecError::InvalidEncoding("invalid bytes marker"),
+            CodecError::InvalidMarkerByte([1, 2, 3, 4, 5, 6, 7, 8, 0]),
         ),
     ];
 
     for (input, expected) in malformed {
         assert_eq!(decode_bytes(input), Err(expected.clone()));
         let descending: Vec<u8> = input.iter().map(|byte| !byte).collect();
-        assert_eq!(decode_bytes_desc(&descending), Err(expected.clone()));
+        // The error names the group as it was read.
+        let inverted = |group: &[u8; 9]| group.map(|byte| !byte);
+        let expected = match expected {
+            CodecError::InvalidMarkerByte(group) => CodecError::InvalidMarkerByte(inverted(group)),
+            CodecError::InvalidPaddingByte(group) => CodecError::InvalidPaddingByte(inverted(group)),
+            other => other.clone(),
+        };
+        assert_eq!(decode_bytes_desc(&descending), Err(expected));
     }
 }
 
@@ -172,14 +179,15 @@ fn bulk_byte_decode_checks_the_first_terminal_group() {
             assert_eq!(decoded, data);
 
             encoded[end - 2] ^= 1;
+            let group = |encoded: &[u8]| encoded[end - 9..end].try_into().unwrap();
             assert_eq!(
                 decode(&encoded),
-                Err(CodecError::InvalidEncoding("invalid bytes padding"))
+                Err(CodecError::InvalidPaddingByte(group(&encoded)))
             );
             encoded[end - 1] = if reverse { 9 } else { 246 };
             assert_eq!(
                 decode(&encoded),
-                Err(CodecError::InvalidEncoding("invalid bytes marker"))
+                Err(CodecError::InvalidMarkerByte(group(&encoded)))
             );
             assert_eq!(decode(&encoded[..end - 1]), Err(CodecError::InsufficientBytes));
         }
@@ -249,15 +257,15 @@ fn compact_bytes_close_source_round_trips_and_boundaries() {
     );
     assert_eq!(
         decode_compact_bytes(&[0x80; 11]),
-        Err(CodecError::InvalidEncoding("varint larger than 64 bits"))
+        Err(CodecError::InvalidEncoding("value larger than 64 bits"))
     );
     assert_eq!(
         decode_compact_bytes(&[1]),
-        Err(CodecError::InsufficientBytes)
+        Err(CodecError::InsufficientCompactBytes(-1))
     );
     assert_eq!(
         decode_compact_bytes(&[6, 1, 2]),
-        Err(CodecError::InsufficientBytes)
+        Err(CodecError::InsufficientCompactBytes(3))
     );
 }
 
@@ -295,4 +303,39 @@ fn compact_bytes_length_prefix_transitions_are_exact() {
         assert_eq!(reserved, encoded);
         assert_eq!(reserved.capacity(), capacity);
     }
+}
+
+/// Go's error texts of `decodeBytes`, `DecodeCompactBytes`, `DecodeOne`,
+/// `DecodeRange`, `DecodeAsFloat32` and `peek`.
+#[test]
+fn decoding_errors_read_as_in_go() {
+    let bytes = |input: &[u8]| decode_bytes(input).unwrap_err().to_string();
+    assert_eq!(bytes(&[1, 2]), "insufficient bytes to decode value");
+    assert_eq!(
+        bytes(&[b'a', 0, 0, 0, 0, 0, 0, 0, 246]),
+        r#"invalid marker byte, group bytes "a\x00\x00\x00\x00\x00\x00\x00\xf6""#
+    );
+    assert_eq!(
+        bytes(&[0, 0, 0, 0, 0, 0, 0, 1, 247]),
+        r#"invalid padding byte, group bytes "\x00\x00\x00\x00\x00\x00\x00\x01\xf7""#
+    );
+    assert_eq!(
+        tidb_codec::decode_compact_bytes(&[6, b'a']).unwrap_err().to_string(),
+        "insufficient bytes to decode value, expected length: 3"
+    );
+    let one = |input: &[u8]| tidb_codec::decode_one(input).unwrap_err().to_string();
+    assert_eq!(one(&[]), "invalid encoded key");
+    assert_eq!(one(&[66]), "invalid encoded key flag 66");
+    assert_eq!(
+        tidb_codec::decode_range(&[], 1, None, None).unwrap_err().error.to_string(),
+        "invalid encoded key: length of key is zero"
+    );
+    assert_eq!(
+        tidb_codec::decode_as_float32(&[0]).unwrap_err().to_string(),
+        "invalid encoded key flag 0 for DecodeAsFloat32"
+    );
+    assert_eq!(
+        tidb_codec::cut_one(&[3, 0]).unwrap_err().to_string(),
+        "invalid encoded key, expected length: 9, actual length: 2"
+    );
 }

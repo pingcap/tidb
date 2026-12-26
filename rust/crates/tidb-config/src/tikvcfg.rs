@@ -93,7 +93,7 @@ impl Security {
 pub struct PdClient {
     /// Max time PD client waits for the PD server, in seconds.
     #[serde(rename = "pd-server-timeout")]
-    pub pd_server_timeout: u32,
+    pub pd_server_timeout: u64,
 }
 
 impl Default for PdClient {
@@ -121,7 +121,7 @@ pub struct TxnLocalLatches {
     /// Whether local latches are enabled.
     pub enabled: bool,
     /// Latch capacity.
-    pub capacity: u32,
+    pub capacity: u64,
 }
 
 impl TxnLocalLatches {
@@ -149,15 +149,15 @@ pub struct PessimisticTxn {
 pub struct AsyncCommit {
     /// Use async commit only under this key count.
     #[serde(rename = "keys-limit")]
-    pub keys_limit: u32,
+    pub keys_limit: u64,
     /// Use async commit only under this total key size.
     #[serde(rename = "total-key-size-limit")]
     pub total_key_size_limit: u64,
     /// Safe window for old-schema commit (nanoseconds).
-    #[serde(rename = "safe-window")]
+    #[serde(rename = "safe-window", with = "crate::config_tree::marshal::duration")]
     pub safe_window: i64,
     /// Additional clock-drift allowance (nanoseconds).
-    #[serde(rename = "allowed-clock-drift")]
+    #[serde(rename = "allowed-clock-drift", with = "crate::config_tree::marshal::duration")]
     pub allowed_clock_drift: i64,
 }
 
@@ -180,13 +180,13 @@ pub struct CoprocessorCache {
     #[serde(rename = "capacity-mb")]
     pub capacity_mb: f64,
     /// Only cache requests with few ranges (hidden from json).
-    #[serde(rename = "admission-max-ranges")]
+    #[serde(rename = "admission-max-ranges", skip_serializing_if = "crate::config_tree::marshal::json_hidden")]
     pub admission_max_ranges: u64,
     /// Only cache small result sets (hidden from json).
-    #[serde(rename = "admission-max-result-mb")]
+    #[serde(rename = "admission-max-result-mb", skip_serializing_if = "crate::config_tree::marshal::json_hidden")]
     pub admission_max_result_mb: f64,
     /// Only cache requests taking notable time (hidden from json).
-    #[serde(rename = "admission-min-process-ms")]
+    #[serde(rename = "admission-min-process-ms", skip_serializing_if = "crate::config_tree::marshal::json_hidden")]
     pub admission_min_process_ms: u64,
 }
 
@@ -256,10 +256,10 @@ impl Default for RuV2TiKVConfig {
 pub struct TiKVClient {
     /// Max gRPC connections per tikv-server.
     #[serde(rename = "grpc-connection-count")]
-    pub grpc_connection_count: u32,
+    pub grpc_connection_count: u64,
     /// gRPC keepalive ping interval, seconds.
     #[serde(rename = "grpc-keepalive-time")]
-    pub grpc_keep_alive_time: u32,
+    pub grpc_keep_alive_time: u64,
     /// gRPC keepalive timeout, seconds (float).
     #[serde(rename = "grpc-keepalive-timeout")]
     pub grpc_keep_alive_timeout: f64,
@@ -286,22 +286,22 @@ pub struct TiKVClient {
     pub batch_policy: String,
     /// Max batch size for batch-commands.
     #[serde(rename = "max-batch-size")]
-    pub max_batch_size: u32,
+    pub max_batch_size: u64,
     /// TiKV-load threshold above which TiDB waits to avoid little batch.
     #[serde(rename = "overload-threshold")]
-    pub overload_threshold: u32,
+    pub overload_threshold: u64,
     /// Max wait time for batch (nanoseconds).
-    #[serde(rename = "max-batch-wait-time")]
+    #[serde(rename = "max-batch-wait-time", with = "crate::config_tree::marshal::duration")]
     pub max_batch_wait_time: i64,
     /// Max wait size for batch.
     #[serde(rename = "batch-wait-size")]
-    pub batch_wait_size: u32,
+    pub batch_wait_size: u64,
     /// Chunk-format encoding for coprocessor requests.
     #[serde(rename = "enable-chunk-rpc")]
     pub enable_chunk_rpc: bool,
     /// Region reload interval on inactivity, seconds.
     #[serde(rename = "region-cache-ttl")]
-    pub region_cache_ttl: u32,
+    pub region_cache_ttl: u64,
     /// Per-store dispatch token limit.
     #[serde(rename = "store-limit")]
     pub store_limit: i64,
@@ -312,7 +312,7 @@ pub struct TiKVClient {
     #[serde(rename = "copr-cache")]
     pub copr_cache: CoprocessorCache,
     /// Single coprocessor-request timeout (nanoseconds).
-    #[serde(rename = "copr-req-timeout")]
+    #[serde(rename = "copr-req-timeout", with = "crate::config_tree::marshal::duration")]
     pub copr_req_timeout: i64,
     /// Whether a txn updates its TTL based on size.
     #[serde(rename = "ttl-refreshed-txn-size")]
@@ -625,8 +625,8 @@ fn client_config(config: &Config) -> tikv_client::Config {
     client_config.committer_concurrency = usize::try_from(*committer_concurrency).unwrap_or(0);
     client_config.max_txn_ttl = *max_txn_ttl;
     client_config.tikv_client = client::TiKvClient {
-        grpc_connection_count: u64::from(*grpc_connection_count),
-        grpc_keep_alive_time: u64::from(*grpc_keep_alive_time),
+        grpc_connection_count: *grpc_connection_count,
+        grpc_keep_alive_time: *grpc_keep_alive_time,
         grpc_keep_alive_timeout: *grpc_keep_alive_timeout,
         grpc_compression_type: grpc_compression_type.clone(),
         grpc_shared_buffer_pool: *grpc_shared_buffer_pool,
@@ -634,18 +634,18 @@ fn client_config(config: &Config) -> tikv_client::Config {
         grpc_initial_conn_window_size: *grpc_initial_conn_window_size,
         commit_timeout: commit_timeout.clone(),
         async_commit: client::AsyncCommit {
-            keys_limit: u64::from(*keys_limit),
+            keys_limit: *keys_limit,
             total_key_size_limit: *total_key_size_limit,
             safe_window: nanos(*safe_window),
             allowed_clock_drift: nanos(*allowed_clock_drift),
         },
         batch_policy: batch_policy.clone(),
-        max_batch_size: u64::from(*max_batch_size),
-        overload_threshold: u64::from(*overload_threshold),
+        max_batch_size: *max_batch_size,
+        overload_threshold: *overload_threshold,
         max_batch_wait_time: nanos(*max_batch_wait_time),
-        batch_wait_size: u64::from(*batch_wait_size),
+        batch_wait_size: *batch_wait_size,
         enable_chunk_rpc: *enable_chunk_rpc,
-        region_cache_ttl: u64::from(*region_cache_ttl),
+        region_cache_ttl: *region_cache_ttl,
         store_limit: *store_limit,
         store_liveness_timeout: store_liveness_timeout.clone(),
         copr_cache: client::CoprocessorCache {
@@ -683,7 +683,7 @@ fn client_config(config: &Config) -> tikv_client::Config {
         cluster_ssl_key.as_str(),
         cluster_verify_cn.clone(),
     );
-    client_config.pd_client = client::PdClient { pd_server_timeout: u64::from(*pd_server_timeout) };
+    client_config.pd_client = client::PdClient { pd_server_timeout: *pd_server_timeout };
     client_config.pessimistic_txn = client::PessimisticTxn { max_retry_count: *max_retry_count as u64 };
     client_config.txn_local_latches = client::TxnLocalLatches { enabled: *enabled, capacity: *capacity as usize };
     client_config.stores_refresh_interval = *stores_refresh_interval;

@@ -535,7 +535,7 @@ pub fn hash_code(value: &Datum) -> Vec<u8> {
 /// Decodes every datum in one `EncodeKey` or `EncodeValue` stream.
 pub fn decode(mut input: &[u8], expected_values: usize) -> Result<Vec<Datum>, CodecError> {
     if input.is_empty() {
-        return Err(CodecError::InvalidEncoding("empty key"));
+        return Err(CodecError::InvalidEncoding("invalid encoded key"));
     }
     let mut values = Vec::with_capacity(expected_values);
     while !input.is_empty() {
@@ -550,7 +550,7 @@ pub fn decode(mut input: &[u8], expected_values: usize) -> Result<Vec<Datum>, Co
 pub fn decode_one(input: &[u8]) -> Result<(&[u8], Datum), CodecError> {
     let (&flag, payload) = input
         .split_first()
-        .ok_or(CodecError::InvalidEncoding("empty key"))?;
+        .ok_or(CodecError::InvalidEncoding("invalid encoded key"))?;
     match flag {
         NIL_FLAG => Ok((payload, Datum::Null)),
         INT_FLAG => decode_int(payload).map(|(remain, value)| (remain, Datum::new_int(value))),
@@ -595,7 +595,7 @@ pub fn decode_one(input: &[u8]) -> Result<(&[u8], Datum), CodecError> {
                 .map_err(|_| CodecError::InvalidEncoding("invalid vector float32"))?;
             Ok((remain, Datum::new_vector_float32(value)))
         }
-        _ => Err(CodecError::InvalidEncoding("unknown datum flag")),
+        _ => Err(CodecError::InvalidKeyFlag(flag)),
     }
 }
 
@@ -621,7 +621,7 @@ pub fn decode_range<'a>(
             return decode_one(input);
         };
         let field_type = field_types.get(index).ok_or(CodecError::InvalidEncoding(
-            "invalid length of index columns",
+            "invalid length of index's columns",
         ))?;
         match field_type {
             FieldTypeCode::Date => {
@@ -651,7 +651,7 @@ where
         return Err(DecodeRangeError {
             values: Vec::new(),
             remainder: input,
-            error: CodecError::InvalidEncoding("empty encoded range"),
+            error: CodecError::InvalidEncoding("invalid encoded key: length of key is zero"),
         });
     }
 
@@ -682,7 +682,7 @@ where
                 return Err(DecodeRangeError {
                     values,
                     remainder: input,
-                    error: CodecError::InvalidEncoding("invalid encoded range flag"),
+                    error: CodecError::InvalidKeyFlag(flag),
                 })
             }
         };
@@ -701,7 +701,7 @@ pub fn cut_one(input: &[u8]) -> Result<(&[u8], &[u8]), CodecError> {
 fn peek_one_len(input: &[u8]) -> Result<usize, CodecError> {
     let (&flag, payload) = input
         .split_first()
-        .ok_or(CodecError::InvalidEncoding("empty key"))?;
+        .ok_or(CodecError::InvalidEncoding("invalid encoded key"))?;
     let payload_len = match flag {
         NIL_FLAG => 0,
         INT_FLAG | UINT_FLAG | FLOAT_FLAG | DURATION_FLAG => 8,
@@ -715,11 +715,11 @@ fn peek_one_len(input: &[u8]) -> Result<usize, CodecError> {
         JSON_FLAG => crate::peek_json_len(payload)?,
         VECTOR_FLOAT32_FLAG => peek_vector_float32(payload)
             .map_err(|_| CodecError::InvalidEncoding("invalid vector float32"))?,
-        _ => return Err(CodecError::InvalidEncoding("unknown datum flag")),
+        _ => return Err(CodecError::InvalidKeyFlag(flag)),
     };
     let total = payload_len + 1;
     if total > input.len() {
-        return Err(CodecError::InsufficientBytes);
+        return Err(CodecError::InvalidKeyLength { expected: total, actual: input.len() });
     }
     Ok(total)
 }
@@ -727,7 +727,7 @@ fn peek_one_len(input: &[u8]) -> Result<usize, CodecError> {
 fn peek_varint_len(input: &[u8]) -> Result<usize, CodecError> {
     for (index, byte) in input.iter().copied().enumerate() {
         if index == 10 || (index == 9 && (2..0x80).contains(&byte)) {
-            return Err(CodecError::InvalidEncoding("varint larger than 64 bits"));
+            return Err(CodecError::InvalidEncoding("value larger than 64 bits"));
         }
         if byte < 0x80 {
             return Ok(index + 1);

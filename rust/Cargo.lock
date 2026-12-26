@@ -4996,6 +4996,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-go-strconv",
  "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-intest",
@@ -5085,8 +5086,10 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tidb-config-configtypes",
  "tidb-config-kerneltype",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-jemalloc",
  "toml",

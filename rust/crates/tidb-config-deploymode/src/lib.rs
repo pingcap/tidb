@@ -151,6 +151,11 @@ pub fn mode_list() -> Vec<Mode> {
 
 impl Serialize for Mode {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Go's `Mode` has no TOML encoder of its own: its number is written,
+        // which it does not read back.
+        if tidb_config_configtypes::toml_form::is_toml_form() {
+            return serializer.serialize_i32(self.to_i32());
+        }
         let Some(name) = self.as_str() else {
             return Err(serde::ser::Error::custom(format!(
                 "invalid deploy mode {}",

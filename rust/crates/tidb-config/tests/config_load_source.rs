@@ -278,7 +278,7 @@ fn cross_az_weight_is_not_configurable() {
     conf.ru_v2.stmt_weights.cross_az_net_byte = 2.0;
     let data = serde_json::to_string(&conf.ru_v2.stmt_weights).unwrap();
     assert!(!data.contains("CrossAZ") && !data.contains("cross-az"), "{data}");
-    let encoded = toml::to_string(&conf.ru_v2.stmt_weights).unwrap();
+    let encoded = tidb_config::config_tree::to_toml(&conf.ru_v2.stmt_weights).unwrap();
     assert!(!encoded.contains("CrossAZ") && !encoded.contains("cross-az"), "{encoded}");
 }
 
@@ -381,4 +381,66 @@ fn graceful_close_connections_timeout() {
     conf.valid().unwrap();
     conf.graceful_close_connections_timeout = -1;
     assert!(conf.valid().unwrap_err().contains("graceful-close-connections-timeout"));
+}
+
+/// `testdata/go-config.{json,toml}`: what Go's `json.Marshal` and
+/// `toml.NewEncoder` write for `config.NewConfig()`, without the path of the
+/// machine it ran on.
+#[test]
+fn the_configuration_encodes_as_in_go() {
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let config = new_config();
+    let mut json = serde_json::to_value(&config).unwrap();
+    json.as_object_mut().unwrap().remove("tmp-storage-path").unwrap();
+    let go: serde_json::Value = serde_json::from_str(include_str!("../testdata/go-config.json")).unwrap();
+    // Go writes the float 1 as `1`; the numbers are compared by value.
+    fn by_value(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Number(number) => *value = serde_json::json!(number.as_f64()),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(by_value),
+            serde_json::Value::Array(items) => items.iter_mut().for_each(by_value),
+            _ => {}
+        }
+    }
+    let mut go = go;
+    by_value(&mut json);
+    by_value(&mut go);
+    assert_eq!(json, go);
+
+    let mut toml: toml::Table = tidb_config::config_tree::to_toml(&config).unwrap().parse().unwrap();
+    toml.remove("tmp-storage-path").unwrap();
+    let go: toml::Table = include_str!("../testdata/go-config.toml").parse().unwrap();
+    assert_eq!(toml, go);
+    // What was written can be loaded again, but for the deploy mode's number.
+    toml.remove("deploy-mode").unwrap();
+    let read: tidb_config::config_tree::Config = toml.try_into().unwrap();
+    assert_eq!(read.tikv_client, config.tikv_client);
+}
+
+/// Go's TOML reader takes a `time.Duration` as text or as nanoseconds, and an
+/// unsigned setting is 64 bits wide.
+#[test]
+fn durations_and_wide_numbers_load_as_in_go() {
+    let load = |text: &str| {
+        let mut config = new_config();
+        config.load_str("config.toml", text).map(|()| config)
+    };
+    let config = load(
+        "[tikv-client]\ncopr-req-timeout = \"1m30s\"\nmax-batch-wait-time = \"2ms\"\nmax-batch-size = 5000000000\n\
+         [tikv-client.async-commit]\nsafe-window = \"3s\"\nallowed-clock-drift = 3\n\
+         [pd-client]\npd-server-timeout = 5000000000\n\
+         [opentracing.reporter]\nbuffer-flush-interval = \"1s\"\n[cse]\ncolumnar-collect-timeout = \"7s\"\n",
+    )
+    .unwrap();
+    let client = &config.tikv_client;
+    assert_eq!((client.copr_req_timeout, client.max_batch_wait_time), (90_000_000_000, 2_000_000));
+    assert_eq!((client.async_commit.safe_window, client.async_commit.allowed_clock_drift), (3_000_000_000, 3));
+    assert_eq!((client.max_batch_size, config.pd_client.pd_server_timeout), (5_000_000_000, 5_000_000_000));
+    assert_eq!(config.open_tracing.reporter.buffer_flush_interval, 1_000_000_000);
+    assert_eq!(config.cse.columnar_collect_timeout, 7_000_000_000);
+
+    let error = load("[tikv-client]\ncopr-req-timeout = \"abc\"\n").unwrap_err().to_string();
+    assert!(error.contains("invalid duration: \"abc\""), "{error}");
 }
