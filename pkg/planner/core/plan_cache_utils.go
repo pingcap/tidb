@@ -400,9 +400,12 @@ func newPlanCacheKeyWithMatchedBinding(
 	if stmtDB == "" {
 		stmtDB = vars.CurrentDB
 	}
-	timezoneOffset := 0
+	// Key on the zone name as well as the offset: different zones can share an offset today
+	// but fold time functions (e.g. FROM_UNIXTIME) differently for other timestamps.
+	timezoneOffset, timezoneName := 0, ""
 	if vars.TimeZone != nil {
 		_, timezoneOffset = time.Now().In(vars.TimeZone).Zone()
+		timezoneName = vars.TimeZone.String()
 	}
 	connCharset, connCollation := vars.GetCharsetInfo()
 
@@ -428,8 +431,8 @@ func newPlanCacheKeyWithMatchedBinding(
 		// Number of snapshot tables and their IDs and revisions.
 		hashLen += 8 + len(stmt.snapshotVersion)*16
 	}
-	// latestSchemaVersion + sqlMode + enableNoBackslashEscapesInLike + timeZoneOffset + isolationReadEngines + selectLimit
-	hashLen += 8 + 8 + 1 + 8 + 4 /*len(kv.TiDB.Name())*/ + 4 /*len(kv.TiKV.Name())*/ + 7 /*len(kv.TiFlash.Name())*/ + 8
+	// latestSchemaVersion + sqlMode + enableNoBackslashEscapesInLike + timeZoneOffset + timeZoneName + isolationReadEngines + selectLimit
+	hashLen += 8 + 8 + 1 + 8 + len(timezoneName) + 4 /*len(kv.TiDB.Name())*/ + 4 /*len(kv.TiKV.Name())*/ + 7 /*len(kv.TiFlash.Name())*/ + 8
 	// binding + connCharset + connCollation + inRestrictedSQL + readOnly + superReadOnly +
 	// exprPushdownBlacklistReloadTimeStamp + hasSubquery + foreignKeyChecks + enableAlternativeLogicalPlans +
 	// maxKeysRead
@@ -480,6 +483,7 @@ func newPlanCacheKeyWithMatchedBinding(
 	hash = codec.EncodeInt(hash, int64(vars.SQLMode))
 	hash = append(hash, bool2Byte(vars.EnableNoBackslashEscapesInLike))
 	hash = codec.EncodeInt(hash, int64(timezoneOffset))
+	hash = append(hash, timezoneName...)
 	if _, ok := vars.IsolationReadEngines[kv.TiDB]; ok {
 		hash = append(hash, kv.TiDB.Name()...)
 	}
