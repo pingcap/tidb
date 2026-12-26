@@ -122,7 +122,8 @@ impl tonic::codegen::Service<tonic::transport::Uri> for TrackingConnector {
                 .trim_matches(['[', ']'])
                 .to_owned();
             let port = uri.port_u16().unwrap_or(80);
-            let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+            let addrs = tidb_goruntime::proc::lookup_host(&host, port).await?;
+            let tcp = tokio::net::TcpStream::connect(addrs.as_slice()).await?;
             tcp.set_nodelay(true)?;
             Ok(hyper_util::rt::TokioIo::new(TrackingTcp { tcp, heard }))
         })

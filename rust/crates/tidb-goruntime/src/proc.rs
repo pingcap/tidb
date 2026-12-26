@@ -1062,8 +1062,11 @@ static LOOKUPS: crate::sync::Mutex<Vec<(String, Vec<LookupSlot>)>> = crate::sync
 /// thread of its own (Go's cgo resolver runs on OS threads too), so the
 /// waiting goroutine or task is suspended, not its worker. Callers that ask
 /// for a name being resolved share its answer, as Go's `lookupGroup` merges
-/// them: a new server's workers all dial the same stores at once.
+/// them: a new server's workers all dial the same stores at once. No host is
+/// the local machine, as in Go's dial of `:10080`; Linux's resolver has no
+/// answer for it.
 pub async fn lookup_host(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    let host = if host.is_empty() { "localhost" } else { host };
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
         return Ok(vec![std::net::SocketAddr::new(ip, port)]);
     }
@@ -3616,6 +3619,13 @@ mod tests {
     use super::*;
 
     const STACK: usize = 256 * 1024;
+
+    /// Go dials `:4000` on the local machine.
+    #[test]
+    fn no_host_is_the_local_machine() {
+        let addrs = block_on(lookup_host("", 4000)).unwrap();
+        assert!(!addrs.is_empty() && addrs.iter().all(|addr| addr.ip().is_loopback() && addr.port() == 4000), "{addrs:?}");
+    }
 
     /// Go `net.Resolver.lookupGroup`: callers that ask for one name together
     /// share one lookup and its answer, or its error; a later caller looks
