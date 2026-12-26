@@ -5170,7 +5170,42 @@ func buildNoRangeIndexLookUpReader(b *executorBuilder, v *physicalop.PhysicalInd
 	if e.table.Meta().TempTableType != model.TempTableNone {
 		e.dummy = true
 	}
+	if h := v.Helper; h != nil && e.keepOrder && !e.dummy && v.PushedLimit == nil && !v.IndexLookUpPushDown &&
+		indexLookUpHelperTablePlansOK(v.TablePlans) && !b.sctx.HasDirtyContent(tbl.Meta().ID) {
+		// PROTOTYPE: the helper reads committed data only, and the fallback reruns the table
+		// plan on other handles, so the table side may only scan and filter.
+		reader := b.build(h.Plan)
+		if b.err != nil {
+			return nil, b.err
+		}
+		sortColIdxs := h.SortColIdxs
+		if !h.Fallback {
+			// Without the sort columns the executor never switches to the fallback.
+			sortColIdxs = nil
+		}
+		e.helper = &indexLookUpHelper{
+			reader:      reader,
+			sortColIdxs: sortColIdxs,
+			sortDesc:    h.SortDesc,
+			expectedCnt: h.ExpectedCnt,
+			indexRows:   h.IndexRows,
+			startAfter:  h.StartAfter,
+
+			quotaTracker: b.sctx.GetSessionVars().MemTracker,
+		}
+	}
 	return e, nil
+}
+
+func indexLookUpHelperTablePlansOK(plans []base.PhysicalPlan) bool {
+	for _, p := range plans {
+		switch p.(type) {
+		case *physicalop.PhysicalTableScan, *physicalop.PhysicalSelection:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (b *executorBuilder) buildIndexLookUpReader(v *physicalop.PhysicalIndexLookUpReader) exec.Executor {
