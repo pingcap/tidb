@@ -35,6 +35,7 @@ tidb-kv = { path = "../tidb-kv" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-stats = { path = "../tidb-stats" }
 tidb-model = { path = "../tidb-model" }
+tidb-murmur3 = { path = "../tidb-murmur3" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-terror = { path = "../tidb-terror" }
 

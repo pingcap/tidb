@@ -22,7 +22,6 @@ long	tidb-ddl::build_alter_table_spec	871
 long	tidb-ddl::check_modify_generated_column	176
 long	tidb-ddl::commit_cluster_ddl_phase	202
 long	tidb-ddl::dispatch_persisted_action	245
-long	tidb-ddl::new_with_min_job_id_refresher	170
 long	tidb-ddl::on_rename_table	213
 long	tidb-ddl::on_reorganize_partition	522
 long	tidb-ddl::plan_persisted_add_index_job_step	158
@@ -134,7 +133,7 @@ long	tidb-server::cluster_session_stack	267
 long	tidb-server::handle_com_query	338
 long	tidb-server::handle_other_command	389
 long	tidb-server::handle_stmt_execute	342
-long	tidb-server::new_cluster_domain	371
+long	tidb-server::new_cluster_domain	370
 long	tidb-server::route_response_with_context	189
 long	tidb-server::run_connection_commands	249
 long	tidb-server::serve_connection_inner	563
@@ -145,7 +144,7 @@ long	tidb-session::open_storage_session_over	278
 long	tidb-session::plan_and_execute_parsed_statement	320
 long	tidb-session::plan_with_executor	172
 long	tidb-session::unbootstrapped	245
-long	tidb-session::unistore_cluster_session_stack_from_for_keyspace	381
+long	tidb-session::unistore_cluster_session_stack_from_for_keyspace	375
 long	tidb-stmtsummary::add_fast	220
 long	tidb-stmtsummary::apply_record_field	213
 long	tidb-stmtsummary::column_factory	332

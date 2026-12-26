@@ -806,7 +806,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         let (database, name) = (database.to_owned(), name.to_owned());
         let only_index = only_index.map(str::to_owned);
         let ctx = self.statement_context(false);
-        let decode_context = crate::RowDecodeContext::for_query(&ctx);
         // Go `buildCheckTable`: `FastCheckTableExec` under
         // `tidb_enable_fast_table_check` when no checked index is columnar
         // or over a column prefix.
@@ -833,38 +832,32 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         };
         if let Some((table_info, index_infos)) = plan.filter(|_| fast_check) {
             let checked = index_infos.len();
-            let (mv_index_infos, index_infos): (Vec<_>, Vec<_>) =
-                index_infos.into_iter().partition(|index| index.read().mv_index);
-            let vars = crate::fast_check_table::FastCheckSessionVars {
-                copied: crate::fast_check_table::FAST_CHECK_COPIED_VARS
-                    .iter()
-                    .map(|name| (*name, self.session_vars().get_system(name).unwrap_or_default()))
-                    .collect(),
-                snapshot_ts: self.session_vars().snapshot_ts(),
-            };
-            crate::fast_check_table::fast_check_table(
-                &mut || self.get_sys_session(),
-                &vars,
-                &database,
-                &table_info.read(),
-                &index_infos,
-                &crate::admin_check::ReportContext::of(&ctx),
-                decode_context.zone(),
-            )?;
-            // `CheckTableExec`'s lookup stands in for Go
-            // `check_table_mv_index.go`'s checksum over a multi-valued index.
-            for index in mv_index_infos {
-                let index = index.read().name.lowercase().to_owned();
-                self.run_check_table_exec(&database, &name, Some(&index), statement, &ctx, true)?;
-            }
+            let is = self.with_catalog_mut(|catalog| Ok(catalog.clone()))?;
+            crate::fast_check_table::FastCheckTableExec::new(
+                &ctx,
+                self.session_vars(),
+                database,
+                (table_info, index_infos),
+                self.snapshot_ts(&ctx),
+                is,
+            )?
+            .next(&|| self.get_sys_session())?;
             return Ok(checked);
         }
-        self.run_check_table_exec(&database, &name, only_index.as_deref(), statement, &ctx, false)
+        self.run_check_table_exec(&database, &name, only_index.as_deref(), statement, &ctx)
+    }
+
+    /// Go `executorBuilder.getSnapshotTS`: `tidb_snapshot`, or the
+    /// transaction's start.
+    fn snapshot_ts(&self, ctx: &tidb_sessionctx::StmtContext) -> u64 {
+        match self.session_vars().snapshot_ts() {
+            0 => ctx.txn_store().map_or(0, |store| store.start_ts()),
+            snapshot => snapshot,
+        }
     }
 
     /// Go `buildAdminCheckTable` and `buildCheckTable`'s `CheckTableExec`,
-    /// run to its end; answers how many indexes it checked. `fast_check` says
-    /// that a partial index is checked rather than refused.
+    /// run to its end; answers how many indexes it checked.
     fn run_check_table_exec(
         &mut self,
         database: &str,
@@ -872,7 +865,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         only_index: Option<&str>,
         statement: &'static str,
         ctx: &tidb_sessionctx::StmtContext,
-        fast_check: bool,
     ) -> Result<usize, DriverError> {
         let decode_context = crate::RowDecodeContext::for_query(ctx);
         let current_db = self.require_current_database().map(str::to_owned).unwrap_or_default();
@@ -901,15 +893,9 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             plan.index_infos,
             srcs,
             plan.check_index,
-            fast_check,
         );
         exec.open()?;
-        // Go `CheckIndicesCount`'s snapshot: the transaction's start, or
-        // `tidb_snapshot`.
-        let snapshot = match self.session_vars().snapshot_ts() {
-            0 => ctx.txn_store().map_or(0, |store| store.start_ts()),
-            snapshot => snapshot,
-        };
+        let snapshot = self.snapshot_ts(ctx);
         let result = exec.next(&mut AdminCheckTableSession {
             exec: self,
             database,
@@ -947,7 +933,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     fn take_snapshot(&self) -> Option<TakeSnapshot>;
     /// Go `BaseExecutor.GetSysSession`: a system session of the domain, whose
     /// SQL `FastCheckTableExec` runs under `kv.InternalTxnAdmin`.
-    fn get_sys_session(&self) -> Result<Box<dyn tidb_sqlexec::SqlExecutor>, DriverError>;
+    fn get_sys_session(&self) -> Result<Box<dyn crate::fast_check_table::SysSession>, DriverError>;
     /// Go `SimpleExec.executeFlush`'s `FlushPrivileges` arm: reload the
     /// privilege cache and notify the domain.
     fn flush_privileges(&mut self) -> Result<(), DriverError>;

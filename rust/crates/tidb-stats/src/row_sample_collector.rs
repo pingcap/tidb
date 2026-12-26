@@ -72,7 +72,7 @@ use tidb_datatype::Datum;
 use tidb_kv::Handle;
 use tidb_fastrand as fastrand;
 
-use crate::cmsketch::hash_bytes;
+use tidb_murmur3::sum64;
 use crate::fmsketch::{FmSketch, MAX_SKETCH_SIZE};
 use crate::{fm_sketch_from_proto, fm_sketch_to_proto, FmSketchProto};
 
@@ -115,7 +115,7 @@ impl SlotValue<'_> {
             hash: if self.is_null {
                 0
             } else {
-                hash_bytes(self.encoded_value).h1
+                sum64(self.encoded_value)
             },
             size: self.size,
             is_null: self.is_null,

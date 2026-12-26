@@ -118,6 +118,7 @@ pub mod plan_replayer;
 pub mod point_get;
 pub mod admin_check;
 pub(crate) mod check_table_index;
+pub(crate) mod check_table_mv_index;
 pub mod fast_check_table;
 pub mod checksum;
 

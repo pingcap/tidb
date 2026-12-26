@@ -22,7 +22,7 @@ use tidb_exprctx::{Columns, ErrorLevel};
 use tidb_kv::{CancelHandle, Client, Key, KeyRange, StatementKvContext};
 use tidb_model::{ActionType, GoShared, IndexInfo, TableInfo};
 use tidb_proto::tipb;
-use tidb_tblctx::{MutateContext, StaticMutateContext};
+use tidb_tblctx::StaticMutateContext;
 use tidb_terror::MysqlError;
 
 /// Go `tableScanCopID`.
@@ -75,12 +75,12 @@ pub fn new_reorg_cop_context(
         eval.type_flags(),
         LevelMap::strict().with_level(ErrGroup::DividedByZero, division_by_zero),
     );
-    new_cop_context(Arc::new(ExprContext::new(eval)), push_down_flags, table_info, all_index_info, request_source)
+    new_cop_context(Arc::new(ExprContext::new(Arc::new(eval))), push_down_flags, table_info, all_index_info, request_source)
         .map_err(|error| cop_context_error(&error))
 }
 
 /// A cop context's own errors have no TiDB code; an expression's keeps its own.
-fn cop_context_error(error: &tidb_ddl_copr::Error) -> MysqlError {
+pub fn cop_context_error(error: &tidb_ddl_copr::Error) -> MysqlError {
     match error {
         tidb_ddl_copr::Error::Expression(error) => error.to_mysql_error(),
         _ => MysqlError::unknown(error.to_string()),
@@ -135,7 +135,13 @@ pub(crate) fn build_table_scan(
     (start, end): (&[u8], &[u8]),
     select_expr: Option<&Expression>,
 ) -> Result<(SelectResponseIter, bool), MysqlError> {
-    let (dag, condition_pushed) = build_dag_pb(base, dist_sql_ctx, select_expr)?;
+    let (mut dag, condition_pushed) = build_dag_pb(
+        base,
+        base.table_info.read().id,
+        dist_sql_ctx.request.enable_chunk_rpc,
+        select_expr,
+    )?;
+    dag.collect_execution_summaries = Some(true);
     let request_context = &dist_sql_ctx.request;
     let mut builder = RequestBuilder::new();
     builder
@@ -190,7 +196,10 @@ pub(crate) fn build_table_scan(
 
 /// Go `fetchTableScanResult`: the scan's next rows into `chk`, with their
 /// virtual generated columns; answers whether the scan is done.
-pub(crate) fn fetch_table_scan_result(
+///
+/// # Errors
+/// The scan's, or a generated column's evaluation's.
+pub fn fetch_table_scan_result(
     base: &CopContextBase,
     result: &mut SelectResponseIter,
     chk: &mut Chunk,
@@ -214,10 +223,15 @@ pub(crate) fn fetch_table_scan_result(
     Ok(false)
 }
 
-/// Go `buildDAGPB`.
-fn build_dag_pb(
+/// Go `buildDAGPB`: the table scan of `physical_id` with the condition and
+/// the projection TiKV evaluates, and whether it evaluates the condition.
+///
+/// # Errors
+/// A column's default does not encode.
+pub fn build_dag_pb(
     base: &CopContextBase,
-    dist_sql_ctx: &ReorgDistSqlContext,
+    physical_id: i64,
+    enable_chunk_rpc: bool,
     select_expr: Option<&Expression>,
 ) -> Result<(tipb::DagRequest, bool), MysqlError> {
     let (time_zone_name, time_zone_offset) = base.expr_context.eval_ctx().session_zone().dag_zone();
@@ -226,7 +240,7 @@ fn build_dag_pb(
         time_zone_offset: Some(time_zone_offset),
         flags: Some(base.push_down_flags),
         output_offsets: (0..base.field_types.len() as u32).collect(),
-        executors: vec![construct_table_scan_pb(base)?],
+        executors: vec![construct_table_scan_pb(base, physical_id)?],
         ..tipb::DagRequest::default()
     };
     let condition_pushed = try_push_down_selection(base, &mut dag, select_expr);
@@ -242,16 +256,16 @@ fn build_dag_pb(
             ..tipb::Executor::default()
         });
     }
-    tidb_distsql::set_encode_type(dist_sql_ctx.request.enable_chunk_rpc, &mut dag);
-    dag.collect_execution_summaries = Some(true);
+    tidb_distsql::set_encode_type(enable_chunk_rpc, &mut dag);
     Ok((dag, condition_pushed))
 }
 
 /// Go `constructTableScanPB`.
-fn construct_table_scan_pb(base: &CopContextBase) -> Result<tipb::Executor, MysqlError> {
+fn construct_table_scan_pb(base: &CopContextBase, physical_id: i64) -> Result<tipb::Executor, MysqlError> {
     let table = base.table_info.read();
     let columns = &base.scan_column_infos;
     let mut scan = tidb_table::tables::scan_from_infos::build_table_scan_from_infos(&table, columns, false);
+    scan.table_id = Some(physical_id);
     tidb_table::tables::scan_from_infos::set_pb_columns_default_value(
         &base.expr_context.eval_ctx().session_zone(),
         &mut scan.columns,

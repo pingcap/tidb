@@ -1031,6 +1031,9 @@ fn admin_check_index_reports_each_corruption_like_go() {
 #[test]
 fn admin_check_compares_every_entry_of_a_multi_valued_index() {
     let mut session = Session::new();
+    // The slow check; the fast one is covered by
+    // `test_fast_admin_check_table_with_multi_valued_index`.
+    set_fast_check(&mut session, false);
     session.run("create table t(pk int primary key, a json, index idx((cast(a as signed array))))").unwrap();
     session
         .run("insert into t values (0, '[0,2,4]'), (1, '[1,2,3]'), (2, '[2,3,4]'), (3, '[3,4,5]'), (4, '[4,5,6]')")
@@ -1065,6 +1068,335 @@ fn admin_check_compares_every_entry_of_a_multi_valued_index() {
         assert_eq!(code, 8134, "{value}: {message}");
         session.delete_store_key_for_test(&corrupt).unwrap();
         session.run("admin check table t").unwrap();
+    }
+
+    // The slow checker rejects partial MV indexes, while the fast one
+    // supports them.
+    session.run("create table t_partial(a json, flag set('a','b'), index idx((cast(a as signed array))) where flag = 1)").unwrap();
+    for with_rows in [false, true] {
+        if with_rows {
+            session.run("insert into t_partial values ('[1,2]', 'a'), ('[3,4]', 'b'), ('[5]', null)").unwrap();
+        }
+        for sql in ["admin check table t_partial", "admin check index t_partial idx"] {
+            set_fast_check(&mut session, false);
+            assert_eq!(error_of(&mut session, sql).0, 8273, "{sql}");
+            set_fast_check(&mut session, true);
+            assert_check_passes(&mut session, sql);
+        }
+    }
+
+    session
+        .run(
+            "create table t_partial_ts (ts timestamp, j json, flag int,
+        index idx((cast(j as signed array))) where ts >= '2025-01-01 08:00:00',
+        index by_flag(ts, (cast(j as signed array))) where flag = 1)",
+        )
+        .unwrap();
+    session
+        .run("insert into t_partial_ts values ('2025-01-01 01:00:00', '[1]', 1), ('2025-01-01 08:00:00', '[2]', 0)")
+        .unwrap();
+    for tz in ["+00:00", "+08:00"] {
+        session.run(&format!("set time_zone = '{tz}'")).unwrap();
+        for sql in ["admin check index t_partial_ts idx", "admin check table t_partial_ts"] {
+            assert_eq!(error_of(&mut session, sql).0, 1235, "{sql}");
+        }
+        assert_check_passes(&mut session, "admin check index t_partial_ts by_flag");
+    }
+
+    // Each scan's DAG: whether it reads the index, and whether its last
+    // executor is a selection.
+    for push in [true, false] {
+        let _fp = (!push).then(|| {
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/expression/PushDownTestSwitcher", "return(\"\")")
+        });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent = std::sync::Arc::clone(&seen);
+        session.set_store_send_hook(Some(std::sync::Arc::new(move |request| {
+            let Some(request) = request.as_any().downcast_ref::<tikv_client::proto::coprocessor::Request>() else {
+                return;
+            };
+            let dag: tidb_proto::tipb::DagRequest = prost::Message::decode(&request.data[..]).unwrap();
+            let last = dag.executors.last().expect("an executor");
+            sent.lock().unwrap().push((dag.executors[0].idx_scan.is_some(), last.selection.is_some()));
+        })));
+        assert_check_passes(&mut session, "admin check index t_partial_ts by_flag");
+        session.set_store_send_hook(None);
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains(&(true, false)), "no index scan: {seen:?}");
+        assert!(seen.contains(&(false, push)), "no table scan: {seen:?}");
+        assert!(!seen.contains(&(false, !push)), "push {push}: {seen:?}");
+    }
+}
+
+/// The key Go `indexOpr.Create(ctx, txn, types.MakeDatums(value),
+/// kv.IntHandle(handle), nil)` writes for `table`'s first index, or its
+/// `partition`th partition's.
+fn first_index_key(session: &mut Session, table: &str, partition: Option<usize>, value: i64, handle: i64) -> Vec<u8> {
+    session
+        .with_committed_catalog_mut(|catalog| {
+            let Some(tidb_infoschema::TableEntry::Kv(tbl)) = catalog.table_mut_in("test", table) else {
+                panic!("{table} is not stored as bytes");
+            };
+            let physical_id = match partition {
+                None => tbl.table_id(),
+                Some(at) => {
+                    tbl.read_meta().get_partition_info().expect("partitioned").read().definitions.snapshot()[at].id
+                }
+            };
+            let id = tbl.index_list_for_check()[0].read().id;
+            let handle = tidb_table::tables::TableHandle::Int(handle);
+            let zone = tidb_datatype::SessionTimeZone::utc();
+            let key = tbl.gen_index_key(id, vec![tidb_datatype::Datum::Int(value)], Some(&handle), physical_id, &zone);
+            Ok(key.expect("the index key").0)
+        })
+        .unwrap()
+}
+
+/// The check fails with Go's `ErrAdminCheckInconsistent`, naming `handle`.
+fn assert_inconsistent(session: &mut Session, sql: &str, handle: i64) {
+    let (code, message) = error_of(session, sql);
+    assert_eq!(code, 8223, "{sql}: {message}");
+    assert!(message.contains(&format!("handle: {handle}, ")), "{sql}: {message}");
+}
+
+/// Go `TestFastAdminCheckTableWithMultiValuedIndex`.
+#[test]
+fn test_fast_admin_check_table_with_multi_valued_index() {
+    const FORCE_BUCKETED: &str = "github.com/pingcap/tidb/pkg/executor/forceAdminCheckBucketed";
+    // The value of a non-unique index's entry without restored data.
+    const ENTRY: &[u8] = b"0";
+    let bucket_size = &tidb_executor::fast_check_table::CHECK_TABLE_FAST_BUCKET_SIZE;
+    let mut session = Session::new();
+    set_fast_check(&mut session, true);
+
+    // 1. Various array element types, NULLs, empty arrays, duplicate
+    // elements, collations and JSON path expressions.
+    session
+        .run(
+            "create table t_types (
+        pk int primary key,
+        j_signed json,
+        j_unsigned json,
+        j_char json,
+        j_date json,
+        j_dt json,
+        j_double json,
+        j_obj json,
+        index idx_signed ((cast(j_signed as signed array))),
+        index idx_unsigned ((cast(j_unsigned as unsigned array))),
+        index idx_char ((cast(j_char as char(16) array))),
+        index idx_date ((cast(j_date as date array))),
+        index idx_dt ((cast(j_dt as datetime array))),
+        index idx_double ((cast(j_double as double array))),
+        index idx_path ((cast(j_obj->'$.tags' as char(16) array)))
+    ) charset=utf8mb4 collate=utf8mb4_general_ci",
+        )
+        .unwrap();
+    session
+        .run(
+            r#"insert into t_types values
+        (1, '[-10, 0, 10, 10]', '[0, 1, 2]', '["Abc", "def", "abc", "a", "a "]', json_array(date '2024-01-01', date '2024-12-31'), json_array(timestamp '2024-01-01 12:34:56'), '[1.25, 3.5, -0.0, 0.0]', '{"tags": ["go", "tidb"]}'),
+        (2, '[]', '[]', '[]', '[]', '[]', '[]', '{"tags": []}'),
+        (3, null, null, null, null, null, null, null),
+        (4, '[42]', '[99, 100]', '["hello"]', json_array(date '2025-06-15'), json_array(timestamp '2025-06-15 00:00:00'), '[0.0, -5.5]', '{"tags": ["mv"]}')"#,
+        )
+        .unwrap();
+    assert_check_passes(&mut session, "admin check table t_types");
+
+    // 2. A composite MV index (the primary key's column inside it too), and a
+    // table without a clustered key.
+    // 3. A clustered common handle with a unique MV index.
+    // 4. A partitioned table with a local MV index.
+    // Beyond Go's: a global MV index, whose entries name their partition.
+    for (table, columns, rows) in [
+        (
+            "t_comp",
+            "pk int primary key, a int, b varchar(16), j json,
+        index idx_comp (a, (cast(j as unsigned array)), b), index idx_pk_mv (pk, (cast(j as unsigned array))))",
+            "(1, 10, 'x', '[1, 2, 3]'), (2, 20, 'y', '[]'), (3, 30, null, null)",
+        ),
+        (
+            "t_rowid",
+            "a int, j json, index idx_mv ((cast(j as signed array))))",
+            "(1, '[1, 2]'), (2, '[]'), (3, null), (4, '[2, 3, 3]')",
+        ),
+        (
+            "t_common",
+            "k1 varchar(16), k2 int, j json, primary key (k1, k2) clustered,
+        unique index idx_umv ((cast(j as signed array))))",
+            "('a', 1, '[1, 2]'), ('b', 2, '[3, 4]'), ('c', 3, '[]'), ('d', 4, null), ('e', 5, null)",
+        ),
+        (
+            "t_part",
+            "pk int primary key, j json, index idx_mv ((cast(j as signed array)))) partition by hash(pk) partitions 4",
+            "(0, '[0, 1]'), (1, '[1, 2]'), (2, '[2, 3]'), (3, '[]'), (4, null), (5, '[5, 6]')",
+        ),
+        (
+            "t_global",
+            "pk int, j json, unique index idx((cast(j as signed array))) global) partition by hash(pk) partitions 3",
+            "(0, '[0, 1]'), (1, '[2, 3]'), (2, '[4]'), (3, '[]'), (4, null)",
+        ),
+    ] {
+        session.run(&format!("create table {table} ({columns}")).unwrap();
+        session.run(&format!("insert into {table} values {rows}")).unwrap();
+        assert_check_passes(&mut session, &format!("admin check table {table}"));
+    }
+
+    // 5. The bucketed path over consistent tables.
+    {
+        let _force = tidb_failpoint::enable_for_test(FORCE_BUCKETED, "return(true)");
+        for table in ["t_types", "t_common", "t_part", "t_global"] {
+            assert_check_passes(&mut session, &format!("admin check table {table}"));
+        }
+    }
+
+    // 6. Corruption found with small buckets, over several rounds.
+    bucket_size.store(4, std::sync::atomic::Ordering::Relaxed);
+    session.run("create table t_corrupt (pk int primary key, a json, index idx((cast(a as signed array))))").unwrap();
+    for i in 0..30 {
+        session.run(&format!("insert into t_corrupt values ({i}, '[{i}, {}]')", i + 100)).unwrap();
+    }
+    let check = "admin check table t_corrupt";
+    assert_check_passes(&mut session, check);
+
+    // 6a. An extra index entry of an existing handle.
+    let extra = first_index_key(&mut session, "t_corrupt", None, 999, 5);
+    session.put_store_key_for_test(&extra, ENTRY).unwrap();
+    assert_inconsistent(&mut session, check, 5);
+    session.delete_store_key_for_test(&extra).unwrap();
+    assert_check_passes(&mut session, check);
+
+    // 6b. A missing index entry; a transaction that began before does not see
+    // it is gone.
+    session.run("set session transaction isolation level repeatable read").unwrap();
+    session.run("begin").unwrap();
+    assert_eq!(scalar_text(&mut session, "select pk from t_corrupt where pk = 12").as_deref(), Some("12"));
+    let missing = first_index_key(&mut session, "t_corrupt", None, 12, 12);
+    assert!(session.get_store_key_for_test(&missing).unwrap().is_some(), "the entry's key");
+    session.delete_store_key_for_test(&missing).unwrap();
+    assert_check_passes(&mut session, "admin check index t_corrupt idx");
+    assert_check_passes(&mut session, check);
+    session.run("commit").unwrap();
+    assert_inconsistent(&mut session, check, 12);
+    session.put_store_key_for_test(&missing, ENTRY).unwrap();
+    assert_check_passes(&mut session, check);
+
+    // 6c. An orphan index entry of a handle that does not exist.
+    let orphan = first_index_key(&mut session, "t_corrupt", None, 777, 777);
+    session.put_store_key_for_test(&orphan, ENTRY).unwrap();
+    assert_inconsistent(&mut session, "admin check index t_corrupt idx", 777);
+    session.delete_store_key_for_test(&orphan).unwrap();
+    assert_check_passes(&mut session, check);
+
+    // 6d. Corruption in one partition.
+    let entry = first_index_key(&mut session, "t_part", Some(1), 1, 1);
+    session.delete_store_key_for_test(&entry).unwrap();
+    assert_inconsistent(&mut session, "admin check table t_part", 1);
+    // ... and of a global index.
+    delete_first_index_entry(&mut session, "t_global", "idx");
+    assert_eq!(error_of(&mut session, "admin check table t_global").0, 8223);
+
+    // 7. An extra entry for a row that fails a partial index's condition.
+    session
+        .run("create table t_partial_mv (pk int primary key, a json, flag int, index idx((cast(a as signed array))) where flag = 1)")
+        .unwrap();
+    session.run("insert into t_partial_mv values (1, '[1, 2]', 1), (2, '[3, 4]', 0), (3, '[5]', null)").unwrap();
+    assert_check_passes(&mut session, "admin check table t_partial_mv");
+    let extra = first_index_key(&mut session, "t_partial_mv", None, 3, 2);
+    session.put_store_key_for_test(&extra, ENTRY).unwrap();
+    assert_inconsistent(&mut session, "admin check table t_partial_mv", 2);
+
+    // 8. Values swapped between two rows must not cancel out in XOR.
+    session.run("create table t_swap (pk int primary key, a json, index idx((cast(a as signed array))))").unwrap();
+    session.run("insert into t_swap values (1, '[1]'), (2, '[2]')").unwrap();
+    assert_check_passes(&mut session, "admin check table t_swap");
+    for (old, new, handle) in [(1, 2, 1), (2, 1, 2)] {
+        let key = first_index_key(&mut session, "t_swap", None, old, handle);
+        session.delete_store_key_for_test(&key).unwrap();
+        let key = first_index_key(&mut session, "t_swap", None, new, handle);
+        session.put_store_key_for_test(&key, ENTRY).unwrap();
+    }
+    assert_inconsistent(&mut session, "admin check table t_swap", 1);
+
+    // 9. One row with more array elements than the lookup threshold: the
+    // refinement stops at the largest modulus and keeps a valid filter.
+    bucket_size.store(1024, std::sync::atomic::Ordering::Relaxed);
+    session.run("create table t_big_array (pk int primary key, a json, index idx((cast(a as signed array))))").unwrap();
+    let array = (0..150).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    session.run(&format!("insert into t_big_array values (1, '[{array}]')")).unwrap();
+    assert_check_passes(&mut session, "admin check table t_big_array");
+    let missing = first_index_key(&mut session, "t_big_array", None, 5, 1);
+    session.delete_store_key_for_test(&missing).unwrap();
+    assert_inconsistent(&mut session, "admin check table t_big_array", 1);
+
+    // 10-15. A stored generated column; chained virtual columns; one whose
+    // expression's type is not the column's; one depending on
+    // div_precision_increment; a TIMESTAMP under a session time zone; and
+    // columns the index does not read.
+    for (table, columns, insert) in [
+        (
+            "t_stored_gen",
+            "pk int primary key, g int as (pk + 1) stored, a json, index idx(g, (cast(a as signed array)))",
+            "(pk, a) values (1, '[1, 2]'), (2, '[]'), (3, null)",
+        ),
+        (
+            "t_chained_vgen",
+            "pk int primary key, g1 int as (pk + 1) virtual, g2 int as (g1 + 1) virtual, a json, index idx(g2, (cast(a as signed array)))",
+            "(pk, a) values (1, '[10, 20]'), (2, '[]'), (3, null)",
+        ),
+        (
+            "t_typed_vgen",
+            "pk int primary key, g varchar(10) as (pk) virtual, a json, index idx(g, (cast(a as signed array)))",
+            "(pk, a) values (1, '[1, 2]'), (42, '[3]'), (100, null)",
+        ),
+        (
+            "t_div_vgen",
+            "pk int primary key, j json, g int as (pk / 2) virtual, index idx(g, (cast(j as signed array)))",
+            "(pk, j) values (3, '[1]'), (5, '[2, 3]')",
+        ),
+        (
+            "t_tz_mv",
+            "pk int primary key, ts timestamp, j json, index idx(ts, (cast(j as signed array)))",
+            "values (1, '2025-01-01 08:00:00', '[1, 2]'), (2, '2025-06-15 23:30:00', '[3]')",
+        ),
+        (
+            "t_proj",
+            "unused_blob blob, unused_vgen int as (pk + 100) virtual, pk int primary key, j json, index idx((cast(j as signed array)))",
+            "(unused_blob, pk, j) values (repeat('x', 1024), 1, '[1, 2]'), (repeat('y', 1024), 2, '[]'), (null, 3, null)",
+        ),
+    ] {
+        if table == "t_tz_mv" {
+            session.run("set time_zone = '+08:00'").unwrap();
+        }
+        session.run(&format!("create table {table} ({columns})")).unwrap();
+        session.run(&format!("insert into {table} {insert}")).unwrap();
+        assert_check_passes(&mut session, &format!("admin check table {table}"));
+    }
+}
+
+/// Go `TestAdminCheckWithSnapshot`: a check reads at the snapshot of its
+/// statement, `tidb_snapshot`'s or the transaction's, by either method.
+#[test]
+fn test_admin_check_with_snapshot() {
+    let checks = ["admin check table admin_t_s", "admin check index admin_t_s a"];
+    let mut session = Session::new();
+    session.run("create table admin_t_s (a int, b int, key(a))").unwrap();
+    session.run("insert into admin_t_s values (0,0),(1,1)").unwrap();
+    for sql in checks {
+        assert_check_passes(&mut session, sql);
+    }
+    set_fast_check(&mut session, true);
+    session.run("set session transaction isolation level repeatable read").unwrap();
+    session.run("begin").unwrap();
+    assert_eq!(scalar_text(&mut session, "select b from admin_t_s where a = 0").as_deref(), Some("0"));
+    let orphan = first_index_key(&mut session, "admin_t_s", None, 2, 100);
+    session.put_store_key_for_test(&orphan, b"0").unwrap();
+    for sql in checks {
+        assert_check_passes(&mut session, sql);
+    }
+    session.run("commit").unwrap();
+    for sql in checks {
+        assert_eq!(error_of(&mut session, sql).0, 8223, "{sql}");
     }
 }
 
@@ -1274,6 +1606,31 @@ fn test_fast_admin_check_propagate_session_vars_to_sys_session() {
     session.run(&format!("set @@tikv_client_read_timeout = {}", expected[4])).unwrap();
     assert_check_passes(&mut session, "admin check table t");
     assert_eq!(seen.lock().unwrap().take().expect("failpoint callback not triggered"), expected);
+
+    session.run("set time_zone = 'SYSTEM'").unwrap();
+    session
+        .run("create table t_partial (id int primary key, ts timestamp, key idx(id) where ts = '2025-01-01 08:00:00')")
+        .unwrap();
+    // These instants are 08:00 in UTC and +08:00 respectively. Write both in
+    // the system time zone so index membership agrees with the ordinary checker.
+    session.run("insert into t_partial values (1, from_unixtime(1735718400)), (2, from_unixtime(1735689600))").unwrap();
+    for tz in ["+00:00", "+08:00"] {
+        session.run(&format!("set time_zone = '{tz}'")).unwrap();
+        assert_check_passes(&mut session, "admin check index t_partial idx");
+    }
+}
+
+/// Go `applyFastCheckSysSessionVars`: a virtual column's value depends on the
+/// session's `div_precision_increment`, `sql_mode` and `default_week_format`,
+/// which every index's check takes from the user's session.
+#[test]
+fn a_fast_check_evaluates_generated_columns_as_the_users_session_does() {
+    let mut session = Session::new();
+    set_fast_check(&mut session, true);
+    session.run("set div_precision_increment = 1").unwrap();
+    session.run("create table t (pk int primary key, g varchar(20) as (pk / 8) virtual, key idx(g))").unwrap();
+    session.run("insert into t (pk) values (1), (3)").unwrap();
+    assert_check_passes(&mut session, "admin check table t");
 }
 
 /// Go `distsql.SetEncodeType`: the index an ADMIN statement reads comes back

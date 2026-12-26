@@ -87,8 +87,8 @@ pub use cmsketch::{
     topn_total_count, CodecError,
 };
 pub use cmsketch::{
-    hash_bytes, query_value, query_value_with_encoder, topn_decoded_string, topn_display_string,
-    CmsSketch, CmsSketchProto, CmsSketchProtoRow, CmsSketchProtoTopN, Hash128, MergeError,
+    query_value, query_value_with_encoder, topn_decoded_string, topn_display_string,
+    CmsSketch, CmsSketchProto, CmsSketchProtoRow, CmsSketchProtoTopN, MergeError,
     SharedTopNBytes, TopN, TopNEntry,
 };
 pub use column::{column_is_all_evicted, copy_column, empty_column, Column, ColumnInfo};

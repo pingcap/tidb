@@ -3489,6 +3489,20 @@ impl SystemSqlExecutor {
     }
 }
 
+impl tidb_executor::fast_check_table::SysSession for SystemSqlExecutor {
+    fn set_session_var(&self, name: &str, value: String) -> Result<(), crate::DriverError> {
+        self.with_session(|session| session.set_session_sys_var(name, value))
+    }
+
+    fn bind_snapshot(&self, read_ts: u64, is: tidb_infoschema::SessionExtendedInfoSchema) {
+        self.with_session(|session| session.bind_snapshot(read_ts, is));
+    }
+
+    fn stmt_context(&self) -> tidb_sessionctx::StmtContext {
+        self.with_session(|session| session.statement_context(false))
+    }
+}
+
 impl tidb_ddl_build::session_pool::DdlSysSession for SystemSqlExecutor {
     fn get_restricted_sql_executor(&self) -> &dyn tidb_sqlexec::RestrictedSqlExecutor {
         self

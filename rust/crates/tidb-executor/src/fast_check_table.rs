@@ -21,14 +21,16 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicI64;
+use std::sync::Arc;
 
 use tidb_datatype::DatumRow as _;
 use tidb_datatype::Datum;
+use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_model::{GoShared, IndexInfo, TableInfo};
 use tidb_table::tables::TableHandle;
 
 use crate::admin_check::{kv_handle_of, AdminCheckError, ReportContext};
-use crate::DriverError;
+use crate::{DriverError, StmtContext};
 use tidb_sqlexec::{ExecutionContext, SqlExecutor};
 use tikv_client::trace::TraceContext;
 use tikv_client::util::with_internal_source_type;
@@ -53,70 +55,122 @@ fn admin_context() -> TraceContext {
     with_internal_source_type(&TraceContext::new(), tidb_kv::INTERNAL_TXN_ADMIN)
 }
 
-/// The user session's values Go `applyFastCheckSysSessionVars` copies onto
-/// the system session, and its `SnapshotTS`.
-#[derive(Clone, Debug, Default)]
-pub struct FastCheckSessionVars {
-    /// `(name, value)` of `tidb_mem_quota_query`,
-    /// `tidb_distsql_scan_concurrency`, `tidb_executor_concurrency`,
-    /// `max_execution_time` and `tikv_client_read_timeout`.
-    pub copied: Vec<(&'static str, String)>,
-    /// Go `SessionVars.SnapshotTS`.
-    pub snapshot_ts: u64,
-}
-
-/// The variables Go `applyFastCheckSysSessionVars` copies.
-pub const FAST_CHECK_COPIED_VARS: [&str; 5] = [
+/// The variables Go `applyFastCheckSysSessionVars` copies from the user's
+/// session onto the system session; `time_zone` for a multi-valued index only.
+const FAST_CHECK_COPIED_VARS: [&str; 8] = [
     tidb_vardef::tidb_vars::TIDB_MEM_QUOTA_QUERY,
     tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY,
     tidb_vardef::tidb_vars::TIDB_EXECUTOR_CONCURRENCY,
     "max_execution_time",
     "tikv_client_read_timeout",
+    "div_precision_increment",
+    "sql_mode",
+    "default_week_format",
 ];
 
-/// Go `FastCheckTableExec.Next`: checks every index in `index_infos`, each on
-/// its own system session. Go hands the indexes to three workers and answers
-/// the first failure; this checks them in order.
-pub fn fast_check_table(
-    get_sys_session: &mut dyn FnMut() -> Result<Box<dyn SqlExecutor>, DriverError>,
-    vars: &FastCheckSessionVars,
-    db_name: &str,
-    table: &TableInfo,
-    index_infos: &[GoShared<IndexInfo>],
-    report: &ReportContext,
-    zone: &tidb_datatype::SessionTimeZone,
-) -> Result<(), DriverError> {
-    for idx_info in index_infos {
-        handle_task(get_sys_session, vars, db_name, table, &idx_info.read(), report, zone)?;
+/// What the check takes of the system session's `sessionctx.Context` beside
+/// its `GetSQLExecutor()`.
+pub trait SysSession: SqlExecutor {
+    /// Sets a session variable of `GetSessionVars()`.
+    ///
+    /// # Errors
+    /// The value is not one of the variable's.
+    fn set_session_var(&self, name: &str, value: String) -> Result<(), DriverError>;
+    /// Go `vars.SnapshotTS, vars.SnapshotInfoschema = readTS, is`.
+    fn bind_snapshot(&self, read_ts: u64, is: SessionExtendedInfoSchema);
+    /// Go `GetSessionVars().StmtCtx`, with the expression and DistSQL
+    /// contexts the session builds from its variables.
+    fn stmt_context(&self) -> StmtContext;
+}
+
+/// Go `FastCheckTableExec`.
+pub struct FastCheckTableExec {
+    /// Go `dbName`.
+    pub db_name: String,
+    /// Go `table.Meta()`.
+    pub table: GoShared<TableInfo>,
+    /// Go `indexInfos`.
+    pub index_infos: Vec<GoShared<IndexInfo>>,
+    /// Go `readTS`: the statement's read timestamp.
+    pub read_ts: u64,
+    /// Go `is`: the statement's schema.
+    pub is: SessionExtendedInfoSchema,
+    /// The user session's values of the variables the check copies.
+    vars: Vec<(&'static str, String)>,
+    /// The user session's `time_zone`.
+    time_zone: String,
+    /// The store's coprocessor client.
+    pub client: Arc<dyn tidb_kv::Client>,
+    /// Go `w.sctx.GetSessionVars().StmtCtx.MemTracker`.
+    pub mem_tracker: Arc<tidb_memory::Tracker>,
+    /// What the inconsistency reports read of the user's session.
+    pub report: ReportContext,
+    /// Go `w.sctx.GetSessionVars().StmtCtx.TimeZone()`.
+    pub zone: tidb_datatype::SessionTimeZone,
+}
+
+impl FastCheckTableExec {
+    /// Go `buildCheckTable`'s `FastCheckTableExec` for the statement `ctx` of
+    /// the session `vars` belong to.
+    pub(crate) fn new(
+        ctx: &StmtContext,
+        vars: &tidb_variable::SessionVars,
+        db_name: String,
+        (table, index_infos): (GoShared<TableInfo>, Vec<GoShared<IndexInfo>>),
+        read_ts: u64,
+        is: SessionExtendedInfoSchema,
+    ) -> Result<Self, DriverError> {
+        let var = |name: &str| vars.get_system(name).unwrap_or_default();
+        Ok(Self {
+            db_name,
+            table,
+            index_infos,
+            read_ts,
+            is,
+            vars: FAST_CHECK_COPIED_VARS.iter().map(|name| (*name, var(name))).collect(),
+            time_zone: var("time_zone"),
+            client: crate::statement_store(ctx)
+                .client()
+                .ok_or_else(|| DriverError::unsupported("the store has no coprocessor client"))?,
+            mem_tracker: Arc::clone(ctx.statement_memory().stmt_tracker()),
+            report: ReportContext::of(ctx),
+            zone: ctx.session_zone(),
+        })
     }
-    Ok(())
+
+    /// Go `FastCheckTableExec.Next`: checks every index, each on its own
+    /// system session. Go hands the indexes to three workers and answers the
+    /// first failure; this checks them in order.
+    pub(crate) fn next(
+        &self,
+        get_sys_session: &dyn Fn() -> Result<Box<dyn SysSession>, DriverError>,
+    ) -> Result<(), DriverError> {
+        self.index_infos.iter().try_for_each(|idx_info| handle_task(self, get_sys_session, idx_info))
+    }
 }
 
 /// Go `failpoint.InjectCall("fastCheckTableAfterInitSessCtx",
 /// se.GetSessionVars(), &fpErr)`'s function: the system session after
-/// `initSessCtx`, and the error the check then answers.
+/// `applyFastCheckSysSessionVars`, and the error the check then answers.
 pub type AfterInitSessCtxFn = dyn Fn(&dyn SqlExecutor, &mut Option<DriverError>) + Send + Sync;
 
-/// Go `checkIndexWorker.initSessCtx`. The system session is not pooled, so
-/// nothing is restored after the check.
-fn init_sess_ctx(se: &dyn SqlExecutor, vars: &FastCheckSessionVars) -> Result<(), DriverError> {
-    // Go `w.e.contextCtx`: the statement's context, no internal source.
-    let ctx = TraceContext::new();
-    query_to_row(&ctx, se, &format!("set @@session.{} = 1", tidb_vardef::tidb_vars::TIDB_OPT_USE_INVISIBLE_INDEXES))?;
-    for (name, value) in &vars.copied {
-        query_to_row(&ctx, se, &format!("set @@session.{name} = {value}"))?;
+/// Go `applyFastCheckSysSessionVars` and the snapshot every check reads at.
+/// The system session is not pooled, so nothing is restored after the check.
+fn apply_fast_check_sys_session_vars(
+    exec: &FastCheckTableExec,
+    se: &dyn SysSession,
+    idx_info: &IndexInfo,
+) -> Result<(), DriverError> {
+    se.set_session_var(tidb_vardef::tidb_vars::TIDB_OPT_USE_INVISIBLE_INDEXES, "1".to_owned())?;
+    for (name, value) in &exec.vars {
+        se.set_session_var(name, value.clone())?;
     }
-    if vars.snapshot_ts != 0 {
-        if let Err(error) = query_to_row(&ctx, se, &format!("set session tidb_snapshot = {}", vars.snapshot_ts)) {
-            tidb_logutil::bg_logger().error(
-                "fail to set tidb_snapshot",
-                &[
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                    tidb_log::Field::new("snapshot ts", tidb_log::Value::U64(vars.snapshot_ts)),
-                ],
-            );
-        }
+    // An ordinary partial index's check evaluates its condition in the system
+    // session's time zone.
+    if idx_info.mv_index {
+        se.set_session_var("time_zone", exec.time_zone.clone())?;
     }
+    se.bind_snapshot(exec.read_ts, exec.is.clone());
     Ok(())
 }
 
@@ -183,21 +237,17 @@ struct RecordData {
 
 /// Go `checkIndexWorker.HandleTask`.
 fn handle_task(
-    get_sys_session: &mut dyn FnMut() -> Result<Box<dyn SqlExecutor>, DriverError>,
-    vars: &FastCheckSessionVars,
-    db_name: &str,
-    tbl_meta: &TableInfo,
-    idx_info: &IndexInfo,
-    report_ctx: &ReportContext,
-    zone: &tidb_datatype::SessionTimeZone,
+    exec: &FastCheckTableExec,
+    get_sys_session: &dyn Fn() -> Result<Box<dyn SysSession>, DriverError>,
+    index: &GoShared<IndexInfo>,
 ) -> Result<(), DriverError> {
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockFastCheckTableError").is_some() {
         return Err(DriverError::unsupported("mock fast check table error"));
     }
-    let bucket_size = CHECK_TABLE_FAST_BUCKET_SIZE.load(std::sync::atomic::Ordering::Relaxed) as i64;
-    let se = get_sys_session()?;
-    let se = se.as_ref();
-    init_sess_ctx(se, vars)?;
+    let idx_info = &*index.read();
+    let sys_session = get_sys_session()?;
+    apply_fast_check_sys_session_vars(exec, sys_session.as_ref(), idx_info)?;
+    let se: &dyn SqlExecutor = sys_session.as_ref();
     let mut fp_err = None;
     tidb_failpoint::inject_call_ref::<AfterInitSessCtxFn>(
         "github.com/pingcap/tidb/pkg/executor/fastCheckTableAfterInitSessCtx",
@@ -206,7 +256,15 @@ fn handle_task(
     if let Some(error) = fp_err {
         return Err(error);
     }
-    let tbl_name = table_name(db_name, tbl_meta.name.original());
+    let ctx = admin_context();
+    query_to_row(&ctx, se, "begin")?;
+    if idx_info.mv_index {
+        return crate::check_table_mv_index::check_mv_index(exec, &sys_session.stmt_context(), index);
+    }
+
+    let bucket_size = CHECK_TABLE_FAST_BUCKET_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+    let tbl_meta = &*exec.table.read();
+    let tbl_name = table_name(&exec.db_name, tbl_meta.name.original());
     let column = |offset: i64| tbl_meta.columns.get(offset as usize).expect("index column offset").clone();
 
     let mut pk_cols = Vec::new();
@@ -259,9 +317,6 @@ fn handle_task(
         String::new()
     };
     let idx_name = idx_info.name.original();
-
-    let ctx = admin_context();
-    query_to_row(&ctx, se, "begin")?;
 
     // Quick pass: avoid bucketed grouping if table/index checksum already
     // matches (Go `quickPassGlobalChecksum`).
@@ -446,7 +501,7 @@ fn handle_task(
             let w_table = w_table.as_ref()?;
             let values = idx_row.values[..idx_info.columns.len().min(idx_row.values.len())].to_vec();
             w_table
-                .gen_index_key(idx_info.id, values, Some(&crate::admin_check::table_handle_of(&idx_row.handle)), tbl_meta.id, zone)
+                .gen_index_key(idx_info.id, values, Some(&crate::admin_check::table_handle_of(&idx_row.handle)), tbl_meta.id, &exec.zone)
                 .ok()
                 .map(|(key, _)| key)
         };
@@ -455,8 +510,8 @@ fn handle_task(
             index_encode: Some(&index_encode),
             tbl: tbl_meta,
             idx: idx_info,
-            enable_redact_log: report_ctx.enable_redact_log.clone(),
-            storage: report_ctx.storage.clone(),
+            enable_redact_log: exec.report.enable_redact_log.clone(),
+            storage: exec.report.storage.clone(),
         };
         crate::admin::admin_check_error(AdminCheckError::Report(reporter.report_admin_check_inconsistent(
             &handle,

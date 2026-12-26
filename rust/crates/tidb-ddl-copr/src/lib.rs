@@ -41,7 +41,7 @@ use tidb_expr::simple_expr::{
 use tidb_proto::tipb;
 use tidb_table::tables::scan_from_infos::find_primary_index;
 use tidb_table::tables::{dedup_index_columns, extract_columns_from_condition};
-use tidb_tblctx::{MutateContext, StaticMutateContext};
+use tidb_tblctx::MutateContext;
 use tidb_model::column::{EXTRA_HANDLE_ID, EXTRA_HANDLE_NAME};
 use tidb_model::{ColumnInfo, GoShared, IndexColumn, IndexInfo, TableInfo};
 
@@ -76,18 +76,19 @@ impl From<SimpleExprError> for Error {
     }
 }
 
-/// Go `exprctx.BuildContext` as `newReorgExprCtxWithReorgMeta` builds it: a
-/// reorganization's evaluation context, which carries the collation mode its
-/// job captured, and the plan-column identities its expressions take.
+/// Go `exprctx.BuildContext`: a reorganization's evaluation context
+/// (`newReorgExprCtxWithReorgMeta`), which carries the collation mode its job
+/// captured, or a session's, and the plan-column identities its expressions
+/// take.
 pub struct ExprContext {
-    eval: StaticMutateContext,
+    eval: Arc<dyn MutateContext>,
     column_ids: SimplePlanColumnIdAllocator,
 }
 
 impl ExprContext {
     /// The build context over `eval`.
     #[must_use]
-    pub const fn new(eval: StaticMutateContext) -> Self {
+    pub fn new(eval: Arc<dyn MutateContext>) -> Self {
         Self {
             eval,
             column_ids: SimplePlanColumnIdAllocator::new(0),
@@ -96,14 +97,14 @@ impl ExprContext {
 
     /// Go `GetEvalCtx`.
     #[must_use]
-    pub const fn eval_ctx(&self) -> &StaticMutateContext {
-        &self.eval
+    pub fn eval_ctx(&self) -> &dyn MutateContext {
+        &*self.eval
     }
 
     /// Go `NewCollationEnabled`.
     #[must_use]
     pub fn new_collation_enabled(&self) -> bool {
-        MutateContext::new_collation_enabled(&self.eval)
+        self.eval.new_collation_enabled()
     }
 
     /// Go `expression.ParseSimpleExpr(ctx, text, WithInputSchemaAndNames(...))`.
@@ -118,7 +119,7 @@ impl ExprContext {
         let options = BuildOptions::new()
             .with_input_schema_and_names(schema, names)
             .with_use_new_collate(self.new_collation_enabled());
-        parse_simple_expr(&ContextResolver(&self.eval), text, &options)
+        parse_simple_expr(&ContextResolver(&*self.eval), text, &options)
     }
 }
 
@@ -435,7 +436,7 @@ fn new_cop_context_base(
         .map(|column| ColumnView::from_column(&column.read()))
         .collect::<Vec<_>>();
     let (expr_column_infos, _) = column_infos_2_columns_and_names_with_collate(
-        &ContextResolver(&expr_context.eval),
+        &ContextResolver(&*expr_context.eval),
         &expr_context.column_ids,
         &IdentifierMetadata::default(),
         &table.name,
@@ -676,6 +677,7 @@ mod tests {
     use super::*;
     use tidb_datatype::{FieldTypeCode, FieldTypeFlags};
     use tidb_model::SchemaState;
+    use tidb_tblctx::StaticMutateContext;
 
     fn column(name: &str, id: i64, offset: i64) -> ColumnInfo {
         let mut column = ColumnInfo::new(id, name, FieldType::new(FieldTypeCode::Tiny));
@@ -692,7 +694,7 @@ mod tests {
     }
 
     fn context() -> Arc<ExprContext> {
-        Arc::new(ExprContext::new(StaticMutateContext::new()))
+        Arc::new(ExprContext::new(Arc::new(StaticMutateContext::new())))
     }
 
     // Go `TestNewCopContextSingleIndex`.
@@ -795,7 +797,7 @@ mod tests {
         };
         // The job captured the old framework; the process runs the new one.
         let context = new_cop_context_single_index(
-            Arc::new(ExprContext::new(StaticMutateContext::new().with_new_collation(false))),
+            Arc::new(ExprContext::new(Arc::new(StaticMutateContext::new().with_new_collation(false)))),
             0,
             GoShared::new(table),
             GoShared::new(index),

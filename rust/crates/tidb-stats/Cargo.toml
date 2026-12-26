@@ -19,6 +19,7 @@ tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-errno = { path = "../tidb-errno" }
 tidb-terror = { path = "../tidb-terror" }
+tidb-murmur3 = { path = "../tidb-murmur3" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-fastrand = { path = "../tidb-fastrand" }
 tidb-generic = { path = "../tidb-generic" }

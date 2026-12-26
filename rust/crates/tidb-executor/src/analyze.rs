@@ -1155,7 +1155,7 @@ mod tests {
             assert_eq!(slot.size, original.len() as i64 - 1);
             let keyed = plan.columns[position].stored_value(value);
             let keyed_bytes = encode_value(std::slice::from_ref(keyed.as_ref())).unwrap();
-            assert_eq!(slot.hash, tidb_stats::hash_bytes(&keyed_bytes).h1);
+            assert_eq!(slot.hash, tidb_murmur3::sum64(&keyed_bytes));
             if position == 0 {
                 assert_ne!(slot.size, keyed_bytes.len() as i64 - 1);
             }

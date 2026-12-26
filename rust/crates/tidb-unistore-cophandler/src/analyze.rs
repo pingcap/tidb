@@ -19,7 +19,7 @@ use std::ops::Range;
 use tidb_datatype::CollationCollator;
 use super::*;
 use tidb_datatype::Datum;
-use tidb_stats::cmsketch::{hash_bytes, Murmur3Hasher128};
+use tidb_murmur3::{sum64, Hasher128};
 use tidb_stats::row_sample_collector::{HashedSlotValue, RowSampleCollector, SamplePolicy};
 
 struct KeyedColumn {
@@ -57,7 +57,7 @@ fn append_compact_datum(output: &mut Vec<u8>, bytes: &[u8]) {
     tidb_codec::encode_compact_bytes(output, bytes);
 }
 
-fn hash_column_key(hash: &mut Murmur3Hasher128, prefix: &mut Vec<u8>, key: &[u8], payload: &[u8]) {
+fn hash_column_key(hash: &mut Hasher128, prefix: &mut Vec<u8>, key: &[u8], payload: &[u8]) {
     if key.is_empty() {
         hash.write(&[tidb_codec::NIL_FLAG]);
     } else {
@@ -284,10 +284,10 @@ fn execute(
                         compact[0] = tidb_codec::COMPACT_BYTES_FLAG;
                         compact[1] = (key.len() * 2) as u8;
                         compact[2..2 + key.len()].copy_from_slice(key);
-                        hash_bytes(&compact[..2 + key.len()]).h1
+                        sum64(&compact[..2 + key.len()])
                     } else {
                         let (_, payload) = column.key_and_payload(&encoded_keys, &values[position]);
-                        let mut hash = Murmur3Hasher128::default();
+                        let mut hash = Hasher128::default();
                         hash_column_key(&mut hash, &mut key_prefix, key, payload);
                         hash.finish().h1
                     };
@@ -298,7 +298,7 @@ fn execute(
                     });
                 }
                 for offsets in &collected_groups {
-                    let mut hash = Murmur3Hasher128::default();
+                    let mut hash = Hasher128::default();
                     let mut size = 0;
                     for &offset in *offsets {
                         let position = usize::try_from(offset)
@@ -461,7 +461,7 @@ fn execute_index(
     let cms = cms.map(|mut cms| {
         if stats_version >= 2 {
             for entry in &topn_values {
-                cms.sub_hashed(tidb_stats::hash_bytes(&entry.encoded), entry.count);
+                cms.sub_hashed(tidb_murmur3::sum128(&entry.encoded), entry.count);
             }
         }
         index_cmsketch_to_proto(&cms, topn_values)
@@ -854,7 +854,7 @@ mod tests {
         assert_eq!(collector.total_size[1], original.len() as i64 - 1);
         let key = tidb_codec::encode_value(&[Datum::Bytes(text.key(row[0].go_bytes()))]).unwrap();
         let slot = tidb_codec::encode_value(&[Datum::Bytes(key)]).unwrap();
-        let hash = tidb_stats::cmsketch::hash_bytes(&slot).h1;
+        let hash = tidb_murmur3::sum64(&slot);
         assert_eq!(collector.fm_sketch[1].hashset, [hash]);
         assert_eq!(collector.null_counts, [0, 0, 1, 1, 0, 0, 1, 0]);
         assert_eq!(
@@ -868,7 +868,7 @@ mod tests {
         let mut group = slot;
         let handle = tidb_codec::encode_value(&[Datum::Int(7)]).unwrap();
         group.extend(tidb_codec::encode_value(&[Datum::Bytes(handle)]).unwrap());
-        assert_eq!(collector.fm_sketch[4].hashset, [tidb_stats::cmsketch::hash_bytes(&group).h1]);
+        assert_eq!(collector.fm_sketch[4].hashset, [tidb_murmur3::sum64(&group)]);
     }
 
     fn check_index_ndv(common: bool, nulls: bool) {

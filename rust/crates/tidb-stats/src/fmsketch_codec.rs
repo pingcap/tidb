@@ -21,7 +21,8 @@ use crate::protobuf_varint::{
     encode_varint, read_bytes, read_repeated_varint, read_tag, read_varint, skip_field, WireError,
 };
 use crate::fmsketch::NdvCounts;
-use crate::{hash_bytes, FmSketch, MAX_SKETCH_SIZE};
+use crate::{FmSketch, MAX_SKETCH_SIZE};
+use tidb_murmur3::sum64;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FmSketchProto {
@@ -76,7 +77,7 @@ pub fn fm_sketch_from_proto(proto: Option<&FmSketchProto>) -> Option<FmSketch> {
 
 /// Inserts one caller-owned `codec.EncodeValue` result.
 pub fn insert_encoded_value(sketch: &mut FmSketch, encoded: &[u8]) {
-    sketch.insert_hash(hash_bytes(encoded).h1);
+    sketch.insert_hash(sum64(encoded));
 }
 
 /// Hashes encoded row values in order, equivalent to Go's streaming writes.
@@ -117,7 +118,7 @@ pub fn hash_datum_with_error_policy<TZ: TimeZone + 'static, E>(
         Ok(encoded) => encoded,
         Err(error) => handle_error(value, error)?,
     };
-    Ok(hash_bytes(&encoded).h1)
+    Ok(sum64(&encoded))
 }
 
 /// Go `hashRow`: stream each typed datum's value encoding into one hash.
@@ -148,7 +149,7 @@ pub fn hash_row_with_error_policy<TZ: TimeZone + 'static, E>(
             };
         encoded_row.extend_from_slice(&encoded);
     }
-    Ok(hash_bytes(&encoded_row).h1)
+    Ok(sum64(&encoded_row))
 }
 
 /// Go `FMSketch.InsertValue` over a typed datum.

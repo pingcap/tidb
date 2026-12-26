@@ -209,22 +209,30 @@ impl AdminIndexContext {
         field_types: &[FieldType],
     ) -> Result<tidb_distsql::select_response::SelectResponseIter, ExecError> {
         let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
-        crate::cop_reader::open_table_read(
-            self.client.as_ref(),
-            &statement,
-            crate::cop_reader::TableRead {
-                keep_order: true,
-                ..crate::cop_reader::TableRead::new(
-                    &statement,
-                    dag,
-                    tidb_kv::PartitionedKeyRanges::new_non_partitioned(key_ranges),
-                    start_ts,
-                    field_types.to_vec(),
-                )
-            },
-        )
-        .map_err(|error| ExecError::Internal(error.into()))
+        admin_select(self.client.as_ref(), &statement, dag, key_ranges, start_ts, field_types, |read| read.keep_order = true)
     }
+}
+
+/// Go `distsql.Select` of an ADMIN statement: `dag` over `key_ranges` at
+/// `start_ts`, with what `adjust` sets on Go's `RequestBuilder`.
+pub(crate) fn admin_select(
+    client: &dyn tidb_kv::Client,
+    statement: &tidb_distsql::remote_scan::PushdownStatementContext,
+    dag: tipb::DagRequest,
+    key_ranges: Vec<tidb_kv::KeyRange>,
+    start_ts: u64,
+    field_types: &[FieldType],
+    adjust: impl FnOnce(&mut crate::cop_reader::TableRead),
+) -> Result<tidb_distsql::select_response::SelectResponseIter, ExecError> {
+    let mut read = crate::cop_reader::TableRead::new(
+        statement,
+        dag,
+        tidb_kv::PartitionedKeyRanges::new_non_partitioned(key_ranges),
+        start_ts,
+        field_types.to_vec(),
+    );
+    adjust(&mut read);
+    crate::cop_reader::open_table_read(client, statement, read).map_err(|error| ExecError::Internal(error.into()))
 }
 
 /// Go `backfillResult`.

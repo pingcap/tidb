@@ -371,7 +371,7 @@ impl tidb_executor::admin::AdminExec for Session {
     /// `FastCheckTableExec`, whose SQL runs under `kv.InternalTxnAdmin`.
     fn get_sys_session(
         &self,
-    ) -> Result<Box<dyn tidb_sqlexec::SqlExecutor>, DriverError> {
+    ) -> Result<Box<dyn tidb_executor::fast_check_table::SysSession>, DriverError> {
         use crate::domain::cluster_session_node::DomainSessions as _;
         let domain = self
             .domain_services()

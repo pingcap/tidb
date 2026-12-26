@@ -137,7 +137,8 @@ mod tests {
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 
     use super::*;
-    use crate::{hash_bytes, sort_topn_meta, SortedHistogramBuilder, TopNEntry};
+    use tidb_murmur3::sum128;
+    use crate::{sort_topn_meta, SortedHistogramBuilder, TopNEntry};
 
     fn encoded(value: i64) -> Vec<u8> {
         Encoder::new(false).encode_key(&[Datum::Int(value)]).expect("datum encodes")
@@ -164,7 +165,7 @@ mod tests {
         runs.truncate(num_topn);
         let mut topn = TopN::new(runs.len());
         for entry in &runs {
-            cms.sub_hashed(hash_bytes(&entry.encoded), entry.count);
+            cms.sub_hashed(sum128(&entry.encoded), entry.count);
             topn.append(&entry.encoded, entry.count);
         }
         topn.sort();
