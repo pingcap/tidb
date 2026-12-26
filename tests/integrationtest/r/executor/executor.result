@@ -3950,6 +3950,35 @@ id	id
 0	0
 1	1
 2	2
+select /*+ hash_join(t1, t2) */ t1.id, t2.id from t t1 join t t2 on t1.j = t2.d;
+id	id
+0	0
+1	1
+2	2
+select /*+ merge_join(t1, t2) */ t1.id, t2.id from t t1 join t t2 on t1.j = t2.d;
+id	id
+0	0
+1	1
+2	2
+select id, j = d from t order by id;
+id	j = d
+0	1
+1	1
+2	1
+3	0
+drop table if exists t;
+create table t(a bigint, b bigint unsigned);
+insert into t values (9223372036854775807, 9223372036854775807), (9007199254740993, 9007199254740993), (-9007199254740993, 9007199254740993);
+select /*+ hash_join(t1, t2) */ t1.a, t2.b from t t1 join t t2 on cast(t1.a as json) = cast(t2.b as json);
+a	b
+9007199254740993	9007199254740993
+9007199254740993	9007199254740993
+9223372036854775807	9223372036854775807
+select /*+ merge_join(t1, t2) */ t1.a, t2.b from t t1 join t t2 on cast(t1.a as json) = cast(t2.b as json);
+a	b
+9007199254740993	9007199254740993
+9007199254740993	9007199254740993
+9223372036854775807	9223372036854775807
 drop table if exists catalog_sales, store_sales, date_dim;
 create table catalog_sales
 (

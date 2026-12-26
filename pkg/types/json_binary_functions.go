@@ -780,12 +780,46 @@ func compareInt64Uint64(x int64, y uint64) int {
 	return compareUint64(uint64(x), y)
 }
 
+// maxExactFloat64Fraction is the number of fraction bits of a float64. An integer
+// whose significant bits (after the leading 1) need more than this cannot be
+// converted to a float64 without losing precision.
+const maxExactFloat64Fraction = 52
+
+// compareFloat64Int64 compares the float64 x to the int64 y.
+// If y converts to a float64 exactly, the two are compared as floats. Otherwise no
+// float64 is equal to y, and the result must not depend on how y is rounded, so
+// that the comparison agrees with BinaryJSON.HashValue and stays transitive
+// (two different integers must not both be equal to the same float).
 func compareFloat64Int64(x float64, y int64) int {
-	return compareFloat64PrecisionLoss(x, float64(y))
+	if getInt64FractionLength(y) <= maxExactFloat64Fraction {
+		return compareFloat64PrecisionLoss(x, float64(y))
+	}
+	if cmp := compareFloat64(x, float64(y)); cmp != 0 {
+		return cmp
+	}
+	// x equals the rounded y, so x is a whole number of at least 2^53 in magnitude.
+	// float64(y) is within [-2^63, 2^63], and only 2^63 itself overflows an int64.
+	if x >= math.MaxInt64 {
+		return 1
+	}
+	return compareInt64(int64(x), y)
 }
 
+// compareFloat64Uint64 compares the float64 x to the uint64 y.
+// See compareFloat64Int64 for the handling of integers that a float64 cannot hold.
 func compareFloat64Uint64(x float64, y uint64) int {
-	return compareFloat64PrecisionLoss(x, float64(y))
+	if getUint64FractionLength(y) <= maxExactFloat64Fraction {
+		return compareFloat64PrecisionLoss(x, float64(y))
+	}
+	if cmp := compareFloat64(x, float64(y)); cmp != 0 {
+		return cmp
+	}
+	// x equals the rounded y. float64(y) is within [2^53, 2^64], and only 2^64
+	// itself overflows a uint64.
+	if x >= math.MaxUint64 {
+		return 1
+	}
+	return compareUint64(uint64(x), y)
 }
 
 // CompareBinaryJSON compares two binary json objects. Returns -1 if left < right,

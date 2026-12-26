@@ -633,6 +633,11 @@ func (bj BinaryJSON) HashValue(buf []byte) []byte {
 		if getInt64FractionLength(bj.GetInt64()) <= 52 {
 			buf = append(buf, JSONTypeCodeFloat64)
 			buf = appendBinaryFloat64(buf, float64(bj.GetInt64()))
+		} else if bj.GetInt64() >= 0 {
+			// A non-negative int64 equals the uint64 of the same value, which has the
+			// same bytes, so both must have the same hash value.
+			buf = append(buf, JSONTypeCodeUint64)
+			buf = append(buf, bj.Value...)
 		} else {
 			buf = append(buf, bj.TypeCode)
 			buf = append(buf, bj.Value...)
