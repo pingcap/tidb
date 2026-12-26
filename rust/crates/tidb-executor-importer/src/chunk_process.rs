@@ -100,10 +100,7 @@ impl From<String> for ChunkError {
 impl From<tidb_driver_error::ExecError> for ChunkError {
     /// Go `util.GetRecoverError`'s error.
     fn from(error: tidb_driver_error::ExecError) -> Self {
-        match error {
-            tidb_driver_error::ExecError::Internal(text) => text.into_owned().into(),
-            error => Self(std::sync::Arc::new(tidb_driver_error::DriverError::Exec(error).to_mysql_error())),
-        }
+        Self(tidb_driver_error::panic_recovery::as_std_error(error).into())
     }
 }
 

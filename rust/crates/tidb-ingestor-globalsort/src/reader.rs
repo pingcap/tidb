@@ -2,16 +2,18 @@
 //! Go `reader.go`: reads the pairs of a key range from many data files.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 use std::time::Instant;
+
+use tidb_driver_error::panic_recovery::{as_std_error, ErrorGroupWithRecover};
+use tidb_goruntime::sync::Mutex;
+use tidb_lightning_membuf::{Limiter, Reservation};
 
 use tidb_gocontext::Context;
 use tidb_ingestor_simplesst::{KVPair, KVReader, CONCURRENT_READER_BUFFER_SIZE_PER_CONC, DEFAULT_READ_BUFFER_SIZE};
 use tidb_objstore::storeapi::Storage;
 
-use crate::engine::MemKVsAndBuffers;
+use crate::engine::{MemKVsAndBuffers, SMALL_BLOCK_SIZE};
 use crate::{int_field, Result};
 
 /// Go `readAllDataConcThreshold`: a file range needs this many concurrent
@@ -19,8 +21,8 @@ use crate::{int_field, Result};
 const READ_ALL_DATA_CONC_THRESHOLD: u64 = 4;
 
 /// Go `readAllData`: reads the pairs in `[start_key, end_key)` of every data
-/// file, from `start_offsets[i]` of file `i`, into `output.kvs_per_file`.
-/// On failure the output is emptied.
+/// file, from `start_offsets[i]` of file `i`, into `output.kvs_per_file`,
+/// charging `limiter` for them. On failure the output is emptied.
 ///
 /// # Errors
 /// A file could not be read.
@@ -34,6 +36,7 @@ pub(crate) fn read_all_data(
     end_key: &[u8],
     start_offsets: &[u64],
     estimated_end_offsets: &[u64],
+    limiter: &Arc<Limiter>,
     output: &mut MemKVsAndBuffers,
 ) -> Result<()> {
     let task = tidb_lightning_log::begin_logutil_task(tidb_logutil::bg_logger(), "read all data");
@@ -55,6 +58,7 @@ pub(crate) fn read_all_data(
         end_key,
         start_offsets,
         estimated_end_offsets,
+        limiter,
         output,
     );
     if result.is_err() {
@@ -74,6 +78,7 @@ fn read_all_data_inner(
     end_key: &[u8],
     start_offsets: &[u64],
     estimated_end_offsets: &[u64],
+    limiter: &Arc<Limiter>,
     output: &mut MemKVsAndBuffers,
 ) -> Result<()> {
     let buf_size = CONCURRENT_READER_BUFFER_SIZE_PER_CONC.load(Ordering::SeqCst) as u64;
@@ -106,44 +111,48 @@ fn read_all_data_inner(
     );
 
     let read_conn = 1000.min(data_files.len());
-    let (worker_ctx, cancel) = Context::with_cancel(ctx);
+    let (group, group_ctx) = ErrorGroupWithRecover::with_ctx(ctx, as_std_error);
     let next = AtomicUsize::new(0);
-    let first_err: Mutex<Option<crate::Error>> = Mutex::new(None);
     let shared = Mutex::new(std::mem::take(output));
     tidb_goruntime::thread::scope(|scope| {
         for _ in 0..read_conn {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::SeqCst);
-                if i >= data_files.len() || worker_ctx.err().is_some() {
-                    return;
-                }
-                let result = read_one_file(
-                    &worker_ctx,
-                    store,
-                    &data_files[i],
-                    start_key,
-                    end_key,
-                    start_offsets[i],
-                    concurrences[i],
-                    &shared,
-                );
-                if let Err(e) = result {
-                    let e = crate::other(format!("failed to read file {}: {e}", data_files[i]));
-                    first_err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(e);
-                    cancel.cancel();
-                    return;
-                }
+            scope.spawn(|| {
+                group.run(|| {
+                    // Go `smallBlockBufPool.NewBuffer()`: one per reading goroutine.
+                    let mut reserved = Reservation::new(Arc::clone(limiter), SMALL_BLOCK_SIZE);
+                    loop {
+                        if let Some(e) = group_ctx.err() {
+                            return Err(Box::new(e) as crate::Error);
+                        }
+                        let i = next.fetch_add(1, Ordering::SeqCst);
+                        if i >= data_files.len() {
+                            break;
+                        }
+                        read_one_file(
+                            &group_ctx,
+                            store,
+                            &data_files[i],
+                            start_key,
+                            end_key,
+                            start_offsets[i],
+                            concurrences[i],
+                            limiter,
+                            &mut reserved,
+                            &shared,
+                        )
+                        .map_err(|e| {
+                            let message = format!("failed to read file {}", data_files[i]);
+                            Box::new(tidb_terror::annotate(Arc::from(e), message)) as crate::Error
+                        })?;
+                    }
+                    shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reserved.push(reserved);
+                    Ok(())
+                });
             });
         }
     });
     *output = shared.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(e) = first_err.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
-        return Err(e);
-    }
-    if let Some(e) = ctx.err() {
-        return Err(crate::other(e.to_string()));
-    }
-    Ok(())
+    group.wait()
 }
 
 /// Go `readOneFile`.
@@ -156,17 +165,20 @@ fn read_one_file(
     end_key: &[u8],
     start_offset: u64,
     concurrency: u64,
+    limiter: &Arc<Limiter>,
+    reserved: &mut Reservation,
     output: &Mutex<MemKVsAndBuffers>,
 ) -> Result<()> {
     let ts = Instant::now();
     let mut rd = KVReader::new(ctx, data_file, store.as_ref(), start_offset, 64 * 1024).map_err(crate::sst)?;
-    let result = (|| {
+    let result = (|| -> Result<()> {
         if concurrency > 1 {
             rd.enable_concurrent_read(
                 Arc::clone(store),
                 data_file,
                 concurrency as usize,
                 CONCURRENT_READER_BUFFER_SIZE_PER_CONC.load(Ordering::SeqCst),
+                Some(Arc::clone(limiter)),
             );
             rd.switch_concurrent_mode(true).map_err(crate::sst)?;
         }
@@ -174,7 +186,7 @@ fn read_one_file(
         let (mut size, mut dropped_size) = (0usize, 0usize);
         loop {
             if let Some(e) = ctx.err() {
-                return Err(crate::other(e.to_string()));
+                return Err(Box::new(e));
             }
             let (k, v) = match rd.next_kv_ref() {
                 Ok(kv) => kv,
@@ -188,6 +200,8 @@ fn read_one_file(
             if k >= end_key {
                 break;
             }
+            reserved.try_add(k.len())?;
+            reserved.try_add(v.len())?;
             size += k.len() + v.len();
             kvs.push(KVPair {
                 key: k.to_vec(),
@@ -234,7 +248,7 @@ pub fn read_kv_files_async(
             if !sent {
                 // Receivers leave only when one of them failed, which ends
                 // the context.
-                break ctx.err().map_or(Ok(()), |e| Err(crate::other(e.to_string())));
+                break ctx.err().map_or(Ok(()), |e| Err(Box::new(e) as crate::Error));
             }
         };
         let _ = reader.close();

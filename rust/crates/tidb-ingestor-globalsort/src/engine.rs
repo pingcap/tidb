@@ -4,21 +4,27 @@
 //! sorts and deduplicates them in memory, and hands them to the ingest
 //! backend as [`MemoryIngestData`].
 
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use tidb_gocontext::Context;
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_ingestor_engineapi::{
     ConflictInfo, DataAndRanges, Error as EngineError, ForwardIter, IngestData, OnDuplicateKey, Range,
 };
 use tidb_ingestor_simplesst::{KVPair, KeyValueStore, MIN_UPLOAD_PART_SIZE};
+use tidb_lightning_membuf::{ErrCannotAcquireMemory, Limiter, Reservation};
 use tidb_objstore::objectio::Writer as ObjWriter;
 use tidb_objstore::storeapi::{Storage, WriterOption};
+use tidb_resourcemanager_pool_workerpool::Tuner;
 
 use crate::reader::read_all_data;
 use crate::split::WRITE_STEP_MEM_SHARE_COUNT;
 use crate::{int_field, Result};
+
+/// Go `smallBlockSize`.
+pub(crate) const SMALL_BLOCK_SIZE: usize = 1024 * 1024;
 
 /// Go `getEngineMemoryLimit`.
 fn get_engine_memory_limit(mem_capacity: i64) -> i64 {
@@ -26,9 +32,11 @@ fn get_engine_memory_limit(mem_capacity: i64) -> i64 {
 }
 
 /// Go `memKVsAndBuffers`: the pairs read for a batch of range jobs.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct MemKVsAndBuffers {
     pub(crate) kvs: Vec<KVPair>,
+    /// Go `memKVBuffers`: what the pairs hold of the engine's memory limit.
+    pub(crate) reserved: Vec<Reservation>,
     pub(crate) size: usize,
     pub(crate) dropped_size: usize,
     pub(crate) kvs_per_file: Vec<Vec<KVPair>>,
@@ -83,6 +91,136 @@ pub struct EngineConfig {
     pub file_prefix: String,
 }
 
+/// What Go's `Engine` shares with others while it loads: the worker pool and
+/// the resource manager change it, and the ingested data reports its release.
+pub struct EngineResource {
+    worker_concurrency: AtomicI32,
+    mem_limit: AtomicI64,
+    worker_pool: Mutex<Option<Arc<dyn Tuner + Send + Sync>>>,
+    /// Go `readyCh`: receives once a change is in effect, and is closed once
+    /// everything is loaded.
+    ready: Receiver<()>,
+    in_flight_data_count: AtomicI64,
+    /// Go `dataReleaseCh`.
+    data_release: (Sender<()>, Receiver<()>),
+}
+
+impl EngineResource {
+    fn new(worker_concurrency: i32, mem_limit: i64) -> (Arc<Self>, Sender<()>) {
+        let (ready_tx, ready) = bounded(0);
+        let resource = Self {
+            worker_concurrency: AtomicI32::new(worker_concurrency),
+            mem_limit: AtomicI64::new(mem_limit),
+            worker_pool: Mutex::new(None),
+            ready,
+            in_flight_data_count: AtomicI64::new(0),
+            data_release: bounded(1),
+        };
+        (Arc::new(resource), ready_tx)
+    }
+
+    /// Go `workerConcurrency.Load()`.
+    #[must_use]
+    pub fn worker_concurrency(&self) -> i32 {
+        self.worker_concurrency.load(Ordering::SeqCst)
+    }
+
+    /// Go `SetWorkerPool`: the region job workers that ingest this engine.
+    pub fn set_worker_pool(&self, worker: Arc<dyn Tuner + Send + Sync>) {
+        *self.worker_pool.lock().unwrap_or_else(PoisonError::into_inner) = Some(worker);
+    }
+
+    /// Go `UpdateResource`: changes the concurrency and the memory limit, and
+    /// returns once the engine loads with them.
+    ///
+    /// # Errors
+    /// No worker pool runs yet, or `ctx` ended.
+    pub fn update_resource(&self, ctx: &Context, concurrency: i32, mem_capacity: i64) -> Result<()> {
+        let worker = self.worker_pool.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let Some(worker) = worker else {
+            return Err(crate::other("region job worker is not initialized, retry later"));
+        };
+        if self.worker_concurrency() == concurrency {
+            return Ok(());
+        }
+        // Update the memory limit first, then update concurrency and wait.
+        let mem_limit = get_engine_memory_limit(mem_capacity);
+        self.mem_limit.store(mem_limit, Ordering::SeqCst);
+        self.worker_concurrency.store(concurrency, Ordering::SeqCst);
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ingestor/globalsort/afterUpdateWorkerConcurrency",
+            &mut (),
+        );
+        // Wait for the current data being consumed and the new limit in use.
+        let ready = tidb_goruntime::select! {
+            recv(ctx.done()) -> _ => {
+                tidb_log::info("context done when updating resource, skip update resource", &[]);
+                return ctx.err().map_or(Ok(()), |e| Err(Box::new(e) as crate::Error));
+            },
+            recv(self.ready) -> ready => ready.is_ok(),
+        };
+        if ready {
+            tidb_log::info(
+                "update resource for external engine",
+                &[
+                    int_field("concurrency", i64::from(concurrency)),
+                    tidb_log::Field::string("memLimit", &tidb_config_configtypes::bytes_size(mem_limit as f64)),
+                ],
+            );
+            worker.tune(concurrency, true);
+        } else {
+            tidb_log::info("load data finished, skip update resource", &[]);
+        }
+        Ok(())
+    }
+
+    /// Go `onIngestDataReleased`. The signal comes before the count, so one
+    /// who sees no data in flight can also see the signal.
+    fn on_ingest_data_released(&self) {
+        let _ = self.data_release.0.try_send(());
+        self.in_flight_data_count.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Go `waitIngestDataReleased`: returns once reading may be retried.
+    fn wait_ingest_data_released(&self, ctx: &Context) -> Result<()> {
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ingestor/globalsort/waitIngestDataReleasedBeforeCountCheck",
+            &mut (),
+        );
+        let in_flight = self.in_flight_data_count.load(Ordering::SeqCst);
+        if in_flight == 0 {
+            // Any useful signal was sent before the count reached zero.
+            return self.data_release.1.try_recv().map_err(|_| Box::new(ErrCannotAcquireMemory) as crate::Error);
+        }
+        tidb_log::info(
+            "wait for downstream to release loaded data before retrying read",
+            &[int_field("inFlightDataCount", in_flight)],
+        );
+        tidb_goruntime::select! {
+            recv(ctx.done()) -> _ => ctx.err().map_or(Ok(()), |e| Err(Box::new(e) as crate::Error)),
+            recv(self.data_release.1) -> _ => Ok(()),
+        }
+    }
+}
+
+/// Sorts `kvs` by key with up to `threads` threads: Go `sorty.SortMG`.
+fn sort_kvs(kvs: &mut [KVPair], threads: usize) {
+    if threads > 1 && kvs.len() > 4096 {
+        let (left, right) = kvs.split_at_mut(kvs.len() / 2);
+        tidb_goruntime::thread::scope(|scope| {
+            scope.spawn(|| sort_kvs(left, threads / 2));
+            sort_kvs(right, threads - threads / 2);
+        });
+    }
+    // Two sorted halves are merged in one pass.
+    kvs.sort_by(|a, b| a.key.cmp(&b.key));
+}
+
+/// Whether `error` is Go's `errors.Cause(err) == membuf.ErrCannotAcquireMemory`.
+fn is_cannot_acquire_memory(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |e| e.source()).any(|e| e.is::<ErrCannotAcquireMemory>())
+}
+
 /// Go `Engine` (the external engine).
 pub struct Engine {
     storage: Arc<dyn Storage>,
@@ -94,13 +232,18 @@ pub struct Engine {
     split_keys: Vec<Vec<u8>>,
     mem_kvs_and_buffers: MemKVsAndBuffers,
     total_loaded_kvs_count: i64,
-    worker_concurrency: usize,
+    resource: Arc<EngineResource>,
+    /// The sending half of Go's `readyCh`, dropped when everything is loaded.
+    ready_tx: Option<Sender<()>>,
+    /// Go's buffer pools: the limit the loaded pairs are charged to.
+    limiter: Arc<Limiter>,
+    /// Go `activeIngestDataFlags`: one per loaded batch, set at its release.
+    active_ingest_data_flags: Vec<Arc<AtomicBool>>,
     ts: u64,
     total_kv_size: i64,
     total_kv_count: i64,
     imported_kv_size: Arc<AtomicI64>,
     imported_kv_count: Arc<AtomicI64>,
-    mem_limit: i64,
     on_dup: OnDuplicateKey,
     file_prefix: String,
     recorded_dup_cnt: usize,
@@ -124,6 +267,7 @@ impl Engine {
                 int_field("splitKeysCount", cfg.split_keys.len() as i64),
             ],
         );
+        let (resource, ready_tx) = EngineResource::new(worker_concurrency.max(1) as i32, mem_limit);
         Self {
             storage: cfg.ext_store,
             data_files: cfg.data_files,
@@ -134,13 +278,15 @@ impl Engine {
             split_keys: cfg.split_keys,
             mem_kvs_and_buffers: MemKVsAndBuffers::default(),
             total_loaded_kvs_count: 0,
-            worker_concurrency: worker_concurrency.max(1),
+            resource,
+            ready_tx: Some(ready_tx),
+            limiter: Arc::new(Limiter::new(mem_limit as isize)),
+            active_ingest_data_flags: Vec::new(),
             ts,
             total_kv_size: cfg.total_file_size,
             total_kv_count: cfg.total_kv_count,
             imported_kv_size: Arc::new(AtomicI64::new(0)),
             imported_kv_count: Arc::new(AtomicI64::new(0)),
-            mem_limit,
             on_dup: cfg.on_dup,
             file_prefix: cfg.file_prefix,
             recorded_dup_cnt: 0,
@@ -164,10 +310,105 @@ impl Engine {
         self.on_dup
     }
 
-    /// The memory limit of a loaded batch.
+    /// The part of the engine that others use while it loads.
     #[must_use]
-    pub fn mem_limit(&self) -> i64 {
-        self.mem_limit
+    pub fn resource(&self) -> &Arc<EngineResource> {
+        &self.resource
+    }
+
+    /// Go `Reset`: the memory limit in effect from now on.
+    fn reset(&mut self) {
+        self.limiter = Arc::new(Limiter::new(self.resource.mem_limit.load(Ordering::SeqCst) as isize));
+    }
+
+    /// Go `buildIngestData`.
+    fn build_ingest_data(&self, kvs: Vec<KVPair>, reserved: Vec<Reservation>) -> MemoryIngestData {
+        self.resource.in_flight_data_count.fetch_add(1, Ordering::SeqCst);
+        MemoryIngestData {
+            kvs,
+            reserved,
+            ts: self.ts,
+            imported_kv_size: Arc::clone(&self.imported_kv_size),
+            imported_kv_count: Arc::clone(&self.imported_kv_count),
+            released: Arc::new(AtomicBool::new(false)),
+            resource: Arc::clone(&self.resource),
+        }
+    }
+
+    /// Hands a batch over. One that is not taken is released here.
+    fn send(
+        &mut self,
+        data: MemoryIngestData,
+        sorted_ranges: Vec<Range>,
+        out: &mut dyn FnMut(DataAndRanges) -> std::result::Result<(), EngineError>,
+    ) -> Result<()> {
+        let released = Arc::clone(&data.released);
+        out(DataAndRanges { data: Arc::new(data), sorted_ranges })?;
+        self.active_ingest_data_flags.push(released);
+        Ok(())
+    }
+
+    /// Go `updateActiveIngestDataFlags`: forgets the released data.
+    fn update_active_ingest_data_flags(&mut self) {
+        self.active_ingest_data_flags.retain(|released| !released.load(Ordering::SeqCst));
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ingestor/globalsort/afterUpdateActiveIngestDataFlags",
+            &mut (),
+        );
+    }
+
+    /// Go `handleConcurrencyChange`: after a change, waits until all loaded
+    /// data is consumed and takes the new memory limit. Returns the size of
+    /// the next batch.
+    fn handle_concurrency_change(&mut self, ctx: &Context, mut curr_batch_size: usize) -> usize {
+        let mut new_batch_size = self.resource.worker_concurrency().max(1) as usize;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ingestor/globalsort/LoadIngestDataBatchSize", |val| {
+            curr_batch_size = val.int() as usize;
+            new_batch_size = curr_batch_size;
+        });
+        if new_batch_size == curr_batch_size {
+            self.update_active_ingest_data_flags();
+            return curr_batch_size;
+        }
+        let sizes = [
+            int_field("prev batch size", curr_batch_size as i64),
+            int_field("new batch size", new_batch_size as i64),
+        ];
+        let start_time = Instant::now();
+        tidb_log::info("waiting ingest data batch size change", &sizes);
+        let mut tick_interval = Duration::from_secs(1);
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/ingestor/globalsort/fastHandleConcurrencyChangeTicker",
+            |_| tick_interval = Duration::from_millis(10),
+        );
+        loop {
+            if ctx.sleep(tick_interval) {
+                return curr_batch_size;
+            }
+            self.update_active_ingest_data_flags();
+            if self.active_ingest_data_flags.is_empty() {
+                break;
+            }
+        }
+        // Now we can safely reset the memory limit.
+        self.reset();
+        let [prev, new] = sizes;
+        let used = tidb_log::Value::Duration(start_time.elapsed().as_nanos() as i64);
+        tidb_log::info(
+            "load ingest data batch size changed",
+            &[prev, new, tidb_log::Field::new("used time", used)],
+        );
+        // Notify that we have changed the resource usage.
+        if let Some(ready_tx) = &self.ready_tx {
+            let sent = tidb_goruntime::select! {
+                recv(ctx.done()) -> _ => false,
+                send(ready_tx, ()) -> sent => sent.is_ok(),
+            };
+            if !sent {
+                return curr_batch_size;
+            }
+        }
+        new_batch_size
     }
 
     /// Go `loadRangeBatchData`: loads `job_keys[0]..job_keys[last]` and
@@ -180,10 +421,17 @@ impl Engine {
         estimated_end_offsets: &[u64],
         out: &mut dyn FnMut(DataAndRanges) -> std::result::Result<(), EngineError>,
     ) -> Result<()> {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/globalsort/mockLoadBatchRegionData").is_some() {
+            let data = self.build_ingest_data(vec![KVPair::default()], Vec::new());
+            return self.send(data, Vec::new(), out);
+        }
         let start_key = &job_keys[0];
         let end_key = &job_keys[job_keys.len() - 1];
         let read_start = Instant::now();
-        read_all_data(
+        // The failed read closed its readers and released what it had read:
+        // readers kept open while waiting would hold memory that the region
+        // job workers may need to finish.
+        while let Err(e) = read_all_data(
             ctx,
             &self.storage,
             &self.data_files,
@@ -192,8 +440,14 @@ impl Engine {
             end_key,
             start_offsets,
             estimated_end_offsets,
+            &self.limiter,
             &mut self.mem_kvs_and_buffers,
-        )?;
+        ) {
+            if !is_cannot_acquire_memory(e.as_ref()) {
+                return Err(e);
+            }
+            self.resource.wait_ingest_data_released(ctx)?;
+        }
         self.mem_kvs_and_buffers.build();
         let read_dur = read_start.elapsed();
         let hist = |name: &str| tidb_metrics::globalsort::READ_FROM_CLOUD_STORAGE_DURATION.with_label_values(&[name]);
@@ -202,8 +456,8 @@ impl Engine {
 
         let sort_start = Instant::now();
         let kvs = &mut self.mem_kvs_and_buffers.kvs;
-        kvs.sort_by(|a, b| a.key.cmp(&b.key));
-        let dup = kvs.windows(2).find(|w| w[0].key == w[1].key).map(|w| (w[0].key.clone(), w[0].value.clone()));
+        sort_kvs(kvs, self.resource.worker_concurrency().max(1) as usize * 2);
+        let dup = kvs.windows(2).find(|w| w[0].key == w[1].key).map(|w| (w[1].key.clone(), w[1].value.clone()));
         let sort_dur = sort_start.elapsed();
         hist("sort").observe(sort_dur.as_secs_f64());
         if let Some((k, v)) = &dup {
@@ -227,8 +481,9 @@ impl Engine {
         let mut deduplicated = std::mem::take(&mut self.mem_kvs_and_buffers.kvs);
         let loaded_kvs = deduplicated.len();
         let (mut dup_count, mut recorded) = (0, 0);
-        let dedup_start = Instant::now();
+        let mut deduplicate_dur = Duration::ZERO;
         if dup.is_some() {
+            let dedup_start = Instant::now();
             match self.on_dup {
                 OnDuplicateKey::Record => {
                     self.lazy_init_dup_writer(ctx)?;
@@ -259,24 +514,34 @@ impl Engine {
                 }
                 OnDuplicateKey::Ignore | OnDuplicateKey::Error => {}
             }
+            deduplicate_dur = dedup_start.elapsed();
         }
+        let duration = |name, d: Duration| tidb_log::Field::new(name, tidb_log::Value::Duration(d.as_nanos() as i64));
         tidb_log::info(
             "load range batch done",
             &[
-                int_field("readDurMs", read_dur.as_millis() as i64),
-                int_field("sortDurMs", sort_dur.as_millis() as i64),
+                duration("readDur", read_dur),
+                duration("sortDur", sort_dur),
                 int_field("droppedSize", self.mem_kvs_and_buffers.dropped_size as i64),
                 int_field("loadedKVs", loaded_kvs as i64),
-                int_field("loadedSize", self.mem_kvs_and_buffers.size as i64),
+                tidb_log::Field::string(
+                    "loadedSize",
+                    &tidb_config_configtypes::human_size(self.mem_kvs_and_buffers.size as f64),
+                ),
                 tidb_log::Field::string("onDup", &self.on_dup.to_string()),
                 int_field("dupCount", dup_count as i64),
                 int_field("recordedDupCount", recorded as i64),
                 int_field("totalRecordedDupCount", self.recorded_dup_cnt as i64),
-                int_field("totalRecordedDupSize", self.recorded_dup_size),
-                int_field("deduplicateDurMs", dedup_start.elapsed().as_millis() as i64),
+                tidb_log::Field::string(
+                    "totalRecordedDupSize",
+                    &tidb_config_configtypes::bytes_size(self.recorded_dup_size as f64),
+                ),
+                duration("deduplicateDur", deduplicate_dur),
             ],
         );
         self.total_loaded_kvs_count += deduplicated.len() as i64;
+        let reserved = std::mem::take(&mut self.mem_kvs_and_buffers.reserved);
+        let data = self.build_ingest_data(deduplicated, reserved);
         self.mem_kvs_and_buffers.size = 0;
 
         let mut ranges = Vec::with_capacity(job_keys.len() - 1);
@@ -286,16 +551,7 @@ impl Engine {
             prev = key.clone();
         }
         ranges.push(Range { start: prev, end: job_keys[job_keys.len() - 1].clone() });
-        if let Some(e) = ctx.err() {
-            return Err(crate::other(e.to_string()));
-        }
-        let data = Arc::new(MemoryIngestData {
-            kvs: deduplicated,
-            ts: self.ts,
-            imported_kv_size: Arc::clone(&self.imported_kv_size),
-            imported_kv_count: Arc::clone(&self.imported_kv_count),
-        });
-        out(DataAndRanges { data, sorted_ranges: ranges })
+        self.send(data, ranges, out)
     }
 
     /// Go `lazyInitDupWriter`.
@@ -333,7 +589,8 @@ impl Engine {
         ctx: &Context,
         out: &mut dyn FnMut(DataAndRanges) -> std::result::Result<(), EngineError>,
     ) -> Result<()> {
-        let batch_size = self.worker_concurrency;
+        // Try to make every worker busy for each batch.
+        let mut batch_size = self.resource.worker_concurrency().max(1) as usize;
         tidb_log::info("load ingest data", &[int_field("current batchSize", batch_size as i64)]);
         let read_ranges_per_key = tidb_ingestor_simplesst::get_read_range_from_props(
             ctx,
@@ -345,6 +602,8 @@ impl Engine {
         let job_keys = self.job_keys.clone();
         let mut start = 0;
         while start + 1 < job_keys.len() {
+            batch_size = self.handle_concurrency_change(ctx, batch_size);
+            // N ranges need N+1 keys.
             let end = (1 + start + batch_size).min(job_keys.len());
             self.load_range_batch_data(
                 ctx,
@@ -355,6 +614,8 @@ impl Engine {
             )?;
             start += batch_size;
         }
+        // All data has been generated, no need to change the concurrency.
+        self.ready_tx = None;
         Ok(())
     }
 }
@@ -408,12 +669,27 @@ impl tidb_ingestor_engineapi::Engine for Engine {
     }
 }
 
-/// Go `MemoryIngestData`: sorted pairs in memory.
+/// Go `MemoryIngestData`: sorted pairs in memory. Dropping the last reference
+/// is Go's `release`.
 pub struct MemoryIngestData {
     kvs: Vec<KVPair>,
+    /// Go `memBuf`.
+    reserved: Vec<Reservation>,
     ts: u64,
     imported_kv_size: Arc<AtomicI64>,
     imported_kv_count: Arc<AtomicI64>,
+    /// Set after all release work is done.
+    released: Arc<AtomicBool>,
+    resource: Arc<EngineResource>,
+}
+
+impl Drop for MemoryIngestData {
+    fn drop(&mut self) {
+        self.kvs = Vec::new();
+        self.reserved = Vec::new();
+        self.resource.on_ingest_data_released();
+        self.released.store(true, Ordering::SeqCst);
+    }
 }
 
 impl MemoryIngestData {
@@ -491,3 +767,7 @@ impl IngestData for MemoryIngestData {
         self.imported_kv_count.fetch_add(total_count, Ordering::SeqCst);
     }
 }
+
+#[cfg(test)]
+#[path = "engine_tests.rs"]
+mod tests;

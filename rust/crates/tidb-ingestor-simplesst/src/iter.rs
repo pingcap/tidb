@@ -474,6 +474,7 @@ impl MergeKVIter {
                             &path,
                             concurrency,
                             concurrent_reader_buffer_size_per_conc(),
+                            None,
                         );
                     }
                     Ok(KvReaderProxy { p: path, r: rd })

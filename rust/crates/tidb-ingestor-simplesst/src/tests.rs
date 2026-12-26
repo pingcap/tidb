@@ -29,7 +29,7 @@ fn borrowed_records_follow_refills_and_concurrent_mode_switches() {
     store.write_file(&ctx, "data", &data).unwrap();
 
     let mut reader = KVReader::new(&ctx, "data", store.as_ref(), 0, 63).unwrap();
-    reader.enable_concurrent_read(store.clone(), "data", 3, 17);
+    reader.enable_concurrent_read(store.clone(), "data", 3, 17, None);
     reader.switch_concurrent_mode(true).unwrap();
     let first = reader.next_kv().unwrap();
     for i in 1_u8..40 {

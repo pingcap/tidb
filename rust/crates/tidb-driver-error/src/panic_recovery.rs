@@ -122,6 +122,15 @@ impl<E> ErrorGroupWithRecover<E> {
     }
 }
 
+/// A recovered panic as a plain error, for the crates that keep Go's `error`.
+#[must_use]
+pub fn as_std_error(error: ExecError) -> Box<dyn std::error::Error + Send + Sync> {
+    match error {
+        ExecError::Internal(text) => text.into(),
+        error => Box::new(crate::exec::to_mysql_error(error)),
+    }
+}
+
 /// zap `zap.Any(name, r)` / `zap.Error(util.GetRecoverError(r))` and
 /// `zap.Stack("stack")` of a recovered panic: an error value prints as the
 /// error.

@@ -19,7 +19,7 @@ mod util;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{Engine, EngineConfig, MemoryIngestData};
+pub use engine::{Engine, EngineConfig, EngineResource, MemoryIngestData};
 pub use kvgroup::{index_id_2_kv_group, kv_group_2_index_id, DATA_KV_GROUP};
 pub use merge::{merge_overlapping_files, MergeCollector, MergeOperator, MAX_MERGING_FILES_PER_THREAD};
 pub use reader::read_kv_files_async;

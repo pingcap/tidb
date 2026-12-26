@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 tidb-lightning-metric = { path = "../tidb-lightning-metric" }
 prometheus = { version = "0.14", default-features = false }
+tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 hex = "0.4"
 serde.workspace = true
@@ -26,6 +27,7 @@ tidb-ingestor-engineapi = { path = "../tidb-ingestor-engineapi" }
 tidb-ingestor-errdef = { path = "../tidb-ingestor-errdef" }
 tidb-ingestor-simplesst = { path = "../tidb-ingestor-simplesst" }
 tidb-lightning-log = { path = "../tidb-lightning-log" }
+tidb-lightning-membuf = { path = "../tidb-lightning-membuf" }
 tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-mathutil = { path = "../tidb-mathutil" }
@@ -33,6 +35,7 @@ tidb-metrics = { path = "../tidb-metrics" }
 tidb-objstore = { path = "../tidb-objstore" }
 tidb-resourcemanager-pool-workerpool = { path = "../tidb-resourcemanager-pool-workerpool" }
 tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
+tidb-terror = { path = "../tidb-terror" }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
@@ -70,6 +73,7 @@ tidb-sli = { path = "../tidb-sli", features = ["failpoints"] }
 tidb-spill-storage = { path = "../tidb-spill-storage", features = ["failpoints", "intest"] }
 tidb-sqlkiller = { path = "../tidb-sqlkiller", features = ["failpoints", "intest"] }
 tidb-systimemon = { path = "../tidb-systimemon", features = ["intest"] }
+tidb-table = { path = "../tidb-table", features = ["test-util"] }
 tidb-traceevent = { path = "../tidb-traceevent", features = ["intest"] }
 tidb-tracing = { path = "../tidb-tracing", features = ["intest"] }
 # end dev-unify
