@@ -2792,23 +2792,16 @@ impl<'s> ClusterServerSession<'s> {
         columns: &[(String, tidb_datatype::FieldType)],
         rows: Vec<Vec<tidb_datatype::Datum>>,
     ) -> QueryResult<'s> {
-        QueryResult::new(Box::new(MaterializedResultSetSource::new(
+        let source = MaterializedResultSetSource::new(
             crate::domain::pipeline_session::select_fields(columns),
             rows,
-        )))
-        .with_cursor_materialization(
-            columns.iter().map(|(_, field)| field.clone()).collect::<std::sync::Arc<[_]>>(),
-            self.session.result_materialization_authority(),
-        )
-        .with_statement_status(
-            self.session.wire_warning_count(),
-            crate::domain::wire_status::session_status(&self.session),
-        )
-        .with_statement_output(
-            self.session.statement_affected_rows(),
-            self.session.statement_insert_id(),
-            self.session.statement_message().as_bytes().to_vec(),
-        )
+        );
+        QueryResult::new(Box::new(source))
+            .with_cursor_materialization(
+                columns.iter().map(|(_, field)| field.clone()).collect::<std::sync::Arc<[_]>>(),
+                self.session.result_materialization_authority(),
+            )
+            .with_statement_output(&crate::domain::resultset_source::StatementStatus::of(&self.session))
     }
 }
 

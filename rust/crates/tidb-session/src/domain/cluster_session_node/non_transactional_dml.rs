@@ -19,8 +19,7 @@
 //! later job's lookup met the earlier jobs' unpublished rows, and one failed
 //! job discarded every job's writes.
 
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
-use super::{map_error, ClusterServerSession, MaterializedResultSetSource, QueryResult};
+use super::{map_error, ClusterServerSession, QueryResult};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
@@ -64,17 +63,7 @@ impl<'s> ClusterServerSession<'s> {
                 unreachable!("a BATCH statement answers with a result set")
             }
         };
-        let field_types: Vec<_> = columns.iter().map(|(_, field)| field.clone()).collect();
-        let authority = self.session.result_materialization_authority();
-        Ok(QueryResult::new(Box::new(MaterializedResultSetSource::new(
-            crate::domain::pipeline_session::select_fields(&columns),
-            rows,
-        )))
-        .with_cursor_materialization(field_types, authority)
-        .with_statement_status(
-            self.session.wire_warning_count(),
-            crate::domain::wire_status::session_status(&self.session),
-        ))
+        Ok(self.materialized_result(&columns, rows))
     }
 
     /// The shard SELECT's rows, read through the node's own statement path.

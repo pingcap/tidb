@@ -36,6 +36,19 @@ pub struct StatementStatus<'a> {
     pub info: &'a [u8],
 }
 
+impl<'a> StatementStatus<'a> {
+    /// What the statement has left in `session` so far.
+    pub fn of(session: &'a crate::Session) -> Self {
+        Self {
+            warnings: session.wire_warning_count(),
+            status: crate::domain::wire_status::session_status(session),
+            affected_rows: session.statement_affected_rows(),
+            last_insert_id: session.statement_insert_id(),
+            info: session.statement_message().as_bytes(),
+        }
+    }
+}
+
 /// Go `ResultSet.TryDetach`'s `(ResultSet, bool, error)` (`pkg/server/
 /// internal/resultset`, through `sqlexec.DetachableRecordSet`).
 pub enum TryDetach {

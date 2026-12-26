@@ -558,19 +558,15 @@ impl<'a> QueryResult<'a> {
         self
     }
 
-    /// Attaches the statement values Go's `writeEOF` forwards to its
-    /// deprecated-EOF OK packet. Legacy EOF clients ignore these fields.
+    /// [`Self::with_statement_status`], and the statement values Go's
+    /// `writeEOF` forwards to its deprecated-EOF OK packet. Legacy EOF clients
+    /// ignore those.
     #[must_use]
-    pub fn with_statement_output(
-        mut self,
-        affected_rows: u64,
-        last_insert_id: u64,
-        info: Vec<u8>,
-    ) -> Self {
-        self.affected_rows = affected_rows;
-        self.last_insert_id = last_insert_id;
-        self.info = info;
-        self
+    pub fn with_statement_output(mut self, output: &crate::domain::resultset_source::StatementStatus<'_>) -> Self {
+        self.affected_rows = output.affected_rows;
+        self.last_insert_id = output.last_insert_id;
+        self.info = output.info.to_vec();
+        self.with_statement_status(output.warnings, output.status)
     }
 
     /// The status word for the EOF packets that frame this result set.

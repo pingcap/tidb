@@ -144,7 +144,6 @@ long	tidb-server::serve_connection_inner	563
 long	tidb-session::decode_states	151
 long	tidb-session::execute_general	393
 long	tidb-session::on_extension_stmt_end	166
-long	tidb-session::open_statement_result	153
 long	tidb-session::open_storage_session_over	278
 long	tidb-session::plan_and_execute_parsed_statement	320
 long	tidb-session::plan_with_executor	172

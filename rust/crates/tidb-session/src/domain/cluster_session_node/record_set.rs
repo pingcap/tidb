@@ -35,8 +35,134 @@ struct ClusterRecordSet<'a> {
 
 
 impl<'s> ClusterServerSession<'s> {
+    /// The statement run to its end before its result returns: a write, or a
+    /// locking read whose rows are kept. Out of line: a read, the common
+    /// statement, needs none of this on its stack.
+    #[inline(never)]
+    fn drained_statement(
+        &mut self,
+        shape: StatementReadShape,
+        resource_group: &str,
+        buffers_rows: bool,
+        run: &mut dyn FnMut(&mut Session) -> Result<OpenedStatement, SqlQueryError>,
+    ) -> Result<OpenedStatement, SqlQueryError> {
+        // The drained record set of the latest attempt stays here, outside
+        // the attempt loop, until the statement's outcome is known: a step
+        // after the drain (the pessimistic lock) can still fail the
+        // statement, and only this owner can close it with that error.
+        let mut drained: Option<StatementRecordSet> = None;
+        let opened = self.with_bound_statement(shape, resource_group, true, shape == StatementReadShape::Write, |session| {
+            // A lock-conflict retry re-executes: Go closes the losing
+            // attempt's executor and finishes the statement once.
+            drained = None;
+            match run(session)? {
+                OpenedStatement::Rows(mut state) => {
+                    if let Err(error) = state.retain_chunks(session) {
+                        let _ = state.close(session);
+                        return Err(map_error(error));
+                    }
+                    drained = Some(state);
+                    Ok(None)
+                }
+                opened => Ok(Some(opened)),
+            }
+        });
+        match opened {
+            Ok(Some(opened)) => Ok(opened),
+            Ok(None) => Ok(OpenedStatement::Rows(
+                drained
+                    .take()
+                    .expect("a drained attempt left its record set"),
+            )),
+            // Go `handlePessimisticSelectForUpdate` drains and locks
+            // inside `ExecStmt.Exec`, so a lock failure (3572 NOWAIT, 1205
+            // timeout, 1213 deadlock) is an `ExecuteStmt` error: `runStmt`
+            // sees no record set and finishes the statement with it
+            // (`FinishExecuteStmt(txnStartTS, err, false)`), and Go's
+            // `TiDBContext.ExecuteStmt` appends it.
+            Err(error) if buffers_rows => {
+                if let Some(mut state) = drained.take() {
+                    state.record_error(tidb_driver_error::DriverError::Mysql(
+                        tidb_terror::MysqlError::from_parts(
+                            error.code,
+                            error.state,
+                            error.message.clone(),
+                        )
+                        .with_identity_opt(error.identity),
+                    ));
+                    let _ = state.close(&mut *self.session);
+                }
+                Err(self.record_statement_failure(error))
+            }
+            // The write ran, its commit or its locks failed: the statement
+            // was left unfinished for its rows, which it has none of now.
+            Err(error) if self.session.take_pending_explain_analyze().is_some() => {
+                let _ = self
+                    .session
+                    .finish_statement_execution(Err(sql_query_error_to_driver(error.clone())));
+                Err(self.record_statement_failure(error))
+            }
+            Err(error) => Err(error),
+        }
+    }
 
-
+    /// The result of a statement that ran to its end.
+    #[inline(never)]
+    fn complete_result(
+        mut self,
+        output: StmtOutput,
+        snapshot: Option<ReadStatement>,
+    ) -> Result<QueryResult<'s>, SqlQueryError> {
+        // Go `runStmt` commits an autocommit `IsExplainAnalyzeDML`
+        // statement before its `ExplainExec` record set renders.
+        let analyzed = self.session.take_pending_explain_analyze();
+        let committed = match snapshot {
+            Some(snapshot) => self.end_read_statement(snapshot, true),
+            None => Ok(()),
+        };
+        let output = match analyzed {
+            // Rendered and finished after the commit (Go `ExplainExec`
+            // read, then closed into `FinishExecuteStmt`).
+            Some(write) => {
+                let rendered = committed
+                    .map_err(sql_query_error_to_driver)
+                    .and_then(|()| {
+                        let commit_details = self
+                            .session
+                            .statement_commit_details
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        write.render(commit_details.as_ref())
+                    })
+                    .map(|(columns, rows)| StmtOutput::Rows { columns, rows });
+                self.session.drain_eval_warnings(write.statement_context());
+                self.session
+                    .finish_statement_execution(rendered)
+                    .map_err(|error| self.record_statement_failure(sql_query_error(error)))?
+            }
+            None => {
+                committed?;
+                output
+            }
+        };
+        let source = match output {
+            StmtOutput::Rows { columns, rows } => {
+                let field_types: Vec<_> = columns.iter().map(|(_, field_type)| field_type.clone()).collect();
+                let chunk = self.session.result_write_chunk_for(&field_types);
+                MaterializedResultSetSource::new(
+                    crate::domain::pipeline_session::select_fields(&columns),
+                    rows,
+                )
+                .with_write_chunk(chunk)
+            }
+            StmtOutput::Affected(count) => {
+                crate::domain::pipeline_session::affected_rows_source(count)
+            }
+            StmtOutput::Done(_) => crate::domain::pipeline_session::affected_rows_source(0),
+        };
+        Ok(QueryResult::new(Box::new(source)).with_statement_output(&StatementStatus::of(&self.session)))
+    }
 
     pub(super) fn open_statement_result(
         mut self,
@@ -66,65 +192,7 @@ impl<'s> ClusterServerSession<'s> {
         // `handleNoDelay`).
         let is_write = shape == StatementReadShape::Write;
         let (opened, snapshot) = if buffers_rows || is_write {
-            // The drained record set of the latest attempt stays here, outside
-            // the attempt loop, until the statement's outcome is known: a step
-            // after the drain (the pessimistic lock) can still fail the
-            // statement, and only this owner can close it with that error.
-            let mut drained: Option<StatementRecordSet> = None;
-            let opened = self.with_bound_statement(shape, resource_group, true, is_write, |session| {
-                // A lock-conflict retry re-executes: Go closes the losing
-                // attempt's executor and finishes the statement once.
-                drained = None;
-                match run(session)? {
-                    OpenedStatement::Rows(mut state) => {
-                        if let Err(error) = state.retain_chunks(session) {
-                            let _ = state.close(session);
-                            return Err(map_error(error));
-                        }
-                        drained = Some(state);
-                        Ok(None)
-                    }
-                    opened => Ok(Some(opened)),
-                }
-            });
-            let opened = match opened {
-                Ok(Some(opened)) => opened,
-                Ok(None) => OpenedStatement::Rows(
-                    drained
-                        .take()
-                        .expect("a drained attempt left its record set"),
-                ),
-                // Go `handlePessimisticSelectForUpdate` drains and locks
-                // inside `ExecStmt.Exec`, so a lock failure (3572 NOWAIT, 1205
-                // timeout, 1213 deadlock) is an `ExecuteStmt` error: `runStmt`
-                // sees no record set and finishes the statement with it
-                // (`FinishExecuteStmt(txnStartTS, err, false)`), and Go's
-                // `TiDBContext.ExecuteStmt` appends it.
-                Err(error) if buffers_rows => {
-                    if let Some(mut state) = drained.take() {
-                        state.record_error(tidb_driver_error::DriverError::Mysql(
-                            tidb_terror::MysqlError::from_parts(
-                                error.code,
-                                error.state,
-                                error.message.clone(),
-                            )
-                            .with_identity_opt(error.identity),
-                        ));
-                        let _ = state.close(&mut *self.session);
-                    }
-                    return Err(self.record_statement_failure(error));
-                }
-                // The write ran, its commit or its locks failed: the statement
-                // was left unfinished for its rows, which it has none of now.
-                Err(error) if self.session.take_pending_explain_analyze().is_some() => {
-                    let _ = self
-                        .session
-                        .finish_statement_execution(Err(sql_query_error_to_driver(error.clone())));
-                    return Err(self.record_statement_failure(error));
-                }
-                Err(error) => return Err(error),
-            };
-            (opened, None)
+            (self.drained_statement(shape, resource_group, buffers_rows, &mut run)?, None)
         } else {
             let snapshot = self
                 .begin_read_statement(shape, resource_group)
@@ -156,80 +224,14 @@ impl<'s> ClusterServerSession<'s> {
                 }))
                 .with_cursor_materialization(field_types, authority))
             }
-            OpenedStatement::Complete(output) => {
-                // Go `runStmt` commits an autocommit `IsExplainAnalyzeDML`
-                // statement before its `ExplainExec` record set renders.
-                let analyzed = self.session.take_pending_explain_analyze();
-                let committed = match snapshot {
-                    Some(snapshot) => self.end_read_statement(snapshot, true),
-                    None => Ok(()),
-                };
-                let output = match analyzed {
-                    // Rendered and finished after the commit (Go `ExplainExec`
-                    // read, then closed into `FinishExecuteStmt`).
-                    Some(write) => {
-                        let rendered = committed
-                            .map_err(sql_query_error_to_driver)
-                            .and_then(|()| {
-                                let commit_details = self
-                                    .session
-                                    .statement_commit_details
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .clone();
-                                write.render(commit_details.as_ref())
-                            })
-                            .map(|(columns, rows)| StmtOutput::Rows { columns, rows });
-                        self.session.drain_eval_warnings(write.statement_context());
-                        self.session
-                            .finish_statement_execution(rendered)
-                            .map_err(|error| self.record_statement_failure(sql_query_error(error)))?
-                    }
-                    None => {
-                        committed?;
-                        output
-                    }
-                };
-                let source = match output {
-                    StmtOutput::Rows { columns, rows } => {
-                        let field_types: Vec<_> = columns.iter().map(|(_, field_type)| field_type.clone()).collect();
-                        let chunk = self.session.result_write_chunk_for(&field_types);
-                        MaterializedResultSetSource::new(
-                            crate::domain::pipeline_session::select_fields(&columns),
-                            rows,
-                        )
-                        .with_write_chunk(chunk)
-                    }
-                    StmtOutput::Affected(count) => {
-                        crate::domain::pipeline_session::affected_rows_source(count)
-                    }
-                    StmtOutput::Done(_) => crate::domain::pipeline_session::affected_rows_source(0),
-                };
-                Ok(QueryResult::new(Box::new(source))
-                    .with_statement_status(
-                        self.session.wire_warning_count(),
-                        crate::domain::wire_status::session_status(&self.session),
-                    )
-                    .with_statement_output(
-                        self.session.statement_affected_rows(),
-                        self.session.statement_insert_id(),
-                        self.session.statement_message().as_bytes().to_vec(),
-                    ))
-            }
+            OpenedStatement::Complete(output) => self.complete_result(output, snapshot),
         }
     }
 }
 
 impl ResultSetSource for ClusterRecordSet<'_> {
     fn statement_status(&self) -> Option<StatementStatus<'_>> {
-        let session = &self.owner.session;
-        Some(StatementStatus {
-            warnings: session.wire_warning_count(),
-            status: crate::domain::wire_status::session_status(session),
-            affected_rows: session.statement_affected_rows(),
-            last_insert_id: session.statement_insert_id(),
-            info: session.statement_message().as_bytes(),
-        })
+        Some(StatementStatus::of(&self.owner.session))
     }
     fn new_chunk(&self) -> Chunk {
         self.state.new_chunk()

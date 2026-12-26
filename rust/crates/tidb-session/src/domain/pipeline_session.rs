@@ -246,14 +246,7 @@ pub struct PreparedRecordSet<'a> {
 
 impl ResultSetSource for PreparedRecordSet<'_> {
     fn statement_status(&self) -> Option<StatementStatus<'_>> {
-        let session = self.state.session();
-        Some(StatementStatus {
-            warnings: session.wire_warning_count(),
-            status: crate::domain::wire_status::session_status(session),
-            affected_rows: session.statement_affected_rows(),
-            last_insert_id: session.statement_insert_id(),
-            info: session.statement_message().as_bytes(),
-        })
+        Some(StatementStatus::of(self.state.session()))
     }
 
     fn new_chunk(&self) -> Chunk {

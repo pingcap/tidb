@@ -1372,7 +1372,6 @@ tiny	tidb-executor-join::nanos tidb-executor::nanos	15
 tiny	tidb-executor-join::nanos tidb-stmtsummary::nanos	15
 tiny	tidb-executor-mviewdeltamergeagg::stmt_message tidb-executor::stmt_message	18
 tiny	tidb-executor::close tidb-kv::close	16
-tiny	tidb-executor::current_identity tidb-sessionctx::authenticated_identity	15
 tiny	tidb-executor::has_correlated_access tidb-planner-core-operator-physicalop::have_cor_col	23
 tiny	tidb-executor::index_writable tidb-table::is_column_writable	23
 tiny	tidb-executor::is_columnar_index tidb-model::is_columnar_index	27
