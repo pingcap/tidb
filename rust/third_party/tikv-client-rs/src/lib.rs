@@ -411,7 +411,7 @@ pub use crate::transaction::CheckLevel;
 #[doc(inline)]
 pub use crate::transaction::Client as TransactionClient;
 #[doc(inline)]
-pub use crate::transaction::KvSnapshot;
+pub use crate::transaction::{KvSnapshot, ScanContext};
 #[doc(inline)]
 pub use crate::transaction::Priority;
 #[doc(inline)]

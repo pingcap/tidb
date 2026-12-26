@@ -13,7 +13,7 @@ pub use buffer::{
 };
 pub use client::Client;
 pub use client::ProtoLockInfo;
-pub use kv_snapshot::KvSnapshot;
+pub use kv_snapshot::{KvSnapshot, ScanContext};
 pub(crate) use lock::HasLocks;
 pub use priority::Priority;
 pub use snapshot::Snapshot;

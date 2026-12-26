@@ -4136,34 +4136,6 @@ impl<PdC: PdClient> Transaction<PdC> {
         range: impl Into<BoundRange>,
         limit: u32,
     ) -> Result<impl Iterator<Item = KvPair>> {
-        // The statement ctx's path boxes the operation (built lazily inside
-        // the box), so the common path keeps the operation's own size.
-        match self.snapshot_read_trace_context() {
-            Some(statement) => {
-                crate::go::block_on(crate::trace::with_trace_context(
-                    statement,
-                    Box::pin(async move { self.scan_in_statement_blocking(range, limit) }),
-                ))
-            }
-            None => self.scan_in_statement_blocking(range, limit),
-        }
-    }
-
-    #[cfg(test)]
-    async fn scan_in_statement(
-        &self,
-        range: impl Into<BoundRange>,
-        limit: u32,
-    ) -> Result<impl Iterator<Item = KvPair>> {
-        crate::go::run_sync(move || self.scan_in_statement_blocking(range, limit))
-    }
-
-    /// [`Self::scan_in_statement`] on the caller's goroutine.
-    pub(crate) fn scan_in_statement_blocking(
-        &self,
-        range: impl Into<BoundRange>,
-        limit: u32,
-    ) -> Result<impl Iterator<Item = KvPair>> {
         self.scan_inner_blocking(range, limit, false, false)
     }
 
@@ -4199,25 +4171,6 @@ impl<PdC: PdClient> Transaction<PdC> {
         range: impl Into<BoundRange>,
         limit: u32,
     ) -> Result<impl Iterator<Item = Key>> {
-        // The statement ctx's path boxes the operation (built lazily inside
-        // the box), so the common path keeps the operation's own size.
-        match self.snapshot_read_trace_context() {
-            Some(statement) => {
-                crate::trace::with_trace_context(
-                    statement,
-                    Box::pin(async move { self.scan_keys_in_statement(range, limit).await }),
-                )
-                .await
-            }
-            None => self.scan_keys_in_statement(range, limit).await,
-        }
-    }
-
-    async fn scan_keys_in_statement(
-        &self,
-        range: impl Into<BoundRange>,
-        limit: u32,
-    ) -> Result<impl Iterator<Item = Key>> {
         Ok(self
             .scan_inner(range, limit, true, false)
             .await?
@@ -4232,25 +4185,6 @@ impl<PdC: PdClient> Transaction<PdC> {
         range: impl Into<BoundRange>,
         limit: u32,
     ) -> Result<impl Iterator<Item = KvPair>> {
-        // The statement ctx's path boxes the operation (built lazily inside
-        // the box), so the common path keeps the operation's own size.
-        match self.snapshot_read_trace_context() {
-            Some(statement) => {
-                crate::trace::with_trace_context(
-                    statement,
-                    Box::pin(async move { self.scan_reverse_in_statement(range, limit).await }),
-                )
-                .await
-            }
-            None => self.scan_reverse_in_statement(range, limit).await,
-        }
-    }
-
-    async fn scan_reverse_in_statement(
-        &self,
-        range: impl Into<BoundRange>,
-        limit: u32,
-    ) -> Result<impl Iterator<Item = KvPair>> {
         self.scan_inner(range, limit, false, true).await
     }
 
@@ -4258,27 +4192,6 @@ impl<PdC: PdClient> Transaction<PdC> {
     ///
     /// Similar to [`scan`](Transaction::scan_keys), but scans in the reverse direction.
     pub async fn scan_keys_reverse(
-        &self,
-        range: impl Into<BoundRange>,
-        limit: u32,
-    ) -> Result<impl Iterator<Item = Key>> {
-        // The statement ctx's path boxes the operation (built lazily inside
-        // the box), so the common path keeps the operation's own size.
-        match self.snapshot_read_trace_context() {
-            Some(statement) => {
-                crate::trace::with_trace_context(
-                    statement,
-                    Box::pin(
-                        async move { self.scan_keys_reverse_in_statement(range, limit).await },
-                    ),
-                )
-                .await
-            }
-            None => self.scan_keys_reverse_in_statement(range, limit).await,
-        }
-    }
-
-    async fn scan_keys_reverse_in_statement(
         &self,
         range: impl Into<BoundRange>,
         limit: u32,
@@ -6284,6 +6197,19 @@ impl<PdC: PdClient> Transaction<PdC> {
         batch_size: u32,
         reverse: bool,
     ) -> Result<SnapshotScannerBatch> {
+        crate::trace::with_trace_context(
+            self.snapshot.scan_trace_context(),
+            self.scan_iterator_batch_in_context(range, batch_size, reverse),
+        )
+        .await
+    }
+
+    async fn scan_iterator_batch_in_context(
+        &self,
+        range: BoundRange,
+        batch_size: u32,
+        reverse: bool,
+    ) -> Result<SnapshotScannerBatch> {
         self.check_allow_operation().await?;
         let scan = self.snapshot.scan_request(false, reverse);
         let timestamp = scan.get.timestamp.clone();
@@ -6300,7 +6226,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             crate::request::plan::new_snapshot_retry_owner(Arc::clone(&snapshot_variables));
         let resource_group_name = scan.get.resource_group_name.clone();
         let resource_control = self.resource_control.clone();
-        let ru_details = self.ru_details.clone();
+        let ru_details = scan.get.ru_details.clone();
         let priority = self.options.priority;
         let sample_step = scan.sample_step;
         let key_only = scan.key_only;
@@ -20434,6 +20360,59 @@ mod tests {
                 ("scan", b"TEST-TAG-1".to_vec()),
             ]
         );
+    }
+
+    /// client-go `TestSnapshotScanCarriesStatementContext` and
+    /// `TestSnapshotScanContextCanBeCleared`: a scan, and the read of a
+    /// locked pair it does, run under the ctx `SetScanContext` bound and
+    /// charge its details; without one they run under a background ctx, so
+    /// the statement's own details stay as they are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_scan_carries_only_its_scan_context() {
+        let details = Arc::new(crate::util::ExecDetails::default());
+        let requests: Arc<Mutex<Vec<(&str, bool)>>> = Arc::default();
+        let (seen, expected) = (Arc::clone(&requests), Arc::clone(&details));
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let context = crate::trace::current_trace_context();
+                let carried = crate::util::exec_details_from_context(&context)
+                    .is_some_and(|details| Arc::ptr_eq(details, &expected));
+                if req.is::<kvrpcpb::ScanRequest>() {
+                    seen.lock().unwrap().push(("scan", carried));
+                    let locked = kvrpcpb::LockInfo { key: b"a".to_vec(), ..Default::default() };
+                    let error = kvrpcpb::KeyError { locked: Some(locked), ..Default::default() };
+                    let pair = kvrpcpb::KvPair { key: b"a".to_vec(), error: Some(Box::new(error)), ..Default::default() };
+                    return Ok(Box::new(kvrpcpb::ScanResponse { pairs: vec![pair], ..Default::default() }) as Box<dyn Any>);
+                }
+                assert!(req.is::<kvrpcpb::GetRequest>(), "only a scan and a get are sent");
+                seen.lock().unwrap().push(("get", carried));
+                Ok(Box::new(kvrpcpb::GetResponse { value: b"value".to_vec(), ..Default::default() }) as Box<dyn Any>)
+            },
+        )));
+        let mut txn = Transaction::new(
+            Timestamp::from_version(1),
+            pd_client,
+            TransactionOptions::new_optimistic().read_only().drop_check(CheckLevel::None),
+            Keyspace::Disable,
+        );
+        txn.set_resource_group("test-rg");
+        txn.set_resource_control(Arc::new(RecordingResourceController { events: Arc::default() }));
+        let ru_details = Arc::new(crate::RuDetails::new());
+        txn.set_ru_details(Arc::clone(&ru_details));
+        txn.set_exec_details(Arc::clone(&details));
+        let bound = crate::ScanContext {
+            ru_details: Some(Arc::clone(&ru_details)),
+            exec_details: Some(Arc::clone(&details)),
+            ..Default::default()
+        };
+        for (context, carried) in [(None, false), (Some(bound), true), (None, false)] {
+            txn.snapshot.set_scan_context(context);
+            let charged = ru_details.read_ru();
+            let pairs: Vec<_> = txn.scan(b"a".to_vec()..b"b".to_vec(), 1).await.unwrap().collect();
+            assert_eq!(pairs, [KvPair::new(b"a".to_vec(), b"value".to_vec())]);
+            assert_eq!(std::mem::take(&mut *requests.lock().unwrap()), [("scan", carried), ("get", carried)]);
+            assert_eq!(ru_details.read_ru() > charged, carried);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

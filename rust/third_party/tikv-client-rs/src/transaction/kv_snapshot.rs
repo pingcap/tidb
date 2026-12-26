@@ -58,6 +58,18 @@ pub(crate) struct SnapshotStore<PdC: PdClient> {
     pub(crate) read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
 }
 
+/// The ctx client-go's `KVSnapshot.SetScanContext` binds to a snapshot's
+/// iterators: what the statement's `ctx` carries.
+#[derive(Clone, Default)]
+pub struct ScanContext {
+    /// The trace ID and values of the ctx.
+    pub caller: crate::trace::TraceContext,
+    /// client-go `util.RUDetailsCtxKey`.
+    pub ru_details: Option<Arc<crate::RuDetails>>,
+    /// client-go `util.ExecDetailsKey`.
+    pub exec_details: Option<Arc<crate::util::ExecDetails>>,
+}
+
 /// client-go `KVSnapshot.mu` (and the settings Go's setters write beside
 /// it, which a statement sets before its readers start).
 struct KvSnapshotMu {
@@ -80,6 +92,7 @@ struct KvSnapshotMu {
     ru_details: Option<Arc<crate::RuDetails>>,
     exec_details: Option<Arc<crate::util::ExecDetails>>,
     caller_context: Option<crate::trace::TraceContext>,
+    scan_context: Option<ScanContext>,
     replica_read_config: ReplicaReadConfig,
     replica_read_adjuster: Option<ReplicaReadAdjuster>,
     not_fill_cache: bool,
@@ -269,6 +282,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 ru_details: None,
                 exec_details: None,
                 caller_context: None,
+                scan_context: None,
                 replica_read_config: ReplicaReadConfig::default(),
                 replica_read_adjuster: None,
                 not_fill_cache: false,
@@ -341,6 +355,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 ru_details: None,
                 exec_details: None,
                 caller_context: None,
+                scan_context: None,
                 replica_read_config: ReplicaReadConfig::default(),
                 replica_read_adjuster: None,
                 not_fill_cache: false,
@@ -811,24 +826,31 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         key_only: bool,
         reverse: bool,
     ) -> Result<Vec<crate::KvPair>> {
-        let (mut scan, adjuster, trace) = {
-            let mu = self.read_mu();
-            let (scan, adjuster) = self.scan_request_in(&mu, key_only, reverse);
-            let trace = snapshot_read_trace_context_of(
-                mu.exec_details.as_ref(),
-                mu.caller_context.as_ref(),
-                mu.timestamp.version(),
-            );
-            (scan, adjuster, trace)
-        };
-        if let Some(adjuster) = adjuster {
-            scan.get.replica_read_config.apply_adjustment(adjuster(1));
+        let scan = self.scan_request(key_only, reverse);
+        crate::trace::with_trace_context(self.scan_trace_context(), scan.run(range, limit)).await
+    }
+
+    /// The ctx of client-go `Scanner.Next`: the scan context, or a
+    /// background ctx without the statement's details, under the snapshot's
+    /// version.
+    pub(crate) fn scan_trace_context(&self) -> crate::trace::TraceContext {
+        let mu = self.read_mu();
+        let mut context = crate::trace::TraceContext::default();
+        if let Some(scan) = &mu.scan_context {
+            context = scan.caller.clone();
+            if let Some(exec_details) = &scan.exec_details {
+                context.exec_details = Some(Arc::clone(exec_details));
+            }
         }
-        let read = scan.run(range, limit);
-        match trace {
-            Some(statement) => crate::trace::with_trace_context(statement, read).await,
-            None => read.await,
-        }
+        context.txn_start_ts = Some(mu.timestamp.version());
+        context
+    }
+
+    /// client-go `KVSnapshot.SetScanContext`: binds statement accounting to
+    /// the iterators, which otherwise run under a background ctx. `None`
+    /// restores it.
+    pub fn set_scan_context(&self, context: Option<ScanContext>) {
+        self.write_mu().scan_context = context;
     }
 
     /// The lock and region backoffs of the owning transaction's retry
@@ -910,7 +932,8 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         crate::transaction::transaction::SnapshotScan<PdC>,
         Option<ReplicaReadAdjuster>,
     ) {
-        let (get, adjuster) = self.point_get_with_adjuster(mu);
+        let (mut get, adjuster) = self.point_get_with_adjuster(mu);
+        get.ru_details = mu.scan_context.as_ref().and_then(|scan| scan.ru_details.clone());
         (
             crate::transaction::transaction::SnapshotScan {
                 get,
@@ -1450,7 +1473,7 @@ mod tests {
     /// The floor under [`bench_snapshot_get`]: the work one Get cannot skip
     /// (region lookup, the leader's store, the request's context, one
     /// dispatch) with none of the request-plan layers, in ns. The difference
-    /// is what the layers cost (go-shaped-hot-path-execplan.md, A1).
+    /// is what the layers cost.
     /// `cargo test --release --lib bench_snapshot_get_floor -- --ignored --nocapture`
     #[test]
     #[ignore]
