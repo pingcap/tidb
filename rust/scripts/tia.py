@@ -1,525 +1,440 @@
 #!/usr/bin/env python3
 """Test-impact selection.
 
-record  Builds the test binaries with coverage instrumentation, runs every
-        test in its own process, and records which workspace source files
-        each test executed (the coverage map, stamped with HEAD).
-select  Given the map, lists the tests a change can affect: every test whose
-        files intersect the files changed since the map's commit, every test
-        the map has not seen, and every test of a crate whose change the map
-        cannot see (a non-Rust input, a manifest, a file no test executed).
-        Prints a nextest filterset, or "all" when the change is outside what
-        the map can reason about.
+record  Builds the test binaries with coverage counters in the repository's
+        own crates, runs every test in its own process under both kernels, and
+        stores which functions each test executed (the map, stamped with HEAD).
+select  Lists the tests that a change can affect.
 
-    python3 -I scripts/tia.py record [-p PKG ...] [--map PATH] [--jobs N]
-    python3 -I scripts/tia.py select --list nextest-list.json [--map PATH]
+    python3 -I scripts/tia.py record [--map PATH] [--target DIR] [--jobs N]
+    python3 -I scripts/tia.py select --base COMMIT [--map PATH] [-v]
+
+A test is affected when it executed a function the change touches. A change
+outside every function (a type, a constant, an import, a new function) is
+followed by name: it affects the functions that mention the changed item, and
+the items that mention it in turn. A change of a manifest or of the build
+configuration affects everything; a change of any other file affects the tests
+of its crate. Comments affect nothing.
+
+What this cannot see: a new trait method that callers reach without naming it
+or its type. Every test is run from time to time for that reason.
 """
 
 import argparse
+import array
+import collections
 import concurrent.futures
+import glob
+import hashlib
 import json
 import os
 import re
+import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # rust/
 LLVM = os.environ.get("TIA_LLVM_BIN", "/opt/homebrew/opt/llvm/bin")
-DEFAULT_MAP = os.path.join(os.path.expanduser("~"), ".cargo", "tidb-tia-map.json")
-PROFILE = "gate"
-REPLAY = "replay "  # map keys of corpus replay topics
-TEST_TIMEOUT = 600
+STATE = os.path.join(os.path.expanduser("~"), ".cargo", "tidb-tia")
+DEFAULT_MAP = os.path.join(STATE, "map.sqlite")
+NEXTGEN = ("tidb-session", "tidb-ddl", "tidb-model")  # the gate's NextGen scope
+SOURCES = ("crates/", "third_party/", "difftests/")
 
 
-def run(*cmd, **kw):
-    return subprocess.run(cmd, check=True, capture_output=True, text=True, **kw).stdout
-
-
-def git(*args):
-    return run("git", *args, cwd=ROOT).strip()
+def git(*args, cwd=ROOT, ok=(0,)):
+    out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, errors="replace")
+    if out.returncode not in ok:
+        raise RuntimeError(f"git {' '.join(args[:4])}: {out.stderr.strip()}")
+    return out.stdout
 
 
 # --- record ---------------------------------------------------------------
 
-
-def build(packages):
-    """Instrumented test binaries: [(binary_id, executable, package_dir)]."""
-    env = dict(os.environ)
-    env["RUSTFLAGS"] = "-Zthreads=8 -C instrument-coverage"
-    # No incremental caches: the instrumented build is a second variant of
-    # the whole graph, and its caches would not fit beside the gate's.
-    env["CARGO_INCREMENTAL"] = "0"
-    env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
-    env.setdefault("CARGO_PROFILE_TEST_DEBUG", "0")
-    env.setdefault("CARGO_CACHE_AUTO_CLEAN_FREQUENCY", "never")
-    # Only the build takes the workspace's one-cargo-at-a-time lock
-    # (TIA_CARGO_WRAPPER, e.g. tidb-wt/scripts/cargo-serial.sh): a gate can
-    # run between batches while the record runs its tests.
-    wrapper = [os.environ["TIA_CARGO_WRAPPER"]] if os.environ.get("TIA_CARGO_WRAPPER") else []
-    args = wrapper + ["cargo", "test", "-j12", "--profile", PROFILE, "--no-run", "--message-format", "json"]
-    args += [a for p in packages for a in ("-p", p)] if packages else ["--workspace"]
-    out = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True)
-    if out.returncode != 0:
-        sys.stderr.write(out.stderr[-4000:])
-        sys.exit("tia record: instrumented build failed")
-    metadata = json.loads(run("cargo", "metadata", "--format-version", "1", "--no-deps", "--offline", cwd=ROOT))
-    names = {p["manifest_path"]: p["name"] for p in metadata["packages"]}
-    binaries = []
-    for line in out.stdout.splitlines():
-        try:
-            msg = json.loads(line)
-        except ValueError:
-            continue
-        if msg.get("reason") != "compiler-artifact" or not msg.get("executable"):
-            continue
-        target = msg["target"]
-        if "test" not in msg.get("profile", {}) or not msg["profile"].get("test"):
-            continue
-        pkg_name = names.get(msg["manifest_path"])
-        if pkg_name is None:
-            continue
-        kind = target["kind"][0]
-        binary_id = pkg_name if kind in ("lib", "rlib", "proc-macro") else f"{pkg_name}::{target['name']}"
-        manifest_dir = os.path.dirname(msg["manifest_path"])
-        binaries.append((binary_id, msg["executable"], manifest_dir))
-    return binaries
+WRAPPER = """#!/bin/bash
+# RUSTC_WRAPPER of tia.py: coverage counters in the repository's crates only.
+rustc=$1; shift
+case "$CARGO_MANIFEST_DIR" in
+  */rust/crates/*|*/rust/third_party/tikv-client-rs*|*/rust/difftests*) exec "$rustc" "$@" -C instrument-coverage ;;
+  *) exec "$rustc" "$@" ;;
+esac
+"""
 
 
-def list_tests(executable, cwd):
-    out = subprocess.run([executable, "--list"], cwd=cwd, capture_output=True, text=True)
-    return [line[: -len(": test")] for line in out.stdout.splitlines() if line.endswith(": test")]
-
-
-def executed_functions(executable, test, cwd, scratch):
-    raw = os.path.join(scratch, f"{os.getpid()}-{abs(hash((executable, test)))}.profraw")
-    sparse = raw[:-3] + "data"
-    env = dict(os.environ, LLVM_PROFILE_FILE=raw, RUST_MIN_STACK="33554432")
-    try:
-        subprocess.run([executable, test, "--exact"], cwd=cwd, env=env, capture_output=True, timeout=TEST_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        pass
-    names = set()
-    if os.path.exists(raw):
-        subprocess.run([os.path.join(LLVM, "llvm-profdata"), "merge", "-sparse", raw, "-o", sparse],
-                       capture_output=True)
-        os.remove(raw)
-        if os.path.exists(sparse):
-            shown = subprocess.run([os.path.join(LLVM, "llvm-profdata"), "show", "--all-functions", sparse],
-                                   capture_output=True, text=True).stdout
-            current = None
-            for line in shown.splitlines():
-                if line.startswith("  ") and not line.startswith("   ") and line.endswith(":"):
-                    current = line.strip()[:-1]
-                elif line.startswith("    Function count: ") and current and int(line.split(": ")[1]) > 0:
-                    names.add(current)
-            return names, sparse
-    return names, None
-
-
-def enrolled_topics():
-    src = open(os.path.join(ROOT, "difftests/result-tests/src/enrolled_topics.rs")).read()
-    body = src[src.index("pub const TOPICS"):]
-    body = body[: body.index("];")]
-    return re.findall(r'^\s*"([^"]+)",', body, re.M)
-
-
-def topic_functions(executable, topic, cwd, scratch):
-    """The functions one replay topic executes (the corpus replay's child
-    process, `production_replay::replay_topics`)."""
-    raw = os.path.join(scratch, f"topic-{abs(hash(topic))}.profraw")
-    sparse = raw[:-3] + "data"
-    env = dict(os.environ, LLVM_PROFILE_FILE=raw, RUST_MIN_STACK="33554432", INTEGRATION_TOPIC=topic)
-    try:
-        subprocess.run([executable, "production_replay::replay_topics", "--ignored", "--exact"],
-                       cwd=cwd, env=env, capture_output=True, timeout=1800)
-    except subprocess.TimeoutExpired:
-        pass
-    names = set()
-    if os.path.exists(raw):
-        subprocess.run([os.path.join(LLVM, "llvm-profdata"), "merge", "-sparse", raw, "-o", sparse], capture_output=True)
-        os.remove(raw)
-        if os.path.exists(sparse):
-            shown = subprocess.run([os.path.join(LLVM, "llvm-profdata"), "show", "--all-functions", sparse],
-                                   capture_output=True, text=True).stdout
-            current = None
-            for line in shown.splitlines():
-                if line.startswith("  ") and not line.startswith("   ") and line.endswith(":"):
-                    current = line.strip()[:-1]
-                elif line.startswith("    Function count: ") and current and int(line.split(": ")[1]) > 0:
-                    names.add(current)
-            os.remove(sparse)
-    return names
-
-
-def function_spans(executable, profdata, scratch):
-    """Function name -> [(workspace file, first line, last line)], streamed
-    from `llvm-cov export` JSON so a large binary's mapping is never held
+def function_spans(binary_id, executable, scratch):
+    """[(function name hash, file, first line, last line)] of a test binary,
+    streamed from `llvm-cov export` so that its gigabyte of JSON is never held
     whole."""
-    out = os.path.join(scratch, f"export-{abs(hash(executable))}.json")
-    with open(out, "w") as sink:
-        # Workspace files are relative in the mapping; dependencies and std
-        # are absolute and never selected on.
-        subprocess.run([os.path.join(LLVM, "llvm-cov"), "export", "-format=text", "-skip-expansions",
-                        "-ignore-filename-regex=^/", f"-instr-profile={profdata}", executable],
-                       cwd=ROOT, stdout=sink, stderr=subprocess.DEVNULL)
-    decoder = json.JSONDecoder()
-    spans = {}
-    with open(out) as source:
-        buf = ""
-        while '"functions":[' not in buf:
-            chunk = source.read(1 << 20)
+    exported = subprocess.Popen(
+        [os.path.join(LLVM, "llvm-cov"), "export", "-format=text", "-skip-expansions", "-ignore-filename-regex=^/",
+         "--empty-profile", executable], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    source, decoder, spans, buf = exported.stdout, json.JSONDecoder(), [], ""
+    start = '"functions":['
+    while start not in buf:
+        chunk = source.read(1 << 20)
+        if not chunk:
+            return binary_id, spans
+        buf = buf[-len(start):] + chunk
+    buf = buf[buf.index(start) + len(start):]
+    at = 0
+    while True:
+        while at < len(buf) and buf[at] in ", \n":
+            at += 1
+        if buf.startswith("]", at):
+            break
+        try:
+            function, at = decoder.raw_decode(buf, at)
+        except ValueError:
+            chunk = source.read(1 << 23)
             if not chunk:
-                return spans
-            buf += chunk
-        buf = buf[buf.index('"functions":[') + len('"functions":['):]
-        while True:
-            buf = buf.lstrip(", \n")
-            if buf.startswith("]"):
                 break
-            try:
-                obj, used = decoder.raw_decode(buf)
-            except ValueError:
-                chunk = source.read(1 << 22)
-                if not chunk:
-                    break
-                buf += chunk
+            buf, at = buf[at:] + chunk, 0
+            continue
+        per_file = {}
+        for region in function["regions"]:
+            if region[7] != 0:  # code regions only
                 continue
-            buf = buf[used:]
-            names = obj["filenames"]
-            per_file = {}
-            for region in obj["regions"]:
-                if region[7] != 0:  # code regions only
-                    continue
-                path = names[region[5]]
-                if path.startswith(ROOT + "/"):
-                    path = path[len(ROOT) + 1:]
-                if not path.startswith(("crates/", "third_party/", "difftests/")):
-                    continue
+            path = function["filenames"][region[5]]
+            if path.startswith(ROOT + "/"):
+                path = path[len(ROOT) + 1:]
+            if path.startswith(SOURCES):
                 lo, hi = per_file.get(path, (region[0], region[2]))
                 per_file[path] = (min(lo, region[0]), max(hi, region[2]))
-            if per_file:
-                spans[obj["name"]] = [(path, lo, hi) for path, (lo, hi) in per_file.items()]
-    os.remove(out)
-    return spans
+        name = int.from_bytes(hashlib.md5(function["name"].encode()).digest()[:8], "little")
+        spans += [(name, path, lo, hi) for path, (lo, hi) in per_file.items()]
+    source.close()
+    exported.wait()
+    return binary_id, spans
 
 
 def record(args):
-    head = git("rev-parse", "HEAD")
-    if git("status", "--porcelain", "--untracked-files=no", "--", "crates", "third_party", "Cargo.toml", "Cargo.lock"):
+    if git("status", "--porcelain", "--untracked-files=no", "--", *SOURCES, "Cargo.toml", "Cargo.lock").strip():
         sys.exit("tia record: commit first; the map is stamped with HEAD")
-    if args.packages:
-        batches = [args.packages]
-    else:
-        metadata = json.loads(run("cargo", "metadata", "--format-version", "1", "--no-deps", cwd=ROOT))
-        members = sorted(p["name"] for p in metadata["packages"]
-                         if any(t.get("test", True) and set(t["kind"]) & {"lib", "test"} for t in p["targets"]))
-        batches = [members[i:i + 20] for i in range(0, len(members), 20)]
-    # A map of this same commit resumes: its binaries are not recorded again.
-    tia = {"commit": head, "spans": [], "tests": {}, "binaries": []}
-    if os.path.exists(args.map):
-        previous = json.load(open(args.map))
-        # Same sources as the map's commit (only scripts or docs moved).
-        same = previous.get("commit") == head or subprocess.run(
-            ["git", "diff", "--quiet", previous.get("commit", "HEAD"), head, "--",
-             "crates", "third_party", "Cargo.toml", "Cargo.lock"], cwd=ROOT).returncode == 0
-        if same or args.packages:
-            tia = previous
-            tia.setdefault("binaries", [])
-    spans_list = [tuple(span) for span in tia["spans"]]
-    index = {span: i for i, span in enumerate(spans_list)}
-    done = set(tia["binaries"])
+    head = git("rev-parse", "HEAD").strip()
+    os.makedirs(STATE, exist_ok=True)
+    scratch = tempfile.mkdtemp(prefix="tia-")
+    wrapper, runner = os.path.join(STATE, "rustc-wrapper.sh"), os.path.join(STATE, "tia-runner")
+    if not os.path.exists(wrapper) or open(wrapper).read() != WRAPPER:
+        with open(wrapper, "w") as f:
+            f.write(WRAPPER)
+        os.chmod(wrapper, 0o755)
+    subprocess.run(["cc", "-O2", "-o", runner, os.path.join(ROOT, "scripts", "tia-runner.c")], check=True)
+    # No incremental caches: this is a second variant of every crate.
+    env = dict(os.environ, CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0",
+               RUSTC_WRAPPER=wrapper, CARGO_TARGET_DIR=args.target)
+    env.pop("TIDB_TEST_KERNEL", None)
+    base = ["--cargo-profile", "gate", "--workspace"]
+    listed = subprocess.run(["cargo", "nextest", "list", *base, "--list-type", "binaries-only", "--message-format", "json"],
+                            cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if listed.returncode:
+        sys.exit(f"tia record: the instrumented build failed\n{listed.stderr[-4000:]}")
+    binaries = {b["binary-id"]: b["binary-path"] for b in json.loads(listed.stdout)["rust-binaries"].values()}
+    print(f"tia record: {len(binaries)} binaries", flush=True)
 
-    def intern(span):
-        if span not in index:
-            index[span] = len(spans_list)
-            spans_list.append(span)
-        return index[span]
+    env["TIA_OUT"] = scratch
+    env["CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER"] = runner
+    env.setdefault("GOMAXPROCS", "8")
+    for kernel in ("classic", "nextgen"):
+        run_env = dict(env, TIDB_TEST_KERNEL="nextgen") if kernel == "nextgen" else env
+        only = ["-E", " | ".join(f"package({p})" for p in NEXTGEN)] if kernel == "nextgen" else []
+        done = subprocess.run(["cargo", "nextest", "run", *base, *only, f"-j{args.jobs}", "--no-fail-fast"],
+                              cwd=ROOT, env=run_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+        print(f"tia record: {kernel}: " + "; ".join(l.strip() for l in done.stderr.splitlines() if "Summary" in l), flush=True)
 
-    def save():
-        tia["spans"] = spans_list
-        tia["binaries"] = sorted(done)
-        tmp = args.map + ".tmp"
-        json.dump(tia, open(tmp, "w"))
-        os.replace(tmp, args.map)
+    executed, tests = {}, []
+    for path in glob.glob(os.path.join(scratch, "*.hits")):
+        with open(path, "rb") as f:
+            while line := f.readline():
+                kernel, binary, test, count = line.decode().rstrip("\n").split("\t")
+                hashes = array.array("Q")
+                if int(count) > 0:
+                    hashes.frombytes(f.read(8 * int(count)))
+                    executed[(kernel, binary, test)] = hashes
+                # A test whose profile was lost is left out: it always runs.
+    shutil.rmtree(scratch, ignore_errors=True)
+    tests = sorted(executed)
+    print(f"tia record: {len(tests)} tests with a profile", flush=True)
 
-    for batch in batches:
-        binaries = [b for b in build(batch) if b[0] not in done or args.packages]
-        if not binaries:
-            continue
-        with tempfile.TemporaryDirectory(prefix="tia-") as scratch, \
-                concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as tests_pool, \
-                concurrent.futures.ThreadPoolExecutor(max_workers=4) as export_pool:
-            pending = {}
-            for binary_id, executable, cwd in binaries:
-                names = list_tests(executable, cwd)
-                futures = [(n, tests_pool.submit(executed_functions, executable, n, cwd, scratch)) for n in names]
-                if binary_id == "tidb-server":
-                    # The corpus replay's topics, each as the gate runs it.
-                    futures += [(REPLAY + t, tests_pool.submit(topic_functions, executable, t, cwd, scratch))
-                                for t in enrolled_topics()]
-                pending[binary_id] = (executable, futures)
+    spans, of_function = {}, collections.defaultdict(set)
+    with concurrent.futures.ProcessPoolExecutor(10) as pool:
+        for _, found in pool.map(function_spans, binaries, binaries.values(), [scratch] * len(binaries)):
+            for name, path, lo, hi in found:
+                of_function[name].add(spans.setdefault((path, lo, hi), len(spans)))
+    print(f"tia record: {len(spans)} functions", flush=True)
 
-            def finish(binary_id, executable, futures):
-                per_test, keep = {}, None
-                for name, future in futures:
-                    funcs, sparse = future.result() if not name.startswith(REPLAY) else (future.result(), None)
-                    per_test[name] = funcs
-                    if sparse:
-                        if keep is None:
-                            keep = sparse
-                        else:
-                            os.remove(sparse)
-                spans = function_spans(executable, keep, scratch) if keep else {}
-                if keep:
-                    os.remove(keep)
-                return binary_id, per_test, spans
-
-            exports = [export_pool.submit(finish, b, e, f) for b, (e, f) in pending.items()]
-            for future in concurrent.futures.as_completed(exports):
-                binary_id, per_test, spans = future.result()
-                for name, funcs in per_test.items():
-                    ids = {intern(tuple(span)) for func in funcs for span in spans.get(func, ())}
-                    key = name if name.startswith(REPLAY) else f"{binary_id} {name}"
-                    tia["tests"][key] = sorted(ids)
-                done.add(binary_id)
-                print(f"tia record: {binary_id}: {len(per_test)} tests", flush=True)
-        # This batch's instrumented test executables are no other build's.
-        for _, executable, _ in binaries:
-            if os.path.exists(executable):
-                os.remove(executable)
-        save()
-    save()
-    print(f"tia record: {len(tia['tests'])} tests, {len(spans_list)} function spans -> {args.map} @ {tia['commit'][:12]}")
+    ran = [bytearray((len(tests) + 7) // 8) for _ in spans]
+    for i, test in enumerate(tests):
+        byte, bit = i >> 3, 1 << (i & 7)
+        for name in executed[test]:
+            for span in of_function.get(name, ()):
+                ran[span][byte] |= bit
+    fresh = args.map + ".new"
+    if os.path.exists(fresh):
+        os.remove(fresh)
+    db = sqlite3.connect(fresh)
+    db.executescript("create table meta(commit_id text); create table test(id integer primary key, kernel text, binary text, name text);"
+                     "create table span(path text, lo int, hi int, tests blob); create index of_path on span(path);")
+    db.execute("insert into meta values (?)", (head,))
+    db.executemany("insert into test values (?,?,?,?)", [(i, *t) for i, t in enumerate(tests)])
+    db.executemany("insert into span values (?,?,?,?)",
+                   ((p, lo, hi, zlib.compress(bytes(ran[i]), 1)) for (p, lo, hi), i in spans.items()))
+    db.commit()
+    db.close()
+    os.replace(fresh, args.map)
+    print(f"tia record: {args.map} @ {head[:12]}, {os.path.getsize(args.map) >> 20} MB")
 
 
 # --- select ---------------------------------------------------------------
 
-
-def crate_of(path):
-    parts = path.split("/")
-    if parts[0] in ("crates", "third_party", "difftests") and len(parts) > 1:
-        return parts[1]
-    return None
-
-
-def test_only_scope(path):
-    """For a file only tests compile, the tests it can affect, as
-    ("lib", crate, module prefix) for an in-crate test module,
-    ("file", crate, stem) for an integration test file, or ("tests", crate)
-    for a shared integration-test helper; None for any other file.
-
-    A change there reaches no other crate, so it never falls back to the
-    crate's dependents."""
-    parts = path.split("/")
-    if len(parts) < 4 or parts[0] not in ("crates", "third_party", "difftests"):
-        return None
-    crate, rest = parts[1], parts[2:]
-    if rest[0] == "tests":
-        if len(rest) == 2:
-            return ("file", crate, rest[1][:-3])
-        return ("tests", crate)
-    if rest[0] != "src":
-        return None
-    mods = rest[1:]
-    mods[-1] = mods[-1][:-3]
-    if mods[-1] == "mod":
-        mods.pop()
-    if not mods or mods == ["lib"]:
-        return None
-    if not any(m == "tests" or m.startswith("tests_") or m.endswith("_tests") for m in mods):
-        return None
-    return ("lib", crate, "::".join(mods))
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
+ITEM = re.compile(r"^(\s*)(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|async\s+|const\s+(?=fn|unsafe|extern)|unsafe\s+|extern\s+\"[^\"]*\"\s+)*"
+                  r"(fn|struct|enum|trait|type|const|static|union|macro_rules!|mod)\s+(?:mut\s+)?(\w+)")
+IMPL = re.compile(r"^(\s*)(?:unsafe\s+)?impl\b(.*)")
+SILENT = re.compile(r"^\s*(//.*)?$")
+# Names too common to follow; the type they belong to is followed instead.
+COMMON = 400
 
 
-def hunk_lines(diff, side):
-    """Lines a `git diff -U0` touches on `side` ("old" or "new"); a pure
-    insertion or deletion touches the lines around it."""
-    lines = set()
-    for m in re.finditer(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", diff, re.M):
-        start, count = (m.group(1), m.group(2)) if side == "old" else (m.group(3), m.group(4))
-        start, count = int(start), int(count if count is not None else 1)
-        if count == 0:
-            lines.update((start, start + 1))
-        else:
-            lines.update(range(start, start + count))
-    return lines
+class Selection:
+    def __init__(self, path):
+        self.db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        self.commit, = self.db.execute("select commit_id from meta").fetchone()
+        self.tests = [t for _, *t in self.db.execute("select * from test order by id")]
+        self.hit = 0
+        self.everything = None
+        self.crates, self.why = set(), []
+        self.spans, self.text, self.seen = {}, {}, set()
 
+    def spans_of(self, path):
+        if path not in self.spans:
+            self.spans[path] = self.db.execute("select lo, hi, tests from span where path = ?", (path,)).fetchall()
+        return self.spans[path]
 
-def changed_map_lines(map_commit, base, path):
-    """The lines of `path` changed since `base` (the last verified commit),
-    numbered as at the map's commit; None where a changed line has no
-    counterpart there (code written after the map was recorded)."""
-    since = base or map_commit
-    lines = hunk_lines(git("diff", "-U0", since, "--", path), "old")
-    if since == map_commit:
-        return lines
-    # Carry `since`'s line numbers back to the map commit's.
-    hunks = []
-    for m in re.finditer(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", git("diff", "-U0", map_commit, since, "--", path), re.M):
-        old, old_n = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
-        new, new_n = int(m.group(3)), int(m.group(4) if m.group(4) is not None else 1)
-        hunks.append((old, old_n, new, new_n))
-    mapped = set()
-    for line in lines:
-        delta = 0
-        for old, old_n, new, new_n in hunks:
-            if new_n and new <= line < new + new_n:
-                return None
-            if (new_n and new + new_n <= line) or (not new_n and new < line):
-                delta += old_n - new_n
-        mapped.add(line + delta)
-    return mapped
+    def hit_line(self, path, line):
+        """The tests of the functions around a line of the map's commit."""
+        found = False
+        for lo, hi, tests in self.spans_of(path):
+            if lo <= line <= hi:
+                found = True
+                self.hit |= int.from_bytes(zlib.decompress(tests), "little")
+        return found
+
+    def lines(self, commit, path):
+        """The file's lines at a commit; at the work tree when it is None."""
+        if (commit, path) not in self.text:
+            if commit is None:
+                full = os.path.join(ROOT, path)
+                text = open(full, errors="replace").read() if os.path.exists(full) else ""
+            else:
+                text = git("show", f"{commit}:./{path}", ok=(0, 128))
+            self.text[(commit, path)] = text.splitlines()
+        return self.text[(commit, path)]
+
+    @staticmethod
+    def item_at(lines, index):
+        """(kind, name, implementing type) of the item holding a line."""
+        while index < len(lines) and re.match(r"^\s*(#\[|//|$|\)\]|\)\])", lines[index]):
+            index += 1  # an attribute belongs to the item below it
+        if index >= len(lines):
+            return None
+        indent = len(lines[index]) - len(lines[index].lstrip())
+        item, first = None, True
+        for i in range(index, -1, -1):
+            line = lines[i]
+            if not line.strip():
+                continue
+            here = len(line) - len(line.lstrip())
+            if not first and here >= indent:
+                continue
+            m = ITEM.match(line)
+            if m and item is None:
+                item, indent, first = (m[2], m[3]), here, False
+                if here == 0:
+                    break
+                continue
+            m = IMPL.match(line)
+            if m:
+                head = m[2].split(" where ")[0].split("{")[0]
+                head = head.split(" for ")[-1] if " for " in head else re.sub(r"^\s*<.*?>\s+", " ", head)
+                owner = re.findall(r"\b([A-Z]\w*)\b", head)
+                return (item or ("impl", owner[0] if owner else ""), owner[0] if owner else None)
+            if here < indent:
+                indent = here
+            first = False
+            if here == 0 and item:
+                break
+        return (item, None) if item else None
+
+    def follow(self, name, only=None):
+        """Affects the functions mentioning a name, and the items that do."""
+        work = [(name, only)]
+        while work and self.everything is None:
+            name, only = work.pop()
+            if not name or (name, only) in self.seen:
+                continue
+            self.seen.add((name, only))
+            where = [only] if only else [p.rstrip("/") for p in SOURCES]
+            found = git("grep", "-n", "-w", "-F", "-e", name, self.commit, "--", *where, ok=(0, 1))
+            mentions = []
+            for line in found.splitlines():
+                _, path, number, text = line.split(":", 3)
+                if path.endswith(".rs") and not SILENT.match(text) and not text.lstrip().startswith("use "):
+                    mentions.append((path, int(number), text))
+            for path, number, text in mentions:
+                if self.hit_line(path, number):
+                    continue
+                lines = self.lines(self.commit, path)
+                m = IMPL.match(text)
+                if m:  # every function of the type's implementations
+                    end = next((i for i in range(number, len(lines)) if lines[i].startswith(m[1] + "}")), number)
+                    for lo, hi, tests in self.spans_of(path):
+                        if number <= lo and hi <= end + 1:
+                            self.hit |= int.from_bytes(zlib.decompress(tests), "little")
+                    continue
+                item = self.item_at(lines, number - 1)
+                if item and item[0][0] not in ("mod", "impl", "fn"):
+                    work.append((item[0][1], None))
+            self.why.append(f"{name}: {len(mentions)} mentions")
+
+    def item(self, path, lines, index):
+        """Follows the item that holds a changed line outside any function."""
+        text = lines[index]
+        if re.match(r"\s*(pub(\([^)]*\))?\s+)?use\b", text) or re.match(r"^\s+[\w:{}, *]+[,}];?$", text) and self.in_use(lines, index):
+            for name in re.findall(r"\w+", text):
+                if name not in ("use", "pub", "crate", "self", "super", "as", "std", "core", "alloc"):
+                    self.follow(name, path)
+            return
+        item = self.item_at(lines, index)
+        if item is None:
+            self.follow_file(path)
+            return
+        (kind, name), owner = item
+        if kind == "mod":
+            return  # the new module's own lines say what changed
+        if kind == "fn" and self.is_test(lines, index):
+            return  # a new test is unknown to the map and runs
+        if kind == "fn" and self.count(name) > COMMON:
+            name = owner or name
+        self.follow(name)
+
+    @staticmethod
+    def in_use(lines, index):
+        for i in range(index, max(-1, index - 60), -1):
+            if re.match(r"\s*(pub(\([^)]*\))?\s+)?use\b", lines[i]):
+                return True
+            if lines[i].rstrip().endswith(";") and i != index:
+                return False
+        return False
+
+    @staticmethod
+    def is_test(lines, index):
+        return any("#[test]" in line for line in lines[max(0, index - 6):index + 1])
+
+    def count(self, name):
+        found = git("grep", "-c", "-w", "-F", "-e", name, self.commit, "--", "crates", ok=(0, 1))
+        return sum(int(line.rsplit(":", 1)[1]) for line in found.splitlines())
+
+    def follow_file(self, path):
+        for _, _, tests in self.spans_of(path):
+            self.hit |= int.from_bytes(zlib.decompress(tests), "little")
+
+    def back(self, base, path):
+        """Carries a line of `base` to the map's commit."""
+        hunks = [] if base == self.commit else [
+            (int(a), int(b or 1), int(c), int(d or 1)) for a, b, c, d in HUNK.findall(git("diff", "-U0", self.commit, base, "--", path))]
+
+        def carry(line):
+            delta = 0
+            for old, old_n, new, new_n in hunks:
+                if new_n and new <= line < new + new_n:
+                    return [*range(old, old + old_n)] or [old, old + 1]
+                if line >= new + new_n:
+                    delta += old_n - new_n
+            return [line + delta]
+        return carry
+
+    def change(self, base, path):
+        name = os.path.basename(path)
+        if name in ("Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml") or path.startswith(".cargo/"):
+            self.everything = path
+            return
+        if not path.startswith(SOURCES):
+            return
+        if not path.endswith(".rs"):
+            if not path.endswith(".md"):
+                self.crates.add(path.split("/")[1])
+            return
+        old, new = self.lines(base, path), self.lines(None, path)
+        carry = self.back(base, path)
+        for a, b, c, d in HUNK.findall(git("diff", "-U0", base, "--", path)):
+            a, b, c, d = int(a), int(b or 1), int(c), int(d or 1)
+            removed, added = range(a, a + b), range(c, c + d)
+            if all(SILENT.match(old[i - 1]) for i in removed) and all(SILENT.match(new[i - 1]) for i in added):
+                continue
+            # A pure insertion belongs to the function open around it.
+            for line in removed if b else (a, a + 1):
+                if b and SILENT.match(old[line - 1]):
+                    continue
+                covered = [self.hit_line(path, at) for at in carry(line)] if line else [False]
+                if b and not any(covered):
+                    self.item(path, old, line - 1)
+                elif not b and not all(covered):
+                    break
+            else:
+                if not b:
+                    continue
+            if d and (not b or not self.inside(path, carry(a))):
+                for line in added:
+                    if not SILENT.match(new[line - 1]):
+                        self.item(path, new, line - 1)
+
+    def inside(self, path, lines):
+        return any(lo <= line <= hi for lo, hi, _ in self.spans_of(path) for line in lines)
+
+    def selected(self):
+        """The affected tests, or None for every one."""
+        if self.everything:
+            return None
+        chosen = {tuple(t) for i, t in enumerate(self.tests) if self.hit >> i & 1}
+        return chosen | {tuple(t) for t in self.tests if t[1].split("::")[0] in self.crates}
 
 
 def select(args):
-    """Prints {"filter": nextest filterset or "all"/"none", "fallback_crates":
-    [...]}. A changed line inside a recorded function selects the tests that
-    executed it; any other change (a type, a const, a signature, a macro, a
-    manifest, a fixture, a new or deleted file) falls back to the crate: the
-    caller runs every test of the crates that link it."""
-    def answer(filter_, crates=(), note="", replay="all", packages=None):
-        out = {"filter": filter_, "fallback_crates": sorted(crates), "replay": replay}
-        if args.packages_only:
-            out = {"packages": "all" if packages is None else sorted(packages),
-                   "fallback_crates": sorted(crates), "replay": replay}
-        print(json.dumps(out))
-        if note:
-            sys.stderr.write(note + "\n")
-
-    if not os.path.exists(args.map):
-        return answer("all", note="tia select: no map")
-    tia = json.load(open(args.map))
-    spans = [tuple(span) for span in tia["spans"]]
-    by_file = {}
-    for i, (path, lo, hi) in enumerate(spans):
-        by_file.setdefault(path, []).append((lo, hi, i))
-    try:
-        # What changed since the last verified commit; the map's own commit
-        # only renumbers lines (changed_map_lines).
-        changed = set(git("diff", "--name-only", args.base or tia["commit"], "--", ".").splitlines())
-    except subprocess.CalledProcessError:
-        return answer("all", note="tia select: map commit unknown")
-    changed = [p[len("rust/"):] if p.startswith("rust/") else p for p in changed]
-    hit, crates, scopes = set(), set(), set()
+    """(tests the map knows, affected tests or None for all, notes)"""
+    s = Selection(args.map)
+    changed = git("diff", "--name-only", "--relative", args.base, "--", ".").splitlines()
+    changed += git("ls-files", "-o", "--exclude-standard", "--", ".").splitlines()
     for path in changed:
-        crate = crate_of(path)
-        if crate is None:
-            # Docs, scripts and the test runner's scheduling (priorities,
-            # timeouts) change no test's outcome; a full gate every tenth
-            # run still covers them.
-            if path.startswith(("docs/", "scripts/")) or path.endswith(".md") or path == ".config/nextest.toml":
-                continue
-            return answer("all", note=f"tia select: {path} is outside the crates")
-        scope = test_only_scope(path) if path.endswith(".rs") else None
-        # Where a change cannot be pinned to recorded functions: a test-only
-        # file's tests, else the crate and its dependents.
-        unpinned = (lambda: scopes.add(scope)) if scope else (lambda: crates.add(crate))
-        if not path.endswith(".rs") or path not in by_file or not os.path.exists(os.path.join(ROOT, path)):
-            unpinned()
-            continue
-        lines = changed_map_lines(tia["commit"], args.base, path)
-        if lines is None:
-            unpinned()
-            continue
-        for line in lines:
-            inside = [i for lo, hi, i in by_file[path] if lo <= line <= hi]
-            if inside:
-                hit.update(inside)
-            else:
-                unpinned()
-                break
-    def replay_topics():
-        # Replay topics: the ones that ran a changed function, and every
-        # topic when any change falls back to a crate (the replay drives
-        # them all).
-        if crates:
-            return "all"
-        recorded = {key[len(REPLAY):]: ids for key, ids in tia["tests"].items() if key.startswith(REPLAY)}
-        if not recorded:
-            return "all"
-        topics = [t for t, ids in recorded.items() if hit.intersection(ids)]
-        return topics if topics else "none"
-
-    if args.packages_only:
-        # The packages whose test binaries hold the selected tests, before
-        # any test binary is built: recorded tests that ran a changed
-        # function, plus the crates of test-only files and of fallbacks (the
-        # caller adds the fallbacks' dependents).
-        packages = {key.split(" ")[0].split("::")[0] for key, ids in tia["tests"].items()
-                    if not key.startswith(REPLAY) and hit.intersection(ids)}
-        packages |= {scope[1] for scope in scopes}
-        return answer("", crates, replay=replay_topics(), packages=packages,
-                      note=f"tia select: {len(hit)} changed functions in {len(packages)} packages; "
-                           f"{len(crates)} crates fall back since {tia['commit'][:12]}")
-    listing = json.load(open(args.list))
-    selected = {}
-    total = 0
-    def in_scope(binary_id, suite, name):
-        package = suite.get("package-name") or binary_id.split("::")[0]
-        for scope in scopes:
-            if scope[1] != package and scope[1] != package.replace("_", "-"):
-                continue
-            kind = suite.get("kind")
-            if scope[0] == "lib" and kind == "lib" and name.startswith(scope[2] + "::"):
-                return True
-            if scope[0] == "tests" and kind == "test":
-                return True
-            if scope[0] == "file" and kind == "test" and (
-                binary_id == f"{package}::{scope[2]}" or name.startswith(scope[2] + "::")
-            ):
-                return True
-        return False
-
-    for binary_id, suite in listing["rust-suites"].items():
-        for name in suite["testcases"]:
-            total += 1
-            if scopes and in_scope(binary_id, suite, name):
-                selected.setdefault(binary_id, []).append(name)
-                continue
-            ids = tia["tests"].get(f"{binary_id} {name}")
-            if ids is None or hit.intersection(ids):
-                selected.setdefault(binary_id, []).append(name)
-    terms = []
-    for binary_id, names in sorted(selected.items()):
-        # Most of a binary selected: run it whole (a shorter filterset).
-        if 2 * len(names) > len(listing["rust-suites"][binary_id]["testcases"]):
-            terms.append(f"binary_id({binary_id})")
-        else:
-            terms.append(f"(binary_id({binary_id}) & ({' | '.join(f'test(={n})' for n in sorted(names))}))")
-    count = sum(len(v) for v in selected.values())
-    filter_ = " | ".join(terms) if terms else "none"
-    if len(filter_) > 500_000:  # beyond a comfortable argument length
-        filter_ = "all"
-    # Replay topics: the ones that ran a changed function, and every topic
-    # when any change falls back to a crate (the replay drives them all).
-    replay = "all"
-    if not crates:
-        recorded = {key[len(REPLAY):]: ids for key, ids in tia["tests"].items() if key.startswith(REPLAY)}
-        if recorded:
-            topics = [t for t, ids in recorded.items() if hit.intersection(ids)]
-            replay = topics if topics else "none"
-    answer(filter_, crates, replay=replay, note=
-           f"tia select: {count} of {total} tests by {len(hit)} changed functions; "
-           f"{len(crates)} crates fall back; replay {replay if isinstance(replay, str) else len(replay)} "
-           f"since {tia['commit'][:12]}")
+        s.change(args.base, path)
+        if s.everything:
+            break
+    chosen = s.selected()
+    notes = [f"map @ {s.commit[:12]}, {len(changed)} files changed since {args.base[:12]}"]
+    notes += [f"everything: {s.everything}"] if s.everything else s.why
+    return {tuple(t) for t in s.tests}, chosen, notes
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
     rec = sub.add_parser("record")
-    rec.add_argument("-p", dest="packages", action="append", default=[])
     rec.add_argument("--map", default=DEFAULT_MAP)
-    rec.add_argument("--jobs", type=int, default=12)
+    rec.add_argument("--target", default=os.path.join(STATE, "target"))
+    rec.add_argument("--jobs", type=int, default=20)
     sel = sub.add_parser("select")
-    sel.add_argument("--list", help="nextest list JSON (required unless --packages-only)")
+    sel.add_argument("--base", required=True, help="the commit whose tests are known to pass")
     sel.add_argument("--map", default=DEFAULT_MAP)
-    sel.add_argument("--base", help="the commit the change is verified against (the gate's merge base)")
-    sel.add_argument("--packages-only", action="store_true",
-                     help="print the packages whose tests are selected, from the map alone (no --list)")
+    sel.add_argument("-v", action="store_true", help="list the tests")
     args = parser.parse_args()
-    {"record": record, "select": select}[args.cmd](args)
+    if args.cmd == "record":
+        return record(args)
+    known, chosen, notes = select(args)
+    print("\n".join(notes))
+    print(f"{len(known) if chosen is None else len(chosen)} of {len(known)} tests")
+    for test in sorted(chosen or ()) if args.v else ():
+        print(" ".join(test))
 
 
 if __name__ == "__main__":
