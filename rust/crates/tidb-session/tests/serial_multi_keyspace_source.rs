@@ -2710,3 +2710,38 @@ fn the_statistics_cache_quota_holds_for_every_keyspace() {
     }
     session.run("set global tidb_stats_cache_mem_quota = default").unwrap();
 }
+
+/// CREATE TABLEs that wait together become one job by the
+/// `tidb_enable_fast_create_table` of their own keyspace.
+#[test]
+fn each_keyspace_has_its_own_fast_create_table() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
+    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
+    let open = |keyspace| tidb_session::domain::mock_store::MockTenant::open(keyspace, &system, None).unwrap();
+    for (keyspace, setting) in [("ks_a", "off"), ("ks_b", "on")] {
+        let store = open(keyspace);
+        let mut session = store.new_session().unwrap();
+        session.run(&format!("set global tidb_enable_fast_create_table = {setting}")).unwrap();
+        let both_wait = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", |ch| {
+            let ch = ch.downcast_mut::<tidb_ddl::LimitJobCh>().expect("the submit channel");
+            eventually("the second job never queued", || ch.len() == 1);
+        });
+        std::thread::scope(|scope| {
+            for table in ["t1", "t2"] {
+                let mut session = store.new_session().unwrap();
+                scope.spawn(move || {
+                    session.run(&format!("create table test.{table} (a int)")).unwrap();
+                });
+            }
+        });
+        drop(both_wait);
+        let merged = row_text(session.run(
+            "select count(*) from information_schema.ddl_jobs where job_type = 'create tables' and table_name like '%t1%'",
+        ));
+        assert_eq!(merged, [[if setting == "on" { "1" } else { "0" }]], "{keyspace}");
+    }
+}

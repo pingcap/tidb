@@ -247,7 +247,9 @@ fn add_batch_ddl_jobs<S: StoreClient>(
         return;
     }
     let start = std::time::Instant::now();
-    let fast_create = tidb_vardef::ENABLE_FAST_CREATE_TABLE.load(std::sync::atomic::Ordering::SeqCst);
+    // Each keyspace has its own value.
+    let vardef = sess_pool.vardef().unwrap_or_else(tidb_vardef::snapshot::process);
+    let fast_create = vardef.enable_fast_create_table().load(std::sync::atomic::Ordering::SeqCst);
     if !recalc_job_ws.is_empty() {
         // Go `SubmitBatch` admits every job the submitter writes. Rust's DDL
         // builders admit theirs before delivering them; the recalculator's
