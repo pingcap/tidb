@@ -53,6 +53,7 @@ pub fn realtikv_test_stack(
     let global_vars = tidb_domain::global_sysvars::GlobalSysvars::before_domain();
     crate::set_global_vars::set_global_vars(config, &global_vars);
     let (mut stack, authority) = cluster_session_stack(config, global_vars, spill_storage, None)?;
+    install_import_node(&stack, &authority, config);
     install_brie_node(&stack, &authority);
     let dist_task_loop = stack
         .factory
@@ -60,6 +61,25 @@ pub fn realtikv_test_stack(
         .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
     stack.workers.insert(0, Box::new(dist_task_loop));
     Ok((stack, authority))
+}
+
+/// Go `importinto`'s `init` registers the IMPORT INTO task type; its tasks
+/// import into this node's TiKV store.
+fn install_import_node(
+    stack: &ClusterStack,
+    authority: &tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority,
+    config: &NodeConfig,
+) {
+    tidb_dxf_importinto::register();
+    // Go `executor.RunImportQuery`, which the query step's workers call.
+    tidb_session::import_query::register_import_query_runner();
+    // Go `handle.GetCloudStorageURI` reads the cluster ID from the store.
+    tidb_dxf_handle::set_cluster_id(authority.tikv_store().cluster_id());
+    tidb_dxf_importinto::set_import_store(Some(Arc::new(crate::import_store::TikvImportStore::new(
+        authority.transaction_opener(),
+        Arc::clone(&stack.factory),
+        Arc::new(config.clone()),
+    ))));
 }
 
 /// Go `tidbGlue`: a BRIE statement's tasks back up and restore this node's
@@ -142,18 +162,7 @@ pub(crate) fn run_cluster_session_node_with_spill(
         )))
     })?;
     stack.workers.insert(1, Box::new(gc_worker));
-    // Go `importinto`'s `init` registers the IMPORT INTO task type; its
-    // tasks import into this node's TiKV store.
-    tidb_dxf_importinto::register();
-    // Go `executor.RunImportQuery`, which the query step's workers call.
-    tidb_session::import_query::register_import_query_runner();
-    // Go `handle.GetCloudStorageURI` reads the cluster ID from the store.
-    tidb_dxf_handle::set_cluster_id(authority.tikv_store().cluster_id());
-    tidb_dxf_importinto::set_import_store(Some(Arc::new(crate::import_store::TikvImportStore::new(
-        authority.transaction_opener(),
-        Arc::clone(&stack.factory),
-        Arc::new(config.clone()),
-    ))));
+    install_import_node(&stack, &authority, &config);
     install_brie_node(&stack, &authority);
     // Go `main`: `if deploymode.IsStarter() { externalWorkloadManager :=
     // initExternalWorkloadManager(ctx, storage); defer close... }`.

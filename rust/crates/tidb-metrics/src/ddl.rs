@@ -25,7 +25,7 @@
 
 use prometheus::{CounterVec, GaugeVec, HistogramOpts, HistogramVec, Opts};
 use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 /// Go `SyncerInit`.
 pub const SYNCER_INIT: &str = "init";
@@ -250,6 +250,45 @@ pub fn ddl_has_backfill_metrics() -> bool {
 /// Go `GetBackfillLabelsForTest`.
 pub fn get_backfill_labels_for_test(table_id: i64) -> HashSet<String> {
     backfill_metrics_registry().get(&table_id).cloned().unwrap_or_default()
+}
+
+type RegisteredJobMetrics = HashMap<i64, Arc<tidb_lightning_metric::Common>>;
+
+/// Go `registeredJobMetrics`: the ingest metrics of each running job.
+fn registered_job_metrics() -> MutexGuard<'static, RegisteredJobMetrics> {
+    static REGISTRY: LazyLock<Mutex<RegisteredJobMetrics>> = LazyLock::new(Mutex::default);
+    REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Go `RegisterLightningCommonMetricsForDDL`: the job's metrics, registered
+/// once.
+#[must_use]
+pub fn register_lightning_common_metrics_for_ddl(job_id: i64) -> Arc<tidb_lightning_metric::Common> {
+    let mut registered = registered_job_metrics();
+    let metrics = registered.entry(job_id).or_insert_with(|| {
+        let metrics = tidb_lightning_metric::Common::new(
+            tidb_promutil::new_default_factory().as_ref(),
+            "tidb",
+            "ddl",
+            HashMap::from([("job_id".to_owned(), job_id.to_string())]),
+        );
+        metrics.register_to(prometheus::default_registry());
+        Arc::new(metrics)
+    });
+    Arc::clone(metrics)
+}
+
+/// Go `UnregisterLightningCommonMetricsForDDL`.
+pub fn unregister_lightning_common_metrics_for_ddl(job_id: i64, metrics: &tidb_lightning_metric::Common) {
+    let mut registered = registered_job_metrics();
+    metrics.unregister_from(prometheus::default_registry());
+    registered.remove(&job_id);
+}
+
+/// Go `GetRegisteredJob`, which tests use.
+#[must_use]
+pub fn get_registered_job() -> RegisteredJobMetrics {
+    registered_job_metrics().clone()
 }
 
 /// The (fq name, help, kind) of every histogram family in this module,

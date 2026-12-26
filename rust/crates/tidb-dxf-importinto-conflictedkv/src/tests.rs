@@ -229,7 +229,7 @@ fn row_key(table_id: i64, h: i64) -> Vec<u8> {
 }
 
 fn new_set(size: &Arc<AtomicI64>, limit: i64) -> BoundedKeySet {
-    BoundedKeySet::new(Arc::clone(size), limit)
+    BoundedKeySet::new(tidb_logutil::bg_logger(), Arc::clone(size), limit)
 }
 
 /// Go `TestKeyFilter`.
@@ -489,7 +489,7 @@ fn deleter() {
         let old = BUFFERED_KEY_COUNT_LIMIT.swap(2, Ordering::SeqCst);
         let traffic = Arc::new(Traffic::default());
         let storage: Arc<dyn Storage> = Arc::new(store.clone());
-        let deleter = Deleter::new(tbl.clone(), storage, &[], kv_group, encoder(&meta, &tbl), None, Some(traffic.clone()));
+        let deleter = Deleter::new(tbl.clone(), tidb_logutil::bg_logger(), storage, &[], kv_group, encoder(&meta, &tbl), None, Some(traffic.clone()));
         deleter.run(&Context::background(), &receiver(conflicted_kvs)).unwrap();
         BUFFERED_KEY_COUNT_LIMIT.store(old, Ordering::SeqCst);
         assert_eq!(*store.0.data.lock().unwrap(), kept, "{kv_group}");
@@ -541,6 +541,7 @@ fn collector_records_rows() {
     let storage: Arc<dyn Storage> = Arc::new(SharedStore(Arc::default()));
     let mut c = Collector::new(
         tbl.clone(),
+        tidb_logutil::bg_logger(),
         obj,
         &storage,
         &[],

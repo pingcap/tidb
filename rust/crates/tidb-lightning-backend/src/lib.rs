@@ -9,7 +9,9 @@ use tidb_jemalloc as _;
 use std::time::Duration;
 
 use tidb_gocontext::Context;
+use tidb_lightning_log::Logger;
 use tidb_lightning_verification::KvPair;
+use tidb_log::{Field, Level, Value};
 use uuid::Uuid;
 
 /// Go `importMaxRetryTimes`.
@@ -100,49 +102,6 @@ pub struct LocalEngineConfig {
     pub block_size: usize,
 }
 
-/// Go `ExternalEngineConfig`: a global-sort engine over sorted files in
-/// external storage.
-#[derive(Clone)]
-pub struct ExternalEngineConfig {
-    /// Go `StorageURI`'s opened storage.
-    pub ext_store: std::sync::Arc<dyn tidb_objstore::storeapi::Storage>,
-    /// Go `DataFiles`.
-    pub data_files: Vec<String>,
-    /// Go `StatFiles`.
-    pub stat_files: Vec<String>,
-    /// Go `StartKey`.
-    pub start_key: Vec<u8>,
-    /// Go `EndKey`.
-    pub end_key: Vec<u8>,
-    /// Go `JobKeys`.
-    pub job_keys: Vec<Vec<u8>>,
-    /// Go `SplitKeys`.
-    pub split_keys: Vec<Vec<u8>>,
-    /// Go `TotalFileSize`: can be an estimated value.
-    pub total_file_size: i64,
-    /// Go `TotalKVCount`: can be an estimated value.
-    pub total_kv_count: i64,
-    /// Go `CheckHotspot`.
-    pub check_hotspot: bool,
-    /// Go `MemCapacity`: the memory capacity for the whole subtask.
-    pub mem_capacity: i64,
-    /// Go `OnDup`: the action when a duplicate key is found during global
-    /// sort.
-    pub on_dup: tidb_ingestor_engineapi::OnDuplicateKey,
-    /// Go `FilePrefix`: the prefix of files recording conflicted KVs.
-    pub file_prefix: String,
-}
-
-impl std::fmt::Debug for ExternalEngineConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExternalEngineConfig")
-            .field("data_files", &self.data_files.len())
-            .field("stat_files", &self.stat_files.len())
-            .field("file_prefix", &self.file_prefix)
-            .finish_non_exhaustive()
-    }
-}
-
 /// Go `EngineConfig`.
 #[derive(Clone, Debug, Default)]
 pub struct EngineConfig {
@@ -150,8 +109,6 @@ pub struct EngineConfig {
     pub table_info: TableInfo,
     /// Go `Local`: local backend specified configuration
     pub local: LocalEngineConfig,
-    /// Go `External`: the engine is a global-sort engine.
-    pub external: Option<ExternalEngineConfig>,
     /// Go `KeepSortDir`: indicates whether to keep the temporary sort directory when opening the
     /// engine, instead of removing it.
     pub keep_sort_dir: bool,
@@ -242,8 +199,23 @@ pub struct EngineManager<'a> {
 #[derive(Clone)]
 struct EngineBase<'a> {
     backend: &'a dyn Backend,
+    logger: Logger,
     uuid: Uuid,
     id: i32,
+}
+
+/// Go `makeLogger` over `log.Wrap(logutil.Logger(ctx))`.
+fn make_logger(tag: &str, engine_uuid: Uuid) -> Logger {
+    tidb_lightning_log::wrap_logutil(tidb_logutil::bg_logger())
+        .with(&[Field::string("engineTag", tag), Field::string("engineUUID", &engine_uuid.to_string())])
+}
+
+/// Go `m.ImporterEngineCounter.WithLabelValues(state).Inc()` under Lightning's
+/// own metrics.
+fn count_engine(ctx: &Context, state: &str) {
+    if let Some(metrics) = tidb_lightning_metric::from_context(ctx) {
+        metrics.importer_engine_counter.with_label_values(&[state]).inc();
+    }
 }
 
 /// Go `OpenedEngine`.
@@ -267,10 +239,13 @@ impl<'a> EngineManager<'a> {
 
     /// Go `EngineManager.OpenEngine`.
     pub fn open_engine(&self, ctx: &Context, config: &EngineConfig, table_name: &str, engine_id: i32) -> Result<OpenedEngine<'a>> {
-        let (_, engine_uuid) = make_uuid(table_name, i64::from(engine_id));
+        let (tag, engine_uuid) = make_uuid(table_name, i64::from(engine_id));
+        let logger = make_logger(&tag, engine_uuid);
         self.backend.open_engine(ctx, config, engine_uuid)?;
+        count_engine(ctx, "open");
+        logger.info("open engine", &[]);
         Ok(OpenedEngine {
-            engine: EngineBase { backend: self.backend, uuid: engine_uuid, id: engine_id },
+            engine: EngineBase { backend: self.backend, logger, uuid: engine_uuid, id: engine_id },
             table_name: table_name.to_owned(),
             config: config.clone(),
         })
@@ -278,24 +253,43 @@ impl<'a> EngineManager<'a> {
 
     /// Go `UnsafeCloseEngine`.
     pub fn unsafe_close_engine(&self, ctx: &Context, cfg: &EngineConfig, table_name: &str, engine_id: i32) -> Result<ClosedEngine<'a>> {
-        let (_, engine_uuid) = make_uuid(table_name, i64::from(engine_id));
-        self.unsafe_close_engine_with_uuid(ctx, cfg, engine_uuid, engine_id)
+        let (tag, engine_uuid) = make_uuid(table_name, i64::from(engine_id));
+        self.unsafe_close_engine_with_uuid(ctx, cfg, &tag, engine_uuid, engine_id)
     }
 
     /// Go `UnsafeCloseEngineWithUUID`.
-    pub fn unsafe_close_engine_with_uuid(&self, ctx: &Context, cfg: &EngineConfig, engine_uuid: Uuid, id: i32) -> Result<ClosedEngine<'a>> {
-        self.backend.close_engine(ctx, cfg, engine_uuid)?;
-        Ok(ClosedEngine { engine: EngineBase { backend: self.backend, uuid: engine_uuid, id } })
+    pub fn unsafe_close_engine_with_uuid(
+        &self,
+        ctx: &Context,
+        cfg: &EngineConfig,
+        tag: &str,
+        engine_uuid: Uuid,
+        id: i32,
+    ) -> Result<ClosedEngine<'a>> {
+        EngineBase { backend: self.backend, logger: make_logger(tag, engine_uuid), uuid: engine_uuid, id }.unsafe_close(ctx, cfg)
     }
+}
+
+impl<'a> EngineBase<'a> {
+    /// Go `engine.unsafeClose`.
+    fn unsafe_close(&self, ctx: &Context, cfg: &EngineConfig) -> Result<ClosedEngine<'a>> {
+        let task = self.logger.begin(Level::Info, "engine close");
+        let result = self.backend.close_engine(ctx, cfg, self.uuid);
+        task.end(Level::Error, result.as_ref().err().map(as_std), &[]);
+        result.map(|()| ClosedEngine { engine: self.clone() })
+    }
+}
+
+fn as_std(error: &Error) -> &(dyn std::error::Error + 'static) {
+    error
 }
 
 impl<'a> OpenedEngine<'a> {
     /// Go `OpenedEngine.Close`.
-    pub fn close(self, ctx: &Context) -> Result<ClosedEngine<'a>> {
-        let config = self.config;
-        let engine = self.engine;
-        engine.backend.close_engine(ctx, &config, engine.uuid)?;
-        Ok(ClosedEngine { engine })
+    pub fn close(&self, ctx: &Context) -> Result<ClosedEngine<'a>> {
+        let closed = self.engine.unsafe_close(ctx, &self.config)?;
+        count_engine(ctx, "closed");
+        Ok(closed)
     }
 
     /// Go `OpenedEngine.Flush`.
@@ -327,16 +321,34 @@ impl<'a> OpenedEngine<'a> {
     }
 }
 
-impl ClosedEngine<'_> {
+impl<'a> ClosedEngine<'a> {
+    /// Go `NewClosedEngine`, whose logger names the engine by `tag`.
+    #[must_use]
+    pub fn new(backend: &'a dyn Backend, tag: &str, uuid: Uuid, id: i32) -> Self {
+        Self { engine: EngineBase { backend, logger: make_logger(tag, uuid), uuid, id } }
+    }
+
     /// Go `ClosedEngine.Import`: retries a retryable failure up to three
     /// times.
     pub fn import(&self, ctx: &Context, region_split_size: i64, region_split_keys: i64) -> Result<()> {
         let mut last = None;
-        for _ in 0..IMPORT_MAX_RETRY_TIMES {
+        for i in 0..IMPORT_MAX_RETRY_TIMES {
+            let task = self.engine.logger.with(&[Field::new("retryCnt", Value::I64(i as i64))]).begin(Level::Info, "import");
             match self.engine.backend.import_engine(ctx, self.engine.uuid, region_split_size, region_split_keys) {
-                Ok(()) => return Ok(()),
-                Err(e) if !e.retryable => return Err(e),
+                Ok(()) => {
+                    task.end(Level::Error, None, &[]);
+                    return Ok(());
+                }
+                Err(e) if !e.retryable => {
+                    let level = if tidb_lightning_common::errors::is_found_duplicate_keys(&e) { Level::Warn } else { Level::Error };
+                    task.end(level, Some(&e), &[]);
+                    return Err(e);
+                }
                 Err(e) => {
+                    task.warn(
+                        "import spuriously failed, going to retry again",
+                        tidb_lightning_log::short_error(Some(&e)).as_slice(),
+                    );
                     last = Some(e);
                     tidb_goruntime::proc::sleep(self.engine.backend.retry_import_delay());
                 }
@@ -355,7 +367,10 @@ impl ClosedEngine<'_> {
 
     /// Go `ClosedEngine.Cleanup`.
     pub fn cleanup(&self, ctx: &Context) -> Result<()> {
-        self.engine.backend.cleanup_engine(ctx, self.engine.uuid)
+        let task = self.engine.logger.begin(Level::Info, "cleanup");
+        let result = self.engine.backend.cleanup_engine(ctx, self.engine.uuid);
+        task.end(Level::Warn, result.as_ref().err().map(as_std), &[]);
+        result
     }
 
     /// Go `GetUUID`.

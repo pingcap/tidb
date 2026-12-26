@@ -25,6 +25,7 @@ import difflib
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
 import pymysql
@@ -90,6 +91,11 @@ def answers(port, statements, args):
 
 def normal(line, ids):
     line = line.replace(DATABASE, "test")
+    line = re.sub(r"\[conn=\d+\]", "[conn=N]", line)
+    line = re.sub(time.strftime("%Y-%m-%d") + r" \d\d:\d\d:\d\d(\.\d+)?", "NOW", line)
+    line = re.sub(r"replayer_[\w=-]+\.zip", "replayer_N.zip", line)
+    if "execution info" in line:  # a plan's columns are as wide as its times
+        line = re.sub(r" +", " ", line)
     if "loops:" in line:  # EXPLAIN ANALYZE
         line = re.sub(r"\b[\d.]+(?:ns|µs|ms|s)\b", "D", line)
     if ids:

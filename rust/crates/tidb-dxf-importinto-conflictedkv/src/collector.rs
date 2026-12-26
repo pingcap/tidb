@@ -12,7 +12,7 @@ use tidb_executor_importer::kv_encode::TableKVEncoder;
 use tidb_gocontext::Context;
 use tidb_lightning_backend_kv::Pairs;
 use tidb_lightning_verification::KvChecksum;
-use tidb_log::{Field, Value};
+use tidb_log::{Field, Logger, Value};
 use tidb_objstore::objectio::Writer;
 use tidb_objstore::storeapi::{Storage as ObjStore, WriterOption};
 use tidb_table::tables::TableCommon;
@@ -71,6 +71,7 @@ impl CollectResult {
 
 /// Go `Collector`'s `EncodedRowHandler` part.
 struct CollectSink {
+    logger: Logger,
     store: Arc<dyn ObjStore>,
     filename_prefix: String,
     result: CollectResult,
@@ -94,6 +95,7 @@ impl Collector {
     #[must_use]
     pub fn new(
         target_tbl: TableCommon,
+        logger: Logger,
         obj_store: Arc<dyn ObjStore>,
         store: &Arc<dyn Storage>,
         keyspace: &[u8],
@@ -107,6 +109,7 @@ impl Collector {
         traffic_rec: Option<Arc<dyn TrafficRecorder>>,
     ) -> Self {
         let sink = CollectSink {
+            logger,
             store: obj_store,
             filename_prefix,
             result: CollectResult::new(keyspace),
@@ -204,14 +207,13 @@ impl CollectSink {
     fn switch_file(&mut self, ctx: &Context) -> Result<()> {
         if let Some(mut w) = self.writer.take() {
             if let Err(e) = w.close(ctx) {
-                tidb_logutil::bg_logger()
-                    .warn("failed to close conflict row writer", &[Field::new("error", Value::Str(e.to_string()))]);
+                self.logger.warn("failed to close conflict row writer", &[tidb_logutil::zap_error(&e)]);
                 return Err(other(e.to_string()));
             }
         }
         self.file_seq += 1;
         let filename = get_row_file_name(&self.filename_prefix, self.file_seq);
-        tidb_logutil::bg_logger().info(
+        self.logger.info(
             "switch conflict row file",
             &[
                 Field::new("filename", Value::Str(filename.clone())),
@@ -238,7 +240,7 @@ impl CollectSink {
         }
         self.stop_recording = true;
         self.result.row_recording_capped = true;
-        tidb_logutil::bg_logger().info(
+        self.logger.info(
             "conflicted row files reached the hardcoded total size limit, stop recording more rows",
             &[
                 Field::new("sizeLimit", Value::Str(tidb_config_configtypes::bytes_size(limit as f64))),
@@ -249,8 +251,7 @@ impl CollectSink {
         if let Some(mut w) = self.writer.take() {
             self.curr_file_size = 0;
             if let Err(e) = w.close(ctx) {
-                tidb_logutil::bg_logger()
-                    .warn("failed to close conflict row writer", &[Field::new("error", Value::Str(e.to_string()))]);
+                self.logger.warn("failed to close conflict row writer", &[tidb_logutil::zap_error(&e)]);
                 return Err(other(e.to_string()));
             }
         }
@@ -273,6 +274,7 @@ mod tests {
 
     fn sink(store: Arc<dyn ObjStore>, shared_total: Arc<AtomicI64>) -> CollectSink {
         CollectSink {
+            logger: tidb_logutil::bg_logger(),
             store,
             filename_prefix: "test".to_owned(),
             result: CollectResult::new(&[]),

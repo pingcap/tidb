@@ -311,7 +311,14 @@ fn a_cancelled_import_query_stops_its_executors() {
         std::thread::sleep(std::time::Duration::from_millis(300));
         cancel.cancel();
     });
-    let result = worker.run_import_query(&ctx, &captured, sql, 1, 1 << 30, &tx);
+    let query = tidb_dxf_importinto::ImportQuery {
+        source: &captured,
+        import_sql: sql,
+        column_cnt: 1,
+        mem_quota: 1 << 30,
+        exec_details: &std::sync::Arc::default(),
+    };
+    let result = worker.run_import_query(&ctx, &query, &tx);
     canceller.join().unwrap();
     assert!(result.is_err());
     assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());

@@ -198,7 +198,7 @@ pub(crate) fn sort_store(ctx: &tidb_gocontext::Context, plan: &Plan) -> Result<s
 /// and whose access goes to the meter recorder when it is dropped.
 pub(crate) struct RecordedObjStore {
     pub(crate) store: std::sync::Arc<dyn tidb_objstore::storeapi::Storage>,
-    rec: std::sync::Arc<tidb_objstore_recording::AccessStats>,
+    pub(crate) rec: std::sync::Arc<tidb_objstore_recording::AccessStats>,
     summary: std::sync::Arc<tidb_dxf_execute::SubtaskSummary>,
     meter_rec: std::sync::Arc<tidb_dxf_metering::Recorder>,
 }

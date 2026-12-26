@@ -80,6 +80,48 @@ pub fn recover_and_log<T>(
     })
 }
 
+/// Go `util.ErrorGroupWithRecover`: goroutines whose first failure cancels the
+/// group's context and is the group's result. A panic in one is logged and is
+/// its error. The caller spawns [`ErrorGroupWithRecover::run`] and joins the
+/// goroutines before [`ErrorGroupWithRecover::wait`].
+pub struct ErrorGroupWithRecover<E> {
+    cancel: tidb_gocontext::CancelFunc,
+    first_error: std::sync::OnceLock<E>,
+    to_error: fn(ExecError) -> E,
+}
+
+impl<E> ErrorGroupWithRecover<E> {
+    /// Go `NewErrorGroupWithRecoverWithCtx`, with how a recovered panic
+    /// becomes the group's error type.
+    pub fn with_ctx(
+        ctx: &tidb_gocontext::Context,
+        to_error: fn(ExecError) -> E,
+    ) -> (Self, tidb_gocontext::Context) {
+        let (ctx, cancel) = tidb_gocontext::Context::with_cancel(ctx);
+        (Self { cancel, first_error: std::sync::OnceLock::new(), to_error }, ctx)
+    }
+
+    /// The body of one of Go's `g.Go(fn)` goroutines.
+    pub fn run(&self, f: impl FnOnce() -> Result<(), E>) {
+        let result = catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|payload| {
+            tidb_logutil::bg_logger().error("panic in the error group", &panic_fields("recover", payload.as_ref()));
+            tidb_traceevent::dump_flight_recorder_to_logger("GetRecoverError");
+            Err((self.to_error)(get_recover_error(payload.as_ref())))
+        });
+        if let Err(error) = result {
+            // The error is kept before the others wake, as in Go's errgroup.
+            let _ = self.first_error.set(error);
+            self.cancel.cancel();
+        }
+    }
+
+    /// Go `Wait`, once every goroutine is joined.
+    pub fn wait(self) -> Result<(), E> {
+        self.cancel.cancel();
+        self.first_error.into_inner().map_or(Ok(()), Err)
+    }
+}
+
 /// zap `zap.Any(name, r)` / `zap.Error(util.GetRecoverError(r))` and
 /// `zap.Stack("stack")` of a recovered panic: an error value prints as the
 /// error.

@@ -71,18 +71,19 @@ fn test_prepare_sort_dir() {
     let mut cfg = tidb_config::config_tree::config::Config::default();
     cfg.port = 4000;
     cfg.temp_dir = dir.path().to_str().unwrap().to_owned();
+    let e = controller(1500, 500, "", 1);
     let import_dir = dir.path().join("import-4000");
-    let sort_dir = prepare_sort_dir("1", &cfg).unwrap();
+    let sort_dir = prepare_sort_dir(&e, "1", &cfg).unwrap();
     assert_eq!(sort_dir, import_dir.join("1"));
     assert!(import_dir.is_dir() && !sort_dir.exists());
     std::fs::remove_dir(&import_dir).unwrap();
     std::fs::File::create(&import_dir).unwrap();
-    assert_eq!(prepare_sort_dir("2", &cfg).unwrap(), import_dir.join("2"));
+    assert_eq!(prepare_sort_dir(&e, "2", &cfg).unwrap(), import_dir.join("2"));
     assert!(import_dir.is_dir());
-    let sort_dir = prepare_sort_dir("3", &cfg).unwrap();
+    let sort_dir = prepare_sort_dir(&e, "3", &cfg).unwrap();
     assert_eq!(sort_dir, import_dir.join("3"));
     std::fs::create_dir(&sort_dir).unwrap();
-    assert_eq!(prepare_sort_dir("3", &cfg).unwrap(), sort_dir);
+    assert_eq!(prepare_sort_dir(&e, "3", &cfg).unwrap(), sort_dir);
     assert!(import_dir.is_dir() && !sort_dir.exists());
 }
 
@@ -90,23 +91,24 @@ fn test_prepare_sort_dir() {
 #[test]
 fn test_verify_checksum() {
     use tidb_ingestor_ingestctrl::checksum::RemoteChecksum;
+    let (ctx, logger) = (tidb_gocontext::Context::background(), tidb_log::l());
     let local = tidb_lightning_verification::KvChecksum::make(1, 1, 1);
     let mut plan = Plan { checksum: PostOpLevel::Off, ..Plan::default() };
-    verify_checksum(&plan, &local, || unreachable!("checksum off")).unwrap();
+    verify_checksum(&ctx, &plan, &local, &logger, || unreachable!("checksum off")).unwrap();
     plan.checksum = PostOpLevel::Required;
     let equal = || Ok(RemoteChecksum { checksum: 1, total_kvs: 1, total_bytes: 1, ..Default::default() });
     let unequal = || Ok(RemoteChecksum { checksum: 2, total_kvs: 2, total_bytes: 2, ..Default::default() });
-    verify_checksum(&plan, &local, equal).unwrap();
-    let error = crate::DriverError::from(verify_checksum(&plan, &local, unequal).unwrap_err()).to_mysql_error();
+    verify_checksum(&ctx, &plan, &local, &logger, equal).unwrap();
+    let error = crate::DriverError::from(verify_checksum(&ctx, &plan, &local, &logger, unequal).unwrap_err()).to_mysql_error();
     assert_eq!(
         error.error_string(),
         "[Lighting:Restore:ErrChecksumMismatch]checksum mismatched remote vs local => (checksum: 2 vs 1) (total_kvs: 2 vs 1) (total_bytes:2 vs 1)"
     );
     let failed = || Err(plain("mock remote checksum error"));
-    assert!(verify_checksum(&plan, &local, failed).is_err());
+    assert!(verify_checksum(&ctx, &plan, &local, &logger, failed).is_err());
     plan.checksum = PostOpLevel::Optional;
-    verify_checksum(&plan, &local, unequal).unwrap();
-    verify_checksum(&plan, &local, failed).unwrap();
+    verify_checksum(&ctx, &plan, &local, &logger, unequal).unwrap();
+    verify_checksum(&ctx, &plan, &local, &logger, failed).unwrap();
 }
 
 /// Go `TestChecksumTable`'s `errWhenChecksum` cases: `ADMIN CHECKSUM TABLE`
@@ -129,23 +131,24 @@ fn test_checksum_table_retries_err_when_checksum() {
         fn set_distsql_scan_concurrency(&self, _n: usize) {}
     }
     const ERR_WHEN_CHECKSUM: &str = "github.com/pingcap/tidb/pkg/executor/importer/errWhenChecksum";
+    let (ctx, logger) = (tidb_gocontext::Context::background(), tidb_log::l());
     let local = tidb_lightning_verification::KvChecksum::make(1, 1, 1);
     let mut plan = Plan { checksum: PostOpLevel::Required, distsql_scan_concurrency: 15, ..Plan::default() };
     {
         let _guard = tidb_failpoint::enable_for_test(ERR_WHEN_CHECKSUM, "3*return(true)");
         let error = crate::DriverError::from(
-            verify_checksum(&plan, &local, || remote_checksum_table_by_sql(&Session, &plan)).unwrap_err(),
+            verify_checksum(&ctx, &plan, &local, &logger, || remote_checksum_table_by_sql(&Session, &plan, &logger)).unwrap_err(),
         );
         let message = error.to_mysql_error().error_string();
         assert!(message.contains("occur an error when checksum"), "{message}");
     }
     {
         let _guard = tidb_failpoint::enable_for_test(ERR_WHEN_CHECKSUM, "1*return(true)");
-        verify_checksum(&plan, &local, || remote_checksum_table_by_sql(&Session, &plan)).unwrap();
+        verify_checksum(&ctx, &plan, &local, &logger, || remote_checksum_table_by_sql(&Session, &plan, &logger)).unwrap();
     }
     plan.checksum = PostOpLevel::Optional;
     let _guard = tidb_failpoint::enable_for_test(ERR_WHEN_CHECKSUM, "3*return(true)");
-    verify_checksum(&plan, &local, || remote_checksum_table_by_sql(&Session, &plan)).unwrap();
+    verify_checksum(&ctx, &plan, &local, &logger, || remote_checksum_table_by_sql(&Session, &plan, &logger)).unwrap();
 }
 
 /// Go `TestGetBackoffWeight`'s floor at `DefaultBackoffWeight`.

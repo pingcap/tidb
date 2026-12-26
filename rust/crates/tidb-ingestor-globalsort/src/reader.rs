@@ -207,38 +207,38 @@ fn read_one_file(
     result
 }
 
-/// Go `ReadKVFilesAsync`: the pairs of `files`, in order, from a reader
-/// thread. The thread's result is its join handle's.
-#[must_use]
+/// Go `ReadKVFilesAsync`: the body of its goroutine, which sends the pairs of
+/// `files`, in order, and closes the channel when it is done.
+///
+/// # Errors
+/// A file could not be read, or `ctx` ended.
 pub fn read_kv_files_async(
     ctx: &Context,
-    store: Arc<dyn Storage>,
-    files: Vec<String>,
-) -> (tidb_goruntime::chan::Receiver<KVPair>, tidb_goruntime::proc::JoinHandle<Result<()>>) {
-    let (tx, rx) = tidb_goruntime::chan::bounded(0);
-    let ctx = ctx.clone();
-    let handle = tidb_goruntime::go::spawn_os_thread(move || {
-        for file in &files {
-            // Go `readOneKVFile2Ch`.
-            let mut reader = KVReader::new(&ctx, file, store.as_ref(), 0, 3 * DEFAULT_READ_BUFFER_SIZE).map_err(crate::sst)?;
-            let result = loop {
-                let (key, value) = match reader.next_kv() {
-                    Ok(kv) => kv,
-                    Err(e) if e.is_eof() => break Ok(()),
-                    Err(e) => break Err(crate::sst(e)),
-                };
-                if let Some(e) = ctx.err() {
-                    break Err(crate::other(e.to_string()));
-                }
-                // The receiver is gone: the reader stops like a canceled Go one.
-                if tx.send(KVPair { key, value }).is_err() {
-                    break Ok(());
-                }
+    store: &dyn Storage,
+    files: &[String],
+    pair_tx: tidb_goruntime::chan::Sender<KVPair>,
+) -> Result<()> {
+    for file in files {
+        // Go `readOneKVFile2Ch`.
+        let mut reader = KVReader::new(ctx, file, store, 0, 3 * DEFAULT_READ_BUFFER_SIZE).map_err(crate::sst)?;
+        let result = loop {
+            let (key, value) = match reader.next_kv() {
+                Ok(kv) => kv,
+                Err(e) if e.is_eof() => break Ok(()),
+                Err(e) => break Err(crate::sst(e)),
             };
-            let _ = reader.close();
-            result?;
-        }
-        Ok(())
-    });
-    (rx, handle)
+            let sent = tidb_goruntime::select! {
+                recv(ctx.done()) -> _ => false,
+                send(pair_tx, KVPair { key, value }) -> sent => sent.is_ok(),
+            };
+            if !sent {
+                // Receivers leave only when one of them failed, which ends
+                // the context.
+                break ctx.err().map_or(Ok(()), |e| Err(crate::other(e.to_string())));
+            }
+        };
+        let _ = reader.close();
+        result?;
+    }
+    Ok(())
 }

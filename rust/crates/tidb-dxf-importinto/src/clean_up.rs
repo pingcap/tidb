@@ -5,11 +5,13 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 
+use tidb_driver_error::panic_recovery::ErrorGroupWithRecover;
 use tidb_dxf::Task;
 use tidb_dxf_scheduler::{BatchCleaner, Cleaner};
+use tidb_executor_importer::chunk_process::ChunkError;
 use tidb_gocontext::Context;
+use tidb_log::{Field, Value};
 
 use crate::proto::{PostProcessStepMeta, TaskMeta};
 use crate::{plain, Error};
@@ -114,12 +116,7 @@ fn send_meter_on_clean_in_parallel(
         return Ok(());
     }
 
-    let (eg_ctx, cancel) = Context::with_cancel(ctx);
-    let first_error: Mutex<Option<Error>> = Mutex::new(None);
-    let fail = |error: Error| {
-        first_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(error);
-        cancel.cancel();
-    };
+    let (eg, eg_ctx) = ErrorGroupWithRecover::with_ctx(ctx, |error| ChunkError::from(error).0);
     let (task_tx, task_rx) = tidb_goruntime::chan::bounded::<&Task>(0);
     let worker_count = CLEAN_METERING_CONCURRENCY.min(tasks.len());
     let cancel_err = tidb_goruntime::thread::scope(|scope| {
@@ -128,47 +125,33 @@ fn send_meter_on_clean_in_parallel(
         let task_tx = task_tx;
         for _ in 0..worker_count {
             let task_rx = task_rx.clone();
-            let (eg_ctx, fail) = (&eg_ctx, &fail);
+            let (eg, eg_ctx) = (&eg, &eg_ctx);
             scope.spawn(move || {
-                let run = || -> Result<(), Error> {
+                eg.run(|| {
                     for task in &task_rx {
-                        let logger = tidb_logutil::bg_logger()
-                            .with_fields(&[tidb_log::Field::new("task-id", tidb_log::Value::I64(task.base.id))]);
+                        let logger =
+                            tidb_logutil::bg_logger().with_fields(&[Field::new("task-id", Value::I64(task.base.id))]);
                         if let Err(error) = send_fn(eg_ctx, task, &logger) {
-                            logger.warn(
-                                "failed to send metering data on cleanup",
-                                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
-                            );
+                            logger.warn("failed to send metering data on cleanup", &[tidb_logutil::zap_error(&error)]);
                             return Err(error);
                         }
                     }
                     Ok(())
-                };
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => fail(error),
-                    // Go `util.GetRecoverError`: `errors.Errorf("%v", r)`.
-                    Err(payload) => fail(plain(tidb_logutil::panic_text(&*payload))),
-                }
+                });
             });
         }
         drop(task_rx);
         let done = eg_ctx.done();
         for task in tasks {
             tidb_goruntime::select! {
-                recv(done) -> _ => {
-                    // Go: `cancelErr := egCtx.Err(); close(taskCh)`.
-                    return eg_ctx.err();
-                }
+                // Go: `cancelErr := egCtx.Err(); close(taskCh)`.
+                recv(done) -> _ => return eg_ctx.err(),
                 send(task_tx, *task) -> _ => {}
             }
         }
         None
     });
-    cancel.cancel();
-    if let Some(error) = first_error.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
-        return Err(error);
-    }
+    eg.wait()?;
     cancel_err.map_or(Ok(()), |error| Err(Arc::new(error) as Error))
 }
 

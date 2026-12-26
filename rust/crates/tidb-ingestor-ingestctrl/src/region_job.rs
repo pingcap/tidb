@@ -9,7 +9,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_gocontext::Context;
 use tidb_proto::{errorpb, import_sstpb as sst, kvrpcpb, metapb};
-use tikv_client::request::{EncodeKeyspace, KeyMode};
+use tikv_client::request::{EncodeKeyspace, KeyMode, Keyspace};
 
 /// Go `split.RegionInfo`.
 #[derive(Clone, Debug)]
@@ -528,10 +528,20 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
     }
     /// Go `tikv.Codec.EncodeKey`.
     fn encode_key(&self, key: &[u8]) -> Vec<u8> {
-        tikv_client::Key::from(key.to_vec())
-            .encode_keyspace(self.store.store().keyspace(), KeyMode::Txn)
-            .into()
+        encode_key(self.store.store().keyspace(), key)
     }
+}
+
+/// Go `tikv.Codec.EncodeKey` of a store in `keyspace`.
+fn encode_key(keyspace: Keyspace, key: &[u8]) -> Vec<u8> {
+    tikv_client::Key::from(key.to_vec()).encode_keyspace(keyspace, KeyMode::Txn).into()
+}
+
+/// Go `store.GetCodec()`, as the global-sort writers encode keys with it.
+#[must_use]
+pub fn get_codec<S: tikv_client::PdClient>(store: &tidb_kv::driver::tikv_store::TikvStore<S>) -> tidb_ingestor_simplesst::KeyCodec {
+    let keyspace = store.store().keyspace();
+    std::sync::Arc::new(move |key| encode_key(keyspace, key))
 }
 /// Go `newWriteRequest`.
 pub fn new_write_request(
@@ -620,6 +630,7 @@ pub fn do_import(
     write_limiter: &crate::localhelper::StoreWriteLimiter,
     collector: Option<&Collector>,
     check_tikv_space: bool,
+    metrics: Option<&std::sync::Arc<tidb_lightning_metric::Common>>,
 ) -> Result<()> {
     let parent = ctx;
     let (ctx, cancel) = Context::with_cancel(ctx);
@@ -709,6 +720,7 @@ pub fn do_import(
             &job.key_range,
             split_size,
             split_keys as u64,
+            metrics,
         )
     };
     tidb_metrics::globalsort::GLOBAL_SORT_INGEST_WORKER_CNT.with_label_values(&["execute job"]).set(0.0);
@@ -734,7 +746,7 @@ pub fn do_import(
                 fail(error);
             }
         });
-        for _ in 0..cfg.worker_concurrency.max(1) {
+        for _ in 0..cfg.worker_concurrency.get().max(1) {
             let input = worker_jobs.clone();
             let output = from_worker.clone();
             let worker = &worker;
@@ -790,6 +802,7 @@ pub fn do_import(
                     &(range.start.clone(), range.end.clone()),
                     split_size,
                     split_keys as u64,
+                    metrics,
                 )?;
                 send_region_jobs(&ctx, &tracker, jobs, &to_jobs);
             }
@@ -846,6 +859,7 @@ fn generate_region_jobs<'a>(
     range: &(Vec<u8>, Vec<u8>),
     size: u64,
     keys: u64,
+    metrics: Option<&std::sync::Arc<tidb_lightning_metric::Common>>,
 ) -> Result<Vec<RegionJob<'a>>> {
     let mut jobs = Vec::new();
     let mut start = range.0.clone();
@@ -878,14 +892,16 @@ fn generate_region_jobs<'a>(
         if !end.is_empty() && end <= start {
             return Err(Error::Other("region does not contain ingest key".into()));
         }
-        jobs.push(RegionJob::new(
+        let mut job = RegionJob::new(
             region,
             Some(std::sync::Arc::clone(data)),
             start,
             end.clone(),
             size,
             keys,
-        ));
+        );
+        job.metrics = metrics.cloned();
+        jobs.push(job);
         if end.is_empty() {
             break;
         }
@@ -1331,6 +1347,7 @@ mod tests {
             &crate::localhelper::StoreWriteLimiter::new(0),
             None,
             false,
+            None,
         )
     }
     /// Go `region_job_test.go:TestNewWriteRequest`.
@@ -1665,7 +1682,7 @@ mod tests {
             local_store_dir: dir.path().into(),
             resource_group_name: String::new(),
             task_type: String::new(),
-            worker_concurrency: 1,
+            worker_concurrency: 1.into(),
             mem_table_size: 1024,
             local_writer_mem_cache_size: 1024,
             dupe_detect_enabled: false,
@@ -1734,6 +1751,7 @@ mod tests {
             &crate::localhelper::StoreWriteLimiter::new(0),
             None,
             false,
+            None,
         )
         .unwrap();
         let closes = client.sent.as_ref().unwrap().lock().unwrap().iter().filter(|(_, m)| *m == "close").count();
@@ -1766,6 +1784,7 @@ mod tests {
                 &crate::localhelper::StoreWriteLimiter::new(0),
                 None,
                 check_tikv_space,
+                None,
             )
         };
         let error = import(true).unwrap_err().to_string();
@@ -1780,7 +1799,7 @@ mod tests {
             local_store_dir: path.into(),
             resource_group_name: String::new(),
             task_type: String::new(),
-            worker_concurrency: 1,
+            worker_concurrency: 1.into(),
             mem_table_size: 1024,
             local_writer_mem_cache_size: 1024,
             dupe_detect_enabled: false,
@@ -2123,7 +2142,7 @@ mod tests {
             .into(),
         );
         let mut cfg = import_test_config(dir.path());
-        cfg.worker_concurrency = 2;
+        cfg.worker_concurrency = 2.into();
         do_import(&Context::background(), &engine, &client, &cfg, 1, 960_000).unwrap();
         assert_eq!(engine.imported_statistics().1, 5);
         assert!(
@@ -2377,6 +2396,8 @@ pub struct RegionJob<'a> {
     pub wait_until: std::time::Instant,
     /// Go `lastRetryableErr`.
     pub last_retryable_error: Option<Error>,
+    /// Go `metrics`.
+    pub(crate) metrics: Option<std::sync::Arc<tidb_lightning_metric::Common>>,
     pub(crate) completion: Option<JobRef>,
 }
 impl<'a> RegionJob<'a> {
@@ -2400,6 +2421,7 @@ impl<'a> RegionJob<'a> {
             retry_count: 0,
             wait_until: std::time::Instant::now(),
             last_retryable_error: None,
+            metrics: None,
             completion: None,
         }
     }
@@ -2412,6 +2434,12 @@ impl<'a> RegionJob<'a> {
             JobStage::Ingested => {
                 if let (Some(data), Some(result)) = (&self.ingest_data, self.write_result.as_ref()) {
                     data.finish(result.total_bytes as i64, result.count as i64);
+                }
+                if let (Some(metrics), Some(result)) = (&self.metrics, self.write_result.as_ref()) {
+                    metrics
+                        .bytes_counter
+                        .with_label_values(&[tidb_lightning_metric::STATE_IMPORTED])
+                        .inc_by(result.total_bytes as f64);
                 }
             }
             JobStage::Wrote => {}

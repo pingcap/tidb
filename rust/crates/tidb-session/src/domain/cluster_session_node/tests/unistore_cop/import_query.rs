@@ -190,11 +190,21 @@ fn capture_import_query(tk: &mut Session, sql: &str) -> QuerySource {
     serde_json::from_str(&serde_json::to_string(&captured).unwrap()).unwrap()
 }
 
+fn import_query<'a>(
+    source: &'a QuerySource,
+    import_sql: &'a str,
+    column_cnt: usize,
+    exec_details: &'a Arc<tikv_client::util::ExecDetails>,
+) -> tidb_dxf_importinto::ImportQuery<'a> {
+    tidb_dxf_importinto::ImportQuery { source, import_sql, column_cnt, mem_quota: IMPORT_QUERY_MEM_QUOTA, exec_details }
+}
+
 /// Go `runImportQuery`: runs the captured query in `se`, and returns its
 /// rows.
 fn run_import_query(se: &mut Session, q: &QuerySource, sql: &str, column_cnt: usize) -> Vec<String> {
     let (tx, rx) = tidb_goruntime::chan::unbounded::<QueryChunk>();
-    se.run_import_query(&tidb_gocontext::Context::background(), q, sql, column_cnt, IMPORT_QUERY_MEM_QUOTA, &tx).unwrap();
+    let exec_details = Arc::default();
+    se.run_import_query(&tidb_gocontext::Context::background(), &import_query(q, sql, column_cnt, &exec_details), &tx).unwrap();
     drop(tx);
     rx.into_iter()
         .flat_map(|chunk| displayed(chunk.rows))
@@ -281,7 +291,7 @@ fn test_import_query_plan_execution() {
             let (tx, rx) = tidb_goruntime::chan::bounded::<QueryChunk>(1);
             let mut worker = stack.factory.open_session(session_context(16)).expect("session opens");
             let error = worker
-                .run_import_query(&tidb_gocontext::Context::background(), &captured, &sql, 2, IMPORT_QUERY_MEM_QUOTA, &tx)
+                .run_import_query(&tidb_gocontext::Context::background(), &import_query(&captured, &sql, 2, &Arc::default()), &tx)
                 .unwrap_err();
             assert!(format!("{error:?}").contains("but the target expects 2"), "{sql}: {error:?}");
             assert!(rx.is_empty(), "mismatched queries must not emit chunks");
@@ -296,7 +306,7 @@ fn test_import_query_plan_execution() {
     let (tx, rx) = tidb_goruntime::chan::bounded::<QueryChunk>(1);
     let mut worker = stack.factory.open_session(session_context(17)).expect("session opens");
     worker
-        .run_import_query(&tidb_gocontext::Context::background(), &captured, sql, 1, IMPORT_QUERY_MEM_QUOTA, &tx)
+        .run_import_query(&tidb_gocontext::Context::background(), &import_query(&captured, sql, 1, &Arc::default()), &tx)
         .unwrap();
     assert!(rx.is_empty());
 
@@ -531,12 +541,12 @@ fn test_import_query_step() {
     let data = output.sorted_data_meta.as_ref().unwrap();
     assert_eq!(data.total_kv_cnt, 2048);
     // The rows of different chunks get different row IDs.
-    let (kvs, reader) = tidb_ingestor_globalsort::read_kv_files_async(&ctx, Arc::clone(&many_store), data.get_data_files());
+    let (kv_tx, kvs) = tidb_goruntime::chan::bounded(2048);
+    tidb_ingestor_globalsort::read_kv_files_async(&ctx, many_store.as_ref(), &data.get_data_files(), kv_tx).unwrap();
     let handles: std::collections::BTreeSet<String> = kvs
         .into_iter()
         .map(|kv| tidb_tablecodec::table_key::decode_row_key(&kv.key).unwrap().to_string())
         .collect();
-    reader.join().unwrap().unwrap();
     assert_eq!(handles.len(), 2048);
     many_step.cleanup(&ctx).unwrap();
 

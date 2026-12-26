@@ -7,7 +7,7 @@ use crate::backfilling_dist_executor::{
 use crate::backfilling_dist_scheduler::{LitBackfillScheduler, calculate_region_batch};
 use tidb_goruntime::sync::RwLock;
 use tidb_ddl_ingest::backend::{BackendCtx, UnregisterOpt};
-use tidb_ddl_ingest::backend_mgr::{BackendCtxBuilder, create_local_backend};
+use tidb_ddl_ingest::backend_mgr::{create_ingestor, create_local_backend, BackendCtxBuilder};
 use tidb_dxf::*;
 use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor, SubtaskSummary};
 use tidb_dxf_scheduler::{BaseScheduler, Scheduler};
@@ -889,7 +889,7 @@ impl<S: StoreClient> StepExecutor for MergeSortStepExecutor<S> {
             &prefix,
             tidb_ingestor_simplesst::DEFAULT_BLOCK_SIZE,
             on_writer_close,
-            Some(Arc::new(tidb_ingestor_globalsort::MergeCollector::new(None))),
+            Some(Arc::new(tidb_ingestor_globalsort::MergeCollector::new(ctx, None))),
             res.cpu.capacity().max(1) as usize,
             true,
             tidb_ingestor_engineapi::OnDuplicateKey::Error,
@@ -969,7 +969,9 @@ struct CloudImportStepExecutor<S: StoreClient> {
     table: tidb_model::TableInfo,
     indexes: Vec<tidb_model::IndexInfo>,
     cloud_store_uri: String,
-    backend: Mutex<Option<Arc<tidb_ingestor_ingestctrl::local::Backend>>>,
+    ingestor: Mutex<Option<Arc<tidb_ingestor_ingestctrl::local::Ingestor>>>,
+    /// Go `metric`: the job's registered ingest metrics.
+    metrics: Mutex<Option<Arc<tidb_lightning_metric::Common>>>,
     summary: Arc<SubtaskSummary>,
 }
 
@@ -981,14 +983,16 @@ impl<S: StoreClient> StepExecFrameworkInfo for CloudImportStepExecutor<S> {
 
 impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
     /// Go `cloudImportExecutor.Init`.
-    fn init(&self, _: &Context) -> tidb_dxf_execute::Result<()> {
+    fn init(&self, ctx: &Context) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("cloud import executor init subtask exec env", &[]);
+        let metrics = tidb_metrics::ddl::register_lightning_common_metrics_for_ddl(self.job.id);
+        let ctx = &tidb_lightning_metric::with_common_metric(ctx, Arc::clone(&metrics));
+        *self.metrics.lock().unwrap() = Some(metrics);
         let concurrency = self.get_resource().cpu.capacity() as usize;
-        *self.backend.lock().unwrap() = Some(create_local_backend(
+        *self.ingestor.lock().unwrap() = Some(create_ingestor(
+            ctx,
             self.ddl.opener.store().clone(),
             &self.job,
-            self.indexes.iter().any(|index| index.unique),
-            false,
             crate::cluster_ddl::add_index::job_concurrency(&self.job),
             concurrency,
         )?);
@@ -1003,11 +1007,11 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
         let obj_store = Arc::clone(&recorded.store);
         let read = read_external_with(ctx, obj_store.as_ref());
         let sm = decode_backfill_sub_task_meta(&subtask.meta, Some(&read))?;
-        let local_backend =
-            self.backend.lock().unwrap().clone().ok_or_else(|| std::io::Error::other("local backend not found"))?;
+        let ingestor =
+            self.ingestor.lock().unwrap().clone().ok_or_else(|| std::io::Error::other("ingestor not found"))?;
         // Go `ingestCollector`: since the region job might be retried, this
         // value might be larger than the total KV size.
-        local_backend.set_collector(Some(Arc::new(move |bytes: i64, _rows: i64| {
+        ingestor.set_collector(Some(Arc::new(move |bytes: i64, _rows: i64| {
             meter_rec.inc_cluster_write_bytes(bytes as u64);
         })));
         let (current_idx, _) = get_index_info_and_id(&sm.ele_ids, &self.indexes)?;
@@ -1043,7 +1047,7 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
             res.cpu.capacity().max(1) as usize,
             ts,
         );
-        let mut result = local_backend.ingest_external_engine(
+        let mut result = ingestor.ingest_external_engine(
             ctx,
             &mut engine,
             SPLIT_REGION_SIZE,
@@ -1083,8 +1087,9 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
     /// Go `cloudImportExecutor.Cleanup`.
     fn cleanup(&self, _: &Context) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("cloud import executor clean up subtask env", &[]);
-        if let Some(backend) = self.backend.lock().unwrap().take() {
-            backend.close()?;
+        self.ingestor.lock().unwrap().take();
+        if let Some(metrics) = self.metrics.lock().unwrap().take() {
+            tidb_metrics::ddl::unregister_lightning_common_metrics_for_ddl(self.job.id, &metrics);
         }
         Ok(())
     }
@@ -1097,8 +1102,8 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
             let new_max_write_speed = new.read().get_max_write_speed();
             if new_max_write_speed != old.read().get_max_write_speed() {
                 old.read().set_max_write_speed(new_max_write_speed);
-                if let Some(backend) = self.backend.lock().unwrap().as_ref() {
-                    backend.update_write_speed_limit(new_max_write_speed);
+                if let Some(ingestor) = self.ingestor.lock().unwrap().as_ref() {
+                    ingestor.update_write_speed_limit(new_max_write_speed);
                 }
             }
         }
@@ -1106,8 +1111,8 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
     }
 
     /// Go `cloudImportExecutor.ResourceModified` resizes the running
-    /// engine and the backend's worker concurrency. The ported backend's
-    /// concurrency and the external engine's memory are fixed when they are
+    /// engine and the ingestor's worker concurrency. The ported engine's
+    /// concurrency and memory are fixed when they are
     /// created, so a new resource applies from the next subtask.
     fn resource_modified(&self, _: &Context, _: &StepResource) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("cloud import executor update resource", &[]);
@@ -1377,6 +1382,7 @@ fn check_duplicate_for_unique_index<S: StoreClient>(
                     == tidb_config::store::STORE_TYPE_TIKV
                 {
                     backend = Some(create_local_backend(
+                        &ctx,
                         opener.store().clone(),
                         job,
                         true,
@@ -1405,7 +1411,7 @@ fn check_duplicate_for_unique_index<S: StoreClient>(
         backend_ctx.close();
     }
     if let Some(backend) = backend {
-        let _ = backend.close();
+        backend.close();
     }
     result
 }
@@ -1490,6 +1496,7 @@ impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S
                     table,
                     meta: RwLock::new(meta),
                     backend: Mutex::new(None),
+                    metrics: Mutex::new(None),
                     curr_pipe: Mutex::new(None),
                     summary: Arc::new(SubtaskSummary::default()),
                 }))
@@ -1520,7 +1527,8 @@ impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S
                 table,
                 cloud_store_uri: meta.cloud_storage_uri.clone(),
                 job: meta.job,
-                backend: Mutex::new(None),
+                ingestor: Mutex::new(None),
+                metrics: Mutex::new(None),
                 summary: Arc::new(SubtaskSummary::default()),
             })),
             _ => Err(plain(format!(
@@ -1585,6 +1593,8 @@ struct ReadIndexStepExecutor<S: StoreClient> {
     table: tidb_model::TableInfo,
     meta: RwLock<BackfillTaskMeta>,
     backend: Mutex<Option<Arc<tidb_ingestor_ingestctrl::local::Backend>>>,
+    /// Go `metric`: the job's registered ingest metrics.
+    metrics: Mutex<Option<Arc<tidb_lightning_metric::Common>>>,
     curr_pipe: Mutex<Option<Arc<operator::AsyncPipeline>>>,
     summary: Arc<SubtaskSummary>,
 }
@@ -1682,8 +1692,8 @@ impl<S: StoreClient> ReadIndexStepExecutor<S> {
             concurrency,
             &self.get_resource(),
             row_cnt_collector,
-            // Go `r.backend.GetTiKVCodec()`.
-            self.backend.lock().unwrap().as_ref().map(|backend| backend.get_tikv_codec()),
+            // Go `r.store.GetCodec()`.
+            Some(tidb_ingestor_ingestctrl::region_job::get_codec(self.ddl.opener.store())),
         );
         *self.curr_pipe.lock().unwrap() = Some(Arc::clone(&pipe));
         let check = || ctx.err().map_or(Ok(()), |e| Err(e.to_string()));
@@ -1705,7 +1715,7 @@ impl<S: StoreClient> StepExecFrameworkInfo for ReadIndexStepExecutor<S> {
     }
 }
 impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
-    fn init(&self, _: &Context) -> tidb_dxf_execute::Result<()> {
+    fn init(&self, ctx: &Context) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("read index executor init subtask exec env", &[]);
         let meta = self.meta.read().unwrap();
         if !meta.cloud_storage_uri.is_empty() {
@@ -1722,10 +1732,8 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
             // ADMIN ALTER DDL JOB raises the concurrency.
             tidb_ddl_ingest::disk_root::check_local_sort_disk_space(&self.exec_id, self.runtime_slots)?;
         }
-        if tidb_config::config_tree::config::get_global_config()
-            .store
-            .0
-            == tidb_config::store::STORE_TYPE_TIKV
+        if tidb_config::config_tree::config::get_global_config().store.0 == tidb_config::store::STORE_TYPE_TIKV
+            && meta.cloud_storage_uri.is_empty()
         {
             let unique = self.table.indices.iter_deref().any(|i| {
                 meta.ele_ids
@@ -1734,7 +1742,11 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
                     .contains(&i.read().id)
                     && i.read().unique
             });
+            let metrics = tidb_metrics::ddl::register_lightning_common_metrics_for_ddl(meta.job.id);
+            let ctx = tidb_lightning_metric::with_common_metric(ctx, Arc::clone(&metrics));
+            *self.metrics.lock().unwrap() = Some(metrics);
             *self.backend.lock().unwrap() = Some(create_local_backend(
+                &ctx,
                 self.ddl.opener.store().clone(),
                 &meta.job,
                 unique,
@@ -1907,8 +1919,12 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
         self.summary.reset();
     }
     fn cleanup(&self, _: &Context) -> tidb_dxf_execute::Result<()> {
+        tidb_logutil::bg_logger().info("read index executor cleanup subtask exec env", &[]);
         if let Some(backend) = self.backend.lock().unwrap().take() {
-            backend.close()?;
+            backend.close();
+        }
+        if let Some(metrics) = self.metrics.lock().unwrap().take() {
+            tidb_metrics::ddl::unregister_lightning_common_metrics_for_ddl(self.meta.read().unwrap().job.id, &metrics);
         }
         Ok(())
     }

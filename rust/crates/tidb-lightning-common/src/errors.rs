@@ -35,6 +35,15 @@ pub static ERR_FOUND_DUPLICATE_KEYS: LazyLock<TerrorError> = LazyLock::new(|| {
     normalize("found duplicate key '%x', value '%x'", "Lightning:Restore:ErrFoundDuplicateKey")
 });
 
+/// Go `ErrFoundDuplicateKeys.Equal(err)`: whether `error`, or an error it was
+/// raised from, is one.
+#[must_use]
+pub fn is_found_duplicate_keys(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+        error.downcast_ref::<TerrorError>().is_some_and(|error| error.equal(Some(&*ERR_FOUND_DUPLICATE_KEYS)))
+    })
+}
+
 /// Go `ErrFoundDataConflictRecords`.
 pub static ERR_FOUND_DATA_CONFLICT_RECORDS: LazyLock<TerrorError> = LazyLock::new(|| {
     normalize(

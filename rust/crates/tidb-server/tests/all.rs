@@ -61,6 +61,7 @@ mod realtikv_addindextest2;
 mod realtikv_addindextest3;
 mod realtikv_addindextest4;
 mod realtikv_brietest;
+mod realtikv_importintotest;
 mod realtikv_txntest;
 mod realtikv_pessimistictest;
 mod realtikv_pipelineddmltest;

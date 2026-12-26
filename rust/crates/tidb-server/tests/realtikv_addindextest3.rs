@@ -1593,7 +1593,7 @@ fn test_backend_ctx_concurrent_unregister() {
 
     let concurrency =
         real_job.reorg_meta.as_ref().unwrap().read().get_concurrency(tidb_ddl::index::reorg_defaults()) as usize;
-    let bd = tidb_ddl_ingest::backend_mgr::create_local_backend(store.tikv_store().clone(), &real_job, false, false, concurrency, 0)
+    let bd = tidb_ddl_ingest::backend_mgr::create_local_backend(&tidb_gocontext::Context::background(), store.tikv_store().clone(), &real_job, false, false, concurrency, 0)
         .unwrap();
     let ctx = tidb_gocontext::Context::background();
     let b_ctx = tidb_ddl_ingest::backend_mgr::BackendCtxBuilder::new(ctx.clone(), store.tikv_store().clone(), real_job)
@@ -1611,7 +1611,7 @@ fn test_backend_ctx_concurrent_unregister() {
         }
     });
     b_ctx.close();
-    bd.close().unwrap();
+    bd.close();
 }
 
 // Go `operator_test.go`.
@@ -1690,7 +1690,7 @@ fn operator_backend(
     job: &tidb_model::Job,
 ) -> (Arc<tidb_ingestor_ingestctrl::local::Backend>, Arc<dyn tidb_ddl_ingest::backend::BackendCtx>) {
     let concurrency = job.reorg_meta.as_ref().unwrap().read().get_concurrency(tidb_ddl::index::reorg_defaults()) as usize;
-    let bd = tidb_ddl_ingest::backend_mgr::create_local_backend(store.tikv_store().clone(), job, false, false, concurrency, 0)
+    let bd = tidb_ddl_ingest::backend_mgr::create_local_backend(&tidb_gocontext::Context::background(), store.tikv_store().clone(), job, false, false, concurrency, 0)
         .unwrap();
     let b_ctx = tidb_ddl_ingest::backend_mgr::BackendCtxBuilder::new(
         tidb_gocontext::Context::background(),
@@ -1815,7 +1815,7 @@ fn test_backfill_operators() {
         wctx.cancel();
         assert!(wctx.operator_err().is_none());
         b_ctx.close();
-        bd.close().unwrap();
+        bd.close();
     }
 }
 
@@ -1846,7 +1846,7 @@ fn test_backfill_operator_pipeline() {
     assert!(wctx.operator_err().is_none());
     wctx.cancel();
     b_ctx.close();
-    bd.close().unwrap();
+    bd.close();
 }
 
 /// Go `TestBackfillOperatorPipelineException`.
@@ -1910,7 +1910,7 @@ fn test_backfill_operator_pipeline_exception() {
         wctx.cancel();
     }
     b_ctx.close();
-    bd.close().unwrap();
+    bd.close();
 }
 
 /// Go `TestTuneWorkerPoolSize`.
@@ -1966,6 +1966,6 @@ fn test_tune_worker_pool_size() {
         wctx.cancel();
         assert!(wctx.operator_err().is_none());
         b_ctx.close();
-        bd.close().unwrap();
+        bd.close();
     }
 }

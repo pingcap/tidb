@@ -11,7 +11,8 @@ use crate::{
 };
 use std::sync::Arc;
 use tidb_gocontext::Context;
-use tidb_ingestor_ingestctrl::{local::Backend, region_job::RemoteImportClient};
+use tidb_ingestor_ingestctrl::{local::{Backend, Ingestor}, region_job::RemoteImportClient};
+use tidb_log::{Field, Value};
 use tidb_model::Job;
 
 /// Go `ResignOwnerForTest`: the DDL scheduler resigns its ownership once
@@ -150,6 +151,7 @@ pub fn gen_job_sort_path(job_id: i64, check_dup: bool) -> Result<std::path::Path
 /// Go `CreateLocalBackend`. The caller supplies `ReorgMeta.GetConcurrency`
 /// resolved against the process defaults, as the owner already does.
 pub fn create_local_backend<S: tikv_client::PdClient>(
+    ctx: &tidb_gocontext::Context,
     store: tidb_kv::driver::tikv_store::TikvStore<S>,
     job: &Job,
     has_unique: bool,
@@ -164,7 +166,7 @@ pub fn create_local_backend<S: tikv_client::PdClient>(
         .as_ref()
         .ok_or_else(|| Error::Other("missing DDL reorganization metadata".into()))?
         .read();
-    let mut cfg = crate::config::gen_config(
+    let cfg = crate::config::gen_config(
         gen_job_sort_path(job.id, check_dup)?,
         &resources.mem_root,
         has_unique,
@@ -173,15 +175,74 @@ pub fn create_local_backend<S: tikv_client::PdClient>(
         meta.use_cloud_storage,
     );
     if adjusted_worker_concurrency > 0 {
-        cfg.worker_concurrency = adjusted_worker_concurrency;
+        cfg.worker_concurrency.set(adjusted_worker_concurrency);
     }
+    tidb_ddl_logutil::ddl_ingest_logger().info(
+        "create local backend for adding index",
+        &[
+            Field::string("sortDir", cfg.local_store_dir.display().to_string()),
+            keyspace_name_field(),
+            Field::new("job ID", Value::I64(job.id)),
+            Field::new("current memory usage", Value::I64(resources.mem_root.current_usage())),
+            Field::new("max memory quota", Value::I64(resources.mem_root.max_memory_quota())),
+            Field::new("has unique index", Value::Bool(has_unique)),
+            Field::new("checking duplicate", Value::Bool(check_dup)),
+        ],
+    );
     let security = tidb_store_driver_txn::cluster_http::global_cluster_security();
     let backend = Arc::new(Backend::new(
+        ctx,
         cfg,
         Arc::new(RemoteImportClient::new(store, security)),
     )?);
     backend.update_write_speed_limit(meta.get_max_write_speed());
     Ok(backend)
+}
+
+/// Go `CreateIngestor`: an ingestor for globally sorted index data, without
+/// local sort directories. `concurrency` is as for [`create_local_backend`].
+///
+/// # Errors
+/// The ingest environment is not initialized, or the stores refuse the
+/// ingest.
+pub fn create_ingestor<S: tikv_client::PdClient>(
+    ctx: &tidb_gocontext::Context,
+    store: tidb_kv::driver::tikv_store::TikvStore<S>,
+    job: &Job,
+    concurrency: usize,
+    adjusted_worker_concurrency: usize,
+) -> Result<Arc<Ingestor>> {
+    let resources = env::lightning_env()
+        .ok_or_else(|| Error::Other("ingest environment is not initialized".into()))?;
+    let meta = job
+        .reorg_meta
+        .as_ref()
+        .ok_or_else(|| Error::Other("missing DDL reorganization metadata".into()))?
+        .read();
+    let cfg = crate::config::gen_config(
+        std::path::PathBuf::new(),
+        &resources.mem_root,
+        false,
+        meta.resource_group_name.to_utf8_lossy_go(),
+        concurrency,
+        true,
+    );
+    if adjusted_worker_concurrency > 0 {
+        cfg.worker_concurrency.set(adjusted_worker_concurrency);
+    }
+    tidb_ddl_logutil::ddl_ingest_logger().info(
+        "create ingestor for globally sorted index data",
+        &[keyspace_name_field(), Field::new("job ID", Value::I64(job.id))],
+    );
+    let security = tidb_store_driver_txn::cluster_http::global_cluster_security();
+    let ingestor = Ingestor::new(ctx, cfg, Arc::new(RemoteImportClient::new(store, security)))?;
+    ingestor.update_write_speed_limit(meta.get_max_write_speed());
+    Ok(Arc::new(ingestor))
+}
+
+/// Go `zap.String("keyspaceName", cfg.KeyspaceName)`.
+fn keyspace_name_field() -> Field {
+    Field::string("keyspaceName", tidb_config::config_tree::config::get_global_config().keyspace_name.as_str())
 }
 
 /// Go `mockNewBackendContext` InjectCall arguments.

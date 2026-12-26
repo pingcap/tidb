@@ -67,9 +67,17 @@ tidb-exeerrors = { path = "../tidb-exeerrors" }
 tidb-vardef = { path = "../tidb-vardef" }
 tidb-objstore = { path = "../tidb-objstore" }
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }
+tidb-lightning-metric = { path = "../tidb-lightning-metric" }
+tidb-metrics = { path = "../tidb-metrics" }
+tidb-promutil = { path = "../tidb-promutil" }
+tidb-redact = { path = "../tidb-redact" }
+tidb-util = { path = "../tidb-util" }
+prometheus = { version = "0.14", default-features = false }
+tikv-client.workspace = true
 chrono.workspace = true
 
 [dev-dependencies]
+tidb-codec = { path = "../tidb-codec" }
 tidb-dxf-scheduler = { path = "../tidb-dxf-scheduler", features = ["failpoints", "mock"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }

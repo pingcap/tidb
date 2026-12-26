@@ -442,16 +442,27 @@ pub struct LoadDataController {
     pub total_real_size: i64,
     /// Go `globalSortStore`.
     pub global_sort_store: Option<std::sync::Arc<dyn tidb_objstore::storeapi::Storage>>,
+    /// Go `logger`.
+    pub(crate) logger: tidb_log::Logger,
 }
 
 impl LoadDataController {
+    /// Go `WithLogger`: the controller logging through `logger`.
+    #[must_use]
+    pub fn with_logger(mut self, logger: tidb_log::Logger) -> Self {
+        self.logger = logger;
+        self
+    }
+
     /// Go `NewLoadDataController`.
     pub fn new(
         plan: Plan,
         table: tidb_table::tables::TableCommon,
         ast_args: ASTArgs,
     ) -> Result<Self, DriverError> {
+        let table_name = table.read_meta().name.original().to_owned();
         let mut controller = Self {
+            logger: tidb_log::l().with_fields(&[tidb_log::Field::string("table", table_name)]),
             plan,
             table,
             ast_args,
@@ -1378,7 +1389,7 @@ impl LoadDataController {
         if num_of_index_gen_kv > 0 {
             match self.sample_index_size_ratio(ctx, ks_codec) {
                 Ok(ratio) => index_size_ratio = ratio,
-                Err(e) => tidb_logutil::bg_logger().warn(
+                Err(e) => self.logger.warn(
                     "meet error when sampling index size ratio",
                     &[Field::new("error", Value::Str(e.to_mysql_error().to_string()))],
                 ),
@@ -1393,7 +1404,7 @@ impl LoadDataController {
             target_node_cpu_cnt,
         ))
         .unwrap_or(0);
-        tidb_logutil::bg_logger().info(
+        self.logger.info(
             "auto calculate resource related params",
             &[
                 Field::new("db", Value::Str(self.plan.db_name.clone())),
@@ -1419,6 +1430,13 @@ impl LoadDataController {
     fn detect_and_update_format(&mut self, path: &str) {
         if self.plan.format == "auto" {
             self.plan.format = parse_file_type(path).to_owned();
+            self.logger.info(
+                "detect and update import plan format based on file extension",
+                &[
+                    tidb_log::Field::string("file", path),
+                    tidb_log::Field::string("detected format", self.plan.format.as_str()),
+                ],
+            );
             if let Some(parameters) = &mut self.plan.parameters {
                 parameters.format = self.plan.format.clone();
             }

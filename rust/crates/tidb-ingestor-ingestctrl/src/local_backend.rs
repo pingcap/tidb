@@ -18,7 +18,7 @@ const DEFAULT_RETRY_BACKOFF_TIME: Duration = Duration::from_secs(3);
 
 static NEXT_WRITER_ID: AtomicUsize = AtomicUsize::new(1 << 32);
 
-fn err(e: crate::Error) -> be::Error {
+pub(crate) fn err(e: crate::Error) -> be::Error {
     let retryable = matches!(&e, crate::Error::Ingest(_)) && !tidb_ingestor_errdef::is_kv_disk_full_error(&e);
     be::Error { retryable, ..be::Error::from_cause(e) }
 }
@@ -49,15 +49,9 @@ impl be::EngineWriter for LocalWriter {
     }
 }
 
-impl Backend {
-    fn engine_of(&self, id: Uuid) -> Option<Arc<Engine>> {
-        self.engine(*id.as_bytes()).ok()
-    }
-}
-
 impl be::Backend for Backend {
     fn close(&self) {
-        let _ = Backend::close(self);
+        Backend::close(self);
     }
 
     fn retry_import_delay(&self) -> Duration {
@@ -69,27 +63,12 @@ impl be::Backend for Backend {
     }
 
     fn open_engine(&self, _ctx: &Context, config: &be::EngineConfig, engine_uuid: Uuid) -> be::Result<()> {
-        let engine = Backend::open_engine(self, *engine_uuid.as_bytes(), config.ts).map_err(err)?;
-        if engine.get_ts() == 0 && config.ts > 0 {
-            engine.set_ts(config.ts).map_err(err)?;
-        }
-        Ok(())
+        Backend::open_engine(self, *engine_uuid.as_bytes(), config.ts).map(drop).map_err(err)
     }
 
-    /// Go `engineManager.closeEngine`: the global-sort engine of an external
-    /// config; otherwise flushes the local engine and allocates its commit TS
-    /// (`allocateTSIfNotExists`).
-    fn close_engine(&self, _ctx: &Context, config: &be::EngineConfig, engine_uuid: Uuid) -> be::Result<()> {
-        if let Some(external) = &config.external {
-            return self.close_external_engine(*engine_uuid.as_bytes(), external, config.ts).map_err(err);
-        }
-        let Some(engine) = self.engine_of(engine_uuid) else { return Ok(()) };
-        engine.flush().map_err(err)?;
-        if engine.get_ts() == 0 {
-            let ts = self.importer().get_ts().map_err(err)?;
-            engine.set_ts(ts).map_err(err)?;
-        }
-        Ok(())
+    /// Go `engineManager.closeEngine`.
+    fn close_engine(&self, _ctx: &Context, _config: &be::EngineConfig, engine_uuid: Uuid) -> be::Result<()> {
+        Backend::close_engine(self, *engine_uuid.as_bytes()).map_err(err)
     }
 
     /// Go `Backend.ImportEngine`.
@@ -109,10 +88,7 @@ impl be::Backend for Backend {
     }
 
     fn flush_engine(&self, _ctx: &Context, engine_uuid: Uuid) -> be::Result<()> {
-        match self.engine_of(engine_uuid) {
-            Some(engine) => engine.flush().map_err(err),
-            None => Err(be::Error::other(format!("engine '{engine_uuid}' not found"))),
-        }
+        Backend::flush_engine(self, *engine_uuid.as_bytes()).map_err(err)
     }
 
     fn flush_all_engines(&self, _ctx: &Context) -> be::Result<()> {
@@ -121,8 +97,8 @@ impl be::Backend for Backend {
 
     fn local_writer(&self, _ctx: &Context, _cfg: &be::LocalWriterConfig, engine_uuid: Uuid) -> be::Result<Box<dyn be::EngineWriter>> {
         let engine = self
-            .engine_of(engine_uuid)
-            .ok_or_else(|| be::Error::other(format!("could not find engine for {engine_uuid}")))?;
+            .engine(*engine_uuid.as_bytes())
+            .map_err(|_| be::Error::other(format!("could not find engine for {engine_uuid}")))?;
         Ok(Box::new(LocalWriter { engine, writer_id: NEXT_WRITER_ID.fetch_add(1, Ordering::SeqCst), closed: false }))
     }
 }

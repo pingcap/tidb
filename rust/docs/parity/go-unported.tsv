@@ -3,7 +3,7 @@ func	pkg/bindinfo	8
 func	pkg/config/deploymode	1
 func	pkg/ddl	274
 func	pkg/ddl/copr	14
-func	pkg/ddl/ingest	10
+func	pkg/ddl/ingest	8
 func	pkg/ddl/jobsubmit	3
 func	pkg/ddl/notifier	1
 func	pkg/ddl/schematracker	17
@@ -19,7 +19,7 @@ func	pkg/dumpformat/testutils	3
 func	pkg/dxf/framework/metering	1
 func	pkg/dxf/framework/scheduler	2
 func	pkg/dxf/framework/storage	2
-func	pkg/dxf/importinto	6
+func	pkg/dxf/importinto	5
 func	pkg/dxf/importinto/taskinfo	3
 func	pkg/dxf/operator	1
 func	pkg/errctx	1
@@ -27,7 +27,7 @@ func	pkg/errno	1
 func	pkg/executor	290
 func	pkg/executor/aggfuncs	59
 func	pkg/executor/aggregate	4
-func	pkg/executor/importer	11
+func	pkg/executor/importer	8
 func	pkg/executor/internal/builder	2
 func	pkg/executor/internal/exec	3
 func	pkg/executor/internal/mpp	1
@@ -65,7 +65,6 @@ func	pkg/ingestor/ingestctrl	57
 func	pkg/ingestor/ingestmetric	1
 func	pkg/ingestor/simplesst	3
 func	pkg/kv	7
-func	pkg/lightning/backend	2
 func	pkg/lightning/backend/kv	3
 func	pkg/lightning/backend/tidb	9
 func	pkg/lightning/common	17
@@ -77,7 +76,7 @@ func	pkg/lightning/tikv	7
 func	pkg/meta	11
 func	pkg/meta/autoid	4
 func	pkg/meta/model	2
-func	pkg/metrics	31
+func	pkg/metrics	29
 func	pkg/metrics/common	2
 func	pkg/mvservice	12
 func	pkg/objstore	21
@@ -112,7 +111,7 @@ func	pkg/privilege/privileges	31
 func	pkg/resourcegroup/runaway	1
 func	pkg/resourcemanager	1
 func	pkg/resourcemanager/pool/spool	1
-func	pkg/resourcemanager/pool/workerpool	2
+func	pkg/resourcemanager/pool/workerpool	1
 func	pkg/resourcemanager/util	1
 func	pkg/server	34
 func	pkg/server/handler/optimizor	2
@@ -251,7 +250,7 @@ test	pkg/dxf/framework/integrationtests	1
 test	pkg/dxf/framework/proto	1
 test	pkg/dxf/framework/scheduler	2
 test	pkg/dxf/framework/storage	1
-test	pkg/dxf/importinto	29
+test	pkg/dxf/importinto	26
 test	pkg/dxf/importinto/conflictedkv	2
 test	pkg/dxf/importinto/taskinfo	6
 test	pkg/dxf/operator	1

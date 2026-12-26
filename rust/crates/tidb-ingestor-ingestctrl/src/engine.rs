@@ -7,8 +7,8 @@ pub use crate::iterator::EngineIterator;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}};
-use tidb_goruntime::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use tidb_goruntime::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tidb_extsort::{DiskSorter, DiskSorterOptions, ExternalSorter, open_disk_sorter};
 
 /// Go `common.DupDetectKeyAdapter.Encode`.
@@ -52,7 +52,10 @@ pub struct Engine {
     writer_cache_size: usize,
     state: Mutex<State>,
     ts: AtomicU64,
-    importing: AtomicBool,
+    /// Go `mutex` and `isImportingAtomic`: held for writing with a state while
+    /// the engine is imported, closed or reset.
+    mutex: RwLock<()>,
+    lock_state: AtomicU32,
     imported_size: AtomicU64,
     imported_count: AtomicU64,
     /// Go `Writer.tikvCodec`: every key `AppendRows` receives is encoded
@@ -115,7 +118,8 @@ impl Engine {
                 region_split_size: 0,
             }),
             ts: AtomicU64::new(ts),
-            importing: AtomicBool::new(false),
+            mutex: RwLock::new(()),
+            lock_state: AtomicU32::new(0),
             imported_size: AtomicU64::new(0),
             imported_count: AtomicU64::new(0),
             tikv_codec: None,
@@ -294,7 +298,6 @@ impl Engine {
         };
         let mut s = self.state.lock().unwrap();
         s.region_split_keys = None;
-        s.closed = false;
         let ids = s
             .runs
             .range(..=generation)
@@ -308,9 +311,17 @@ impl Engine {
     }
     /// Go `Engine.finishWrite`: stop writes but retain readable sorted data.
     pub fn finish_write(&self) -> Result<()> {
-        self.flush()?;
+        let flushed = {
+            let _reading = self.r_lock();
+            if self.is_closed() {
+                return Ok(());
+            }
+            self.flush()
+        };
+        let _closing = self.lock(ImportMutexState::Close);
         let mut state = self.state.lock().unwrap();
         state.closed = true;
+        flushed?;
         match &state.ingest_error {
             Some(error) => Err(Error::Other(error.clone())),
             None => Ok(()),
@@ -361,11 +372,8 @@ impl Engine {
         state.runs.clear();
         state.active = None;
         state.writers.clear();
-        state.closed = false;
-        state.ingest_error = None;
+        state.region_split_keys = None;
         state.buffered_bytes = 0;
-        self.imported_size.store(0, Ordering::SeqCst);
-        self.imported_count.store(0, Ordering::SeqCst);
         self.set_ts(ts)
     }
     /// Go `Engine.Close`; cleanup is owned by the backend.
@@ -396,12 +404,53 @@ impl Engine {
             uuid,
             disk_size: directory_size(&self.path) as i64,
             mem_size,
-            is_importing: self.importing.load(Ordering::SeqCst),
+            is_importing: self.is_locked(),
         }
     }
-    /// Go `Engine.isImporting`.
-    pub fn set_importing(&self, value: bool) {
-        self.importing.store(value, Ordering::SeqCst);
+    /// Go `Engine.isLocked`: the engine is being imported, closed or reset.
+    #[must_use]
+    pub fn is_locked(&self) -> bool {
+        self.lock_state.load(Ordering::SeqCst) & (ImportMutexState::Import as u32 | ImportMutexState::Close as u32) != 0
+    }
+    /// Go `Engine.rLock`.
+    pub fn r_lock(&self) -> RwLockReadGuard<'_, ()> {
+        self.mutex.read().unwrap()
+    }
+    /// Go `Engine.tryRLock`.
+    pub fn try_r_lock(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        self.mutex.try_read().ok()
+    }
+    /// Go `Engine.lock`, unlocked when the guard drops.
+    pub fn lock(&self, state: ImportMutexState) -> EngineLock<'_> {
+        let guard = self.mutex.write().unwrap();
+        self.lock_state.store(state as u32, Ordering::SeqCst);
+        EngineLock { engine: self, _guard: guard }
+    }
+    /// Go `Engine.closed`: no row can be written any more.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state.lock().unwrap().closed
+    }
+}
+
+/// Go `importMutexState`: why an engine is locked for writing.
+#[derive(Clone, Copy, Debug)]
+#[repr(u32)]
+pub enum ImportMutexState {
+    /// Go `importMutexStateImport`.
+    Import = 1,
+    /// Go `importMutexStateClose`.
+    Close = 2,
+}
+
+/// The write lock of an engine; dropping it is Go `Engine.unlock`.
+pub struct EngineLock<'a> {
+    engine: &'a Engine,
+    _guard: RwLockWriteGuard<'a, ()>,
+}
+
+impl Drop for EngineLock<'_> {
+    fn drop(&mut self) {
+        self.engine.lock_state.store(0, Ordering::SeqCst);
     }
 }
 /// Go `engineManager.openEngine (extsort options replace Pebble options)`.
@@ -994,7 +1043,7 @@ mod lifecycle_tests {
     fn test_get_engine_size_when_import() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::open(dir.path().join("engine"), 1, false, 1024).unwrap();
-        engine.set_importing(true);
+        let importing = engine.lock(ImportMutexState::Import);
         tidb_goruntime::thread::scope(|scope| {
             scope
                 .spawn(|| {
@@ -1005,7 +1054,8 @@ mod lifecycle_tests {
                 .join()
                 .unwrap();
         });
-        engine.set_importing(false);
+        drop(importing);
+        assert!(!engine.file_size([1; 16]).is_importing);
         engine.close().unwrap();
     }
     /// Go `TestIngestSSTWithClosedEngine`; extsort run ingestion goes through

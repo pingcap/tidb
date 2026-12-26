@@ -740,7 +740,10 @@ impl TiKVChecksumManager {
         manager
     }
     /// Go `TiKVChecksumManager.Checksum`.
-    fn checksum_table(
+    ///
+    /// # Errors
+    /// No timestamp could be taken, or the checksum not be read.
+    pub fn checksum_table(
         &self,
         ctx: &Context,
         schema: &str,

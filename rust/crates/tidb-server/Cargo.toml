@@ -230,6 +230,7 @@ rcgen.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
 tidb-parser = { path = "../tidb-parser" }
+tidb-executor-importer = { path = "../tidb-executor-importer" }
 # The session-token login presents a token this process signs.
 tempfile.workspace = true
 # The integration corpus's script parser and comparison, driven over the

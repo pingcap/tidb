@@ -518,7 +518,7 @@ pub trait ImportIntoExec: ImportIntoSession {
         let store = tidb_dxf_importinto::import_store().map_err(|e| import_error(&e))?;
         // Go `CreateSession(userSctx)`: the prechecks read the system tables
         // with an internal session.
-        let etcd = store.etcd();
+        let etcd = store.etcd().map_err(other)?;
         with_task_manager_session(|se| {
             let conn = se.sql_executor();
             let pre = PrecheckSession { ctx, conn: conn.as_ref(), etcd: etcd.as_deref() };
@@ -560,7 +560,10 @@ pub trait ImportIntoExec: ImportIntoSession {
         // Go `CreateSession(userSctx)`: the prechecks and `InitTiKVConfigs`
         // run on an internal session; Go `store.NewEtcdCli` answers no client
         // for a store without one.
-        let etcd = tidb_dxf_importinto::import_store().ok().and_then(|store| store.etcd());
+        let etcd = match tidb_dxf_importinto::import_store() {
+            Ok(store) => store.etcd().map_err(other)?,
+            Err(_) => None,
+        };
         with_task_manager_session(|se| {
             let conn = se.sql_executor();
             let pre = PrecheckSession { ctx, conn: conn.as_ref(), etcd: etcd.as_deref() };
@@ -578,14 +581,27 @@ pub trait ImportIntoExec: ImportIntoSession {
         let table_id = controller.plan.table_info.as_ref().map_or(0, |t| t.id);
         let import_plan = controller.plan.clone();
         let client = store.import_client().map_err(other)?;
-        let ti = tidb_executor_importer::table_import::TableImporter::new(controller, &import_id, client, store.keyspace())
-            .map_err(other)?;
+        let logger = tidb_logutil::bg_logger();
+        logger.info(
+            "importing data from select statement",
+            &[
+                tidb_log::Field::string("import-id", &*import_id),
+                tidb_log::Field::new("concurrency", tidb_log::Value::I64(controller.plan.thread_cnt as i64)),
+                tidb_log::Field::string("target-table", controller.full_table_name()),
+                tidb_log::Field::new("target-table-id", tidb_log::Value::I64(table_id)),
+            ],
+        );
+        let ti = std::sync::Arc::new(
+            tidb_executor_importer::table_import::TableImporter::new(ctx, controller, &import_id, client, store.keyspace())
+                .map_err(other)?,
+        );
         let Some(tidb_planner::common_plans::Plan::Physical(physical)) = plan.select_plan.as_deref() else {
             ti.close();
             return Err(other("IMPORT INTO ... FROM SELECT has no physical SELECT plan"));
         };
         let mut physical = physical.clone();
         let (chunk_tx, chunk_rx) = tidb_goruntime::chan::bounded::<tidb_executor_importer::chunk_process::QueryChunk>(1);
+        ti.set_selected_chunk_ch(chunk_rx);
         let (import_ctx, cancel) = Context::with_cancel(ctx);
         let stmt_ctx = self.import_statement_context();
         // Go `cancelDispatch`: a KILL cancels the statement's context, which
@@ -603,7 +619,7 @@ pub trait ImportIntoExec: ImportIntoSession {
                 }
             });
             let importer = scope.spawn(|| {
-                let result = ti.import_selected_rows(&import_ctx, &chunk_rx);
+                let result = ti.import_selected_rows(&import_ctx);
                 if result.is_err() {
                     cancel.cancel();
                 }
@@ -651,6 +667,7 @@ pub trait ImportIntoExec: ImportIntoSession {
                 &import_plan,
                 &imported.max_ids,
                 &imported.checksum,
+                ti.logger(),
             )
             .map(|()| imported.data_kv_count)
             .map_err(|e| import_error(&e)),

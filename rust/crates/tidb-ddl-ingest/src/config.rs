@@ -25,7 +25,7 @@ pub fn gen_config(
         local_store_dir: job_sort_path,
         resource_group_name: resource_group,
         task_type: "ddl".into(),
-        worker_concurrency,
+        worker_concurrency: worker_concurrency.into(),
         mem_table_size: 512 << 20,
         local_writer_mem_cache_size: 128 << 20,
         dupe_detect_enabled: check_dup && !global_sort,
@@ -43,7 +43,7 @@ pub fn adjust_import_memory(mem_root: &MemRootImpl, cfg: &mut BackendConfig) {
     if try_aggressive_memory(mem_root, cfg) {
         return;
     }
-    let default_mem = (cfg.local_writer_mem_cache_size * cfg.worker_concurrency / 2
+    let default_mem = (cfg.local_writer_mem_cache_size * cfg.worker_concurrency.get() / 2
         + 4 * cfg.mem_table_size) as i64;
     let scale = default_mem / mem_root.max_memory_quota();
     if scale <= 1 {
@@ -55,7 +55,7 @@ pub fn adjust_import_memory(mem_root: &MemRootImpl, cfg: &mut BackendConfig) {
 /// Go `tryAggressiveMemory`.
 pub fn try_aggressive_memory(mem_root: &MemRootImpl, cfg: &BackendConfig) -> bool {
     let default_mem =
-        (cfg.local_writer_mem_cache_size * cfg.worker_concurrency / 2 + cfg.mem_table_size) as i64;
+        (cfg.local_writer_mem_cache_size * cfg.worker_concurrency.get() / 2 + cfg.mem_table_size) as i64;
     default_mem + mem_root.current_usage() <= mem_root.max_memory_quota()
 }
 /// Go `CopReadBatchSize`.

@@ -7,10 +7,13 @@ use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use std::sync::Arc;
 
 use tidb_datatype::Datum;
+use tidb_driver_error::panic_recovery::ErrorGroupWithRecover;
 use tidb_dxf_execute::Collector;
+use tidb_executor_importer::chunk_process::ChunkError;
 use tidb_executor_importer::kv_encode::TableKVEncoder;
 use tidb_gocontext::Context;
 use tidb_lightning_backend_kv::Pairs;
+use tidb_log::Logger;
 use tidb_table::tables::TableCommon;
 use tidb_kv::kv_storage::Storage;
 
@@ -33,6 +36,7 @@ pub static BUFFERED_KEY_COUNT_LIMIT: AtomicUsize = AtomicUsize::new(9600);
 /// Go `Deleter`'s `EncodedRowHandler` part: gathers the existing keys of
 /// each row and sends them to the delete loop in batches.
 struct DeleteSink {
+    logger: Logger,
     keys_tx: Option<Sender<Vec<Vec<u8>>>>,
     snapshot: LazyRefreshedSnapshot,
     buffered_keys: Vec<Vec<u8>>,
@@ -42,6 +46,7 @@ struct DeleteSink {
 /// Go `Deleter`.
 pub struct Deleter {
     handler: ConflictKVHandler<DeleteSink>,
+    logger: Logger,
     store: Arc<dyn Storage>,
     traffic_rec: Option<Arc<dyn TrafficRecorder>>,
 }
@@ -51,6 +56,7 @@ impl Deleter {
     #[must_use]
     pub fn new(
         target_tbl: TableCommon,
+        logger: Logger,
         store: Arc<dyn Storage>,
         keyspace: &[u8],
         kv_group: &str,
@@ -59,6 +65,7 @@ impl Deleter {
         traffic_rec: Option<Arc<dyn TrafficRecorder>>,
     ) -> Self {
         let sink = DeleteSink {
+            logger: logger.clone(),
             keys_tx: None,
             snapshot: LazyRefreshedSnapshot::new(Arc::clone(&store), traffic_rec.clone()),
             buffered_keys: Vec::new(),
@@ -67,61 +74,44 @@ impl Deleter {
         // Go `store.GetCodec()`.
         let base = BaseHandler::new(target_tbl, kv_group, keyspace, Some(encoder), progress_collector);
         let handler = ConflictKVHandler::for_kv_group(base, &store, traffic_rec.clone(), None, sink);
-        Self { handler, store, traffic_rec }
+        Self { handler, logger, store, traffic_rec }
     }
 
-    /// Go `Run`: the handler on this thread, the deletes on another.
+    /// Go `Run`: the handler and the delete loop, each on its goroutine.
     ///
     /// # Errors
     /// A KV could not be handled or a delete failed.
     pub fn run(mut self, ctx: &Context, rx: &PairReceiver) -> Result<()> {
-        let (ctx, cancel) = Context::with_cancel(ctx);
+        let (group, ctx) = ErrorGroupWithRecover::with_ctx(ctx, |error| ChunkError::from(error).0);
         let (tx, keys_rx) = bounded::<Vec<Vec<u8>>>(0);
         self.handler.row_handler.keys_tx = Some(tx);
-        let store = Arc::clone(&self.store);
-        let traffic = self.traffic_rec.clone();
+        let deletes = Deletes { logger: self.logger, store: self.store, traffic_rec: self.traffic_rec };
+        let mut handler = self.handler;
+        let (group_ref, ctx) = (&group, &ctx);
         tidb_goruntime::thread::scope(|scope| {
-            let delete_loop = scope.spawn(|| {
-                let r = delete_loop(&ctx, store.as_ref(), traffic.as_deref(), &keys_rx);
-                if r.is_err() {
-                    cancel.cancel();
-                }
-                // The handler's next send fails once the loop is gone.
-                drop(keys_rx);
-                r
+            scope.spawn(move || group_ref.run(move || deletes.delete_loop(ctx, &keys_rx)));
+            // Owning the handler closes its channel when it is done, however
+            // it ends.
+            scope.spawn(move || {
+                group_ref.run(move || {
+                    let result = handler.pre_run().and_then(|()| handler.run(ctx, rx));
+                    let result = result.and(handler.close(ctx));
+                    result.and(handler.row_handler.send_keys_to_delete(ctx))
+                });
             });
-            let mut result = self.handler.pre_run().and_then(|()| self.handler.run(&ctx, rx));
-            let close = self.handler.close(&ctx);
-            result = result.and(close);
-            let send = self.handler.row_handler.send_keys_to_delete(&ctx);
-            result = result.and(send);
-            self.handler.row_handler.keys_tx = None;
-            if result.is_err() {
-                cancel.cancel();
-            }
-            let loop_result = delete_loop.join().unwrap_or_else(|_| Err(other("delete loop panicked")));
-            // The loop's error is the cause of a failed send.
-            loop_result.and(result)
-        })
+        });
+        group.wait()
     }
 }
 
-/// Go `deleteLoop`.
-fn delete_loop(
+fn retry<F: FnMut() -> Result<()>>(
     ctx: &Context,
-    store: &dyn Storage,
-    traffic: Option<&dyn TrafficRecorder>,
-    keys_rx: &Receiver<Vec<Vec<u8>>>,
+    logger: &Logger,
+    mut f: F,
+    retryable: fn(&crate::Error) -> bool,
 ) -> Result<()> {
-    while let Ok(keys) = keys_rx.recv() {
-        delete_keys_with_retry(ctx, store, traffic, &keys)?;
-    }
-    Ok(())
-}
-
-fn retry<F: FnMut() -> Result<()>>(ctx: &Context, mut f: F, retryable: fn(&crate::Error) -> bool) -> Result<()> {
     let mut backoffer = tidb_backoff::new_exponential(STORE_OP_MIN_BACKOFF, 2.0, STORE_OP_MAX_BACKOFF);
-    tidb_dxf_handle::run_with_retry(ctx, STORE_OP_MAX_RETRY_CNT, &mut backoffer, &tidb_logutil::bg_logger(), |_| {
+    tidb_dxf_handle::run_with_retry(ctx, STORE_OP_MAX_RETRY_CNT, &mut backoffer, logger, |_| {
         match f() {
             Ok(()) => (true, Ok(())),
             Err(e) => (retryable(&e), Err(e)),
@@ -133,31 +123,54 @@ fn retry<F: FnMut() -> Result<()>>(ctx: &Context, mut f: F, retryable: fn(&crate
     })
 }
 
-/// Go `deleteKeysWithRetry`. The KVs of one row are deleted by one
-/// deleter, but a write conflict is retried anyway, as in Go.
-fn delete_keys_with_retry(ctx: &Context, store: &dyn Storage, traffic: Option<&dyn TrafficRecorder>, keys: &[Vec<u8>]) -> Result<()> {
-    if keys.is_empty() {
-        return Ok(());
-    }
-    retry(ctx, || delete_buffered_keys(store, traffic, keys), is_retryable)
+/// Go `Deleter`'s `deleteLoop` with the fields it reads.
+struct Deletes {
+    logger: Logger,
+    store: Arc<dyn Storage>,
+    traffic_rec: Option<Arc<dyn TrafficRecorder>>,
 }
 
-/// Go `deleteBufferedKeys`: the keys deleted in one transaction.
-fn delete_buffered_keys(store: &dyn Storage, traffic: Option<&dyn TrafficRecorder>, keys: &[Vec<u8>]) -> Result<()> {
-    if let Some(rec) = traffic {
-        rec.inc_cluster_write_bytes(keys.iter().map(|k| k.len() as u64).sum());
+impl Deletes {
+    /// Go `deleteLoop`.
+    fn delete_loop(&self, ctx: &Context, keys_rx: &Receiver<Vec<Vec<u8>>>) -> Result<()> {
+        while let Ok(keys) = keys_rx.recv() {
+            self.delete_keys_with_retry(ctx, &keys)?;
+        }
+        Ok(())
     }
-    let mut txn = store.begin().map_err(store_error)?;
-    for key in keys {
-        txn.delete(key.clone()).map_err(|e| other(format!("{e:?}")))?;
+
+    /// Go `deleteKeysWithRetry`. The KVs of one row are deleted by one
+    /// deleter, but a write conflict is retried anyway, as in Go.
+    fn delete_keys_with_retry(&self, ctx: &Context, keys: &[Vec<u8>]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        retry(ctx, &self.logger, || self.delete_buffered_keys(keys), is_retryable)
     }
-    // Go `deleteKeysWithRetry`'s rule for the commit's error:
-    // `kv.IsTxnRetryableError(err) || common.IsRetryableError(err)`.
-    txn.commit(&store_call()).map(|_| ()).map_err(|error| {
-        let retryable =
-            tidb_kv::is_txn_retryable_error(Some(&*error)) || tidb_lightning_common::is_retryable_error(&*error);
-        Arc::new(StoreError { message: error.to_string(), retryable }) as crate::Error
-    })
+
+    /// Go `deleteBufferedKeys`: the keys deleted in one transaction.
+    fn delete_buffered_keys(&self, keys: &[Vec<u8>]) -> Result<()> {
+        if let Some(rec) = &self.traffic_rec {
+            rec.inc_cluster_write_bytes(keys.iter().map(|k| k.len() as u64).sum());
+        }
+        // Go `deleteKeysWithRetry`'s rule for an error:
+        // `kv.IsTxnRetryableError(err) || common.IsRetryableError(err)`.
+        let classified = |error: Box<dyn std::error::Error + Send + Sync>| {
+            let retryable =
+                tidb_kv::is_txn_retryable_error(Some(&*error)) || tidb_lightning_common::is_retryable_error(&*error);
+            Arc::new(StoreError { message: error.to_string(), retryable }) as crate::Error
+        };
+        let mut txn = self.store.begin().map_err(store_error)?;
+        for key in keys {
+            if let Err(error) = txn.delete(key.clone()) {
+                if let Err(rollback_err) = txn.rollback() {
+                    self.logger.warn("failed to rollback transaction", &[tidb_logutil::zap_error(&rollback_err)]);
+                }
+                return Err(classified(error));
+            }
+        }
+        txn.commit(&store_call()).map(|_| ()).map_err(classified)
+    }
 }
 
 impl EncodedRowHandler for DeleteSink {
@@ -174,6 +187,7 @@ impl DeleteSink {
         let mut gathered = Vec::new();
         retry(
             ctx,
+            &self.logger,
             || {
                 gathered = self.snapshot.batch_get(&keys)?;
                 Ok(())
@@ -202,11 +216,14 @@ impl DeleteSink {
             return Ok(());
         }
         if let Some(e) = ctx.err() {
-            return Err(other(e.to_string()));
+            return Err(Arc::new(e));
         }
         let keys = std::mem::take(&mut self.buffered_keys);
         self.buf_size = 0;
         let tx = self.keys_tx.as_ref().ok_or_else(|| other("deleter is not running"))?;
-        tx.send(keys).map_err(|_| other(ctx.err().map_or_else(|| "delete loop exited".to_owned(), |e| e.to_string())))
+        tidb_goruntime::select! {
+            recv(ctx.done()) -> _ => Err(Arc::new(ctx.err().expect("the context is done"))),
+            send(tx, keys) -> sent => sent.map_err(|_| other("delete loop exited")),
+        }
     }
 }

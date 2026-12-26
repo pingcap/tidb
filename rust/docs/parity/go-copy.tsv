@@ -490,6 +490,7 @@ name	decode_base64	2
 name	decode_binary_plan	3
 name	decode_client_sql	2
 name	decode_index	2
+name	decode_key	3	three Go functions: streamhelper decodeKey, tikv.Codec.DecodeKey, keydecoder.DecodeKey
 name	decode_plan	2
 name	decode_record	2
 name	decode_rune	2
@@ -504,7 +505,7 @@ name	elapsed_nanos	2
 name	enable_top_sql	2
 name	enclose_name	2
 name	encode_bytes	2
-name	encode_key	5
+name	encode_key	6	one Go function each; the ingest one is tikv.Codec.EncodeKey of the store's keyspace
 name	encode_uvarint	2
 name	encode_varint	2
 name	engine_error	2
@@ -724,6 +725,7 @@ near	tidb-datatype::to_chunk_my_decimal tidb-datatype::to_my_decimal	46
 near	tidb-ddl-build::build_partition_expression tidb-table::build_stored_expression	132
 near	tidb-ddl-build::list_columns_type_allowed tidb-ddl::is_col_type_allowed_as_partitioning_col	29
 near	tidb-ddl-build::partition_comment_text tidb-parser-format::output_format	71
+near	tidb-ddl-ingest::create_ingestor tidb-ddl-ingest::create_local_backend	124	Go CreateIngestor and CreateLocalBackend, written apart in Go too
 near	tidb-ddl::alter_placement_policy tidb-ddl::create_placement_policy	75
 near	tidb-ddl::best_effort_update_materialized_schedule_info_next_unix_seconds tidb-ddl::delete_materialized_view_refresh_alert	61
 near	tidb-ddl::check_index_operation_materialized_view_constraints tidb-ddl::check_table_materialized_view_constraints	51
@@ -751,6 +753,7 @@ near	tidb-domain::generate_extract_stmt_file tidb-replayer::generate_plan_replay
 near	tidb-domain::get tidb-domain::get_by_registry_index	185
 near	tidb-dumpformat-parquetfile::byte_array_datum tidb-dumpformat-parquetfile::fixed_len_byte_array_datum	51
 near	tidb-dxf-importinto::generate_collect_conflicts_specs tidb-dxf-importinto::generate_conflict_resolution_specs	82
+near	tidb-dxf-importinto::run tidb-dxf-importinto::run_subtask	49	two step executors' RunSubtask in Go
 near	tidb-dxf-importinto::switch_tikv_2_normal_mode tidb-dxf-importinto::switch_tikv_mode	58
 near	tidb-dxf-scheduler::answer tidb-dxf-scheduler::answer_with_task	89
 near	tidb-dxf-scheduler::answer tidb-dxf-scheduler::get_cleanup_tasks	78
@@ -1283,6 +1286,7 @@ text	table bytes failed to decode	2
 text	the DDL session pool has no sessions	2
 text	the domain is closed	3
 text	the node's domain is closed	3
+text	the store has no etcd endpoints	2	a Rust-only condition: Go's etcd client is nil there
 text	the table has no TTL info	2
 text	the value of auto_random should be positive	2
 text	this node has no statistics to dump	3
@@ -1414,7 +1418,7 @@ type	tidb-datatype::TimezoneParts tidb-datatype::TimezoneSuffix	5
 type	tidb-ddl-build::StorageClassDef tidb-model::StorageClassDef	5
 type	tidb-ddl-serverstate::WatchResponse tidb-pd-client::WatchResponse	5
 type	tidb-dxf-execute::SubtaskSummary tidb-dxf-execute::SubtaskSummaryJson	6
-type	tidb-dxf-importinto::CollectConflictsStepExecutor tidb-dxf-importinto::ConflictResolutionStepExecutor	6
+type	tidb-dxf-importinto::CollectConflictsStepExecutor tidb-dxf-importinto::ConflictResolutionStepExecutor	7	Go collectConflictsStepExecutor and conflictResolutionStepExecutor
 type	tidb-dxf-importinto::CollectConflictsStepExecutor tidb-dxf-importinto::WriteAndIngestStepExecutor	6
 type	tidb-dxf-importinto::ConflictResolutionStepExecutor tidb-dxf-importinto::WriteAndIngestStepExecutor	6
 type	tidb-executor-mviewdeltamergeagg::MergeWriterStats tidb-executor::DeltaMergeWriterStats	6

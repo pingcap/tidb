@@ -5435,6 +5435,7 @@ dependencies = [
  "tidb-keyspace",
  "tidb-kv",
  "tidb-lightning-common",
+ "tidb-lightning-metric",
  "tidb-log",
  "tidb-logutil",
  "tidb-mathutil",
@@ -7050,6 +7051,7 @@ dependencies = [
  "tidb-expr",
  "tidb-exprctx",
  "tidb-failpoint",
+ "tidb-gocontext",
  "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
@@ -7311,6 +7313,7 @@ dependencies = [
  "chrono",
  "crc32fast",
  "hex",
+ "prometheus",
  "serde",
  "serde_json",
  "tempfile",
@@ -7319,6 +7322,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-codec",
  "tidb-config-configtypes",
  "tidb-config-deploymode",
  "tidb-config-kerneltype",
@@ -7365,6 +7369,7 @@ dependencies = [
  "tidb-lightning-backend-kv",
  "tidb-lightning-common",
  "tidb-lightning-log",
+ "tidb-lightning-metric",
  "tidb-lightning-mydump",
  "tidb-lightning-verification",
  "tidb-log",
@@ -7372,6 +7377,7 @@ dependencies = [
  "tidb-mathutil",
  "tidb-memory",
  "tidb-memoryusagealarm",
+ "tidb-metrics",
  "tidb-model",
  "tidb-objstore",
  "tidb-objstore-recording",
@@ -7380,6 +7386,7 @@ dependencies = [
  "tidb-planner",
  "tidb-planner-core-operator-physicalop",
  "tidb-printer",
+ "tidb-promutil",
  "tidb-redact",
  "tidb-selection",
  "tidb-sem",
@@ -7404,7 +7411,9 @@ dependencies = [
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-unistore",
+ "tidb-util",
  "tidb-vardef",
+ "tikv-client",
  "uuid",
 ]
 
@@ -7426,6 +7435,7 @@ dependencies = [
  "tidb-ddl-serverstate",
  "tidb-dev-unify",
  "tidb-disk",
+ "tidb-driver-error",
  "tidb-dxf-execute",
  "tidb-dxf-handle",
  "tidb-dxf-metering",
@@ -8430,6 +8440,7 @@ dependencies = [
  "tidb-domain-serverinfo",
  "tidb-driver-error",
  "tidb-dumpformat-parquetfile",
+ "tidb-dxf",
  "tidb-dxf-execute",
  "tidb-dxf-handle",
  "tidb-dxf-scheduler",
@@ -8457,6 +8468,8 @@ dependencies = [
  "tidb-lightning-backend-encode",
  "tidb-lightning-backend-kv",
  "tidb-lightning-common",
+ "tidb-lightning-log",
+ "tidb-lightning-metric",
  "tidb-lightning-mydump",
  "tidb-lightning-verification",
  "tidb-log",
@@ -8465,6 +8478,7 @@ dependencies = [
  "tidb-memory",
  "tidb-memoryusagealarm",
  "tidb-meta",
+ "tidb-metrics",
  "tidb-model",
  "tidb-mysql",
  "tidb-objstore",
@@ -8475,6 +8489,7 @@ dependencies = [
  "tidb-planner-init",
  "tidb-plannererrors",
  "tidb-printer",
+ "tidb-promutil",
  "tidb-proto",
  "tidb-redact",
  "tidb-selection",
@@ -10093,6 +10108,7 @@ name = "tidb-ingestor-globalsort"
 version = "0.0.0"
 dependencies = [
  "hex",
+ "prometheus",
  "serde",
  "serde_json",
  "tempfile",
@@ -10117,6 +10133,7 @@ dependencies = [
  "tidb-jemalloc",
  "tidb-kv",
  "tidb-lightning-log",
+ "tidb-lightning-metric",
  "tidb-log",
  "tidb-logutil",
  "tidb-mathutil",
@@ -10207,6 +10224,8 @@ dependencies = [
  "tidb-lightning-backend-kv",
  "tidb-lightning-common",
  "tidb-lightning-importdef",
+ "tidb-lightning-log",
+ "tidb-lightning-metric",
  "tidb-lightning-verification",
  "tidb-log",
  "tidb-logutil",
@@ -10243,6 +10262,7 @@ dependencies = [
  "tidb-terror",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-util",
  "tidb-util-engine",
  "tikv-client",
  "tokio",
@@ -10514,14 +10534,25 @@ dependencies = [
 name = "tidb-lightning-backend"
 version = "0.0.0"
 dependencies = [
+ "tidb-cgroup",
  "tidb-dev-unify",
+ "tidb-disk",
+ "tidb-encrypt",
  "tidb-failpoint",
  "tidb-gocontext",
  "tidb-goruntime",
- "tidb-ingestor-engineapi",
+ "tidb-intest",
  "tidb-jemalloc",
+ "tidb-lightning-common",
+ "tidb-lightning-log",
+ "tidb-lightning-metric",
  "tidb-lightning-verification",
- "tidb-objstore",
+ "tidb-log",
+ "tidb-logutil",
+ "tidb-memory",
+ "tidb-spill-storage",
+ "tidb-sqlkiller",
+ "tidb-tracing",
  "uuid",
 ]
 
@@ -10734,9 +10765,10 @@ version = "0.0.0"
 dependencies = [
  "prometheus",
  "tidb-dev-unify",
+ "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-promutil",
- "tikv-client",
 ]
 
 [[package]]
@@ -10785,10 +10817,10 @@ name = "tidb-lightning-worker"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-gocontext",
  "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-lightning-metric",
- "tikv-client",
 ]
 
 [[package]]
@@ -11175,7 +11207,10 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
+ "tidb-lightning-metric",
+ "tidb-promutil",
  "tidb-terror",
  "tikv-client",
 ]
@@ -12087,6 +12122,7 @@ version = "0.0.0"
 dependencies = [
  "prometheus",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-metrics",
 ]
@@ -13669,6 +13705,7 @@ dependencies = [
  "tidb-errno",
  "tidb-execdetails",
  "tidb-executor",
+ "tidb-executor-importer",
  "tidb-expensivequery",
  "tidb-exprctx",
  "tidb-expression-aggregation",
@@ -16814,6 +16851,7 @@ version = "0.0.0"
 dependencies = [
  "prometheus",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-metrics",
 ]

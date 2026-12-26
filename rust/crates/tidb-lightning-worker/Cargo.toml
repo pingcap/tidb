@@ -11,9 +11,9 @@ description = "TiDB lightning/worker: Go pkg/lightning/worker (Rust rewrite)."
 workspace = true
 
 [dependencies]
+tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-lightning-metric = { path = "../tidb-lightning-metric" }
-tikv-client.workspace = true
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

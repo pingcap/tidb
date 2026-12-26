@@ -46,7 +46,6 @@ pkg/ddl	backfilling_clean_s3.go	Warn	failed to parse cloud storage uri
 pkg/ddl	backfilling_dist_scheduler.go	Error	meet empty kv group when getting subtask summary
 pkg/ddl	backfilling_dist_scheduler.go	Info	available local disk space resource
 pkg/ddl	backfilling_dist_scheduler.go	Info	calculate region batch
-pkg/ddl	backfilling_dist_scheduler.go	Info	on next subtasks batch
 pkg/ddl	backfilling_dist_scheduler.go	Warn	invalid modify type
 pkg/ddl	backfilling_merge_temp.go	Info	initialize merge temp index executor by meta
 pkg/ddl	backfilling_merge_temp.go	Info	merge temp index executor clean up subtask env
@@ -55,7 +54,6 @@ pkg/ddl	backfilling_operators.go	Error	tableScanWorker get session from pool fai
 pkg/ddl	backfilling_operators.go	Info	temp index result sink context done
 pkg/ddl	backfilling_read_index.go	Error	cannot register new engine
 pkg/ddl	backfilling_read_index.go	Error	get table range error
-pkg/ddl	backfilling_read_index.go	Info	read index executor cleanup subtask exec env
 pkg/ddl	cluster.go	Info	flashback cluster stats
 pkg/ddl	cluster.go	Info	send flashback request
 pkg/ddl	cluster.go	Info	send prepare flashback request
@@ -256,8 +254,6 @@ pkg/ddl	table.go	Warn	truncate TTL external workload compensation failed
 pkg/ddl/ingest	backend.go	Error	import error
 pkg/ddl/ingest	backend.go	Error	set TS failed
 pkg/ddl/ingest	backend.go	Info	set ingest ts before import
-pkg/ddl/ingest	backend_mgr.go	Info	create ingestor for globally sorted index data
-pkg/ddl/ingest	backend_mgr.go	Info	create local backend for adding index
 pkg/ddl/ingest	backend_mgr.go	Warn	create checkpoint manager failed
 pkg/ddl/ingest	backend_mgr.go	Warn	create distributed task checkpoint manager failed
 pkg/ddl/ingest	checkpoint.go	Error	periodically update checkpoint failed
@@ -401,26 +397,10 @@ pkg/dxf/framework/metering	metering.go	Warn	failed to write metering data
 pkg/dxf/framework/metering	metering.go	Warn	metering writer closed
 pkg/dxf/framework/scheduler	autoscaler.go	Warn	pd client is nil, cannot calculate max node count
 pkg/dxf/framework/scheduler	autoscaler.go	Warn	store does not implement tikv.Storage interface
-pkg/dxf/importinto	collect_conflicts.go	Info	cleanup subtask env
-pkg/dxf/importinto	conflict_resolution.go	Info	cleanup subtask env
 pkg/dxf/importinto	planner.go	Debug	kv range as subtask
-pkg/dxf/importinto	scheduler.go	Info	generate subtasks
-pkg/dxf/importinto	scheduler.go	Info	move to post-process step
-pkg/dxf/importinto	scheduler.go	Info	on next subtasks batch
 pkg/dxf/importinto	scheduler.go	Warn	close etcd client failed
 pkg/dxf/importinto	scheduler.go	Warn	failed to update task meta
-pkg/dxf/importinto	scheduler.go	Warn	flush table stats failed
-pkg/dxf/importinto	subtask_executor.go	Info	kv group checksum
-pkg/dxf/importinto	subtask_executor.go	Info	too many conflicts from index, skip verify checksum, as the checksum of deleted rows may be inaccurate
-pkg/dxf/importinto	task_executor.go	Info	KV writer memory buf info
-pkg/dxf/importinto	task_executor.go	Info	cleanup subtask env
-pkg/dxf/importinto	task_executor.go	Info	got indices that generate kv
-pkg/dxf/importinto	task_executor.go	Info	import data engine
-pkg/dxf/importinto	task_executor.go	Info	import index engine
-pkg/dxf/importinto	task_executor.go	Info	init subtask env
-pkg/dxf/importinto	task_executor.go	Info	start processing chunks
 pkg/dxf/importinto	task_executor.go	Warn	close importer failed
-pkg/dxf/importinto	task_executor.go	Warn	failed to close engine
 pkg/executor	adapter.go	Debug	restore refresh materialized view stmt for slow log failed
 pkg/executor	adapter.go	Error	close recordSet error
 pkg/executor	adapter.go	Error	got error when reset cte storage, should check if the spill disk file deleted or not
@@ -466,7 +446,6 @@ pkg/executor	grant.go	Error	rollback error occur at grant privilege
 pkg/executor	import_into.go	Error	close importer failed
 pkg/executor	import_into.go	Error	flush stats failed
 pkg/executor	import_into.go	Info	get job importer
-pkg/executor	import_into.go	Info	importing data from select statement
 pkg/executor	index_merge_reader.go	Debug	intersectionProcessWorker build tasks
 pkg/executor	index_merge_reader.go	Debug	intersectionProcessWorker handle tasks
 pkg/executor	index_merge_reader.go	Debug	worker finish without panic
@@ -571,47 +550,15 @@ pkg/executor	traffic.go	Warn	tiproxy instances number is greater than input path
 pkg/executor/aggfuncs	builder.go	Error	Error happened when buildApproxPercentile
 pkg/executor/aggregate	agg_hash_executor.go	Warn	Memory tracker's counter is invalid
 pkg/executor/aggregate	agg_util.go	Warn	panic in Open(), close base executor and throw exception again
-pkg/executor/importer	chunk_process.go	Error	write to data engine failed
-pkg/executor/importer	chunk_process.go	Error	write to index engine failed
-pkg/executor/importer	engine_process.go	Warn	close data writer failed
 pkg/executor/importer	engine_process.go	Warn	close encoder failed
 pkg/executor/importer	engine_process.go	Warn	close parser failed
 pkg/executor/importer	import.go	Error	fail to calculate data file compress ratio
 pkg/executor/importer	import.go	Info	adjust IMPORT INTO thread count
-pkg/executor/importer	import.go	Info	detect and update import plan format based on file extension
 pkg/executor/importer	import.go	Info	estimated size expansion ratio is less than 1.0, normalized to 1.0
 pkg/executor/importer	sampler.go	Warn	close encoder failed
 pkg/executor/importer	sampler.go	Warn	close parser failed
-pkg/executor/importer	table_import.go	Error	cleanup engine failed
-pkg/executor/importer	table_import.go	Error	close engine failed
-pkg/executor/importer	table_import.go	Error	failed to make dir
-pkg/executor/importer	table_import.go	Error	flush engine for disk quota failed, check again later
-pkg/executor/importer	table_import.go	Error	import large engines failed, check again later
-pkg/executor/importer	table_import.go	Error	populate chunks failed
-pkg/executor/importer	table_import.go	Error	stat import dir failed
-pkg/executor/importer	table_import.go	Error	stat sort dir failed
-pkg/executor/importer	table_import.go	Info	adjust max engine size
-pkg/executor/importer	table_import.go	Info	checksum pass
-pkg/executor/importer	table_import.go	Info	checksum turned off, skip
-pkg/executor/importer	table_import.go	Info	checksum with adjusted distsql scan concurrency
 pkg/executor/importer	table_import.go	Info	close etcd client error
-pkg/executor/importer	table_import.go	Info	import dir not exists, create it
-pkg/executor/importer	table_import.go	Info	local checksum
-pkg/executor/importer	table_import.go	Info	set backoff weight
-pkg/executor/importer	table_import.go	Info	start checking disk quota
-pkg/executor/importer	table_import.go	Info	use 0.8 of the storage size as default disk quota
-pkg/executor/importer	table_import.go	Info	use default quota instead
-pkg/executor/importer	table_import.go	Warn	all large engines are already importing, keep blocking all writes
 pkg/executor/importer	table_import.go	Warn	close parser failed
-pkg/executor/importer	table_import.go	Warn	disk quota exceeded
-pkg/executor/importer	table_import.go	Warn	disk quota is larger than 0.8 of the storage size, use 0.8 of the storage size instead
-pkg/executor/importer	table_import.go	Warn	failed to get storage size
-pkg/executor/importer	table_import.go	Warn	get remote checksum failed, will skip this error and go on
-pkg/executor/importer	table_import.go	Warn	import dir is not a dir, remove it
-pkg/executor/importer	table_import.go	Warn	retry checksum table
-pkg/executor/importer	table_import.go	Warn	set tidb_backoff_weight failed
-pkg/executor/importer	table_import.go	Warn	sort dir already exists, remove it
-pkg/executor/importer	table_import.go	Warn	verify checksum failed, but checksum is optional, will skip it
 pkg/executor/internal/mpp	executor_with_retry.go	Error	recovery mpp error failed
 pkg/executor/internal/mpp	executor_with_retry.go	Error	setup resp iter when recovery mpp err failed
 pkg/executor/internal/mpp	executor_with_retry.go	Info	recovery mpp error succeed, begin next retry
@@ -717,8 +664,6 @@ pkg/ingestor/ingestctrl	checksum.go	Info	increase tidb_backoff_weight
 pkg/ingestor/ingestctrl	checksum.go	Warn	failed to update service safe point, checksum may fail if gc triggered
 pkg/ingestor/ingestctrl	checksum.go	Warn	fetch tso from pd failed and retrying
 pkg/ingestor/ingestctrl	checksum.go	Warn	recover tidb_backoff_weight failed
-pkg/ingestor/ingestctrl	checksum.go	Warn	remote checksum failed
-pkg/ingestor/ingestctrl	checksum.go	Warn	set tidb_backoff_weight failed
 pkg/ingestor/ingestctrl	duplicate.go	Debug	collect duplicate rows from region completed
 pkg/ingestor/ingestctrl	duplicate.go	Debug	collect duplicate rows from region failed due to region error
 pkg/ingestor/ingestctrl	duplicate.go	Debug	deleteDuplicateRows will delete key
@@ -751,17 +696,14 @@ pkg/ingestor/ingestctrl	engine_mgr.go	Info	no one removes folder
 pkg/ingestor/ingestctrl	engine_mgr.go	Panic	fail to create iterator
 pkg/ingestor/ingestctrl	engine_mgr.go	Warn	close duplicate db failed
 pkg/ingestor/ingestctrl	engine_mgr.go	Warn	close duplicate db iter failed
-pkg/ingestor/ingestctrl	engine_mgr.go	Warn	close local engine failed
 pkg/ingestor/ingestctrl	engine_mgr.go	Warn	iterate duplicate db failed
 pkg/ingestor/ingestctrl	engine_mgr.go	Warn	remove duplicate db file failed
-pkg/ingestor/ingestctrl	engine_mgr.go	Warn	remove local db file failed
 pkg/ingestor/ingestctrl	engine_properties.go	Warn	decodeRangeProperties failed
 pkg/ingestor/ingestctrl	engine_properties.go	Warn	get sst table properties failed
 pkg/ingestor/ingestctrl	job_worker.go	Info	experiencing a wait timeout while writing to TiKV
 pkg/ingestor/ingestctrl	job_worker.go	Warn	meet retryable error when ingesting, will handle the job later
 pkg/ingestor/ingestctrl	job_worker.go	Warn	meet retryable error when writing to TiKV
 pkg/ingestor/ingestctrl	local.go	Debug	import write
-pkg/ingestor/ingestctrl	local.go	Error	do import meets error
 pkg/ingestor/ingestctrl	local.go	Error	scan region failed
 pkg/ingestor/ingestctrl	local.go	Info	generate region jobs
 pkg/ingestor/ingestctrl	local.go	Info	import engine ranges
@@ -1375,7 +1317,6 @@ pkg/types	time.go	Error	never happen because we've control the format!
 pkg/types	time.go	Warn	use gotime.local because sc.timezone is nil
 pkg/util	misc.go	Fatal	could not load cluster ssl
 pkg/util	misc.go	Info	Disabling weak cipherSuite
-pkg/util	wait_group_wrapper.go	Error	panic in the error group
 pkg/util	wait_group_wrapper.go	Info	WaitGroupEnhancedWrapper exec panic recovered
 pkg/util	wait_group_wrapper.go	Info	background process exited
 pkg/util	wait_group_wrapper.go	Info	background process started

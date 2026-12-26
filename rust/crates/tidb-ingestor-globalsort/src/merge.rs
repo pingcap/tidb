@@ -28,15 +28,17 @@ const MAX_MERGE_READER_MEMORY_PER_CORE: i64 = 256 << 20;
 /// Go `mergeCollector`: merged bytes and pairs into the subtask summary.
 pub struct MergeCollector {
     summary: Option<Arc<SubtaskSummary>>,
+    /// The merged bytes of the task's metrics, when the context has them.
+    merged_bytes: Option<prometheus::Counter>,
 }
 
 impl MergeCollector {
-    /// Go `NewMergeCollector`. Go also adds the bytes to Lightning's
-    /// `BytesCounter{state="merged"}` when the context carries the task's
-    /// common metrics; this port has no such metrics.
+    /// Go `NewMergeCollector`.
     #[must_use]
-    pub fn new(summary: Option<Arc<SubtaskSummary>>) -> Self {
-        Self { summary }
+    pub fn new(ctx: &Context, summary: Option<Arc<SubtaskSummary>>) -> Self {
+        let merged_bytes = tidb_lightning_metric::get_common_metric(ctx)
+            .map(|metrics| metrics.bytes_counter.with_label_values(&[tidb_lightning_metric::STATE_MERGED]));
+        Self { summary, merged_bytes }
     }
 }
 
@@ -47,6 +49,9 @@ impl Collector for MergeCollector {
         if let Some(s) = &self.summary {
             s.processed.fetch_add(bytes, Ordering::SeqCst);
             s.row_cnt.fetch_add(rows, Ordering::SeqCst);
+        }
+        if let Some(counter) = &self.merged_bytes {
+            counter.inc_by(bytes as f64);
         }
     }
 }

@@ -18,7 +18,7 @@ pub struct BackendConfig {
     /// Go `TaskType`.
     pub task_type: String,
     /// Go `WorkerConcurrency`.
-    pub worker_concurrency: usize,
+    pub worker_concurrency: WorkerConcurrency,
     /// Go `MemTableSize`.
     pub mem_table_size: usize,
     /// Go `LocalWriterMemCacheSize`.
@@ -50,93 +50,103 @@ pub const PAUSE_PD_SCHEDULER_SCOPE_GLOBAL: &str = "global";
 /// Go `ForcePartitionRegionThreshold`: force partition ranges only for tables
 /// of at least this many regions.
 pub const FORCE_PARTITION_REGION_THRESHOLD: usize = 100;
-/// The import client's Go `tikvCodec.EncodeKey`.
-fn tikv_codec(importer: &Arc<dyn ImportClient>) -> tidb_ingestor_simplesst::KeyCodec {
-    let importer = Arc::clone(importer);
-    Arc::new(move |key| importer.encode_key(key))
+/// Go `BackendConfig.WorkerConcurrency` (`atomic.Int32`): the region-job
+/// workers of the next import. A copy keeps its own value.
+#[derive(Debug)]
+pub struct WorkerConcurrency(std::sync::atomic::AtomicUsize);
+
+impl WorkerConcurrency {
+    /// Go `GetWorkerConcurrency`.
+    #[must_use]
+    pub fn get(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// Go `SetWorkerConcurrency`.
+    pub fn set(&self, concurrency: usize) {
+        self.0.store(concurrency, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
-/// Go `Backend`, owning local engines and their import client.
-pub struct Backend {
+impl From<usize> for WorkerConcurrency {
+    fn from(concurrency: usize) -> Self {
+        Self(concurrency.into())
+    }
+}
+
+impl Clone for WorkerConcurrency {
+    fn clone(&self) -> Self {
+        self.get().into()
+    }
+}
+
+/// The import client as the engine manager's Go `StoreHelper`.
+impl crate::engine_mgr::StoreHelper for Arc<dyn ImportClient> {
+    fn get_ts(&self) -> Result<u64> {
+        ImportClient::get_ts(&**self)
+    }
+    fn get_tikv_codec(&self) -> Option<tidb_ingestor_simplesst::KeyCodec> {
+        let importer = Arc::clone(self);
+        Some(Arc::new(move |key| importer.encode_key(key)))
+    }
+}
+
+/// Go `Ingestor`: writes engines and ingests them into TiKV; it manages no
+/// local engine.
+pub struct Ingestor {
     /// Go backend configuration.
     pub cfg: BackendConfig,
-    engine_mgr: crate::engine_mgr::EngineManager,
     importer: Arc<dyn ImportClient>,
     write_limiter: crate::localhelper::StoreWriteLimiter,
     collector: Mutex<Option<crate::region_job::Collector>>,
+    /// Go `metrics`: the common metrics of the context it was created under.
+    metrics: Option<Arc<tidb_lightning_metric::Common>>,
     /// Go `ShouldCheckTiKV`, which imports and ADD INDEX set, once
     /// `tikvSideCheckFreeSpace` has looked at the stores' versions.
     check_tikv_space: bool,
 }
+
+/// Go `Backend`: an ingestor with the local engines it manages.
+pub struct Backend {
+    ingestor: Ingestor,
+    engine_mgr: crate::engine_mgr::EngineManager,
+}
+
+impl std::ops::Deref for Backend {
+    type Target = Ingestor;
+    fn deref(&self) -> &Ingestor {
+        &self.ingestor
+    }
+}
+
 impl Backend {
     /// Go `NewBackend`.
-    pub fn new(cfg: BackendConfig, importer: Arc<dyn ImportClient>) -> Result<Self> {
-        Self::over(cfg, importer, crate::engine_mgr::EngineManager::new)
-    }
-
-    /// Go `NewIngestor`: a backend that ingests external engines only, so it
-    /// needs no sort directory.
-    pub fn new_ingestor(cfg: BackendConfig, importer: Arc<dyn ImportClient>) -> Result<Self> {
-        Self::over(cfg, importer, |cfg, codec| Ok(crate::engine_mgr::EngineManager::without_sort_dir(cfg, codec)))
-    }
-
-    /// A backend over `importer`, once its stores support multi-ingest.
-    fn over(
-        cfg: BackendConfig,
-        importer: Arc<dyn ImportClient>,
-        engine_mgr: impl FnOnce(
-            BackendConfig,
-            Option<tidb_ingestor_simplesst::KeyCodec>,
-        ) -> Result<crate::engine_mgr::EngineManager>,
-    ) -> Result<Self> {
-        importer.check_multi_ingest_support(&Context::background())?;
-        let check_tikv_space = !tikv_side_check_free_space(importer.as_ref());
-        let engine_mgr = engine_mgr(cfg.clone(), Some(tikv_codec(&importer)))?;
-        Ok(Self {
-            cfg,
-            engine_mgr,
-            importer,
-            write_limiter: crate::localhelper::StoreWriteLimiter::new(0),
-            collector: Mutex::new(None),
-            check_tikv_space,
-        })
+    pub fn new(ctx: &Context, cfg: BackendConfig, importer: Arc<dyn ImportClient>) -> Result<Self> {
+        Self::over(Ingestor::new(ctx, cfg, importer)?)
     }
 
     /// Go `NewBackendForTest`: a backend over `store_helper` (Go
     /// `StoreHelper`: the store's codec and timestamp), without PD or the
     /// multi-ingest probe.
-    pub fn new_for_test(cfg: BackendConfig, store_helper: Arc<dyn ImportClient>) -> Result<Self> {
-        let engine_mgr = crate::engine_mgr::EngineManager::new(cfg.clone(), Some(tikv_codec(&store_helper)))?;
-        Ok(Self {
-            cfg,
-            engine_mgr,
-            importer: store_helper,
-            write_limiter: crate::localhelper::StoreWriteLimiter::new(0),
-            collector: Mutex::new(None),
-            check_tikv_space: false,
-        })
+    pub fn new_for_test(ctx: &Context, cfg: BackendConfig, store_helper: Arc<dyn ImportClient>) -> Result<Self> {
+        Self::over(Ingestor::new_for_test(ctx, cfg, store_helper))
     }
 
-    /// Go `Backend.GetTiKVCodec`: the store's key codec, which the local
-    /// engine's and the global-sort writers encode keys with.
-    #[must_use]
-    pub fn get_tikv_codec(&self) -> tidb_ingestor_simplesst::KeyCodec {
-        tikv_codec(&self.importer)
+    fn over(ingestor: Ingestor) -> Result<Self> {
+        let engine_mgr = crate::engine_mgr::EngineManager::new(
+            ingestor.cfg.clone(),
+            Arc::new(Arc::clone(&ingestor.importer)),
+            tidb_lightning_log::wrap_logutil(tidb_logutil::bg_logger()),
+        )?;
+        Ok(Self { ingestor, engine_mgr })
     }
 
-    /// Go `SetCollector`: told the bytes and pairs of every written job of
-    /// an external engine.
-    pub fn set_collector(&self, collector: Option<crate::region_job::Collector>) {
-        *self.collector.lock().unwrap() = collector;
-    }
     /// Go `Backend.OpenEngine` and `engineManager.OpenEngine`.
     pub fn open_engine(&self, id: [u8; 16], ts: u64) -> Result<Arc<Engine>> {
         self.engine_mgr.open_engine(id, ts)
     }
 
-    /// Go `Backend.ImportEngine`: the external engine of `id`, or its local
-    /// engine, written and ingested into TiKV through SST write and ingest
-    /// RPCs, never transactional key writes.
+    /// Go `Backend.ImportEngine`: the engine of `id` written and ingested into
+    /// TiKV through SST write and ingest RPCs, never transactional key writes.
     pub fn import_engine(
         &self,
         ctx: &Context,
@@ -146,24 +156,142 @@ impl Backend {
     ) -> Result<()> {
         let (region_split_size, region_split_keys) =
             self.adjust_region_split_size_keys(ctx, region_split_size, region_split_keys);
-        let engine_uuid = uuid::Uuid::from_bytes(id).to_string();
-        if let Some(external) = self.engine_mgr.get_external_engine(id) {
-            let mut external = external.lock().unwrap();
-            return self.import_engine_inner(ctx, &engine_uuid, external.as_mut(), region_split_size, region_split_keys);
-        }
         // skip if engine not exist. See the comment of `CloseEngine` for more detail.
         let Ok(engine) = self.engine(id) else {
             return Ok(());
         };
-        // Go `lockEngine(engineUUID, importMutexStateImport)`.
-        engine.set_importing(true);
-        let result = LocalEngine::new(Arc::clone(&engine), region_split_size, region_split_keys).and_then(|mut local| {
-            self.import_engine_inner(ctx, &engine_uuid, &mut local, region_split_size, region_split_keys)
-        });
-        engine.set_importing(false);
-        result
+        let _importing = engine.lock(crate::engine::ImportMutexState::Import);
+        let mut local_engine = LocalEngine::new(Arc::clone(&engine), region_split_size, region_split_keys)?;
+        self.ingest_engine(ctx, &mut local_engine, region_split_size, region_split_keys)
     }
 
+    /// Go `Backend.SetTSBeforeImportEngine`: a zero `ts` allocates one from
+    /// PD.
+    pub fn set_ts_before_import_engine(&self, id: [u8; 16], mut ts: u64) -> Result<()> {
+        let Ok(engine) = self.engine(id) else {
+            return Err(Error::Other(format!(
+                "engine {} not found in SetTSBeforeImportEngine",
+                uuid::Uuid::from_bytes(id)
+            )));
+        };
+        let _closing = engine.lock(crate::engine::ImportMutexState::Close);
+        if ts == 0 {
+            let allocated = self.importer.get_ts()?;
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/afterSetTSBeforeImportEngine").is_some() {
+                return Err(Error::Other("mock err".into()));
+            }
+            ts = allocated;
+        }
+        engine.set_ts(ts)
+    }
+    /// Go `Backend.ResetEngineSkipAllocTS`.
+    pub fn reset_engine_skip_alloc_ts(&self, id: [u8; 16], generation: Option<u64>) -> Result<()> {
+        self.engine_mgr.reset_imported(id, generation)
+    }
+    /// Go `Backend.UnsafeImportAndReset`: imports what an engine holds and
+    /// empties it, leaving it open for more rows. The caller has flushed the
+    /// engine and keeps its writers from writing.
+    ///
+    /// # Errors
+    /// No timestamp could be allocated, or the import or the reset failed.
+    pub fn unsafe_import_and_reset(
+        &self,
+        ctx: &Context,
+        id: [u8; 16],
+        region_split_size: i64,
+        region_split_keys: i64,
+    ) -> tidb_lightning_backend::Result<()> {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/mockUnsafeImportAndResetError").is_some() {
+            return Err(tidb_lightning_backend::Error::other("mock unsafe import and reset error"));
+        }
+        // Allocate before import so a failed allocation leaves data and import
+        // counters unchanged.
+        let next_ts = self.importer.get_ts().map_err(crate::local_backend::err)?;
+        // The engine is not closed: it takes rows again after the reset.
+        tidb_lightning_backend::ClosedEngine::new(self, "<import-and-reset>", uuid::Uuid::from_bytes(id), 0)
+            .import(ctx, region_split_size, region_split_keys)?;
+        self.engine_mgr.reset_engine(id, next_ts).map_err(crate::local_backend::err)
+    }
+    /// Go `Backend.CleanupEngine`.
+    pub fn cleanup_engine(&self, id: [u8; 16]) -> Result<()> {
+        self.engine_mgr.cleanup_engine(id)
+    }
+    /// Go `Backend.CleanupAllLocalEngines`.
+    pub fn cleanup_all_local_engines(&self) {
+        self.engine_mgr.cleanup_all_local_engines();
+    }
+    /// Go `Backend.Close`.
+    pub fn close(&self) {
+        self.engine_mgr.close();
+    }
+    /// Go `Backend.TotalMemoryConsume`.
+    pub fn total_memory_consume(&self) -> u64 {
+        self.engine_mgr.total_memory_consume()
+    }
+    /// Go `Backend.CloseEngine`.
+    pub fn close_engine(&self, id: [u8; 16]) -> Result<()> {
+        self.engine_mgr.close_engine(id)
+    }
+    /// Go `Backend.FlushEngine`.
+    pub fn flush_engine(&self, id: [u8; 16]) -> Result<()> {
+        self.engine_mgr.flush_engine(id)
+    }
+    /// Go `Backend.FlushAllEngines`.
+    pub fn flush_all_engines(&self) -> Result<()> {
+        self.engine_mgr.flush_all_engines()
+    }
+    /// Go `engineManager.rLockEngine`.
+    pub(crate) fn engine(&self, id: [u8; 16]) -> Result<Arc<Engine>> {
+        self.engine_mgr.engine(id)
+    }
+    /// Go `Backend.GetImportedKVCount`.
+    pub fn get_imported_kv_count(&self, id: [u8; 16]) -> i64 {
+        self.engine_mgr.get_imported_kv_count(id) as i64
+    }
+}
+
+impl Ingestor {
+    /// Go `NewIngestor`: its stores must support multi-ingest.
+    ///
+    /// # Errors
+    /// A store does not support multi-ingest, or could not be asked.
+    pub fn new(ctx: &Context, cfg: BackendConfig, importer: Arc<dyn ImportClient>) -> Result<Self> {
+        importer.check_multi_ingest_support(ctx)?;
+        let check_tikv_space = !tikv_side_check_free_space(importer.as_ref());
+        Ok(Self::over(ctx, cfg, importer, check_tikv_space))
+    }
+
+    /// Go `NewIngestorForTest`: an ingestor over `store_helper`, without PD or
+    /// the multi-ingest probe.
+    #[must_use]
+    pub fn new_for_test(ctx: &Context, cfg: BackendConfig, store_helper: Arc<dyn ImportClient>) -> Self {
+        Self::over(ctx, cfg, store_helper, false)
+    }
+
+    fn over(ctx: &Context, cfg: BackendConfig, importer: Arc<dyn ImportClient>, check_tikv_space: bool) -> Self {
+        Self {
+            cfg,
+            importer,
+            write_limiter: crate::localhelper::StoreWriteLimiter::new(0),
+            collector: Mutex::new(None),
+            metrics: tidb_lightning_metric::get_common_metric(ctx),
+            check_tikv_space,
+        }
+    }
+
+    /// Go `Backend.GetTiKVCodec`: the store's key codec, which the local
+    /// engine's and the global-sort writers encode keys with.
+    #[must_use]
+    pub fn get_tikv_codec(&self) -> tidb_ingestor_simplesst::KeyCodec {
+        let importer = Arc::clone(&self.importer);
+        Arc::new(move |key| importer.encode_key(key))
+    }
+
+    /// Go `SetCollector`: told the bytes and pairs of every written job of
+    /// an external engine.
+    pub fn set_collector(&self, collector: Option<crate::region_job::Collector>) {
+        *self.collector.lock().unwrap() = collector;
+    }
     /// Go `IngestExternalEngine`: an external engine created by
     /// `globalsort.NewExternalEngine` written and ingested into TiKV.
     ///
@@ -178,7 +306,7 @@ impl Backend {
     ) -> Result<()> {
         let (region_split_size, region_split_keys) =
             self.adjust_region_split_size_keys(ctx, region_split_size, region_split_keys);
-        self.import_engine_inner(ctx, "external", e, region_split_size, region_split_keys)
+        self.ingest_engine(ctx, e, region_split_size, region_split_keys)
     }
 
     /// Go `adjustRegionSplitSizeKeys`: the given region split size and keys,
@@ -202,11 +330,10 @@ impl Backend {
         (region_split_size, region_split_keys)
     }
 
-    /// Go `Backend.ImportEngine` once the engine is chosen.
-    fn import_engine_inner(
+    /// Go `Ingestor.ingestEngine`.
+    fn ingest_engine(
         &self,
         ctx: &Context,
-        engine_uuid: &str,
         e: &mut dyn tidb_ingestor_engineapi::Engine,
         region_split_size: u64,
         region_split_keys: usize,
@@ -214,7 +341,7 @@ impl Backend {
         let (lf_total_size, lf_length) = e.kv_statistics();
         if lf_total_size == 0 {
             // engine is empty, this is likes because it's a index engine but the table contains no index
-            tidb_log::info("engine contains no kv, skip import", &[tidb_log::Field::string("engine", engine_uuid)]);
+            tidb_log::info("engine contains no kv, skip import", &[tidb_log::Field::string("engine", &e.id())]);
             return Ok(());
         }
         // split sorted file into range about regionSplitSize per file
@@ -226,6 +353,8 @@ impl Backend {
             "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/ForcePartitionRegionThreshold",
             &mut force_split_threshold,
         );
+        let range_fields =
+            [("startKey", &start_key), ("endKey", &end_key)].map(|(name, key)| tidb_log::Field::string(name, &*tidb_redact::key(key)));
         // We only force partition range when the table is large enough (>= 100 regions).
         // This is to avoid unnecessary RPC calls for small tables.
         let _remove_table_split_range = (tidb_config_kerneltype::is_classic()
@@ -233,6 +362,7 @@ impl Backend {
             && !end_key.is_empty()
             && split_keys.len() - 1 >= force_split_threshold)
             .then(|| -> Result<ForceTableSplitRange<'_>> {
+                tidb_log::info("force partition range", &range_fields);
                 let stores = self.importer.all_stores(ctx)?;
                 Ok(self.force_table_split_range(&start_key, &end_key, &stores))
             })
@@ -265,7 +395,7 @@ impl Backend {
         // the import ends.
         let (switch_ctx, stop_switch) = Context::with_cancel(ctx);
         let switching = (!self.cfg.raft_kv2_switch_mode_duration.is_zero()).then(|| {
-            tidb_log::info("switch import mode of ranges", &[]);
+            tidb_log::info("switch import mode of ranges", &range_fields);
             crate::tikv_mode::switch_mode_periodically(
                 &switch_ctx,
                 Arc::clone(&self.importer),
@@ -277,10 +407,15 @@ impl Backend {
         tidb_log::info(
             "start import engine",
             &[
-                tidb_log::Field::string("uuid", engine_uuid),
+                tidb_log::Field::string("engine", &e.id()),
                 tidb_log::Field::new("region ranges", tidb_log::Value::I64(split_keys.len() as i64 - 1)),
                 tidb_log::Field::new("count", tidb_log::Value::I64(lf_length)),
                 tidb_log::Field::new("size", tidb_log::Value::I64(lf_total_size)),
+                tidb_log::Field::new(
+                    "maxReqInFlight",
+                    tidb_log::Value::I64(crate::rate_limiter_param::get_max_ingest_concurrency()),
+                ),
+                tidb_log::Field::new("maxReqPerSec", tidb_log::Value::F64(crate::rate_limiter_param::get_max_ingest_per_sec())),
             ],
         );
         tidb_failpoint::inject_call(
@@ -288,6 +423,9 @@ impl Backend {
             &mut (),
         );
         let result = self.do_import(ctx, e, &split_keys, region_split_size, region_split_keys);
+        if let Some(error) = result.as_ref().err().filter(|error| !tidb_lightning_log::is_context_canceled_error(Some(*error))) {
+            tidb_log::error("do import meets error", &[tidb_logutil::zap_error(error)]);
+        }
         stop_switch.cancel();
         if let Some(switching) = switching {
             let _ = switching.join();
@@ -298,7 +436,7 @@ impl Backend {
         tidb_log::info(
             "import engine success",
             &[
-                tidb_log::Field::string("uuid", engine_uuid),
+                tidb_log::Field::string("engine", &e.id()),
                 tidb_log::Field::new("size", tidb_log::Value::I64(lf_total_size)),
                 tidb_log::Field::new("kvs", tidb_log::Value::I64(lf_length)),
                 tidb_log::Field::new("importedSize", tidb_log::Value::I64(imported_size)),
@@ -369,6 +507,7 @@ impl Backend {
             &self.write_limiter,
             collector.as_ref(),
             self.check_tikv_space,
+            self.metrics.as_ref(),
         )
     }
 
@@ -413,7 +552,7 @@ impl Backend {
             }
         });
         ForceTableSplitRange {
-            backend: self,
+            ingestor: self,
             store_ids,
             remove: sst::RemovePartitionRangeRequest { range: Some(range) },
             cancel: Some(cancel),
@@ -461,79 +600,6 @@ impl Backend {
             end,
             min_commit_ts,
         )
-    }
-    /// Go `Backend.SetTSBeforeImportEngine`: a zero `ts` allocates one from
-    /// PD.
-    pub fn set_ts_before_import_engine(&self, id: [u8; 16], mut ts: u64) -> Result<()> {
-        let engine = self.engine(id)?;
-        if ts == 0 {
-            let allocated = self.importer.get_ts()?;
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/afterSetTSBeforeImportEngine").is_some() {
-                return Err(Error::Other("mock err".into()));
-            }
-            ts = allocated;
-        }
-        engine.set_ts(ts)
-    }
-    /// Go `Backend.ResetEngineSkipAllocTS`.
-    pub fn reset_engine_skip_alloc_ts(&self, id: [u8; 16], generation: Option<u64>) -> Result<()> {
-        self.engine_mgr.reset_imported(id, generation)
-    }
-    /// Go `Backend.CleanupEngine`.
-    pub fn cleanup_engine(&self, id: [u8; 16]) -> Result<()> {
-        self.engine_mgr.cleanup_engine(id)
-    }
-    /// Go `Backend.CleanupAllLocalEngines`.
-    pub fn cleanup_all_local_engines(&self) {
-        self.engine_mgr.cleanup_all_local_engines();
-    }
-    /// Go `Backend.Close`.
-    pub fn close(&self) -> Result<()> {
-        self.engine_mgr.close()
-    }
-    /// Go `Backend.TotalMemoryConsume`.
-    pub fn total_memory_consume(&self) -> u64 {
-        self.engine_mgr.total_memory_consume()
-    }
-    /// Go `Backend.FlushEngine`.
-    pub fn flush_engine(&self, id: [u8; 16]) -> Result<()> {
-        self.engine_mgr.flush_engine(id)
-    }
-    /// Go `Backend.FlushAllEngines`.
-    pub fn flush_all_engines(&self) -> Result<()> {
-        self.engine_mgr.flush_all_engines()
-    }
-    /// Go `engineManager.rLockEngine`.
-    pub(crate) fn engine(&self, id: [u8; 16]) -> Result<Arc<Engine>> {
-        self.engine_mgr.engine(id)
-    }
-    /// The import client the backend writes and allocates TSOs through.
-    pub(crate) fn importer(&self) -> &dyn ImportClient {
-        self.importer.as_ref()
-    }
-    /// Go `Backend.GetImportedKVCount`.
-    pub fn get_imported_kv_count(&self, id: [u8; 16]) -> i64 {
-        self.engine_mgr.get_imported_kv_count(id) as i64
-    }
-    /// Go `Backend.GetExternalEngineKVStatistics`.
-    pub fn get_external_engine_kv_statistics(&self, id: [u8; 16]) -> (i64, i64) {
-        self.engine_mgr.get_external_engine_kv_statistics(id)
-    }
-    /// Go `Backend.GetExternalEngineConflictInfo`.
-    pub fn get_external_engine_conflict_info(&self, id: [u8; 16]) -> tidb_ingestor_engineapi::ConflictInfo {
-        self.engine_mgr.get_external_engine_conflict_info(id)
-    }
-    /// Go `engineManager.closeEngine`'s external branch: the global-sort
-    /// engine over `cfg`'s sorted files, at `ts` or a TS allocated now.
-    pub fn close_external_engine(
-        &self,
-        id: [u8; 16],
-        cfg: &tidb_lightning_backend::ExternalEngineConfig,
-        ts: u64,
-    ) -> Result<()> {
-        let ts = if ts == 0 { self.importer.get_ts()? } else { ts };
-        self.engine_mgr.close_external_engine(id, cfg, ts);
-        Ok(())
     }
 }
 /// Go's local `Engine` as `engineapi.Engine`, with the region split size and
@@ -1075,7 +1141,7 @@ pub(crate) const MAX_RETRY_TIMES: u64 = 20;
 /// Go `forceTableSplitRange`'s `resetter`: stops the refresh, then removes
 /// the partition range from every store.
 struct ForceTableSplitRange<'a> {
-    backend: &'a Backend,
+    ingestor: &'a Ingestor,
     store_ids: Vec<(u64, String)>,
     remove: sst::RemovePartitionRangeRequest,
     cancel: Option<tidb_goruntime::chan::Sender<()>>,
@@ -1093,7 +1159,7 @@ impl Drop for ForceTableSplitRange<'_> {
                 "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/RemovePartitionRangeRequest",
                 &mut (),
             );
-            self.backend.importer.remove_force_partition_range(id, self.remove.clone())
+            self.ingestor.importer.remove_force_partition_range(id, self.remove.clone())
         });
     }
 }
@@ -1240,12 +1306,11 @@ mod external_tests {
         }
     }
 
-    /// Go `ImportEngine` of an external engine (`CloseEngine` with an
-    /// external config): sorted files from 3 overlapping writers, split into
+    /// Go `IngestExternalEngine`: sorted files from 3 overlapping writers, split into
     /// range jobs, are written region by region with duplicates removed, and
     /// the imported count is verified against the loaded one.
     #[test]
-    fn import_engine_writes_an_external_engine_region_by_region() {
+    fn ingest_external_engine_writes_region_by_region() {
         let ctx = Context::background();
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn tidb_objstore::storeapi::Storage> =
@@ -1290,12 +1355,13 @@ mod external_tests {
         job_keys.extend(group.interior_range_job_keys);
         job_keys.push(meta.end_key.clone());
         let client = Arc::new(TwoRegions::default());
-        let backend = Backend::new(
+        let ingestor = Ingestor::new(
+            &Context::background(),
             BackendConfig {
                 local_store_dir: dir.path().join("sort"),
                 resource_group_name: String::new(),
                 task_type: String::new(),
-                worker_concurrency: 3,
+                worker_concurrency: 3.into(),
                 mem_table_size: 1024,
                 local_writer_mem_cache_size: 1024,
                 dupe_detect_enabled: false,
@@ -1308,29 +1374,26 @@ mod external_tests {
             client.clone(),
         )
         .unwrap();
-        let id = *uuid::Uuid::new_v4().as_bytes();
-        backend
-            .close_external_engine(
-                id,
-                &tidb_lightning_backend::ExternalEngineConfig {
-                    ext_store: Arc::clone(&store),
-                    data_files: group.data_files,
-                    stat_files: group.stat_files,
-                    start_key: meta.start_key.clone(),
-                    end_key: meta.end_key.clone(),
-                    job_keys: job_keys.clone(),
-                    split_keys: job_keys,
-                    total_file_size: 100,
-                    total_kv_count: 0,
-                    check_hotspot: false,
-                    mem_capacity: 1 << 30,
-                    on_dup: OnDuplicateKey::Remove,
-                    file_prefix: "1/3".into(),
-                },
-                42,
-            )
-            .unwrap();
-        backend.import_engine(&ctx, id, 96 << 20, 7).unwrap();
+        let mut engine = tidb_ingestor_globalsort::Engine::new(
+            tidb_ingestor_globalsort::EngineConfig {
+                ext_store: Arc::clone(&store),
+                data_files: group.data_files,
+                stat_files: group.stat_files,
+                start_key: meta.start_key.clone(),
+                end_key: meta.end_key.clone(),
+                job_keys: job_keys.clone(),
+                split_keys: job_keys,
+                total_file_size: 100,
+                total_kv_count: 0,
+                check_hotspot: false,
+                mem_capacity: 1 << 30,
+                on_dup: OnDuplicateKey::Remove,
+                file_prefix: "1/3".into(),
+            },
+            3,
+            42,
+        );
+        ingestor.ingest_external_engine(&ctx, &mut engine, 96 << 20, 7).unwrap();
         let unique: Vec<(String, String)> =
             want.into_iter().filter(|(_, v)| v.len() == 1).map(|(k, mut v)| (k, v.remove(0))).collect();
         let writes = client.writes.lock().unwrap();
@@ -1344,8 +1407,7 @@ mod external_tests {
         }
         written.sort();
         assert_eq!(written, unique);
-        assert_eq!(backend.get_external_engine_kv_statistics(id).1, unique.len() as i64);
-        backend.cleanup_engine(id).unwrap();
-        assert_eq!(backend.get_external_engine_kv_statistics(id), (0, 0));
+        assert_eq!(tidb_ingestor_engineapi::Engine::imported_statistics(&engine).1, unique.len() as i64);
+        tidb_ingestor_engineapi::Engine::close(&mut engine).unwrap();
     }
 }

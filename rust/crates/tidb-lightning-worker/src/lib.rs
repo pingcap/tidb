@@ -23,6 +23,7 @@ use std::time::Instant;
 
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 
+use tidb_gocontext::Context;
 use tidb_lightning_metric::{from_context, Metrics};
 
 /// A worker managed by a [`Pool`].
@@ -41,7 +42,7 @@ pub struct Pool {
 
 impl Pool {
     /// Creates a worker pool with `limit` workers.
-    pub fn new(context: &tikv_client::trace::TraceContext, limit: isize, name: String) -> Self {
+    pub fn new(context: &Context, limit: isize, name: String) -> Self {
         let capacity = usize::try_from(limit).expect("negative worker limit");
         let (workers_tx, workers_rx) = bounded(capacity);
         for id in 0..capacity {
@@ -113,7 +114,7 @@ mod tests {
     #[test]
     fn apply_recycle() {
         let pool = Pool::new(
-            &tikv_client::trace::TraceContext::default(),
+            &Context::background(),
             3,
             "test".to_owned(),
         );

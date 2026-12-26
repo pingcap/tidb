@@ -158,14 +158,11 @@ impl Session {
     pub fn run_import_query(
         &mut self,
         ctx: &Context,
-        q: &QuerySource,
-        import_sql: &str,
-        column_cnt: usize,
-        mem_quota: i64,
+        query: &tidb_dxf_importinto::ImportQuery<'_>,
         output: &tidb_goruntime::chan::Sender<QueryChunk>,
     ) -> Result<(), DriverError> {
-        let (import_stmt, node) = self.prepare_import_query(q, import_sql)?;
-        let result = self.run_prepared_import_query(ctx, &import_stmt, &node, column_cnt, mem_quota, output);
+        let (import_stmt, node) = self.prepare_import_query(query)?;
+        let result = self.run_prepared_import_query(ctx, &import_stmt, &node, query.column_cnt, query.mem_quota, output);
         // The stale transaction ends with the query, so the session is no
         // longer in a transaction.
         self.discard_stale_statement_transaction();
@@ -177,9 +174,9 @@ impl Session {
     /// the source tables at `q.ReadTS`.
     fn prepare_import_query(
         &mut self,
-        q: &QuerySource,
-        import_sql: &str,
+        query: &tidb_dxf_importinto::ImportQuery<'_>,
     ) -> Result<(tidb_ast::Stmt, tidb_ast::QueryStmt), DriverError> {
+        let q = query.source;
         q.restore_states(self).map_err(unknown)?;
         if tidb_config_kerneltype::is_next_gen() {
             // Optimization can execute uncorrelated subqueries and cache
@@ -193,13 +190,17 @@ impl Session {
         self.vars.in_mview_maintenance = q.in_mview_maintenance;
         self.vars.restricted_sql = true;
         self.vars.request_source_type = std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_DIST_TASK);
+        // Go `ContextWithInitializedExecDetails`: the caller reads what the
+        // query's requests received.
+        self.ctx_exec_details = Some(std::sync::Arc::clone(query.exec_details));
+        self.context_with_initialized_exec_details(query.import_sql);
         let domain = self
             .domain_services()
             .and_then(|services| services.domain.upgrade())
             .ok_or_else(|| DriverError::unsupported("the session has no domain to read the import query schema from"))?;
         let parent = self.lock_catalog()?.clone();
         let is = crate::domain::cluster_session_node::build_import_query_info_schema(&domain, q, &parent)?;
-        let (import_stmt, node) = self.parse_import_query(import_sql)?;
+        let (import_stmt, node) = self.parse_import_query(query.import_sql)?;
         // Go `Compile`'s preprocessor over the SELECT.
         tidb_planner::preprocess::check_param_marker(&node).map_err(DriverError::from)?;
         // The statement reads the minimal info schema through the stale

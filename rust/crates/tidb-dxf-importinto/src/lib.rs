@@ -14,6 +14,7 @@ mod collect_conflicts;
 mod conflict_resolution;
 pub mod expired_file_daemon;
 mod gc_barrier_daemon;
+mod metrics;
 pub mod job;
 pub mod planner;
 pub mod proto;
@@ -53,7 +54,7 @@ pub(crate) fn driver(error: tidb_driver_error::DriverError) -> Error {
 pub(crate) fn verify_checksum_error(error: tidb_executor_importer::table_import::VerifyChecksumError) -> Error {
     use tidb_executor_importer::table_import::VerifyChecksumError;
     match error {
-        VerifyChecksumError::Remote(error) => driver(error),
+        VerifyChecksumError::Driver(error) => driver(error),
         VerifyChecksumError::Mismatch(error) => Arc::new(error),
     }
 }
@@ -89,7 +90,10 @@ pub trait ImportStore: Send + Sync {
         base: i64,
     ) -> Result<(), String>;
     /// Go `store.NewEtcdCli(store)`, for the PiTR and changefeed prechecks.
-    fn etcd(&self) -> Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>>;
+    ///
+    /// # Errors
+    /// The client could not be made.
+    fn etcd(&self) -> Result<Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>>, String>;
     /// Go `infosync.GetServerInfo()`: this instance's server info JSON.
     fn local_server_info(&self) -> Option<serde_json::Value>;
     /// Go `GetPDClient().GetClusterID(ctx)`.
@@ -116,6 +120,19 @@ pub trait ImportStore: Send + Sync {
     /// steps read and delete rows through. `None` for a store without TiKV.
     fn kv_storage(&self) -> Option<Arc<dyn tidb_kv::kv_storage::Storage>> {
         None
+    }
+    /// Go `ingestctrl.NewTiKVChecksumManagerForImportInto` of the default
+    /// resource group.
+    ///
+    /// # Errors
+    /// The store has no TiKV to read a checksum from.
+    fn checksum_manager_for_import_into(
+        &self,
+        _task_id: i64,
+        _dist_sql_scan_concurrency: u64,
+        _backoff_weight: i32,
+    ) -> Result<tidb_ingestor_ingestctrl::checksum::TiKVChecksumManager, String> {
+        Err("the store of this instance has no TiKV".to_owned())
     }
 }
 
@@ -160,19 +177,30 @@ pub(crate) fn task_import_store(runtime: Option<&tidb_dxf_dxfutil::TaskRuntime>)
     import_store_of(runtime.map(|runtime| runtime.store()).as_deref())
 }
 
+/// The SELECT that [`ImportQueryRunner`] runs.
+pub struct ImportQuery<'a> {
+    /// The captured query, read at its `ReadTS`.
+    pub source: &'a tidb_executor_importer::query_source::QuerySource,
+    /// The IMPORT INTO statement the SELECT is part of.
+    pub import_sql: &'a str,
+    /// The fields the import expects.
+    pub column_cnt: usize,
+    /// The query's memory quota.
+    pub mem_quota: i64,
+    /// Go's `util.ExecDetailsKey` value of the query's context: what its
+    /// requests received.
+    pub exec_details: &'a Arc<tikv_client::util::ExecDetails>,
+}
+
 /// Go `executor.RunImportQuery(ctx, sctx, q, importSQL, memQuota, output)`:
-/// runs the SELECT of the IMPORT INTO statement `import_sql` at
-/// `q.ReadTS` in the worker session `sctx`, sending the result chunks to
+/// runs `query` in the worker session `sctx`, sending the result chunks to
 /// `output`. The executor's session tier provides it
 /// ([`set_import_query_runner`]); `sctx` takes the submitter's session
 /// states, so the caller destroys it.
 pub type ImportQueryRunner = fn(
     ctx: &tidb_gocontext::Context,
     sctx: &dyn tidb_dxf_storage::SessionContext,
-    q: &tidb_executor_importer::query_source::QuerySource,
-    import_sql: &str,
-    column_cnt: usize,
-    mem_quota: i64,
+    query: &ImportQuery<'_>,
     output: &tidb_goruntime::chan::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
 ) -> Result<(), Error>;
 
@@ -187,17 +215,14 @@ pub fn set_import_query_runner(runner: ImportQueryRunner) {
 pub(crate) fn run_import_query(
     ctx: &tidb_gocontext::Context,
     sctx: &dyn tidb_dxf_storage::SessionContext,
-    q: &tidb_executor_importer::query_source::QuerySource,
-    import_sql: &str,
-    column_cnt: usize,
-    mem_quota: i64,
+    query: &ImportQuery<'_>,
     output: &tidb_goruntime::chan::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
 ) -> Result<(), Error> {
     let runner = IMPORT_QUERY_RUNNER
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .ok_or_else(|| plain("this instance cannot run import queries"))?;
-    runner(ctx, sctx, q, import_sql, column_cnt, mem_quota, output)
+    runner(ctx, sctx, query, output)
 }
 
 /// Go `importinto`'s `init`: registers the task type's scheduler,
@@ -236,7 +261,9 @@ mod tests {
         let local = tidb_lightning_verification::KvChecksum::make(1, 1, 1);
         let plan = Plan { checksum: PostOpLevel::Required, ..Plan::default() };
         let unequal = || Ok(RemoteChecksum { checksum: 2, total_kvs: 2, total_bytes: 2, ..Default::default() });
-        let error = super::verify_checksum_error(verify_checksum(&plan, &local, unequal).unwrap_err());
+        let error = super::verify_checksum_error(
+            verify_checksum(&tidb_gocontext::Context::background(), &plan, &local, &tidb_logutil::bg_logger(), unequal).unwrap_err(),
+        );
         assert!(!tidb_lightning_common::is_retryable_error(error.as_ref()));
         assert_eq!(
             error.to_string(),

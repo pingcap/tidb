@@ -35,15 +35,21 @@ impl TikvImportStore {
         self.storage.store()
     }
 
+    /// Go `store.GetClient()`: the store's coprocessor client.
+    fn kv_client(&self) -> Result<Arc<dyn tidb_kv::Client>, String> {
+        if !self.other_keyspace {
+            return self.domain.kv_client.clone().ok_or_else(|| "this instance has no coprocessor client".to_owned());
+        }
+        Ok(tidb_session::domain::cross_ks::store_kv_client(self.store().clone()))
+    }
+
     /// Go `store.NewEtcdCli(store)`: a client under the store's keyspace
     /// namespace.
-    fn etcd_client(&self) -> Result<Arc<EtcdClient>, String> {
+    fn etcd_client(&self) -> Result<Option<Arc<EtcdClient>>, String> {
         if !self.other_keyspace {
-            return self.domain.etcd_client().ok_or_else(|| "this instance has no etcd client".to_owned());
+            return Ok(self.domain.etcd_client());
         }
-        tidb_store::new_etcd_cli(self.store(), &self.config.cluster_security)?
-            .map(Arc::new)
-            .ok_or_else(|| "the store has no etcd endpoints".to_owned())
+        Ok(tidb_store::new_etcd_cli(self.store(), &self.config.cluster_security)?.map(Arc::new))
     }
 
     /// Go `autoIDRequirement`: the store's allocators, and the AutoID service
@@ -52,8 +58,9 @@ impl TikvImportStore {
         if !self.other_keyspace {
             return Ok(Arc::clone(&self.domain.auto_ids));
         }
+        let etcd = self.etcd_client()?.ok_or_else(|| "the store has no etcd endpoints".to_owned())?;
         let service = tidb_autoid::auto_id_client::AutoIdClient::for_keyspace(
-            Arc::new(tidb_autoid::auto_id_client::EtcdAutoIdLeader(self.etcd_client()?)),
+            Arc::new(tidb_autoid::auto_id_client::EtcdAutoIdLeader(etcd)),
             self.config.cluster_security.clone(),
             self.store().store().keyspace().context_keyspace_id().unwrap_or(tikv_client::tikv::NULLSPACE_ID),
         )
@@ -123,10 +130,8 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
         allocator.0.rebase(base as u64).map_err(|e| e.to_string())
     }
 
-    fn etcd(&self) -> Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>> {
-        self.etcd_client()
-            .ok()
-            .map(|client| Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(client)) as Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>)
+    fn etcd(&self) -> Result<Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>>, String> {
+        Ok(self.etcd_client()?.map(|client| Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(client)) as _))
     }
 
     fn local_server_info(&self) -> Option<serde_json::Value> {
@@ -177,6 +182,22 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
 
     fn kv_storage(&self) -> Option<Arc<dyn tidb_kv::kv_storage::Storage>> {
         Some(Arc::new(self.storage.clone()))
+    }
+
+    fn checksum_manager_for_import_into(
+        &self,
+        task_id: i64,
+        dist_sql_scan_concurrency: u64,
+        backoff_weight: i32,
+    ) -> Result<tidb_ingestor_ingestctrl::checksum::TiKVChecksumManager, String> {
+        Ok(tidb_ingestor_ingestctrl::checksum::TiKVChecksumManager::for_import_into(
+            self.kv_client()?,
+            Arc::new(self.store().clone()),
+            task_id,
+            dist_sql_scan_concurrency,
+            backoff_weight,
+            tidb_model::DEFAULT_RESOURCE_GROUP_NAME.to_owned(),
+        ))
     }
 
     fn max_node_count_by_stores(&self) -> usize {

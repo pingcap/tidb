@@ -126,7 +126,16 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
                 .ok_or_else(|| ClusterDdlError::backfill_message(format!("index info not found: {id}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let ctx = tidb_gocontext::Context::background();
+    // Go `addPhysicalTableIndex`: the job's ingest metrics live as long as its
+    // table's backfill.
+    struct RegisteredMetrics(i64, Arc<tidb_lightning_metric::Common>);
+    impl Drop for RegisteredMetrics {
+        fn drop(&mut self) {
+            tidb_metrics::ddl::unregister_lightning_common_metrics_for_ddl(self.0, &self.1);
+        }
+    }
+    let metrics = RegisteredMetrics(job.id, tidb_metrics::ddl::register_lightning_common_metrics_for_ddl(job.id));
+    let ctx = tidb_lightning_metric::with_common_metric(&tidb_gocontext::Context::background(), Arc::clone(&metrics.1));
     let backend = if tidb_config::config_tree::config::get_global_config()
         .store
         .0
@@ -134,6 +143,7 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
     {
         Some(
             create_local_backend(
+                &ctx,
                 opener.store().clone(),
                 job,
                 uniques.iter().any(|v| *v),
@@ -238,12 +248,11 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
     }
     let rows = row_count.load(Ordering::SeqCst);
     bc.close();
-    let close = backend.as_ref().map_or(Ok(()), |backend| backend.close());
+    if let Some(backend) = &backend {
+        backend.close();
+    }
     match result {
-        Ok(()) => {
-            close.map_err(|e| ClusterDdlError::backfill(&e))?;
-            Ok(ReorgResult::Done(rows))
-        }
+        Ok(()) => Ok(ReorgResult::Done(rows)),
         Err(PipelineError::Interrupted) => Ok(ReorgResult::Interrupted),
         Err(PipelineError::Sql(error)) => Ok(sql_failure(&error, rows)),
         Err(PipelineError::Storage(error)) => Err(error),

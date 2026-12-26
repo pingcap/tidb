@@ -4,22 +4,36 @@
 //! subtask's chunks into a data and an index engine and ingests them; the
 //! `post-process` step rebases the allocators and verifies the checksum.
 
-use std::sync::atomic::Ordering;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
+use tidb_config_configtypes::bytes_size;
+use tidb_driver_error::panic_recovery::ErrorGroupWithRecover;
 use tidb_dxf::*;
 use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor, SubtaskSummary};
 use tidb_dxf_storage::SessionContext;
 use tidb_dxf_taskexecutor::{BaseTaskExecutor, TaskExecutor};
-use tidb_executor_importer::table_import::{self, TableImporter, INDEX_ENGINE_ID};
+use tidb_executor_importer::chunk_process::{Chunk, ChunkError, IndexRouteWriter, QueryChunk};
+use tidb_executor_importer::kv_encode::GenKVIndex;
+use tidb_executor_importer::query_source::QuerySource;
+use tidb_executor_importer::table_import::{self, DiskQuotaCheck, TableImporter, INDEX_ENGINE_ID};
 use tidb_gocontext::Context;
+use tidb_ingestor_engineapi::{Engine as _, OnDuplicateKey};
+use tidb_lightning_backend::{EngineWriter as _, OpenedEngine};
+use tidb_lightning_log::begin_logutil_task;
+use tidb_lightning_verification::KvGroupChecksum;
+use tidb_log::{Field, Level, Value};
+use tidb_logutil::{zap_error, Logger};
+use tidb_objstore::storeapi::Storage as ObjStore;
+use tidb_objstore_recording::AccessStats;
 
+use crate::metrics::METRICS_MANAGER;
 use crate::planner::build_controller_for_plan;
 use crate::proto::{
     self, allocator_type_code, Checksum, ImportStepMeta, MergeSortStepMeta, PostProcessStepMeta, TaskMeta, WriteIngestStepMeta,
 };
-use tidb_ingestor_engineapi::OnDuplicateKey;
 use crate::{plain, Error};
 
 type StepResult<T> = tidb_dxf_execute::Result<T>;
@@ -53,6 +67,16 @@ impl std::error::Error for ArcStepError {
     }
 }
 
+/// The error a task's end reports.
+pub(crate) fn as_std(result: &Result<(), Error>) -> Option<&(dyn std::error::Error + 'static)> {
+    result.as_ref().err().map(|e| e.as_ref() as &(dyn std::error::Error + 'static))
+}
+
+/// zap `Stringer("obj-store-access", accessRec)`.
+fn obj_store_access(stats: &AccessStats) -> Field {
+    Field::string("obj-store-access", stats.to_string())
+}
+
 /// Go `importinto`'s `init`: the task executor factory.
 pub(crate) fn register() {
     tidb_dxf_taskexecutor::register_task_type(IMPORT_INTO, Arc::new(|ctx, task, param| new_import_executor(ctx, task, param)));
@@ -60,7 +84,9 @@ pub(crate) fn register() {
 
 /// Go `NewImportExecutor`.
 pub fn new_import_executor(ctx: &Context, task: Task, param: tidb_dxf_taskexecutor::Param) -> Arc<ImportExecutor> {
-    let executor = Arc::new(ImportExecutor { base: BaseTaskExecutor::new(ctx, task, param) });
+    let metrics = METRICS_MANAGER.get_or_create_metrics(task.base.id);
+    let ctx = tidb_lightning_metric::with_common_metric(ctx, metrics);
+    let executor = Arc::new(ImportExecutor { base: BaseTaskExecutor::new(&ctx, task, param) });
     let extension: Arc<dyn tidb_dxf_taskexecutor::Extension> = executor.clone();
     executor.base.set_extension(Arc::downgrade(&extension));
     executor
@@ -91,6 +117,7 @@ impl TaskExecutor for ImportExecutor {
         self.base.drain();
     }
     fn close(&self) {
+        METRICS_MANAGER.unregister(self.base.get_task_base().id);
         self.base.close();
     }
     fn is_retryable_error(&self, e: &(dyn std::error::Error + 'static)) -> bool {
@@ -107,50 +134,67 @@ impl tidb_dxf_taskexecutor::Extension for ImportExecutor {
     /// Go `GetStepExecutor`.
     fn get_step_executor(&self, task: &Task) -> Result<Arc<dyn StepExecutor>, Error> {
         let meta = TaskMeta::from_json(&task.meta)?;
+        let task_id = task.base.id;
+        let logger = tidb_logutil::err_verbose_logger().with_fields(&[
+            Field::new("task-id", Value::I64(task_id)),
+            Field::string("task-key", &*task.base.key),
+            Field::string("step", step_2_str(&task.base.tp, task.base.step)),
+        ]);
+        let indices_gen_kv: Arc<IndicesGenKV> =
+            Arc::new(meta.plan.table_info.as_ref().map(tidb_executor_importer::kv_encode::get_indices_gen_kv).unwrap_or_default());
+        logger.info("got indices that generate kv", &[indices_field(&indices_gen_kv)]);
+        let runtime = self.base.param.task_runtime.clone();
+        let summary = Arc::new(SubtaskSummary::default());
+        let info = FrameworkInfoSlot::default();
         match task.base.step {
             IMPORT_STEP_IMPORT | IMPORT_STEP_ENCODE_AND_SORT | IMPORT_STEP_QUERY => Ok(Arc::new(ImportStepExecutor {
-                info: FrameworkInfoSlot::default(),
-                task_id: task.base.id,
+                info,
+                task_id,
                 meta,
-                table_importer: Mutex::new(None),
-                summary: Arc::new(SubtaskSummary::default()),
-                runtime: self.base.param.task_runtime.clone(),
-                mem_concurrency: std::sync::OnceLock::new(),
+                logger,
+                runtime,
+                indices_gen_kv,
+                env: Mutex::new(None),
+                concurrency: std::sync::OnceLock::new(),
+                summary,
             })),
-            IMPORT_STEP_MERGE_SORT => Ok(Arc::new(MergeSortStepExecutor {
-                info: FrameworkInfoSlot::default(),
-                task_id: task.base.id,
-                meta,
-                summary: Arc::new(SubtaskSummary::default()),
-            })),
+            IMPORT_STEP_MERGE_SORT => {
+                Ok(Arc::new(MergeSortStepExecutor { info, task_id, meta, logger, indices_gen_kv, summary }))
+            }
             IMPORT_STEP_WRITE_AND_INGEST => Ok(Arc::new(WriteAndIngestStepExecutor {
-                info: FrameworkInfoSlot::default(),
-                task_id: task.base.id,
+                info,
+                task_id,
                 meta,
-                runtime: self.base.param.task_runtime.clone(),
-                table_importer: Mutex::new(None),
-                summary: Arc::new(SubtaskSummary::default()),
+                logger,
+                runtime,
+                table_importer: StepImporter::default(),
+                indices_gen_kv,
+                summary,
             })),
             IMPORT_STEP_COLLECT_CONFLICTS => Ok(Arc::new(crate::collect_conflicts::CollectConflictsStepExecutor {
-                info: FrameworkInfoSlot::default(),
-                task_id: task.base.id,
+                info,
+                task_id,
                 meta,
-                runtime: self.base.param.task_runtime.clone(),
-                table_importer: Mutex::new(None),
-                summary: Arc::new(SubtaskSummary::default()),
+                logger,
+                runtime,
+                table_importer: StepImporter::default(),
+                summary,
             })),
             IMPORT_STEP_CONFLICT_RESOLUTION => Ok(Arc::new(crate::conflict_resolution::ConflictResolutionStepExecutor {
-                info: FrameworkInfoSlot::default(),
-                task_id: task.base.id,
+                info,
+                task_id,
                 meta,
-                runtime: self.base.param.task_runtime.clone(),
-                table_importer: Mutex::new(None),
-                summary: Arc::new(SubtaskSummary::default()),
+                logger,
+                runtime,
+                table_importer: StepImporter::default(),
+                summary,
             })),
             IMPORT_STEP_POST_PROCESS => Ok(Arc::new(PostProcessStepExecutor {
-                info: FrameworkInfoSlot::default(),
+                info,
+                task_id,
                 meta,
-                runtime: self.base.param.task_runtime.clone(),
+                logger,
+                runtime,
                 task_table: self.base.get_task_table().clone(),
             })),
             step => Err(plain(format!("unknown step {} for import task {}", step.0, task.base.id))),
@@ -162,19 +206,54 @@ impl tidb_dxf_taskexecutor::Extension for ImportExecutor {
         tidb_lightning_common::is_retryable_error(e)
     }
 }
-/// Go `importStepExecutor`, for local sort.
+
+/// Go `map[int64]importer.GenKVIndex`: the indexes that generate KVs, by ID.
+type IndicesGenKV = BTreeMap<i64, GenKVIndex>;
+
+/// zap `Any("indices", indicesGenKV)`, whose JSON holds only the exported
+/// `Unique`.
+fn indices_field(indices: &IndicesGenKV) -> Field {
+    // Go sorts a map's keys as strings.
+    let by_key: BTreeMap<String, bool> = indices.iter().map(|(id, index)| (id.to_string(), index.unique)).collect();
+    let entries: Vec<String> = by_key.iter().map(|(id, unique)| format!("\"{id}\":{{\"Unique\":{unique}}}")).collect();
+    Field::new("indices", Value::Reflect(format!("{{{}}}", entries.join(","))))
+}
+
+/// Go `importStepExecutor`.
 struct ImportStepExecutor {
     info: FrameworkInfoSlot,
     task_id: i64,
     meta: TaskMeta,
-    table_importer: Mutex<Option<Arc<TableImporter>>>,
-    summary: Arc<SubtaskSummary>,
+    logger: Logger,
     /// The task's runtime: Go's `store`, and `queryRuntime`, whose system
     /// sessions run the SELECT of a query import.
     runtime: Option<tidb_dxf_dxfutil::TaskRuntime>,
-    /// Go `estimateConcOnce` and the concurrency it leaves: at most this many
-    /// chunks at once, set by the first subtask.
-    mem_concurrency: std::sync::OnceLock<usize>,
+    indices_gen_kv: Arc<IndicesGenKV>,
+    /// What `init` makes and `cleanup` takes down.
+    env: Mutex<Option<ImportStepEnv>>,
+    /// Go `concurrency` once `estimateConcOnce` has run: the workers that
+    /// encode and sort, set by the first subtask.
+    concurrency: std::sync::OnceLock<usize>,
+    summary: Arc<SubtaskSummary>,
+}
+
+struct ImportStepEnv {
+    table_importer: Arc<TableImporter>,
+    /// Local sort only.
+    disk_quota_check: Option<DiskQuotaCheck>,
+    writers: WriterBufs,
+}
+
+/// The step's CPU and its KV writers' memory, taken when the step starts.
+#[derive(Clone, Copy)]
+struct WriterBufs {
+    cpu: usize,
+    /// Go `dataKVMemSizePerCon`.
+    data_kv_mem_size_per_con: u64,
+    /// Go `perIndexKVMemSizePerCon`.
+    per_index_kv_mem_size_per_con: u64,
+    data_block_size: usize,
+    index_block_size: usize,
 }
 
 /// Go `readerMemBudgetRatio`: reserves total task memory for the Parquet
@@ -205,85 +284,81 @@ impl tidb_dxf_execute::Collector for SummaryCollector {
 }
 
 impl ImportStepExecutor {
-    fn importer(&self) -> Result<Arc<TableImporter>, Error> {
-        self.table_importer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| plain("import step executor is not initialized"))
+    /// Go `RunSubtask`, but for its error's normalization.
+    fn run(&self, ctx: &Context, subtask: &mut Subtask) -> Result<(), Error> {
+        let logger = self.logger.with_fields(&[Field::new("subtask-id", Value::I64(subtask.base.id))]);
+        let task = begin_logutil_task(logger.clone(), "run subtask");
+        let mut access_rec = Arc::<AccessStats>::default();
+        let sorted = Arc::new(Mutex::new(SortedMetas::default()));
+        let result = self.encode_and_import(ctx, subtask, &logger, &mut access_rec, &sorted);
+        let (data_kv_files, index_kv_files) = {
+            let sorted = sorted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (sorted.data_kv_file_count, sorted.index_kv_file_count)
+        };
+        task.end2(
+            Level::Error,
+            as_std(&result),
+            &[
+                Field::new("data-kv-files", Value::I64(data_kv_files)),
+                Field::new("index-kv-files", Value::I64(index_kv_files)),
+                obj_store_access(&access_rec),
+            ],
+        );
+        result
     }
 
-    /// Go `RunSubtask` and `onFinished`.
-    fn run(&self, ctx: &Context, subtask: &mut Subtask) -> Result<(), Error> {
-        let ti = self.importer()?;
+    /// Reads the subtask's meta, then encodes its chunks and imports or
+    /// uploads their KVs.
+    fn encode_and_import(
+        &self,
+        ctx: &Context,
+        subtask: &mut Subtask,
+        logger: &Logger,
+        access_rec: &mut Arc<AccessStats>,
+        sorted: &Arc<Mutex<SortedMetas>>,
+    ) -> Result<(), Error> {
+        let (ti, bufs) = {
+            let env = self.env.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let env = env.as_ref().ok_or_else(|| plain("import step executor is not initialized"))?;
+            (Arc::clone(&env.table_importer), env.writers)
+        };
         let mut meta: ImportStepMeta = proto::unmarshal(&subtask.meta)?;
-        let recorded_store = if ti.controller.plan.is_global_sort() {
-            Some(crate::planner::new_obj_store_with_recording(
+        let recorded = if ti.controller.plan.is_global_sort() {
+            let recorded = crate::planner::new_obj_store_with_recording(
                 ctx,
                 &ti.controller.plan,
                 &self.summary,
                 self.get_meter_recorder(),
-            )?)
+            )?;
+            *access_rec = Arc::clone(&recorded.rec);
+            Some(recorded)
         } else {
             None
         };
-        let sort_store = if let Some(recorded) = &recorded_store {
-            let store = Arc::clone(&recorded.store);
-            meta.read_external(ctx, store.as_ref())?;
-            Some(store)
-        } else {
-            None
-        };
-        let concurrency = (self.get_resource().cpu.capacity() as usize).max(1);
-        let mut chunks = meta.chunks.clone().unwrap_or_default();
-        let concurrency = concurrency
-            .min(*self.mem_concurrency.get_or_init(|| self.estimate_and_set_concurrency(ctx, &ti, &chunks, concurrency)));
-        // Go: a query import's encoders all read the query's chunks, one
-        // task per worker, at the captured statement time.
-        let query = self.meta.plan.query_source.as_ref();
-        if let Some(q) = query {
-            chunks = (0..concurrency)
-                .map(|_| tidb_executor_importer::chunk_process::Chunk { timestamp: q.encode_timestamp, ..Default::default() })
-                .collect();
+        if let Some(recorded) = &recorded {
+            meta.read_external(ctx, recorded.store.as_ref())?;
         }
-        let checksum = Mutex::new(tidb_lightning_verification::KvGroupChecksum::with_keyspace(ti.key_space()));
-        let collector = SummaryCollector(self.summary.clone());
-        let shared = Arc::new(Mutex::new(SortedMetas::default()));
-        match &sort_store {
-            None => self.encode_local(ctx, &ti, &meta, &chunks, concurrency, &checksum, &collector).inspect_err(|_| {
-                ti.backend.cleanup_all_local_engines();
-            })?,
-            Some(store) => {
-                self.encode_and_sort(ctx, &ti, subtask.base.id, store, &chunks, concurrency, &checksum, &collector, &shared, query)?;
+        let chunks = meta.chunks.take().unwrap_or_default();
+        logger.info("start processing chunks", &[Field::new("chunkCount", Value::I64(chunks.len() as i64))]);
+
+        let result = SharedVars::new(ctx, &ti, meta.id, sorted, recorded.as_ref().map(|r| &r.store)).and_then(|shared| {
+            let concurrency = *self.concurrency.get_or_init(|| self.estimate_and_set_concurrency(ctx, &ti, &chunks, bufs.cpu));
+            self.process_chunks(ctx, &shared, subtask.base.id, chunks, concurrency, bufs, logger)?;
+            self.on_finished(ctx, subtask, shared)
+        });
+        if result.is_err() {
+            if let Some(backend) = ti.backend() {
+                backend.cleanup_all_local_engines();
             }
         }
-        let checksum = checksum.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-        meta.checksum = Some(checksum.get_inner_checksums().iter().map(|(id, c)| (*id, Checksum::from_kv_checksum(c))).collect());
-        meta.max_ids = Some(ti.max_ids().into_iter().map(|(tp, v)| (allocator_type_code(tp), v)).collect());
-        let shared = std::mem::take(&mut *shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        meta.sorted_data_meta = Some(shared.data);
-        meta.sorted_index_metas = Some(shared.indexes);
-        meta.recorded_conflict_kv_count = shared.recorded_conflict_kv_count;
-        // With global sort, the external fields go to external storage.
-        if let Some(store) = &sort_store {
-            meta.external_path = tidb_ingestor_globalsort::subtask_meta_path(self.task_id, subtask.base.id);
-            meta.write_external(ctx, store.as_ref())?;
-        }
-        subtask.meta = meta.marshal();
-        Ok(())
+        result
     }
 
     /// Go `estimateAndSetConcurrency`: the concurrency the memory allows when
     /// every worker reads a Parquet file as large as the largest one's first
     /// row group needs; `concurrency` for the other formats, and when the
     /// memory cannot be estimated.
-    fn estimate_and_set_concurrency(
-        &self,
-        ctx: &Context,
-        ti: &TableImporter,
-        chunks: &[tidb_executor_importer::chunk_process::Chunk],
-        concurrency: usize,
-    ) -> usize {
+    fn estimate_and_set_concurrency(&self, ctx: &Context, ti: &TableImporter, chunks: &[Chunk], concurrency: usize) -> usize {
         if chunks.first().is_none_or(|chunk| chunk.r#type != tidb_lightning_mydump::SourceType::Parquet as i32) {
             return concurrency;
         }
@@ -293,267 +368,323 @@ impl ImportStepExecutor {
         let peak_mem = match ti.estimate_parquet_reader_memory(ctx, &target_chunk.path, target_chunk.file_size) {
             Ok(peak_mem) => peak_mem,
             Err(error) => {
-                tidb_log::warn(
+                self.logger.warn(
                     "failed to estimate parquet reader memory, using CPU-based concurrency",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                    &[zap_error(&error)],
                 );
                 return concurrency;
             }
         };
-        let mem_concurrency = mem_based_concurrency(self.get_resource().mem.capacity(), peak_mem, concurrency);
+        let total_mem = self.get_resource().mem.capacity();
+        let reader_mem_budget = (total_mem as f64 * READER_MEM_BUDGET_RATIO) as i64;
+        let mem_concurrency = mem_based_concurrency(reader_mem_budget, peak_mem, concurrency);
         if mem_concurrency < concurrency {
-            tidb_log::warn(
+            let size = |name, bytes: i64| Field::string(name, bytes_size(bytes as f64));
+            self.logger.warn(
                 "adjusting concurrency based on parquet memory estimation; consider reducing parquet data page size or row group size to lower reader memory usage",
                 &[
-                    tidb_log::Field::new("cpu-concurrency", tidb_log::Value::U64(concurrency as u64)),
-                    tidb_log::Field::new("mem-concurrency", tidb_log::Value::U64(mem_concurrency as u64)),
-                    tidb_log::Field::new("peak-mem-per-reader", tidb_log::Value::I64(peak_mem)),
+                    Field::new("cpu-concurrency", Value::I64(concurrency as i64)),
+                    Field::new("mem-concurrency", Value::I64(mem_concurrency as i64)),
+                    size("total-mem", total_mem),
+                    size("reader-mem-budget", reader_mem_budget),
+                    size("peak-mem-per-reader", peak_mem),
                 ],
             );
         }
         mem_concurrency
     }
 
-    /// Local sort: each subtask's chunks into a data and an index engine,
-    /// then imported.
+    /// Go's pipeline of `SimpleDataSource`, `encodeAndSortOperator` and, for a
+    /// query import, `importQueryOperator`.
     #[allow(clippy::too_many_arguments)]
-    fn encode_local(
+    fn process_chunks(
         &self,
         ctx: &Context,
-        ti: &Arc<TableImporter>,
-        meta: &ImportStepMeta,
-        chunks: &[tidb_executor_importer::chunk_process::Chunk],
-        concurrency: usize,
-        checksum: &Mutex<tidb_lightning_verification::KvGroupChecksum>,
-        collector: &SummaryCollector,
-    ) -> Result<(), Error> {
-        let data_engine = ti.open_data_engine(ctx, meta.id).map_err(plain)?;
-        let index_engine = match ti.open_index_engine(ctx, INDEX_ENGINE_ID - meta.id) {
-            Ok(e) => e,
-            Err(e) => {
-                cleanup_engine(ctx, data_engine);
-                return Err(plain(e));
-            }
-        };
-        let result = run_chunks(ctx, chunks, concurrency, |worker_ctx, chunk| {
-            sort_chunk_failpoint()?;
-            let mut chunk_checksum = tidb_lightning_verification::KvGroupChecksum::with_keyspace(ti.key_space());
-            tidb_executor_importer::engine_process::process_chunk(
-                worker_ctx,
-                chunk,
-                ti,
-                &data_engine,
-                &index_engine,
-                &mut chunk_checksum,
-                Some(collector),
-            )
-            .map_err(|e| e.0)?;
-            checksum.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add(&chunk_checksum);
-            Ok(())
-        });
-        if let Err(e) = result {
-            cleanup_engine(ctx, data_engine);
-            cleanup_engine(ctx, index_engine);
-            return Err(e);
-        }
-        for engine in [data_engine, index_engine] {
-            let closed = engine.close(ctx).map_err(|e| plain(e.to_string()))?;
-            ti.import_and_cleanup(ctx, &closed).map_err(|e| e.0)?;
-        }
-        Ok(())
-    }
-
-    /// Go `encodeAndSortOperator`: each worker encodes its chunks into a
-    /// data writer and an index route writer under `{task}/{subtask}`.
-    #[allow(clippy::too_many_arguments)]
-    fn encode_and_sort(
-        &self,
-        ctx: &Context,
-        ti: &Arc<TableImporter>,
+        shared: &SharedVars<'_>,
         subtask_id: i64,
-        store: &Arc<dyn tidb_objstore::storeapi::Storage>,
-        chunks: &[tidb_executor_importer::chunk_process::Chunk],
+        mut chunks: Vec<Chunk>,
         concurrency: usize,
-        checksum: &Mutex<tidb_lightning_verification::KvGroupChecksum>,
-        collector: &SummaryCollector,
-        shared: &Arc<Mutex<SortedMetas>>,
-        query: Option<&tidb_executor_importer::query_source::QuerySource>,
+        bufs: WriterBufs,
+        logger: &Logger,
     ) -> Result<(), Error> {
-        let plan = &self.meta.plan;
-        let (data_mem, index_mem) = get_writer_memory_size_limit(&self.get_resource(), plan);
-        let data_block_size = tidb_ingestor_simplesst::get_adjusted_block_size(data_mem, MAX_TXN_ENTRY_SIZE_LIMIT);
-        let index_block_size =
-            tidb_ingestor_simplesst::get_adjusted_block_size(index_mem, tidb_ingestor_simplesst::DEFAULT_BLOCK_SIZE);
-        let on_dup_key = plan.get_on_dup_key_mode().to_owned();
-        let indices_gen_kv = Arc::new(tidb_executor_importer::kv_encode::get_indices_gen_kv(
-            plan.table_info.as_ref().ok_or_else(|| plain("import plan has no table info"))?,
-        ));
-        let prefix = subtask_prefix(self.task_id, subtask_id);
-        // Go `SetTiKVCodec(op.tableImporter.Backend().GetTiKVCodec())`: the
-        // sorted files hold the store's encoded keys.
-        let tikv_codec = ti.backend.get_tikv_codec();
-        // Go's worker pool starts every one of its `concurrency` chunk
-        // workers, each with its own data and index writers.
-        let workers = concurrency.max(1);
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let failure: Mutex<Option<Error>> = Mutex::new(None);
-        let (worker_ctx, cancel) = Context::with_cancel(ctx);
-        // Go `importQueryOperator`: the query sends its chunks to the
-        // encoders, which read them until the query closes the channel.
-        let (selected_tx, selected_rx) = tidb_goruntime::chan::bounded::<tidb_executor_importer::chunk_process::QueryChunk>(1);
-        let mut selected_tx = query.map(|_| selected_tx);
+        let mut query = None;
+        if let Some(q) = &self.meta.plan.query_source {
+            // Every encoder reads the query's rows, one task each, at the
+            // captured statement time.
+            let (selected_tx, selected_rx) = tidb_goruntime::chan::bounded::<QueryChunk>(1);
+            shared.table_importer.set_selected_chunk_ch(selected_rx);
+            chunks = (0..concurrency).map(|_| Chunk { timestamp: q.encode_timestamp, ..Chunk::default() }).collect();
+            query = Some((q, selected_tx));
+        }
+        let (group, group_ctx) = ErrorGroupWithRecover::with_ctx(ctx, |error| ChunkError::from(error).0);
+        let op = EncodeAndSortOperator { ctx: &group_ctx, exec: self, shared, subtask_id, bufs, logger };
+        let next = AtomicUsize::new(0);
         tidb_goruntime::thread::scope(|scope| {
-            if let (Some(q), Some(tx)) = (query, selected_tx.take()) {
-                let (worker_ctx, cancel, failure) = (&worker_ctx, &cancel, &failure);
-                scope.spawn(move || {
-                    if let Err(e) = self.read_query(worker_ctx, q, &tx) {
-                        // Stop the encode workers before they see the end of
-                        // the output.
-                        failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(e);
-                        cancel.cancel();
-                    }
-                    drop(tx);
-                });
+            for _ in 0..concurrency.max(1) {
+                scope.spawn(|| group.run(|| op.run_a_worker(&chunks, &next)));
             }
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    // Go `newChunkWorker`.
-                    let worker_uuid = uuid::Uuid::new_v4().to_string();
-                    let sink = Arc::clone(shared);
-                    let mut data_writer = tidb_ingestor_simplesst::EngineWriter::new(
-                        tidb_ingestor_simplesst::WriterBuilder::new()
-                            .set_on_close_func(Arc::new(move |s: &tidb_ingestor_simplesst::WriterSummary| {
-                                sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).merge_data_summary(s);
-                            }))
-                            .set_memory_size_limit(data_mem)
-                            .set_tikv_codec(Some(Arc::clone(&tikv_codec)))
-                            .set_block_size(data_block_size)
-                            .set_on_dup(get_on_dup_for_conflicted_kv(&on_dup_key))
-                            .build(
-                                Arc::clone(store),
-                                &prefix,
-                                &tidb_objstore::gopath::join(&[tidb_ingestor_globalsort::DATA_KV_GROUP, &worker_uuid]),
-                            ),
-                    );
-                    let (store, prefix, sink) = (Arc::clone(store), prefix.clone(), Arc::clone(shared));
-                    let (indices_gen_kv, on_dup_key, worker_uuid2, index_codec) =
-                        (Arc::clone(&indices_gen_kv), on_dup_key.clone(), worker_uuid.clone(), Arc::clone(&tikv_codec));
-                    let mut index_writer = tidb_executor_importer::chunk_process::IndexRouteWriter::new(Box::new(
-                        move |index_id| {
-                            let on_dup = get_on_dup_for_index(&indices_gen_kv, index_id, &on_dup_key).map_err(|e| e.to_string())?;
-                            let sink = Arc::clone(&sink);
-                            let writer_id = tidb_objstore::gopath::join(&[
-                                "index",
-                                &tidb_ingestor_globalsort::index_id_2_kv_group(index_id),
-                                &worker_uuid2,
-                            ]);
-                            Ok(tidb_ingestor_simplesst::WriterBuilder::new()
-                                .set_on_close_func(Arc::new(move |s: &tidb_ingestor_simplesst::WriterSummary| {
-                                    sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).merge_index_summary(index_id, s);
-                                }))
-                                .set_memory_size_limit(index_mem)
-                                .set_tikv_codec(Some(Arc::clone(&index_codec)))
-                                .set_block_size(index_block_size)
-                                .set_on_dup(on_dup)
-                                .build(Arc::clone(&store), &prefix, &writer_id))
-                        },
-                    ));
-                    let mut result = Ok(());
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        if i >= chunks.len() || worker_ctx.err().is_some() {
-                            break;
-                        }
-                        let mut chunk_checksum = tidb_lightning_verification::KvGroupChecksum::with_keyspace(ti.key_space());
-                        if let Err(e) = sort_chunk_failpoint() {
-                            result = Err(e);
-                            break;
-                        }
-                        let r = if query.is_some() {
-                            tidb_executor_importer::engine_process::process_query_chunk_with_writer(
-                                &worker_ctx,
-                                &chunks[i],
-                                selected_rx.clone(),
-                                ti,
-                                &mut data_writer,
-                                &mut index_writer,
-                                &mut chunk_checksum,
-                                Some(collector),
-                            )
-                        } else {
-                            tidb_executor_importer::engine_process::process_chunk_with_writer(
-                                &worker_ctx,
-                                &chunks[i],
-                                ti,
-                                &mut data_writer,
-                                &mut index_writer,
-                                &mut chunk_checksum,
-                                Some(collector),
-                            )
-                        };
-                        match r {
-                            Ok(()) => checksum.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add(&chunk_checksum),
-                            Err(e) => {
-                                result = Err(e.0);
-                                break;
-                            }
-                        }
-                    }
-                    // Go `chunkWorker.Close`, with a fresh context when canceled.
-                    let close_ctx = if worker_ctx.err().is_some() { Context::background() } else { worker_ctx.clone() };
-                    use tidb_lightning_backend::EngineWriter as _;
-                    let closed = data_writer
-                        .close(&close_ctx)
-                        .map(|_| ())
-                        .and_then(|()| index_writer.close(&close_ctx).map(|_| ()))
-                        .map_err(|e| Arc::new(e) as Error);
-                    if let Err(e) = result.and(closed) {
-                        failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(e);
-                        cancel.cancel();
-                    }
+            if let Some((q, selected)) = query {
+                let (group, op) = (&group, &op);
+                scope.spawn(move || {
+                    // A failure stops the encode workers before they see the
+                    // end of the output.
+                    group.run(|| self.read_query(op, q, &selected));
+                    drop(selected);
                 });
             }
         });
-        if let Some(e) = failure.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            return Err(e);
+        group.wait()?;
+        // A canceled source leaves chunks that no worker took.
+        if next.into_inner() < chunks.len() {
+            if let Some(error) = ctx.err() {
+                return Err(Arc::new(error));
+            }
         }
         Ok(())
     }
-}
 
-impl ImportStepExecutor {
-    /// Go `importStepExecutor.readQuery`: runs the SELECT on a session of
-    /// the task runtime's system session pool, which is destroyed after.
+    /// Go `readQuery`: runs the SELECT on a session of the task runtime's
+    /// system session pool, which is destroyed after.
     fn read_query(
         &self,
-        ctx: &Context,
-        q: &tidb_executor_importer::query_source::QuerySource,
-        selected: &tidb_goruntime::chan::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
+        op: &EncodeAndSortOperator<'_>,
+        q: &QuerySource,
+        selected: &tidb_goruntime::chan::Sender<QueryChunk>,
     ) -> Result<(), Error> {
         let runtime = self.runtime.as_ref().ok_or_else(|| plain("the import query step has no task runtime"))?;
         let session = runtime.sys_session_pool().get().map_err(|e| plain(e.to_string()))?;
-        let mem_quota = (self.get_resource().mem.capacity() as f64 * QUERY_MEM_BUDGET_RATIO) as i64;
-        let column_cnt = self.importer()?.controller.get_field_count();
+        let exec_details = Arc::<tikv_client::util::ExecDetails>::default();
+        let query = crate::ImportQuery {
+            source: q,
+            import_sql: &self.meta.stmt,
+            column_cnt: op.shared.table_importer.controller.get_field_count(),
+            mem_quota: (self.get_resource().mem.capacity() as f64 * QUERY_MEM_BUDGET_RATIO) as i64,
+            exec_details: &exec_details,
+        };
         let result = session
             .with_session_context(|se: &dyn SessionContext| {
-                Ok::<_, tidb_syssession::SysSessionError>(crate::run_import_query(
-                    ctx,
-                    se,
-                    q,
-                    &self.meta.stmt,
-                    column_cnt,
-                    mem_quota,
-                    selected,
-                ))
+                Ok::<_, tidb_syssession::SysSessionError>(crate::run_import_query(op.ctx, se, &query, selected))
             })
             .map_err(|e| plain(e.to_string()))
             .and_then(|r| r);
         // Go `pool.Destroy(resource)`: the session took the submitter's
         // states.
         session.close();
+        let traffic = exec_details.snapshot().traffic;
+        let received = traffic.received_kv_total + traffic.received_mpp_total;
+        if received > 0 {
+            self.get_meter_recorder().inc_cluster_read_bytes(received as u64);
+        }
         result
     }
+
+    /// Go `onFinished`.
+    fn on_finished(&self, ctx: &Context, subtask: &mut Subtask, shared: SharedVars<'_>) -> Result<(), Error> {
+        let mut meta: ImportStepMeta = proto::unmarshal(&subtask.meta)?;
+        let ti = shared.table_importer;
+        let engine_id = [Field::new("engine-id", Value::I64(i64::from(meta.id)))];
+        self.logger.info("on subtask finished", &engine_id);
+        if let Some((data_engine, index_engine)) = shared.engines {
+            for (message, engine) in [("import data engine", data_engine), ("import index engine", index_engine)] {
+                self.logger.info(message, &engine_id);
+                let closed = engine.close(ctx).map_err(|e| table_import::backend_error(e).0)?;
+                ti.import_and_cleanup(ctx, &closed).map_err(|e| e.0)?;
+            }
+        }
+        let checksum = shared.checksum.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        meta.checksum = Some(checksum.get_inner_checksums().iter().map(|(id, c)| (*id, Checksum::from_kv_checksum(c))).collect());
+        meta.max_ids = Some(ti.max_ids().into_iter().map(|(tp, v)| (allocator_type_code(tp), v)).collect());
+        {
+            let mut sorted = shared.sorted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            meta.sorted_data_meta = Some(std::mem::take(&mut sorted.data));
+            meta.sorted_index_metas = Some(std::mem::take(&mut sorted.indexes));
+            meta.recorded_conflict_kv_count = sorted.recorded_conflict_kv_count;
+        }
+        // With global sort, the external fields go to external storage.
+        if let Some(store) = shared.global_sort_store {
+            meta.external_path = tidb_ingestor_globalsort::subtask_meta_path(self.task_id, subtask.base.id);
+            meta.write_external(ctx, store.as_ref())?;
+        }
+        subtask.meta = meta.marshal();
+        Ok(())
+    }
 }
+
+/// Go `SharedVars`: what the workers of one subtask share.
+struct SharedVars<'a> {
+    table_importer: &'a TableImporter,
+    /// Local sort: the subtask's data and index engines.
+    engines: Option<(OpenedEngine<'a>, OpenedEngine<'a>)>,
+    checksum: Mutex<KvGroupChecksum>,
+    sorted: &'a Arc<Mutex<SortedMetas>>,
+    /// Global sort: where the sorted files go.
+    global_sort_store: Option<&'a Arc<dyn ObjStore>>,
+}
+
+impl<'a> SharedVars<'a> {
+    fn new(
+        ctx: &Context,
+        table_importer: &'a TableImporter,
+        engine_id: i32,
+        sorted: &'a Arc<Mutex<SortedMetas>>,
+        global_sort_store: Option<&'a Arc<dyn ObjStore>>,
+    ) -> Result<Self, Error> {
+        // Each subtask has an index engine of its own, not one for the whole
+        // import: the scheduler would not wait for an import at cleanup.
+        let engines = if global_sort_store.is_none() {
+            Some((
+                table_importer.open_data_engine(ctx, engine_id).map_err(plain)?,
+                table_importer.open_index_engine(ctx, INDEX_ENGINE_ID - engine_id).map_err(plain)?,
+            ))
+        } else {
+            None
+        };
+        let checksum = Mutex::new(KvGroupChecksum::with_keyspace(table_importer.key_space()));
+        Ok(Self { table_importer, engines, checksum, sorted, global_sort_store })
+    }
+}
+
+/// Go `encodeAndSortOperator`: encodes and sorts the chunks of one subtask,
+/// i.e. one engine, each worker one chunk at a time.
+struct EncodeAndSortOperator<'a> {
+    /// Go `workerpool.Context`: canceled by the first failure.
+    ctx: &'a Context,
+    exec: &'a ImportStepExecutor,
+    shared: &'a SharedVars<'a>,
+    subtask_id: i64,
+    bufs: WriterBufs,
+    /// The subtask's logger.
+    logger: &'a Logger,
+}
+
+impl EncodeAndSortOperator<'_> {
+    /// Go `WorkerPool.runAWorker`: a worker handles chunks until there are no
+    /// more, or one failed.
+    fn run_a_worker(&self, chunks: &[Chunk], next: &AtomicUsize) -> Result<(), Error> {
+        let mut worker = ChunkWorker::new(self);
+        let mut result = Ok(());
+        while result.is_ok() && self.ctx.err().is_none() {
+            let Some(chunk) = chunks.get(next.fetch_add(1, Ordering::SeqCst)) else { break };
+            result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.handle_task(chunk))).unwrap_or_else(|panic| {
+                // Go `importStepMinimalTask.RecoverArgs`.
+                tidb_util::misc::recover(&IMPORT_INTO.to_string(), "importStepMininalTask", panic);
+                Err(plain("panic occurred during import, please check log"))
+            });
+        }
+        result.and(worker.close())
+    }
+}
+
+/// Go `chunkWorker`.
+struct ChunkWorker<'a> {
+    op: &'a EncodeAndSortOperator<'a>,
+    /// Global sort: the data writer and the index writer.
+    writers: Option<(tidb_ingestor_simplesst::EngineWriter, IndexRouteWriter)>,
+}
+
+impl<'a> ChunkWorker<'a> {
+    /// Go `newChunkWorker`.
+    fn new(op: &'a EncodeAndSortOperator<'a>) -> Self {
+        let Some(store) = op.shared.global_sort_store else { return Self { op, writers: None } };
+        let bufs = op.bufs;
+        // In case of a network partition, 2 nodes might run the same subtask.
+        let worker_uuid = uuid::Uuid::new_v4().to_string();
+        let on_dup_key = op.exec.meta.plan.get_on_dup_key_mode().to_owned();
+        let prefix = subtask_prefix(op.exec.task_id, op.subtask_id);
+        let tikv_codec = op.shared.table_importer.ingestor().get_tikv_codec();
+        // Sorted data KV path: /{taskID}/{subtaskID}/data/{workerID}.
+        let sorted = Arc::clone(op.shared.sorted);
+        let data_writer = tidb_ingestor_simplesst::WriterBuilder::new()
+            .set_on_close_func(Arc::new(move |s: &tidb_ingestor_simplesst::WriterSummary| {
+                sorted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).merge_data_summary(s);
+            }))
+            .set_memory_size_limit(bufs.data_kv_mem_size_per_con)
+            .set_block_size(bufs.data_block_size)
+            .set_on_dup(get_on_dup_for_conflicted_kv(&on_dup_key))
+            .set_tikv_codec(Some(Arc::clone(&tikv_codec)))
+            .build(
+                Arc::clone(store),
+                &prefix,
+                &tidb_objstore::gopath::join(&[tidb_ingestor_globalsort::DATA_KV_GROUP, &worker_uuid]),
+            );
+        // Sorted index KV path: /{taskID}/{subtaskID}/index/{indexID}/{workerID}.
+        let (store, sorted, indices_gen_kv) =
+            (Arc::clone(store), Arc::clone(op.shared.sorted), Arc::clone(&op.exec.indices_gen_kv));
+        let index_writer_fn = move |index_id| {
+            let on_dup = get_on_dup_for_index(&indices_gen_kv, index_id, &on_dup_key).map_err(|e| e.to_string())?;
+            let sorted = Arc::clone(&sorted);
+            Ok(tidb_ingestor_simplesst::WriterBuilder::new()
+                .set_on_close_func(Arc::new(move |s: &tidb_ingestor_simplesst::WriterSummary| {
+                    sorted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).merge_index_summary(index_id, s);
+                }))
+                .set_memory_size_limit(bufs.per_index_kv_mem_size_per_con)
+                .set_block_size(bufs.index_block_size)
+                .set_on_dup(on_dup)
+                .set_tikv_codec(Some(Arc::clone(&tikv_codec)))
+                .build(
+                    Arc::clone(&store),
+                    &prefix,
+                    &tidb_objstore::gopath::join(&[
+                        "index",
+                        &tidb_ingestor_globalsort::index_id_2_kv_group(index_id),
+                        &worker_uuid,
+                    ]),
+                ))
+        };
+        let index_writer = IndexRouteWriter::new(op.exec.logger.clone(), Box::new(index_writer_fn));
+        Self { op, writers: Some((tidb_ingestor_simplesst::EngineWriter::new(data_writer), index_writer)) }
+    }
+
+    /// Go `HandleTask` and `importMinimalTaskExecutor.Run`.
+    fn handle_task(&mut self, chunk: &Chunk) -> Result<(), Error> {
+        sort_chunk_failpoint()?;
+        let EncodeAndSortOperator { ctx, exec, shared, logger, .. } = self.op;
+        let ti = shared.table_importer;
+        let collector = SummaryCollector(Arc::clone(&exec.summary));
+        let mut checksum = KvGroupChecksum::with_keyspace(ti.key_space());
+        if let Some((data_engine, index_engine)) = &shared.engines {
+            tidb_executor_importer::engine_process::process_chunk(
+                ctx,
+                chunk,
+                ti,
+                data_engine,
+                index_engine,
+                logger,
+                &mut checksum,
+                Some(&collector),
+            )
+        } else {
+            let (data_writer, index_writer) = self.writers.as_mut().expect("a global sort worker has writers");
+            tidb_executor_importer::engine_process::process_chunk_with_writer(
+                ctx,
+                chunk,
+                ti,
+                data_writer,
+                index_writer,
+                logger,
+                &mut checksum,
+                Some(&collector),
+            )
+        }
+        .map_err(|e| e.0)?;
+        shared.checksum.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add(&checksum);
+        Ok(())
+    }
+
+    /// Go `Close`. A failure cannot be ignored: the files are uploaded here.
+    fn close(self) -> Result<(), Error> {
+        let Some((mut data_writer, mut index_writer)) = self.writers else { return Ok(()) };
+        // A canceled context would keep the writers from closing.
+        let fresh = self.op.ctx.err().map(|_| Context::with_timeout(&Context::background(), MAX_WAIT_DURATION));
+        let ctx = fresh.as_ref().map_or(self.op.ctx, |(ctx, _)| ctx);
+        data_writer.close(ctx).map_err(|e| Arc::new(e) as Error)?;
+        index_writer.close(ctx).map_err(|e| Arc::new(e) as Error)?;
+        Ok(())
+    }
+}
+
+/// Go `maxWaitDuration`.
+const MAX_WAIT_DURATION: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Go `importMinimalTaskExecutor.Run`'s `errorWhenSortChunk` failpoint
 /// before a chunk is encoded.
@@ -566,62 +697,36 @@ fn sort_chunk_failpoint() -> Result<(), Error> {
     Ok(())
 }
 
-/// How many of `concurrency` Parquet readers of `peak_mem` bytes fit in their
-/// share of `total_mem`, at least one.
-fn mem_based_concurrency(total_mem: i64, peak_mem: i64, concurrency: usize) -> usize {
+/// How many of `concurrency` Parquet readers of `peak_mem` bytes fit in
+/// `reader_mem_budget`, at least one.
+fn mem_based_concurrency(reader_mem_budget: i64, peak_mem: i64, concurrency: usize) -> usize {
     if peak_mem <= 0 {
         return concurrency;
     }
-    let reader_mem_budget = (total_mem as f64 * READER_MEM_BUDGET_RATIO) as i64;
     concurrency.min(((reader_mem_budget / peak_mem) as usize).max(1))
-}
-
-/// Runs `f` on every chunk with up to `concurrency` workers; the first
-/// failure cancels the rest.
-fn run_chunks<C: Sync>(
-    ctx: &Context,
-    chunks: &[C],
-    concurrency: usize,
-    f: impl Fn(&Context, &C) -> Result<(), Error> + Sync,
-) -> Result<(), Error> {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let failure: Mutex<Option<Error>> = Mutex::new(None);
-    let (worker_ctx, cancel) = Context::with_cancel(ctx);
-    tidb_goruntime::thread::scope(|scope| {
-        for _ in 0..concurrency.min(chunks.len().max(1)) {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::SeqCst);
-                if i >= chunks.len() || worker_ctx.err().is_some() {
-                    return;
-                }
-                if let Err(e) = f(&worker_ctx, &chunks[i]) {
-                    failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(e);
-                    cancel.cancel();
-                    return;
-                }
-            });
-        }
-    });
-    failure.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).map_or(Ok(()), Err)
 }
 
 /// Go `SharedVars`' sorted metas of an encode subtask.
 #[derive(Default)]
 struct SortedMetas {
     data: tidb_ingestor_globalsort::SortedKVMeta,
-    indexes: std::collections::BTreeMap<i64, tidb_ingestor_globalsort::SortedKVMeta>,
+    indexes: BTreeMap<i64, tidb_ingestor_globalsort::SortedKVMeta>,
     recorded_conflict_kv_count: u64,
+    data_kv_file_count: i64,
+    index_kv_file_count: i64,
 }
 
 impl SortedMetas {
     /// Go `mergeDataSummary`.
     fn merge_data_summary(&mut self, s: &tidb_ingestor_simplesst::WriterSummary) {
         self.data.merge_summary(s);
+        self.data_kv_file_count += s.kv_file_count;
         self.recorded_conflict_kv_count += s.conflict_info.count;
     }
 
     /// Go `mergeIndexSummary`.
     fn merge_index_summary(&mut self, index_id: i64, s: &tidb_ingestor_simplesst::WriterSummary) {
+        self.index_kv_file_count += s.kv_file_count;
         self.recorded_conflict_kv_count += s.conflict_info.count;
         match self.indexes.get_mut(&index_id) {
             Some(meta) => meta.merge_summary(s),
@@ -664,7 +769,7 @@ fn get_on_dup_for_conflicted_kv(on_dup_key_mode: &str) -> OnDuplicateKey {
 
 /// Go `getOnDupForKVGroup`.
 fn get_on_dup_for_kv_group(
-    indices_gen_kv: &std::collections::BTreeMap<i64, tidb_executor_importer::kv_encode::GenKVIndex>,
+    indices_gen_kv: &IndicesGenKV,
     kv_group: &str,
     on_dup_key_mode: &str,
 ) -> Result<OnDuplicateKey, Error> {
@@ -678,7 +783,7 @@ fn get_on_dup_for_kv_group(
 /// Go `getOnDupForIndex`: a unique index conflicts like the data; a
 /// non-unique one only repeats the same row.
 fn get_on_dup_for_index(
-    indices_gen_kv: &std::collections::BTreeMap<i64, tidb_executor_importer::kv_encode::GenKVIndex>,
+    indices_gen_kv: &IndicesGenKV,
     index_id: i64,
     on_dup_key_mode: &str,
 ) -> Result<OnDuplicateKey, Error> {
@@ -698,31 +803,17 @@ fn get_on_dup_for_index(
 /// `ErrLoadDataDuplicateKeyConflict`. Go's `ErrFoundDuplicateKeys.Equal`
 /// compares the error's cause; the writers keep it as the error's source.
 fn normalize_subtask_err(e: Error) -> Error {
-    let dup = &*tidb_lightning_common::errors::ERR_FOUND_DUPLICATE_KEYS;
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e.as_ref());
-    let mut found = false;
-    while let Some(err) = source {
-        if err.downcast_ref::<tidb_terror::TerrorError>().is_some_and(|t| t.equal(Some(dup as &(dyn std::error::Error + 'static)))) {
-            found = true;
-            break;
-        }
-        source = err.source();
-    }
-    if found {
+    if tidb_lightning_common::errors::is_found_duplicate_keys(e.as_ref()) {
         return Arc::new(tidb_exeerrors::ERR_LOAD_DATA_DUPLICATE_KEY_CONFLICT.fast_gen_by_args(&[]));
     }
     e
 }
 
-/// Go `closeAndCleanupEngine`: a failure is only logged.
-fn cleanup_engine(ctx: &Context, engine: tidb_lightning_backend::OpenedEngine<'_>) {
-    if let Ok(closed) = engine.close(ctx) {
-        let _ = closed.cleanup(ctx);
-    }
-}
+
 impl StepExecutor for ImportStepExecutor {
-    /// Go `Init`: the table importer over a new local backend.
+    /// Go `Init`.
     fn init(&self, ctx: &Context) -> StepResult<()> {
+        self.logger.info("init subtask env", &[]);
         if self.meta.plan.query_source.is_some() {
             let node_new_collate = tidb_datatype::new_collation_enabled();
             let task_new_collate = self.meta.plan.get_use_new_collate_or_default(node_new_collate);
@@ -732,8 +823,39 @@ impl StepExecutor for ImportStepExecutor {
                 ))));
             }
         }
-        let ti = new_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref()).map_err(step_err)?;
-        *self.table_importer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(ti));
+        let resource = self.get_resource();
+        let cpu = resource.cpu.capacity().max(1) as usize;
+        let table_importer =
+            Arc::new(new_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref(), &self.logger).map_err(step_err)?);
+        // The importer is made with the plan's thread count, not the
+        // resource's CPU.
+        table_importer.ingestor().cfg.worker_concurrency.set(cpu);
+        // Only local sort uses the disk.
+        let disk_quota_check = table_importer.backend().is_some().then(|| table_importer.start_disk_quota_check(ctx));
+        let (data_kv_mem_size_per_con, per_index_kv_mem_size_per_con) =
+            get_writer_memory_size_limit(&resource, &table_importer.controller.plan);
+        let writers = WriterBufs {
+            cpu,
+            data_kv_mem_size_per_con,
+            per_index_kv_mem_size_per_con,
+            data_block_size: tidb_ingestor_simplesst::get_adjusted_block_size(data_kv_mem_size_per_con, MAX_TXN_ENTRY_SIZE_LIMIT),
+            index_block_size: tidb_ingestor_simplesst::get_adjusted_block_size(
+                per_index_kv_mem_size_per_con,
+                tidb_ingestor_simplesst::DEFAULT_BLOCK_SIZE,
+            ),
+        };
+        let size = |name, bytes: f64| Field::string(name, bytes_size(bytes));
+        self.logger.info(
+            "KV writer memory buf info",
+            &[
+                size("data-buf-limit", writers.data_kv_mem_size_per_con as f64),
+                size("per-index-buf-limit", writers.per_index_kv_mem_size_per_con as f64),
+                size("data-buf-block-size", writers.data_block_size as f64),
+                size("index-buf-block-size", writers.index_block_size as f64),
+            ],
+        );
+        *self.env.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(ImportStepEnv { table_importer, disk_quota_check, writers });
         Ok(())
     }
 
@@ -751,9 +873,13 @@ impl StepExecutor for ImportStepExecutor {
 
     /// Go `Cleanup`.
     fn cleanup(&self, _: &Context) -> StepResult<()> {
-        if let Some(ti) = self.table_importer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-            ti.controller.close();
-            ti.close();
+        self.logger.info("cleanup subtask env", &[]);
+        let env = self.env.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(env) = env {
+            if let Some(check) = env.disk_quota_check {
+                check.stop();
+            }
+            env.table_importer.close();
         }
         Ok(())
     }
@@ -772,6 +898,8 @@ struct MergeSortStepExecutor {
     info: FrameworkInfoSlot,
     task_id: i64,
     meta: TaskMeta,
+    logger: Logger,
+    indices_gen_kv: Arc<IndicesGenKV>,
     summary: Arc<SubtaskSummary>,
 }
 
@@ -782,7 +910,7 @@ impl StepExecFrameworkInfo for MergeSortStepExecutor {
 }
 
 impl MergeSortStepExecutor {
-    /// Go `RunSubtask` and `onFinished`.
+    /// Go `RunSubtask`, but for its error's normalization.
     fn run(&self, ctx: &Context, subtask: &mut Subtask) -> Result<(), Error> {
         let mut sm: MergeSortStepMeta = proto::unmarshal(&subtask.meta)?;
         let recorded = crate::planner::new_obj_store_with_recording(
@@ -791,25 +919,40 @@ impl MergeSortStepExecutor {
             &self.summary,
             self.get_meter_recorder(),
         )?;
-        let store = Arc::clone(&recorded.store);
-        sm.read_external(ctx, store.as_ref())?;
+        sm.read_external(ctx, recorded.store.as_ref())?;
+        let logger = self.logger.with_fields(&[
+            Field::new("subtask-id", Value::I64(subtask.base.id)),
+            Field::string("kv-group", &*sm.kv_group),
+        ]);
+        let task = begin_logutil_task(logger.clone(), "run subtask");
+        let result = self.merge_sort(ctx, subtask, &sm, &recorded.store, &logger);
+        task.end2(Level::Error, as_std(&result), &[obj_store_access(&recorded.rec)]);
+        result
+    }
+
+    /// Merges the overlapping files of the subtask's KV group.
+    fn merge_sort(
+        &self,
+        ctx: &Context,
+        subtask: &mut Subtask,
+        sm: &MergeSortStepMeta,
+        store: &Arc<dyn ObjStore>,
+        logger: &Logger,
+    ) -> Result<(), Error> {
         let sorted = Arc::new(Mutex::new(tidb_ingestor_globalsort::SortedKVMeta::default()));
         let sink = Arc::clone(&sorted);
         let on_writer_close: tidb_ingestor_simplesst::OnWriterCloseFunc =
             Arc::new(move |s| sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).merge_summary(s));
-        let indices_gen_kv = tidb_executor_importer::kv_encode::get_indices_gen_kv(
-            self.meta.plan.table_info.as_ref().ok_or_else(|| plain("import plan has no table info"))?,
-        );
-        let on_dup = get_on_dup_for_kv_group(&indices_gen_kv, &sm.kv_group, self.meta.plan.get_on_dup_key_mode())?;
+        let on_dup = get_on_dup_for_kv_group(&self.indices_gen_kv, &sm.kv_group, self.meta.plan.get_on_dup_key_mode())?;
         let res = self.get_resource();
         let op = tidb_ingestor_globalsort::MergeOperator::new(
             ctx,
-            Arc::clone(&store),
+            Arc::clone(store),
             res.memory_per_core(),
             &subtask_prefix(self.task_id, subtask.base.id),
             tidb_ingestor_simplesst::DEFAULT_ONE_WRITER_BLOCK_SIZE,
             on_writer_close,
-            Some(Arc::new(tidb_ingestor_globalsort::MergeCollector::new(Some(self.summary.clone())))),
+            Some(Arc::new(tidb_ingestor_globalsort::MergeCollector::new(ctx, Some(self.summary.clone())))),
             res.cpu.capacity().max(1) as usize,
             false,
             on_dup,
@@ -817,20 +960,23 @@ impl MergeSortStepExecutor {
         tidb_ingestor_globalsort::merge_overlapping_files(ctx, sm.data_files.as_deref().unwrap_or_default(), &op)
             .map_err(crate::planner::global_sort_error)?;
         let sorted = std::mem::take(&mut *sorted.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        tidb_log::info(
+        logger.info(
             "merge sort finished",
             &[
-                tidb_log::Field::new("total-kv-size", tidb_log::Value::U64(sorted.total_kv_size)),
-                tidb_log::Field::new("total-kv-count", tidb_log::Value::U64(sorted.total_kv_cnt)),
+                Field::new("total-kv-size", Value::U64(sorted.total_kv_size)),
+                Field::new("total-kv-count", Value::U64(sorted.total_kv_cnt)),
+                Field::string("start-key", &*tidb_redact::key(&sorted.start_key)),
+                Field::string("end-key", &*tidb_redact::key(&sorted.end_key)),
             ],
         );
         // Go `onFinished`: the subtask's sorted meta always goes to external
         // storage.
-        sm.recorded_conflict_kv_count = sorted.conflict_info.count;
-        sm.sorted_kv_meta = sorted;
-        sm.external_path = tidb_ingestor_globalsort::subtask_meta_path(self.task_id, subtask.base.id);
-        sm.write_external(ctx, store.as_ref())?;
-        subtask.meta = sm.marshal();
+        let mut meta: MergeSortStepMeta = proto::unmarshal(&subtask.meta)?;
+        meta.recorded_conflict_kv_count = sorted.conflict_info.count;
+        meta.sorted_kv_meta = sorted;
+        meta.external_path = tidb_ingestor_globalsort::subtask_meta_path(self.task_id, subtask.base.id);
+        meta.write_external(ctx, store.as_ref())?;
+        subtask.meta = meta.marshal();
         Ok(())
     }
 }
@@ -852,7 +998,9 @@ impl StepExecutor for MergeSortStepExecutor {
         self.summary.reset();
     }
 
+    /// Go `Cleanup`.
     fn cleanup(&self, _: &Context) -> StepResult<()> {
+        self.logger.info("cleanup subtask env", &[]);
         Ok(())
     }
 
@@ -870,9 +1018,11 @@ struct WriteAndIngestStepExecutor {
     info: FrameworkInfoSlot,
     task_id: i64,
     meta: TaskMeta,
+    logger: Logger,
     /// The task's runtime, whose store Go keeps as `store`.
     runtime: Option<tidb_dxf_dxfutil::TaskRuntime>,
-    table_importer: Mutex<Option<Arc<TableImporter>>>,
+    table_importer: StepImporter,
+    indices_gen_kv: Arc<IndicesGenKV>,
     summary: Arc<SubtaskSummary>,
 }
 
@@ -882,19 +1032,10 @@ impl StepExecFrameworkInfo for WriteAndIngestStepExecutor {
     }
 }
 
-/// Go `config.SplitRegionSize` and `SplitRegionKeys`.
-const SPLIT_REGION_SIZE: u64 = 96 << 20;
-const SPLIT_REGION_KEYS: usize = 960_000;
-
 impl WriteAndIngestStepExecutor {
-    /// Go `RunSubtask` and `onFinished`.
+    /// Go `RunSubtask`, but for its error's normalization.
     fn run(&self, ctx: &Context, subtask: &mut Subtask) -> Result<(), Error> {
-        let ti = self
-            .table_importer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| plain("write and ingest step executor is not initialized"))?;
+        let ti = self.table_importer.get()?;
         let mut sm: WriteIngestStepMeta = proto::unmarshal(&subtask.meta)?;
         let recorded = crate::planner::new_obj_store_with_recording(
             ctx,
@@ -902,18 +1043,35 @@ impl WriteAndIngestStepExecutor {
             &self.summary,
             self.get_meter_recorder(),
         )?;
-        let store = Arc::clone(&recorded.store);
-        sm.read_external(ctx, store.as_ref())?;
+        sm.read_external(ctx, recorded.store.as_ref())?;
+        let logger = self.logger.with_fields(&[
+            Field::new("subtask-id", Value::I64(subtask.base.id)),
+            Field::string("kv-group", &*sm.kv_group),
+        ]);
+        let task = begin_logutil_task(logger, "run subtask");
+        let result = self.write_and_ingest(ctx, subtask, sm, &ti, &recorded.store);
+        task.end2(Level::Error, as_std(&result), &[obj_store_access(&recorded.rec)]);
+        result
+    }
+
+    /// Writes and ingests the sorted files of the subtask's range.
+    fn write_and_ingest(
+        &self,
+        ctx: &Context,
+        subtask: &mut Subtask,
+        sm: WriteIngestStepMeta,
+        ti: &TableImporter,
+        store: &Arc<dyn ObjStore>,
+    ) -> Result<(), Error> {
+        let ingestor = ti.ingestor();
+        let split_keys = sm.range_split_keys.unwrap_or_default();
         // Compatible with metas from before range job keys.
-        let job_keys = sm.range_job_keys.clone().or_else(|| sm.range_split_keys.clone()).unwrap_or_default();
-        let indices_gen_kv = tidb_executor_importer::kv_encode::get_indices_gen_kv(
-            self.meta.plan.table_info.as_ref().ok_or_else(|| plain("import plan has no table info"))?,
-        );
-        let on_dup = get_on_dup_for_kv_group(&indices_gen_kv, &sm.kv_group, self.meta.plan.get_on_dup_key_mode())?;
+        let job_keys = sm.range_job_keys.unwrap_or_else(|| split_keys.clone());
+        let on_dup = get_on_dup_for_kv_group(&self.indices_gen_kv, &sm.kv_group, self.meta.plan.get_on_dup_key_mode())?;
         // Go `ingestCollector`.
         let (summary, is_data) = (self.summary.clone(), sm.kv_group == tidb_ingestor_globalsort::DATA_KV_GROUP);
         let meter_rec = self.get_meter_recorder();
-        ti.backend.set_collector(Some(Arc::new(move |bytes, rows| {
+        ingestor.set_collector(Some(Arc::new(move |bytes, rows| {
             summary.processed.fetch_add(bytes, Ordering::SeqCst);
             if is_data {
                 summary.row_cnt.fetch_add(rows, Ordering::SeqCst);
@@ -922,44 +1080,69 @@ impl WriteAndIngestStepExecutor {
             // the total KV size.
             meter_rec.inc_cluster_write_bytes(bytes as u64);
         })));
-        let (_, engine_uuid) = tidb_lightning_backend::make_uuid("", subtask.base.id);
-        let engine_id = *engine_uuid.as_bytes();
-        let result = ti
-            .backend
-            .close_external_engine(
-                engine_id,
-                &tidb_lightning_backend::ExternalEngineConfig {
-                    ext_store: Arc::clone(&store),
-                    data_files: sm.data_files.clone().unwrap_or_default(),
-                    stat_files: sm.stat_files.clone().unwrap_or_default(),
-                    start_key: sm.sorted_kv_meta.start_key.clone(),
-                    end_key: sm.sorted_kv_meta.end_key.clone(),
-                    job_keys,
-                    split_keys: sm.range_split_keys.clone().unwrap_or_default(),
-                    total_file_size: sm.sorted_kv_meta.total_kv_size as i64,
-                    total_kv_count: 0,
-                    check_hotspot: false,
-                    mem_capacity: self.get_resource().mem.capacity(),
-                    on_dup,
-                    file_prefix: subtask_prefix(self.task_id, subtask.base.id),
-                },
-                sm.ts,
+        // A subtask meta of an old version has no TS.
+        let ts = if sm.ts == 0 { self.current_version()? } else { sm.ts };
+        let resource = self.get_resource();
+        let mut engine = tidb_ingestor_globalsort::Engine::new(
+            tidb_ingestor_globalsort::EngineConfig {
+                ext_store: Arc::clone(store),
+                data_files: sm.data_files.unwrap_or_default(),
+                stat_files: sm.stat_files.unwrap_or_default(),
+                start_key: sm.sorted_kv_meta.start_key,
+                end_key: sm.sorted_kv_meta.end_key,
+                job_keys,
+                split_keys,
+                total_file_size: sm.sorted_kv_meta.total_kv_size as i64,
+                total_kv_count: 0,
+                check_hotspot: false,
+                mem_capacity: resource.mem.capacity(),
+                on_dup,
+                file_prefix: subtask_prefix(self.task_id, subtask.base.id),
+            },
+            resource.cpu.capacity().max(1) as usize,
+            ts,
+        );
+        let result = ingestor
+            .ingest_external_engine(
+                ctx,
+                &mut engine,
+                table_import::SPLIT_REGION_SIZE as u64,
+                table_import::SPLIT_REGION_KEYS as usize,
             )
-            .and_then(|()| ti.backend.import_engine(ctx, engine_id, SPLIT_REGION_SIZE, SPLIT_REGION_KEYS));
-        result.map_err(ingest_error)?;
-        // Go `onFinished`: only a recorded conflict rewrites the meta.
-        let conflict_info = ti.backend.get_external_engine_conflict_info(engine_id);
-        if let Err(e) = ti.backend.cleanup_engine(engine_id) {
-            tidb_log::warn("failed to cleanup engine", &[tidb_log::Field::new("error", tidb_log::Value::Str(e.to_string()))]);
+            .map_err(ingest_error)
+            .and_then(|()| self.on_finished(ctx, subtask, store, engine.conflict_info()));
+        if let Err(error) = engine.close() {
+            self.logger.warn("failed to close engine", &[zap_error(&error)]);
         }
+        result
+    }
+
+    /// Go `store.CurrentVersion(GlobalTxnScope)`.
+    fn current_version(&self) -> Result<u64, Error> {
+        let store = crate::conflict_resolution::kv_store(self.runtime.as_ref())?;
+        let snapshot = store.begin_read_only().map_err(|e| plain(e.to_string()))?;
+        Ok(snapshot.start_ts())
+    }
+
+    /// Go `onFinished`.
+    fn on_finished(
+        &self,
+        ctx: &Context,
+        subtask: &mut Subtask,
+        store: &Arc<dyn ObjStore>,
+        conflict_info: tidb_ingestor_engineapi::ConflictInfo,
+    ) -> Result<(), Error> {
+        // With no conflict recorded the meta is not rewritten, which saves a
+        // PUT request.
         if conflict_info.count == 0 {
             return Ok(());
         }
-        sm.recorded_conflict_kv_count = conflict_info.count;
-        sm.sorted_kv_meta.conflict_info = conflict_info;
-        sm.external_path = tidb_ingestor_globalsort::subtask_meta_path(self.task_id, subtask.base.id);
-        sm.write_external(ctx, store.as_ref())?;
-        subtask.meta = sm.marshal();
+        let mut meta: WriteIngestStepMeta = proto::unmarshal(&subtask.meta)?;
+        meta.recorded_conflict_kv_count = conflict_info.count;
+        meta.sorted_kv_meta.conflict_info = conflict_info;
+        meta.external_path = tidb_ingestor_globalsort::subtask_meta_path(self.task_id, subtask.base.id);
+        meta.write_external(ctx, store.as_ref())?;
+        subtask.meta = meta.marshal();
         Ok(())
     }
 }
@@ -974,10 +1157,11 @@ fn ingest_error(e: tidb_ingestor_ingestctrl::Error) -> Error {
 }
 
 impl StepExecutor for WriteAndIngestStepExecutor {
-    /// Go `Init`: the table importer and its local backend.
+    /// Go `Init`.
     fn init(&self, ctx: &Context) -> StepResult<()> {
-        let ti = new_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref()).map_err(step_err)?;
-        *self.table_importer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(ti));
+        let ti = new_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref(), &self.logger).map_err(step_err)?;
+        ti.ingestor().cfg.worker_concurrency.set(self.get_resource().cpu.capacity().max(1) as usize);
+        self.table_importer.set(ti);
         Ok(())
     }
 
@@ -995,10 +1179,7 @@ impl StepExecutor for WriteAndIngestStepExecutor {
 
     /// Go `Cleanup`.
     fn cleanup(&self, _: &Context) -> StepResult<()> {
-        if let Some(ti) = self.table_importer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-            ti.controller.close();
-            ti.close();
-        }
+        self.table_importer.cleanup(&self.logger);
         Ok(())
     }
 
@@ -1011,30 +1192,60 @@ impl StepExecutor for WriteAndIngestStepExecutor {
     }
 }
 
+/// The `tableImporter` Go's step executors keep from `Init` to `Cleanup`.
+#[derive(Default)]
+pub(crate) struct StepImporter(Mutex<Option<Arc<TableImporter>>>);
+
+impl StepImporter {
+    fn slot(&self) -> tidb_goruntime::sync::MutexGuard<'_, Option<Arc<TableImporter>>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn set(&self, ti: TableImporter) {
+        *self.slot() = Some(Arc::new(ti));
+    }
+
+    pub(crate) fn get(&self) -> Result<Arc<TableImporter>, Error> {
+        self.slot().clone().ok_or_else(|| plain("the step executor is not initialized"))
+    }
+
+    /// The executors' `Cleanup`.
+    pub(crate) fn cleanup(&self, logger: &Logger) {
+        logger.info("cleanup subtask env", &[]);
+        if let Some(ti) = self.slot().take() {
+            ti.close();
+        }
+    }
+}
+
 /// Go `getTableImporter`.
 pub(crate) fn new_table_importer(
     ctx: &Context,
     task_id: i64,
     meta: &TaskMeta,
     runtime: Option<&tidb_dxf_dxfutil::TaskRuntime>,
+    logger: &Logger,
 ) -> Result<TableImporter, Error> {
-    let mut controller = build_controller_for_plan(&meta.plan, &meta.stmt)?;
+    let mut controller = build_controller_for_plan(&meta.plan, &meta.stmt)?.with_logger(logger.clone());
     controller.init_data_store(ctx).map_err(crate::driver)?;
+    let id = task_id.to_string();
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/importinto/createTableImporterForTest").is_some() {
         // Go `NewTableImporterForTest` over the store's codec: a mock store
         // has no import store, and its codec has no keyspace.
         let keyspace = crate::task_import_store(runtime).map(|store| store.keyspace()).unwrap_or_default();
-        return TableImporter::new_for_test(controller, &task_id.to_string(), keyspace).map_err(plain);
+        return TableImporter::new_for_test(ctx, controller, &id, keyspace).map_err(plain);
     }
     let store = crate::task_import_store(runtime)?;
     let client = store.import_client().map_err(plain)?;
-    TableImporter::new(controller, &task_id.to_string(), client, store.keyspace()).map_err(plain)
+    TableImporter::new(ctx, controller, &id, client, store.keyspace()).map_err(plain)
 }
 
 /// Go `postProcessStepExecutor`.
 struct PostProcessStepExecutor {
     info: FrameworkInfoSlot,
+    task_id: i64,
     meta: TaskMeta,
+    logger: Logger,
     /// The task's runtime, whose store Go keeps as `store`.
     runtime: Option<tidb_dxf_dxfutil::TaskRuntime>,
     task_table: Arc<dyn tidb_dxf_taskexecutor::TaskTable>,
@@ -1055,7 +1266,7 @@ struct SessionChecksum<'a> {
 fn storage_driver_err(e: tidb_dxf_storage::StorageError) -> tidb_driver_error::DriverError {
     match e {
         tidb_dxf_storage::StorageError::Terror(t) => tidb_driver_error::DriverError::from(t),
-        e => tidb_driver_error::DriverError::from(tidb_terror::MysqlError::unknown(e.to_string())),
+        e => unknown_driver_error(e),
     }
 }
 
@@ -1094,13 +1305,48 @@ impl table_import::AllocatorRebaser for StoreRebaser {
     ) -> Result<(), tidb_driver_error::DriverError> {
         self.0
             .rebase_allocator(db_id, table, tp, base)
-            .map_err(|e| tidb_driver_error::DriverError::from(tidb_terror::MysqlError::unknown(e)))
+            .map_err(unknown_driver_error)
     }
 }
+
+/// Runs `f` in the session that `with_new_session` (Go
+/// `TaskTable.WithNewSession`) opens, keeping its error's value.
+fn in_new_session(
+    with_new_session: impl FnOnce(
+        &mut dyn FnMut(&dyn SessionContext) -> tidb_dxf_storage::Result<()>,
+    ) -> tidb_dxf_storage::Result<()>,
+    f: impl Fn(&dyn SessionContext) -> Result<(), table_import::VerifyChecksumError>,
+) -> Result<(), Error> {
+    let mut failure: Option<Error> = None;
+    let result = with_new_session(&mut |se| {
+        f(se).map_err(|e| {
+            let e = crate::verify_checksum_error(e);
+            let text = e.to_string();
+            failure = Some(e);
+            tidb_dxf_storage::StorageError::Other(text)
+        })
+    });
+    result.map_err(|e| failure.unwrap_or_else(|| Arc::new(e)))
+}
+
 impl PostProcessStepExecutor {
     /// Go `postProcess`.
-    fn post_process(&self, ctx: &Context, meta: &PostProcessStepMeta) -> Result<(), Error> {
+    fn post_process(&self, ctx: &Context, meta: &PostProcessStepMeta, logger: &Logger) -> Result<(), Error> {
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/importinto/syncBeforePostProcess", &mut self.meta.job_id.clone());
+        let call_log = begin_logutil_task(logger.clone(), "post process");
+        let result = self.rebase_and_verify(ctx, meta, logger, &call_log);
+        call_log.end(Level::Error, as_std(&result), &[]);
+        result
+    }
+
+    /// Rebases the allocators, then verifies the checksum.
+    fn rebase_and_verify(
+        &self,
+        ctx: &Context,
+        meta: &PostProcessStepMeta,
+        logger: &Logger,
+        call_log: &tidb_lightning_log::Logger,
+    ) -> Result<(), Error> {
         let plan = &self.meta.plan;
         let store = crate::task_import_store(self.runtime.as_ref())?;
         let max_ids = meta
@@ -1110,33 +1356,72 @@ impl PostProcessStepExecutor {
             .into_iter()
             .filter_map(|(code, v)| proto::allocator_type_of(code).map(|tp| (tp, v)))
             .collect();
-        table_import::rebase_allocator_bases(&StoreRebaser(store), &max_ids, plan).map_err(crate::driver)?;
-        let mut local = tidb_lightning_verification::KvGroupChecksum::new_kv_group_checksum_for_add();
-        for (id, c) in meta.checksum.clone().unwrap_or_default() {
-            local.add_raw_group(id, c.size, c.kvs, c.sum);
+        table_import::rebase_allocator_bases(&StoreRebaser(Arc::clone(&store)), &max_ids, plan, logger).map_err(crate::driver)?;
+        let mut local = KvGroupChecksum::new_kv_group_checksum_for_add();
+        for (id, c) in meta.checksum.iter().flatten() {
+            call_log.info(
+                "kv group checksum",
+                &[
+                    Field::new("groupId", Value::I64(*id)),
+                    Field::new("size", Value::U64(c.size)),
+                    Field::new("kvs", Value::U64(c.kvs)),
+                    Field::new("checksum", Value::U64(c.sum)),
+                ],
+            );
+            local.add_raw_group(*id, c.size, c.kvs, c.sum);
         }
-        let mut final_checksum = local.merged_checksum();
-        final_checksum.sub(&meta.deleted_rows_checksum.to_kv_checksum());
+        let encode_step_checksum = local.merged_checksum();
+        let deleted_rows_checksum = meta.deleted_rows_checksum.to_kv_checksum();
+        let mut final_checksum = encode_step_checksum.clone();
+        final_checksum.sub(&deleted_rows_checksum);
+        call_log.info(
+            "checksum info",
+            &[
+                Field::string("encodeStepSum", encode_step_checksum.to_string()),
+                Field::string("deletedRowsSum", deleted_rows_checksum.to_string()),
+                Field::string("final", final_checksum.to_string()),
+            ],
+        );
         if meta.too_many_conflicts_from_index {
+            call_log.info(
+                "too many conflicts from index, skip verify checksum, as the checksum of deleted rows may be inaccurate",
+                &[],
+            );
             return Ok(());
         }
         let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
-        let mut failure: Option<Error> = None;
-        let result = self.task_table.with_new_session(&mut |se| {
-            let session = SessionChecksum { ctx: &ctx, se };
-            table_import::verify_checksum(plan, &final_checksum, || table_import::remote_checksum_table_by_sql(&session, plan))
-                .map_err(|e| {
-                    let e = crate::verify_checksum_error(e);
-                    let text = e.to_string();
-                    failure = Some(e);
-                    tidb_dxf_storage::StorageError::Other(text)
-                })
-        });
-        match result {
-            Ok(()) => Ok(()),
-            Err(e) => Err(failure.unwrap_or_else(|| Arc::new(e))),
+        if tidb_config_kerneltype::is_next_gen() {
+            let manager = store
+                .checksum_manager_for_import_into(
+                    self.task_id,
+                    plan.distsql_scan_concurrency as u64,
+                    table_import::get_backoff_weight(plan) as i32,
+                )
+                .map_err(plain)?;
+            let result = table_import::verify_checksum(&ctx, plan, &final_checksum, logger, || {
+                let table = plan.table_info.as_ref().ok_or_else(|| unknown_driver_error("import plan has no table info"))?;
+                manager
+                    .checksum_table(&ctx, &plan.db_name, table.name.lowercase(), table)
+                    .map_err(|error| unknown_driver_error(error))
+            });
+            manager.close();
+            return result.map_err(crate::verify_checksum_error);
         }
+        in_new_session(
+            |f| self.task_table.with_new_session(f),
+            |se| {
+                let session = SessionChecksum { ctx: &ctx, se };
+                table_import::verify_checksum(&ctx, plan, &final_checksum, logger, || {
+                    table_import::remote_checksum_table_by_sql(&session, plan, logger)
+                })
+            },
+        )
     }
+}
+
+/// An error without a MySQL code of its own.
+fn unknown_driver_error(error: impl std::fmt::Display) -> tidb_driver_error::DriverError {
+    tidb_driver_error::DriverError::from(tidb_terror::MysqlError::unknown(error.to_string()))
 }
 
 impl StepExecutor for PostProcessStepExecutor {
@@ -1146,9 +1431,16 @@ impl StepExecutor for PostProcessStepExecutor {
 
     /// Go `RunSubtask`.
     fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> StepResult<()> {
-        let meta: PostProcessStepMeta = proto::unmarshal(&subtask.meta).map_err(step_err)?;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/dxf/importinto/waitBeforePostProcess", |_| tidb_goruntime::proc::sleep(std::time::Duration::from_secs(5)));
-        self.post_process(ctx, &meta).map_err(step_err)
+        let logger = self.logger.with_fields(&[Field::new("subtask-id", Value::I64(subtask.base.id))]);
+        let task = begin_logutil_task(logger.clone(), "run subtask");
+        let result = proto::unmarshal::<PostProcessStepMeta>(&subtask.meta).and_then(|meta| {
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/dxf/importinto/waitBeforePostProcess", |_| {
+                tidb_goruntime::proc::sleep(std::time::Duration::from_secs(5));
+            });
+            self.post_process(ctx, &meta, &logger)
+        });
+        task.end(Level::Error, as_std(&result), &[]);
+        result.map_err(step_err)
     }
 
     fn realtime_summary(&self) -> Option<Arc<SubtaskSummary>> {
@@ -1179,49 +1471,35 @@ impl StepExecutor for PostProcessStepExecutor {
 pub fn post_process_with_new_session(
     ctx: &Context,
     plan: &tidb_executor_importer::Plan,
-    max_ids: &std::collections::BTreeMap<tidb_lightning_backend_kv::AllocatorType, i64>,
-    local_checksum: &tidb_lightning_verification::KvGroupChecksum,
+    max_ids: &BTreeMap<tidb_lightning_backend_kv::AllocatorType, i64>,
+    local_checksum: &KvGroupChecksum,
+    logger: &Logger,
 ) -> Result<(), Error> {
-    let store = crate::import_store()?;
-    table_import::rebase_allocator_bases(&StoreRebaser(store), max_ids, plan).map_err(crate::driver)?;
+    let store = StoreRebaser(crate::import_store()?);
     let manager = tidb_dxf_storage::get_task_manager().map_err(|e| Arc::new(e) as Error)?;
-    let local = local_checksum.merged_checksum();
-    let mut failure: Option<Error> = None;
-    let result = manager.with_new_session(&mut |se| {
-        let session = SessionChecksum { ctx, se };
-        table_import::verify_checksum(plan, &local, || table_import::remote_checksum_table_by_sql(&session, plan))
-            .map_err(|e| {
-                let e = crate::verify_checksum_error(e);
-                let text = e.to_string();
-                failure = Some(e);
-                tidb_dxf_storage::StorageError::Other(text)
-            })
-    });
-    match result {
-        Ok(()) => Ok(()),
-        Err(e) => Err(failure.unwrap_or_else(|| Arc::new(e))),
-    }
+    in_new_session(
+        |f| manager.with_new_session(f),
+        |se| table_import::post_process(ctx, &SessionChecksum { ctx, se }, &store, max_ids, plan, local_checksum, logger),
+    )
 }
 
 #[cfg(test)]
 mod global_sort_tests {
     use super::*;
 
-    /// Go `estimateAndSetConcurrency`'s arithmetic: 0.3 of the memory, at
-    /// least one reader, never more than the CPU allows.
+    /// Go `estimateAndSetConcurrency`'s arithmetic: at least one reader, never
+    /// more than the CPU allows.
     #[test]
     fn parquet_reader_memory_lowers_the_concurrency() {
         const MIB: i64 = 1 << 20;
-        assert_eq!(mem_based_concurrency(1000 * MIB, 100 * MIB, 8), 3);
-        assert_eq!(mem_based_concurrency(1000 * MIB, 400 * MIB, 8), 1);
-        assert_eq!(mem_based_concurrency(1000 * MIB, MIB, 8), 8);
-        assert_eq!(mem_based_concurrency(1000 * MIB, 0, 8), 8);
+        assert_eq!(mem_based_concurrency(300 * MIB, 100 * MIB, 8), 3);
+        assert_eq!(mem_based_concurrency(300 * MIB, 400 * MIB, 8), 1);
+        assert_eq!(mem_based_concurrency(300 * MIB, MIB, 8), 8);
+        assert_eq!(mem_based_concurrency(300 * MIB, 0, 8), 8);
     }
 
-    use tidb_executor_importer::kv_encode::GenKVIndex;
-
-    fn indices() -> std::collections::BTreeMap<i64, GenKVIndex> {
-        std::collections::BTreeMap::from([
+    fn indices() -> IndicesGenKV {
+        BTreeMap::from([
             (1, GenKVIndex { name: "u".into(), unique: true }),
             (2, GenKVIndex { name: "k".into(), unique: false }),
         ])

@@ -71,7 +71,10 @@ impl<'data> RegionJobBaseWorker<'_, 'data> {
             }
             result
         }))
-        .unwrap_or_else(|_| Err(Error::Other("region job worker panic".into())))
+        .unwrap_or_else(|panic| {
+            tidb_util::misc::recover("regionJob", "regionJob", panic);
+            Err(Error::Other("region job worker panic".into()))
+        })
     }
     /// Go `regionJobBaseWorker.runJob`.
     pub fn run_job(&self, job: &mut RegionJob<'data>) -> Result<()> {
