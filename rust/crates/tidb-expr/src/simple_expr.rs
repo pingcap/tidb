@@ -664,40 +664,43 @@ pub fn build_cast_collation_function(
 /// coprocessor's protobuf encoder/decoder shallow.
 ///
 /// `None` is Go's nil for an empty slice; a single condition is returned
-/// untouched.
-fn compose_condition_with_binary_op(
+/// untouched. `join` is Go's `NewFunctionInternal(ctx, funcName, ...)` in the
+/// caller's expression context.
+pub fn compose_condition_with_binary_op(
     mut conditions: Vec<Expression>,
-    func_name: &str,
+    join: &impl Fn(Expression, Expression) -> Expression,
 ) -> Option<Expression> {
     match conditions.len() {
         0 => None,
         1 => conditions.pop(),
         length => {
             let right = conditions.split_off(length / 2);
-            let left = compose_condition_with_binary_op(conditions, func_name)?;
-            let right = compose_condition_with_binary_op(right, func_name)?;
-            crate::new_function_internal(
-                &crate::NoColumns,
-                func_name,
-                FieldType::new(FieldTypeCode::Tiny),
-                vec![left, right],
-            )
+            let left = compose_condition_with_binary_op(conditions, join)?;
+            let right = compose_condition_with_binary_op(right, join)?;
+            Some(join(left, right))
         }
     }
+}
+
+/// `left func_name right` with no expression context.
+fn join_without_context(func_name: &str, left: Expression, right: Expression) -> Expression {
+    let ret_type = FieldType::new(FieldTypeCode::Tiny);
+    crate::new_function_internal(&crate::NoColumns, func_name, ret_type, vec![left, right])
+        .expect("AND and OR take any two values")
 }
 
 /// Go `ComposeCNFCondition` (`expression.go:842`): the conjunction of
 /// `conditions` as a balanced `AND` tree.
 #[must_use]
 pub fn compose_cnf_condition(conditions: Vec<Expression>) -> Option<Expression> {
-    compose_condition_with_binary_op(conditions, "and")
+    compose_condition_with_binary_op(conditions, &|left, right| join_without_context("and", left, right))
 }
 
 /// Go `ComposeDNFCondition` (`expression.go:847`): the disjunction of
 /// `conditions` as a balanced `OR` tree.
 #[must_use]
 pub fn compose_dnf_condition(conditions: Vec<Expression>) -> Option<Expression> {
-    compose_condition_with_binary_op(conditions, "or")
+    compose_condition_with_binary_op(conditions, &|left, right| join_without_context("or", left, right))
 }
 
 /// Go `extractColumns` (`util.go:263`): the private walk both public

@@ -404,7 +404,7 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
             table_regions,
             schema_ver: (self.schema_version)(),
             ..Default::default()
-        }).map_err(|error| MppRpcError { retry: false, err: MppError::Other(error.to_string()) })?;
+        });
         // Go dispatches under the statement ctx, whose `RUDetails`
         // client-go's resource-control interceptor charges.
         self.store
@@ -1525,16 +1525,15 @@ impl<S: tikv_client::PdClient> Drop for MppQueryResponse<S> {
 fn encode_dispatch_request(
     keyspace: tikv_client::request::Keyspace,
     mut request: DispatchTaskRequest,
-) -> Result<DispatchTaskRequest, tikv_client::Error> {
+) -> DispatchTaskRequest {
     use tikv_client::tikv::Request;
     request.timeout = 60;
     request.set_api_version(keyspace.api_version());
     request.set_keyspace_id(keyspace.context_keyspace_id());
-    if let tikv_client::request::Keyspace::Enable { keyspace_id } = keyspace {
-        let codec = tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)?;
+    if let Some(codec) = keyspace.txn_codec() {
         request = codec.encode_mpp_dispatch_task_request(&request);
     }
-    Ok(request)
+    request
 }
 
 #[cfg(test)]
@@ -1638,7 +1637,7 @@ mod dispatch_context_tests {
         let dispatch = encode_dispatch_request(tikv_client::request::Keyspace::Disable, DispatchTaskRequest {
             meta: Some(sender.clone()),
             ..Default::default()
-        }).unwrap();
+        });
         let dispatched = dispatch.meta.unwrap();
         assert_eq!(dispatched.local_query_id, sender.local_query_id);
         assert_eq!(dispatched.query_ts, sender.query_ts);
@@ -1661,7 +1660,7 @@ mod dispatch_context_tests {
                 }],
                 ..Default::default()
             },
-        ).unwrap();
+        );
         let meta = request.meta.unwrap();
         assert_eq!(meta.api_version(), tidb_proto::kvrpcpb::ApiVersion::V2);
         assert_eq!(meta.keyspace, Some(tidb_proto::mpp::task_meta::Keyspace::KeyspaceId(7)));
@@ -1674,7 +1673,7 @@ mod dispatch_context_tests {
         let request = encode_dispatch_request(tikv_client::request::Keyspace::Disable, DispatchTaskRequest {
             meta: Some(TaskMeta::default()),
             ..Default::default()
-        }).unwrap();
+        });
         let wire = request.encode_to_vec();
         let request = DispatchTaskRequest::decode(wire.as_slice()).unwrap();
         assert_eq!(request.timeout, 60);

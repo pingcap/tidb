@@ -148,25 +148,13 @@ impl<S: MetaSnapshot> MetaSnapshot for Overlay<'_, S> {
     }
 
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> =
-            self.base.scan_prefix(prefix)?.into_iter().collect();
-        for (raw_key, stored) in self.writes.range(prefix.to_vec()..) {
-            if !raw_key.starts_with(prefix) {
-                break;
-            }
-            if self.withheld(raw_key) {
-                continue;
-            }
-            match stored {
-                Some(stored) => {
-                    merged.insert(raw_key.clone(), stored.clone());
-                }
-                None => {
-                    merged.remove(raw_key);
-                }
-            }
-        }
-        Ok(merged.into_iter().collect())
+        let stored = self.base.scan_prefix(prefix)?;
+        let written = self
+            .writes
+            .range(prefix.to_vec()..)
+            .take_while(|(raw_key, _)| raw_key.starts_with(prefix))
+            .filter(|(raw_key, _)| !self.withheld(raw_key));
+        Ok(tidb_store_driver_txn::meta_txn::union_writes(stored, written))
     }
 }
 

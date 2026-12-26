@@ -88,7 +88,7 @@ long	tidb-parser::parse_plain_column_type	254
 long	tidb-parser::parse_statement	614
 long	tidb-parser::parse_table_option	175
 long	tidb-partialjson::tokenize_bytes	174
-long	tidb-planner-cardinality::get_index_row_count	221
+long	tidb-planner-cardinality::get_index_row_count	214
 long	tidb-planner-core-operator-logicalop::ascend	314
 long	tidb-planner-core-operator-logicalop::descend	277
 long	tidb-planner-core-operator-logicalop::descend_with_schema	195
@@ -107,7 +107,6 @@ long	tidb-planner::attach_hash_agg_to_mpp	317
 long	tidb-planner::build_fast_point_physical_plan	255
 long	tidb-planner::build_multi_update_dml_source	292
 long	tidb-planner::build_select_body	325
-long	tidb-planner::derive_stats_4_data_source	170
 long	tidb-planner::enumerate_physical_plans_4_task	196
 long	tidb-planner::exhaust_physical_plans	773
 long	tidb-planner::extract_join_group	250
@@ -119,7 +118,7 @@ long	tidb-planner::physical_dml_source_plan_with_allocators	161
 long	tidb-planner::physical_explain_operator	347
 long	tidb-planner::physical_operator_own_info	421
 long	tidb-planner::physical_optimize	195
-long	tidb-planner::price_uncached	699
+long	tidb-planner::price_uncached	693
 long	tidb-planner::price_ver1	424
 long	tidb-planner::resolve_indices_itself	308
 long	tidb-planner::rewrite_leaf_call	226

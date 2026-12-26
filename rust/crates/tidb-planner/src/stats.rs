@@ -190,11 +190,6 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                     tidb_expr::expr_util::eliminate_no_precision_loss_casts(&mut op.pushed_down_conds, env.builder);
                     // Go `deriveStats4DataSource`: `ds.stats =
                     // deriveStatsByFilter(ds, ds.PushedDownConds, nil)`.
-                    let schema_ids: Vec<i64> = self_schema
-                        .columns
-                        .iter()
-                        .map(|col| col.unique_id)
-                        .collect();
                     let evaluate = tidb_ranger::points::StatementRangerEvaluator(env.eval_context);
                     let derivation = crate::access_path::AccessPathDerivationContext {
                         opt_prefix_index_single_scan: env.opt_prefix_index_single_scan,
@@ -216,14 +211,6 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                     // Go `deriveStats4DataSource`: `fillIndexPath` for every
                     // index path before `deriveStatsByFilter`.
                     crate::access_path::ordinary::fill_index_paths(op, &derivation)?;
-                    let resolve = |unique_id: i64| {
-                        let position = schema_ids.iter().position(|id| *id == unique_id)?;
-                        let column = op.columns.get(position)?;
-                        Some(tidb_planner_property::stats_info::PseudoColumn {
-                            lower_name: column.read().name.lowercase().to_owned(),
-                            unique_key_flag: false,
-                        })
-                    };
                     let filled_paths = op.derive_stats_filled_paths();
                     // Go `deriveStatsByFilter`'s `Selectivity` reports the
                     // columns and indexes it reads to the statement's
@@ -254,15 +241,9 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                         Some(&filled_paths),
                         Some(&record_used_item),
                     )
-                    .unwrap_or_else(|| {
-                        tidb_planner_cardinality::pseudo::pseudo_filter_selectivity(
-                            &table_stats,
-                            &selectivity_conds,
-                            &resolve,
-                            &[],
-                            tidb_planner_core_cost::SELECTION_FACTOR,
-                        )
-                    }) * mlog_commit_ts_selectivity;
+                    // Go's table statistics always carry a collection.
+                    .unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR)
+                        * mlog_commit_ts_selectivity;
                     let stats = table_stats.scale(selectivity, env.scale_ndv_skew_ratio);
                     // Go derivePathStatsAndTryHeuristics fixes IsSingleScan
                     // with the first stats profile. Join reorder can derive

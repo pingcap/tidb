@@ -53,6 +53,8 @@
 
 use tidb_planner_core_operator_physicalop::IndexJoinKind;
 use tidb_planner_core_operator_logicalop::data_source::TableScanPenaltyInput;
+use tidb_expr::column::Column;
+use tidb_planner_property::stats_info::{HistCollExt, StatsInfo};
 use tidb_planner_cardinality::row_size::{RowSizeColumn, get_avg_row_size_data_in_disk_by_rows};
 use tidb_planner_costusage::{
     CostVer2, CostVer2Factor, PlanCostOption, ZERO_COST_VER2, add_cost_without_trace,
@@ -79,7 +81,16 @@ pub const MAX_PENALTY_ROW_COUNT: f64 = 1000.0;
 /// type width alone, WITHOUT the eight-byte-per-column record overhead that
 /// `GetAvgRowSizeDataInDiskByRows` adds.
 #[must_use]
-pub fn plan_avg_row_size(columns: &[RowSizeColumn], hist_coll: Option<(bool, i64)>) -> f64 {
+pub fn plan_avg_row_size<'a>(columns: impl Iterator<Item = &'a Column>, stats: Option<&StatsInfo>) -> f64 {
+    let hist_coll = stats.and_then(StatsInfo::hist_coll).map(std::convert::AsRef::as_ref);
+    let columns = columns
+        .map(|column| RowSizeColumn::of(column, hist_coll))
+        .collect::<smallvec::SmallVec<[_; 8]>>();
+    row_size_of(&columns, hist_coll.map(|hist_coll| (hist_coll.pseudo(), hist_coll.realtime_count())))
+}
+
+/// [`plan_avg_row_size`] over the columns' statistics.
+fn row_size_of(columns: &[RowSizeColumn], hist_coll: Option<(bool, i64)>) -> f64 {
     match hist_coll {
         Some((pseudo, realtime_count)) => {
             get_avg_row_size_data_in_disk_by_rows(columns, pseudo, realtime_count).max(0.0)

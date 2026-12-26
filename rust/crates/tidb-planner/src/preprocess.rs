@@ -1413,28 +1413,8 @@ fn check_name_const_args(args: &[tidb_ast::Expr]) -> Result<(), tidb_exprctx::Ev
 
 /// Go `preprocessor.Leave`'s `*driver.ParamMarkerExpr` case: a parameter
 /// marker in a statement that is not being prepared is a syntax error.
-pub fn check_param_marker<N: Visitable + Clone>(node: &N) -> Result<(), tidb_terror::TerrorError> {
-    struct Finder {
-        found: bool,
-    }
-    impl tidb_ast::VisitorRef for Finder {
-        fn enter(&mut self, node: &dyn Any) -> bool {
-            if matches!(
-                node.downcast_ref::<tidb_ast::Expr>(),
-                Some(tidb_ast::Expr::ParamMarker { .. })
-            ) {
-                self.found = true;
-            }
-            self.found
-        }
-        fn leave(&mut self, _node: &dyn Any) -> bool {
-            !self.found
-        }
-    }
-    
-    let mut finder = Finder { found: false };
-    tidb_ast::Visitable::accept_ref(node, &mut finder);
-    if finder.found {
+pub fn check_param_marker(node: &impl Visitable) -> Result<(), tidb_terror::TerrorError> {
+    if tidb_ast::any_expr(node, |expr| matches!(expr, tidb_ast::Expr::ParamMarker { .. })) {
         return Err(unexpected_param_marker());
     }
     Ok(())

@@ -210,20 +210,12 @@ pub fn validate_sequence_names(
 
     impl tidb_ast::VisitorRef for SequenceNameValidator<'_> {
         fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-            let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() else {
+            let Some(expr) = node.downcast_ref::<tidb_ast::Expr>().filter(|expr| expr.is_sequence_function()) else {
                 return self.error.is_some();
             };
-            let (tidb_ast::Expr::Func { name, args, .. }
-            | tidb_ast::Expr::GenericFuncCall { name, args, .. }) = expr
-            else {
+            let (tidb_ast::Expr::Func { args, .. } | tidb_ast::Expr::GenericFuncCall { args, .. }) = expr else {
                 return self.error.is_some();
             };
-            if !["nextval", "lastval", "setval"]
-                .iter()
-                .any(|function| name.eq_ignore_ascii_case(function))
-            {
-                return self.error.is_some();
-            }
             let Some(tidb_ast::Expr::TableName(path)) = args.first() else {
                 return self.error.is_some();
             };

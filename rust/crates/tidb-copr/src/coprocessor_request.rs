@@ -22,7 +22,7 @@
 
 use prost::encoding::{self, WireType};
 use tidb_proto::{CoprocessorKeyRange, CoprocessorRequest, KvrpcContext, StoreBatchTask};
-use tikv_client::request::{ApiV2Codec, KeyMode, Keyspace};
+use tikv_client::request::Keyspace;
 
 use crate::key_ranges::KeyRanges;
 use tidb_kv::KvRequestMetadata;
@@ -150,15 +150,14 @@ impl CoprocessorRequestEnvelope {
     pub fn to_proto_for_keyspace(
         &self,
         keyspace: Keyspace,
-    ) -> tikv_client::Result<CoprocessorRequest> {
-        let Keyspace::Enable { keyspace_id } = keyspace else {
-            return Ok(self.to_proto());
+    ) -> CoprocessorRequest {
+        let Some(codec) = keyspace.txn_codec() else {
+            return self.to_proto();
         };
-        let codec = ApiV2Codec::new(KeyMode::Txn, keyspace_id)?;
-        Ok(self.to_proto_with_ranges(
+        self.to_proto_with_ranges(
             self.ranges.to_api_v2_pb_ranges(&codec),
             codec.encode_cop_store_batch_tasks(&self.tasks),
-        ))
+        )
     }
 
     fn to_proto_with_ranges(
@@ -388,17 +387,16 @@ mod tests {
         };
         let logical = request.to_proto();
         for keyspace_id in [0, 57, 0xff_ffff] {
-            let codec = ApiV2Codec::new(KeyMode::Txn, keyspace_id).unwrap();
+            let codec = Keyspace::try_enable(keyspace_id).unwrap().txn_codec().unwrap();
             let projected = request
-                .to_proto_for_keyspace(Keyspace::Enable { keyspace_id })
-                .unwrap();
+                .to_proto_for_keyspace(Keyspace::Enable { keyspace_id });
             let expected = codec.encode_owned_coprocessor_request(logical.clone());
             assert_eq!(projected.encode_to_vec(), expected.encode_to_vec());
             assert_eq!(projected.ranges[1].end.as_ref(), codec.end_key());
             assert_eq!(projected.clone(), projected);
         }
         for keyspace in [Keyspace::Disable, Keyspace::V1Ttl, Keyspace::ApiV2NoPrefix] {
-            assert_eq!(request.to_proto_for_keyspace(keyspace).unwrap(), logical);
+            assert_eq!(request.to_proto_for_keyspace(keyspace), logical);
         }
     }
 

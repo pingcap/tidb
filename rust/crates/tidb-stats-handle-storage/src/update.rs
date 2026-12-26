@@ -122,6 +122,16 @@ pub fn update_stats_meta<C: StatsSessionContext + ?Sized>(
     start_ts: u64,
     updates: &[DeltaUpdate],
 ) -> Result<(), SqlExecError> {
+    update_stats_meta_with(start_ts, updates, |sql| exec_and_close_record_set(sctx, sql))
+}
+
+/// [`update_stats_meta`] on a session that is not a statistics session: each
+/// statement runs through `exec`, in the caller's transaction.
+pub fn update_stats_meta_with<E>(
+    start_ts: u64,
+    updates: &[DeltaUpdate],
+    mut exec: impl FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
     if updates.is_empty() {
         return Ok(());
     }
@@ -150,58 +160,40 @@ pub fn update_stats_meta<C: StatsSessionContext + ?Sized>(
     }
     // Lock the rows first, so the updates below meet no write conflict.
     if !locked_table_ids.is_empty() {
-        exec_and_close_record_set(
-            sctx,
-            &format!(
-                "select * from mysql.stats_table_locked where table_id in ({}) for update",
-                locked_table_ids.join(",")
-            ),
-        )?;
+        exec(&format!(
+            "select * from mysql.stats_table_locked where table_id in ({}) for update",
+            locked_table_ids.join(",")
+        ))?;
     }
     if !unlocked_table_ids.is_empty() {
-        exec_and_close_record_set(
-            sctx,
-            &format!(
-                "select * from mysql.stats_meta where table_id in ({}) for update",
-                unlocked_table_ids.join(",")
-            ),
-        )?;
+        exec(&format!(
+            "select * from mysql.stats_meta where table_id in ({}) for update",
+            unlocked_table_ids.join(",")
+        ))?;
     }
     if !locked_values.is_empty() {
-        exec_rows(
-            sctx,
-            &format!(
-                "insert into mysql.stats_table_locked (version, table_id, modify_count, count) values {} \
-                 on duplicate key update version = values(version), modify_count = modify_count + values(modify_count), \
-                 count = count + values(count)",
-                locked_values.join(",")
-            ),
-            &[],
-        )?;
+        exec(&format!(
+            "insert into mysql.stats_table_locked (version, table_id, modify_count, count) values {} \
+             on duplicate key update version = values(version), modify_count = modify_count + values(modify_count), \
+             count = count + values(count)",
+            locked_values.join(",")
+        ))?;
     }
     if !unlocked_pos_values.is_empty() {
-        exec_rows(
-            sctx,
-            &format!(
-                "insert into mysql.stats_meta (version, table_id, modify_count, count) values {} \
-                 on duplicate key update version = values(version), modify_count = modify_count + values(modify_count), \
-                 count = count + values(count)",
-                unlocked_pos_values.join(",")
-            ),
-            &[],
-        )?;
+        exec(&format!(
+            "insert into mysql.stats_meta (version, table_id, modify_count, count) values {} \
+             on duplicate key update version = values(version), modify_count = modify_count + values(modify_count), \
+             count = count + values(count)",
+            unlocked_pos_values.join(",")
+        ))?;
     }
     if !unlocked_neg_values.is_empty() {
-        exec_rows(
-            sctx,
-            &format!(
-                "insert into mysql.stats_meta (version, table_id, modify_count, count) values {} \
-                 on duplicate key update version = values(version), modify_count = modify_count + values(modify_count), \
-                 count = if(count > values(count), count - values(count), 0)",
-                unlocked_neg_values.join(",")
-            ),
-            &[],
-        )?;
+        exec(&format!(
+            "insert into mysql.stats_meta (version, table_id, modify_count, count) values {} \
+             on duplicate key update version = values(version), modify_count = modify_count + values(modify_count), \
+             count = if(count > values(count), count - values(count), 0)",
+            unlocked_neg_values.join(",")
+        ))?;
     }
     Ok(())
 }

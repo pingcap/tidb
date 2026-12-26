@@ -169,6 +169,23 @@ fn range_select_reads_only_the_handle_range() {
     );
 }
 
+/// A handle range with no low bound first: Go estimates every range of the
+/// signed handle as unsigned, where `(-3,7)` starts above its end and is not
+/// limited by its width of 10. The rows are Go's.
+#[test]
+fn a_mixed_sign_handle_range_is_estimated_as_in_go() {
+    let mut session = sbtest1();
+    assert_eq!(
+        source_row(&mut session, "EXPLAIN SELECT c FROM sbtest1 WHERE id < -5 OR (id > -3 AND id < 7)"),
+        vec![
+            "TableRangeScan".to_owned(),
+            "4479.17".to_owned(),
+            "table:sbtest1".to_owned(),
+            "range:[-inf,-5), (-3,7), keep order:false, stats:pseudo".to_owned(),
+        ]
+    );
+}
+
 /// Shape 3 of 4: the aggregate over the same range.
 ///
 /// The `WHERE` never mentions `k`, so reading the `k_1` index end to end is a

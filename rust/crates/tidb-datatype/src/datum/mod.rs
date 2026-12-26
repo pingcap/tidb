@@ -44,7 +44,7 @@ mod stringify;
 
 pub use stringify::{
     datums_to_bytes, datums_to_string, datums_to_str_no_err, datums_to_str_no_err_smart, is_printable,
-    unwrap_from_single_quotes, unwrap_from_single_quotes_ref, wrap_in_single_quotes,
+    unwrap_from_single_quotes, unwrap_from_single_quotes_ref, wrap_in_single_quotes, wrap_str_in_single_quotes,
 };
 
 /// Go TiDB's complete datum-kind domain.

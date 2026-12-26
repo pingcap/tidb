@@ -14,15 +14,16 @@
 
 //! Direct translation of `pkg/planner/cardinality/exponential_test.go`.
 
+use tidb_charset::Collation;
+use tidb_datatype::Datum;
 use tidb_planner_property::stats_info::GroupNdv;
 use tidb_planner_cardinality::{
     apply_exponential_backoff,
     ndv::{estimate_cols_ndv_with_matched_len, scale_ndv},
     pseudo::{
         pseudo_avg_count_per_value, pseudo_between_count, pseudo_equal_count, pseudo_less_count,
-        pseudo_row_count_by_index_ranges, pseudo_row_count_by_scalar_ranges,
-        pseudo_row_count_by_signed_int_ranges, pseudo_row_count_by_unsigned_int_ranges, Range,
-        PseudoBoundKind, ScalarRange, SignedIntRange, UnsignedIntRange, PSEUDO_BETWEEN_RATE,
+        pseudo_row_count_by_column_ranges, pseudo_row_count_by_index_ranges,
+        pseudo_row_count_by_signed_int_ranges, pseudo_row_count_by_unsigned_int_ranges, PSEUDO_BETWEEN_RATE,
         PSEUDO_EQUAL_RATE, PSEUDO_LESS_RATE,
     },
 };
@@ -307,85 +308,52 @@ fn test_pseudo_rates_and_integer_ranges() {
     assert_eq!(pseudo_less_count(table_rows), table_rows / 3.0);
     assert_eq!(pseudo_between_count(table_rows), 250.0);
 
-    let signed = [
-        SignedIntRange::new(0, 0, PseudoBoundKind::Null, PseudoBoundKind::MaxValue),
-        SignedIntRange::new(7, 7, PseudoBoundKind::Value, PseudoBoundKind::Value),
-        SignedIntRange::new(0, 100, PseudoBoundKind::Value, PseudoBoundKind::Value),
-    ];
-    assert_eq!(
-        pseudo_row_count_by_signed_int_ranges(&signed[..1], table_rows),
-        table_rows
-    );
-    assert_eq!(
-        pseudo_row_count_by_signed_int_ranges(&signed[1..2], table_rows),
-        1.0
-    );
-    assert_eq!(
-        pseudo_row_count_by_signed_int_ranges(&signed[2..], table_rows),
-        100.0
-    );
-
-    let unsigned = [
-        UnsignedIntRange::new(0, 0, PseudoBoundKind::Null, PseudoBoundKind::MaxValue),
-        UnsignedIntRange::new(7, 7, PseudoBoundKind::Value, PseudoBoundKind::Value),
-        UnsignedIntRange::new(0, 100, PseudoBoundKind::Value, PseudoBoundKind::Value),
-    ];
-    assert_eq!(
-        pseudo_row_count_by_unsigned_int_ranges(&unsigned[..1], table_rows),
-        table_rows
-    );
-    assert_eq!(
-        pseudo_row_count_by_unsigned_int_ranges(&unsigned[1..2], table_rows),
-        1.0
-    );
-    assert_eq!(
-        pseudo_row_count_by_unsigned_int_ranges(&unsigned[2..], table_rows),
-        100.0
-    );
+    let int = |low: i64, high: i64| (Datum::Int(low), Datum::Int(high));
+    let full = (Datum::Null, Datum::MaxValue);
+    for (range, signed, unsigned) in [
+        (full, table_rows, table_rows),
+        (int(7, 7), 1.0, 1.0),
+        (int(5, 105), 100.0, 100.0),
+        // A signed column's bounds read as unsigned: from the largest values
+        // down to 7, which Go does not limit by the width.
+        (int(-3, 7), 10.0, 250.0),
+    ] {
+        let bounds = || std::iter::once((&range.0, &range.1));
+        assert_eq!(pseudo_row_count_by_signed_int_ranges(bounds(), table_rows), signed, "{range:?}");
+        assert_eq!(pseudo_row_count_by_unsigned_int_ranges(bounds(), table_rows), unsigned, "{range:?}");
+    }
 }
 
-/// Source-shaped coverage for generic between/null ranges and the composite
-/// index prefix correction.  Session/catalog/statistics owners stay outside.
+/// Go `getPseudoRowCountByColumnRanges` and `getPseudoRowCountByIndexRanges`:
+/// the bounds are compared as datums under the column's collator, and each
+/// equal column before the last one keeps 1/100 of the rows.
 #[test]
-fn test_pseudo_scalar_and_index_ranges() {
+fn test_pseudo_column_and_index_ranges() {
     let table_rows = 10_000.0;
-    let scalar = [
-        ScalarRange::new(0.0, 0.0, PseudoBoundKind::Null, PseudoBoundKind::MaxValue),
-        ScalarRange::new(
-            0.0,
-            0.0,
-            PseudoBoundKind::MinNotNull,
-            PseudoBoundKind::MaxValue,
-        ),
-        ScalarRange::new(0.0, 10.0, PseudoBoundKind::Value, PseudoBoundKind::Value),
-        ScalarRange::new(3.0, 3.0, PseudoBoundKind::Value, PseudoBoundKind::Value),
-    ];
-    assert_eq!(
-        pseudo_row_count_by_scalar_ranges(&scalar[..1], table_rows),
-        table_rows
-    );
-    assert_eq!(
-        pseudo_row_count_by_scalar_ranges(&scalar[1..2], table_rows),
-        table_rows - 10.0
-    );
-    assert_eq!(
-        pseudo_row_count_by_scalar_ranges(&scalar[2..3], table_rows),
-        250.0
-    );
-    assert_eq!(
-        pseudo_row_count_by_scalar_ranges(&scalar[3..], table_rows),
-        10.0
-    );
+    let text = |value: &str| {
+        Datum::String(tidb_datatype::StringDatum::new(value.as_bytes().to_vec(), Collation::Utf8Mb4GeneralCi))
+    };
+    for (low, high, expected) in [
+        (Datum::Null, Datum::MaxValue, table_rows),
+        (Datum::MinNotNull, Datum::MaxValue, table_rows - 10.0),
+        (Datum::Int(0), Datum::Int(10), 250.0),
+        (Datum::Int(3), Datum::Int(3), 10.0),
+        (text("a"), text("A"), 10.0),
+        (text("a"), text("z"), 250.0),
+        (Datum::UInt(u64::MAX - 1), Datum::UInt(u64::MAX), 250.0),
+    ] {
+        let bounds = std::iter::once((&low, &high, Collation::Utf8Mb4GeneralCi));
+        let actual = pseudo_row_count_by_column_ranges(bounds, table_rows).unwrap();
+        assert_eq!(actual, expected, "{low:?} {high:?}");
+    }
 
-    let unique_equal = Range::new(vec![scalar[3], scalar[3]], 2, false, false);
-    assert_eq!(
-        pseudo_row_count_by_index_ranges(&[unique_equal], table_rows, Some(2)),
-        1.0
-    );
-
-    let prefix_range = Range::new(vec![scalar[3], scalar[2]], 1, false, false);
-    assert_eq!(
-        pseudo_row_count_by_index_ranges(&[prefix_range], table_rows, None),
-        2.5
-    );
+    let range = |low: [i64; 2], high: [i64; 2]| tidb_ranger::types::Range {
+        low_val: tidb_ranger::types::RangeBound::from_iter(low.map(Datum::Int)),
+        high_val: tidb_ranger::types::RangeBound::from_iter(high.map(Datum::Int)),
+        collators: tidb_ranger::types::Collators::from_iter([Collation::Binary; 2]),
+        low_exclude: false,
+        high_exclude: false,
+    };
+    assert_eq!(pseudo_row_count_by_index_ranges(&[range([3, 3], [3, 3])], table_rows, Some(2)).unwrap(), 1.0);
+    assert_eq!(pseudo_row_count_by_index_ranges(&[range([3, 0], [3, 10])], table_rows, None).unwrap(), 2.5);
 }

@@ -1018,36 +1018,20 @@ pub fn prepared_parameter_types_compatible(
 /// validates again when it opens.
 #[must_use]
 pub fn statement_contains_sequence_functions(stmt: &tidb_ast::Stmt) -> bool {
-    struct SequenceFunctionMarker {
-        found: bool,
+    tidb_ast::any_expr(stmt, tidb_ast::Expr::is_sequence_function)
+}
+
+#[cfg(test)]
+#[test]
+fn a_sequence_function_is_seen_beside_other_functions() {
+    for (sql, contains) in [
+        ("select nextval(s), abs(1)", true),
+        ("select abs(1), (select LASTVAL(s))", true),
+        ("select abs(1)", false),
+    ] {
+        let stmt = tidb_parser::parse(sql).unwrap();
+        assert_eq!(statement_contains_sequence_functions(&stmt), contains, "{sql}");
     }
-
-    impl tidb_ast::VisitorRef for SequenceFunctionMarker {
-        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-            let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() else {
-                return self.found;
-            };
-            let (tidb_ast::Expr::Func { name, .. } | tidb_ast::Expr::GenericFuncCall { name, .. }) =
-                expr
-            else {
-                return self.found;
-            };
-            self.found = matches!(
-                name.to_ascii_lowercase().as_str(),
-                "nextval" | "lastval" | "setval"
-            );
-            self.found
-        }
-
-        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
-            true
-        }
-    }
-
-    let mut marker = SequenceFunctionMarker { found: false };
-    
-    tidb_ast::Visitable::accept_ref(stmt, &mut marker);
-    marker.found
 }
 
 /// The parameters a `LIMIT` reads (Go `PlanCacheStmt.limits`), in order.

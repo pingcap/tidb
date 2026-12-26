@@ -12,16 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Dependency-closed pseudo cardinality arithmetic from
-//! `pkg/planner/cardinality/pseudo.go`.
-//!
-//! The Go implementation also inspects planner context, expression columns,
-//! histograms, indexes, and MySQL Datum comparison.  Those owners are not
-//! available in the seed planner, so this module keeps only the deterministic
-//! equality/less/between/range formulas.  Callers supply already-normalized
-//! scalar bounds and prefix-equality lengths; no statistics/catalog/session
-//! facade is invented here.
+//! `pkg/planner/cardinality/pseudo.go`: row counts and selectivities of a
+//! table without statistics.
 
+use tidb_charset::Collation;
+use tidb_datatype::{Datum, DatumValueError};
 use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_planner_property::stats_info::PseudoColumn;
 
@@ -33,144 +28,6 @@ pub const PSEUDO_EQUAL_RATE: f64 = 1_000.0;
 pub const PSEUDO_LESS_RATE: f64 = 3.0;
 /// Source pseudo divisor for a bounded between predicate.
 pub const PSEUDO_BETWEEN_RATE: f64 = 40.0;
-
-/// A normalized range-bound kind from TiDB's Datum/ranger domain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PseudoBoundKind {
-    /// The accompanying scalar value is a concrete bound.
-    Value,
-    /// SQL NULL lower bound.
-    Null,
-    /// The smallest non-NULL value marker.
-    MinNotNull,
-    /// The largest value marker.
-    MaxValue,
-}
-
-/// A signed integer pseudo range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SignedIntRange {
-    /// Concrete low value (ignored for `Null`/`MinNotNull`).
-    pub low: i64,
-    /// Concrete high value (ignored for `MaxValue`).
-    pub high: i64,
-    /// Kind of the low bound.
-    pub low_kind: PseudoBoundKind,
-    /// Kind of the high bound.
-    pub high_kind: PseudoBoundKind,
-}
-
-impl SignedIntRange {
-    /// Creates a normalized signed range.
-    #[must_use]
-    pub const fn new(
-        low: i64,
-        high: i64,
-        low_kind: PseudoBoundKind,
-        high_kind: PseudoBoundKind,
-    ) -> Self {
-        Self {
-            low,
-            high,
-            low_kind,
-            high_kind,
-        }
-    }
-}
-
-/// An unsigned integer pseudo range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UnsignedIntRange {
-    /// Concrete low value (ignored for `Null`/`MinNotNull`).
-    pub low: u64,
-    /// Concrete high value (ignored for `MaxValue`).
-    pub high: u64,
-    /// Kind of the low bound.
-    pub low_kind: PseudoBoundKind,
-    /// Kind of the high bound.
-    pub high_kind: PseudoBoundKind,
-}
-
-impl UnsignedIntRange {
-    /// Creates a normalized unsigned range.
-    #[must_use]
-    pub const fn new(
-        low: u64,
-        high: u64,
-        low_kind: PseudoBoundKind,
-        high_kind: PseudoBoundKind,
-    ) -> Self {
-        Self {
-            low,
-            high,
-            low_kind,
-            high_kind,
-        }
-    }
-}
-
-/// A scalar numeric pseudo range for the generic Datum-range formula.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ScalarRange {
-    /// Numeric low value supplied by the caller.
-    pub low: f64,
-    /// Numeric high value supplied by the caller.
-    pub high: f64,
-    /// Kind of the low bound.
-    pub low_kind: PseudoBoundKind,
-    /// Kind of the high bound.
-    pub high_kind: PseudoBoundKind,
-}
-
-impl ScalarRange {
-    /// Creates a normalized scalar range.
-    #[must_use]
-    pub const fn new(
-        low: f64,
-        high: f64,
-        low_kind: PseudoBoundKind,
-        high_kind: PseudoBoundKind,
-    ) -> Self {
-        Self {
-            low,
-            high,
-            low_kind,
-            high_kind,
-        }
-    }
-}
-
-/// A composite-index pseudo range after the source has computed its equal
-/// prefix length.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Range {
-    /// Per-column normalized bounds, in index order.
-    pub columns: Vec<ScalarRange>,
-    /// Number of leading columns equal to a concrete value.
-    pub equal_prefix_len: usize,
-    /// Whether the low bound is exclusive.
-    pub low_exclude: bool,
-    /// Whether the high bound is exclusive.
-    pub high_exclude: bool,
-}
-
-impl Range {
-    /// Creates a source-shaped composite index range.
-    #[must_use]
-    pub fn new(
-        columns: Vec<ScalarRange>,
-        equal_prefix_len: usize,
-        low_exclude: bool,
-        high_exclude: bool,
-    ) -> Self {
-        Self {
-            columns,
-            equal_prefix_len,
-            low_exclude,
-            high_exclude,
-        }
-    }
-}
 
 /// Returns the pseudo average count for one equality value.
 #[must_use]
@@ -204,32 +61,40 @@ fn clamp_to_table(row_count: f64, table_row_count: f64) -> f64 {
     }
 }
 
-/// Estimates signed integer ranges using the source pseudo rates.
+/// The integer behind a range bound, as the 64 bits Go's `Datum.i` holds:
+/// `GetInt64` and `GetUint64` both read them without a conversion, so -1 of a
+/// signed column reads back as the largest unsigned value.
+fn datum_bits(bound: &Datum) -> u64 {
+    match bound {
+        Datum::Int(value) => *value as u64,
+        Datum::UInt(value) => *value,
+        _ => 0,
+    }
+}
+
+/// Go `getPseudoRowCountBySignedIntRanges` over each range's low and high
+/// bound.
 #[must_use]
-pub fn pseudo_row_count_by_signed_int_ranges(
-    ranges: &[SignedIntRange],
+pub fn pseudo_row_count_by_signed_int_ranges<'a>(
+    ranges: impl Iterator<Item = (&'a Datum, &'a Datum)>,
     table_row_count: f64,
 ) -> f64 {
     let mut row_count = 0.0;
-    for range in ranges {
-        let low = if matches!(
-            range.low_kind,
-            PseudoBoundKind::Null | PseudoBoundKind::MinNotNull
-        ) {
-            i64::MIN
-        } else {
-            range.low
+    for (low, high) in ranges {
+        let low = match low {
+            Datum::Null | Datum::MinNotNull => i64::MIN,
+            low => datum_bits(low) as i64,
         };
-        let high = if range.high_kind == PseudoBoundKind::MaxValue {
-            i64::MAX
-        } else {
-            range.high
+        let high = match high {
+            Datum::MaxValue => i64::MAX,
+            high => datum_bits(high) as i64,
         };
         let mut count = if low == i64::MIN && high == i64::MAX {
             table_row_count
         } else if low == i64::MIN || high == i64::MAX {
             pseudo_less_count(table_row_count)
         } else if low == high {
+            // When the primary key is the handle, at most one row is equal.
             1.0
         } else {
             pseudo_between_count(table_row_count)
@@ -243,27 +108,23 @@ pub fn pseudo_row_count_by_signed_int_ranges(
     clamp_to_table(row_count, table_row_count)
 }
 
-/// Go `getPseudoRowCountByUnsignedIntRanges`: unsigned integer ranges at the
-/// source pseudo rates.
+/// Go `getPseudoRowCountByUnsignedIntRanges`. The low bound may be above the
+/// high one: Go reads a signed column's ranges here too when the first one
+/// has no low bound, and such a range is not limited by its width.
 #[must_use]
-pub fn pseudo_row_count_by_unsigned_int_ranges(
-    ranges: &[UnsignedIntRange],
+pub fn pseudo_row_count_by_unsigned_int_ranges<'a>(
+    ranges: impl Iterator<Item = (&'a Datum, &'a Datum)>,
     table_row_count: f64,
 ) -> f64 {
     let mut row_count = 0.0;
-    for range in ranges {
-        let low = if matches!(
-            range.low_kind,
-            PseudoBoundKind::Null | PseudoBoundKind::MinNotNull
-        ) {
-            0
-        } else {
-            range.low
+    for (low, high) in ranges {
+        let low = match low {
+            Datum::Null | Datum::MinNotNull => 0,
+            low => datum_bits(low),
         };
-        let high = if range.high_kind == PseudoBoundKind::MaxValue {
-            u64::MAX
-        } else {
-            range.high
+        let high = match high {
+            Datum::MaxValue => u64::MAX,
+            high => datum_bits(high),
         };
         let mut count = if low == 0 && high == u64::MAX {
             table_row_count
@@ -274,83 +135,78 @@ pub fn pseudo_row_count_by_unsigned_int_ranges(
         } else {
             pseudo_between_count(table_row_count)
         };
-        let width = high.wrapping_sub(low);
-        if width > 0 && count > width as f64 {
-            count = width as f64;
+        if high > low && count > (high - low) as f64 {
+            count = (high - low) as f64;
         }
         row_count += count;
     }
     clamp_to_table(row_count, table_row_count)
 }
 
-/// Go `getPseudoRowCountByColumnRanges`: normalized scalar ranges by their
-/// equality/less/between markers.  The caller performs any source Datum/collation comparison before
-/// constructing this numeric range; no comparison/session error is invented.
-#[must_use]
-pub fn pseudo_row_count_by_scalar_ranges(ranges: &[ScalarRange], table_row_count: f64) -> f64 {
+/// Go `getPseudoRowCountByColumnRanges` over each range's low and high bound
+/// at one column, compared under that column's collator.
+pub fn pseudo_row_count_by_column_ranges<'a>(
+    ranges: impl Iterator<Item = (&'a Datum, &'a Datum, Collation)>,
+    table_row_count: f64,
+) -> Result<f64, DatumValueError> {
     let mut row_count = 0.0;
-    for range in ranges {
-        let count = if range.low_kind == PseudoBoundKind::Null
-            && range.high_kind == PseudoBoundKind::MaxValue
-        {
-            table_row_count
-        } else if range.low_kind == PseudoBoundKind::MinNotNull {
-            let null_count = pseudo_equal_count(table_row_count);
-            if range.high_kind == PseudoBoundKind::MaxValue {
-                table_row_count - null_count
-            } else {
-                pseudo_less_count(table_row_count) - null_count
+    for (low, high, collation) in ranges {
+        row_count += match (low, high) {
+            (Datum::Null, Datum::MaxValue) => table_row_count,
+            (Datum::MinNotNull, high) => {
+                let null_count = pseudo_equal_count(table_row_count);
+                if matches!(high, Datum::MaxValue) {
+                    table_row_count - null_count
+                } else {
+                    pseudo_less_count(table_row_count) - null_count
+                }
             }
-        } else if range.high_kind == PseudoBoundKind::MaxValue {
-            pseudo_less_count(table_row_count)
-        } else if range.low == range.high {
-            pseudo_equal_count(table_row_count)
-        } else {
-            pseudo_between_count(table_row_count)
+            (_, Datum::MaxValue) => pseudo_less_count(table_row_count),
+            // The points of a long IN list are equal without a collation.
+            (low, high) if low == high || low.compare(high, collation)?.is_eq() => {
+                pseudo_equal_count(table_row_count)
+            }
+            _ => pseudo_between_count(table_row_count),
         };
-        row_count += count;
     }
-    clamp_to_table(row_count, table_row_count)
+    Ok(clamp_to_table(row_count, table_row_count))
 }
 
-/// Estimates composite-index ranges after the caller supplies equal-prefix
-/// lengths.  `unique_columns` corresponds to Go's `colsLen`; `None` means the
-/// index is not known to be unique.
-#[must_use]
+/// Go `getPseudoRowCountByIndexRanges`. `unique_columns` is Go's `colsLen`;
+/// `None` means the index is not unique.
 pub fn pseudo_row_count_by_index_ranges(
-    ranges: &[Range],
+    ranges: &[tidb_ranger::Range],
     table_row_count: f64,
     unique_columns: Option<usize>,
-) -> f64 {
+) -> Result<f64, DatumValueError> {
     if table_row_count == 0.0 {
-        return 0.0;
+        return Ok(0.0);
     }
     let mut total_count = 0.0;
     for range in ranges {
-        if range.columns.is_empty() {
-            continue;
-        }
-        let mut prefix_len = range.equal_prefix_len;
-        if unique_columns == Some(prefix_len) && !range.low_exclude && !range.high_exclude {
+        let equal_len = range.prefix_equal_len()?;
+        if unique_columns == Some(equal_len) && !range.low_exclude && !range.high_exclude {
             total_count += 1.0;
             continue;
         }
-        prefix_len = prefix_len.min(range.columns.len() - 1);
-        let row_count = pseudo_row_count_by_scalar_ranges(
-            &range.columns[prefix_len..=prefix_len],
-            table_row_count,
-        );
-        let mut count = row_count;
-        for _ in 0..prefix_len {
+        let Some(last) = range.low_val.len().checked_sub(1) else {
+            continue;
+        };
+        let column = equal_len.min(last);
+        let bounds = (&range.low_val[column], &range.high_val[column], range.collators[column]);
+        let mut count = pseudo_row_count_by_column_ranges(std::iter::once(bounds), table_row_count)?;
+        // Each equal column before it keeps 1/100 of the rows, "so as to
+        // avoid collapsing too fast".
+        for _ in 0..column {
             count /= 100.0;
         }
         total_count += count;
     }
-    if total_count > table_row_count {
+    Ok(if total_count > table_row_count {
         table_row_count / PSEUDO_LESS_RATE
     } else {
         total_count
-    }
+    })
 }
 
 /// Which arm of `pseudoSelectivity`'s function-name switch a predicate takes.
@@ -553,31 +409,6 @@ pub fn hist_coll_pseudo_selectivity(
         &predicates,
         &indexes,
         hist_coll.realtime_count,
-        selectivity_factor,
-    )
-}
-
-/// Go `Selectivity` of an unanalyzed table: `pseudoSelectivity` of `conds`.
-#[must_use]
-pub fn pseudo_filter_selectivity(
-    table_stats: &tidb_planner_property::stats_info::StatsInfo,
-    conds: &[tidb_expr::expression::Expression],
-    resolve: &dyn Fn(i64) -> Option<PseudoColumn>,
-    indexes: &[PseudoIndex],
-    selectivity_factor: f64,
-) -> f64 {
-    // `Selectivity`: zero rows or no conditions is 100% (`selectivity.go:61`).
-    if table_stats.row_count() == 0.0 || conds.is_empty() {
-        return 1.0;
-    }
-    let predicates: Vec<PseudoPredicate> = conds
-        .iter()
-        .map(|cond| classify_pseudo_predicate(cond, resolve))
-        .collect();
-    pseudo_selectivity(
-        &predicates,
-        indexes,
-        table_stats.row_count() as i64,
         selectivity_factor,
     )
 }

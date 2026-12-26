@@ -131,7 +131,7 @@ fn allow_reuse_chunk_for_overlong_type(
     let mut estimated_bytes_per_row = total_flen as f64;
     if has_trusted_stats && has_usable_overlong_type_size_stats(stats, overlong_columns) {
         // Real stats give the observed average size, not the schema's worst case.
-        estimated_bytes_per_row = average_row_size(stats, overlong_columns);
+        estimated_bytes_per_row = crate::plan_cost_ver2::plan_avg_row_size(overlong_columns.iter().copied(), stats);
     }
     rows_per_reusable_chunk * estimated_bytes_per_row <= MAX_FLEN_FOR_OVERLONG_TYPE
 }
@@ -156,32 +156,6 @@ fn has_usable_overlong_type_size_stats(
                 || stats.null_count == hist_coll.realtime_count()
         })
     })
-}
-
-/// Go `getAvgRowSize` over the overlong columns.
-fn average_row_size(stats: Option<&StatsInfo>, columns: &[&Column]) -> f64 {
-    let hist_coll = stats.and_then(StatsInfo::hist_coll);
-    let row_size_columns = columns
-        .iter()
-        .map(|column| {
-            let estimated_width = column.get_static_type().map_or(0.0, |field_type| {
-                tidb_chunk::codec::estimate_type_width(field_type) as f64
-            });
-            match hist_coll.and_then(|hist_coll| hist_coll.column(column.unique_id)) {
-                Some(stats) => {
-                    tidb_planner_cardinality::row_size::RowSizeColumn::with_stats(stats, estimated_width)
-                }
-                None => tidb_planner_cardinality::row_size::RowSizeColumn {
-                    stats: None,
-                    estimated_width,
-                },
-            }
-        })
-        .collect::<Vec<_>>();
-    crate::plan_cost_ver2::plan_avg_row_size(
-        &row_size_columns,
-        hist_coll.map(|hist_coll| (hist_coll.pseudo(), hist_coll.realtime_count())),
-    )
 }
 
 /// Go `estimateReusableChunkRowsForOverlongType`: the row bound and whether

@@ -86,7 +86,7 @@ const T_ROWS: f64 = 100.0;
 /// `getAvgRowSize` over `n` analyzed integer columns of `t`.
 fn int_row_size(count: usize) -> f64 {
     let columns: Vec<RowSizeColumn> = (0..count).map(|_| int_col(T_ROWS)).collect();
-    plan_avg_row_size(&columns, Some((false, T_ROWS as i64)))
+    row_size_of(&columns, Some((false, T_ROWS as i64)))
 }
 
 /// The session block the recording pins to 1 for the scan/join cases.
@@ -207,10 +207,10 @@ fn test_row_sizes_are_derived_not_assumed() {
     assert_eq!(int_row_size(2), 32.0);
     assert_eq!(int_row_size(3), 48.0);
     // An aggregate output has no HistColl, so only the type width counts.
-    assert_eq!(plan_avg_row_size(&[decimal_col()], None), 40.0);
+    assert_eq!(row_size_of(&[decimal_col()], None), 40.0);
     // Pseudo statistics keep the record header.
     assert_eq!(
-        plan_avg_row_size(&[pseudo_int_col()], Some((true, 10000))),
+        row_size_of(&[pseudo_int_col()], Some((true, 10000))),
         16.0
     );
 }
@@ -226,10 +226,10 @@ fn topn_plan(limit: u64) -> (String, String) {
     let vars = CostFactorVars::default();
     let session = CostSessionOpts::default();
     // `t (a int)`, one analyzed row: the scan reads `a` and `_tidb_rowid`.
-    let scan_row_size = plan_avg_row_size(&[int_col(1.0), handle_col(1.0)], Some((false, 1)));
+    let scan_row_size = row_size_of(&[int_col(1.0), handle_col(1.0)], Some((false, 1)));
     assert_eq!(scan_row_size, 32.0);
     // Everything above the scan sees only `a`.
-    let visible_row_size = plan_avg_row_size(&[int_col(1.0)], Some((false, 1)));
+    let visible_row_size = row_size_of(&[int_col(1.0)], Some((false, 1)));
     assert_eq!(visible_row_size, 16.0);
 
     let scan = table_scan_cost(
@@ -556,7 +556,7 @@ fn test_golden_hash_agg() {
             HashAggInput {
                 input_rows: T_ROWS,
                 output_rows: T_ROWS,
-                output_row_size: plan_avg_row_size(&output_columns, None),
+                output_row_size: row_size_of(&output_columns, None),
                 num_agg_funcs: num_aggs,
                 // The child is a `TableReader`, so a StreamAgg alternative
                 // existed and the hash table's memory IS charged.
@@ -839,7 +839,7 @@ fn test_golden_hash_join_over_a_derived_table_from_a_live_binary() {
 fn test_golden_index_join_and_its_double_read_penalty() {
     let factors = Ver2Factors::default();
     let vars = CostFactorVars::default();
-    let pseudo_row_size = plan_avg_row_size(&[pseudo_int_col()], Some((true, 10000)));
+    let pseudo_row_size = row_size_of(&[pseudo_int_col()], Some((true, 10000)));
     assert_eq!(pseudo_row_size, 16.0);
 
     // Build side: a full index scan of `t1`, 9990 rows after `not(isnull)`.
@@ -949,7 +949,7 @@ fn test_golden_true_card_cost_trace() {
     // `t (a int)` with pseudo statistics, and the true cardinality of a
     // never-executed scan: zero rows, floored to one, plus the 1000-row
     // penalty a pseudo-stats full scan always pays.
-    let row_size = plan_avg_row_size(&[pseudo_int_col(), pseudo_int_col()], Some((true, 10000)));
+    let row_size = row_size_of(&[pseudo_int_col(), pseudo_int_col()], Some((true, 10000)));
     assert_eq!(row_size, 32.0);
     let scan = table_scan_cost(
         Some(&option),

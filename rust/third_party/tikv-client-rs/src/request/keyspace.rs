@@ -98,6 +98,36 @@ impl Keyspace {
         }
     }
 
+    /// Go `codecV2` of a transactional store in this keyspace, `None` where
+    /// keys are sent as they are.
+    pub fn txn_codec(&self) -> Option<ApiV2Codec> {
+        self.response_codec(KeyMode::Txn)
+    }
+
+    /// Go `Store.GetCodec().EncodeKey(key)` of a transactional store.
+    pub fn encode_key(&self, key: &[u8]) -> Vec<u8> {
+        self.txn_codec()
+            .map_or_else(|| key.to_vec(), |codec| codec.encode_key(key))
+    }
+
+    /// Go `Store.GetCodec().EncodeRange(start, end)` of a transactional
+    /// store.
+    pub fn encode_range(&self, start: &[u8], end: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        self.txn_codec().map_or_else(
+            || (start.to_vec(), end.to_vec()),
+            |codec| codec.encode_range(start, end),
+        )
+    }
+
+    /// Go `Store.GetCodec().DecodeRange(start, end)` of a transactional
+    /// store: the bounds clipped to the keyspace, without its prefix.
+    pub fn decode_range(&self, start: &[u8], end: &[u8]) -> crate::Result<(Vec<u8>, Vec<u8>)> {
+        self.txn_codec().map_or_else(
+            || Ok((start.to_vec(), end.to_vec())),
+            |codec| codec.decode_range(start, end),
+        )
+    }
+
     pub(crate) fn response_codec(&self, mode: KeyMode) -> Option<ApiV2Codec> {
         match self {
             Self::Enable { keyspace_id } => Some(
@@ -1499,6 +1529,26 @@ mod tests {
             raw_expected
         );
         assert_eq!(range.encode_keyspace(keyspace, KeyMode::Txn), txn_expected);
+    }
+
+    #[test]
+    fn a_keyspace_codes_the_keys_of_a_transactional_store() {
+        let keyspace = Keyspace::try_enable(4242).unwrap();
+        assert_eq!(keyspace.encode_key(b"key"), b"x\0\x10\x92key");
+        let whole = (b"x\0\x10\x92".to_vec(), b"x\0\x10\x93".to_vec());
+        assert_eq!(keyspace.encode_range(b"", b""), whole);
+        assert_eq!(
+            keyspace.decode_range(&whole.0, &whole.1).unwrap(),
+            (Vec::new(), Vec::new())
+        );
+        assert!(keyspace.decode_range(&whole.1, b"").is_err());
+
+        for plain in [Keyspace::Disable, Keyspace::ApiV2NoPrefix] {
+            let range = (b"a".to_vec(), b"b".to_vec());
+            assert_eq!(plain.encode_key(b"a"), b"a");
+            assert_eq!(plain.encode_range(b"a", b"b"), range);
+            assert_eq!(plain.decode_range(b"a", b"b").unwrap(), range);
+        }
     }
 
     #[test]

@@ -933,7 +933,7 @@ pub(super) fn column_paths_match(left: &[tidb_ast::Name], right: &[tidb_ast::Nam
     pairs.all(|(l, r)| super::lower_name_matches(l, r))
 }
 
-/// Whether `expr` contains an aggregate call anywhere.
+/// Go `ast.HasAggFlag`: an aggregate call in `expr`, outside any subquery.
 #[must_use]
 pub fn aggregate_anywhere(expr: &Expr) -> bool {
     let mut found = false;

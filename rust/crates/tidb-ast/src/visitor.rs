@@ -41,6 +41,27 @@ pub trait VisitorRef {
     fn leave(&mut self, node: &dyn Any) -> bool;
 }
 
+/// Whether `found` holds for an expression anywhere in `node`; the walk ends
+/// at the first one.
+pub fn any_expr(node: &impl Visitable, found: impl FnMut(&crate::Expr) -> bool) -> bool {
+    struct Finder<F> {
+        matches: F,
+        found: bool,
+    }
+    impl<F: FnMut(&crate::Expr) -> bool> VisitorRef for Finder<F> {
+        fn enter(&mut self, node: &dyn Any) -> bool {
+            self.found = self.found || node.downcast_ref().is_some_and(&mut self.matches);
+            self.found
+        }
+        fn leave(&mut self, _node: &dyn Any) -> bool {
+            !self.found
+        }
+    }
+    let mut finder = Finder { matches: found, found: false };
+    node.accept_ref(&mut finder);
+    finder.found
+}
+
 /// A node whose complete mutable child graph can accept a [`Visitor`].
 pub trait Visitable: Any {
     /// Traverses this node and returns `false` when the visitor stops early.

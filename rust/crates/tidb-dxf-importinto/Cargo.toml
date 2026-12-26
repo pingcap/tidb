@@ -58,6 +58,8 @@ tidb-lightning-log = { path = "../tidb-lightning-log" }
 tidb-parser = { path = "../tidb-parser" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
+tidb-stats-handle-storage = { path = "../tidb-stats-handle-storage" }
+tidb-variable = { path = "../tidb-variable" }
 tidb-table = { path = "../tidb-table" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-kv = { path = "../tidb-kv" }

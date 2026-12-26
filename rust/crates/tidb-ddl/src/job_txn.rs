@@ -178,19 +178,9 @@ impl<'a> JobTxn<'a> {
 
     /// The pairs `inner` returned for `[start, end)` with this step's writes
     /// over them.
-    fn overlay(&self, stored: MetaPairs, start: &[u8], end: Option<&[u8]>) -> MetaPairs {
-        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = stored.into_iter().collect();
-        let written = self
-            .writes
-            .range(start.to_vec()..)
-            .take_while(|(key, _)| end.is_none_or(|end| key.as_slice() < end));
-        for (key, value) in written {
-            match value {
-                Some(value) => merged.insert(key.clone(), value.clone()),
-                None => merged.remove(key),
-            };
-        }
-        merged.into_iter().collect()
+    fn overlay(&self, stored: MetaPairs, start: &[u8], end: &[u8]) -> MetaPairs {
+        let written = self.writes.range(start.to_vec()..).take_while(|(key, _)| key.as_slice() < end);
+        tidb_store_driver_txn::meta_txn::union_writes(stored, written)
     }
 }
 
@@ -322,12 +312,12 @@ impl MetaSnapshot for JobTxn<'_> {
         let stored = self.inner.scan_prefix(prefix)?;
         // Go `structure`'s `[prefix, prefix.PrefixNext())`.
         let end = Vec::from(tidb_kv::Key::from(prefix.to_vec()).prefix_next());
-        Ok(self.overlay(stored, prefix, Some(&end)))
+        Ok(self.overlay(stored, prefix, &end))
     }
 
     fn scan_range(&mut self, start: &[u8], end: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
         let stored = self.inner.scan_range(start, end)?;
-        Ok(self.overlay(stored, start, Some(end)))
+        Ok(self.overlay(stored, start, end))
     }
 
     fn auto_id_client(&self) -> Option<&std::sync::Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>> {

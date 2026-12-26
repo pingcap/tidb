@@ -150,6 +150,11 @@ pub(super) fn estimate_partial_index_ranges(
         .map(|estimate| estimate.est)
 }
 
+/// A comparison error of a row estimate, as the planner's internal error.
+fn estimate_error(error: impl std::fmt::Display) -> PlanError {
+    PlanError::from(tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[error.to_string().into()]))
+}
+
 /// Go `detachCondAndBuildRangeForPath`'s `GetRowCountByIndexRanges` over
 /// `ranges` of `source_index`, whose usable key columns are `columns`.
 ///
@@ -178,9 +183,7 @@ pub(crate) fn estimate_index_ranges(
             .any(|range| range.low_val.len() > declared || range.high_val.len() > declared);
     let pruned;
     let ranges = if need_prune_estimate_range {
-        pruned = super::ordinary::prune_estimate_range(execution_ranges, declared).map_err(|error| {
-            PlanError::from(tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[error.to_string().into()]))
-        })?;
+        pruned = super::ordinary::prune_estimate_range(execution_ranges, declared).map_err(estimate_error)?;
         &pruned
     } else {
         execution_ranges
@@ -189,13 +192,14 @@ pub(crate) fn estimate_index_ranges(
         // Go's table always carries a collection; a profile without one
         // keeps the pseudo rate.
         return Ok(tidb_stats::default_row_est(
-            tidb_planner_cardinality::ranger_stats_bridge::pseudo_count_by_index_ranges(
+            tidb_planner_cardinality::pseudo::pseudo_row_count_by_index_ranges(
                 ranges,
                 ds.table_stats
                     .as_deref()
                     .map_or(ranges.len() as f64, |stats| stats.row_count()),
                 source_index.read().unique.then_some(source_index.read().columns.len()),
-            ),
+            )
+            .map_err(estimate_error)?,
         ));
     };
     let declared_columns = columns
@@ -211,12 +215,7 @@ pub(crate) fn estimate_index_ranges(
         &ctx.estimator_options,
         &|column_id| ds.record_used_item(ctx.used_stats_recorder, column_id, false),
     )
-    .map_err(|error| {
-        PlanError::from(
-            tidb_plannererrors::ERR_INTERNAL
-                .gen_with_stack_by_args(&[(error.to_string()).into()]),
-        )
-    })?;
+    .map_err(estimate_error)?;
     if !need_prune_estimate_range {
         return Ok(count);
     }

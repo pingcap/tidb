@@ -156,10 +156,7 @@ fn child_avg_row_size(child: &LogicalPlan, ctx: &DispatchContext<'_>) -> Option<
         .schema()
         .into_iter()
         .flat_map(|schema| &schema.columns)
-        .map(|column| RowSizeColumn {
-            stats: hist.column(column.unique_id),
-            estimated_width: 0.0,
-        })
+        .map(|column| RowSizeColumn::of(column, Some(hist)))
         .collect();
     Some(get_avg_row_size(&columns, hist.pseudo(), hist.realtime_count(), false, false, ctx.enable_chunk_rpc))
 }

@@ -1359,12 +1359,7 @@ pub fn make_new_rule(id: i64, count: u64, location_labels: &[String]) -> pd_http
 /// Go `encodeRule`: the rule with its range and ID in `codec`'s keyspace.
 fn encode_rule(codec: tikv_client::request::Keyspace, rule: &pd_http::Rule) -> pd_http::Rule {
     let mut rule = rule.clone();
-    if let tikv_client::request::Keyspace::Enable { keyspace_id } = codec {
-        (rule.start_key, rule.end_key) =
-            tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
-                .expect("an enabled keyspace is validated when its store opens")
-                .encode_range(&rule.start_key, &rule.end_key);
-    }
+    (rule.start_key, rule.end_key) = codec.encode_range(&rule.start_key, &rule.end_key);
     rule.id = encode_rule_id(codec, rule.id);
     rule
 }

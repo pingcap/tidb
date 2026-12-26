@@ -5790,10 +5790,7 @@ impl PhysicalPlan {
             .schema()
             .into_iter()
             .flat_map(|schema| &schema.columns)
-            .map(|column| RowSizeColumn {
-                stats: hist.and_then(|hist| hist.column(column.unique_id)),
-                estimated_width: 0.0,
-            })
+            .map(|column| RowSizeColumn::of(column, hist))
             .collect();
         get_avg_row_size(
             &columns,
@@ -5832,13 +5829,10 @@ impl PhysicalPlan {
             Some(PointAccessCols::Row(columns)) => (columns, false),
             Some(PointAccessCols::Index(columns)) => (columns, true),
         };
-        let hist = self.stats_info().and_then(StatsInfo::hist_coll);
+        let hist = self.stats_info().and_then(StatsInfo::hist_coll).map(std::convert::AsRef::as_ref);
         let columns: Vec<_> = columns
             .iter()
-            .map(|column| RowSizeColumn {
-                stats: hist.and_then(|hist| hist.column(column.unique_id)),
-                estimated_width: 0.0,
-            })
+            .map(|column| RowSizeColumn::of(column, hist))
             .collect();
         let pseudo = hist.is_none_or(|hist| hist.pseudo());
         let count = hist.map_or(0, |hist| hist.realtime_count());

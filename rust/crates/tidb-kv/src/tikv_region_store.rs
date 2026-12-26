@@ -76,31 +76,16 @@ impl<S: tikv_client::PdClient> TikvRegionStore<S> {
         }
     }
 
-    /// Go `CodecPDClient` uses the store's transaction codec for PD keys.
-    fn codec(&self) -> Result<Option<tikv_client::request::ApiV2Codec>, String> {
-        match self.store.store().keyspace() {
-            tikv_client::request::Keyspace::Enable { keyspace_id } =>
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
-                    .map(Some).map_err(|error| error.to_string()),
-            _ => Ok(None),
-        }
-    }
-
-    /// Go `codecV2.EncodeKey` at the `CodecPDClient.GetRegion` boundary.
-    fn encode_key(&self, key: &[u8]) -> Result<Vec<u8>, String> {
-        Ok(self.codec()?.map_or_else(|| key.to_vec(), |codec| codec.encode_key(key)))
-    }
-
-    /// Go `codecV2.EncodeRange` at the PD and range-request boundary.
-    fn encode_range(&self, start: &[u8], end: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
-        Ok(self.codec()?.map_or_else(|| (start.to_vec(), end.to_vec()), |codec| codec.encode_range(start, end)))
+    /// The store's keyspace, whose codec Go's `CodecPDClient` applies to the
+    /// keys it exchanges with PD.
+    fn keyspace(&self) -> tikv_client::request::Keyspace {
+        self.store.store().keyspace()
     }
 
     /// Go `CodecPDClient.decodeRegionKeyInPlace`: clip to this keyspace and
     /// expose logical boundaries to TiDB while the native cache stays physical.
     fn decode_range(&self, start: &[u8], end: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
-        self.codec()?.map_or_else(|| Ok((start.to_vec(), end.to_vec())), |codec|
-            codec.decode_range(start, end).map_err(|error| error.to_string()))
+        self.keyspace().decode_range(start, end).map_err(|error| error.to_string())
     }
 
     /// Go `CodecPDClient.decodeRegionKeyInPlace` for a PD region response.
@@ -163,7 +148,7 @@ impl<S: tikv_client::PdClient> TikvRegionStore<S> {
             concurrency,
             handler,
         );
-        let (start_key, end_key) = self.encode_range(start_key, end_key)?;
+        let (start_key, end_key) = self.keyspace().encode_range(start_key, end_key);
         self.block_on(runner.run_on_range(start_key, end_key))
             .map_err(|error| error.to_string())?;
         Ok(total_regions.load(Ordering::Acquire))
@@ -471,7 +456,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             LOAD_REGIONS_BACKOFF_MS,
             tikv_client::kv::default_variables(),
         );
-        let (start, end) = self.encode_range(start, end)?;
+        let (start, end) = self.keyspace().encode_range(start, end);
         let (start, end) = (start.into(), end.into());
         let regions = self
             .block_on(async move {
@@ -514,7 +499,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             10_000,
             tikv_client::kv::default_variables(),
         );
-        let (start, end) = self.encode_range(start, end)?;
+        let (start, end) = self.keyspace().encode_range(start, end);
         let (start, end) = (start.into(), end.into());
         let regions = self
             .block_on(async move {
@@ -571,7 +556,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         end: &[u8],
     ) -> Result<Vec<crate::region_map::PdRegion>, String> {
         let pd = self.store.store().pd_client();
-        let (start_key, end_key) = self.encode_range(start, end)?;
+        let (start_key, end_key) = self.keyspace().encode_range(start, end);
         let ranges = vec![tikv_client::proto::pdpb::KeyRange {
             start_key,
             end_key,
@@ -593,7 +578,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             LOAD_REGIONS_BACKOFF_MS,
             tikv_client::kv::default_variables(),
         );
-        let (start, end) = self.encode_range(start, end)?;
+        let (start, end) = self.keyspace().encode_range(start, end);
         let (start, end) = (start.into(), end.into());
         let regions = self
             .block_on(async move { pd.load_regions_in_key_range(start, end, &mut backoffer).await })
@@ -617,7 +602,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             tikv_client::kv::default_variables(),
         )));
         let pd = self.store.store().pd_client();
-        let (mut start_key, end_key) = self.encode_range(start_key, end_key)?;
+        let (mut start_key, end_key) = self.keyspace().encode_range(start_key, end_key);
         loop {
             let key = start_key.clone();
             let located = Arc::clone(&pd);
@@ -703,7 +688,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
 
     fn region_id_by_key(&self, key: &[u8]) -> Result<u64, String> {
         let pd = self.store.store().pd_client();
-        let key = self.encode_key(key)?;
+        let key = self.keyspace().encode_key(key);
         self.block_on(async move { pd.region_for_key(&key.into()).await })
             .map(|region| region.id())
             .map_err(|error| error.to_string())
@@ -719,7 +704,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             max_sleep,
             tikv_client::kv::default_variables(),
         );
-        let (start, end) = self.encode_range(start, end)?;
+        let (start, end) = self.keyspace().encode_range(start, end);
         let (start, end) = (start.into(), end.into());
         let regions = self
             .block_on(async move { pd.locate_key_range(start, end, &mut backoffer).await })
@@ -787,7 +772,7 @@ impl<S: tikv_client::PdClient + 'static> TikvRegionStore<S> {
         )));
         let pd = self.store.store().pd_client();
         // Go `CodecPDClient` / `codecV2.EncodeRequest`: the physical key.
-        let encoded_key = self.encode_key(encoded_key)?;
+        let encoded_key = self.keyspace().encode_key(encoded_key);
         let encoded_key = encoded_key.as_slice();
         loop {
             let key = encoded_key.to_vec();

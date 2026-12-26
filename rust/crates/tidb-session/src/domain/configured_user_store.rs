@@ -33,18 +33,18 @@ use std::sync::Arc;
 use tidb_privilege::{AccountLockout, PrivilegeRegistry};
 use crate::GlobalSysvars;
 
-use crate::domain::auth_identity::{
-    IdentityCatalog, IdentityLookupPolicy, IdentityLookupRequest, IdentityLookupResult,
-    MatchedIdentity, DEFAULT_AUTH_PLUGIN,
-};
 use crate::domain::native_password::NativePasswordHash;
 use crate::domain::secure_transport::{SecureTransportError, SecureTransportPolicy, TransportKind};
+
+/// The plugin of a login that names none, and of skip-grant mode.
+const DEFAULT_AUTH_PLUGIN: &str = tidb_mysql::consts::AuthNativePassword;
 
 /// Canonical identity established after either ordinary account/password
 /// verification or the validated process-wide skip-grant-table admission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedIdentity {
-    identity: MatchedIdentity,
+    username: String,
+    host: String,
     auth_plugin: String,
     in_sandbox_mode: bool,
     privilege_bypassed: bool,
@@ -127,7 +127,8 @@ impl AuthenticatedIdentity {
     /// `SysSessionPool` runs restricted internal SQL without a client login.
     pub fn internal() -> Self {
         Self {
-            identity: MatchedIdentity::new("root", "%"),
+            username: "root".to_owned(),
+            host: "%".to_owned(),
             in_sandbox_mode: false,
             privilege_bypassed: true,
             internal: true,
@@ -146,14 +147,14 @@ impl AuthenticatedIdentity {
     /// requested username retained by skip-grant admission.
     #[must_use]
     pub fn username(&self) -> &str {
-        self.identity.username()
+        &self.username
     }
 
     /// Canonical matched host pattern for ordinary authentication, or the
     /// presented peer host retained by skip-grant admission.
     #[must_use]
     pub fn host(&self) -> &str {
-        self.identity.host()
+        &self.host
     }
 
     /// Go `ConnectionVerification`: the verified account plugin, or the
@@ -161,12 +162,6 @@ impl AuthenticatedIdentity {
     #[must_use]
     pub fn auth_plugin(&self) -> &str {
         &self.auth_plugin
-    }
-
-    /// Canonical identity for session metadata owners.
-    #[must_use]
-    pub const fn matched_identity(&self) -> &MatchedIdentity {
-        &self.identity
     }
 
     /// Whether this login was admitted with an EXPIRED password and must
@@ -205,7 +200,7 @@ pub struct ConfiguredUserStore {
     global_vars: GlobalSysvars,
     /// Immutable startup policy corresponding to Go's process-global
     /// `privileges.SkipWithGrant` switch.
-    identity_policy: IdentityLookupPolicy,
+    skip_with_grant: bool,
 }
 
 /// Where login-failure accounting is persisted (Go's
@@ -327,7 +322,7 @@ impl ConfiguredUserStore {
         Ok(Self {
             accounts: PrivilegeRegistry::bootstrapped_from(provisioned),
             global_vars: GlobalSysvars::new(),
-            identity_policy: IdentityLookupPolicy::default(),
+            skip_with_grant: false,
             login_storage: Arc::new(tidb_goruntime::sync::RwLock::new(None)),
         })
     }
@@ -344,7 +339,7 @@ impl ConfiguredUserStore {
         Self {
             accounts,
             global_vars: GlobalSysvars::new(),
-            identity_policy: IdentityLookupPolicy::default(),
+            skip_with_grant: false,
             login_storage: Arc::new(tidb_goruntime::sync::RwLock::new(None)),
         }
     }
@@ -366,7 +361,7 @@ impl ConfiguredUserStore {
     /// and every session opened from it therefore observe one startup value.
     #[must_use]
     pub fn with_skip_grant_table(mut self, enabled: bool) -> Self {
-        self.identity_policy = IdentityLookupPolicy::new(enabled);
+        self.skip_with_grant = enabled;
         self
     }
 
@@ -425,23 +420,13 @@ impl ConfiguredUserStore {
     /// account matches; in skip-grant mode the requested user and host.
     #[must_use]
     pub fn match_identity_account(&self, username: &str, remote_host: &str) -> Option<(String, String)> {
-        if self.identity_policy.skip_with_grant() {
+        if self.skip_with_grant {
             return Some((username.to_owned(), remote_host.to_owned()));
         }
         // Go `MatchIdentity`'s `ensureActiveUser`; a load that fails leaves
         // the user unmatched.
         self.accounts.log_ensure_active_user(username);
-        let catalog = IdentityCatalog::new(
-            self.accounts
-                .accounts()
-                .into_iter()
-                .map(|(user, host)| MatchedIdentity::new(&user, &host)),
-        );
-        let request = IdentityLookupRequest::new(username, remote_host, self.skip_name_resolve());
-        let IdentityLookupResult::Matched(identity) = catalog.resolve(&request, lookup_addr) else {
-            return None;
-        };
-        Some((identity.username().to_owned(), identity.host().to_owned()))
+        self.accounts.match_identity(username, remote_host, self.skip_name_resolve(), lookup_addr)
     }
 
     /// Go `session.AuthWithoutVerification`: the identity a reset connection
@@ -453,8 +438,8 @@ impl ConfiguredUserStore {
         username: &str,
         remote_host: &str,
     ) -> Option<AuthenticatedIdentity> {
-        let (user, host) = self.match_identity_account(username, remote_host)?;
-        Some(AuthenticatedIdentity { identity: MatchedIdentity::new(&user, &host), ..current.clone() })
+        let (username, host) = self.match_identity_account(username, remote_host)?;
+        Some(AuthenticatedIdentity { username, host, ..current.clone() })
     }
 
     /// Go `MatchIdentity` + `AuthPluginForUser` (`GetAuthPluginForConnection`),
@@ -465,7 +450,7 @@ impl ConfiguredUserStore {
     /// skip-grant mode every request is native password.
     #[must_use]
     pub fn match_identity(&self, username: &str, remote_host: &str) -> Option<String> {
-        if self.identity_policy.skip_with_grant() {
+        if self.skip_with_grant {
             return Some(DEFAULT_AUTH_PLUGIN.to_owned());
         }
         let (user, host) = self.match_identity_account(username, remote_host)?;
@@ -484,14 +469,13 @@ impl ConfiguredUserStore {
     ///
     /// Go's: no account matches, or its stored hash is not its plugin's.
     pub fn get_user_resources(&self, user: &str, host: &str) -> Result<i64, String> {
-        if self.identity_policy.skip_with_grant() {
+        if self.skip_with_grant {
             return Ok(0);
         }
         self.accounts.log_ensure_active_user(user);
         let Some((authentication_string, plugin, max_user_connections)) = self
             .accounts
-            .matching_account(user, host)
-            .and_then(|(user, host)| self.accounts.user_resources(&user, &host))
+            .user_resources(user, host)
         else {
             tidb_logutil::bg_logger().error(
                 "get user privilege record fail",
@@ -660,43 +644,27 @@ impl ConfiguredUserStore {
     ) -> Result<AuthenticatedIdentity, AuthenticationFailure> {
         let is_tls = admission.secure_for_account_policy;
         let session_token = auth_plugin == tidb_mysql::consts::AuthTiDBSessionToken;
-        let request = IdentityLookupRequest::new(username, remote_host, self.skip_name_resolve());
-        if let IdentityLookupResult::Bypassed(identity) =
-            IdentityCatalog::default().resolve_with_policy(self.identity_policy, &request, lookup_addr)
-        {
+        // Go `session.Auth`: an identity `MatchIdentity` cannot find is
+        // access denied before anything else.
+        let Some((user, host)) = self.match_identity_account(username, remote_host) else {
+            return Err(AuthenticationFailure::AccessDenied);
+        };
+        if self.skip_with_grant {
             return Ok(AuthenticatedIdentity {
-                identity,
+                username: user,
+                host,
                 in_sandbox_mode: false,
                 privilege_bypassed: true,
                 internal: false,
                 auth_plugin: DEFAULT_AUTH_PLUGIN.to_owned(),
             });
         }
-        // Go `Auth`'s `MatchIdentity`, which loads the user's rows first.
-        self.accounts.log_ensure_active_user(username);
-        // The source bypass returned above without taking any account-table
-        // lock. Only ordinary authentication constructs and sorts the live
-        // identity catalog.
-        let catalog = IdentityCatalog::new(
-            self.accounts
-                .accounts()
-                .into_iter()
-                .map(|(user, host)| MatchedIdentity::new(&user, &host)),
-        );
-        // Go `session.Auth`: an identity `MatchIdentity` cannot find is
-        // access denied before anything else.
-        let identity = match catalog.resolve(&request, lookup_addr) {
-            IdentityLookupResult::Matched(identity) => identity,
-            IdentityLookupResult::Bypassed(_) => unreachable!("ordinary resolution cannot bypass"),
-            IdentityLookupResult::NotFound => return Err(AuthenticationFailure::AccessDenied),
-        };
-        let (user, host) = (identity.username(), identity.host());
         // Go runs `verifyAccountAutoLock` before `ConnectionVerification`,
         // which is what makes a locked account report 3955 rather than 1045
         // even when the password that arrived was correct -- and what
         // auto-unlocks an account whose `PASSWORD_LOCK_TIME` has run out, so
         // the very next correct password works.
-        self.apply_login_policy(user, host, tidb_privilege::LoginPolicyAction::Verify)?;
+        self.apply_login_policy(&user, &host, tidb_privilege::LoginPolicyAction::Verify)?;
         // Go reads the global `default_password_lifetime` for an account
         // whose own `Password_lifetime` is NULL. `default_password_lifetime`
         // is TypeInt (see `sysvar.rs`), so a value the registry's own
@@ -720,8 +688,8 @@ impl ConfiguredUserStore {
         let (info, verified) = pm.connection_verification(
             tidb_privilege::connection_verification::VerificationRequest {
                 username,
-                auth_user: user,
-                auth_host: host,
+                auth_user: &user,
+                auth_host: &host,
                 response,
                 salt,
                 session_token,
@@ -739,7 +707,7 @@ impl ConfiguredUserStore {
             // failure count and determines whether to lock the account when
             // authentication fails."
             if info.failed_due_to_wrong_password {
-                self.apply_login_policy(user, host, tidb_privilege::LoginPolicyAction::Failure)?;
+                self.apply_login_policy(&user, &host, tidb_privilege::LoginPolicyAction::Failure)?;
             }
             use tidb_privilege::connection_verification::VerificationError;
             return Err(match error {
@@ -749,10 +717,11 @@ impl ConfiguredUserStore {
             });
         }
         let in_sandbox_mode = info.in_sandbox_mode;
-        let plugin = self.accounts.plugin(user, host).unwrap_or_default();
-        self.apply_login_policy(user, host, tidb_privilege::LoginPolicyAction::Success)?;
+        let plugin = self.accounts.plugin(&user, &host).unwrap_or_default();
+        self.apply_login_policy(&user, &host, tidb_privilege::LoginPolicyAction::Success)?;
         Ok(AuthenticatedIdentity {
-            identity,
+            username: user,
+            host,
             in_sandbox_mode,
             privilege_bypassed: false,
             internal: false,

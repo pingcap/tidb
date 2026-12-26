@@ -58,6 +58,15 @@ fn base(allocator: &PlanIdAllocator, tp: &str, schema: Option<Schema>) -> BaseLo
     base
 }
 
+/// Table statistics as Go's `initStats` attaches them: always with a
+/// collection, here the empty one of a table that is not analyzed.
+fn table_stats(row_count: f64, ndvs: &[(i64, f64)]) -> StatsInfo {
+    let mut coll =
+        tidb_planner_property::stats_info::HistColl::new_hist_coll_with_cols_and_idxs(0, row_count as i64, 0, [], []);
+    coll.pseudo = true;
+    StatsInfo::new(row_count, ndvs.iter().copied()).with_hist_coll(std::sync::Arc::new(coll))
+}
+
 /// A `DataSource` whose `table_stats` is already attached, as Go's
 /// `initStats` guarantees before any `DeriveStats` runs.
 fn stated_source(
@@ -67,7 +76,7 @@ fn stated_source(
     ndvs: &[(i64, f64)],
 ) -> LogicalPlan {
     let mut source = DataSource::new(base(allocator, "DataSource", Some(schema_of(ids))), 1, "t");
-    source.table_stats = Some(StatsInfo::new(row_count, ndvs.iter().copied()).into());
+    source.table_stats = Some(table_stats(row_count, ndvs).into());
     LogicalPlan::DataSource(Box::new(source))
 }
 
@@ -877,7 +886,7 @@ fn derive_stats_by_filter_uses_mlog_commit_ts_selectivity() {
         materialized_view_log: Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewLogInfo::default())),
         ..tidb_model::TableInfo::default()
     }));
-    source.table_stats = Some(StatsInfo::new(100.0, []).into());
+    source.table_stats = Some(table_stats(100.0, &[]).into());
     let bound = |name: &str, tso: u64| {
         tidb_expr::new_function_base(
             &tidb_exprctx::NoColumns,

@@ -1429,14 +1429,10 @@ mod tests {
         let stack = stack();
         let ts = || stack.factory.transactions.fresh_timestamp().unwrap();
         let handler = Arc::clone(stack.rpc.handler());
-        let codec = match stack.opener.store().store().keyspace() {
-            tikv_client::request::Keyspace::Enable { keyspace_id } => Some(
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id).unwrap()),
-            _ => None,
-        };
+        let keyspace = stack.opener.store().store().keyspace();
         let prewrite = |key: &[u8], start: u64| {
             // Go mockstore's RPC codec prefixes mutations before MVCC storage.
-            let key = codec.as_ref().map_or_else(|| key.to_vec(), |codec| codec.encode_key(key));
+            let key = keyspace.encode_key(key);
             handler
                 .store
                 .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
@@ -1453,7 +1449,7 @@ mod tests {
                 .store
                 .scan_lock(&[], &[], u64::MAX, 16)
                 .into_iter()
-                .map(|lock| codec.as_ref().map_or_else(|| lock.key.clone(), |codec| codec.decode_key(&lock.key).unwrap()))
+                .map(|lock| keyspace.decode_range(&lock.key, &[]).unwrap().0)
                 .collect();
             keys.sort();
             keys

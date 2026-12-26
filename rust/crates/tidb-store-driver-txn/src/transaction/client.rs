@@ -990,13 +990,7 @@ impl<S: PdClient> TikvTxn<S> {
         // final row with a successful response that actually supplied it.
         // Go `codecV2.DecodeResponse`: RPC interception precedes the codec,
         // while `scanner` returns logical keys and region bounds to TiDB.
-        let codec = match self.store.store().keyspace() {
-            tikv_client::request::Keyspace::Enable { keyspace_id } => Some(
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
-                    .map_err(Self::read_error)?
-            ),
-            _ => None,
-        };
+        let codec = self.store.store().keyspace().txn_codec();
         let mut served = std::collections::BTreeMap::new();
         for page in pages {
             let end_key = match &codec {

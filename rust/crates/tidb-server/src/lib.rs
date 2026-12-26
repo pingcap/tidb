@@ -41,7 +41,6 @@ mod import_store;
 mod process_shutdown;
 pub mod standby_node;
 mod auth_exchange;
-pub(crate) use tidb_session::domain::auth_identity;
 mod auth_plugin_registry;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_session::domain::cluster_session_node;
@@ -117,11 +116,6 @@ mod user_connections;
 pub use auth_exchange::{
     decode_client_packet, AuthClientResponse, AuthExchangeError, AuthMoreData, AuthSwitchRequest,
     AUTH_MORE_DATA_PREFIX, AUTH_SWITCH_REQUEST,
-};
-pub use auth_identity::{
-    AuthPluginHandoff, AuthPluginHandoffError, IdentityCatalog, IdentityLookupPolicy,
-    IdentityLookupRequest, IdentityLookupResult, MatchedIdentity, PrivilegeRowAdmission,
-    DEFAULT_AUTH_PLUGIN,
 };
 pub use auth_plugin_registry::{
     AuthPluginAdmission, AuthPluginDescriptor, AuthPluginRegistry, AuthPluginRegistryError,

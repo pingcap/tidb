@@ -105,18 +105,10 @@ impl<PdC: PdClient> BaseRegionLockResolver<PdC> {
     /// Go `CodecPDClient.decodeRegionKeyInPlace`: clip region bounds to
     /// the store's keyspace before returning logical keys to the resolver.
     fn location(&self, region: &RegionWithLeader) -> Result<KeyLocation> {
-        let (start_key, end_key) = match self.store.keyspace() {
-            crate::request::Keyspace::Disable
-            | crate::request::Keyspace::V1Ttl
-            | crate::request::Keyspace::ApiV2NoPrefix => (
-                region.region.start_key.clone(),
-                region.region.end_key.clone(),
-            ),
-            crate::request::Keyspace::Enable { keyspace_id } => {
-                crate::request::ApiV2Codec::new(KeyMode::Txn, keyspace_id)?
-                    .decode_range(&region.region.start_key, &region.region.end_key)?
-            }
-        };
+        let (start_key, end_key) = self
+            .store
+            .keyspace()
+            .decode_range(&region.region.start_key, &region.region.end_key)?;
         Ok(KeyLocation {
             region: region.ver_id(),
             start_key,
@@ -216,15 +208,7 @@ impl<PdC: PdClient> RegionLockResolver for BaseRegionLockResolver<PdC> {
             }
             // Go `codecV2.EncodeRequest(CmdScanLock)` also bounds an empty
             // end at the next keyspace prefix, rather than scanning tenants.
-            let (start_key, end_key) = match keyspace {
-                crate::request::Keyspace::Disable
-                | crate::request::Keyspace::V1Ttl
-                | crate::request::Keyspace::ApiV2NoPrefix => (key.to_vec(), req_end_key),
-                crate::request::Keyspace::Enable { keyspace_id } => {
-                    crate::request::ApiV2Codec::new(KeyMode::Txn, keyspace_id)?
-                        .encode_range(key, &req_end_key)
-                }
-            };
+            let (start_key, end_key) = keyspace.encode_range(key, &req_end_key);
             let request = kvrpcpb::ScanLockRequest {
                 max_version,
                 limit: scan_limit,

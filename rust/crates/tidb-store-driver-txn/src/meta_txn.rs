@@ -141,31 +141,36 @@ where
         tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0
     }
 
-    /// The snapshot over `[start, end)` with the buffer applied on top, in key
-    /// order: Go's union iterator over the memory buffer and the snapshot.
+    /// The snapshot over `[start, end)` with the buffer applied on top.
     fn merged_range(
         &mut self,
         start: &[u8],
         end: &[u8],
-    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, MetaError> {
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MetaError> {
         let call = self.call();
         let snapshot = self
             .live()?
             .snapshot_scan(start, end, None, &call)
             .map_err(|error| MetaError::Storage(error.to_string()))?;
-        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = snapshot.into_iter().collect();
-        for (key, write) in self.writes.range(start.to_vec()..end.to_vec()) {
-            match write {
-                Some(value) => {
-                    merged.insert(key.clone(), value.clone());
-                }
-                None => {
-                    merged.remove(key);
-                }
-            }
-        }
-        Ok(merged)
+        Ok(union_writes(snapshot, self.writes.range(start.to_vec()..end.to_vec())))
     }
+}
+
+/// The `stored` pairs with the `writes` of the same range over them, in key
+/// order: Go's union iterator over a memory buffer and a snapshot. A write
+/// without a value is a deletion.
+pub fn union_writes<'w>(
+    stored: Vec<(Vec<u8>, Vec<u8>)>,
+    writes: impl Iterator<Item = (&'w Vec<u8>, &'w Option<Vec<u8>>)>,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut merged: BTreeMap<_, _> = stored.into_iter().collect();
+    for (key, write) in writes {
+        match write {
+            Some(value) => merged.insert(key.clone(), value.clone()),
+            None => merged.remove(key),
+        };
+    }
+    merged.into_iter().collect()
 }
 
 impl<S> MetaTransaction for MetaTxn<S>
@@ -216,7 +221,7 @@ where
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MetaError> {
         // Go `structure`'s `[prefix, prefix.PrefixNext())`.
         let end = Vec::from(tidb_kv::Key::from(prefix.to_vec()).prefix_next());
-        Ok(self.merged_range(prefix, &end)?.into_iter().collect())
+        self.merged_range(prefix, &end)
     }
 
     fn iterate_range(

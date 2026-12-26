@@ -296,6 +296,27 @@ impl PrivilegeRegistry {
             .cloned()
     }
 
+    /// Go `MySQLPrivilege.matchIdentity`: the account `user` logs in as from
+    /// `host`. A host that matches no row of a user with some is tried by
+    /// its names too, from `lookup_addr` (Go `net.LookupAddr`), unless
+    /// `skip_name_resolve` is set.
+    #[must_use]
+    pub fn match_identity(
+        &self,
+        user: &str,
+        host: &str,
+        skip_name_resolve: bool,
+        lookup_addr: impl FnOnce(&str) -> Vec<String>,
+    ) -> Option<Account> {
+        if let Some(account) = self.matching_account(user, host) {
+            return Some(account);
+        }
+        if skip_name_resolve || host == "localhost" || !self.lock().keys().any(|(row_user, _)| row_user == user) {
+            return None;
+        }
+        lookup_addr(host).iter().find_map(|name| self.matching_account(user, name))
+    }
+
     /// Whether this stored account row matches a presented user and host.
     ///
     /// Go's raw `USER_PRIVILEGES` cache tests every row, rather than only
@@ -2011,6 +2032,50 @@ mod tests {
         // The more specific host's row hides the one granted to every host.
         registry.grant_db("u", "127.0.0.1", "wildcat", insert);
         assert!(may("wildcat", insert) && !may("wildcat", select));
+    }
+
+    /// Go `matchIdentity`: the most specific host pattern of the user wins;
+    /// the names of an address are asked for only when it matches no row.
+    #[test]
+    fn a_login_matches_the_most_specific_host() {
+        let accounts = |hosts: &[&str]| {
+            let registry = PrivilegeRegistry::default();
+            for host in hosts {
+                registry.create_user("alice", host, "");
+            }
+            registry
+        };
+        let no_lookup = |_: &str| -> Vec<String> { panic!("no name is looked up") };
+        let host_of = |registry: &PrivilegeRegistry, host: &str| {
+            registry.match_identity("alice", host, false, no_lookup).map(|(_, host)| host)
+        };
+        let all = accounts(&["%", "192.168.1.%", "192.168.1.1", "localhost", "10.0.0.0/255.255.255.0"]);
+        for (host, row) in [
+            ("192.168.1.1", "192.168.1.1"),
+            ("192.168.1.2", "192.168.1.%"),
+            ("127.0.0.1", "localhost"),
+            ("10.0.0.7", "10.0.0.0/255.255.255.0"),
+            ("8.8.8.8", "%"),
+        ] {
+            assert_eq!(host_of(&all, host).as_deref(), Some(row), "{host}");
+        }
+        for (pattern, host, matches) in
+            [("db_", "db1", true), ("db_", "db12", false), (r"db\_%", "db_name", true), (r"db\_%", "dbXname", false)]
+        {
+            let one = accounts(&[pattern]);
+            assert_eq!(one.match_identity("alice", host, true, no_lookup).is_some(), matches, "{pattern} {host}");
+        }
+
+        let named = accounts(&["db.example"]);
+        let names = |_: &str| vec!["other.example".to_owned(), "db.example".to_owned()];
+        assert_eq!(
+            named.match_identity("alice", "203.0.113.7", false, names),
+            Some(("alice".to_owned(), "db.example".to_owned()))
+        );
+        assert_eq!(named.match_identity("alice", "203.0.113.7", false, |_| Vec::new()), None);
+        assert_eq!(named.match_identity("alice", "203.0.113.7", true, no_lookup), None);
+        assert_eq!(named.match_identity("alice", "localhost", false, no_lookup), None);
+        assert_eq!(named.match_identity("bob", "203.0.113.7", false, no_lookup), None);
     }
 
     #[test]

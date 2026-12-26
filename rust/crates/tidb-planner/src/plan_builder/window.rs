@@ -1898,24 +1898,12 @@ fn param_marker_in_prepare(args: &[Expr]) -> bool {
 /// Whether `expr` holds a subquery anywhere, which only a rewrite with a plan
 /// (Go `planCtx`) can build.
 pub(crate) fn has_subquery(expr: &Expr) -> bool {
-    struct Finder(bool);
-    impl tidb_ast::VisitorRef for Finder {
-        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-            if let Some(expr) = node.downcast_ref::<Expr>() {
-                self.0 |= matches!(
-                    expr,
-                    Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::CompareSubquery { .. }
-                );
-            }
-            self.0
-        }
-        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
-            !self.0
-        }
-    }
-    let mut finder = Finder(false);
-    tidb_ast::Visitable::accept_ref(expr, &mut finder);
-    finder.0
+    tidb_ast::any_expr(expr, |expr| {
+        matches!(
+            expr,
+            Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::CompareSubquery { .. }
+        )
+    })
 }
 
 /// A subquery an expression holds, and the form that holds it.

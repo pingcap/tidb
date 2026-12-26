@@ -111,24 +111,12 @@ impl Visitor for VariableBinder<'_> {
 /// Whether `stmt` reads an `@@var`, which [`Session::bind_variables`]
 /// replaces.
 fn reads_system_variable(stmt: &Stmt) -> bool {
-    struct Finder(bool);
-    impl tidb_ast::VisitorRef for Finder {
-        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-            self.0 |= matches!(node.downcast_ref(), Some(tidb_ast::Expr::SysVar { .. }));
-            self.0
-        }
-
-        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
-            !self.0
-        }
-    }
-    let mut finder = Finder(false);
+    let reads = |expr: &tidb_ast::Expr| matches!(expr, tidb_ast::Expr::SysVar { .. });
     match stmt {
-        Stmt::Query(query) => query.accept_ref(&mut finder),
-        Stmt::Dml(dml) => dml.accept_ref(&mut finder),
+        Stmt::Query(query) => tidb_ast::any_expr(&**query, reads),
+        Stmt::Dml(dml) => tidb_ast::any_expr(&**dml, reads),
         _ => true,
-    };
-    finder.0
+    }
 }
 
 /// Maps a variable error onto the driver error the wire layer renders.

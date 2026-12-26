@@ -194,17 +194,7 @@ impl RangeTaskHandler for ResolveLocksForRange {
     ) -> (TaskStat, tikv_client::Result<()>) {
         // Go's range runner sees logical PD boundaries. This native runner
         // retains physical boundaries, so decode once before the resolver.
-        let range = match self.keyspace {
-            tikv_client::request::Keyspace::Enable { keyspace_id } => {
-                tikv_client::request::ApiV2Codec::new(
-                    tikv_client::request::KeyMode::Txn,
-                    keyspace_id,
-                )
-                .and_then(|codec| codec.decode_range(&range.0, &range.1))
-            }
-            _ => Ok(range),
-        };
-        let (start, end) = match range {
+        let (start, end) = match self.keyspace.decode_range(&range.0, &range.1) {
             Ok(range) => range,
             Err(error) => return (TaskStat::default(), Err(error)),
         };
@@ -230,17 +220,7 @@ struct TikvResolveLocksRunner<'a, PdC: PdClient> {
 impl<PdC: PdClient> ResolveLocksRunner for TikvResolveLocksRunner<'_, PdC> {
     fn run_on_range(&self, start: &[u8], end: &[u8]) -> GcResult<()> {
         // Go `CodecPDClient`: scope even the full-range GC traversal.
-        let (start, end) = match self.keyspace {
-            tikv_client::request::Keyspace::Enable { keyspace_id } => {
-                tikv_client::request::ApiV2Codec::new(
-                    tikv_client::request::KeyMode::Txn,
-                    keyspace_id,
-                )
-                .map_err(gc_error)?
-                .encode_range(start, end)
-            }
-            _ => (start.to_vec(), end.to_vec()),
-        };
+        let (start, end) = self.keyspace.encode_range(start, end);
         self.runtime
             .go_block_on(self.runner.run_on_range(start, end))
             .map_err(gc_error)
@@ -264,17 +244,7 @@ impl<PdC: PdClient> GcKvClient for TikvStoreClient<PdC> {
         // Go `codecV2.EncodeRequest(CmdUnsafeDestroyRange)`: this direct
         // store-address RPC does not pass through the region plan's codec.
         let keyspace = self.store.keyspace();
-        let (start_key, end_key) = match keyspace {
-            tikv_client::request::Keyspace::Enable { keyspace_id } => {
-                tikv_client::request::ApiV2Codec::new(
-                    tikv_client::request::KeyMode::Txn,
-                    keyspace_id,
-                )
-                .map_err(gc_error)?
-                .encode_range(start, end)
-            }
-            _ => (start.to_vec(), end.to_vec()),
-        };
+        let (start_key, end_key) = keyspace.encode_range(start, end);
         let mut request = kvrpcpb::UnsafeDestroyRangeRequest {
             context: Some(kvrpcpb::Context {
                 disk_full_opt: kvrpcpb::DiskFullOpt::AllowedOnAlmostFull as i32,

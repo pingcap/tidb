@@ -1175,6 +1175,14 @@ pub fn expression_deep_equal(a: &Expr, b: &Expr) -> bool {
 }
 
 impl Expr {
+    /// Whether this calls a sequence function: `NEXTVAL`, `LASTVAL` or
+    /// `SETVAL`.
+    #[must_use]
+    pub fn is_sequence_function(&self) -> bool {
+        matches!(self, Self::Func { name, .. } | Self::GenericFuncCall { name, .. }
+            if ["nextval", "lastval", "setval"].iter().any(|function| name.eq_ignore_ascii_case(function)))
+    }
+
     /// The parts of `x [NOT] IN (SELECT ...)`. `x IN ((SELECT ...))` is one
     /// too: Go's parser leaves it a one-element list, which the rewriter's
     /// `PatternInExpr` arm reads as the subquery, however many parentheses

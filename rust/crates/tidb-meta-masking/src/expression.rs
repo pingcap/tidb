@@ -35,11 +35,7 @@ impl tidb_ast::VisitorRef for ExpressionSyntaxChecker {
     fn enter(&mut self, node: &dyn std::any::Any) -> bool {
         let reason = match node.downcast_ref::<Expr>() {
             Some(Expr::Default(_)) => Some("DEFAULT() in masking policy expressions"),
-            Some(Expr::Func { name, .. } | Expr::GenericFuncCall { name, .. })
-                if ["nextval", "setval", "lastval"].iter().any(|f| name.eq_ignore_ascii_case(f)) =>
-            {
-                Some("sequence functions in masking policy expressions")
-            }
+            Some(expr) if expr.is_sequence_function() => Some("sequence functions in masking policy expressions"),
             _ => None,
         };
         if let Some(reason) = reason {

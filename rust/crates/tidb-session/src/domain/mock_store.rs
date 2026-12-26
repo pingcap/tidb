@@ -483,7 +483,7 @@ impl NodeConn {
     /// The committed value of one raw key, read at a fresh timestamp.
     #[cfg(test)]
     pub(crate) fn get_key_for_test(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        let key = self.physical_key_for_test(key)?;
+        let key = self.physical_key_for_test(key);
         let version = self.fresh_timestamp_for_test()?;
         let handler = self.mock_store().stack.rpc.handler();
         handler
@@ -506,21 +506,15 @@ impl NodeConn {
 
     /// Go `codecV2.EncodeKey`: direct MVCC test mutations bypass the transaction codec.
     #[cfg(test)]
-    fn physical_key_for_test(&self, key: &[u8]) -> Result<Vec<u8>, String> {
-        match self.mock_store().stack.opener.store().store().keyspace() {
-            tikv_client::request::Keyspace::Enable { keyspace_id } => {
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
-                    .map(|codec| codec.encode_key(key)).map_err(|error| error.to_string())
-            }
-            _ => Ok(key.to_vec()),
-        }
+    fn physical_key_for_test(&self, key: &[u8]) -> Vec<u8> {
+        self.mock_store().stack.opener.store().store().keyspace().encode_key(key)
     }
 
     /// Go `kv.Transaction.Set/Delete`: test corruption commits at a fresh timestamp.
     #[cfg(test)]
     fn write_key_for_test(&self, key: &[u8], value: Option<&[u8]>) -> Result<(), String> {
         use tidb_proto::{KvrpcMutation, KvrpcOp};
-        let key = self.physical_key_for_test(key)?;
+        let key = self.physical_key_for_test(key);
         let (op, value) = match value {
             Some(value) => (KvrpcOp::Put, value.to_vec()),
             None => (KvrpcOp::Del, Vec::new()),

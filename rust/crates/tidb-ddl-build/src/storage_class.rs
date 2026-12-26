@@ -719,7 +719,7 @@ pub(crate) fn check_storage_class_less_than_value(
         if !is_single_quoted_partition_value(&left)
             && !left.eq_ignore_ascii_case(tidb_table::partition_metadata::PARTITION_MAX_VALUE)
         {
-            left = wrap_in_single_quotes(&left);
+            left = tidb_datatype::wrap_str_in_single_quotes(&left);
         }
     }
     compare_range_partition_values(kind, &left, less_than, ctx).map(|_| ())
@@ -728,11 +728,6 @@ pub(crate) fn check_storage_class_less_than_value(
 /// Go `isSingleQuotedPartitionValue`.
 fn is_single_quoted_partition_value(value: &str) -> bool {
     value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'')
-}
-
-/// Go `driver.WrapInSingleQuotes`.
-fn wrap_in_single_quotes(value: &str) -> String {
-    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
 
 /// Go `isPartitionMatchLessThan`: the partition's upper bound is at most the
@@ -841,7 +836,7 @@ fn compare_range_columns_partition_values(
     let right = if is_single_quoted_partition_value(right) {
         right.to_owned()
     } else {
-        wrap_in_single_quotes(right)
+        tidb_datatype::wrap_str_in_single_quotes(right)
     };
     let invalid = || {
         MysqlError::from_terror(

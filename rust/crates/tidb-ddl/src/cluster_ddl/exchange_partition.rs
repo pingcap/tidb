@@ -1033,7 +1033,7 @@ fn build_check_sql_condition_for_list_columns_partition(
     buf.push_str("not (");
     let col_names: Vec<String> = columns
         .iter()
-        .map(|column| format!("`{}`", column.replace('`', "``")))
+        .map(|column| tidb_ast::back_quote(column))
         .collect();
     for (i, col_values) in definition.in_values.snapshot().iter().enumerate() {
         if i != 0 {

@@ -351,7 +351,7 @@ impl MvIndexChecker<'_> {
                 &self.statement.time_zone,
             )
             .map(|(key, _)| key)
-            .map_err(kv_error)
+            .map_err(internal_error)
     }
 
     /// Go `distsql.Select` over the builder's request: unordered, at the
@@ -426,7 +426,7 @@ impl MvIndexChecker<'_> {
                 is_common_handle,
                 &ranges,
             )
-            .map_err(range_error)?;
+            .map_err(internal_error)?;
             let local_cond_expr = local_cond_expr.as_ref().filter(|_| !condition_pushed);
             let global_phy_id = idx_info.global.then_some(phy_id);
             let mut result = self.select(dag, key_ranges, &base.field_types)?;
@@ -444,7 +444,7 @@ impl MvIndexChecker<'_> {
                     let values =
                         idx_offsets.iter().map(|&off| row.get_datum(off, &base.field_types[off])).collect();
                     row_seen_keys.clear();
-                    for values in self.table.get_indexed_value(&self.idx, values).map_err(kv_error)? {
+                    for values in self.table.get_indexed_value(&self.idx, values).map_err(internal_error)? {
                         let key = self.gen_index_key(target, values.clone(), &handle)?;
                         if row_seen_keys.contains(&key) {
                             continue;
@@ -483,7 +483,7 @@ impl MvIndexChecker<'_> {
             idx_info.id,
             &tidb_ranger::points::full_range(),
         )
-        .map_err(range_error)?
+        .map_err(internal_error)?
         .into_iter()
         .flatten()
         .collect();
@@ -544,11 +544,7 @@ impl MvIndexChecker<'_> {
     }
 }
 
-fn kv_error(error: tidb_table::tables::KvTableError) -> DriverError {
-    DriverError::from(ExecError::Internal(format!("{error:?}").into()))
-}
-
-fn range_error(error: impl std::fmt::Debug) -> DriverError {
+fn internal_error(error: impl std::fmt::Debug) -> DriverError {
     DriverError::from(ExecError::Internal(format!("{error:?}").into()))
 }
 

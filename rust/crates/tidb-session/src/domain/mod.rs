@@ -32,7 +32,6 @@ pub mod resultset_source;
 pub mod wire_status;
 pub mod pipeline_session;
 pub mod configured_user_store;
-pub mod auth_identity;
 pub mod native_password;
 pub mod secure_transport;
 pub mod cluster_session_node;

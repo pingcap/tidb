@@ -35,7 +35,7 @@ pub mod stats_maintenance;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
-use tidb_datatype::DatumRow as _;
+use tidb_datatype::{wrap_str_in_single_quotes, DatumRow as _};
 use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool as _;
 use std::time::{Duration, Instant, SystemTime};
@@ -64,7 +64,7 @@ use crate::cluster_sysvar_seam::ClusterSysvarWriter;
 use crate::cluster_transactions::ClusterTransactions;
 use crate::ddl_job_history_store;
 use crate::sys_session::{stats_session_error, system_process_trackers};
-use crate::util::{is_analyze_table_sql, sql_string_literal};
+use crate::util::is_analyze_table_sql;
 
 /// The node's lock-wait reader for `DATA_LOCK_WAITS`.
 pub struct ClusterDataLockWaits {
@@ -3147,8 +3147,8 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         table: &str,
         partitions: &[String],
     ) -> Result<i64, String> {
-        let schema = sql_string_literal(schema);
-        let table = sql_string_literal(table);
+        let schema = wrap_str_in_single_quotes(schema);
+        let table = wrap_str_in_single_quotes(table);
         let sql = if partitions.is_empty() {
             format!(
                 "SELECT TIMESTAMPDIFF(SECOND, start_time, CURRENT_TIMESTAMP) FROM mysql.analyze_jobs WHERE table_schema = {schema} AND table_name = {table} AND state = 'failed' AND partition_name = '' ORDER BY id DESC LIMIT 1"
@@ -3156,7 +3156,7 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         } else {
             let partitions = partitions
                 .iter()
-                .map(|partition| sql_string_literal(partition))
+                .map(|partition| wrap_str_in_single_quotes(partition))
                 .collect::<Vec<_>>()
                 .join(",");
             format!(
@@ -3182,14 +3182,14 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         table: &str,
         partitions: &[String],
     ) -> Result<i64, String> {
-        let schema = sql_string_literal(schema);
-        let table = sql_string_literal(table);
+        let schema = wrap_str_in_single_quotes(schema);
+        let table = wrap_str_in_single_quotes(table);
         let predicate = if partitions.is_empty() {
             "partition_name = ''".to_owned()
         } else {
             let partitions = partitions
                 .iter()
-                .map(|partition| sql_string_literal(partition))
+                .map(|partition| wrap_str_in_single_quotes(partition))
                 .collect::<Vec<_>>()
                 .join(",");
             format!("partition_name IN ({partitions})")
