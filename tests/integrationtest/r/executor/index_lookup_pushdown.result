@@ -62,10 +62,10 @@ Projection_7	4.00	root		executor__index_lookup_pushdown.t1.id, executor__index_l
   └─IndexLookUp_15	4.00	root		
     ├─Limit_16(Build)	4.00	cop[tikv]		offset:0, count:4
     │ └─Selection_17	4.00	cop[tikv]		ne(executor__index_lookup_pushdown.t1.c, 500)
-    │   └─LocalIndexLookUp_19	6.01	cop[tikv]		index handle offsets:[2]
-    │     ├─Selection_12(Build)	6.01	cop[tikv]		lt(executor__index_lookup_pushdown.t1.b, 90)
-    │     │ └─IndexRangeScan_10	18.08	cop[tikv]	table:t1, index:i(a, b)	range:[-inf,"8"), keep order:false, stats:pseudo
-    │     └─TableRowIDScan_18(Probe)	6.01	cop[tikv]	table:t1	keep order:false, stats:pseudo
+    │   └─LocalIndexLookUp_19	16.99	cop[tikv]		index handle offsets:[2]
+    │     ├─Selection_12(Build)	16.99	cop[tikv]		lt(executor__index_lookup_pushdown.t1.b, 90)
+    │     │ └─IndexRangeScan_10	51.13	cop[tikv]	table:t1, index:i(a, b)	range:[-inf,"8"), keep order:false, stats:pseudo
+    │     └─TableRowIDScan_18(Probe)	16.99	cop[tikv]	table:t1	keep order:false, stats:pseudo
     └─Limit_14(Probe)	0.00	cop[tikv]		offset:0, count:4
       └─Selection_13	0.00	cop[tikv]		ne(executor__index_lookup_pushdown.t1.c, 500)
         └─TableRowIDScan_11	0.00	cop[tikv]	table:t1	keep order:false, stats:pseudo
@@ -351,8 +351,8 @@ id	estRows	task	access object	operator info
 IndexLookUp_14	3.00	root		limit embedded(offset:0, count:3)
 ├─LocalIndexLookUp_16(Build)	3.00	cop[tikv]		index handle offsets:[]
 │ ├─Limit_13(Build)	3.00	cop[tikv]		offset:0, count:3
-│ │ └─Selection_12	3.00	cop[tikv]		lt(executor__index_lookup_pushdown.t2.a, "c"), lt(executor__index_lookup_pushdown.t2.b, 3)
-│ │   └─IndexFullScan_10	27.16	cop[tikv]	table:t2, index:i(c)	keep order:false, stats:pseudo
+│ │ └─Selection_12	14.01	cop[tikv]		lt(executor__index_lookup_pushdown.t2.a, "c"), lt(executor__index_lookup_pushdown.t2.b, 3)
+│ │   └─IndexFullScan_10	126.89	cop[tikv]	table:t2, index:i(c)	keep order:false, stats:pseudo
 │ └─TableRowIDScan_15(Probe)	3.00	cop[tikv]	table:t2	keep order:false, stats:pseudo
 └─TableRowIDScan_11(Probe)	0.00	cop[tikv]	table:t2	keep order:false, stats:pseudo
 select /*+ index_lookup_pushdown(t2, i) */ * from t2 where b < 3 and a < 'c' limit 3;
