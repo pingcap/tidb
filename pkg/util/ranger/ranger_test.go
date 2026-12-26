@@ -2814,3 +2814,29 @@ func TestInvalidTimestampRange(t *testing.T) {
 		})
 	}
 }
+
+func TestIssue74490YearOutOfRangeBounds(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table cars (id int primary key, model_year year, key iy (model_year))")
+	tk.MustExec("insert into cars values (1, 1901), (2, 1950), (3, 2000), (4, 2024), (5, 2100), (6, 2155), (7, 0)")
+
+	// 0000 is the only valid YEAR below 1901, so an out-of-range lower bound can
+	// still distinguish 0000 from 1901..2155: <= 1900 keeps 0000, <= -1 does not.
+	tk.MustQuery("select id from cars where model_year >= 2156").Sort().Check(testkit.Rows())
+	tk.MustQuery("select id from cars where model_year > 2155").Sort().Check(testkit.Rows())
+	tk.MustQuery("select id from cars where model_year between 2156 and 2200").Sort().Check(testkit.Rows())
+	tk.MustQuery("select id from cars where model_year <= 1900").Sort().Check(testkit.Rows("7"))
+	tk.MustQuery("select id from cars where model_year < 1901").Sort().Check(testkit.Rows("7"))
+	tk.MustQuery("select id from cars where model_year > 1900").Sort().Check(testkit.Rows("1", "2", "3", "4", "5", "6"))
+	tk.MustQuery("select id from cars where model_year <= -1").Sort().Check(testkit.Rows())
+	tk.MustQuery("select id from cars where model_year <= 9999").Sort().Check(testkit.Rows("1", "2", "3", "4", "5", "6", "7"))
+
+	// The same ranges are used by DML and INSERT ... SELECT.
+	tk.MustExec("create table archive (id int primary key, model_year year)")
+	tk.MustExec("insert into archive select id, model_year from cars where model_year between 2156 and 2200")
+	tk.MustExec("delete from cars where model_year <= 1900")
+	tk.MustQuery("select count(*) from archive").Check(testkit.Rows("0"))
+	tk.MustQuery("select count(*) from cars").Check(testkit.Rows("6"))
+}

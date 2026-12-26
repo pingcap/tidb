@@ -327,7 +327,20 @@ func (r *builder) buildFromBinOp(
 						*op = ast.LE
 					}
 					err = nil
-				case ast.GE, ast.LE:
+				case ast.GE:
+					// An out-of-range upper bound is clamped down to 2155. It should be
+					// excluded, e.g. col >= 2156 must not read the 2155 rows.
+					if value.GetInt64() < preValue {
+						*op = ast.GT
+					}
+					err = nil
+				case ast.LE:
+					// An out-of-range lower bound is clamped up to 1901 (or 0 for negative
+					// values). It should be excluded, e.g. col <= 1900 must not read the
+					// 1901 rows, and col <= -1 must not read the 0000 rows.
+					if value.GetInt64() > preValue {
+						*op = ast.LT
+					}
 					err = nil
 				}
 			}
