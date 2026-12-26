@@ -2930,11 +2930,19 @@ impl std::fmt::Debug for ClusterGlobalIds {
 
 impl GlobalIdGenerator for ClusterGlobalIds {
     fn gen_global_id(&self) -> Result<i64, tidb_driver_error::DriverError> {
+        // Go `allocateTableID`'s `kv.WithInternalSourceType(ctx,
+        // kv.InternalTxnCacheTable)`.
+        let source = tidb_kv::RequestSource {
+            internal: true,
+            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_CACHE_TABLE),
+            ..Default::default()
+        };
         let allocate_once = || -> Result<i64, SqlQueryError> {
             let snapshot = self
                 .transactions
                 .open_snapshot("default")
                 .map_err(SqlQueryError::unknown)?;
+            snapshot.set_request_source(&source);
             let read_ts = snapshot.start_ts();
             let (id, mutation) = tidb_ddl_jobsubmit::reserve_global_id(
                 &mut SnapshotMetaSnapshot::new(snapshot),
@@ -2944,7 +2952,10 @@ impl GlobalIdGenerator for ClusterGlobalIds {
                 vec![mutation],
                 read_ts,
                 "default",
-                crate::session_transaction::restricted_transaction_options(&self.global_vars),
+                tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions {
+                    request_source: Some(source.clone()),
+                    ..crate::session_transaction::restricted_transaction_options(&self.global_vars)
+                },
             )?;
             Ok(id)
         };

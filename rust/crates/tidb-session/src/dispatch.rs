@@ -1247,12 +1247,7 @@ impl Session {
         }
         self.assert_executed_statement_path();
 
-        tidb_metrics::session::observe_compile_duration(
-            self.observed_compile_duration()
-                .unwrap_or_else(|| started.elapsed())
-                .as_secs_f64(),
-            self.vars.restricted_sql,
-        );
+        self.observe_compile_duration(self.observed_compile_duration().unwrap_or_else(|| started.elapsed()));
         self.vars.found_in_plan_cache = cache_hit;
         let query = PendingQuery::new(record_set, stmt_ctx);
         Ok(Some(PendingExecution::Query(query)))
@@ -2005,13 +2000,8 @@ impl Session {
         if result.is_err() && !self.in_transaction() {
             self.cleanup_txn_read_ts();
         }
-        if result.is_ok() {
-            tidb_metrics::session::observe_compile_duration(
-                self.observed_compile_duration()
-                    .unwrap_or_else(|| started.elapsed())
-                    .as_secs_f64(),
-                self.vars.restricted_sql,
-            );
+        if !std::mem::take(&mut self.statement_handles.compile_observed) && result.is_ok() {
+            self.observe_compile_duration(self.observed_compile_duration().unwrap_or_else(|| started.elapsed()));
         }
         result
     }

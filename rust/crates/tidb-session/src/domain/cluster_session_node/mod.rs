@@ -258,6 +258,8 @@ enum CompiledStatement {
     /// A plan with no result schema: Go's Insert/Update/Delete and the other
     /// write plans, answered with an OK packet.
     Write,
+    /// Go `core.Simple` for the other statements the session runs itself.
+    Simple,
     /// Go `core.Trace`.
     Trace,
     /// A plan with a result schema.
@@ -370,6 +372,9 @@ pub struct NodeConn {
     /// Go `LoadDataVarKey` / `LoadStatsVarKey`: the statement a LOCAL load
     /// parked until the connection brings the client's file.
     parked_local_infile: Option<ParkedLocalInfile>,
+    /// Go `TxnCtx.CreateTime` of the transaction the running statement's
+    /// `NewTxnInStmt` opened.
+    new_txn_in_stmt: Option<std::time::Instant>,
     /// Go `session.store` when it is a testkit mock store: the store the
     /// session keeps alive (`None` on a server, whose store outlives every
     /// connection).
@@ -1140,7 +1145,7 @@ impl<'s> ClusterServerSession<'s> {
 
     /// The prepared BEGIN, COMMIT or ROLLBACK an EXECUTE runs: Go runs its
     /// `SimpleExec` (`isEndTxnStmt` resolves it the same way).
-    fn executed_transaction_control(&mut self, stmt: &Stmt) -> Result<Option<Stmt>, SqlQueryError> {
+    fn executed_transaction_control(&mut self, stmt: &Stmt) -> Result<Option<(String, Stmt)>, SqlQueryError> {
         let Stmt::Session(statement) = stmt else {
             return Ok(None);
         };
@@ -1152,7 +1157,7 @@ impl<'s> ClusterServerSession<'s> {
             .prepared_statements
             .get(name)
             .filter(|prepared| classify_transaction_control_stmt(prepared.ast.statement()).is_some())
-            .map(|prepared| prepared.ast.statement().clone())
+            .map(|prepared| (prepared.ast.sql().to_owned(), prepared.ast.statement().clone()))
         else {
             return Ok(None);
         };
@@ -1171,9 +1176,6 @@ impl<'s> ClusterServerSession<'s> {
         sql: &str,
         stmt: &Stmt,
     ) -> Result<Option<bool>, SqlQueryError> {
-        if let Some(prepared) = self.executed_transaction_control(stmt)? {
-            return self.control_transaction_parsed_inner(sql, &prepared);
-        }
         let control = match stmt {
             Stmt::Session(statement) => match statement.as_ref() {
                 tidb_ast::SessionStmt::Begin(begin) if begin.as_of.is_some() => {
@@ -1603,9 +1605,47 @@ impl<'s> ClusterServerSession<'s> {
     /// `@@tidb_last_txn_info` (start only: nothing was written through it).
     /// `@@tidb_current_ts` is 0 again by the next statement, as in Go.
     pub(super) fn record_new_txn_in_stmt(&mut self) {
+        // Go `NewTxn` commits the transaction still open, which ran nothing.
+        if let Some(created) = self.node.new_txn_in_stmt.replace(std::time::Instant::now()) {
+            crate::txn_manager::record_new_txn_in_stmt_commit(&self.session, 0, created);
+        }
         if let Ok(start_ts) = self.node.transactions.fresh_timestamp() {
             self.session.record_started_txn_info(start_ts);
         }
+    }
+
+    /// Go `autoCommitAfterStmt` of a statement that writes through no session
+    /// transaction of its own: outside a transaction, the one its
+    /// `NewTxnInStmt` opened commits, or is rolled back with the failure.
+    fn auto_commit_after_stmt<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, SqlQueryError>,
+    ) -> Result<T, SqlQueryError> {
+        let created = std::time::Instant::now();
+        self.node.new_txn_in_stmt = None;
+        let result = run(self);
+        let opened = self.node.new_txn_in_stmt.take();
+        match (&result, opened) {
+            (Ok(_), Some(created)) => {
+                crate::txn_manager::record_new_txn_in_stmt_commit(&self.session, 1, created);
+            }
+            (Ok(_), None) => {}
+            (Err(_), opened) => {
+                if opened.is_some() || self.runs_in_own_transaction() {
+                    // Go `NewTxn` asks for an optimistic transaction.
+                    self.node
+                        .txn
+                        .record_autocommit_abort(&self.session, false, opened.unwrap_or(created));
+                }
+            }
+        }
+        result
+    }
+
+    /// Whether the running statement is outside the session's transaction (Go
+    /// `!sessVars.InTxn()`).
+    fn runs_in_own_transaction(&self) -> bool {
+        self.node.txn.explicit().is_none() && !self.session.in_transaction() && self.session.is_autocommit()
     }
 
     /// Go `preSplitAndScatterTable` after CREATE TABLE, on a node whose
@@ -2116,10 +2156,23 @@ impl<'s> ClusterServerSession<'s> {
         self.session.on_stmt_start(stmt);
         self.lifecycle().on_provider_stmt_start(stmt)?;
         self.begin_statement();
+        // A query or a write is compiled, and timed, where it is planned.
+        let compile_started =
+            (!matches!(stmt, Stmt::Query(_) | Stmt::Dml(_))).then(tidb_goruntime::time::Instant::now);
         let compiled = self.compile(sql, stmt);
         if compiled.is_err() {
             self.session.record_compile_failure_row_count();
         }
+        let compiled_here = match (&compiled, compile_started) {
+            (
+                Ok(CompiledStatement::StoredState(_) | CompiledStatement::Simple | CompiledStatement::AccountSimple),
+                Some(started),
+            ) => {
+                self.session.observe_compile_duration(started.elapsed());
+                true
+            }
+            _ => false,
+        };
         // Go `Compile`'s `CountStmtNode` once the plan is built; a query is
         // planned when it is opened, which counts it.
         if matches!(&compiled, Ok(compiled) if !matches!(compiled, CompiledStatement::Query)) {
@@ -2133,7 +2186,9 @@ impl<'s> ClusterServerSession<'s> {
         };
         let executed = compiled.and_then(|compiled| {
             self.session.set_statement_telemetry_info(stmt);
+            self.session.statement_handles.compile_observed = compiled_here;
             let outcome = self.run_without_result(compiled, sql, stmt);
+            self.session.statement_handles.compile_observed = false;
             // Go `runStmt`: `updateTelemetryMetric` follows `Exec`, whatever
             // it returned.
             self.session.update_telemetry_metric();
@@ -2927,17 +2982,24 @@ impl<'s> ClusterServerSession<'s> {
         sql: &str,
         stmt: &Stmt,
     ) -> Result<Option<bool>, SqlQueryError> {
-        let observed = classify_transaction_control_stmt(stmt).is_some();
         // Go `executeStmtImpl`'s `loadCommonGlobalVariablesIfNeeded`.
         self.session
             .load_common_global_variables_if_needed()
             .map_err(map_error)?;
+        // An EXECUTE of a prepared BEGIN, COMMIT or ROLLBACK is that statement.
+        let executed = self
+            .executed_transaction_control(stmt)
+            .map_err(|error| self.record_statement_failure(error))?;
+        let (sql, stmt) = executed.as_ref().map_or((sql, stmt), |(sql, stmt)| (sql.as_str(), stmt));
+        let observed = classify_transaction_control_stmt(stmt).is_some();
         // Go runs a transaction statement as any other: `session.ExecuteStmt`
         // compiles its `Simple` plan and `runStmt` drives the `SimpleExec`.
         let _execute_stmt =
             observed.then(|| tidb_tracing::begin_thread_region_scope("session.ExecuteStmt"));
         if observed {
+            let compile_started = tidb_goruntime::time::Instant::now();
             compile_simple_statement(sql);
+            self.session.observe_compile_duration(compile_started.elapsed());
             self.session.begin_routed_statement_observation(sql, stmt);
             self.session.clear_statement_message();
         }
@@ -3155,7 +3217,11 @@ impl<'s> ClusterServerSession<'s> {
             return Ok(CompiledStatement::Set);
         }
         if self.session.statement_kind_parsed(stmt) == StmtKind::Write {
-            return Ok(CompiledStatement::Write);
+            return Ok(if matches!(executor, CompiledExecutor::Simple(_)) {
+                CompiledStatement::Simple
+            } else {
+                CompiledStatement::Write
+            });
         }
         if matches!(stmt, Stmt::Admin(admin) if matches!(admin.as_ref(), tidb_ast::AdminStmt::Trace(_)))
         {
@@ -3172,15 +3238,17 @@ impl<'s> ClusterServerSession<'s> {
         stmt: &Stmt,
     ) -> Result<WriteOutcome, SqlQueryError> {
         match compiled {
-            CompiledStatement::StoredState(route) => Ok(self
-                .run_routed_statement(route, sql, stmt)?
-                .expect("a stored-state route answers an outcome")),
+            CompiledStatement::StoredState(route) => self.auto_commit_after_stmt(|node| {
+                Ok(node
+                    .run_routed_statement(route, sql, stmt)?
+                    .expect("a stored-state route answers an outcome"))
+            }),
             // Go runs `SetExecutor` through the ordinary statement
             // lifecycle: a value's subquery reads the statement snapshot,
             // and a failure is recorded as the statement's error.
-            CompiledStatement::AccountSimple => {
-                self.observe_routed_write(sql, stmt, |node| node.run_account_executor(sql, stmt))
-            }
+            CompiledStatement::AccountSimple => self.auto_commit_after_stmt(|node| {
+                node.observe_routed_write(sql, stmt, |node| node.run_account_executor(sql, stmt))
+            }),
             CompiledStatement::Set => self.observe_routed_write(sql, stmt, |node| {
                 let outcome = node.execute_ordinary_write_parsed(sql, stmt)?;
                 // SET autocommit=1 may commit the open transaction.
@@ -3189,7 +3257,7 @@ impl<'s> ClusterServerSession<'s> {
             }),
             // Go `session.ExecuteStmt`: compile and `runStmt`, the autocommit
             // commit included.
-            CompiledStatement::Write => self.observe_routed_write(sql, stmt, |node| {
+            CompiledStatement::Write | CompiledStatement::Simple => self.observe_routed_write(sql, stmt, |node| {
                 node.execute_ordinary_write_parsed(sql, stmt)
             }),
             CompiledStatement::Trace | CompiledStatement::Query => {

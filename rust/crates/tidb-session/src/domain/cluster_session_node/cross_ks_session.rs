@@ -101,6 +101,7 @@ pub(crate) fn create_cross_ks_session_over(
         connection_id,
         ok_packet: WriteOutcome::default(),
         parked_local_infile: None,
+        new_txn_in_stmt: None,
         store: None,
     });
     let mut session = Session::over_catalog(crate::SharedCatalog::new((*loaded).clone()), node);

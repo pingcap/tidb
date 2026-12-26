@@ -4543,6 +4543,9 @@ pub(crate) struct StatementHandles {
     /// Whether the last observed statement failed in Go's `Compile`, before
     /// `ExecStmt.Exec` sets `StmtCtx.StmtType`.
     compile_failed: bool,
+    /// The compile of the statement about to run is already in Go's
+    /// `SessionExecuteCompileDuration`.
+    compile_observed: bool,
     /// Go `SetOptionsOnTxnActive`'s values read off the session variables,
     /// kept for the variable-table generation (and restricted flag) they
     /// were read at.
@@ -4765,6 +4768,7 @@ impl Default for StatementHandles {
             published_resource_group: std::cell::RefCell::new((String::new(), tidb_goruntime::proc::Priority::Normal)),
             resource_group_queries: std::cell::RefCell::new(None),
             compile_failed: false,
+            compile_observed: false,
             txn_options_from_vars: Default::default(),
             pipelined_dml_decision: Default::default(),
             kv_kill_signal: Default::default(),

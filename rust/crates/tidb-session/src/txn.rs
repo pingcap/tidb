@@ -968,7 +968,9 @@ impl Session {
     pub(crate) fn new_txn_in_stmt(&mut self, txn: &mut dyn TxnManagerOps) -> Result<(), DriverError> {
         self.reset_transaction_scope();
         self.leave_txn_ctx_for_commit();
+        self.uncount_running_statement();
         let committed = txn.commit_txn(self);
+        self.count_txn_statement(true);
         self.txn_temporary_tables = std::sync::Arc::default();
         self.txn_cached_tables = std::sync::Arc::default();
         committed

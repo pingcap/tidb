@@ -77,7 +77,10 @@ impl LentTxn {
         };
         lifecycle.hooks.schema_version = lifecycle.follower.schema_version();
         lifecycle.end_execution_attempt(&read_ts, true);
-        lifecycle.flush_if_autocommit()?;
+        lifecycle.session.uncount_running_statement();
+        let committed = lifecycle.flush_if_autocommit();
+        lifecycle.session.count_txn_statement(true);
+        committed?;
         if let Some(observer) = lifecycle.session.transaction_observer() {
             observer.finished();
         }

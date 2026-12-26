@@ -125,7 +125,17 @@ impl<'s> ClusterServerSession<'s> {
     ) -> Result<WriteOutcome, SqlQueryError> {
         // Go `AnalyzeExec.Next` (`pkg/executor/analyze.go:300`) has no
         // `NewTxnInStmt`: the statistics are written by internal sessions and
-        // the user's transaction stays open.
+        // the user's transaction stays open. `buildAnalyze` asks for the
+        // statement's read timestamp, which activates its transaction: with
+        // autocommit it ends with the statement, without it stays open.
+        if self.runs_in_own_transaction() {
+            self.record_new_txn_in_stmt();
+        } else if !self.session.in_transaction() {
+            let resource_group = self.session.current_resource_group().to_owned();
+            self.prepare_statement_context(&resource_group, false)?;
+            self.node.txn.activate_current()?;
+            self.session.begin_implicit_transaction().map_err(super::map_error)?;
+        }
         let analyze = Arc::clone(&self.domain_services().analyze);
         let service = analyze(&self.session);
         // A temporary table is sampled in-process (see

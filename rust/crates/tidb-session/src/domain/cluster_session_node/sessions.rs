@@ -288,6 +288,7 @@ impl DomainSessions for Domain {
             connection_id: connection_id,
             ok_packet: WriteOutcome::default(),
             parked_local_infile: None,
+            new_txn_in_stmt: None,
             store: None,
         });
         let mut session = Session::over_catalog(crate::SharedCatalog::new((*loaded).clone()), node);

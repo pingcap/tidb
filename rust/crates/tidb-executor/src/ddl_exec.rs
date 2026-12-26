@@ -376,6 +376,8 @@ pub trait DdlExec {
         // at a fresh timestamp and unbinding afterwards.
         let resolved = self.probe_cluster_view(stmt)?;
         if let Some((database, or_replace, info)) = resolved {
+            // Go `executeCreateView` starts an empty transaction for the job.
+            self.record_new_txn_in_stmt();
             self.run_create_view(sql, stmt, &database, info.name.original(), or_replace, &info)
                 .map_err(map_error)?;
             return Ok(());

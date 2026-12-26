@@ -156,6 +156,7 @@ mod transaction_tests;
 mod starter_bootstrap_file;
 mod statement_edges;
 mod statement_locks;
+mod statement_metrics;
 mod upgrade;
 
 /// Go `rowcodec.RemoveKeyspacePrefix`: the native RPC hook observes physical keys.

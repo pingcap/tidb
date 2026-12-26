@@ -1,0 +1,70 @@
+begin	compile=1
+commit	compile=1 dur/pessimistic/commit=1 num/pessimistic/ok=2
+begin;rollback	compile=2 dur/pessimistic/rollback=1
+create table m1(a int primary key,b int)	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+create table m1(a int)	compile=1 dur/optimistic/abort=1
+alter table m1 add column c int	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+alter table m1 add column c int	compile=1 dur/optimistic/abort=1
+drop table nosuch	compile=1 dur/optimistic/abort=1
+create user mu1	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+create user mu1	compile=1 dur/optimistic/abort=1
+grant select on test.* to mu1	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+drop user mu1	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+drop user mu1	compile=1 dur/optimistic/abort=1
+insert into m1 values(1,1,1)	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+insert into m1 values(1,1,1)	compile=1 dur/optimistic/abort=1 num/optimistic/error=1
+select * from m1	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+set @a=1	compile=1
+set @@tidb_nosuch=1	compile=1 dur/optimistic/abort=1
+analyze table m1	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+create view v1 as select * from m1	compile=1 dur/optimistic/commit=2 num/optimistic/ok=1
+drop view v1	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+begin;insert into m1 values(2,2,2);create table m2(a int)	compile=3 dur/optimistic/commit=1 dur/pessimistic/commit=1 num/optimistic/ok=1 num/pessimistic/ok=2
+begin;insert into m1 values(3,2,2);create table m2(a int)	compile=3 dur/optimistic/abort=1 dur/pessimistic/commit=1 num/pessimistic/ok=2
+set autocommit=0;create table m3(a int);commit;set autocommit=1	compile=4 dur/optimistic/commit=1 num/optimistic/ok=1
+create temporary table t1(a int)	compile=1
+create temporary table t1(a int)	compile=1 dur/optimistic/abort=1
+drop temporary table t1	compile=1
+flush privileges	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+create global temporary table g1(a int) on commit delete rows	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+prepare p from 'begin';execute p;commit	compile=3 dur/pessimistic/commit=1 num/pessimistic/ok=2
+prepare p from 'alter table m1 comment "x"';execute p	compile=2 dur/optimistic/commit=1 num/optimistic/ok=1
+truncate table m1	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+admin check table m1	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+create sequence s1	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+create database cdb	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+drop database cdb	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+explain analyze select 1	compile=1
+set @a=nosuch	compile=1
+set @a=(select nosuch from m1)	
+set global tidb_mem_quota_query='x'	compile=1 dur/optimistic/abort=1
+create or replace view nosuchdb.v as select 1	compile=1 dur/optimistic/abort=1 dur/optimistic/commit=1
+begin;analyze table m1;commit	compile=3 dur/pessimistic/commit=1 num/pessimistic/ok=3
+set autocommit=0;analyze table m1;commit;set autocommit=1	compile=4 dur/pessimistic/commit=1 num/pessimistic/ok=2
+set password for nosuch='x'	compile=1 dur/optimistic/abort=1
+set role nosuch	compile=1 dur/optimistic/abort=1
+use nosuch	compile=1 dur/optimistic/abort=1
+set names nosuch	
+begin;insert into m1(a) values(77);begin;insert into m1(a) values(78);commit	compile=5 dur/pessimistic/commit=2 num/pessimistic/ok=5
+begin;create user u9;select 1;commit	compile=4 dur/optimistic/commit=1 dur/pessimistic/commit=1 num/optimistic/ok=1 num/pessimistic/ok=1
+drop user u9	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+set autocommit=0;analyze table m1;select 1;rollback;set autocommit=1	compile=5 dur/pessimistic/rollback=1
+set autocommit=0;select * from m1;create table m8(a int);insert into m8 values(1);commit;set autocommit=1	compile=6 dur/optimistic/commit=1 dur/pessimistic/commit=2 num/optimistic/ok=1 num/pessimistic/ok=3
+drop table m8	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+create table bad(a int,a int)	compile=1 dur/optimistic/abort=1
+alter table m1 add index i1(b)	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+revoke select on test.* from nosuch	compile=1 dur/optimistic/abort=1
+set names utf8	compile=1
+set names nosuch	
+select nosuch	
+delete from m1	compile=1 dur/optimistic/commit=1 num/optimistic/ok=1
+prepare q from 'rollback';begin;execute q	compile=3 dur/pessimistic/rollback=1
+use test	compile=1
+show tables	compile=1
+kill 99999999	compile=1
+lock stats m1	compile=1
+unlock stats m1	compile=1
+drop stats m1	compile=1
+set global tidb_enable_clustered_index=on	compile=1
+set tidb_txn_mode='pessimistic';alter table m1 comment 'y'	compile=2 dur/optimistic/commit=1 num/optimistic/ok=1
+set tidb_txn_mode='';drop table m1,m2,m3,g1	compile=2 dur/optimistic/commit=1 num/optimistic/ok=1

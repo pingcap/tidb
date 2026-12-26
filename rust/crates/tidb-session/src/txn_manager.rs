@@ -1043,7 +1043,6 @@ impl TxnManager {
     /// Observes the committed transaction's write size.
     pub fn record_write_details(session: &mut Session, (write_size, write_keys): (isize, isize)) {
         if write_size > 0 {
-            tidb_metrics::client_go_metrics::observe_txn_write_size_bytes(write_size, false);
             session
                 .txn_write_throughput_sli()
                 .add_txn_write_size(write_size, write_keys);
@@ -1911,6 +1910,12 @@ pub(crate) fn record_abort_txn_duration(session: &Session, pessimistic: bool, cr
         (false, false) => &m::TRANSACTION_DURATION_OPTIMISTIC_ABORT_GENERAL,
     };
     series.observe(created.elapsed().as_secs_f64());
+}
+
+/// The end of Go `doCommitWithRetry` for the transaction a statement's own
+/// `NewTxnInStmt` opened, which is always optimistic.
+pub(crate) fn record_new_txn_in_stmt_commit(session: &Session, statements: u64, created: std::time::Instant) {
+    record_on_transaction_execution(session, false, statements, EndedTxn { pessimistic: false, created, start_ts: 0 });
 }
 
 /// Go `session.recordOnTransactionExecution`: a committed (or failed)

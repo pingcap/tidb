@@ -1086,7 +1086,9 @@ impl Session {
         let elapsed = observation.started.elapsed() + phases.parse_before_start;
         // Go `ExecuteStmt` returns a failed `Compile`'s error before there is
         // an `ExecStmt` to finish.
-        if !succeeded && !phases.compile_finished && !phases.execution_started {
+        if !succeeded
+            && (self.statement_handles.compile_failed || !phases.compile_finished && !phases.execution_started)
+        {
             self.statement_handles.compile_failed = true;
             self.statement_stats.clear_ru_exec_context();
             return;
