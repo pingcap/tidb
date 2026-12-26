@@ -1406,7 +1406,7 @@ fn set_mpp_encode_type(ctx: &crate::StmtContext, dag_req: &mut tipb::DagRequest,
         dag_req.encode_type = Some(EncodeType::TypeChBlock as i32);
         return;
     }
-    crate::builder_utils::set_encode_type(ctx, dag_req);
+    tidb_distsql::set_encode_type(ctx.enable_chunk_rpc(), dag_req);
 }
 
 #[cfg(test)]

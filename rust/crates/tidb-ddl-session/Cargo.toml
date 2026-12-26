@@ -21,6 +21,7 @@ tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
 tidb-context = { path = "../tidb-context" }
 tidb-datatype = { path = "../tidb-datatype" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-variable = { path = "../tidb-variable" }
 tracing = "0.1"

@@ -185,6 +185,21 @@ pub struct ReorgOutcome {
     pub result: ReorgResult,
 }
 
+impl ReorgOutcome {
+    /// What the job's row check found, if the owner ran one.
+    pub(super) fn checked(
+        outcome: Option<&Self>,
+        job_id: i64,
+    ) -> Option<Option<tidb_store_driver_error::pessimistic_lock_error::LockSqlError>> {
+        match outcome {
+            Some(Self { job_id: checked, result: ReorgResult::Checked(found), .. }) if *checked == job_id => {
+                Some(found.clone())
+            }
+            _ => None,
+        }
+    }
+}
+
 /// See [`ReorgOutcome`].
 #[derive(Clone, Debug)]
 pub enum ReorgResult {

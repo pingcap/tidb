@@ -780,60 +780,9 @@ pub(crate) fn last_day(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, Eval
     }))
 }
 
-/// Go `RoundFloat` + the int cast (`pkg/types/helper.go:30`,
-/// `convert.go:109-122`): round half-to-even, then truncate the (already
-/// integral) value.
-fn round_float_to_i64(value: f64) -> i64 {
-    let rounded = value.round_ties_even();
-    if rounded >= i64::MAX as f64 {
-        i64::MAX
-    } else if rounded <= i64::MIN as f64 {
-        i64::MIN
-    } else {
-        rounded as i64
-    }
-}
-
+/// An argument Go casts to ETInt (`WrapWithCastAsInt`).
 fn int_arg(value: &Datum) -> Result<Option<i64>, EvalError> {
-    match value {
-        Datum::Null => Ok(None),
-        Datum::Int(v) => Ok(Some(*v)),
-        Datum::UInt(v) => Ok(Some(*v as i64)),
-        Datum::Decimal(v) => Ok(Some(v.round_to_i64().ok_or(EvalError::IntOverflow)?)),
-        // Go converts a float argument to the signatures' ETInt through
-        // `types.ConvertFloatToInt`, which rounds HALF-TO-EVEN
-        // (`pkg/types/helper.go:30`: `RoundFloat = math.RoundToEven`) --
-        // `makedate(71.1, 1.89)` is day 2, not day 1. Truncating here
-        // answered 1971-01-01 where Go answers 1971-01-02.
-        Datum::Real(v) => Ok(Some(round_float_to_i64(*v))),
-        // Go's string-to-ETInt coercion for a STRING CONSTANT reads the
-        // valid numeric PREFIX and truncates at the dot
-        // (`getValidIntPrefix` -> `floatStrToIntStr`'s integer half; the
-        // source table itself is the proof: MAKETIME(0, "58.5", 0) answers
-        // 00:58:00 and MAKETIME(0, "59.5", 1) answers 00:59:01 -- both
-        // TRUNCATED -- while the REAL 59.5 rounds to 60 and refuses).
-        Datum::String(v) => Ok(Some(
-            String::from_utf8_lossy(v.bytes())
-                .trim()
-                .parse::<f64>()
-                .map(|value| value.trunc() as i64)
-                .unwrap_or(0),
-        )),
-        Datum::Bytes(v) => Ok(Some(
-            String::from_utf8_lossy(v)
-                .trim()
-                .parse::<f64>()
-                .map(|value| value.trunc() as i64)
-                .unwrap_or(0),
-        )),
-        Datum::MinNotNull | Datum::MaxValue => {
-            Err(EvalError::Unsupported("range sentinel time argument"))
-        }
-        other => other
-            .to_i64()
-            .map(|converted| Some(converted.value))
-            .map_err(|_| EvalError::Unsupported("time argument conversion")),
-    }
+    Ok(crate::string_fn::radix_integer_bits(value)?.map(u64::cast_signed))
 }
 
 /// `builtinTimeToSecSig` in `pkg/expression/builtin_time.go`.

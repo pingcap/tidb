@@ -1006,7 +1006,7 @@ fn oct_string_bits(value: &Datum) -> Result<Option<u64>, EvalError> {
 /// negative string follows the signed path.  The seed has no warning surface,
 /// so truncation/range warnings become the same clamped result TiDB produces
 /// with `IgnoreTruncateErr` in `TestBin`.
-fn radix_integer_bits(value: &Datum) -> Result<Option<u64>, EvalError> {
+pub(crate) fn radix_integer_bits(value: &Datum) -> Result<Option<u64>, EvalError> {
     match value {
         Datum::Null => Ok(None),
         Datum::Int(value) => Ok(Some(*value as u64)),
@@ -2104,7 +2104,9 @@ fn format_precision(value: &Datum, ctx: &dyn crate::Columns) -> Result<Option<i6
     })
 }
 
-fn round_float_to_i64_saturating(value: f64) -> i64 {
+/// Go `types.ConvertFloatToInt` to a BIGINT, whose overflow the callers drop:
+/// half to even, then the nearest bound.
+pub(crate) fn round_float_to_i64_saturating(value: f64) -> i64 {
     let rounded = value.round_ties_even();
     if rounded < i64::MIN as f64 {
         i64::MIN

@@ -31,7 +31,7 @@
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_expr::simple_expr::{any_column, extract_columns_from_expressions};
+use tidb_expr::simple_expr::extract_columns_from_expressions;
 
 use crate::BaseLogicalPlan;
 use tidb_planner_core_base::PossiblePropertiesInfo;
@@ -99,7 +99,7 @@ impl LogicalUnionScan {
         let mut with_virtual_column = Vec::new();
         let mut without_virtual_column = Vec::new();
         for expr in predicates {
-            if contains_virtual_column(expr) {
+            if tidb_expr::expr_util::contain_virtual_column(std::slice::from_ref(expr)) {
                 with_virtual_column.push(expr.clone());
             } else {
                 without_virtual_column.push(expr.clone());
@@ -175,12 +175,4 @@ impl LogicalUnionScan {
             handle_cols: self.handle_cols.clone(),
         }
     }
-}
-
-/// Go `expression.ContainVirtualColumn([]Expression{expr})`
-/// (`pkg/expression/util.go`): whether any column the expression reads is a
-/// GENERATED column, i.e. carries a `VirtualExpr`.
-#[must_use]
-pub fn contains_virtual_column(expr: &Expression) -> bool {
-    any_column(expr, &|column| column.virtual_expr.is_some())
 }

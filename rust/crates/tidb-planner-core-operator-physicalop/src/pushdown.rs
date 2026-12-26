@@ -122,9 +122,5 @@ pub fn split_index_merge_table_filters(
 
 /// Go SplitSelCondsWithVirtualColumn, kept separate for index/table phase order.
 pub fn split_virtual_column_filters(filters: SharedConditions) -> (SharedConditions, Vec<Expression>) {
-    split_off(filters, has_virtual_column)
-}
-
-fn has_virtual_column(condition: &Expression) -> bool {
-    tidb_expr::simple_expr::any_column(condition, &|column| column.virtual_expr.is_some())
+    split_off(filters, |condition| tidb_expr::expr_util::contain_virtual_column(std::slice::from_ref(condition)))
 }

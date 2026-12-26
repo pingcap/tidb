@@ -47,6 +47,7 @@ pub mod backfill_metrics;
 mod cluster_bdr;
 /// Go `pkg/ddl/index.go` distributed-task control.
 pub mod index;
+pub mod index_cop;
 pub mod reorg_util;
 pub mod stat;
 pub mod ddl_history;

@@ -70,6 +70,8 @@ pub struct StaticMutateContext {
     new_collation_enabled: bool,
     /// Go `litExprContext`'s settings when this is Lightning's context.
     import: Option<Arc<ImportSettings>>,
+    /// Go `expression.DefaultExprPushDownBlacklist`, as the node published it.
+    expr_pushdown_blacklist: Arc<std::collections::HashMap<String, u32>>,
 }
 
 /// What Lightning's `newLitExprContext` / `newLitTableMutateContext` set
@@ -125,6 +127,7 @@ impl StaticMutateContext {
             clock: None,
             new_collation_enabled: tidb_datatype::new_collation_enabled(),
             import: None,
+            expr_pushdown_blacklist: Arc::default(),
         }
     }
 
@@ -212,6 +215,14 @@ impl StaticMutateContext {
         .reorganized()
     }
 
+    /// The node's `mysql.expr_pushdown_blacklist`, which Go's push-down reads
+    /// from `expression.DefaultExprPushDownBlacklist`.
+    #[must_use]
+    pub fn with_expr_pushdown_blacklist(mut self, blacklist: Arc<std::collections::HashMap<String, u32>>) -> Self {
+        self.expr_pushdown_blacklist = blacklist;
+        self
+    }
+
     /// This context under its SQL mode's reorganization levels.
     fn reorganized(&self) -> Self {
         let mode = self.sql_mode;
@@ -296,6 +307,10 @@ impl Columns for StaticMutateContext {
 
     fn context_id(&self) -> u64 {
         Arc::as_ptr(&self.shared) as usize as u64
+    }
+
+    fn expr_pushdown_blacklist(&self) -> &std::collections::HashMap<String, u32> {
+        &self.expr_pushdown_blacklist
     }
 
     fn connection_charset_info(&self) -> (&str, &str) {

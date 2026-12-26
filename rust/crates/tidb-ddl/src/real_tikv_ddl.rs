@@ -506,6 +506,7 @@ pub trait IndexBackfiller: Sync {
     fn ingest_chunk_encoder(
         &self,
         _reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
+        _cop_ctx: Arc<tidb_ddl_copr::CopContext>,
     ) -> Result<Box<dyn IngestChunkEncoder>, LockSqlError> {
         Err(LockSqlError::from(tidb_terror::MysqlError::unknown(
             "this path cannot encode index entries",
@@ -537,17 +538,6 @@ pub enum AddIndexReorgWork<'a> {
         /// The range's end.
         end: &'a [u8],
         /// Go `backfillCtx.batchCnt`: the rows of one batch.
-        batch_size: usize,
-    },
-    /// Go `tableScanWorker.scanRecords` and `indexIngestWorker.WriteChunk`.
-    Ingest {
-        /// The physical table.
-        physical_id: i64,
-        /// The scan range's first key.
-        start: &'a [u8],
-        /// The scan range's exclusive end.
-        end: &'a [u8],
-        /// The number of rows to decode.
         batch_size: usize,
     },
     /// Go `updateColumnWorker.BackfillData` over the rows in
@@ -615,14 +605,17 @@ pub enum AddIndexReorgWork<'a> {
 
 /// See [`IndexBackfiller::ingest_chunk_encoder`].
 pub trait IngestChunkEncoder: Send {
-    /// Go `writeChunk`: the index KVs of a chunk of `physical_id`'s rows.
+    /// Go `writeChunk`: the index KVs of a chunk of `physical_id`'s rows,
+    /// which the cop context's scan read. `skip_conditions` is Go's nil
+    /// `indexConditionCheckers`.
     ///
     /// # Errors
     /// A row's index entry could not be encoded.
     fn encode(
         &mut self,
         physical_id: i64,
-        rows: &tidb_ddl_build::table_backfill::IngestRows,
+        chunk: &tidb_chunk::chunk::Chunk,
+        skip_conditions: bool,
     ) -> Result<Vec<tidb_ddl_build::table_backfill::IndexKV>, LockSqlError>;
 }
 
@@ -632,9 +625,6 @@ pub enum AddIndexReorgAnswer {
     Range(Option<(Vec<u8>, Vec<u8>)>),
     /// What a batch did.
     Batch(tidb_ddl_build::backfilling::ReorgBatch),
-    /// Go `IndexRecordChunk`: the rows an ingest scan read, with no
-    /// transaction mutations.
-    Ingest(tidb_ddl_build::table_backfill::IngestRows),
     /// What a column check found: `None` when every row fits.
     Checked(Option<LockSqlError>),
     /// A task's actual end key.
@@ -856,23 +846,7 @@ struct CommittedDdlPhase {
 // limit, after the checkpoint committed. Match the original error: a plain
 // action failure is retryable even though toTError persists it as DDL/-1.
 pub(crate) fn is_retryable_job_error(error: &DdlPlanError, error_count: i64, limit: i64) -> bool {
-    if error_count.wrapping_add(1) >= limit {
-        return false;
-    }
-    let message = error.to_string();
-    if tidb_dbterror::REORG_RETRYABLE_ERR_MSGS
-        .iter()
-        .any(|pattern| message.contains(pattern))
-    {
-        return true;
-    }
-    // Go master d3b9f7c29b2: ingest leader changes (`common.IsRetryableError`).
-    if tidb_lightning_common::is_retryable_error(error) {
-        return true;
-    }
-    error
-        .mysql_error_code()
-        .is_none_or(|code| tidb_dbterror::REORG_RETRYABLE_ERR_CODES.contains(&code))
+    error_count.wrapping_add(1) < limit && crate::index::is_retryable_error(error, true)
 }
 
 // Go worker.loadGlobalVars uses an independent session: a SET GLOBAL committed
@@ -1002,7 +976,6 @@ pub(crate) fn job_trace_id(job: &tidb_model::Job) -> Vec<u8> {
 pub fn run_persisted_ddl_job<S: StoreClient>(
     opener: Arc<TikvStorage<S>>,
     job_w: tidb_model::JobW,
-    timeout: Duration,
     job_done: Option<&JobDoneCh>,
     notifier: Option<&dyn SchemaVersionNotifier>,
     backfiller: &dyn IndexBackfiller,
@@ -1019,7 +992,7 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
     }
     tidb_traceevent::run_recorded(&ctx, || {
         run_delivered_job(
-            opener, job_w, timeout, job_done, notifier, backfiller, schema_sync, check_owner, wait_retry,
+            opener, job_w, job_done, notifier, backfiller, schema_sync, check_owner, wait_retry,
         )
     })
 }
@@ -1028,7 +1001,6 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
 fn run_delivered_job<S: StoreClient>(
     opener: Arc<TikvStorage<S>>,
     mut job_w: tidb_model::JobW,
-    timeout: Duration,
     job_done: Option<&JobDoneCh>,
     notifier: Option<&dyn SchemaVersionNotifier>,
     backfiller: &dyn IndexBackfiller,
@@ -1081,7 +1053,7 @@ fn run_delivered_job<S: StoreClient>(
     // the scheduler.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
         let result = transit_one_job_step_and_wait_sync(
-            &opener, &mut job_w, &mut schema_state, timeout, job_done, notifier,
+            &opener, &mut job_w, &mut schema_state, job_done, notifier,
             backfiller, schema_sync, check_owner, wait_retry, &reorg_slot,
         );
         let sync_failed = match result {
@@ -1329,7 +1301,6 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
     opener: &Arc<TikvStorage<S>>,
     job_w: &mut tidb_model::JobW,
     schema_state: &mut crate::cluster_ddl::DdlJobSchemaState,
-    timeout: Duration,
     job_done: Option<&JobDoneCh>,
     notifier: Option<&dyn SchemaVersionNotifier>,
     backfiller: &dyn IndexBackfiller,
@@ -1391,7 +1362,6 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                 // transactions; the next step reads the outcome.
                 let outcome = add_index_reorg::run_add_index_reorg(
                     &opener,
-                    timeout,
                     backfiller,
                     &reorg,
                     check_owner,
@@ -1487,10 +1457,14 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                 // sleep unless the job panicked, is rolling back or is in a
                 // non-rollbackable state and must keep retrying.
                 let must_wait = committed.run_error.as_ref().is_some_and(|(error, error_count)| {
+                    let retryable = is_retryable_job_error(error, *error_count, tidb_vardef::ddl_error_count_limit());
+                    if retryable {
+                        tidb_metrics::ddl::RETRYABLE_ERROR_COUNT.with_label_values(&[&error.to_string()]).inc();
+                    }
                     let job = job_w.job.as_ref().unwrap().read();
-                    job.is_rollingback()
+                    retryable
+                        || job.is_rollingback()
                         || (job.state == tidb_model::JobState::RUNNING && !job.is_rollbackable())
-                        || is_retryable_job_error(error, *error_count, tidb_vardef::ddl_error_count_limit())
                 });
                 if panicked || must_wait {
                     check_owner().map_err(ClusterDdlError::SchemaSync)?;
@@ -2159,7 +2133,7 @@ mod tests {
             assert!(is_retryable_job_error(&error, 1, 3), "{code}");
             assert!(!is_retryable_job_error(&error, 2, 3), "{code}");
         }
-        for code in [1049, 1061, 3819, 1105] {
+        for code in [1049, 1061, 3819] {
             assert!(!is_retryable_job_error(&coded(code, "permanent"), 1, 3));
         }
         for pattern in tidb_dbterror::REORG_RETRYABLE_ERR_MSGS {
@@ -2170,6 +2144,12 @@ mod tests {
         }
         let plain = DdlPlanError::Encode("unknown action failure".into());
         assert!(is_retryable_job_error(&plain, 1, 3));
+        // Go `isRetryableError(errors.New("..."), true)`: a plain error is
+        // retried, whichever layer it passed through.
+        let refusal = DdlPlanError::plain_refusal("mock partial scan error");
+        assert!(is_retryable_job_error(&refusal, 1, 3));
+        assert!(!is_retryable_job_error(&refusal, 2, 3));
+        assert!(is_retryable_job_error(&crate::cluster_ddl::reorg_failure(1105, "mock partial scan error", None), 1, 3));
         let typed =
             DdlPlanError::from(tidb_dbterror::ERR_NOT_OWNER.generate("owner changed"));
         assert!(is_retryable_job_error(&typed, 1, 3));

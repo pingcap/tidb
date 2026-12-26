@@ -535,14 +535,21 @@ pub(crate) fn is_retryable_error(
             return true;
         }
     }
-    if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
-        return tidb_dbterror::REORG_RETRYABLE_ERR_CODES
-            .contains(&tidb_terror::MysqlError::from_terror(error).code);
+    let sql_error = if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
+        tidb_terror::MysqlError::from_terror(error)
+    } else if let Some(error) = cause.downcast_ref::<tidb_ddl_build::table_info_build::DdlAdmissionError>() {
+        error.to_mysql_error()
+    } else if let Some(error) = cause.downcast_ref::<tidb_terror::MysqlError>() {
+        error.clone()
+    } else {
+        return retry_unknown;
+    };
+    // Go reads the code of a `*terror.Error` only: 1105 without a class is a
+    // plain error.
+    if sql_error.identity.is_none() && sql_error.code == tidb_errno::errcode::ErrUnknown {
+        return retry_unknown;
     }
-    if let Some(error) = cause.downcast_ref::<tidb_terror::MysqlError>() {
-        return tidb_dbterror::REORG_RETRYABLE_ERR_CODES.contains(&error.code);
-    }
-    retry_unknown
+    tidb_dbterror::REORG_RETRYABLE_ERR_CODES.contains(&sql_error.code)
 }
 
 /// Go `TaskKeyBuilder`.
@@ -658,6 +665,12 @@ mod ingest_retry_tests {
         }
         let disk_full = errdef::ERR_KV_DISK_FULL.gen_with_stack("store disk full");
         assert!(!super::is_retryable_error(&disk_full, false));
+        // Go `isRetryableError(errors.New("..."), true)`: a plain error is
+        // retried, one with an unknown code of a class is not.
+        let plain = tidb_terror::MysqlError::unknown("a plain error".to_owned());
+        assert!(super::is_retryable_error(&plain, true));
+        let typed = tidb_terror::MysqlError::from_terror(&tidb_ddl_build::plan_error::unknown_ddl_job_error("typed"));
+        assert!(!super::is_retryable_error(&typed, true));
         let job_error = tidb_ddl_build::plan_error::DdlPlanError::Source(disk_full);
         assert!(!crate::real_tikv_ddl::is_retryable_job_error(&job_error, 0, limit));
     }

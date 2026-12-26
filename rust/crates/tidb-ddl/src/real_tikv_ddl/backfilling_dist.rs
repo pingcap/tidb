@@ -1692,14 +1692,12 @@ impl<S: StoreClient> ReadIndexStepExecutor<S> {
         };
         let concurrency = reorg.concurrency;
         let row_cnt_collector = Arc::new(DistTaskRowCntCollector::new(&self.summary, &reorg, sm.physical_table_id));
-        let scan = Arc::new(super::operators::ScanContext {
-            opener: Arc::clone(&self.ddl.opener),
-            timeout: self.ddl.timeout,
-            backfiller: self.ddl.new_backfiller().shared(),
-            reorg: Arc::new(reorg),
-            physical_id: sm.physical_table_id,
-            warnings: Arc::default(),
-        });
+        let scan = super::operators::ScanContext::of_reorg(
+            self.ddl.new_backfiller().shared(),
+            Arc::new(reorg),
+            sm.physical_table_id,
+        )
+        .map_err(pipeline_error)?;
         let pipe = super::operators::new_write_index_to_external_storage_pipeline(
             wctx,
             scan,
@@ -1872,14 +1870,12 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
             let row_cnt_collector = Arc::new(DistTaskRowCntCollector::new(&self.summary, &reorg, sm.physical_table_id));
             // Go `workerpool.NewContext(ctx)` over the subtask's context.
             let wctx = Arc::new(operator::Context::with_parent(ctx.done()));
-            let scan = Arc::new(super::operators::ScanContext {
-                opener: Arc::clone(&self.ddl.opener),
-                timeout: self.ddl.timeout,
-                backfiller: self.ddl.new_backfiller().shared(),
-                reorg: Arc::new(reorg.clone()),
-                physical_id: sm.physical_table_id,
-                warnings: Arc::default(),
-            });
+            let scan = super::operators::ScanContext::of_reorg(
+                self.ddl.new_backfiller().shared(),
+                Arc::new(reorg.clone()),
+                sm.physical_table_id,
+            )
+            .map_err(pipeline_error)?;
             // Go `buildLocalStorePipeline`.
             let pipe = super::operators::new_add_index_ingest_pipeline(
                 &wctx,
@@ -1893,7 +1889,8 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
                 meta.estimate_row_size,
                 reorg.concurrency,
                 row_cnt_collector,
-            );
+            )
+            .map_err(pipeline_error)?;
             *self.curr_pipe.lock().unwrap() = Some(Arc::clone(&pipe));
             let check = || ctx.err().map_or(Ok(()), |e| Err(e.to_string()));
             let stopped = AtomicBool::new(false);

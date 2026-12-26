@@ -71,7 +71,7 @@ use super::table_scan::LogicalTableScan;
 use super::tikv_single_gather::TiKVSingleGather;
 use super::topn::LogicalTopN;
 use super::union_all::{LogicalPartitionUnionAll, LogicalUnionAll};
-use super::union_scan::{contains_virtual_column, LogicalUnionScan, EXTRA_PHYS_TBL_ID};
+use super::union_scan::{LogicalUnionScan, EXTRA_PHYS_TBL_ID};
 use super::window::{
     BoundType, FrameBound, FrameType, LogicalWindow, RangeCmpDataType, WindowFrame,
 };
@@ -3152,15 +3152,10 @@ fn union_scan_holds_back_virtual_column_predicates() {
     generated.virtual_expr = Some(Box::new(one()));
     let split = LogicalUnionScan::predicate_push_down(&[
         eq(col_expr(1), one()),
-        eq(Expression::Column(generated.clone()), one()),
+        eq(Expression::Column(generated), one()),
     ]);
     assert_eq!(split.without_virtual_column.len(), 1);
     assert_eq!(split.with_virtual_column.len(), 1);
-    assert!(contains_virtual_column(&eq(
-        Expression::Column(generated),
-        one()
-    )));
-    assert!(!contains_virtual_column(&eq(col_expr(1), one())));
 }
 
 /// Go `LogicalUnionScan.PruneColumns` (`logical_union_scan.go:88`): the handle,

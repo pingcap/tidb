@@ -160,6 +160,13 @@ pub trait DdlSessionPool: Send + Sync {
         None
     }
 
+    /// Go `expression.DefaultExprPushDownBlacklist`: the expressions this
+    /// server keeps from the stores, one list per server here. Empty where no
+    /// node is bound.
+    fn expr_pushdown_blacklist(&self) -> std::sync::Arc<std::collections::HashMap<String, u32>> {
+        std::sync::Arc::default()
+    }
+
     /// A system session's DDL context, for a job no user session submits
     /// (Go's domain takes one from its system session pool).
     fn system_session(&self) -> Box<dyn crate::session_context::DdlSessionContext>;

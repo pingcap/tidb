@@ -159,7 +159,7 @@ impl fmt::Display for ResponseChannelError {
             ),
             Self::RowDecode(message) => write!(f, "failed to decode select response row: {message}"),
             Self::Source(message) => f.write_str(message),
-            Self::Cancelled => f.write_str("query cancelled by caller"),
+            Self::Cancelled => f.write_str("context canceled"),
             Self::Pending => f.write_str("DistSQL response source is still open and pending"),
         }
     }

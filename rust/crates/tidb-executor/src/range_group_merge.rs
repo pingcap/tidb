@@ -78,7 +78,7 @@ impl SelectResult for tidb_distsql::select_response::SelectResponseIter {
         let required = chk.required_rows().max(1);
         if !self
             .fill_chunk_with_required_rows(required, chk)
-            .map_err(|error| ExecError::from(crate::cop_reader::select_response_error(error)))?
+            .map_err(|error| ExecError::from(tidb_distsql::select_response::select_response_error(error)))?
         {
             chk.reset();
         }
@@ -87,7 +87,7 @@ impl SelectResult for tidb_distsql::select_response::SelectResponseIter {
 
     fn close(&mut self) -> Result<(), ExecError> {
         tidb_distsql::select_response::SelectResponseIter::close(self)
-            .map_err(|error| ExecError::from(crate::cop_reader::select_response_error(error)))
+            .map_err(|error| ExecError::from(tidb_distsql::select_response::select_response_error(error)))
     }
 }
 

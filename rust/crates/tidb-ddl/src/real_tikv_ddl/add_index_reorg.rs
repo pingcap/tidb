@@ -44,7 +44,6 @@ pub(crate) mod dist;
 /// `runReorgJobAndHandleErr` turns into a rollback.
 pub(super) fn run_add_index_reorg<S>(
     opener: &Arc<TikvStorage<S>>,
-    timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     reorg: &AddIndexReorg,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
@@ -85,7 +84,6 @@ where
                 });
                 let result = run_reorg(
                     opener,
-                    timeout,
                     backfiller,
                     &sess_pool,
                     reorg,
@@ -935,7 +933,6 @@ pub(crate) fn latest_job(
 #[allow(clippy::too_many_arguments)]
 fn run_reorg<S>(
     opener: &Arc<TikvStorage<S>>,
-    timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     sess_pool_arc: &Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     reorg: &AddIndexReorg,
@@ -1009,7 +1006,6 @@ where
             }
             run_local_reorg(
                 &opener,
-                timeout,
                 backfiller.as_ref(),
                 &pool,
                 &reorg,
@@ -1081,7 +1077,6 @@ pub static TEST_REORG_GOROUTINE_RUNNING: std::sync::LazyLock<(
 #[allow(clippy::too_many_arguments)]
 fn run_local_reorg<S>(
     opener: &Arc<TikvStorage<S>>,
-    timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     sess_pool_arc: &Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     reorg: &AddIndexReorg,
@@ -1206,8 +1201,7 @@ where
             if let Some(job)=&ingest_job {
                 let pool=backfiller.session_pool().ok_or_else(||ClusterDdlError::backfill_message("ingest requires the DDL session pool"))?;
                 update_reorg_meta(sess_pool,reorg,&handle);
-                let result = ingest::add_index_with_local_ingest(opener,timeout,backfiller,pool,reorg,job,&handle,check_owner,step_cancelled,total,warnings);
-                flush_warnings(warnings);
+                let result = ingest::add_index_with_local_ingest(opener,backfiller,pool,reorg,job,&handle,check_owner,step_cancelled,total);
                 match result? {
                     ReorgResult::Done(_)=>continue,
                     other=>return Ok(other),
@@ -1216,6 +1210,7 @@ where
             let counters = crate::backfill_metrics::BackfillCounters::new(reorg, handle.physical_id);
             let backfill_data = |start: &[u8], end: &[u8], batch_size: usize| match index_id {
                 Some(index_id) => merge_temp_index_batch(
+                    "AddIndexMergeDataInTxn",
                     opener,
                     backfiller,
                     reorg,
@@ -1412,6 +1407,7 @@ where
         tidb_kv::set_lossy_ddl_reorg_source(&mut txn.txn_source, tidb_kv::LOSSY_DDL_COLUMN_REORG_SOURCE)
             .expect("the column reorg source is in range");
     }
+    let opr_start_time = std::time::Instant::now();
     let step = run_in_new_txn(opener, &txn, |_, snapshot, buffer, _| {
         if !reorg_runnable(step_cancelled, check_owner)? {
             return Ok((BatchStep::Interrupted, Vec::new()));
@@ -1482,14 +1478,21 @@ where
         ))
     });
     // Go's workers' `BackfillData`, after the batch's transaction.
-    if merge_index.is_none() && reorg.partition_phase.is_none() {
-        if reorg.clean_up_global_index {
+    let log_slow = |slow_msg| tidb_ddl_build::backfilling::log_slow_operations(opr_start_time.elapsed(), slow_msg, 3000);
+    if merge_index.is_none() {
+        if reorg.partition_phase == Some(crate::cluster_ddl::add_index::PartitionReorgPhase::CopyRows) {
+            // Go `reorgPartitionWorker.BackfillData`.
+            log_slow("BackfillData");
+        } else if reorg.clean_up_global_index {
             // Go `cleanUpIndexWorker.BackfillData`.
+            log_slow("cleanUpIndexBackfillDataInTxn");
             crate::index::inject_mock_dml_execution();
         } else if reorg.column.is_some() {
+            log_slow("BackfillData");
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/mockUpdateColumnWorkerStuck", &mut ());
         } else {
             // Go `addIndexTxnWorker.BackfillData`.
+            log_slow("AddIndexBackfillData");
             crate::index::inject_mock_dml_execution();
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/mockAddIndexTxnWorkerStuck", &mut ());
         }
@@ -1504,6 +1507,7 @@ where
 /// lasts for this batch only (Go restores `batchCnt` on return).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn merge_temp_index_batch<S>(
+    slow_msg: &str,
     opener: &Arc<TikvStorage<S>>,
     backfiller: &dyn IndexBackfiller,
     reorg: &AddIndexReorg,
@@ -1519,6 +1523,7 @@ pub(super) fn merge_temp_index_batch<S>(
 where
     S: StoreClient,
 {
+    let opr_start_time = std::time::Instant::now();
     let mut batch_cnt = batch_size;
     let mut attempts: u32 = 0;
     loop {
@@ -1541,6 +1546,7 @@ where
                 // Go `AddIndexMergeDataInTxn` /
                 // `mergeTempIndexExecutorHandleOneRange`, after the batch.
                 crate::index::inject_mock_dml_execution_merging();
+                tidb_ddl_build::backfilling::log_slow_operations(opr_start_time.elapsed(), slow_msg, 3000);
                 return Ok(step);
             }
             other => return other,

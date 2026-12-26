@@ -752,6 +752,10 @@ fn test_issue55808() {
     tk.must_exec("set global tidb_ddl_enable_fast_reorg=on;");
     tk.must_exec("set global tidb_enable_dist_task = off;");
     tk.must_exec("set global tidb_ddl_error_count_limit = 0");
+    // A new table's region is split in the background. A write to the region
+    // from before the split fails first, and its error can then be the job's
+    // (Go's `dispatcher` and worker race for it, too): wait for the split.
+    tk.must_exec("set @@session.tidb_scatter_region = 'table';");
 
     let retry = &tidb_ingestor_ingestctrl::local::MAX_WRITE_AND_INGEST_RETRY_TIMES;
     let backup = retry.swap(1, Ordering::SeqCst);
@@ -1635,7 +1639,7 @@ fn get_real_add_index_job(tk: &mut Tk) -> tidb_model::Job {
     job
 }
 
-type ScanContext = tidb_ddl::real_tikv_ddl::backfilling_operators::ScanContext<tikv_client::PdRpcClient>;
+use tidb_ddl::real_tikv_ddl::backfilling_operators::ScanContext;
 
 /// Go `prepare`: table `op.t` with one row in each of `region_cnt` regions,
 /// and the scan of its index `idx` (Go's `copCtx` and session pool).
@@ -1671,15 +1675,7 @@ fn prepare_operator_table(
     )));
     let backfiller = tidb_ddl::worker::new_index_backfiller(&row_ids, store.ddl_session_pool(), Some(store.region_store()), &schema_ver);
     let physical_id = table.id;
-    let scan = ScanContext::new(
-        store.transaction_opener(),
-        std::time::Duration::from_secs(60),
-        backfiller,
-        job,
-        table,
-        vec![index_id],
-        physical_id,
-    );
+    let scan = ScanContext::new(backfiller, job, table, vec![index_id], physical_id).unwrap();
     (scan, start, end)
 }
 
@@ -1840,7 +1836,7 @@ fn test_backfill_operator_pipeline() {
         0,
         2,
         Arc::new(tidb_dxf_execute::TestCollector::default()),
-    );
+    ).unwrap();
     pipeline.execute().unwrap();
     pipeline.close().unwrap();
     assert!(wctx.operator_err().is_none());
@@ -1897,7 +1893,7 @@ fn test_backfill_operator_pipeline_exception() {
             0,
             2,
             Arc::new(tidb_dxf_execute::TestCollector::default()),
-        );
+        ).unwrap();
         pipeline.execute().unwrap();
         let err = pipeline.close().expect_err(fail_point_path);
         assert!(err.to_string().contains(close_err_msg), "case: {fail_point_path}: {err}");

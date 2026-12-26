@@ -243,6 +243,7 @@ tidb-dxf-dxfutil = { path = "../tidb-dxf-dxfutil" }
 tidb-dxf-handle = { path = "../tidb-dxf-handle" }
 tidb-dxf-planner = { path = "../tidb-dxf-planner" }
 tidb-dxf-mock = { path = "../tidb-dxf-mock" }
+tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-dxf-scheduler = { path = "../tidb-dxf-scheduler", features = ["failpoints", "mock"] }
 tidb-dxf-storage = { path = "../tidb-dxf-storage", features = ["failpoints"] }
 tidb-dxf-taskexecutor = { path = "../tidb-dxf-taskexecutor", features = ["failpoints"] }

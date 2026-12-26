@@ -58,7 +58,7 @@ impl std::fmt::Display for QueryResponseError {
             Self::Pending => formatter.write_str("DistSQL query response is still pending"),
             Self::Source(message) => formatter.write_str(message),
             Self::Sql { message, .. } => formatter.write_str(message),
-            Self::Cancelled => formatter.write_str("query cancelled by caller"),
+            Self::Cancelled => formatter.write_str("context canceled"),
         }
     }
 }

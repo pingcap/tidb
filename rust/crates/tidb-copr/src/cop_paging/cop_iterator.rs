@@ -981,7 +981,7 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
         }
         drop(pending);
         if need_wait {
-            blocking(|| {
+            tidb_kv::rpc::blocking(|| {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 while state.live_workers != 0 {
                     state = self.joined.wait(state).unwrap_or_else(|p| p.into_inner());
@@ -1205,22 +1205,6 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
         }
     }
     Box::new(ConcurrentResponse { group })
-}
-
-/// A wait on other threads: a tokio worker is handed back meanwhile.
-pub(super) fn blocking<T>(work: impl FnOnce() -> T) -> T {
-    // A goroutine's worker is a current-thread runtime whatever runtime the
-    // goroutine has entered: no worker to hand back.
-    if tidb_goruntime::proc::is_goroutine() {
-        return work();
-    }
-    if tokio::runtime::Handle::try_current()
-        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-    {
-        tokio::task::block_in_place(work)
-    } else {
-        work()
-    }
 }
 
 pub(super) fn completion_error(

@@ -61,24 +61,9 @@ fn expr_to_pb(ctx: &BuildPbContext<'_>, expr: &Expression, _input: &Schema) -> O
     PbConverter::new(ctx.expr_ctx, true, &ctx.expr_ctx.time_zone()).expr_to_pb(expr)
 }
 
-/// Go `plannererrors.ErrInternal.GenWithStack("expression %v cannot be
-/// pushed down", expr.StringWithCtx(ctx, errors.RedactLogDisable))`.
-fn cannot_be_pushed_down(ctx: &BuildPbContext<'_>, expr: &Expression) -> PlanError {
-    PlanError::from(tidb_plannererrors::ERR_INTERNAL.gen_with_stack(format!(
-        "expression {} cannot be pushed down",
-        expression_string(ctx, expr)
-    )))
-}
-
 /// Go `expr.StringWithCtx(evalCtx, errors.RedactLogDisable)`.
 pub(crate) fn expression_string(ctx: &BuildPbContext<'_>, expr: &Expression) -> String {
-    tidb_expr::explain::physical_expression_text_with_columns(
-        ctx.expr_ctx,
-        expr,
-        &[],
-        tidb_expr::explain::ExpressionTextStyle::StringWithCtx(tidb_expr::explain::RedactionMode::Disabled),
-    )
-    .unwrap_or_default()
+    tidb_expr::scalar_function::string_with_ctx(expr, ctx.expr_ctx).unwrap_or_default()
 }
 
 /// Go `expression.ExpressionsToPBList`.
@@ -88,9 +73,10 @@ pub(crate) fn expression_string(ctx: &BuildPbContext<'_>, expr: &Expression) -> 
 pub fn expressions_to_pb_list(
     ctx: &BuildPbContext<'_>,
     exprs: &[Expression],
-    input: &Schema,
+    _input: &Schema,
 ) -> Result<Vec<tipb::Expr>, PlanError> {
-    exprs.iter().map(|expr| expr_to_pb(ctx, expr, input).ok_or_else(|| cannot_be_pushed_down(ctx, expr))).collect()
+    let zone = ctx.expr_ctx.time_zone();
+    expr_to_pb::expressions_to_pb_list(&PbConverter::new(ctx.expr_ctx, true, &zone), exprs).map_err(PlanError::from)
 }
 
 /// Go `expression.GroupingSets.ToPB` (`GroupingSet.ToPB` per set).
@@ -123,20 +109,11 @@ pub fn grouping_sets_to_pb(
 pub fn projection_expressions_to_pb_list(
     ctx: &BuildPbContext<'_>,
     exprs: &[Expression],
-    input: &Schema,
+    _input: &Schema,
 ) -> Result<Vec<tipb::Expr>, PlanError> {
-    exprs
-        .iter()
-        .map(|expr| {
-            let v = match expr {
-                Expression::Column(column) => {
-                    PbConverter::new(ctx.expr_ctx, true, &ctx.expr_ctx.time_zone()).column_to_pb_expr(column, false)
-                }
-                _ => expr_to_pb(ctx, expr, input),
-            };
-            v.ok_or_else(|| cannot_be_pushed_down(ctx, expr))
-        })
-        .collect()
+    let zone = ctx.expr_ctx.time_zone();
+    expr_to_pb::projection_expressions_to_pb_list(&PbConverter::new(ctx.expr_ctx, true, &zone), exprs)
+        .map_err(PlanError::from)
 }
 
 /// Go `expression.SortByItemToPB`.

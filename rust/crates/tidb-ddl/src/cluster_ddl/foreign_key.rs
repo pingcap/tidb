@@ -21,7 +21,7 @@
 //! `dropForeignKey`.
 
 use super::add_index::{
-    action_step, update_version_and_table_info, AddIndexReorg, AddIndexSubmission, ReorgOutcome, ReorgResult,
+    action_step, update_version_and_table_info, AddIndexReorg, AddIndexSubmission, ReorgOutcome,
     ReorgStageRequest,
 };
 use super::*;
@@ -183,21 +183,6 @@ fn check_add_foreign_key_valid_in_owner(
     Ok(())
 }
 
-/// The outcome of this job's existing-row check, if the owner ran one.
-fn checked_outcome(
-    active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    outcome: Option<&ReorgOutcome>,
-) -> Option<Option<tidb_store_driver_error::pessimistic_lock_error::LockSqlError>> {
-    match outcome {
-        Some(ReorgOutcome {
-            job_id,
-            result: ReorgResult::Checked(found),
-            ..
-        }) if *job_id == active.job.id => Some(found.clone()),
-        _ => None,
-    }
-}
-
 /// Go `onCreateForeignKey`.
 pub(super) fn on_create_foreign_key(
     txn: &mut JobTxn<'_>,
@@ -255,7 +240,7 @@ pub(super) fn on_create_foreign_key(
                 crate::delay_for_async_commit();
             }
             if fk_check {
-                match checked_outcome(active, outcome) {
+                match ReorgOutcome::checked(outcome, active.job.id) {
                     None => {
                         let check = foreign_key_check(&schema, &info, &fk);
                         return Ok(check_request(active, &info, check));

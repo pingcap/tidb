@@ -387,6 +387,14 @@ impl DdlSessionPool for NodeDdlSessionPool {
             .map(|domain| Arc::new(NodeStatsProvider { domain }) as _)
     }
 
+    fn expr_pushdown_blacklist(&self) -> Arc<std::collections::HashMap<String, u32>> {
+        self.domain
+            .get()
+            .and_then(Weak::upgrade)
+            .map(|domain| domain.pushdown_blacklists.snapshot().0)
+            .unwrap_or_default()
+    }
+
     /// Go `session.GetAdvisoryLock`: each lock is an internal session of
     /// the node's domain, as a user session's are.
     fn advisory_lock_service(

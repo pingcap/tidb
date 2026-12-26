@@ -204,7 +204,7 @@ pub fn broadcast(
     builder
         .set_from_session_vars(&crate::remote_scan::dist_sql_context(ctx), Some(ctx.keys_read().counter()))
         .set_dag_request(
-            crate::cop_reader::dag_envelope(&dag_req),
+            tidb_distsql::RequestEnvelope::from(&dag_req),
             prost::Message::encode_to_vec(&dag_req),
         )
         .set_store_type(tidb_kv::StoreType::TiDb)

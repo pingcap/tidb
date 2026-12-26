@@ -36,6 +36,7 @@ use tidb_kv::LimiterWaitStats;
 use crate::query_runtime::QueryResponse;
 use tidb_kv::QueryResponseError;
 use tidb_kv::ResponseRuntimeStats;
+use tidb_kv::storage::StorageError;
 use crate::select_iter::SelectResultRow;
 use crate::Warning;
 use crate::WarningCollector;
@@ -434,6 +435,31 @@ impl DecodedChannel {
                 Ok(output.num_rows() >= required_rows)
             }
         }
+    }
+}
+
+/// Go `selectRespError`, and the response iterator's own errors: what reading
+/// a select result fails with.
+#[must_use]
+pub fn select_response_error(error: ResponseChannelError) -> StorageError {
+    match error {
+        // Go `selectRespError`: a `tidb_max_keys_read` stop is the error TiDB
+        // raises itself; any other `SelectResponse` error is
+        // `ClassTiKV.Synthesize`d. The iterator's own error is returned as is.
+        ResponseChannelError::SelectResponse { code, .. }
+            if code == i32::from(tidb_errno::errcode::ErrMaxKeysReadExceeded) =>
+        {
+            StorageError::Sql(tidb_terror::MysqlError::from_terror(
+                &tidb_exeerrors::ERR_MAX_KEYS_READ_EXCEEDED.gen_with_stack_by_args(&[]),
+            ))
+        }
+        ResponseChannelError::SelectResponse { code, message } => {
+            StorageError::Sql(tidb_dbterror::ErrClass::synthesize_tikv(code as u16, message))
+        }
+        ResponseChannelError::Sql { code, message } => {
+            StorageError::Sql(tidb_dbterror::ErrClass::response_iterator_error(code, message))
+        }
+        other => StorageError::Backend(other.to_string()),
     }
 }
 
@@ -1257,5 +1283,20 @@ mod tests {
             .expect("fill chunk"));
         assert_eq!(output.num_rows(), 4);
         assert_eq!(output.memory_usage(), 336);
+    }
+
+    /// Go `selectRespError`: TiKV stopping at `tidb_max_keys_read` is TiDB's
+    /// own error, whatever TiKV calls it; another code keeps TiKV's text.
+    #[test]
+    fn a_stores_key_limit_stop_is_tidbs_own_error() {
+        let answer = |code| {
+            let message = "keys read limit".to_owned();
+            match select_response_error(ResponseChannelError::SelectResponse { code, message }) {
+                StorageError::Sql(error) => (error.code, error.message.to_string()),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(answer(8274), (8274, "tidb_max_keys_read limit exceeded".to_owned()));
+        assert_eq!(answer(1690), (1690, "keys read limit".to_owned()));
     }
 }

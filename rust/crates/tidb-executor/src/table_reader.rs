@@ -1162,14 +1162,15 @@ impl Executor for TableReaderExecutor {
             }
             let rows = req.num_rows() as u64;
             tidb_kv::storage::note_storage_op(|ops| ops.cop_rows += rows);
-            return crate::mpp_gather::fill_virtual_column_value(
-                &self.ctx,
-                self.meta.schema(),
-                &self.columns,
-                &self.virtual_column_index,
+            tidb_table::generated_column::fill_virtual_column_value(
                 &self.virtual_column_ret_field_types,
+                &self.virtual_column_index,
+                &self.meta.schema().columns,
+                |offset| &self.columns[offset],
+                &self.ctx,
                 req,
-            );
+            )?;
+            return Ok(());
         }
         Ok(())
     }

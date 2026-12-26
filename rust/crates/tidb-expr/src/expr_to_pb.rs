@@ -51,6 +51,16 @@ pub(crate) fn datum_has_pb_expr(value: &Datum) -> bool {
 }
 
 impl<'a> PbConverter<'a> {
+    /// Go `plannererrors.ErrInternal.GenWithStack("expression %v cannot be
+    /// pushed down", expr.StringWithCtx(ctx, errors.RedactLogDisable))`.
+    #[cold]
+    fn cannot_be_pushed_down(&self, expr: &Expression) -> tidb_terror::TerrorError {
+        tidb_plannererrors::ERR_INTERNAL.gen_with_stack(format!(
+            "expression {} cannot be pushed down",
+            crate::scalar_function::string_with_ctx(expr, self.ctx).unwrap_or_default()
+        ))
+    }
+
     /// Go `NewPBConverter`.
     pub fn new(
         ctx: &'a dyn crate::Columns,
@@ -259,30 +269,30 @@ impl<'a> PbConverter<'a> {
     }
 }
 
-/// Go `ExpressionsToPBList`: every expression, or the first one with no PB
-/// form.
+/// Go `ExpressionsToPBList`.
 ///
 /// # Errors
-/// The expression that cannot be pushed down.
+/// An expression has no PB form.
 pub fn expressions_to_pb_list<'e>(
     pc: &PbConverter<'_>,
     exprs: impl IntoIterator<Item = &'e Expression>,
-) -> Result<Vec<Expr>, &'e Expression> {
+) -> Result<Vec<Expr>, tidb_terror::TerrorError> {
     exprs
         .into_iter()
-        .map(|expr| pc.expr_to_pb(expr).ok_or(expr))
+        .map(|expr| pc.expr_to_pb(expr).ok_or_else(|| pc.cannot_be_pushed_down(expr)))
         .collect()
 }
 
-/// Go `ProjectionExpressionsToPBList`: a bare column is sent whatever its
-/// type is.
+/// Go `ProjectionExpressionsToPBList`: a bare column is converted without the
+/// type check (`columnToPBExpr(column, false)`), since it implies no
+/// calculation.
 ///
 /// # Errors
-/// The expression that cannot be pushed down.
+/// An expression has no PB form.
 pub fn projection_expressions_to_pb_list<'e>(
     pc: &PbConverter<'_>,
     exprs: impl IntoIterator<Item = &'e Expression>,
-) -> Result<Vec<Expr>, &'e Expression> {
+) -> Result<Vec<Expr>, tidb_terror::TerrorError> {
     exprs
         .into_iter()
         .map(|expr| {
@@ -290,7 +300,7 @@ pub fn projection_expressions_to_pb_list<'e>(
                 Expression::Column(column) => pc.column_to_pb_expr(column, false),
                 expr => pc.expr_to_pb(expr),
             }
-            .ok_or(expr)
+            .ok_or_else(|| pc.cannot_be_pushed_down(expr))
         })
         .collect()
 }

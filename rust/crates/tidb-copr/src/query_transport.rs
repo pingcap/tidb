@@ -107,7 +107,7 @@ impl std::fmt::Display for QueryRuntimeError {
             Self::Request(error) => write!(formatter, "DistSQL request is not sendable: {error:?}"),
             Self::NilResponse => formatter.write_str("client returns nil response"),
             Self::Transport(message) => formatter.write_str(message),
-            Self::Cancelled => formatter.write_str("query cancelled by caller"),
+            Self::Cancelled => formatter.write_str("context canceled"),
         }
     }
 }

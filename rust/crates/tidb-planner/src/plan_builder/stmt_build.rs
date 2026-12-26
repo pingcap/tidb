@@ -116,7 +116,7 @@ pub trait SessionPlanContext {
 }
 
 /// Go `appendVisitInfo(vi, priv, db, tbl, "", err)`.
-fn visit(privilege: PrivilegeType, database: &str, table: &str, error: VisitAuthError) -> VisitInfo {
+pub(super) fn visit(privilege: PrivilegeType, database: &str, table: &str, error: VisitAuthError) -> VisitInfo {
     VisitInfo {
         privilege,
         database: database.into(),
@@ -130,7 +130,7 @@ fn visit(privilege: PrivilegeType, database: &str, table: &str, error: VisitAuth
 }
 
 /// Go `appendDynamicVisitInfo(vi, privs, withGrant, err)`.
-fn dynamic_visit(privs: &[&str], with_grant: bool, error: VisitAuthError) -> VisitInfo {
+pub(super) fn dynamic_visit(privs: &[&str], with_grant: bool, error: VisitAuthError) -> VisitInfo {
     VisitInfo {
         privilege: tidb_mysql::ExtendedPriv,
         database: tidb_ast::Name::default(),

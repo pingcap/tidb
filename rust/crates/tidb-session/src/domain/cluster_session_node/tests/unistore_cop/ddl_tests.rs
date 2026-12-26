@@ -7546,40 +7546,19 @@ fn an_ingest_index_scan_does_not_fill_the_block_cache() {
     ))[0][0]
         .parse()
         .unwrap();
-    let _backend = tidb_failpoint::enable_call_for_test(
-        "github.com/pingcap/tidb/pkg/ddl/ingest/mockNewBackendContext",
-        |arg| {
-            let arg = arg.downcast_mut::<tidb_ddl_ingest::backend_mgr::MockNewBackendContext>().unwrap();
-            let store = arg
-                .store
-                .downcast_ref::<tidb_kv::driver::tikv_store::TikvStore<tidb_unistore::mock::StorePdClient>>()
-                .unwrap()
-                .clone();
-            let opener = tidb_store_driver_txn::transaction::TikvStorage::from_capabilities(
-                store,
-                std::time::Duration::from_secs(30),
-            )
-            .unwrap();
-            arg.backend = Some(Arc::new(tidb_ddl_ingest::mock::MockBackendCtx::new(
-                Arc::new(opener),
-                arg.checkpoint.clone(),
-            )));
-        },
-    );
-    let previous = tidb_ddl_ingest::env::LIT_INITIALIZED.swap(true, std::sync::atomic::Ordering::SeqCst);
+    let _backend = index_cop::mock_ingest_backend();
     let records = tidb_tablecodec::table_key::gen_table_record_prefix(table_id);
     let scans: Arc<tidb_goruntime::sync::Mutex<Vec<bool>>> = Arc::default();
     let recorded = Arc::clone(&scans);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
-        if let Some(scan) = request.as_any().downcast_ref::<tikv_client::proto::kvrpcpb::ScanRequest>() {
-            if scan.start_key.starts_with(records.as_ref()) {
+        if let Some(scan) = request.as_any().downcast_ref::<tikv_client::proto::coprocessor::Request>() {
+            if scan.ranges.iter().any(|range| range.start.starts_with(records.as_ref())) {
                 recorded.lock().unwrap().push(scan.context.as_ref().is_some_and(|context| context.not_fill_cache));
             }
         }
     })));
     rows(&mut session, "alter table nfc add index idx(b)");
     stack.rpc.set_send_hook(None);
-    tidb_ddl_ingest::env::LIT_INITIALIZED.store(previous, std::sync::atomic::Ordering::SeqCst);
     let scans = scans.lock().unwrap().clone();
     assert!(scans.contains(&true), "{scans:?}");
     rows(&mut session, "admin check table nfc");

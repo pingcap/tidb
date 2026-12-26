@@ -57,7 +57,8 @@ use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_infoschema_isvalidator::SchemaValidator;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer};
-use tidb_table::tables::RowDecodeContext;
+use tidb_datatype::Datum;
+use tidb_table::tables::{RowDecodeContext, TableHandle};
 use tidb_pd_client::EtcdClient;
 
 use crate::real_tikv_ddl::cluster_ddl_error;
@@ -1152,7 +1153,6 @@ where
     S: StoreClient,
 {
     opener: Arc<TikvStorage<S>>,
-    timeout: Duration,
     notifier: Option<Arc<EtcdClient>>,
     schema_sync: Arc<ClusterSchemaSync<S>>,
     wake: Arc<(Mutex<u64>, Condvar)>,
@@ -1216,7 +1216,6 @@ where
 
     fn run_loop(
         opener: Arc<TikvStorage<S>>,
-        timeout: Duration,
         notifier: Option<Arc<EtcdClient>>,
         schema_sync: Arc<ClusterSchemaSync<S>>,
         wake: Arc<(Mutex<u64>, Condvar)>,
@@ -1440,7 +1439,6 @@ where
                                 let finished = match run_persisted_ddl_job(
                                     Arc::clone(&opener),
                                     job_w,
-                                    timeout,
                                     job_done.as_deref(),
                                     notifier_ref,
                                     &backfiller,
@@ -1609,7 +1607,6 @@ where
                 let schema_sync = Arc::clone(&self.schema_sync);
                 let wake = Arc::clone(&self.wake);
                 let stop = Arc::clone(&stop);
-                let timeout = self.timeout;
                 let server_state = Arc::clone(&self.server_state);
                 let server_state_context = self.server_state_context.clone();
                 let min_job_id_refresher = Arc::clone(&self.min_job_id_refresher);
@@ -1632,7 +1629,6 @@ where
                 move || {
                     Self::run_loop(
                         opener,
-                        timeout,
                         notifier,
                         schema_sync,
                         wake,
@@ -1925,7 +1921,6 @@ where
         });
         let scheduler = Arc::new(PersistedDdlScheduler {
             opener: Arc::clone(&opener),
-            timeout,
             notifier: notifier.clone(),
             schema_sync: Arc::clone(&schema_sync),
             wake: Arc::new((Mutex::new(0), Condvar::new())),
@@ -1949,7 +1944,7 @@ where
         let submitter = crate::job_submitter::JobSubmitter::start(
             Arc::clone(&scheduler.opener),
             Arc::clone(&scheduler.session_pool),
-            scheduler.timeout,
+            timeout,
             Arc::clone(&scheduler.ddl_job_done_ch_map),
             Arc::clone(&scheduler.server_state),
         );
@@ -2461,7 +2456,6 @@ mod schema_sync_tests {
     fn run_persisted_ddl_job<S: StoreClient>(
         opener: Arc<TikvStorage<S>>,
         job_id: i64,
-        timeout: Duration,
         job_done: Option<&crate::real_tikv_ddl::JobDoneCh>,
         notifier: Option<&dyn SchemaVersionNotifier>,
         backfiller: &dyn IndexBackfiller,
@@ -2505,7 +2499,7 @@ mod schema_sync_tests {
             result
         };
         let result = crate::real_tikv_ddl::run_persisted_ddl_job(
-            Arc::clone(&opener), job_w, timeout, job_done, notifier, backfiller,
+            Arc::clone(&opener), job_w, job_done, notifier, backfiller,
             &sync, &check, &wait,
         );
         if result.is_err() && paused() {
@@ -2755,7 +2749,6 @@ mod schema_sync_tests {
             run_persisted_ddl_job(
                 opener.clone(),
                 job_id,
-                timeout,
                 None,
                 Some(&notifier),
                 &test_backfiller(&opener),
@@ -2949,7 +2942,6 @@ mod schema_sync_tests {
             run_persisted_ddl_job(
                 opener.clone(),
                 id,
-                timeout,
                 None,
                 notifier,
                 &test_backfiller(&opener),
@@ -3369,7 +3361,6 @@ mod schema_sync_tests {
             let result = run_persisted_ddl_job(
                 opener.clone(),
                 id,
-                timeout,
                 None,
                 None,
                 &test_backfiller(&opener),
@@ -3504,7 +3495,6 @@ mod schema_sync_tests {
         let result = run_persisted_ddl_job(
             opener.clone(),
             700,
-            timeout,
             None,
             None,
             &test_backfiller(&opener),
@@ -3534,7 +3524,6 @@ mod schema_sync_tests {
         let result = run_persisted_ddl_job(
             opener.clone(),
             700,
-            timeout,
             None,
             None,
             &test_backfiller(&opener),
@@ -3583,7 +3572,6 @@ mod schema_sync_tests {
         let result = run_persisted_ddl_job(
             opener.clone(),
             704,
-            timeout,
             None,
             None,
             &test_backfiller(&opener),
@@ -3656,7 +3644,6 @@ mod schema_sync_tests {
         assert!(run_persisted_ddl_job(
             opener.clone(),
             702,
-            timeout,
             None,
             None,
             &test_backfiller(&opener),
@@ -3671,7 +3658,6 @@ mod schema_sync_tests {
         let result = run_persisted_ddl_job(
             opener.clone(),
             702,
-            timeout,
             None,
             None,
             &test_backfiller(&opener),
@@ -3744,7 +3730,6 @@ mod schema_sync_tests {
             run_persisted_ddl_job(
                 opener.clone(),
                 703,
-                timeout,
                 None,
                 None,
                 &test_backfiller(&opener),
@@ -3778,7 +3763,6 @@ mod schema_sync_tests {
             run_persisted_ddl_job(
                 opener.clone(),
                 703,
-                timeout,
                 None,
                 None,
                 &test_backfiller(&opener),
@@ -3915,7 +3899,6 @@ mod schema_sync_tests {
         let outcome = run_persisted_ddl_job(
             opener.clone(),
             700,
-            timeout,
             Some(&done),
             None,
             &test_backfiller(&opener),
@@ -5066,14 +5049,28 @@ impl IndexBackfiller for KvTableIndexBackfiller {
     fn ingest_chunk_encoder(
         &self,
         reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
+        cop_ctx: Arc<tidb_ddl_copr::CopContext>,
     ) -> Result<Box<dyn crate::real_tikv_ddl::IngestChunkEncoder>, LockSqlError> {
         let context = reorg_table_mutate_context(&reorg.session_vars);
         let mut table = reorg_table(reorg)?;
         add_partial_index_conditions(&mut table, reorg, &context)?;
+        let scanned = cop_ctx
+            .base()
+            .column_infos
+            .iter()
+            .enumerate()
+            .filter_map(|(output, column)| {
+                let column = column.as_ref()?.read();
+                (column.id != tidb_model::column::EXTRA_HANDLE_ID).then_some((output, column.offset as usize))
+            })
+            .collect();
         Ok(Box::new(KvTableIngestChunkEncoder {
+            row: vec![Datum::Null; reorg.table.columns.len()],
             table,
             index_ids: reorg.index_ids.clone(),
             context,
+            cop_ctx,
+            scanned,
         }))
     }
 
@@ -5146,7 +5143,6 @@ impl IndexBackfiller for KvTableIndexBackfiller {
             };
         }
         let mut table = reorg_table(reorg)?;
-        let ingest=matches!(&work,AddIndexReorgWork::Ingest{..});
         match work {
             AddIndexReorgWork::CheckColumn(_) | AddIndexReorgWork::PartitionCopy { .. } => {
                 unreachable!("answered above")
@@ -5201,14 +5197,8 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                 start,
                 end,
                 batch_size,
-            } | AddIndexReorgWork::Ingest { physical_id,start,end,batch_size } => {
+            } => {
                 let decode = RowDecodeContext::for_write(context).with_qualifier(&reorg.schema_name.to_string(), reorg.table.name.original());
-                // Go `tableScanWorker.scanRecords`: the ingest scan reads the
-                // rows; the ingest workers encode them (`writeChunk`).
-                if ingest {
-                    return tidb_ddl_build::table_backfill::fetch_ingest_rows(&mut table,&mut storage.clone(),start,end,batch_size,&decode)
-                        .map(AddIndexReorgAnswer::Ingest).map_err(backfill_failure);
-                }
                 add_partial_index_conditions(&mut table, reorg, context)?;
                 let mut combined: Option<tidb_ddl_build::backfilling::ReorgBatch> = None;
                 for index_id in &reorg.index_ids {
@@ -5422,23 +5412,62 @@ struct KvTableIngestChunkEncoder {
     table: tidb_table::tables::TableCommon,
     index_ids: Vec<i64>,
     context: tidb_tblctx::StaticMutateContext,
+    cop_ctx: Arc<tidb_ddl_copr::CopContext>,
+    /// The scan's output offset of each table column it reads, with the
+    /// column's offset in the table.
+    scanned: Vec<(usize, usize)>,
+    /// One row in table order, reused; a column the scan does not read stays
+    /// NULL.
+    row: Vec<Datum>,
+}
+
+impl KvTableIngestChunkEncoder {
+    /// Go `BuildHandle` over the handle columns of `chunk_row`, which
+    /// `self.row` already holds.
+    fn build_handle(&self, chunk_row: &tidb_chunk::row::Row<'_>) -> Result<TableHandle, tidb_table::tables::KvTableError> {
+        let base = self.cop_ctx.base();
+        if base.primary_key_info.is_some() {
+            let zone = tidb_tblctx::MutateContext::session_zone(&self.context);
+            return self.table.handle_of_row(&self.row, &zone, 0, None);
+        }
+        let offset = base.handle_output_offsets[0];
+        // Go `pkDts[0].GetInt64()`, which reads an unsigned handle's bits.
+        match chunk_row.get_datum(offset, &base.field_types[offset]) {
+            Datum::Int(value) => Ok(TableHandle::Int(value)),
+            Datum::UInt(value) => Ok(TableHandle::Int(value as i64)),
+            other => Err(tidb_table::tables::KvTableError::Decode(format!("a row handle is {other:?}"))),
+        }
+    }
 }
 
 impl crate::real_tikv_ddl::IngestChunkEncoder for KvTableIngestChunkEncoder {
     fn encode(
         &mut self,
         physical_id: i64,
-        rows: &tidb_ddl_build::table_backfill::IngestRows,
+        chunk: &tidb_chunk::chunk::Chunk,
+        skip_conditions: bool,
     ) -> Result<Vec<tidb_ddl_build::table_backfill::IndexKV>, LockSqlError> {
-        let decode = RowDecodeContext::for_write(&self.context);
-        tidb_ddl_build::table_backfill::encode_index_kvs(
-            &self.table,
-            &self.index_ids,
-            physical_id,
-            &rows.rows,
-            decode.zone(),
-        )
-        .map_err(backfill_failure)
+        let cop_ctx = Arc::clone(&self.cop_ctx);
+        let field_types = &cop_ctx.base().field_types;
+        let mut entries = Vec::new();
+        for row in 0..chunk.num_rows() {
+            let chunk_row = chunk.get_row(row);
+            for (output, column) in &self.scanned {
+                chunk_row.datum_with_buffer(*output, &field_types[*output], &mut self.row[*column]);
+            }
+            let handle = self.build_handle(&chunk_row).map_err(backfill_failure)?;
+            tidb_ddl_build::table_backfill::encode_index_kvs(
+                &self.table,
+                &self.index_ids,
+                physical_id,
+                (&handle, &self.row),
+                skip_conditions,
+                &tidb_tblctx::MutateContext::session_zone(&self.context),
+                &mut entries,
+            )
+            .map_err(backfill_failure)?;
+        }
+        Ok(entries)
     }
 }
 

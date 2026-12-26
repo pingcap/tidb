@@ -30,7 +30,7 @@ use tidb_exprctx::Columns;
 use tidb_model::TempTableType;
 
 use tidb_infoschema::table_source::TableSource;
-use super::visit_info::{VisitAuthError, VisitInfo};
+use super::visit_info::VisitAuthError;
 use super::PlanBuilder;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_rule::flags;
@@ -85,16 +85,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         table: &str,
         error: VisitAuthError,
     ) {
-        self.visit_info.push(VisitInfo {
-            privilege,
-            database: database.into(),
-            table: table.into(),
-            column: tidb_ast::Name::default(),
-            error,
-            dynamic_privs: Vec::new(),
-            dynamic_with_grant: false,
-            alter_writable: false,
-        });
+        self.visit_info.push(super::stmt_build::visit(privilege, database, table, error));
     }
 
     /// Go `appendDynamicVisitInfo(b.visitInfo, privs, withGrant, err)`.
@@ -104,16 +95,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         with_grant: bool,
         error: VisitAuthError,
     ) {
-        self.visit_info.push(VisitInfo {
-            privilege: tidb_mysql::ExtendedPriv,
-            database: tidb_ast::Name::default(),
-            table: tidb_ast::Name::default(),
-            column: tidb_ast::Name::default(),
-            error,
-            dynamic_privs: privs.iter().map(|privilege| (*privilege).to_owned()).collect(),
-            dynamic_with_grant: with_grant,
-            alter_writable: false,
-        });
+        self.visit_info.push(super::stmt_build::dynamic_visit(privs, with_grant, error));
     }
 
     /// Go master `materializedViewLogNameForBaseTable`, lowercased: the log

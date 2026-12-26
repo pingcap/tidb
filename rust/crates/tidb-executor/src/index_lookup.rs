@@ -1572,7 +1572,7 @@ impl IndexWorker {
         while handles.len() + rows.len() < self.batch_size {
             let Some(row) = iter
                 .next_row()
-                .map_err(|error| ExecError::from(crate::cop_reader::select_response_error(error)))?
+                .map_err(|error| ExecError::from(tidb_distsql::select_response::select_response_error(error)))?
             else {
                 exhausted = true;
                 break;
@@ -2177,7 +2177,7 @@ impl Executor for SelectResultExec {
         if !self
             .result
             .fill_chunk_with_required_rows(required, req)
-            .map_err(|error| ExecError::from(crate::cop_reader::select_response_error(error)))?
+            .map_err(|error| ExecError::from(tidb_distsql::select_response::select_response_error(error)))?
         {
             req.reset();
         }
@@ -2187,7 +2187,7 @@ impl Executor for SelectResultExec {
     fn close(&mut self) -> Result<(), ExecError> {
         self.result
             .close()
-            .map_err(|error| ExecError::from(crate::cop_reader::select_response_error(error)))
+            .map_err(|error| ExecError::from(tidb_distsql::select_response::select_response_error(error)))
     }
 
     fn schema(&self) -> &Schema {

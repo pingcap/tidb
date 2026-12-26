@@ -127,6 +127,11 @@ pub trait SessionContext: Send + Sync + 'static {
     fn rollback_txn(&self, context: &dyn ExecutionContext);
     /// Request source carried by the caller's context, if present.
     fn request_source(&self, context: &dyn ExecutionContext) -> Option<String>;
+    /// Go `GetClient()`: the coprocessor client of the session's store (a test
+    /// double has none).
+    fn get_client(&self) -> Option<Arc<dyn tidb_kv::Client>> {
+        None
+    }
     /// Go `GetSQLExecutor()`.
     fn get_sql_executor(&self) -> &dyn tidb_sqlexec::SqlExecutor;
     /// Go `GetSQLExecutor().ExecuteInternal`, with the resolved request source.

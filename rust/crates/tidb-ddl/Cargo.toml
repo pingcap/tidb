@@ -23,6 +23,12 @@ foldhash.workspace = true
 tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-ddl-ingest = { path = "../tidb-ddl-ingest" }
+tidb-ddl-copr = { path = "../tidb-ddl-copr" }
+tidb-distsql = { path = "../tidb-distsql" }
+tidb-errctx = { path = "../tidb-errctx" }
+tidb-execdetails = { path = "../tidb-execdetails" }
+tidb-memory = { path = "../tidb-memory" }
+prost.workspace = true
 tidb-ingestor-ingestctrl = { path = "../tidb-ingestor-ingestctrl" }
 tidb-ingestor-globalsort = { path = "../tidb-ingestor-globalsort" }
 tidb-ingestor-simplesst = { path = "../tidb-ingestor-simplesst" }

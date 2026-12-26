@@ -1411,21 +1411,6 @@ fn check_request(
     )
 }
 
-/// The outcome of this job's column check, if the owner ran one.
-fn checked_outcome(
-    active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    outcome: Option<&ReorgOutcome>,
-) -> Option<Option<tidb_store_driver_error::pessimistic_lock_error::LockSqlError>> {
-    match outcome {
-        Some(ReorgOutcome {
-            job_id,
-            result: ReorgResult::Checked(found),
-            ..
-        }) if *job_id == active.job.id => Some(found.clone()),
-        _ => None,
-    }
-}
-
 /// Go `onModifyColumn`.
 pub(super) fn on_modify_column(
     txn: &mut JobTxn<'_>,
@@ -2330,7 +2315,7 @@ fn do_modify_column_with_check(
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeDoModifyColumnSkipReorgCheck", &mut ());
         return mark_modifying(txn, active, target, args, new, start_ts);
     }
-    match checked_outcome(active, outcome) {
+    match ReorgOutcome::checked(outcome, active.job.id) {
         None => {
             let check_value_range =
                 !tidb_ddl_build::modify_column_change::is_meta_only_change(&target.info, &old, new);
@@ -2373,7 +2358,7 @@ fn precheck_for_varchar_to_char(
     if !has_modify_flag(&old) {
         return mark_modifying(txn, active, target, args, new, start_ts);
     }
-    match checked_outcome(active, outcome) {
+    match ReorgOutcome::checked(outcome, active.job.id) {
         None => {
             let step = check_request(active, target, new, true);
             Ok(with_args(active, args, step))
@@ -2953,7 +2938,7 @@ fn do_modify_column_index_reorg(
             );
             Ok(with_args(active, args, action_step(write)))
         }
-        SchemaState::DELETE_ONLY => match checked_outcome(active, outcome) {
+        SchemaState::DELETE_ONLY => match ReorgOutcome::checked(outcome, active.job.id) {
             None => {
                 let step = check_request(active, target, &new, true);
                 Ok(with_args(active, args, step))
@@ -3241,7 +3226,7 @@ fn do_modify_column_type_with_data(
             // Go: NULL -> NOT NULL checks the rows first.
             let old = target.old.read().clone_like_go();
             if is_null_to_not_null_change(&old, &changing.read()) {
-                match checked_outcome(active, outcome) {
+                match ReorgOutcome::checked(outcome, active.job.id) {
                     None => {
                         let step = check_request(active, target, &new, false);
                         return Ok(with_args(active, args, step));

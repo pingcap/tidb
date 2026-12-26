@@ -92,7 +92,7 @@ fn ddl_backfiller(job_type: ActionType) -> Option<&'static str> {
 }
 
 /// Go `getDDLRequestSource`.
-fn get_ddl_request_source(job_type: ActionType) -> String {
+pub(crate) fn get_ddl_request_source(job_type: ActionType) -> String {
     match ddl_backfiller(job_type) {
         Some(tp) => format!("{}{tp}", tidb_kv::INTERNAL_TXN_BACKFILL_DDL_PREFIX),
         None => tidb_kv::INTERNAL_TXN_DDL.to_owned(),

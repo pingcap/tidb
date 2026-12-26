@@ -1132,8 +1132,9 @@ fn a_running_table_scan_takes_a_new_batch_size() {
         })
     };
     tk.must_exec("alter table t add index idx(b);");
-    // 32 rows, then the other 68; it was 32, 32, 32 and 4.
-    assert_eq!(chunks.load(Ordering::SeqCst), 2);
+    // 32 rows, the other 68, and the empty chunk that ends the scan; a fixed
+    // batch size reads 32, 32, 32, 4 and the empty one.
+    assert_eq!(chunks.load(Ordering::SeqCst), 3);
     tk.must_exec("admin check table t;");
 }
 

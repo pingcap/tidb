@@ -99,7 +99,6 @@ pub(super) fn expected_ingest_worker_cnt(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn add_index_with_local_ingest<S: StoreClient>(
     opener: &Arc<TikvStorage<S>>,
-    timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     reorg: &AddIndexReorg,
@@ -108,7 +107,6 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
     step_cancelled: &AtomicBool,
     row_count: &Arc<AtomicI64>,
-    warnings: &mut Vec<(u16, String, i64)>,
 ) -> Result<ReorgResult, ClusterDdlError> {
     if !reorg_runnable(step_cancelled, check_owner)? {
         return Ok(ReorgResult::Interrupted);
@@ -193,19 +191,12 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
     });
     // Go `NewLocalWorkerCtx`.
     let wctx = Arc::new(Context::new());
-    let scan = Arc::new(ScanContext {
-        opener: Arc::clone(opener),
-        timeout,
-        backfiller: backfiller.shared(),
-        reorg: Arc::new(reorg.clone()),
-        physical_id: handle.physical_id,
-        warnings: Arc::default(),
-    });
     let result = (|| {
         let engines = bc.register(&reorg.index_ids, &uniques, &reorg.table)?;
+        let scan = ScanContext::of_reorg(backfiller.shared(), Arc::new(reorg.clone()), handle.physical_id)?;
         let pipe = new_add_index_ingest_pipeline(
             &wctx,
-            Arc::clone(&scan),
+            scan,
             Arc::clone(&bc),
             engines,
             job.id,
@@ -215,7 +206,7 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
             avg_row_size,
             reorg.concurrency,
             Arc::clone(&collector) as Arc<dyn tidb_dxf_execute::Collector>,
-        );
+        )?;
         let result = execute_and_close_pipeline(
             &wctx,
             &pipe,
@@ -239,7 +230,6 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
         }
     })();
     wctx.cancel();
-    super::super::backfilling::merge_warnings(warnings, std::mem::take(&mut scan.warnings.lock().unwrap()));
     // Go `indexWriteResultSink.collectResult`: once every result was written,
     // the checkpoint's count is the partition's.
     let total = bc.total_key_count();

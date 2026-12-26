@@ -384,9 +384,7 @@ pub fn exhaust_physical_plans_4_logical_selection_with_mpp(
         .base
         .stats_shared()
         .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
-    let contains_virtual_column = p.conditions.iter().any(|expr| {
-        tidb_expr::simple_expr::any_column(expr, &|column| column.virtual_expr.is_some())
-    });
+    let contains_virtual_column = tidb_expr::expr_util::contain_virtual_column(&p.conditions);
     let mut child_props = vec![child_prop];
     // we lift the p.CanPushDown(kv.TiFlash) check here, which may depend on the children.
     // Guard with TiFlash availability to avoid emitting TiFlash pushdown warnings when no TiFlash path exists.
@@ -573,9 +571,7 @@ pub fn exhaust_physical_plans_4_logical_projection_with_mpp(
         .first()
         .and_then(tidb_planner_core_operator_logicalop::LogicalPlan::schema)
         .map_or(0, Schema::len);
-    let contains_virtual_column = p.exprs.iter().any(|expr| {
-        tidb_expr::simple_expr::any_column(expr, &|column| column.virtual_expr.is_some())
-    });
+    let contains_virtual_column = tidb_expr::expr_util::contain_virtual_column(&p.exprs);
     // lift the recursive check of canPushToCop(tikv)
     if child_prop.task_tp != TaskType::CopSingleRead
         && allow_projection_push_down
@@ -5257,16 +5253,9 @@ fn try_to_get_mpp_windows(
         let zone = expr_ctx.time_zone();
         let pc = tidb_expr::expr_to_pb::PbConverter::new(expr_ctx, false, &zone);
         for bound in bounds.into_iter().flatten() {
-            if let Err(expr) = tidb_expr::expr_to_pb::expressions_to_pb_list(&pc, &bound.calc_funcs) {
-                let text = tidb_expr::explain::physical_expression_text_with_columns(
-                    expr_ctx,
-                    expr,
-                    &[],
-                    tidb_expr::explain::ExpressionTextStyle::StringWithCtx(tidb_expr::explain::RedactionMode::Disabled),
-                )
-                .unwrap_or_default();
+            if let Err(error) = tidb_expr::expr_to_pb::expressions_to_pb_list(&pc, &bound.calc_funcs) {
                 raise(&format!(
-                    "MPP mode may be blocked because window function frame can't be pushed down, because [planner:1815]expression {text} cannot be pushed down"
+                    "MPP mode may be blocked because window function frame can't be pushed down, because {error}"
                 ));
                 return Vec::new();
             }

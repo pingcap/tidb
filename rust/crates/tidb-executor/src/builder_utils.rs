@@ -47,24 +47,6 @@ pub(crate) fn enable_chunk_rpc(ctx: &crate::StmtContext) -> bool {
     ctx.enable_chunk_rpc()
 }
 
-/// Go `distsql.SetEncodeType`: chunk RPC when the session enables it
-/// (`canUseChunkRPC`), with the system's chunk memory layout.
-pub(crate) fn set_encode_type(ctx: &crate::StmtContext, dag_req: &mut tipb::DagRequest) {
-    if enable_chunk_rpc(ctx) {
-        dag_req.encode_type = Some(tipb::EncodeType::TypeChunk as i32);
-        // Go `setChunkMemoryLayout`.
-        let endian = match tidb_distsql::system_endian() {
-            tidb_distsql::SystemEndian::Little => tipb::Endian::LittleEndian,
-            tidb_distsql::SystemEndian::Big => tipb::Endian::BigEndian,
-        };
-        dag_req.chunk_memory_layout = Some(tipb::ChunkMemoryLayout {
-            endian: Some(endian as i32),
-        });
-    } else {
-        dag_req.encode_type = Some(tipb::EncodeType::TypeDefault as i32);
-    }
-}
-
 /// Go `ConstructDAGReq`: each plan's `ToPB` -- one tree for `kv.TiFlash`
 /// (`ConstructTreeBasedDistExec` over `plans[0]`), a list otherwise
 /// (`ConstructListBasedDistExec`) -- under the statement's zone, flags and
@@ -101,7 +83,7 @@ pub(crate) fn construct_dag_req(
             .map(|plan| plan.to_pb(&pb_ctx, tidb_kv::store_type::StoreType::TiKv))
             .collect_results()?;
     }
-    set_encode_type(ctx, &mut dag_req);
+    tidb_distsql::set_encode_type(ctx.enable_chunk_rpc(), &mut dag_req);
     Ok(dag_req)
 }
 

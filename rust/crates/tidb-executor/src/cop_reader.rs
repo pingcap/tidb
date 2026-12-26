@@ -45,8 +45,6 @@ use std::sync::Arc;
 use prost::{Message, bytes::Bytes};
 
 use tidb_datatype::FieldType;
-use tidb_distsql::ExecutorKind;
-use tidb_distsql::ExecutorShape;
 use tidb_distsql::PagingConfig;
 use tidb_distsql::QueryResultContext;
 use tidb_distsql::RequestBuilder;
@@ -56,7 +54,6 @@ use tidb_distsql::select_response::SelectResponseIter;
 use tidb_kv::PartitionedKeyRanges;
 
 use tidb_distsql::remote_scan::PushdownStatementContext;
-use tidb_kv::storage::StorageError;
 
 /// The per-process wire receipt behind `cluster-session-smoke --cop`:
 /// how many rows the coprocessor actually sent over the wire for the
@@ -186,7 +183,7 @@ impl PreparedTableReadDag {
         scan_result(|| {
             Ok(Self {
                 data: dag.encode_to_vec().into(),
-                envelope: dag_envelope(dag),
+                envelope: RequestEnvelope::from(dag),
             })
         })
     }
@@ -253,7 +250,7 @@ impl TableReadDag<'_> {
     fn attach(self, builder: &mut RequestBuilder) {
         match self {
             Self::Protobuf(dag) => {
-                builder.set_dag_request(dag_envelope(&dag), dag.encode_to_vec());
+                builder.set_dag_request(RequestEnvelope::from(&*dag), dag.encode_to_vec());
             }
             Self::Prepared(dag) => {
                 builder.set_dag_request_bytes(&dag.envelope, dag.data.clone());
@@ -265,7 +262,7 @@ impl TableReadDag<'_> {
             Self::WithRowCountUpperBound(dag, bound) => match *dag {
                 Self::Protobuf(dag) => {
                     builder.set_dag_request_bytes_with_row_count_upper_bound(
-                        &dag_envelope(&dag),
+                        &RequestEnvelope::from(&*dag),
                         dag.encode_to_vec().into(),
                         bound,
                     );
@@ -404,28 +401,6 @@ fn send_request(
     }))))
 }
 
-/// Go `RequestBuilder.SetDAGRequest`'s view of `dag`: its list executors'
-/// kinds and a Limit's count (a tree-based request has none).
-pub(crate) fn dag_envelope(dag: &tidb_proto::tipb::DagRequest) -> RequestEnvelope {
-    use tidb_proto::tipb::ExecType;
-    RequestEnvelope::new(
-        dag.executors
-            .iter()
-            .map(|executor| match executor.tp() {
-                ExecType::TypeTableScan => ExecutorShape::new(ExecutorKind::TableScan),
-                ExecType::TypeIndexScan => ExecutorShape::new(ExecutorKind::IndexScan),
-                ExecType::TypePartitionTableScan => ExecutorShape::new(ExecutorKind::PartitionTableScan),
-                ExecType::TypeIndexLookUp => ExecutorShape::new(ExecutorKind::IndexLookup),
-                ExecType::TypeLimit => ExecutorShape::limit(
-                    executor.limit.as_ref().map_or(0, |limit| limit.limit()),
-                    executor.parent_idx.map(|idx| idx as usize),
-                ),
-                _ => ExecutorShape::new(ExecutorKind::Other),
-            })
-            .collect(),
-    )
-}
-
 /// Go copIteratorWorker/liteCopIteratorWorker turns task panics into errors.
 fn scan_result<T>(task: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).unwrap_or_else(|payload| {
@@ -468,28 +443,6 @@ fn closest_read_adjuster(
     ))
 }
 
-pub(crate) fn select_response_error(error: tidb_copr::response_channel::ResponseChannelError) -> StorageError {
-    match error {
-        // Go `selectRespError`: a `tidb_max_keys_read` stop is the error TiDB
-        // raises itself; any other `SelectResponse` error is
-        // `ClassTiKV.Synthesize`d. The iterator's own error is returned as is.
-        tidb_copr::response_channel::ResponseChannelError::SelectResponse { code, .. }
-            if code == i32::from(tidb_errno::errcode::ErrMaxKeysReadExceeded) =>
-        {
-            StorageError::Sql(tidb_terror::MysqlError::from_terror(
-                &tidb_exeerrors::ERR_MAX_KEYS_READ_EXCEEDED.gen_with_stack_by_args(&[]),
-            ))
-        }
-        tidb_copr::response_channel::ResponseChannelError::SelectResponse { code, message } => {
-            StorageError::Sql(tidb_dbterror::ErrClass::synthesize_tikv(code as u16, message))
-        }
-        tidb_copr::response_channel::ResponseChannelError::Sql { code, message } => {
-            StorageError::Sql(tidb_dbterror::ErrClass::response_iterator_error(code, message))
-        }
-        other => StorageError::Backend(other.to_string()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,21 +453,6 @@ mod tests {
             limit: Some(Box::new(tidb_proto::tipb::Limit { limit: Some(limit), ..Default::default() })),
             ..crate::dag_request::go_executor(tidb_proto::tipb::ExecType::TypeLimit)
         }
-    }
-
-    /// Go `selectRespError`: TiKV stopping at `tidb_max_keys_read` is TiDB's
-    /// own error, whatever TiKV calls it; another code keeps TiKV's text.
-    #[test]
-    fn a_stores_key_limit_stop_is_tidbs_own_error() {
-        let answer = |code| {
-            let message = "keys read limit".to_owned();
-            match select_response_error(tidb_copr::response_channel::ResponseChannelError::SelectResponse { code, message }) {
-                StorageError::Sql(error) => (error.code, error.message.to_string()),
-                other => panic!("{other:?}"),
-            }
-        };
-        assert_eq!(answer(8274), (8274, "tidb_max_keys_read limit exceeded".to_owned()));
-        assert_eq!(answer(1690), (1690, "keys read limit".to_owned()));
     }
 
     /// Go `SetFromSessionVars` copies the statement DistSQL context's

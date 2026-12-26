@@ -102,6 +102,41 @@ fn test_alter_job_on_dxf() {
     tk.must_exec("set global tidb_ddl_reorg_max_write_speed = 0");
 }
 
+/// Go `TestLocalSortRetryAfterBuildIngestPipelineError`.
+#[test]
+fn test_local_sort_retry_after_build_ingest_pipeline_error() {
+    // Go: local sort is not supported on nextgen.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let store = realtikv!();
+    let mut tk = store.new_tk();
+    tk.must_exec("drop database if exists addindexlit_retry;");
+    tk.must_exec("create database addindexlit_retry;");
+    tk.must_exec("use addindexlit_retry;");
+    tk.must_exec("set global tidb_enable_dist_task=1;");
+    tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = 1;");
+    tk.must_exec("set @@global.tidb_cloud_storage_uri = \"\"");
+    tk.must_exec("create table t (a int primary key, b int);");
+    tk.must_exec("insert into t values (1, 1), (2, 2), (3, 3);");
+    let injected = Arc::new(AtomicBool::new(false));
+    let _error = {
+        let injected = Arc::clone(&injected);
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/mockNewAddIndexIngestPipelineError",
+            move |error| {
+                if !injected.swap(true, Ordering::SeqCst) {
+                    *error.downcast_mut::<Option<tidb_terror::MysqlError>>().unwrap() =
+                        Some(tidb_terror::MysqlError::unknown("failpoint: mockNewAddIndexIngestPipelineError"));
+                }
+            },
+        )
+    };
+    tk.must_exec("alter table t add index idx(b);");
+    assert!(injected.load(Ordering::SeqCst));
+    tk.must_exec("admin check index t idx;");
+}
+
 /// Go `TestAlterThreadRightAfterJobFinish`.
 #[test]
 fn test_alter_thread_right_after_job_finish() {

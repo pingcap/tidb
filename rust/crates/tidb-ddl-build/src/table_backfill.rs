@@ -265,6 +265,7 @@ impl KvTableBackfill for TableCommon {
         let mut task_done = false;
         let mut read_bytes = 0u64;
         {
+            let mut slow = crate::backfilling::SlowIteration::start("iterateSnapshotKeys in baseIndexWorker fetchRowColVals");
             let mut iter = store.iter(
                 Some(&Key::from_bytes(start.to_vec())),
                 Some(&Key::from_bytes(end.to_vec())),
@@ -274,6 +275,7 @@ impl KvTableBackfill for TableCommon {
                     task_done = true;
                     break;
                 }
+                slow.next();
                 if rows.len() >= batch_count {
                     break;
                 }
@@ -543,11 +545,13 @@ impl KvTableBackfill for TableCommon {
         let mut last_key: Option<Vec<u8>> = None;
         let mut scanned = 0_u64;
         {
+            let mut slow = crate::backfilling::SlowIteration::start("iterate temporary index in merge process");
             let mut iter = store.iter(
                 Some(&Key::from_bytes(start.to_vec())),
                 Some(&Key::from_bytes(end.to_vec())),
             )?;
             while iter.valid() {
+                slow.next();
                 let key = iter.key().as_bytes().to_vec();
                 if key.as_slice() >= end || records.len() >= batch_count {
                     break;
@@ -753,6 +757,7 @@ impl KvTableBackfill for TableCommon {
         let mut rows = Vec::new();
         let mut task_done = false;
         {
+            let mut slow = crate::backfilling::SlowIteration::start("iterateSnapshotKeys in updateColumnWorker fetchRowColVals");
             let mut iter = store.iter(
                 Some(&Key::from_bytes(start.to_vec())),
                 Some(&Key::from_bytes(end.to_vec())),
@@ -762,6 +767,7 @@ impl KvTableBackfill for TableCommon {
                     task_done = true;
                     break;
                 }
+                slow.next();
                 if rows.len() >= batch_count {
                     break;
                 }
@@ -939,54 +945,40 @@ pub struct IndexKV {
     /// Go `KvPair.RowID`, the encoded table handle.
     pub row_id:Vec<u8>,
 }
-/// Go `IndexRecordChunk.Chunk`: the rows one batch of a table scan task
-/// read, with the batch's end key and decode warnings.
-pub struct IngestRows {
-    /// Go row count, end key and decode warnings.
-    pub batch:ReorgBatch,
-    /// The decoded rows: record key, handle and column values.
-    pub rows:Vec<(Vec<u8>,TableHandle,Vec<tidb_datatype::Datum>)>,
-}
-impl IngestRows {
-    /// Go `Chunk.NumRows`.
-    #[must_use]
-    pub fn num_rows(&self)->usize{self.rows.len()}
-}
-/// Go `tableScanWorker.scanRecords`' `fetchTableScanResult`: at most
-/// `batch_count` rows of `[start, end)`, decoded with the same row decoder
-/// as table writes. Callers hold one read snapshot per task.
-pub fn fetch_ingest_rows(
-    table:&mut TableCommon,
-    store:&dyn tidb_kv::storage::TableStorage,
-    start:&[u8],end:&[u8],batch_count:usize,
-    decode_context:&RowDecodeContext,
-)->Result<IngestRows,KvTableError>{
-    let (rows,mut batch)=table.fetch_reorg_rows(store,start,end,batch_count,decode_context)?;
-    batch.scanned=rows.len() as u64;
-    Ok(IngestRows{batch,rows})
-}
-/// Go `writeChunk`: the index KVs of `rows` for each index of `index_ids`,
-/// with the same index codecs as table writes. A partial index takes the rows
-/// its condition holds for.
+/// Go `writeChunk`'s work on one row (`writeOneKV` for each index): the KVs of
+/// `handle`'s row for each index of `index_ids`, with the same index codecs as
+/// table writes, appended to `entries`. A partial index takes the rows its
+/// condition holds for, which `skip_conditions` says are all.
 pub fn encode_index_kvs(
-    table:&TableCommon,
-    index_ids:&[i64],physical_id:i64,
-    rows:&[(Vec<u8>,TableHandle,Vec<tidb_datatype::Datum>)],
-    zone:&tidb_datatype::SessionTimeZone,
-)->Result<Vec<IndexKV>,KvTableError>{
-    let indexes=index_ids.iter().map(|id|table.indexes().iter().find(|i|i.read().id==*id).cloned().ok_or_else(||KvTableError::Decode(format!("index {id} is not on the table")))).collect::<Result<Vec<_>,_>>()?;
-    let mut entries=Vec::new();
-    for (_,handle,row) in rows {
-        let row_id=match handle{TableHandle::Int(value)=>{let mut bytes=Vec::new();tidb_codec::encode_int(&mut bytes,*value);bytes},TableHandle::Common(bytes)=>bytes.clone()};
-        for index in &indexes {
-            if !table.index_condition_holds(index,row,zone)? {
-                continue;
-            }
-            for entry in table.index_entries_for_write(index,row,handle,physical_id,zone)? {
-                let value=table.gen_index_value(index,&entry.values,row,handle,entry.distinct,physical_id,zone)?;
-                entries.push(IndexKV{index_id:index.read().id,key:entry.key,value,row_id:row_id.clone()});
-            }
+    table: &TableCommon,
+    index_ids: &[i64],
+    physical_id: i64,
+    (handle, row): (&TableHandle, &[tidb_datatype::Datum]),
+    skip_conditions: bool,
+    zone: &tidb_datatype::SessionTimeZone,
+    entries: &mut Vec<IndexKV>,
+) -> Result<(), KvTableError> {
+    let row_id = match handle {
+        TableHandle::Int(value) => {
+            let mut bytes = Vec::new();
+            tidb_codec::encode_int(&mut bytes, *value);
+            bytes
+        }
+        TableHandle::Common(bytes) => bytes.clone(),
+    };
+    for index_id in index_ids {
+        let index = table
+            .indexes()
+            .iter()
+            .find(|index| index.read().id == *index_id)
+            .ok_or_else(|| KvTableError::Decode(format!("index {index_id} is not on the table")))?;
+        if !skip_conditions && !table.index_condition_holds(index, row, zone)? {
+            continue;
+        }
+        for entry in table.index_entries_for_write(index, row, handle, physical_id, zone)? {
+            let value = table.gen_index_value(index, &entry.values, row, handle, entry.distinct, physical_id, zone)?;
+            entries.push(IndexKV { index_id: *index_id, key: entry.key, value, row_id: row_id.clone() });
         }
     }
-    Ok(entries)
+    Ok(())
 }

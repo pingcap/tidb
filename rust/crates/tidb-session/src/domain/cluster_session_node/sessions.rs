@@ -1355,6 +1355,10 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
         &self.executor
     }
 
+    fn get_client(&self) -> Option<Arc<dyn tidb_kv::Client>> {
+        self.with_session(|session| Ok(session.session.temporary.txn_store.as_ref().and_then(|store| store.client()))).ok().flatten()
+    }
+
     fn new_txn(&self, context: &dyn tidb_sqlexec::ExecutionContext) -> tidb_ddl_session::Result<()> {
         // Go activates the transaction on the first statement, after its
         // context's source type reached the session.

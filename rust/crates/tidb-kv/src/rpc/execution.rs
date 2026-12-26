@@ -49,7 +49,8 @@ pub fn wait_with_call<F: Future>(
     blocking(|| tidb_goruntime::proc::block_on(wait))
 }
 
-fn blocking<T>(work: impl FnOnce() -> T) -> T {
+/// A wait on other threads: a tokio worker is handed back meanwhile.
+pub fn blocking<T>(work: impl FnOnce() -> T) -> T {
     // A goroutine's worker is a current-thread runtime whatever runtime the
     // goroutine has entered: no worker to hand back.
     if tidb_goruntime::proc::is_goroutine() {

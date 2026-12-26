@@ -97,6 +97,7 @@ mod import_into_job;
 mod import_into_precheck;
 mod import_into_show;
 mod import_query;
+mod index_cop;
 mod index_prefix_lengths;
 mod index_prefix_reads;
 mod index_ranges;

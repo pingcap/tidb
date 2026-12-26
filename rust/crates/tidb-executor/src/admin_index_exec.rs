@@ -161,7 +161,7 @@ fn handle_has_next(handle: &TableHandle) -> bool {
 
 /// The DAG Go's admin executors build (`buildDAGPB`): the session zone, the
 /// push-down flags, every output offset, the executors, `SetEncodeType`.
-fn admin_dag(
+pub(crate) fn admin_dag(
     ctx: &crate::StmtContext,
     statement: &tidb_distsql::remote_scan::PushdownStatementContext,
     width: usize,
@@ -176,7 +176,7 @@ fn admin_dag(
         executors,
         ..tipb::DagRequest::default()
     };
-    crate::builder_utils::set_encode_type(ctx, &mut dag);
+    tidb_distsql::set_encode_type(ctx.enable_chunk_rpc(), &mut dag);
     dag
 }
 
