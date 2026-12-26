@@ -334,9 +334,14 @@ impl StatsRefreshSource for SessionStatsRefreshSource<'_> {
     }
 
     fn table_info_update_ts(&self, physical_id: i64) -> Option<u64> {
-        self.targets
-            .get(&physical_id)
-            .map(|target| target.table.update_ts)
+        let target = self.targets.get(&physical_id);
+        if target.is_none() {
+            tidb_stats_handle_logutil::stats_logger().debug(
+                "unknown physical ID in stats meta table, maybe it has been dropped",
+                &[tidb_log::Field::new("ID", tidb_log::Value::I64(physical_id))],
+            );
+        }
+        target.map(|target| target.table.update_ts)
     }
 
     fn table_stats_from_storage(
@@ -367,7 +372,18 @@ impl StatsRefreshSource for SessionStatsRefreshSource<'_> {
                 },
                 &[tidb_stats_handle_util::FLAG_WRAP_TXN],
             )
-            .map_err(|error| SystemTableError::Snapshot(error.message))?;
+            .map_err(|error| {
+                // Go's `Update` goes on with the next table: a DDL may have
+                // changed this one.
+                tidb_stats_handle_logutil::stats_logger().warn(
+                    "error occurred when read table stats",
+                    &[
+                        tidb_log::Field::new("table", tidb_log::Value::Str(target.table.name.original().to_owned())),
+                        tidb_logutil::zap_error(&error.message),
+                    ],
+                );
+                SystemTableError::Snapshot(error.message)
+            })?;
         Ok(loaded.map(Arc::new))
     }
 }

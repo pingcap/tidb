@@ -1095,9 +1095,7 @@ pkg/statistics/handle/autoanalyze/refresher	refresher.go	Info	No concurrency ava
 pkg/statistics/handle/autoanalyze/refresher	refresher.go	Info	No tables to analyze
 pkg/statistics/handle/autoanalyze/refresher	refresher.go	Info	Table not ready for analysis
 pkg/statistics/handle/autoanalyze/refresher	refresher.go	Warn	Failed to submit job
-pkg/statistics/handle/cache	statscache.go	Debug	unknown physical ID in stats meta table, maybe it has been dropped
 pkg/statistics/handle/cache	statscache.go	Warn	create stats cache failed
-pkg/statistics/handle/cache	statscache.go	Warn	error occurred when read table stats
 pkg/statistics/handle/cache	statscacheinner.go	Warn	fail to put the stats cache
 pkg/statistics/handle/cache/internal/lfu	lfu_cache.go	Warn	panic in onEvict
 pkg/statistics/handle/cache/internal/lfu	lfu_cache.go	Warn	panic in onExit
