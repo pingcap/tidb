@@ -1,6 +1,7 @@
 """One planted copy for each detector of go-copy-audit.py, and look-alikes it must leave alone."""
 import importlib.util
 import os
+import re
 import tempfile
 import unittest
 
@@ -51,23 +52,81 @@ RECORD = """pub struct {name} {{
 TABLE = """{visible}const {name}: &[(&str, u32)] = &[
 {rows}];
 """
+# One job in two hands: the loops, the variables and the order differ.
+BACKOFF = """/// {doc}
+pub fn {name}(&self, region: &Region) -> Result<Lease, StoreError> {{
+    let state = self.lease_table.lookup_region(region.id())?;
+    if state.expires_at() < self.oracle.physical_now() {{
+        self.metrics.stale_lease_total.inc();
+        return Err(StoreError::StaleLease(region.id()));
+    }}
+    Ok(state.renew_until(LEASE_SPAN_MILLIS))
+}}
+"""
+BACKOFF_AGAIN = """/// {doc}
+fn {name}(table: &LeaseTable, oracle: &Oracle, metrics: &Metrics, id: u64) -> Option<Lease> {{
+    let Ok(held) = table.lookup_region(id) else {{ return None }};
+    let now = oracle.physical_now();
+    match held.expires_at() >= now {{
+        true => Some(held.renew_until(LEASE_SPAN_MILLIS)),
+        false => {{ metrics.stale_lease_total.inc(); None }}
+    }}
+}}
+"""
+GO_LEASES = """package x
+
+func RenewLease(id int) int {
+\treturn id
+}
+
+func DropLease(id int) int {
+\treturn id
+}
+"""
+# Half the words of LEFT, in functions that share nothing else.
+LEFT = """fn {name}(it: &It) -> u64 {{
+    let one = it.alpha_count() + it.beta_count();
+    let two = one * it.gamma_count();
+    it.report_delta(two);
+    it.open_zeta();
+    two
+}}
+"""
+RIGHT = """fn {name}(it: &It) -> u64 {{
+    if it.gamma_count() > 9 {{
+        return it.beta_count();
+    }}
+    it.close_epsilon();
+    it.send_eta();
+    it.wait_theta();
+    it.alpha_count()
+}}
+"""
+# Other functions, so that a word of the planted ones is a rare one.
+CROWD = {"crowd/src/lib.rs": "".join(
+    f"fn job{i}(it: &It) {{\n    it.make{i}();\n    it.take{i}();\n}}\n" for i in range(300))}
+STAGES = "Queued Planned Running Paused Draining Finished".split()
 ROWS = "".join(f'    ("{word}", {i}),\n' for i, word in enumerate("alter create drop index insert select show update".split()))
 
 
 class GoCopyAudit(unittest.TestCase):
-    def found(self, rust, go=None):
+    def found(self, rust, go=None, client=None):
+        return set(self.copies(rust, go, client))
+
+    def copies(self, rust, go=None, client=None):
         with tempfile.TemporaryDirectory() as root:
-            for base, sources in (("crates", rust), ("go/pkg", go or {})):
+            for base, sources in (("crates", rust), ("go/pkg", go or {}), ("tikv-client-rs", client or {})):
                 for path, text in sources.items():
                     path = os.path.join(root, base, path)
                     os.makedirs(os.path.dirname(path), exist_ok=True)
                     with open(path, "w", encoding="utf-8") as handle:
                         handle.write(text)
-            before, audit.CRATES = audit.CRATES, os.path.join(root, "crates")
+            before = audit.CRATES, audit.CLIENT
+            audit.CRATES, audit.CLIENT = os.path.join(root, "crates"), os.path.join(root, "tikv-client-rs")
             try:
-                return set(audit.copies(os.path.join(root, "go")))
+                return audit.copies(os.path.join(root, "go"))
             finally:
-                audit.CRATES = before
+                audit.CRATES, audit.CLIENT = before
 
     def test_code_shared_by_two_crates(self):
         self.assertIn(("code", "a::add_rule b::other"), self.found(
@@ -96,6 +155,81 @@ class GoCopyAudit(unittest.TestCase):
         self.assertIn(("tiny", "a::is_blank b::no_text"), self.found({
             "a/src/lib.rs": HELPER.format(name="is_blank"),
             "b/src/lib.rs": HELPER.format(name="no_text").replace("|text| text.", "|it| it.")}))
+
+    def words(self, one, two, go=None, client=False):
+        """The `words` findings of two functions in two crates among a crowd."""
+        rust = {**CROWD, "a/src/lib.rs": one}
+        twin = {"src/lib.rs" if client else "b/src/lib.rs": two}
+        found = self.copies(rust if client else {**rust, **twin}, {"x/x.go": GO_LEASES if go is None else go}, twin if client else None)
+        return {key: where for (kind, key), (_, where) in found.items() if kind == "words"}
+
+    def test_a_copy_in_other_code(self):
+        one = BACKOFF.format(doc="Renews.", name="renew")
+        two = BACKOFF_AGAIN.format(doc="Keeps it alive.", name="keep_alive")
+        self.assertIn("a::renew b::keep_alive", self.words(one, two))
+        # The vendored client is compared too.
+        self.assertIn("a::renew tikv-client-rs::keep_alive", self.words(one, two, client=True))
+        # Ports of two Go functions, however alike.
+        self.assertEqual(self.words(one.replace("Renews.", "Go `RenewLease`."), two.replace("Keeps it alive.", "Go `DropLease`.")), {})
+        # A function and the one it calls.
+        self.assertEqual(self.words(one.replace("let state", "keep_alive();\n    let state"), two), {})
+        # Two parts of one file.
+        self.assertEqual(self.words(one + two, ""), {})
+
+    def test_half_the_words_and_one_name(self):
+        named = LEFT.format(name="count_live"), RIGHT.format(name="count_live")
+        self.assertEqual(set(self.words(*named)), {"a::count_live b::count_live"})
+        # The same two bodies under two names agree on too little.
+        self.assertEqual(self.words(LEFT.format(name="count_live"), RIGHT.format(name="weigh")), {})
+        # Go has two functions of this name.
+        go = "package x\n\nfunc CountLive() {\n}\n\nfunc (t *T) CountLive() {\n}\n"
+        self.assertEqual(self.words(*named, go=go), {})
+
+    def test_half_the_words_and_one_go_function(self):
+        ports = [f"/// Go `RenewLease`.\n{body}" for body in (LEFT.format(name="count_live"), RIGHT.format(name="weigh"))]
+        self.assertEqual(set(self.words(*ports)), {"a::count_live b::weigh"})
+
+    def test_the_variants_of_one_enum_are_no_copy(self):
+        kinds = [f"Datum::Kind{i}" for i in range(20)]
+        one = "fn width(it: &It) -> u64 {\n    match it {\n" + "".join(f"        {kind} => {i},\n" for i, kind in enumerate(kinds)) + "    }\n}\n"
+        two = "fn rank(it: &It) -> usize {\n    let all = [\n" + "".join(f"        {kind},\n" for kind in kinds) + "    ];\n    all.position(it)\n}\n"
+        self.assertEqual(self.words(one, two), {})
+
+    def test_a_list_kept_twice(self):
+        table = TABLE.format(visible="", name="WORDS", rows=ROWS)
+        arms = "fn code_of(word: &str) -> u32 {\n    match word {\n" + "".join(
+            f'        "{word}" => {i},\n' for i, word in enumerate(reversed(re.findall(r'"(\w+)"', ROWS)))) + "        _ => 0,\n    }\n}\n"
+        self.assertIn(("list", "a::WORDS b::code_of"), self.found({"a/src/lib.rs": table, "b/src/lib.rs": arms}))
+        # Half of the texts, and two functions about the same texts.
+        half = arms.replace('"alter"', '"lock"').replace('"create"', '"load"').replace('"drop"', '"flush"')
+        self.assertNotIn("list", {kind for kind, _ in self.found({"a/src/lib.rs": table, "b/src/lib.rs": half})})
+        other = "fn is_word(word: &str) -> bool {\n    matches!(word, " + " | ".join(re.findall(r'"\w+"', ROWS)) + ")\n}\n"
+        self.assertNotIn("list", {kind for kind, _ in self.found({"a/src/lib.rs": arms, "b/src/lib.rs": other})})
+
+    def test_a_new_copy_names_both_places_and_the_go_function(self):
+        where = self.words(BACKOFF.format(doc="Go `RenewLease`.", name="renew"),
+                           BACKOFF_AGAIN.format(doc="Keeps it alive.", name="keep_alive"))["a::renew b::keep_alive"]
+        self.assertEqual(audit.describe("words", "a::renew b::keep_alive", 9, where, "none").split("\n"), [
+            "words: a::renew b::keep_alive: 9, baseline none", "    a/src/lib.rs:2", "    b/src/lib.rs:2",
+            "    Go: RenewLease (pkg/x/x.go)"])
+
+    def types(self, one, two, go=None):
+        crowd = "".join(f"struct Crowd{i} {{\n    a{i}: u8,\n    b{i}: u8,\n    c{i}: u8,\n}}\n" for i in range(300))
+        found = self.found({"a/src/lib.rs": one, "b/src/lib.rs": two, "crowd/src/lib.rs": crowd}, go)
+        return {key for kind, key in found if kind == "type"}
+
+    def test_a_type_declared_twice_in_other_words(self):
+        enum = lambda name, stages: f"enum {name} {{\n" + "".join(f"    {stage},\n" for stage in stages) + "}\n"
+        self.assertEqual(self.types(enum("Stage", STAGES), enum("Phase", STAGES[::-1])), {"a::Stage b::Phase"})
+        trait = "trait {} {{\n" + "".join(f"    fn {name}(&self) -> u8;\n" for name in "open read close seek flush".split()) + "}}\n"
+        self.assertEqual(self.types(trait.format("Store"), trait.format("Pages")), {"a::Store b::Pages"})
+        # One name: half the members do.
+        near = STAGES[:4] + ["Lost", "Unknown"]
+        self.assertEqual(self.types(enum("Stage", STAGES), enum("Stage", near)), {"a::Stage b::Stage"})
+        self.assertEqual(self.types(enum("Stage", STAGES), enum("Phase", near)), set())
+        # Go declares both.
+        go = {"x/x.go": "package x\n\ntype Stage int\n\ntype Phase int\n"}
+        self.assertEqual(self.types(enum("Stage", STAGES), enum("Phase", STAGES), go), set())
 
     def test_a_record_declared_twice(self):
         rust = {"a/src/lib.rs": RECORD.format(name="Pause", text="String", number="u64"),
