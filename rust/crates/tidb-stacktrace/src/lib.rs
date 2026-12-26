@@ -19,11 +19,16 @@
 use tidb_jemalloc as _;
 
 use std::backtrace::{Backtrace, BacktraceStatus};
+use std::cell::Cell;
 use std::fmt;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[allow(unsafe_code)]
 mod darwin;
+
+thread_local! {
+    static CAPTURED_STACKS: Cell<usize> = const { Cell::new(0) };
+}
 
 /// A captured native stack. Capturing does not resolve addresses to symbols.
 pub struct StackTrace(Inner);
@@ -37,12 +42,19 @@ enum Inner {
 impl StackTrace {
     /// Captures the caller's stack regardless of the backtrace environment.
     pub fn capture() -> Self {
+        CAPTURED_STACKS.with(|count| count.set(count.get().wrapping_add(1)));
+
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(frames) = darwin::Frames::capture() {
             return Self(Inner::Darwin(frames));
         }
 
         Self(Inner::Portable(Backtrace::force_capture()))
+    }
+
+    /// Number of native stack captures performed on the current thread.
+    pub fn captured_count() -> usize {
+        CAPTURED_STACKS.with(Cell::get)
     }
 
     /// Reports whether the capture found a usable native stack.

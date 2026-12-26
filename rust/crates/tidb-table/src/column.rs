@@ -549,7 +549,7 @@ fn cast_contextual_value(
             )
         {
             raw = tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL
-                .gen_with_stack_by_args(&[
+                .fast_gen_by_args(&[
                     field.compact_str(false).into(),
                     datum_error_text(source).into(),
                 ])
@@ -684,7 +684,7 @@ fn conversion_failure(source: &Datum, field_type: &FieldType) -> tidb_terror::Te
     let source_is_string = matches!(source, Datum::Bytes(_) | Datum::String(_));
     let truncated = |kind: String| {
         tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL
-            .gen_with_stack_by_args(&[kind.into(), text.clone().into()])
+            .fast_gen_by_args(&[kind.into(), text.clone().into()])
     };
     if temporal || !source_is_string {
         return wrong_value(field_type, &text);
@@ -702,20 +702,20 @@ fn conversion_failure(source: &Datum, field_type: &FieldType) -> tidb_terror::Te
     }
 }
 
-/// Go `types.ErrWrongValue.GenWithStackByArgs(types.TypeStr(tp), str)`.
+/// Go `types.ErrWrongValue` without capturing a stack that `SqlError` discards.
 fn wrong_value(field_type: &FieldType, text: &str) -> tidb_terror::TerrorError {
-    tidb_datatype::types_errors::ERR_WRONG_VALUE.gen_with_stack_by_args(&[
+    tidb_datatype::types_errors::ERR_WRONG_VALUE.fast_gen_by_args(&[
         tidb_datatype::type_str(field_type.code()).into(),
         text.into(),
     ])
 }
 
 /// Go `InsertValues.handleErr`'s TIMESTAMP arm for `ErrTimestampInDSTTransition`:
-/// `exeerrors.ErrTruncateWrongInsertValue.GenWithStackByArgs(...)`.
+/// `exeerrors.ErrTruncateWrongInsertValue` converted straight into `MysqlError`.
 fn dst_transition_error(source: &Datum, column: &str, row: usize) -> MysqlError {
-    MysqlError::from_terror(
-        &tidb_exeerrors::ERR_TRUNCATE_WRONG_INSERT_VALUE
-            .gen_with_stack_by_args(&[
+    MysqlError::from_owned_terror(
+        tidb_exeerrors::ERR_TRUNCATE_WRONG_INSERT_VALUE
+            .fast_gen_by_args(&[
                 "timestamp".into(),
                 datum_error_text(source).into(),
                 column.into(),
@@ -767,7 +767,7 @@ fn apply_zero_date(
     );
     let wrong_value_for = |value: &Datum| {
         tidb_datatype::types_errors::ERR_WRONG_VALUE
-            .gen_with_stack_by_args(&[
+            .fast_gen_by_args(&[
                 tidb_datatype::type_str(field_type.code()).into(),
                 datum_error_text(value).into(),
             ])

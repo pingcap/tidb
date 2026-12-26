@@ -617,6 +617,39 @@ impl CastCompletion for CastShape {
     }
 }
 
+/// Go `completeInsertErr` (pkg/executor/insert_common.go). A conversion
+/// warning can reach this path for every row of a multi-row INSERT.
+/// Use FastGenByArgs as in Go. MysqlError discards a captured stack.
+fn complete_insert_err(
+    code: u16,
+    source: &Datum,
+    field: &FieldType,
+    column: &str,
+    row: usize,
+) -> Option<tidb_terror::TerrorError> {
+    use tidb_datatype::types_errors::{ERR_DATA_TOO_LONG, ERR_TRUNCATED, ERR_WARN_DATA_OUT_OF_RANGE};
+    let error = match code {
+        1690 | 1264 => &*ERR_WARN_DATA_OUT_OF_RANGE,
+        1406 => &*ERR_DATA_TOO_LONG,
+        1265 => &*ERR_TRUNCATED,
+        1292 => {
+            use tidb_datatype::FieldTypeCode::{Date, Datetime, Duration, Timestamp};
+            let error = match field.code() {
+                Duration | Date | Datetime | Timestamp => &*tidb_exeerrors::ERR_TRUNCATE_WRONG_INSERT_VALUE,
+                _ => &*tidb_table::table_errors::ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD,
+            };
+            return Some(error.fast_gen_by_args(&[
+                tidb_datatype::type_str(field.code()).into(),
+                datum_error_text(source).into(),
+                column.into(),
+                row.into(),
+            ]));
+        }
+        _ => return None,
+    };
+    Some(error.fast_gen_by_args(&[column.into(), row.into()]))
+}
+
 /// Go `completeInsertErr` (`pkg/executor/insert_common.go:292`),
 /// `completeLoadErr` (`:327`) and `handleUpdateError`'s re-titles
 /// (`pkg/executor/update.go:494`), chosen by `shape`.
@@ -628,58 +661,25 @@ fn complete_typed_cast(
     row: usize,
     shape: CastShape,
 ) -> MysqlError {
-    let insert = shape == CastShape::InsertRow;
-    let update = shape == CastShape::UpdateAssignment;
     let row = row + 1;
+    if shape == CastShape::InsertRow {
+        return complete_insert_err(error.code, source, field, column, row)
+            .map(MysqlError::from_owned_terror)
+            .unwrap_or_else(|| MysqlError::from_sql_error(error));
+    }
     match error.code {
-        1690 if insert || update => MysqlError::from_terror(
-            &tidb_datatype::types_errors::ERR_WARN_DATA_OUT_OF_RANGE
-                .gen_with_stack_by_args(&[column.into(), row.into()]),
+        1690 if shape == CastShape::UpdateAssignment => MysqlError::from_owned_terror(
+            tidb_datatype::types_errors::ERR_WARN_DATA_OUT_OF_RANGE
+                .fast_gen_by_args(&[column.into(), row.into()]),
         ),
-        1264 if insert => MysqlError::from_terror(
-            &tidb_datatype::types_errors::ERR_WARN_DATA_OUT_OF_RANGE
-                .gen_with_stack_by_args(&[column.into(), row.into()]),
-        ),
-        1406 if insert || update => MysqlError::from_terror(
-            &tidb_datatype::types_errors::ERR_DATA_TOO_LONG
-                .gen_with_stack_by_args(&[column.into(), row.into()]),
-        ),
-        1265 if insert => MysqlError::from_terror(
-            &tidb_datatype::types_errors::ERR_TRUNCATED
-                .gen_with_stack_by_args(&[column.into(), row.into()]),
+        1406 if shape == CastShape::UpdateAssignment => MysqlError::from_owned_terror(
+            tidb_datatype::types_errors::ERR_DATA_TOO_LONG
+                .fast_gen_by_args(&[column.into(), row.into()]),
         ),
         // Go `completeLoadErr`.
-        1406 if shape == CastShape::LoadDataRow => MysqlError::from_terror(
-            &tidb_datatype::types_errors::ERR_TRUNCATED
-                .gen_with_stack_by_args(&[column.into(), row.into()]),
-        ),
-        1292 if insert
-            && matches!(
-                field.code(),
-                tidb_datatype::FieldTypeCode::Duration
-                    | tidb_datatype::FieldTypeCode::Date
-                    | tidb_datatype::FieldTypeCode::Datetime
-                    | tidb_datatype::FieldTypeCode::Timestamp
-            ) =>
-        {
-            MysqlError::from_terror(
-                &tidb_exeerrors::ERR_TRUNCATE_WRONG_INSERT_VALUE
-                    .gen_with_stack_by_args(&[
-                        tidb_datatype::type_str(field.code()).into(),
-                        datum_error_text(source).into(),
-                        column.into(),
-                        row.into(),
-                    ]),
-            )
-        }
-        1292 if insert => MysqlError::from_terror(
-            &tidb_table::table_errors::ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD
-                .gen_with_stack_by_args(&[
-                    tidb_datatype::type_str(field.code()).into(),
-                    datum_error_text(source).into(),
-                    column.into(),
-                    row.into(),
-                ]),
+        1406 if shape == CastShape::LoadDataRow => MysqlError::from_owned_terror(
+            tidb_datatype::types_errors::ERR_TRUNCATED
+                .fast_gen_by_args(&[column.into(), row.into()]),
         ),
         _ => MysqlError::from_sql_error(error),
     }
@@ -766,6 +766,94 @@ mod source_tests {
     use super::*;
     use tidb_datatype::{BinaryLiteral, FieldTypeCode, FieldTypeFlags};
 use tidb_charset::Collation;
+
+    #[test]
+    fn insert_decimal_rounding_preserves_warnings_without_capturing_stacks() {
+        let field = FieldType::new(FieldTypeCode::NewDecimal)
+            .with_flen(6)
+            .with_decimal(2);
+        let ctx = crate::StmtContext::for_dml(false, false, false);
+        let captured_before = tidb_terror::StackTrace::captured_count();
+        for (row, (source, rounded)) in [
+            (Datum::Real(12.34567), "12.35"),
+            (Datum::Real(7.12345), "7.12"),
+            (Datum::new_string_datum("9.876tail"), "9.88"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let value = cast_value_for_column(source.clone(), &field, "amount", row, &ctx, false).unwrap();
+            assert_eq!(value.sql_string().unwrap(), rounded);
+            let error = complete_insert_err(1292, &source, &field, "amount", row + 1).unwrap();
+            assert!(error.stack().is_none());
+            assert_eq!(
+                error.identity(),
+                tidb_table::table_errors::ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD.identity()
+            );
+        }
+
+        // Also cover outright conversion failure under IGNORE, zero-date warnings,
+        // UPDATE truncation/overflow, and LOAD DATA truncation end to end.
+        let ignore_ctx = crate::StmtContext::for_dml(true, true, false);
+        let _ = cast_value_for_column(
+            Datum::new_string_datum("not_a_number"),
+            &field,
+            "amount",
+            0,
+            &ignore_ctx,
+            true,
+        );
+        let date_field = FieldType::new(FieldTypeCode::Date);
+        let _ = cast_value_for_column(
+            Datum::new_string_datum("0000-00-00"),
+            &date_field,
+            "created_on",
+            0,
+            &ctx,
+            false,
+        );
+        let varchar_field = FieldType::new(FieldTypeCode::Varchar)
+            .with_flen(2)
+            .with_charset_name("utf8mb4")
+            .with_collation_name("utf8mb4_bin");
+        let _ = handle_update_error(
+            Datum::new_string_datum("abcd"),
+            &varchar_field,
+            "code",
+            0,
+            &ctx,
+        );
+        let _ = cast_load_data_value_for_column(
+            Datum::new_string_datum("abcd"),
+            &varchar_field,
+            "code",
+            1,
+            &ctx,
+            false,
+        );
+        assert_eq!(
+            tidb_terror::StackTrace::captured_count(),
+            captured_before,
+            "write cast diagnostics must not capture and discard native stacks"
+        );
+
+        let warnings = ctx.take_warnings();
+        assert_eq!(warnings[0].code(), 1366);
+        assert_eq!(
+            warnings[0].message(),
+            "Incorrect decimal value: '12.34567' for column 'amount' at row 1"
+        );
+        assert_eq!(warnings[1].code(), 1366);
+        assert_eq!(
+            warnings[1].message(),
+            "Incorrect decimal value: '7.12345' for column 'amount' at row 2"
+        );
+        assert_eq!(warnings[2].code(), 1366);
+        assert_eq!(
+            warnings[2].message(),
+            "Incorrect decimal value: '9.876tail' for column 'amount' at row 3"
+        );
+    }
 
     #[test]
     fn ordinal_owner_batch_table_callers_keep_json_warning_and_ordinal_value() {
