@@ -14,6 +14,8 @@
 package types
 
 import (
+	"bytes"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -157,5 +159,59 @@ func TestBinaryCompare(t *testing.T) {
 
 	for _, test := range tests {
 		require.Equal(t, test.result, CompareBinaryJSON(test.left, test.right), "%s should be %s %s", test.left.String(), compareMsg[test.result], test.right.String())
+	}
+}
+
+func TestCompareBinaryJSONLargeInteger(t *testing.T) {
+	const two53 = uint64(1) << 53
+	two63 := float64(1 << 63)
+	two64 := two63 * 2
+	tests := []struct {
+		left   any
+		right  any
+		result int
+	}{
+		// Integers that a float64 holds exactly still compare as floats.
+		{two53, float64(two53), 0},
+		{int64(two53), float64(two53), 0},
+		{uint64(1) << 63, two63, 0},
+		{int64(math.MinInt64), -two63, 0},
+		// 2^53+1 rounds to 2^53, 2^64-1 rounds to 2^64: not equal to the float.
+		{two53 + 1, float64(two53), 1},
+		{int64(two53 + 1), float64(two53), 1},
+		{-int64(two53 + 1), -float64(two53), -1},
+		{uint64(math.MaxUint64), two64, -1},
+		{uint64(math.MaxUint64) - 1, two64, -1},
+		{int64(math.MaxInt64), two63, -1},
+		{int64(math.MinInt64) + 1, -two63, 1},
+		// 2^53+3 rounds to 2^53+4.
+		{two53 + 3, float64(two53 + 4), -1},
+		{two53 + 3, float64(two53 + 2), 1},
+		{int64(two53 + 3), float64(two53 + 4), -1},
+		{uint64(math.MaxUint64), two64 * 2, -1},
+		{uint64(math.MaxUint64), two63, 1},
+		// The same integer stored as int64 and as uint64.
+		{int64(math.MaxInt64), uint64(math.MaxInt64), 0},
+		{int64(two53 + 1), two53 + 1, 0},
+		{int64(two53 + 1), two53 + 3, -1},
+		{-int64(two53 + 1), two53 + 1, -1},
+		{int64(5), uint64(5), 0},
+		// Small integers are compared with a float exactly as well, without a tolerance.
+		{int64(2010), float64(2010), 0},
+		{uint64(2010), float64(2010), 0},
+		{int64(2010), 2010.000000001, -1},
+		{uint64(2010), 2010.000000001, -1},
+		{int64(-2010), -2010.000000001, 1},
+		{int64(0), 1e-300, -1},
+		{uint64(0), 1e-300, -1},
+		{int64(0), -1e-300, 1},
+	}
+	for _, test := range tests {
+		left, right := CreateBinaryJSON(test.left), CreateBinaryJSON(test.right)
+		require.Equal(t, test.result, CompareBinaryJSON(left, right), "%v vs %v", test.left, test.right)
+		require.Equal(t, -test.result, CompareBinaryJSON(right, left), "%v vs %v", test.right, test.left)
+		// The hash value used for hash join and DISTINCT must agree with the comparison.
+		sameHash := bytes.Equal(left.HashValue(nil), right.HashValue(nil))
+		require.Equal(t, test.result == 0, sameHash, "hash of %v vs %v", test.left, test.right)
 	}
 }

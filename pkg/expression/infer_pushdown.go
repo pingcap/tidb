@@ -182,8 +182,63 @@ func scalarExprSupportedByTiDB(ctx EvalContext, function *ScalarFunction) bool {
 	return scalarExprSupportedByTiKV(ctx, function) || scalarExprSupportedByFlash(ctx, function)
 }
 
+// jsonCompareMayCompareNumbers reports whether a JSON comparison of args[0] with
+// each of the other arguments may compare two JSON numbers. It cannot when one
+// side of every comparison is known to never be, or contain, a JSON number.
+func jsonCompareMayCompareNumbers(args []Expression) bool {
+	if len(args) < 2 {
+		return true
+	}
+	if jsonExprIsNeverNumber(args[0]) {
+		return false
+	}
+	for _, arg := range args[1:] {
+		if !jsonExprIsNeverNumber(arg) {
+			return true
+		}
+	}
+	return false
+}
+
+// jsonExprIsNeverNumber reports whether the JSON expression is known from its type
+// to never evaluate to a JSON number, nor to an array or object that could hold one:
+// a string, time or duration that is cast to JSON without being parsed as JSON text.
+func jsonExprIsNeverNumber(expr Expression) bool {
+	sf, ok := expr.(*ScalarFunction)
+	if !ok {
+		return false
+	}
+	switch sf.Function.PbCode() {
+	case tipb.ScalarFuncSig_CastTimeAsJson, tipb.ScalarFuncSig_CastDurationAsJson:
+		return true
+	case tipb.ScalarFuncSig_CastStringAsJson:
+		// With the flag, the string is parsed as JSON text and can be a number.
+		return !mysql.HasParseToJSONFlag(sf.RetType.GetFlag())
+	}
+	return false
+}
+
 // supported functions tracked by https://github.com/tikv/tikv/issues/5751
 func scalarExprSupportedByTiKV(ctx EvalContext, sf *ScalarFunction) bool {
+	switch sf.Function.PbCode() {
+	case tipb.ScalarFuncSig_LTJson,
+		tipb.ScalarFuncSig_LEJson,
+		tipb.ScalarFuncSig_GTJson,
+		tipb.ScalarFuncSig_GEJson,
+		tipb.ScalarFuncSig_EQJson,
+		tipb.ScalarFuncSig_NEJson,
+		tipb.ScalarFuncSig_NullEQJson,
+		tipb.ScalarFuncSig_InJson:
+		// TiKV converts a JSON integer to a float before comparing it with a JSON
+		// double, which loses precision above 2^53, while TiDB compares the two
+		// exactly (see types.CompareBinaryJSON). Keep JSON comparisons that may
+		// compare two numbers in TiDB, so that the result does not depend on where
+		// the predicate is evaluated.
+		// TODO: push them down again once TiKV compares JSON numbers exactly.
+		if jsonCompareMayCompareNumbers(sf.GetArgs()) {
+			return false
+		}
+	}
 	switch sf.FuncName.L {
 	case
 		// op functions.

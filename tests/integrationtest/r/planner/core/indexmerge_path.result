@@ -453,18 +453,18 @@ drop table if exists t;
 create table t(j json, unique kj((cast(j as signed array))));
 explain format = 'brief' select j from t where j=1;
 id	estRows	task	access object	operator info
-TableReader	8000.00	root		data:Selection
-└─Selection	8000.00	cop[tikv]		eq(planner__core__indexmerge_path.t.j, cast(1, json BINARY))
+Selection	8000.00	root		eq(planner__core__indexmerge_path.t.j, cast(1, json BINARY))
+└─TableReader	10000.00	root		data:TableFullScan
   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
 explain format = 'brief' select j from t where j=1 or j=2;
 id	estRows	task	access object	operator info
-TableReader	9600.00	root		data:Selection
-└─Selection	9600.00	cop[tikv]		or(eq(planner__core__indexmerge_path.t.j, cast(1, json BINARY)), eq(planner__core__indexmerge_path.t.j, cast(2, json BINARY)))
+Selection	8000.00	root		or(eq(planner__core__indexmerge_path.t.j, cast(1, json BINARY)), eq(planner__core__indexmerge_path.t.j, cast(2, json BINARY)))
+└─TableReader	10000.00	root		data:TableFullScan
   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
 explain format = 'brief' select j from t where j in (1, 2);
 id	estRows	task	access object	operator info
-TableReader	8000.00	root		data:Selection
-└─Selection	8000.00	cop[tikv]		in(planner__core__indexmerge_path.t.j, cast(1, json BINARY), cast(2, json BINARY))
+Selection	8000.00	root		in(planner__core__indexmerge_path.t.j, cast(1, json BINARY), cast(2, json BINARY))
+└─TableReader	10000.00	root		data:TableFullScan
   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
 drop table if exists t;
 create table t(a int, j json, index kj((cast(j as signed array))));
