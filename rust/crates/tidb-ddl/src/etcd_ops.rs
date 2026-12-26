@@ -122,9 +122,9 @@ impl EtcdOps for EtcdClientOps {
             .map_err(|error| error.to_string())
     }
 
-    fn delete_prefix(&self, prefix: &str) -> Result<(), String> {
+    fn delete_prefix(&self, prefix: &str, timeout: Duration) -> Result<(), String> {
         self.client
-            .delete_prefix(prefix.as_bytes())
+            .delete_prefix(prefix.as_bytes(), timeout)
             .map_err(|error| error.to_string())
     }
 

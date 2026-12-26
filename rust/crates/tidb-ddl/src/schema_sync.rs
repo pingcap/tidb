@@ -70,7 +70,7 @@ use tidb_schemaver::{Context as SchemaVersionContext, Recv, Syncer as SchemaVers
 /// 256 threads on the testbed, most in its contended paths). The registry
 /// maps a connection to its slot (weakly: the slot lives while the
 /// connection's sink or a hold keeps it) for `hold` and for DDL's
-/// [`Self::blocks`] scan.
+/// [`Self::blocker`] scan.
 #[derive(Debug, Default)]
 pub struct SchemaPinRegistry {
     /// Read by every statement (its connection's slot), written as connections come and go.
@@ -192,12 +192,16 @@ impl ConnPinSlot {
         skipped
     }
 
-    fn blocks(&self, job_version: i64, job_table_ids: &[i64]) -> bool {
+    /// The job's table this connection uses at a version below the job's.
+    fn blocking_table(&self, job_version: i64, job_table_ids: &[i64]) -> Option<i64> {
         let entry = self.lock();
-        entry.count > 0
-            && job_table_ids
-                .iter()
-                .any(|table| entry.tables.get(table).is_some_and(|&used| used < job_version))
+        if entry.count == 0 {
+            return None;
+        }
+        job_table_ids
+            .iter()
+            .copied()
+            .find(|table| entry.tables.get(table).is_some_and(|&used| used < job_version))
     }
 }
 
@@ -265,18 +269,20 @@ impl SchemaPinRegistry {
     }
 
     /// Go `RemoveLockDDLJobs`'s per-session test, over every live
-    /// connection: blocked iff some connection used one of the job's tables
-    /// at a version below the job's.
+    /// connection: the connection that used one of the job's tables at a
+    /// version below the job's, and that table.
     #[must_use]
-    pub fn blocks(&self, job_version: i64, job_table_ids: &[i64]) -> bool {
-        let slots: Vec<Arc<ConnPinSlot>> = self
+    pub fn blocker(&self, job_version: i64, job_table_ids: &[i64]) -> Option<(u64, i64)> {
+        let slots: Vec<(u64, Arc<ConnPinSlot>)> = self
             .conns
             .read()
             .expect("schema pin registry poisoned")
-            .values()
-            .filter_map(std::sync::Weak::upgrade)
+            .iter()
+            .filter_map(|(&connection, slot)| Some((connection, slot.upgrade()?)))
             .collect();
-        slots.iter().any(|slot| slot.blocks(job_version, job_table_ids))
+        slots
+            .iter()
+            .find_map(|(connection, slot)| Some((*connection, slot.blocking_table(job_version, job_table_ids)?)))
     }
 }
 
@@ -307,12 +313,14 @@ impl Drop for SchemaPinGuard {
 ///
 /// Pure so the whole MDL decision is testable without etcd or TiKV. `acked`
 /// is Go's `jobCache`: the versions already written, so an ack is sent once
-/// per (job, version).
+/// per (job, version). `blocked` hears of each job a connection holds back,
+/// with that connection and the table.
 fn acks_due(
     loaded_version: i64,
     pins: &SchemaPinRegistry,
     jobs: &[MdlJob],
     acked: &BTreeMap<i64, i64>,
+    mut blocked: impl FnMut(&MdlJob, u64, i64),
 ) -> Vec<MdlJob> {
     jobs.iter()
         .filter(|job| {
@@ -325,12 +333,50 @@ fn acks_due(
                 // job (for example CREATE DATABASE). It has no table lock
                 // conflict.
                 && (job.table_ids.iter().all(|&table_id| table_id == 0)
-                    || !pins.blocks(job.version, &job.table_ids))
+                    || match pins.blocker(job.version, &job.table_ids) {
+                        Some((connection_id, table_id)) => {
+                            blocked(job, connection_id, table_id);
+                            false
+                        }
+                        None => true,
+                    })
                 // Go's `jobCache`: one ack per (job, version).
                 && acked.get(&job.job_id).is_none_or(|&sent| sent < job.version)
         })
         .cloned()
         .collect()
+}
+
+/// Go `RemoveLockDDLJobs`'s line for a transaction that holds a job back.
+/// "Only long-running transactions are logged at Info level, otherwise a
+/// steady stream of short transactions (for example TTL delete batches) would
+/// keep logging for as long as the DDL waits."
+fn log_blocking_transaction(catalog: &InfoCache, print_log: bool, job: &MdlJob, connection_id: u64, table_id: i64) {
+    use tidb_log::{Field, Value};
+    let logger = tidb_logutil::bg_logger();
+    let transaction = catalog
+        .coordinator()
+        .map(|coordinator| coordinator.connection_transaction(connection_id))
+        .unwrap_or_default();
+    let began = Duration::from_millis(tikv_client::oracle::extract_physical(transaction.start_ts).unsigned_abs());
+    let elapsed_time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_sub(began);
+    let fields = [
+        Field::new("table ID", Value::I64(table_id)),
+        Field::new("jobID", Value::I64(job.job_id)),
+        Field::new("connection ID", Value::U64(connection_id)),
+        Field::new("internal", Value::Bool(transaction.internal)),
+        Field::string("requestSource", &transaction.request_source),
+        Field::new("startTS", Value::U64(transaction.start_ts)),
+        Field::duration("elapsed time", elapsed_time),
+    ];
+    if print_log && elapsed_time > Duration::from_secs(60) {
+        logger.info("old running transaction block DDL", &fields);
+    } else {
+        logger.debug("old running transaction block DDL", &fields);
+    }
 }
 
 /// Go `mdlCheckLookDuration` (`pkg/infoschema/issyncer/syncer.go`): the
@@ -625,6 +671,8 @@ fn run_ack_loop(
     let mut retry_mdl_scan = false;
     let mut last_reload_pass: Option<u64> = None;
     let mut reported_loaded_version: Option<(bool, i64)> = None;
+    // Go `Server.printMDLLogTime`.
+    let mut print_mdl_log_time = Instant::now();
     while !stop.load(Ordering::SeqCst) {
         // Go `SyncLoop`'s `<-syncer.Done()` arm (`issyncer/syncer.go:327-353`):
         // the etcd session that registered this node is gone, so the owner
@@ -733,7 +781,13 @@ fn run_ack_loop(
             // Re-evaluate pins every tick, but use cached rows. This is the
             // Go MDLCheckLoop split between refreshMDLCheckTableInfo and
             // CheckOldRunningTxn.
-            let due = acks_due(loaded, pins, &mdl_jobs, &acked);
+            let print_log = print_mdl_log_time.elapsed() > Duration::from_secs(10);
+            if print_log {
+                print_mdl_log_time = Instant::now();
+            }
+            let due = acks_due(loaded, pins, &mdl_jobs, &acked, |job, connection_id, table_id| {
+                log_blocking_transaction(catalog, print_log, job, connection_id, table_id);
+            });
             for job in due {
                 // Go `MDLCheckLoop`'s lines around each self-version ack.
                 let ack_fields = [
@@ -918,15 +972,15 @@ mod tests {
         slot.record_table_use(100, 5);
         slot.record_table_use(100, 9);
         assert_eq!(registry.table_use(7, 100), Some(5), "first use wins, seen through the registry too");
-        assert!(registry.blocks(6, &[100]));
-        assert!(!registry.blocks(5, &[100]));
-        assert!(!registry.blocks(6, &[101]));
+        assert!(registry.blocker(6, &[100]).is_some());
+        assert!(registry.blocker(5, &[100]).is_none());
+        assert!(registry.blocker(6, &[101]).is_none());
         // Another connection's hold with no tables blocks nothing.
         let other = registry.hold(8, 3);
-        assert!(!registry.blocks(6, &[101]));
+        assert!(registry.blocker(6, &[101]).is_none());
         drop(statement);
         assert_eq!(slot.table_use(100), None, "the map dies with the last hold");
-        assert!(!registry.blocks(6, &[100]));
+        assert!(registry.blocker(6, &[100]).is_none());
         drop(other);
         drop(slot);
         let _ = registry.connection(9);
@@ -1411,8 +1465,7 @@ mod tests {
             5,
             &pins,
             &[job(1, 6, &[100]), job(2, 5, &[100])],
-            &BTreeMap::new(),
-        );
+            &BTreeMap::new(), |_, _, _| {});
         assert_eq!(due, vec![job(2, 5, &[100])]);
     }
 
@@ -1428,14 +1481,14 @@ mod tests {
 
         let unrelated = [job(1, 5, &[200])];
         assert_eq!(
-            acks_due(5, &pins, &unrelated, &BTreeMap::new()),
+            acks_due(5, &pins, &unrelated, &BTreeMap::new(), |_, _, _| {}),
             unrelated.to_vec(),
             "a transaction on table 100 must not hold a DDL on table 200"
         );
 
         let related = [job(2, 5, &[100, 300])];
         assert!(
-            acks_due(5, &pins, &related, &BTreeMap::new()).is_empty(),
+            acks_due(5, &pins, &related, &BTreeMap::new(), |_, _, _| {}).is_empty(),
             "the same transaction must hold a DDL on table 100"
         );
 
@@ -1444,13 +1497,13 @@ mod tests {
         pins.record_table_use(7, 300, 5);
         let at_version = [job(3, 5, &[300])];
         assert_eq!(
-            acks_due(5, &pins, &at_version, &BTreeMap::new()),
+            acks_due(5, &pins, &at_version, &BTreeMap::new(), |_, _, _| {}),
             at_version.to_vec()
         );
 
         drop(txn);
         assert!(
-            acks_due(5, &pins, &related, &BTreeMap::new()) == related.to_vec(),
+            acks_due(5, &pins, &related, &BTreeMap::new(), |_, _, _| {}) == related.to_vec(),
             "the map dies with the transaction (Go TxnCtx.Cleanup)"
         );
     }
@@ -1463,12 +1516,12 @@ mod tests {
         let txn = pins.hold(7, 3);
         pins.record_table_use(7, 100, 3);
         pins.record_table_use(7, 100, 9);
-        assert!(pins.blocks(5, &[100]), "first use at 3 still blocks 5");
+        assert!(pins.blocker(5, &[100]).is_some(), "first use at 3 still blocks 5");
         let statement = pins.hold(7, 3);
         drop(statement);
-        assert!(pins.blocks(5, &[100]), "the transaction still holds");
+        assert!(pins.blocker(5, &[100]).is_some(), "the transaction still holds");
         drop(txn);
-        assert!(!pins.blocks(5, &[100]));
+        assert!(pins.blocker(5, &[100]).is_none());
     }
 
     /// An unresolved name has no concrete table ID. Go only blocks jobs whose
@@ -1477,9 +1530,9 @@ mod tests {
     fn an_unresolved_name_does_not_block_unrelated_work() {
         let pins = Arc::new(SchemaPinRegistry::default());
         let txn = pins.hold(7, 4);
-        assert!(!pins.blocks(5, &[999]), "unresolved names have no table ID");
+        assert!(pins.blocker(5, &[999]).is_none(), "unresolved names have no table ID");
         drop(txn);
-        assert!(!pins.blocks(5, &[999]));
+        assert!(pins.blocker(5, &[999]).is_none());
     }
 
     #[test]
@@ -1487,7 +1540,7 @@ mod tests {
         let pins = Arc::new(SchemaPinRegistry::default());
         let txn = pins.hold(7, 1);
         assert_eq!(
-            acks_due(2, &pins, &[job(1, 2, &[0])], &BTreeMap::new()),
+            acks_due(2, &pins, &[job(1, 2, &[0])], &BTreeMap::new(), |_, _, _| {}),
             vec![job(1, 2, &[0])]
         );
         drop(txn);
@@ -1500,9 +1553,9 @@ mod tests {
         let pins = Arc::new(SchemaPinRegistry::default());
         let mut acked = BTreeMap::new();
         acked.insert(1, 5_i64);
-        assert!(acks_due(5, &pins, &[job(1, 5, &[1])], &acked).is_empty());
+        assert!(acks_due(5, &pins, &[job(1, 5, &[1])], &acked, |_, _, _| {}).is_empty());
         assert_eq!(
-            acks_due(6, &pins, &[job(1, 6, &[1])], &acked),
+            acks_due(6, &pins, &[job(1, 6, &[1])], &acked, |_, _, _| {}),
             vec![job(1, 6, &[1])]
         );
     }

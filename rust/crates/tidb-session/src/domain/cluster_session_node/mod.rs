@@ -283,19 +283,24 @@ enum StatementRoute {
     /// One LOAD STATS statement awaiting its client-local file bytes.
     LoadStats,
     /// One foreground dump of this node's pending statistics deltas.
-    FlushStatsDelta(FlushStatsDeltaTargets),
+    FlushStatsDelta {
+        objects: Vec<tidb_ast::StatsObject>,
+        cluster: bool,
+        /// The planned (fully qualified) statement's text.
+        sql: String,
+    },
     /// One persisted `LOCK STATS` or `UNLOCK STATS` operation.
     StatsLock(ClusterStatsLockStatement),
     /// One `DROP STATS`, over the physical ids Go's `executeDropStats` names.
     DropStats(Vec<i64>),
     /// One `REFRESH STATS` on this instance (Go
     /// `executeRefreshStatsOnCurrentInstance`), its objects qualified.
-    RefreshStats(Box<tidb_ast::RefreshStatsStmt>),
+    /// With the planned (fully qualified) statement's text.
+    RefreshStats(Box<tidb_ast::RefreshStatsStmt>, String),
     /// Go `broadcast`: the statement every TiDB runs from remote.
     Broadcast(String),
 }
 
-use tidb_executor::stats_exec::FlushStatsDeltaTargets;
 
 /// What [`ClusterServerSession::run_statement`] left for its caller.
 enum Executed {
@@ -1416,29 +1421,22 @@ impl<'s> ClusterServerSession<'s> {
         match executor {
             // Go `SimpleExec.Next` switches on the statement node.
             CompiledExecutor::Simple(planned) => {
-                // Go `executeRefreshStats` / `executeFlushStatsDelta`: a
-                // statement from remote runs here; a CLUSTER one is
-                // restored, fully qualified, and broadcast to every TiDB.
                 if let Stmt::Admin(admin) = planned.as_ref() {
-                    let cluster = match admin.as_ref() {
+                    match admin.as_ref() {
                         tidb_ast::AdminStmt::RefreshStats(refresh) => {
-                            if !refresh.cluster_wide || self.session.is_from_remote() {
-                                return Ok(StatementRoute::RefreshStats(refresh.clone()));
-                            }
-                            true
+                            return Ok(StatementRoute::RefreshStats(refresh.clone(), planned.restore()));
                         }
-                        tidb_ast::AdminStmt::Flush(flush) => matches!(
-                            flush.target,
-                            tidb_ast::FlushStmtType::StatsDelta { cluster: true, .. }
-                        ),
-                        _ => false,
-                    };
-                    if cluster && !self.session.is_from_remote() {
-                        return Ok(StatementRoute::Broadcast(planned.restore()));
+                        tidb_ast::AdminStmt::Flush(flush) => {
+                            if let tidb_ast::FlushStmtType::StatsDelta { objects, cluster } = &flush.target {
+                                return Ok(StatementRoute::FlushStatsDelta {
+                                    objects: objects.clone(),
+                                    cluster: *cluster,
+                                    sql: planned.restore(),
+                                });
+                            }
+                        }
+                        _ => {}
                     }
-                }
-                if let Some(targets) = self.session.flush_stats_delta_targets(stmt) {
-                    return Ok(StatementRoute::FlushStatsDelta(targets));
                 }
                 if let Some(physical_ids) =
                     self.session.drop_stats_ids(stmt).map_err(map_error)?
@@ -1569,8 +1567,8 @@ impl<'s> ClusterServerSession<'s> {
                     .map_err(map_error)?;
                 self.run_load_stats(&data)
             }
-            StatementRoute::FlushStatsDelta(targets) => {
-                self.observe_routed_write(sql, stmt, |node| node.run_flush_stats_delta(&targets))
+            StatementRoute::FlushStatsDelta { objects, cluster, sql: restored } => {
+                self.observe_routed_write(sql, stmt, |node| node.run_flush_stats_delta(&objects, cluster, &restored))
             }
             StatementRoute::StatsLock(statement) => {
                 self.observe_routed_write(sql, stmt, |node| node.run_stats_lock(&statement))
@@ -1578,8 +1576,8 @@ impl<'s> ClusterServerSession<'s> {
             StatementRoute::DropStats(physical_ids) => {
                 self.observe_routed_write(sql, stmt, |node| node.run_drop_stats(&physical_ids))
             }
-            StatementRoute::RefreshStats(refresh) => {
-                self.observe_routed_write(sql, stmt, |node| node.run_refresh_stats(&refresh))
+            StatementRoute::RefreshStats(refresh, restored) => {
+                self.observe_routed_write(sql, stmt, |node| node.run_refresh_stats(&refresh, &restored))
             }
             StatementRoute::Broadcast(query) => {
                 self.observe_routed_write(sql, stmt, |node| node.run_broadcast(&query))
@@ -1925,6 +1923,11 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         stmt: &tidb_ast::FlashbackToTimestampStmt,
         sql: &str,
     ) -> Result<tidb_ddl::JobWrapper, SqlQueryError> {
+        self.session
+            .process_plan_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_flashback_cluster = true;
         // Go `executeFlashBackCluster` and `executor.FlashbackCluster`
         // (Go master 872f496b83): refused before any job is submitted.
         if tidb_config_kerneltype::is_next_gen() {

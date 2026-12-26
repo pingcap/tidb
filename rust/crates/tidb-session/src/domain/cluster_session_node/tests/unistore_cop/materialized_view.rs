@@ -3505,6 +3505,42 @@ fn test_flashback_cluster_with_materialized_views() {
     }
 }
 
+/// Go `Server.KillNonFlashbackClusterConn`, called by the reload that learns
+/// of a FLASHBACK CLUSTER: every connection but the flashback's own ends.
+#[test]
+fn a_flashback_cluster_ends_the_other_connections() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
+    let (stack, _users) = cop_backed_stack();
+    let open = |id: u64| {
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut context = session_context(id);
+        context.close = crate::domain::session_api::ConnectionClose::with_wake({
+            let ended = Arc::clone(&ended);
+            move |_| ended.store(true, std::sync::atomic::Ordering::SeqCst)
+        });
+        (stack.factory.open_session(context).unwrap(), ended)
+    };
+    let (mut tk, own_ended) = open(2141);
+    let (mut other, other_ended) = open(2142);
+    must_exec_all(&mut tk, &["create table test.fl (a int)", "insert into test.fl values (1)"]);
+    assert_eq!(answer(&mut other, "select * from test.fl"), r#"RS:[["1"]]"#);
+    mock_gc(&mut tk);
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
+    let ts = oracle_timestamp(&mut tk);
+    let _mock = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockFlashbackTest", "return(true)");
+    let safe_ts = u64::try_from((chrono::Utc::now() + chrono::Duration::seconds(10)).timestamp_millis()).unwrap() << 18;
+    let _safe = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/injectSafeTS", &format!("return({safe_ts})"));
+    let ended = || {
+        [&own_ended, &other_ended].map(|ended| ended.load(std::sync::atomic::Ordering::SeqCst))
+    };
+    assert_eq!(ended(), [false, false], "an ordinary DDL ends no connection");
+    assert_eq!(answer(&mut tk, &format!("flashback cluster to tso {ts}")), "OK");
+    assert_eq!(ended(), [false, true]);
+}
+
 /// Go master `TestFlashbackTableMaterializedViews` (`pkg/ddl/cluster_test.go`):
 /// FLASHBACK TABLE refuses a materialized view, its log and its shadow,
 /// current or dropped, and a newer ordinary table of the name still wins.

@@ -215,6 +215,23 @@ pub fn delete_key_from_etcd(
     )
 }
 
+/// Go `ddl/util.DeleteKeysWithPrefixFromEtcd`.
+pub fn delete_keys_with_prefix_from_etcd(
+    etcd: &dyn EtcdOps,
+    retry_cnt: usize,
+    timeout: Duration,
+    prefix: &str,
+) -> Result<(), String> {
+    delete_with_retry(
+        &tidb_ddl_logutil::ddl_logger(),
+        retry_cnt,
+        |prefix| etcd.delete_prefix(prefix, timeout),
+        "etcd-cli delete prefix failed",
+        "prefix",
+        prefix,
+    )
+}
+
 /// Go `ddl/util.PutKVToEtcd`: puts `key` under `lease` unless that is `None`,
 /// up to `retry_cnt` times.
 pub fn put_kv_to_etcd(
@@ -312,7 +329,7 @@ pub trait EtcdOps: LeaseClient {
     /// `KV.Put` with NO lease -- the topology `/info` key's spelling.
     fn put(&self, key: &str, value: &[u8]) -> Result<(), String>;
     /// `KV.DeleteRange` over `[prefix, prefix+1)`.
-    fn delete_prefix(&self, prefix: &str) -> Result<(), String>;
+    fn delete_prefix(&self, prefix: &str, timeout: Duration) -> Result<(), String>;
 
     /// Atomically creates a leased status-endpoint claim, or returns the
     /// current owner and MVCC revision for a safe reattach attempt.
@@ -796,12 +813,10 @@ impl Syncer {
         let Some(etcd) = self.etcd.as_ref() else {
             return;
         };
-        let deleted = delete_with_retry(
-            &tidb_ddl_logutil::ddl_logger(),
+        let deleted = delete_keys_with_prefix_from_etcd(
+            etcd.as_ref(),
             KEY_OP_DEFAULT_RETRY_CNT,
-            |prefix| etcd.delete_prefix(prefix),
-            "etcd-cli delete prefix failed",
-            "prefix",
+            KEY_OP_DEFAULT_TIMEOUT,
             &self.topology_prefix(),
         );
         if let Err(error) = deleted {
@@ -1193,6 +1208,22 @@ mod tests {
         delete_key_from_etcd(&etcd, 0, KEY_OP_DEFAULT_TIMEOUT, "k").unwrap();
     }
 
+    /// Go `ddl/util.DeleteKeysWithPrefixFromEtcd`, which a finished DDL
+    /// job's versions and a stopped server's topology are deleted with.
+    #[test]
+    fn a_prefix_is_deleted_in_as_many_attempts_as_asked() {
+        let etcd = FakeEtcd::default();
+        etcd.put("job/1/a", b"5").unwrap();
+        etcd.put("job/12/a", b"6").unwrap();
+        etcd.failures.store(4, Ordering::SeqCst);
+        delete_keys_with_prefix_from_etcd(&etcd, 5, KEY_OP_DEFAULT_TIMEOUT, "job/1/").unwrap();
+        assert_eq!((etcd.value("job/1/a"), etcd.value("job/12/a")), (None, Some((b"6".to_vec(), 0))));
+        assert_eq!(*etcd.deletes.lock().unwrap(), vec![("job/1/".to_owned(), KEY_OP_DEFAULT_TIMEOUT); 5]);
+        etcd.failures.store(5, Ordering::SeqCst);
+        delete_keys_with_prefix_from_etcd(&etcd, 5, KEY_OP_DEFAULT_TIMEOUT, "job/12/").unwrap_err();
+        assert!(etcd.value("job/12/a").is_some());
+    }
+
     impl EtcdOps for FakeEtcd {
         fn put_with_lease(&self, key: &str, value: &[u8], lease: i64) -> Result<(), String> {
             self.call()?;
@@ -1228,7 +1259,9 @@ mod tests {
             self.put_with_lease(key, value, 0)
         }
 
-        fn delete_prefix(&self, prefix: &str) -> Result<(), String> {
+        fn delete_prefix(&self, prefix: &str, timeout: Duration) -> Result<(), String> {
+            self.deletes.lock().unwrap().push((prefix.to_owned(), timeout));
+            self.call()?;
             self.keys
                 .lock()
                 .unwrap()

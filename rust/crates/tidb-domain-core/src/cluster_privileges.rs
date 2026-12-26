@@ -322,7 +322,7 @@ impl PrivilegeReloader {
         let worker_signal = Arc::clone(&signal);
         let worker_stats = Arc::clone(&stats);
         let worker = tidb_worker_stack::sql_worker_thread("privilege-reloader")
-            .spawn(tidb_util::misc::recovered("domain", "loadPrivilegeInLoop", move || {
+            .spawn(tidb_util::misc::recovered("domain", "loadPrivilegeInLoop", tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "loadPrivilegeInLoop exited.", move || {
                 let (lock, condvar) = &*worker_signal;
                 loop {
                     // Waiting on the condvar rather than sleeping is what
@@ -361,7 +361,7 @@ impl PrivilegeReloader {
                     }
                     run_one_privilege_reload_pass(&event, reload.as_mut(), &worker_stats);
                 }
-            }))
+            })))
             .map_err(PrivilegeReloadError::Spawn)?;
         Ok(Self {
             signal,

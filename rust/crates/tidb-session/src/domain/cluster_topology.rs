@@ -45,7 +45,7 @@ impl ReplicaReadChecker {
         let (stop, stopped) = mpsc::unbounded();
         let worker = tidb_goruntime::go::Builder::new()
             .name("closest-replica-read".into())
-            .spawn(move || loop {
+            .spawn(tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "closestReplicaReadCheckLoop exited.", move || loop {
                 let setting = globals.get("tidb_replica_read").unwrap_or_default();
                 if let Err(error) = topology.check_replica_read(&setting) {
                     tidb_logutil::bg_logger().warn(
@@ -57,7 +57,7 @@ impl ReplicaReadChecker {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     _ => break,
                 }
-            })?;
+            }))?;
         Ok(Self {
             stop,
             worker: Some(worker),

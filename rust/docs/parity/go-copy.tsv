@@ -64,7 +64,6 @@ code	tidb-executor::build_mem_index_lookup_reader tidb-executor::build_mem_index
 code	tidb-executor::build_mem_index_lookup_reader tidb-executor::build_mem_index_reader	152
 code	tidb-executor::extract_task_handles tidb-executor::extract_task_handles	144
 code	tidb-executor::fetch_node tidb-infoschema-perfschema::data_for_remote_profile	67
-code	tidb-executor::flush_stats_delta_objects tidb-stats-handle-storage::physical_table_ids	54
 code	tidb-executor::query_range tidb-tidbmanager::free	45
 code	tidb-executor::resolve_drop_stats tidb-session::non_transactional_table	45
 code	tidb-executor::run_create_table_on_with tidb-infoschema-perfschema::run_create_system_table_in	56
@@ -1077,11 +1076,6 @@ same	tidb-model::fill_args tidb-model::fill_finished_args	63
 same	tidb-model::go_zero_time tikv-client-rs::go_zero_time	35
 same	tidb-parser::parse_show_status tidb-parser::parse_show_variables	49
 same	tidb-parser::parse_timestamp_add tidb-parser::parse_timestamp_diff	106	two productions of Go's grammar with their own nodes
-same	tidb-pd-client::create_with_lease tidb-pd-client::put_with_timeout	69
-same	tidb-pd-client::delete_count_with_timeout tidb-pd-client::delete_if_mod_revision	61
-same	tidb-pd-client::delete_count_with_timeout tidb-pd-client::get_with_timeout	61
-same	tidb-pd-client::delete_if_mod_revision tidb-pd-client::get_with_timeout	61
-same	tidb-pd-client::lease_keep_alive_once tidb-pd-client::lease_revoke	51
 same	tidb-planner-core-operator-logicalop::column_sort_items_equal tidb-planner-core-operator-logicalop::sort_items_equal	58
 same	tidb-planner-core-operator-logicalop::derive_stats@limit.rs tidb-planner-core-operator-logicalop::derive_stats@topn.rs	100
 same	tidb-planner-core-operator-logicalop::derive_stats@max_one_row.rs tidb-planner-core-operator-logicalop::derive_stats@show.rs	85

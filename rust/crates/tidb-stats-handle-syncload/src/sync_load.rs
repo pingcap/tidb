@@ -132,6 +132,10 @@ impl StatisticsLoadWorkers {
                     .expect("spawning statistics load worker"),
             );
         }
+        tidb_logutil::bg_logger().info(
+            "start load stats sub workers",
+            &[tidb_log::Field::new("workerCount", tidb_log::Value::I64(i64::try_from(concurrency).unwrap_or(i64::MAX)))],
+        );
         Arc::new(Self {
             needed_items: needed_tx,
             _needed_items_receiver: needed_rx,

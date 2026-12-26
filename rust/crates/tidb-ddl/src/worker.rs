@@ -4137,8 +4137,12 @@ where
         let Some(etcd) = self.notifier.as_ref() else {
             return Ok(());
         };
-        etcd.delete_prefix(format!("{}/{ddl_job_id}/", tidb_ddl_util::DDL_ALL_SCHEMA_VERSIONS_BY_JOB).as_bytes())
-            .map_err(|error| error.to_string())
+        tidb_domain_serverinfo::serverinfo_syncer::delete_keys_with_prefix_from_etcd(
+            &crate::etcd_ops::EtcdClientOps::new(Arc::clone(etcd)),
+            tidb_domain_serverinfo::serverinfo::KEY_OP_DEFAULT_RETRY_CNT,
+            tidb_domain_serverinfo::serverinfo::KEY_OP_DEFAULT_TIMEOUT,
+            &format!("{}/{ddl_job_id}/", tidb_ddl_util::DDL_ALL_SCHEMA_VERSIONS_BY_JOB),
+        )
     }
 }
 

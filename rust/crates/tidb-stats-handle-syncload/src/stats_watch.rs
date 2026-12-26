@@ -782,7 +782,7 @@ impl StatsReloader {
         let worker_stats = Arc::clone(&stats);
         let worker = tidb_goruntime::go::Builder::new()
             .name("stats-reloader".to_owned())
-            .spawn(tidb_util::misc::recovered("domain", "loadStatsWorker", move || {
+            .spawn(tidb_util::misc::recovered("domain", "loadStatsWorker", tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "loadStatsWorker exited.", move || {
                 let (lock, condvar) = &*worker_signal;
                 if initial_pass {
                     // Go `initStats` recovers a panic and closes InitStatsDone
@@ -820,7 +820,7 @@ impl StatsReloader {
                     }
                     run_one_stats_reload_pass(&shared, read.as_mut(), &worker_stats);
                 }
-            }))
+            })))
             .map_err(StatsReloadError::Spawn)?;
         Ok(Self {
             signal,
@@ -943,7 +943,7 @@ impl AsyncStatsLoader {
         let worker_signal = Arc::clone(&signal);
         let worker = tidb_goruntime::go::Builder::new()
             .name("async-stats-loader".to_owned())
-            .spawn(tidb_util::misc::recovered("domain", "asyncLoadStats", move || {
+            .spawn(tidb_util::misc::recovered("domain", "asyncLoadStats", tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "asyncLoadStats exited.", move || {
                 let (lock, condvar) = &*worker_signal;
                 let mut next_tick = Instant::now() + interval;
                 let mut tick_pending = false;
@@ -984,7 +984,7 @@ impl AsyncStatsLoader {
                     tick_pending = false;
                     load();
                 }
-            }))
+            })))
             .map_err(StatsReloadError::Spawn)?;
         let init = AsyncStatsLoaderInit {
             signal: Arc::clone(&signal),

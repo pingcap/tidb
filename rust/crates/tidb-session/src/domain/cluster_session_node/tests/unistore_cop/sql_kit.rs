@@ -26,6 +26,30 @@ pub(super) fn session(stack: &UnistoreClusterStack, connection: u64) -> Session 
     session
 }
 
+/// Runs auto-commit writes optimistically, as a classic kernel does by
+/// default (NextGen's `pessimistic-auto-commit` is on), until dropped.
+pub(super) struct OptimisticAutoCommit(bool);
+
+impl OptimisticAutoCommit {
+    pub(super) fn new() -> Self {
+        let on = tidb_config::config_tree::config::get_global_config().pessimistic_txn.pessimistic_auto_commit.load();
+        set_pessimistic_auto_commit(false);
+        Self(on)
+    }
+}
+
+impl Drop for OptimisticAutoCommit {
+    fn drop(&mut self) {
+        set_pessimistic_auto_commit(self.0);
+    }
+}
+
+fn set_pessimistic_auto_commit(on: bool) {
+    tidb_config::config_tree::config::update_global(|config| {
+        config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(on);
+    });
+}
+
 pub(super) fn q(tk: &mut Session, sql: &str) -> Vec<Vec<String>> {
     displayed(rows(tk, sql))
 }

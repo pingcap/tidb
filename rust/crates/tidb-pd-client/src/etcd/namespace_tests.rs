@@ -161,7 +161,7 @@ fn test_namespace_operations() {
                     assert_eq!(key, physical);
                     reply.send(Ok(1)).unwrap();
                 }
-                EtcdCommand::DeletePrefix { prefix, reply } => {
+                EtcdCommand::DeletePrefix { prefix, reply, .. } => {
                     assert_eq!(prefix, b"/keyspaces/tidb/42/");
                     reply.send(Ok(())).unwrap();
                 }
@@ -219,7 +219,7 @@ fn test_namespace_operations() {
         .delete_keys_and_put_with_lease(vec![b"/old".to_vec()], key, b"v2", 7)
         .unwrap();
     assert_eq!(scoped.delete_count(key).unwrap(), 1);
-    scoped.delete_prefix(b"/").unwrap();
+    scoped.delete_prefix(b"/", Duration::from_secs(10)).unwrap();
     assert_eq!(scoped.lease_grant(30).unwrap(), (7, 30));
     assert_eq!(scoped.lease_keep_alive_once(7).unwrap(), 30);
     scoped.lease_revoke(7).unwrap();
@@ -311,7 +311,7 @@ fn test_namespace_operations_real_etcd() {
         [(b"key".to_vec(), b"v5".to_vec())]
     );
     b.put(b"key", b"other").unwrap();
-    a.delete_prefix(b"key").unwrap();
+    a.delete_prefix(b"key", Duration::from_secs(10)).unwrap();
     assert_eq!(a.get(b"key").unwrap(), None);
     assert_eq!(b.get(b"key").unwrap(), Some(b"other".to_vec()));
     assert!(a.create(b"new", b"new").unwrap());
@@ -321,5 +321,5 @@ fn test_namespace_operations_real_etcd() {
         .unwrap());
     assert!(a.lease_keep_alive_once(lease).unwrap() > 0);
     a.lease_revoke(lease).unwrap();
-    raw.delete_prefix(prefix.as_bytes()).unwrap();
+    raw.delete_prefix(prefix.as_bytes(), Duration::from_secs(10)).unwrap();
 }

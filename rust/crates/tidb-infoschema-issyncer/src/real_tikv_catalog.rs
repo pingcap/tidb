@@ -413,6 +413,7 @@ pub fn note_reload(
             let version = catalog.schema_meta_version();
             cache.upsert(catalog);
             validator.update(lease_grant_ts, previous_version, version, Some(&changes));
+            cache.post_reload(previous_version, version, &changes);
             crate::catalog_watch::CatalogReloadPass::Diffs(version)
         }
         ReloadedCatalog::Full { catalog, reason } => {

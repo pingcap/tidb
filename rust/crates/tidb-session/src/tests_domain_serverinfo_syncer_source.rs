@@ -101,7 +101,7 @@ impl EtcdOps for FakeEtcd {
         self.keys.lock().unwrap().remove(key);
         Ok(())
     }
-    fn delete_prefix(&self, prefix: &str) -> Result<(), String> {
+    fn delete_prefix(&self, prefix: &str, _: std::time::Duration) -> Result<(), String> {
         self.keys
             .lock()
             .unwrap()

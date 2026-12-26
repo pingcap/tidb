@@ -598,6 +598,9 @@ impl Session {
     /// session's work: the source `setRequestSource` gives its statements.
     pub fn set_internal_request_source(&mut self, source: &str) {
         self.vars.request_source_type = std::borrow::Cow::Owned(source.to_owned());
+        if let Some(process) = &self.process {
+            process.set_request_source(source);
+        }
     }
 
     /// Go `session.setRequestSource`: a user statement's requests carry its

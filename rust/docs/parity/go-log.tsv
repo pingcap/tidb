@@ -246,72 +246,27 @@ pkg/ddl/tests/adminpause	ddl_stmt_cases.go	Info	TestPauseCancelAndRerun: stateme
 pkg/ddl/tests/adminpause	ddl_stmt_cases.go	Info	TestPauseCancelAndRerun: statement simple rollback ...
 pkg/distsql	distsql.go	Info	setting TryCopLiteWorker for test
 pkg/domain	domain.go	Debug	No need to watch tiflash_compute store cache for non-tikv store
-pkg/domain	domain.go	Debug	closest replica read is not enabled, skip check!
 pkg/domain	domain.go	Debug	loadSigningCertLoop exited.
-pkg/domain	domain.go	Debug	server contains no 'zone' label, disable closest replica read
 pkg/domain	domain.go	Debug	tiflash_compute store cache invalied, will update next query
 pkg/domain	domain.go	Error	WatchTiFlashComputeNodeChange watch channel closed
 pkg/domain	domain.go	Error	retrieveServerIDSession.NewSession fail
-pkg/domain	domain.go	Info	LoadSysVarCacheLoop exited.
-pkg/domain	domain.go	Info	PlanReplayerTaskCollectHandle exited.
-pkg/domain	domain.go	Info	PlanReplayerTaskCollectHandle started
 pkg/domain	domain.go	Info	PlanReplayerTaskDumpHandle exited.
 pkg/domain	domain.go	Info	PlanReplayerTaskDumpHandle started
-pkg/domain	domain.go	Info	WatchTiFlashComputeNodeChange exit
-pkg/domain	domain.go	Info	analyzeJobsCleanupWorker exited.
-pkg/domain	domain.go	Info	asyncLoadStats exited.
-pkg/domain	domain.go	Info	autoAnalyzeWorker exited.
-pkg/domain	domain.go	Info	closestReplicaReadCheckLoop exited.
-pkg/domain	domain.go	Info	deltaUpdateTickerWorker started.
-pkg/domain	domain.go	Info	domain closed
 pkg/domain	domain.go	Info	don't run ttl job manager
-pkg/domain	domain.go	Info	dumpColStatsUsageWorker exited.
-pkg/domain	domain.go	Info	dumpColStatsUsageWorker started.
-pkg/domain	domain.go	Info	dumpFileGcChecker exited.
-pkg/domain	domain.go	Info	dumpFileGcChecker started
-pkg/domain	domain.go	Info	gcStatsWorker exit preprocessing finished
-pkg/domain	domain.go	Info	gcStatsWorker exited.
-pkg/domain	domain.go	Info	gcStatsWorker ready to release owner
-pkg/domain	domain.go	Info	gcStatsWorker started.
-pkg/domain	domain.go	Info	globalBindHandleWorkerLoop exited.
-pkg/domain	domain.go	Info	globalConfigSyncerKeeper exited.
 pkg/domain	domain.go	Info	global_kill_test is enabled
-pkg/domain	domain.go	Info	indexUsageWorker exited.
 pkg/domain	domain.go	Info	instance plan eviction
-pkg/domain	domain.go	Info	loadPrivilegeInLoop exited.
-pkg/domain	domain.go	Info	loadStatsWorker exited.
 pkg/domain	domain.go	Info	loading system keyspace info schema
 pkg/domain	domain.go	Info	planCacheEvictTrigger exited.
 pkg/domain	domain.go	Info	planCacheMetricsAndVars exited.
-pkg/domain	domain.go	Info	readTableCostWorker exited.
-pkg/domain	domain.go	Info	start load stats sub workers
-pkg/domain	domain.go	Info	tidb server adaptive closest replica read is changed
 pkg/domain	domain.go	Info	topNSlowQueryLoop exited.
 pkg/domain	domain.go	Recover	loadBindingLoop
 pkg/domain	domain.go	Recover	planCacheEvictTrigger
 pkg/domain	domain.go	Recover	planCacheMetricsAndVars
 pkg/domain	domain.go	Recover	topNSlowQueryLoop
 pkg/domain	domain.go	Warn	LoadSysVarCacheLoop loop watch channel closed
-pkg/domain	domain.go	Warn	campaign owner failed
-pkg/domain	domain.go	Warn	gcStatsWorker exit preprocessing timeout, force exiting
 pkg/domain	domain.go	Warn	load privilege loop watch channel closed
 pkg/domain	domain.go	Warn	non tikv store, stop begin Advancer.
 pkg/domain	domain.go	Warn	notify update privilege message too large
-pkg/domain	plan_replayer.go	Debug	collect plan replayer task success
-pkg/domain	plan_replayer.go	Info	dumpFileGcChecker successful
-pkg/domain	plan_replayer.go	Info	planReplayerTaskDumpWorker exited.
-pkg/domain	plan_replayer.go	Info	planReplayerTaskDumpWorker started.
-pkg/domain	plan_replayer.go	Warn	collect plan replayer task failed
-pkg/domain	plan_replayer.go	Warn	delete mysql.plan_replayer_status record failed
-pkg/domain	plan_replayer.go	Warn	discard one plan replayer dump task
-pkg/domain	plan_replayer.go	Warn	dump task result failed
-pkg/domain	plan_replayer.go	Warn	failed to get server info
-pkg/domain	plan_replayer.go	Warn	generate task file failed
-pkg/domain	plan_replayer.go	Warn	get global ext storage failed
-pkg/domain	plan_replayer.go	Warn	insert mysql.plan_replayer_status record failed
-pkg/domain	plan_replayer.go	Warn	parseTime failed
-pkg/domain	plan_replayer.go	Warn	remove file failed
-pkg/domain	plan_replayer.go	Warn	walk dir failed
 pkg/domain	plan_replayer_dump.go	Info	dump file failed
 pkg/domain	plan_replayer_dump.go	Info	start to dump plan replayer result
 pkg/domain	plan_replayer_dump.go	Warn	Closing zip file failed
@@ -371,7 +326,6 @@ pkg/executor	adapter.go	Warn	fail to find prepared ast for dumping plan replayer
 pkg/executor	adapter.go	Warn	fail to generate plan info
 pkg/executor	adapter.go	Warn	kill, this SQL might be stuck in the network stack while writing packets to the client.
 pkg/executor	admin.go	Info	clean up dangling index
-pkg/executor	analyze.go	Error	failed to get server info
 pkg/executor	analyze.go	Error	receive error when saving analyze results
 pkg/executor	analyze.go	Info	save analyze results concurrently
 pkg/executor	analyze.go	Info	save analyze results in single-thread
@@ -454,9 +408,7 @@ pkg/executor	mview_refresh.go	Warn	refresh materialized view: failed to finalize
 pkg/executor	mview_refresh.go	Warn	refresh materialized view: failed to mark refresh_failed alert
 pkg/executor	plan_replayer.go	Debug	plan replayer: skip error
 pkg/executor	plan_replayer.go	Debug	plan replayer: skip existing schema item
-pkg/executor	plan_replayer.go	Info	collect plan replayer task success
 pkg/executor	plan_replayer.go	Warn	collect task failed
-pkg/executor	plan_replayer.go	Warn	insert mysql.plan_replayer_status record failed
 pkg/executor	plan_replayer.go	Warn	remove mysql.plan_replayer_status record failed
 pkg/executor	prepared.go	Warn	rebuild plan in EXECUTE statement failed
 pkg/executor	revoke.go	Error	rollback error occur at grant privilege
@@ -469,32 +421,13 @@ pkg/executor	set.go	Warn	failed to parse effective external workload GC life tim
 pkg/executor	set.go	Warn	failed to update external workload GC life time
 pkg/executor	show.go	Info	fillDistributionJobToChunk
 pkg/executor	simple.go	Debug	execute rollback statement
-pkg/executor	simple.go	Error	Failed to broadcast flush stats delta command
-pkg/executor	simple.go	Error	Failed to broadcast refresh stats command
 pkg/executor	simple.go	Error	Failed to check caching_sha2_password
-pkg/executor	simple.go	Error	Failed to dump stats delta to KV from remote
-pkg/executor	simple.go	Error	Failed to dump stats delta to KV on the current instance
 pkg/executor	simple.go	Error	Failed to format flush stats delta statement
 pkg/executor	simple.go	Error	Failed to format refresh stats statement
-pkg/executor	simple.go	Error	Failed to refresh stats from remote
-pkg/executor	simple.go	Error	Failed to refresh stats on the current instance
 pkg/executor	simple.go	Info	Killed remote connection
 pkg/executor	simple.go	Info	Killing connection in current instance redirected from remote TiDB
-pkg/executor	simple.go	Info	No table in the database when flushing stats delta
-pkg/executor	simple.go	Info	No table in the database when refreshing stats
-pkg/executor	simple.go	Info	No valid database or table to flush stats delta
-pkg/executor	simple.go	Info	No valid database or table to refresh stats
-pkg/executor	simple.go	Info	Successfully broadcast query
-pkg/executor	simple.go	Info	Successfully dumped stats delta to KV from remote
-pkg/executor	simple.go	Info	Successfully dumped stats delta to KV on the current instance
-pkg/executor	simple.go	Info	Successfully refreshed statistics from remote
-pkg/executor	simple.go	Info	Successfully refreshed statistics on the current instance
 pkg/executor	simple.go	Info	execute reload tls
 pkg/executor	simple.go	Warn	Fail to create user
-pkg/executor	simple.go	Warn	Failed to find database when flushing stats delta
-pkg/executor	simple.go	Warn	Failed to find database when refreshing stats
-pkg/executor	simple.go	Warn	Failed to find table when flushing stats delta
-pkg/executor	simple.go	Warn	Failed to find table when refreshing stats
 pkg/executor	slow_query.go	Error	close slow log file failed.
 pkg/executor	slow_query.go	Error	decode plan in slow log failed
 pkg/executor	slow_query.go	Warn	slow query parse slow log error
@@ -942,7 +875,6 @@ pkg/server/handler/tikvhandler	dxf.go	Warn	failed to set DXF schedule tune facto
 pkg/server/handler/tikvhandler	tikv_handler.go	Error	can not find the database of the table
 pkg/server/handler/tikvhandler	tikv_handler.go	Error	failed to close response body
 pkg/server/handler/tikvhandler	tikv_handler.go	Error	failed to get owner id
-pkg/server/handler/tikvhandler	tikv_handler.go	Error	failed to get server info
 pkg/server/handler/tikvhandler	tikv_handler.go	Error	failed to get session domain
 pkg/server/handler/tikvhandler	tikv_handler.go	Error	failed to resign DDL owner
 pkg/server/handler/ttlhandler	ttl.go	Error	failed to get session domain

@@ -7,7 +7,7 @@ func	pkg/ddl/jobsubmit	3
 func	pkg/ddl/notifier	1
 func	pkg/ddl/schematracker	17
 func	pkg/distsql	9
-func	pkg/domain	28
+func	pkg/domain	27
 func	pkg/domain/crossks	4
 func	pkg/domain/infosync	12
 func	pkg/domain/serverinfo	7
@@ -55,7 +55,7 @@ func	pkg/inference/embedding/nvidia	5
 func	pkg/inference/embedding/openai	4
 func	pkg/inference/embedding/tidbcloud	5
 func	pkg/infoschema	66
-func	pkg/infoschema/issyncer	7
+func	pkg/infoschema/issyncer	6
 func	pkg/infoschema/perfschema	1
 func	pkg/ingestor/globalsort	3
 func	pkg/ingestor/ingestcli	2
@@ -111,7 +111,7 @@ func	pkg/resourcemanager	1
 func	pkg/resourcemanager/pool/spool	1
 func	pkg/resourcemanager/pool/workerpool	1
 func	pkg/resourcemanager/util	1
-func	pkg/server	34
+func	pkg/server	33
 func	pkg/server/handler/optimizor	2
 func	pkg/server/handler/tikvhandler	10
 func	pkg/server/internal/packetio	9

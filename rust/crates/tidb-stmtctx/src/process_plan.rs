@@ -394,6 +394,9 @@ pub struct ProcessPlanInfo {
     /// Go `StmtCtx.IsDDLJobInQueue`: the statement's DDL job is queued and
     /// the session waits for it.
     pub is_ddl_job_in_queue: bool,
+    /// Go `StmtCtx.GetPlan()` is a `*core.DDL` over an
+    /// `*ast.FlashBackToTimestampStmt`: the statement is FLASHBACK CLUSTER.
+    pub is_flashback_cluster: bool,
     /// Go `physicalop.GetStatsInfo(ProcessInfo.Plan)`: empty for a row
     /// without a plan (a binary EXECUTE's is nil).
     pub stats_info: std::collections::HashMap<String, u64>,
@@ -510,6 +513,7 @@ impl ProcessPlanInfo {
             plan_facts,
             is_fast_plan,
             is_ddl_job_in_queue,
+            is_flashback_cluster,
             stats_info,
             previous_stats_info,
             max_execution_time,
@@ -553,6 +557,7 @@ impl ProcessPlanInfo {
         *plan_facts = None;
         *is_fast_plan = false;
         *is_ddl_job_in_queue = false;
+        *is_flashback_cluster = false;
         *max_execution_time = 0;
         *execution_started = None;
         *explain_marker = false;
@@ -579,6 +584,7 @@ impl Default for ProcessPlanInfo {
             plan_facts: Default::default(),
             is_fast_plan: Default::default(),
             is_ddl_job_in_queue: Default::default(),
+            is_flashback_cluster: Default::default(),
             stats_info: Default::default(),
             previous_stats_info: Default::default(),
             max_execution_time: Default::default(),

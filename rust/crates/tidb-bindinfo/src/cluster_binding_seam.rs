@@ -166,6 +166,7 @@ pub fn start_binding_cache(
         return Ok((bindings, BindingReloader { stop: None, worker: None }));
     }
     owner.campaign_owner(&[]).map_err(|error| {
+        tidb_logutil::bg_logger().warn("campaign owner failed", &[tidb_logutil::zap_error(&error)]);
         bindings.close();
         error
     })?;
@@ -264,6 +265,7 @@ impl BindingReloader {
                     }
                 }));
                 target.close();
+                tidb_logutil::bg_logger().info("globalBindHandleWorkerLoop exited.", &[]);
                 if let Err(payload) = result {
                     tidb_util::misc::recover("domain", "globalBindHandleWorkerLoop", payload);
                 }

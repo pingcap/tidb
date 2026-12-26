@@ -101,9 +101,9 @@ fn test_manager() {
         .get_latest()
         .table_info_by_name("mysql", "tidb_import_jobs")
         .unwrap();
-    assert!(pins.blocks(i64::MAX, &[table.read().id]));
+    assert!(pins.blocker(i64::MAX, &[table.read().id]).is_some());
     rows(&mut session, "commit");
-    assert!(!pins.blocks(i64::MAX, &[table.read().id]));
+    assert!(pins.blocker(i64::MAX, &[table.read().id]).is_none());
     // Closing a target session with table locks enabled must not look up
     // a Domain for an empty set of locks.
     use tidb_config::config_tree::config::{table_lock_enabled, update_global};
@@ -775,7 +775,7 @@ fn test_manager_etcd() {
         client.get(b"closed"),
         Err(tidb_pd_client::EtcdError::Closed)
     );
-    observer.delete_prefix(b"").unwrap();
+    observer.delete_prefix(b"", Duration::from_secs(10)).unwrap();
 }
 
 /// Go `zzprobe/o15_named_sql.TestNamedKeyspaceSQL`: named codec through SQL.

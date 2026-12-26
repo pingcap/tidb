@@ -497,7 +497,7 @@ impl SysvarReloader {
         let worker_signal = Arc::clone(&signal);
         let worker_stats = Arc::clone(&stats);
         let worker = tidb_worker_stack::sql_worker_thread("sysvar-reloader")
-            .spawn(tidb_util::misc::recovered("domain", "LoadSysVarCacheLoop", move || {
+            .spawn(tidb_util::misc::recovered("domain", "LoadSysVarCacheLoop", tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "LoadSysVarCacheLoop exited.", move || {
                 let (lock, condvar) = &*worker_signal;
                 loop {
                     let mut state = match lock.lock() {
@@ -541,7 +541,7 @@ impl SysvarReloader {
                         }
                     }
                 }
-            }))
+            })))
             .map_err(SysvarReloadError::Spawn)?;
         Ok(Self {
             signal,

@@ -107,6 +107,28 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 /// it is given and must not load one from this cache.
 pub type PublishHook = Box<dyn Fn(&SessionExtendedInfoSchema) + Send + Sync>;
 
+/// Go `sessmgr.InfoSchemaCoordinator`: what following the schema asks of the
+/// node's sessions.
+pub trait InfoSchemaCoordinator: Send + Sync {
+    /// Go `KillNonFlashbackClusterConn`: a reload learnt of a FLASHBACK
+    /// CLUSTER.
+    fn kill_non_flashback_cluster_conn(&self);
+    /// The transaction of a connection, for the line about one that holds a
+    /// DDL job back (Go `CheckOldRunningTxn`).
+    fn connection_transaction(&self, connection_id: u64) -> ConnectionTransaction;
+}
+
+/// Go `TransactionContext`'s `StartTS` and `mdlRequestSource`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ConnectionTransaction {
+    /// Go `TransactionContext.StartTS`; 0 without a transaction.
+    pub start_ts: u64,
+    /// Go `RequestSource.RequestSourceInternal`.
+    pub internal: bool,
+    /// Go `RequestSource.RequestSourceType`.
+    pub request_source: String,
+}
+
 /// Its `bool` is Go `LoadWithTS`'s `isSnapshot`: the image is built for a
 /// snapshot read, not for publication.
 pub type SchemaBuilder = Box<
@@ -154,6 +176,9 @@ pub struct InfoCache {
     row_ids: RwLock<Option<Arc<dyn tidb_table::table_from_meta::TableAutoIds>>>,
     /// The installed [`PublishHook`].
     publish_hook: RwLock<Option<PublishHook>>,
+    /// The node's [`InfoSchemaCoordinator`]; the schema of another keyspace
+    /// has none (Go `crossks.schemaCoordinator` kills nothing).
+    coordinator: std::sync::OnceLock<Box<dyn InfoSchemaCoordinator>>,
 }
 
 /// Go `InfoCache.GetLatest`'s counters. A schema is always published here,
@@ -197,6 +222,7 @@ impl InfoCache {
             loading: Mutex::new(()),
             row_ids: RwLock::new(None),
             publish_hook: RwLock::new(None),
+            coordinator: std::sync::OnceLock::new(),
         }
     }
 
@@ -346,6 +372,37 @@ impl InfoCache {
             .publish_hook
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    /// Installs the node's [`InfoSchemaCoordinator`], once.
+    pub fn install_coordinator(&self, coordinator: Box<dyn InfoSchemaCoordinator>) {
+        let _ = self.coordinator.set(coordinator);
+    }
+
+    /// Go `Syncer.isCoordinatorGetter`.
+    pub fn coordinator(&self) -> Option<&dyn InfoSchemaCoordinator> {
+        self.coordinator.get().map(AsRef::as_ref)
+    }
+
+    /// Go `Syncer.postReload`'s `ActionFlashbackCluster` half. Its
+    /// `ActionUnlockTable` half empties the store's `MemCache`, which this
+    /// port's point get does not read through.
+    pub(crate) fn post_reload(
+        &self,
+        old_ver: i64,
+        curr_ver: i64,
+        change: &tidb_infoschema_isvalidator::RelatedSchemaChange,
+    ) {
+        if old_ver == curr_ver {
+            return;
+        }
+        for &ac in &change.action_types {
+            if ac == u64::from(tidb_model::ActionType::ACTION_FLASHBACK_CLUSTER.0) {
+                if let Some(coordinator) = self.coordinator() {
+                    coordinator.kill_non_flashback_cluster_conn();
+                }
+            }
+        }
     }
 
     fn warm(&self, schema: &SessionExtendedInfoSchema) {

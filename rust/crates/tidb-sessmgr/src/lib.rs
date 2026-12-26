@@ -248,6 +248,9 @@ pub fn truncate_process_info(info: &str, full: bool) -> String {
 struct ProcessEntry {
     /// Its guard is dropped; the connection's session is gone.
     retired: bool,
+    connection_id: u64,
+    /// Go `SessionVars.RequestSourceType` of an internal session.
+    request_source: String,
     user: String,
     host: String,
     db: String,
@@ -668,6 +671,27 @@ impl ProcessRegistry {
         Some(access(&mut entry))
     }
 
+    /// A session's transaction, internal sessions included: its start
+    /// timestamp, whether it is internal and an internal one's request source.
+    pub fn connection_transaction(&self, connection_id: u64) -> Option<(u64, bool, String)> {
+        fn read(entry: &ProcessEntry) -> (u64, bool, String) {
+            (entry.published_start_ts(), entry.restricted, entry.request_source.clone())
+        }
+        self.with_entry(connection_id, |entry| read(entry)).or_else(|| {
+            let internal: Vec<SharedProcessEntry> = self
+                .internal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect();
+            internal.iter().find_map(|entry| {
+                let entry = entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                (entry.connection_id == connection_id).then(|| read(&entry))
+            })
+        })
+    }
+
     fn client_entry_snapshot(&self) -> Vec<(u64, SharedProcessEntry)> {
         self.lock()
             .iter()
@@ -768,6 +792,8 @@ impl ProcessRegistry {
     ) -> ProcessGuard {
         let entry = Arc::new(Mutex::new(ProcessEntry {
             retired: false,
+            connection_id: id,
+            request_source: String::new(),
             user,
             host,
             db,
@@ -1336,6 +1362,25 @@ impl SessionManager for ProcessRegistry {
         self.kill_with_signal(connection_id, query, kill_signal(max_execution_time, runaway), "");
     }
 
+    /// Go `Server.KillNonFlashbackClusterConn`.
+    fn kill_non_flashback_cluster_conn(&self) {
+        for (id, entry) in self.client_entry_snapshot() {
+            let plan = entry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .process_plan_info
+                .clone();
+            let flashback_cluster = plan.is_some_and(|plan| {
+                plan.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_flashback_cluster
+            });
+            if !flashback_cluster {
+                SessionManager::kill(self, id, false, false, false);
+            }
+        }
+    }
+
     fn get_client_capability_list(&self) -> Vec<u32> {
         self.entry_snapshot()
             .into_iter()
@@ -1769,6 +1814,13 @@ impl ProcessGuard {
     /// Installs the session's live `BriefBinaryPlan` publication cell.
     pub fn set_process_plan_info(&self, plan: Arc<Mutex<tidb_stmtctx::ProcessPlanInfo>>) {
         self.registry.set_process_plan_info(self.id, plan);
+    }
+
+    /// The request source an internal session runs under.
+    pub fn set_request_source(&self, source: &str) {
+        source.clone_into(
+            &mut self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).request_source,
+        );
     }
 
     /// Go `ProcessInfo.SQLCPUUsage = &vars.SQLCPUUsages`.

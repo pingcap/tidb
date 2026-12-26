@@ -551,6 +551,20 @@ pub fn recovered(metrics_label: &'static str, func_info: &'static str, f: impl F
     }
 }
 
+/// `f` as a goroutine's body under Go's `defer logger.Info(message)`.
+pub fn logged_exit(logger: tidb_log::Logger, message: &'static str, f: impl FnOnce()) -> impl FnOnce() {
+    struct Exit(tidb_log::Logger, &'static str);
+    impl Drop for Exit {
+        fn drop(&mut self) {
+            self.0.info(self.1, &[]);
+        }
+    }
+    move || {
+        let _exit = Exit(logger, message);
+        f();
+    }
+}
+
 /// `f` as a goroutine's body under Go's
 /// `defer Recover(metrics_label, func_info, nil, true)`: the server does not
 /// work without this goroutine, so its panic ends the process.

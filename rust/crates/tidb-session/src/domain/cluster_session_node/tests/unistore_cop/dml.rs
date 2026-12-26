@@ -257,6 +257,7 @@ fn a_transaction_that_only_read_ends_without_a_rollback() {
         };
         (count("rollback"), count("commit"))
     }
+    let _mode = OptimisticAutoCommit::new();
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 1061);
     exec_all(&mut tk, &["create table rb(a int primary key, b int)", "insert into rb values (1,1)"]);
@@ -290,4 +291,23 @@ fn a_transaction_that_only_read_ends_without_a_rollback() {
         }
     }
     assert!(differences.is_empty(), "{differences:#?}");
+}
+
+/// What the line about a transaction that holds a DDL job back says of it
+/// (Go `RemoveLockDDLJobs`: `TxnCtx.StartTS` and `mdlRequestSource`).
+#[test]
+fn a_connections_transaction_is_known_to_the_schema_syncer() {
+    let (stack, _users) = cop_backed_stack();
+    let transaction = |id: u64| {
+        let coordinator = stack.factory.catalog.coordinator().expect("the node's process list");
+        coordinator.connection_transaction(id)
+    };
+    let mut tk = session(&stack, 1062);
+    assert_eq!(transaction(1062), Default::default());
+    exec_all(&mut tk, &["create table held (a int)", "begin", "select * from held"]);
+    let start_ts: u64 = q(&mut tk, "select @@tidb_current_ts")[0][0].parse().unwrap();
+    let held = transaction(1062);
+    assert_eq!((held.start_ts, held.internal, held.request_source.as_str()), (start_ts, false, ""));
+    exec_all(&mut tk, &["commit"]);
+    assert_eq!(transaction(1062).start_ts, 0);
 }

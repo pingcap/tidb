@@ -22,7 +22,6 @@ use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_executor::ddl_exec::WriteOutcome;
 
 use super::ClusterServerSession;
-use tidb_executor::stats_exec::FlushStatsDeltaTargets;
 
 /// Go answers the statistics statements with an OK packet carrying no rows.
 const NO_ROWS: WriteOutcome = WriteOutcome {
@@ -41,6 +40,34 @@ fn into_driver_error(error: SqlQueryError) -> tidb_driver_error::DriverError {
             .with_identity_opt(error.identity),
     )
 }
+
+/// The failure and the success line of each way a statistics statement runs.
+struct StatsStatementLogs {
+    from_remote: (&'static str, &'static str),
+    broadcast: (&'static str, &'static str),
+    current_instance: (&'static str, &'static str),
+}
+
+const FLUSH_STATS_DELTA_LOGS: StatsStatementLogs = StatsStatementLogs {
+    from_remote: (
+        "Failed to dump stats delta to KV from remote",
+        "Successfully dumped stats delta to KV from remote",
+    ),
+    broadcast: ("Failed to broadcast flush stats delta command", "Successfully broadcast query"),
+    current_instance: (
+        "Failed to dump stats delta to KV on the current instance",
+        "Successfully dumped stats delta to KV on the current instance",
+    ),
+};
+
+const REFRESH_STATS_LOGS: StatsStatementLogs = StatsStatementLogs {
+    from_remote: ("Failed to refresh stats from remote", "Successfully refreshed statistics from remote"),
+    broadcast: ("Failed to broadcast refresh stats command", "Successfully broadcast query"),
+    current_instance: (
+        "Failed to refresh stats on the current instance",
+        "Successfully refreshed statistics on the current instance",
+    ),
+};
 
 impl<'s> ClusterServerSession<'s> {
     /// The statistics handle the session's services hold, for the running
@@ -62,28 +89,69 @@ impl<'s> ClusterServerSession<'s> {
         Ok(NO_ROWS)
     }
 
+    /// Go `executeFlushStatsDelta`.
     pub(super) fn run_flush_stats_delta(
         &mut self,
-        targets: &FlushStatsDeltaTargets,
+        objects: &[tidb_ast::StatsObject],
+        cluster: bool,
+        sql: &str,
     ) -> Result<WriteOutcome, SqlQueryError> {
-        let service = self.stats_statement_service();
-        self
-            .session
-            .run_flush_stats_delta(targets, service.as_ref())
-            .map_err(super::map_error)?;
-        Ok(NO_ROWS)
+        self.run_on_instances(cluster, sql, &FLUSH_STATS_DELTA_LOGS, |node, service| {
+            node.session.run_flush_stats_delta(objects, service)
+        })
     }
 
-    /// Go `executeRefreshStatsOnCurrentInstance`.
+    /// Go `executeRefreshStats`.
     pub(super) fn run_refresh_stats(
         &mut self,
         refresh: &tidb_ast::RefreshStatsStmt,
+        sql: &str,
     ) -> Result<WriteOutcome, SqlQueryError> {
-        let service = self.stats_statement_service();
-        self
-            .session
-            .run_refresh_stats(refresh, service.as_ref())
-            .map_err(super::map_error)?;
+        self.run_on_instances(refresh.cluster_wide, sql, &REFRESH_STATS_LOGS, |node, service| {
+            node.session.run_refresh_stats(refresh, service)
+        })
+    }
+
+    /// Runs `current_instance` here, or broadcasts a CLUSTER statement to
+    /// every TiDB as the fully qualified `sql`: a peer without this session's
+    /// current database would not find an unqualified table. What a peer
+    /// broadcast runs here.
+    fn run_on_instances(
+        &mut self,
+        cluster: bool,
+        sql: &str,
+        logs: &StatsStatementLogs,
+        current_instance: impl FnOnce(
+            &mut Self,
+            &dyn tidb_executor::stats_exec::StatsStatementService,
+        ) -> Result<(), tidb_driver_error::DriverError>,
+    ) -> Result<WriteOutcome, SqlQueryError> {
+        let from_remote = self.session.is_from_remote();
+        let broadcast = cluster && !from_remote;
+        let result = if broadcast {
+            self.session.broadcast(sql)
+        } else {
+            let service = self.stats_statement_service();
+            current_instance(self, service.as_ref())
+        };
+        let statement = tidb_log::Field::string("sql", sql);
+        let (failed, succeeded) = if from_remote {
+            logs.from_remote
+        } else if cluster {
+            logs.broadcast
+        } else {
+            logs.current_instance
+        };
+        match result {
+            Ok(()) if broadcast => tidb_logutil::bg_logger().info(succeeded, &[statement]),
+            Ok(()) => tidb_stats_handle_logutil::stats_logger().info(succeeded, &[statement]),
+            Err(error) => {
+                let error = super::map_error(error);
+                tidb_stats_handle_logutil::stats_err_verbose_logger()
+                    .error(failed, &[statement, tidb_logutil::zap_error(&error)]);
+                return Err(error);
+            }
+        }
         Ok(NO_ROWS)
     }
 

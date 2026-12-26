@@ -513,7 +513,7 @@ mod tests {
         fn put(&self, _: &str, _: &[u8]) -> Result<(), String> {
             Err("read-only discovery".into())
         }
-        fn delete_prefix(&self, _: &str) -> Result<(), String> {
+        fn delete_prefix(&self, _: &str, _: std::time::Duration) -> Result<(), String> {
             Err("read-only discovery".into())
         }
     }

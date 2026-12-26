@@ -285,6 +285,7 @@ enum EtcdCommand {
     /// `DeleteKeysWithPrefixFromEtcd`.
     DeletePrefix {
         prefix: Vec<u8>,
+        timeout: Duration,
         reply: mpsc::Sender<Result<(), EtcdError>>,
     },
     /// One PUT with a lease attached -- the serverinfo key's spelling.
@@ -546,6 +547,16 @@ impl EtcdClient {
         )
     }
 
+    /// Runs the command `command` builds around its reply channel.
+    fn call<T>(
+        &self,
+        command: impl FnOnce(mpsc::Sender<Result<T, EtcdError>>) -> EtcdCommand,
+    ) -> Result<T, EtcdError> {
+        let (reply, response) = mpsc::unbounded();
+        self.shared.commands.send(command(reply)).map_err(|_| EtcdError::Closed)?;
+        response.recv().unwrap_or(Err(EtcdError::Closed))
+    }
+
     /// Puts one key with no lease attached, exactly as
     /// `OwnerUpdateGlobalVersion` does.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<(), EtcdError> {
@@ -563,17 +574,12 @@ impl EtcdClient {
         value: &[u8],
         timeout: Duration,
     ) -> Result<(), EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::Put {
-                key: self.namespace_key(key),
-                value: value.to_vec(),
-                timeout,
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed))
+        self.call(|reply| EtcdCommand::Put {
+            key: self.namespace_key(key),
+            value: value.to_vec(),
+            timeout,
+            reply,
+        })
     }
 
     /// Puts one key under a lease: the key expires with the lease -- the
@@ -590,18 +596,13 @@ impl EtcdClient {
         lease: i64,
         timeout: Duration,
     ) -> Result<(), EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::PutWithLease {
-                key: self.namespace_key(key),
-                value: value.to_vec(),
-                lease,
-                timeout,
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed))
+        self.call(|reply| EtcdCommand::PutWithLease {
+            key: self.namespace_key(key),
+            value: value.to_vec(),
+            lease,
+            timeout,
+            reply,
+        })
     }
 
     /// Grants a lease of `ttl_seconds`; answers `(lease id, the TTL the
@@ -616,51 +617,31 @@ impl EtcdClient {
         ttl_seconds: i64,
         timeout: Duration,
     ) -> Result<(i64, i64), EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::LeaseGrant {
-                ttl_seconds,
-                timeout,
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed))
+        self.call(|reply| EtcdCommand::LeaseGrant {
+            ttl_seconds,
+            timeout,
+            reply,
+        })
     }
 
     /// Revokes a lease; every key stored under it expires immediately --
     /// the graceful-shutdown half of the serverinfo session.
     pub fn lease_revoke(&self, id: i64) -> Result<(), EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::LeaseRevoke { id, reply })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed))
+        self.call(|reply| EtcdCommand::LeaseRevoke { id, reply })
     }
 
     /// One keepalive round for the lease -- Go's `KeepAliveOnce`. Answers
     /// the refreshed TTL in seconds.
     pub fn lease_keep_alive_once(&self, id: i64) -> Result<i64, EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::LeaseKeepAliveOnce { id, reply })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed))
+        self.call(|reply| EtcdCommand::LeaseKeepAliveOnce { id, reply })
     }
 
     /// Reads every key under the prefix -- `clientv3.WithPrefix()`.
     pub fn get_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::GetPrefix {
-                prefix: self.namespace_key(prefix),
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed)).map(|mut entries| {
+        self.call(|reply| EtcdCommand::GetPrefix {
+            prefix: self.namespace_key(prefix),
+            reply,
+        }).map(|mut entries| {
             for (key, _) in &mut entries {
                 self.strip_namespace(key);
             }
@@ -677,17 +658,12 @@ impl EtcdClient {
         to: &[u8],
         limit: i64,
     ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool), EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::Scan {
-                from: self.namespace_key(from),
-                to: self.namespace_key(to),
-                limit,
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed)).map(|(mut kvs, more)| {
+        self.call(|reply| EtcdCommand::Scan {
+            from: self.namespace_key(from),
+            to: self.namespace_key(to),
+            limit,
+            reply,
+        }).map(|(mut kvs, more)| {
             for (key, _) in &mut kvs {
                 self.strip_namespace(key);
             }
@@ -708,15 +684,10 @@ impl EtcdClient {
         &self,
         prefix: &[u8],
     ) -> Result<(Vec<EtcdKeyValue>, i64), EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::GetPrefixMetadata {
-                prefix: self.namespace_key(prefix),
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed)).map(|(mut entries, revision)| {
+        self.call(|reply| EtcdCommand::GetPrefixMetadata {
+            prefix: self.namespace_key(prefix),
+            reply,
+        }).map(|(mut entries, revision)| {
             for entry in &mut entries {
                 self.strip_namespace(&mut entry.key);
             }
@@ -731,17 +702,12 @@ impl EtcdClient {
         value: &[u8],
         lease: i64,
     ) -> Result<bool, EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::CreateWithLease {
-                key: self.namespace_key(key),
-                value: value.to_vec(),
-                lease,
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed))
+        self.call(|reply| EtcdCommand::CreateWithLease {
+            key: self.namespace_key(key),
+            value: value.to_vec(),
+            lease,
+            reply,
+        })
     }
 
     /// Atomically creates `key` under `lease`, or returns the existing key's
@@ -763,18 +729,13 @@ impl EtcdClient {
         lease: i64,
         timeout: Duration,
     ) -> Result<EtcdCreateOrGet, EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::CreateOrGetWithLease {
-                timeout,
-                key: self.namespace_key(key),
-                value: value.to_vec(),
-                lease,
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed)).map(|mut result| {
+        self.call(|reply| EtcdCommand::CreateOrGetWithLease {
+            timeout,
+            key: self.namespace_key(key),
+            value: value.to_vec(),
+            lease,
+            reply,
+        }).map(|mut result| {
             if let Some(entry) = &mut result.existing {
                 self.strip_namespace(&mut entry.key);
             }
@@ -784,16 +745,11 @@ impl EtcdClient {
 
     /// Creates `key` without a lease iff it does not exist.
     pub fn create(&self, key: &[u8], value: &[u8]) -> Result<bool, EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::Create {
-                key: self.namespace_key(key),
-                value: value.to_vec(),
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed))
+        self.call(|reply| EtcdCommand::Create {
+            key: self.namespace_key(key),
+            value: value.to_vec(),
+            reply,
+        })
     }
 
     /// Replaces `key` iff its current value equals `expected_value`.
@@ -803,17 +759,12 @@ impl EtcdClient {
         expected_value: &[u8],
         value: &[u8],
     ) -> Result<bool, EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::CompareValueAndPut {
-                key: self.namespace_key(key),
-                expected_value: expected_value.to_vec(),
-                value: value.to_vec(),
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed))
+        self.call(|reply| EtcdCommand::CompareValueAndPut {
+            key: self.namespace_key(key),
+            expected_value: expected_value.to_vec(),
+            value: value.to_vec(),
+            reply,
+        })
     }
 
     /// Replaces `key` under `lease` iff its modification revision still
@@ -825,18 +776,13 @@ impl EtcdClient {
         value: &[u8],
         lease: i64,
     ) -> Result<bool, EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::CompareAndPutWithLease {
-                key: self.namespace_key(key),
-                expected_mod_revision,
-                value: value.to_vec(),
-                lease,
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed))
+        self.call(|reply| EtcdCommand::CompareAndPutWithLease {
+            key: self.namespace_key(key),
+            expected_mod_revision,
+            value: value.to_vec(),
+            lease,
+            reply,
+        })
     }
 
     /// Replaces `key` iff its modification revision still equals
@@ -847,17 +793,12 @@ impl EtcdClient {
         expected_mod_revision: i64,
         value: &[u8],
     ) -> Result<bool, EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::CompareAndPut {
-                key: self.namespace_key(key),
-                expected_mod_revision,
-                value: value.to_vec(),
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed))
+        self.call(|reply| EtcdCommand::CompareAndPut {
+            key: self.namespace_key(key),
+            expected_mod_revision,
+            value: value.to_vec(),
+            reply,
+        })
     }
 
     /// Deletes `key` iff its modification revision still equals the expected
@@ -867,16 +808,11 @@ impl EtcdClient {
         key: &[u8],
         expected_mod_revision: i64,
     ) -> Result<bool, EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::DeleteIfModRevision {
-                key: self.namespace_key(key),
-                expected_mod_revision,
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed))
+        self.call(|reply| EtcdCommand::DeleteIfModRevision {
+            key: self.namespace_key(key),
+            expected_mod_revision,
+            reply,
+        })
     }
 
     /// Atomically deletes the listed keys and writes one leased key.
@@ -887,18 +823,13 @@ impl EtcdClient {
         value: &[u8],
         lease: i64,
     ) -> Result<(), EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::DeleteKeysAndPutWithLease {
-                delete_keys: delete_keys.iter().map(|key| self.namespace_key(key)).collect(),
-                key: self.namespace_key(key),
-                value: value.to_vec(),
-                lease,
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed))
+        self.call(|reply| EtcdCommand::DeleteKeysAndPutWithLease {
+            delete_keys: delete_keys.iter().map(|key| self.namespace_key(key)).collect(),
+            key: self.namespace_key(key),
+            value: value.to_vec(),
+            lease,
+            reply,
+        })
     }
 
     /// Deletes one key -- Go's `DeleteKeyFromEtcd`.
@@ -917,30 +848,21 @@ impl EtcdClient {
     }
 
     fn delete_count_with_timeout(&self, key: &[u8], timeout: Duration) -> Result<i64, EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::Delete {
-                key: self.namespace_key(key),
-                timeout,
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed))
+        self.call(|reply| EtcdCommand::Delete {
+            key: self.namespace_key(key),
+            timeout,
+            reply,
+        })
     }
 
-    /// Deletes every key under the prefix -- Go's
-    /// `DeleteKeysWithPrefixFromEtcd`.
-    pub fn delete_prefix(&self, prefix: &[u8]) -> Result<(), EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::DeletePrefix {
-                prefix: self.namespace_key(prefix),
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed))
+    /// Go `KV.Delete(ctx, prefix, clientv3.WithPrefix())` with the caller's
+    /// per-operation deadline.
+    pub fn delete_prefix(&self, prefix: &[u8], timeout: Duration) -> Result<(), EtcdError> {
+        self.call(|reply| EtcdCommand::DeletePrefix {
+            prefix: self.namespace_key(prefix),
+            timeout,
+            reply,
+        })
     }
 
     /// Reads one key. `None` means the key is absent.
@@ -959,16 +881,11 @@ impl EtcdClient {
         key: &[u8],
         timeout: Duration,
     ) -> Result<Option<Vec<u8>>, EtcdError> {
-        let (reply, response) = mpsc::unbounded();
-        self.shared
-            .commands
-            .send(EtcdCommand::Get {
-                key: self.namespace_key(key),
-                timeout,
-                reply,
-            })
-            .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed))
+        self.call(|reply| EtcdCommand::Get {
+            key: self.namespace_key(key),
+            timeout,
+            reply,
+        })
     }
 
     /// Publishes a schema version under the key TiDB's own owner writes.
@@ -1331,8 +1248,8 @@ impl KvWorker {
                 });
                 let _ = reply.send(result);
             }
-            EtcdCommand::DeletePrefix { prefix, reply } => {
-                let result = self.call(timeout, |conn| {
+            EtcdCommand::DeletePrefix { prefix, timeout: operation_timeout, reply } => {
+                let result = self.call(operation_timeout, |conn| {
                     let (key, range_end) = etcd_rpc::prefix_range(&prefix);
                     block_on(conn.kv().delete_range(conn.request(etcd_rpc::delete(key, range_end)))).map(|_| ())
                 });

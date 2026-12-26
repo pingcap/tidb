@@ -46,6 +46,7 @@ fn counted() -> std::collections::BTreeMap<String, f64> {
 /// each line's statements add, run in this order on one connection.
 #[test]
 fn a_statement_is_counted_as_in_go() {
+    let _mode = OptimisticAutoCommit::new();
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 1071);
     let mut differences = Vec::new();
