@@ -64,12 +64,15 @@ type BindingPlanInfo struct {
 	Reason    string
 }
 
+// ExplorePrivilegeChecker checks a target statement in the caller's session.
+type ExplorePrivilegeChecker func(stmt ast.StmtNode, db string) error
+
 // BindingPlanEvolution represents a series of APIs that help manage bindings automatically.
 type BindingPlanEvolution interface {
 	// TODO: RecordHistPlansAsBindings records the history plans as bindings for qualified queries.
 
 	// ExplorePlansForSQL explores plans for this SQL.
-	ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest string, analyze bool) ([]*BindingPlanInfo, error)
+	ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest string, analyze bool, check ExplorePrivilegeChecker) ([]*BindingPlanInfo, error)
 }
 
 type bindingAuto struct {
@@ -92,22 +95,26 @@ func newBindingAuto(sPool util.DestroyableSessionPool) BindingPlanEvolution {
 // 1. get historical plan candidates.
 // 2. generate new plan candidates.
 // 3. score all historical and newly-generated plan candidates and recommend the best one.
-func (ba *bindingAuto) ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest string, analyze bool) ([]*BindingPlanInfo, error) {
-	currentDB := stmtSCtx.GetSessionVars().CurrentDB
-	charset, collation := stmtSCtx.GetSessionVars().GetCharsetInfo()
-	historicalPlans, err := ba.getBindingPlanInfo(currentDB, sqlOrDigest, charset, collation)
+func (ba *bindingAuto) ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest string, analyze bool, check ExplorePrivilegeChecker) ([]*BindingPlanInfo, error) {
+	sqlOrDigest = strings.TrimSpace(sqlOrDigest)
+	byDigest := len(sqlOrDigest) == 64 && !strings.Contains(sqlOrDigest, " ")
+	historicalPlans, err := ba.getBindingPlanInfo(stmtSCtx, sqlOrDigest, byDigest, check)
 	if err != nil {
 		return nil, err
 	}
 
-	generatedPlans, err := ba.planGenerator.Generate(currentDB, sqlOrDigest, charset, collation, stmtSCtx.GetSessionVars().EnableRedactLog)
-	if err != nil {
-		return nil, err
-	}
-
-	if analyze {
-		if err := ba.runToGetExecInfo(generatedPlans); err != nil {
+	var generatedPlans []*BindingPlanInfo
+	if !byDigest {
+		vars := stmtSCtx.GetSessionVars()
+		charset, collation := vars.GetCharsetInfo()
+		generatedPlans, err = ba.planGenerator.Generate(vars.CurrentDB, sqlOrDigest, charset, collation, vars.EnableRedactLog)
+		if err != nil {
 			return nil, err
+		}
+		if analyze {
+			if err := ba.runToGetExecInfo(generatedPlans); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -163,14 +170,22 @@ func (ba *bindingAuto) runToGetExecInfo(plans []*BindingPlanInfo) error {
 }
 
 // getBindingPlanInfo retrieves the binding plan info for the given SQL or digest.
-func (ba *bindingAuto) getBindingPlanInfo(currentDB, sqlOrDigest, charset, collation string) ([]*BindingPlanInfo, error) {
-	// parse and normalize sqlOrDigest
-	// if the length is 64 and it has no " ", treat it as a digest.
+func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, sqlOrDigest string, byDigest bool, check ExplorePrivilegeChecker) ([]*BindingPlanInfo, error) {
 	var whereCond string
-	sqlOrDigest = strings.TrimSpace(sqlOrDigest)
-	if len(sqlOrDigest) == 64 && !strings.Contains(sqlOrDigest, " ") {
+	var checkBinding func(*Binding) error
+	if byDigest {
 		whereCond = "where sql_digest = %?"
+		// Only the stored binding identifies the target of a digest lookup.
+		checkBinding = func(b *Binding) error {
+			stmt, err := parser.New().ParseOneStmt(b.BindSQL, b.Charset, b.Collation)
+			if err != nil {
+				return err
+			}
+			return check(stmt, b.Db)
+		}
 	} else {
+		currentDB := stmtSCtx.GetSessionVars().CurrentDB
+		charset, collation := stmtSCtx.GetSessionVars().GetCharsetInfo()
 		p := parser.New()
 		stmtNode, err := p.ParseOneStmt(sqlOrDigest, charset, collation)
 		if err != nil {
@@ -178,9 +193,19 @@ func (ba *bindingAuto) getBindingPlanInfo(currentDB, sqlOrDigest, charset, colla
 		}
 		db := utilparser.GetDefaultDB(stmtNode, currentDB)
 		sqlOrDigest, _ = NormalizeStmtForBinding(stmtNode, db, false)
+		if sqlOrDigest == "" {
+			return nil, errors.NewNoStackError("unsupported EXPLAIN EXPLORE target")
+		}
+		if explain, ok := stmtNode.(*ast.ExplainStmt); ok {
+			stmtNode = explain.Stmt
+		}
+		// Check once before reading history or exploring any hints in the pool.
+		if err := check(stmtNode, currentDB); err != nil {
+			return nil, err
+		}
 		whereCond = "where original_sql = %?"
 	}
-	bindings, err := readBindingsFromStorage(ba.sPool, whereCond, sqlOrDigest)
+	bindings, err := readBindingsFromStorage(ba.sPool, checkBinding, whereCond, sqlOrDigest)
 	if err != nil {
 		return nil, err
 	}

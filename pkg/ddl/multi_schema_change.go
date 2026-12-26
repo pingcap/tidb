@@ -441,13 +441,13 @@ func collectSubJob(m *model.MultiSchemaInfo, jobW *JobWrapper) {
 
 func appendInvolvingSchemaInfo(dst []model.InvolvingSchemaInfo, src ...model.InvolvingSchemaInfo) []model.InvolvingSchemaInfo {
 	type key struct {
-		database, table, policy, resourceGroup string
+		database, table, policy, resourceGroup, affinityTableGroup string
 	}
 	index := make(map[key]int, len(dst)+len(src))
 	result := dst[:0]
 	for _, entries := range [][]model.InvolvingSchemaInfo{dst, src} {
 		for _, info := range entries {
-			k := key{info.Database, info.Table, info.Policy, info.ResourceGroup}
+			k := key{info.Database, info.Table, info.Policy, info.ResourceGroup, info.AffinityTableGroup}
 			if i, ok := index[k]; ok {
 				if info.Mode == model.ExclusiveInvolving {
 					result[i].Mode = model.ExclusiveInvolving
@@ -635,6 +635,6 @@ func finishMultiSchemaJob(job *model.Job, t *meta.Mutator) (ver int64, err error
 	if err != nil {
 		return 0, err
 	}
-	job.FinishTableJob(model.JobStateDone, model.StateNone, ver, tblInfo)
+	finishTableJobWithMViewChanges(job, model.StateNone, ver, tblInfo, nil)
 	return 0, err
 }

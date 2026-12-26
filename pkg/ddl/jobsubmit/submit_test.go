@@ -29,9 +29,11 @@ import (
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/tracing"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -259,6 +261,50 @@ func TestSubmitBatchAllocatesIDsAndInsertsJob(t *testing.T) {
 	env.tk.MustQuery(
 		fmt.Sprintf("select schema_ids, table_ids from mysql.tidb_ddl_job where job_id = %d", spec.Job.ID),
 	).Check(testkit.Rows(fmt.Sprintf("0 %d", spec.Job.TableID)))
+}
+
+func TestSubmitBatchReservesAffinityTableGroupIDs(t *testing.T) {
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+	env := newSubmitTestEnv(t)
+	submit := func(partitions, memberSlots int64) (*model.Job, *model.AffinityTableGroupInfo, error) {
+		group := &model.AffinityTableGroupInfo{Name: ast.NewCIStr("G"), Partitions: partitions, MemberSlots: memberSlots}
+		spec := &jobsubmit.JobSpec{
+			Job: &model.Job{
+				Version:             model.JobVersion2,
+				Type:                model.ActionCreateAffinityTableGroup,
+				SchemaName:          "g",
+				InvolvingSchemaInfo: []model.InvolvingSchemaInfo{{AffinityTableGroup: "g"}},
+			},
+			Args: &model.AffinityTableGroupArgs{GroupInfo: group},
+		}
+		return spec.Job, group, jobsubmit.SubmitBatch(ctx, env.opts, []*jobsubmit.JobSpec{spec})
+	}
+
+	before := getGlobalIDForSubmitTest(ctx, t, env.store)
+	job, group, err := submit(4, 8)
+	require.NoError(t, err)
+	require.Equal(t, before+1, group.ID)
+	require.Equal(t, group.ID, job.SchemaID)
+	require.Equal(t, before+2, job.ID)
+	require.Equal(t, before+3, group.StartID)
+	require.Equal(t, before+2+32, getGlobalIDForSubmitTest(ctx, t, env.store))
+	env.tk.MustQuery(fmt.Sprintf("select schema_ids, table_ids from mysql.tidb_ddl_job where job_id = %d", job.ID)).
+		Check(testkit.Rows(fmt.Sprintf("%d 0", group.ID)))
+
+	// A job with 32 reserved IDs reaches the limit exactly.
+	limit := int64(vardef.DefTiDBAffinityTableGroupMaxGlobalID)
+	current := getGlobalIDForSubmitTest(ctx, t, env.store)
+	require.NoError(t, kv.RunInNewTxn(ctx, env.store, true, func(_ context.Context, txn kv.Transaction) error {
+		_, err := meta.NewMutator(txn).AdvanceGlobalIDs(int(limit - 2 - 32 - current))
+		return err
+	}))
+	atLimit := getGlobalIDForSubmitTest(ctx, t, env.store)
+	_, _, err = submit(1, 33)
+	require.True(t, dbterror.ErrAffinityTableGroupIDBudget.Equal(err), "%v", err)
+	require.Equal(t, atLimit, getGlobalIDForSubmitTest(ctx, t, env.store), "a rejected job must not use IDs")
+	_, _, err = submit(4, 8)
+	require.NoError(t, err)
+	require.Equal(t, limit, getGlobalIDForSubmitTest(ctx, t, env.store))
 }
 
 func TestSubmitBatchChecksAndPauseState(t *testing.T) {

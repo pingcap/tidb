@@ -1065,7 +1065,10 @@ func skipUnsupportedDDLJob(job *model.Job) bool {
 		model.ActionAlterTableAttributes,
 		model.ActionAlterTablePartitionAttributes,
 		// The balance policy of affinity groups is stored only in PD.
-		model.ActionAlterTableAffinityPolicy:
+		model.ActionAlterTableAffinityPolicy,
+		// Affinity table groups own physical IDs and affinity groups of the source cluster.
+		model.ActionCreateAffinityTableGroup,
+		model.ActionDropAffinityTableGroup:
 		return true
 	default:
 		return false

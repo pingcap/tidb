@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/pingcap/errors"
@@ -288,6 +289,24 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
+	// A generated column or functional index may have been added since submission.
+	// Reorg paths check this dependency in isGeneratedRelatedColumn below.
+	switch args.ModifyColumnType {
+	case model.ModifyTypePrecheck, model.ModifyTypeNoReorg, model.ModifyTypeNoReorgWithCheck:
+		if ok, _, hidden := hasDependentByGeneratedColumn(tblInfo, oldCol.Name); ok {
+			if hasModifyFlag(oldCol) {
+				job.State = model.JobStateRollingback
+			} else {
+				job.State = model.JobStateCancelled
+			}
+			err := generatedColumnDependencyError(oldCol.Name, hidden)
+			if oldCol.Name.L == args.Column.Name.L {
+				return ver, dbterror.ErrUnsupportedOnGeneratedColumn.GenWithStackByArgs(err.Error())
+			}
+			return ver, err
+		}
+	}
+
 	// Reject invalid positions before migrating the allocator used by the
 	// unchanged AUTO_INCREMENT table.
 	if args.NewShardBits != 0 {
@@ -339,7 +358,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		// point. Applying the change rechecks dependencies, which can grow outside
 		// the submitted involving set between job steps.
 		if _, err := buildMaterializedViewRelatedTableInfoForModifyColumn(
-			jobCtx.infoCache.GetLatest(), jobCtx.metaMut, "MODIFY COLUMN", tblInfo, oldCol, args.Column,
+			jobCtx.stepCtx, w.sess.Context, jobCtx.infoCache.GetLatest(), jobCtx.metaMut, "MODIFY COLUMN", tblInfo, oldCol, args.Column,
 		); err != nil {
 			job.State = model.JobStateRollingback
 			return ver, errors.Trace(err)
@@ -548,7 +567,9 @@ func (w *worker) finishModifyColumnWithoutReorg(
 		}
 		return ver, errors.Trace(err)
 	}
-	mvRelatedInfos, err := buildMaterializedViewRelatedTableInfoForModifyColumn(jobCtx.infoCache.GetLatest(), jobCtx.metaMut, "MODIFY COLUMN", tblInfo, oldCol, newCol)
+	mvRelatedInfos, err := buildMaterializedViewRelatedTableInfoForModifyColumn(
+		jobCtx.stepCtx, w.sess.Context, jobCtx.infoCache.GetLatest(), jobCtx.metaMut, "MODIFY COLUMN", tblInfo, oldCol, newCol,
+	)
 	if err != nil {
 		job.State = model.JobStateRollingback
 		return ver, errors.Trace(err)
@@ -562,13 +583,65 @@ func (w *worker) finishModifyColumnWithoutReorg(
 		return ver, errors.Trace(err)
 	}
 
-	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
+	finishTableJobWithMViewChanges(job, model.StatePublic, ver, tblInfo, mvRelatedInfos)
 	// For those column-type-change type which doesn't need reorg data, we should also mock the job args for delete range.
 	job.FillFinishedArgs(&model.ModifyColumnArgs{})
 	return ver, nil
 }
 
+// MODIFY COLUMN sub-jobs share the parent's BinlogInfo. Keep the latest version
+// of each changed MV or log, including tables changed only by an earlier sub-job.
+func finishTableJobWithMViewChanges(
+	job *model.Job, state model.SchemaState, ver int64, base *model.TableInfo, changed []schemaIDAndTableInfo,
+) {
+	infos := job.BinlogInfo.MultipleTableInfos
+	if len(infos) == 0 && len(changed) == 0 {
+		job.FinishTableJob(model.JobStateDone, state, ver, base)
+		return
+	}
+
+	// FinishMultipleTableJob uses the last entry as the primary TableInfo.
+	// Refresh it even when a later sub-job changes only the base table.
+	if n := len(infos); n == 0 {
+		infos = make([]*model.TableInfo, 0, len(changed)+1)
+	} else if infos[n-1].ID == job.TableID {
+		infos = infos[:n-1]
+	}
+	if len(changed) > 0 {
+		positions := make(map[int64]int, len(infos))
+		for i, info := range infos {
+			positions[info.ID] = i
+		}
+		for _, info := range changed {
+			if i, ok := positions[info.tblInfo.ID]; ok {
+				infos[i] = info.tblInfo
+			} else {
+				infos = append(infos, info.tblInfo)
+			}
+		}
+	}
+	job.FinishMultipleTableJob(model.JobStateDone, state, ver, append(infos, base))
+}
+
+type mvColumnChange struct {
+	oldCol *model.ColumnInfo
+	newCol *model.ColumnInfo
+}
+
+func (change *mvColumnChange) sameTypeIgnoring(flags uint) bool {
+	oldType, newType := change.oldCol.FieldType, change.newCol.FieldType
+	oldType.DelFlag(flags)
+	newType.DelFlag(flags)
+	return oldType.Equals(&newType)
+}
+
+func (change *mvColumnChange) nullabilityChanged() bool {
+	return mysql.HasNotNullFlag(change.oldCol.GetFlag()) != mysql.HasNotNullFlag(change.newCol.GetFlag())
+}
+
 func buildMaterializedViewRelatedTableInfoForModifyColumn(
+	ctx context.Context,
+	sctx sessionctx.Context,
 	is infoschema.InfoSchema,
 	metaMut *meta.Mutator,
 	op string,
@@ -615,12 +688,13 @@ func buildMaterializedViewRelatedTableInfoForModifyColumn(
 		}
 	}
 
-	var visit func(*model.TableInfo, *model.ColumnInfo, *model.ColumnInfo) error
-	visit = func(base *model.TableInfo, oldCol, newCol *model.ColumnInfo) error {
+	var visit func(*model.TableInfo, []mvColumnChange) error
+	visit = func(base *model.TableInfo, changes []mvColumnChange) error {
 		baseInfo := base.MaterializedViewBase
 		if baseInfo == nil {
 			return nil
 		}
+		var mlogColumns []ast.CIStr
 		if baseInfo.MLogID != 0 {
 			mlogInfo, err := loadTable(baseInfo.MLogID, "materialized view log")
 			if err != nil {
@@ -629,11 +703,19 @@ func buildMaterializedViewRelatedTableInfoForModifyColumn(
 			if err := validateMaterializedViewLogInfoForModifyColumn(base, mlogInfo.tblInfo); err != nil {
 				return err
 			}
-			mlogCol, tracked, err := trackedMaterializedViewLogColumnForModifyColumn(mlogInfo.tblInfo, oldCol.Name.L)
-			if err != nil {
-				return err
-			}
-			if tracked {
+			mlogColumns = mlogInfo.tblInfo.MaterializedViewLog.Columns
+			for _, change := range changes {
+				oldCol, newCol := change.oldCol, change.newCol
+				mlogCol, tracked, err := trackedMaterializedViewLogColumnForModifyColumn(mlogInfo.tblInfo, oldCol.Name.L)
+				if err != nil {
+					return err
+				}
+				if !tracked {
+					continue
+				}
+				if err := checkMaterializedViewLogColumnSupportedForOp(op+" on base table with materialized view log", newCol); err != nil {
+					return err
+				}
 				if isNullToNotNullChange(oldCol, newCol) {
 					return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on base table with materialized view log does not support changing tracked columns from NULL to NOT NULL", op)
 				}
@@ -646,36 +728,44 @@ func buildMaterializedViewRelatedTableInfoForModifyColumn(
 					addChangedTable(mlogInfo)
 				}
 			}
+		} else if len(baseInfo.MViewIDs) != 0 {
+			return dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: base table has no materialized view log")
 		}
 
+		if len(baseInfo.MViewIDs) == 0 {
+			return nil
+		}
+		changesByName := make(map[string]*mvColumnChange, len(changes))
+		for i := range changes {
+			changesByName[changes[i].oldCol.Name.L] = &changes[i]
+		}
 		for _, mviewID := range baseInfo.MViewIDs {
 			mviewInfo, err := loadTable(mviewID, "dependent materialized view")
 			if err != nil {
 				return err
 			}
-			mview := mviewInfo.tblInfo
-			usage, err := validateDependentMaterializedViewModifyColumn(op, base, mview, oldCol, newCol)
+			outputChanges, err := updateDependentMaterializedViewColumns(ctx, sctx, is, op, base, mlogColumns, mviewInfo.tblInfo, changesByName)
 			if err != nil {
 				return errors.Trace(err)
 			}
-			for _, off := range usage.directOutputOffsets {
-				mviewOldCol := mview.Columns[off]
-				mviewNewCol := mviewOldCol.Clone()
-				mviewNewCol.FieldType = fieldTypeForMVRelatedColumn(mviewOldCol, newCol)
-				if mviewOldCol.FieldType.Equals(&mviewNewCol.FieldType) {
-					continue
-				}
-				mview.Columns[off] = mviewNewCol
-				addChangedTable(mviewInfo)
-				// Follow the MV's actual output column name, which may differ from the base column.
-				if err := visit(mview, mviewOldCol, mviewNewCol); err != nil {
-					return err
-				}
+			if len(outputChanges) == 0 {
+				continue
+			}
+			addChangedTable(mviewInfo)
+			if err := visit(mviewInfo.tblInfo, outputChanges); err != nil {
+				return err
 			}
 		}
 		return nil
 	}
-	if err := visit(baseTblInfo, oldCol, newCol); err != nil {
+	candidate := baseTblInfo.Clone()
+	for _, col := range candidate.Columns {
+		if col.ID == oldCol.ID {
+			col.FieldType = newCol.FieldType
+			break
+		}
+	}
+	if err := visit(candidate, []mvColumnChange{{oldCol: oldCol, newCol: newCol}}); err != nil {
 		return nil, err
 	}
 	return relatedInfos, nil
@@ -718,80 +808,132 @@ func validateMaterializedViewLogColumnTypeForModifyColumn(
 	return newFieldType, nil
 }
 
-func validateDependentMaterializedViewModifyColumn(
+func updateDependentMaterializedViewColumns(
+	ctx context.Context,
+	sctx sessionctx.Context,
+	is infoschema.InfoSchema,
 	op string,
-	baseTblInfo *model.TableInfo,
-	mviewTableInfo *model.TableInfo,
-	oldCol *model.ColumnInfo,
-	newCol *model.ColumnInfo,
-) (*mvColumnUsage, error) {
-	if mviewTableInfo == nil || mviewTableInfo.MaterializedView == nil || len(mviewTableInfo.MaterializedView.SQLContent) == 0 {
+	base *model.TableInfo,
+	mlogColumns []ast.CIStr,
+	mview *model.TableInfo,
+	changes map[string]*mvColumnChange,
+) ([]mvColumnChange, error) {
+	if mview == nil || mview.MaterializedView == nil || len(mview.MaterializedView.SQLContent) == 0 {
 		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: invalid materialized view metadata")
 	}
-	if len(mviewTableInfo.MaterializedView.BaseTableIDs) != 1 || mviewTableInfo.MaterializedView.BaseTableIDs[0] != baseTblInfo.ID {
+	if len(mview.MaterializedView.BaseTableIDs) != 1 || mview.MaterializedView.BaseTableIDs[0] != base.ID {
 		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: dependent materialized view base table mismatch")
 	}
-	mviewSelect, err := parseSelectFromSQL(mviewTableInfo.MaterializedView.SQLContent)
+	sel, err := parseSelectFromSQL(mview.MaterializedView.SQLContent, mview.MaterializedView.DefinitionSQLMode)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	usage, err := analyzeMVColumnUsage(mviewSelect, oldCol.Name.L)
+	checker := mvExprChangeChecker{changes: changes, op: op, viewName: mview.Name.O}
+	if err := checker.checkSelect(sel); err != nil {
+		return nil, err
+	}
+	if !checker.affected {
+		return nil, nil
+	}
+
+	db, ok := infoschema.SchemaByTable(is, base)
+	if !ok {
+		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: base table schema not found")
+	}
+	restore, err := initMViewDefinitionSession(sctx, mview.MaterializedView, db.Name.L)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
-	if usage.unsupportedReason != "" {
-		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
-			fmt.Sprintf("%s on base table with materialized view dependencies does not support modifying columns used in %s", op, usage.unsupportedReason),
-		)
+	defer restore()
+	baseName := &ast.TableName{Schema: db.Name, Name: base.Name}
+	if err := checker.checkPredicate(sctx, baseName, base, sel); err != nil {
+		return nil, err
 	}
-	if len(usage.directOutputOffsets) == 0 {
-		if usage.isGroupKey {
-			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
-				fmt.Sprintf("%s on base table with materialized view dependencies does not support modifying columns used only as group keys", op),
-			)
-		}
-		return usage, nil
+	if _, err := validateCreateMaterializedViewQuery(sctx, baseName, base, mlogColumns, sel); err != nil {
+		return nil, errors.Annotatef(err, "%s makes materialized view %s invalid", op, mview.Name.O)
 	}
-	if mviewSelect.Fields == nil || len(mviewTableInfo.Columns) != len(mviewSelect.Fields.Fields) {
+	if InferMaterializedViewSchema == nil {
+		return nil, errors.New("materialized view schema inference is not initialized")
+	}
+	resultTypes, err := InferMaterializedViewSchema(ctx, sctx, is, sel, base)
+	if err != nil {
+		return nil, err
+	}
+	if len(resultTypes) != len(mview.Columns) {
 		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: materialized view output schema mismatch")
 	}
-	if usage.isGroupKey && (oldCol.FieldType.GetCharset() != newCol.FieldType.GetCharset() ||
-		oldCol.FieldType.GetCollate() != newCol.FieldType.GetCollate() ||
-		mysql.HasNotNullFlag(oldCol.GetFlag()) != mysql.HasNotNullFlag(newCol.GetFlag())) {
-		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
-			fmt.Sprintf("%s on base table with materialized view dependencies does not support changing charset/collation/nullability of group keys", op),
-		)
+	buildCtx := NewMetaBuildContextWithSctx(sctx)
+	outputChanges := make([]mvColumnChange, 0, len(resultTypes))
+	for offset, fieldType := range resultTypes {
+		oldCol := mview.Columns[offset]
+		// Apply the same column rules as CREATE MATERIALIZED VIEW, including
+		// TEXT length adjustment and defaults, but keep the MV's current indexes.
+		def := materializedViewOutputColumnDef(oldCol.Name, fieldType)
+		col, _, err := buildColumnAndConstraint(buildCtx, offset, def, nil, mview.Charset, mview.Collate)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		newType := col.FieldType
+		newType.AddFlag(oldCol.GetFlag() & mviewColumnKeyFlags)
+		if oldCol.FieldType.Equals(&newType) {
+			continue
+		}
+		newCol := oldCol.Clone()
+		newCol.FieldType = newType
+		mview.Columns[offset] = newCol
+		outputChanges = append(outputChanges, mvColumnChange{oldCol: oldCol, newCol: newCol})
 	}
-	for _, off := range usage.directOutputOffsets {
-		mviewOldCol := mviewTableInfo.Columns[off]
-		mviewNewCol := mviewOldCol.Clone()
-		mviewNewCol.FieldType = fieldTypeForMVRelatedColumn(mviewOldCol, newCol)
-		if !isMetaOnlyChange(mviewTableInfo, mviewOldCol, mviewNewCol) {
-			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
-				fmt.Sprintf("%s on base table with materialized view dependencies only supports no-reorg compatible type changes for direct output columns", op),
-			)
+	for _, change := range outputChanges {
+		if !isMetaOnlyChange(mview, change.oldCol, change.newCol) || isNullToNotNullChange(change.oldCol, change.newCol) {
+			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on base table with materialized view dependencies only supports no-reorg compatible type changes for materialized view result columns", op)
+		}
+		if err := checkColumnWithIndexConstraint(mview, change.oldCol, change.newCol); err != nil {
+			return nil, err
 		}
 	}
-	return usage, nil
+	return outputChanges, nil
 }
 
-type mvColumnUsage struct {
-	directOutputOffsets []int
-	isGroupKey          bool
-	unsupportedReason   string
+func initMViewDefinitionSession(sctx sessionctx.Context, info *model.MaterializedViewInfo, dbName string) (func(), error) {
+	timezone := info.DefinitionTimeZone.Clone()
+	loc, err := timezone.GetLocation()
+	if err != nil {
+		return nil, errors.Annotate(err, "modify column: invalid materialized view definition timezone")
+	}
+	vars := sctx.GetSessionVars() //nolint:forbidigo // The definition environment is saved and restored below.
+	oldSQLMode, oldDivPrecisionIncrement := vars.SQLMode, vars.DivPrecisionIncrement
+	oldTimeZone, oldDB := vars.TimeZone, vars.CurrentDB
+	oldTypeFlags, oldErrLevels, oldStmtTimeZone := vars.StmtCtx.TypeFlags(), vars.StmtCtx.ErrLevels(), vars.StmtCtx.TimeZone()
+	vars.SQLMode = info.DefinitionSQLMode
+	vars.DivPrecisionIncrement = info.DefinitionDivPrecisionIncrement
+	vars.TimeZone, vars.CurrentDB = loc, dbName
+	vars.StmtCtx.SetTypeFlags(reorgTypeFlagsWithSQLMode(vars.SQLMode))
+	vars.StmtCtx.SetErrLevels(reorgErrLevelsWithSQLMode(vars.SQLMode))
+	vars.StmtCtx.SetTimeZone(loc)
+	return func() {
+		vars.SQLMode, vars.DivPrecisionIncrement = oldSQLMode, oldDivPrecisionIncrement
+		vars.TimeZone, vars.CurrentDB = oldTimeZone, oldDB
+		vars.StmtCtx.SetTypeFlags(oldTypeFlags)
+		vars.StmtCtx.SetErrLevels(oldErrLevels)
+		if oldStmtTimeZone != nil {
+			vars.StmtCtx.SetTimeZone(oldStmtTimeZone)
+		} else {
+			vars.StmtCtx.SetTimeZone(vars.Location())
+		}
+	}, nil
 }
 
 func fieldTypeForMVRelatedColumn(oldRelatedCol *model.ColumnInfo, baseNewCol *model.ColumnInfo) parser_types.FieldType {
 	newFieldType := baseNewCol.FieldType
-	keyFlags := oldRelatedCol.FieldType.GetFlag() & (mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag)
-	newFieldType.DelFlag(mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag |
-		mysql.AutoIncrementFlag | mysql.OnUpdateNowFlag | mysql.PreventNullInsertFlag | mysql.GeneratedColumnFlag)
-	newFieldType.AddFlag(keyFlags)
+	newFieldType.DelFlag(mviewSourceColumnFlags)
+	newFieldType.AddFlag(oldRelatedCol.GetFlag() & mviewColumnKeyFlags)
 	return newFieldType
 }
 
-func parseSelectFromSQL(sql string) (*ast.SelectStmt, error) {
-	stmts, _, err := parser.New().ParseSQL(sql)
+func parseSelectFromSQL(sql string, sqlMode mysql.SQLMode) (*ast.SelectStmt, error) {
+	p := parser.New()
+	p.SetSQLMode(sqlMode)
+	stmts, _, err := p.ParseSQL(sql)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -805,114 +947,140 @@ func parseSelectFromSQL(sql string) (*ast.SelectStmt, error) {
 	return sel, nil
 }
 
-func analyzeMVColumnUsage(sel *ast.SelectStmt, colNameL string) (*mvColumnUsage, error) {
-	usage := &mvColumnUsage{}
-	if sel == nil || sel.Fields == nil {
-		return usage, nil
-	}
-	directOutputSet := make(map[int]struct{})
-	aliasToOffset := make(map[string]int)
-	for i, f := range sel.Fields.Fields {
-		if f == nil {
-			continue
-		}
-		if f.AsName.L != "" {
-			if _, ok := aliasToOffset[f.AsName.L]; !ok {
-				aliasToOffset[f.AsName.L] = i
+// Record dependencies before expression rewriting can fold them away.
+// Only affected WHERE clauses need scalar compatibility checks.
+type mvExprChangeChecker struct {
+	changes      map[string]*mvColumnChange
+	op           string
+	viewName     string
+	affected     bool
+	whereColumns []string
+}
+
+func (c *mvExprChangeChecker) checkSelect(sel *ast.SelectStmt) error {
+	// Direct SELECT columns are group keys even when GROUP BY uses an alias or ordinal.
+	for _, field := range sel.Fields.Fields {
+		if agg, ok := field.Expr.(*ast.AggregateFuncExpr); ok {
+			for _, arg := range agg.Args {
+				if err := c.checkValue(arg, false); err != nil {
+					return err
+				}
 			}
-		}
-		if f.WildCard != nil {
-			usage.unsupportedReason = "SELECT *"
-			return usage, nil
-		}
-		if f.Expr == nil {
 			continue
 		}
-		if colExpr, ok := f.Expr.(*ast.ColumnNameExpr); ok && colExpr.Name != nil && colExpr.Name.Name.L == colNameL {
-			usage.directOutputOffsets = append(usage.directOutputOffsets, i)
-			directOutputSet[i] = struct{}{}
-			continue
-		}
-		if exprContainsColumnRef(f.Expr, colNameL) {
-			usage.unsupportedReason = "non-direct SELECT expressions"
-			return usage, nil
-		}
-	}
-	if sel.Where != nil && exprContainsColumnRef(sel.Where, colNameL) {
-		usage.unsupportedReason = "WHERE clause"
-		return usage, nil
-	}
-	if sel.Having != nil && sel.Having.Expr != nil && exprContainsColumnRef(sel.Having.Expr, colNameL) {
-		usage.unsupportedReason = "HAVING clause"
-		return usage, nil
-	}
-	if sel.OrderBy != nil {
-		for _, item := range sel.OrderBy.Items {
-			if item != nil && item.Expr != nil && exprContainsColumnRef(item.Expr, colNameL) {
-				usage.unsupportedReason = "ORDER BY clause"
-				return usage, nil
-			}
+		if err := c.checkValue(field.Expr, true); err != nil {
+			return err
 		}
 	}
 	if sel.GroupBy != nil {
 		for _, item := range sel.GroupBy.Items {
-			if item == nil || item.Expr == nil {
-				continue
-			}
-			if expr, ok := item.Expr.(*ast.PositionExpr); ok && expr.N > 0 {
-				if _, ok := directOutputSet[expr.N-1]; ok {
-					usage.isGroupKey = true
-					continue
-				}
-			}
-			if colExpr, ok := item.Expr.(*ast.ColumnNameExpr); ok && colExpr.Name != nil && colExpr.Name.Name.L == colNameL {
-				usage.isGroupKey = true
-				continue
-			}
-			if colExpr, ok := item.Expr.(*ast.ColumnNameExpr); ok && colExpr.Name != nil && colExpr.Name.Schema.L == "" && colExpr.Name.Table.L == "" {
-				if off, ok := aliasToOffset[colExpr.Name.Name.L]; ok {
-					if _, ok := directOutputSet[off]; ok {
-						usage.isGroupKey = true
-						continue
-					}
-				}
-			}
-			if exprContainsColumnRef(item.Expr, colNameL) {
-				usage.unsupportedReason = "GROUP BY expressions"
-				return usage, nil
+			if err := c.checkValue(item.Expr, true); err != nil {
+				return err
 			}
 		}
 	}
-	return usage, nil
-}
-
-type columnNameExprFinder struct {
-	colNameL string
-	found    bool
-}
-
-func (v *columnNameExprFinder) Enter(n ast.Node) (ast.Node, bool) {
-	if v.found {
-		return n, true
+	if sel.Where != nil {
+		for _, name := range collectColumnNamesInExpr(sel.Where) {
+			change, err := c.checkColumn(name, false)
+			if err != nil {
+				return err
+			}
+			if change != nil && !slices.Contains(c.whereColumns, change.oldCol.Name.O) {
+				c.whereColumns = append(c.whereColumns, change.oldCol.Name.O)
+			}
+		}
 	}
-	if expr, ok := n.(*ast.ColumnNameExpr); ok && expr.Name != nil && expr.Name.Name.L == v.colNameL {
-		v.found = true
-		return n, true
-	}
-	return n, false
+	return nil
 }
 
-func (v *columnNameExprFinder) Leave(n ast.Node) (ast.Node, bool) {
-	return n, !v.found
+// CREATE permits only direct group keys and column or constant aggregate
+// inputs. Fail closed if a more complex input depends on a changed column.
+func (c *mvExprChangeChecker) checkValue(expr ast.ExprNode, groupKey bool) error {
+	switch e := unwrapParentheses(expr).(type) {
+	case nil, ast.ValueExpr:
+		return nil
+	case *ast.ColumnNameExpr:
+		_, err := c.checkColumn(e.Name, groupKey)
+		return err
+	}
+	for _, name := range collectColumnNamesInExpr(expr) {
+		change, err := c.checkColumn(name, false)
+		if err != nil {
+			return err
+		}
+		if change != nil {
+			return c.unsupportedChange(change.oldCol.Name.O)
+		}
+	}
+	return nil
 }
 
-func exprContainsColumnRef(expr ast.ExprNode, colNameL string) bool {
-	if expr == nil {
-		return false
+// checkColumn records the dependency and returns a change only if scalar
+// expressions using the column need to be checked.
+func (c *mvExprChangeChecker) checkColumn(name *ast.ColumnName, groupKey bool) (*mvColumnChange, error) {
+	change := c.changes[name.Name.L]
+	if change == nil {
+		return nil, nil
 	}
-	finder := &columnNameExprFinder{colNameL: colNameL}
-	_, _ = expr.Accept(finder)
-	return finder.found
+	c.affected = true
+	oldCol, newCol := change.oldCol, change.newCol
+	comparisonChanged := oldCol.GetCharset() != newCol.GetCharset() || oldCol.GetCollate() != newCol.GetCollate()
+	if groupKey && (comparisonChanged || change.nullabilityChanged()) {
+		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on base table with materialized view dependencies does not support changing charset/collation/nullability of group keys", c.op)
+	}
+	if comparisonChanged {
+		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on base table with materialized view dependencies does not support changing charset/collation of referenced columns", c.op)
+	}
+	// MV definitions cannot reference DEFAULT(column), so changing a default
+	// does not affect expressions evaluated on existing rows.
+	sameType := change.sameTypeIgnoring(mysql.NoDefaultValueFlag)
+	// A virtual column is recomputed on read. Even with the same expression,
+	// widening its type can expose values that were truncated in the MV.
+	if (oldCol.IsVirtualGenerated() || newCol.IsVirtualGenerated()) &&
+		(!sameType || oldCol.GeneratedExprString != newCol.GeneratedExprString) {
+		return nil, c.unsupportedChange(change.oldCol.Name.O)
+	}
+	if sameType {
+		return nil, nil
+	}
+	return change, nil
+}
+
+func (c *mvExprChangeChecker) checkPredicate(
+	sctx sessionctx.Context, baseName *ast.TableName, base *model.TableInfo, sel *ast.SelectStmt,
+) error {
+	if len(c.whereColumns) == 0 {
+		return nil
+	}
+	_, alias, err := extractSingleTableNameAndAliasFromSelect(sel)
+	if err != nil {
+		return err
+	}
+	// The candidate may itself be a modified parent MV. Restore all old
+	// column types together rather than looking up a published table.
+	before := base.Clone()
+	for _, col := range before.Columns {
+		if change := c.changes[col.Name.L]; change != nil {
+			col.FieldType = change.oldCol.FieldType
+		}
+	}
+	// Preserve dependencies such as IS NULL on a previously NOT NULL column.
+	oldExpr, err := buildMViewSingleTableExpr(sctx, baseName, alias, before, sel.Where, expression.WithDisableConstantFolding())
+	if err != nil {
+		return err
+	}
+	newExpr, err := buildMViewSingleTableExpr(sctx, baseName, alias, base, sel.Where, expression.WithDisableConstantFolding())
+	if err != nil {
+		return err
+	}
+	if !expression.IsPredicateCompatible(oldExpr, newExpr) {
+		return c.unsupportedChange(strings.Join(c.whereColumns, ", "))
+	}
+	return nil
+}
+
+func (c *mvExprChangeChecker) unsupportedChange(column string) error {
+	return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on column %s may change the result of a materialized view expression in %s", c.op, column, c.viewName)
 }
 
 // doModifyColumnNoCheck updates the column information and reorders all columns. It does not support modifying column data.
@@ -1780,6 +1948,13 @@ func isRetryableModifyColumnReorgJobError(err error, jobErrCnt int64) bool {
 	return isRetryableError(err, false)
 }
 
+func generatedColumnDependencyError(colName ast.CIStr, hidden bool) error {
+	if hidden {
+		return dbterror.ErrDependentByFunctionalIndex.GenWithStackByArgs(colName.O)
+	}
+	return dbterror.ErrDependentByGeneratedColumn.GenWithStackByArgs(colName.O)
+}
+
 func checkModifyColumnWithGeneratedColumnsConstraint(allCols []*table.Column, oldColName ast.CIStr) error {
 	for _, col := range allCols {
 		if col.GeneratedExpr == nil {
@@ -1788,10 +1963,7 @@ func checkModifyColumnWithGeneratedColumnsConstraint(allCols []*table.Column, ol
 		dependedColNames := FindColumnNamesInExpr(col.GeneratedExpr.Internal())
 		for _, name := range dependedColNames {
 			if name.Name.L == oldColName.L {
-				if col.Hidden {
-					return dbterror.ErrDependentByFunctionalIndex.GenWithStackByArgs(oldColName.O)
-				}
-				return dbterror.ErrDependentByGeneratedColumn.GenWithStackByArgs(oldColName.O)
+				return generatedColumnDependencyError(oldColName, col.Hidden)
 			}
 		}
 	}
@@ -2318,7 +2490,7 @@ func GetModifiableColumnJob(
 		return nil, errors.Trace(err)
 	}
 	mayNeedChangeColData := change != model.ModifyTypeNoReorg
-	if err := validateMaterializedViewBaseModifyColumn(ctx, is, t, col.ColumnInfo, newCol.ColumnInfo, spec, mayNeedChangeColData); err != nil {
+	if err := validateMaterializedViewBaseModifyColumn(ctx, sctx, is, t, col.ColumnInfo, newCol.ColumnInfo, spec, mayNeedChangeColData); err != nil {
 		return nil, errors.Trace(err)
 	}
 	if mayNeedChangeColData {
@@ -2493,6 +2665,7 @@ func buildInvolvingSchemaInfoForMaterializedViewBaseModifyColumn(
 
 func validateMaterializedViewBaseModifyColumn(
 	ctx context.Context,
+	sctx sessionctx.Context,
 	is infoschema.InfoSchema,
 	baseTbl table.Table,
 	oldCol *model.ColumnInfo,
@@ -2556,7 +2729,7 @@ func validateMaterializedViewBaseModifyColumn(
 		}
 		return nil
 	}
-	_, err := buildMaterializedViewRelatedTableInfoForModifyColumn(is, nil, op, baseTbl.Meta(), oldCol, newCol)
+	_, err := buildMaterializedViewRelatedTableInfoForModifyColumn(ctx, sctx, is, nil, op, baseTbl.Meta(), oldCol, newCol)
 	return err
 }
 

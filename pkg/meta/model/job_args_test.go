@@ -637,6 +637,21 @@ func TestResourceGroupArgs(t *testing.T) {
 	}
 }
 
+func TestAffinityTableGroupArgs(t *testing.T) {
+	inArgs := &AffinityTableGroupArgs{GroupInfo: &AffinityTableGroupInfo{
+		ID: 100, Name: ast.NewCIStr("Group1"), Partitions: 4, MemberSlots: 8, StartID: 101,
+	}}
+	for _, tp := range []ActionType{ActionCreateAffinityTableGroup, ActionDropAffinityTableGroup} {
+		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+			j2 := &Job{}
+			require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, tp)))
+			args, err := GetAffinityTableGroupArgs(j2)
+			require.NoError(t, err)
+			require.Equal(t, inArgs, args)
+		}
+	}
+}
+
 func TestGetAlterSequenceArgs(t *testing.T) {
 	inArgs := &AlterSequenceArgs{
 		Ident: ast.Ident{

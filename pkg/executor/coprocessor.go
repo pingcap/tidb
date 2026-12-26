@@ -183,12 +183,17 @@ func (h *CoprocessorDAGHandler) buildDAGExecutor(ctx context.Context, req *copro
 				Username: dagReq.User.UserName,
 				Hostname: dagReq.User.UserHost,
 			}
-			authName, authHost, success := pm.MatchIdentity(ctx, dagReq.User.UserName, dagReq.User.UserHost, false)
-			if success && pm.GetAuthWithoutVerification(authName, authHost) {
-				h.sctx.GetSessionVars().User.AuthUsername = authName
-				h.sctx.GetSessionVars().User.AuthHostname = authHost
-				h.sctx.GetSessionVars().ActiveRoles = pm.GetDefaultRoles(ctx, authName, authHost)
+			// UserHost keeps the legacy client-host wire semantics. Resolve it to
+			// the authenticated account before loading the destination session.
+			// GetAuthWithoutVerification must use the matched account host, rather
+			// than the client host, to avoid a spurious error for wildcard users.
+			authName, authHost, matched := pm.MatchIdentity(ctx, dagReq.User.UserName, dagReq.User.UserHost, false)
+			if !matched || !pm.GetAuthWithoutVerification(authName, authHost) {
+				return nil, errors.Errorf("cannot resolve identity %s@%s for cluster request", dagReq.User.UserName, dagReq.User.UserHost)
 			}
+			h.sctx.GetSessionVars().User.AuthUsername = authName
+			h.sctx.GetSessionVars().User.AuthHostname = authHost
+			h.sctx.GetSessionVars().ActiveRoles = pm.GetDefaultRoles(ctx, authName, authHost)
 		}
 	}
 

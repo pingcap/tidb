@@ -1734,34 +1734,50 @@ func (n *SetCollationExpr) Accept(v Visitor) (Node, bool) {
 	return v.Leave(n)
 }
 
+// exprCleaner clears the parts of each node that record how an expression was
+// written rather than what it is, so reflect.DeepEqual compares only meaning.
+// It keeps every cleared state so restore can put it back.
 type exprCleaner struct {
-	// for Text Position clean.
-	oldTextPos []int
-	restore    bool
-	// for Name.O clean, ast.FuncCallExpr should be case-insensitive.
-	oldOriginFuncName []string
+	saved []cleanedNode
 }
 
-func (e *exprCleaner) BeginRestore() {
-	e.restore = true
+// cleanedNode is the state exprCleaner cleared from one node.
+type cleanedNode struct {
+	n Node
+	// Source-text state (position, text and its encoding cache). Only offset is
+	// used for a Node that does not embed node.
+	text node
+	// FnName.O of a *FuncCallExpr: function names compare case-insensitively.
+	fnNameO string
+}
+
+// textHolder is implemented by every Node that embeds node.
+type textHolder interface {
+	textState() *node
+}
+
+func (n *node) textState() *node {
+	return n
 }
 
 func (e *exprCleaner) Enter(n Node) bool {
-	if e.restore {
-		n.SetOriginTextPosition(e.oldTextPos[0])
-		e.oldTextPos = e.oldTextPos[1:]
-		if f, ok := n.(*FuncCallExpr); ok {
-			f.FnName.O = e.oldOriginFuncName[0]
-			e.oldOriginFuncName = e.oldOriginFuncName[1:]
-		}
-		return false
+	saved := cleanedNode{n: n}
+	// The source text and its position say how an expression was written, not
+	// what it is: `a+1` in a select list carries no text, while the same `a+1`
+	// inside `GROUP BY (a+1)` keeps "a+1" from the parentheses rule.
+	if h, ok := n.(textHolder); ok {
+		state := h.textState()
+		saved.text = *state
+		*state = node{}
+	} else {
+		saved.text.offset = n.OriginTextPosition()
+		n.SetOriginTextPosition(0)
 	}
-	e.oldTextPos = append(e.oldTextPos, n.OriginTextPosition())
-	n.SetOriginTextPosition(0)
 	if f, ok := n.(*FuncCallExpr); ok {
-		e.oldOriginFuncName = append(e.oldOriginFuncName, f.FnName.O)
+		saved.fnNameO = f.FnName.O
 		f.FnName.O = f.FnName.L
 	}
+	e.saved = append(e.saved, saved)
 	return false
 }
 
@@ -1769,16 +1785,29 @@ func (e *exprCleaner) Leave(Node) bool {
 	return true
 }
 
+// restore undoes the cleaning from the last saved node to the first. A node
+// reached more than once, within one expression or from both, is saved first
+// with its original state and later with the cleared one, so undoing in
+// reverse writes the original back last.
+func (e *exprCleaner) restore() {
+	for i := len(e.saved) - 1; i >= 0; i-- {
+		saved := e.saved[i]
+		if h, ok := saved.n.(textHolder); ok {
+			*h.textState() = saved.text
+		} else {
+			saved.n.SetOriginTextPosition(saved.text.offset)
+		}
+		if f, ok := saved.n.(*FuncCallExpr); ok {
+			f.FnName.O = saved.fnNameO
+		}
+	}
+}
+
 // ExpressionDeepEqual compares the equivalence of two expressions.
 func ExpressionDeepEqual(a ExprNode, b ExprNode) bool {
-	cleanerA := &exprCleaner{}
-	cleanerB := &exprCleaner{}
-	Walk(a, cleanerA)
-	Walk(b, cleanerB)
-	result := reflect.DeepEqual(a, b)
-	cleanerA.BeginRestore()
-	cleanerB.BeginRestore()
-	Walk(a, cleanerA)
-	Walk(b, cleanerB)
-	return result
+	cleaner := &exprCleaner{}
+	defer cleaner.restore()
+	Walk(a, cleaner)
+	Walk(b, cleaner)
+	return reflect.DeepEqual(a, b)
 }
