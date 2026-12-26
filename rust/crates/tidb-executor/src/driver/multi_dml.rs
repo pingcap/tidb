@@ -200,7 +200,7 @@ pub(crate) fn run_multi_update(
             columns: kv
                 .columns()
                 .iter()
-                .map(|column| (column.read().name.original().to_owned(), column.read().field_type.clone()))
+                .map(|column| column.read().name_and_type())
                 .collect(),
             default_meta: super::dml::stored_column_metadata(entry),
             generated_columns: kv

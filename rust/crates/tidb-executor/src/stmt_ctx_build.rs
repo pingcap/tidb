@@ -1022,17 +1022,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// hands DDL a finished definition.
     fn resolve_cluster_view(
         &mut self,
-        sql: &str,
-    ) -> Result<Option<(String, String, bool, crate::ViewDef)>, DriverError> {
-        let stmt = self.parse(sql)?;
-        self.resolve_cluster_view_parsed(&stmt)
-    }
-
-    /// [`Self::resolve_cluster_view`] over an already-parsed statement.
-    fn resolve_cluster_view_parsed(
-        &mut self,
         stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<(String, String, bool, crate::ViewDef)>, DriverError> {
+    ) -> Result<Option<(String, bool, tidb_model::TableInfo)>, DriverError> {
         let tidb_ast::Stmt::Ddl(ddl) = stmt else {
             return Ok(None);
         };
@@ -1051,10 +1042,10 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let current_db = self.session_vars().current_db.clone();
         let ctx = self.statement_context(false);
         let or_replace = create.or_replace;
-        let (database, name, view) = self.with_catalog_retrieving(&ctx, |catalog| {
+        let (database, info) = self.with_catalog_retrieving(&ctx, |catalog| {
             crate::resolve_view_definition(&create, catalog, &current_db, &ctx)
         })?;
-        Ok(Some((database, name, or_replace, view)))
+        Ok(Some((database, or_replace, info)))
     }
 
     /// Go `DDLExec.executeCreateView` preprocesses the view's SELECT as a

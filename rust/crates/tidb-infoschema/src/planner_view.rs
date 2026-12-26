@@ -17,6 +17,7 @@
 //! that projection of a [`SessionExtendedInfoSchema`], and the privilege and hypothetical-index
 //! state a statement's planning adds to it.
 
+use crate::table_source::SourceView;
 use crate::*;
 
 use tidb_sessionctx::{SessionPrivilegeCheck, ViewDefinerPrivilegeCheck};
@@ -261,7 +262,7 @@ pub struct PlannerSchemaImage {
     /// every schema version that shares their databases shares this map
     /// rather than converting hundreds of tables again.
     memory: Arc<KeyMap<crate::table_source::SourceTable>>,
-    views: KeyMap<crate::table_source::SourceView>,
+    views: KeyMap<SourceView>,
     /// The sequences (Go `TableInfo.IsSequence()`), which a FROM reads as a
     /// one-row dual and so carry no planner table.
     sequences: KeyMap<(String, i64)>,
@@ -319,7 +320,7 @@ pub(crate) struct MemorySchemaPart {
 #[derive(Debug)]
 enum LazySource {
     Table(crate::table_source::SourceTable),
-    View(crate::table_source::SourceView),
+    View(SourceView),
     /// The sequence's name and Go `TableInfo.ID`.
     Sequence(String, i64),
 }
@@ -383,24 +384,7 @@ impl LazyPlannerSchema {
             TableEntry::Kv(table) => {
                 LazySource::Table(kv_source_table(table, db.read().name.original(), db.clone()))
             }
-            TableEntry::View(view) => LazySource::View(crate::table_source::SourceView {
-                db_name: db.read().name.original().to_owned(),
-                view_name: view.name.clone(),
-                select_sql: view.select_sql.clone(),
-                table_id: view.id,
-                columns: view
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, (name, ret_type))| memory_column(offset, name, ret_type))
-                    .collect(),
-                definer_user: view.definer_user.clone(),
-                definer_host: view.definer_host.clone(),
-                security_definer: view.security.eq_ignore_ascii_case("DEFINER"),
-                db_info: Some(db.clone()),
-                table_info: Some(entry.info.clone()),
-                ..Default::default()
-            }),
+            TableEntry::View(view) => LazySource::View(source_view(db.clone(), view)),
             TableEntry::Sequence(sequence) => {
                 LazySource::Sequence(sequence.name.clone(), sequence.id)
             }
@@ -415,6 +399,37 @@ impl LazyPlannerSchema {
         key: &CatalogTableKey,
     ) -> Result<Option<&LazySource>, cluster_catalog::ClusterCatalogError> {
         self.get_by_strs(&key.database, &key.table)
+    }
+}
+/// What the planner reads of view `info` of schema `db`.
+fn source_view(
+    db: tidb_model::GoShared<tidb_model::DBInfo>,
+    info: &tidb_model::GoShared<tidb_model::TableInfo>,
+) -> SourceView {
+    let table = info.read();
+    let view = table.view.as_ref().expect("a view entry holds a view").read();
+    let definer = view.definer.as_deref();
+    let db_name = db.read().name.original().to_owned();
+    SourceView {
+        db_name,
+        view_name: table.name.original().to_owned(),
+        select_sql: view.select_stmt.clone(),
+        table_id: table.id,
+        columns: table
+            .present_cols()
+            .iter()
+            .enumerate()
+            .map(|(offset, column)| {
+                let column = column.read();
+                memory_column(offset, column.name.original(), &column.field_type)
+            })
+            .collect(),
+        definer_user: definer.map(|definer| definer.username.clone()).unwrap_or_default(),
+        definer_host: definer.map(|definer| definer.hostname.clone()).unwrap_or_default(),
+        security_definer: view.security == tidb_ast::ViewSecurity::DEFINER,
+        db_info: Some(db),
+        table_info: Some(info.clone()),
+        ..SourceView::default()
     }
 }
 impl PlannerSchemaView {
@@ -484,7 +499,7 @@ impl PlannerSchemaView {
         image: &'a PlannerSchemaImage,
         db: &str,
         table: &str,
-    ) -> Result<Option<&'a crate::table_source::SourceView>, tidb_terror::MysqlError> {
+    ) -> Result<Option<&'a SourceView>, tidb_terror::MysqlError> {
         let db_l = Self::lower_cow(db);
         let tbl_l = Self::lower_cow(table);
         if !image.is_empty() {
@@ -510,7 +525,7 @@ impl PlannerSchemaView {
     fn find_table<'a>(&'a self, image: &'a PlannerSchemaImage, key: &CatalogTableKey) -> Option<&'a crate::table_source::SourceTable> {
         image.table(key).or_else(|| match self.lazy_source(image, key)? { LazySource::Table(table) => Some(table), _ => None })
     }
-    fn find_view<'a>(&'a self, image: &'a PlannerSchemaImage, key: &CatalogTableKey) -> Option<&'a crate::table_source::SourceView> {
+    fn find_view<'a>(&'a self, image: &'a PlannerSchemaImage, key: &CatalogTableKey) -> Option<&'a SourceView> {
         image.views.get(key).or_else(|| match self.lazy_source(image, key)? { LazySource::View(view) => Some(view), _ => None })
     }
     fn find_sequence(&self, key: &CatalogTableKey) -> Option<(&str, i64)> {
@@ -522,7 +537,7 @@ impl crate::table_source::TableSource for PlannerCatalog {
     fn try_find_table(&self, db: &str, table: &str) -> Result<Option<&crate::table_source::SourceTable>, tidb_terror::MysqlError> {
         self.view.try_find_table_in(&self.view.image, db, table)
     }
-    fn try_find_view(&self, db: &str, table: &str) -> Result<Option<&crate::table_source::SourceView>, tidb_terror::MysqlError> {
+    fn try_find_view(&self, db: &str, table: &str) -> Result<Option<&SourceView>, tidb_terror::MysqlError> {
         self.view.try_find_view_in(&self.view.image, db, table)
     }
     fn try_find_table_ignoring_local_temporary(&self, db: &str, table: &str) -> Result<Option<&crate::table_source::SourceTable>, tidb_terror::MysqlError> {
@@ -632,7 +647,7 @@ impl crate::table_source::TableSource for PlannerCatalog {
             .find_table(self.view.detached(), &CatalogTableKey::new(db_name, table_name))
     }
 
-    fn try_find_view_ignoring_local_temporary(&self, db: &str, table: &str) -> Result<Option<&crate::table_source::SourceView>, tidb_terror::MysqlError> {
+    fn try_find_view_ignoring_local_temporary(&self, db: &str, table: &str) -> Result<Option<&SourceView>, tidb_terror::MysqlError> {
         let key = CatalogTableKey::new(db, table);
         self.view.ensure_loaded(self.view.detached(), &key)?;
         Ok(self.view.find_view(self.view.detached(), &key))
@@ -642,7 +657,7 @@ impl crate::table_source::TableSource for PlannerCatalog {
         &self,
         db_name: &str,
         view_name: &str,
-    ) -> Option<&crate::table_source::SourceView> {
+    ) -> Option<&SourceView> {
         self.view
             .find_view(self.view.detached(), &CatalogTableKey::new(db_name, view_name))
     }
@@ -651,7 +666,7 @@ impl crate::table_source::TableSource for PlannerCatalog {
         &self,
         db_name: &str,
         view_name: &str,
-    ) -> Option<&crate::table_source::SourceView> {
+    ) -> Option<&SourceView> {
         self.view
             .find_view(&self.view.image, &CatalogTableKey::new(db_name, view_name))
     }
@@ -873,8 +888,6 @@ impl SessionExtendedInfoSchema {
     }
 
     fn build_planner_schema_view(&self, with_local_temporary: bool) -> PlannerSchemaImage {
-        use crate::table_source::SourceView;
-
         let databases = self.schema.databases.keys().cloned().collect();
         let memory = self.memory_planner_tables();
         let mut tables = HashMap::default();
@@ -901,30 +914,7 @@ impl SessionExtendedInfoSchema {
                     TableEntry::View(view) => {
                         views.insert(
                             key(),
-                            SourceView {
-                                db_name: database.name(),
-                                view_name: view.name.clone(),
-                                select_sql: view.select_sql.clone(),
-                                table_id: view.id,
-                                columns: view
-                                    .columns
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(offset, (name, ret_type))| {
-                                        memory_column(offset, name, ret_type)
-                                    })
-                                    .collect(),
-                                definer_user: view.definer_user.clone(),
-                                definer_host: view.definer_host.clone(),
-                                security_definer: view.security.eq_ignore_ascii_case("DEFINER"),
-                                db_info: Some(resolve_db_info.clone()),
-                                table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo {
-                                    id: view.id,
-                                    name: tidb_ast::CiString::new(view.name.clone()),
-                                    ..tidb_model::TableInfo::default()
-                                })),
-                                ..SourceView::default()
-                            },
+                            source_view(resolve_db_info.clone(), view),
                         );
                     }
                     TableEntry::Sequence(sequence) => {

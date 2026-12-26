@@ -903,6 +903,12 @@ const CHARSET_BIN: &str = "binary";
 const COLLATION_BIN: &str = "binary";
 
 impl ColumnInfo {
+    /// The column as a result or scope names it.
+    #[must_use]
+    pub fn name_and_type(&self) -> (String, FieldType) {
+        (self.name.original().to_owned(), self.field_type.clone())
+    }
+
     /// A plain public column with the given id, name, and type; every other
     /// field takes its zero value (offset set by the caller). This is the
     /// construction DDL performs when building a table's columns (Go builds

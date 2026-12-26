@@ -2208,3 +2208,76 @@ fn a_view_body_records_the_window_resolution() {
          FROM `test`.`t` GROUP BY `a` WINDOW `w` AS (ORDER BY SUM(`test`.`t`.`c`))"
     );
 }
+
+/// Go `CreateView` stores a whole `TableInfo`: its version, column IDs and
+/// the creator as logged in, beside the account that login matched. SHOW
+/// CREATE VIEW and `information_schema.views` print the account, a definer
+/// written out prints as written (Go master's stored JSON, captured).
+#[test]
+fn a_stored_view_is_gos_table_info() {
+    let registry = tidb_privilege::PrivilegeRegistry::default();
+    let mut root = Session::on_accounts(&registry);
+    root.run("CREATE TABLE test.t (a INT, b VARCHAR(10))").unwrap();
+    root.run("CREATE USER vu@'%'").unwrap();
+    root.run("GRANT ALL ON *.* TO vu@'%'").unwrap();
+    let mut creator = session_as(&registry, root.shared_catalog(), "vu", "%");
+    creator.set_user(tidb_parser::auth::UserIdentity::authenticated("vu", "127.0.0.1", "vu", "%"));
+    creator.run("USE test").unwrap();
+    creator.run("CREATE VIEW v (x, y) AS SELECT a, b FROM t").unwrap();
+    creator
+        .run("CREATE DEFINER = 'nobody'@'h' SQL SECURITY INVOKER VIEW v2 AS SELECT a FROM t")
+        .unwrap();
+
+    let stored = |name: &str| {
+        let catalog = creator.shared_catalog();
+        let schema = catalog.lock().unwrap().clone();
+        let Some(tidb_infoschema::TableEntry::View(table)) = schema.table_in("test", name) else {
+            panic!("{name} is a view");
+        };
+        let table = table.read();
+        let view = table.view.as_ref().unwrap().read().clone();
+        let columns: Vec<_> = table
+            .columns
+            .iter_deref()
+            .map(|column| {
+                let column = column.read();
+                (column.id, column.offset, column.state, column.name.original().to_owned())
+            })
+            .collect();
+        (table.version, table.max_column_id, columns, view.definer.map(|definer| *definer), view.select_stmt)
+    };
+    let public = tidb_model::SchemaState::PUBLIC;
+    assert_eq!(
+        stored("v"),
+        (
+            5,
+            2,
+            vec![(1, 0, public, "x".to_owned()), (2, 1, public, "y".to_owned())],
+            Some(tidb_parser::auth::UserIdentity::authenticated("vu", "127.0.0.1", "vu", "%")),
+            "SELECT `a` AS `a`,`b` AS `b` FROM `test`.`t`".to_owned(),
+        )
+    );
+    assert_eq!(
+        stored("v2").3,
+        Some(tidb_parser::auth::UserIdentity {
+            username: "nobody".to_owned(),
+            hostname: "h".to_owned(),
+            ..Default::default()
+        })
+    );
+    assert_eq!(
+        row_text(creator.run("SHOW CREATE VIEW v"))[0][1],
+        "CREATE ALGORITHM=UNDEFINED DEFINER=`vu`@`%` SQL SECURITY DEFINER VIEW `v` (`x`, `y`) \
+         AS SELECT `a` AS `a`,`b` AS `b` FROM `test`.`t`"
+    );
+    assert_eq!(
+        row_text(creator.run(
+            "SELECT TABLE_NAME, DEFINER, SECURITY_TYPE, CHECK_OPTION FROM information_schema.views \
+             WHERE TABLE_SCHEMA = 'test' ORDER BY TABLE_NAME"
+        )),
+        [["v", "vu@%", "DEFINER", "CASCADED"], ["v2", "nobody@h", "INVOKER", "CASCADED"]]
+    );
+    // The body runs with the rights of the account the definer matches.
+    creator.run("INSERT INTO t VALUES (1, 'one')").unwrap();
+    assert_eq!(row_text(creator.run("SELECT * FROM v")), [["1", "one"]]);
+}

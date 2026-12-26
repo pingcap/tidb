@@ -4627,24 +4627,18 @@ fn plan_view(
     or_replace: bool,
     start_ts: u64,
 ) -> Result<DdlPlan, DdlPlanError> {
-    let view = tidb_infoschema::ViewDef {
-        name: name.to_owned(),
-        columns: vec![(
-            "a".to_owned(),
-            tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-        )],
-        select_sql: format!("SELECT `t`.`a` AS `a` FROM `{schema}`.`t`"),
-        definer_user: "root".to_owned(),
-        definer_host: "%".to_owned(),
-        character_set_client: "utf8mb4".to_owned(),
-        collation_connection: "utf8mb4_bin".to_owned(),
-        algorithm: "UNDEFINED".to_owned(),
-        security: "DEFINER".to_owned(),
-        check_option: "CASCADED".to_owned(),
-        update_ts: 0,
-        id: 0,
-    };
-    let info = tidb_executor::view::build_view_table_info(name, &view);
+    let info = tidb_executor::view::build_view_table_info(
+        name,
+        std::iter::once("a"),
+        "utf8mb4",
+        "utf8mb4_bin",
+        tidb_model::table::ViewInfo {
+            definer: Some(Box::new(tidb_parser::auth::UserIdentity::authenticated("root", "127.0.0.1", "root", "%"))),
+            select_stmt: format!("SELECT `t`.`a` AS `a` FROM `{schema}`.`t`"),
+            check_option: tidb_ast::ViewCheckOption(1),
+            ..tidb_model::table::ViewInfo::default()
+        },
+    );
     let ddl = FixtureDdl::new(store, start_ts);
     let report = tidb_ddl::executor::create_view(
         &ddl,

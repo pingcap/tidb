@@ -51,9 +51,8 @@ pub(crate) fn column_metadata(table: &TableEntry) -> Vec<ColumnDefaultMeta> {
             .map(|(_, column)| kv_column_metadata(column))
             .collect(),
         // Writes through either object are refused before row evaluation.
-        TableEntry::View(view) => view
-            .columns
-            .iter()
+        TableEntry::View(_) => table
+            .columns()
             .map(|(name, field_type)| ColumnDefaultMeta {
                 default_value: None,
                 not_null: false,

@@ -509,10 +509,7 @@ pub fn check_generated_column_exprs(
         .collect();
     let (names, types): (Vec<String>, Vec<FieldType>) = columns
         .iter()
-        .map(|column| {
-            let column = column.read();
-            (column.name.original().to_owned(), column.field_type.clone())
-        })
+        .map(|column| column.read().name_and_type())
         .unzip();
     let defaults = |offset: usize, zone: &tidb_datatype::SessionTimeZone| {
         tidb_table::table_from_meta::default_value_from_meta(

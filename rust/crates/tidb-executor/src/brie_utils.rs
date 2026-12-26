@@ -81,9 +81,8 @@ fn show_restored_create_table(
     br_comment: &str,
 ) -> Result<String, SqlQueryError> {
     if table.is_view() {
-        let view = tidb_infoschema::ViewDef::from_table_info(table).map_err(query_error)?;
         let text = crate::show::create::construct_result_of_show_create_view(
-            &view,
+            table,
             vars.sql_mode().ansi_quotes,
         );
         return Ok(format!("{br_comment}{text}"));

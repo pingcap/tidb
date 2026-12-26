@@ -1510,8 +1510,8 @@ pub fn all_schemas(catalog: &tidb_infoschema::SessionExtendedInfoSchema) -> Vec<
                     is_common_handle: !table.common_handle_offsets().is_empty(),
                 },
                 tidb_infoschema::TableEntry::View(view) => store_helper::HelperTable {
-                    id: view.id,
-                    name: view.name.clone(),
+                    id: view.read().id,
+                    name: view.read().name.original().to_owned(),
                     partitions: Vec::new(),
                     indices: Vec::new(),
                     is_common_handle: false,

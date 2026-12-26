@@ -1109,7 +1109,7 @@ fn partitions_rows(
                     &schema,
                     &table_name,
                     (0, 0, 0, 0),
-                    view.update_ts,
+                    view.read().update_ts,
                     Datum::Null,
                 ));
                 continue;
@@ -1672,7 +1672,7 @@ fn tables_rows(
         let table = match catalog.table_in(&schema, &table_name) {
             Some(TableEntry::Kv(table)) => table,
             Some(TableEntry::View(view)) => {
-                rows.push(view_tables_row(&schema, &table_name, view, zone));
+                rows.push(view_tables_row(&schema, &table_name, &view.read(), zone));
                 continue;
             }
             Some(TableEntry::Sequence(sequence)) => {
@@ -1841,7 +1841,7 @@ fn tables_rows(
 fn view_tables_row(
     schema: &str,
     table_name: &str,
-    view: &crate::ViewDef,
+    view: &tidb_model::TableInfo,
     zone: &tidb_datatype::SessionTimeZone,
 ) -> Vec<Datum> {
     let mut row = vec![text(CATALOG), text(schema), text(table_name), text("VIEW")];
@@ -1926,19 +1926,21 @@ fn views_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility
         let Some(TableEntry::View(view)) = catalog.table_in(&schema, &table_name) else {
             continue;
         };
+        let table = view.read();
+        let view = table.view.as_ref().expect("a view entry holds a view").read();
         rows.push(vec![
             text(CATALOG),
             text(&schema),
             text(&table_name),
-            text(&view.select_sql),
-            text(&view.check_option),
+            text(&view.select_stmt),
+            text(view.check_option.sql()),
             text("NO"),
-            text(&format!("{}@{}", view.definer_user, view.definer_host)),
-            text(&view.security),
+            text(&view.definer.as_deref().map(ToString::to_string).unwrap_or_default()),
+            text(view.security.sql()),
             // Go reads the view's own charset and collation (the session's
             // connection ones at CREATE VIEW), falling back to the defaults.
-            text(non_empty_or(&view.character_set_client, CHARSET)),
-            text(non_empty_or(&view.collation_connection, COLLATION)),
+            text(non_empty_or(&table.charset, CHARSET)),
+            text(non_empty_or(&table.collate, COLLATION)),
         ]);
     }
     rows
@@ -2029,7 +2031,7 @@ fn columns_rows(
             // table entirely, which is what Go answers (captured: a view
             // over a dropped column reports no COLUMNS rows at all).
             Some(TableEntry::View(view)) => {
-                let Ok(columns) = crate::view_column_list(view, &schema, catalog, ctx)
+                let Ok(columns) = crate::view_column_list(&view.read(), &schema, catalog, ctx)
                 else {
                     continue;
                 };

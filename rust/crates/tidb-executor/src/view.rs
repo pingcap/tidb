@@ -30,25 +30,24 @@
 //! MERGE`'s effect on planning.
 
 use crate::driver::DriverError;
-use tidb_infoschema::ViewDef;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_ast::{CreateViewStmt, QueryStmt, SetOprTermBody, Stmt};
 use tidb_datatype::FieldType;
 
-/// Resolves a `CREATE VIEW` into the [`ViewDef`] it would register, without
+/// Resolves a `CREATE VIEW` into the `TableInfo` it would register, without
 /// registering it: the shared first half of [`run_create_view_in`], split out
 /// so the cluster DDL route can validate and settle a view's columns against
 /// this node's catalog before publishing the definition to the cluster's
 /// meta — Go's shape, where `executeCreateView` preprocesses the body in the
 /// executor and hands DDL a finished `TableInfo`.
 ///
-/// Returns `(database, name, view)`.
+/// Returns the database and the view's metadata.
 pub fn resolve_view_definition(
     create: &CreateViewStmt,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
-) -> Result<(String, String, ViewDef), DriverError> {
+) -> Result<(String, tidb_model::TableInfo), DriverError> {
     let (database, name) = tidb_infoschema::split_table_path_pub(&create.name, current_db)?;
     let (database, name) = (database.to_owned(), name.to_owned());
     let mut create = create.clone();
@@ -61,11 +60,7 @@ pub fn resolve_view_definition(
     })?;
     // Go `buildDDL` builds the body and reads its schema; the body never runs
     // (a view over a large table must not scan it at CREATE time).
-    let body_types =
-        crate::driver::build_create_view(&mut create, &database, catalog, current_db, ctx)?;
-    let columns: Vec<(String, FieldType)> =
-        create.columns.iter().cloned().zip(body_types).collect();
-
+    crate::driver::build_create_view(&mut create, &database, catalog, current_db, ctx)?;
     // Go plans the body first, then CreateTableWithInfo checks the durable
     // target. A local table is neither a duplicate nor a replaceable view.
     tidb_ddl_build::table_lifecycle::check_view_target(
@@ -77,42 +72,41 @@ pub fn resolve_view_definition(
             .map(crate::TableEntry::is_view),
     )?;
 
-    let (definer_user, definer_host) = if create.definer.current_user {
-        ctx.authenticated_identity().map_or_else(
-            || (String::new(), String::new()),
-            |(user, host)| (user.to_owned(), host.to_owned()),
-        )
-    } else {
-        (create.definer.user.clone(), create.definer.host.clone())
+    // Go `buildDDL`: `CURRENT_USER` becomes the session's user.
+    let definer = match ctx.session_user() {
+        Some(user) if create.definer.current_user => user.clone(),
+        _ => tidb_parser::auth::UserIdentity {
+            username: create.definer.user.clone(),
+            hostname: create.definer.host.clone(),
+            current_user: create.definer.current_user,
+            ..tidb_parser::auth::UserIdentity::default()
+        },
     };
     let (character_set_client, collation_connection) = ctx.connection_charset_info();
-    let mut select_sql = build_view_info_select(&create.query, &locked_terms, character_set_client);
+    let mut select_stmt = build_view_info_select(&create.query, &locked_terms, character_set_client);
     // Go installs the view's `TableInfo` as read back from meta JSON: each
     // byte of the stored body and column names that is not UTF-8 becomes
     // U+FFFD.
-    tidb_table::tables::table_meta::go_json_text_round_trip(&mut select_sql);
-    let mut columns: Vec<(String, tidb_datatype::FieldType)> = columns;
-    for column in columns.iter_mut() {
-        tidb_table::tables::table_meta::go_json_text_round_trip(&mut column.0);
+    tidb_table::tables::table_meta::go_json_text_round_trip(&mut select_stmt);
+    for column in &mut create.columns {
+        tidb_table::tables::table_meta::go_json_text_round_trip(column);
     }
-    let view = ViewDef {
-        name: name.clone(),
-        columns,
-        select_sql,
-        definer_user,
-        definer_host,
-        character_set_client: character_set_client.to_owned(),
-        collation_connection: collation_connection.to_owned(),
-        algorithm: create.algorithm.sql().to_owned(),
-        security: create.security.sql().to_owned(),
-        // Go records a check option on every view, `CASCADED` by default:
-        // captured, `information_schema.views.CHECK_OPTION` reads CASCADED
-        // for a view written without one at all.
-        check_option: create.check_option.sql().to_owned(),
-        update_ts: current_tso(),
-        id: 0,
-    };
-    Ok((database, name, view))
+    let info = build_view_table_info(
+        &name,
+        create.columns.iter().map(String::as_str),
+        character_set_client,
+        collation_connection,
+        tidb_model::table::ViewInfo {
+            algorithm: create.algorithm,
+            definer: Some(Box::new(definer)),
+            security: create.security,
+            select_stmt,
+            // `CASCADED` when none is written.
+            check_option: create.check_option,
+            ..tidb_model::table::ViewInfo::default()
+        },
+    );
+    Ok((database, info))
 }
 
 /// Go `checkCreateViewWithSelect`
@@ -207,82 +201,52 @@ fn build_view_info_select(
 /// for most -- which the caller shapes: `DESCRIBE` reports it and
 /// `information_schema.columns` omits the view.
 pub fn view_column_list(
-    view: &ViewDef,
+    view: &tidb_model::TableInfo,
     database: &str,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<Vec<(String, FieldType)>, DriverError> {
-    let names: Vec<String> = view.columns.iter().map(|(name, _)| name.clone()).collect();
+    let mut columns: Vec<_> = view.present_cols().iter().map(|column| column.read().name_and_type()).collect();
+    let names: Vec<String> = columns.iter().map(|(name, _)| name.clone()).collect();
     let system_session = ctx.for_system_session();
     let types =
-        crate::driver::try_fill_view_column_type(database, &view.name, &names, catalog, &system_session)?;
-    Ok(view
-        .columns
-        .iter()
-        .zip(types)
-        .map(|((name, stored), field_type)| {
-            (name.clone(), field_type.unwrap_or_else(|| stored.clone()))
+        crate::driver::try_fill_view_column_type(database, view.name.original(), &names, catalog, &system_session)?;
+    for ((_, stored), planned) in columns.iter_mut().zip(types) {
+        if let Some(planned) = planned {
+            *stored = planned;
+        }
+    }
+    Ok(columns)
+}
+
+/// Go `executor.CreateView`'s `BuildTableInfo` of the view `view`: a column
+/// has a name and no type.
+pub fn build_view_table_info<'a>(
+    name: &str,
+    columns: impl Iterator<Item = &'a str>,
+    charset: &str,
+    collate: &str,
+    view: tidb_model::table::ViewInfo,
+) -> tidb_model::TableInfo {
+    let columns: Vec<_> = (0i64..)
+        .zip(columns)
+        .map(|(offset, name)| tidb_model::ColumnInfo {
+            id: offset + 1,
+            name: tidb_ast::CiString::new(name),
+            offset,
+            state: tidb_model::SchemaState::PUBLIC,
+            ..tidb_model::ColumnInfo::default()
         })
-        .collect())
-}
-
-/// A TSO for "now" (physical milliseconds shifted over the logical bits), what
-/// an in-process creation records as `TableInfo.UpdateTS` where no timestamp
-/// oracle ran.
-pub(crate) fn current_tso() -> u64 {
-    tikv_client::oracle::go_time_to_ts(std::time::SystemTime::now())
-}
-
-/// Go `buildViewInfo`'s `TableInfo` for view `name` defined by `view`.
-pub fn build_view_table_info(name: &str, view: &crate::ViewDef) -> tidb_model::TableInfo {
-    use tidb_ast::CiString;
-    use tidb_model::{GoShared, SchemaState, TableInfo};
-    use tidb_ast::{ViewAlgorithm, ViewCheckOption, ViewSecurity};
-    use tidb_model::table::ViewInfo;
-    use tidb_parser::auth::UserIdentity;
-    // Go `executor.CreateView` stores a column's name and no type: each reader
-    // builds the body for it ([`view_column_list`]).
-    let columns = view
-        .columns
-        .iter()
-        .enumerate()
-        .map(
-            |(offset, (column_name, _))| tidb_model::ColumnInfo {
-                id: i64::try_from(offset).expect("a column offset fits in i64") + 1,
-                name: CiString::new(column_name.clone()),
-                offset: i64::try_from(offset).expect("a column offset fits in i64"),
-                state: SchemaState::PUBLIC,
-                ..tidb_model::ColumnInfo::default()
-            },
-        )
-        .collect::<Vec<_>>();
-    // `ast/model.go`: UNDEFINED/MERGE/TEMPTABLE are 0/1/2, DEFINER/INVOKER
-    // 0/1, LOCAL/CASCADED 0/1.
-    let algorithm = ViewAlgorithm(match view.algorithm.as_str() {
-        "MERGE" => 1,
-        "TEMPTABLE" => 2,
-        _ => 0,
-    });
-    let security = ViewSecurity(i64::from(view.security == "INVOKER"));
-    let check_option = ViewCheckOption(i64::from(view.check_option != "LOCAL"));
-    TableInfo {
-        name: CiString::new(name.to_owned()),
-        charset: view.character_set_client.clone(),
-        collate: view.collation_connection.clone(),
+        .collect();
+    tidb_model::TableInfo {
+        name: tidb_ast::CiString::new(name),
+        charset: charset.to_owned(),
+        collate: collate.to_owned(),
+        max_column_id: columns.last().map_or(0, |column| column.id),
         columns: columns.into(),
-        state: SchemaState::PUBLIC,
-        view: Some(GoShared::new(ViewInfo {
-            algorithm,
-            definer: Some(Box::new(UserIdentity {
-                username: view.definer_user.clone(),
-                hostname: view.definer_host.clone(),
-                ..UserIdentity::default()
-            })),
-            security,
-            select_stmt: view.select_sql.clone(),
-            check_option,
-            ..ViewInfo::default()
-        })),
-        ..TableInfo::default()
+        state: tidb_model::SchemaState::PUBLIC,
+        version: tidb_model::table_info::TABLE_INFO_VERSION5,
+        view: Some(tidb_model::GoShared::new(view)),
+        ..tidb_model::TableInfo::default()
     }
 }

@@ -179,11 +179,11 @@ pub trait DdlExec {
         sql: &str,
     ) -> Result<tidb_ddl::JobWrapper, SqlQueryError>;
     /// Go `executeCreateView`'s preprocess of the body, over a statement
-    /// snapshot: the database, name, `OR REPLACE` and the resolved view.
+    /// snapshot: the database, `OR REPLACE` and the view's metadata.
     fn probe_cluster_view(
         &mut self,
         stmt: &Stmt,
-    ) -> Result<Option<(String, String, bool, crate::ViewDef)>, SqlQueryError>;
+    ) -> Result<Option<(String, bool, tidb_model::TableInfo)>, SqlQueryError>;
     /// The catalog the node publishes (Go's latest infoschema).
     fn published_catalog(&self) -> Arc<SessionExtendedInfoSchema>;
 
@@ -375,9 +375,8 @@ pub trait DdlExec {
         // probe uses — work the client did not ask to run, reading
         // at a fresh timestamp and unbinding afterwards.
         let resolved = self.probe_cluster_view(stmt)?;
-        if let Some((database, name, or_replace, view)) = resolved {
-            let info = crate::view::build_view_table_info(&name, &view);
-            self.run_create_view(sql, stmt, &database, &name, or_replace, &info)
+        if let Some((database, or_replace, info)) = resolved {
+            self.run_create_view(sql, stmt, &database, info.name.original(), or_replace, &info)
                 .map_err(map_error)?;
             return Ok(());
         }

@@ -404,7 +404,7 @@ impl MdlTableLocks<'_> {
                 let Some(tidb_infoschema::TableEntry::View(view)) = catalog.shared_table_in(&db, &table) else {
                     continue;
                 };
-                let names = self.session.statement_handles.view_tables.borrow_mut().names(&view.select_sql, config);
+                let names = self.session.statement_handles.view_tables.borrow_mut().names(&view.read().view.as_ref().expect("a view entry holds a view").read().select_stmt, config);
                 for (db, table) in names.iter() {
                     let Some(entry) = catalog.shared_table_in(db, table) else {
                         continue;
@@ -416,7 +416,7 @@ impl MdlTableLocks<'_> {
                             if !bodies.contains(&body) {
                                 bodies.push(body);
                             }
-                            view.id
+                            view.read().id
                         }
                         tidb_infoschema::TableEntry::Sequence(_) => 0,
                     };
@@ -478,7 +478,7 @@ impl MdlTableLocks<'_> {
 fn view_invalid(catalog: &tidb_infoschema::SessionExtendedInfoSchema, (db, view): &(String, String)) -> DriverError {
     let db_name = catalog.schema_by_name(db).map_or_else(|| db.clone(), |db| db.read().name.original().to_owned());
     let view_name = match catalog.shared_table_in(db, view) {
-        Some(tidb_infoschema::TableEntry::View(view)) => view.name.clone(),
+        Some(tidb_infoschema::TableEntry::View(view)) => view.read().name.original().to_owned(),
         _ => view.clone(),
     };
     DriverError::from(tidb_plannererrors::ERR_VIEW_INVALID.gen_with_stack_by_args(&[db_name.into(), view_name.into()]))
@@ -555,14 +555,19 @@ fn update_schema(
     else {
         use tidb_infoschema::TableEntry::{Kv, Sequence, View};
         let changed = match (entry.as_ref(), old_entry) {
-            (View(new), Some(View(old))) => new.id != old.id || new.update_ts != old.update_ts || new.select_sql != old.select_sql,
+            (View(new), Some(View(old))) => {
+                !new.ptr_eq(old) && {
+                    let (new, old) = (new.read(), old.read());
+                    new.id != old.id || new.update_ts != old.update_ts
+                }
+            }
             (Sequence(new), Some(Sequence(old))) => new.id != old.id,
             _ => true,
         };
         let new_id = match entry.as_ref() {
             Kv(table) if table.read_meta().state != tidb_model::SchemaState::PUBLIC => return Err(not_exists()),
             Kv(table) => table.table_id(),
-            View(view) => view.id,
+            View(view) => view.read().id,
             Sequence(_) => 0,
         };
         if changed {

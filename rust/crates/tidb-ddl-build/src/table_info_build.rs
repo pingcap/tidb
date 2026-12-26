@@ -2591,7 +2591,7 @@ pub fn process_modify_column_options(
             } => {
                 let charset = context.get_expr_ctx().get_charset_info().0;
                 info.generated_expr_string =
-                    expression.restore_with_flags_and_string_charset(modify_generated_restore_flags(), charset);
+                    expression.restore_with_flags_and_string_charset(tidb_table::generated_column::generated_restore_flags(), charset);
                 // Go `processModifyColumnOptions` (3189a0ef128): an unchanged
                 // legacy definition keeps its omitted WEEK modes; any other
                 // captures the session's.
@@ -2600,7 +2600,7 @@ pub fn process_modify_column_options(
                         context.get_expr_ctx().get_eval_ctx().default_week_format(),
                         expression,
                     )
-                    .restore_with_flags_and_string_charset(modify_generated_restore_flags(), charset);
+                    .restore_with_flags_and_string_charset(tidb_table::generated_column::generated_restore_flags(), charset);
                 }
                 info.generated_stored = *stored;
                 // Go `FindColumnNamesInExpr`, keyed by `Name.L`: no qualifier
@@ -2682,18 +2682,6 @@ pub fn process_modify_column_options(
     }
     crate::column_field_type::check_column_field_length(&info.field_type, &name)
         .map_err(|error| DdlAdmissionError::from_terror(&error))
-}
-
-/// Go `ProcessModifyColumnOptions`' restore flags for a generated
-/// expression: CREATE / ADD COLUMN's, schema and table qualifiers stripped
-/// (Go master f0599c2f6cc fixed a repeated `RestoreWithoutSchemaName`).
-fn modify_generated_restore_flags() -> tidb_parser_format::RestoreFlags {
-    tidb_parser_format::RestoreFlags::STRING_SINGLE_QUOTES
-        | tidb_parser_format::RestoreFlags::KEYWORD_LOWERCASE
-        | tidb_parser_format::RestoreFlags::NAME_BACK_QUOTES
-        | tidb_parser_format::RestoreFlags::SPACES_AROUND_BINARY_OPERATION
-        | tidb_parser_format::RestoreFlags::WITHOUT_SCHEMA_NAME
-        | tidb_parser_format::RestoreFlags::WITHOUT_TABLE_NAME
 }
 
 /// Go `GetModifiableColumnJob`: once a MODIFY / CHANGE may change the

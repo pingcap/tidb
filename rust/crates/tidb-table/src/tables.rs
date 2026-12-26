@@ -412,17 +412,6 @@ struct KvCheckConstraint {
     like_default_escape_sensitive: bool,
 }
 
-/// Go `CheckAndBuildIndexConditionString`'s restore flags
-/// (`pkg/ddl/index.go`).
-fn partial_index_condition_flags() -> tidb_parser_format::RestoreFlags {
-    tidb_parser_format::RestoreFlags::STRING_SINGLE_QUOTES
-        | tidb_parser_format::RestoreFlags::KEYWORD_LOWERCASE
-        | tidb_parser_format::RestoreFlags::NAME_BACK_QUOTES
-        | tidb_parser_format::RestoreFlags::SPACES_AROUND_BINARY_OPERATION
-        | tidb_parser_format::RestoreFlags::WITHOUT_SCHEMA_NAME
-        | tidb_parser_format::RestoreFlags::WITHOUT_TABLE_NAME
-}
-
 /// The lightweight evaluation context used by a partial-index predicate.
 /// Index maintenance historically received only a session timezone rather
 /// than the whole statement context; carrying the row and table columns here
@@ -2979,7 +2968,7 @@ impl TableCommon {
                 .iter()
                 .map(|offset| {
                     let column = self.public_columns[*offset].read();
-                    (column.name.original().to_owned(), column.field_type.clone())
+                    column.name_and_type()
                 })
                 .collect()
         }))
@@ -3765,7 +3754,7 @@ impl TableCommon {
             .map(|condition| {
                 condition
                     .source
-                    .restore_with_flags(partial_index_condition_flags())
+                    .restore_with_flags(crate::generated_column::generated_restore_flags())
             })
     }
 

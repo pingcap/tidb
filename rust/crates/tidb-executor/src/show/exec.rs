@@ -478,12 +478,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             }
             match entry {
                 crate::TableEntry::View(view) => Ok((
-                    crate::show::create::construct_result_of_show_create_view(view, ansi_quotes),
-                    view.name.clone(),
-                    Some((
-                        view.character_set_client.clone(),
-                        view.collation_connection.clone(),
-                    )),
+                    crate::show::create::construct_result_of_show_create_view(&view.read(), ansi_quotes),
+                    view.read().name.original().to_owned(),
+                    Some((view.read().charset.clone(), view.read().collate.clone())),
                 )),
                 crate::TableEntry::Sequence(sequence) => Ok((
                     crate::show_create_sequence(sequence, sql_mode),
@@ -872,7 +869,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             .table_in(database, table_name)
             .map(|entry| match entry {
                 crate::TableEntry::Kv(table) if !table.name().is_empty() => table.name().to_owned(),
-                crate::TableEntry::View(view) => view.name.clone(),
+                crate::TableEntry::View(view) => view.read().name.original().to_owned(),
                 _ => table_name.to_owned(),
             })
         else {
@@ -927,7 +924,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 // body that no longer resolves fails the statement with its
                 // own error rather than with ErrViewInvalid.
                 let view = view.clone();
-                let columns = crate::view_column_list(&view, &database, catalog, &ctx)?;
+                let columns = crate::view_column_list(&view.read(), &database, catalog, &ctx)?;
                 return Ok(columns
                     .iter()
                     .filter(|(candidate, _)| admits(candidate))

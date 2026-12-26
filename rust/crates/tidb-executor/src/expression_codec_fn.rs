@@ -145,7 +145,7 @@ fn find_common_or_partitioned_table(
             return Err(raw("not a partitioned table"));
         }
         TableEntry::View(view) => {
-            let id = view.id;
+            let id = view.read().id;
             return Ok((entry, id));
         }
         TableEntry::Sequence(sequence) => {

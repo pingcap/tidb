@@ -1347,10 +1347,7 @@ pub fn build_index_info(
             .columns
             .iter_deref()
             .filter(|column| !column.read().hidden)
-            .map(|column| {
-                let column = column.read();
-                (column.name.original().to_owned(), column.field_type.clone())
-            })
+            .map(|column| column.read().name_and_type())
             .collect::<Vec<_>>();
         let (names, types): (Vec<_>, Vec<_>) = visible.into_iter().unzip();
         let hidden =

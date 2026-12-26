@@ -949,10 +949,7 @@ impl FKCascadeExec {
                 child
                     .columns()
                     .get(*offset)
-                    .map(|column| {
-                        let column = column.read();
-                        (column.name.original().to_owned(), column.field_type.clone())
-                    })
+                    .map(|column| column.read().name_and_type())
                     .ok_or_else(|| DriverError::unsupported("foreign key column is not found"))
             })
             .collect::<Result<_, _>>()?;

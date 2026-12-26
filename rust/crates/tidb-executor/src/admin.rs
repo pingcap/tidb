@@ -191,7 +191,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             let table = match catalog.table_in(&database, &name) {
                 Some(crate::TableEntry::Kv(table)) => &**table,
                 Some(crate::TableEntry::View(view)) => {
-                    built = without_rows(view.id, &view.name);
+                    built = without_rows(view.read().id, view.read().name.original());
                     &built
                 }
                 Some(crate::TableEntry::Sequence(sequence)) => {
@@ -246,7 +246,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                     }
                     Some(crate::TableEntry::View(view)) => {
                         contexts.push(crate::checksum::ChecksumContext::without_rows(
-                            database, &view.name, view.id,
+                            database, view.read().name.original(), view.read().id,
                         ));
                     }
                     Some(crate::TableEntry::Sequence(sequence)) => {
@@ -1850,7 +1850,7 @@ pub(crate) fn admin_index_table_mut<'a>(
     match catalog.table_mut_in(database, name) {
         Some(crate::TableEntry::Kv(table)) => Ok(std::sync::Arc::make_mut(table)),
         // A view and a sequence have no index.
-        Some(crate::TableEntry::View(view)) => Err(secondary_index_not_found(index, &view.name)),
+        Some(crate::TableEntry::View(view)) => Err(secondary_index_not_found(index, view.read().name.original())),
         Some(crate::TableEntry::Sequence(sequence)) => {
             Err(secondary_index_not_found(index, &sequence.name))
         }

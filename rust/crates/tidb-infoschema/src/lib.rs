@@ -1082,99 +1082,6 @@ impl SessionExtendedInfoSchema {
     }
 }
 
-/// A view: Go `model.TableInfo` whose `View` field is set. A view stores no
-/// rows -- its `SELECT` is re-run whenever the name is read.
-///
-/// `columns` holds the names the view reports -- the explicit
-/// `CREATE VIEW v (...)` list when one was written, the body's field names
-/// otherwise -- paired with the types the body had at `CREATE VIEW`. The
-/// names are fixed, but the types are not: Go re-plans the body for every
-/// read and for every metadata answer, so `ALTER TABLE base MODIFY` shows
-/// through immediately (captured: `DESCRIBE` and
-/// `information_schema.columns` both report the new type). Use
-/// [`view_column_list`] rather than these cached types wherever the answer is
-/// user-visible.
-///
-/// NOT MODELLED (documented): enforcing `WITH CHECK OPTION` on write-through
-/// -- the mode is recorded and reported, but this tier refuses writes through
-/// a view outright, which is the only place the check would apply.
-#[derive(Clone, Debug)]
-pub struct ViewDef {
-    /// The view name as written, for `SHOW CREATE VIEW`.
-    pub name: String,
-    /// The output columns, resolved when the view was created. The names are
-    /// the explicit `CREATE VIEW v (...)` list when one was written.
-    pub columns: Vec<(String, FieldType)>,
-    /// The view's `SELECT`, canonicalized as Go stores it: every field
-    /// explicitly aliased, every table reference schema-qualified.
-    pub select_sql: String,
-    /// The definer's user name (empty when the session has no user, which is
-    /// this tier's only case).
-    pub definer_user: String,
-    /// The definer's host name.
-    pub definer_host: String,
-    /// The creator connection's client character set.
-    pub character_set_client: String,
-    /// The creator connection's collation.
-    pub collation_connection: String,
-    /// The `ALGORITHM` as written, defaulting to `UNDEFINED`.
-    pub algorithm: String,
-    /// The `SQL SECURITY` mode as written, defaulting to `DEFINER`.
-    pub security: String,
-    /// The `WITH CHECK OPTION` mode, `CASCADED` unless `LOCAL` was written.
-    /// Go records it on every view, written or not, and reports it as
-    /// `information_schema.views.CHECK_OPTION`; `SHOW CREATE VIEW` never
-    /// prints it.
-    pub check_option: String,
-    /// Go `TableInfo.UpdateTS`, the TSO of the job that created it (0 when
-    /// none was recorded).
-    pub update_ts: u64,
-    /// Go `TableInfo.ID` (0 when the tier allocated none).
-    pub id: i64,
-}
-
-impl ViewDef {
-    /// Go `TableFromMeta` for a view: built in any state (a DROP VIEW
-    /// passes through WRITE_ONLY and DELETE_ONLY); only planning requires
-    /// PUBLIC.
-    ///
-    /// # Errors
-    /// The table has no view metadata.
-    pub fn from_table_info(table: &tidb_model::TableInfo) -> Result<Self, String> {
-        let view = table
-            .view
-            .as_ref()
-            .ok_or_else(|| "its view metadata is missing".to_owned())?
-            .read();
-        let columns = table
-            .present_cols()
-            .into_iter()
-            .map(|column| {
-                let column = column.read();
-                (column.name.original().to_owned(), column.field_type.clone())
-            })
-            .collect();
-        let (definer_user, definer_host) = view.definer.as_deref().map_or_else(
-            || (String::new(), String::new()),
-            |definer| (definer.username.clone(), definer.hostname.clone()),
-        );
-        Ok(Self {
-            name: table.name.original().to_owned(),
-            columns,
-            select_sql: view.select_stmt.clone(),
-            definer_user,
-            definer_host,
-            character_set_client: table.charset.clone(),
-            collation_connection: table.collate.clone(),
-            algorithm: view.algorithm.sql().to_owned(),
-            security: view.security.sql().to_owned(),
-            check_option: view.check_option.sql().to_owned(),
-            update_ts: table.update_ts,
-            id: table.id,
-        })
-    }
-}
-
 /// A catalog table's backing store.
 #[derive(Clone, Debug)]
 pub enum TableEntry {
@@ -1192,8 +1099,11 @@ pub enum TableEntry {
     /// transaction's snapshot forks away first, exactly as before this
     /// change.
     Kv(std::sync::Arc<TableCommon>),
-    /// A view: a stored `SELECT` rather than stored rows.
-    View(ViewDef),
+    /// A view: Go's `model.TableInfo` whose `View` is set, a stored `SELECT`
+    /// rather than stored rows. Its columns have names and no types: each
+    /// reader plans the body for them (Go `tryFillViewColumnType`). Writing
+    /// through a view is refused, so `WITH CHECK OPTION` is only reported.
+    View(tidb_model::GoShared<tidb_model::TableInfo>),
     /// A sequence: a counter rather than rows. It lives in the TABLE
     /// namespace because Go stores it as a `model.TableInfo` with `Sequence`
     /// set -- which is why `CREATE TABLE` over a sequence name collides, and
@@ -1208,7 +1118,7 @@ impl TableEntry {
     pub fn stored_name(&self) -> String {
         match self {
             TableEntry::Kv(table) => table.name(),
-            TableEntry::View(view) => view.name.clone(),
+            TableEntry::View(view) => view.read().name.original().to_owned(),
             TableEntry::Sequence(sequence) => sequence.name.clone(),
         }
     }
@@ -1243,10 +1153,15 @@ impl TableEntry {
                 .into_iter()
                 .map(|(_, column)| {
                     let column = column.read();
-                    (column.name.original().to_owned(), column.field_type.clone())
+                    column.name_and_type()
                 })
                 .collect(),
-            TableEntry::View(view) => view.columns.clone(),
+            TableEntry::View(view) => view
+                .read()
+                .present_cols()
+                .into_iter()
+                .map(|column| column.read().name_and_type())
+                .collect(),
             // Go gives a sequence a fixed one-column schema, but no statement
             // this tier accepts ever reads it: `SELECT * FROM <sequence>` is
             // refused, and `nextval` reaches the allocator directly.
@@ -1384,7 +1299,7 @@ impl SessionExtendedInfoSchema {
             .values()
             .filter_map(|entry| match entry.as_ref() {
                 TableEntry::Kv(table) => Some(table.name()),
-                TableEntry::View(view) => Some(view.name.clone()),
+                TableEntry::View(view) => Some(view.read().name.original().to_owned()),
                 TableEntry::Sequence(sequence) => Some(sequence.name.clone()),
             })
             .collect();
@@ -2199,7 +2114,10 @@ impl SessionExtendedInfoSchema {
     pub fn related_table_id_for_mdl(&self, database: &str, name: &str) -> Option<Option<i64>> {
         match self.get_in(database, name)? {
             TableEntry::Kv(table) => Some(Some(table.table_id())),
-            TableEntry::View(view) => Some((view.id != 0).then_some(view.id)),
+            TableEntry::View(view) => {
+                let id = view.read().id;
+                Some((id != 0).then_some(id))
+            }
             TableEntry::Sequence(_) => Some(None),
         }
     }

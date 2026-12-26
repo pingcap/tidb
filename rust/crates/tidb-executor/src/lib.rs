@@ -235,7 +235,7 @@ pub use driver::{
     run_update_in, run_update_on, run_update_stmt, run_update_stmt_with_physical,
     ImportSelectSource, SelectMeta,
 };
-use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry, ViewDef};
+use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry};
 use tidb_driver_error::DriverError;
 use tidb_terror::MysqlError;
 use tidb_driver_error::ExecError;

@@ -64,7 +64,7 @@ long	tidb-executor::run_multi_update	331
 long	tidb-executor::run_mview_complete_delta_apply	183
 long	tidb-executor::run_update_with_physical	175
 long	tidb-executor::session_statement_context_over	290
-long	tidb-executor::show_create_rows	167
+long	tidb-executor::show_create_rows	164
 long	tidb-executor::tables_rows	195
 long	tidb-executor::write_slow_log	284
 long	tidb-expr::cast_to_time_value_in	203
@@ -82,7 +82,6 @@ long	tidb-model::get_args_v1	155
 long	tidb-model::projection	263
 long	tidb-mysql::binary_float_hex	158
 long	tidb-mysql::render_argument	160
-long	tidb-objstore::new_azure_blob_storage	157
 long	tidb-parser::parse_alter_partition_action	295
 long	tidb-parser::parse_alter_table_action	327
 long	tidb-parser::parse_operators	161

@@ -759,7 +759,7 @@ pub fn build_hidden_column_info(
             field_type.set_collation_name("binary");
         }
         let expr_text =
-            expr.restore_with_flags_and_string_charset(hidden_restore_flags(), connection_charset);
+            expr.restore_with_flags_and_string_charset(tidb_table::generated_column::generated_restore_flags(), connection_charset);
         built.push((
             position,
             HiddenIndexColumn {
@@ -787,15 +787,4 @@ pub fn build_hidden_column_info(
     Ok(built)
 }
 
-/// Go restores an expression index's key part with the same flag set a
-/// generated column uses, which is why `SHOW CREATE TABLE` prints
-/// `` KEY `idx` ((`a` + 1)) ``.
-fn hidden_restore_flags() -> tidb_parser_format::RestoreFlags {
-    tidb_parser_format::RestoreFlags::STRING_SINGLE_QUOTES
-        | tidb_parser_format::RestoreFlags::KEYWORD_LOWERCASE
-        | tidb_parser_format::RestoreFlags::NAME_BACK_QUOTES
-        | tidb_parser_format::RestoreFlags::SPACES_AROUND_BINARY_OPERATION
-        | tidb_parser_format::RestoreFlags::WITHOUT_SCHEMA_NAME
-        | tidb_parser_format::RestoreFlags::WITHOUT_TABLE_NAME
-}
 

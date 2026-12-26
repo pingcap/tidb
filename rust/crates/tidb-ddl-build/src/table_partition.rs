@@ -655,10 +655,7 @@ pub(crate) fn names_and_types(meta: &TableInfo) -> (Vec<String>, Vec<FieldType>)
     meta
         .columns
         .iter_deref()
-        .map(|column| {
-            let column = column.read();
-            (column.name.original().to_owned(), column.field_type.clone())
-        })
+        .map(|column| column.read().name_and_type())
         .unzip()
 }
 

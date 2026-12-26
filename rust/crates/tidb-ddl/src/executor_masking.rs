@@ -173,10 +173,7 @@ pub(crate) fn validate_masking_policy_expression(
     let (names, types): (Vec<String>, Vec<tidb_datatype::FieldType>) = table
         .columns
         .iter_deref()
-        .map(|column| {
-            let column = column.read();
-            (column.name.original().to_owned(), column.field_type.clone())
-        })
+        .map(|column| column.read().name_and_type())
         .unzip();
     let resolver = TableColumnResolver::new(&names, &types, zone)
         .with_current_database(current_db)

@@ -9,14 +9,11 @@ code	tidb-datatype::calendar_time tidb-ddl-build::statement_instant_text	80
 code	tidb-datatype::default_field_type_for_value tidb-datatype::parser_default_field_type_for_value	370
 code	tidb-ddl-build::add_index_column_flag tidb-ddl::drop_index_column_flag	41
 code	tidb-ddl-build::build_column tidb-ddl-build::process_modify_column_options	147
-code	tidb-ddl-build::build_index_info tidb-infoschema::from_table_info	40
-code	tidb-ddl-build::build_index_info tidb-planner::fast_dml_point_output	51
 code	tidb-ddl-build::build_list_columns_values tidb-table::load_list_columns_values	46
 code	tidb-ddl-build::build_table_info_with_column_types tidb-ddl::reorganize_partitions_job	52
 code	tidb-ddl-build::build_table_info_with_like tidb-ddl::on_refresh_materialized_view_complete_out_of_place_cutover	46
 code	tidb-ddl-build::convert tidb-table::convert_column_value	42
 code	tidb-ddl-build::from_kv tidb-executor::new	44
-code	tidb-ddl-build::names_and_types tidb-ddl::validate_masking_policy_expression	48
 code	tidb-ddl-build::new tidb-ddl::stored_partition_spec	43
 code	tidb-ddl::alter_materialized_view_steps tidb-ddl::drop_materialized_view_target	111
 code	tidb-ddl::alter_placement_policy tidb-ddl::create_placement_policy_with_info	101
@@ -86,7 +83,6 @@ code	tidb-goruntime::go tidb-goruntime::go_detached	100
 code	tidb-goruntime::nanotime tikv-client-rs::nanotime	60
 code	tidb-infoschema::STATEMENTS_SUMMARY_COLUMNS tidb-infoschema::WORKLOAD_TIDB_STATEMENTS_STATS_COLUMNS	160
 code	tidb-infoschema::charset tidb-table::charset	45
-code	tidb-infoschema::from_table_info tidb-planner::fast_dml_point_output	40
 code	tidb-infoschema::partition_definitions tidb-planner-core-operator-logicalop::partition_definitions	45
 code	tidb-infoschema::set_table_indices tidb-planner-core-operator-logicalop::set_table_indices	68
 code	tidb-infoschema::update_partition_definitions tidb-planner-core-operator-logicalop::update_partition_definitions	98
@@ -126,7 +122,7 @@ code	tidb-server::handle_delete_key tidb-server::handle_mvcc_get_by_idx	116
 code	tidb-server::json_kind tikv-client-rs::type_error	49
 code	tidb-session::from_bytes tidb-unistore-tikv::load_data_image	47
 code	tidb-stats-handle-storage::cmsketch_from_json tidb-stats::cm_sketch_and_top_n_from_proto	49
-code	tidb-stmtsummary::add tidb-stmtsummary::add_fast	366
+code	tidb-stmtsummary::add tidb-stmtsummary::add_fast	336
 code	tidb-stmtsummary::add tidb-stmtsummary::add_statement_with_key	114
 code	tidb-timer-tablestore::create tidb-timer::create	40
 code	tidb-ttl-client::wait_cmd_response tidb-ttl-ttlworker::scan_with_generator	40
@@ -622,7 +618,7 @@ name	physical_table_ids	3
 name	plain_err	2
 name	plain_error	2
 name	prefix_end	3
-name	prefix_next	4
+name	prefix_next	2
 name	privilege_from_grant_name	2
 name	projection_expressions_to_pb_list	2
 name	propagate_constant	2
@@ -798,7 +794,7 @@ near	tidb-execdetails::record_cop_stats tidb-execdetails::record_one_cop_task	12
 near	tidb-executor-aggfuncs::mem_delta tidb-executor-aggfuncs::value_bytes	90
 near	tidb-executor-join::build_spill_bytes tidb-executor-join::probe_spill_bytes	55
 near	tidb-executor-mviewdeltamergeagg::build_insert_row tidb-executor-mviewdeltamergeagg::build_update_rows	92
-near	tidb-executor-sortexec::close tidb-executor-sortexec::open	80
+near	tidb-executor-sortexec::close tidb-executor-sortexec::open	65
 near	tidb-executor-sortexec::run_cop_segment tidb-executor-sortexec::run_one_segment	160
 near	tidb-executor-sortexec::spill_heap tidb-executor-sortexec::spill_remaining_heap	114
 near	tidb-executor-windows::close tidb-executor-windows::open	56
@@ -1172,7 +1168,6 @@ text	AUTO_ID_CACHE needs an integer value	2
 text	Art: iterator is finished	2
 text	Auto Capture is not supported	2
 text	Auto analyze job execution failed	2	Go's worker logs it once; Rust's domain also runs one job without the worker
-text	Azure bearer credentials require HTTPS	2
 text	Cannot enable baseline evolution feature, it is not generally available now	3
 text	China National Standard GB18030	2
 text	Chinese Internal Code Specification	2
@@ -1184,7 +1179,6 @@ text	Incorrect arguments to ESCAPE	2
 text	LAST PARTITION of HASH/KEY partitioned table	2
 text	LINES TERMINATED BY is empty	2
 text	LockOnlyIfExists is set for LockKeys but ReturnValues is not set	2
-text	OSS request signing failed	2
 text	Optimizer hint syntax error at line	2
 text	PURGE MATERIALIZED VIEW LOG	2
 text	SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME=%?	2
@@ -1257,7 +1251,6 @@ text	is not prepared for the flashback	2
 text	is not supported in the next generation of TiDB	2
 text	is not supported yet	2
 text	is out of range, maximum is	2
-text	its schema state is	2
 text	join left child has no schema	2
 text	join right child has no schema	2
 text	left outer semi join	2
@@ -1358,25 +1351,14 @@ tiny	tidb-dxf-scheduler::get_task tidb-dxf-taskexecutor::get_task	18
 tiny	tidb-dxf-scheduler::set_extension tidb-dxf-taskexecutor::set_extension	21
 tiny	tidb-dxf-scheduler::store_task tidb-dxf-taskexecutor::store_task	21
 tiny	tidb-errno::message_by_code tidb-mysql::message_by_code	17
-tiny	tidb-execdetails::duration_nanos_i64 tidb-executor-aggregate::nanos	15
-tiny	tidb-execdetails::duration_nanos_i64 tidb-executor-join::nanos	15
-tiny	tidb-execdetails::duration_nanos_i64 tidb-executor::nanos	15
-tiny	tidb-execdetails::duration_nanos_i64 tidb-stmtsummary::nanos	15
 tiny	tidb-executor-aggfuncs::keys tidb-set::to_list	15
 tiny	tidb-executor-aggfuncs::keys tidb-ttl-metrics::labels	15
-tiny	tidb-executor-aggregate::nanos tidb-executor-join::nanos	15
-tiny	tidb-executor-aggregate::nanos tidb-executor::nanos	15
-tiny	tidb-executor-aggregate::nanos tidb-stmtsummary::nanos	15
-tiny	tidb-executor-join::fmt tidb-executor::fmt	17
-tiny	tidb-executor-join::nanos tidb-executor::nanos	15
-tiny	tidb-executor-join::nanos tidb-stmtsummary::nanos	15
 tiny	tidb-executor-mviewdeltamergeagg::stmt_message tidb-executor::stmt_message	18
 tiny	tidb-executor::close tidb-kv::close	16
 tiny	tidb-executor::has_correlated_access tidb-planner-core-operator-physicalop::have_cor_col	23
 tiny	tidb-executor::index_writable tidb-table::is_column_writable	23
 tiny	tidb-executor::is_columnar_index tidb-model::is_columnar_index	27
 tiny	tidb-executor::map_error tidb-session::sql_query_error	24
-tiny	tidb-executor::nanos tidb-stmtsummary::nanos	15
 tiny	tidb-expensivequery::set_session_manager tidb-memoryusagealarm::set_session_manager	22
 tiny	tidb-expr::is_binary_literal tidb-planner::is_binary_literal	23
 tiny	tidb-expr::is_numeric_binary_literal tidb-planner::is_binary_literal	23
@@ -1406,7 +1388,6 @@ tiny	tidb-infoschema::set_partition_definition_ids tidb-planner-core-operator-lo
 tiny	tidb-infoschema::set_table_name tidb-planner-core-operator-logicalop::set_table_name	28
 tiny	tidb-infoschema::set_tiflash_replica tidb-planner-core-operator-logicalop::set_tiflash_replica	21
 tiny	tidb-infoschema::table_id tidb-planner-core-operator-logicalop::table_id	25
-tiny	tidb-kv::load tikv-client-rs::read_u64	23
 tiny	tidb-kv::with_capacity tikv-client-rs::new	20
 tiny	tidb-lightning-duplicate::message tidb-parser::plain	17
 tiny	tidb-lightning-membuf::lock tidb-schemaver::lock	21
@@ -1512,7 +1493,7 @@ type	tidb-model::TraceInfo tidb-tracing::TraceInfo	3
 type	tidb-model::Wire tidb-parser::UserIdentity	6
 type	tidb-mvservice::ExecutorCounters tidb-mvservice::TaskExecutorReportCache	6
 type	tidb-mysql::Priority tidb-stats-handle-storage::Priority	2
-type	tidb-objstore::Transport tidb-oss-sdk::Transport	5
+type	tidb-objstore::Signer tidb-oss-sdk::Signer	4	the settings of two SDKs' signers (AWS SigV4/KS3 V2, OSS V4) that share field names
 type	tidb-placement::LabelConstraint tikv-client-rs::LabelConstraint	3
 type	tidb-placement::Rule tikv-client-rs::RuleJson	10
 type	tidb-planner-cardinality::ColumnRange tidb-planner-cardinality::IndexRangeShape	4
@@ -1634,8 +1615,6 @@ words	tidb-ddl-build::convert_in tidb-ddl::convert_to	5
 words	tidb-ddl-build::exec_restricted_sql_with tidb-ddl::gc_delete_range_job_ids	8
 words	tidb-ddl-build::find_column_info tidb-model::find_column_info	3
 words	tidb-ddl-build::get_range_value tidb-table::convert_column_value	11
-words	tidb-ddl-build::hidden_restore_flags tidb-ddl-build::modify_generated_restore_flags	6
-words	tidb-ddl-build::hidden_restore_flags tidb-table::partial_index_condition_flags	6
 words	tidb-ddl-build::key_partition_type_allowed tidb-ddl::is_col_type_allowed_as_partitioning_col	8
 words	tidb-ddl-build::range_columns_bound_increases tidb-ddl-build::range_columns_bounds_equal	12
 words	tidb-ddl-build::reorg_row_decoder tidb-executor::row_decoder_projected	8
@@ -1677,10 +1656,6 @@ words	tidb-executor-aggfuncs::append_final@func_avg.rs tidb-executor-aggfuncs::a
 words	tidb-executor-aggfuncs::bad_number tidb-executor-join::bad_number	3
 words	tidb-executor-aggfuncs::decode tidb-executor-aggfuncs::decode_value	22
 words	tidb-executor-aggfuncs::encode tidb-executor-aggfuncs::encode_value	22
-words	tidb-executor-aggfuncs::hash_len0to16 tidb-kv::hash_len_0_to_16	8
-words	tidb-executor-aggfuncs::hash_len17to32 tidb-kv::hash_len_17_to_32	7
-words	tidb-executor-aggfuncs::na_hash64 tidb-kv::fingerprint64	14
-words	tidb-executor-aggfuncs::na_hash64 tidb-kv::hash_len_17_to_32	7
 words	tidb-executor-importer::has_sequence_func tidb-planner::statement_contains_sequence_functions	13
 words	tidb-executor-importer::wrong_format tidb-executor::wrong_format_config_by_args	5
 words	tidb-executor-internal-exec::from_expression tidb-executor::from_expression	29
@@ -1697,7 +1672,6 @@ words	tidb-executor::append_warning tidb-executor::handle_partition_write_error	
 words	tidb-executor::append_warning tidb-executor::ignored_write_error	8
 words	tidb-executor::append_warning tidb-tblctx::append_error_warning	7
 words	tidb-executor::build_dml_visit_info tidb-planner::cached_dml_physical_plan	16
-words	tidb-executor::build_view_table_info tidb-session::build_bootstrap_view	23
 words	tidb-executor::column_row tidb-executor::new_col_desc	29
 words	tidb-executor::datum_i64 tidb-mvservice::datum_i64	6
 words	tidb-executor::decode_index_cmsketch tidb-stats-handle-storage::cmsketch_from_json	14
@@ -1726,7 +1700,6 @@ words	tidb-expr::check_args_not_multi_column_row tidb-planner::ensure_single_col
 words	tidb-expr::decimal_binary tidb-expr::float_binary	35
 words	tidb-expr::err_regexp tidb-expr::get_function	8
 words	tidb-expr::err_regexp_wrapping_error tidb-expr::get_function	8
-words	tidb-expr::eval_constant tidb-planner::eval_constant	3
 words	tidb-expr::eval_int tidb-expr::eval_int_constant	6
 words	tidb-expr::expression_equals@column.rs tidb-expr::expression_equals@constant.rs	14
 words	tidb-expr::expression_hash64 tidb-expr::hash_expression	14
@@ -1805,7 +1778,6 @@ words	tidb-murmur3::sum32 tikv-client-rs::murmur3_sum32	10
 words	tidb-mysql::contains_codepoint@charset.rs tidb-mysql::contains_codepoint@unicode_category.rs	5
 words	tidb-objstore-s3like::marshal_string_map tidb-timer-tablestore::write_string_array	5
 words	tidb-objstore::hostname tidb-sem::operating_system_hostname	4
-words	tidb-objstore::send tidb-objstore::sign	16
 words	tidb-parser-types::is_hybrid tidb-planner::is_hybrid	4
 words	tidb-parser-types::name tidb-parser::geometry_type_name	16
 words	tidb-parser::at_procedure_identifier tidb-parser::is_plain_name_at	13
@@ -1821,7 +1793,6 @@ words	tidb-pd-client::origin tikv-client-rs::pick_service_url	8
 words	tidb-plancodec::print_dynamic_partition_object tidb-planner-core-access::fmt	7
 words	tidb-planner-cardinality::bound_kind@ranger_stats_bridge.rs tidb-planner-cardinality::bound_kind@row_count_estimator.rs	4
 words	tidb-planner-cardinality::detach_index_range tidb-planner::detach_index_range	10
-words	tidb-planner-cardinality::prefix_next tidb-structure::prefix_next	4
 words	tidb-planner-core-base::hash_possible_properties tidb-planner-util::hash_column	7
 words	tidb-planner-core-joinorder::contains_different_join_types tidb-planner::contain_different_join_types	22
 words	tidb-planner-core-operator-logicalop::hash64 tidb-planner-util::hash64	7

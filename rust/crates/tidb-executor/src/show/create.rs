@@ -44,31 +44,34 @@ pub fn escape_name(name: &str, ansi_quotes: bool) -> String {
 /// never wrote, and always prints an explicit column list even when the
 /// `CREATE VIEW` had none -- the names come from the stored definition.
 ///
-/// The definer is whatever the statement recorded, which
-/// [`crate::view`] settles at CREATE time: an explicit
-/// `DEFINER = u@h` is kept verbatim, and `DEFINER = CURRENT_USER` (the
-/// default) takes the connection's authenticated identity. It prints as
-/// ``@`` only for a session with no authenticated identity at all, which
-/// is an in-process session rather than a served connection -- a served
-/// one prints its user, as the wire test in `tidb-server` captures
-/// (`DEFINER=\`alice\`@\`%\``).
-pub fn construct_result_of_show_create_view(view: &crate::ViewDef, ansi_quotes: bool) -> String {
+/// The definer is the account its login matched when the view was created
+/// with `CURRENT_USER`, else the name as written; ``@`` for one created by a
+/// session with no user.
+pub fn construct_result_of_show_create_view(table: &tidb_model::TableInfo, ansi_quotes: bool) -> String {
+    let view = table.view.as_ref().expect("SHOW CREATE VIEW reads a view").read();
+    let (user, host) = match view.definer.as_deref() {
+        Some(definer) if definer.auth_username.is_empty() || definer.auth_hostname.is_empty() => {
+            (definer.username.as_str(), definer.hostname.as_str())
+        }
+        Some(definer) => (definer.auth_username.as_str(), definer.auth_hostname.as_str()),
+        None => ("", ""),
+    };
     let mut out = format!(
         "CREATE ALGORITHM={} DEFINER={}@{} SQL SECURITY {} VIEW {} (",
-        view.algorithm,
-        escape_name(&view.definer_user, ansi_quotes),
-        escape_name(&view.definer_host, ansi_quotes),
-        view.security,
-        escape_name(&view.name, ansi_quotes),
+        view.algorithm.sql(),
+        escape_name(user, ansi_quotes),
+        escape_name(host, ansi_quotes),
+        view.security.sql(),
+        escape_name(table.name.original(), ansi_quotes),
     );
-    for (index, (name, _)) in view.columns.iter().enumerate() {
+    for (index, column) in table.columns.iter_deref().enumerate() {
         if index > 0 {
             out.push_str(", ");
         }
-        out.push_str(&escape_name(name, ansi_quotes));
+        out.push_str(&escape_name(column.read().name.original(), ansi_quotes));
     }
     out.push_str(") AS ");
-    out.push_str(&view.select_sql);
+    out.push_str(&view.select_stmt);
     out
 }
 
