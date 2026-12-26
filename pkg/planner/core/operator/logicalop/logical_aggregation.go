@@ -34,6 +34,31 @@ import (
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 )
 
+// BuildDistinctForSchema returns one representative row per group, exposing
+// only output columns even when the grouping keys include internal handles.
+func BuildDistinctForSchema(child base.LogicalPlan, output *expression.Schema, names types.NameSlice, keys []*expression.Column) (*LogicalAggregation, error) {
+	plan4Agg := LogicalAggregation{
+		AggFuncs:     make([]*aggregation.AggFuncDesc, 0, output.Len()),
+		GroupByItems: expression.Column2Exprs(util.CloneCols(keys)),
+	}.Init(child.SCtx(), child.QueryBlockOffset())
+	for _, col := range output.Columns {
+		aggDesc, err := aggregation.NewAggFuncDesc(child.SCtx().GetExprCtx(), ast.AggFuncFirstRow, []expression.Expression{col}, false)
+		if err != nil {
+			return nil, err
+		}
+		plan4Agg.AggFuncs = append(plan4Agg.AggFuncs, aggDesc)
+	}
+	plan4Agg.SetChildren(child)
+	plan4Agg.SetSchema(output.Clone())
+	plan4Agg.SetOutputNames(names)
+	// Distinct will be rewritten as first_row, we reset the type here since the return type
+	// of first_row is not always the same as the column arg of first_row.
+	for i, col := range plan4Agg.Schema().Columns {
+		col.RetType = plan4Agg.AggFuncs[i].RetTp
+	}
+	return plan4Agg, nil
+}
+
 // LogicalAggregation represents an aggregate plan.
 type LogicalAggregation struct {
 	LogicalSchemaProducer `hash64-equals:"true"`
