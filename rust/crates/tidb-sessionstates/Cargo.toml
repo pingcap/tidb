@@ -17,7 +17,6 @@ tidb-terror = { path = "../tidb-terror" }
 tidb-config-deploymode = { path = "../tidb-config-deploymode" }
 tidb-context = { path = "../tidb-context" }
 tidb-stringutil = { path = "../tidb-stringutil" }
-base64 = { workspace = true }
 chrono = { workspace = true }
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
 openssl = "0.10.81"

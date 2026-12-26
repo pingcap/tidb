@@ -407,13 +407,7 @@ fn fetch_server_cpu_quota(
                 continue;
             }
             let value = line.get(metric_name.len() + 1..).unwrap_or_default();
-            return tidb_go_strconv::parse_float64(value).map_err(|error| {
-                let cause = match error {
-                    tidb_go_strconv::ParseFloatError::Syntax => "invalid syntax",
-                    tidb_go_strconv::ParseFloatError::Range => "value out of range",
-                };
-                format!("strconv.ParseFloat: parsing {value:?}: {cause}")
-            });
+            return tidb_go_strconv::parse_float(value).map_err(|(_, error)| error.to_string());
         }
         Err(format!("metrics '{metric_name}' not found from server '{addr}'"))
     })
@@ -443,8 +437,7 @@ fn fetch_store_metrics(
         }
         // Go: the failpoint's base64 value is the server's `/metrics` body.
         if let Some(encoded) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/calibrateresource/mockMetricsResponse").and_then(|value| value.as_string()) {
-            use base64::Engine as _;
-            let data = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap_or_default();
+            let data = tidb_goruntime::go_base64::decode_string(encoded.as_bytes()).unwrap_or_default();
             return on_resp(&srv.address, MetricsResponse::Ok(String::from_utf8_lossy(&data).into_owned()));
         }
         let url = format!(
@@ -494,8 +487,7 @@ mod tests {
         }
 
         fn metrics_response(&mut self, body: &str) {
-            use base64::Engine as _;
-            let encoded = base64::engine::general_purpose::STANDARD.encode(body);
+            let encoded = tidb_goruntime::go_base64::encode_to_string(body.as_ref());
             self.set(&format!("{FAILPOINT_PREFIX}mockMetricsResponse"), format!("return({encoded:?})"));
         }
 

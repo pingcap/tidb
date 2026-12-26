@@ -1503,64 +1503,10 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
 /// plan by (an odd or non-hex tail is dropped).
 #[must_use]
 pub fn decode_hex_digest(hex: &str) -> Vec<u8> {
-    let mut buf = [0u8; 64];
-    let len = decode_hex_digest_into(hex, &mut buf);
-    if len < buf.len() {
-        return buf[..len].to_vec();
-    }
-    decode_hex_digest_vec(hex)
-}
-
-/// [`decode_hex_digest`] into `buf`, for a caller that only reads the bytes
-/// (a plan digest is 32 of them); returns how many it wrote, `buf.len()`
-/// when the text may hold more.
-pub fn decode_hex_digest_into(hex: &str, buf: &mut [u8]) -> usize {
-    // A byte's nibble value, or `INVALID`: one load per character, run once
-    // or twice per statement over a 64-character digest.
-    const INVALID: u8 = 0xff;
-    const NIBBLE: [u8; 256] = {
-        let mut table = [INVALID; 256];
-        let mut byte = 0;
-        while byte < 256 {
-            table[byte] = match byte as u8 {
-                b @ b'0'..=b'9' => b - b'0',
-                b @ b'a'..=b'f' => b - b'a' + 10,
-                b @ b'A'..=b'F' => b - b'A' + 10,
-                _ => INVALID,
-            };
-            byte += 1;
-        }
-        table
-    };
-    let mut len = 0;
-    for pair in hex.as_bytes().chunks_exact(2) {
-        let (high, low) = (NIBBLE[usize::from(pair[0])], NIBBLE[usize::from(pair[1])]);
-        if high == INVALID || low == INVALID {
-            break;
-        }
-        if len == buf.len() {
-            return len;
-        }
-        buf[len] = high << 4 | low;
-        len += 1;
-    }
-    len
-}
-
-fn decode_hex_digest_vec(hex: &str) -> Vec<u8> {
-    // Go `fromHexChar`.
-    const fn nibble(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
-    }
-    hex.as_bytes()
-        .chunks_exact(2)
-        .map_while(|pair| Some(nibble(pair[0])? << 4 | nibble(pair[1])?))
-        .collect()
+    let mut bytes = vec![0; hex.len() / 2];
+    let len = tidb_goruntime::go_hex::decode_prefix(&mut bytes, hex);
+    bytes.truncate(len);
+    bytes
 }
 
 #[cfg(test)]
@@ -1575,7 +1521,7 @@ mod decode_hex_digest_tests {
         assert_eq!(super::decode_hex_digest(""), Vec::<u8>::new());
         // The buffered form writes the same bytes and reports a full buffer.
         let mut buf = [0u8; 2];
-        assert_eq!(super::decode_hex_digest_into("0aFf10", &mut buf), 2);
+        assert_eq!(tidb_goruntime::go_hex::decode_prefix(&mut buf, "0aFf10"), 2);
         assert_eq!(buf, [0x0a, 0xff]);
         let digest = "ab".repeat(40);
         assert_eq!(super::decode_hex_digest(&digest), vec![0xab; 40]);
@@ -1723,7 +1669,8 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
         );
     }
 
-    /// Go `ExecStmt.finishStatementRU` over this statement's evidence.
+    /// [`crate::statement_ru_plan_walk::finish_statement_ru`] over this
+    /// statement's evidence.
     #[inline(never)] // seldom run: kept out of its hot caller
     fn finish_statement_ru(&self, observation: &StatementObservation, succeeded: bool) -> f64 {
         let facts = self.statement_ru_session_facts();
@@ -1928,7 +1875,7 @@ pub fn observe_stmt_begin_for_top_profiling(
     }
     // Go `GetPlanDigest`: empty until the plan is published.
     let mut plan_digest_buf = [0u8; 64];
-    let plan_digest_len = decode_hex_digest_into(&plan.plan_digest, &mut plan_digest_buf);
+    let plan_digest_len = tidb_goruntime::go_hex::decode_prefix(&mut plan_digest_buf, &*plan.plan_digest);
     let plan_digest_bytes: std::borrow::Cow<'_, [u8]> = if plan_digest_len < plan_digest_buf.len() {
         std::borrow::Cow::Borrowed(&plan_digest_buf[..plan_digest_len])
     } else {

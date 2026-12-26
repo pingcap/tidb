@@ -90,7 +90,6 @@ prometheus = { version = "0.14", default-features = false }
 tikv-client.workspace = true
 serde_json.workspace = true
 serde.workspace = true
-base64.workspace = true
 tidb-ast = { path = "../tidb-ast" }
 tidb-config = { path = "../tidb-config" }
 tidb-chunk = { path = "../tidb-chunk" }

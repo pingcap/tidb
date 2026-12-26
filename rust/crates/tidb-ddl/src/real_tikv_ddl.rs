@@ -946,7 +946,7 @@ pub(crate) fn get_job_by_id(
     )
 }
 
-/// Go `jobScheduler.deliveryJob`: refresh after a step, retry transient read
+/// The end of one round of Go `jobScheduler.deliveryJob`: refresh after a step, retry transient read
 /// failures every 500ms, and end delivery on `systable.ErrNotFound`.
 fn refresh_delivered_job(
     backfiller: &dyn IndexBackfiller,
@@ -995,7 +995,7 @@ pub(crate) fn job_trace_id(job: &tidb_model::Job) -> Vec<u8> {
     job.trace_info.as_ref().map_or_else(Vec::new, |info| info.read().trace_id.snapshot().to_vec())
 }
 
-/// Go `jobScheduler.deliveryJob`: execute the delivered JobW and refresh
+/// The loop of Go `jobScheduler.deliveryJob`: execute the delivered JobW and refresh
 /// it through systable.Manager between steps until final state or ErrNotFound.
 #[allow(clippy::too_many_arguments)]
 pub fn run_persisted_ddl_job<S: StoreClient>(

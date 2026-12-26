@@ -302,12 +302,7 @@ fn run_query(
 
 /// Go `strconv.ParseUint(value, 10, 64)` of a stored snapshot ID.
 fn parse_snap_id(value: &[u8]) -> Result<u64, String> {
-    let text = String::from_utf8_lossy(value);
-    let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    text.parse::<u64>().ok().filter(|_| digits).ok_or_else(|| {
-        let reason = if digits { "value out of range" } else { "invalid syntax" };
-        format!("strconv.ParseUint: parsing {text:?}: {reason}")
-    })
+    tidb_go_strconv::parse_uint(&String::from_utf8_lossy(value), 10, 64).map_err(|(_, error)| error.to_string())
 }
 
 /// Go `buildCreateQuery`.

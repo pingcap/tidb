@@ -26,10 +26,11 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 This section orders the lettered items below; their details stay there.
 Measured on 2026-12-26 (`docs/parity/go-shape.tsv`, `go-copy.tsv`):
 
-- Copies: 1,469 known: 299 idle ports, and 1,170 others, including 266 helper names
-  and 153 messages that several crates repeat.
-- Shape: 165 oversized functions, 46 that merge several Go functions, 59 Go
-  functions ported twice.
+- Copies: 1,436 known: 298 idle ports, and 1,138 others, including the helper names
+  and messages that several crates repeat.
+- Shape: 259 known: oversized functions, functions that merge several Go functions,
+  and Go functions ported twice (the last judged: what is left are the layers of one
+  port that name the same Go function).
 - Layers: a transaction has four layers (Go two); statement state is copied
   through `StmtContext`'s 240 setters and three snapshot types; cancellation has
   `CancelHandle`, the client's `Cancellation` and `TraceContext` beside Go's one
@@ -64,15 +65,17 @@ Steps:
   the metric families with Go's, `go-log-audit.py` the log messages (1,459 of
   3,069 have no Rust counterpart; the number only shrinks), and
   `difftests/compare-metrics.py` what one statement does to the metrics of two
-  running servers. Open: constants and idioms rewritten beside their helper; Go's
+  running servers. The copy check's `std` kind names Go standard-library behaviour
+  written outside its shared crate (strconv, URLs, hex, base64, JSON). Open:
+  configuration defaults written as constants beside the setting; Go's
   `util.Recover` sites beside the log check; the Go test ledger and the Go commit
   ledger; random plans in the pre-gate (F7).
 - [ ] P1 Copies between crates (G6), bugs first. It starts by rechecking the 36
   groups found by reading (12 already lost at least one copy) and listing the
   open ones here:
-  a. the 299 idle ports, those with a live twin first; the 59 functions ported twice;
+  a. the 298 idle ports, those with a live twin first;
   b. statement semantics written twice between planner, executor and DDL;
-  c. standard-library behaviour: quoting, URLs, base64 and hex, times, varints;
+  c. standard-library behaviour still written in place: quoting, times, varints;
   d. autoid, statistics, import and task-framework helpers, with B4 (the second
      region scan of the ingestor, which retries at a fixed second where Go backs off
      from 10 ms);
@@ -83,7 +86,8 @@ Steps:
   Merged so far: the etcd session and its keepalive (8 copies), autoid's
   `RunInNewTxn` loops, the statement count of a transaction, the plan decoding of
   the statement summary, panic texts, log-field constructors, request-source
-  options, the etcd watch error.
+  options, the etcd watch error, partition definitions, region-split keys, strconv,
+  URL forms, hex, base64, the JSON null rules, the timer's JSON decoder.
   Done: every entry between crates is merged or has its reason.
 - [ ] P1b Before any split: port the newer Go commits and move the pin (H3), so
   that P2 splits against today's Go; then finish the audit's open packets and

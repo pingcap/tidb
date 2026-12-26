@@ -86,21 +86,16 @@ impl Changefeed {
 
 #[derive(Deserialize)]
 struct ChangefeedInfoView {
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     state: String,
-    #[serde(rename = "start-ts", default, deserialize_with = "null_as_default")]
+    #[serde(rename = "start-ts", default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     start: u64,
 }
 
 #[derive(Deserialize)]
 struct ChangefeedStatusView {
-    #[serde(rename = "checkpoint-ts", default, deserialize_with = "null_as_default")]
+    #[serde(rename = "checkpoint-ts", default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     checkpoint: u64,
-}
-
-/// Go's `encoding/json` leaves a field that is null at its zero value.
-fn null_as_default<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(deserializer: D) -> Result<T, D::Error> {
-    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 /// TiCDC changefeeds grouped by `cluster/namespace`.

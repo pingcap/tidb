@@ -527,12 +527,11 @@ async fn tunnel(socket: &mut TcpStream, host: &str, port: u16, proxy: &Url) -> R
 
 /// Go `Transport`'s `Proxy-Authorization` from the proxy URL's user info.
 fn proxy_authorization(proxy: &Url) -> Option<HeaderValue> {
-    use base64::Engine as _;
     if proxy.username().is_empty() {
         return None;
     }
     let credentials = format!("{}:{}", proxy.username(), proxy.password().unwrap_or_default());
-    let encoded = base64::engine::general_purpose::STANDARD.encode(credentials);
+    let encoded = tidb_goruntime::go_base64::encode_to_string(credentials.as_ref());
     HeaderValue::from_str(&format!("Basic {encoded}")).ok()
 }
 

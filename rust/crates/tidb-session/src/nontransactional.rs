@@ -817,9 +817,6 @@ impl Session {
         .unwrap_or_else(|| schema.to_owned())
     }
 
-    /// Go `buildShardJobs`: reads the shard values in `max_chunk_size`
-    /// chunks, as Go's record set returns them, and cuts a job whenever it
-    /// holds `LIMIT` rows and the next value differs from the job's end.
     /// Go `runJobs`'s setup: the shard column's type every job bound is
     /// restored as, and the condition each job narrows.
     fn prepare_non_transactional_jobs(
@@ -987,8 +984,9 @@ impl Session {
     }
 }
 
-/// Go `buildShardJobs` over the shard SELECT's rows: jobs of about `LIMIT`
-/// rows whose bounds never split one shard value.
+/// Go `buildShardJobs` over the shard SELECT's rows, read in `max_chunk_size`
+/// chunks as Go's record set returns them: jobs of about `LIMIT` rows whose
+/// bounds never split one shard value.
 fn build_shard_jobs(
     stmt: &BatchDmlStmt,
     rows: Vec<Vec<Datum>>,

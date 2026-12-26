@@ -47,13 +47,8 @@ impl fmt::Display for FspError {
                 input,
                 out_of_range,
             } => {
-                let input = String::from_utf8_lossy(input);
-                let reason = if *out_of_range {
-                    "value out of range"
-                } else {
-                    "invalid syntax"
-                };
-                write!(formatter, "strconv.ParseInt: parsing {input:?}: {reason}")
+                let reason = if *out_of_range { tidb_go_strconv::ERR_RANGE } else { tidb_go_strconv::ERR_SYNTAX };
+                formatter.write_str(&tidb_go_strconv::num_error_text("ParseInt", input, reason))
             }
         }
     }

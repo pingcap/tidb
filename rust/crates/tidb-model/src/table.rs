@@ -393,7 +393,7 @@ pub struct ViewInfo {
     #[serde(
         rename = "view_select",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub select_stmt: String,
     /// The check option.
@@ -721,7 +721,7 @@ pub struct ConstraintInfo {
     #[serde(
         rename = "expr_string",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub expr_string: String,
     /// The online-DDL state of the constraint.
@@ -1155,7 +1155,7 @@ pub struct TTLInfo {
     #[serde(
         rename = "interval_expr",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub interval_expr_str: String,
     /// The interval time unit (an `ast.TimeUnitType` value).
@@ -1168,7 +1168,7 @@ pub struct TTLInfo {
     #[serde(
         rename = "job_interval",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub job_interval: String,
 }
@@ -1235,7 +1235,7 @@ pub struct SequenceInfo {
     #[serde(
         rename = "sequence_comment",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub comment: String,
 }
@@ -1301,7 +1301,7 @@ pub struct SoftdeleteInfo {
         rename = "retention",
         default,
         skip_serializing_if = "crate::serde_helpers::is_empty_str",
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub retention: String,
     /// Whether the purge job is enabled.
@@ -1316,7 +1316,7 @@ pub struct SoftdeleteInfo {
         rename = "job_interval",
         default,
         skip_serializing_if = "crate::serde_helpers::is_empty_str",
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub job_interval: String,
 }
@@ -1342,7 +1342,7 @@ pub struct TableAffinityInfo {
     #[serde(
         rename = "level",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub level: String,
 }
@@ -1454,7 +1454,7 @@ pub struct SessionInfo {
     #[serde(
         rename = "ServerID",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub server_id: String,
     /// The session ID.

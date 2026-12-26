@@ -605,9 +605,8 @@ fn adjust_fix(fix_id: u64, fix_val: &str) -> Result<String, DriverError> {
             }
         }
         tidb_fixcontrol::FIX_45132 => {
-            let num: i64 = fix_val
-                .parse()
-                .map_err(|_| plain_error(format!("strconv.ParseInt: parsing \"{fix_val}\": invalid syntax")))?;
+            let num = tidb_go_strconv::parse_int(fix_val, 10, 64)
+                .map_err(|(_, error)| plain_error(error.to_string()))?;
             if num <= 10 {
                 return Ok(fix_val.to_owned());
             }

@@ -20,6 +20,7 @@
 //! `helper.MvccKV` with kvrpcpb's MVCC records through `encoding/json`.
 
 use serde::Serialize;
+use tidb_go_url::Values;
 use tidb_kv::mvcc_json::{response_json, MvccGetByKeyResponseJson, MvccInfoJson};
 use tidb_kv::region_map::RegionStore;
 
@@ -49,16 +50,16 @@ pub fn mvcc_response(path: &str, store: &dyn RegionStore, schema: &Schema) -> Op
     let raw_query = crate::http_status::raw_query(path);
     match parts.as_slice() {
         ["hex", hex_key] => Some(handle_mvcc_get_by_hex(store, hex_key)),
-        ["key", db_name, table_name] => Some(parse_query(raw_query, true).and_then(|values| {
+        ["key", db_name, table_name] => Some(parse_query(raw_query).and_then(|values| {
             handle_mvcc_get_by_key(store, schema, db_name, table_name, None, &values)
         })),
-        ["key", db_name, table_name, handle] => Some(parse_query(raw_query, true).and_then(|values| {
+        ["key", db_name, table_name, handle] => Some(parse_query(raw_query).and_then(|values| {
             handle_mvcc_get_by_key(store, schema, db_name, table_name, Some(handle), &values)
         })),
-        ["index", db_name, table_name, index_name] => Some(parse_query(raw_query, true).and_then(|values| {
+        ["index", db_name, table_name, index_name] => Some(parse_query(raw_query).and_then(|values| {
             handle_mvcc_get_by_idx(store, schema, db_name, table_name, index_name, None, &values)
         })),
-        ["index", db_name, table_name, index_name, handle] => Some(parse_query(raw_query, true).and_then(|values| {
+        ["index", db_name, table_name, index_name, handle] => Some(parse_query(raw_query).and_then(|values| {
             handle_mvcc_get_by_idx(store, schema, db_name, table_name, index_name, Some(handle), &values)
         })),
         ["txn", start_ts, db_name, table_name] => Some(handle_mvcc_get_by_txn(store, schema, start_ts, db_name, table_name)),
@@ -94,7 +95,7 @@ pub fn delete_key_response(
         return Some(Err("This api only support POST method".to_owned()));
     }
     let raw_query = crate::http_status::raw_query(path);
-    Some(parse_query(raw_query, true).and_then(|values| {
+    Some(parse_query(raw_query).and_then(|values| {
         handle_delete_key(schema, transactions, db_name, table_name, index_name, &values)
     }))
 }
@@ -108,7 +109,7 @@ fn handle_delete_key(
     index_name: &str,
     values: &Values,
 ) -> Result<String, String> {
-    let handle_str = values_get(values, "handle").and_then(|handles| handles.first()).map_or("", String::as_str);
+    let handle_str = String::from_utf8_lossy(values.get("handle"));
     if db_name.is_empty() {
         return Err("db is required bad request".to_owned());
     }
@@ -119,7 +120,7 @@ fn handle_delete_key(
     let catalog = schema();
     let table = table.read();
     let kv_table = kv_table(&catalog, &table)?;
-    let handle = get_handle(&table, kv_table, Some(handle_str).filter(|handle| !handle.is_empty()), values)?;
+    let handle = get_handle(&table, kv_table, Some(&*handle_str).filter(|handle| !handle.is_empty()), values)?;
 
     let encoded_key = if index_name.is_empty() {
         let record_handle = match &handle {
@@ -166,79 +167,20 @@ fn handle_delete_key(
     })
 }
 
-/// Go `url.Values`, in the request's key order of first appearance.
-pub(crate) type Values = Vec<(String, Vec<String>)>;
-
-fn values_get<'a>(values: &'a Values, key: &str) -> Option<&'a Vec<String>> {
-    values.iter().find(|(name, _)| name == key).map(|(_, list)| list)
-}
-
 /// Go `parseQuery`: `url.ParseQuery` that keeps a bare key (no `=`) with
-/// no value at all.
-fn parse_query(mut query: &str, should_unescape: bool) -> Result<Values, String> {
-    let mut m: Values = Vec::new();
-    let push = |m: &mut Values, key: String, value: Option<String>| {
-        let entry = match m.iter().position(|(name, _)| *name == key) {
-            Some(position) => &mut m[position].1,
+/// no value at all, and answers the first bad escape.
+fn parse_query(query: &str) -> Result<Values, String> {
+    let unescape = |text: &str| tidb_go_url::query_unescape(text.as_bytes()).map_err(|error| error.to_string());
+    let mut m = Values::default();
+    for pair in query.split(['&', ';']).filter(|pair| !pair.is_empty()) {
+        match pair.split_once('=') {
+            Some((key, value)) => m.add(unescape(key)?, unescape(value)?),
             None => {
-                m.push((key, Vec::new()));
-                &mut m.last_mut().expect("just pushed").1
+                m.0.entry(unescape(pair)?).or_default();
             }
-        };
-        entry.extend(value);
-    };
-    while !query.is_empty() {
-        let mut key = query;
-        if let Some(i) = key.find(['&', ';']) {
-            (key, query) = (&key[..i], &key[i + 1..]);
-        } else {
-            query = "";
-        }
-        if key.is_empty() {
-            continue;
-        }
-        if let Some(i) = key.find('=') {
-            let (mut key, mut value) = (key[..i].to_owned(), key[i + 1..].to_owned());
-            if should_unescape {
-                key = query_unescape(&key)?;
-                value = query_unescape(&value)?;
-            }
-            push(&mut m, key, Some(value));
-        } else {
-            let key = if should_unescape { query_unescape(key)? } else { key.to_owned() };
-            push(&mut m, key, None);
         }
     }
     Ok(m)
-}
-
-/// Go `URL.Query()`: `url.ParseQuery` with its error dropped, so a pair
-/// holding a `;` or a bad escape is skipped.
-pub(crate) fn url_query(mut query: &str) -> Values {
-    let mut m: Values = Vec::new();
-    while !query.is_empty() {
-        let key;
-        (key, query) = query.split_once('&').unwrap_or((query, ""));
-        if key.contains(';') || key.is_empty() {
-            continue;
-        }
-        let (key, value) = key.split_once('=').unwrap_or((key, ""));
-        let (Ok(key), Ok(value)) = (query_unescape(key), query_unescape(value)) else {
-            continue;
-        };
-        match m.iter_mut().find(|(name, _)| *name == key) {
-            Some((_, list)) => list.push(value),
-            None => m.push((key, vec![value])),
-        }
-    }
-    m
-}
-
-/// Go `url.QueryUnescape`.
-pub(crate) fn query_unescape(s: &str) -> Result<String, String> {
-    tidb_go_url::query_unescape(s.as_bytes())
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .map_err(|error| error.to_string())
 }
 
 /// Go `TikvHandlerTool.HandleMvccGetByHex`.
@@ -278,17 +220,12 @@ pub(crate) fn get_table(
     };
     let info = table.read();
     let physical_id = match info.get_partition_info() {
-        Some(partitions) => {
+        Some(_) => {
             if partition_name.is_empty() {
                 return Err("work on partitioned table, please specify the table name like this: table(partition)".to_owned());
             }
-            // Go `tables.FindPartitionByName`.
-            let definitions = partitions.read().definitions.snapshot();
-            definitions
-                .iter()
-                .find(|definition| definition.name.lowercase() == partition_name.to_lowercase())
-                .map(|definition| definition.id)
-                .ok_or_else(|| format!("[table:1735]Unknown partition '{partition_name}' in table '{}'", info.name.original()))?
+            tidb_table::partition_routing::find_partition_by_name(&info, partition_name)
+                .map_err(|error| error.to_string())?
         }
         None => {
             if !partition_name.is_empty() {
@@ -355,13 +292,13 @@ fn form_value2_datum_row(
     for col in idx_cols {
         let col = col.read();
         let col_name = col.name.original();
-        let Some(vals) = values_get(values, col_name) else {
+        let Some(vals) = values.0.get(col_name.as_bytes()) else {
             return Err(format!("Missing value for index column {col_name}. bad request"));
         };
         match vals.as_slice() {
             [] => data.push(tidb_datatype::Datum::Null),
             [value] => {
-                let b_datum = tidb_datatype::Datum::new_string_datum(value.as_str());
+                let b_datum = tidb_datatype::Datum::new_string_datum(value.as_slice());
                 let converted = b_datum
                     .convert_to_in_context(&col.field_type, &context, &utc)
                     .map_err(|error| error.to_string())?;
@@ -373,7 +310,7 @@ fn form_value2_datum_row(
             _ => {
                 return Err(format!(
                     "Invalid query form for column '{col_name}', it's values are [{}]. Column value should be unique for one index record. bad request",
-                    vals.join(" ")
+                    String::from_utf8_lossy(&vals.join(&b' '))
                 ))
             }
         }
@@ -495,7 +432,7 @@ fn handle_mvcc_get_by_key(
         region_id,
         value: response_json(&data),
     };
-    if values_get(values, "decode").and_then(|list| list.first()).is_none_or(|value| value.is_empty()) {
+    if values.get("decode").is_empty() {
         return to_json(&resp);
     }
     let col_map: std::collections::BTreeMap<i64, tidb_datatype::FieldType> = table

@@ -178,8 +178,7 @@ pub fn encode_sse_kms_context(raw: &str) -> Result<String, String> {
             "sse-kms-context must be a UTF-8 JSON object with unique keys and string values",
         )
     })?;
-    use base64::Engine as _;
-    Ok(base64::engine::general_purpose::STANDARD.encode(json::marshal_string_map(&values)))
+    Ok(tidb_goruntime::go_base64::encode_to_string(json::marshal_string_map(&values).as_bytes()))
 }
 
 mod json;

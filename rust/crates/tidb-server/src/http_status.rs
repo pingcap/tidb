@@ -516,7 +516,7 @@ pub(crate) fn ddl_hook_answer(path: &str, request: &str) -> Option<Result<String
     if request.split(' ').next() != Some("POST") {
         return Some(Err("This api only support POST method".to_owned()));
     }
-    let hook = request_form(query, request).unwrap_or_default().remove("ddl_hook").unwrap_or_default();
+    let hook = form_value(&request_form(query, request).0, "ddl_hook");
     match hook.as_str() {
         "ctc_hook" => {
             let _ = tidb_failpoint::enable_call(BEFORE_RUN_ONE_JOB_STEP, |job: &mut dyn std::any::Any| {
@@ -581,8 +581,7 @@ fn test_handler_answer(path: &str, request: &str, routes: &StatusRoutes) -> Opti
         if op != "resolvelock" {
             return Err(format!("operation({op}) not supported"));
         }
-        // Go `req.FormValue` ignores a malformed form.
-        let safe_point = request_form(query, request).unwrap_or_default().remove("safepoint").unwrap_or_default();
+        let safe_point = form_value(&request_form(query, request).0, "safepoint");
         let parsed = tidb_go_strconv::parse_uint(&safe_point, 10, 64)
             .map_err(|_| format!("parse safePoint({safe_point}) failed"))?;
         tidb_logutil::bg_logger().info(
@@ -766,12 +765,8 @@ pub(crate) fn raw_query(target: &str) -> &str {
 }
 
 /// Go `r.URL.Query().Get(key)`.
-fn query_value(query: &str, key: &str) -> String {
-    crate::mvcc_routes::url_query(query)
-        .into_iter()
-        .find(|(name, _)| name == key)
-        .and_then(|(_, values)| values.into_iter().next())
-        .unwrap_or_default()
+pub(crate) fn query_value(query: &str, key: &str) -> String {
+    form_value(&tidb_go_url::parse_query(query).0, key)
 }
 
 /// Go `cleanPath` of `net/http.ServeMux` and `gorilla/mux`: the rooted path
@@ -911,24 +906,7 @@ impl Ballast {
     /// Go `Ballast.GenHTTPHandler` (`/debug/ballast-object-sz`): GET answers
     /// the size, POST sets it from the body.
     fn serve_http(&self, request: &str) -> (u16, &'static str, String) {
-        const TEXT: &str = "text/plain; charset=utf-8";
-        match request.split_whitespace().next() {
-            Some("GET") => (200, TEXT, self.get_size().to_string()),
-            Some("POST") => {
-                let body = request.split_once("\r\n\r\n").map_or("", |(_, body)| body);
-                let set = tidb_go_strconv::parse_int(body, 10, 64)
-                    .map_err(|(_, mut error)| {
-                        error.func = "Atoi";
-                        error.to_string()
-                    })
-                    .and_then(|new_sz| self.set_size(new_sz));
-                match set {
-                    Ok(()) => (200, TEXT, String::new()),
-                    Err(error) => (400, TEXT, error),
-                }
-            }
-            _ => (200, TEXT, String::new()),
-        }
+        number_response(request, || self.get_size() as i64, |new_sz| self.set_size(new_sz))
     }
 }
 
@@ -1999,15 +1977,27 @@ fn settings_response(
     if route == "/config" || method != "POST" {
         return Some(settings.read());
     }
-    Some(request_form(query, request).and_then(|form| {
-        settings.apply(&form)?;
-        Ok(String::new())
-    }))
+    let (form, error) = request_form(query, request);
+    if let Some(error) = error {
+        return Some(Err(error.to_string()));
+    }
+    Some(settings.apply(&form).map(|()| String::new()))
 }
 
-/// Go `Request.ParseForm`: a form-encoded POST body's values, then the
-/// query's.
-pub(crate) fn request_form(query: &str, request: &str) -> Result<std::collections::HashMap<String, String>, String> {
+/// Go `Request.ParseForm` over the raw query and a form-encoded POST body:
+/// `Request.Form`, the body's values before the query's, and the first
+/// error, which `Request.FormValue` ignores.
+pub(crate) fn parse_form(query: &str, body: &str) -> (tidb_go_url::Values, Option<tidb_go_url::Error>) {
+    let (mut form, body_error) = tidb_go_url::parse_query(body);
+    let (query, query_error) = tidb_go_url::parse_query(query);
+    for (key, values) in query.0 {
+        form.0.entry(key).or_default().extend(values);
+    }
+    (form, body_error.or(query_error))
+}
+
+/// [`parse_form`] of a whole request.
+pub(crate) fn request_form(query: &str, request: &str) -> (tidb_go_url::Values, Option<tidb_go_url::Error>) {
     let (headers, body) = request.split_once("\r\n\r\n").unwrap_or((request, ""));
     let is_form = headers
         .lines()
@@ -2018,7 +2008,12 @@ pub(crate) fn request_form(query: &str, request: &str) -> Result<std::collection
                     kind.eq_ignore_ascii_case("application/x-www-form-urlencoded")
                 })
         });
-    crate::http_settings::parse_form(query, if is_form { body } else { "" })
+    parse_form(query, if is_form { body } else { "" })
+}
+
+/// Go `Request.FormValue` of a parsed form.
+pub(crate) fn form_value(form: &tidb_go_url::Values, key: &str) -> String {
+    String::from_utf8_lossy(form.get(key)).into_owned()
 }
 
 /// Go `ServerInfoHandler` (`/info`) and `AllServerInfoHandler`
@@ -2092,11 +2087,10 @@ fn flash_replica_summary_response(path: &str, request: &str, routes: &StatusRout
     let query = raw_query(path);
     // Go `parseFlashReplicaReloadQuery` over `URL.Query().Get("reload")`.
     let raw = query_value(query, "reload");
-    let do_reload = match raw.as_str() {
-        "" => false,
-        "1" | "t" | "T" | "TRUE" | "true" | "True" => true,
-        "0" | "f" | "F" | "FALSE" | "false" | "False" => false,
-        _ => {
+    let do_reload = match tidb_go_strconv::parse_bool(&raw) {
+        _ if raw.is_empty() => false,
+        Ok(reload) => reload,
+        Err(_) => {
             return (
                 400,
                 "text/plain; charset=utf-8",
@@ -2174,16 +2168,7 @@ fn stats_dump_response(path: &str, dump: Option<&StatsDump>) -> Option<Result<St
         let mut dump_partition_stats = true;
         let value = query_value(query, "dumpPartitionStats");
         if !value.is_empty() {
-            dump_partition_stats = match value.as_str() {
-                "1" | "t" | "T" | "TRUE" | "true" | "True" => true,
-                "0" | "f" | "F" | "FALSE" | "false" | "False" => false,
-                _ => {
-                    return Err(format!(
-                        "strconv.ParseBool: parsing {}: invalid syntax",
-                        tidb_go_strconv::quote_bytes(value.as_bytes())
-                    ))
-                }
-            };
+            dump_partition_stats = tidb_go_strconv::parse_bool(&value).map_err(|error| error.to_string())?;
         }
         let dump = dump.ok_or_else(|| "this node has no statistics to dump".to_owned())?;
         dump(database, table, StatsDumpRequest::Latest { dump_partition_stats })
@@ -2201,16 +2186,7 @@ fn ddl_history_response(
         return None;
     }
     let form = |name: &str| Some(query_value(query, name)).filter(|value| !value.is_empty());
-    // Go `strconv.Atoi`.
-    let atoi = |value: &str| {
-        value.parse::<i64>().map_err(|error| match error.kind() {
-            std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => format!(
-                "strconv.Atoi: parsing {}: value out of range",
-                tidb_go_strconv::quote_bytes(value.as_bytes())
-            ),
-            _ => format!("strconv.Atoi: parsing {}: invalid syntax", tidb_go_strconv::quote_bytes(value.as_bytes())),
-        })
-    };
+    let atoi = |value: &str| tidb_go_strconv::atoi(value).map_err(|(_, error)| error.to_string());
     Some((|| {
         let mut job_id = 0;
         if let Some(value) = form("start_job_id") {
@@ -2248,24 +2224,29 @@ fn ddl_history_response(
 /// from the body (`strconv.Atoi`, a bad value answering 400 with its
 /// error); any other method writes nothing.
 fn debug_gogc_response(request: &str) -> (u16, &'static str, String) {
-    const TEXT: &str = "text/plain; charset=utf-8";
-    match request.split_whitespace().next() {
-        Some("GET") => (200, TEXT, tidb_util::gogc::get_gogc().to_string()),
+    number_response(request, tidb_util::gogc::get_gogc, |val| {
+        tidb_util::gogc::set_gogc(val);
+        Ok(())
+    })
+}
+
+/// A debug route over one number: GET answers it, POST sets it from the
+/// body, any other method writes nothing.
+fn number_response(
+    request: &str,
+    get: impl FnOnce() -> i64,
+    set: impl FnOnce(i64) -> Result<(), String>,
+) -> (u16, &'static str, String) {
+    let result = match request.split_whitespace().next() {
+        Some("GET") => Ok(get().to_string()),
         Some("POST") => {
             let body = request.split_once("\r\n\r\n").map_or("", |(_, body)| body);
-            match tidb_go_strconv::parse_int(body, 10, 64) {
-                Ok(val) => {
-                    tidb_util::gogc::set_gogc(val);
-                    (200, TEXT, String::new())
-                }
-                Err((_, mut error)) => {
-                    error.func = "Atoi";
-                    (400, TEXT, error.to_string())
-                }
-            }
+            tidb_go_strconv::atoi(body).map_err(|(_, error)| error.to_string()).and_then(set).map(|()| String::new())
         }
-        _ => (200, TEXT, String::new()),
-    }
+        _ => Ok(String::new()),
+    };
+    let (code, body) = result.map_or_else(|error| (400, error), |body| (200, body));
+    (code, "text/plain; charset=utf-8", body)
 }
 
 /// Go `DDLResignOwnerHandler` (`/ddl/owner/resign`): POST resigns this
@@ -2377,45 +2358,9 @@ fn db_table_response(
     }))
 }
 
-/// Go `strconv.ParseInt(s, 0, 64)`: base from the prefix (`0x`, `0o`, `0b`,
-/// a leading `0` for octal), `_` separators allowed after a prefix.
-fn go_parse_int_base0(s: &str) -> Result<i64, String> {
-    let syntax = || format!("strconv.ParseInt: parsing {}: invalid syntax", tidb_go_strconv::quote_bytes(s.as_bytes()));
-    let (negative, digits) = match s.as_bytes().first() {
-        Some(b'-') => (true, &s[1..]),
-        Some(b'+') => (false, &s[1..]),
-        _ => (false, s),
-    };
-    let lower = digits.to_ascii_lowercase();
-    let (radix, body, prefixed) = if let Some(rest) = lower.strip_prefix("0x") {
-        (16, rest.to_owned(), true)
-    } else if let Some(rest) = lower.strip_prefix("0o") {
-        (8, rest.to_owned(), true)
-    } else if let Some(rest) = lower.strip_prefix("0b") {
-        (2, rest.to_owned(), true)
-    } else if lower.len() > 1 && lower.starts_with('0') {
-        (8, lower[1..].to_owned(), true)
-    } else {
-        (10, lower.clone(), false)
-    };
-    if body.is_empty() || (!prefixed && body.contains('_')) || body.starts_with('_') || body.ends_with('_') || body.contains("__") {
-        return Err(syntax());
-    }
-    let magnitude = u64::from_str_radix(&body.replace('_', ""), radix).map_err(|error| match error.kind() {
-        std::num::IntErrorKind::PosOverflow => {
-            format!("strconv.ParseInt: parsing {}: value out of range", tidb_go_strconv::quote_bytes(s.as_bytes()))
-        }
-        _ => syntax(),
-    })?;
-    let range = || format!("strconv.ParseInt: parsing {}: value out of range", tidb_go_strconv::quote_bytes(s.as_bytes()));
-    if negative {
-        if magnitude > i64::MAX as u64 + 1 {
-            return Err(range());
-        }
-        Ok((magnitude as i64).wrapping_neg())
-    } else {
-        i64::try_from(magnitude).map_err(|_| range())
-    }
+/// Go `strconv.ParseInt(s, 0, 64)`.
+fn parse_int_base0(s: &str) -> Result<i64, String> {
+    tidb_go_strconv::parse_int(s, 0, 64).map_err(|(_, error)| error.to_string())
 }
 
 /// Go `ValueHandler.ServeHTTP` (`/tables/{colID}/{colTp}/{colFlag}/{colLen}`):
@@ -2428,11 +2373,10 @@ fn value_response(path: &str) -> Option<Result<String, String>> {
         return None;
     };
     Some((|| {
-        let col_id = go_parse_int_base0(col_id)?;
-        let col_tp = go_parse_int_base0(col_tp)?;
-        let col_flag = go_parse_int_base0(col_flag)
-            .map_err(|error| error.replace("ParseInt", "ParseUint"))?;
-        let col_len = go_parse_int_base0(col_len)?;
+        let col_id = parse_int_base0(col_id)?;
+        let col_tp = parse_int_base0(col_tp)?;
+        let col_flag = tidb_go_strconv::parse_uint(col_flag, 0, 64).map_err(|(_, error)| error.to_string())?;
+        let col_len = parse_int_base0(col_len)?;
         // Go `parseQuery(RawQuery, values, false)`: `&` or `;` separated,
         // values left escaped.
         let row_bin: Vec<&str> = query
@@ -2445,10 +2389,7 @@ fn value_response(path: &str) -> Option<Result<String, String>> {
                 row_bin.join(" ")
             ));
         };
-        use base64::Engine as _;
-        let value_data = base64::engine::general_purpose::STANDARD
-            .decode(bin)
-            .map_err(|error| format!("illegal base64 data at input byte {}", base64_error_offset(&error)))?;
+        let value_data = tidb_goruntime::go_base64::decode_string(bin.as_bytes()).map_err(|error| error.to_string())?;
         // Go `byte(colTp)`.
         let code = tidb_datatype::FieldTypeCode::from_mysql_type(col_tp as u8);
         let mut field_type = tidb_datatype::FieldType::new(code);
@@ -2468,15 +2409,6 @@ fn value_response(path: &str) -> Option<Result<String, String>> {
     })())
 }
 
-/// The input offset Go's `base64.CorruptInputError` reports.
-fn base64_error_offset(error: &base64::DecodeError) -> usize {
-    match error {
-        base64::DecodeError::InvalidByte(offset, _) | base64::DecodeError::InvalidLastSymbol { offset, .. } => *offset,
-        base64::DecodeError::InvalidLength(length) => *length,
-        base64::DecodeError::InvalidPadding => 0,
-    }
-}
-
 /// Go getTableByIDStr searches all schemas by globally unique table ID.
 fn find_table_by_id(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
@@ -2490,7 +2422,7 @@ fn get_table_by_id_str(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     table_id: &str,
 ) -> Result<tidb_model::GoShared<tidb_model::TableInfo>, String> {
-    let id = crate::dxf_handler::atoi(table_id)? as i64;
+    let id = tidb_go_strconv::atoi(table_id).map_err(|(_, error)| error.to_string())?;
     Some(id)
         .filter(|id| *id >= 0)
         .and_then(|id| find_table_by_id(catalog, id).or_else(|| catalog.physical_table_info_by_id(id)))
@@ -2912,7 +2844,6 @@ mod schema_route_tests {
     /// `ToString` as a JSON string.
     #[test]
     fn the_value_route_decodes_one_column_of_a_row() {
-        use base64::Engine as _;
         let utc = tidb_datatype::SessionTimeZone::utc();
         let row = [
             tidb_datatype::Datum::Int(100),
@@ -2920,7 +2851,7 @@ mod schema_route_tests {
             tidb_datatype::Datum::Decimal(tidb_datatype::Decimal::from_literal("1")),
         ];
         let bytes = tidb_tablecodec::encode_table_row(Some(&utc), &row, &[1, 2, 3], true, None).unwrap();
-        let bin = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let bin = tidb_goruntime::go_base64::encode_to_string(&bytes);
         let decode = |column: &str| value_response(&format!("/tables/{column}?rowBin={bin}")).unwrap();
         assert_eq!(decode("1/8/0/20").unwrap(), "\"100\"");
         assert_eq!(decode("2/15/0/-1").unwrap(), "\"abc\"");
@@ -3385,6 +3316,9 @@ mod schema_route_tests {
         );
         let (code, _, _) = routed("/metrics/profile?end=yesterday", &routes);
         assert_eq!(code, 400);
+        // Go `FormValue` drops a pair it cannot read.
+        let (code, _, _) = routed("/metrics/profile?start=%zz&type=count", &routes);
+        assert_eq!(code, 200);
     }
 
     /// Go `StatsPriorityQueueHandler`: the snapshot through `WriteData`,

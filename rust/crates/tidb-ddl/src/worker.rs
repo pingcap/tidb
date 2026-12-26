@@ -5779,7 +5779,7 @@ mod classic_compatibility_tests {
     }
 }
 
-/// Go `deliveryJob`'s event, for a job whose statement had a trace ID.
+/// The event of Go `deliveryJob`, for a job whose statement had a trace ID.
 fn trace_delivery_job(ctx: &tikv_client::trace::TraceContext, job: &tidb_model::Job) {
     if !tidb_traceevent::is_enabled(TraceCategory::DDL_JOB) {
         return;

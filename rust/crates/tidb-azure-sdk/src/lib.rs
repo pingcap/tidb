@@ -305,12 +305,11 @@ async fn developer_token(tool: Developer) -> Result<Token, ()> {
             c
         }
         Developer::PowerShell => {
-            use base64::Engine;
             let bytes: Vec<_> = include_str!("powershell.ps1")
                 .encode_utf16()
                 .flat_map(u16::to_le_bytes)
                 .collect();
-            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let encoded = tidb_goruntime::go_base64::encode_to_string(bytes.as_ref());
             let mut c = tokio::process::Command::new("pwsh");
             c.args([
                 "-NoProfile",
@@ -511,9 +510,7 @@ impl Credentials {
                 AzureStorageCredential::SharedAccessSignature(token),
             );
         } else if let (Some(name), Some(key)) = (config.account_name, config.account_key) {
-            use base64::Engine;
-            base64::engine::general_purpose::STANDARD
-                .decode(&key)
+            tidb_goruntime::go_base64::decode_string(key.as_bytes())
                 .map_err(|_| "invalid Azure shared key".to_owned())?;
             result.static_credential = Some(AzureStorageCredential::SharedKey(name, key));
         } else if service_principal {

@@ -84,14 +84,14 @@ pub struct TableInfo {
     #[serde(
         rename = "charset",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub charset: String,
     /// The table collation.
     #[serde(
         rename = "collate",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub collate: String,
     /// The columns.
@@ -122,7 +122,7 @@ pub struct TableInfo {
     #[serde(
         rename = "comment",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub comment: String,
     /// The next auto-increment ID.
@@ -185,7 +185,7 @@ pub struct TableInfo {
     #[serde(
         rename = "compression",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub compression: String,
     /// The view metadata, if this is a view.
@@ -271,7 +271,7 @@ pub struct TableInfo {
     #[serde(
         rename = "engine_attribute",
         default,
-        deserialize_with = "crate::serde_helpers::null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "crate::serde_helpers::is_empty_str"
     )]
     pub engine_attribute: String,
@@ -279,7 +279,7 @@ pub struct TableInfo {
     #[serde(
         rename = "storage_class_tier",
         default,
-        deserialize_with = "crate::serde_helpers::null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "crate::serde_helpers::is_empty_str"
     )]
     pub storage_class_tier: String,
@@ -287,7 +287,7 @@ pub struct TableInfo {
     #[serde(
         rename = "storage_class_transitions",
         default,
-        deserialize_with = "crate::serde_helpers::null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "GoSharedSlice::is_empty"
     )]
     pub storage_class_transitions: GoSharedSlice<StorageClassTransitRule>,

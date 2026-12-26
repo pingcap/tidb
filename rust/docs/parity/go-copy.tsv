@@ -11,9 +11,7 @@ code	tidb-ddl-build::build_column tidb-ddl-build::process_modify_column_options	
 code	tidb-ddl-build::build_index_info tidb-infoschema::from_table_info	40
 code	tidb-ddl-build::build_index_info tidb-planner::fast_dml_point_output	51
 code	tidb-ddl-build::build_list_columns_values tidb-table::load_list_columns_values	46
-code	tidb-ddl-build::build_table_info_with_column_types tidb-ddl::check_index_name_and_columns	41
 code	tidb-ddl-build::build_table_info_with_column_types tidb-ddl::reorganize_partitions_job	52
-code	tidb-ddl-build::build_table_info_with_column_types tidb-ddl::settle_added_index_name	41
 code	tidb-ddl-build::build_table_info_with_like tidb-ddl::on_refresh_materialized_view_complete_out_of_place_cutover	46
 code	tidb-ddl-build::convert tidb-table::convert_column_value	42
 code	tidb-ddl-build::from_kv tidb-executor::new	44
@@ -24,8 +22,6 @@ code	tidb-ddl::alter_placement_policy tidb-ddl::create_placement_policy_with_inf
 code	tidb-ddl::alter_placement_policy tidb-ddl::drop_placement_policy	113
 code	tidb-ddl::check_and_build_index_info tidb-planner::update_assignment_targets_table	41
 code	tidb-ddl::create_placement_policy_with_info tidb-ddl::drop_placement_policy	101
-code	tidb-ddl::deserialize tidb-dxf-importinto::de_bytes_list	46
-code	tidb-ddl::deserialize tidb-ingestor-simplesst::deserialize	42
 code	tidb-ddl::do_modify_column_index_reorg tidb-ddl::do_modify_column_type_with_data	635
 code	tidb-ddl::find_partition_id tidb-executor::find_common_or_partitioned_table	49
 code	tidb-ddl::get_modifiable_column_job tidb-planner::update_assignment_targets_table	42
@@ -238,12 +234,9 @@ idle	tidb-executor-join::reset_probe_status	5
 idle	tidb-executor-join::set_next_row_address	5
 idle	tidb-executor-sortexec::greater_row	4
 idle	tidb-executor-sortexec::spill_to_disk	9
-idle	tidb-executor::get_analyze_exec_to_executed_no_delay	18
-idle	tidb-executor::get_analyze_exec_with_foreign_key_trigger	8
 idle	tidb-executor::get_mem_rows_iter	15
 idle	tidb-executor::is_analyze_worker_panic	6
 idle	tidb-executor::table_kv_ranges	24
-idle	tidb-executor::update_trigger_interval_by_heap_in_use	18
 idle	tidb-expr::columns_by_indices	6
 idle	tidb-expr::extract_all_columns_from_expressions	13
 idle	tidb-expr::extract_all_columns_from_expressions_in_used_slices	15
@@ -269,14 +262,12 @@ idle	tidb-go-zoneinfo::go_time_quote	5
 idle	tidb-hack::mock_seed_for_test	11
 idle	tidb-hack::to_swiss_map	10
 idle	tidb-hint::register_restricted_hint_checker	5
-idle	tidb-infoschema::check_placement_policy_not_in_use_from_info_schema	37
 idle	tidb-infoschema::get_schema_version	4
 idle	tidb-infoschema::placement_bundle_by_physical_table_id	6
 idle	tidb-infoschema::try_get_in	10
 idle	tidb-ingestor-ingestctrl::build_dup_tasks	60
 idle	tidb-ingestor-ingestctrl::check_ti_flash_version	23
 idle	tidb-ingestor-ingestctrl::estimate_compaction_threshold2	4
-idle	tidb-ingestor-ingestctrl::extract_region_from_err	25
 idle	tidb-ingestor-ingestctrl::new_region_jobs	25
 idle	tidb-ingestor-ingestctrl::reset_engine	6
 idle	tidb-ingestor-ingestctrl::split_local_dup_task_by_keys	23
@@ -307,7 +298,6 @@ idle	tidb-logutil::new_file_log_config	6
 idle	tidb-logutil::with_trace_fields	12
 idle	tidb-memory::await_free_pool_cap	6
 idle	tidb-memory::consume_quota_from_await_free_pool	5
-idle	tidb-memory::count_all_children_mem_use	5
 idle	tidb-memory::create_budget	6
 idle	tidb-memory::remove_root_pool_by_id	15
 idle	tidb-memory::replace_child	26
@@ -543,14 +533,12 @@ name	gen_brief_plan	2
 name	gen_key_exists_err	4
 name	get_cloud_storage_uri	2
 name	get_pd_region_stats	2
-name	get_physical_ids_and_partition_names	2
 name	get_time_from_ts	3
 name	global_system_variable_initial_value	2
 name	go_executor	2
 name	go_max	2
 name	go_time_string	2
 name	go_zero_time	3
-name	handle_bytes	2
 name	handle_column	2
 name	has_null_value	2
 name	has_prefix	3
@@ -566,7 +554,6 @@ name	init_connect	2	the variable's validator in tidb-variable, and Go clientConn
 name	init_dashboard_series	3
 name	initialize_temp_dir	2
 name	insertion_sort	2
-name	int64_bits	2
 name	intersect_sorted_ranges	2
 name	is_binary_literal	2
 name	is_mem_db	2
@@ -598,8 +585,6 @@ name	new_obj_store_with_recording	2
 name	next_power_of_two	3
 name	not_supported	3
 name	now_unix	3
-name	null_as_default	4
-name	null_default	3
 name	on_off	2
 name	open_reader	2
 name	optimize_query_stmt	2
@@ -627,7 +612,6 @@ name	propagate_constant	2
 name	propagate_constant_for_join	2
 name	push_down_reporter	2
 name	query_locked_tables	2
-name	query_unescape	2
 name	query_value	2
 name	query_visit_info	2
 name	read_bytes	2
@@ -796,7 +780,6 @@ near	tidb-executor-windows::close tidb-executor-windows::open	56
 near	tidb-executor::admin_dag tidb-executor::build_dag_pb	86
 near	tidb-executor::begin_point_get_region tidb-executor::begin_run_stmt_region	50
 near	tidb-executor::build_dag_pb tidb-executor::build_idx_dag_pb	109
-near	tidb-executor::build_handle tidb-util-regionsplit::build_handle_by_datums	63
 near	tidb-executor::check_rows tidb-executor::do_check	77
 near	tidb-executor::datetime_datum tidb-executor::update_time_datum	106
 near	tidb-executor::explain_ddl_plan tidb-executor::explain_field_types	53
@@ -999,8 +982,6 @@ same	tidb-datatype::vec_compare_ii tidb-datatype::vec_compare_uu	73
 same	tidb-ddl-build::find_column_by_name tidb-model::find_column_by_name	30
 same	tidb-ddl-ingest::filter_processing_job_ids_sql tidb-unistore-cophandler::go_byte_slice	37
 same	tidb-ddl-ingest::flush_engines tidb-ingestor-ingestctrl::flush_all_engines	34
-same	tidb-ddl-ingest::serialize tidb-ddl::serialize	30
-same	tidb-ddl-ingest::serialize tidb-ingestor-simplesst::serialize	30
 same	tidb-ddl::close@backfilling_operators.rs tidb-ddl::close@backfilling_operators.rs	54
 same	tidb-ddl::get_batch_table_scan_task tidb-ddl::get_batch_temp_index_scan_task	96
 same	tidb-ddl::get_split_idx_physical_start_and_other_idx_keys tidb-util-regionsplit::get_split_idx_physical_start_and_other_idx_keys	65
@@ -1008,7 +989,6 @@ same	tidb-ddl::inject_mock_dml_execution tidb-ddl::inject_mock_dml_execution_mer
 same	tidb-ddl::lock_tables_args tidb-ddl::masking_policy_args	75
 same	tidb-ddl::policy_args tidb-ddl::table_partition_args	53
 same	tidb-ddl::read tidb-infoschema::read	34
-same	tidb-ddl::serialize tidb-ingestor-simplesst::serialize	30
 same	tidb-disjointset::equal_long_bytes tidb-goruntime::equal_blocks	131
 same	tidb-domain-core::drop@mod.rs tidb-domain-core::drop@mod.rs	55
 same	tidb-domain-core::drop@mod.rs tidb-domain-core::drop@ru_stats_writer.rs	55
@@ -1057,7 +1037,6 @@ same	tidb-executor-join::on_match tidb-executor-join::on_miss_match	31
 same	tidb-executor-join::try_to_match_inners@joiner.rs tidb-executor-join::try_to_match_inners@joiner.rs	184
 same	tidb-executor::admits@mem_reader.rs tidb-executor::admits@mem_reader.rs	57
 same	tidb-executor::compare_float64 tidb-expr::compare_real	30
-same	tidb-executor::datums_text tidb-util-regionsplit::datum_slice_to_string	65
 same	tidb-executor::format_offsets tidb-planner::go_int_slice	34
 same	tidb-executor::from@show_stats.rs tidb-executor::from@show_stats.rs	37
 same	tidb-executor::get_mem_rows_iter@mem_reader.rs tidb-executor::get_mem_rows_iter@mem_reader.rs	73
@@ -1149,7 +1128,6 @@ same	tidb-session::distsql_scan_concurrency tidb-session::mem_quota_query	36
 same	tidb-session::distsql_scan_concurrency tidb-session::retry_limit	36
 same	tidb-session::enter_new_pessimistic_txn tidb-session::new_txn	37
 same	tidb-session::flush_stats_delta@statistics.rs tidb-session::flush_stats_delta@statistics.rs	53
-same	tidb-session::get_bootstrap_version tidb-session::get_starter_bootstrap_version	58
 same	tidb-session::global_txn_entry_size_limit tidb-session::txn_entry_size_limit	36
 same	tidb-session::input_charset tidb-session::result_charset	32
 same	tidb-session::mem_quota_query tidb-session::retry_limit	36
@@ -1175,6 +1153,8 @@ same	tidb-variable::low_resolution_tso_update_interval tidb-variable::switch_sta
 same	tidb-variable::reset_instance tidb-variable::set_instance	45
 same	tidb-variable::switch_ddl tidb-variable::switch_stats	38
 same	tidb-workloadlearning::extract_table_name_from_children_table_scan tidb-workloadlearning::extract_table_name_from_index_scan	109
+std	encoding/hex tidb-go-strconv	1	Go's readFloat reads hex digits inside its own scan too
+std	encoding/json null tidb-model	1	a receiver-mutating seed: the value goes into the shared atomic, not a field
 text	/sys/kernel/mm/transparent_hugepage/enabled	2
 text	@@timestamp's MinValue is 0	2
 text	ALTER TABLE ... PARTITION BY	2
@@ -1198,7 +1178,6 @@ text	PURGE MATERIALIZED VIEW LOG	2
 text	SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME=%?	2
 text	SHARD_ROW_ID_BITS needs an integer value	2
 text	TLS reload requires a running server	2
-text	The value of INFILE must not be empty when LOAD DATA from LOCAL	2
 text	TiFlash compute topology fetcher is not initialized	2
 text	Truncated incorrect DECIMAL value	3
 text	UPDATE mysql.tidb_mlog_purge_info SET NEXT_PURGE_UNIX_SECONDS = %? WHERE MLOG_ID = %?	2
@@ -1221,7 +1200,6 @@ text	auto_random range bits must be between 32 and 64, but got	2
 text	binary literal exceeds uint64	2
 text	campaign DDL owner failed	2
 text	campaign stats owner failed	2
-text	can not found the specified partition name	2
 text	can not set nil value	2
 text	can't drop reserved resource group	2
 text	can't use directory as log file name	2
@@ -1235,7 +1213,6 @@ text	correlated column has no result type	2
 text	cross keyspace is not available in classic kernel or current keyspace	2
 text	cross keyspace runtime holderID must not be empty	2
 text	doesn't have related storage compressType	2
-text	encoding/hex: odd length hex string	2
 text	etcd-cli delete key failed	2
 text	etcd-cli put kv failed	3
 text	etcdserver: mvcc: required revision has been compacted	2	the second is the error the mockCompaction failpoint makes
@@ -1252,14 +1229,12 @@ text	github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed	2
 text	github.com/pingcap/tidb/pkg/util/breakpoint/	2
 text	has already been registered	2
 text	ignore_plan_cache hint used in SQL query	2
-text	illegal base64 data at input byte	2
 text	in 'generated column function	2
 text	index value contains no handle	2
 text	infoSyncer is not initialized	2
 text	ingest parameter metadata is unavailable from this storage owner	2
 text	invalid encoded key flag	2	Go codec.DecodeOne's text inside the record-key error; tidb-structure's belongs to its own key format
 text	invalid index column offset	3
-text	invalid semicolon separator in query	2
 text	invalid validate_password numeric setting	2
 text	is a reserved name for default auth plugins	2
 text	is not a valid semver identifier	2
@@ -1300,7 +1275,6 @@ text	select job_meta from mysql.tidb_ddl_job where 1 order by job_id	2
 text	select job_meta from mysql.tidb_ddl_job where job_id =	3
 text	select min(job_id) from mysql.tidb_ddl_job where job_id >=	2
 text	server is running MySQL protocol	2
-text	should less than the upper value	3
 text	single line length exceeds limit	2
 text	some parameters may be overwritten	2
 text	storage endpoint is not allowed by tidb_cloud_storage_allowed_endpoints	2	Go writes it in planbuilder.go and in import.go
@@ -1309,7 +1283,6 @@ text	table bytes failed to decode	2
 text	the DDL session pool has no sessions	2
 text	the domain is closed	3
 text	the node's domain is closed	3
-text	the region size is too small, expected at least	2
 text	the table has no TTL info	2
 text	the value of auto_random should be positive	2
 text	this node has no statistics to dump	3
@@ -1327,7 +1300,6 @@ text	unknown resource group runaway switch group name	2
 text	unpacked_bytes_received_tiflash_cross_zone	2
 text	unsupported [security]spilled-file-encryption-method	2
 text	validate_password globals require a session	2
-text	value out of range	8
 tiny	tidb-ast::from tidb-hack::from	23
 tiny	tidb-autoid-service::seek_to_first_auto_id_signed tidb-autoid::seek_to_first_auto_id_unsigned	30
 tiny	tidb-autoid-service::seek_to_first_auto_id_unsigned tidb-autoid::seek_to_first_auto_id_unsigned	30
@@ -1338,9 +1310,6 @@ tiny	tidb-br::from_session tidb-expensivequery::new	19
 tiny	tidb-br::now_unix tidb-standby::now_unix	26
 tiny	tidb-br::quote_identifier tidb-executor::enclose_name	15
 tiny	tidb-br::quote_identifier tidb-planner::escape	15
-tiny	tidb-br::serialize tidb-objstore::serialize	29
-tiny	tidb-cdcutil::null_as_default tidb-placement::null_as_default	19
-tiny	tidb-cdcutil::null_as_default tidb-sessionstates::null_default	19
 tiny	tidb-checksum::close tidb-encrypt::close	16
 tiny	tidb-chunk::read_shared tidb-stats::read	19
 tiny	tidb-chunk::vector_view tidb-expr::decoded	17
@@ -1376,8 +1345,6 @@ tiny	tidb-executor-aggfuncs::keys tidb-ttl-metrics::labels	15
 tiny	tidb-executor-aggregate::nanos tidb-executor-join::nanos	15
 tiny	tidb-executor-aggregate::nanos tidb-executor::nanos	15
 tiny	tidb-executor-aggregate::nanos tidb-stmtsummary::nanos	15
-tiny	tidb-executor-importer::null_default tidb-model::null_default	22
-tiny	tidb-executor-importer::null_default tidb-sem-v2::null_as_default	22
 tiny	tidb-executor-join::fmt tidb-executor::fmt	17
 tiny	tidb-executor-join::nanos tidb-executor::nanos	15
 tiny	tidb-executor-join::nanos tidb-stmtsummary::nanos	15
@@ -1420,15 +1387,10 @@ tiny	tidb-infoschema::set_table_name tidb-planner-core-operator-logicalop::set_t
 tiny	tidb-infoschema::set_tiflash_replica tidb-planner-core-operator-logicalop::set_tiflash_replica	21
 tiny	tidb-infoschema::table_id tidb-planner-core-operator-logicalop::table_id	25
 tiny	tidb-ingestor-globalsort::go_heap_push tidb-ingestor-simplesst::heap_push	31
-tiny	tidb-kv::base64_bytes tidb-server::bytes_json	22
 tiny	tidb-lightning-duplicate::message tidb-parser::plain	17
 tiny	tidb-lightning-membuf::lock tidb-schemaver::lock	21
 tiny	tidb-lightning-membuf::lock tidb-topsql-stmtstats::lock	21
 tiny	tidb-logutil::zap_error tidb-stats-handle-autoanalyze::zap_error	15
-tiny	tidb-model::builtin_string tidb-timer-tablestore::as_str	22
-tiny	tidb-model::null_default tidb-sem-v2::null_as_default	22
-tiny	tidb-placement::null_as_default tidb-sessionstates::null_default	19
-tiny	tidb-placement::peek tidb-timer-tablestore::peek	16
 tiny	tidb-planner-core-base::with_id tidb-planner-core-operator-logicalop::new	22
 tiny	tidb-planner-core-joinorder::set_hint_warning tidb-planner::set_hint_warning	21
 tiny	tidb-planner-core-operator-logicalop::new tidb-planner-core-operator-physicalop::new	21

@@ -604,7 +604,7 @@ pub struct MemTableDecoder {
 }
 
 impl MemTableDecoder {
-    /// Go `buildMemTableReader`'s `colIDs`, `colInfo`, `pkColIDs` and
+    /// The decoder of Go `buildMemTableReader`: `colIDs`, `colInfo`, `pkColIDs` and
     /// `NewByteDecoder(colInfo, pkColIDs, defVal, loc)`.
     #[must_use]
     pub fn new(

@@ -42,12 +42,12 @@ pub struct JobReorgMeta {
 #[serde(default)]
 pub struct ReorgCheckpoint {
     /// Go `LocalSyncKey`.
-    #[serde(with = "key_json")]
+    #[serde(with = "tidb_goruntime::go_json::bytes")]
     pub local_sync_key: Vec<u8>,
     /// Go `LocalKeyCount`.
     pub local_key_count: i64,
     /// Go `GlobalSyncKey`.
-    #[serde(with = "key_json")]
+    #[serde(with = "tidb_goruntime::go_json::bytes")]
     pub global_sync_key: Vec<u8>,
     /// Go `GlobalKeyCount`.
     pub global_key_count: i64,
@@ -59,33 +59,6 @@ pub struct ReorgCheckpoint {
     pub ts: u64,
     /// Go `Version`.
     pub version: i64,
-}
-mod key_json {
-    use super::*;
-    use base64::Engine;
-    pub fn serialize<S: serde::Serializer>(
-        key: &[u8],
-        s: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        if key.is_empty() {
-            s.serialize_none()
-        } else {
-            s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(key))
-        }
-    }
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        d: D,
-    ) -> std::result::Result<Vec<u8>, D::Error> {
-        let value = Option::<String>::deserialize(d)?;
-        value
-            .map(|s| {
-                base64::engine::general_purpose::STANDARD
-                    .decode(s)
-                    .map_err(serde::de::Error::custom)
-            })
-            .transpose()
-            .map(Option::unwrap_or_default)
-    }
 }
 /// Go `JobCheckpointVersionCurrent`.
 pub const JOB_CHECKPOINT_VERSION_CURRENT: i64 = 1;

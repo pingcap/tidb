@@ -654,9 +654,7 @@ fn load_delete_ranges_from_table(
         _ => 0,
     };
     let key = |datum: &Datum| {
-        hex_decode(datum.go_bytes()).ok_or_else(|| {
-            tidb_terror::MysqlError::unknown("encoding/hex: invalid byte in a delete range key")
-        })
+        tidb_goruntime::go_hex::decode_string(datum.go_bytes()).map_err(tidb_terror::MysqlError::unknown)
     };
     rows.iter()
         .map(|row| {
@@ -763,24 +761,6 @@ pub fn update_delete_range(
         ],
     )?;
     Ok(())
-}
-
-/// Go `hex.DecodeString`: either case, an even number of digits.
-fn hex_decode(text: &[u8]) -> Option<Vec<u8>> {
-    fn digit(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
-    }
-    if text.len() % 2 != 0 {
-        return None;
-    }
-    text.chunks(2)
-        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
-        .collect()
 }
 
 /// Go `delRange.addDelRangeJob`: the job's ranges inserted by Go's

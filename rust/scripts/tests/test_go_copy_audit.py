@@ -113,6 +113,12 @@ class GoCopyAudit(unittest.TestCase):
         self.assertIn(("name", "read_row_count"), found)
         self.assertIn(("text", "the row has no count of its own"), found)
 
+    def test_a_standard_library_function_written_again(self):
+        source = 'fn read(s: &str) -> Result<i64, String> {{\n    s.parse().map_err(|_| format!("strconv.Atoi: parsing {{s:?}}: bad"))\n}}\n'.format()
+        self.assertEqual(self.found({"a/src/lib.rs": source}), {("std", "strconv errors a")})
+        self.assertEqual(self.found({"tidb-go-strconv/src/lib.rs": source}), set())
+        self.assertEqual(self.found({"a/src/lib.rs": "/// `strconv.Atoi: parsing` is Go's text.\nfn f() {}\n"}), set())
+
     def test_a_port_only_tests_call(self):
         go = {"x/x.go": "package x\n\nfunc PickName(a int) int {\n\treturn a\n}\n"}
         called = {**go, "y/y.go": "package y\n\nfunc run() {\n\tx.PickName(1)\n}\n"}

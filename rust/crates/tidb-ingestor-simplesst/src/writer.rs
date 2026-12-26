@@ -343,64 +343,24 @@ impl WriterBuilder {
     }
 }
 
-/// Go encoding/json of a `[]byte` (`kv.Key`): standard base64, `null` for
-/// an empty key.
-pub mod go_bytes {
-    use base64::Engine;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    /// Serializes `value`.
-    ///
-    /// # Errors
-    /// The serializer failed.
-    pub fn serialize<S: Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        if value.is_empty() {
-            serializer.serialize_none()
-        } else {
-            serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(value))
-        }
-    }
-
-    /// Deserializes a `[]byte`.
-    ///
-    /// # Errors
-    /// The value is not base64 or null.
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<u8>, D::Error> {
-        Option::<String>::deserialize(deserializer)?.map_or(Ok(Vec::new()), |text| {
-            base64::engine::general_purpose::STANDARD
-                .decode(text)
-                .map_err(serde::de::Error::custom)
-        })
-    }
-}
-
 /// Go `MultipleFilesStat`: statistics of up to [`MULTI_FILE_STAT_NUM`]
 /// files, used to estimate how much the data overlaps.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MultipleFilesStat {
     /// Go `MinKey`.
-    #[serde(rename = "min-key", with = "go_bytes")]
+    #[serde(rename = "min-key", with = "tidb_goruntime::go_json::bytes")]
     pub min_key: Vec<u8>,
     /// Go `MaxKey`.
-    #[serde(rename = "max-key", with = "go_bytes")]
+    #[serde(rename = "max-key", with = "tidb_goruntime::go_json::bytes")]
     pub max_key: Vec<u8>,
     /// Go `Filenames`: `[data file, stat file]` pairs sorted by the data
     /// file's first key.
-    #[serde(rename = "filenames", deserialize_with = "null_as_empty")]
+    #[serde(rename = "filenames", deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub filenames: Vec<[String; 2]>,
     /// Go `MaxOverlappingNum`.
     #[serde(rename = "max-overlapping-num")]
     pub max_overlapping_num: i64,
-}
-
-/// Go decodes a JSON `null` slice as nil.
-fn null_as_empty<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<Vec<[String; 2]>, D::Error> {
-    Ok(Option::<Vec<[String; 2]>>::deserialize(d)?.unwrap_or_default())
 }
 
 impl MultipleFilesStat {

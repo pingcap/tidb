@@ -524,7 +524,6 @@ fn a_hex_or_bit_option_is_the_string_of_its_bytes() {
 /// Go `newLoadDataParser` reads Parquet's UTC times in `Plan.Location`.
 #[test]
 fn parquet_times_are_read_in_the_plans_location() {
-    use base64::Engine as _;
     use tidb_objstore::storeapi::Storage;
     let ctx = tidb_gocontext::Context::background();
     let mut zones_differ = false;
@@ -533,7 +532,7 @@ fn parquet_times_are_read_in_the_plans_location() {
         if rec["case"] != "timestamps" {
             continue;
         }
-        let data = base64::engine::general_purpose::STANDARD.decode(rec["file"].as_str().unwrap()).unwrap();
+        let data = tidb_goruntime::go_base64::decode_string(rec["file"].as_str().unwrap().as_bytes()).unwrap();
         let store = std::sync::Arc::new(tidb_objstore::MemStorage::new());
         store.write_file(&ctx, "f.parquet", &data).unwrap();
         let store: std::sync::Arc<dyn Storage> = store;

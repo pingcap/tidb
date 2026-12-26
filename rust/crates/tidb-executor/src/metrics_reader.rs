@@ -397,13 +397,7 @@ fn sample_value(value: &serde_json::Value) -> Result<f64, String> {
     let text = value
         .as_str()
         .ok_or_else(|| "sample value must be a quoted string".to_owned())?;
-    tidb_go_strconv::parse_float64(text).map_err(|error| {
-        let reason = match error {
-            tidb_go_strconv::ParseFloatError::Syntax => "invalid syntax",
-            tidb_go_strconv::ParseFloatError::Range => "value out of range",
-        };
-        format!("strconv.ParseFloat: parsing {text:?}: {reason}")
-    })
+    tidb_go_strconv::parse_float(text).map_err(|(_, error)| error.to_string())
 }
 
 #[cfg(test)]

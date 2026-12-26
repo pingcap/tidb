@@ -280,15 +280,9 @@ pub(crate) fn metrics_profile_response(path: &str, session: Option<&MetricsProfi
     let Some(session) = session else {
         return Some((400, "metric profile has no session on this node".to_owned()));
     };
-    let form_value = |key: &str| {
-        query
-            .split('&')
-            .filter_map(|pair| pair.split_once('=').or(Some((pair, ""))))
-            .find(|(name, _)| crate::mvcc_routes::query_unescape(name).is_ok_and(|name| name == key))
-            .map_or(Ok(String::new()), |(_, value)| crate::mvcc_routes::query_unescape(value))
-    };
+    let form_value = |key: &str| crate::http_status::query_value(query, key);
     let parse = |key: &str| -> Result<Option<chrono::DateTime<chrono::FixedOffset>>, String> {
-        let value = form_value(key)?;
+        let value = form_value(key);
         if value.is_empty() {
             return Ok(None);
         }
@@ -297,7 +291,7 @@ pub(crate) fn metrics_profile_response(path: &str, session: Option<&MetricsProfi
     let result = (|| -> Result<Vec<u8>, String> {
         let end = parse("end")?.unwrap_or_else(|| chrono::Local::now().fixed_offset());
         let start = parse("start")?.unwrap_or_else(|| end - chrono::Duration::minutes(10));
-        let value_tp = form_value("type")?;
+        let value_tp = form_value("type");
         session(&mut |exec| {
             let mut pb = tidb_executor::inspection_profile::ProfileBuilder::new(
                 exec,

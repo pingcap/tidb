@@ -22,9 +22,6 @@
 //! - [`crate::notifier`] <- `notifier.go` (complete), using the shared
 //!   [`tidb_pd_client::EtcdClient`] for prefix watches and leased event puts.
 //!
-//! [`json`] is a further boundary module standing in for Go's
-//! `encoding/json`; its own header explains what it does and does not cover.
-//!
 //! Narrowings, each named at its own definition site in [`store`]:
 //! - [`store::SqlExecutor`] for `pkg/util/sqlexec`'s `SQLExecutor` /
 //!   `RestrictedSQLExecutor` plus `DrainRecordSet`.
@@ -46,6 +43,5 @@ use tidb_jemalloc as _;
 
 pub mod notifier;
 
-pub mod json;
 pub mod sql;
 pub mod store;

@@ -993,15 +993,12 @@ impl DatetimeFields<'_> {
 /// integer fails with the strconv error itself ([`TimeError::Syntax`]); an
 /// integer too wide for a field fails the later `FromDateChecked` range check.
 fn scan_time_arg(part: &[u8]) -> Result<i32, TimeError> {
-    let out_of_range = || std::str::from_utf8(part).is_ok_and(|text| {
-        matches!(
-            text.parse::<i64>().map_err(|error| error.kind().clone()),
-            Err(std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow)
-        )
-    });
     let value = parse_digits::<i64>(part).ok_or_else(|| {
-        let reason = if out_of_range() { "value out of range" } else { "invalid syntax" };
-        TimeError::Syntax(format!("strconv.Atoi: parsing {}: {reason}", tidb_go_strconv::quote_bytes(part)))
+        let reason = match std::str::from_utf8(part).map(tidb_go_strconv::atoi) {
+            Ok(Err((_, error))) => error.err,
+            _ => tidb_go_strconv::ERR_SYNTAX.to_owned(),
+        };
+        TimeError::Syntax(tidb_go_strconv::num_error_text("Atoi", part, &reason))
     })?;
     i32::try_from(value).map_err(|_| TimeError::InvalidDate)
 }

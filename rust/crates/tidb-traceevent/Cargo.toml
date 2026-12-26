@@ -22,7 +22,6 @@ tidb-intest = { path = "../tidb-intest" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-tracing = { path = "../tidb-tracing" }
 arc-swap = "1.9.2"
-base64.workspace = true
 bytes.workspace = true
 tidb-log = { path = "../tidb-log" }
 tikv-client.workspace = true

@@ -19,7 +19,6 @@
 //! `TikvHandlerTool.GetRegionsMeta`. Go registers them only for a TiKV
 //! store (`s.cfg.Store == config.StoreTypeTiKV`).
 
-use base64::Engine;
 use serde::Serialize;
 use tidb_kv::region_map::{PdPeer, PdRegion, RegionStore};
 
@@ -105,11 +104,6 @@ fn get_regions_meta(store: &dyn RegionStore, region_ids: &[u64]) -> Result<Vec<R
         .collect()
 }
 
-/// Go's `[]byte` through `encoding/json`: base64, a nil slice `null`.
-fn bytes_json(bytes: &[u8]) -> Option<String> {
-    (!bytes.is_empty()).then(|| base64::engine::general_purpose::STANDARD.encode(bytes))
-}
-
 /// Go `RangeDetail`.
 #[derive(Serialize)]
 struct RangeDetail {
@@ -122,8 +116,8 @@ struct RangeDetail {
 /// Go `createRangeDetail`.
 fn create_range_detail(start: &[u8], end: &[u8]) -> RangeDetail {
     RangeDetail {
-        start_key: bytes_json(start),
-        end_key: bytes_json(end),
+        start_key: tidb_goruntime::go_json::bytes_text(start),
+        end_key: tidb_goruntime::go_json::bytes_text(end),
         start_key_hex: hex(start),
         end_key_hex: hex(end),
     }

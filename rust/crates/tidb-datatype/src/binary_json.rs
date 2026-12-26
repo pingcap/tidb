@@ -1472,7 +1472,11 @@ impl fmt::Display for BinaryJSONError {
             }
             Self::InvalidText => formatter.write_str("invalid JSON text"),
             Self::NumberOutOfRange(number) => {
-                write!(formatter, "strconv.ParseFloat: parsing \"{number}\": value out of range")
+                formatter.write_str(&tidb_go_strconv::num_error_text(
+                    "ParseFloat",
+                    number.as_bytes(),
+                    tidb_go_strconv::ERR_RANGE,
+                ))
             }
             Self::InvalidBinary => formatter.write_str("invalid binary JSON"),
             Self::TooDeep => formatter.write_str("JSON document is too deep"),
@@ -4078,15 +4082,8 @@ fn decode_one_escaped_unicode(hex: &[u8]) -> Result<char, (BinaryJSONError, bool
         let mut unit = 0_u16;
         for &byte in digits {
             let Some(nibble) = (byte as char).to_digit(16) else {
-                // Go `hex.InvalidByteError`: `encoding/hex: invalid byte: %#U`.
-                let rune = char::from(byte);
-                let shown = if rune.is_control() {
-                    format!("U+{:04X}", u32::from(rune))
-                } else {
-                    format!("U+{:04X} '{rune}'", u32::from(rune))
-                };
                 return Err((
-                    BinaryJSONError::Unquote(format!("encoding/hex: invalid byte: {shown}")),
+                    BinaryJSONError::Unquote(tidb_goruntime::go_hex::invalid_byte_message(byte)),
                     false,
                 ));
             };

@@ -940,11 +940,7 @@ fn convert_readable_size_to_byte_size(size_str: &str) -> Result<u64, String> {
         size_str = &size_str[..size_str.len() - 3];
     }
     let size_str = size_str.strip_suffix('B').unwrap_or(size_str);
-    // Go `strconv.Atoi`.
-    let size = tidb_go_strconv::parse_int(size_str, 10, 0).map_err(|(_, mut err)| {
-        err.func = "Atoi";
-        err.to_string()
-    })?;
+    let size = tidb_go_strconv::atoi(size_str).map_err(|(_, error)| error.to_string())?;
     Ok((size as u64).wrapping_mul(rate))
 }
 

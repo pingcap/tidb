@@ -544,9 +544,7 @@ pub(crate) fn get_bootstrap_version(s: &mut dyn UpgradeSession) -> Result<i64, S
     else {
         return Ok(0);
     };
-    s_val
-        .parse::<i64>()
-        .map_err(|error| format!("strconv.ParseInt: parsing {s_val:?}: {error}"))
+    tidb_go_strconv::parse_int(&s_val, 10, 64).map_err(|(_, error)| error.to_string())
 }
 
 /// Go `mustExecute`.
@@ -562,16 +560,7 @@ pub(crate) fn must_execute(
 
 /// Go `oldPasswordUpgrade` upgrade password to MySQL compatible format.
 pub(crate) fn old_password_upgrade(pass: &str) -> Result<String, String> {
-    if pass.len() % 2 != 0 {
-        return Err("encoding/hex: odd length hex string".to_owned());
-    }
-    let hash1 = (0..pass.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&pass[i..i + 2], 16)
-                .map_err(|_| format!("encoding/hex: invalid byte: {:?}", &pass[i..i + 2]))
-        })
-        .collect::<Result<Vec<u8>, String>>()?;
+    let hash1 = tidb_goruntime::go_hex::decode_string(pass)?;
 
     let hash2 = tidb_parser::auth::sha1_hash(&hash1);
     let newpass = format!(

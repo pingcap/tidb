@@ -804,18 +804,16 @@ impl Parser<'_> {
                     };
                     Datum::new_string_datum(value)
                 }
-                ColumnKind::Uint => Datum::UInt(value.parse::<u64>().map_err(|_| {
-                    format!("strconv.ParseUint: parsing {value:?}: invalid syntax")
-                })?),
-                ColumnKind::Float => Datum::Real(value.parse::<f64>().map_err(|_| {
-                    format!("strconv.ParseFloat: parsing {value:?}: invalid syntax")
-                })?),
+                ColumnKind::Uint => Datum::UInt(
+                    tidb_go_strconv::parse_uint(value, 10, 64).map_err(|(_, error)| error.to_string())?,
+                ),
+                ColumnKind::Float => Datum::Real(
+                    tidb_go_strconv::parse_float(value).map_err(|(_, error)| error.to_string())?,
+                ),
                 ColumnKind::Text => Datum::new_string_datum(value),
-                ColumnKind::Int => {
-                    Datum::Int(value.parse::<i64>().map_err(|_| {
-                        format!("strconv.ParseInt: parsing {value:?}: invalid syntax")
-                    })?)
-                }
+                ColumnKind::Int => Datum::Int(
+                    tidb_go_strconv::parse_int(value, 10, 64).map_err(|(_, error)| error.to_string())?,
+                ),
                 ColumnKind::Bool => Datum::Int(i64::from(tidb_go_strconv::parse_bool(value).map_err(|error| error.error())?)),
                 ColumnKind::Json => {
                     if value.is_empty() {
@@ -1503,6 +1501,23 @@ mod tests {
             "{stats}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_number_out_of_range_warns_with_strconvs_text() {
+        let dir = std::env::temp_dir().join(format!("slow-query-range-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tidb-slow.log");
+        let log = "# Time: 2026-11-05T10:00:00.000000+08:00\n# Conn_ID: 18446744073709551616\nselect 1;\n";
+        std::fs::write(&path, log).unwrap();
+        let columns = tidb_infoschema::infoschema_meta::table_schema("SLOW_QUERY").unwrap();
+        let checker = SlowLogChecker { has_process_priv: true, ..Default::default() };
+        let tz = SessionTimeZone::utc_ref();
+        let read = retrieve_slow_query_rows(&columns, &checker, tz, path.to_str().unwrap(), None, 0, false, 1).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(read.rows.len(), 1);
+        let reason = "strconv.ParseUint: parsing \"18446744073709551616\": value out of range";
+        assert!(read.warnings.iter().any(|warning| warning.ends_with(reason)), "{:?}", read.warnings);
     }
 
     /// Go `slowQueryRetriever.memConsume` -> `Tracker.Consume`: the read holds

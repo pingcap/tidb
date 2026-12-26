@@ -889,9 +889,9 @@ pub fn go_arg(value: impl GoArg) -> tidb_param::PreparedValue {
 
 /// Go `strconv.Atoi(s)`: `(value, err)`.
 pub fn go_atoi(text: &str) -> (i64, Option<String>) {
-    match text.parse::<i64>() {
+    match tidb_go_strconv::atoi(text) {
         Ok(value) => (value, None),
-        Err(error) => (0, Some(format!("strconv.Atoi: parsing {text:?}: {error}"))),
+        Err((value, error)) => (value, Some(error.to_string())),
     }
 }
 

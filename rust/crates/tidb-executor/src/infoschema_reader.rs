@@ -2850,18 +2850,14 @@ pub(crate) fn tiflash_system_table_rows(
                     let column = output[output_idx].1;
                     output_row[output_idx] = match column.code() {
                         FieldTypeCode::Varchar => text(&value),
-                        FieldTypeCode::LongLong => Datum::Int(value.parse::<i64>().map_err(|_| {
-                            crate::DriverError::unsupported(format!(
-                                "strconv.ParseInt: parsing {}: invalid syntax",
-                                tidb_go_strconv::quote_bytes(value.as_bytes())
-                            ))
-                        })?),
-                        FieldTypeCode::Double => Datum::Real(value.parse::<f64>().map_err(|_| {
-                            crate::DriverError::unsupported(format!(
-                                "strconv.ParseFloat: parsing {}: invalid syntax",
-                                tidb_go_strconv::quote_bytes(value.as_bytes())
-                            ))
-                        })?),
+                        FieldTypeCode::LongLong => Datum::Int(
+                            tidb_go_strconv::parse_int(&value, 10, 64)
+                                .map_err(|(_, error)| crate::DriverError::unsupported(error.to_string()))?,
+                        ),
+                        FieldTypeCode::Double => Datum::Real(
+                            tidb_go_strconv::parse_float(&value)
+                                .map_err(|(_, error)| crate::DriverError::unsupported(error.to_string()))?,
+                        ),
                         _ => {
                             return Err(crate::DriverError::unsupported(format!(
                                 "Meet column of unknown type {}",

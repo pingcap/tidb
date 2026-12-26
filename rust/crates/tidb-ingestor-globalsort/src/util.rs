@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use tidb_gocontext::Context;
 use tidb_ingestor_engineapi::ConflictInfo;
-use tidb_ingestor_simplesst::{go_bytes, MultipleFilesStat, WriterSummary};
+use tidb_ingestor_simplesst::{MultipleFilesStat, WriterSummary};
 use tidb_objstore::storeapi::Storage;
 
 use crate::merge::{get_grouped_target_file_count, get_target_file_count};
@@ -56,10 +56,10 @@ pub fn clean_up_files(ctx: &Context, store: &dyn Storage, non_partitioned_dirs: 
 #[serde(default)]
 pub struct SortedKVMeta {
     /// Go `StartKey`.
-    #[serde(rename = "start-key", with = "go_bytes")]
+    #[serde(rename = "start-key", with = "tidb_goruntime::go_json::bytes")]
     pub start_key: Vec<u8>,
     /// Go `EndKey`: exclusive.
-    #[serde(rename = "end-key", with = "go_bytes")]
+    #[serde(rename = "end-key", with = "tidb_goruntime::go_json::bytes")]
     pub end_key: Vec<u8>,
     /// Go `TotalKVSize`.
     #[serde(rename = "total-kv-size")]

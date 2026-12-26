@@ -13,7 +13,6 @@ tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-go-httpproxy = { path = "../tidb-go-httpproxy" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-ast = { path = "../tidb-ast" }
-base64 = { workspace = true }
 sha2 = { workspace = true }
 tidb-go-url = { path = "../tidb-go-url" }
 tidb-objstore-endpoint = { path = "../tidb-objstore-endpoint" }

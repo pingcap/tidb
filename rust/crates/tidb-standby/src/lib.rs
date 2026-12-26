@@ -97,7 +97,7 @@ pub struct ActivateRequest {
     pub max_idle_seconds: usize,
     /// Keyspace metadata sent by the manager during activation, such as
     /// tenant, project, and cluster identifiers.
-    #[serde(default, deserialize_with = "map_or_null")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub metadata: BTreeMap<String, String>,
     #[serde(default)]
     /// Go `RunAutoAnalyze`.
@@ -105,11 +105,6 @@ pub struct ActivateRequest {
     #[serde(default)]
     /// Go `TidbEnableDdl`.
     pub tidb_enable_ddl: bool,
-}
-
-/// Go's `null` leaves a map empty.
-fn map_or_null<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error> {
-    Ok(<Option<_> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Go's package state (`mu`, `state`, `activateRequest`, `activationTimeout`,

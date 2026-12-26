@@ -1251,6 +1251,8 @@ fn test_timer_ext_unmarshal_strict_like_go() {
     assert!(TimerExt::unmarshal(r#"{"tags":[1]}"#).is_err());
     assert!(TimerExt::unmarshal(r#"{"manual":"x"}"#).is_err());
     assert!(TimerExt::unmarshal(r#"{"event":42}"#).is_err());
+    assert!(TimerExt::unmarshal(r#"{"manual":{"request_time_unix":"1"}}"#).is_err());
+    assert!(TimerExt::unmarshal(r#"{"event":{"watermark_unix":1.5}}"#).is_err());
 
     // Explicit nulls read as absent, matching Go's pointer semantics.
     let ext = TimerExt::unmarshal(r#"{"tags":null,"manual":null,"event":null}"#).unwrap();

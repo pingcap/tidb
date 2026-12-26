@@ -15,7 +15,7 @@
 //! Serde adapters that reproduce `encoding/json` semantics for the meta model.
 //!
 //! Go marshals a nil slice or nil map as `null`. Fresh derived Rust values use
-//! [`null_default`] where an owned field needs Go's zero value, while the
+//! [`tidb_goruntime::go_json::null_as_default`] where an owned field needs Go's zero value, while the
 //! receiver-mutating job/backfill codecs use the seeds here to preserve Go's
 //! distinct null rules for scalars, pointers, slices, and maps.
 
@@ -1715,16 +1715,6 @@ pub fn to_go_json<T: Serialize>(value: &T) -> Result<Vec<u8>, serde_json::Error>
         rest = tail;
     }
     Ok(out)
-}
-
-/// Deserializes `null` (and a missing field, via `#[serde(default)]`) into
-/// `T::default()`, matching Go's zero-value handling of a JSON null.
-pub fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Serializes an empty slice as `null` rather than `[]`.

@@ -11,7 +11,6 @@ description = "Go's net/http client on the goroutine runtime: HTTP/1.1 over the 
 workspace = true
 
 [dependencies]
-base64.workspace = true
 bytes.workspace = true
 http = "1"
 http-body-util = "0.1"

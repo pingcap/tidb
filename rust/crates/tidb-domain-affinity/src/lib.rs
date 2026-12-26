@@ -43,10 +43,10 @@ const MAX_AFFINITY_GROUP_IDS_COUNT: usize = 100;
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AffinityGroupKeyRange {
     /// Go `StartKey`, JSON-encoded as base64 like every Go `[]byte`.
-    #[serde(with = "base64_bytes")]
+    #[serde(with = "tidb_goruntime::go_json::bytes")]
     pub start_key: Vec<u8>,
     /// Go `EndKey`.
-    #[serde(with = "base64_bytes")]
+    #[serde(with = "tidb_goruntime::go_json::bytes")]
     pub end_key: Vec<u8>,
 }
 
@@ -112,28 +112,6 @@ impl AffinityGroupState {
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
-}
-
-mod base64_bytes {
-    use base64::Engine as _;
-
-    pub(super) fn serialize<S: serde::Serializer>(
-        bytes: &[u8],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
-    }
-
-    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<u8>, D::Error> {
-        let text: Option<String> = serde::Deserialize::deserialize(deserializer)?;
-        text.map_or(Ok(Vec::new()), |text| {
-            base64::engine::general_purpose::STANDARD
-                .decode(text)
-                .map_err(serde::de::Error::custom)
-        })
-    }
 }
 
 /// Affinity groups keyed by id, Go's `map[string][]AffinityGroupKeyRange`.

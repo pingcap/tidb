@@ -558,9 +558,9 @@ fn decode_plan_info(value: &[u8]) -> std::result::Result<Option<PlanInfo<'_>>, P
 
 /// Go `strconv.Atoi`.
 fn atoi(value: &[u8]) -> std::result::Result<isize, String> {
-    tidb_go_strconv::parse_int(&String::from_utf8_lossy(value), 10, 0)
+    tidb_go_strconv::atoi(&String::from_utf8_lossy(value))
         .map(|value| value as isize)
-        .map_err(|(_, error)| tidb_go_strconv::NumError { func: "Atoi", ..error }.error())
+        .map_err(|(_, error)| error.to_string())
 }
 
 fn decode_task_type_bytes(value: &[u8]) -> std::result::Result<&'static [u8], PlanCodecError> {

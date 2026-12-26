@@ -1469,7 +1469,7 @@ impl GcJobContext {
             }
             return (GC_DEFAULT_CONCURRENCY, Ok(()));
         }
-        let job_concurrency = match go_atoi(&value) {
+        let job_concurrency = match tidb_go_strconv::atoi(&value).map_err(|(_, error)| GcError::new(error.to_string())) {
             Ok(value) => value,
             Err(error) => return (GC_DEFAULT_CONCURRENCY, Err(error)),
         };
@@ -1956,21 +1956,6 @@ fn lease_deadline() -> DateTime<FixedOffset> {
 /// Go `time.Format(tikvutil.GCTimeFormat)`.
 pub(crate) fn format_gc_time(time: DateTime<FixedOffset>) -> String {
     time.format("%Y%m%d-%H:%M:%S%.3f %z").to_string()
-}
-
-/// Go `strconv.Atoi`.
-fn go_atoi(value: &str) -> GcResult<i64> {
-    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(GcError::new(format!(
-            "strconv.Atoi: parsing {value:?}: invalid syntax"
-        )));
-    }
-    value.parse::<i64>().map_err(|_| {
-        GcError::new(format!(
-            "strconv.Atoi: parsing {value:?}: value out of range"
-        ))
-    })
 }
 
 fn ddl_job_not_found(job_id: i64) -> GcError {

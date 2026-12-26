@@ -140,9 +140,6 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         Ok(())
     }
 
-    /// Go `collectStatsDeltaFlushObjectsForAnalyze`: one table-scope object
-    /// per table with a column task, whatever partitions it names, resolved
-    /// as `FLUSH STATS_DELTA` resolves it (the table and every partition).
     /// Go `flushStatsDeltaForAnalyze`: flushes pending stats deltas for the
     /// tables whose column-analyze tasks will capture base count /
     /// modify_count from `mysql.stats_meta`. Without this, a stale

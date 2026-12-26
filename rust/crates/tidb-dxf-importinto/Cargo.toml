@@ -43,7 +43,6 @@ tidb-ingestor-ingestctrl = { path = "../tidb-ingestor-ingestctrl" }
 tidb-ingestor-engineapi = { path = "../tidb-ingestor-engineapi" }
 tidb-ingestor-globalsort = { path = "../tidb-ingestor-globalsort" }
 tidb-ingestor-simplesst = { path = "../tidb-ingestor-simplesst" }
-base64.workspace = true
 hex = "0.4"
 tidb-failpoint = { path = "../tidb-failpoint" }
 uuid = { version = "1", features = ["v4"] }

@@ -2,7 +2,6 @@
 //! `azblob.go`) and the query-parameter targets of `ExtractQueryParameters`.
 //! The storage clients and flag parsing are not ported.
 
-use base64::Engine as _;
 use sha2::Digest as _;
 use tidb_objstore_s3like::S3BackendOptions;
 use tidb_proto::backup::{AzureBlobStorage, AzureCustomerKey, Gcs};
@@ -69,10 +68,10 @@ impl AzblobBackendOptions {
         }
         if !self.encryption_key.is_empty() {
             let key = self.encryption_key.as_bytes();
-            let engine = base64::engine::general_purpose::STANDARD;
+            use tidb_goruntime::go_base64::encode_to_string;
             azblob.encryption_key = Some(AzureCustomerKey {
-                encryption_key: engine.encode(key),
-                encryption_key_sha256: engine.encode(sha2::Sha256::digest(key)),
+                encryption_key: encode_to_string(key),
+                encryption_key_sha256: encode_to_string(&sha2::Sha256::digest(key)),
             });
         }
         Ok(())

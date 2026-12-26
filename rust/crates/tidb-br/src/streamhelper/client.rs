@@ -174,27 +174,8 @@ pub struct PauseV2 {
     /// Go `PayloadType`.
     pub payload_type: String,
     /// Go `Payload`, base64 in JSON as Go's `[]byte`.
-    #[serde(with = "base64_bytes")]
+    #[serde(with = "tidb_goruntime::go_json::bytes")]
     pub payload: Vec<u8>,
-}
-
-mod base64_bytes {
-    use base64::Engine as _;
-    use serde::{Deserialize as _, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        if v.is_empty() {
-            return s.serialize_none();
-        }
-        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(v))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        let v: Option<String> = Option::deserialize(d)?;
-        v.map_or(Ok(Vec::new()), |s| {
-            base64::engine::general_purpose::STANDARD.decode(s).map_err(serde::de::Error::custom)
-        })
-    }
 }
 
 /// Go `os.Hostname`, with Go's `[err: ...]` text on failure.

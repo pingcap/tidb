@@ -19,7 +19,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::json::{parse, JsonValue};
 use tidb_gocontext::{CancelFunc, Context as GoContext};
 use tidb_goruntime::chan::{after, bounded, never, unbounded, Receiver, Sender};
 use tidb_goruntime::proc::JoinHandle;
@@ -40,10 +39,22 @@ const WATCH_TIMER_EVENT_CREATE: &str = "create";
 const WATCH_TIMER_EVENT_UPDATE: &str = "update";
 const WATCH_TIMER_EVENT_DELETE: &str = "delete";
 
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
 struct NotifyEvent {
-    tp: &'static str,
+    #[serde(deserialize_with = "tidb_goruntime::go_json::null_as_default")]
+    tp: std::borrow::Cow<'static, str>,
+    #[serde(deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     timer_id: String,
+    #[serde(deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     timestamp: i64,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct NotifyMessage {
+    #[serde(deserialize_with = "tidb_goruntime::go_json::null_as_default")]
+    events: Vec<NotifyEvent>,
 }
 
 /// The etcd write of [`Notifier::send_events`].
@@ -210,7 +221,7 @@ impl Notifier {
     /// Go `Notify`.
     fn notify(&self, tp: WatchTimerEventType, timer_id: &str) {
         let event =
-            NotifyEvent { tp: event_type_to_wire(tp), timer_id: timer_id.to_owned(), timestamp: unix_timestamp() };
+            NotifyEvent { tp: event_type_to_wire(tp).into(), timer_id: timer_id.to_owned(), timestamp: unix_timestamp() };
         let mut state = self.state.lock().unwrap();
         if state.cancel.is_none() {
             // it means closed
@@ -347,24 +358,10 @@ fn encode_notify_message(events: &[NotifyEvent]) -> String {
 /// Go `json.Unmarshal` of a `notifyMessage`, and its events as watch events;
 /// one that cannot be is logged and skipped.
 fn decode_notify_message(payload: &[u8], logger: &Logger) -> Result<WatchTimerResponse, String> {
-    let text = std::str::from_utf8(payload).map_err(|error| error.to_string())?;
-    let document = parse(text)?;
-    if !matches!(document, JsonValue::Object(_)) {
-        return Err("json: cannot unmarshal value into Go value of type tablestore.notifyMessage".to_owned());
-    }
-    let events = match document.get("events") {
-        None | Some(JsonValue::Null) => &[],
-        Some(events) => events.as_array().ok_or("json: cannot unmarshal value into Go struct field notifyMessage.events")?,
-    };
-    let mut response = WatchTimerResponse { events: Vec::with_capacity(events.len()) };
-    for event in events {
-        let text_of = |key: &str| match event.get(key) {
-            None | Some(JsonValue::Null) => Ok(""),
-            Some(value) => value
-                .as_str()
-                .ok_or_else(|| format!("json: cannot unmarshal value into Go struct field notifyEvent.events.{key}")),
-        };
-        match to_watch_event(text_of("tp")?, text_of("timer_id")?) {
+    let message: NotifyMessage = serde_json::from_slice(payload).map_err(|error| error.to_string())?;
+    let mut response = WatchTimerResponse { events: Vec::with_capacity(message.events.len()) };
+    for event in &message.events {
+        match to_watch_event(&event.tp, &event.timer_id) {
             Ok(event) => response.events.push(event),
             Err(error) => logger.error(
                 "failed to make a watch event",
@@ -470,12 +467,12 @@ mod tests {
     fn notify_message_matches_go_json_and_round_trips() {
         let events = vec![
             NotifyEvent {
-                tp: WATCH_TIMER_EVENT_CREATE,
+                tp: WATCH_TIMER_EVENT_CREATE.into(),
                 timer_id: "timer<1>\"".to_owned(),
                 timestamp: 123,
             },
             NotifyEvent {
-                tp: WATCH_TIMER_EVENT_DELETE,
+                tp: WATCH_TIMER_EVENT_DELETE.into(),
                 timer_id: "timer-2".to_owned(),
                 timestamp: 456,
             },

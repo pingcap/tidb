@@ -1,6 +1,5 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go credentials-go `RAMRoleARNCredentialsProvider` and Meter `CredentialCache.callAssumeRole`.
-use base64::Engine;
 use hmac::{KeyInit as _, Mac};
 use std::collections::BTreeMap;
 
@@ -124,7 +123,7 @@ impl Role {
         mac.update(text.as_bytes());
         query.insert(
             "Signature",
-            base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes()),
+            tidb_goruntime::go_base64::encode_to_string(&mac.finalize().into_bytes()),
         );
         let mut url = url::Url::parse(&self.endpoint).map_err(|_| ())?;
         url.query_pairs_mut().extend_pairs(&query);

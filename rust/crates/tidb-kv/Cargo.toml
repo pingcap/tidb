@@ -24,7 +24,6 @@ tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-exeerrors = { path = "../tidb-exeerrors" }
 tidb-model = { path = "../tidb-model" }
 tidb-intest = { path = "../tidb-intest" }
-base64.workspace = true
 serde = { workspace = true }
 smallvec = { workspace = true }
 tidb-errno = { path = "../tidb-errno" }

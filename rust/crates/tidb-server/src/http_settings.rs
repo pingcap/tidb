@@ -13,7 +13,6 @@
 // limitations under the License.
 
 //! Go SettingsHandler, using the existing process and durable SQL owners.
-use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use tidb_config::config_tree::config::{get_global_config, update_global};
@@ -51,27 +50,27 @@ impl Settings {
     }
 
     /// Applies fields in Go order, retaining preceding effects on error.
-    pub fn apply(&self, form: &HashMap<String, String>) -> Result<(), String> {
+    pub fn apply(&self, form: &tidb_go_url::Values) -> Result<(), String> {
         let _guard = UPDATE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let get = |name: &str| form.get(name).filter(|s| !s.is_empty());
+        let get = |name: &str| Some(crate::http_status::form_value(form, name)).filter(|value| !value.is_empty());
         if let Some(level) = get("log_level") {
-            tidb_logutil::set_level(level)?;
-            update_global(|config| config.log.level.clone_from(level));
+            tidb_logutil::set_level(&level)?;
+            update_global(|config| config.log.level.clone_from(&level));
         }
         if let Some(value) = get("tidb_general_log") {
             self.globals
-                .set_instance("tidb_general_log", bit(value)?.into())
+                .set_instance("tidb_general_log", bit(&value)?.into())
                 .map_err(|e| format!("{e:?}"))?;
         }
         for name in ["tidb_enable_async_commit", "tidb_enable_1pc"] {
             if let Some(value) = get(name) {
-                (self.set_global)(name, bit(value)?)?;
+                (self.set_global)(name, bit(&value)?)?;
             }
         }
         if let Some(value) = get("ddl_slow_threshold") {
-            let value = integer(value)?;
+            let value = tidb_go_strconv::atoi(&value).map_err(|(_, error)| error.to_string())?;
             if value > 0 {
                 // HTTP stores uint32 directly; SQL's signed range clamp does
                 // not apply to this Go handler. Reuse the raw instance slot.
@@ -81,11 +80,11 @@ impl Settings {
         }
         if let Some(value) = get("check_mb4_value_in_utf8") {
             self.globals
-                .set_instance("tidb_check_mb4_value_in_utf8", bit(value)?.into())
+                .set_instance("tidb_check_mb4_value_in_utf8", bit(&value)?.into())
                 .map_err(|e| format!("{e:?}"))?;
         }
         if let Some(value) = get("deadlock_history_capacity") {
-            let capacity = integer(value).map_err(|_| "illegal argument")?;
+            let capacity = tidb_go_strconv::atoi(&value).map_err(|_| "illegal argument")?;
             if !(0..=10000).contains(&capacity) {
                 return Err(
                     "deadlock_history_capacity out of range, should be in 0 to 10000".into(),
@@ -97,11 +96,7 @@ impl Settings {
             tidb_deadlockhistory::GLOBAL_DEADLOCK_HISTORY.resize(capacity as usize);
         }
         if let Some(value) = get("deadlock_history_collect_retryable") {
-            let value = match value.as_str() {
-                "1" | "t" | "T" | "true" | "TRUE" | "True" => true,
-                "0" | "f" | "F" | "false" | "FALSE" | "False" => false,
-                _ => return Err("illegal argument".into()),
-            };
+            let value = tidb_go_strconv::parse_bool(&value).map_err(|_| "illegal argument")?;
             update_global(|config| {
                 config.pessimistic_txn.deadlock_history_collect_retryable = value
             });
@@ -113,10 +108,10 @@ impl Settings {
             );
         }
         if let Some(value) = get("tidb_enable_mutation_checker") {
-            (self.set_global)("tidb_enable_mutation_checker", bit(value)?)?;
+            (self.set_global)("tidb_enable_mutation_checker", bit(&value)?)?;
         }
         if let Some(value) = get("transaction_summary_capacity") {
-            let capacity = integer(value).map_err(|_| "illegal argument")?;
+            let capacity = tidb_go_strconv::atoi(&value).map_err(|_| "illegal argument")?;
             if !(0..=5000).contains(&capacity) {
                 return Err(
                     "transaction_summary_capacity out of range, should be in 0 to 5000".into(),
@@ -128,7 +123,7 @@ impl Settings {
             tidb_txninfo::RECORDER.resize(capacity as usize);
         }
         if let Some(value) = get("transaction_id_digest_min_duration") {
-            let duration = integer(value).map_err(|_| "illegal argument")?;
+            let duration = tidb_go_strconv::atoi(&value).map_err(|_| "illegal argument")?;
             if !(0..=2147483647).contains(&duration) {
                 return Err(
                     "transaction_id_digest_min_duration out of range, should be in 0 to 2147483647"
@@ -152,56 +147,14 @@ fn bit(value: &str) -> Result<&'static str, String> {
         _ => Err("illegal argument".into()),
     }
 }
-fn integer(value: &str) -> Result<i64, String> {
-    value.parse::<i64>().map_err(|error| {
-        let reason = match error.kind() {
-            std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-                "value out of range"
-            }
-            _ => "invalid syntax",
-        };
-        format!("strconv.Atoi: parsing {value:?}: {reason}")
-    })
-}
-
-/// net/url ParseQuery: first duplicate wins; a POST body precedes query values.
-/// Reject malformed escapes and unescaped semicolons before applying any fields.
-pub(crate) fn parse_form(query: &str, body: &str) -> Result<HashMap<String, String>, String> {
-    fn decode(value: &str) -> Result<String, String> {
-        let mut bytes = Vec::with_capacity(value.len());
-        let mut input = value.bytes();
-        while let Some(byte) = input.next() {
-            bytes.push(match byte {
-                b'+' => b' ',
-                b'%' => {
-                    let a = input.next().and_then(|v| (v as char).to_digit(16));
-                    let b = input.next().and_then(|v| (v as char).to_digit(16));
-                    match (a, b) {
-                        (Some(a), Some(b)) => (a * 16 + b) as u8,
-                        _ => return Err("invalid URL escape".into()),
-                    }
-                }
-                b => b,
-            });
-        }
-        String::from_utf8(bytes).map_err(|_| "invalid UTF-8 form value".into())
-    }
-    let mut form = HashMap::new();
-    for data in [body, query] {
-        for pair in data.split('&').filter(|p| !p.is_empty()) {
-            if pair.contains(';') {
-                return Err("invalid semicolon separator in query".into());
-            }
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            form.entry(decode(key)?).or_insert(decode(value)?);
-        }
-    }
-    Ok(form)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_form(query: &str, body: &str) -> Result<tidb_go_url::Values, tidb_go_url::Error> {
+        let (form, error) = crate::http_status::parse_form(query, body);
+        error.map_or(Ok(form), Err)
+    }
 
     #[test]
     fn runtime_settings_share_owners_and_preserve_go_field_order() {
@@ -399,19 +352,11 @@ mod tests {
             "x=body&x=later&blank=&escaped=%26%3D&space=a+b",
         )
         .unwrap();
-        assert_eq!(form["x"], "body");
-        assert_eq!(form["only"], "query");
-        assert_eq!(form["blank"], "");
-        assert_eq!(form["escaped"], "&=");
-        assert_eq!(form["space"], "a b");
-        assert_eq!(
-            integer("bad").unwrap_err(),
-            "strconv.Atoi: parsing \"bad\": invalid syntax"
-        );
-        assert_eq!(
-            integer("9223372036854775808").unwrap_err(),
-            "strconv.Atoi: parsing \"9223372036854775808\": value out of range"
-        );
+        assert_eq!(form.get("x"), b"body");
+        assert_eq!(form.get("only"), b"query");
+        assert_eq!(form.get("blank"), b"");
+        assert_eq!(form.get("escaped"), b"&=");
+        assert_eq!(form.get("space"), b"a b");
         for data in ["x=%", "x=%x0", "x=a;b"] {
             assert!(parse_form(data, "valid=earlier").is_err());
         }

@@ -8,6 +8,7 @@ repository.workspace = true
 description = "TiDB SQL bindings: Go pkg/bindinfo (Rust rewrite)."
 
 [dependencies]
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-util = { path = "../tidb-util" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }

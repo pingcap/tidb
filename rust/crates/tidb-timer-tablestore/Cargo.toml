@@ -19,6 +19,8 @@ tidb-logutil = { path = "../tidb-logutil" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-timeutil = { path = "../tidb-timeutil" }
 chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-log = { path = "../tidb-log" }
 tidb-pd-client = { path = "../tidb-pd-client" }

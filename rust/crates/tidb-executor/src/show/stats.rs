@@ -172,7 +172,7 @@ pub fn data_for_analyze_status_helper(
     Ok(result_rows)
 }
 
-/// Go `fetchShowStatsMeta` / `fetchShowStatsHealthy`'s filters on one row:
+/// The filters of Go `fetchShowStatsMeta` and `fetchShowStatsHealthy` on one row:
 /// `buildShow`'s `ShowBaseExtractor` on the lowercased database name, or the
 /// `db_name` / `table_name` sets `PredicatePushDown` gave STATS_META.
 pub(crate) fn fetch_show_stats_meta(

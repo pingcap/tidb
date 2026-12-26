@@ -15,6 +15,7 @@ enableassert = ["tidb-intest/enableassert", "tidb-logutil/enableassert"]
 intest = ["tidb-intest/intest", "tidb-logutil/intest"]
 
 [dependencies]
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-objstore = { path = "../tidb-objstore" }
 arc-swap = "1.9.2"
 tidb-goruntime = { path = "../tidb-goruntime" }

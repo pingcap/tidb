@@ -353,6 +353,12 @@ impl NumError {
 
 impl std::error::Error for NumError {}
 
+/// The text of a `NumError` whose `Num` is not UTF-8.
+#[must_use]
+pub fn num_error_text(func: &str, num: &[u8], err: &str) -> String {
+    format!("strconv.{func}: parsing {}: {err}", quote_bytes(num))
+}
+
 /// Go `strconv.ErrSyntax`.
 pub const ERR_SYNTAX: &str = "invalid syntax";
 /// Go `strconv.ErrRange`.
@@ -580,6 +586,12 @@ fn parse_unsigned(s: &str, base: u32, bit_size: u32) -> Result<u64, IntegerError
     Ok(n)
 }
 
+/// Go `strconv.Atoi(s)`, `int` being 64 bits; on a range error the value is
+/// the clamped bound, as Go returns it.
+pub fn atoi(s: &str) -> Result<i64, (i64, NumError)> {
+    parse_int(s, 10, 0).map_err(|(value, error)| (value, NumError { func: "Atoi", ..error }))
+}
+
 /// Go `strconv.ParseInt(s, base, bitSize)`; on a range error the value is
 /// the clamped bound, as Go returns it.
 pub fn parse_int(s: &str, base: u32, bit_size: u32) -> Result<i64, (i64, NumError)> {
@@ -631,6 +643,21 @@ mod tests {
         assert_eq!(format_float(f64::NAN, b'g', 4, 64), "NaN");
         assert_eq!(format_float(f64::INFINITY, b'g', 4, 64), "+Inf");
         assert_eq!(format_float(f64::NEG_INFINITY, b'g', 4, 64), "-Inf");
+    }
+
+    /// `ParseInt`'s rules under `Atoi`'s name.
+    #[test]
+    fn atoi_as_go() {
+        assert_eq!(super::atoi("+12"), Ok(12));
+        for (text, value, message) in [
+            ("", 0, "strconv.Atoi: parsing \"\": invalid syntax"),
+            ("1_0", 0, "strconv.Atoi: parsing \"1_0\": invalid syntax"),
+            ("a\u{7f}", 0, "strconv.Atoi: parsing \"a\\x7f\": invalid syntax"),
+            ("-9223372036854775809", i64::MIN, "strconv.Atoi: parsing \"-9223372036854775809\": value out of range"),
+        ] {
+            let (got, error) = super::atoi(text).unwrap_err();
+            assert_eq!((got, error.to_string().as_str()), (value, message));
+        }
     }
 
     #[test]

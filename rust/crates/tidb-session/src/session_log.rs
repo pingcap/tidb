@@ -33,10 +33,7 @@ impl Session {
             return logger;
         };
         let logger = tidb_logutil::with_conn_id(&logger, connection_id);
-        match vars.session_alias() {
-            "" => logger,
-            alias => tidb_logutil::with_session_alias(&logger, alias),
-        }
+        tidb_logutil::with_session_alias(&logger, vars.session_alias())
     }
 
     /// Go `session.GetSQLLabel`.

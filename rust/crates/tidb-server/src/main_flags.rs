@@ -163,16 +163,12 @@ impl MainFlags {
                     .ok_or_else(|| FlagParseError(format!("flag needs an argument: -{name}")))
             };
             let boolean = |inline: &Option<String>| -> Result<bool, FlagParseError> {
-                match inline.as_deref() {
-                    // Go `flagBoolean`: the bare spelling IS true.
-                    None => Ok(true),
-                    // `strconv.ParseBool`'s spellings.
-                    Some("1" | "t" | "T" | "true" | "TRUE" | "True") => Ok(true),
-                    Some("0" | "f" | "F" | "false" | "FALSE" | "False") => Ok(false),
-                    Some(other) => Err(FlagParseError(format!(
-                        "invalid boolean value \"{other}\" for -{name}"
-                    ))),
-                }
+                // Go `flagBoolean`: the bare spelling IS true.
+                let Some(value) = inline.as_deref() else {
+                    return Ok(true);
+                };
+                tidb_go_strconv::parse_bool(value)
+                    .map_err(|_| FlagParseError(format!("invalid boolean value \"{value}\" for -{name}")))
             };
             match name {
                 "V" => flags.version = boolean(&inline)?,

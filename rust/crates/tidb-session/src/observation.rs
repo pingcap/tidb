@@ -1841,7 +1841,7 @@ impl SessionStatementTagger {
     fn plan_digest(&self, buf: &mut [u8; 64]) -> usize {
         self.plan.as_ref().and_then(std::sync::Weak::upgrade).map_or(0, |plan| {
             let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            tidb_executor::exec_stmt_observation::decode_hex_digest_into(&plan.facts().plan_digest, buf)
+            tidb_goruntime::go_hex::decode_prefix(buf, &*plan.facts().plan_digest)
         })
     }
 }

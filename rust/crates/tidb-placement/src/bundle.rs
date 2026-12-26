@@ -60,7 +60,7 @@ pub struct Bundle {
     /// Go's field is `[]*pd.Rule`, so a bundle that never had rules marshals
     /// `"rules":null` where this marshals `"rules":[]`. Nothing in TiDB reads
     /// that distinction back: PD treats both as an empty rule list.
-    #[serde(rename = "rules", deserialize_with = "crate::pd::null_as_default")]
+    #[serde(rename = "rules", deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub rules: Vec<Rule>,
 }
 

@@ -1621,6 +1621,11 @@ mod tests {
         assert_eq!(rows, [serde_json::json!({"b": "1"}), serde_json::json!({"b": "2"})], "{decoded}");
         let decoded = json("/mvcc/key/tidb/pt(p0)/42?decode=true");
         assert_eq!(decoded["data"].as_object().unwrap().values().next().unwrap()["b"], "123");
+        // Go `tables.FindPartitionByName` names the lowered partition.
+        assert_eq!(
+            answer("/mvcc/key/tidb/pt(P9)/42").unwrap_err(),
+            "[table:1735]Unknown partition 'p9' in table 'pt'"
+        );
         assert_eq!(
             answer("/mvcc/key/tidb/t/42").unwrap_err(),
             "For clustered index tables, please use query strings to specify the column values. bad request"

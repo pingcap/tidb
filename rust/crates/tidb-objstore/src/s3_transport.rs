@@ -16,7 +16,6 @@
 //! canned ACL of `s3Client.PutObject` / `CreateMultipartUpload`
 //! (`options.Acl`), and `s3store.NewKS3Storage`'s KS3 SDK V2 signature in
 //! place of SigV4.
-use base64::Engine;
 use hmac::{KeyInit as _, Mac};
 use http::{HeaderMap, Request, Response};
 use opendal::HttpTransport as _;
@@ -299,7 +298,7 @@ pub(crate) fn sign_v2(
     let mut mac = hmac::Hmac::<sha1::Sha1>::new_from_slice(cred.secret_access_key.as_bytes())
         .map_err(|_| ())?;
     mac.update(text.as_bytes());
-    let signature = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+    let signature = tidb_goruntime::go_base64::encode_to_string(&mac.finalize().into_bytes());
     headers.insert(
         "authorization",
         format!("AWS {}:{signature}", cred.access_key_id)

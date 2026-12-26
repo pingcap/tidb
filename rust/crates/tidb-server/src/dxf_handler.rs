@@ -1,32 +1,21 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/server/handler/tikvhandler/dxf.go`.
 
-use std::collections::HashMap;
+use crate::http_status::form_value;
 use tidb_domain_core::domain::Domain;
 use tidb_dxf::schstatus::{TtlFlag, TtlInfo};
 
-/// Go `strconv.Atoi`: preserve syntax/range errors and Go quoting.
-pub(crate) fn atoi(value: &str) -> Result<isize, String> {
-    value.parse::<isize>().map_err(|error| {
-        let reason = match error.kind() {
-            std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-                "value out of range"
-            }
-            _ => "invalid syntax",
-        };
-        format!(
-            "strconv.Atoi: parsing {}: {reason}",
-            tidb_go_strconv::quote_bytes(value.as_bytes())
-        )
-    })
+/// Go `strconv.Atoi`.
+fn atoi(value: &str) -> Result<isize, String> {
+    tidb_go_strconv::atoi(value).map(|value| value as isize).map_err(|(_, error)| error.to_string())
 }
 
 /// Go `dxfOperationDefaultTTL`.
 const DEFAULT_TTL: i64 = 3_600_000_000_000;
 
 /// Go `parseTTLInfo`.
-fn parse_ttl_info(form: &HashMap<String, String>) -> Result<TtlInfo, String> {
-    let value = form.get("ttl").map_or("", String::as_str);
+fn parse_ttl_info(form: &tidb_go_url::Values) -> Result<TtlInfo, String> {
+    let value = &*form_value(form, "ttl");
     let ttl = if value.is_empty() {
         DEFAULT_TTL
     } else {
@@ -40,8 +29,8 @@ fn parse_ttl_info(form: &HashMap<String, String>) -> Result<TtlInfo, String> {
 }
 
 /// Go `parsePauseScaleInFlag`.
-fn parse_pause_scale_in_flag(form: &HashMap<String, String>) -> Result<TtlFlag, String> {
-    match form.get("action").map_or("", String::as_str) {
+fn parse_pause_scale_in_flag(form: &tidb_go_url::Values) -> Result<TtlFlag, String> {
+    match &*form_value(form, "action") {
         "pause_scale_in" => Ok(TtlFlag {
             enabled: true,
             ttl_info: parse_ttl_info(form)?,
@@ -53,8 +42,8 @@ fn parse_pause_scale_in_flag(form: &HashMap<String, String>) -> Result<TtlFlag, 
 
 /// Go `parseTaskHistoryQuery`.
 fn parse_task_history_query(query: &str) -> Result<(isize, i64, String), String> {
-    let form = crate::http_settings::parse_form(query, "")?;
-    let page_size_str = form.get("page_size").map_or("", String::as_str);
+    let form = tidb_go_url::parse_query(query).0;
+    let page_size_str = &*form_value(&form, "page_size");
     let page_size = if page_size_str.is_empty() {
         tidb_dxf_storage::DEFAULT_HISTORY_TASK_PAGE_SIZE
     } else {
@@ -64,7 +53,7 @@ fn parse_task_history_query(query: &str) -> Result<(isize, i64, String), String>
     };
     tidb_dxf_storage::validate_history_task_page_size(page_size)
         .map_err(|_| format!("invalid page_size {page_size}"))?;
-    let page_token_str = form.get("page_token").map_or("", String::as_str);
+    let page_token_str = &*form_value(&form, "page_token");
     let page_token = if page_token_str.is_empty() {
         0
     } else {
@@ -74,7 +63,7 @@ fn parse_task_history_query(query: &str) -> Result<(isize, i64, String), String>
             .filter(|token| *token > 0)
             .ok_or_else(|| format!("invalid page_token {page_token_str}"))?
     };
-    let keyspace = form.get("keyspace").cloned().unwrap_or_default();
+    let keyspace = form_value(&form, "keyspace");
     if !keyspace.is_empty() && tidb_naming::check_keyspace_name(&keyspace).is_err() {
         return Err(format!("invalid keyspace {keyspace}"));
     }
@@ -155,10 +144,7 @@ pub(crate) fn serve_with_context(
             Err(format!("This api only support {expected} method")),
         ));
     }
-    let form = match crate::http_status::request_form(query, request) {
-        Ok(form) => form,
-        Err(error) => return Some(response(Code::BAD_REQUEST, Err(error))),
-    };
+    let (form, form_error) = crate::http_status::request_form(query, request);
     let background = tidb_gocontext::Context::background();
     let parent = if matches!(route, "/dxf/task/history" | "/dxf/nodes") {
         request_context
@@ -211,7 +197,7 @@ pub(crate) fn serve_with_context(
                 .unwrap())
             }
             "/dxf/schedule/tune" => {
-                let keyspace = form.get("keyspace").map_or("", String::as_str);
+                let keyspace = &*form_value(&form, "keyspace");
                 let bad = |error: String| (Code::BAD_REQUEST, error);
                 if keyspace.is_empty() || tidb_naming::check_keyspace_name(keyspace).is_err() {
                     return Err(bad(format!("invalid or empty target keyspace {keyspace}")));
@@ -232,7 +218,7 @@ pub(crate) fn serve_with_context(
                     .unwrap()),
                     "POST" => {
                         let ttl_info = parse_ttl_info(&form).map_err(bad)?;
-                        let value = form.get("amplify_factor").map_or("", String::as_str);
+                        let value = &*form_value(&form, "amplify_factor");
                         let factor = tidb_variable::varsutil::parse_float(value).map_err(|error| {
                             bad(format!("invalid amplify_factor {value}, error {error}"))
                         })?;
@@ -321,34 +307,21 @@ pub(crate) fn serve_with_context(
                 if id <= 0 {
                     return Err(bad("invalid task ID".into()));
                 }
-                let value_str = form.get("value").map_or("", String::as_str);
+                if let Some(error) = &form_error {
+                    return Err(bad(error.to_string()));
+                }
+                let value_str = &*form_value(&form, "value");
                 let slots = atoi(value_str)
                     .map_err(|error| bad(format!("invalid value {value_str}, error {error}")))?;
                 if slots <= 0 {
                     return Err(bad(format!("invalid value {slots}")));
                 }
-                let (headers, body) = request.split_once("\r\n\r\n").unwrap_or((request, ""));
-                let is_form =
-                    headers
-                        .lines()
-                        .filter_map(|line| line.split_once(':'))
-                        .any(|(key, value)| {
-                            key.eq_ignore_ascii_case("content-type")
-                                && value.trim().split(';').next()
-                                    == Some("application/x-www-form-urlencoded")
-                        });
                 let mut steps = Vec::new();
-                for part in (if is_form { body } else { "" })
-                    .split('&')
-                    .chain(query.split('&'))
-                {
-                    let values = crate::http_settings::parse_form(part, "").map_err(bad)?;
-                    if let Some(value) = values.get("target_step") {
-                        let step = atoi(value).map_err(|error| {
-                            bad(format!("invalid target step {value}, error {error}"))
-                        })? as i64;
-                        steps.push(tidb_dxf::Step(step));
-                    }
+                for value in form.0.get(&b"target_step"[..]).into_iter().flatten() {
+                    let value = &*String::from_utf8_lossy(value);
+                    let step =
+                        atoi(value).map_err(|error| bad(format!("invalid target step {value}, error {error}")))? as i64;
+                    steps.push(tidb_dxf::Step(step));
                 }
                 let manager = tidb_dxf_storage::get_task_manager()
                     .map_err(|error| (Code::INTERNAL_SERVER_ERROR, error.to_string()))?;
@@ -385,7 +358,7 @@ pub(crate) fn serve_with_context(
             _ => {
                 let concurrent = route.ends_with("max_concurrent_task");
                 if method == "POST" {
-                    let value_str = form.get("value").map_or("", String::as_str);
+                    let value_str = &*form_value(&form, "value");
                     let value = atoi(value_str).map_err(|error| {
                         (
                             Code::BAD_REQUEST,
@@ -425,17 +398,14 @@ mod tests {
     /// Go `TestParsePauseScaleInFlag`.
     #[test]
     fn test_parse_pause_scale_in_flag() {
-        assert!(parse_pause_scale_in_flag(&HashMap::new())
+        assert!(parse_pause_scale_in_flag(&tidb_go_url::Values::default())
             .unwrap_err()
             .contains("invalid action"));
-        let mut form = HashMap::from([
-            ("action".into(), "pause_scale_in".into()),
-            ("ttl".into(), "invalid".into()),
-        ]);
+        let (mut form, _) = tidb_go_url::parse_query("action=pause_scale_in&ttl=invalid");
         assert!(parse_pause_scale_in_flag(&form)
             .unwrap_err()
             .contains("invalid ttl"));
-        form.remove("ttl");
+        form.del("ttl");
         for ttl in [DEFAULT_TTL, 5 * DEFAULT_TTL] {
             let before = chrono::Local::now().fixed_offset();
             let flag = parse_pause_scale_in_flag(&form).unwrap();
@@ -446,7 +416,7 @@ mod tests {
                 flag.ttl_info.expire_time
                     <= chrono::Local::now().fixed_offset() + chrono::Duration::nanoseconds(ttl)
             );
-            form.insert("ttl".into(), "5h".into());
+            form.set("ttl", "5h");
         }
     }
 }

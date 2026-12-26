@@ -11,6 +11,7 @@ description = "TiDB workload repository worker"
 workspace = true
 
 [dependencies]
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }

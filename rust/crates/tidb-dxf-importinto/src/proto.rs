@@ -258,44 +258,6 @@ impl<V: serde::Serialize> serde::Serialize for GoIntMap<'_, V> {
     }
 }
 
-/// Go's JSON of a `[][]byte`: base64 strings, `null` for a nil slice.
-struct GoBytesList<'a>(&'a Option<Vec<Vec<u8>>>);
-
-impl serde::Serialize for GoBytesList<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let Some(list) = self.0 else { return s.serialize_none() };
-        let mut seq = s.serialize_seq(Some(list.len()))?;
-        for k in list {
-            seq.serialize_element(&GoBytes(k))?;
-        }
-        seq.end()
-    }
-}
-
-struct GoBytes<'a>(&'a [u8]);
-
-impl serde::Serialize for GoBytes<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        tidb_ingestor_simplesst::go_bytes::serialize(self.0, s)
-    }
-}
-
-fn de_bytes_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<Vec<u8>>>, D::Error> {
-    use base64::Engine as _;
-    let list: Option<Vec<Option<String>>> = serde::Deserialize::deserialize(d)?;
-    list.map(|l| {
-        l.into_iter()
-            .map(|k| {
-                k.map_or(Ok(Vec::new()), |k| {
-                    base64::engine::general_purpose::STANDARD.decode(k).map_err(serde::de::Error::custom)
-                })
-            })
-            .collect()
-    })
-    .transpose()
-}
-
 /// Reads a meta's external fields from `store`: Go
 /// `BaseExternalMeta.ReadJSONFromExternalStorage`.
 fn read_external<T: serde::de::DeserializeOwned>(
@@ -385,8 +347,8 @@ pub struct MergeSortStepMeta {
 
 /// The fields of an embedded `SortedKVMeta`, in Go order.
 fn add_sorted_kv_meta(f: GoFields, m: &SortedKVMeta, external: bool) -> GoFields {
-    f.add("start-key", &GoBytes(&m.start_key), external)
-        .add("end-key", &GoBytes(&m.end_key), external)
+    f.add("start-key", &tidb_goruntime::go_json::bytes_text(&m.start_key), external)
+        .add("end-key", &tidb_goruntime::go_json::bytes_text(&m.end_key), external)
         .add("total-kv-size", &m.total_kv_size, external)
         .add("total-kv-cnt", &m.total_kv_cnt, external)
         .add("multiple-files-stats", &m.multiple_files_stats, external)
@@ -458,10 +420,10 @@ pub struct WriteIngestStepMeta {
     #[serde(rename = "stat-files", default)]
     pub stat_files: Option<Vec<String>>,
     /// Go `RangeJobKeys` (external).
-    #[serde(rename = "range-job-keys", default, deserialize_with = "de_bytes_list")]
+    #[serde(rename = "range-job-keys", default, deserialize_with = "tidb_goruntime::go_json::optional_byte_slices")]
     pub range_job_keys: Option<Vec<Vec<u8>>>,
     /// Go `RangeSplitKeys` (external).
-    #[serde(rename = "range-split-keys", default, deserialize_with = "de_bytes_list")]
+    #[serde(rename = "range-split-keys", default, deserialize_with = "tidb_goruntime::go_json::optional_byte_slices")]
     pub range_split_keys: Option<Vec<Vec<u8>>>,
     /// Go `TS`.
     #[serde(rename = "ts", default)]
@@ -477,8 +439,8 @@ impl WriteIngestStepMeta {
             .add_if(self.recorded_conflict_kv_count != 0, "recorded-conflict-kv-count", &self.recorded_conflict_kv_count, false)
             .add("data-files", &self.data_files, true)
             .add("stat-files", &self.stat_files, true)
-            .add("range-job-keys", &GoBytesList(&self.range_job_keys), true)
-            .add("range-split-keys", &GoBytesList(&self.range_split_keys), true)
+            .add("range-job-keys", &self.range_job_keys.as_deref().map(tidb_goruntime::go_json::byte_slice_texts), true)
+            .add("range-split-keys", &self.range_split_keys.as_deref().map(tidb_goruntime::go_json::byte_slice_texts), true)
             .add("ts", &self.ts, false)
     }
 

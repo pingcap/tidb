@@ -987,25 +987,15 @@ fn is_updated_latest_version(
     not_match_ver_cnt: usize,
     interval_cnt: usize,
 ) -> bool {
-    let ver = match val.parse::<i64>() {
+    let ver = match tidb_go_strconv::atoi(val) {
         Ok(ver) => ver,
-        Err(error) => {
-            // Go `strconv.Atoi`'s `*NumError`.
-            let reason = match error.kind() {
-                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-                    "value out of range"
-                }
-                _ => "invalid syntax",
-            };
+        Err((_, error)) => {
             ddl_logger().info(
                 "syncer check all versions, convert value to int failed, continue checking.",
                 &[
                     Field::new("ddl", Value::Str(key.to_owned())),
                     Field::new("value", Value::Str(val.to_owned())),
-                    zap_error(format!(
-                        "strconv.Atoi: parsing {}: {reason}",
-                        tidb_go_strconv::quote_bytes(val.as_bytes())
-                    )),
+                    zap_error(error),
                 ],
             );
             return false;

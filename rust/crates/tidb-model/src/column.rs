@@ -516,7 +516,7 @@ pub struct ColumnInfo {
     #[serde(
         rename = "generated_expr_string",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub generated_expr_string: String,
     /// Whether a generated column is stored.
@@ -542,7 +542,7 @@ pub struct ColumnInfo {
     #[serde(
         rename = "comment",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub comment: String,
     /// Whether the column is hidden (internal, e.g. expression indexes).

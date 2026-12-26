@@ -7,7 +7,6 @@
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
-use base64::Engine;
 use serde_json::{json, Value};
 use tidb_gocontext::Context;
 use tidb_ingestor_engineapi::OnDuplicateKey;
@@ -73,7 +72,7 @@ fn go_bytes(b: &[u8]) -> Value {
     if b.is_empty() {
         Value::Null
     } else {
-        Value::String(base64::engine::general_purpose::STANDARD.encode(b))
+        Value::String(tidb_goruntime::go_base64::encode_to_string(b))
     }
 }
 

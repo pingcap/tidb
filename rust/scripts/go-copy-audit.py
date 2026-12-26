@@ -33,6 +33,9 @@ name    more crates define a free function of this name (two words or more)
 text    more crates contain this message (four words or more, or 40
         characters) than Go files do: a check, an error or a statement written
         again. Texts of `expect` and of assertions do not count.
+std     a crate writes a function of Go's standard library again: an error text
+        of `strconv`, `net/url`, `encoding/hex` and the like, or their digit
+        tables, outside the crate that ports it (`STD`).
 idle    the port of a Go function, by its name or by the first words of its
         comment ("Go `X`:"), that no product code mentions. Either another
         function does X's work on the live path, and the tests of the port say
@@ -59,7 +62,7 @@ SPEC.loader.exec_module(shape)
 ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "type", "name", "text", "idle")
+KINDS = ("code", "same", "near", "tiny", "type", "name", "text", "std", "idle")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -90,6 +93,18 @@ UNSEEN = {"expect", "expect_err", "unreachable!", "panic!", "todo!", "assert!", 
           "debug_assert!", "debug_assert_eq!"}
 PLACE = re.compile(r'\{[^{}]*\}|%[-+#.\d*]*[a-zA-Z]')
 VARIABLE = "_"
+# `std`: what gives a Go standard library function away, and the crate that ports it.
+STD = (
+    ("strconv errors", re.compile(r'strconv\.\w+: parsing'), "tidb-go-strconv"),
+    ("strconv.ParseBool", re.compile(r'"1"\s*\|\s*"t"'), "tidb-go-strconv"),
+    ("net/url errors", re.compile(r'invalid URL escape|invalid semicolon separator'), "tidb-go-url"),
+    ("time.ParseDuration", re.compile(r'time: (?:invalid duration|missing unit|unknown unit)'), "tidb-config-configtypes"),
+    ("encoding/hex", re.compile(r"encoding/hex: |b'a'\s*\.\.=\s*b'f'\s*=>"), "tidb-goruntime"),
+    ("encoding/base64", re.compile(r'illegal base64 data|general_purpose::STANDARD\b'), "tidb-goruntime"),
+    ("encoding/json null", re.compile(r'Option(?:::<\w+>)?::deserialize\(deserializer\)\??\.(?:unwrap_or_default|map\(Option::unwrap_or_default)'),
+     "tidb-goruntime"),
+    ("encoding/json scanner", re.compile(r'unexpected end of JSON input|invalid character .* looking for'), "tidb-model"),
+)
 
 
 def message(literal):
@@ -200,6 +215,21 @@ def product_sources():
     for path, text in sources:
         if not path.startswith(tuple(tests)):
             yield os.path.relpath(path, CRATES), text, shape.without_tests(shape.blank(text, shape.RUST_TOKEN))
+
+
+def standard_library():
+    """(function, crate) -> its places outside the crate that ports it."""
+    places = collections.defaultdict(list)
+    for path, text, code in product_sources():
+        crate = path.split(os.sep)[0]
+        lines, live = text.splitlines(), code.splitlines()
+        for name, mark, home in STD:
+            if crate == home or not mark.search(text):
+                continue
+            for number, line in enumerate(lines):
+                if live[number].strip() and mark.search(line.split('// ')[0]):
+                    places[name, crate].append(f"{path}:{number + 1}")
+    return places
 
 
 def tables_and_structs(inside_functions):
@@ -391,6 +421,9 @@ def copies(tree):
                 go_copies = min(len(declared.get(each.split("::")[1].lower(), ())) for each in (one, two))
                 if one != two and go_copies < 2:
                     found["type", pair(one, two)] = len(fields), f"{here} {there}"
+
+    for (name, crate), places in standard_library().items():
+        found["std", f"{name} {crate}"] = len(places), " ".join(places)
 
     for name, place, lines, live in idle_ports(tree):
         where = f"{place} live: {' '.join(live[:3]) or 'none'}"

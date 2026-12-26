@@ -14,7 +14,7 @@
 
 //! Go `config.go`: the SEM configuration, its JSON form, and its validation.
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use super::sql_rule::sql_rule_by_name;
 use super::{get_sys_var, tidb_release_version, SysVarScope};
@@ -24,39 +24,39 @@ use super::{get_sys_var, tidb_release_version, SysVarScope};
 pub struct Config {
     /// Go `version`, the version of this config. Not used for now because
     /// there is only one version of the SEM config.
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub version: String,
 
     /// Go `tidb_version`: the minimum TiDB version this config requires.
-    #[serde(rename = "tidb_version", default, deserialize_with = "null_as_default")]
+    #[serde(rename = "tidb_version", default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub tidb_version: String,
 
     /// Go `restricted_databases`.
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub restricted_databases: Vec<String>,
 
     /// Go `restricted_tables`.
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub restricted_tables: Vec<TableRestriction>,
 
     /// Go `restricted_variables`.
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub restricted_variables: Vec<VariableRestriction>,
 
     /// Go `restricted_status_variables` (field `RestrictedStatusVar`).
     #[serde(
         rename = "restricted_status_variables",
         default,
-        deserialize_with = "null_as_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub restricted_status_var: Vec<String>,
 
     /// Go `restricted_privileges`.
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub restricted_privileges: Vec<String>,
 
     /// Go `restricted_sql`: restricted SQL statements and rules.
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub restricted_sql: SQLRestriction,
 
     /// Go `restricted_hints`: optimizer hints stripped from queries and
@@ -65,36 +65,26 @@ pub struct Config {
     /// hidden or read-only.
     #[serde(
         default,
-        deserialize_with = "null_as_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub restricted_hints: Vec<String>,
-}
-
-/// Go's `encoding/json` decodes a JSON `null` into a slice or string as the
-/// zero value; serde rejects it by default.
-fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Go `TableRestriction`: the configuration for a restricted table.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct TableRestriction {
     /// Go `schema`.
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub schema: String,
     /// Go `name`.
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub name: String,
     /// Go `hidden`.
     #[serde(default)]
     pub hidden: bool,
     /// Go `columns`: the special configuration for columns in the table.
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub columns: Vec<ColumnRestriction>,
 }
 
@@ -102,13 +92,13 @@ pub struct TableRestriction {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ColumnRestriction {
     /// Go `name`.
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub name: String,
     /// Go `hidden`.
     #[serde(default)]
     pub hidden: bool,
     /// Go `value`.
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub value: String,
 }
 
@@ -116,7 +106,7 @@ pub struct ColumnRestriction {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct VariableRestriction {
     /// Go `name`.
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub name: String,
     /// Go `hidden`.
     #[serde(default)]
@@ -125,7 +115,7 @@ pub struct VariableRestriction {
     #[serde(default)]
     pub readonly: bool,
     /// Go `value`.
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub value: String,
 }
 
@@ -133,10 +123,10 @@ pub struct VariableRestriction {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SQLRestriction {
     /// Go `sql`: the list of restricted SQL statements.
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub sql: Vec<String>,
     /// Go `rule`: the list of restricted SQL rules.
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub rule: Vec<String>,
 }
 
@@ -250,17 +240,7 @@ impl SemVersion {
         validate_identifier(&metadata)
             .map_err(|error| format!("failed to validate metadata: {error}"))?;
 
-        let parse = |part: &str| {
-            part.parse::<i64>().map_err(|error| {
-                let reason = match error.kind() {
-                    std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-                        "value out of range"
-                    }
-                    _ => "invalid syntax",
-                };
-                format!("strconv.ParseInt: parsing \"{part}\": {reason}")
-            })
-        };
+        let parse = |part: &str| tidb_go_strconv::parse_int(part, 10, 64).map_err(|(_, error)| error.to_string());
 
         Ok(Self {
             major: parse(parts[0])?,

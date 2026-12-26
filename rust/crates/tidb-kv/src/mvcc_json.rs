@@ -16,7 +16,6 @@
 //! `GetMvccByEncodedKey` answer reaches the status port's `/mvcc/*` routes
 //! and `TIDB_MVCC_INFO`.
 
-use base64::Engine;
 use serde::Serialize;
 use tikv_client::proto::kvrpcpb;
 
@@ -30,10 +29,6 @@ fn is_zero_i32(value: &i32) -> bool {
 
 fn is_false(value: &bool) -> bool {
     !*value
-}
-
-fn base64_bytes(bytes: &[u8]) -> Option<String> {
-    (!bytes.is_empty()).then(|| base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 /// Go `kvrpcpb.MvccLock` through `encoding/json`.
@@ -127,8 +122,8 @@ pub fn response_json(response: &kvrpcpb::MvccGetByKeyResponse) -> MvccGetByKeyRe
             lock: info.lock.as_ref().map(|lock| MvccLockJson {
                 kind: lock.r#type,
                 start_ts: lock.start_ts,
-                primary: base64_bytes(&lock.primary),
-                short_value: base64_bytes(&lock.short_value),
+                primary: tidb_goruntime::go_json::bytes_text(&lock.primary),
+                short_value: tidb_goruntime::go_json::bytes_text(&lock.short_value),
                 ttl: lock.ttl,
                 for_update_ts: lock.for_update_ts,
                 txn_size: lock.txn_size,
@@ -136,7 +131,7 @@ pub fn response_json(response: &kvrpcpb::MvccGetByKeyResponse) -> MvccGetByKeyRe
                 secondaries: lock
                     .secondaries
                     .iter()
-                    .map(|key| base64::engine::general_purpose::STANDARD.encode(key))
+                    .map(|key| tidb_goruntime::go_base64::encode_to_string(key))
                     .collect(),
                 rollback_ts: lock.rollback_ts.clone(),
                 last_change_ts: lock.last_change_ts,
@@ -153,7 +148,7 @@ fn write_json(write: &kvrpcpb::MvccWrite) -> MvccWriteJson {
         kind: write.r#type,
         start_ts: write.start_ts,
         commit_ts: write.commit_ts,
-        short_value: base64_bytes(&write.short_value),
+        short_value: tidb_goruntime::go_json::bytes_text(&write.short_value),
         has_overlapped_rollback: write.has_overlapped_rollback,
         has_gc_fence: write.has_gc_fence,
         gc_fence: write.gc_fence,
@@ -163,7 +158,7 @@ fn write_json(write: &kvrpcpb::MvccWrite) -> MvccWriteJson {
 }
 
 fn value_json(value: &kvrpcpb::MvccValue) -> MvccValueJson {
-    MvccValueJson { start_ts: value.start_ts, value: base64_bytes(&value.value) }
+    MvccValueJson { start_ts: value.start_ts, value: tidb_goruntime::go_json::bytes_text(&value.value) }
 }
 
 /// Go `json.Marshal` of a `kvrpcpb.MvccWrite`.

@@ -265,10 +265,6 @@ pub struct FullTextIndexPartSpecification {
     /// The column.
     pub column: Option<Box<crate::ColumnName>>,
     /// The parsers of `WITH (...)`.
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub parser_specs: Vec<FullTextParserSpec>,
-}
-
-fn null_as_default<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Vec<FullTextParserSpec>, D::Error> {
-    Ok(Option::deserialize(source)?.unwrap_or_default())
 }
