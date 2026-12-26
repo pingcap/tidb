@@ -167,16 +167,7 @@ pub(crate) fn server_tls_config(
     if !security.is_tls_enabled() {
         return Ok(None);
     }
-    let certs = |path: &str| -> io::Result<Vec<CertificateDer<'static>>> {
-        rustls_pemfile::certs(&mut io::BufReader::new(std::fs::File::open(path)?)).collect()
-    };
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in certs(security.ca_path())? {
-        roots.add(cert).map_err(io::Error::other)?;
-    }
-    if roots.is_empty() {
-        return Err(io::Error::other("empty cluster CA certificates"));
-    }
+    let roots = tikv_client::tls::cert_pool(security.ca_path().as_ref()).map_err(io::Error::other)?;
     let builder = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -201,13 +192,9 @@ pub(crate) fn server_tls_config(
                 .collect(),
         }))
     };
-    let key = rustls_pemfile::private_key(&mut io::BufReader::new(std::fs::File::open(
-        security.key_path(),
-    )?))?
-    .ok_or_else(|| io::Error::other("missing cluster private key"))?;
-    let mut config = builder
-        .with_single_cert(certs(security.cert_path())?, key)
+    let key_pair = tikv_client::tls::KeyPairFiles::new(security.cert_path().as_ref(), security.key_path().as_ref())
         .map_err(io::Error::other)?;
+    let mut config = builder.with_cert_resolver(Arc::new(key_pair));
     config.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
     Ok(Some(Arc::new(config)))
 }
@@ -276,6 +263,57 @@ mod tests {
         time::Duration,
     };
     use tidb_pd_client::ClusterSecurity;
+
+    /// Go `Security.ToTLSConfig`'s `GetCertificate` loads the key pair for
+    /// every handshake: the status port serves a renewed certificate without
+    /// a restart.
+    #[test]
+    fn a_renewed_cluster_certificate_is_served() {
+        use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+        let tls = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tidb-pd-client/testdata/tls");
+        let files = tempfile::tempdir().unwrap();
+        let file = |name: &str| files.path().join(name);
+        let install = |name: &str| {
+            for ext in ["crt", "key"] {
+                std::fs::copy(tls.join(format!("{name}.{ext}")), file(ext)).unwrap();
+            }
+        };
+        install("server");
+        let server = crate::http_status::start_status_listener_with_routes(
+            "127.0.0.1",
+            0,
+            Arc::new(crate::sql_node::ConnectionTracker::default()),
+            "test".into(),
+            "test".into(),
+            crate::http_status::StatusRoutes {
+                security: ClusterSecurity::new(
+                    tls.join("ca.crt").display().to_string(),
+                    file("crt").display().to_string(),
+                    file("key").display().to_string(),
+                    vec![],
+                ),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let served = || {
+            let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+            connector.set_verify(SslVerifyMode::NONE);
+            let socket = TcpStream::connect(server.local_addr()).unwrap();
+            let stream = connector.build().connect("localhost", socket).ok()?;
+            let certificate = stream.ssl().peer_certificate()?;
+            let name = certificate.subject_name().entries().next()?.data().as_slice().to_vec();
+            Some(String::from_utf8(name).unwrap())
+        };
+        assert_eq!(served().as_deref(), Some("tidb-test-server"));
+        install("client");
+        assert_eq!(served().as_deref(), Some("tidb-test-client"));
+        // A half-written pair refuses the handshake and is read again later.
+        std::fs::write(file("key"), "").unwrap();
+        assert_eq!(served(), None);
+        install("server");
+        assert_eq!(served().as_deref(), Some("tidb-test-server"));
+    }
 
     /// Go `TestStatusServerClose`: shutdown closes a status connection that
     /// has not finished its protocol prefix (silent TCP, a partial HTTP

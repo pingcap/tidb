@@ -1,13 +1,11 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::fs;
-use std::io::{BufReader, Cursor};
 use std::net::Ipv6Addr;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use lazy_static::lazy_static;
-use rustls::RootCertStore;
 use serde_derive::{Deserialize, Serialize};
 use thiserror::Error;
 use url::form_urlencoded;
@@ -108,60 +106,19 @@ impl Security {
         }
     }
 
-    /// Validate and load the configured TLS materials. Empty CA means TLS is disabled.
-    pub fn to_tls_config(&self) -> Result<Option<SecurityManager>, ConfigError> {
+    /// The TLS configuration of the configured files, `None` without a CA.
+    pub fn to_tls_config(&self) -> Result<Option<rustls::ClientConfig>, ConfigError> {
         if self.cluster_ssl_ca.is_empty() {
             return Ok(None);
         }
-
-        let ca = fs::read(&self.cluster_ssl_ca)
-            .map_err(|error| ConfigError(format!("could not read ca certificate: {error}")))?;
-        let ca_certs = rustls_pemfile::certs(&mut BufReader::new(Cursor::new(&ca)))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| ConfigError("failed to append ca certs".to_owned()))?;
-        let mut roots = RootCertStore::empty();
-        let (valid, _) = roots.add_parsable_certificates(ca_certs);
-        if valid == 0 {
-            return Err(ConfigError("failed to append ca certs".to_owned()));
-        }
-
-        if !self.cluster_ssl_cert.is_empty() && !self.cluster_ssl_key.is_empty() {
-            let cert = fs::read(&self.cluster_ssl_cert)
-                .map_err(|error| ConfigError(format!("could not load client key pair: {error}")))?;
-            let key = fs::read(&self.cluster_ssl_key)
-                .map_err(|error| ConfigError(format!("could not load client key pair: {error}")))?;
-            let certs = rustls_pemfile::certs(&mut BufReader::new(Cursor::new(cert)))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| ConfigError(format!("could not load client key pair: {error}")))?;
-            let key = rustls_pemfile::private_key(&mut BufReader::new(Cursor::new(key)))
-                .map_err(|error| ConfigError(format!("could not load client key pair: {error}")))?
-                .ok_or_else(|| {
-                    ConfigError("could not load client key pair: no private key found".to_owned())
-                })?;
-            // rustls needs a process crypto provider; this crate builds
-            // rustls with `ring` only, so that is the one installed when none
-            // is (as `SecurityManager::connect` does).
-            if rustls::crypto::CryptoProvider::get_default().is_none() {
-                let _ = rustls::crypto::ring::default_provider().install_default();
-            }
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_client_auth_cert(certs, key)
-                .map_err(|error| ConfigError(format!("could not load client key pair: {error}")))?;
-        }
-
-        let manager = if self.cluster_ssl_cert.is_empty() || self.cluster_ssl_key.is_empty() {
-            SecurityManager::load_ca(&self.cluster_ssl_ca)
-        } else {
-            SecurityManager::load(
-                &self.cluster_ssl_ca,
-                &self.cluster_ssl_cert,
-                &self.cluster_ssl_key,
-            )
-        };
-        manager
+        crate::tls::to_tls_config(self.cluster_ssl_ca.as_ref(), self.key_pair())
             .map(Some)
-            .map_err(|error| ConfigError(error.to_string()))
+            .map_err(ConfigError)
+    }
+
+    fn key_pair(&self) -> Option<(&Path, &Path)> {
+        (!self.cluster_ssl_cert.is_empty() && !self.cluster_ssl_key.is_empty())
+            .then(|| (self.cluster_ssl_cert.as_ref(), self.cluster_ssl_key.as_ref()))
     }
 }
 
@@ -389,18 +346,19 @@ impl TiKvClient {
 
 impl Config {
     pub(crate) fn security_manager(&self) -> Result<SecurityManager, ConfigError> {
-        if !self.security.cluster_ssl_ca.is_empty() {
-            return self
-                .security
-                .to_tls_config()
-                .map(|manager| manager.unwrap_or_default());
-        }
-        match (&self.ca_path, &self.cert_path, &self.key_path) {
-            (Some(ca), Some(cert), Some(key)) => {
-                SecurityManager::load(ca, cert, key).map_err(|error| ConfigError(error.to_string()))
+        let ca = &self.security.cluster_ssl_ca;
+        let manager = if self.security.to_tls_config()?.is_some() {
+            match self.security.key_pair() {
+                Some((cert, key)) => SecurityManager::load(ca, cert, key),
+                None => SecurityManager::load_ca(ca),
             }
-            _ => Ok(SecurityManager::default()),
-        }
+        } else {
+            match (&self.ca_path, &self.cert_path, &self.key_path) {
+                (Some(ca), Some(cert), Some(key)) => SecurityManager::load(ca, cert, key),
+                _ => Ok(SecurityManager::default()),
+            }
+        };
+        manager.map_err(|error| ConfigError(error.to_string()))
     }
 }
 

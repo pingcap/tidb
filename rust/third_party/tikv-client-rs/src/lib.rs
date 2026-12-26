@@ -262,6 +262,7 @@ pub mod testutils;
 
 #[doc(inline)]
 pub use common::security::SecurityManager;
+pub use common::tls;
 #[doc(inline)]
 pub use common::Error;
 #[doc(inline)]

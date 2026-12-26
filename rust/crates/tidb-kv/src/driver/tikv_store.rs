@@ -264,26 +264,18 @@ const PD_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// PD's HTTP API over [`tidb_go_http`] (Go pdhttp's default client).
 struct GoHttpTransport(tidb_go_http::Client);
 
-fn pd_http_transport(tls: Option<&tikv_client::SecurityManager>) -> Result<GoHttpTransport, String> {
+fn pd_http_transport(tls: Option<rustls::ClientConfig>) -> Result<GoHttpTransport, String> {
     pd_http_transport_from(tls, |key| std::env::var(key).ok())
 }
 
 /// [`pd_http_transport`] over the environment `getenv` reads: Go clones its
 /// default transport for TLS too, so the environment's proxy applies.
 fn pd_http_transport_from(
-    tls: Option<&tikv_client::SecurityManager>,
+    tls: Option<rustls::ClientConfig>,
     getenv: impl Fn(&str) -> Option<String>,
 ) -> Result<GoHttpTransport, String> {
     let builder = tidb_go_http::ClientBuilder::new().timeout(PD_HTTP_TIMEOUT).proxy_from(getenv)?;
-    let builder = match tls.filter(|tls| tls.tls_configured()) {
-        Some(tls) => {
-            let (ca, cert, key) = tls.tls_paths();
-            let text = |path: Option<&std::path::Path>| path.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
-            builder.cluster_tls_files(&text(ca), &text(cert), &text(key))?
-        }
-        None => builder,
-    };
-    builder.build().map(GoHttpTransport)
+    builder.cluster_tls(tls).build().map(GoHttpTransport)
 }
 
 #[async_trait::async_trait]
@@ -352,7 +344,7 @@ impl TikvStore {
         // Go pdhttp's default `&http.Client{Timeout: defaultTimeout}` (a bare
         // TLS transport with the cluster CA, else `DefaultTransport`), as a
         // goroutine client: no tokio runtime behind PD's HTTP API.
-        let http = pd_http_transport(tls_config.as_ref())?;
+        let http = pd_http_transport(tls_config)?;
         let opts = vec![
             pd_http::with_http_client(pd_http::HttpClient::with_transport(Arc::new(http))),
             pd_http::with_metrics(
@@ -1040,9 +1032,9 @@ mod pd_http_transport_tests {
             line
         });
         let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/tikv-client-rs/tests/fixtures/config-cert.pem");
-        let security = tikv_client::SecurityManager::load_ca(ca).unwrap();
+        let tls = tikv_client::tls::to_tls_config(ca.as_ref(), None).unwrap();
         let transport =
-            super::pd_http_transport_from(Some(&security), |key| (key == "HTTPS_PROXY").then(|| proxy.clone())).unwrap();
+            super::pd_http_transport_from(Some(tls), |key| (key == "HTTPS_PROXY").then(|| proxy.clone())).unwrap();
         transport.0.get("https://pd.example:2379/pd/api/v1/version").send().unwrap_err();
         assert_eq!(seen.join().unwrap().trim_end(), "CONNECT pd.example:2379 HTTP/1.1");
     }

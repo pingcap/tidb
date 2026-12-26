@@ -29,7 +29,7 @@ use tidb_proto::etcdserverpb::{
     watch_client::WatchClient,
     Compare, DeleteRangeRequest, PutRequest, RangeRequest, RequestOp,
 };
-use tikv_client::go::transport::{Channel, Settings, Tls};
+use tikv_client::go::transport::{Channel, Settings};
 use tonic::{Request, Status};
 
 use crate::ClusterSecurity;
@@ -57,7 +57,7 @@ impl Connection {
         dial_timeout: Duration,
         timeout: Option<Duration>,
     ) -> Result<Self, Status> {
-        let tls = transport_tls(security)?;
+        let tls = security.to_tls_config().map_err(Status::invalid_argument)?;
         let origin = origin(endpoint, tls.is_some())
             .parse()
             .map_err(|error: tonic::codegen::http::uri::InvalidUri| Status::invalid_argument(error.to_string()))?;
@@ -110,14 +110,6 @@ pub(crate) fn origin(endpoint: &str, tls: bool) -> String {
         .unwrap_or(endpoint);
     let scheme = if tls { "https" } else { "http" };
     format!("{scheme}://{authority}")
-}
-
-/// The PEM material [`ClusterSecurity`] points at, read as Go's
-/// `ToTLSConfig` reads it; `None` when the cluster is plaintext.
-fn transport_tls(security: &ClusterSecurity) -> Result<Option<Tls>, Status> {
-    security
-        .transport_tls()
-        .map_err(|error| Status::invalid_argument(error.to_string()))
 }
 
 /// clientv3 `GetPrefixRangeEnd`: the first key past every key that starts

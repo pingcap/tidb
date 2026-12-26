@@ -87,56 +87,9 @@ fn internal_client_from(
     getenv: impl Fn(&str) -> Option<String>,
 ) -> Result<tidb_go_http::Client, String> {
     let builder = tidb_go_http::ClientBuilder::new().timeout(std::time::Duration::from_secs(5 * 60));
-    let builder = if security.is_tls_enabled() {
-        with_cluster_tls_go(builder, security)?
-    } else {
-        builder.proxy_from(getenv)?
-    };
+    let tls = security.to_tls_config()?;
+    let builder = if tls.is_some() { builder.cluster_tls(tls) } else { builder.proxy_from(getenv)? };
     builder.build()
-}
-
-/// [`with_cluster_tls`] for a goroutine client ([`tidb_go_http`]).
-///
-/// # Errors
-///
-/// A configured file could not be read.
-pub fn with_cluster_tls_go(
-    builder: tidb_go_http::ClientBuilder,
-    security: &tidb_pd_client::ClusterSecurity,
-) -> Result<tidb_go_http::ClientBuilder, String> {
-    builder.cluster_tls_files(security.ca_path(), security.cert_path(), security.key_path())
-}
-
-/// Go `Security.ToTLSConfig` on an HTTP client: the cluster CA as its only
-/// roots and, when both are set, the certificate and key as its identity.
-/// The builder is unchanged without a cluster CA.
-///
-/// # Errors
-///
-/// A file could not be read, or the CA holds no certificate.
-pub fn with_cluster_tls(
-    mut builder: reqwest::blocking::ClientBuilder,
-    security: &tidb_pd_client::ClusterSecurity,
-) -> Result<reqwest::blocking::ClientBuilder, String> {
-    if security.is_tls_enabled() {
-        let ca = std::fs::read(security.ca_path()).map_err(|error| error.to_string())?;
-        let roots =
-            reqwest::Certificate::from_pem_bundle(&ca).map_err(|error| error.to_string())?;
-        if roots.is_empty() {
-            return Err("cluster CA contains no certificates".to_owned());
-        }
-        builder = builder.tls_certs_only(roots);
-        if !security.cert_path().is_empty() && !security.key_path().is_empty() {
-            let mut identity =
-                std::fs::read(security.cert_path()).map_err(|error| error.to_string())?;
-            identity.push(b'\n');
-            identity.extend(std::fs::read(security.key_path()).map_err(|error| error.to_string())?);
-            builder = builder.identity(
-                reqwest::Identity::from_pem(&identity).map_err(|error| error.to_string())?,
-            );
-        }
-    }
-    Ok(builder)
 }
 
 #[cfg(test)]

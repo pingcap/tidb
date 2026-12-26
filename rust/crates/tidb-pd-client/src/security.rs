@@ -162,20 +162,14 @@ impl ClusterSecurity {
 }
 
 impl ClusterSecurity {
-    /// The PEM material for the goroutine HTTP/2 transport
-    /// (`tidb-grpc-transport`), or `None` when plaintext: the CA, and the
-    /// client identity when both its certificate and key are configured.
-    pub(crate) fn transport_tls(&self) -> Result<Option<tikv_client::go::transport::Tls>, TlsConfigError> {
+    /// Go `Security.ToTLSConfig`; `None` on a plaintext cluster.
+    pub fn to_tls_config(&self) -> Result<Option<rustls::ClientConfig>, String> {
         if !self.is_tls_enabled() {
             return Ok(None);
         }
-        let ca = read_pem(&self.ca_path)?;
-        let identity = if !self.cert_path.is_empty() && !self.key_path.is_empty() {
-            Some((read_pem(&self.cert_path)?, read_pem(&self.key_path)?))
-        } else {
-            None
-        };
-        Ok(Some(tikv_client::go::transport::Tls { ca, identity }))
+        let key_pair = (!self.cert_path.is_empty() && !self.key_path.is_empty())
+            .then(|| (self.cert_path.as_ref(), self.key_path.as_ref()));
+        tikv_client::tls::to_tls_config(self.ca_path.as_ref(), key_pair).map(Some)
     }
 }
 

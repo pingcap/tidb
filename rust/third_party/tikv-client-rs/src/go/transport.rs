@@ -17,21 +17,15 @@ use tonic::codegen::{http, Service, StdError};
 
 use super::Job;
 
-/// All settings for one pool slot. TLS material is never logged.
+/// All settings for one pool slot.
 pub struct Settings {
     pub origin: http::Uri,
-    pub tls: Option<Tls>,
+    pub tls: Option<rustls::ClientConfig>,
     pub keepalive: Duration,
     pub keepalive_timeout: Duration,
     pub stream_window: Option<u32>,
     pub connection_window: Option<u32>,
     pub dial_timeout: Duration,
-}
-
-/// PEM-encoded CA and optional client certificate and key.
-pub struct Tls {
-    pub ca: Vec<u8>,
-    pub identity: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 pub struct Transport {

@@ -33,7 +33,7 @@ use hyper::{header, Request, Response, Uri};
 use rustls::pki_types::ServerName;
 use tidb_goruntime::proc::{self, TcpStream, WorkerSleep};
 use tikv_client::go::grpc_stream::RawStream;
-use tikv_client::go::transport::{self, Channel, Settings, Tls, Transport};
+use tikv_client::go::transport::{self, Channel, Settings, Transport};
 use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
 use tonic::{body::Body, Status};
@@ -67,37 +67,9 @@ fn unavailable(err: impl std::fmt::Display) -> Status {
     Status::unavailable(err.to_string())
 }
 
-fn tls_connector(tls: Tls) -> Result<TlsConnector, Status> {
-    let mut roots = rustls::RootCertStore::empty();
-    let ca = rustls_pemfile::certs(&mut tls.ca.as_slice())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(unavailable)?;
-    if roots.add_parsable_certificates(ca).0 == 0 {
-        return Err(Status::unavailable("no valid CA certificates"));
-    }
-    let provider = rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(unavailable)?
-        .with_root_certificates(roots);
-    let mut config = match tls.identity {
-        Some((cert, key)) => {
-            let cert = rustls_pemfile::certs(&mut cert.as_slice())
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(unavailable)?;
-            let key = rustls_pemfile::private_key(&mut key.as_slice())
-                .map_err(unavailable)?
-                .ok_or_else(|| Status::unavailable("missing client key"))?;
-            builder
-                .with_client_auth_cert(cert, key)
-                .map_err(unavailable)?
-        }
-        None => builder.with_no_client_auth(),
-    };
+fn tls_connector(mut config: rustls::ClientConfig) -> TlsConnector {
     config.alpn_protocols.push(b"h2".to_vec());
-    Ok(TlsConnector::from(Arc::new(config)))
+    TlsConnector::from(Arc::new(config))
 }
 
 /// A pool slot owns exactly one connection. Redial only when the previous
@@ -426,7 +398,7 @@ pub fn connect_lazy(settings: Settings) -> Channel {
 fn dialer(settings: Settings) -> Result<Dialer, Status> {
     Ok(Dialer {
         origin: settings.origin,
-        tls: settings.tls.map(tls_connector).transpose()?,
+        tls: settings.tls.map(tls_connector),
         stream_window: settings.stream_window,
         connection_window: settings.connection_window,
         keepalive: settings.keepalive,

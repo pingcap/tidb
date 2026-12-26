@@ -5,13 +5,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
 use futures::stream::{self, StreamExt, TryStreamExt};
-use reqwest::{Certificate, Client, Identity, StatusCode};
+use reqwest::{Client, StatusCode};
 use serde_derive::Deserialize;
 
 use crate::async_util::Cancellation;
@@ -314,24 +313,12 @@ fn build_http_client() -> Result<Client> {
         .timeout(Duration::from_millis(build_txn_file_max_backoff_ms()))
         .pool_idle_timeout(TXN_FILE_HTTP_IDLE_TIMEOUT)
         .pool_max_idle_per_host(20);
-    if !config.security.cluster_ssl_ca.is_empty() {
-        let ca = fs::read(&config.security.cluster_ssl_ca)?;
-        let certificates = Certificate::from_pem_bundle(&ca)
-            .map_err(|error| Error::StringError(format!("failed to append ca certs: {error}")))?;
-        builder = builder.tls_certs_only(certificates);
-        if !config.security.cluster_ssl_cert.is_empty()
-            && !config.security.cluster_ssl_key.is_empty()
-        {
-            let certificate = fs::read(&config.security.cluster_ssl_cert)?;
-            let key = fs::read(&config.security.cluster_ssl_key)?;
-            // rustls reads the PEM certificate chain and key directly.
-            let mut pem = certificate;
-            pem.push(b'\n');
-            pem.extend_from_slice(&key);
-            builder = builder.identity(Identity::from_pem(&pem).map_err(|error| {
-                Error::StringError(format!("could not load client key pair: {error}"))
-            })?);
-        }
+    if let Some(tls) = config
+        .security
+        .to_tls_config()
+        .map_err(|error| Error::StringError(error.to_string()))?
+    {
+        builder = builder.tls_backend_preconfigured(tls);
     }
     builder
         .build()
