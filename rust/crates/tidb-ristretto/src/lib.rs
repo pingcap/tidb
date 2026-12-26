@@ -293,6 +293,14 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
         self.get_with(key, V::clone)
     }
 
+    /// The current, unexpired resident value, without observing a read: the
+    /// key does not become more worth keeping.
+    pub fn peek<K: Key + ?Sized>(&self, key: &K) -> Option<V> {
+        let _operation = self.core.operation()?;
+        let (key, conflict) = self.core.hash(key);
+        self.core.store.get_with(key, conflict, V::clone)
+    }
+
     /// Observe a read and inspect the current, unexpired resident value.
     /// The callback runs under the read guard and must not modify the cache.
     pub fn get_with<K: Key + ?Sized, R>(

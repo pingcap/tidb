@@ -363,7 +363,7 @@ impl SharedStats {
         let mut next = guard.as_ref().clone();
         next.retain(|table_id, state| tracked.contains(table_id) || state.loaded().is_some());
         for table_id in tracked_ids {
-            next.insert(*table_id, published_state(self.cache.get(*table_id)));
+            next.insert(*table_id, published_state(self.cache.peek(*table_id)));
         }
         let changed = snapshots_differ_by_object(guard.as_ref(), &next);
         if changed {
@@ -566,7 +566,7 @@ impl SharedStats {
             if matches!(state, TableStatsState::Loaded(_)) {
                 let table = self
                     .cache
-                    .get(*table_id)
+                    .peek(*table_id)
                     .expect("a published loaded table must remain in the statistics cache");
                 *state = published_state(Some(table));
             }
@@ -622,7 +622,7 @@ impl SharedStats {
         let mut next = guard.as_ref().clone();
         for (table_id, state) in &mut next {
             if matches!(state, TableStatsState::Loaded(_)) {
-                *state = published_state(self.cache.get(*table_id));
+                *state = published_state(self.cache.peek(*table_id));
             }
         }
         if snapshots_differ_by_object(guard.as_ref(), &next) {
@@ -1196,6 +1196,55 @@ mod tests {
             published.get(&1).and_then(TableStatsState::loaded).unwrap(),
             &shared.get(1).expect("the cache holds table 1"),
         ));
+    }
+
+    /// Publishing reads every table from the cache, and does so all the time.
+    /// Were that a use of the table, the cache would hold no table less used
+    /// than its eviction trigger and reject the trigger: a smaller quota, or
+    /// too many tables, would evict nothing.
+    #[test]
+    fn publishing_is_no_use_that_keeps_a_table_from_eviction() {
+        const QUOTA: i64 = 1000;
+        let shared = shared_stats((1..=8).map(|id| table_with_topn(id, 10)).collect());
+        assert!(shared.cache.mem_consumed() > QUOTA);
+        for _ in 0..200 {
+            shared.republish_from_cache();
+        }
+        shared.cache.wait_for_async_updates();
+        shared.set_stats_cache_capacity(QUOTA);
+        shared.cache.wait_for_async_updates();
+        shared.trigger_evict();
+        assert!(shared.cache.mem_consumed() <= QUOTA, "{} bytes held", shared.cache.mem_consumed());
+        let published = shared.load();
+        let evicted = |state: &TableStatsState| {
+            state.loaded().unwrap().hist_coll.get_column(1).unwrap().is_all_evicted()
+        };
+        assert!(published.values().any(evicted), "an eviction reaches the statements");
+    }
+
+    fn table_with_topn(table_id: i64, version: u64) -> (i64, TableStatsState) {
+        let (_, state) = loaded_at(table_id, version);
+        let table = state.loaded().unwrap().as_ref().clone();
+        let mut top_n = tidb_stats::TopN::new(20);
+        for value in 0..20_u8 {
+            top_n.append(&[value; 32], 5);
+        }
+        table.hist_coll.set_column(
+            1,
+            Column {
+                info: Some(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                    id: 1,
+                    ..tidb_model::ColumnInfo::default()
+                })),
+                histogram: Histogram { id: 1, ndv: 20, ..Histogram::default() },
+                top_n: Some(top_n),
+                stats_loaded_status: tidb_stats::StatsLoadedStatus::full_load(),
+                stats_version: 2,
+                physical_id: table_id,
+                ..Column::default()
+            },
+        );
+        (table_id, TableStatsState::Loaded(Arc::new(table)))
     }
 
     /// A table another publisher added after the analyzing statement read

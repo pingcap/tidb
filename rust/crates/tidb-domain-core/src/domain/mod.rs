@@ -897,19 +897,6 @@ fn batch_fail_analyze_jobs(
     Ok(())
 }
 
-/// Go `setStatsCacheCapacity`: the `tidb_stats_cache_mem_quota` setter reaches
-/// the domain's statistics cache.
-fn install_stats_cache_capacity(stats: &Arc<SharedStats>) {
-    tidb_variable::domain_slots::set_stats_cache_capacity_func(Arc::new({
-        let stats = Arc::downgrade(stats);
-        move |capacity| {
-            if let Some(stats) = stats.upgrade() {
-                stats.set_stats_cache_capacity(capacity);
-            }
-        }
-    }));
-}
-
 impl Domain {
     /// Binds the session layer's services to this node, once. Internal
     /// sessions open from here on, so this is where the schemas start to be
@@ -1082,8 +1069,10 @@ impl Domain {
             global_vars.set_external_timestamp_provider(external_timestamp);
         } else {
             tidb_variable::domain_slots::set_external_timestamp_funcs(external_timestamp);
-            install_stats_cache_capacity(&stats);
         }
+        // Go `setStatsCacheCapacity`: `tidb_stats_cache_mem_quota` reaches the
+        // statistics cache of every open domain.
+        tidb_variable::domain_slots::add_stats_cache(&stats, SharedStats::set_stats_cache_capacity);
         let boot_skipped =
             cluster_session_catalog(&catalog.get_latest(), &stats.load(), auto_ids.as_ref())
                 .skipped;

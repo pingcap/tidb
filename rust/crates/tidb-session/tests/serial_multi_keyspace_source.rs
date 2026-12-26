@@ -2649,3 +2649,99 @@ fn a_tenants_sleep_leaves_the_worker_to_the_others() {
         }),
     ]);
 }
+
+/// Waits until `condition` holds.
+fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !condition() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// `tidb_stats_cache_mem_quota` is the process's: a new quota holds for the
+/// statistics cache of every open keyspace, not only of the first.
+#[test]
+fn the_statistics_cache_quota_holds_for_every_keyspace() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
+    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
+    let open = |keyspace| tidb_session::domain::mock_store::MockTenant::open(keyspace, &system, None).unwrap();
+    let tenants = [("ks_a", open("ks_a")), ("ks_b", open("ks_b"))];
+    let mut ids = Vec::new();
+    // Their statistics are far more than the quota below.
+    let insert = format!("insert into t values {}", (0..1000).map(|a| format!("({a})")).collect::<Vec<_>>().join(", "));
+    for (keyspace, store) in &tenants {
+        let mut session = store.new_session().unwrap();
+        for sql in [
+            "use test",
+            "create table t (a int, key i (a))",
+            &insert,
+            "analyze table t all columns",
+            "set tidb_stats_load_sync_wait = 10000",
+            "explain select * from t where a = 1",
+        ] {
+            session.run(sql).unwrap_or_else(|error| panic!("{keyspace}: {sql}: {error:?}"));
+        }
+        ids.push(physical_id(&mut session, "t", None));
+    }
+    // Whether the cache of the keyspace has the statistics of its index.
+    let has_index = |tenant: usize| {
+        let snapshot = tenants[tenant].1.factory().stats().load();
+        let table = snapshot.get(&ids[tenant]).and_then(|state| state.loaded());
+        table.is_some_and(|table| {
+            table.hist_coll.get_index(1).is_some_and(|index| index.stats_loaded_status.is_full_load())
+        })
+    };
+    for tenant in 0..2 {
+        eventually("the statistics are not loaded", || has_index(tenant));
+    }
+    let mut session = tenants[0].1.new_session().unwrap();
+    session.run("set global tidb_stats_cache_mem_quota = 1000").unwrap();
+    for (tenant, (keyspace, store)) in tenants.iter().enumerate() {
+        eventually(&format!("{keyspace} keeps more than the quota"), || {
+            // The domain's memory tick.
+            store.factory().stats().trigger_evict();
+            !has_index(tenant)
+        });
+    }
+    session.run("set global tidb_stats_cache_mem_quota = default").unwrap();
+}
+
+/// CREATE TABLEs that wait together become one job by the
+/// `tidb_enable_fast_create_table` of their own keyspace.
+#[test]
+fn each_keyspace_has_its_own_fast_create_table() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
+    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
+    let open = |keyspace| tidb_session::domain::mock_store::MockTenant::open(keyspace, &system, None).unwrap();
+    for (keyspace, setting) in [("ks_a", "off"), ("ks_b", "on")] {
+        let store = open(keyspace);
+        let mut session = store.new_session().unwrap();
+        session.run(&format!("set global tidb_enable_fast_create_table = {setting}")).unwrap();
+        let both_wait = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", |ch| {
+            let ch = ch.downcast_mut::<tidb_ddl::LimitJobCh>().expect("the submit channel");
+            eventually("the second job never queued", || ch.len() == 1);
+        });
+        std::thread::scope(|scope| {
+            for table in ["t1", "t2"] {
+                let mut session = store.new_session().unwrap();
+                scope.spawn(move || {
+                    session.run(&format!("create table test.{table} (a int)")).unwrap();
+                });
+            }
+        });
+        drop(both_wait);
+        let merged = row_text(session.run(
+            "select count(*) from information_schema.ddl_jobs where job_type = 'create tables' and table_name like '%t1%'",
+        ));
+        assert_eq!(merged, [[if setting == "on" { "1" } else { "0" }]], "{keyspace}");
+    }
+}
