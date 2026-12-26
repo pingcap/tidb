@@ -3966,6 +3966,37 @@ id	j = d
 1	1
 2	1
 3	0
+select id from t where j = d order by id;
+id
+0
+1
+2
+explain format = 'brief' select id from t where j = d;
+id	estRows	task	access object	operator info
+Projection	8000.00	root		executor__executor.t.id
+└─Selection	8000.00	root		eq(executor__executor.t.j, cast(executor__executor.t.d, json BINARY))
+  └─TableReader	10000.00	root		data:TableFullScan
+    └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format = 'brief' select id from t where j->'$.a' = 'x';
+id	estRows	task	access object	operator info
+TableReader	8000.00	root		data:Projection
+└─Projection	8000.00	cop[tikv]		executor__executor.t.id
+  └─Selection	8000.00	cop[tikv]		eq(json_extract(executor__executor.t.j, "$.a"), cast("x", json BINARY))
+    └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
+insert into t values(4, '2014', 2014.000000001);
+select id, j = d, j < d from t where id = 4;
+id	j = d	j < d
+4	0	1
+select /*+ hash_join(t1, t2) */ t1.id, t2.id from t t1 join t t2 on t1.j = t2.d;
+id	id
+0	0
+1	1
+2	2
+select /*+ merge_join(t1, t2) */ t1.id, t2.id from t t1 join t t2 on t1.j = t2.d;
+id	id
+0	0
+1	1
+2	2
 drop table if exists t;
 create table t(a bigint, b bigint unsigned);
 insert into t values (9223372036854775807, 9223372036854775807), (9007199254740993, 9007199254740993), (-9007199254740993, 9007199254740993);

@@ -2213,6 +2213,16 @@ select /*+ hash_join(t1, t2) */ t1.id, t2.id from t t1 join t t2 on t1.j = t2.d;
 --sorted_result
 select /*+ merge_join(t1, t2) */ t1.id, t2.id from t t1 join t t2 on t1.j = t2.d;
 select id, j = d from t order by id;
+select id from t where j = d order by id;
+explain format = 'brief' select id from t where j = d;
+## a comparison with a value that is never a JSON number is still pushed down
+explain format = 'brief' select id from t where j->'$.a' = 'x';
+insert into t values(4, '2014', 2014.000000001);
+select id, j = d, j < d from t where id = 4;
+--sorted_result
+select /*+ hash_join(t1, t2) */ t1.id, t2.id from t t1 join t t2 on t1.j = t2.d;
+--sorted_result
+select /*+ merge_join(t1, t2) */ t1.id, t2.id from t t1 join t t2 on t1.j = t2.d;
 drop table if exists t;
 create table t(a bigint, b bigint unsigned);
 insert into t values (9223372036854775807, 9223372036854775807), (9007199254740993, 9007199254740993), (-9007199254740993, 9007199254740993);

@@ -196,6 +196,15 @@ func TestCompareBinaryJSONLargeInteger(t *testing.T) {
 		{int64(two53 + 1), two53 + 3, -1},
 		{-int64(two53 + 1), two53 + 1, -1},
 		{int64(5), uint64(5), 0},
+		// Small integers are compared with a float exactly as well, without a tolerance.
+		{int64(2010), float64(2010), 0},
+		{uint64(2010), float64(2010), 0},
+		{int64(2010), 2010.000000001, -1},
+		{uint64(2010), 2010.000000001, -1},
+		{int64(-2010), -2010.000000001, 1},
+		{int64(0), 1e-300, -1},
+		{uint64(0), 1e-300, -1},
+		{int64(0), -1e-300, 1},
 	}
 	for _, test := range tests {
 		left, right := CreateBinaryJSON(test.left), CreateBinaryJSON(test.right)
