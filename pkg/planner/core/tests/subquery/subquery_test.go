@@ -471,11 +471,11 @@ func TestSemiJoinRewriteDistinctKeys(t *testing.T) {
 		rows     []string
 	}{
 		// 'hot', 'Hot' and 'hot ' remain, for each of the three matching outer rows.
-		{"r.k=bl.k", "cast(test.br.k, var_string", "9", []string{"1", "2", "5"}},
-		{"r.k<=>bl.k", "cast(test.br.k, var_string", "10", []string{"1", "2", "4", "5"}},
-		{"r.k=bl.k and r.k2=bl.k2", "cast(test.br.k2, var_string", "6", []string{"1", "2"}},
-		{"r.k=bl.k and r.n=bl.n", "cast(test.br.k, var_string", "", []string{"1", "2"}},
-		{"r.k=bl.k and r.n>1", "cast(test.br.k, var_string", "9", []string{"1", "2", "5"}},
+		{"r.k=bl.k", "hex(test.br.k)", "9", []string{"1", "2", "5"}},
+		{"r.k<=>bl.k", "hex(test.br.k)", "10", []string{"1", "2", "4", "5"}},
+		{"r.k=bl.k and r.k2=bl.k2", "hex(test.br.k2)", "6", []string{"1", "2"}},
+		{"r.k=bl.k and r.n=bl.n", "hex(test.br.k)", "", []string{"1", "2"}},
+		{"r.k=bl.k and r.n>1", "hex(test.br.k)", "9", []string{"1", "2", "5"}},
 	} {
 		query = "select id from bl where exists (select /*+ semi_join_rewrite() */ 1 from br r where " + tc.where + ")"
 		plan = tk.MustQuery("explain format='brief' " + query)
@@ -503,6 +503,21 @@ func TestSemiJoinRewriteDistinctKeys(t *testing.T) {
 	tk.MustQuery(query).Sort().Check(testkit.Rows("1", "2", "5", "6"))
 	tk.MustQuery("show warnings").Check(testkit.Rows())
 	tk.MustExec("delete from bl where id=6")
+
+	// Rules that push the grouping below a projection rebuild its expressions. The
+	// byte keys must stay complete, or values that the join tells apart are merged.
+	tk.MustExec("create table pl (id int primary key, k varchar(10) collate utf8mb4_bin)")
+	tk.MustExec("create table pr (k varchar(10) collate utf8mb4_general_ci)")
+	tk.MustExec("insert into pl values (1,'éééééa'), (2,'éééééA')")
+	tk.MustExec("insert into pr values ('éééééa'), ('éééééA')")
+	for _, pushDown := range []string{"off", "on"} {
+		tk.MustExec("set tidb_opt_agg_push_down=" + pushDown)
+		query = "select count(*) from pl where exists (select /*+ semi_join_rewrite() */ 1 from (select concat(k) k from pr) d where d.k=pl.k)"
+		tk.MustQuery(query).Check(testkit.Rows("2"))
+		tk.MustQuery(strings.Replace(query, "/*+ semi_join_rewrite() */ ", "", 1)).Check(testkit.Rows("2"))
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+	}
+	tk.MustExec("set tidb_opt_agg_push_down=off")
 
 	// A correlated non-equality condition still blocks the rewrite.
 	query = "select id from bl where exists (select /*+ semi_join_rewrite() */ 1 from br r where r.k=bl.k and r.n>bl.n)"

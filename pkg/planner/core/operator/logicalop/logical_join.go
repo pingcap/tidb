@@ -2101,7 +2101,7 @@ func canDeduplicateInnerBytes(eqs []*expression.ScalarFunction, inner base.Logic
 			return nil, false
 		}
 		tp := key.GetType(evalCtx)
-		// Other character sets are converted by CAST AS BINARY, which need not
+		// HEX converts other character sets before encoding them, which need not
 		// keep different stored values apart.
 		if !types.IsString(tp.GetType()) || (tp.GetCharset() != charset.CharsetUTF8MB4 && tp.GetCharset() != charset.CharsetUTF8) {
 			return nil, false
@@ -2113,7 +2113,9 @@ func canDeduplicateInnerBytes(eqs []*expression.ScalarFunction, inner base.Logic
 
 // buildInnerByteDedup groups the inner join keys by their exact bytes. The key
 // columns stay in GroupByItems so that an index join can still probe below the
-// aggregation, and each CAST AS BINARY splits their collation groups by bytes.
+// aggregation, and each HEX splits their collation groups by bytes. HEX rather
+// than CAST AS BINARY: rules rebuild grouping expressions, and a rebuilt cast
+// takes the column's character length and truncates the value to as many bytes.
 func (p *LogicalJoin) buildInnerByteDedup(inner base.LogicalPlan, byteKeys []*expression.Column) (*LogicalAggregation, error) {
 	innerKeys := p.ExtractJoinKeys(1)
 	agg, err := BuildDistinctForSchema(inner, innerKeys, nil, innerKeys.Columns)
@@ -2121,13 +2123,8 @@ func (p *LogicalJoin) buildInnerByteDedup(inner base.LogicalPlan, byteKeys []*ex
 		return nil, err
 	}
 	for _, key := range byteKeys {
-		tp := types.NewFieldType(mysql.TypeVarString)
-		types.SetBinChsClnFlag(tp)
-		cast := expression.BuildCastFunction(p.SCtx().GetExprCtx(), key.Clone(), tp)
-		// The cast takes the key's length, which counts characters, and applies
-		// it to bytes. Clear it so that multibyte keys are not truncated.
-		cast.GetType(p.SCtx().GetExprCtx().GetEvalCtx()).SetFlen(types.UnspecifiedLength)
-		agg.GroupByItems = append(agg.GroupByItems, cast)
+		hexKey := expression.NewFunctionInternal(p.SCtx().GetExprCtx(), ast.Hex, types.NewFieldType(mysql.TypeVarString), key.Clone())
+		agg.GroupByItems = append(agg.GroupByItems, hexKey)
 	}
 	agg.BuildSelfKeyInfo(agg.Schema())
 	return agg, nil
