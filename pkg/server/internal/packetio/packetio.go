@@ -154,7 +154,7 @@ func (p *PacketIO) readOnePacket() ([]byte, error) {
 	}
 	if p.readTimeout > 0 {
 		var err error
-		if p.readLoop != nil && p.compressionAlgorithm == mysql.CompressionNone {
+		if p.readLoop != nil {
 			err = p.bufReadConn.SetPacketReadTimeout(p.readTimeout)
 		} else {
 			err = p.bufReadConn.SetReadDeadline(time.Now().Add(p.readTimeout))
@@ -190,7 +190,11 @@ func (p *PacketIO) readOnePacket() ([]byte, error) {
 
 	data := make([]byte, length)
 	// A buffered body cannot block on the network.
-	if p.readTimeout > 0 && (p.compressionAlgorithm != mysql.CompressionNone || length > p.bufReadConn.Buffered()) {
+	buffered := p.bufReadConn.Buffered()
+	if p.compressionAlgorithm != mysql.CompressionNone {
+		buffered = len(p.compressedReader.data) - p.compressedReader.pos
+	}
+	if p.readTimeout > 0 && length > buffered {
 		if err := p.bufReadConn.SetReadDeadline(time.Now().Add(p.readTimeout)); err != nil {
 			return nil, err
 		}

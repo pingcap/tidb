@@ -109,16 +109,34 @@ func TestPacketIOReadLoopContinuations(t *testing.T) {
 
 type deadlineTrackingConn struct {
 	net.Conn
+	mu        sync.Mutex
 	deadlines []time.Time
 }
 
 func (c *deadlineTrackingConn) SetReadDeadline(deadline time.Time) error {
+	c.mu.Lock()
 	c.deadlines = append(c.deadlines, deadline)
+	c.mu.Unlock()
 	return c.Conn.SetReadDeadline(deadline)
 }
 
+func (c *deadlineTrackingConn) deadlineUpdates() (int, time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.deadlines), c.deadlines[len(c.deadlines)-1]
+}
+
 func TestPacketIOReadLoopDeadline(t *testing.T) {
-	t.Run("idle read between commands", func(t *testing.T) {
+	pingPacket := func(p *PacketIO, compression int) []byte {
+		packet := []byte{1, 0, 0, 0, mysql.ComPing}
+		if compression == mysql.CompressionNone {
+			return packet
+		}
+		p.SetCompressionAlgorithm(compression)
+		return append([]byte{5, 0, 0, 0, 0, 0, 0}, packet...)
+	}
+
+	testIdleBetweenCommands := func(t *testing.T, compression int) {
 		synctest.Test(t, func(t *testing.T) {
 			client, server := net.Pipe()
 			defer client.Close()
@@ -127,6 +145,7 @@ func TestPacketIOReadLoopDeadline(t *testing.T) {
 			conn := util.NewBufferedReadConn(observed)
 			defer conn.Close()
 			p := New(conn)
+			packet := pingPacket(p, compression)
 			p.SetReadTimeout(time.Second)
 			p.StartReadLoop()
 			synctest.Wait()
@@ -135,16 +154,18 @@ func TestPacketIOReadLoopDeadline(t *testing.T) {
 			var updates int
 			for i := range 2 {
 				p.SetSequence(0)
-				go func() { _, _ = client.Write([]byte{1, 0, 0, 0, mysql.ComPing}) }()
+				p.SetCompressedSequence(0)
+				go func() { _, _ = client.Write(packet) }()
 				cmd, err := p.ReadCommand()
 				require.NoError(t, err)
 				require.Equal(t, mysql.ComPing, cmd.Type)
 				synctest.Wait()
+				count, deadline := transport.deadlineUpdates()
 				if i == 0 {
-					updates = len(transport.deadlines)
-					require.False(t, transport.deadlines[updates-1].IsZero())
+					updates = count
+					require.False(t, deadline.IsZero())
 				} else {
-					require.Len(t, transport.deadlines, updates, "short commands share the transport timer")
+					require.Equal(t, updates, count, "short commands share the transport timer")
 				}
 				// The second read must extend the first idle deadline.
 				time.Sleep(idlePrefetchDelay / 2)
@@ -155,25 +176,26 @@ func TestPacketIOReadLoopDeadline(t *testing.T) {
 			time.Sleep(idlePrefetchDelay / 2)
 			synctest.Wait()
 			require.True(t, observed.reading.Load(), "idle prefetch resumes while SQL runs")
-			require.True(t, transport.deadlines[len(transport.deadlines)-1].IsZero())
+			_, deadline := transport.deadlineUpdates()
+			require.True(t, deadline.IsZero())
 			require.NoError(t, client.Close())
 			synctest.Wait()
 			require.Equal(t, 0, conn.IsAlive())
 		})
-	})
+	}
 
-	t.Run("earlier timer during a fragmented header", func(t *testing.T) {
+	testFragmentedHeader := func(t *testing.T, compression int) {
 		synctest.Test(t, func(t *testing.T) {
 			client, server := net.Pipe()
 			defer client.Close()
 			conn := util.NewBufferedReadConn(server)
 			defer conn.Close()
 			p := New(conn)
+			packet := pingPacket(p, compression)
 			p.SetReadTimeout(10 * time.Millisecond)
 			p.StartReadLoop()
 			synctest.Wait()
 
-			packet := []byte{1, 0, 0, 0, mysql.ComPing}
 			go func() { _, _ = client.Write(packet) }()
 			_, err := p.ReadCommand()
 			require.NoError(t, err)
@@ -183,6 +205,7 @@ func TestPacketIOReadLoopDeadline(t *testing.T) {
 			// The second header straddles the first timer (10ms) but
 			// finishes before its own deadline (14ms).
 			p.SetSequence(0)
+			p.SetCompressedSequence(0)
 			go func() {
 				_, _ = client.Write(packet[:2])
 				time.Sleep(7 * time.Millisecond)
@@ -192,6 +215,23 @@ func TestPacketIOReadLoopDeadline(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, mysql.ComPing, cmd.Type)
 
+			if compression != mysql.CompressionNone {
+				// The first envelope holds just the MySQL header. A buffered
+				// byte from the second envelope is not yet a payload byte.
+				// Both reads get 10ms even though the whole command takes 12ms.
+				p.SetSequence(0)
+				p.SetCompressedSequence(0)
+				go func() {
+					time.Sleep(6 * time.Millisecond)
+					_, _ = client.Write([]byte{4, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1})
+					time.Sleep(6 * time.Millisecond)
+					_, _ = client.Write([]byte{0, 0, 1, 0, 0, 0, mysql.ComPing})
+				}()
+				cmd, err = p.ReadCommand()
+				require.NoError(t, err)
+				require.Equal(t, mysql.ComPing, cmd.Type)
+			}
+
 			// A smaller wait_timeout must shorten the armed deadline.
 			p.SetReadTimeout(time.Millisecond)
 			start := time.Now()
@@ -199,7 +239,16 @@ func TestPacketIOReadLoopDeadline(t *testing.T) {
 			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 			require.Equal(t, time.Millisecond, time.Since(start))
 		})
-	})
+	}
+
+	for _, compression := range []int{mysql.CompressionNone, mysql.CompressionZlib, mysql.CompressionZstd} {
+		t.Run(fmt.Sprintf("idle read between commands/%d", compression), func(t *testing.T) {
+			testIdleBetweenCommands(t, compression)
+		})
+		t.Run(fmt.Sprintf("earlier timer during a fragmented header/%d", compression), func(t *testing.T) {
+			testFragmentedHeader(t, compression)
+		})
+	}
 
 	client, server := net.Pipe()
 	defer client.Close()

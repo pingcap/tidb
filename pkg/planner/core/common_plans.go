@@ -934,11 +934,28 @@ func (e *Explain) SetRUResult(result *ExplainRUResult) {
 	e.ruResult = result
 }
 
+// BriefPlanSnapshot is a serialized plan captured in the execution context.
+// Once captured, it can be encoded without touching the live plan or its stats.
+type BriefPlanSnapshot []byte
+
+// Encode returns the same compressed representation used by EXPLAIN FOR CONNECTION.
+func (snapshot BriefPlanSnapshot) Encode() string {
+	if len(snapshot) == 0 {
+		return ""
+	}
+	return plancodec.Compress(snapshot)
+}
+
 // GetBriefBinaryPlan returns the binary plan of the plan for explainfor.
 func GetBriefBinaryPlan(p base.Plan) string {
+	return CaptureBriefPlan(p).Encode()
+}
+
+// CaptureBriefPlan snapshots the plan and its current runtime statistics.
+func CaptureBriefPlan(p base.Plan) BriefPlanSnapshot {
 	var plan base.Plan = p
 	if plan == nil {
-		return ""
+		return nil
 	}
 	// If the plan is a prepared statement, get execute.Plan.
 	if exec, ok := p.(*Execute); ok {
@@ -947,13 +964,13 @@ func GetBriefBinaryPlan(p base.Plan) string {
 	// Get plan context and statement context
 	planCtx := plan.SCtx()
 	if planCtx == nil {
-		return ""
+		return nil
 	}
 	if planCtx.GetSessionVars().StmtCtx.ReadsMaskedColumn {
-		return ""
+		return nil
 	}
 	flat := FlattenPhysicalPlan(plan, true)
-	return BinaryPlanStrFromFlatPlan(planCtx, flat, true)
+	return marshalFlatPlan(planCtx, flat, true)
 }
 
 // GetExplainAnalyzeRowsForPlan get explain rows for plan.
@@ -1693,16 +1710,23 @@ func getOperatorInfo(p base.Plan, format string) (estRows, estCost, costFormula,
 
 // BinaryPlanStrFromFlatPlan generates the compressed and encoded binary plan from a FlatPhysicalPlan.
 func BinaryPlanStrFromFlatPlan(explainCtx base.PlanContext, flat *FlatPhysicalPlan, briefBinaryPlan bool) string {
+	proto := marshalFlatPlan(explainCtx, flat, briefBinaryPlan)
+	if proto == nil {
+		return ""
+	}
+	return plancodec.Compress(proto)
+}
+
+func marshalFlatPlan(explainCtx base.PlanContext, flat *FlatPhysicalPlan, briefBinaryPlan bool) []byte {
 	binary := binaryDataFromFlatPlan(explainCtx, flat, briefBinaryPlan)
 	if binary == nil {
-		return ""
+		return nil
 	}
 	proto, err := binary.Marshal()
 	if err != nil {
-		return ""
+		return nil
 	}
-	str := plancodec.Compress(proto)
-	return str
+	return proto
 }
 
 func binaryDataFromFlatPlan(explainCtx base.PlanContext, flat *FlatPhysicalPlan, briefBinaryPlan bool) *tipb.ExplainData {

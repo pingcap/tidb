@@ -226,11 +226,11 @@ func (killer *SQLKiller) HandleSignal() error {
 			checkConnectionAliveDur = time.Millisecond
 		}
 		lastCheckTime := killer.lastCheckTime.Load()
-		if lastCheckTime == nil {
-			killer.lastCheckTime.Store(&now)
-		} else if now.Sub(*lastCheckTime) > checkConnectionAliveDur {
-			killer.lastCheckTime.Store(&now)
-			if !(*fn)() {
+		if lastCheckTime == nil || now.Sub(*lastCheckTime) > checkConnectionAliveDur {
+			// Only the timestamp published to concurrent callers must escape.
+			checkedAt := now
+			killer.lastCheckTime.Store(&checkedAt)
+			if lastCheckTime != nil && !(*fn)() {
 				killer.sendKillSignal(QueryInterrupted)
 			}
 		}

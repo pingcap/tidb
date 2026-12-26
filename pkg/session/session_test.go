@@ -271,20 +271,103 @@ func TestNormalizeStmtCancellationError(t *testing.T) {
 	require.True(t, exeerrors.ErrQueryInterrupted.Equal(executor.NormalizeStmtCancellationError(vars, context.Canceled)))
 }
 
+func TestLastTxnInfoBeforeTxnEnd(t *testing.T) {
+	s := &session{sessionVars: variable.NewSessionVars(nil)}
+	vars := s.sessionVars
+	vars.TxnCtx.StartTS, vars.TxnCtx.TxnScope = 42, "global"
+	s.setLastTxnInfoBeforeTxnEnd()
+	first := vars.LastTxnInfo
+	require.Contains(t, first, `"start_ts":42`)
+	require.Contains(t, first, `"txn_scope":"global"`)
+
+	// A commit hook can replace the session variable independently.
+	vars.LastTxnInfo = `{"commit_ts":44}`
+	s.setLastTxnInfoBeforeTxnEnd()
+	require.Equal(t, first, vars.LastTxnInfo)
+
+	vars.TxnCtx.TxnScope = "zone-a"
+	s.setLastTxnInfoBeforeTxnEnd()
+	require.Contains(t, vars.LastTxnInfo, `"txn_scope":"zone-a"`)
+	vars.TxnCtx.StartTS = 45
+	s.setLastTxnInfoBeforeTxnEnd()
+	require.Contains(t, vars.LastTxnInfo, `"start_ts":45`)
+	vars.TxnCtx.StartTS = 0
+	s.setLastTxnInfoBeforeTxnEnd()
+	require.Contains(t, vars.LastTxnInfo, `"start_ts":45`)
+}
+
+func TestProcessInfoPlanSnapshot(t *testing.T) {
+	for _, size := range []int{128, 8192} {
+		s := &session{sessionVars: variable.NewSessionVars(nil)}
+		info := &s.processInfo
+		info.pending.Plan = &struct{}{}
+		info.current = &info.pending
+		info.snapshot = make([]byte, size)
+		want := info.snapshot.Encode()
+		require.NotEmpty(t, want)
+		if size > 4096 {
+			info.pending.BriefBinaryPlan = want
+			info.snapshot = nil
+		}
+
+		// Queries without a new plan carry the previous one forward.
+		// Race the first observer against that handover and other observers.
+		const readers = 4
+		done := make(chan bool, readers)
+		for range readers {
+			go func() {
+				for range 100 {
+					if s.ShowProcess().BriefBinaryPlan != want {
+						done <- false
+						return
+					}
+				}
+				done <- true
+			}()
+		}
+		for range 100 {
+			s.SetProcessInfo("", time.Now(), mysql.ComSleep, 0)
+		}
+		for range readers {
+			require.True(t, <-done)
+		}
+		current := s.ShowProcess()
+		require.Equal(t, want, current.BriefBinaryPlan)
+		require.Same(t, current, s.ShowProcess())
+		s.sessionVars.TxnCtx.StartTS = 42
+		s.UpdateProcessInfo()
+		require.Equal(t, want, s.ShowProcess().BriefBinaryPlan)
+		require.Zero(t, current.CurTxnStartTS)
+		s.ForgetLastStatement()
+		require.Nil(t, s.ShowProcess())
+	}
+}
+
 func TestSetProcessInfoDuringRetry(t *testing.T) {
 	se := &session{sessionVars: variable.NewSessionVars(nil)}
 	start := time.Unix(1, 0)
-	se.SetProcessInfo("commit", start, mysql.ComQuery, 0)
+	se.SetProcessInfo("commit", start, mysql.ComQuery, 100)
+	begin, timeout := se.ProcessInfoTimeAndTimeout()
+	require.Same(t, &se.processInfo.pending, se.processInfo.current)
+	first := se.ShowProcess()
+	require.Equal(t, first.Time, begin)
+	require.Equal(t, first.MaxExecutionTime, timeout)
+	require.Equal(t, uint64(100), timeout)
 
 	// Transaction replay can publish different SQL while retaining the outer statement's start time.
 	se.sessionVars.RetryInfo.Retrying = true
 	se.SetProcessInfo("update t set a = 2", time.Unix(2, 0), mysql.ComQuery, 0)
+	begin, timeout = se.ProcessInfoTimeAndTimeout()
+	require.Equal(t, start, begin)
+	require.Zero(t, timeout)
 	require.Equal(t, start, se.ShowProcess().Time)
 
 	se.sessionVars.RetryInfo.Retrying = false
 	nextStart := time.Unix(3, 0)
 	se.SetProcessInfo("select 1", nextStart, mysql.ComQuery, 0)
 	require.Equal(t, nextStart, se.ShowProcess().Time)
+	require.Equal(t, start, first.Time)
+	require.Equal(t, "commit", first.Info)
 }
 
 func TestMustGetStoreBootstrapVersionRetriesTransaction(t *testing.T) {

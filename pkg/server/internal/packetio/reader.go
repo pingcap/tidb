@@ -132,16 +132,14 @@ func (p *PacketIO) readWithPrefetch(loop *packetReadLoop) (data []byte, err erro
 		data, err = nil, net.ErrClosed
 	}, false)
 	data, err = p.readPacket()
-	// Uncompressed reads can defer the transport timer update until the
+	// Both compressed and plain reads can defer the transport timer update until the
 	// next header or idle prefetch. Both paths still check for KILL/Close.
-	if err == nil && p.compressionAlgorithm == mysql.CompressionNone && p.readTimeout > 0 {
+	if err == nil && p.readTimeout > 0 {
 		err = p.bufReadConn.SetPacketReadTimeout(0)
 	} else if clearErr := p.bufReadConn.SetReadDeadline(time.Time{}); err == nil {
 		err = clearErr
 	}
-	if p.compressionAlgorithm == mysql.CompressionNone {
-		loop.idleAt = time.Now().Add(idlePrefetchDelay)
-	}
+	loop.idleAt = time.Now().Add(idlePrefetchDelay)
 	if loop.parked {
 		loop.parked = false
 		loop.resume <- struct{}{}

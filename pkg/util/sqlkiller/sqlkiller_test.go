@@ -16,6 +16,8 @@ package sqlkiller
 
 import (
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -106,5 +108,28 @@ func TestSQLKillerConcurrentReset(t *testing.T) {
 		require.True(t, triggered)
 		require.Equal(t, reason, desc)
 		assertChanClosed(t, killer.GetKillEventChan())
+	})
+}
+
+func TestConnectionAliveInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		killer := &SQLKiller{}
+		calls := 0
+		probe := func() bool { calls++; return calls < 2 }
+		killer.IsConnectionAlive.Store(&probe)
+		require.NoError(t, killer.HandleSignal())
+		time.Sleep(time.Millisecond / 2)
+		require.NoError(t, killer.HandleSignal())
+		require.Zero(t, calls)
+		time.Sleep(2 * time.Second)
+		require.NoError(t, killer.HandleSignal())
+		require.Equal(t, 1, calls)
+		time.Sleep(2 * time.Second)
+		killer.Reset()
+		require.NoError(t, killer.HandleSignal())
+		require.Equal(t, 1, calls)
+		time.Sleep(2 * time.Second)
+		require.Error(t, killer.HandleSignal())
+		require.Equal(t, 2, calls)
 	})
 }
