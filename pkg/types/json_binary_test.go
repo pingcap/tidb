@@ -57,6 +57,7 @@ func TestBinaryJSONExtract(t *testing.T) {
 	bj10 := mustParseBinaryFromString(t, `[1]`)
 	bj11 := mustParseBinaryFromString(t, `{"metadata": {"comment": "1234"}}`)
 	bj12 := mustParseBinaryFromString(t, `{"metadata": {"age": 19, "name": "Tom"}}`)
+	bj13 := mustParseBinaryFromString(t, `{"*": 1, "x": 2}`)
 
 	var tests = []struct {
 		bj              BinaryJSON
@@ -66,6 +67,10 @@ func TestBinaryJSONExtract(t *testing.T) {
 		err             error
 	}{
 		// test extract with only one path expression.
+		{bj13, []string{`$."*"`}, mustParseBinaryFromString(t, `1`), true, nil},
+		{bj13, []string{`$."\u002a"`}, mustParseBinaryFromString(t, `1`), true, nil},
+		{bj13, []string{`$.*`}, mustParseBinaryFromString(t, `[1, 2]`), true, nil},
+		{bj1, []string{`$."*"`}, BinaryJSON{}, false, nil},
 		{bj1, []string{"$.a"}, mustParseBinaryFromString(t, `[1, "2", {"aa": "bb"}, 4.0, {"aa": "cc"}]`), true, nil},
 		{bj2, []string{"$.a"}, mustParseBinaryFromString(t, "null"), false, nil},
 		{bj1, []string{"$[0]"}, bj1, true, nil}, // in Extract, autowraped bj1 as an array.
@@ -570,6 +575,9 @@ func TestBinaryJSONExtractCallback(t *testing.T) {
 		pathExpr string
 		expected []ExpectedPair
 	}{
+		{mustParseBinaryFromString(t, `{"*": 1, "x": 2}`), `$."*"`, []ExpectedPair{
+			{`$."*"`, mustParseBinaryFromString(t, `1`)},
+		}},
 		{bj1, "$.a", []ExpectedPair{
 			{"$.a", mustParseBinaryFromString(t, `[1, "2", {"aa": "bb"}, 4.0, {"aa": "cc"}]`)},
 		}},
