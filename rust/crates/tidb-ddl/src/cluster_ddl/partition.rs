@@ -51,11 +51,7 @@ fn partition_job(
     stored: &TableInfo,
     rewrite: Option<&(String, String)>,
 ) -> Job {
-    let mut job = session_job(job_context, action);
-    job.schema_id = database_id;
-    job.table_id = stored.id;
-    job.schema_name = schema.go_to_lower().into();
-    job.table_name = stored.name.lowercase().to_owned().into();
+    let mut job = table_job(job_context, action, database_id, schema, &stored);
     job.query =
         tidb_ddl_build::partition_interval::rewritten_query(job_context.ddl_query(), rewrite).into();
     job
@@ -493,7 +489,7 @@ fn table_info_with_dropping_partitions(info: &TableInfo) -> TableInfo {
         let mut definitions = partition.definitions.snapshot();
         definitions.extend(partition.dropping_definitions.snapshot());
         partition.definitions = definitions.into();
-        partition.dropping_definitions = Vec::new().into();
+        partition.dropping_definitions = Default::default();
         table.partition = Some(GoShared::new(partition));
     }
     table
@@ -697,7 +693,7 @@ pub(super) fn on_add_table_partition(
     if active.job.is_rollingback() {
         return rollback_like_drop_partition(txn, active, start_ts);
     }
-    let mut info = checked_job_table(txn, active, true)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, true)?.read().clone();
     let partition = job_partition(active, &info)?;
     let part_info = args
         .read()
@@ -736,7 +732,7 @@ pub(super) fn on_add_table_partition(
             }
             // `updateVersionAndTableInfoWithCheck`.
             check_table_info_or_cancel(active, &mut info)?;
-            let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let mut write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             for definition in &adding {
                 placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(
                     txn,
@@ -793,7 +789,7 @@ pub(super) fn on_add_table_partition(
                         Ok(need_retry) => need_retry,
                         Err(error) => {
                             return convert_add_table_partition_job2_rollback_job(
-                                txn, active, database_id, &info, start_ts, error,
+                                txn, active, database_id, &mut info, start_ts, error,
                             );
                         }
                     };
@@ -842,7 +838,7 @@ pub(super) fn on_add_table_partition(
                 let mut definitions = partition.definitions.snapshot();
                 definitions.extend(adding.iter().cloned());
                 partition.definitions = definitions.into();
-                partition.adding_definitions = Vec::new().into();
+                partition.adding_definitions = Default::default();
                 adding.iter().map(|definition| definition.id).collect::<Vec<_>>()
             };
             pre_split_by_job(txn, active, &info, &adding_ids);
@@ -851,7 +847,7 @@ pub(super) fn on_add_table_partition(
                 partition.ddl_state = SchemaState::NONE;
                 partition.ddl_action = ActionType::ACTION_NONE;
             }
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
                 append_schema_change_mutations(txn, active.job.id, &[(
                         -1,
@@ -908,7 +904,7 @@ pub(super) fn rollback_like_drop_partition(
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = table_partition_args(active)?;
-    let info = checked_job_table(txn, active, true)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, true)?.read().clone();
     let database_id = active.job.schema_id;
     // Like DROP INDEX, index copies stop taking writes for one schema version
     // before being removed: the rollback conversion moved every copy that is
@@ -922,7 +918,7 @@ pub(super) fn rollback_like_drop_partition(
         }
     }
     if stop_writes {
-        let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+        let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
         return Ok(action_step(write));
     }
     let partition = job_partition(active, &info)?;
@@ -942,14 +938,14 @@ pub(super) fn rollback_like_drop_partition(
     // `removePartitionAddingDefinitionsFromTableInfo`.
     let mut physical_table_ids = {
         let mut partition = partition.write();
-        partition.dropping_definitions = Vec::new().into();
+        partition.dropping_definitions = Default::default();
         let ids = partition
             .adding_definitions
             .snapshot()
             .iter()
             .map(|definition| definition.id)
             .collect::<Vec<_>>();
-        partition.adding_definitions = Vec::new().into();
+        partition.adding_definitions = Default::default();
         ids
     };
     let mut label_rules = LabelRuleSteps::new();
@@ -1006,7 +1002,7 @@ pub(super) fn rollback_like_drop_partition(
     }
     let bundles = alter_table_partition_bundles(txn, &info, Vec::new())
         .map_err(|error| cancel_ddl_job(active, error))?;
-    let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+    let mut write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
     active.job.finish_table_job(
         JobState::ROLLBACK_DONE,
         SchemaState::NONE,
@@ -1068,7 +1064,7 @@ pub(super) fn on_drop_table_partition(
         .into_iter()
         .map(|name| name.to_string())
         .collect::<Vec<_>>();
-    let info = checked_job_table(txn, active, true)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, true)?.read().clone();
     let database_id = active.job.schema_id;
     let schema = active.job.schema_name.to_string();
     match active.job.schema_state {
@@ -1087,7 +1083,7 @@ pub(super) fn on_drop_table_partition(
                 partition.ddl_action = active.job.type_;
             }
             active.job.schema_state = SchemaState::WRITE_ONLY;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::WRITE_ONLY => {
@@ -1112,7 +1108,7 @@ pub(super) fn on_drop_table_partition(
             );
             partition.write().ddl_state = SchemaState::DELETE_ONLY;
             active.job.schema_state = SchemaState::DELETE_ONLY;
-            let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let mut write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             write.placement_bundles = bundles;
             write.label_rules = label_rules.steps;
             Ok(action_step(write))
@@ -1123,7 +1119,7 @@ pub(super) fn on_drop_table_partition(
             let partition = job_partition(active, &info)?;
             partition.write().ddl_state = SchemaState::DELETE_REORGANIZATION;
             active.job.schema_state = SchemaState::DELETE_REORGANIZATION;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::DELETE_REORGANIZATION => {
@@ -1148,7 +1144,7 @@ pub(super) fn on_drop_table_partition(
             remove_tiflash_available_partition_ids(&info, &physical_table_ids);
             {
                 let mut partition = partition.write();
-                partition.dropping_definitions = Vec::new().into();
+                partition.dropping_definitions = Default::default();
                 partition.ddl_state = SchemaState::NONE;
                 partition.ddl_action = ActionType::ACTION_NONE;
             }
@@ -1158,7 +1154,7 @@ pub(super) fn on_drop_table_partition(
             let write = table_step_with_diff(txn,
                 active,
                 database_id,
-                &info,
+                &mut info,
                 true,
                 start_ts,
                 |diff| diff.affected_options = affects.into(),
@@ -1176,7 +1172,7 @@ pub(super) fn on_drop_table_partition(
                 JobState::DONE,
                 SchemaState::NONE,
                 write.schema_version,
-                Some(GoShared::new(info.clone_like_go())),
+                Some(GoShared::new(info.clone())),
             );
             // The delete range reads the old partitions from the finished
             // args.
@@ -1231,7 +1227,7 @@ pub(super) fn on_truncate_table_partition(
     }
     // Go `GetTableInfoAndCancelFaultJob`: the decoded table itself, not a
     // `Clone` (which would turn its nil definition lists into empty ones).
-    let info = checked_job_table(txn, active, true)?.read().clone();
+    let mut info = checked_job_table(txn, active, true)?.read().clone();
     let Some(partition) = info.partition.clone() else {
         return Err(fault(
             active,
@@ -1248,7 +1244,7 @@ pub(super) fn on_truncate_table_partition(
             .error
             .as_ref()
             .map_or_else(cancelled_ddl_job_error, |error| DdlPlanError::from(error.read().clone()));
-        return convert_truncate_table_partition_job2_rollback_job(txn, active, &info, start_ts, rollback_err);
+        return convert_truncate_table_partition_job2_rollback_job(txn, active, &mut info, start_ts, rollback_err);
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncatePartCancel1").is_some_and(|val| val.bool()) {
         return Err(cancel_ddl_job(
@@ -1282,7 +1278,7 @@ pub(super) fn on_truncate_table_partition(
                     return convert_truncate_table_partition_job2_rollback_job(
                         txn,
                         active,
-                        &info,
+                        &mut info,
                         start_ts,
                         pd_step_error(None, error),
                     );
@@ -1298,7 +1294,7 @@ pub(super) fn on_truncate_table_partition(
                 partition.ddl_state = SchemaState::WRITE_ONLY;
             }
             active.job.schema_state = SchemaState::WRITE_ONLY;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::WRITE_ONLY => {
@@ -1322,7 +1318,7 @@ pub(super) fn on_truncate_table_partition(
                     return convert_truncate_table_partition_job2_rollback_job(
                         txn,
                         active,
-                        &info,
+                        &mut info,
                         start_ts,
                         pd_step_error(None, error),
                     );
@@ -1375,7 +1371,7 @@ pub(super) fn on_truncate_table_partition(
                 partition.ddl_state = SchemaState::DELETE_ONLY;
             }
             active.job.schema_state = SchemaState::DELETE_ONLY;
-            let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let mut write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             write.placement_bundles = bundles;
             write.label_rules = label_rules.steps;
             Ok(action_step(write))
@@ -1383,7 +1379,7 @@ pub(super) fn on_truncate_table_partition(
         SchemaState::DELETE_ONLY => {
             partition.write().ddl_state = SchemaState::DELETE_REORGANIZATION;
             active.job.schema_state = SchemaState::DELETE_REORGANIZATION;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::DELETE_REORGANIZATION => {
@@ -1421,7 +1417,7 @@ pub(super) fn on_truncate_table_partition(
                 .collect::<Vec<_>>();
             {
                 let mut partition = partition.write();
-                partition.dropping_definitions = Vec::new().into();
+                partition.dropping_definitions = Default::default();
                 partition.new_partition_ids = Vec::new().into();
                 partition.ddl_state = SchemaState::NONE;
                 partition.ddl_action = ActionType::ACTION_NONE;
@@ -1454,7 +1450,7 @@ pub(super) fn on_truncate_table_partition(
             let write = table_step_with_diff(txn,
                 active,
                 database_id,
-                &info,
+                &mut info,
                 true,
                 start_ts,
                 |diff| diff.affected_options = affects.into(),
@@ -1550,18 +1546,18 @@ pub(super) fn rollingback_truncate_table_partition(
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     // Go `GetTableInfoAndCancelFaultJob`, without a `Clone`.
-    let info = checked_job_table(txn, active, true)?.read().clone();
+    let mut info = checked_job_table(txn, active, true)?.read().clone();
     if info.partition.is_none() {
         return Err(cancelled_ddl_job(active));
     }
-    convert_truncate_table_partition_job2_rollback_job(txn, active, &info, start_ts, cancelled_ddl_job_error())
+    convert_truncate_table_partition_job2_rollback_job(txn, active, &mut info, start_ts, cancelled_ddl_job_error())
 }
 
 /// Go `convertTruncateTablePartitionJob2RollbackJob`.
 fn convert_truncate_table_partition_job2_rollback_job(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    info: &TableInfo,
+    info: &mut TableInfo,
     start_ts: u64,
     otherwise_err: DdlPlanError,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
@@ -1748,7 +1744,7 @@ fn convert_add_table_partition_job2_rollback_job(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     database_id: i64,
-    tbl_info: &TableInfo,
+    tbl_info: &mut TableInfo,
     start_ts: u64,
     otherwise_err: DdlPlanError,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
@@ -1783,7 +1779,7 @@ pub(super) fn rollingback_add_table_partition(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let info = checked_job_table(txn, active, true)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, true)?.read().clone();
     let database_id = active.job.schema_id;
     match active.job.type_ {
         ActionType::ACTION_ADD_TABLE_PARTITION => {
@@ -1799,7 +1795,7 @@ pub(super) fn rollingback_add_table_partition(
                 txn,
                 active,
                 database_id,
-                &info,
+                &mut info,
                 start_ts,
                 DdlPlanError::from(
                     tidb_dbterror::ERR_CANCELLED_DDL_JOB

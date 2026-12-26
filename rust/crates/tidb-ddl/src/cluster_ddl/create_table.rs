@@ -290,7 +290,7 @@ pub(super) fn on_create_table(
     )?;
     // The args carry the table on to the next step (Go mutates the pointer
     // the job re-encodes).
-    *table_handle.write() = info.clone_like_go();
+    *table_handle.write() = info.clone();
     if finished {
         if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
             append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::create_table(info.clone_like_go()))])?;
@@ -299,7 +299,7 @@ pub(super) fn on_create_table(
             JobState::DONE,
             SchemaState::PUBLIC,
             schema_version,
-            Some(GoShared::new(info.clone_like_go())),
+            Some(GoShared::new(info.clone())),
         );
     }
     let mut write = job_only_write(active.job.id, mutations);

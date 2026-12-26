@@ -1780,7 +1780,8 @@ fn partition_info_for(
     // Go dispatches the stored shape on whether an EXPRESSION was written:
     // `pi.Expr` for one, `pi.Columns` for a written column list.
     let (expr, columns, is_empty_columns) = if method.expr.is_some() {
-        (expr_text, Vec::new(), false)
+        // Go leaves `pi.Columns` nil here.
+        (expr_text, None, false)
     } else {
         let written = method
             .columns
@@ -1793,9 +1794,9 @@ fn partition_info_for(
         // The routing spec resolved the same columns, which is why they are
         // taken from it rather than resolved a second time.
         if written.is_empty() {
-            (String::new(), spec.dependencies.clone(), true)
+            (String::new(), Some(spec.dependencies.clone()), true)
         } else {
-            (String::new(), written, false)
+            (String::new(), Some(written), false)
         }
     };
     let mut info = PartitionInfo {
@@ -1808,11 +1809,9 @@ fn partition_info_for(
         num: method.count,
         ..PartitionInfo::default()
     };
-    info.columns = columns
-        .into_iter()
-        .map(tidb_ast::CiString::new)
-        .collect::<Vec<_>>()
-        .into();
+    if let Some(columns) = columns {
+        info.columns = columns.into_iter().map(tidb_ast::CiString::new).collect::<Vec<_>>().into();
+    }
     info.definitions = definitions.into();
     info
 }

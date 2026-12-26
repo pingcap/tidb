@@ -483,27 +483,10 @@ fn create_columnar_index(
         Vec::new()
     };
 
-    // Go `buildAddIndexJobWithoutTypeAndArgs`.
-    let mut job = Job::default();
-    job.version = get_job_ver_in_use();
-    job.schema_id = schema_id;
-    job.table_id = stored.id;
-    job.schema_name = schema.go_to_lower().into();
-    job.table_name = stored.name.lowercase().to_owned().into();
-    job.type_ = ActionType::ACTION_ADD_COLUMNAR_INDEX;
-    job.binlog_info = Some(GoShared::new(HistoryInfo::default()));
-    job.priority = context.0.ddl_reorg_priority();
+    let mut job = index_job(&*context.0, ActionType::ACTION_ADD_COLUMNAR_INDEX, schema_id, schema, stored);
     let (charset, collate) = context.0.connection_charset_info();
     job.charset = charset.to_owned().into();
     job.collate = collate.to_owned().into();
-    job.sql_mode = context.0.ddl_sql_mode();
-    job.query = context.0.ddl_query().into();
-    job.cdc_write_source = context.0.ddl_cdc_write_source();
-    job.trace_info = Some(GoShared::new(TraceInfo {
-        session_alias: context.0.ddl_session_alias().into(),
-        trace_id: context.0.ddl_trace_id().into(),
-        connection_id: context.0.ddl_connection_id(),
-    }));
     job.session_vars = Some(GoShared::new(std::collections::BTreeMap::new()));
 
     let arg = tidb_model::IndexArg {
@@ -773,45 +756,33 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
         ..tidb_model::ModifyIndexArgs::default()
     });
 
-    // Go `buildAddIndexJobWithoutTypeAndArgs`.
-    let mut job = Job::default();
-    job.version = get_job_ver_in_use();
-    job.schema_id = schema_id;
-    job.table_id = stored.id;
-    job.schema_name = schema.go_to_lower().into();
-    job.table_name = stored.name.lowercase().to_owned().into();
-    job.type_ = if index.primary {
+    let action = if index.primary {
         ActionType::ACTION_ADD_PRIMARY_KEY
     } else {
         ActionType::ACTION_ADD_INDEX
     };
-    job.binlog_info = Some(GoShared::new(HistoryInfo::default()));
-    job.priority = context.0.ddl_reorg_priority();
-    let (charset, collate) = context.0.connection_charset_info();
-    job.charset = charset.to_owned().into();
-    job.collate = collate.to_owned().into();
-    job.sql_mode = context.0.ddl_sql_mode();
-    job.query = context.0.ddl_query().into();
-    job.cdc_write_source = context.0.ddl_cdc_write_source();
-    job.trace_info = Some(GoShared::new(TraceInfo {
-        session_alias: context.0.ddl_session_alias().into(),
-        trace_id: context.0.ddl_trace_id().into(),
-        connection_id: context.0.ddl_connection_id(),
-    }));
+    let mut job = index_job(&*context.0, action, schema_id, schema, &stored);
     let mut session_vars = std::collections::BTreeMap::new();
-    let vars = context.0.ddl_reorg_vars();
-    session_vars.insert(
-        tidb_vardef::tidb_vars::TIDB_ENABLE_DDL_ANALYZE.to_owned(),
-        vars.enable_ddl_analyze.clone().into(),
-    );
-    session_vars.insert(
-        tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION.to_owned(),
-        vars.analyze_version.clone().into(),
-    );
-    session_vars.insert(
-        tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY.to_owned(),
-        vars.dist_sql_scan_concurrency.to_string().into(),
-    );
+    // Go `CreatePrimaryKey` builds its job without the connection's charset
+    // and the ANALYZE settings.
+    if !index.primary {
+        let (charset, collate) = context.0.connection_charset_info();
+        job.charset = charset.to_owned().into();
+        job.collate = collate.to_owned().into();
+        let vars = context.0.ddl_reorg_vars();
+        session_vars.insert(
+            tidb_vardef::tidb_vars::TIDB_ENABLE_DDL_ANALYZE.to_owned(),
+            vars.enable_ddl_analyze.clone().into(),
+        );
+        session_vars.insert(
+            tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION.to_owned(),
+            vars.analyze_version.clone().into(),
+        );
+        session_vars.insert(
+            tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY.to_owned(),
+            vars.dist_sql_scan_concurrency.to_string().into(),
+        );
+    }
     job.session_vars = Some(GoShared::new(session_vars));
     job.reorg_meta = Some(GoShared::new(reorg_meta));
 
@@ -823,6 +794,20 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
         }),
         Vec::new(),
     )))
+}
+
+/// The fields the jobs of Go `buildAddIndexJobWithoutTypeAndArgs` and
+/// `CreatePrimaryKey` share.
+fn index_job(
+    context: &dyn DdlSessionContext,
+    action: ActionType,
+    schema_id: i64,
+    schema: &str,
+    table: &tidb_model::TableInfo,
+) -> Job {
+    let mut job = table_job(context, action, schema_id, schema, &table);
+    job.priority = context.ddl_reorg_priority();
+    job
 }
 
 /// Go `checkPartialIndexOnTxnMerge` (455bee4611b): TIMESTAMP comparisons can
@@ -1167,7 +1152,7 @@ pub(super) fn update_version_and_table_info(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     database_id: i64,
-    info: &TableInfo,
+    info: &mut TableInfo,
     should_update_version: bool,
     start_ts: u64,
 ) -> Result<DdlWrite, DdlPlanError> {
@@ -1188,7 +1173,7 @@ pub(super) fn table_step_with_diff(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     database_id: i64,
-    info: &TableInfo,
+    info: &mut TableInfo,
     should_update_version: bool,
     start_ts: u64,
     fill: impl FnOnce(&mut SchemaDiff),
@@ -1239,15 +1224,12 @@ pub(super) fn table_step_with_diff(
                 | ActionType::ACTION_RENAME_TABLES
                 | ActionType::ACTION_EXCHANGE_TABLE_PARTITION
         );
-    // Go `updateTable` stores the handler's table itself; a Go `Clone` here
-    // would persist its nil definition lists as empty ones. Only the
-    // top-level `UpdateTS` and `Revision` change, so a shallow copy keeps the
-    // caller's table as it was.
-    let mut info = info.clone();
+    // Go `updateTable` stores the handler's table itself, whose new `UpdateTS`
+    // and `Revision` the job's history then shows.
     if need_update_ts {
         info.update_ts = start_ts;
     }
-    meta.update_table(database_id, &mut info)
+    meta.update_table(database_id, info)
         .map_err(|error| job_meta_error(&meta, error))?;
     // The step's meta writes are its transaction's.
     let mut write = job_only_write(active.job.id, Vec::new());
@@ -1590,7 +1572,7 @@ pub(super) fn plan_persisted_add_index_job_step(
                 index.state = SchemaState::DELETE_ONLY;
             }
             active.job.schema_state = SchemaState::DELETE_ONLY;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::DELETE_ONLY | SchemaState::WRITE_ONLY => {
@@ -1611,7 +1593,7 @@ pub(super) fn plan_persisted_add_index_job_step(
                 active.job.snapshot_version = 0;
             }
             active.job.schema_state = next;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::WRITE_REORGANIZATION => plan_write_reorganization(
@@ -1686,7 +1668,7 @@ pub(super) fn on_create_columnar_index(
                 active.job.snapshot_version = 0;
             }
             active.job.schema_state = next;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::WRITE_REORGANIZATION => {
@@ -1726,7 +1708,7 @@ pub(super) fn on_create_columnar_index(
                 }
             }
             indexes[0].write().state = SchemaState::PUBLIC;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             let finished_args = GoShared::new(tidb_model::ModifyIndexArgs {
                 index_args: vec![tidb_model::IndexArg {
                     index_id,
@@ -1742,7 +1724,7 @@ pub(super) fn on_create_columnar_index(
                 JobState::DONE,
                 SchemaState::PUBLIC,
                 write.schema_version,
-                Some(GoShared::new(info.clone_like_go())),
+                Some(GoShared::new(info.clone())),
             );
             Ok(PersistedDdlActionStep {
                 write,
@@ -1987,7 +1969,7 @@ fn plan_write_reorganization(
         match do_reorg_work_for_create_index(
             txn,
             active,
-            &info,
+            &mut info,
             &indexes,
             outcome,
             start_ts,
@@ -2018,7 +2000,7 @@ fn plan_write_reorganization(
             }
             check_and_mark_non_revertible(&mut active.job);
         }
-        let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+        let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
         return Ok(action_step(write));
     }
     if analyze_state == tidb_model::reorg::analyze_state::RUNNING {
@@ -2041,7 +2023,7 @@ fn plan_write_reorganization(
         stuck = stuck_until_sig_file(&val);
     });
     stuck?;
-    let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
     // Go `asyncNotifyEvent(NewAddIndexEvent(...))`, skipped for the memory
     // and system databases.
     if !tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string().go_to_lower()) {
@@ -2079,7 +2061,7 @@ fn plan_write_reorganization(
         JobState::DONE,
         SchemaState::PUBLIC,
         write.schema_version,
-        Some(GoShared::new(info.clone_like_go())),
+        Some(GoShared::new(info.clone())),
     );
     Ok(PersistedDdlActionStep {
         write,
@@ -2112,7 +2094,7 @@ pub(super) enum CreateIndexReorg {
 pub(super) fn do_reorg_work_for_create_index(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    info: &TableInfo,
+    info: &mut TableInfo,
     indexes: &[GoShared<IndexInfo>],
     outcome: Option<&ReorgOutcome>,
     start_ts: u64,
@@ -2401,7 +2383,7 @@ fn plan_rollback_add_index(
                 index.write().state = next;
             }
             active.job.schema_state = next;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::DELETE_REORGANIZATION => {
@@ -2411,7 +2393,7 @@ fn plan_rollback_add_index(
                 index_ids.push(index_id);
                 remove_index_and_hidden_columns(&mut info, index_id);
             }
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             let finished = GoShared::new(tidb_model::ModifyIndexArgs {
                 partition_ids: args.read().partition_ids.clone(),
                 op_type: tidb_model::IndexOp::ADD_INDEX,
@@ -2429,7 +2411,7 @@ fn plan_rollback_add_index(
                 JobState::ROLLBACK_DONE,
                 SchemaState::NONE,
                 write.schema_version,
-                Some(GoShared::new(info.clone_like_go())),
+                Some(GoShared::new(info.clone())),
             );
             active.job.fill_finished_args(Some(finished));
             Ok(PersistedDdlActionStep {

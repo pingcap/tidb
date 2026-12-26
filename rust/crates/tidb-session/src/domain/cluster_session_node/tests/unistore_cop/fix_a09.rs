@@ -106,6 +106,81 @@ fn a_finished_job_keeps_the_metadata_go_stores() {
     }
 }
 
+/// What Go's history keeps of finished jobs (answers recorded from Go): Go
+/// `finishDDLJob` encodes the arguments decoded since the job's last step, so
+/// a one-step job stores none; the steps store the table they loaded, so a
+/// list no statement wrote stays null, and `BinlogInfo` shows the `Revision`
+/// the step stored.
+#[test]
+fn the_ddl_history_keeps_what_go_keeps() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 1001);
+    let last = |tk: &mut Session, path: &str| {
+        answer(
+            tk,
+            &format!("select json_extract(cast(job_meta as char), '{path}') from mysql.tidb_ddl_history order by job_id desc limit 1"),
+        )
+    };
+    let raw_args = |tk: &mut Session| {
+        answer(
+            tk,
+            "select json_type(json_extract(cast(job_meta as char), '$.raw_args')) from mysql.tidb_ddl_history order by job_id desc limit 1",
+        )
+    };
+    exec_all(&mut tk, &["create table h (a int, b int)"]);
+    for (sql, args) in [
+        ("create database hd", "NULL"),
+        ("drop database hd", "OBJECT"),
+        ("create view hv as select * from h", "NULL"),
+        ("drop view hv", "NULL"),
+        ("alter table h add column c int", "NULL"),
+        ("alter table h add index ia(a)", "OBJECT"),
+        ("alter table h rename index ia to ib", "NULL"),
+        ("alter table h add column d int, add column e int", "NULL"),
+        ("alter table h drop column d", "OBJECT"),
+        ("truncate table h", "OBJECT"),
+        ("rename table h to h1", "NULL"),
+        ("drop table h1", "OBJECT"),
+    ] {
+        exec_all(&mut tk, &[sql]);
+        assert_eq!(raw_args(&mut tk), args, "{sql}");
+    }
+
+    exec_all(&mut tk, &["create table p (a int) partition by hash(a) partitions 2"]);
+    for path in ["index_info", "partition.columns", "partition.adding_definitions", "partition.dropping_definitions"] {
+        assert_eq!(last(&mut tk, &format!("$.binlog.TableInfo.{path}")), "null", "{path}");
+    }
+    exec_all(
+        &mut tk,
+        &[
+            "create table r (a int) partition by range(a) (partition p0 values less than (10), partition p1 values less than (20))",
+            "alter table r add partition (partition p2 values less than (30))",
+            "alter table r drop partition p0",
+        ],
+    );
+    for path in ["index_info", "partition.adding_definitions", "partition.dropping_definitions"] {
+        assert_eq!(last(&mut tk, &format!("$.binlog.TableInfo.{path}")), "null", "{path}");
+    }
+
+    exec_all(&mut tk, &["create table v (a int, b int)"]);
+    let created: u64 = last(&mut tk, "$.binlog.TableInfo.update_timestamp").parse().unwrap();
+    exec_all(&mut tk, &["alter table v comment 'x'"]);
+    assert_eq!(last(&mut tk, "$.binlog.TableInfo.revision"), "1");
+    assert!(last(&mut tk, "$.binlog.TableInfo.update_timestamp").parse::<u64>().unwrap() > created);
+    // Go `CreatePrimaryKey` records neither the connection's charset nor the
+    // ANALYZE settings.
+    exec_all(&mut tk, &["alter table v add primary key (a) nonclustered"]);
+    assert_eq!(last(&mut tk, "$.charset"), "\"\"");
+    assert_eq!(last(&mut tk, "$.session_vars"), "{\"default_week_format\": \"0\"}");
+    exec_all(&mut tk, &["alter table v add index ib(b)"]);
+    assert_eq!(last(&mut tk, "$.charset"), "\"utf8mb4\"");
+    // Only CREATE INDEX skips the reorganization of an empty table.
+    assert_eq!(last(&mut tk, "$.snapshot_ver"), "0");
+    exec_all(&mut tk, &["alter table v modify column b varchar(20)", "alter table v drop index ib"]);
+    exec_all(&mut tk, &["alter table v modify column b int"]);
+    assert_ne!(last(&mut tk, "$.snapshot_ver"), "0");
+}
+
 /// Go `runReorgJob`'s recovered `reorgFn`: a panic cancels the job with a
 /// message that names what ran.
 #[test]

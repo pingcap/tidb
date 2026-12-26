@@ -115,11 +115,7 @@ pub(crate) fn modify_column_with_info<S: MetaSnapshot>(
         )
     };
     let stored = stored.read();
-    let mut job = session_job(job_context, ActionType::ACTION_MODIFY_COLUMN);
-    job.schema_id = schema_id;
-    job.table_id = stored.id;
-    job.schema_name = schema.go_to_lower().into();
-    job.table_name = stored.name.lowercase().to_owned().into();
+    let mut job = table_job(job_context, ActionType::ACTION_MODIFY_COLUMN, schema_id, schema, &stored);
     // Go `NeedReorg: mayNeedChangeColData`.
     job.need_reorg = need_reorg;
     let involving = super::materialized_view::involving_schema_info_for_materialized_view_base_modify_column(
@@ -199,11 +195,7 @@ pub(crate) fn rename_column<S: MetaSnapshot>(
         (schema, GoShared::clone(&shared), schema_id, args, false)
     };
     let stored = stored.read();
-    let mut job = session_job(job_context, ActionType::ACTION_MODIFY_COLUMN);
-    job.schema_id = schema_id;
-    job.table_id = stored.id;
-    job.schema_name = schema.go_to_lower().into();
-    job.table_name = stored.name.lowercase().to_owned().into();
+    let mut job = table_job(job_context, ActionType::ACTION_MODIFY_COLUMN, schema_id, schema, &stored);
     // Go `NeedReorg: mayNeedChangeColData`.
     job.need_reorg = need_reorg;
     let vars = job_context.ddl_reorg_vars();
@@ -1227,7 +1219,7 @@ fn get_modify_column_info(
 ) -> Result<ModifyTarget, DdlPlanError> {
     let database = check_schema_exist_and_cancel_not_exist_job(txn, active)?;
     let schema = database.read().name.original().to_owned();
-    let info = checked_job_table(txn, active, true)?.read().clone_like_go();
+    let info = checked_job_table(txn, active, true)?.read().clone();
     let old = if args.old_column_id > 0 {
         tidb_model::column::find_column_info_by_id(&info.columns, args.old_column_id)
     } else {
@@ -1760,14 +1752,14 @@ fn rollback_modify_column_job(
     let mut write = job_only_write(active.job.id, Vec::new());
     if target.old.read().id == new.id {
         clear_modify_flag(&target.old);
-        write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+        write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
         version = write.schema_version;
     }
     active.job.finish_table_job(
         JobState::ROLLBACK_DONE,
         SchemaState::NONE,
         version,
-        Some(GoShared::new(target.info.clone_like_go())),
+        Some(GoShared::new(target.info.clone())),
     );
     // Go mocks empty finished arguments for the delete range.
     active
@@ -1805,12 +1797,12 @@ fn rollback_modify_column_job_with_reorg(
         remove_changing_col_and_idxs(&mut target.info, changing_id);
     }
     check_table_info_or_cancel(active, &mut target.info)?;
-    let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
     active.job.finish_table_job(
         JobState::ROLLBACK_DONE,
         SchemaState::NONE,
         write.schema_version,
-        Some(GoShared::new(target.info.clone_like_go())),
+        Some(GoShared::new(target.info.clone())),
     );
     args.index_ids = changing_index_ids;
     args.partition_ids = partition_ids(&target.info);
@@ -1847,12 +1839,12 @@ fn rollback_modify_column_job_with_index_reorg(
         .extend(ingest_temp_index_ids(&active.job, &changing));
     remove_old_indexes(&mut target.info, &changing);
     check_table_info_or_cancel(active, &mut target.info)?;
-    let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
     active.job.finish_table_job(
         JobState::ROLLBACK_DONE,
         SchemaState::NONE,
         write.schema_version,
-        Some(GoShared::new(target.info.clone_like_go())),
+        Some(GoShared::new(target.info.clone())),
     );
     args.partition_ids = partition_ids(&target.info);
     active
@@ -2169,7 +2161,7 @@ fn finish_modify_column_without_reorg(
         active.job.state = JobState::ROLLINGBACK;
         return Err(error);
     }
-    let mut write = match update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts) {
+    let mut write = match update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts) {
         Ok(write) => write,
         Err(error) => {
             // "Modified the type definition of 'null' to 'not null' before
@@ -2206,7 +2198,7 @@ fn finish_modify_column_without_reorg(
         JobState::DONE,
         SchemaState::PUBLIC,
         write.schema_version,
-        Some(GoShared::new(target.info.clone_like_go())),
+        Some(GoShared::new(target.info.clone())),
     );
     // Go mocks empty finished arguments for the delete range.
     active
@@ -2288,7 +2280,7 @@ fn mark_modifying(
         }
     }
     check_table_info_or_cancel(active, &mut target.info)?;
-    let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
     Ok(with_args(active, args, action_step(write)))
 }
 
@@ -2399,7 +2391,7 @@ fn precheck_for_varchar_to_char(
             }
             let database_id = active.job.schema_id;
             check_table_info_or_cancel(active, &mut target.info)?;
-            let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
             args.modify_column_type = modify_type::REORG;
             Ok(with_args(active, args, action_step(write)))
         }
@@ -2892,12 +2884,12 @@ fn do_modify_column_index_reorg(
             old.changing_field_type = None;
             old.del_flag(u64::from(FieldTypeFlags::PREVENT_NULL_INSERT));
         }
-        let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+        let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
         active.job.finish_table_job(
             JobState::DONE,
             SchemaState::PUBLIC,
             write.schema_version,
-            Some(GoShared::new(target.info.clone_like_go())),
+            Some(GoShared::new(target.info.clone())),
         );
         removed.extend(args.redundant_idxs.iter().copied());
         args.index_ids = removed;
@@ -2926,7 +2918,7 @@ fn do_modify_column_index_reorg(
                 return Err(error);
             }
             check_table_info_or_cancel(active, &mut target.info)?;
-            let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
             active.job.schema_state = SchemaState::DELETE_ONLY;
             args.changing_idxs = changing_indexes
                 .iter()
@@ -2950,7 +2942,7 @@ fn do_modify_column_index_reorg(
             }
             Some(None) => {
                 update_object_state(None, &changing_indexes, SchemaState::WRITE_ONLY);
-                let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+                let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
                 active.job.schema_state = SchemaState::WRITE_ONLY;
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterModifyColumnStateDeleteOnly", &mut active.job.id.clone());
                 Ok(with_args(active, args, action_step(write)))
@@ -2958,7 +2950,7 @@ fn do_modify_column_index_reorg(
         },
         SchemaState::WRITE_ONLY => {
             update_object_state(None, &changing_indexes, SchemaState::WRITE_REORGANIZATION);
-            let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
             active.job.snapshot_version = 0;
             active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
             Ok(with_args(active, args, action_step(write)))
@@ -2983,7 +2975,7 @@ fn do_modify_column_index_reorg(
                     match do_reorg_work_for_create_index(
                         txn,
                         active,
-                        &target.info,
+                        &mut target.info,
                         &changing_indexes,
                         outcome,
                         start_ts,
@@ -3002,7 +2994,7 @@ fn do_modify_column_index_reorg(
                             let write = update_version_and_table_info(txn,
                                 active,
                                 database_id,
-                                &target.info,
+                                &mut target.info,
                                 true,
                                 start_ts,
                             )?;
@@ -3096,7 +3088,7 @@ fn do_modify_column_index_reorg(
                 }
             }
             active.job.schema_state = SchemaState::PUBLIC;
-            let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
             Ok(with_args(active, args, action_step(write)))
         }
         SchemaState::PUBLIC => {
@@ -3108,7 +3100,7 @@ fn do_modify_column_index_reorg(
                 SchemaState::WRITE_ONLY => {
                     update_object_state(None, &old_indexes, SchemaState::DELETE_ONLY);
                     let write =
-                        update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+                        update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
                     Ok(with_args(active, args, action_step(write)))
                 }
                 SchemaState::DELETE_ONLY => finish(txn, active, target, args, &changing_indexes),
@@ -3209,7 +3201,7 @@ fn do_modify_column_type_with_data(
                 }
             }
             check_table_info_or_cancel(active, &mut target.info)?;
-            let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
             active.job.schema_state = SchemaState::DELETE_ONLY;
             args.changing_column = Some(GoShared::new(changing.read().clone_like_go()));
             args.changing_idxs = changing_indexes
@@ -3240,7 +3232,7 @@ fn do_modify_column_type_with_data(
                 }
             }
             update_object_state(Some(&changing), &changing_indexes, SchemaState::WRITE_ONLY);
-            let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
             active.job.schema_state = SchemaState::WRITE_ONLY;
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterModifyColumnStateDeleteOnly", &mut active.job.id.clone());
             Ok(with_args(active, args, action_step(write)))
@@ -3251,7 +3243,7 @@ fn do_modify_column_type_with_data(
                 &changing_indexes,
                 SchemaState::WRITE_REORGANIZATION,
             );
-            let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
             active.job.snapshot_version = 0;
             active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
             Ok(with_args(active, args, action_step(write)))
@@ -3318,7 +3310,7 @@ fn do_modify_column_type_with_data(
                     match do_reorg_work_for_create_index(
                         txn,
                         active,
-                        &target.info,
+                        &mut target.info,
                         &changing_indexes,
                         outcome,
                         start_ts,
@@ -3337,7 +3329,7 @@ fn do_modify_column_type_with_data(
                             let write = update_version_and_table_info(txn,
                                 active,
                                 database_id,
-                                &target.info,
+                                &mut target.info,
                                 true,
                                 start_ts,
                             )?;
@@ -3409,7 +3401,7 @@ fn do_modify_column_type_with_data(
             );
             update_modifying_cols(&target.old, &changing);
             active.job.schema_state = SchemaState::PUBLIC;
-            let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
             Ok(with_args(active, args, action_step(write)))
         }
         SchemaState::PUBLIC => {
@@ -3420,7 +3412,7 @@ fn do_modify_column_type_with_data(
                     update_object_state(Some(&target.old), &old_indexes, SchemaState::DELETE_ONLY);
                     move_old_column_to_back(&mut target.info, &target.old);
                     let write =
-                        update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+                        update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
                     return Ok(with_args(active, args, action_step(write)));
                 }
                 SchemaState::DELETE_ONLY => {}
@@ -3432,7 +3424,7 @@ fn do_modify_column_type_with_data(
             }
             let mut removed = remove_old_objects(&mut target.info, &target.old, &old_indexes);
             removed.extend(ingest_temp_index_ids(&active.job, &changing_indexes));
-            let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
             // Go `asyncNotifyEvent(NewModifyColumnEvent(...))`.
             if !tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string().go_to_lower()) {
                 let analyzed = analyze_state(&active.job) == tidb_model::reorg::analyze_state::DONE;
@@ -3449,7 +3441,7 @@ fn do_modify_column_type_with_data(
                 JobState::DONE,
                 SchemaState::PUBLIC,
                 write.schema_version,
-                Some(GoShared::new(target.info.clone_like_go())),
+                Some(GoShared::new(target.info.clone())),
             );
             removed.extend(args.redundant_idxs.iter().copied());
             args.index_ids = removed;

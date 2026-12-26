@@ -684,7 +684,7 @@ fn object_step(
         JobState::DONE,
         SchemaState::PUBLIC,
         schema_version,
-        Some(GoShared::new(info.clone_like_go())),
+        Some(GoShared::new(info.clone())),
     );
     let mut write = job_only_write(active.job.id, Vec::new());
     write.schema_version = schema_version;
@@ -703,7 +703,7 @@ pub(super) fn on_create_view(
     let database = job_database(txn, active)?;
     let database_id = database.read().id;
     let schema = database.read().name.original().to_owned();
-    let mut info = handle.read().clone_like_go();
+    let mut info = handle.read().clone();
     info.state = SchemaState::NONE;
     let old = database
         .read().deprecated_tables
@@ -729,7 +729,7 @@ pub(super) fn on_create_view(
     // Go `createTableOrViewWithCheck`.
     check_table_info_or_cancel(active, &mut info)?;
     meta.create_table_or_view(database_id, &info).map_err(meta_error)?;
-    *handle.write() = info.clone_like_go();
+    *handle.write() = info.clone();
     // Go `SetSchemaDiffForCreateView`.
     let diff = SchemaDiff {
         action_type: active.job.type_,
@@ -794,7 +794,7 @@ pub(super) fn on_create_sequence(
     let database = job_database(txn, active)?;
     let database_id = database.read().id;
     let schema = database.read().name.original().to_owned();
-    let mut info = handle.read().clone_like_go();
+    let mut info = handle.read().clone();
     // Go `checkTableNotExists`.
     if database
         .read().deprecated_tables
@@ -807,7 +807,7 @@ pub(super) fn on_create_sequence(
         ));
     }
     create_sequence_with_check(txn, active, database_id, &mut info, start_ts)?;
-    *handle.write() = info.clone_like_go();
+    *handle.write() = info.clone();
     let diff = SchemaDiff {
         action_type: active.job.type_,
         schema_id: database_id,
@@ -900,7 +900,7 @@ pub(super) fn on_alter_sequence(
             .collect();
         (args.ident.clone(), options)
     };
-    let mut info = checked_job_table(txn, active, false)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, false)?.read().clone();
     let database_id = active.job.schema_id;
     let Some(old) = info.sequence.as_ref().map(|shared| shared.read().clone()) else {
         return Err(cancel_ddl_job(
@@ -938,13 +938,13 @@ pub(super) fn on_alter_sequence(
             value::encode_int_value(sequence_base_for(increment, value)),
         )?);
     }
-    let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+    let mut write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
     write.mutations.extend(restart_write);
     active.job.finish_table_job(
         JobState::DONE,
         SchemaState::PUBLIC,
         write.schema_version,
-        Some(GoShared::new(info.clone_like_go())),
+        Some(GoShared::new(info.clone())),
     );
     Ok(action_step(write))
 }

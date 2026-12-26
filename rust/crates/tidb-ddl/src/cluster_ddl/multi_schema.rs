@@ -120,11 +120,7 @@ pub(super) fn build_multi_schema_job(
         sub_jobs.into_iter().map(GoShared::new).map(Some).collect(),
     );
 
-    let mut job = session_job(job_context, ActionType::ACTION_MULTI_SCHEMA_CHANGE);
-    job.schema_id = schema_id;
-    job.table_id = stored.id;
-    job.schema_name = schema.go_to_lower().into();
-    job.table_name = stored.name.lowercase().to_owned().into();
+    let mut job = table_job(job_context, ActionType::ACTION_MULTI_SCHEMA_CHANGE, schema_id, schema, &stored);
     // Go master `multiSchemaChange`: the sub-jobs' objects, a log's base
     // table, the referenced tables of added foreign keys, then the table.
     let mut involving = Vec::new();
@@ -1097,11 +1093,11 @@ pub(super) fn on_multi_schema_change(
         }
 
         // Save the table and the sub-jobs for rolling back.
-        let saved_info = checked_job_table(txn, active, true)?.read().clone_like_go();
+        let mut saved_info = checked_job_table(txn, active, true)?.read().clone();
         let finished = super::analyze::do_analyze_without_reorg(txn, &active.job, &saved_info);
         if !finished {
             let schema_id = active.job.schema_id;
-            let write = update_version_and_table_info(txn, active, schema_id, &saved_info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, schema_id, &mut saved_info, true, start_ts)?;
             return Ok(action_step(write));
         }
         // "Save every sub-job, including finished no-ops, before running the
@@ -1363,7 +1359,7 @@ fn finish_multi_schema_job(
         .map(|sub| sub.read().schema_version)
         .max()
         .unwrap_or(0);
-    let info = checked_job_table(txn, active, false)?.read().clone_like_go();
+    let info = checked_job_table(txn, active, false)?.read().clone();
     active.job.finish_table_job(
         JobState::DONE,
         SchemaState::NONE,

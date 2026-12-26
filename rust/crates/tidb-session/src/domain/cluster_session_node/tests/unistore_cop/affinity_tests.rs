@@ -39,6 +39,9 @@ struct TruncateAffinityPdClient {
     label_rules: Mutex<BTreeMap<String, Vec<AffinityGroupKeyRange>>>,
     fail_create: AtomicBool,
     fail_delete: AtomicBool,
+    /// Go `failAffinityAPI`, `getAllTimeouts`: listing the groups times out.
+    fail_list: AtomicBool,
+    list_calls: AtomicI64,
     /// Cancellation tests exhaust the three lightweight retries after a
     /// partial commit or a lost response.
     retry_failures: AtomicI64,
@@ -192,6 +195,10 @@ impl PdAffinityClient for TruncateAffinityPdClient {
     }
 
     fn get_affinity_groups_by_prefix(&self, prefix: &str) -> Result<AffinityGroupStates, PdHttpError> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_list.load(Ordering::SeqCst) {
+            return Err(PdHttpError::Message("context deadline exceeded".to_owned()));
+        }
         let ids: Vec<String> = self.label_rules.lock().unwrap().keys().filter(|id| id.starts_with(prefix)).cloned().collect();
         self.get_affinity_groups(&ids)
     }
@@ -804,7 +811,7 @@ fn test_affinity_mview_out_of_place_cutover_cleanup() {
             .unwrap();
         assert_eq!(cutover_args.read().old_mview_has_affinity, old_affinity, "{name}");
         let codec = s.stack.opener.store().store().keyspace();
-        let resolved = tidb_ddl::ddl_affinity::resolve_retired_affinity_group_ids(&codec, &cutover_job).unwrap();
+        let resolved = tidb_ddl::ddl_affinity::resolve_retired_affinity_group_ids(&codec, &mut cutover_job).unwrap();
         if old_affinity {
             assert_eq!(resolved, [tidb_ddl::ddl_affinity::get_table_affinity_group_id(&codec, old_mv.id)], "{name}");
             require_affinity_groups_with_label_rules(
@@ -1360,8 +1367,12 @@ fn affinity_policies(ids: &[String]) -> Vec<String> {
 
 /// Go `affinityGroupIDsOf`: a table's group IDs in partition order.
 fn affinity_group_ids_of(stack: &UnistoreClusterStack, name: &str) -> Vec<String> {
+    affinity_group_ids_in(stack, "test", name)
+}
+
+fn affinity_group_ids_in(stack: &UnistoreClusterStack, db: &str, name: &str) -> Vec<String> {
     let codec = stack.opener.store().store().keyspace();
-    let (_, info) = stack.factory.catalog.get_latest().table_info_by_name("test", name).expect(name);
+    let (_, info) = stack.factory.catalog.get_latest().table_info_by_name(db, name).expect(name);
     let info = info.read();
     match info.get_partition_info() {
         None => vec![tidb_ddl::ddl_affinity::get_table_affinity_group_id(&codec, info.id)],
@@ -1817,4 +1828,97 @@ fn test_affinity_replacement_transient_503() {
         require_affinity_groups_with_label_rules(&s.cli, &s.groups_of(&after), true, "the replacement groups exist");
         s.tk.must_exec("admin check table retry_truncate");
     }
+}
+
+/// Go `TestAffinityMixedVersionClusterFallback` (6cc48a0c639): while a
+/// serving TiDB server's GC worker may not know affinity groups, a finished
+/// DDL deletes the groups it retired; otherwise they stay for GC, so that
+/// RECOVER and FLASHBACK keep them.
+#[test]
+fn test_affinity_mixed_version_cluster_fallback() {
+    const SERVERS: &str = "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo";
+    const MIXED: &str = r#"return(`{"new":{"gc_affinity_groups":true},"old":{}}`)"#;
+    let missing = |ids: &[String]| affinity_policies(ids).iter().all(|policy| policy == "missing");
+    let present = |ids: &[String]| affinity_policies(ids).iter().all(|policy| policy != "missing");
+    let mut s = new_affinity_ddl_test();
+    let mixed = tidb_failpoint::enable_for_test(SERVERS, MIXED);
+
+    s.tk.must_exec("create table t_mix_drop(a int) affinity='table'");
+    let dropped = affinity_group_ids_of(&s.stack, "t_mix_drop");
+    assert!(present(&dropped));
+    s.tk.must_exec("drop table t_mix_drop");
+    assert!(missing(&dropped), "a dropped table's group is deleted after the commit");
+
+    s.tk.must_exec("create table t_mix_trunc(a int) affinity='table'");
+    let truncated = affinity_group_ids_of(&s.stack, "t_mix_trunc");
+    s.tk.must_exec("truncate table t_mix_trunc");
+    assert!(missing(&truncated));
+    assert!(present(&affinity_group_ids_of(&s.stack, "t_mix_trunc")));
+
+    s.tk.must_exec(&format!("create table tp_mix(a int) affinity='partition' {PARTITIONS}"));
+    let before = affinity_group_ids_of(&s.stack, "tp_mix");
+    s.tk.must_exec("alter table tp_mix truncate partition p0");
+    assert!(missing(&before[..1]));
+    assert!(present(&affinity_group_ids_of(&s.stack, "tp_mix")));
+
+    s.tk.must_exec("create database db_mix");
+    s.tk.must_exec("create table db_mix.t1(a int) affinity='table'");
+    s.tk.must_exec(&format!("create table db_mix.tp1(a int) affinity='partition' {PARTITIONS}"));
+    s.tk.must_exec("alter table db_mix.tp1 partition p0 affinity_policy = 'fixed'");
+    let earlier = affinity_group_ids_in(&s.stack, "db_mix", "tp1")[..1].to_vec();
+    // An unknown topology keeps the truncated partition's group and policy.
+    drop(mixed);
+    let unknown = tidb_failpoint::enable_for_test(SERVERS, r#"return("{}")"#);
+    s.tk.must_exec("alter table db_mix.tp1 truncate partition p0");
+    assert_eq!(affinity_policies(&earlier), policies(&["fixed"]));
+    drop(unknown);
+    let mixed = tidb_failpoint::enable_for_test(SERVERS, MIXED);
+    let mut current = affinity_group_ids_in(&s.stack, "db_mix", "t1");
+    current.extend(affinity_group_ids_in(&s.stack, "db_mix", "tp1"));
+    s.tk.must_exec("drop database db_mix");
+    assert!(missing(&current));
+    assert_eq!(affinity_policies(&earlier), policies(&["fixed"]), "an earlier truncate's group stays");
+
+    // DROP DATABASE without affinity tables does not list PD's groups.
+    s.tk.must_exec("create database db_mix_plain");
+    s.tk.must_exec("create table db_mix_plain.t_plain(a int)");
+    let listed = s.cli.list_calls.load(Ordering::SeqCst);
+    s.tk.must_exec("drop database db_mix_plain");
+    assert_eq!(s.cli.list_calls.load(Ordering::SeqCst), listed);
+
+    // A failing PD does not fail the job; its groups stay for GC.
+    s.tk.must_exec("create database db_mix_timeout");
+    s.tk.must_exec("create table db_mix_timeout.t_tbl(a int) affinity='table'");
+    let left = affinity_group_ids_in(&s.stack, "db_mix_timeout", "t_tbl");
+    s.cli.fail_list.store(true, Ordering::SeqCst);
+    s.tk.must_exec("drop database db_mix_timeout");
+    s.cli.fail_list.store(false, Ordering::SeqCst);
+    assert!(s.cli.list_calls.load(Ordering::SeqCst) > listed);
+    let job = latest_history_job_by_type(&mut s.tk, ActionType::ACTION_DROP_SCHEMA);
+    assert_eq!(job.state, tidb_model::JobState::SYNCED);
+    assert!(present(&left));
+    drop(mixed);
+
+    // Every eligible server cleans the groups in GC.
+    let upgraded = tidb_failpoint::enable_for_test(
+        SERVERS,
+        r#"return(`{"n1":{"gc_affinity_groups":true},"n2":{"gc_affinity_groups":true},"br":{"disable_rpc":true},"assumed":{"assumed_keyspace":"SYSTEM"}}`)"#,
+    );
+    s.tk.must_exec("create table t_upgraded(a int) affinity='table'");
+    let deferred = affinity_group_ids_of(&s.stack, "t_upgraded");
+    s.tk.must_exec("drop table t_upgraded");
+    assert!(present(&deferred));
+    drop(upgraded);
+
+    // Unreadable servers keep the groups and policies for RECOVER TABLE.
+    s.tk.must_exec("insert into mysql.tidb values ('tikv_gc_safe_point', '20200101-00:00:00 +0000 UTC', '') on duplicate key update variable_value = values(variable_value)");
+    s.tk.must_exec("insert into mysql.tidb values ('tikv_gc_enable', 'true', '') on duplicate key update variable_value = values(variable_value)");
+    s.tk.must_exec("create table t_topo_err(a int) affinity='table'");
+    s.tk.must_exec("alter table t_topo_err affinity_policy = 'fixed'");
+    let ids = affinity_group_ids_of(&s.stack, "t_topo_err");
+    let _invalid = tidb_failpoint::enable_for_test(SERVERS, r#"return("invalid json")"#);
+    s.tk.must_exec("drop table t_topo_err");
+    s.tk.must_exec("recover table t_topo_err");
+    assert_eq!(affinity_group_ids_of(&s.stack, "t_topo_err"), ids);
+    assert_eq!(affinity_policies(&ids), policies(&["fixed"]));
 }

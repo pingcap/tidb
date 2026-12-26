@@ -107,6 +107,11 @@ pub struct StaticInfo {
     /// and new interval rules are rejected until every node advertises it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub storage_class_interval: bool,
+    /// Go `GCAffinityGroups` (6cc48a0c639): this node's GC worker deletes
+    /// retired PD affinity groups during delete-range GC. Older nodes omit it,
+    /// and while one serves, DDL deletes retired groups after the commit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gc_affinity_groups: bool,
 }
 
 impl std::fmt::Debug for StaticInfo {
@@ -281,6 +286,7 @@ mod tests {
                 schema_read_only: false,
                 disable_rpc: false,
                 storage_class_interval: false,
+                gc_affinity_groups: false,
             },
             dynamic_info: DynamicInfo {
                 labels: [("foo".to_owned(), "bar".to_owned())].into_iter().collect(),

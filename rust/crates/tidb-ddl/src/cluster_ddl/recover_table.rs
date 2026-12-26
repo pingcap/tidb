@@ -452,7 +452,7 @@ pub(super) fn on_recover_table(
             );
             cancel_on_recover_barrier_renew_err(recovered, active, &renewer)?;
             drop(renewer);
-            let mut table_info = table.read().clone_like_go();
+            let mut table_info = table.read().clone();
             table_info.state = SchemaState::PUBLIC;
             table_info.update_ts = start_ts;
             let mut tids = add_index::partition_ids(&table_info);
@@ -465,7 +465,7 @@ pub(super) fn on_recover_table(
                 txn,
                 active,
                 schema_id,
-                &table_info,
+                &mut table_info,
                 true,
                 start_ts,
                 // Go `SetSchemaDiffForRecoverTable`: the placement rule cache
@@ -481,7 +481,7 @@ pub(super) fn on_recover_table(
                 JobState::DONE,
                 SchemaState::PUBLIC,
                 write.schema_version,
-                Some(GoShared::new(table.read().clone_like_go())),
+                Some(GoShared::new(table_info.clone())),
             );
             write.created_id = Some(table_info.id);
             write.placement_bundles = placement_bundles;
@@ -975,7 +975,7 @@ fn recover_table(
     )
     .map_err(|error| cancel_ddl_job(active, pd_step_error(Some("failed to get old label rules from PD"), error)))?;
     clear_table_placement_and_bundles(&table, placement_bundles)?;
-    let mut table_info = table.read().clone_like_go();
+    let mut table_info = table.read().clone();
     table_info.state = SchemaState::PUBLIC;
     table_info.update_ts = start_ts;
     let meta = txn.meta();

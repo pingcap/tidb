@@ -3029,23 +3029,12 @@ mod schema_sync_tests {
         assert!(barrier.cleaned.lock().unwrap().is_empty());
         barrier.fail.store(false, Ordering::Relaxed);
         run(500, Some(&FailedNotifier), &|| Ok(())).unwrap();
-        let mut history = load_history_persisted_ddl_job(opener.clone(), 500)
+        let history = load_history_persisted_ddl_job(opener.clone(), 500)
             .unwrap()
             .unwrap();
         assert_eq!(history.state, JobState::SYNCED);
         assert_eq!(history.last_schema_version, before + 2);
-        assert_eq!(
-            tidb_model::get_create_schema_args(&mut history)
-                .unwrap()
-                .unwrap()
-                .read()
-                .db_info
-                .get()
-                .unwrap()
-                .read()
-                .id,
-            501
-        );
+        assert_eq!(history.schema_id, 501);
         assert_eq!(
             *barrier.waits.lock().unwrap(),
             vec![(500, before + 2), (500, before + 2), (500, before + 2)]

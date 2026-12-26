@@ -2147,7 +2147,7 @@ pub(crate) fn do_gc_affinity_groups(
     let outcome = (|| -> GcResult<()> {
         let mut injected: (i64, Option<tidb_model::Job>) = (range.job_id, None);
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob", &mut injected);
-        let history_job = match injected.1 {
+        let mut history_job = match injected.1 {
             Some(job) => job,
             None => {
                 if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC").is_some()
@@ -2158,7 +2158,7 @@ pub(crate) fn do_gc_affinity_groups(
                 session.history_job(range.job_id)?.ok_or_else(|| ddl_job_not_found(range.job_id))?
             }
         };
-        let group_ids = tidb_ddl::ddl_affinity::resolve_retired_affinity_group_ids(codec, &history_job)
+        let group_ids = tidb_ddl::ddl_affinity::resolve_retired_affinity_group_ids(codec, &mut history_job)
             .map_err(GcError::new)?;
         if group_ids.is_empty() {
             return Ok(());

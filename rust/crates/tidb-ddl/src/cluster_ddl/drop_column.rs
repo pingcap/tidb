@@ -56,12 +56,8 @@ pub(crate) fn drop_column_by_name<S: MetaSnapshot>(
         }));
     }
     check_visible_column_cnt(&stored, 0, 1)?;
-    let mut job = session_job(job_context, ActionType::ACTION_DROP_COLUMN);
-    job.schema_id = schema_id;
-    job.table_id = stored.id;
-    job.schema_name = schema.go_to_lower().into();
+    let mut job = table_job(job_context, ActionType::ACTION_DROP_COLUMN, schema_id, schema, &stored);
     job.schema_state = SchemaState::PUBLIC;
-    job.table_name = stored.name.lowercase().to_owned().into();
     let args = GoShared::new(tidb_model::TableColumnArgs {
         col: Some(GoShared::new(tidb_model::ColumnInfo {
             name: CiString::new(column.clone()),
@@ -126,7 +122,7 @@ fn check_drop_column_in_owner(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<Result<DropColumnTarget, (bool, DdlPlanError)>, DdlPlanError> {
-    let stored = checked_job_table(txn, active, true)?.read().clone_like_go();
+    let stored = checked_job_table(txn, active, true)?.read().clone();
     let args = tidb_model::get_table_column_args(&mut active.job)
         .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
         .ok_or_else(|| {
@@ -229,7 +225,7 @@ pub(super) fn on_drop_column(
         active.job.mark_non_revertible();
         active.job.schema_state = original_state;
         check_table_info_or_cancel(active, &mut info)?;
-        let write = update_version_and_table_info(txn, active, database_id, &info, false, start_ts)?;
+        let write = update_version_and_table_info(txn, active, database_id, &mut info, false, start_ts)?;
         return Ok(action_step(write));
     }
     let move_to_back = |info: &mut TableInfo| {
@@ -296,7 +292,7 @@ pub(super) fn on_drop_column(
     let write = update_version_and_table_info(txn,
         active,
         database_id,
-        &info,
+        &mut info,
         original_state != new_state,
         start_ts,
     )?;
@@ -310,14 +306,14 @@ pub(super) fn on_drop_column(
                 JobState::ROLLBACK_DONE,
                 SchemaState::NONE,
                 write.schema_version,
-                Some(GoShared::new(info.clone_like_go())),
+                Some(GoShared::new(info.clone())),
             );
         } else {
             active.job.finish_table_job(
                 JobState::DONE,
                 SchemaState::NONE,
                 write.schema_version,
-                Some(GoShared::new(info.clone_like_go())),
+                Some(GoShared::new(info.clone())),
             );
             args.write().partition_ids = partition_ids(&info);
             active.job.fill_args(Some(args.clone()));

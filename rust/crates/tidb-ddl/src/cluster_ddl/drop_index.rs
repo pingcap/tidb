@@ -121,12 +121,8 @@ pub(crate) fn drop_index_by_name<S: MetaSnapshot>(
     } else {
         ActionType::ACTION_DROP_INDEX
     };
-    let mut job = session_job(job_context, action);
-    job.schema_id = schema_id;
-    job.table_id = stored.id;
-    job.schema_name = schema.go_to_lower().into();
+    let mut job = table_job(job_context, action, schema_id, schema, &stored);
     job.schema_state = index.state;
-    job.table_name = stored.name.lowercase().to_owned().into();
     let args = GoShared::new(tidb_model::ModifyIndexArgs {
         index_args: vec![tidb_model::IndexArg {
             index_name: CiString::new(index_name),
@@ -160,7 +156,7 @@ fn check_drop_index(
     ),
     DdlPlanError,
 > {
-    let stored = checked_job_table(txn, active, false)?.read().clone_like_go();
+    let stored = checked_job_table(txn, active, false)?.read().clone();
     let args = tidb_model::get_drop_index_args(&mut active.job)
         .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
         .ok_or_else(|| {
@@ -281,7 +277,7 @@ pub(super) fn on_drop_index(
     if !active.job.is_rollingback() && is_revertible_sub_job(&active.job) {
         active.job.mark_non_revertible();
         active.job.schema_state = original_state;
-        let write = update_version_and_table_info(txn, active, database_id, &info, false, start_ts)?;
+        let write = update_version_and_table_info(txn, active, database_id, &mut info, false, start_ts)?;
         return Ok(action_step(write));
     }
     let next = match original_state {
@@ -303,7 +299,7 @@ pub(super) fn on_drop_index(
             index.write().state = next;
         }
         active.job.schema_state = next;
-        let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+        let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
         return Ok(action_step(write));
     }
     // Delete-reorganization -> absent.
@@ -317,12 +313,12 @@ pub(super) fn on_drop_index(
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockExceedErrorLimit").is_some_and(|val| val.bool()) {
         panic!("panic test in cancelling add index");
     }
-    let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
     active.job.finish_table_job(
         JobState::DONE,
         SchemaState::NONE,
         write.schema_version,
-        Some(GoShared::new(info.clone_like_go())),
+        Some(GoShared::new(info.clone())),
     );
     // Go fills the drop args back with the index id, its columnar kind and,
     // for a non-global index, the partitions whose entries the delete range

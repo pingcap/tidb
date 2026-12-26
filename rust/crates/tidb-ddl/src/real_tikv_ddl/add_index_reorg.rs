@@ -514,9 +514,15 @@ where
                 physical_id: first_physical,
             }
         } else {
+            // Go `checkIfTableReorgWorkCanSkip`, which only CREATE INDEX asks:
+            // the other reorganizations run over an empty table too.
+            let skippable = is_index_reorg(reorg);
             let mut first_range = None;
-            let mut empty = true;
+            let mut empty = skippable;
             for (offset, physical_id) in reorg.physical_ids.iter().enumerate() {
+                if offset > 0 && !empty {
+                    break;
+                }
                 let range = match table_range(
                     backfiller,
                     reorg,

@@ -89,16 +89,16 @@ impl ElementIdAlloc {
     }
 }
 
-/// Go `JobNeedGC`: whether a finished job left keys to delete.
-pub fn job_need_gc(job: &Job) -> bool {
+/// Go `JobNeedGC`: whether a finished job left keys to delete. As in Go, the
+/// arguments it reads stay decoded in `job`.
+pub fn job_need_gc(job: &mut Job) -> bool {
     if job.is_cancelled() {
         // Go master: "Placement and TiFlash PD rules can survive rollback of
         // the replacement log's metadata. Return true to queue a
         // delete-range record for NewMLogID: processing that record also
         // removes those rules, even if the log contains no data."
         if job.type_ == ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER {
-            let mut job = job.clone();
-            return tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(&mut job)
+            return tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(job)
                 .ok()
                 .flatten()
                 .is_some_and(|args| args.read().new_mlog_id != 0);
@@ -138,8 +138,7 @@ pub fn job_need_gc(job: &Job) -> bool {
         ActionType::ACTION_CREATE_MATERIALIZED_VIEW => job.is_rollback_done() && job.table_id != 0,
         ActionType::ACTION_DROP_INDEX => {
             // A columnar index keeps no key range.
-            let mut job = job.clone();
-            match tidb_model::get_finished_modify_index_args(&mut job) {
+            match tidb_model::get_finished_modify_index_args(job) {
                 Ok(Some(args)) => !args
                     .read()
                     .index_args
@@ -156,7 +155,7 @@ pub fn job_need_gc(job: &Job) -> bool {
                     .iter_deref()
                     .enumerate()
                     .any(|(sequence, sub)| {
-                        job_need_gc(&sub.read().to_proxy_job(job, sequence as i64))
+                        job_need_gc(&mut sub.read().to_proxy_job(job, sequence as i64))
                     })
             })
         }
@@ -168,14 +167,14 @@ pub fn job_need_gc(job: &Job) -> bool {
 /// with its element id, handed to `wrapper`.
 pub fn add_del_range_job_internal(
     wrapper: &mut dyn DelRangeExecWrapper,
-    job: &Job,
+    job: &mut Job,
 ) -> Result<(), DdlPlanError> {
     let mut alloc = ElementIdAlloc::default();
     if let Some(info) = &job.multi_schema_info {
         for (sequence, sub) in info.read().sub_jobs.iter_deref().enumerate() {
-            let proxy = sub.read().to_proxy_job(job, sequence as i64);
-            if job_need_gc(&proxy) {
-                insert_job_into_delete_range_table(wrapper, &proxy, &mut alloc)?;
+            let mut proxy = sub.read().to_proxy_job(job, sequence as i64);
+            if job_need_gc(&mut proxy) {
+                insert_job_into_delete_range_table(wrapper, &mut proxy, &mut alloc)?;
             }
         }
     } else {
@@ -195,17 +194,16 @@ fn missing_args(job: &Job) -> DdlPlanError {
 /// Go `insertJobIntoDeleteRangeTable`.
 fn insert_job_into_delete_range_table(
     wrapper: &mut dyn DelRangeExecWrapper,
-    job: &Job,
+    job: &mut Job,
     alloc: &mut ElementIdAlloc,
 ) -> Result<(), DdlPlanError> {
     wrapper.update_tso_for_job()?;
-    let mut job = job.clone();
     let job_id = job.id;
     match job.type_ {
         ActionType::ACTION_DROP_SCHEMA => {
-            let args = tidb_model::get_finished_drop_schema_args(&mut job)
+            let args = tidb_model::get_finished_drop_schema_args(job)
                 .map_err(args_error)?
-                .ok_or_else(|| missing_args(&job))?;
+                .ok_or_else(|| missing_args(job))?;
             let table_ids = args.read().all_dropped_table_ids.get().snapshot();
             for batch in table_ids.chunks(BATCH_INSERT_DELETE_RANGE_SIZE) {
                 batch_delete_tables_range(wrapper, job_id, batch, alloc)?;
@@ -215,9 +213,9 @@ fn insert_job_into_delete_range_table(
         | ActionType::ACTION_DROP_MATERIALIZED_VIEW
         | ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG
         | ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW => {
-            let args = tidb_model::get_finished_drop_table_args(&mut job)
+            let args = tidb_model::get_finished_drop_table_args(job)
                 .map_err(args_error)?
-                .ok_or_else(|| missing_args(&job))?;
+                .ok_or_else(|| missing_args(job))?;
             let partition_ids = args.read().old_partition_ids.clone();
             if !partition_ids.is_empty() {
                 batch_delete_tables_range(wrapper, job_id, &partition_ids, alloc)?;
@@ -231,9 +229,9 @@ fn insert_job_into_delete_range_table(
             }
         }
         ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER => {
-            let args = tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(&mut job)
+            let args = tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(job)
                 .map_err(args_error)?
-                .ok_or_else(|| missing_args(&job))?;
+                .ok_or_else(|| missing_args(job))?;
             let args = args.read();
             // Go master: the retired view and its retired log; a cancelled
             // cutover retires only the unused replacement log.
@@ -247,9 +245,9 @@ fn insert_job_into_delete_range_table(
             batch_delete_tables_range(wrapper, job_id, &table_ids, alloc)?;
         }
         ActionType::ACTION_TRUNCATE_TABLE => {
-            let args = tidb_model::get_finished_truncate_table_args(&mut job)
+            let args = tidb_model::get_finished_truncate_table_args(job)
                 .map_err(args_error)?
-                .ok_or_else(|| missing_args(&job))?;
+                .ok_or_else(|| missing_args(job))?;
             let partition_ids = args.read().old_partition_ids.get().snapshot();
             if !partition_ids.is_empty() {
                 batch_delete_tables_range(wrapper, job_id, &partition_ids, alloc)?;
@@ -257,18 +255,18 @@ fn insert_job_into_delete_range_table(
             batch_delete_tables_range(wrapper, job_id, &[job.table_id], alloc)?;
         }
         ActionType::ACTION_DROP_TABLE_PARTITION => {
-            let args = tidb_model::get_finished_table_partition_args(&mut job)
+            let args = tidb_model::get_finished_table_partition_args(job)
                 .map_err(args_error)?
-                .ok_or_else(|| missing_args(&job))?;
+                .ok_or_else(|| missing_args(job))?;
             let ids = args.read().old_physical_table_ids.get().snapshot();
             batch_delete_tables_range(wrapper, job_id, &ids, alloc)?;
         }
         ActionType::ACTION_REORGANIZE_PARTITION
         | ActionType::ACTION_REMOVE_PARTITIONING
         | ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
-            let args = tidb_model::get_finished_table_partition_args(&mut job)
+            let args = tidb_model::get_finished_table_partition_args(job)
                 .map_err(args_error)?
-                .ok_or_else(|| missing_args(&job))?;
+                .ok_or_else(|| missing_args(job))?;
             let args = args.read();
             for index in args.old_global_indexes.get().snapshot() {
                 batch_delete_indices_range(
@@ -283,17 +281,17 @@ fn insert_job_into_delete_range_table(
             batch_delete_tables_range(wrapper, job_id, &ids, alloc)?;
         }
         ActionType::ACTION_TRUNCATE_TABLE_PARTITION => {
-            let args = tidb_model::get_truncate_table_args(&mut job)
+            let args = tidb_model::get_truncate_table_args(job)
                 .map_err(args_error)?
-                .ok_or_else(|| missing_args(&job))?;
+                .ok_or_else(|| missing_args(job))?;
             let ids = args.read().old_partition_ids.get().snapshot();
             batch_delete_tables_range(wrapper, job_id, &ids, alloc)?;
         }
         // Add index records its ranges because a cancelled one rolls back.
         ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY => {
-            let args = tidb_model::get_finished_modify_index_args(&mut job)
+            let args = tidb_model::get_finished_modify_index_args(job)
                 .map_err(args_error)?
-                .ok_or_else(|| missing_args(&job))?;
+                .ok_or_else(|| missing_args(job))?;
             let args = args.read();
             let partition_ids = args.partition_ids.snapshot();
             let physical_ids = if partition_ids.is_empty() {
@@ -325,16 +323,16 @@ fn insert_job_into_delete_range_table(
             }
         }
         ActionType::ACTION_DROP_INDEX | ActionType::ACTION_DROP_PRIMARY_KEY => {
-            let args = tidb_model::get_finished_modify_index_args(&mut job)
+            let args = tidb_model::get_finished_modify_index_args(job)
                 .map_err(args_error)?
-                .ok_or_else(|| missing_args(&job))?;
+                .ok_or_else(|| missing_args(job))?;
             let args = args.read();
             let index_id = args
                 .index_args
                 .iter_deref()
                 .next()
                 .map(|arg| arg.read().index_id)
-                .ok_or_else(|| missing_args(&job))?;
+                .ok_or_else(|| missing_args(job))?;
             let partition_ids = args.partition_ids.snapshot();
             // No partition ids: a global index, even on a partitioned table.
             if partition_ids.is_empty() {
@@ -351,9 +349,9 @@ fn insert_job_into_delete_range_table(
             }
         }
         ActionType::ACTION_DROP_COLUMN => {
-            let args = tidb_model::get_table_column_args(&mut job)
+            let args = tidb_model::get_table_column_args(job)
                 .map_err(args_error)?
-                .ok_or_else(|| missing_args(&job))?;
+                .ok_or_else(|| missing_args(job))?;
             let args = args.read();
             if !args.index_ids.is_empty() {
                 if args.partition_ids.is_empty() {
@@ -378,9 +376,9 @@ fn insert_job_into_delete_range_table(
             }
         }
         ActionType::ACTION_MODIFY_COLUMN => {
-            let args = tidb_model::get_finished_modify_column_args(&mut job)
+            let args = tidb_model::get_finished_modify_column_args(job)
                 .map_err(args_error)?
-                .ok_or_else(|| missing_args(&job))?;
+                .ok_or_else(|| missing_args(job))?;
             let args = args.read();
             if args.index_ids.is_empty() {
                 return Ok(());
@@ -788,7 +786,7 @@ pub fn update_delete_range(
 /// The store's failure to hand out a timestamp, or a statement's error.
 pub fn add_del_range_job(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
-    job: &Job,
+    job: &mut Job,
 ) -> Result<(), DdlPlanError> {
     let mut wrapper = SessionDelRangeExecWrapper::new(sess_pool)?;
     let fields = [Field::new("jobID", Value::I64(job.id)), Field::string("jobType", job.type_.to_string())];

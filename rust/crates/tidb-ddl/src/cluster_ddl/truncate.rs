@@ -76,11 +76,7 @@ pub fn truncate_table_by_name<S: MetaSnapshot>(
         return Err(truncate_referenced(&referred));
     }
     let old_partition_ids = add_index::partition_ids(&stored);
-    let mut job = session_job(job_context, ActionType::ACTION_TRUNCATE_TABLE);
-    job.schema_id = db_id;
-    job.table_id = stored.id;
-    job.schema_name = schema.go_to_lower().into();
-    job.table_name = stored.name.lowercase().to_owned().into();
+    let mut job = table_job(job_context, ActionType::ACTION_TRUNCATE_TABLE, db_id, schema, &stored);
     job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([(
         tidb_vardef::tidb_vars::TIDB_SCATTER_REGION.to_owned(),
         job_context.ddl_reorg_vars().scatter_region.clone().into(),
@@ -128,7 +124,7 @@ pub(super) fn on_truncate_table(
                 DdlPlanError::Encode("TRUNCATE TABLE has nil args".to_owned()),
             )
         })?;
-    let mut info = checked_job_table(txn, active, false)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, false)?.read().clone();
     let schema = active.job.schema_name.to_string();
     if info.view.is_some() || info.is_sequence() {
         return Err(cancel_ddl_job(
@@ -371,7 +367,7 @@ pub(super) fn on_truncate_table(
         JobState::DONE,
         SchemaState::PUBLIC,
         schema_version,
-        Some(GoShared::new(info.clone_like_go())),
+        Some(GoShared::new(info.clone())),
     );
     // See `truncate_table_by_reassign_partition_ids` for why they might
     // change.

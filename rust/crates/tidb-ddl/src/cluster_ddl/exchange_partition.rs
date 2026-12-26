@@ -78,11 +78,7 @@ pub(crate) fn exchange_table_partition_job(
             )
         })?;
     check_exchange_partition_table_def_compatible(&partitioned, &standalone)?;
-    let mut job = session_job(job_context, ActionType::ACTION_EXCHANGE_TABLE_PARTITION);
-    job.schema_id = standalone_db_id;
-    job.table_id = standalone.id;
-    job.schema_name = standalone_schema.go_to_lower().into();
-    job.table_name = standalone.name.lowercase().to_owned().into();
+    let mut job = table_job(job_context, ActionType::ACTION_EXCHANGE_TABLE_PARTITION, standalone_db_id, standalone_schema, &standalone);
     job.involving_schema_info = GoSharedSlice::from_vec(vec![
         tidb_model::InvolvingSchemaInfo {
             database: schema.go_to_lower().into(),
@@ -224,8 +220,8 @@ fn exchange_step(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     args: &ExchangeArgs,
-    standalone: &TableInfo,
-    partitioned: Option<&TableInfo>,
+    standalone: &mut TableInfo,
+    partitioned: Option<&mut TableInfo>,
 ) -> Result<DdlWrite, DdlPlanError> {
     let meta = txn.meta();
     let meta_error = |error| job_meta_error(&meta, error);
@@ -238,11 +234,9 @@ fn exchange_step(
     let (schema_version, diff) = update_schema_version(&meta, active, diff)?;
     // Go `updateTable` leaves `UpdateTS` alone under EXCHANGE PARTITION
     // (`needUpdateTs`).
-    let mut standalone = standalone.clone_like_go();
-    meta.update_table(active.job.schema_id, &mut standalone).map_err(meta_error)?;
+    meta.update_table(active.job.schema_id, standalone).map_err(meta_error)?;
     if let Some(partitioned) = partitioned {
-        let mut partitioned = partitioned.clone_like_go();
-        meta.update_table(args.pt_schema_id, &mut partitioned).map_err(meta_error)?;
+        meta.update_table(args.pt_schema_id, partitioned).map_err(meta_error)?;
     }
     let mut write = job_only_write(active.job.id, Vec::new());
     write.schema_version = schema_version;
@@ -271,7 +265,7 @@ pub(super) fn on_exchange_table_partition(
             ),
         ));
     }
-    let mut standalone = checked_job_table(txn, active, true)?.read().clone_like_go();
+    let mut standalone = checked_job_table(txn, active, true)?.read().clone();
     if active.job.is_rollingback() {
         return rollback_exchange_table_partition(txn, active, &args, standalone);
     }
@@ -289,8 +283,7 @@ pub(super) fn on_exchange_table_partition(
             ),
         ));
     };
-    let partitioned = partitioned.read();
-    let mut partitioned = partitioned.clone_like_go();
+    let mut partitioned = partitioned.read().clone();
     // Go `getPartitionDef`.
     let Some(definition) = partitioned.get_partition_info().and_then(|info| {
         info.read()
@@ -367,8 +360,8 @@ pub(super) fn on_exchange_table_partition(
             txn,
             active,
             &args,
-            &standalone,
-            constrained.then_some(&partitioned),
+            &mut standalone,
+            constrained.then_some(&mut partitioned),
         )?;
         return Ok(action_step(write));
     }
@@ -589,7 +582,7 @@ pub(super) fn on_exchange_table_partition(
     label_rules.push(label_write, Some(LABEL_RULES_NOTIFY_ERROR))?;
     active.job.schema_state = SchemaState::PUBLIC;
     check_table_info_or_cancel(active, &mut standalone)?;
-    let mut write = exchange_step(txn, active, &args, &standalone, None)?;
+    let mut write = exchange_step(txn, active, &args, &mut standalone, None)?;
     if !tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string()) {
         append_schema_change_mutations(txn, active.job.id, &[(
                 -1,
@@ -622,7 +615,7 @@ fn rollback_exchange_table_partition(
     standalone.exchange_partition_info = None;
     active.job.state = JobState::ROLLBACK_DONE;
     active.job.schema_state = SchemaState::PUBLIC;
-    let partitioned = if standalone.constraints.is_empty() {
+    let mut partitioned = if standalone.constraints.is_empty() {
         None
     } else {
         let mut partitioned = stored_table_by_ids(txn, args.pt_schema_id, args.pt_table_id)?
@@ -637,7 +630,7 @@ fn rollback_exchange_table_partition(
                 )
             })?
             .read()
-            .clone_like_go();
+            .clone();
         partitioned.exchange_partition_info = None;
         Some(partitioned)
     };
@@ -645,8 +638,8 @@ fn rollback_exchange_table_partition(
         txn,
         active,
         args,
-        &standalone,
-        partitioned.as_ref(),
+        &mut standalone,
+        partitioned.as_mut(),
     )?;
     Ok(action_step(write))
 }
@@ -660,7 +653,7 @@ pub(super) fn rollingback_exchange_table_partition(
         return Err(cancelled_ddl_job(active));
     }
     let (_, args) = exchange_args(active)?;
-    let standalone = checked_job_table(txn, active, true)?.read().clone_like_go();
+    let standalone = checked_job_table(txn, active, true)?.read().clone();
     rollback_exchange_table_partition(txn, active, &args, standalone)
 }
 

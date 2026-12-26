@@ -160,7 +160,7 @@ pub(super) fn on_alter_table_mode(
         .map_err(|error| DdlPlanError::Encode(error.to_string()))?
         .ok_or_else(|| DdlPlanError::Encode("alter table mode job has nil args".to_owned()))?;
     let target = args.read().table_mode.get();
-    let mut info = checked_job_table(txn, active, false)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, false)?.read().clone();
     let schema_id = active.job.schema_id;
     match info.mode {
         tidb_model::TableMode::NORMAL
@@ -179,12 +179,12 @@ pub(super) fn on_alter_table_mode(
             }
             info.mode = target;
             let write =
-                update_version_and_table_info(txn, active, schema_id, &info, true, start_ts)?;
+                update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
             active.job.finish_table_job(
                 JobState::DONE,
                 SchemaState::PUBLIC,
                 write.schema_version,
-                Some(GoShared::new(info.clone_like_go())),
+                Some(GoShared::new(info.clone())),
             );
             Ok(action_step(write))
         }

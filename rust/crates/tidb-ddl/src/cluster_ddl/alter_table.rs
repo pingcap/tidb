@@ -1347,11 +1347,7 @@ fn finish_alter_table_job(
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let (schema_id, stored) = locate_table(&catalog, schema, table)?;
     let stored = stored.read();
-    let mut job = session_job(job_context, action);
-    job.schema_id = schema_id;
-    job.table_id = stored.id;
-    job.schema_name = schema.go_to_lower().into();
-    job.table_name = stored.name.lowercase().to_owned().into();
+    let mut job = table_job(job_context, action, schema_id, schema, &stored);
     if action == ActionType::ACTION_DROP_FOREIGN_KEY {
         job.schema_state = SchemaState::PUBLIC;
     }
@@ -1667,7 +1663,7 @@ fn finish_without_version(
         JobState::DONE,
         SchemaState::PUBLIC,
         0,
-        Some(GoShared::new(info.clone_like_go())),
+        Some(GoShared::new(info.clone())),
     );
     action_step(job_only_write(active.job.id, Vec::new()))
 }
@@ -1693,7 +1689,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let mut info = checked_job_table(txn, active, true)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, true)?.read().clone();
     let schema_id = active.job.schema_id;
     let schema = active.job.schema_name.to_string();
     let table = info.name.original().to_owned();
@@ -2508,7 +2504,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
                     JobState::DONE,
                     SchemaState::PUBLIC,
                     0,
-                    Some(GoShared::new(info.clone_like_go())),
+                    Some(GoShared::new(info.clone())),
                 );
                 return Ok(action_step(job_only_write(active.job.id, Vec::new())));
             }
@@ -2524,7 +2520,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
                 info.table_cache_status_type = tidb_model::TableCacheStatusType::SWITCHING;
                 check_table_info_or_cancel(active, &mut info)?;
                 let write =
-                    update_version_and_table_info(txn, active, schema_id, &info, true, start_ts)?;
+                    update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
                 return Ok(action_step(write));
             }
             if info.table_cache_status_type != tidb_model::TableCacheStatusType::SWITCHING {
@@ -2549,7 +2545,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
     if with_check {
         check_table_info_or_cancel(active, &mut info)?;
     }
-    let mut write = update_version_and_table_info(txn, active, schema_id, &info, true, start_ts)?;
+    let mut write = update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
     write.mutations.extend(counter_writes);
     write.placement_bundles = bundles;
     write.label_rules = label_steps;
@@ -2557,7 +2553,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
         JobState::DONE,
         finished_state,
         write.schema_version,
-        Some(GoShared::new(info.clone_like_go())),
+        Some(GoShared::new(info.clone())),
     );
     if let Some(args) = old_affinity_args {
         active.job.fill_args(Some(args));
@@ -2635,7 +2631,7 @@ pub(super) fn convert_job_2_rollback_job(
         ActionType::ACTION_DROP_FOREIGN_KEY => active.job.schema_state == SchemaState::PUBLIC,
         // `rollingbackRenameIndex`: cancellable while the source is public.
         ActionType::ACTION_RENAME_INDEX => {
-            let info = checked_job_table(txn, active, true)?.read().clone_like_go();
+            let info = checked_job_table(txn, active, true)?.read().clone();
             let args = tidb_model::get_modify_index_args(&mut active.job)
                 .map_err(|error| args_error(active, error))?
                 .ok_or_else(|| nil_args(active))?;

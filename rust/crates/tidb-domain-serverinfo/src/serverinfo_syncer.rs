@@ -979,6 +979,7 @@ pub fn server_info_from_config(
             },
             server_id_getter,
             schema_read_only: true,
+            gc_affinity_groups: true,
             storage_class_interval: true,
             ..crate::serverinfo::StaticInfo::default()
         },
@@ -1797,6 +1798,7 @@ mod tests {
         assert_eq!(info.static_info.start_timestamp, 1_282_967_700);
         assert_eq!(info.dynamic_info.labels, HashMap::from([("foo".to_owned(), "bar".to_owned())]));
         assert!(info.static_info.schema_read_only);
+        assert!(info.static_info.gc_affinity_groups);
         assert!(info.static_info.storage_class_interval);
     }
 
