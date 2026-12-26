@@ -75,11 +75,9 @@ pub fn tables() -> HashMap<String, Arc<TableEntry>> {
                 .tables_of(METRICS_SCHEMA)
                 .map(|(name, entry)| (name.to_owned(), Arc::clone(entry)))
                 .collect();
-            // Go leaves the state of this schema's `DBInfo` unset.
             SessionExtendedInfoSchema::register_virtual_schema(
                 METRICS_SCHEMA_DB_ID,
                 "METRICS_SCHEMA",
-                tidb_model::SchemaState::NONE,
                 &tables,
             );
             tables

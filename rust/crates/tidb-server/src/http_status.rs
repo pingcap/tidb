@@ -2666,9 +2666,9 @@ mod schema_route_tests {
                 .map(|info| info.get("db_name").or_else(|| info.get("name")).unwrap()["L"].as_str().unwrap().to_owned())
                 .collect()
         };
-        // Go sets the state of the information schema only.
+        // Go leaves the state of the memory schemas unset.
         for info in serde_json::from_str::<Vec<serde_json::Value>>(&answer("/schema")).unwrap() {
-            let unset = ["metrics_schema", "performance_schema"].contains(&info["db_name"]["L"].as_str().unwrap());
+            let unset = ["information_schema", "metrics_schema", "performance_schema"].contains(&info["db_name"]["L"].as_str().unwrap());
             assert_eq!(info["state"], if unset { 0 } else { 5 }, "{info}");
         }
         let mut all = names(&answer("/schema"));

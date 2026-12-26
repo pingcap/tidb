@@ -938,11 +938,11 @@ impl SessionExtendedInfoSchema {
 
     /// Go `RegisterVirtualTable` for a memory schema whose `tables` its
     /// init-time builder made: the schema joins every infoschema the DDL
-    /// reads (`TableByName`), as Go's `initVirtualTables` adds it.
+    /// reads (`TableByName`), as Go's `initVirtualTables` adds it. Go leaves
+    /// the state of these schemas' `DBInfo` unset.
     pub fn register_virtual_schema(
         db_id: i64,
         name: &str,
-        state: tidb_model::SchemaState,
         tables: &std::collections::HashMap<String, Arc<TableEntry>>,
     ) {
         let tables = tables
@@ -958,7 +958,6 @@ impl SessionExtendedInfoSchema {
                 name: tidb_ast::CiString::new(name.to_owned()),
                 charset: tidb_mysql::charset::DefaultCharset.to_owned(),
                 collate: tidb_mysql::charset::DefaultCollationName.to_owned(),
-                state,
                 deprecated_tables: tables.into(),
                 ..tidb_model::db::DBInfo::default()
             },

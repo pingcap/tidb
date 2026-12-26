@@ -261,8 +261,6 @@ pub fn tables(
             SessionExtendedInfoSchema::register_virtual_schema(
                 PERFORMANCE_SCHEMA_DB_ID,
                 "PERFORMANCE_SCHEMA",
-                // Go leaves the state of this schema's `DBInfo` unset.
-                tidb_model::SchemaState::NONE,
                 &tables,
             );
             tables
