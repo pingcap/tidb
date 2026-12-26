@@ -122,7 +122,6 @@ var dumpServiceIncompatibleFlags = []string{
 	flagCert,
 	flagKey,
 	flagCompleteInsert,
-	flagParams,
 	flagReadTimeout,
 	flagTransactionalConsistency,
 	flagPDAddr,
@@ -338,6 +337,12 @@ func (conf *Config) redacted() *Config {
 	c := *conf
 	c.OutputDirPath = objstore.RedactURL(c.OutputDirPath)
 	c.BackendOptions = c.BackendOptions.Redacted()
+	if c.DumpService != "" && len(c.SessionParams) != 0 {
+		c.SessionParams = make(map[string]any, len(conf.SessionParams))
+		for name := range conf.SessionParams {
+			c.SessionParams[name] = "[REDACTED]"
+		}
+	}
 	return &c
 }
 
@@ -492,7 +497,7 @@ func (*Config) DefineFlags(flags *pflag.FlagSet) {
 		units.BytesSize(float64(parquetfile.DefaultRowGroupMemoryLimitBytes)),
 		"Parquet row-group memory limit in bytes (flush threshold by accounted in-memory bytes), accepts human-readable units",
 	)
-	flags.String(flagDumpService, "", "Export using an external dump service at unix:///absolute/path.sock. Renders schema SQL using TiDB default session settings with time_zone='+00:00', character_set_connection='utf8mb4', character_set_results='utf8mb4'")
+	flags.String(flagDumpService, "", "Export using an external dump service at unix:///absolute/path.sock. Use --params to customize the local export session, which defaults to UTC and utf8mb4")
 }
 
 // ParseFromFlags parses dumpling's export.Config from flags.
@@ -833,6 +838,11 @@ func (conf *Config) ParseFromFlags(flags *pflag.FlagSet) error {
 		return errors.Trace(err)
 	}
 	for k, v := range params {
+		if conf.DumpService != "" {
+			// Keep the original key so validation can detect case-insensitive conflicts.
+			conf.SessionParams[k] = v
+			continue
+		}
 		conf.SessionParams[strings.ToLower(k)] = v
 	}
 

@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/br/pkg/version"
 	"github.com/pingcap/tidb/dumpling/cli"
 	tcontext "github.com/pingcap/tidb/dumpling/context"
+	"github.com/pingcap/tidb/dumpling/internal/kvsource"
 	"github.com/pingcap/tidb/dumpling/log"
 	"github.com/pingcap/tidb/pkg/dumpformat/sqlfile"
 	infoschema "github.com/pingcap/tidb/pkg/infoschema/context"
@@ -66,6 +67,9 @@ type Dumper struct {
 
 	extStore storeapi.Storage
 	dbHandle *sql.DB
+
+	kvSession  kvsource.SessionParams
+	kvPreamble []string
 
 	tidbPDClientForGC             pd.Client
 	tidbUseKeyspaceGC             bool
@@ -135,6 +139,11 @@ func NewDumper(ctx context.Context, conf *Config) (*Dumper, error) {
 
 	if conf.DumpService != "" {
 		conf.ServerInfo = version.ServerInfo{ServerType: version.ServerTypeDumpService}
+		err = configureDumpServiceSession(d)
+		if err != nil {
+			cancelFn()
+			return nil, err
+		}
 		err = runSteps(d,
 			initLogger,
 			createExternalStore,

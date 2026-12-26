@@ -506,6 +506,32 @@ func TestDumpServiceFlags(t *testing.T) {
 	require.Equal(t, "unix:///tmp/dumper.sock", conf.DumpService)
 	require.Equal(t, 32, conf.Threads)
 	require.NoError(t, validateDumpService(conf))
+	t.Run("session params", func(t *testing.T) {
+		for _, testCase := range []struct {
+			param   string
+			options []string
+			wantErr string
+		}{
+			{param: "SQL_SELECT_LIMIT=10", wantErr: "sql_select_limit is unavailable with --dump-service"},
+			{param: "tidb_snapshot=123", wantErr: "the service owns the snapshot"},
+			{param: "TX_ISOLATION=READ-COMMITTED", wantErr: "tx_isolation is unavailable with --dump-service"},
+			{param: "time_zone=invalid", wantErr: "set dump-service session variable time_zone"},
+			{param: "time_zone=+00:00,TIME_ZONE=+08:00", wantErr: "conflicting values for session variable time_zone"},
+			{param: "collation_connection=utf8mb4_bin,character_set_connection=latin1", wantErr: "must use the same character set"},
+			{param: "character_set_results=gbk", options: []string{"--filetype", "parquet"}, wantErr: "parquet data files require a UTF-8 character_set_results"},
+			{param: "sql_mode=NO_BACKSLASH_ESCAPES", wantErr: "schema files do not support NO_BACKSLASH_ESCAPES"},
+			{param: "time_zone=SYSTEM", wantErr: "SQL files require an explicit time_zone"},
+		} {
+			t.Run(testCase.param, func(t *testing.T) {
+				args := []string{"--dump-service", "unix:///tmp/dumper.sock", "--params", testCase.param}
+				conf := parseConfigFromArgsForTest(t, append(args, testCase.options...)...)
+				_, err := NewDumper(t.Context(), conf)
+				require.ErrorContains(t, err, testCase.wantErr)
+			})
+		}
+		conf := parseConfigFromArgsForTest(t, "--dump-service", "unix:///tmp/dumper.sock", "--params", "time_zone=+08:00")
+		require.Contains(t, conf.String(), `"SessionParams":{"time_zone":"[REDACTED]"}`)
+	})
 	for _, fileSize := range []string{"", "0", "1MiB"} {
 		for _, testCase := range []struct {
 			name     string
