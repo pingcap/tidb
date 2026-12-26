@@ -3504,6 +3504,9 @@ fn explain_analyze_delete_executes() {
 /// Go's (see the register's E03).
 #[test]
 fn explain_analyze_dml_roots_report_their_executor_stats_and_memory_like_go() {
+    // NextGen commits an autocommit write pessimistically by default, and its
+    // lock time is one more loop.
+    let _optimistic = crate::testkit::update_global_config(|config| config.pessimistic_txn.pessimistic_auto_commit.0 = false);
     let mut session = Session::new();
     session
         .run("CREATE TABLE t (a INT PRIMARY KEY, b INT, KEY(b))")
@@ -4330,6 +4333,9 @@ fn mask_durations(text: &str) -> String {
 /// ```
 #[test]
 fn explain_analyze_insert_root_reports_insert_runtime_stats_like_go() {
+    // NextGen commits an autocommit write pessimistically by default, and its
+    // lock time is one more loop.
+    let _optimistic = crate::testkit::update_global_config(|config| config.pessimistic_txn.pessimistic_auto_commit.0 = false);
     let mut session = Session::new();
     session
         .run("CREATE TABLE t (a INT PRIMARY KEY, b INT, KEY(b))")
@@ -4366,6 +4372,28 @@ fn explain_analyze_insert_root_reports_insert_runtime_stats_like_go() {
         assert!(!ru.is_empty(), "{sql}: the RU stats follow: {info}");
         assert_eq!(rows[0][7], memory, "{sql}");
     }
+}
+
+/// Go `tryLockKeys` records the time a pessimistic write waits for its locks on
+/// the write's own executor (`e.RuntimeStats().Record(..., 0)`), which counts
+/// one more loop: a Go server shows `loops:2` for these writes, and `loops:1`
+/// for an autocommit one.
+#[test]
+fn a_pessimistic_write_counts_its_lock_wait_as_a_loop() {
+    let _optimistic = crate::testkit::update_global_config(|config| config.pessimistic_txn.pessimistic_auto_commit.0 = false);
+    let mut session = Session::new();
+    session.run("CREATE TABLE lp (a INT PRIMARY KEY, b INT, KEY(b))").unwrap();
+    session.run("INSERT INTO lp VALUES (1,1),(2,2),(3,3)").unwrap();
+    let assert_loops = |session: &mut Session, sql: &str, loops: usize| {
+        let info = row_text(session.run(&format!("EXPLAIN ANALYZE {sql}")))[0][5].clone();
+        assert!(info.contains(&format!(", loops:{loops},")), "{sql}: {info}");
+    };
+    session.run("BEGIN PESSIMISTIC").unwrap();
+    assert_loops(&mut session, "INSERT INTO lp VALUES (5,5)", 2);
+    assert_loops(&mut session, "UPDATE lp SET b=b+1 WHERE a=1", 2);
+    assert_loops(&mut session, "DELETE FROM lp WHERE a=2", 2);
+    session.run("COMMIT").unwrap();
+    assert_loops(&mut session, "INSERT INTO lp VALUES (6,6)", 1);
 }
 
 /// `EXPLAIN ANALYZE` of a `Point_Get`/`Batch_Point_Get`/`IndexRangeScan`
