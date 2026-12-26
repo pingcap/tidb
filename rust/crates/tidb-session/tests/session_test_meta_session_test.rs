@@ -101,6 +101,10 @@ fn each_statement_moves_the_transaction_metrics_as_go_does() {
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("create table mt (a int primary key, b int)");
+    // Go counts every session's queries, the background ones' too: this
+    // session has a group of its own.
+    tk.must_exec("create resource group rg_mt ru_per_sec = 100000");
+    tk.must_exec("set resource group rg_mt");
     // Load what the statements below would otherwise load through SQL.
     tk.must_exec("insert into mt values (1, 1)");
     tk.must_query("select * from mt").check(["1 1"]);
@@ -120,7 +124,7 @@ fn each_statement_moves_the_transaction_metrics_as_go_does() {
             statements("error").1,
         ]
     };
-    let queries = || RESOURCE_GROUP_QUERY_TOTAL.with_label_values(&["default", "default"]).get() as u64;
+    let queries = || RESOURCE_GROUP_QUERY_TOTAL.with_label_values(&["rg_mt", "rg_mt"]).get() as u64;
     let none = [0; 7];
     let one_commit = [1, 0, 0, 1, 1, 0, 0];
     for (sql, optimistic, pessimistic, counted) in [
