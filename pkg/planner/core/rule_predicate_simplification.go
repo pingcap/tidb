@@ -409,15 +409,45 @@ func recursiveRemoveRedundantORBranch(sctx base.PlanContext, predicate expressio
 	return expression.ComposeDNFCondition(sctx.GetExprCtx(), newORList...)
 }
 
-// containsEqualExpr reports whether target equals (by Equals(), which is collation-sensitive,
-// unlike HashCode()) any expression in exprs.
+// containsEqualExpr reports whether target is the same expression as any in exprs.
+// HashCode() is not enough because it ignores collation, and neither is
+// Equals() alone: the collation a function compares strings with is derived
+// from its arguments for EQ, LT, LIKE, ... and is not part of its return type.
+// `LOWER(a) = b` and `LOWER(a) COLLATE utf8mb4_general_ci = b` are Equals()
+// to each other, but match different rows when a and b have different
+// collations.
 func containsEqualExpr(exprs []expression.Expression, target expression.Expression) bool {
 	for _, e := range exprs {
-		if e.Equals(target) {
+		if e.Equals(target) && sameCollation(e, target) {
 			return true
 		}
 	}
 	return false
+}
+
+// sameCollation reports whether every scalar function in expr and its
+// counterpart in another (which must be Equals() to expr) use the same
+// charset and collation.
+func sameCollation(expr, another expression.Expression) bool {
+	sf, ok := expr.(*expression.ScalarFunction)
+	if !ok {
+		return true
+	}
+	anotherSF, ok := another.(*expression.ScalarFunction)
+	if !ok {
+		return false
+	}
+	cs1, coll1 := sf.CharsetAndCollation()
+	cs2, coll2 := anotherSF.CharsetAndCollation()
+	if cs1 != cs2 || coll1 != coll2 {
+		return false
+	}
+	for i, arg := range sf.GetArgs() {
+		if !sameCollation(arg, anotherSF.GetArgs()[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // Name implements base.LogicalOptRule.<1st> interface.
