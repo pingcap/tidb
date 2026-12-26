@@ -15549,6 +15549,8 @@ dependencies = [
  "tidb-syssession",
  "tidb-systimemon",
  "tidb-table",
+ "tidb-tblctx",
+ "tidb-timeutil",
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-unistore",

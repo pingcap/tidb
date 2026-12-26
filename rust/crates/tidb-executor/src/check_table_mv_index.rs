@@ -531,7 +531,7 @@ impl MvIndexChecker<'_> {
             ..tipb::IndexScan::default()
         };
         tidb_table::tables::scan_from_infos::set_pb_columns_default_value(
-            &self.statement.time_zone,
+            self.se,
             &mut idx_scan.columns,
             cols,
             tbl_info.name.original(),

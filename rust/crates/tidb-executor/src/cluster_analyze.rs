@@ -679,7 +679,7 @@ mod tests {
         assert_eq!(schema.handle_positions, vec![1, 0]);
         assert_eq!(schema.statistics_slots(&plan), vec![0, 1, 2]);
         let request = schema
-            .request(&plan, &AnalyzeOptions::default(), 0.01, 0, &tidb_datatype::SessionTimeZone::utc())
+            .request(&plan, &AnalyzeOptions::default(), 0.01, 0, &tidb_tblctx::StaticMutateContext::new())
             .unwrap();
         let request: tidb_proto::tipb::AnalyzeReq =
             prost::Message::decode(request.data.as_slice()).unwrap();
@@ -707,7 +707,7 @@ mod tests {
         let plan = cluster_analyze_plan(&table, None, false).unwrap();
         let schema = super::sampling::SamplingSchema::new(&table, &plan).unwrap();
         let request = schema
-            .request(&plan, &AnalyzeOptions::default(), 0.01, 0, &tidb_datatype::SessionTimeZone::utc())
+            .request(&plan, &AnalyzeOptions::default(), 0.01, 0, &tidb_tblctx::StaticMutateContext::new())
             .unwrap();
         let request: tidb_proto::tipb::AnalyzeReq =
             prost::Message::decode(request.data.as_slice()).unwrap();
@@ -738,13 +738,13 @@ mod tests {
         };
         let plan = cluster_analyze_plan(&table, None, false).unwrap();
         let schema = super::sampling::SamplingSchema::new(&table, &plan).unwrap();
-        let zone = tidb_datatype::SessionTimeZone::utc();
-        let request = schema.request(&plan, &AnalyzeOptions::default(), 0.01, 0, &zone).unwrap();
+        let ctx = tidb_tblctx::StaticMutateContext::new();
+        let request = schema.request(&plan, &AnalyzeOptions::default(), 0.01, 0, &ctx).unwrap();
         let request: tidb_proto::tipb::AnalyzeReq = prost::Message::decode(request.data.as_slice()).unwrap();
         let sent = request.col_req.unwrap().columns_info;
         assert_eq!(sent.iter().map(|column| column.default_val.is_some()).collect::<Vec<_>>(), [false, true, false]);
         let mut scanned = tidb_util::misc::columns_to_proto(&schema.columns, false, false, false);
-        tidb_table::tables::scan_from_infos::set_pb_columns_default_value(&zone, &mut scanned, &schema.columns, "t").unwrap();
+        tidb_table::tables::scan_from_infos::set_pb_columns_default_value(&ctx, &mut scanned, &schema.columns, "t").unwrap();
         assert_eq!(sent, scanned);
     }
 

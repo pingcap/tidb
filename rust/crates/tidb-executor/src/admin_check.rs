@@ -175,7 +175,7 @@ fn check_record_and_index_in(
                 }
                 // NULL value is regarded as its default value.
                 row[offset] = column
-                    .origin_default_value(context.type_flags(), context.zone())
+                    .origin_default_value(context.type_flags(), context.zone(), context.expression())
                     .map_err(decode)?;
             }
             // A row outside a partial index's condition has no entry. Go checks

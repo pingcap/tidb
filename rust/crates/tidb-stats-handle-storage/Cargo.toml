@@ -32,6 +32,8 @@ tidb-parser = { path = "../tidb-parser" }
 tidb-stats = { path = "../tidb-stats" }
 tidb-syssession = { path = "../tidb-syssession" }
 tidb-table = { path = "../tidb-table" }
+tidb-tblctx = { path = "../tidb-tblctx" }
+tidb-timeutil = { path = "../tidb-timeutil" }
 chrono.workspace = true
 tidb-log = { path = "../tidb-log" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }

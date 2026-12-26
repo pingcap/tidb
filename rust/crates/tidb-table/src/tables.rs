@@ -71,6 +71,7 @@ pub use table_meta::{
     Index,
     RowDecodeContext, TableCharset, TableHandle,
 };
+pub use index_entries::build_rowcodec_col_info_for_index_columns;
 pub use index_entries::index_key_bounds;
 use table_meta::NonPublicIndex;
 
@@ -774,7 +775,7 @@ impl PointRowDecoder {
             };
             let default_datum = |index: usize| {
                 table.public_columns[index]
-                    .origin_default_value(context.type_flags(), context.zone())
+                    .origin_default_value(context.type_flags(), context.zone(), context.expression())
                     .map_err(KvTableError::into_mysql_error)
             };
             return tidb_rowcodec::decode_row_to_datums(
@@ -4157,7 +4158,7 @@ impl TableCommon {
         // Go `AddRecord` writes `WritableCols`: past the public columns, the
         // ones a DDL is adding or changing.
         let write_row =
-            self.insert_write_row(row, stats_ctx, tidb_exprctx::Columns::type_flags(ctx), &zone)?;
+            self.insert_write_row(row, ctx, stats_ctx, tidb_exprctx::Columns::type_flags(ctx), &zone)?;
         let row = write_row.as_deref().unwrap_or(row);
         // Go `addRecord`: every record key is unique. A clustered key derives
         // it from visible columns; a heap table derives it from `_tidb_rowid`,

@@ -201,6 +201,7 @@ impl TableCommon {
     pub(crate) fn insert_write_row(
         &self,
         row: &[Datum],
+        columns: &dyn tidb_exprctx::Columns,
         ctx: Option<&dyn tidb_tblctx::MutateContext>,
         flags: ConversionFlags,
         zone: &SessionTimeZone,
@@ -222,7 +223,7 @@ impl TableCommon {
                 )?
             } else {
                 column
-                    .origin_default_value(flags, zone)?
+                    .origin_default_value(flags, zone, columns)?
             };
         }
         Ok(Some(write_row))
@@ -256,7 +257,7 @@ impl TableCommon {
         physical_id: i64,
         handle: &TableHandle,
         old: &[Datum],
-        ctx: Option<&dyn tidb_tblctx::MutateContext>,
+        ctx: &dyn tidb_tblctx::MutateContext,
         flags: ConversionFlags,
         zone: &SessionTimeZone,
     ) -> Result<Vec<(usize, Datum)>, KvTableError> {
@@ -286,12 +287,12 @@ impl TableCommon {
                         Some(dependency) => Self::cast_into_column(
                             old.get(dependency).cloned().unwrap_or(Datum::Null),
                             column,
-                            ctx,
+                            Some(ctx),
                             flags,
                             zone,
                         ),
                         None => column
-                            .origin_default_value(flags, zone),
+                            .origin_default_value(flags, zone, ctx),
                     },
                 };
                 value.map(|value| (offset, value))
@@ -320,7 +321,7 @@ impl TableCommon {
         }
         let flags = ctx.write_conversion_flags();
         let zone = ctx.session_zone();
-        let stored = self.stored_nonpublic_values(store, physical_id, handle, old, Some(ctx), flags, &zone)?;
+        let stored = self.stored_nonpublic_values(store, physical_id, handle, old, ctx, flags, &zone)?;
         let mut old_row = self.public_write_row(old);
         let mut new_row = self.public_write_row(new);
         let columns = Arc::clone(&self.columns);
@@ -375,7 +376,7 @@ impl TableCommon {
             physical_id,
             handle,
             old,
-            Some(ctx),
+            ctx,
             ctx.write_conversion_flags(),
             &zone,
         )?;

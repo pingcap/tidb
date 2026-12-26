@@ -27,6 +27,7 @@ go_answers! { "fix_a09_go.txt":
     alter_sequence_restart,
     renamed_sequence_keeps_its_name,
     timestamp_default_current_date,
+    added_column_with_current_date_default,
     partition_by_key_without_columns,
     partition_expression_text,
     foreign_key_child_index,

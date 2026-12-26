@@ -58,73 +58,80 @@ pub fn literal_default(column: &ColumnInfo, table: &str) -> Result<Datum, RowEnc
     materialise(column, &declared, table, None)
 }
 
-/// The datum one column's `OriginDefaultValue` materialises to.
+/// Go `GetColOriginDefaultValueWithoutStrictSQLMode`: what a read gives a
+/// column the stored row has no entry for, which is every row written before
+/// an `ALTER TABLE ... ADD COLUMN`. `ctx` is the statement's: a TIMESTAMP is in
+/// its zone, and `CURRENT_DATE`, which the DDL stores as that word, is its day.
 ///
-/// This is what a *read* substitutes for a column the stored row has no entry
-/// for at all, which is every row written before an `ALTER TABLE ... ADD
-/// COLUMN`: Go encodes it into the coprocessor request
-/// (`tables.SetPBColumnsDefaultValue` ->
-/// `GetColOriginDefaultValueWithoutStrictSQLMode`), so the scan -- and the
-/// `ANALYZE` reading through it -- sees the default rather than NULL.
-///
-/// A nil interface is Go's nil `OriginDefaultValue`, whose read *is* NULL
-/// (`pkg/table/column.go`'s `getColDefaultValueFromNil`). Unlike a declared
-/// default this one is always a literal: the DDL that added the column
-/// evaluated any expression once, at that moment, and stored the result.
-pub fn origin_default(column: &ColumnInfo, table: &str) -> Result<Datum, MysqlError> {
+/// # Errors
+/// The stored default is no value of the column.
+pub fn get_col_origin_default_value_without_strict_sql_mode(
+    ctx: &dyn tidb_exprctx::Columns,
+    column: &ColumnInfo,
+    table: &str,
+) -> Result<Datum, MysqlError> {
     let default = column.get_origin_default_value();
-    // Go `getColDefaultValue` reads a time column's origin through
-    // `GetTimeValue`, which evaluates the words `CURRENT_TIMESTAMP` and
-    // `CURRENT_DATE` (the date part only) rather than parsing them.
-    if let (Some(time_type), Some(tidb_model::GoAnyView::String(bytes))) = (
-        match column.get_type() {
-            FieldTypeCode::Date | FieldTypeCode::NewDate => Some(tidb_datatype::TimeType::Date),
-            FieldTypeCode::Datetime => Some(tidb_datatype::TimeType::DateTime),
-            FieldTypeCode::Timestamp => Some(tidb_datatype::TimeType::Timestamp),
-            _ => None,
-        },
-        default.view(),
-    ) {
-        let word = bytes.as_bytes();
-        let current_date = word.eq_ignore_ascii_case(b"CURRENT_DATE");
-        if current_date || word.eq_ignore_ascii_case(CURRENT_TIMESTAMP.as_bytes()) {
-            use chrono::{Datelike, Timelike};
-            let now = chrono::Local::now();
-            let fsp = if time_type == tidb_datatype::TimeType::Date {
-                0
+    let text = match default.view() {
+        Some(GoAnyView::String(text)) => Some(text.as_bytes()),
+        _ => None,
+    };
+    if let Some(value) = text.and_then(|text| clock_word_default(ctx, column, text)) {
+        return value;
+    }
+    let mut value = origin_default(column, table)?;
+    // Go `getColDefaultValue`: a TIMESTAMP's stored literal is in UTC -- the
+    // system zone before ColumnInfoVersion1.
+    if let (FieldTypeCode::Timestamp, Some(text), Datum::Time(time)) = (column.get_type(), text, &mut value) {
+        if text != b"0000-00-00 00:00:00" && !time.is_zero() {
+            let source = if column.version >= tidb_model::column::COLUMN_INFO_VERSION1 {
+                SessionTimeZone::utc()
             } else {
-                column.field_type.decimal().max(0)
+                tidb_timeutil::system_location().into()
             };
-            let (hour, minute, second, micro) = if current_date {
-                (0, 0, 0, 0)
-            } else {
-                (
-                    now.hour(),
-                    now.minute(),
-                    now.second(),
-                    now.nanosecond() / 1000,
-                )
-            };
-            let micro = if fsp == 0 {
-                0
-            } else {
-                micro / 10u32.pow(6 - fsp as u32) * 10u32.pow(6 - fsp as u32)
-            };
-            let time = Time::from_date_checked(
-                now.year(),
-                now.month() as i32,
-                now.day() as i32,
-                hour as i32,
-                minute as i32,
-                second as i32,
-                micro as i32,
-                time_type,
-                i64::from(fsp),
-            )
-            .map_err(|_| get_default_failed(column))?;
-            return Ok(Datum::new_time(time));
+            time.convert_time_zone(&source, &ctx.time_zone()).map_err(|error| error.to_string())?;
         }
     }
+    Ok(value)
+}
+
+/// Go `GetTimeValue` of a clock word stored as `column`'s default, `None` for
+/// any other text and for a column that holds no date.
+pub(crate) fn clock_word_default(
+    ctx: &dyn tidb_exprctx::Columns,
+    column: &ColumnInfo,
+    text: &[u8],
+) -> Option<Result<Datum, MysqlError>> {
+    let kind = match column.get_type() {
+        FieldTypeCode::Date | FieldTypeCode::NewDate => tidb_datatype::TimeType::Date,
+        FieldTypeCode::Datetime => tidb_datatype::TimeType::DateTime,
+        FieldTypeCode::Timestamp => tidb_datatype::TimeType::Timestamp,
+        _ => return None,
+    };
+    if !tidb_expr::is_clock_word(text) {
+        return None;
+    }
+    let zone = ctx.time_zone();
+    // Go `GetStmtTimestamp` reads the wall clock when nothing set it.
+    let clock = ctx.now().unwrap_or_else(|| tidb_tblctx::resolve_statement_clock(None, &zone));
+    let fsp = i64::from(column.field_type.decimal());
+    Some(
+        tidb_expr::clock_word_value(text, Some(clock), &zone, kind, fsp)
+            .map(Datum::new_time)
+            .map_err(|_| get_default_failed(column)),
+    )
+}
+
+/// A column's literal `OriginDefaultValue` cast to its type, times as stored.
+/// [`get_col_origin_default_value_without_strict_sql_mode`] is what a read
+/// takes.
+///
+/// A nil interface is Go's nil `OriginDefaultValue`, whose read *is* NULL
+/// (`pkg/table/column.go`'s `getColDefaultValueFromNil`).
+///
+/// # Errors
+/// The stored default is no value of the column, or a clock word.
+pub fn origin_default(column: &ColumnInfo, table: &str) -> Result<Datum, MysqlError> {
+    let default = column.get_origin_default_value();
     let datum = materialise(column, &default, table, None).map_err(|error| MysqlError::unknown(error.0))?;
     // Go `GetColOriginDefaultValueWithoutStrictSQLMode` -> `getColDefaultValue`
     // casts the stored text to the column's type (`CastColumnValue`,

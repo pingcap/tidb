@@ -2802,39 +2802,15 @@ fn statement_instant_text(
     time_type: tidb_datatype::TimeType,
     decimal: i64,
 ) -> String {
-    use chrono::{Datelike, Timelike};
-    let (seconds, nanos, offset) = tidb_exprctx::Columns::now(context.get_expr_ctx().get_eval_ctx()).unwrap_or_else(|| {
-        let now = chrono::Local::now();
-        (
-            now.timestamp(),
-            now.timestamp_subsec_nanos(),
-            now.offset().local_minus_utc(),
-        )
-    });
-    let utc = chrono::DateTime::from_timestamp(seconds, nanos).unwrap_or_default();
-    let wall = if time_type == tidb_datatype::TimeType::Timestamp {
-        utc.naive_utc()
-    } else {
-        utc.naive_utc() + chrono::Duration::seconds(i64::from(offset))
-    };
-    let fsp = decimal.clamp(0, 6);
-    tidb_datatype::Time::from_date_checked(
-        wall.year(),
-        i32::try_from(wall.month()).expect("a month fits in i32"),
-        i32::try_from(wall.day()).expect("a day fits in i32"),
-        i32::try_from(wall.hour()).expect("an hour fits in i32"),
-        i32::try_from(wall.minute()).expect("a minute fits in i32"),
-        i32::try_from(wall.second()).expect("a second fits in i32"),
-        if fsp == 0 {
-            0
-        } else {
-            i32::try_from(wall.nanosecond() / 1_000).expect("microseconds fit in i32")
-        },
-        time_type,
-        fsp,
-    )
-    .expect("the statement's calendar date is a valid time")
-    .to_string()
+    let context = context.get_expr_ctx().get_eval_ctx();
+    let mut zone = tidb_exprctx::Columns::time_zone(context);
+    let clock = tidb_exprctx::Columns::now(context).unwrap_or_else(|| tidb_tblctx::resolve_statement_clock(None, &zone));
+    if time_type == tidb_datatype::TimeType::Timestamp {
+        zone = tidb_datatype::SessionTimeZone::utc();
+    }
+    tidb_expr::clock_word_value(b"CURRENT_TIMESTAMP", Some(clock), &zone, time_type, decimal.clamp(0, 6))
+        .expect("the statement's calendar date is a valid time")
+        .to_string()
 }
 
 /// Go `generateOriginDefaultValue` over a column just built, under the

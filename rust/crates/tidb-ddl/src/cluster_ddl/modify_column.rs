@@ -1279,18 +1279,21 @@ fn preserve_origin_default_value(new_col: &mut tidb_model::ColumnInfo, old_col: 
     if new_col.get_origin_default_value().is_nil() || old_col.field_type == new_col.field_type {
         return Ok(());
     }
+    // Go `newReorgExprCtx()`.
+    let reorg_ctx = tidb_tblctx::StaticMutateContext::for_reorg_meta(0, tidb_datatype::SessionTimeZone::utc());
     let string_storage = tidb_ddl_build::modify_column_change::is_string_storage_type;
     if string_storage(old_col.field_type.code()) && string_storage(new_col.field_type.code()) {
         // Older versions could leave an oversized origin default after
         // narrowing. Decode it as SELECT would, then enforce the target
         // length strictly.
-        let value = tidb_table::origin_default::origin_default(old_col, "").map_err(DdlPlanError::from_mysql_error)?;
+        let value = tidb_table::origin_default::get_col_origin_default_value_without_strict_sql_mode(&reorg_ctx, old_col, "")
+            .map_err(DdlPlanError::from_mysql_error)?;
         if let Some(converted) = convert_origin_default_strictly(&value, new_col) {
             new_col.origin_default_value =
                 tidb_model::ColumnDefaultValue::string_bytes(converted.to_bytes().unwrap_or_default()).into();
             return Ok(());
         }
-    } else if tidb_table::origin_default::materialise(new_col, &new_col.get_origin_default_value(), "", None)
+    } else if tidb_table::origin_default::get_col_origin_default_value_without_strict_sql_mode(&reorg_ctx, new_col, "")
         .is_ok_and(|value| convert_origin_default_strictly(&value, new_col).is_some())
     {
         return Ok(());

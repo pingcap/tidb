@@ -428,7 +428,7 @@ impl PhysicalTableScan {
             executor_id = self::executor_id(plan);
         }
         tidb_table::tables::scan_from_infos::set_pb_columns_default_value(
-            &ctx.expr_ctx.time_zone(),
+            ctx.expr_ctx,
             &mut ts_exec.columns,
             &self.columns,
             table.name.original(),
@@ -531,7 +531,7 @@ impl PhysicalTableScan {
 
         let executor_id = executor_id(plan);
         tidb_table::tables::scan_from_infos::set_pb_columns_default_value(
-            &ctx.expr_ctx.time_zone(),
+            ctx.expr_ctx,
             &mut pts_exec.columns,
             &self.columns,
             table.name.original(),

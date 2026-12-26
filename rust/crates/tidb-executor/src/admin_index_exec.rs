@@ -312,7 +312,7 @@ impl RecoverIndexExec {
         let mut tbl_scan = tidb_table::tables::scan_from_infos::build_table_scan_from_infos(&tbl_info, &self.columns, false);
         tbl_scan.table_id = Some(self.physical_id);
         tidb_table::tables::scan_from_infos::set_pb_columns_default_value(
-            &statement.time_zone,
+            &self.admin.ctx,
             &mut tbl_scan.columns,
             &self.columns,
             tbl_info.name.original(),
@@ -680,7 +680,7 @@ impl CleanupIndexExec {
             ..tipb::IndexScan::default()
         };
         tidb_table::tables::scan_from_infos::set_pb_columns_default_value(
-            &statement.time_zone,
+            &self.admin.ctx,
             &mut idx_scan.columns,
             &self.columns,
             tbl_info.name.original(),

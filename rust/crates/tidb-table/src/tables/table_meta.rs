@@ -424,15 +424,22 @@ impl crate::column::Column {
     /// Go stores the written DEFAULT as given and casts it to the column's
     /// own type when a row reads it (`GetColOriginDefaultValue` ->
     /// `CastValue`), which is why `DECIMAL(6,2) DEFAULT 3.14159` reports
-    /// `'3.14159'` in SHOW CREATE but reads back as `3.14`.
+    /// `'3.14159'` in SHOW CREATE but reads back as `3.14`. A clock word is
+    /// read from the clock of `ctx`, the statement's.
     pub fn origin_default_value(
         &self,
         flags: ConversionFlags,
         zone: &SessionTimeZone,
+        ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<Datum, super::KvTableError> {
         let Some(value) = &self.origin_default else {
             return Ok(Datum::Null);
         };
+        if let Datum::String(text) = value {
+            if let Some(value) = crate::origin_default::clock_word_default(ctx, &self.read(), text.bytes()) {
+                return value.map_err(super::KvTableError::Mysql);
+            }
+        }
         let converted = crate::column_default::materialize_stored_literal(
             value,
             &self.read().field_type,

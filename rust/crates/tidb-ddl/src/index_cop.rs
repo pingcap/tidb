@@ -267,7 +267,7 @@ fn construct_table_scan_pb(base: &CopContextBase, physical_id: i64) -> Result<ti
     let mut scan = tidb_table::tables::scan_from_infos::build_table_scan_from_infos(&table, columns, false);
     scan.table_id = Some(physical_id);
     tidb_table::tables::scan_from_infos::set_pb_columns_default_value(
-        &base.expr_context.eval_ctx().session_zone(),
+        base.expr_context.eval_ctx(),
         &mut scan.columns,
         columns,
         table.name.original(),

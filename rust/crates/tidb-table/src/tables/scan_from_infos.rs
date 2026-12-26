@@ -117,7 +117,7 @@ pub fn build_partition_table_scan_from_infos(
 /// # Errors
 /// An origin default cannot be materialised or encoded.
 pub fn set_pb_columns_default_value(
-    zone: &tidb_datatype::SessionTimeZone,
+    ctx: &dyn tidb_exprctx::Columns,
     pb_columns: &mut [tipb::ColumnInfo],
     columns: &[GoShared<ColumnInfo>],
     table_name: &str,
@@ -133,31 +133,9 @@ pub fn set_pb_columns_default_value(
             continue;
         }
 
-        let mut d = crate::origin_default::origin_default(&c, table_name)?;
-        // Go `getColDefaultValue`: a TIMESTAMP's stored literal (neither the
-        // zero datetime nor CURRENT_TIMESTAMP) is in UTC -- the system zone
-        // before ColumnInfoVersion1 -- and is converted to the statement's
-        // zone, which `EncodeValue(loc)` then encodes back.
-        if c.get_type() == tidb_datatype::FieldTypeCode::Timestamp {
-            if let (Some(tidb_model::GoAnyView::String(text)), tidb_datatype::Datum::Time(time)) =
-                (c.get_origin_default_value().view(), &mut d)
-            {
-                let text = text.as_bytes();
-                if text != b"0000-00-00 00:00:00"
-                    && !text.eq_ignore_ascii_case(b"CURRENT_TIMESTAMP")
-                    && !time.is_zero()
-                {
-                    let source = if c.version >= tidb_model::column::COLUMN_INFO_VERSION1 {
-                        tidb_datatype::SessionTimeZone::utc()
-                    } else {
-                        tidb_timeutil::system_location().into()
-                    };
-                    time.convert_time_zone(&source, zone).map_err(|err| err.to_string())?;
-                }
-            }
-        }
+        let d = crate::origin_default::get_col_origin_default_value_without_strict_sql_mode(ctx, &c, table_name)?;
         pb_columns[i].default_val = Some(
-            tidb_codec::encode_value_as_bytes_in_timezone(zone, &d).map_err(|err| err.to_string())?,
+            tidb_codec::encode_value_as_bytes_in_timezone(&ctx.time_zone(), &d).map_err(|err| err.to_string())?,
         );
     }
     Ok(())

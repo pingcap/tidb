@@ -227,7 +227,7 @@ impl ChunkDecoder {
                 continue;
             }
             let default = table.columns()[offset]
-                .origin_default_value(context.type_flags(), context.zone())?;
+                .origin_default_value(context.type_flags(), context.zone(), context.expression())?;
             chunk.append_datum(index, &default);
         }
         Ok(())
@@ -671,7 +671,7 @@ impl RowDecoder {
             return Err(KvTableError::Decode("Miss column".to_owned()));
         }
         column
-            .origin_default_value(self.context.type_flags(), self.context.zone())
+            .origin_default_value(self.context.type_flags(), self.context.zone(), self.context.expression())
     }
 
     fn changing_value(
@@ -1012,7 +1012,7 @@ fn column_origin_default_for_checksum(
 ) -> Result<Datum, KvTableError> {
     if column.origin_default.is_some() {
         return column
-            .origin_default_value(context.type_flags(), context.zone());
+            .origin_default_value(context.type_flags(), context.zone(), context.expression());
     }
     crate::column_default::get_col_default_value_from_nil(
         &column.read().field_type,

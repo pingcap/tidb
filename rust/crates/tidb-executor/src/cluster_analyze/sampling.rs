@@ -244,12 +244,12 @@ impl SamplingSchema {
         options: &AnalyzeOptions,
         rate: f64,
         flags: u64,
-        zone: &tidb_datatype::SessionTimeZone,
+        ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<EncodedColumnRequest, AnalyzeError> {
         let sample_rate = if options.num_samples > 0 { 0.0 } else { rate };
         let mut columns_info = tidb_util::misc::columns_to_proto(&self.columns, self.pk_is_handle, false, false);
         tidb_table::tables::scan_from_infos::set_pb_columns_default_value(
-            zone,
+            ctx,
             &mut columns_info,
             &self.columns,
             &self.table_name,
@@ -258,7 +258,7 @@ impl SamplingSchema {
         let data = tipb::AnalyzeReq {
             tp: Some(tipb::AnalyzeType::TypeFullSampling as i32),
             flags: Some(flags),
-            time_zone_offset: Some(zone.dag_zone().1),
+            time_zone_offset: Some(ctx.time_zone().dag_zone().1),
             col_req: Some(tipb::AnalyzeColumnsReq {
                 bucket_size: Some(options.num_buckets as i64),
                 sample_size: Some(options.num_samples as i64),
@@ -451,7 +451,7 @@ where
         options,
         rate,
         statement.eval_context.push_down_flags(),
-        &statement.eval_context.session_zone(),
+        &*statement.eval_context,
     )?;
     // Go `AnalyzeColumnsExec.open`: `memTracker = memory.NewTracker(PlanID, -1)`
     // attached to the statement's tracker, which ANALYZE attached to

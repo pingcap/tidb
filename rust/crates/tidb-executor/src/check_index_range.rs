@@ -75,7 +75,7 @@ impl CheckIndexRangeExec {
         let mut exec_pb = self.construct_index_scan_pb();
         if let Some(idx_scan) = exec_pb.idx_scan.as_mut() {
             tidb_table::tables::scan_from_infos::set_pb_columns_default_value(
-                &statement.time_zone,
+                &self.ctx,
                 &mut idx_scan.columns,
                 &self.cols,
                 self.table.name.original(),
