@@ -1736,6 +1736,9 @@ mod tests {
     #[test]
     fn cluster_summary_batch_evicted_requires_process() {
         let mut session = Session::new();
+        let _served = serve_own_status_port(&mut session, ProcessRegistry::default(), |session| {
+            session.set_process_privilege(true);
+        });
         session.set_user("summary_reader@%".into(), "summary_reader@localhost".into());
         let error = session
             .run("SELECT * FROM information_schema.STATEMENTS_SUMMARY_EVICTED")
