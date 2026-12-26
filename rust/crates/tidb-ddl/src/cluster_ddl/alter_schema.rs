@@ -531,16 +531,8 @@ fn get_uncommitted_txn_ids(
         "get uncommitted txn id",
         &[
             tidb_log::Field::new("txn count", tidb_log::Value::I64(ids.len() as i64)),
-            tidb_log::Field::new(
-                "query time",
-                tidb_log::Value::Duration(i64::try_from(query_dur.as_nanos()).unwrap_or(i64::MAX)),
-            ),
-            tidb_log::Field::new(
-                "parse time",
-                tidb_log::Value::Duration(
-                    i64::try_from(started.elapsed().saturating_sub(query_dur).as_nanos()).unwrap_or(i64::MAX),
-                ),
-            ),
+            tidb_log::Field::duration("query time", query_dur),
+            tidb_log::Field::duration("parse time", started.elapsed().saturating_sub(query_dur)),
         ],
     );
     Ok(ids)

@@ -932,6 +932,7 @@ fn run_insert_rows(
     else {
         unreachable!("the INSERT target was validated before reading its source")
     };
+    let is_ttl_table = kv.read_meta().ttl_info.is_some();
 
     // Go's planner wraps a partitioned INSERT target in
     // `partitionTableWithGivenSets`: names are resolved once, then every
@@ -1485,15 +1486,27 @@ fn run_insert_rows(
                 let zero_is_explicit = ctx.auto_increment_zero_is_explicit();
                 let mut run: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
                 // Go `handleErr`: IGNORE makes the allocator's failure a
-                // warning, and the ids it did not hand out are 0.
-                let warn_exhausted = || {
-                    let error = kv.auto_id_exhausted_error();
+                // warning, and the ids it did not hand out are 0. The AutoID
+                // service's retry limit stays an error.
+                let warned = |error: &AutoIdError| {
+                    let error = match error {
+                        AutoIdError::Exhausted if insert.ignore => kv.auto_id_exhausted_error(),
+                        AutoIdError::Store(error)
+                            if insert.ignore
+                                && !error.is_rpc_retry_limit_error()
+                                && ctx.statement_memory().check().is_ok() =>
+                        {
+                            error.clone().into()
+                        }
+                        _ => return false,
+                    };
                     ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
                         tidb_context::WarningLevel::Warning,
                         error.code,
                         error.message,
                         error.identity,
                     ));
+                    true
                 };
                 for (position, (index, supplied)) in auto_rows.iter().enumerate() {
                     if *supplied
@@ -1523,10 +1536,9 @@ fn run_insert_rows(
                     });
                     let mut preallocated = None;
                     let mut run_error = None;
-                    if batch_values
-                        && !ctx.auto_increment_retry_pending()
-                        && kv.row_takes_auto_increment_id(&new_rows[*index], zero_is_explicit && *supplied)
-                    {
+                    let takes_id =
+                        kv.row_takes_auto_increment_id(&new_rows[*index], zero_is_explicit && *supplied);
+                    if batch_values && !ctx.auto_increment_retry_pending() && takes_id {
                         if run.is_empty() {
                             let count = 1 + auto_rows[position + 1..]
                                 .iter()
@@ -1543,8 +1555,7 @@ fn run_insert_rows(
                                 Ok((first, increment)) => {
                                     run.extend((0..count as u64).map(|k| first.wrapping_add(k.wrapping_mul(increment))));
                                 }
-                                Err(AutoIdError::Exhausted) if insert.ignore => {
-                                    warn_exhausted();
+                                Err(error) if warned(&error) => {
                                     run.extend(std::iter::repeat_n(0, count));
                                 }
                                 Err(error) => run_error = Some(error),
@@ -1565,10 +1576,8 @@ fn run_insert_rows(
                     let applied = match run_error {
                         Some(error) => Err(error),
                         None => match apply(preallocated) {
-                            Err(AutoIdError::Exhausted) if insert.ignore => {
-                                warn_exhausted();
-                                apply(Some(0))
-                            }
+                            // An explicit id's failed rebase is returned.
+                            Err(error) if takes_id && warned(&error) => apply(Some(0)),
                             applied => applied,
                         },
                     };
@@ -1629,10 +1638,8 @@ fn run_insert_rows(
                                         |_| value.parse::<u64>().map_or(0, |id| id as i64),
                                     ))
                                 }
-                                AutoIdError::Store(detail) => {
-                                    return Err(DriverError::from(
-                                        tidb_terror::MysqlError::unknown(detail.0),
-                                    ));
+                                AutoIdError::Store(error) => {
+                                    return Err(DriverError::from(tidb_terror::MysqlError::from(error)));
                                 }
                             }
                         }
@@ -2077,6 +2084,9 @@ fn run_insert_rows(
                         fk.borrow_mut()
                             .insert_row_need_to_check(catalog, &database, &table_name, row, ctx)?;
                     }
+                    if is_ttl_table {
+                        ctx.add_insert_ttl_row();
+                    }
                 }
                 Err(error) => {
                     let rendered = kv_write_error(error);
@@ -2201,8 +2211,8 @@ fn adjust_auto_random_datum(
                 tidb_datatype::types_errors::ERR_OVERFLOW
                     .gen_with_stack(format!("constant {value} overflows {type_name}")),
             ),
-            AutoRandomError::AutoId(AutoIdError::Store(detail)) => {
-                DriverError::from(tidb_terror::MysqlError::unknown(detail.0))
+            AutoRandomError::AutoId(AutoIdError::Store(error)) => {
+                DriverError::from(tidb_terror::MysqlError::from(error))
             }
             AutoRandomError::NotApplicable
             | AutoRandomError::RebaseOverflow { .. }

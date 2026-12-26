@@ -2050,7 +2050,7 @@ fn info_response(
             let all = server_info.ok_or_else(not_found)?.get_all_server_info().map_err(|_| not_found())?;
             let owner_id = ddl_owner
                 .ok_or_else(not_found)?
-                .get_owner_id(&tidb_owner::Context::with_timeout(std::time::Duration::from_secs(3)))
+                .get_owner_id(&tidb_owner::Context::with_timeout(&tidb_owner::Context::background(), std::time::Duration::from_secs(3)).0)
                 .map_err(|_| not_found())?;
             // Go ranges over a map here; the servers are taken by ID.
             let all: std::collections::BTreeMap<_, _> = all.into_iter().collect();

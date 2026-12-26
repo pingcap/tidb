@@ -147,24 +147,6 @@ impl SequenceAllocator {
         state.base = state.end;
     }
 
-    /// Go `ddl.AlterSequence` with `RESTART`: the stored counter goes one
-    /// integer outside `restart_with`, so the next congruence seek returns the
-    /// requested value.
-    pub fn restart(&mut self, restart_with: i64) {
-        self.store.restart(&self.info, restart_with);
-        let mut state = self.state.lock().expect("sequence state");
-        // The stored counter now sits exactly one integer outside
-        // `restart_with`; the cache collapses onto it either way.
-        let stored = if self.info.increment > 0 {
-            restart_with.wrapping_sub(1)
-        } else {
-            restart_with.wrapping_add(1)
-        };
-        state.base = stored;
-        state.end = stored;
-        state.round = 0;
-    }
-
     /// Go `sequenceCommon.getOffset`: the congruence offset is `START` until
     /// `CYCLE` has wrapped at least once, and the wrapped-to bound afterwards.
     fn offset(&self, round: i64) -> i64 {
@@ -324,7 +306,7 @@ impl tidb_util::misc::SequenceTable for SequenceDef {
     ) -> Result<i64, tidb_terror::TerrorError> {
         self.allocator
             .next_val()
-            .map_err(|_| sequence_has_run_out(db_name, seq_name))
+            .map_err(|error| next_val_error(error, db_name, seq_name))
     }
 
     fn set_sequence_val(
@@ -337,13 +319,17 @@ impl tidb_util::misc::SequenceTable for SequenceDef {
         match self.allocator.set_val(new_val) {
             Ok(Some(value)) => Ok((value, false)),
             Ok(None) => Ok((0, true)),
-            Err(_) => Err(sequence_has_run_out(db_name, seq_name)),
+            Err(error) => Err(next_val_error(error, db_name, seq_name)),
         }
     }
 }
 
-/// Go `table.ErrSequenceHasRunOut.GenWithStackByArgs(dbName, seqName)`.
-fn sequence_has_run_out(db_name: &str, seq_name: &str) -> tidb_terror::TerrorError {
-    crate::table_errors::ERR_SEQUENCE_HAS_RUN_OUT
-        .gen_with_stack_by_args(&[db_name.into(), seq_name.into()])
+/// Go `GetSequenceNextVal`'s "Sequence alloc in kv store error": only
+/// `autoid.ErrAutoincReadFailed` says the sequence has run out.
+fn next_val_error(error: SequenceError, db_name: &str, seq_name: &str) -> tidb_terror::TerrorError {
+    match error {
+        SequenceError::RunOut => crate::table_errors::ERR_SEQUENCE_HAS_RUN_OUT
+            .gen_with_stack_by_args(&[db_name.into(), seq_name.into()]),
+        SequenceError::Store(error) => error.to_terror(),
+    }
 }

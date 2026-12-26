@@ -264,9 +264,9 @@ fn run(
     stop_rx: &Receiver<()>,
 ) {
     loop {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tidb_util::misc::with_recover("executor", "slowQueryCache", || {
             run_loop(state, read_rx, write_rx, stop_rx);
-        }));
+        });
         if matches!(stop_rx.try_recv(), Err(TryRecvError::Disconnected)) {
             return;
         }

@@ -33,7 +33,7 @@ use tikv_client::StoreAddr;
 
 use super::log_fields::{
     build_exceeds_bound_diag_fields, format_ranges, int, key_field, lock_info_text, log_out_of_bound_location,
-    range_issues_field, region_error_text, region_of, stack, task_text, text, time_cop_task_text, uint,
+    range_issues_field, region_error_text, region_of, stack, task_text, time_cop_task_text, uint,
     MAX_EXCEEDS_BOUND_RETRIES,
 };
 use super::native_transport::{
@@ -126,10 +126,7 @@ pub(super) fn build_cop_tasks<S: NativeCopStore + ?Sized>(
         tidb_logutil::bg_logger().warn(
             "buildCopTasks takes too much time",
             &[
-                tidb_log::Field::new(
-                    "elapsed",
-                    tidb_log::Value::Duration(i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX)),
-                ),
+                tidb_log::Field::duration("elapsed", elapsed),
                 int("range len", ranges.len()),
                 int("task len", tasks.len()),
             ],
@@ -325,8 +322,9 @@ impl<S: NativeCopStore + ?Sized> NativeCopShared<S> {
     }
 
     /// Go `copIteratorWorker.checkRespOOM`: a fetched response is charged
-    /// while it waits for the reader.
-    fn check_resp_oom(&self, mut consumed: i64) -> i64 {
+    /// while it waits for the reader. One the statement's quota refuses ends
+    /// the task with that error, as Go's recovered `Consume` panic does.
+    fn check_resp_oom(&self, mut consumed: i64) -> Result<i64, NativeCopError> {
         if let Some(tracker) = &self.metadata.mem_tracker {
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/testRateLimitActionMockConsumeAndAssert")
                 .is_some_and(|val| val.bool())
@@ -334,9 +332,13 @@ impl<S: NativeCopStore + ?Sized> NativeCopShared<S> {
                 consumed = MOCK_RESPONSE_SIZE_FOR_TEST;
             }
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ConsumeRandomPanic");
-            let _ = tracker.consume(consumed);
+            if let Err(stop) = tracker.consume(consumed) {
+                let error = NativeCopError::Killed(stop);
+                super::cop_iterator::log_worker_panic(error.to_string());
+                return Err(error);
+            }
         }
-        consumed
+        Ok(consumed)
     }
 
     /// Go `ReplicaReadType`, `StaleRead`, `BusyThresholdMs` and the store
@@ -740,7 +742,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         }
         self.handle_cop_cache(task, response, lookup, detail.as_deref_mut(), &mut keys_read)?;
         let charge =
-            shared.check_resp_oom(cop_response_mem_size(response, start_key_len, detail.is_some()));
+            shared.check_resp_oom(cop_response_mem_size(response, start_key_len, detail.is_some()))?;
         let data = std::mem::take(&mut response.data);
         let children = std::mem::take(&mut task.batch_task_list);
         let batched = self.handle_batch_cop_response(backoffer, lock_hints, rpc_addr, response, children);
@@ -807,7 +809,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                     "Retrying persists-after-skipBuckets request range exceeds bound",
                     &[
                         uint("connID", metadata.connection_id),
-                        text("connAlias", metadata.connection_alias.clone()),
+                        tidb_log::Field::string("connAlias", metadata.connection_alias.clone()),
                         uint("txnStartTS", metadata.start_ts),
                         uint("regionID", region.0),
                         uint("regionVer", region.2),
@@ -847,7 +849,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         let region = region_of(task);
         let mut fields = vec![
             uint("connID", metadata.connection_id),
-            text("connAlias", metadata.connection_alias.clone()),
+            tidb_log::Field::string("connAlias", metadata.connection_alias.clone()),
             uint("txnStartTS", metadata.start_ts),
             uint("regionID", region.0),
             uint("regionVer", region.2),
@@ -855,8 +857,8 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             uint("bucketsVer", task.buckets_version),
             uint("latestBucketsVer", response.latest_buckets_version),
             int("rangeNums", task.ranges.len()),
-            text("storeAddr", task.store_addr.as_str()),
-            text("error", other_error.clone()),
+            tidb_log::Field::string("storeAddr", task.store_addr.as_str()),
+            tidb_log::Field::string("error", other_error.clone()),
         ];
         if !task.ranges.is_empty() {
             let (start, end) = first_start_and_last_end(task);
@@ -1022,7 +1024,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 exec_details_v2: answer.exec_details_v2,
                 ..CoprocessorResponse::default()
             };
-            let charge = shared.check_resp_oom(cop_response_mem_size(&child, 0, detail.is_some()));
+            let charge = shared.check_resp_oom(cop_response_mem_size(&child, 0, detail.is_some()))?;
             served.push(CopResponse {
                 data: std::mem::take(&mut child.data),
                 detail,
@@ -1049,7 +1051,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                         int("rangeNums", task.ranges.len()),
                         key_field("firstRangeStartKey", start),
                         key_field("lastRangeEndKey", end),
-                        text("storeAddr", task.store_addr.as_str()),
+                        tidb_log::Field::string("storeAddr", task.store_addr.as_str()),
                     ],
                 );
             }
@@ -1136,8 +1138,8 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 int("rangeNums", task.ranges.len()),
                 key_field("firstRangeStartKey", start),
                 key_field("lastRangeEndKey", end),
-                text("storeAddr", task.store_addr.as_str()),
-                text("error", format!("other error: {other_error}")),
+                tidb_log::Field::string("storeAddr", task.store_addr.as_str()),
+                tidb_log::Field::string("error", format!("other error: {other_error}")),
             ],
         );
         other_error_of(other_error)
@@ -1162,7 +1164,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 },
             ))));
         } else if tidb_logutil::bg_logger().enabled(tidb_log::Level::Debug) {
-            tidb_logutil::bg_logger().debug("coprocessor encounters lock", &[text("lock", lock_info_text(lock))]);
+            tidb_logutil::bg_logger().debug("coprocessor encounters lock", &[tidb_log::Field::string("lock", lock_info_text(lock))]);
         }
         let locks = if lock.shared_lock_infos.is_empty() {
             vec![lock.clone()]

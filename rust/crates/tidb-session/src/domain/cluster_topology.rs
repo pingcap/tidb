@@ -70,7 +70,7 @@ impl Drop for ReplicaReadChecker {
         let _ = self.stop.send(());
         if let Some(worker) = self.worker.take() {
             if let Err(payload) = worker.join() {
-                crate::domain::log_recovered_panic("closestReplicaReadCheckLoop", payload.as_ref());
+                tidb_util::misc::recover("domain", "closestReplicaReadCheckLoop", payload);
             }
         }
     }

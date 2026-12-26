@@ -5217,31 +5217,11 @@ fn count_for_panic(job: &mut Job, entry_state: JobState, load_limit: &dyn Fn() -
 // incomplete outputs before publishing a checkpoint. This is why asserting
 // unwind safety for the action's borrowed snapshot/buffer is sound.
 pub(crate) fn recover_ddl_action<T>(action: impl FnOnce() -> T) -> Result<T, ()> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)).map_err(|panic| {
-        tidb_metrics::panic::PANIC_TOTAL
-            .with_label_values(&["ddl-worker"])
-            .inc();
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("non-string panic payload");
-        // Go `tidbutil.Recover(metrics.LabelDDLWorker, fmt.Sprintf("%s
-        // runOneJobStep", w), ...)`. Rust runs jobs on no numbered worker,
-        // so `funcInfo` names the step without Go's `worker N, tp T` prefix.
-        tidb_logutil::bg_logger().error(
-            "panic in the recoverable goroutine",
-            &[
-                tidb_log::Field::new("label", tidb_log::Value::Str("ddl-worker".to_owned())),
-                tidb_log::Field::new("funcInfo", tidb_log::Value::Str("runOneJobStep".to_owned())),
-                tidb_log::Field::new("r", tidb_log::Value::Str(message.to_owned())),
-                tidb_log::Field::new(
-                    "stack",
-                    tidb_log::Value::Str(std::backtrace::Backtrace::force_capture().to_string()),
-                ),
-            ],
-        );
-    })
+    // Go `tidbutil.Recover(metrics.LabelDDLWorker, fmt.Sprintf("%s
+    // runOneJobStep", w), ...)`. Rust runs jobs on no numbered worker, so
+    // `funcInfo` names the step without Go's `worker N, tp T` prefix.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(action))
+        .map_err(|panic| tidb_util::misc::recover("ddl-worker", "runOneJobStep", panic))
 }
 
 fn record_ddl_plan_error(job: &mut Job, error: &DdlPlanError) {

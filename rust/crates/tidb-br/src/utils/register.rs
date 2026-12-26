@@ -7,6 +7,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tidb_domain_serverinfo::serverinfo_syncer::EtcdOps;
+
 /// Go `RegisterImportTaskPrefix`.
 pub const REGISTER_IMPORT_TASK_PREFIX: &str = "/tidb/brie/import";
 
@@ -38,38 +40,9 @@ impl std::fmt::Display for RegisterTaskType {
     }
 }
 
-/// The `clientv3` calls a task register makes.
-pub trait RegisterEtcd: Send + Sync {
-    /// `KV.Get(key)`: the key's lease when it exists.
-    ///
-    /// # Errors
-    /// The read failed.
-    fn get_key_lease(&self, key: &str) -> Result<Option<i64>, String>;
-    /// `Lease.Grant`: the new lease's ID.
-    ///
-    /// # Errors
-    /// The grant failed.
-    fn lease_grant(&self, ttl_seconds: i64) -> Result<i64, String>;
-    /// `KV.Put(key, value, clientv3.WithLease(lease))`.
-    ///
-    /// # Errors
-    /// The write failed.
-    fn put_with_lease(&self, key: &str, value: &[u8], lease: i64) -> Result<(), String>;
-    /// `Lease.KeepAliveOnce`.
-    ///
-    /// # Errors
-    /// The keepalive failed.
-    fn lease_keep_alive_once(&self, lease: i64) -> Result<(), String>;
-    /// `Lease.Revoke`.
-    ///
-    /// # Errors
-    /// The revoke failed.
-    fn lease_revoke(&self, lease: i64) -> Result<(), String>;
-}
-
 /// Go `taskRegister`.
 pub struct TaskRegister {
-    client: Arc<dyn RegisterEtcd>,
+    client: Arc<dyn EtcdOps>,
     second_ttl: i64,
     key: String,
     cur_lease_id: i64,
@@ -80,7 +53,7 @@ impl TaskRegister {
     /// Go `NewTaskRegisterWithTTL`: the key is
     /// `{RegisterImportTaskPrefix}/{type}/{task_name}`.
     #[must_use]
-    pub fn new_with_ttl(client: Arc<dyn RegisterEtcd>, ttl: Duration, tp: RegisterTaskType, task_name: &str) -> Self {
+    pub fn new_with_ttl(client: Arc<dyn EtcdOps>, ttl: Duration, tp: RegisterTaskType, task_name: &str) -> Self {
         Self {
             client,
             second_ttl: i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX),
@@ -92,7 +65,7 @@ impl TaskRegister {
 
     /// Go `NewTaskRegister`: the default 3-minute TTL.
     #[must_use]
-    pub fn new(client: Arc<dyn RegisterEtcd>, tp: RegisterTaskType, task_name: &str) -> Self {
+    pub fn new(client: Arc<dyn EtcdOps>, tp: RegisterTaskType, task_name: &str) -> Self {
         Self::new_with_ttl(client, DEFAULT_TASK_REGISTER_TTL, tp, task_name)
     }
 
@@ -192,7 +165,7 @@ fn stopped(stop: &tidb_goruntime::chan::Receiver<()>) -> bool {
 /// and recreates the keepalive, retrying every `RegisterRetryInternal`.
 /// Returns the lease in use when stopped.
 fn keepalive_loop(
-    client: &dyn RegisterEtcd,
+    client: &dyn EtcdOps,
     key: &str,
     second_ttl: i64,
     mut lease: i64,
@@ -220,10 +193,13 @@ fn keepalive_loop(
                 Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {}
                 _ => return lease,
             }
-            if client.lease_keep_alive_once(lease).is_err() {
-                break;
+            match client.lease_keep_alive_ttl(lease) {
+                Ok(0) => break,
+                Ok(_) => last_update = std::time::Instant::now(),
+                // The client retries until the lease must have ended.
+                Err(_) if last_update.elapsed() < ttl => {}
+                Err(_) => break,
             }
-            last_update = std::time::Instant::now();
         }
         tidb_log::warn("the keepalive channel is closed, try to recreate it", &[]);
         let mut need_reput_kv = false;
@@ -295,6 +271,25 @@ fn sleep_retry_interval() {
 mod tests {
     use super::*;
     use tidb_goruntime::sync::Mutex;
+    use tidb_util::etcd::LeaseClient;
+
+    /// The `EtcdOps` a task register does not use.
+    macro_rules! no_other_calls {
+        () => {
+            fn get_prefix(&self, _: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+                unreachable!()
+            }
+            fn delete(&self, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn put(&self, _: &str, _: &[u8]) -> Result<(), String> {
+                unreachable!()
+            }
+            fn delete_prefix(&self, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+        };
+    }
 
     #[derive(Default)]
     struct Etcd {
@@ -303,29 +298,33 @@ mod tests {
         next_lease: Mutex<i64>,
     }
 
-    impl RegisterEtcd for Etcd {
-        fn get_key_lease(&self, key: &str) -> Result<Option<i64>, String> {
-            Ok(self.keys.lock().unwrap().get(key).copied())
-        }
+    impl LeaseClient for Etcd {
         fn lease_grant(&self, ttl: i64) -> Result<i64, String> {
             let mut next = self.next_lease.lock().unwrap();
             *next += 1;
             self.calls.lock().unwrap().push(format!("grant {ttl}"));
             Ok(*next)
         }
-        fn put_with_lease(&self, key: &str, _: &[u8], lease: i64) -> Result<(), String> {
-            self.calls.lock().unwrap().push(format!("put {key} {lease}"));
-            self.keys.lock().unwrap().insert(key.to_owned(), lease);
-            Ok(())
-        }
-        fn lease_keep_alive_once(&self, lease: i64) -> Result<(), String> {
+        fn lease_keep_alive_ttl(&self, lease: i64) -> Result<i64, String> {
             self.calls.lock().unwrap().push(format!("keepalive {lease}"));
-            Ok(())
+            Ok(3)
         }
         fn lease_revoke(&self, lease: i64) -> Result<(), String> {
             self.calls.lock().unwrap().push(format!("revoke {lease}"));
             Err("etcdserver: requested lease not found".to_owned())
         }
+    }
+
+    impl EtcdOps for Etcd {
+        fn get_key_lease(&self, key: &str) -> Result<Option<i64>, String> {
+            Ok(self.keys.lock().unwrap().get(key).copied())
+        }
+        fn put_with_lease(&self, key: &str, _: &[u8], lease: i64) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("put {key} {lease}"));
+            self.keys.lock().unwrap().insert(key.to_owned(), lease);
+            Ok(())
+        }
+        no_other_calls!();
     }
 
     /// Go `TestTaskRegisterOnce`'s flow: the first call puts the key under a
@@ -350,38 +349,43 @@ mod tests {
     }
 
     /// Go `RegisterTask`: grant and put, refresh on a thread, then close
-    /// stops the thread and revokes the lease. A failed refresh near the end
-    /// of the lease grants a new one and puts the key again.
+    /// stops the thread and revokes the lease. A failed refresh is tried
+    /// again; a lease that ended is replaced and the key put again.
     #[test]
     fn register_task_keeps_the_lease_alive() {
         struct Flaky(Etcd, std::sync::atomic::AtomicUsize);
-        impl RegisterEtcd for Flaky {
-            fn get_key_lease(&self, key: &str) -> Result<Option<i64>, String> {
-                self.0.get_key_lease(key)
-            }
+        impl LeaseClient for Flaky {
             fn lease_grant(&self, ttl: i64) -> Result<i64, String> {
                 self.0.lease_grant(ttl)
             }
-            fn put_with_lease(&self, key: &str, v: &[u8], lease: i64) -> Result<(), String> {
-                self.0.put_with_lease(key, v, lease)
-            }
-            fn lease_keep_alive_once(&self, lease: i64) -> Result<(), String> {
-                self.0.lease_keep_alive_once(lease)?;
-                if self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                    return Err("lease expired".into());
+            fn lease_keep_alive_ttl(&self, lease: i64) -> Result<i64, String> {
+                self.0.lease_keep_alive_ttl(lease)?;
+                match self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => Err("transport is closing".into()),
+                    1 => Ok(0),
+                    _ => Ok(3),
                 }
-                Ok(())
             }
             fn lease_revoke(&self, lease: i64) -> Result<(), String> {
                 self.0.lease_revoke(lease)
             }
         }
+
+        impl EtcdOps for Flaky {
+            fn get_key_lease(&self, key: &str) -> Result<Option<i64>, String> {
+                self.0.get_key_lease(key)
+            }
+            fn put_with_lease(&self, key: &str, v: &[u8], lease: i64) -> Result<(), String> {
+                self.0.put_with_lease(key, v, lease)
+            }
+            no_other_calls!();
+        }
         let etcd = Arc::new(Flaky(
             Etcd::default(),
             std::sync::atomic::AtomicUsize::new(0),
         ));
-        // With a 3s TTL the 20s threshold always applies: a failed refresh
-        // grants at once.
+        // With a 3s TTL the 20s threshold always applies: an ended lease is
+        // replaced at once.
         let mut r = TaskRegister::new_with_ttl(
             etcd.clone(),
             Duration::from_secs(3),
@@ -393,10 +397,11 @@ mod tests {
         r.close().unwrap();
         let calls = etcd.0.calls.lock().unwrap().clone();
         assert_eq!(
-            &calls[..5],
+            &calls[..6],
             [
                 "grant 3",
                 "put /tidb/brie/import/restore/restore-u 1",
+                "keepalive 1",
                 "keepalive 1",
                 "grant 3",
                 "put /tidb/brie/import/restore/restore-u 2"
@@ -413,29 +418,15 @@ mod tests {
         next_lease: Mutex<i64>,
     }
 
-    impl RegisterEtcd for LeaseEtcd {
-        fn get_key_lease(&self, key: &str) -> Result<Option<i64>, String> {
-            Ok(self.keys.lock().unwrap().get(key).copied())
-        }
+    impl LeaseClient for LeaseEtcd {
         fn lease_grant(&self, _: i64) -> Result<i64, String> {
             let mut next = self.next_lease.lock().unwrap();
             *next += 1;
             self.leases.lock().unwrap().insert(*next);
             Ok(*next)
         }
-        fn put_with_lease(&self, key: &str, _: &[u8], lease: i64) -> Result<(), String> {
-            if !self.leases.lock().unwrap().contains(&lease) {
-                return Err("etcdserver: requested lease not found".to_owned());
-            }
-            self.keys.lock().unwrap().insert(key.to_owned(), lease);
-            Ok(())
-        }
-        fn lease_keep_alive_once(&self, lease: i64) -> Result<(), String> {
-            if self.leases.lock().unwrap().contains(&lease) {
-                Ok(())
-            } else {
-                Err("etcdserver: requested lease not found".to_owned())
-            }
+        fn lease_keep_alive_ttl(&self, lease: i64) -> Result<i64, String> {
+            Ok(i64::from(self.leases.lock().unwrap().contains(&lease)))
         }
         fn lease_revoke(&self, lease: i64) -> Result<(), String> {
             if !self.leases.lock().unwrap().remove(&lease) {
@@ -444,6 +435,20 @@ mod tests {
             self.keys.lock().unwrap().retain(|_, l| *l != lease);
             Ok(())
         }
+    }
+
+    impl EtcdOps for LeaseEtcd {
+        fn get_key_lease(&self, key: &str) -> Result<Option<i64>, String> {
+            Ok(self.keys.lock().unwrap().get(key).copied())
+        }
+        fn put_with_lease(&self, key: &str, _: &[u8], lease: i64) -> Result<(), String> {
+            if !self.leases.lock().unwrap().contains(&lease) {
+                return Err("etcdserver: requested lease not found".to_owned());
+            }
+            self.keys.lock().unwrap().insert(key.to_owned(), lease);
+            Ok(())
+        }
+        no_other_calls!();
     }
 
     /// Go `require.Eventually(cond, 5*time.Second, 50*time.Millisecond)`.

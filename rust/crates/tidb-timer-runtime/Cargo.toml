@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-timer = { path = "../tidb-timer" }
+tidb-metrics = { path = "../tidb-metrics" }
+prometheus = { version = "0.14", default-features = false }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-timeutil = { path = "../tidb-timeutil" }
 chrono.workspace = true

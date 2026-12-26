@@ -418,7 +418,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
             // chunk (including EOF), and never probe an unfinished table.
             coordinator
                 .submit(move || {
-                    let build_result = recover_worker_panic(|| {
+                    let build_result = tidb_driver_error::panic_recovery::recover_and_log(tidb_logutil::log_wait_group_panic, || {
                         let build_context = BuildContext::new(
                             &layout,
                             PartitionInfo::new(concurrency),

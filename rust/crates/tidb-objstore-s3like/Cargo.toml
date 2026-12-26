@@ -9,6 +9,8 @@ description = "Go pkg/objstore/s3like: S3 backend options and their application 
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-metrics = { path = "../tidb-metrics" }
+prometheus = { version = "0.14", default-features = false }
 base64 = { workspace = true }
 tidb-go-url = { path = "../tidb-go-url" }
 tidb-proto = { path = "../tidb-proto" }

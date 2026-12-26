@@ -193,8 +193,6 @@ impl TableCommon {
         // reserve a window on the one store crossing.
         self.auto_random_id
             .rebase_allocating(value & spec.format().incremental_mask() as u64)
-            .map_err(|error| {
-                super::KvTableError::from(tidb_kv::storage::StorageError::Backend(error.0))
-            })
+            .map_err(|error| super::KvTableError::Mysql(error.into()))
     }
 }

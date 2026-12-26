@@ -23,7 +23,6 @@ use tidb_domain_serverinfo::serverinfo::{ServerInfo, VersionInfo};
 use tidb_gocontext::Context;
 use tidb_logutil::bg_logger;
 
-use crate::field;
 
 /// Go `serverVersionAllowCacheInterval`.
 const SERVER_VERSION_ALLOW_CACHE_INTERVAL: Duration = Duration::from_secs(10);
@@ -130,7 +129,7 @@ impl TtlJobVersionChecker {
             Err(err) => {
                 bg_logger().warn(
                     "failed to get current TiDB server version, create TTL job with PK scan",
-                    &[field("error", err)],
+                    &[tidb_log::Field::string("error", err)],
                 );
                 return self.cache_result(now, TtlJobVersionCheckResult::FallbackToPk);
             }
@@ -138,7 +137,7 @@ impl TtlJobVersionChecker {
         let server_infos = match get_all_server_info_for_ttl_job(ctx) {
             Ok(infos) => infos,
             Err(err) => {
-                bg_logger().warn("failed to get TiDB server versions, create TTL job with PK scan", &[field("error", err)]);
+                bg_logger().warn("failed to get TiDB server versions, create TTL job with PK scan", &[tidb_log::Field::string("error", err)]);
                 return self.cache_result(now, TtlJobVersionCheckResult::FallbackToPk);
             }
         };
@@ -146,7 +145,7 @@ impl TtlJobVersionChecker {
             Err(err) => {
                 bg_logger().warn(
                     "failed to check TiDB server build versions, create TTL job with PK scan",
-                    &[field("error", err)],
+                    &[tidb_log::Field::string("error", err)],
                 );
                 self.cache_result(now, TtlJobVersionCheckResult::FallbackToPk)
             }
@@ -155,8 +154,8 @@ impl TtlJobVersionChecker {
                 bg_logger().warn(
                     "skip creating TTL job because TiDB server build versions are inconsistent",
                     &[
-                        field("currentVersion", local_info.static_info.version_info.version.clone()),
-                        field("currentGitHash", local_info.static_info.version_info.git_hash.clone()),
+                        tidb_log::Field::string("currentVersion", local_info.static_info.version_info.version.clone()),
+                        tidb_log::Field::string("currentGitHash", local_info.static_info.version_info.git_hash.clone()),
                     ],
                 );
                 self.cache_result(now, TtlJobVersionCheckResult::BlockJob)

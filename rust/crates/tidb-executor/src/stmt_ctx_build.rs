@@ -2170,7 +2170,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_in_transaction(in_multi_statement_txn)
                     .with_txn_is_explicit(self.server_status_in_trans())
                     .with_optimistic_transaction(in_multi_statement_txn && !txn_mode_is_pessimistic)
-                    .with_table_delta(Arc::clone(self.transaction_table_delta_ref()))
+                    .with_txn_writes(Arc::clone(self.txn_writes_ref()))
                     .with_rc_check_ts(self.stmt_rc_check_ts())
                     .with_txn_plan_advisor(self.txn_plan_advisor())
                     // The optimizer.
@@ -2725,10 +2725,10 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn stmt_hints_ref(&self) -> &tidb_hint::StmtHints;
     /// Go `SessionVars` / `StmtCtx` state `stmt_hints`, mutably.
     fn stmt_hints_mut(&mut self) -> &mut tidb_hint::StmtHints;
-    /// Go `SessionVars` / `StmtCtx` state `transaction_table_delta`, read.
-    fn transaction_table_delta_ref(&self) -> &std::sync::Arc<tidb_variable::table_delta::TableDeltaMap>;
-    /// Go `SessionVars` / `StmtCtx` state `transaction_table_delta`, mutably.
-    fn transaction_table_delta_mut(&mut self) -> &mut std::sync::Arc<tidb_variable::table_delta::TableDeltaMap>;
+    /// Go `SessionVars` / `StmtCtx` state `txn_writes`, read.
+    fn txn_writes_ref(&self) -> &std::sync::Arc<tidb_variable::table_delta::TxnWrites>;
+    /// Go `SessionVars` / `StmtCtx` state `txn_writes`, mutably.
+    fn txn_writes_mut(&mut self) -> &mut std::sync::Arc<tidb_variable::table_delta::TxnWrites>;
     /// Whether a transaction is open (Go `SessionVars.InTxn`, the wire's
     /// `SERVER_STATUS_IN_TRANS`).
     fn in_transaction(&self) -> bool;

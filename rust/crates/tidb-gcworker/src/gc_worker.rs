@@ -197,14 +197,6 @@ fn category() -> Field {
     Field::new("category", Value::Str("gc worker".to_owned()))
 }
 
-fn str_field(key: &str, value: impl Into<String>) -> Field {
-    Field::new(key, Value::Str(value.into()))
-}
-
-fn error_field(error: &GcError) -> Field {
-    Field::new("error", Value::Str(error.0.clone()))
-}
-
 fn logger() -> tidb_logutil::Logger {
     tidb_logutil::bg_logger()
 }
@@ -365,7 +357,7 @@ impl GcWorker {
     fn run(&mut self, cancelled: &AtomicBool, ready: Sender<()>) {
         logger().info(
             "start",
-            &[category(), str_field("uuid", self.job.uuid.clone())],
+            &[category(), tidb_log::Field::string("uuid", self.job.uuid.clone())],
         );
         self.tick();
         let _ = ready.send(());
@@ -375,7 +367,7 @@ impl GcWorker {
                 if cancelled.load(Ordering::Acquire) {
                     logger().info(
                         "quit",
-                        &[category(), str_field("uuid", self.job.uuid.clone())],
+                        &[category(), tidb_log::Field::string("uuid", self.job.uuid.clone())],
                     );
                     return;
                 }
@@ -390,7 +382,7 @@ impl GcWorker {
                         self.last_finish = Instant::now();
                         self.has_finished_first_gc_job = true;
                         if let Err(error) = result {
-                            logger().error("runGCJob", &[category(), error_field(&error)]);
+                            logger().error("runGCJob", &[category(), tidb_logutil::zap_error(&error)]);
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {
@@ -404,12 +396,10 @@ impl GcWorker {
             }
         }));
         if let Err(panic) = outcome {
-            let message = panic
-                .downcast_ref::<&str>()
-                .map(|message| (*message).to_owned())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "non-string panic".to_owned());
-            logger().error("gcWorker", &[str_field("r", message)]);
+            logger().error(
+                "gcWorker",
+                &[tidb_logutil::panic_field("r", &*panic), tidb_logutil::zap_stack()],
+            );
             tidb_metrics::panic::PANIC_TOTAL
                 .with_label_values(&["gcworker"])
                 .inc();
@@ -430,12 +420,12 @@ impl GcWorker {
     pub(crate) fn tick(&mut self) {
         match self.job.check_leader() {
             Err(error) => {
-                logger().warn("check leader", &[category(), error_field(&error)]);
+                logger().warn("check leader", &[category(), tidb_logutil::zap_error(&error)]);
                 gc_job_failure_counter("check_leader");
             }
             Ok(true) => {
                 if let Err(error) = self.leader_tick() {
-                    logger().warn("leader tick", &[category(), error_field(&error)]);
+                    logger().warn("leader tick", &[category(), tidb_logutil::zap_error(&error)]);
                 }
             }
             Ok(false) => {
@@ -467,7 +457,7 @@ impl GcWorker {
                 "there's already a gc job running, skipped",
                 &[
                     category(),
-                    str_field("leaderTick on", self.job.uuid.clone()),
+                    tidb_log::Field::string("leaderTick on", self.job.uuid.clone()),
                 ],
             );
             return Ok(());
@@ -480,8 +470,8 @@ impl GcWorker {
                     "failed to get gc concurrency.",
                     &[
                         category(),
-                        str_field("uuid", self.job.uuid.clone()),
-                        error_field(&error),
+                        tidb_log::Field::string("uuid", self.job.uuid.clone()),
+                        tidb_logutil::zap_error(&error),
                     ],
                 );
                 return Err(error);
@@ -513,7 +503,7 @@ impl GcWorker {
                 "another gc job has just finished, skipped.",
                 &[
                     category(),
-                    str_field("leaderTick on ", self.job.uuid.clone()),
+                    tidb_log::Field::string("leaderTick on ", self.job.uuid.clone()),
                 ],
             );
             return Ok(());
@@ -524,7 +514,7 @@ impl GcWorker {
             "starts the whole job",
             &[
                 category(),
-                str_field("uuid", self.job.uuid.clone()),
+                tidb_log::Field::string("uuid", self.job.uuid.clone()),
                 Field::new("safePoint", Value::U64(safe_point)),
                 Field::new("concurrency", Value::U64(concurrency.v as u64)),
             ],
@@ -552,7 +542,7 @@ impl GcWorker {
                 "another keyspace gc job has just finished, skipped.",
                 &[
                     category(),
-                    str_field("leaderTick on ", self.job.uuid.clone()),
+                    tidb_log::Field::string("leaderTick on ", self.job.uuid.clone()),
                 ],
             );
             return Ok(());
@@ -678,7 +668,7 @@ impl GcJobContext {
             Err(error) => {
                 logger().info(
                     "get gc safe point error",
-                    &[category(), error_field(&error)],
+                    &[category(), tidb_logutil::zap_error(&error)],
                 );
                 return Ok(());
             }
@@ -693,7 +683,7 @@ impl GcJobContext {
         if let Err(error) = self.log_is_gc_safe_point_too_early(safe_point) {
             logger().info(
                 "log is gc safe point is too early error",
-                &[category(), error_field(&error)],
+                &[category(), tidb_logutil::zap_error(&error)],
             );
             return Ok(());
         }
@@ -708,7 +698,7 @@ impl GcJobContext {
             "start keyspace delete range",
             &[
                 category(),
-                str_field("uuid", self.uuid.clone()),
+                tidb_log::Field::string("uuid", self.uuid.clone()),
                 Field::new("concurrency", Value::U64(concurrency.v as u64)),
                 Field::new("keyspaceID", Value::U64(u64::from(keyspace_id))),
                 Field::new("GCSafepoint", Value::U64(safe_point)),
@@ -720,8 +710,8 @@ impl GcJobContext {
                 "delete range returns an error",
                 &[
                     category(),
-                    str_field("uuid", self.uuid.clone()),
-                    error_field(&error),
+                    tidb_log::Field::string("uuid", self.uuid.clone()),
+                    tidb_logutil::zap_error(&error),
                 ],
             );
             gc_job_failure_counter("delete_range");
@@ -732,8 +722,8 @@ impl GcJobContext {
                 "redo-delete range returns an error",
                 &[
                     category(),
-                    str_field("uuid", self.uuid.clone()),
-                    error_field(&error),
+                    tidb_log::Field::string("uuid", self.uuid.clone()),
+                    tidb_logutil::zap_error(&error),
                 ],
             );
             gc_job_failure_counter("redo_delete_range");
@@ -762,7 +752,7 @@ impl GcJobContext {
     fn check_prepare(&self) -> GcResult<(bool, u64)> {
         if !self.check_gc_enable()? {
             let reason = if self.disable_gc { "disable-gc" } else { tidb_vardef::tidb_vars::TIDB_GC_ENABLE };
-            logger().warn("gc status is disabled.", &[category(), str_field("reason", reason)]);
+            logger().warn("gc status is disabled.", &[category(), tidb_log::Field::string("reason", reason)]);
             return Ok((false, 0));
         }
         let now = self.get_oracle_time()?;
@@ -821,8 +811,8 @@ impl GcJobContext {
                     "failed to load config gc_auto_concurrency. use default value.",
                     &[
                         category(),
-                        str_field("uuid", self.uuid.clone()),
-                        error_field(&error),
+                        tidb_log::Field::string("uuid", self.uuid.clone()),
+                        tidb_logutil::zap_error(&error),
                     ],
                 );
                 GC_DEFAULT_AUTO_CONCURRENCY
@@ -843,8 +833,8 @@ impl GcJobContext {
                     "failed to get up stores to calculate concurrency. use config.",
                     &[
                         category(),
-                        str_field("uuid", self.uuid.clone()),
-                        error_field(&error),
+                        tidb_log::Field::string("uuid", self.uuid.clone()),
+                        tidb_logutil::zap_error(&error),
                     ],
                 );
                 let (value, result) = self.load_gc_concurrency_with_default();
@@ -853,8 +843,8 @@ impl GcJobContext {
                         "failed to load gc concurrency from config. use default value.",
                         &[
                             category(),
-                            str_field("uuid", self.uuid.clone()),
-                            error_field(&error),
+                            tidb_log::Field::string("uuid", self.uuid.clone()),
+                            tidb_logutil::zap_error(&error),
                         ],
                     );
                     GC_DEFAULT_CONCURRENCY
@@ -867,7 +857,7 @@ impl GcJobContext {
         if concurrency == 0 {
             logger().error(
                 "no store is up",
-                &[category(), str_field("uuid", self.uuid.clone())],
+                &[category(), tidb_log::Field::string("uuid", self.uuid.clone())],
             );
             return Err(GcError::new("[gc worker] no store is up"));
         }
@@ -892,9 +882,9 @@ impl GcJobContext {
                     "skipping garbage collection because gc interval hasn't elapsed since last run",
                     &[
                         category(),
-                        str_field("leaderTick on", self.uuid.clone()),
+                        tidb_log::Field::string("leaderTick on", self.uuid.clone()),
                         Field::new("interval", Value::Duration(run_interval)),
-                        str_field("last run", last_run.to_rfc3339()),
+                        tidb_log::Field::string("last run", last_run.to_rfc3339()),
                     ],
                 );
                 return Ok(false);
@@ -939,7 +929,7 @@ impl GcJobContext {
             Err(error) if error.0.contains("PD:gc:ErrDecreasingTxnSafePoint") => {
                 logger().info(
                     "set gc worker service safe point is causing decreasing, the GC will be skipped",
-                    &[error_field(&error)],
+                    &[tidb_logutil::zap_error(&error)],
                 );
                 return Ok(None);
             }
@@ -963,11 +953,11 @@ impl GcJobContext {
                 message,
                 &[
                     category(),
-                    str_field("uuid", self.uuid.clone()),
+                    tidb_log::Field::string("uuid", self.uuid.clone()),
                     Field::new("target", Value::U64(target)),
                     Field::new("oldTxnSafePoint", Value::U64(result.old_txn_safe_point)),
                     Field::new("newTxnSafePoint", Value::U64(result.new_txn_safe_point)),
-                    str_field("blockerDesc", result.blocker_description.clone()),
+                    tidb_log::Field::string("blockerDesc", result.blocker_description.clone()),
                 ],
             );
         };
@@ -999,8 +989,8 @@ impl GcJobContext {
                     "failed to update service safe point",
                     &[
                         category(),
-                        str_field("uuid", self.uuid.clone()),
-                        error_field(&error),
+                        tidb_log::Field::string("uuid", self.uuid.clone()),
+                        tidb_logutil::zap_error(&error),
                     ],
                 );
                 gc_job_failure_counter("update_service_safe_point");
@@ -1012,7 +1002,7 @@ impl GcJobContext {
                 "there's another service in the cluster requires an earlier safe point. gc will continue with the earlier one",
                 &[
                     category(),
-                    str_field("uuid", self.uuid.clone()),
+                    tidb_log::Field::string("uuid", self.uuid.clone()),
                     Field::new("ourSafePoint", Value::U64(safe_point)),
                     Field::new("minSafePoint", Value::U64(min_safe_point)),
                 ],
@@ -1045,9 +1035,9 @@ impl GcJobContext {
                 "resolve locks returns an error",
                 &[
                     category(),
-                    str_field("uuid", self.uuid.clone()),
+                    tidb_log::Field::string("uuid", self.uuid.clone()),
                     Field::new("txnSafePoint", Value::U64(txn_safe_point)),
-                    error_field(&error),
+                    tidb_logutil::zap_error(&error),
                 ],
             );
             gc_job_failure_counter("resolve_lock");
@@ -1061,9 +1051,9 @@ impl GcJobContext {
                 "delete range returns an error",
                 &[
                     category(),
-                    str_field("uuid", self.uuid.clone()),
+                    tidb_log::Field::string("uuid", self.uuid.clone()),
                     Field::new("gcSafePoint", Value::U64(gc_safe_point)),
-                    error_field(&error),
+                    tidb_logutil::zap_error(&error),
                 ],
             );
             gc_job_failure_counter("delete_range");
@@ -1074,9 +1064,9 @@ impl GcJobContext {
                 "redo-delete range returns an error",
                 &[
                     category(),
-                    str_field("uuid", self.uuid.clone()),
+                    tidb_log::Field::string("uuid", self.uuid.clone()),
                     Field::new("gcSafePoint", Value::U64(gc_safe_point)),
-                    error_field(&error),
+                    tidb_logutil::zap_error(&error),
                 ],
             );
             gc_job_failure_counter("redo_delete_range");
@@ -1090,8 +1080,8 @@ impl GcJobContext {
                 "failed to upload safe point to PD",
                 &[
                     category(),
-                    str_field("uuid", self.uuid.clone()),
-                    error_field(&error),
+                    tidb_log::Field::string("uuid", self.uuid.clone()),
+                    tidb_logutil::zap_error(&error),
                 ],
             );
             gc_job_failure_counter("upload_safe_point");
@@ -1121,7 +1111,7 @@ impl GcJobContext {
                     &[
                         category(),
                         Field::new("safePoint", Value::U64(safe_point)),
-                        error_field(&error),
+                        tidb_logutil::zap_error(&error),
                     ],
                 );
             }
@@ -1130,7 +1120,7 @@ impl GcJobContext {
             match self.load_duration_with_default(GC_LIFE_TIME_KEY, GC_DEFAULT_LIFE_TIME) {
                 Err(error) => logger().warn(
                     "failed to load GC life time for external workload",
-                    &[category(), error_field(&error)],
+                    &[category(), tidb_logutil::zap_error(&error)],
                 ),
                 Ok(life_time) => {
                     let life_time = Duration::from_nanos(life_time.max(0) as u64);
@@ -1140,7 +1130,7 @@ impl GcJobContext {
                             &[
                                 category(),
                                 Field::new("safePoint", Value::U64(safe_point)),
-                                error_field(&error),
+                                tidb_logutil::zap_error(&error),
                             ],
                         );
                     }
@@ -1183,7 +1173,7 @@ impl GcJobContext {
             "start delete ranges",
             &[
                 category(),
-                str_field("uuid", self.uuid.clone()),
+                tidb_log::Field::string("uuid", self.uuid.clone()),
                 Field::new("ranges", Value::I64(ranges.len() as i64)),
             ],
         );
@@ -1214,10 +1204,10 @@ impl GcJobContext {
                     "delete range failed on range",
                     &[
                         category(),
-                        str_field("uuid", self.uuid.clone()),
-                        str_field("startKey", tidb_goruntime::go_hex::encode_to_string(&range.start_key)),
-                        str_field("endKey", tidb_goruntime::go_hex::encode_to_string(&range.end_key)),
-                        error_field(&error),
+                        tidb_log::Field::string("uuid", self.uuid.clone()),
+                        tidb_log::Field::string("startKey", tidb_goruntime::go_hex::encode_to_string(&range.start_key)),
+                        tidb_log::Field::string("endKey", tidb_goruntime::go_hex::encode_to_string(&range.end_key)),
+                        tidb_logutil::zap_error(&error),
                     ],
                 );
                 return;
@@ -1233,10 +1223,10 @@ impl GcJobContext {
                     "gc placement rules failed on range",
                     &[
                         category(),
-                        str_field("uuid", self.uuid.clone()),
+                        tidb_log::Field::string("uuid", self.uuid.clone()),
                         Field::new("jobID", Value::I64(range.job_id)),
                         Field::new("elementID", Value::I64(range.element_id)),
-                        error_field(&error),
+                        tidb_logutil::zap_error(&error),
                     ],
                 );
                 return;
@@ -1248,10 +1238,10 @@ impl GcJobContext {
                     "gc label rules failed on range",
                     &[
                         category(),
-                        str_field("uuid", self.uuid.clone()),
+                        tidb_log::Field::string("uuid", self.uuid.clone()),
                         Field::new("jobID", Value::I64(range.job_id)),
                         Field::new("elementID", Value::I64(range.element_id)),
-                        error_field(&error),
+                        tidb_logutil::zap_error(&error),
                     ],
                 );
                 return;
@@ -1266,10 +1256,10 @@ impl GcJobContext {
                     "gc affinity groups failed on range",
                     &[
                         category(),
-                        str_field("uuid", self.uuid.clone()),
+                        tidb_log::Field::string("uuid", self.uuid.clone()),
                         Field::new("jobID", Value::I64(range.job_id)),
                         Field::new("elementID", Value::I64(range.element_id)),
-                        error_field(&error),
+                        tidb_logutil::zap_error(&error),
                     ],
                 );
                 return;
@@ -1279,10 +1269,10 @@ impl GcJobContext {
                     "failed to mark delete range task done",
                     &[
                         category(),
-                        str_field("uuid", self.uuid.clone()),
-                        str_field("startKey", tidb_goruntime::go_hex::encode_to_string(&range.start_key)),
-                        str_field("endKey", tidb_goruntime::go_hex::encode_to_string(&range.end_key)),
-                        error_field(&error),
+                        tidb_log::Field::string("uuid", self.uuid.clone()),
+                        tidb_log::Field::string("startKey", tidb_goruntime::go_hex::encode_to_string(&range.start_key)),
+                        tidb_log::Field::string("endKey", tidb_goruntime::go_hex::encode_to_string(&range.end_key)),
+                        tidb_logutil::zap_error(&error),
                     ],
                 );
                 unsafe_destroy_range_failures_counter("save");
@@ -1294,7 +1284,7 @@ impl GcJobContext {
             "finish delete ranges",
             &[
                 category(),
-                str_field("uuid", self.uuid.clone()),
+                tidb_log::Field::string("uuid", self.uuid.clone()),
                 Field::new("num of ranges", Value::I64(ranges.len() as i64)),
                 Field::new(
                     "cost time",
@@ -1328,7 +1318,7 @@ impl GcJobContext {
             "start redo-delete ranges",
             &[
                 category(),
-                str_field("uuid", self.uuid.clone()),
+                tidb_log::Field::string("uuid", self.uuid.clone()),
                 Field::new("num of ranges", Value::I64(ranges.len() as i64)),
             ],
         );
@@ -1343,10 +1333,10 @@ impl GcJobContext {
                     "redo-delete range failed on range",
                     &[
                         category(),
-                        str_field("uuid", self.uuid.clone()),
-                        str_field("startKey", tidb_goruntime::go_hex::encode_to_string(&range.start_key)),
-                        str_field("endKey", tidb_goruntime::go_hex::encode_to_string(&range.end_key)),
-                        error_field(&error),
+                        tidb_log::Field::string("uuid", self.uuid.clone()),
+                        tidb_log::Field::string("startKey", tidb_goruntime::go_hex::encode_to_string(&range.start_key)),
+                        tidb_log::Field::string("endKey", tidb_goruntime::go_hex::encode_to_string(&range.end_key)),
+                        tidb_logutil::zap_error(&error),
                     ],
                 );
                 return;
@@ -1356,10 +1346,10 @@ impl GcJobContext {
                     "failed to remove delete_range_done record",
                     &[
                         category(),
-                        str_field("uuid", self.uuid.clone()),
-                        str_field("startKey", tidb_goruntime::go_hex::encode_to_string(&range.start_key)),
-                        str_field("endKey", tidb_goruntime::go_hex::encode_to_string(&range.end_key)),
-                        error_field(&error),
+                        tidb_log::Field::string("uuid", self.uuid.clone()),
+                        tidb_log::Field::string("startKey", tidb_goruntime::go_hex::encode_to_string(&range.start_key)),
+                        tidb_log::Field::string("endKey", tidb_goruntime::go_hex::encode_to_string(&range.end_key)),
+                        tidb_logutil::zap_error(&error),
                     ],
                 );
                 unsafe_destroy_range_failures_counter("save_redo");
@@ -1371,7 +1361,7 @@ impl GcJobContext {
             "finish redo-delete ranges",
             &[
                 category(),
-                str_field("uuid", self.uuid.clone()),
+                tidb_log::Field::string("uuid", self.uuid.clone()),
                 Field::new("num of ranges", Value::I64(ranges.len() as i64)),
                 Field::new(
                     "cost time",
@@ -1395,8 +1385,8 @@ impl GcJobContext {
                     "delete ranges: got an error while trying to get store list from PD",
                     &[
                         category(),
-                        str_field("uuid", self.uuid.clone()),
-                        error_field(&error),
+                        tidb_log::Field::string("uuid", self.uuid.clone()),
+                        tidb_logutil::zap_error(&error),
                     ],
                 );
                 unsafe_destroy_range_failures_counter("get_stores");
@@ -1505,7 +1495,7 @@ impl GcJobContext {
             Err(error) => {
                 logger().error(
                     "failed to load gc mode, fall back to distributed mode",
-                    &[category(), str_field("uuid", self.uuid.clone()), error_field(&error)],
+                    &[category(), tidb_log::Field::string("uuid", self.uuid.clone()), tidb_logutil::zap_error(&error)],
                 );
                 gc_job_failure_counter("check_gc_mode");
             }
@@ -1517,7 +1507,7 @@ impl GcJobContext {
             // saved the default.
             Ok(mode) if !mode.eq_ignore_ascii_case(GC_MODE_DISTRIBUTED) => logger().warn(
                 "distributed mode will be used",
-                &[category(), str_field("invalid gc mode", mode)],
+                &[category(), tidb_log::Field::string("invalid gc mode", mode)],
             ),
             Ok(_) => {}
         }
@@ -1532,7 +1522,7 @@ impl GcJobContext {
             "start resolve locks",
             &[
                 category(),
-                str_field("uuid", self.uuid.clone()),
+                tidb_log::Field::string("uuid", self.uuid.clone()),
                 Field::new("txnSafePoint", Value::U64(txn_safe_point)),
                 Field::new("concurrency", Value::U64(concurrency as u64)),
             ],
@@ -1595,9 +1585,9 @@ impl GcJobContext {
                     "resolve locks failed",
                     &[
                         category(),
-                        str_field("uuid", self.uuid.clone()),
+                        tidb_log::Field::string("uuid", self.uuid.clone()),
                         Field::new("txnSafePoint", Value::U64(txn_safe_point)),
-                        error_field(&error),
+                        tidb_logutil::zap_error(&error),
                     ],
                 );
                 return Err(error);
@@ -1606,7 +1596,7 @@ impl GcJobContext {
                 "finish resolve locks",
                 &[
                     category(),
-                    str_field("uuid", self.uuid.clone()),
+                    tidb_log::Field::string("uuid", self.uuid.clone()),
                     Field::new("txnSafePoint", Value::U64(txn_safe_point)),
                     Field::new("regions", Value::I64(runner.completed_regions() as i64)),
                 ],
@@ -1640,11 +1630,11 @@ impl GcJobContext {
                         "resolve locks for null keyspace sub-range failed",
                         &[
                             category(),
-                            str_field("uuid", self.uuid.clone()),
+                            tidb_log::Field::string("uuid", self.uuid.clone()),
                             Field::new("txnSafePoint", Value::U64(txn_safe_point)),
-                            str_field("subRangeStartKey", tidb_goruntime::go_hex::encode_to_string(range_start)),
-                            str_field("subRangeEndKey", tidb_goruntime::go_hex::encode_to_string(range_end)),
-                            error_field(&error),
+                            tidb_log::Field::string("subRangeStartKey", tidb_goruntime::go_hex::encode_to_string(range_start)),
+                            tidb_log::Field::string("subRangeEndKey", tidb_goruntime::go_hex::encode_to_string(range_end)),
+                            tidb_logutil::zap_error(&error),
                         ],
                     );
                     is_successful = false;
@@ -1676,9 +1666,9 @@ impl GcJobContext {
                             "resolve locks for unified-GC keyspace failed",
                             &[
                                 category(),
-                                str_field("uuid", self.uuid.clone()),
+                                tidb_log::Field::string("uuid", self.uuid.clone()),
                                 Field::new("txnSafePoint", Value::U64(txn_safe_point)),
-                                error_field(&error),
+                                tidb_logutil::zap_error(&error),
                             ],
                         );
                         is_successful = false;
@@ -1691,9 +1681,9 @@ impl GcJobContext {
                         "resolve locks for unified-GC keyspace failed",
                         &[
                             category(),
-                            str_field("uuid", self.uuid.clone()),
+                            tidb_log::Field::string("uuid", self.uuid.clone()),
                             Field::new("txnSafePoint", Value::U64(txn_safe_point)),
-                            error_field(&error),
+                            tidb_logutil::zap_error(&error),
                         ],
                     );
                     is_successful = false;
@@ -1734,9 +1724,9 @@ impl GcJobContext {
                     "failed to broadcast gc safe point",
                     &[
                         category(),
-                        str_field("uuid", self.uuid.clone()),
+                        tidb_log::Field::string("uuid", self.uuid.clone()),
                         Field::new("gcSafePoint", Value::U64(gc_safe_point)),
-                        error_field(&error),
+                        tidb_logutil::zap_error(&error),
                     ],
                 );
                 return Err(error);
@@ -1747,7 +1737,7 @@ impl GcJobContext {
                 "gc safe point not advanced to the expected value",
                 &[
                     category(),
-                    str_field("uuid", self.uuid.clone()),
+                    tidb_log::Field::string("uuid", self.uuid.clone()),
                     Field::new("target", Value::U64(gc_safe_point)),
                     Field::new("oldGCSafePoint", Value::U64(result.old_gc_safe_point)),
                     Field::new("newGCSafePoint", Value::U64(result.new_gc_safe_point)),
@@ -1790,7 +1780,7 @@ impl GcJobContext {
         };
         logger().debug(
             "got leader",
-            &[category(), str_field("uuid", leader.clone())],
+            &[category(), tidb_log::Field::string("uuid", leader.clone())],
         );
         if leader == self.uuid {
             if let Err(error) = self.save_time(GC_LEADER_LEASE_KEY, lease_deadline()) {
@@ -1813,7 +1803,7 @@ impl GcJobContext {
         if lease.is_none_or(|lease| lease < now()) {
             logger().debug(
                 "register as leader",
-                &[category(), str_field("uuid", self.uuid.clone())],
+                &[category(), tidb_log::Field::string("uuid", self.uuid.clone())],
             );
             gc_worker_counter("register_leader");
             let registered = self
@@ -1878,13 +1868,13 @@ impl GcJobContext {
     pub(crate) fn load_value_from_sys_table(&self, key: &str) -> GcResult<String> {
         let value = self.session().load_value(key)?;
         match &value {
-            None => logger().debug("load kv", &[category(), str_field("key", key)]),
+            None => logger().debug("load kv", &[category(), tidb_log::Field::string("key", key)]),
             Some(value) => logger().debug(
                 "load kv",
                 &[
                     category(),
-                    str_field("key", key),
-                    str_field("value", value.clone()),
+                    tidb_log::Field::string("key", key),
+                    tidb_log::Field::string("value", value.clone()),
                 ],
             ),
         }
@@ -1900,9 +1890,9 @@ impl GcJobContext {
             "save kv",
             &[
                 category(),
-                str_field("key", key),
-                str_field("value", value),
-                str_field(
+                tidb_log::Field::string("key", key),
+                tidb_log::Field::string("value", value),
+                tidb_log::Field::string(
                     "error",
                     result
                         .as_ref()
@@ -2302,8 +2292,8 @@ pub(crate) fn do_gc_placement_rules(
         logger().error(
             "delete placement rules failed",
             &[
-                error_field(&error),
-                str_field("tableIDs", format!("{physical_table_ids:?}")),
+                tidb_logutil::zap_error(&error),
+                tidb_log::Field::string("tableIDs", format!("{physical_table_ids:?}")),
             ],
         );
     }

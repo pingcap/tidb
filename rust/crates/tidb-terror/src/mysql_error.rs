@@ -76,6 +76,30 @@ impl MysqlError {
         Self::from_sql_error(error.to_sql_error())
     }
 
+    /// The failure a boxed Go `error` is: the `*terror.Error` (or wire
+    /// triple) at its root cause, else a plain error with its text.
+    #[cold]
+    pub fn of_cause(error: &(dyn std::error::Error + 'static)) -> Self {
+        let cause = crate::root_cause(error);
+        if let Some(error) = cause.downcast_ref::<Self>() {
+            return error.clone();
+        }
+        match cause.downcast_ref::<TerrorError>() {
+            Some(error) => Self::from_terror(error),
+            None => Self::unknown(error.to_string()),
+        }
+    }
+
+    /// This failure where a `*terror.Error` carries it; a plain error keeps
+    /// its text under the unknown code.
+    #[must_use]
+    pub fn to_terror(&self) -> TerrorError {
+        match self.identity {
+            Some(identity) => TerrorError::synthesize(identity.class(), identity.code(), self.message.clone()),
+            None => TerrorError::compatible(crate::TerrorCode::new(1105), self.message.clone()),
+        }
+    }
+
     /// Converts a generated terror error, reusing its owned message.
     #[cold]
     pub fn from_owned_terror(error: TerrorError) -> Self {

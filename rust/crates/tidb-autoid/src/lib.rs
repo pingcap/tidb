@@ -56,6 +56,7 @@ pub mod shard_id_format;
 pub mod autoid_errors;
 pub mod service_rpc;
 pub mod cluster_auto_id;
+mod counter_txn;
 pub mod auto_id_client;
 
 use std::fmt;
@@ -222,14 +223,49 @@ pub trait AutoIdStore: fmt::Debug + Send + Sync {
 /// A counter home that could not be read or written.
 ///
 /// Distinct from exhaustion on purpose: a store that is unreachable has not
-/// said the column is full, and answering `1467` to a failed meta-key
-/// transaction would report a schema fact where there is an availability one.
+/// said the column is full. It carries the error Go returns as it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AutoIdStoreError(pub String);
+pub struct AutoIdStoreError {
+    error: tidb_terror::MysqlError,
+    rpc_retry_limit: bool,
+}
 
+impl AutoIdStoreError {
+    /// Go `errors.New(message)`.
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        tidb_terror::MysqlError::unknown(message).into()
+    }
+
+    /// Go `rpcRetryLimitError`: the AutoID service stayed out of reach for as
+    /// long as a request retries.
+    pub(crate) fn rpc_retry_limit(error: tidb_terror::MysqlError) -> Self {
+        Self { error, rpc_retry_limit: true }
+    }
+
+    /// Go `autoid.IsRPCRetryLimitError`.
+    #[must_use]
+    pub fn is_rpc_retry_limit_error(&self) -> bool {
+        self.rpc_retry_limit
+    }
+}
+
+impl From<tidb_terror::MysqlError> for AutoIdStoreError {
+    fn from(error: tidb_terror::MysqlError) -> Self {
+        Self { error, rpc_retry_limit: false }
+    }
+}
+
+impl From<AutoIdStoreError> for tidb_terror::MysqlError {
+    fn from(error: AutoIdStoreError) -> Self {
+        error.error
+    }
+}
+
+/// Go `err.Error()`.
 impl fmt::Display for AutoIdStoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.error.error_string())
     }
 }
 
@@ -1937,11 +1973,11 @@ mod tests {
 
     impl AutoIdStore for FailingStore {
         fn reserve(&self, _step: u64, _unsigned: bool) -> Result<(u64, u64), AutoIdStoreError> {
-            Err(AutoIdStoreError("injected".to_owned()))
+            Err(AutoIdStoreError::new("injected"))
         }
 
         fn next_global(&self) -> Result<u64, AutoIdStoreError> {
-            Err(AutoIdStoreError("injected".to_owned()))
+            Err(AutoIdStoreError::new("injected"))
         }
 
         fn rebase(
@@ -1950,15 +1986,15 @@ mod tests {
             _unsigned: bool,
             _stats: Option<&AllocatorRuntimeStats>,
         ) -> Result<(), AutoIdStoreError> {
-            Err(AutoIdStoreError("injected".to_owned()))
+            Err(AutoIdStoreError::new("injected"))
         }
 
         fn force_rebase(&self, _required: u64, _unsigned: bool) -> Result<(), AutoIdStoreError> {
-            Err(AutoIdStoreError("injected".to_owned()))
+            Err(AutoIdStoreError::new("injected"))
         }
 
         fn reset(&self) -> Result<(), AutoIdStoreError> {
-            Err(AutoIdStoreError("injected".to_owned()))
+            Err(AutoIdStoreError::new("injected"))
         }
     }
 
@@ -1968,7 +2004,7 @@ mod tests {
         let allocator = CachedAutoIdAllocator::over(Arc::new(FailingStore), 1);
         assert_eq!(
             allocator.alloc(1, 1),
-            Err(AutoIdError::Store(AutoIdStoreError("injected".to_owned())))
+            Err(AutoIdError::Store(AutoIdStoreError::new("injected")))
         );
         {
             let cache = allocator.state.cache.lock().unwrap();
@@ -1977,7 +2013,7 @@ mod tests {
 
         assert_eq!(
             allocator.rebase(100),
-            Err(AutoIdStoreError("injected".to_owned()))
+            Err(AutoIdStoreError::new("injected"))
         );
         let cache = allocator.state.cache.lock().unwrap();
         assert_eq!((cache.base, cache.end), (0, 0));
@@ -2029,7 +2065,7 @@ mod tests {
     #[test]
     fn prepared_rebase_preserves_store_errors_and_validates_without_writes() {
         let allocator = AutoIdAllocator::over(Arc::new(FailingStore), 1);
-        let injected = AutoIdError::Store(AutoIdStoreError("injected".to_owned()));
+        let injected = AutoIdError::Store(AutoIdStoreError::new("injected"));
         // Without FORCE, Go reads `NextGlobalAutoID` before rebasing.
         assert_eq!(
             allocator.prepare_rebase_to_next(100, false).unwrap_err(),

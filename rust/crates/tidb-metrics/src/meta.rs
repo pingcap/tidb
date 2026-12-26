@@ -34,10 +34,30 @@ pub static AUTOID_CLIENT_CONN_RESET: LazyLock<Counter> = LazyLock::new(|| {
     ))
 });
 
-/// Materializes the series Go's subsystem startup writes, mirroring the
-/// exported label combinations exactly.
-pub fn init_dashboard_series() {
-    LazyLock::force(&AUTOID_CLIENT_CONN_RESET);
+/// Go `GlobalAutoID`.
+pub const GLOBAL_AUTO_ID: &str = "global";
+/// Go `TableAutoIDAlloc`.
+pub const TABLE_AUTO_ID_ALLOC: &str = "alloc";
+/// Go `TableAutoIDRebase`.
+pub const TABLE_AUTO_ID_REBASE: &str = "rebase";
+/// Go `GetSchemaDiff`.
+pub const GET_SCHEMA_DIFF: &str = "get_schema_diff";
+/// Go `SetSchemaDiff`.
+pub const SET_SCHEMA_DIFF: &str = "set_schema_diff";
+/// Go `GetHistoryDDLJob`.
+pub const GET_HISTORY_DDL_JOB: &str = "get_history_ddl_job";
+
+/// Go `AutoIDHistogram` / `MetaHistogram`
+/// `.WithLabelValues(operation, RetLabel(err)).Observe(time.Since(start))`.
+pub fn observe_operation<T, E>(
+    histogram: &HistogramVec,
+    operation: &str,
+    result: &Result<T, E>,
+    start: std::time::Instant,
+) {
+    histogram
+        .with_label_values(&[operation, crate::ret_label(result)])
+        .observe(start.elapsed().as_secs_f64());
 }
 
 /// Go `MetaHistogram` (`pkg/metrics`).

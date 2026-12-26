@@ -59,16 +59,8 @@ pub(crate) fn nanos(duration: Duration) -> tidb_backoff::Duration {
     duration.as_nanos() as tidb_backoff::Duration
 }
 
-pub(crate) fn str_field(name: &str, value: impl Into<String>) -> Field {
-    Field::new(name, Value::Str(value.into()))
-}
-
 pub(crate) fn i64_field(name: &str, value: i64) -> Field {
     Field::new(name, Value::I64(value))
-}
-
-pub(crate) fn error_field(err: &dyn std::fmt::Display) -> Field {
-    str_field("error", err.to_string())
 }
 
 /// A message-only error (Go `errors.New` / `errors.Errorf`).
@@ -191,9 +183,9 @@ impl BaseTaskExecutor {
     /// whole task, as add-index's `Init` still needs it.
     #[must_use]
     pub fn new(ctx: &Context, task: Task, param: Param) -> Self {
-        let mut fields = vec![i64_field("task-id", task.base.id), str_field("task-key", task.base.key.clone())];
+        let mut fields = vec![i64_field("task-id", task.base.id), tidb_log::Field::string("task-key", task.base.key.clone())];
         if tidb_intest::in_test() {
-            fields.push(str_field("server-id", param.exec_id.clone()));
+            fields.push(tidb_log::Field::string("server-id", param.exec_id.clone()));
         }
         let logger = tidb_logutil::err_verbose_logger().with_fields(&fields);
         let sample_logger = tidb_dxf_handle::new_sample_err_verbose_logger(&fields);
@@ -299,7 +291,7 @@ impl BaseTaskExecutor {
             ) {
                 Ok(subtasks) => subtasks,
                 Err(err) => {
-                    self.logger.warn("get subtasks failed", &[error_field(&err)]);
+                    self.logger.warn("get subtasks failed", &[tidb_logutil::zap_error(&err)]);
                     continue;
                 }
             };
@@ -332,7 +324,7 @@ impl BaseTaskExecutor {
                         &SUBTASK_STATE_FAILED,
                         Some(&TaskExecutorError::NonIdempotentSubtask),
                     ) {
-                        self.logger.error("failed to update subtask to 'failed' state", &[error_field(&err)]);
+                        self.logger.error("failed to update subtask to 'failed' state", &[tidb_logutil::zap_error(&err)]);
                         continue;
                     }
                     // if a subtask fail, scheduler will notice and start revert the
@@ -343,10 +335,10 @@ impl BaseTaskExecutor {
             }
             if !extra_running_subtasks.is_empty() {
                 match self.param.task_table.running_subtasks_back2_pending(&ctx, &extra_running_subtasks) {
-                    Err(err) => self.logger.error("update running subtasks back to pending failed", &[error_field(&err)]),
+                    Err(err) => self.logger.error("update running subtasks back to pending failed", &[tidb_logutil::zap_error(&err)]),
                     Ok(()) => self.logger.info(
                         "update extra running subtasks back to pending",
-                        &[str_field("subtasks", format!("{extra_running_subtasks:?}"))],
+                        &[tidb_log::Field::string("subtasks", format!("{extra_running_subtasks:?}"))],
                     ),
                 }
             }
@@ -375,14 +367,14 @@ impl BaseTaskExecutor {
                     if let Err(err) =
                         tidb_dxf_handle::run_with_retry(run_step_ctx, 10, &mut backoffer, &self.logger, |_| (true, update_summary()))
                     {
-                        self.logger.info("update subtask row count failed", &[error_field(&err)]);
+                        self.logger.info("update subtask row count failed", &[tidb_logutil::zap_error(&err)]);
                     }
                     return;
                 }
                 recv(ticker) -> _ => {}
             }
             if let Err(err) = update_summary() {
-                self.logger.info("update subtask row count failed", &[error_field(&err)]);
+                self.logger.info("update subtask row count failed", &[tidb_logutil::zap_error(&err)]);
             }
         }
     }
@@ -397,7 +389,10 @@ impl BaseTaskExecutor {
     pub fn run(&self) {
         if let Err(panic) = std::panic::catch_unwind(AssertUnwindSafe(|| self.run_loop())) {
             let recovered = tidb_goruntime::recovered::sprint(panic.as_ref());
-            self.logger.error("run task panicked, fail the task", &[str_field("recover", recovered.clone())]);
+            self.logger.error(
+                "run task panicked, fail the task",
+                &[tidb_log::Field::string("recover", recovered.clone()), tidb_logutil::zap_stack()],
+            );
             let task_id = self.get_task().base.id;
             self.fail_one_subtask(&self.ctx, task_id, &plain(recovered));
         }
@@ -442,7 +437,7 @@ impl BaseTaskExecutor {
                 Ok(task) => task,
                 Err(err) if err.is(&StorageError::TaskNotFound) => return,
                 Err(err) => {
-                    self.sample_logger().warn("refresh task failed", &[error_field(&err)]);
+                    self.sample_logger().warn("refresh task failed", &[tidb_logutil::zap_error(&err)]);
                     continue;
                 }
             };
@@ -451,8 +446,8 @@ impl BaseTaskExecutor {
                 self.logger.info(
                     "task meta modification applied",
                     &[
-                        str_field("oldStep", step_2_str(&old_task.base.tp, old_task.base.step)),
-                        str_field("newStep", step_2_str(&new_task.base.tp, new_task.base.step)),
+                        tidb_log::Field::string("oldStep", step_2_str(&old_task.base.tp, old_task.base.step)),
+                        tidb_log::Field::string("newStep", step_2_str(&new_task.base.tp, new_task.base.step)),
                     ],
                 );
                 // when task switch to next step, task meta might change too, but in
@@ -462,7 +457,7 @@ impl BaseTaskExecutor {
                     if step_exec.get_step() == new_task.base.step {
                         self.logger.info("notify step executor to update task meta", &[]);
                         if let Err(err2) = step_exec.task_meta_modified(&step_ctx, &new_task.meta) {
-                            self.logger.info("notify step executor failed, will try recreate it later", &[error_field(&err2)]);
+                            self.logger.info("notify step executor failed, will try recreate it later", &[tidb_logutil::zap_error(&err2)]);
                             self.clean_step_executor();
                             continue;
                         }
@@ -508,7 +503,7 @@ impl BaseTaskExecutor {
                 &[SUBTASK_STATE_PENDING, SUBTASK_STATE_RUNNING],
             ) {
                 Err(err) => {
-                    self.sample_logger().warn("get first subtask meets error", &[error_field(&err)]);
+                    self.sample_logger().warn("get first subtask meets error", &[tidb_logutil::zap_error(&err)]);
                     continue;
                 }
                 Ok(None) => {
@@ -537,7 +532,7 @@ impl BaseTaskExecutor {
                 if let Err(err2) = self.create_step_executor() {
                     self.sample_logger().error(
                         "create step executor failed",
-                        &[str_field("step", step_2_str(&task.base.tp, task.base.step)), error_field(&err2)],
+                        &[tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step)), tidb_logutil::zap_error(&err2)],
                     );
                     continue;
                 }
@@ -546,7 +541,7 @@ impl BaseTaskExecutor {
             if let Some(err) = step_ctx.err() {
                 self.logger.error(
                     "step executor context is done, the task should have been reverted",
-                    &[str_field("step", step_2_str(&task.base.tp, task.base.step)), error_field(&err)],
+                    &[tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step)), tidb_logutil::zap_error(&err)],
                 );
                 continue;
             }
@@ -566,7 +561,7 @@ impl BaseTaskExecutor {
                         let short = tidb_lightning_log::short_error(Some(as_dyn(err.as_ref())));
                         self.sample_logger().info("subtask run canceled", short.as_slice());
                     } else {
-                        self.sample_logger().error("run subtask failed", &[error_field(&err)]);
+                        self.sample_logger().error("run subtask failed", &[tidb_logutil::zap_error(&err)]);
                     }
                 }
                 // if we run a subtask successfully, we will try to run next subtask
@@ -583,7 +578,7 @@ impl BaseTaskExecutor {
         let step_executor = match self.ext().get_step_executor(&task) {
             Ok(step_executor) => step_executor,
             Err(err) => {
-                self.logger.info("failed to get step executor", &[error_field(&err)]);
+                self.logger.info("failed to get step executor", &[tidb_logutil::zap_error(&err)]);
                 self.fail_one_subtask(&self.ctx, task.base.id, &err);
                 return Err(err);
             }
@@ -609,9 +604,9 @@ impl BaseTaskExecutor {
                 tidb_dxf_dxfmetric::EXECUTE_EVENT_COUNTER
                     .with_label_values(&[&task.base.id.to_string(), tidb_dxf_dxfmetric::EVENT_RETRY])
                     .inc();
-                self.logger.info("meet retryable err when init step executor", &[error_field(&err)]);
+                self.logger.info("meet retryable err when init step executor", &[tidb_logutil::zap_error(&err)]);
             } else {
-                self.logger.info("failed to init step executor", &[error_field(&err)]);
+                self.logger.info("failed to init step executor", &[tidb_logutil::zap_error(&err)]);
                 self.fail_one_subtask(&self.ctx, task.base.id, &err);
             }
             return Err(err);
@@ -621,8 +616,8 @@ impl BaseTaskExecutor {
         // (memory.ServerMemoryLimitOriginText), which are not ported.
         let step_logger = tidb_lightning_log::begin_logutil_task(
             self.logger.with_fields(&[
-                str_field("step", step_2_str(&task.base.tp, task.base.step)),
-                str_field("resource", resource.to_string()),
+                tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step)),
+                tidb_log::Field::string("resource", resource.to_string()),
             ]),
             "execute task step",
         );
@@ -643,7 +638,7 @@ impl BaseTaskExecutor {
             .take()
             .expect("the step executor runs");
         if let Err(err2) = step.exec.cleanup(&self.ctx) {
-            self.logger.error("cleanup subtask exec env failed", &[error_field(&err2)]);
+            self.logger.error("cleanup subtask exec env failed", &[tidb_logutil::zap_error(&err2)]);
             // Cleanup is not a critical path of running subtask, so no need to
             // affect state of subtasks. there might be no subtask to change even
             // we want to if all subtasks are finished.
@@ -683,7 +678,7 @@ impl BaseTaskExecutor {
                 // should ignore ErrSubtaskNotFound
                 // since it only means that the subtask not owned by current task executor.
                 if !is_subtask_not_found(&err) {
-                    self.logger.warn("start subtask meets error", &[error_field(&err)]);
+                    self.logger.warn("start subtask meets error", &[tidb_logutil::zap_error(&err)]);
                 }
                 return Err(err);
             }
@@ -691,7 +686,7 @@ impl BaseTaskExecutor {
 
         let logger = self.logger.with_fields(&[
             i64_field("subtaskID", subtask.base.id),
-            str_field("step", step_2_str(&subtask.base.tp, subtask.base.step)),
+            tidb_log::Field::string("step", step_2_str(&subtask.base.tp, subtask.base.step)),
         ]);
         let log_task = tidb_lightning_log::begin_logutil_task(logger.clone(), "run subtask");
         let (subtask_ctx, subtask_cancel) = Context::with_cancel(&step_ctx);
@@ -720,7 +715,7 @@ impl BaseTaskExecutor {
 
         if let Some(subtask_err) = subtask_err {
             if let Err(err) = self.mark_sub_task_canceled_or_failed(&subtask_ctx, &subtask, &subtask_err) {
-                logger.error("failed to handle subtask error", &[error_field(&err)]);
+                logger.error("failed to handle subtask error", &[tidb_logutil::zap_error(&err)]);
             }
             return Err(subtask_err);
         }
@@ -759,7 +754,7 @@ impl BaseTaskExecutor {
                 }
                 self.logger.warn(
                     "failed to detect and handle param modification",
-                    &[i64_field("currSubtaskID", self.curr_subtask_id.load(Ordering::SeqCst)), error_field(&err)],
+                    &[i64_field("currSubtaskID", self.curr_subtask_id.load(Ordering::SeqCst)), tidb_logutil::zap_error(&err)],
                 );
             }
         }
@@ -813,7 +808,7 @@ impl BaseTaskExecutor {
             let new_resource = self.param.node_rc.get_step_resource(&latest_task.base);
             let step_exec = self.step_exec().expect("the step executor runs a subtask");
             if let Err(err) = step_exec.resource_modified(ctx, &new_resource) {
-                logger.warn("failed to reduce resource usage", &[error_field(&err)]);
+                logger.warn("failed to reduce resource usage", &[tidb_logutil::zap_error(&err)]);
                 return;
             }
             if !self.param.slot_mgr.exchange(&latest_task.base) {
@@ -842,7 +837,7 @@ impl BaseTaskExecutor {
                 logger.warn(
                     "failed to increase resource usage, return slots back",
                     &[
-                        error_field(&err),
+                        tidb_logutil::zap_error(&err),
                         i64_field("availableSlots", self.param.slot_mgr.available_slots() as i64),
                         Field::new("exchanged", Value::Bool(exchanged)),
                     ],
@@ -923,10 +918,10 @@ impl BaseTaskExecutor {
                 "failed to update subtask state",
                 &[
                     i64_field("subtaskID", subtask_id),
-                    str_field("targetState", state.to_string()),
-                    str_field("subtaskErr", sub_task_err.map(ToString::to_string).unwrap_or_default()),
+                    tidb_log::Field::string("targetState", state.to_string()),
+                    tidb_log::Field::string("subtaskErr", sub_task_err.map(ToString::to_string).unwrap_or_default()),
                     Field::new("takes", Value::Duration(start.elapsed().as_nanos() as i64)),
-                    error_field(&err),
+                    tidb_logutil::zap_error(&err),
                 ],
             );
             retry_err(err)
@@ -963,7 +958,7 @@ impl BaseTaskExecutor {
             (true, self.param.task_table.running_subtasks_back2_pending(ctx, &to_pending))
         });
         if let Err(err) = result {
-            self.logger.warn("reset running subtasks to pending on drain failed", &[error_field(&err)]);
+            self.logger.warn("reset running subtasks to pending on drain failed", &[tidb_logutil::zap_error(&err)]);
         }
     }
 
@@ -988,7 +983,7 @@ impl BaseTaskExecutor {
                     &[
                         i64_field("subtaskID", subtask_id),
                         Field::new("takes", Value::Duration(start.elapsed().as_nanos() as i64)),
-                        error_field(&err),
+                        tidb_logutil::zap_error(&err),
                     ],
                 );
             }
@@ -1010,7 +1005,7 @@ impl BaseTaskExecutor {
                 &[
                     i64_field("subtaskID", subtask.base.id),
                     Field::new("takes", Value::Duration(start.elapsed().as_nanos() as i64)),
-                    error_field(&err),
+                    tidb_logutil::zap_error(&err),
                 ],
             );
             retry_err(err)
@@ -1040,9 +1035,9 @@ impl BaseTaskExecutor {
             tidb_dxf_dxfmetric::EXECUTE_EVENT_COUNTER
                 .with_label_values(&[&subtask.base.task_id.to_string(), tidb_dxf_dxfmetric::EVENT_RETRY])
                 .inc();
-            self.logger.warn("meet retryable error", &[error_field(st_err)]);
+            self.logger.warn("meet retryable error", &[tidb_logutil::zap_error(st_err)]);
         } else {
-            self.logger.warn("subtask failed", &[error_field(st_err)]);
+            self.logger.warn("subtask failed", &[tidb_logutil::zap_error(st_err)]);
             return self.update_subtask_state_and_error_impl(
                 &self.ctx,
                 &subtask.base.exec_id,
@@ -1068,9 +1063,9 @@ impl BaseTaskExecutor {
             self.logger.error(
                 "fail one subtask failed",
                 &[
-                    str_field("subtaskErr", subtask_err.to_string()),
+                    tidb_log::Field::string("subtaskErr", subtask_err.to_string()),
                     Field::new("takes", Value::Duration(start.elapsed().as_nanos() as i64)),
-                    error_field(&err1),
+                    tidb_logutil::zap_error(&err1),
                 ],
             );
         }

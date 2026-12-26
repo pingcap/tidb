@@ -7,7 +7,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_domain_core::cluster_transactions::{ClusterTransactions, RealClusterTransactions};
 use tidb_domain_serverinfo::serverinfo_syncer::{
-    SyncIntervals, Syncer as ServerInfoSyncer, SyncerRunner,
+    Syncer as ServerInfoSyncer, SyncerRunner,
 };
 use tidb_infoschema_issyncer::catalog_watch::{InfoCache, Syncer as InfoSchemaSyncer};
 use tidb_infoschema_issyncer::real_tikv_catalog::{
@@ -295,10 +295,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             });
         }).map_err(|error|error.to_string())?);
         }
-        workers.server_info = Some(SyncerRunner::start_cross_ks(
-            server_info,
-            SyncIntervals::default(),
-        )?);
+        workers.server_info = Some(SyncerRunner::start_cross_ks(server_info)?);
         guard.armed = false;
         Ok(Arc::new(Self {
             resources,

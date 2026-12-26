@@ -107,6 +107,7 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
     handle: &ReorgHandle,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
     step_cancelled: &AtomicBool,
+    row_count: &Arc<AtomicI64>,
     warnings: &mut Vec<(u16, String, i64)>,
 ) -> Result<ReorgResult, ClusterDdlError> {
     if !reorg_runnable(step_cancelled, check_owner)? {
@@ -174,6 +175,12 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
         .with_checkpoint_manager_param(sess_pool, handle.physical_id)
         .build(backend.clone())
         .map_err(|e| ClusterDdlError::backfill(&e))?;
+    let collector = Arc::new(LocalRowCntCollector {
+        row_count: Arc::clone(row_count),
+        counter: crate::backfill_metrics::ingest_counter(reorg, handle.physical_id),
+        prev_physical_row_cnt: row_count.load(Ordering::SeqCst),
+        cur_physical_row_cnt: Mutex::new(0),
+    });
     // Go `NewLocalWorkerCtx`.
     let wctx = Arc::new(Context::new());
     let scan = Arc::new(ScanContext {
@@ -197,7 +204,7 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
             job.reorg_meta.clone(),
             avg_row_size,
             reorg.concurrency,
-            Arc::new(tidb_dxf_execute::NoopCollector),
+            Arc::clone(&collector) as Arc<dyn tidb_dxf_execute::Collector>,
         );
         let result = execute_and_close_pipeline(
             &wctx,
@@ -223,7 +230,13 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
     })();
     wctx.cancel();
     super::super::backfilling::merge_warnings(warnings, std::mem::take(&mut scan.warnings.lock().unwrap()));
-    let rows = bc.total_key_count();
+    // Go `indexWriteResultSink.collectResult`: once every result was written,
+    // the checkpoint's count is the partition's.
+    let total = bc.total_key_count();
+    if total > 0 && !matches!(result, Err(PipelineError::Interrupted)) {
+        collector.set_total(total);
+    }
+    let rows = row_count.load(Ordering::SeqCst);
     bc.close();
     let close = backend.as_ref().map_or(Ok(()), |backend| backend.close());
     match result {
@@ -242,6 +255,36 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
         Err(PipelineError::Operator(error)) => Err(ClusterDdlError::backfill(&error)),
     }
 }
+/// Go `localRowCntCollector`: a local ingest's rows, counted into the job's
+/// while they are written.
+struct LocalRowCntCollector {
+    /// Go `reorgCtx`'s row count.
+    row_count: Arc<AtomicI64>,
+    counter: prometheus::Counter,
+    /// The rows of the physical tables before this one.
+    prev_physical_row_cnt: i64,
+    cur_physical_row_cnt: Mutex<i64>,
+}
+
+impl LocalRowCntCollector {
+    /// Go `localRowCntCollector.SetTotal`.
+    fn set_total(&self, total: i64) {
+        self.row_count.store(self.prev_physical_row_cnt + total, Ordering::SeqCst);
+    }
+}
+
+impl tidb_dxf_execute::Collector for LocalRowCntCollector {
+    fn accepted(&self, _: i64) {}
+
+    fn processed(&self, _: i64, rows: i64) {
+        let mut current = self.cur_physical_row_cnt.lock().unwrap();
+        *current += rows;
+        self.row_count.store(self.prev_physical_row_cnt + *current, Ordering::SeqCst);
+        drop(current);
+        self.counter.inc_by(rows as f64);
+    }
+}
+
 /// Go `readIndexStepExecutor.ResourceModified` and the tuning half of
 /// `adjustWorkerCntAndMaxWriteSpeed`: the pipeline's reader and writer pools
 /// take the worker counts `concurrency` calls for.

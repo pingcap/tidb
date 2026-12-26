@@ -45,12 +45,6 @@
 //!   `ActionTypes`, `Amendable`). Only the first two are read here; Go's
 //!   `Check` likewise never populates the returned pointer, so the returned
 //!   `Option` is always `None`, exactly as Go always returns `nil`.
-//! - `// boundary:` Go `pkg/metrics` — `LoadSchemaCounter` /
-//!   `LeaseExpireTime` increments in `Stop`, `Restart`, `Reset`, `Update`,
-//!   and `isRelatedTablesChanged` are dropped; they are pure telemetry and
-//!   change no result. So is every `logutil.BgLogger()` call, and with it
-//!   the `changedSchemaVers` slice `isRelatedTablesChanged` builds only to
-//!   log.
 //! - `GetMaxDeltaSchemaCount()` is read from `tidb_vardef` mid-method, as Go
 //!   reads `vardef`. `// boundary:` Go `vardef.IsMDLEnabled()` becomes
 //!   explicit validator state ([`SchemaValidator::set_mdl_enabled`]), which
@@ -68,7 +62,21 @@ use tidb_jemalloc as _;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use tidb_log::{Field, Value};
+use tidb_logutil::bg_logger;
+use tidb_metrics::domain::{LEASE_EXPIRE_TIME, LOAD_SCHEMA_COUNTER};
 use tidb_vardef::defaults::DEF_TIDB_MAX_DELTA_SCHEMA_COUNT;
+
+/// zap `Int64s`.
+fn int64s(values: impl IntoIterator<Item = i64>) -> Value {
+    Value::Array(values.into_iter().map(Value::I64).collect())
+}
+
+/// Counts one of the validator's own reasons in Go `LoadSchemaCounter`
+/// (`metrics.SchemaValidatorStop` and its siblings).
+fn count(reason: &str) {
+    LOAD_SCHEMA_COUNTER.with_label_values(&[reason]).inc();
+}
 
 /// One millisecond, in the nanosecond unit this module keeps instants in.
 const NANOS_PER_MILLI: i64 = 1_000_000;
@@ -203,25 +211,55 @@ impl ValidatorState {
     #[inline(never)] // seldom run: kept out of its hot caller
     fn is_related_tables_changed(&self, curr_ver: i64, table_ids: Option<&[i64]>) -> bool {
         if self.delta_schema_infos.is_empty() {
+            count("cache_empty");
+            bg_logger().info("schema change history is empty", &[Field::new("currVer", Value::I64(curr_ver))]);
             return true;
         }
         let newer_deltas = self.find_newer_deltas(curr_ver);
         if newer_deltas.len() == self.delta_schema_infos.len() {
+            count("cache_miss");
+            // Go reflects structs whose fields are all unexported: `{}` each.
+            let deltas = vec!["{}"; newer_deltas.len()].join(",");
+            bg_logger().info(
+                "the schema version is much older than the latest version",
+                &[
+                    Field::new("currVer", Value::I64(curr_ver)),
+                    Field::new("latestSchemaVer", Value::I64(self.latest_schema_ver)),
+                    Field::new("deltas", Value::Reflect(format!("[{deltas}]"))),
+                ],
+            );
             return true;
         }
 
         let table_ids = table_ids.unwrap_or(&[]);
         let mut changed_tbl_map: BTreeMap<i64, u64> = BTreeMap::new();
+        let mut changed_schema_vers = Vec::new();
         for item in newer_deltas {
+            let mut affected = false;
             for (tbl_id, action) in item.related_ids.iter().zip(&item.related_actions) {
                 for related_tbl_id in table_ids {
                     if tbl_id == related_tbl_id || *related_tbl_id == -1 {
                         *changed_tbl_map.entry(*tbl_id).or_default() |= action_bit(*action);
+                        affected = true;
                     }
                 }
             }
+            if affected {
+                changed_schema_vers.push(item.schema_version);
+            }
         }
-        !changed_tbl_map.is_empty()
+        if changed_tbl_map.is_empty() {
+            return false;
+        }
+        bg_logger().info(
+            "schema of tables in the transaction are changed",
+            &[
+                Field::new("conflicted table IDs", int64s(changed_tbl_map.into_keys())),
+                Field::new("transaction schema", Value::I64(curr_ver)),
+                Field::new("schema versions that changed the tables", int64s(changed_schema_vers)),
+            ],
+        );
+        true
     }
 
     /// Go `enqueue`: append `schema_version`'s delta, merging and evicting.
@@ -233,6 +271,7 @@ impl ValidatorState {
     fn enqueue(&mut self, schema_version: i64, change: Option<&RelatedSchemaChange>) {
         let max_cnt = tidb_vardef::get_max_delta_schema_count();
         if max_cnt <= 0 {
+            bg_logger().info("the schema validator enqueue", &[Field::new("delta max count", Value::I64(max_cnt))]);
             return;
         }
 
@@ -254,7 +293,14 @@ impl ValidatorState {
         }
 
         if self.delta_schema_infos.len() > usize::try_from(max_cnt).unwrap_or(usize::MAX) {
-            self.delta_schema_infos.pop_front();
+            let removed = self.delta_schema_infos.pop_front().map_or(0, |delta| delta.schema_version);
+            bg_logger().info(
+                "the schema validator enqueue, queue is too long",
+                &[
+                    Field::new("delta max count", Value::I64(max_cnt)),
+                    Field::new("remove schema version", Value::I64(removed)),
+                ],
+            );
         }
     }
 }
@@ -370,6 +416,7 @@ impl Validator for SchemaValidator {
     ) {
         let mut state = self.write();
         if !state.is_started {
+            bg_logger().info("the schema validator stopped before updating", &[]);
             return;
         }
 
@@ -380,9 +427,24 @@ impl Validator for SchemaValidator {
         state.latest_schema_expire = get_time_from_ts(lease_grant_ts)
             .saturating_add(lease_nanos)
             .saturating_sub(NANOS_PER_MILLI);
+        LEASE_EXPIRE_TIME.set(state.latest_schema_expire.div_euclid(1000 * NANOS_PER_MILLI) as f64);
 
         if curr_ver != old_ver {
             state.enqueue(curr_ver, change);
+            let (table_ids, action_types) =
+                change.map_or((&[][..], &[][..]), |change| (&change.phy_tbl_ids[..], &change.action_types[..]));
+            bg_logger().debug(
+                "update schema validator",
+                &[
+                    Field::new("oldVer", Value::I64(old_ver)),
+                    Field::new("currVer", Value::I64(curr_ver)),
+                    Field::new("changedTableIDs", int64s(table_ids.iter().copied())),
+                    Field::new(
+                        "changedActionTypes",
+                        Value::Array(action_types.iter().copied().map(Value::U64).collect()),
+                    ),
+                ],
+            );
         }
     }
 
@@ -395,12 +457,17 @@ impl Validator for SchemaValidator {
     ) -> (Option<RelatedSchemaChange>, Result) {
         let state = self.read();
         if !state.is_started {
+            bg_logger().info("the schema validator stopped before checking", &[]);
             return (None, Result::Unknown);
         }
 
         if schema_ver < state.restart_schema_ver {
             // TiDB and PD may have been unhealthy since the transaction
             // started; the version predates the reconnect.
+            bg_logger().info(
+                "the schema version is too old, TiDB and PD maybe unhealthy after the transaction started",
+                &[Field::new("schemaVer", Value::I64(schema_ver))],
+            );
             return (None, Result::Fail);
         }
 
@@ -409,6 +476,13 @@ impl Validator for SchemaValidator {
             // e.g. a transaction whose DDL failed, asking whether a schema
             // change caused it.
             if related_physical_table_ids.is_none() {
+                bg_logger().info(
+                    "the related physical table ID is empty",
+                    &[
+                        Field::new("schemaVer", Value::I64(schema_ver)),
+                        Field::new("latestSchemaVer", Value::I64(state.latest_schema_ver)),
+                    ],
+                );
                 return (None, Result::Fail);
             }
 
@@ -432,6 +506,8 @@ impl Validator for SchemaValidator {
     }
 
     fn stop(&self) {
+        bg_logger().info("the schema validator stops", &[]);
+        count("stop");
         let mut state = self.write();
         state.is_started = false;
         state.latest_schema_ver = 0;
@@ -439,6 +515,8 @@ impl Validator for SchemaValidator {
     }
 
     fn restart(&self, curr_schema_ver: i64) {
+        count("restart");
+        bg_logger().info("the schema validator restarts", &[]);
         let mut state = self.write();
         state.is_started = true;
         // Recording the latest version after the reload aborts write
@@ -448,6 +526,7 @@ impl Validator for SchemaValidator {
     }
 
     fn reset(&self) {
+        count("reset");
         let mut state = self.write();
         state.is_started = true;
         state.latest_schema_ver = 0;
@@ -672,6 +751,33 @@ mod tests {
             as u64;
         let (_, valid) = validator.check(ts, new_item.schema_ver, None, true);
         assert_eq!(valid, Result::Unknown, "schemaVer {}", new_item.schema_ver);
+    }
+
+    /// Go `metrics.SchemaValidatorStop` and its siblings: each of the
+    /// validator's own reasons counts once in `LoadSchemaCounter`.
+    #[test]
+    fn the_validator_counts_its_reasons() {
+        let _serialised = serialised();
+        let reasons = ["stop", "restart", "reset", "cache_empty", "cache_miss"];
+        let counts = || reasons.map(|reason| LOAD_SCHEMA_COUNTER.with_label_values(&[reason]).get());
+        let validator = SchemaValidator::new(LEASE);
+        let counted = |run: &dyn Fn()| {
+            let before = counts();
+            run();
+            let after = counts();
+            std::iter::zip(reasons, std::iter::zip(after, before))
+                .filter(|(_, (after, before))| after > before)
+                .map(|(reason, _)| reason)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(counted(&|| assert!(validator.is_related_tables_changed(1, Some(&[10])))), ["cache_empty"]);
+        let grant_ts = tikv_client::oracle::compose_ts(12_345, 7);
+        validator.update(grant_ts, 4, 5, Some(&change(&[10], &[10])));
+        assert_eq!(LEASE_EXPIRE_TIME.get(), ((12_345 + LEASE.as_millis() as i64) / 1000) as f64);
+        assert_eq!(counted(&|| assert!(validator.is_related_tables_changed(1, Some(&[10])))), ["cache_miss"]);
+        assert_eq!(counted(&|| validator.stop()), ["stop"]);
+        assert_eq!(counted(&|| validator.restart(5)), ["restart"]);
+        assert_eq!(counted(&|| validator.reset()), ["reset"]);
     }
 
     // Go `subTestEnqueue`.

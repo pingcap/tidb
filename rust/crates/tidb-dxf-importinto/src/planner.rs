@@ -467,11 +467,11 @@ fn generate_merge_sort_specs(ctx: &PlanCtx<'_>, p: &LogicalPlan) -> Result<Vec<S
     let mut result = Vec::new();
     for (kv_group, kv_meta) in &kv_metas {
         if kv_meta.stats().is_empty() {
-            tidb_log::info("skip merge-sort for empty kv group", &[str_field("kv-group", kv_group)]);
+            tidb_log::info("skip merge-sort for empty kv group", &[tidb_log::Field::string("kv-group", kv_group)]);
             continue;
         }
         if !p.plan.force_merge_step && skip_merge_sort(kv_group, kv_meta.stats(), ctx.thread_cnt) {
-            tidb_log::info("skip merge sort for kv group", &[int_field("task-id", ctx.task_id), str_field("kv-group", kv_group)]);
+            tidb_log::info("skip merge sort for kv group", &[int_field("task-id", ctx.task_id), tidb_log::Field::string("kv-group", kv_group)]);
             continue;
         }
         summary.bytes += kv_meta.total_kv_size as i64;
@@ -542,7 +542,7 @@ fn generate_write_ingest_specs(ctx: &PlanCtx<'_>, p: &LogicalPlan) -> Result<Vec
     let mut specs = Vec::new();
     for (kv_group, kv_meta) in &kv_metas {
         if kv_meta.stats().is_empty() {
-            tidb_log::info("skip ingest for empty kv group", &[str_field("kv-group", kv_group)]);
+            tidb_log::info("skip ingest for empty kv group", &[tidb_log::Field::string("kv-group", kv_group)]);
             continue;
         }
         summary.bytes += kv_meta.total_kv_size as i64;
@@ -614,7 +614,7 @@ fn split_for_one_subtask(
         tidb_log::info(
             "kv range split summary",
             &[
-                str_field("kvGroup", kv_group),
+                tidb_log::Field::string("kvGroup", kv_group),
                 int_field("subtasks", subtasks),
                 int_field("dataFiles", total_data_files as i64),
                 int_field("rangeJobKeys", total_job_keys as i64),
@@ -624,7 +624,7 @@ fn split_for_one_subtask(
         Ok(ret)
     })();
     if let Err(e) = splitter.close() {
-        tidb_log::warn("close range splitter failed", &[str_field("error", &e.to_string())]);
+        tidb_log::warn("close range splitter failed", &[tidb_log::Field::string("error", &e.to_string())]);
     }
     result
 }
@@ -639,7 +639,7 @@ fn get_range_splitter(
     import_store: &dyn crate::ImportStore,
 ) -> Result<tidb_ingestor_globalsort::RangeSplitter, Error> {
     let (mut region_split_size, mut region_split_keys) = import_store.region_split_size_keys().unwrap_or_else(|e| {
-        tidb_log::warn("fail to get region split size and keys", &[str_field("error", &e)]);
+        tidb_log::warn("fail to get region split size and keys", &[tidb_log::Field::string("error", &e)]);
         (0, 0)
     });
     let (def_size, def_keys) = tidb_dxf_handle::get_default_region_split_config();
@@ -750,10 +750,6 @@ fn total_conflicts(infos: &KVGroupConflictInfos) -> i64 {
         total += info.count as i64;
     }
     total
-}
-
-fn str_field(key: &'static str, value: &str) -> tidb_log::Field {
-    tidb_log::Field::new(key, tidb_log::Value::Str(value.to_owned()))
 }
 
 fn int_field(key: &'static str, value: i64) -> tidb_log::Field {

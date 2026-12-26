@@ -67,6 +67,11 @@ impl Session {
         self.txn_statement_count.set(before + 1);
     }
 
+    /// Go `TxnCtx.StatementCount`.
+    pub(crate) fn txn_ctx_statement_count(&self) -> u64 {
+        self.txn_statement_count.get()
+    }
+
     /// The statement's ctx (Go `session.currentCtx`).
     fn trace_ctx(&self) -> TraceContext {
         self.statement_kv_context
@@ -228,7 +233,7 @@ impl Session {
             return;
         }
         let fields = vec![
-            Field::new("duration", Value::Duration(i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX))),
+            Field::duration("duration", duration),
             Field::new("stmt_count", Value::U64(self.txn_statement_count.get())),
             Field::new("slow", Value::Bool(slow)),
             self.conn_id_field(),

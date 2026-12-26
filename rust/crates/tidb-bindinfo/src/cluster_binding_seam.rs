@@ -228,11 +228,20 @@ impl BindingReloader {
                                     }
                                 }
                                 _ => {
-                                    if let Err(error) = target.write_usage() {
-                                        logger.warn(
+                                    // Go `UpdateBindingUsageInfoToStorage`
+                                    // recovers, so the loop goes on.
+                                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        target.write_usage()
+                                    })) {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(error)) => logger.warn(
                                             "BindingHandle.UpdateBindingUsageInfoToStorage",
                                             &[tidb_logutil::zap_error(error)],
-                                        );
+                                        ),
+                                        Err(panic) => tidb_logutil::with_category(&tidb_logutil::bg_logger(), "sql-bind").warn(
+                                            "panic when update usage info for binding",
+                                            &[tidb_logutil::panic_field("recover", &*panic)],
+                                        ),
                                     }
                                 }
                             }
@@ -256,7 +265,7 @@ impl BindingReloader {
                 }));
                 target.close();
                 if let Err(payload) = result {
-                    tidb_logutil::log_recovered_panic("globalBindHandleWorkerLoop", payload.as_ref());
+                    tidb_util::misc::recover("domain", "globalBindHandleWorkerLoop", payload);
                 }
             })
             .map_err(|error| {

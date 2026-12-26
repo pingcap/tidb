@@ -344,10 +344,7 @@ fn upgrade_on_session(
 }
 
 fn cost_field(start_time: Instant) -> tidb_log::Field {
-    tidb_log::Field::new(
-        "cost",
-        tidb_log::Value::Duration(i64::try_from(start_time.elapsed().as_nanos()).unwrap_or(i64::MAX)),
-    )
+    tidb_log::Field::duration("cost", start_time.elapsed())
 }
 
 /// Go `parsePrivilegeReset`.

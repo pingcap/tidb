@@ -40,6 +40,7 @@ use tidb_goruntime::time::Instant;
 use chrono::{DateTime, Utc};
 use tidb_execdetails::exec_details::SyncExecDetails;
 use tidb_memory::Tracker;
+use tidb_txninfo::txn_info::{txn_duration_histogram, txn_status_entering_counter, TxnRunningState};
 pub mod processinfo;
 
 use processinfo::{OOMAlarmVariablesInfo, ProcessInfo, SessionManager};
@@ -166,8 +167,8 @@ pub struct TransactionRow {
     pub start_ts: u64,
     /// Digest of the statement currently running, if any.
     pub current_sql_digest: Option<String>,
-    /// Source transaction-running-state label.
-    pub state: &'static str,
+    /// Go `TxnInfo.State`.
+    pub state: TxnRunningState,
     /// Lock-wait start, absent outside `LockWaiting`.
     pub waiting_start: Option<DateTime<Utc>>,
     /// Number of entries in the transaction memory buffer.
@@ -220,8 +221,6 @@ struct TransactionEntry {
     created: Instant,
     /// The running statement's digest; `None` between statements.
     current_sql_digest: Option<Arc<str>>,
-    state: &'static str,
-    waiting_start: Option<DateTime<Utc>>,
     mem_buffer_keys: u64,
     mem_buffer_bytes: i64,
     all_sql_digests: Vec<Arc<str>>,
@@ -279,6 +278,7 @@ struct ProcessEntry {
     oom_alarm_variables_info: OOMAlarmVariablesInfo,
     kill: Option<Arc<dyn ProcessKillTarget>>,
     transaction: Option<TransactionEntry>,
+    txn_state: TxnState,
     /// Go `TxnCtx`'s related tables recorded before the transaction is
     /// active: `PrepareTxnCtx` creates the context before the statement
     /// plans, so the tables it plans join the transaction it activates.
@@ -314,11 +314,79 @@ type SharedProcessEntry = Arc<Mutex<ProcessEntry>>;
 /// transaction adds its own.
 type RelatedTableIds = std::collections::HashSet<i64, foldhash::fast::RandomState>;
 
-fn transaction_state_of(entry: &SharedProcessEntry, state: &'static str) {
+/// The state fields of Go's `LazyTxn.mu.TxnInfo`, which a session has with or
+/// without a transaction.
+#[derive(Default)]
+struct TxnState {
+    /// Go `State`.
+    state: TxnRunningState,
+    /// Go `LastStateChangeTime`: when `state` last changed, for metrics.
+    last_state_change_time: Option<Instant>,
+    /// Go `BlockStartTime` while `Valid`: when the lock being waited for was
+    /// asked for.
+    waiting_start: Option<DateTime<Utc>>,
+    /// Go `!BlockStartTime.IsZero()`: the transaction asked for a lock.
+    has_lock: bool,
+    /// Go `LockKeysFunc`'s `originState`, which the state goes back to.
+    before_lock: TxnRunningState,
+}
+
+impl TxnState {
+    /// Go `LazyTxn.updateState`.
+    fn update_state(&mut self, state: TxnRunningState, now: Instant) {
+        if self.state != state {
+            self.observe_duration(now);
+            self.state = state;
+            self.last_state_change_time = Some(now);
+            txn_status_entering_counter(state).inc();
+        }
+    }
+
+    /// The time spent in the state that ends `now`.
+    fn observe_duration(&self, now: Instant) {
+        if let Some(last) = self.last_state_change_time {
+            txn_duration_histogram(self.state, self.has_lock).observe(now.duration_since(last).as_secs_f64());
+        }
+    }
+
+    /// The state half of Go `LazyTxn.resetTxnInfo`: the transaction became
+    /// valid.
+    fn reset(&mut self) {
+        let now = Instant::now();
+        self.observe_duration(now);
+        *self = Self { last_state_change_time: Some(now), ..Self::default() };
+        txn_status_entering_counter(self.state).inc();
+    }
+
+    /// The state half of Go `LazyTxn.changeToInvalid`.
+    fn clear(&mut self) {
+        if self.last_state_change_time.is_some() {
+            self.observe_duration(Instant::now());
+        }
+        *self = Self::default();
+    }
+
+    /// Go `LazyTxn.LockKeysFunc`'s state changes around the lock request.
+    fn lock_waiting(&mut self, waiting: bool) {
+        let now = Instant::now();
+        if waiting {
+            if self.state != TxnRunningState::LockAcquiring {
+                self.before_lock = self.state;
+            }
+            self.update_state(TxnRunningState::LockAcquiring, now);
+            self.waiting_start = Some(fast_utc_now(now));
+            self.has_lock = true;
+        } else {
+            self.update_state(self.before_lock, now);
+            self.waiting_start = None;
+        }
+    }
+}
+
+fn transaction_lock_waiting_of(entry: &SharedProcessEntry, waiting: bool) {
     let mut entry = entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(transaction) = &mut entry.transaction {
-        transaction.state = state;
-        transaction.waiting_start = (state == "LockWaiting").then(chrono::Utc::now);
+    if entry.transaction.is_some() {
+        entry.txn_state.lock_waiting(waiting);
     }
 }
 
@@ -340,9 +408,9 @@ fn transaction_related_table_of(entry: &SharedProcessEntry, table_id: i64) {
 pub struct ProcessTransactionUpdater(SharedProcessEntry);
 
 impl ProcessTransactionUpdater {
-    /// [`ProcessGuard::transaction_state`].
-    pub fn transaction_state(&self, state: &'static str) {
-        transaction_state_of(&self.0, state);
+    /// [`ProcessGuard::transaction_lock_waiting`].
+    pub fn transaction_lock_waiting(&self, waiting: bool) {
+        transaction_lock_waiting_of(&self.0, waiting);
     }
 
     /// [`ProcessGuard::transaction_related_table`].
@@ -379,10 +447,6 @@ impl ProcessEntry {
             self.state.push_str(state);
         }
         self.affected_rows = 0;
-        if let Some(transaction) = &mut self.transaction {
-            transaction.state = "Running";
-            transaction.current_sql_digest.clone_from(&self.digest);
-        }
     }
 
     fn statement_started(&mut self, sql: &str, state: &str) {
@@ -391,10 +455,12 @@ impl ProcessEntry {
 
     fn statement_started_with_digest(&mut self, sql: &str, digest: Option<&Arc<str>>, state: &str) {
         self.publish_statement_with_digest(sql, digest, state);
+        // Go `LazyTxn.onStmtStart`.
+        let Some(digest) = &self.digest else { return };
+        self.txn_state.update_state(TxnRunningState::Running, Instant::now());
         if let Some(transaction) = &mut self.transaction {
-            if let Some(digest) =
-                self.digest.as_ref().filter(|_| transaction.all_sql_digests.len() < MAX_TRANSACTION_STMT_HISTORY)
-            {
+            transaction.current_sql_digest = Some(Arc::clone(digest));
+            if transaction.all_sql_digests.len() < MAX_TRANSACTION_STMT_HISTORY {
                 transaction.all_sql_digests.push(Arc::clone(digest));
             }
         }
@@ -427,13 +493,18 @@ impl ProcessEntry {
 
     /// `db`: the database the entry shows from now on; `None` keeps it.
     fn statement_finished(&mut self, db: Option<&str>, state: &str) {
+        let now = Instant::now();
+        // Go `LazyTxn.onStmtEnd`.
+        if let Some(transaction) = &mut self.transaction {
+            transaction.current_sql_digest = None;
+        }
+        self.txn_state.update_state(TxnRunningState::Idle, now);
         if self.statement_holds > 0 {
             return;
         }
         self.info_active = false;
         self.stmt_exec_details = None;
         self.digest = None;
-        let now = Instant::now();
         self.since = now;
         self.started_at = fast_utc_now(now);
         if let Some(db) = db.filter(|db| self.db != *db) {
@@ -444,19 +515,18 @@ impl ProcessEntry {
             self.state.clear();
             self.state.push_str(state);
         }
-        match &mut self.transaction {
-            Some(transaction) => {
-                transaction.state = "Idle";
-                transaction.current_sql_digest = None;
-                transaction.waiting_start = None;
-            }
+        if self.transaction.is_none() {
             // The next statement's `PrepareTxnCtx` starts a new context.
-            None => self.pending_related_table_ids.clear(),
+            self.pending_related_table_ids.clear();
         }
     }
 
     fn activate_transaction(&mut self, start_ts: u64) {
-        if start_ts == 0 || start_ts == u64::MAX || self.transaction.is_some() {
+        if start_ts == 0 || self.transaction.is_some() {
+            return;
+        }
+        self.txn_state.reset();
+        if start_ts == u64::MAX {
             return;
         }
         // Go `LazyTxn.changeToValid`: `resetTxnInfo(startTS, TxnIdle, ...)`,
@@ -465,8 +535,6 @@ impl ProcessEntry {
             start_ts,
             created: Instant::now(),
             current_sql_digest: self.digest.clone(),
-            state: "Idle",
-            waiting_start: None,
             mem_buffer_keys: 0,
             mem_buffer_bytes: 0,
             all_sql_digests: self.digest.iter().cloned().collect(),
@@ -485,7 +553,9 @@ impl ProcessEntry {
         }
     }
 
+    /// Go `LazyTxn.changeToInvalid`.
     fn finish_transaction(&mut self) {
+        self.txn_state.clear();
         if let Some(transaction) = self.transaction.take() {
             self.transaction_history
                 .on_transaction_end(transaction.start_ts, transaction.all_sql_digests);
@@ -720,6 +790,7 @@ impl ProcessRegistry {
             oom_alarm_variables_info: OOMAlarmVariablesInfo::default(),
             kill,
             transaction: None,
+            txn_state: TxnState::default(),
             pending_related_table_ids: RelatedTableIds::default(),
             external_transaction_owner: false,
             transaction_history: Arc::clone(&self.transaction_history),
@@ -871,16 +942,6 @@ impl ProcessRegistry {
         });
     }
 
-    /// Changes the source transaction-running-state label.
-    pub fn transaction_state(&self, id: u64, state: &'static str) {
-        self.with_entry(id, |entry| {
-            if let Some(transaction) = &mut entry.transaction {
-                transaction.state = state;
-                transaction.waiting_start = (state == "LockWaiting").then(chrono::Utc::now);
-            }
-        });
-    }
-
     /// Publishes the current transaction MemBuffer length and native memory
     /// footprint. Go updates these from `LazyTxn.Len` and the MemDB footprint
     /// hook while the transaction remains active.
@@ -919,8 +980,8 @@ impl ProcessRegistry {
                 Some(TransactionRow {
                     start_ts: transaction.start_ts,
                     current_sql_digest: transaction.current_sql_digest.as_deref().map(str::to_owned),
-                    state: transaction.state,
-                    waiting_start: transaction.waiting_start,
+                    state: entry.txn_state.state,
+                    waiting_start: entry.txn_state.waiting_start,
                     mem_buffer_keys: transaction.mem_buffer_keys,
                     mem_buffer_bytes: transaction.mem_buffer_bytes,
                     session_id: id,
@@ -1648,9 +1709,18 @@ impl ProcessGuard {
         }
     }
 
-    /// Direct per-entry variant of [`ProcessRegistry::transaction_state`].
-    pub fn transaction_state(&self, state: &'static str) {
-        transaction_state_of(&self.entry, state);
+    /// The `updateState` of Go `LazyTxn.Commit` and `Rollback`.
+    pub fn transaction_state(&self, state: TxnRunningState) {
+        let mut entry = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entry.transaction.is_some() {
+            entry.txn_state.update_state(state, Instant::now());
+        }
+    }
+
+    /// The transaction starts or stops waiting for a lock (Go
+    /// `LazyTxn.LockKeysFunc`).
+    pub fn transaction_lock_waiting(&self, waiting: bool) {
+        transaction_lock_waiting_of(&self.entry, waiting);
     }
 
     /// Direct per-entry variant of [`ProcessRegistry::transaction_related_table`].

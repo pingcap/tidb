@@ -1404,6 +1404,7 @@ fn check_request(
             clean_up_global_index: false,
             partition_phase: None,
             schema_id: active.job.schema_id,
+            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
         },
     )
 }
@@ -3536,6 +3537,7 @@ fn do_reorg_work_for_modify_column(
             clean_up_global_index: false,
             partition_phase: None,
             schema_id: active.job.schema_id,
+            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
         };
     Ok(match outcome.map(|outcome| &outcome.result) {
         // Only an index reorganization answers an error.

@@ -189,3 +189,56 @@ fn uncompress_charges_its_declared_length_to_the_statement() {
     assert!(memory.bytes_consumed() < 1 << 26, "held {}", memory.bytes_consumed());
     assert_eq!(q(&mut tk, vectorized), [["hello"], ["world"]]);
 }
+
+/// Whichever charge crosses the quota, a response's among them, the error is
+/// the one Go's `Consume` panics with: it names the connection. The client's
+/// own reading of the kill signal says `[conn=-1]`.
+#[test]
+fn a_quota_error_names_its_connection() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 686);
+    exec_all(&mut tk, &[
+        "SET GLOBAL tidb_mem_oom_action = 'CANCEL'",
+        "CREATE TABLE w (id BIGINT PRIMARY KEY AUTO_INCREMENT, a VARCHAR(255), b BIGINT)",
+        "INSERT INTO w (a, b) VALUES (REPEAT('x', 200), 1), (REPEAT('y', 200), 2), (REPEAT('z', 200), 3)",
+    ]);
+    for _ in 0..9 {
+        rows(&mut tk, "INSERT INTO w (a, b) SELECT a, id FROM w");
+    }
+    for quota in (20_000..=200_000).step_by(20_000) {
+        rows(&mut tk, &format!("SET tidb_mem_quota_query = {quota}"));
+        let error = error(&mut tk, "SELECT /*+ STREAM_AGG() */ b, MAX(a) FROM w GROUP BY b");
+        assert_eq!(error.code, 8175, "{quota}: {}", error.message);
+        assert!(error.message.ends_with("[conn=686]"), "{quota}: {}", error.message);
+    }
+}
+
+/// Go `execTableTask` and `fetchHandles` recover a worker's panic into the
+/// query's error (`util.GetRecoverError`): the client sees what went wrong.
+#[test]
+fn an_index_lookup_workers_panic_is_the_querys_error() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 687);
+    exec_all(&mut tk, &[
+        "CREATE TABLE il (id BIGINT PRIMARY KEY, a INT, b INT, KEY ia (a))",
+        "INSERT INTO il VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)",
+    ]);
+    let query = "SELECT /*+ USE_INDEX(il, ia) */ * FROM il WHERE a > 0";
+    assert_eq!(q(&mut tk, query).len(), 3);
+    // The panic hits each request the query builds in turn: the index
+    // worker's, then the table workers'.
+    let mut failed = 0;
+    loop {
+        let _panic = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/distsql/assertRequestBuilderReplicaOption",
+            &format!("{failed}*off->panic(\"lookup worker\")"),
+        );
+        let Some(error) = exec_to_err(&mut tk, query) else {
+            break;
+        };
+        assert!(error.message.contains("lookup worker"), "{failed}: {}", error.message);
+        failed += 1;
+    }
+    assert!(failed >= 2, "{failed}");
+    assert_eq!(q(&mut tk, query).len(), 3);
+}

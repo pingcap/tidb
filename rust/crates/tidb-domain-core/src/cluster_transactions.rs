@@ -415,14 +415,6 @@ pub trait OpenClusterTransaction: Send {
     /// `tidb_session_transaction_duration_seconds` start point).
     fn opened_at(&self) -> std::time::Instant;
 
-    /// Statements executed inside this transaction (Go's
-    /// `tidb_session_transaction_statement_num` observation input).
-    fn statement_count(&self) -> u64;
-
-    /// Counts one statement against this transaction (Go's
-    /// `TxnCtx.StatementCount`).
-    fn note_statement(&self);
-
     /// Rebinds all subsequent requests to the statement's resolved resource
     /// group while retaining the transaction and its timestamp.
     fn set_resource_group_name(&self, name: &str) -> Result<(), String>;
@@ -645,7 +637,6 @@ pub struct MaxTsReadTransaction {
     transactions: Arc<dyn ClusterTransactions>,
     resource_group: Mutex<std::borrow::Cow<'static, str>>,
     opened_at: std::time::Instant,
-    statements: std::sync::atomic::AtomicU64,
 }
 
 impl MaxTsReadTransaction {
@@ -656,7 +647,6 @@ impl MaxTsReadTransaction {
             transactions,
             resource_group: Mutex::new(resource_group),
             opened_at: std::time::Instant::now(),
-            statements: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -674,14 +664,6 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
 
     fn opened_at(&self) -> std::time::Instant {
         self.opened_at
-    }
-
-    fn statement_count(&self) -> u64 {
-        self.statements.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn note_statement(&self) {
-        self.statements.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn set_resource_group_name(&self, name: &str) -> Result<(), String> {
@@ -1284,14 +1266,6 @@ where
         SessionTransaction::opened_at(self)
     }
 
-    fn statement_count(&self) -> u64 {
-        SessionTransaction::statement_count(self)
-    }
-
-    fn note_statement(&self) {
-        SessionTransaction::note_statement(self)
-    }
-
     fn set_resource_group_name(&self, name: &str) -> Result<(), String> {
         SessionTransaction::set_resource_group_name(self, name).map_err(|error| error.to_string())
     }
@@ -1669,19 +1643,7 @@ impl tidb_kv::NewTxnTransaction for ClusterWriteTxn {
     }
 
     fn set_option(&mut self, option: tidb_kv::OptionKey, value: tidb_kv::TxnOptionValue) {
-        use tidb_kv::{OptionKey, TxnOptionValue};
-        match (option, value) {
-            (OptionKey::RequestSourceInternal, TxnOptionValue::Bool(internal)) => {
-                self.request_source.internal = internal;
-            }
-            (OptionKey::RequestSourceType, TxnOptionValue::String(source_type)) => {
-                self.request_source.source_type = source_type.into();
-            }
-            (OptionKey::ExplicitRequestSourceType, TxnOptionValue::String(source_type)) => {
-                self.request_source.explicit_source_type = source_type;
-            }
-            (option, value) => unreachable!("RunInNewTxn sets no option {option:?} = {value:?}"),
-        }
+        self.request_source.set_option(option, value);
         if let Some(transaction) = &self.transaction {
             transaction.set_request_source(&self.request_source);
         }

@@ -20,6 +20,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_ast::Stmt;
+use tidb_execdetails::exec_details::ExecDetails;
+use tidb_metrics::metricsutil::DbNames;
 use tidb_executor::compiler::prepared::PrepareExec as _;
 use tidb_executor::ddl_exec::map_error;
 use tidb_session::domain::cluster_session_node::DomainSessions;
@@ -155,6 +157,9 @@ impl QuerySession for Session {
     }
     fn metrics_statement_resource_group(&self) -> &str {
         self.active_resource_group()
+    }
+    fn with_statement_metrics(&self, observe: &mut dyn FnMut(DbNames<'_>, Option<&ExecDetails>)) {
+        Session::with_statement_metrics(self, observe);
     }
 
     /// Go `TiDBContext.Parse`.

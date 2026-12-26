@@ -75,9 +75,6 @@ pub struct PendingQuery {
     context: StmtContext,
     /// How the query's transaction ends.
     pub transaction_end: QueryTransactionEnd,
-    /// Go `ExecStmt.startExecute`: the moment the executor was opened; the
-    /// run-duration observation at Finish/Close measures to here.
-    execute_opened_at: std::time::Instant,
 }
 
 impl PendingQuery {
@@ -87,15 +84,17 @@ impl PendingQuery {
             record_set,
             context,
             transaction_end: QueryTransactionEnd::None,
-            execute_opened_at: std::time::Instant::now(),
         }
     }
 
+    /// Hands the time the executor took so far to the statement.
+    fn add_phase_durations<S: RecordSetSession>(&mut self, session: &mut S) {
+        let (open, next) = self.record_set.take_phase_durations();
+        session.add_executor_phase_durations(open, next);
+    }
+
     fn finish<S: RecordSetSession>(&mut self, session: &mut S) -> Result<(), DriverError> {
-        S::observe_execute_duration(
-            self.execute_opened_at.elapsed().as_secs_f64(),
-            false,
-        );
+        self.add_phase_durations(session);
         let result = self.record_set.finish();
         self.context.drain_fold_warnings();
         session.drain_eval_warnings(&self.context);
@@ -285,6 +284,7 @@ impl StatementRecordSet {
             }
             self.query.record_set.finish()
         })();
+        self.query.add_phase_durations(session);
         session.drain_eval_warnings(&self.query.context);
         if let Err(error) = &result {
             self.last_error.get_or_insert_with(|| error.clone());
@@ -415,6 +415,6 @@ pub trait RecordSetSession: crate::stmt_ctx_build::ResetContextOfStmt {
     fn set_found_rows(&mut self, rows: u64);
     /// Go `StmtCtx`'s write-response phase duration.
     fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration);
-    /// Go `ExecStmt.finishExecutor`'s run observation.
-    fn observe_execute_duration(seconds: f64, internal: bool);
+    /// Go `ExecStmt.phaseOpenDurations` and `phaseNextDurations`.
+    fn add_executor_phase_durations(&mut self, open: std::time::Duration, next: std::time::Duration);
 }

@@ -3609,3 +3609,46 @@ fn a_moved_row_counts_two_modifications() {
     assert_eq!(counts("UPDATE test.moved SET a = a + 100 WHERE a <= 2"), [["8", "3"]]);
     assert_eq!(counts("INSERT INTO test.moved VALUES (3, 1) ON DUPLICATE KEY UPDATE a = 500"), [["10", "3"]]);
 }
+
+/// Go `statsUsageImpl.DumpStatsDeltaToKV` and `DumpColStatsUsageToKV`: a dump
+/// observes its duration once, a panic included. Go's `CallWithSCtx` counts
+/// the panic under `stats` and returns it as an error; the row deltas stay
+/// pending.
+#[test]
+fn a_panicking_statistics_dump_is_recovered_and_keeps_its_deltas() {
+    use tidb_stats_handle_metrics::{STATS_DELTA_UPDATE_HISTOGRAM, STATS_USAGE_UPDATE_HISTOGRAM};
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(231)).unwrap();
+    rows(&mut tk, "use test");
+    rows(&mut tk, "create table t_dump (a int)");
+    let table_id = table_id_of(&mut tk, "t_dump");
+    rows(&mut tk, "insert into t_dump values (1),(2)");
+    let counts = || {
+        [
+            STATS_DELTA_UPDATE_HISTOGRAM.get_sample_count(),
+            STATS_USAGE_UPDATE_HISTOGRAM.get_sample_count(),
+            tidb_metrics::panic::PANIC_TOTAL.with_label_values(&["stats"]).get(),
+        ]
+    };
+    let counted = |dump: &dyn Fn()| {
+        let before = counts();
+        dump();
+        let after = counts();
+        std::array::from_fn::<u64, 3, _>(|i| after[i] - before[i])
+    };
+    let dump_delta = || stack.factory.dump_stats_delta_to_kv(true, &[table_id]);
+    let modified = |tk: &mut Session| {
+        displayed(rows(tk, &format!("select modify_count, count from mysql.stats_meta where table_id = {table_id}")))
+    };
+
+    let panics = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/statistics/handle/usage/beforeDumpStatsDeltaToKV",
+        "panic",
+    );
+    assert_eq!(counted(&|| assert_eq!(dump_delta().unwrap_err(), "panic in CallWithSCtx")), [1, 0, 1]);
+    drop(panics);
+    assert!(modified(&mut tk).is_empty());
+    assert_eq!(counted(&|| dump_delta().unwrap()), [1, 0, 0]);
+    assert_eq!(modified(&mut tk), [["2", "2"]]);
+    assert_eq!(counted(&|| stack.factory.dump_col_stats_usage_to_kv().unwrap()), [0, 1, 0]);
+}

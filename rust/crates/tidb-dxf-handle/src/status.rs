@@ -63,8 +63,7 @@ pub fn get_busy_nodes(
     manager.with_new_session(&mut |se| {
         let owner = se.sql_server().get_ddl_owner_mgr()
             .ok_or_else(|| tidb_dxf_storage::StorageError::Other("DDL owner manager is not initialized".into()))?;
-        let owner_ctx = tidb_owner::Context::from_go_context(ctx);
-        owner_id = owner.get_owner_id(&owner_ctx).map_err(tidb_dxf_storage::StorageError::Other)?;
+        owner_id = owner.get_owner_id(ctx).map_err(tidb_dxf_storage::StorageError::Other)?;
         Ok(())
     })?;
     let server = info_syncer.get_server_info_by_id(&owner_id).map_err(HandleError::Other)?;

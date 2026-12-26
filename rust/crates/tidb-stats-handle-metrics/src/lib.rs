@@ -23,7 +23,7 @@ use std::sync::LazyLock;
 use tidb_goruntime::sync::RwLock;
 
 use prometheus::{
-    Counter, CounterVec, Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, Opts,
+    Counter, CounterVec, Gauge, GaugeVec, Histogram, HistogramOpts, Opts,
 };
 
 /// Go `StatsHealthyBucket0To50`.
@@ -467,14 +467,13 @@ pub static READ_STATS_HISTOGRAM: LazyLock<Histogram> = LazyLock::new(|| {
 });
 
 /// Go `StatsDeltaUpdateHistogram` (`pkg/metrics/stats.go`).
-pub static STATS_DELTA_UPDATE_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
-    let metric = HistogramVec::new(
+pub static STATS_DELTA_UPDATE_HISTOGRAM: LazyLock<Histogram> = LazyLock::new(|| {
+    let metric = Histogram::with_opts(
         HistogramOpts::new(
             "tidb_statistics_stats_delta_update_duration_seconds",
             "Bucketed histogram of processing time for the background stats_meta update job",
         )
         .buckets(prometheus::exponential_buckets(0.01, 2.0, 24).expect("valid buckets")),
-        &[],
     )
     .expect("valid stats delta update histogram");
     prometheus::default_registry()
@@ -547,11 +546,6 @@ pub fn init_dashboard_series() {
     let _ = MANUAL_ANALYZE_COUNTER.with_label_values(&["succ"]);
     LazyLock::force(&READ_STATS_HISTOGRAM);
     LazyLock::force(&STATS_DELTA_UPDATE_HISTOGRAM);
-    // A label-less histogram vec: the zero-arity child must be created
-    // explicitly for the family to export (Go's registry emits the family
-    // header for registered vecs even before the first observation).
-    let no_labels: [&str; 0] = [];
-    let _ = STATS_DELTA_UPDATE_HISTOGRAM.with_label_values(&no_labels);
     LazyLock::force(&STATS_INACCURACY_RATE);
     LazyLock::force(&STATS_USAGE_UPDATE_HISTOGRAM);
     LazyLock::force(&SYNC_LOAD_HISTOGRAM);

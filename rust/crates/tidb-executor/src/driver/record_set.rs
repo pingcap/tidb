@@ -50,6 +50,8 @@ pub struct RecordSet {
     /// for the cached plan's next execution: a tree that closed cleanly
     /// after reads without error returns there when the record set drops.
     point_get_memo: Option<std::sync::Arc<super::physical_builder::PointGetMemo>>,
+    /// Go `ExecStmt.phaseOpenDurations[0]` and `phaseNextDurations[0]`.
+    phase_durations: (std::time::Duration, std::time::Duration),
 }
 
 impl RecordSet {
@@ -58,6 +60,7 @@ impl RecordSet {
         columns: ResultColumns,
         memory: StatementMemory,
     ) -> Result<Self, DriverError> {
+        let start = std::time::Instant::now();
         if let Err(error) = executor.open() {
             // Go ExecStmt.Exec closes even a partially opened tree and
             // preserves the Open error if cleanup fails too.
@@ -76,7 +79,13 @@ impl RecordSet {
             closed: None,
             column_infos: None,
             point_get_memo: None,
+            phase_durations: (start.elapsed(), std::time::Duration::ZERO),
         })
+    }
+
+    /// The time spent opening and reading the executor since the last call.
+    pub(crate) fn take_phase_durations(&mut self) -> (std::time::Duration, std::time::Duration) {
+        std::mem::take(&mut self.phase_durations)
     }
 
     /// Attaches the cached plan's column-description slot.
@@ -201,7 +210,10 @@ impl RecordSet {
                     .gen_with_stack_by_args(&[]),
             ))
         })?;
-        executor.next(req)?;
+        let start = std::time::Instant::now();
+        let result = executor.next(req);
+        self.phase_durations.1 += start.elapsed();
+        result?;
         self.memory.check()?;
         if req.num_rows() == 0 {
             self.found_rows = executor.found_rows();

@@ -25,8 +25,9 @@
 //! Copyright note: metric names, help strings, and label schemas are
 //! transcribed from the Apache-2.0-licensed pingcap/tidb source tree.
 
-use prometheus::{CounterVec, Gauge, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, Opts};
+use prometheus::{Counter, CounterVec, Gauge, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, Opts};
 use std::sync::LazyLock;
+use tikv_client::metrics::{ShardedHistogram, ShardedHistogramVec};
 
 /// Go `InfoCacheCounters` (`pkg/metrics`).
 pub static INFOCACHE_COUNTERS: LazyLock<IntCounterVec> = LazyLock::new(|| {
@@ -116,9 +117,31 @@ pub static LOAD_SCHEMA_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `infoschema_metrics.LoadSchemaCounterSnapshot`.
+pub static LOAD_SCHEMA_COUNTER_SNAPSHOT: LazyLock<Counter> =
+    LazyLock::new(|| LOAD_SCHEMA_COUNTER.with_label_values(&["snapshot"]));
+
+/// Go `LoadPrivilegeCounter`, by [`crate::ret_label`].
+pub static LOAD_PRIVILEGE_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
+    crate::register(CounterVec::new(
+        Opts::new("tidb_domain_load_privilege_total", "Counter of load privilege"),
+        &["type"],
+    ))
+});
+
+/// Go `LoadSysVarCacheCounter`, by [`crate::ret_label`].
+pub static LOAD_SYS_VAR_CACHE_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
+    crate::register(CounterVec::new(
+        Opts::new("tidb_domain_load_sysvarcache_total", "Counter of load sysvar cache"),
+        &["type"],
+    ))
+});
+
 /// Materializes the series Go's subsystem startup writes, mirroring the
 /// exported label combinations exactly.
 pub fn init_dashboard_series() {
+    LazyLock::force(&TABLE_BY_NAME_HIT_DURATION);
+    LazyLock::force(&TABLE_BY_NAME_MISS_DURATION);
     LazyLock::force(&INFOCACHE_GET_LATEST);
     LazyLock::force(&INFOCACHE_GET_VERSION);
     LazyLock::force(&INFOCACHE_GET_TS);
@@ -130,7 +153,10 @@ pub fn init_dashboard_series() {
     LazyLock::force(&INFOSCHEMA_V2_CACHE_LIMIT);
     LazyLock::force(&INFOSCHEMA_V2_CACHE_SIZE);
     LazyLock::force(&LEASE_EXPIRE_TIME);
-    let _ = LOAD_SCHEMA_COUNTER.with_label_values(&["reset"]);
+    LazyLock::force(&LOAD_SCHEMA_COUNTER_SNAPSHOT);
+    LazyLock::force(&LOAD_SCHEMA_DURATION_TOTAL);
+    LazyLock::force(&LOAD_SCHEMA_DURATION_LOAD_DIFF);
+    LazyLock::force(&LOAD_SCHEMA_DURATION_LOAD_ALL);
 }
 
 /// Go `LoadSchemaDuration` (`pkg/metrics`).
@@ -145,9 +171,21 @@ pub static DOMAIN_LOAD_SCHEMA_DURATION: LazyLock<HistogramVec> = LazyLock::new(|
     ))
 });
 
+/// Go `infoschema_metrics.LoadSchemaDurationTotal`.
+pub static LOAD_SCHEMA_DURATION_TOTAL: LazyLock<Histogram> =
+    LazyLock::new(|| DOMAIN_LOAD_SCHEMA_DURATION.with_label_values(&["total"]));
+
+/// Go `infoschema_metrics.LoadSchemaDurationLoadDiff`.
+pub static LOAD_SCHEMA_DURATION_LOAD_DIFF: LazyLock<Histogram> =
+    LazyLock::new(|| DOMAIN_LOAD_SCHEMA_DURATION.with_label_values(&["load-diff"]));
+
+/// Go `infoschema_metrics.LoadSchemaDurationLoadAll`.
+pub static LOAD_SCHEMA_DURATION_LOAD_ALL: LazyLock<Histogram> =
+    LazyLock::new(|| DOMAIN_LOAD_SCHEMA_DURATION.with_label_values(&["load-all"]));
+
 /// Go `TableByNameDuration` (`pkg/metrics`).
-pub static INFOSCHEMA_TABLE_BY_NAME_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    crate::register(HistogramVec::new(
+pub static TABLE_BY_NAME_DURATION: LazyLock<ShardedHistogramVec> = LazyLock::new(|| {
+    crate::register(ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_infoschema_table_by_name_duration_nanoseconds",
             "infoschema v2 TableByName API duration",
@@ -156,6 +194,14 @@ pub static INFOSCHEMA_TABLE_BY_NAME_DURATION: LazyLock<HistogramVec> = LazyLock:
         &["type"],
     ))
 });
+
+/// Go `TableByNameHitDuration`.
+pub static TABLE_BY_NAME_HIT_DURATION: LazyLock<ShardedHistogram> =
+    LazyLock::new(|| TABLE_BY_NAME_DURATION.with_label_values(&["hit"]));
+
+/// Go `TableByNameMissDuration`.
+pub static TABLE_BY_NAME_MISS_DURATION: LazyLock<ShardedHistogram> =
+    LazyLock::new(|| TABLE_BY_NAME_DURATION.with_label_values(&["miss"]));
 
 /// The (fq name, help, kind) of every histogram family in this module,
 /// for the exposition header shim that mirrors Go's registered-family output.

@@ -215,7 +215,7 @@ fn build_notifier_with(
                 context.handle_stats_ddl_event(event).map_err(notifier_error)
             }))
             .map_err(|payload| {
-                tidb_logutil::log_recovered_panic("ddlHandlerImpl.HandleDDLEvent", payload.as_ref());
+                tidb_util::misc::recover("stats", "ddlHandlerImpl.HandleDDLEvent", payload);
             }) else {
                 return Ok(());
             };

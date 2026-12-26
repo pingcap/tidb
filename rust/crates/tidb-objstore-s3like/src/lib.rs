@@ -7,6 +7,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+pub mod metrics;
+
 use tidb_proto::backup::S3;
 
 /// Go `OSSProvider`.

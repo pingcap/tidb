@@ -264,8 +264,12 @@ fn reload_catalog<S: MetaSnapshot>(snapshot: &mut S, current: &SessionExtendedIn
             to: needed,
         }
     } else {
+        let start = std::time::Instant::now();
         match apply_diff_range(snapshot, current, loaded, needed, row_ids, cross_ks, is_legacy_next_gen)? {
-            Ok(applied) => return Ok(applied),
+            Ok(applied) => {
+                tidb_metrics::domain::LOAD_SCHEMA_DURATION_LOAD_DIFF.observe(start.elapsed().as_secs_f64());
+                return Ok(applied);
+            }
             Err(reason) => reason,
         }
     };
@@ -1163,6 +1167,16 @@ fn create_table<S: MetaSnapshot>(
     normalize_diff_loaded_table_info(&mut table);
     if table.indices.iter_deref().all(|index| index.read().state == tidb_model::SchemaState::PUBLIC) {
         tidb_metrics::ddl_ingest_collector::ddl_reset_temp_index_write(table.id);
+        if tidb_metrics::ddl::ddl_has_backfill_metrics()
+            && table.columns.iter_deref().all(|column| column.read().state == tidb_model::SchemaState::PUBLIC)
+        {
+            tidb_metrics::ddl::ddl_clear_backfill_metrics(table.id);
+            if let Some(partition) = &table.partition {
+                for def in partition.read().definitions.snapshot().iter() {
+                    tidb_metrics::ddl::ddl_clear_backfill_metrics(def.id);
+                }
+            }
+        }
     }
     let mut ids = Vec::new();
     affected_ids(&table, &mut ids);
@@ -1190,11 +1204,14 @@ pub fn load_info_schema<S: MetaSnapshot + ?Sized>(
 /// Go `Loader.fetchAllSchemasWithTables` with the selected V1/V2 mode.
 pub fn load_info_schema_for_mode<S: MetaSnapshot + ?Sized>(snapshot: &mut S, use_v2: bool) -> Result<SessionExtendedInfoSchema, ClusterCatalogError> {
     use tidb_domainutil::REPAIR_INFO;
-    tidb_infoschema::cluster_catalog::load_info_schema_for_mode(snapshot, &mut |di, tbl| {
+    let start = std::time::Instant::now();
+    let loaded = tidb_infoschema::cluster_catalog::load_info_schema_for_mode(snapshot, &mut |di, tbl| {
         !(REPAIR_INFO.in_repair_mode()
             && REPAIR_INFO.check_and_fetch_repaired_table(di, tbl)
             && tbl.read().state != tidb_model::schema_state::SchemaState::PUBLIC)
-    }, use_v2)
+    }, use_v2)?;
+    tidb_metrics::domain::LOAD_SCHEMA_DURATION_LOAD_ALL.observe(start.elapsed().as_secs_f64());
+    Ok(loaded)
 }
 
 /// Go `applyCreateTable`'s failpoint `repairFetchCreateTable`: a repair test

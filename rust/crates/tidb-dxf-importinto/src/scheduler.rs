@@ -8,7 +8,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tidb_br::utils::register::{RegisterEtcd, RegisterTaskType, TaskRegister};
+use tidb_br::utils::register::{RegisterTaskType, TaskRegister};
 use tidb_ingestor_ingestctrl::tikv_mode::{new_tikv_mode_switcher, TikvModeSwitcher, DEFAULT_SWITCH_TIKV_MODE_INTERVAL};
 
 use tidb_dxf::*;
@@ -36,31 +36,6 @@ struct TaskInfo {
     task_register: Option<TaskRegister>,
 }
 
-/// The server's etcd client as Go `clientv3` calls of a task register.
-struct RegisterEtcdOps(Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>);
-
-impl RegisterEtcd for RegisterEtcdOps {
-    fn get_key_lease(&self, key: &str) -> Result<Option<i64>, String> {
-        self.0.get_key_lease(key)
-    }
-    fn lease_grant(&self, ttl_seconds: i64) -> Result<i64, String> {
-        self.0.lease_grant(ttl_seconds)
-    }
-    fn put_with_lease(&self, key: &str, value: &[u8], lease: i64) -> Result<(), String> {
-        self.0.put_with_lease(key, value, lease)
-    }
-    fn lease_keep_alive_once(&self, lease: i64) -> Result<(), String> {
-        self.0.lease_keep_alive_once(lease)
-    }
-    fn lease_revoke(&self, lease: i64) -> Result<(), String> {
-        self.0.lease_revoke(lease)
-    }
-}
-
-fn str_field(key: &'static str, value: impl Into<String>) -> tidb_log::Field {
-    tidb_log::Field::new(key, tidb_log::Value::Str(value.into()))
-}
-
 impl TaskInfo {
     /// Go `taskInfo.register`: refreshes the registration every
     /// `refreshTaskTTLInterval`; a failure is only logged.
@@ -75,7 +50,7 @@ impl TaskInfo {
                 return;
             };
             self.task_register = Some(TaskRegister::new_with_ttl(
-                Arc::new(RegisterEtcdOps(etcd)),
+                etcd,
                 REGISTER_TASK_TTL,
                 RegisterTaskType::ImportInto,
                 &self.task_id.to_string(),
@@ -84,7 +59,7 @@ impl TaskInfo {
         let register = self.task_register.as_mut().expect("the register is set above");
         match register.register_task_once() {
             Ok(()) => logger.info("register task to pd or refresh lease success", &[]),
-            Err(e) => logger.warn("register task failed", &[str_field("error", e)]),
+            Err(e) => logger.warn("register task failed", &[tidb_log::Field::string("error", e)]),
         }
         // Go sets it even when the register failed: the TTL is 10min and the
         // refresh interval 3min, so there are 2 more tries before it expires.
@@ -96,7 +71,7 @@ impl TaskInfo {
         if let Some(mut register) = self.task_register.take() {
             match register.close() {
                 Ok(()) => logger.info("unregister task success", &[]),
-                Err(e) => logger.warn("unregister task failed", &[str_field("error", e)]),
+                Err(e) => logger.warn("unregister task failed", &[tidb_log::Field::string("error", e)]),
             }
         }
     }

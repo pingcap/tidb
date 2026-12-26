@@ -304,7 +304,8 @@ impl<C: Columns> HashJoinOuterWorker<C> {
             Ok(Err(error)) => error,
             Err(panic) => {
                 self.finished.store(true, Ordering::SeqCst);
-                // Go `finishJoinWorkers`: `fmt.Errorf("%v", r)`.
+                // Go `util.WithRecovery`, after `finishJoinWorkers`.
+                tidb_logutil::log_with_recovery(&*panic);
                 tidb_driver_error::panic_recovery::get_recover_error(panic.as_ref())
             }
         };
@@ -444,7 +445,8 @@ impl<C: Columns> HashJoinInnerWorker<C> {
             let outcome = catch_unwind(AssertUnwindSafe(|| self.handle_task(task, join_chk)))
                 .unwrap_or_else(|panic| {
                     self.finished.store(true, Ordering::SeqCst);
-                    // Go `finishJoinWorkers`: `fmt.Errorf("%v", r)`.
+                    // Go `util.WithRecovery`, after `finishJoinWorkers`.
+                    tidb_logutil::log_with_recovery(&*panic);
                     Err(tidb_driver_error::panic_recovery::get_recover_error(panic.as_ref()))
                 });
             match outcome {

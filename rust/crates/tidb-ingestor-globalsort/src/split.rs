@@ -10,7 +10,7 @@ use tidb_goruntime::go_heap;
 use tidb_ingestor_simplesst::{MergePropIter, MultipleFilesStat, RangeProperty};
 use tidb_objstore::storeapi::Storage;
 
-use crate::{int_field, str_field, Result};
+use crate::{int_field, Result};
 
 /// Go `writeStepMemShareCount`.
 pub(crate) const WRITE_STEP_MEM_SHARE_COUNT: f64 = 6.5;
@@ -156,7 +156,7 @@ impl RangeSplitter {
     /// A stat file failed to close.
     pub fn close(&mut self) -> Result<()> {
         if let Err(e) = self.prop_iter.close() {
-            tidb_log::error("close range splitter error", &[str_field("error", &e.to_string())]);
+            tidb_log::error("close range splitter error", &[tidb_log::Field::string("error", &e.to_string())]);
             return Err(crate::sst(e));
         }
         tidb_log::info("close range splitter", &[]);

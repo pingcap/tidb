@@ -311,16 +311,19 @@ mod tests {
         }
     }
 
-    impl EtcdOps for FakeEtcd {
+    impl tidb_util::etcd::LeaseClient for FakeEtcd {
         fn lease_grant(&self, _: i64) -> Result<i64, String> {
             unreachable!()
         }
-        fn lease_keep_alive_once(&self, _: i64) -> Result<(), String> {
+        fn lease_keep_alive_ttl(&self, _: i64) -> Result<i64, String> {
             unreachable!()
         }
         fn lease_revoke(&self, _: i64) -> Result<(), String> {
             unreachable!()
         }
+    }
+
+    impl EtcdOps for FakeEtcd {
         fn put_with_lease(&self, _: &str, _: &[u8], _: i64) -> Result<(), String> {
             unreachable!()
         }

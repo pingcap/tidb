@@ -447,7 +447,7 @@ mod status_tests {
     fn cluster_status_serves_the_auto_id_service() {
         struct StatusLeader(String);
         impl tidb_autoid::auto_id_client::AutoIdLeader for StatusLeader {
-            fn leader(&self) -> Result<Option<String>, tidb_autoid::service_rpc::AutoIdServiceRpcError> {
+            fn leader(&self, _path: &str) -> Result<Option<String>, tidb_autoid::service_rpc::AutoIdServiceRpcError> {
                 Ok(Some(self.0.clone()))
             }
         }

@@ -1019,7 +1019,7 @@ fn test_running() {
     let info = txn_info(&processes, id);
     drop(slow);
     worker.join().unwrap();
-    assert_eq!(info.unwrap().state, "Running");
+    assert_eq!(info.unwrap().state, tidb_txninfo::txn_info::TxnRunningState::Running);
 }
 
 /// Go `txntest.TestBlocked`.
@@ -1045,7 +1045,7 @@ fn test_blocked() {
     let info = txn_info(&processes, id).unwrap();
     tk1.must_exec("commit");
     worker.join().unwrap();
-    assert_eq!(info.state, "LockWaiting");
+    assert_eq!(info.state, tidb_txninfo::txn_info::TxnRunningState::LockAcquiring);
     assert!(info.waiting_start.is_some());
 }
 
@@ -1073,7 +1073,7 @@ fn test_committing() {
     drop(slow);
     tk1.must_exec("commit");
     worker.join().unwrap();
-    assert_eq!(info.unwrap().state, "Committing");
+    assert_eq!(info.unwrap().state, tidb_txninfo::txn_info::TxnRunningState::Committing);
 }
 
 /// Go `txntest.TestRollbackTxnState`.
@@ -1095,7 +1095,7 @@ fn test_rollback_txn_state() {
     let info = txn_info(&processes, id);
     drop(slow);
     worker.join().unwrap();
-    assert_eq!(info.unwrap().state, "RollingBack");
+    assert_eq!(info.unwrap().state, tidb_txninfo::txn_info::TxnRunningState::RollingBack);
 }
 /// Go `txntest.TestLockKeysInDML` (txn_test.go).
 #[test]
@@ -1719,12 +1719,12 @@ fn test_basic_txn_state() {
     let locking = locking.unwrap();
     let select_digest = sql_digest("select * from t for update");
     assert_eq!(locking.current_sql_digest.as_deref(), Some(select_digest.as_str()));
-    assert_eq!(locking.state, "LockWaiting");
+    assert_eq!(locking.state, tidb_txninfo::txn_info::TxnRunningState::LockAcquiring);
     assert!(locking.waiting_start.is_some());
     assert_eq!(locking.start_ts, start_ts);
     let idle = txn_info(&processes, id).unwrap();
     assert!(idle.current_sql_digest.is_none());
-    assert_eq!(idle.state, "Idle");
+    assert_eq!(idle.state, tidb_txninfo::txn_info::TxnRunningState::Idle);
     assert!(idle.waiting_start.is_none());
     assert_eq!(idle.start_ts, start_ts);
     let mut digests = vec![sql_digest("begin pessimistic"), sql_digest("select @@tidb_current_ts"), select_digest];
@@ -1742,7 +1742,7 @@ fn test_basic_txn_state() {
     let committing = committing.unwrap();
     let commit_digest = sql_digest("commit");
     assert_eq!(committing.current_sql_digest.as_deref(), Some(commit_digest.as_str()));
-    assert_eq!(committing.state, "Committing");
+    assert_eq!(committing.state, tidb_txninfo::txn_info::TxnRunningState::Committing);
     digests.push(commit_digest);
     assert_eq!(committing.all_sql_digests, digests);
     assert!(txn_info(&processes, id).is_none());
@@ -1754,7 +1754,7 @@ fn test_basic_txn_state() {
     worker.join().unwrap();
     let committing = committing.unwrap();
     let insert_digest = sql_digest("insert into t values (2)");
-    assert_eq!(committing.state, "Committing");
+    assert_eq!(committing.state, tidb_txninfo::txn_info::TxnRunningState::Committing);
     assert!(committing.waiting_start.is_none());
     assert!(committing.start_ts > start_ts);
     assert_eq!(committing.current_sql_digest.as_deref(), Some(insert_digest.as_str()));
@@ -1839,7 +1839,7 @@ fn test_txn_info_with_ps_protocol() {
     let info = info.unwrap();
     let digest = sql_digest("insert into t values (1)");
     assert!(info.start_ts > 0);
-    assert_eq!(info.state, "Committing");
+    assert_eq!(info.state, tidb_txninfo::txn_info::TxnRunningState::Committing);
     assert_eq!(info.current_sql_digest.as_deref(), Some(digest.as_str()));
     assert_eq!(info.all_sql_digests, [digest]);
     assert!(txn_info(&processes, id).is_none());
@@ -1862,7 +1862,7 @@ fn test_txn_info_with_ps_protocol() {
     let digest = sql_digest(update_sql);
     assert!(info.start_ts > 0);
     assert_eq!(info.current_sql_digest.as_deref(), Some(digest.as_str()));
-    assert_eq!(info.state, "LockWaiting");
+    assert_eq!(info.state, tidb_txninfo::txn_info::TxnRunningState::LockAcquiring);
     assert!(info.waiting_start.is_some());
     assert_eq!(info.all_sql_digests, [sql_digest("begin pessimistic"), sql_digest(select_sql), digest]);
     tk.must_exec("rollback");

@@ -436,16 +436,11 @@ fn handle_task(task: NeededItemTask, retry_backoff: Duration) {
                 .load_items(std::slice::from_ref(&task.item))
         }))
         .unwrap_or_else(|panic| {
-            let message = panic.downcast_ref::<&str>().map_or_else(
-                || {
-                    panic
-                        .downcast_ref::<String>()
-                        .cloned()
-                        .unwrap_or_else(|| "unknown panic".to_owned())
-                },
-                |message| (*message).to_owned(),
+            tidb_stats_handle_logutil::stats_logger().error(
+                "handleOneItemTask panicked",
+                &[tidb_logutil::panic_field("recover", &*panic), tidb_logutil::zap_stack()],
             );
-            Err(format!("stats loading panicked: {message}"))
+            Err(format!("stats loading panicked: {}", tidb_logutil::panic_text(&*panic)))
         });
         match loaded {
             Ok(tables) => {
@@ -456,6 +451,17 @@ fn handle_task(task: NeededItemTask, retry_backoff: Duration) {
                 break;
             }
             Err(load_error) => {
+                if retry < RETRY_COUNT {
+                    // Go `SubLoadWorker`, before it waits to retry.
+                    tidb_stats_handle_logutil::stats_err_verbose_sample_logger().warn(
+                        "SubLoadWorker: failed to handle one task",
+                        &[
+                            tidb_logutil::zap_error(&load_error),
+                            tidb_log::Field::new("task", tidb_log::Value::Str(task.item.key())),
+                            tidb_log::Field::new("retry", tidb_log::Value::I64(retry as i64 + 1)),
+                        ],
+                    );
+                }
                 error = Some(load_error);
                 if retry < RETRY_COUNT {
                     let jitter = SystemTime::now()

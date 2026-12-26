@@ -1131,14 +1131,11 @@ pub fn column_value_factory(name: &str) -> Option<ColumnValueFactory> {
         PLAN_DIGEST_STR => {
             |_, _, ssbd, _| Datum::new_string_datum(require_ssbd(ssbd).plan_digest.as_bytes())
         }
-        PLAN_STR => |_, _, _, stats| {
-            let plan = tidb_plancodec::decode_plan(stats.sample_plan.as_bytes())
-                .unwrap_or_else(|_error| {
-                    // Go logs through `logutil.BgLogger()`; this crate has no
-                    // logger boundary, so the failure only reaches the row as
-                    // Go's empty plan.
-                    Vec::new()
-                });
+        PLAN_STR => |_, _, ssbd, stats| {
+            let plan = crate::statement_summary::decode_sample_plan(
+                stats.sample_plan.as_bytes(),
+                &require_ssbd(ssbd).normalized_sql,
+            );
             Datum::new_string_datum(plan)
         },
         BINARY_PLAN => |_, _, _, stats| Datum::new_string_datum(stats.sample_binary_plan.as_bytes()),

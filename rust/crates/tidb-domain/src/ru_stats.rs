@@ -1578,10 +1578,7 @@ where
                 "interval",
                 Value::Duration(RU_STATS_INTERVAL.num_nanoseconds().unwrap_or(i64::MAX)),
             ),
-            Field::new(
-                "cost",
-                Value::Duration(i64::try_from(started.elapsed().as_nanos()).unwrap_or(i64::MAX)),
-            ),
+            Field::duration("cost", started.elapsed()),
         ];
         if let Some(error) = last_error {
             fields.push(Field::new("error", Value::Str(error.to_string())));

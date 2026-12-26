@@ -38,9 +38,14 @@ pub(super) struct StatementError {
 }
 
 pub(super) fn error(tk: &mut Session, sql: &str) -> StatementError {
+    exec_to_err(tk, sql).unwrap_or_else(|| panic!("{sql}: the statement succeeded"))
+}
+
+/// Go `tk.ExecToErr`: the statement's error, if it fails.
+pub(super) fn exec_to_err(tk: &mut Session, sql: &str) -> Option<StatementError> {
     let mut result = match tk.node_conn().execute(sql) {
         Ok(result) => result,
-        Err(error) => return StatementError { code: error.code, message: error.message },
+        Err(error) => return Some(StatementError { code: error.code, message: error.message }),
     };
     let source = result.source();
     loop {
@@ -49,16 +54,16 @@ pub(super) fn error(tk: &mut Session, sql: &str) -> StatementError {
             Ok(_) => {}
             Err(error) => {
                 let _ = source.close();
-                return StatementError { code: error.code, message: error.message };
+                return Some(StatementError { code: error.code, message: error.message });
             }
         }
     }
     if let Err(error) = source.finish() {
         let _ = source.close();
-        return StatementError { code: error.code, message: error.message };
+        return Some(StatementError { code: error.code, message: error.message });
     }
     source.close().expect("close");
-    panic!("{sql}: the statement succeeded")
+    None
 }
 
 pub(super) fn exec_all(tk: &mut Session, sqls: &[&str]) {

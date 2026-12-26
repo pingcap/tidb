@@ -390,6 +390,7 @@ fn check_request(
             clean_up_global_index: false,
             partition_phase: None,
             schema_id: active.job.schema_id,
+            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
         }),
     }
 }

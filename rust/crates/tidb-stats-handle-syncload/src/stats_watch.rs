@@ -782,10 +782,19 @@ impl StatsReloader {
         let worker_stats = Arc::clone(&stats);
         let worker = tidb_goruntime::go::Builder::new()
             .name("stats-reloader".to_owned())
-            .spawn(move || {
+            .spawn(tidb_util::misc::recovered("domain", "loadStatsWorker", move || {
                 let (lock, condvar) = &*worker_signal;
                 if initial_pass {
-                    run_one_stats_reload_pass(&shared, read.as_mut(), &worker_stats);
+                    // Go `initStats` recovers a panic and closes InitStatsDone
+                    // either way: the server must not wait for it forever.
+                    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_one_stats_reload_pass(&shared, read.as_mut(), &worker_stats);
+                    })) {
+                        tidb_logutil::bg_logger().error(
+                            "panic when initiating stats",
+                            &[tidb_logutil::panic_field("r", &*panic), tidb_logutil::zap_stack()],
+                        );
+                    }
                 }
                 if let Some(initialized) = initialized {
                     initialized.finish();
@@ -811,7 +820,7 @@ impl StatsReloader {
                     }
                     run_one_stats_reload_pass(&shared, read.as_mut(), &worker_stats);
                 }
-            })
+            }))
             .map_err(StatsReloadError::Spawn)?;
         Ok(Self {
             signal,
@@ -934,7 +943,7 @@ impl AsyncStatsLoader {
         let worker_signal = Arc::clone(&signal);
         let worker = tidb_goruntime::go::Builder::new()
             .name("async-stats-loader".to_owned())
-            .spawn(move || {
+            .spawn(tidb_util::misc::recovered("domain", "asyncLoadStats", move || {
                 let (lock, condvar) = &*worker_signal;
                 let mut next_tick = Instant::now() + interval;
                 let mut tick_pending = false;
@@ -975,7 +984,7 @@ impl AsyncStatsLoader {
                     tick_pending = false;
                     load();
                 }
-            })
+            }))
             .map_err(StatsReloadError::Spawn)?;
         let init = AsyncStatsLoaderInit {
             signal: Arc::clone(&signal),
@@ -1668,6 +1677,40 @@ mod tests {
         ));
         init.finish();
         receiver.recv_timeout(Duration::from_millis(20)).unwrap();
+        loader.shutdown().unwrap();
+    }
+
+    /// Go `initStats` recovers a panic and closes `InitStatsDone` either way,
+    /// and `loadStatsWorker` goes on to its ticks.
+    #[test]
+    fn a_panicking_initial_pass_still_ends_the_initialization() {
+        let shared = Arc::new(shared_stats(StatsSnapshot::new()));
+        let (ticks, ticked) = mpsc::unbounded();
+        let (mut loader, init) = AsyncStatsLoader::spawn_waiting_for_init(
+            Duration::from_millis(5),
+            Box::new(move || {
+                let _ = ticks.send(());
+            }),
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::unbounded();
+        let mut first = true;
+        let mut reloader = StatsReloader::spawn_with_initial_pass_notify(
+            Arc::clone(&shared),
+            Duration::from_millis(5),
+            Box::new(move || {
+                if std::mem::take(&mut first) {
+                    panic!("initial pass");
+                }
+                let _ = sender.send(());
+                Ok(StatsReloadReadResult::Unchanged)
+            }),
+            Some(init),
+        )
+        .unwrap();
+        ticked.recv_timeout(Duration::from_secs(5)).unwrap();
+        receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        reloader.shutdown().unwrap();
         loader.shutdown().unwrap();
     }
 

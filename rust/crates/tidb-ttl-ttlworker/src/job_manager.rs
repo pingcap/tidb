@@ -53,7 +53,7 @@ use crate::timer::{new_ttl_timer_runtime, within_ttl_job_schedule_window, TtlJob
 use crate::timer_sync::{new_ttl_timer_syncer, TtlTimersSyncer};
 use crate::worker::{BaseWorker, WorkerStatus};
 use crate::{
-    field, go_time_to_mysql, int_field, mysql_time_to_go, session_now, str_arg, uint_field, wrap_execute_sql, Result,
+    go_time_to_mysql, int_field, mysql_time_to_go, session_now, str_arg, uint_field, wrap_execute_sql, Result,
     Session, Store, SysSessionContext,
 };
 
@@ -312,10 +312,10 @@ impl JobManager {
         ext_workload: Option<Arc<dyn tidb_extworkload::Manager>>,
     ) -> Arc<Self> {
         let base = BaseWorker::new(());
-        let mut logger = bg_logger().with_fields(&[field("ttl-worker", "job-manager")]);
+        let mut logger = bg_logger().with_fields(&[tidb_log::Field::string("ttl-worker", "job-manager")]);
         if tidb_intest::in_test() {
             // in test environment, in the same log there will be multiple ttl managers, so we need to distinguish them
-            logger = logger.with_fields(&[field("ttl-worker", id)]);
+            logger = logger.with_fields(&[tidb_log::Field::string("ttl-worker", id)]);
         }
 
         let (cmd_cli, notification_cli) = match &etcd_cli {
@@ -541,12 +541,12 @@ impl JobManagerState {
                 }
                 recv(info_schema_cache_update_ticker) -> _ => {
                     if let Err(err) = self.update_info_schema_cache(se) {
-                        self.logger.warn("fail to update info schema cache", &[field("error", err)]);
+                        self.logger.warn("fail to update info schema cache", &[tidb_log::Field::string("error", err)]);
                     }
                 }
                 recv(table_status_cache_update_ticker) -> _ => {
                     if let Err(err) = self.update_table_status_cache(se) {
-                        self.logger.warn("fail to update table status cache", &[field("error", err)]);
+                        self.logger.warn("fail to update table status cache", &[tidb_log::Field::string("error", err)]);
                     }
                 }
                 recv(gc_ticker) -> _ => {
@@ -658,7 +658,7 @@ impl JobManagerState {
         }
 
         if let Err(err) = self.update_info_schema_cache(se) {
-            self.logger.warn("failed to update info schema cache", &[field("error", err)]);
+            self.logger.warn("failed to update info schema cache", &[tidb_log::Field::string("error", err)]);
         }
 
         let Some(tbl) = self.cache().tables.get(&job_req.physical_id).cloned() else {
@@ -712,9 +712,9 @@ impl JobManagerState {
     fn trigger_ttl_job(&mut self, cmd: &CmdRequest, trigger: &TriggerNewTTLJobRequest, se: &Session, store: &TimerStore) {
         let request_id = cmd.request_id.clone();
         let fields = [
-            field("requestID", request_id.clone()),
-            field("database", trigger.db_name.clone()),
-            field("table", trigger.table_name.clone()),
+            tidb_log::Field::string("requestID", request_id.clone()),
+            tidb_log::Field::string("database", trigger.db_name.clone()),
+            tidb_log::Field::string("table", trigger.table_name.clone()),
         ];
         let ok = match self.cmd_cli.take_command(&self.ctx, &request_id) {
             Ok(ok) => ok,
@@ -734,7 +734,7 @@ impl JobManagerState {
         let ctx = self.ctx.clone();
         let response_err = move |err: String| {
             if let Err(err) = cmd_cli.response_command(&ctx, &request_id, Err(err)) {
-                bg_logger().warn("encountered error", &[field("error", err)]);
+                bg_logger().warn("encountered error", &[tidb_log::Field::string("error", err)]);
             }
         };
 
@@ -856,16 +856,16 @@ impl JobManagerState {
                 };
                 let response_json = serde_json::to_string(&response).unwrap_or_default();
                 if let Err(err) = cmd_cli.response_command(&manager_ctx, &request_id, Ok(response_json)) {
-                    bg_logger().warn("encountered error", &[field("error", err)]);
+                    bg_logger().warn("encountered error", &[tidb_log::Field::string("error", err)]);
                 }
 
                 let table_results_json = serde_json::to_vec(&table_results).unwrap_or_default();
                 bg_logger().info(
                     "Done to trigger a new TTL job",
                     &[
-                        field("requestID", request_id),
-                        field("database", database),
-                        field("table", table),
+                        tidb_log::Field::string("requestID", request_id),
+                        tidb_log::Field::string("database", database),
+                        tidb_log::Field::string("table", table),
                         tidb_log::Field::new("tableResults", tidb_log::Value::ByteString(table_results_json)),
                     ],
                 );
@@ -900,7 +900,7 @@ impl JobManagerState {
             self.last_report_delay_metrics_time = Some(Instant::now());
             self.logger.info("TTL leader to collect delay metrics", &[]);
             match get_delay_metric_records(&self.ctx, se, &GoTime::now()) {
-                Err(err) => self.logger.info("failed to get TTL delay metrics", &[field("error", err)]),
+                Err(err) => self.logger.info("failed to get TTL delay metrics", &[tidb_log::Field::string("error", err)]),
                 Ok(records) => update_delay_metrics(&records),
             }
         }
@@ -913,9 +913,9 @@ impl JobManagerState {
             let job = self.running_jobs[i].clone();
             let table_status = self.table_status_cache.tables.get(&job.table_id);
             if table_status.is_none_or(|status| status.current_job_owner_id != self.id) {
-                let mut fields = vec![field("jobID", job.id.clone())];
+                let mut fields = vec![tidb_log::Field::string("jobID", job.id.clone())];
                 if let Some(status) = table_status {
-                    fields.push(field("newJobOwnerID", status.current_job_owner_id.clone()));
+                    fields.push(tidb_log::Field::string("newJobOwnerID", status.current_job_owner_id.clone()));
                 }
                 self.logger.info("job has been taken over by another node", &fields);
                 self.remove_job(&job);
@@ -932,7 +932,7 @@ impl JobManagerState {
         let rows = match rows {
             Ok(rows) => rows,
             Err(err) => {
-                self.logger.warn("fail to execute sql", &[field("sql", sql), field("error", err.to_string())]);
+                self.logger.warn("fail to execute sql", &[tidb_log::Field::string("sql", sql), tidb_log::Field::string("error", err.to_string())]);
                 return Err(err.to_string());
             }
         };
@@ -943,7 +943,7 @@ impl JobManagerState {
             match Task::from_row(&location, r) {
                 Ok(task) => all_tasks.push(task),
                 Err(err) => {
-                    self.logger.warn("fail to read task", &[field("error", err.clone()), field("jobID", job_id)]);
+                    self.logger.warn("fail to read task", &[tidb_log::Field::string("error", err.clone()), tidb_log::Field::string("jobID", job_id)]);
                     return Err(err);
                 }
             }
@@ -964,7 +964,7 @@ impl JobManagerState {
                 Err(err) => {
                     self.logger.warn(
                         "fail to find all tasks for job. Skip check finished",
-                        &[field("jobID", job.id.clone()), field("error", err)],
+                        &[tidb_log::Field::string("jobID", job.id.clone()), tidb_log::Field::string("error", err)],
                     );
                     continue;
                 }
@@ -978,21 +978,21 @@ impl JobManagerState {
             let logger = self.job_logger(&job);
             logger.info("job has finished", &[]);
             let summary = summarize_task_result_with_error(&all_tasks, None).unwrap_or_else(|err| {
-                logger.info("fail to summarize job", &[field("error", err)]);
+                logger.info("fail to summarize job", &[tidb_log::Field::string("error", err)]);
                 TtlSummary::default()
             });
             logger.info(
                 "job has finished",
                 &[
-                    field("summary", summary.summary_text.clone()),
+                    tidb_log::Field::string("summary", summary.summary_text.clone()),
                     uint_field("totalRows", summary.total_rows),
                     uint_field("successRows", summary.success_rows),
                     uint_field("errorRows", summary.error_rows),
-                    field("scanTaskError", summary.scan_task_err.clone()),
+                    tidb_log::Field::string("scanTaskError", summary.scan_task_err.clone()),
                 ],
             );
             if let Err(err) = job.finish(se, &session_now(se), &summary) {
-                logger.warn("fail to finish job", &[field("error", err)]);
+                logger.warn("fail to finish job", &[tidb_log::Field::string("error", err)]);
                 continue;
             }
             self.remove_job(&job);
@@ -1007,7 +1007,7 @@ impl JobManagerState {
             if let Err(err) = manager.recycle_ttl_task(max_job_create_time) {
                 self.logger.warn(
                     "failed to recycle TTL task from external workload controller",
-                    &[uint_field("completedJobCreateTime", max_job_create_time), field("error", err.to_string())],
+                    &[uint_field("completedJobCreateTime", max_job_create_time), tidb_log::Field::string("error", err.to_string())],
                 );
             }
         }
@@ -1019,16 +1019,16 @@ impl JobManagerState {
         let all_tasks = self.find_all_tasks_for_job(se, &job.id).unwrap_or_else(|err| {
             logger.warn(
                 "fail to find all tasks for job. Summarize nothing for cancel job",
-                &[field("jobID", job.id.clone()), field("error", err)],
+                &[tidb_log::Field::string("jobID", job.id.clone()), tidb_log::Field::string("error", err)],
             );
             Vec::new()
         });
         let summary = summarize_task_result_with_error(&all_tasks, Some(reason.to_owned())).unwrap_or_else(|err| {
-            logger.warn("fail to summarize job", &[field("error", err)]);
+            logger.warn("fail to summarize job", &[tidb_log::Field::string("error", err)]);
             TtlSummary::default()
         });
         if let Err(err) = job.finish(se, now, &summary) {
-            logger.warn("fail to finish job", &[field("error", err)]);
+            logger.warn("fail to finish job", &[tidb_log::Field::string("error", err)]);
             return;
         }
         self.remove_job(job);
@@ -1045,7 +1045,7 @@ impl JobManagerState {
             let logger = self.logger.with_fields(&[int_field("tableID", table.table_id)]);
             logger.info("try lock new job", &[]);
             if let Err(err) = self.lock_hb_timeout_job(se, table.table_id, table.parent_table_id, now) {
-                logger.warn("failed to lock heartbeat timeout job", &[field("error", err)]);
+                logger.warn("failed to lock heartbeat timeout job", &[tidb_log::Field::string("error", err)]);
             }
         }
 
@@ -1156,7 +1156,7 @@ impl JobManagerState {
             Err(err) => {
                 self.logger.warn(
                     "illegal job interval",
-                    &[field("error", err), int_field("tableID", table.id), field("table", table.full_name())],
+                    &[tidb_log::Field::string("error", err), int_field("tableID", table.id), tidb_log::Field::string("table", table.full_name())],
                 );
                 false
             }
@@ -1190,10 +1190,10 @@ impl JobManagerState {
             self.logger.info(
                 "job heartbeat has stopped",
                 &[
-                    field("jobID", table_status.current_job_id.clone()),
+                    tidb_log::Field::string("jobID", table_status.current_job_id.clone()),
                     int_field("tableID", table_status.table_id),
-                    field("hbTime", hb_time.format_date_time()),
-                    field("now", now.format_date_time()),
+                    tidb_log::Field::string("hbTime", hb_time.format_date_time()),
+                    tidb_log::Field::string("now", now.format_date_time()),
                 ],
             );
             return true;
@@ -1292,9 +1292,9 @@ impl JobManagerState {
                                 self.logger.warn(
                                     "failed to split TTL index scan ranges, fall back to PK scan",
                                     &[
-                                        field("table", table.full_name()),
-                                        field("index", idx.name.original().to_owned()),
-                                        field("error", err.to_string()),
+                                        tidb_log::Field::string("table", table.full_name()),
+                                        tidb_log::Field::string("index", idx.name.original().to_owned()),
+                                        tidb_log::Field::string("error", err.to_string()),
                                     ],
                                 );
                             }
@@ -1385,11 +1385,11 @@ impl JobManagerState {
         self.update_info_schema_cache(se)?;
         self.update_table_status_cache(se)?;
 
-        let logger = self.logger.with_fields(&[field("jobID", id), int_field("tableID", table_id)]);
+        let logger = self.logger.with_fields(&[tidb_log::Field::string("jobID", id), int_field("tableID", table_id)]);
 
         // job is created, notify every scan managers to fetch new tasks
         if let Err(err) = self.notification_cli.notify(&self.ctx, SCAN_TASK_NOTIFICATION_TYPE, id) {
-            logger.warn("fail to trigger scan tasks", &[field("error", err)]);
+            logger.warn("fail to trigger scan tasks", &[tidb_log::Field::string("error", err)]);
         }
 
         let job = TtlJob {
@@ -1412,7 +1412,7 @@ impl JobManagerState {
     fn update_heart_beat(&mut self, ctx: &Context, se: &Session, now: &GoTime) {
         for job in self.local_jobs() {
             if let Err(err) = self.update_heart_beat_for_job(ctx, se, now, &job) {
-                self.job_logger(&job).warn("fail to update heartbeat for job", &[field("error", err)]);
+                self.job_logger(&job).warn("fail to update heartbeat for job", &[tidb_log::Field::string("error", err)]);
             }
         }
     }
@@ -1424,7 +1424,7 @@ impl JobManagerState {
             let tasks = self.find_all_tasks_for_job(se, &job.id).unwrap_or_else(|err| {
                 self.job_logger(job).warn(
                     "fail to find all tasks for job. Summarize nothing for timeout job",
-                    &[field("jobID", job.id.clone()), field("error", err)],
+                    &[tidb_log::Field::string("jobID", job.id.clone()), tidb_log::Field::string("error", err)],
                 );
                 Vec::new()
             });
@@ -1489,18 +1489,18 @@ impl JobManagerState {
                 let exist_ids: Vec<i64> = self.cache().tables.keys().copied().collect();
                 let sql = gc_ttl_table_status_gc_sql(&exist_ids);
                 if let Err(err) = se.execute_sql(ctx, &sql, &[]) {
-                    self.logger.warn("fail to gc ttl table status", &[field("error", err.to_string())]);
+                    self.logger.warn("fail to gc ttl table status", &[tidb_log::Field::string("error", err.to_string())]);
                 }
             }
-            Err(err) => self.logger.warn("failed to update info schema cache", &[field("error", err)]),
+            Err(err) => self.logger.warn("failed to update info schema cache", &[tidb_log::Field::string("error", err)]),
         }
 
         if let Err(err) = se.execute_sql(ctx, TASK_GC_TEMPLATE, &[]) {
-            self.logger.warn("fail to gc redundant scan task", &[field("error", err.to_string())]);
+            self.logger.warn("fail to gc redundant scan task", &[tidb_log::Field::string("error", err.to_string())]);
         }
 
         if let Err(err) = se.execute_sql(ctx, TTL_JOB_HISTORY_GC_TEMPLATE, &[]) {
-            self.logger.warn("fail to gc ttl job history", &[field("error", err.to_string())]);
+            self.logger.warn("fail to gc ttl job history", &[tidb_log::Field::string("error", err.to_string())]);
         }
     }
 
@@ -1512,9 +1512,9 @@ impl JobManagerState {
             .get(&job.table_id)
             .map_or_else(|| "unknown".to_owned(), PhysicalTable::full_name);
         self.logger.with_fields(&[
-            field("jobID", job.id.clone()),
+            tidb_log::Field::string("jobID", job.id.clone()),
             int_field("tableID", job.table_id),
-            field("tableName", table_name),
+            tidb_log::Field::string("tableName", table_name),
         ])
     }
 }
@@ -1577,7 +1577,7 @@ GROUP BY
                 Err(err) => {
                     bg_logger().error(
                         "failed to get table's job interval",
-                        &[field("error", err), field("db", db_name.original()), field("table", info.name.original())],
+                        &[tidb_log::Field::string("error", err), tidb_log::Field::string("db", db_name.original()), tidb_log::Field::string("table", info.name.original())],
                     );
                     Duration::from_secs(3600)
                 }
@@ -1600,7 +1600,7 @@ GROUP BY
             no_record_tables.join(", ")
         );
         match se.execute_sql(ctx, &sql, &[]) {
-            Err(err) => bg_logger().error("failed to exec sql", &[field("error", err.to_string()), field("sql", sql)]),
+            Err(err) => bg_logger().error("failed to exec sql", &[tidb_log::Field::string("error", err.to_string()), tidb_log::Field::string("sql", sql)]),
             Ok(rows) => {
                 for row in &rows {
                     let tbl_id = row.get_int64(0);
@@ -1679,7 +1679,7 @@ impl ManagerJobAdapter {
         let fields = |extra: Vec<tidb_log::Field>| {
             let mut fields = vec![int_field("physicalID", physical_id), int_field("tableID", table_id)];
             fields.extend(extra);
-            fields.push(field("SQL", select_tasks_cnt_sql));
+            fields.push(tidb_log::Field::string("SQL", select_tasks_cnt_sql));
             fields
         };
         let rs = se.execute_sql(&ctx, select_tasks_cnt_sql, &[]);
@@ -1687,7 +1687,7 @@ impl ManagerJobAdapter {
         let rs = match rs {
             Ok(rs) => rs,
             Err(err) => {
-                bg_logger().error("error to query ttl task count", &fields(vec![field("error", err.to_string())]));
+                bg_logger().error("error to query ttl task count", &fields(vec![tidb_log::Field::string("error", err.to_string())]));
                 return Err(err.to_string());
             }
         };
@@ -1770,7 +1770,7 @@ impl TtlJobAdapter for ManagerJobAdapter {
             Ok(())
         });
         if let Err(err) = result {
-            bg_logger().error("fail to check whether can submit job", &[field("error", err)]);
+            bg_logger().error("fail to check whether can submit job", &[tidb_log::Field::string("error", err)]);
             return false;
         }
         ok
@@ -1823,7 +1823,7 @@ impl TtlJobAdapter for ManagerJobAdapter {
             Ok(())
         });
         if let Err(err) = result {
-            bg_logger().error("fail to get job", &[field("error", err.clone())]);
+            bg_logger().error("fail to get job", &[tidb_log::Field::string("error", err.clone())]);
             return Err(err);
         }
         Ok(job)

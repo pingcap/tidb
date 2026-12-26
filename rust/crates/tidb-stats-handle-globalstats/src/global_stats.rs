@@ -431,7 +431,7 @@ impl<'a> GlobalStatsMerger<'a> {
             });
             self.load_histogram_and_topn(sctx, is_index, histogram_and_topn)
         }))
-        .unwrap_or_else(|panic| Err(GlobalStatsError::Other(tidb_goruntime::recovered::sprint(&*panic))));
+        .unwrap_or_else(|panic| Err(recovered_worker("ioWorker panic", &*panic)));
         if result.is_err() {
             io_worker_exit_when_err.store(true, Ordering::SeqCst);
         }
@@ -553,9 +553,12 @@ impl<'a> GlobalStatsMerger<'a> {
                     panic!("test for PanicSameTime");
                 }
             });
-            self.deal_histogram_and_topn(session, is_index, &histogram_and_topn)
+            self.deal_histogram_and_topn(session, is_index, &histogram_and_topn).inspect_err(|error| {
+                tidb_stats_handle_logutil::stats_logger()
+                    .warn("dealHistogramAndTopN failed", &[tidb_logutil::zap_error(error)]);
+            })
         }))
-        .unwrap_or_else(|panic| Err(GlobalStatsError::Other(tidb_goruntime::recovered::sprint(&*panic))))
+        .unwrap_or_else(|panic| Err(recovered_worker("cpuWorker panic", &*panic)))
     }
 
     /// Go `dealFMSketch`.
@@ -723,7 +726,7 @@ impl<'a> GlobalStatsMerger<'a> {
             let io_result = io_view.io_worker(sctx, is_index, fm_sender, hist_sender, flag);
             let cpu_result = cpu
                 .join()
-                .unwrap_or_else(|panic| Err(GlobalStatsError::Other(tidb_goruntime::recovered::sprint(&*panic))));
+                .unwrap_or_else(|panic| Err(recovered_worker("ioWorker panic", &*panic)));
             (io_result, cpu_result)
         });
         self.skip_partition = io_view.skip_partition;
@@ -772,3 +775,12 @@ fn skip_column_partition(
 ) -> Result<bool, GlobalStatsError> {
     read::check_skip_column_partiion(sctx, partition_id, is_index, hist_id).map_err(GlobalStatsError::Exec)
 }
+
+/// What `ioWorker` and `cpuWorker` make of their recovered panic.
+#[cold]
+fn recovered_worker(message: &str, panic: &(dyn std::any::Any + Send)) -> GlobalStatsError {
+    tidb_stats_handle_logutil::stats_logger()
+        .warn(message, &[tidb_logutil::zap_stack(), tidb_logutil::panic_field("error", panic)]);
+    GlobalStatsError::Other(tidb_logutil::panic_text(panic))
+}
+

@@ -22,6 +22,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_ast::Stmt;
+use tidb_execdetails::exec_details::ExecDetails;
+use tidb_metrics::metricsutil::{get_db_names, DbNames};
 use tidb_session::domain::session_api::{ActiveQueryCancellation, GeneralExecuteOutcome, PreparedGeneral, QueryResult, SessionContext};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_variable::wire_status::WireStatus;
@@ -89,6 +91,11 @@ pub trait QuerySession {
     /// Go StmtCtx.ResourceGroupName, including an admitted statement hint.
     fn metrics_statement_resource_group(&self) -> &str {
         self.metrics_resource_group()
+    }
+    /// What Go `addQueryMetrics` reads of the last statement: its database
+    /// labels (`metricsutil.GetDBNames`) and `StmtCtx.GetExecDetails`.
+    fn with_statement_metrics(&self, observe: &mut dyn FnMut(DbNames<'_>, Option<&ExecDetails>)) {
+        observe(get_db_names(false, None, ""), None);
     }
 
     /// Parses one COM_QUERY statement once: Go `handleQuery` runs

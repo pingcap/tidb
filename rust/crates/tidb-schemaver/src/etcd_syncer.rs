@@ -43,9 +43,7 @@
 //! `crates/tidb-infoschema-issyncer/src/catalog_watch.rs`'s module doc); tests drive a
 //! recording fake, the same tier convention `serverinfo_syncer.rs` uses.
 //!
-//! Go's `concurrency.Session` (a granted lease PLUS an automatic keepalive
-//! loop whose death closes a `Done()` channel) is reproduced by
-//! [`Session`]: same grant, same keepalive thread, same close-on-death.
+//! Its session is [`tidb_util::etcd::Session`].
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,16 +54,25 @@ use std::time::Duration;
 
 use tidb_ddl_logutil::ddl_logger;
 use tidb_domain_serverinfo::serverinfo::ServerInfo;
-use tidb_domain_serverinfo::serverinfo_syncer::{join_host_port, EtcdOps};
+use prometheus::HistogramVec;
+use tidb_domain_serverinfo::serverinfo_syncer::{
+    delete_key_from_etcd, join_host_port, log_put_kv_failed, put_kv_to_etcd, EtcdOps, KEY_OP_RETRY_INTERVAL,
+};
 use tidb_log::{Field, Value};
-use tidb_logutil::bg_logger;
+use tidb_logutil::zap_error;
+use tidb_metrics::ddl::{
+    DDL_DEPLOY_SYNCER_DURATION, DDL_OWNER_HANDLE_SYNCER_DURATION, DDL_UPDATE_SELF_VER_DURATION,
+    OWNER_CHECK_ALL_VERSIONS, OWNER_UPDATE_GLOBAL_VERSION, SYNCER_CLEAR, SYNCER_INIT, SYNCER_RESTART,
+};
+use tidb_util::etcd::{
+    new_session_with_metric_label, LeaseClient, Session, NEW_SESSION_DEFAULT_RETRY_CNT, NEW_SESSION_RETRY_UNLIMITED,
+};
 
 use crate::{
     mdl_enabled, AllServerInfo, Context, DoneCh, GlobalVerRx, SharedRecv, SyncSummary, Syncer,
     WatchEvent, CHECK_VERS_INTERVAL, DDL_ALL_SCHEMA_VERSIONS, DDL_ALL_SCHEMA_VERSIONS_BY_JOB,
     DDL_GLOBAL_SCHEMA_VERSION, DDL_PROMPT, INITIAL_VERSION, KEY_OP_DEFAULT_RETRY_CNT,
-    KEY_OP_DEFAULT_TIMEOUT, KEY_OP_RETRY_INTERVAL, NEW_SESSION_DEFAULT_RETRY_CNT,
-    NEW_SESSION_RETRY_INTERVAL, NEW_SESSION_RETRY_UNLIMITED, PUT_KEY_RETRY_UNLIMITED,
+    KEY_OP_DEFAULT_TIMEOUT, PUT_KEY_RETRY_UNLIMITED,
     SESSION_TTL_SECONDS,
 };
 
@@ -149,55 +156,13 @@ impl WatchStream {
     }
 }
 
-/// Go `util.PutKVToEtcd`: PUT with retries, optionally under a lease.
-/// `retry_cnt == PUT_KEY_RETRY_UNLIMITED` retries until success or context
-/// end, exactly like upstream's `math.MaxInt64`.
-pub(crate) fn put_kv_to_etcd(
-    ctx: &Context,
-    etcd: &dyn EtcdOps,
-    retry_cnt: u32,
-    key: &str,
-    value: &str,
-    lease: Option<i64>,
-) -> Result<(), String> {
-    let mut last = None;
-    for i in 0..retry_cnt {
-        if let Some(error) = ctx.err() {
-            return Err(error.to_string());
-        }
-
-        // Mock error for test
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/util/PutKVToEtcdError")
-            .is_some_and(|val| val.bool())
-            && key.contains("all_schema_versions")
-        {
-            continue;
-        }
-
-        let outcome = match lease {
-            Some(lease) => etcd.put_with_lease(key, value.as_bytes(), lease),
-            None => etcd.put(key, value.as_bytes()),
-        };
-        match outcome {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                log_put_kv_failed(key, value, &error, i);
-                last = Some(error);
-                tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
-            }
-        }
-    }
-    // Go `errors.Trace(err)`: nil when every round was skipped.
-    last.map_or(Ok(()), Err)
-}
-
 /// Go `util.PutKVToEtcdMono`: PUT monotonously, via read-modify-CAS on the
 /// mod revision, so concurrent writers never regress the value; conflicts
 /// are retried up to `retry_cnt`.
 pub(crate) fn put_kv_to_etcd_mono(
     ctx: &Context,
     etcd: &dyn EtcdWatchOps,
-    retry_cnt: u32,
+    retry_cnt: usize,
     key: &str,
     value: &str,
 ) -> Result<(), String> {
@@ -209,69 +174,41 @@ pub(crate) fn put_kv_to_etcd_mono(
         let prev_revision = match etcd.get_with_mod_revision(key) {
             Ok((_, revision)) => revision,
             Err(error) => {
-                log_put_kv_failed(key, value, &error, i);
+                log_put_kv_failed(key, value.as_bytes(), &error, i);
                 last = error;
                 tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
                 continue;
             }
         };
         let swapped = match etcd.compare_and_swap(key, prev_revision, value.as_bytes()) {
-            Ok(swapped) => swapped,
-            Err(error) => {
-                log_put_kv_failed(key, value, &error, i);
-                last = error;
-                tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
-                continue;
-            }
+            Ok(true) => Ok(()),
+            Ok(false) => Err("performing compare-and-swap during PutKVToEtcd failed".to_owned()),
+            Err(error) => Err(error),
         };
-        if swapped {
-            return Ok(());
+        match swapped {
+            Ok(()) => return Ok(()),
+            Err(error) => last = error,
         }
-        last = "performing compare-and-swap during PutKVToEtcd failed".to_owned();
-        log_put_kv_failed(key, value, &last, i);
+        tidb_metrics::ddl::RETRYABLE_ERROR_COUNT.with_label_values(&[&last]).inc();
+        log_put_kv_failed(key, value.as_bytes(), &last, i);
         tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
     }
     Err(last)
 }
 
-/// Go `util.DeleteKeyFromEtcd`: DELETE with retries.
-fn delete_key_from_etcd(etcd: &dyn EtcdOps, retry_cnt: u32, key: &str) -> Result<(), String> {
-    let mut last = String::new();
-    for i in 0..retry_cnt {
-        match etcd.delete(key) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                bg_logger().warn(
-                    "etcd-cli delete key failed",
-                    &[
-                        Field::new("key", Value::Str(key.to_owned())),
-                        zap_error(&error),
-                        Field::new("retryCnt", Value::I64(i64::from(i))),
-                    ],
-                );
-                last = error;
-            }
-        }
-    }
-    Err(last)
-}
-
-// Go `util.PutKVToEtcd`/`PutKVToEtcdMono`'s line for one failed attempt.
-fn log_put_kv_failed(key: &str, value: &str, error: &str, retry_cnt: u32) {
-    ddl_logger().warn(
-        "etcd-cli put kv failed",
-        &[
-            Field::new("key", Value::Str(key.to_owned())),
-            Field::new("value", Value::Str(value.to_owned())),
-            zap_error(error),
-            Field::new("retryCnt", Value::I64(i64::from(retry_cnt))),
-        ],
-    );
-}
-
-/// zap `zap.Error(err)`.
-fn zap_error(error: impl std::fmt::Display) -> Field {
-    Field::new("error", Value::Str(error.to_string()))
+/// Runs `f` and observes how long it took under `labels` and Go's
+/// `RetLabel` of its result.
+fn observed<T>(
+    histogram: &HistogramVec,
+    labels: &[&str],
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let start_time = std::time::Instant::now();
+    let result = f();
+    histogram
+        .with_label_values(&[labels, &[tidb_metrics::ret_label(&result)]].concat())
+        .observe(start_time.elapsed().as_secs_f64());
+    result
 }
 
 /// Go `nodeVersions`: one DDL job's per-node reported versions, plus the
@@ -372,97 +309,6 @@ impl NodeVersions {
     }
 }
 
-/// Go `concurrency.Session` as used by `tidbutil.NewSession`: a granted
-/// lease PLUS a keepalive thread; losing the lease closes [`Session::done`],
-/// which is exactly the event Go selects on.
-pub(crate) struct Session {
-    lease: i64,
-    done: DoneCh,
-    etcd: Arc<dyn EtcdWatchOps>,
-    /// Go `concurrency.Session.cancel`: ends the keepalive, closing `done`.
-    closed: Arc<AtomicBool>,
-}
-
-impl Session {
-    /// Go `tidbutil.NewSession`: grant a lease of `SESSION_TTL_SECONDS`,
-    /// start keeping it alive under `ctx`. Losing the lease or ending the
-    /// context closes [`Self::done`] exactly like
-    /// `concurrency.Session.Done()`.
-    ///
-    /// clientv3's `KeepAlive` retries transport failures internally and only
-    /// closes `Done` once the lease is truly gone, so one failed RPC here
-    /// must not kill the session: failures accumulate, and `done` closes only
-    /// after a full lease TTL elapsed without a single successful round (the
-    /// lease has then certainly expired server-side).
-    pub(crate) fn new(
-        etcd: Arc<dyn EtcdWatchOps>,
-        ctx: &Context,
-        _log_prefix: &str,
-    ) -> Result<Self, String> {
-        let lease = etcd.lease_grant(SESSION_TTL_SECONDS)?;
-        let (sender, receiver) = mpsc::unbounded::<()>();
-        let keep_alive = Duration::from_secs(SESSION_TTL_SECONDS as u64 / 3);
-        const STEP: Duration = Duration::from_millis(20);
-        let session_ctx = ctx.clone();
-        let closed = Arc::new(AtomicBool::new(false));
-        let keepalive_closed = Arc::clone(&closed);
-        let keepalive_etcd = Arc::clone(&etcd);
-        tidb_goruntime::go::Builder::new()
-            .name("ddl-syncer-keepalive".to_owned())
-            .spawn(move || {
-                let etcd = keepalive_etcd;
-                // Owned so its drop IS the close of `done`.
-                let _keep_sender = sender;
-                let mut slept = Duration::ZERO;
-                let mut failing_for = Duration::ZERO;
-                loop {
-                    if session_ctx.err().is_some() || keepalive_closed.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if slept >= keep_alive {
-                        slept = Duration::ZERO;
-                        if etcd.lease_keep_alive_once(lease).is_ok() {
-                            failing_for = Duration::ZERO;
-                        } else {
-                            failing_for += keep_alive;
-                            if failing_for >= Duration::from_secs(SESSION_TTL_SECONDS as u64) {
-                                // No keepalive succeeded for a whole lease
-                                // TTL: the lease has expired server-side.
-                                // Dropping the sender closes every receiver
-                                // -- exactly what Go's session.Done() does.
-                                return;
-                            }
-                        }
-                    }
-                    tidb_goruntime::proc::sleep(STEP);
-                    slept += STEP;
-                }
-            })
-            .map_err(|error| format!("failed to spawn ddl syncer keepalive: {error}"))?;
-        Ok(Self {
-            lease,
-            done: SharedRecv::new(receiver),
-            etcd,
-            closed,
-        })
-    }
-
-    /// Go `concurrency.Session.Close`: end the keepalive (closing `done`)
-    /// and revoke the lease.
-    pub(crate) fn close(&self) -> Result<(), String> {
-        self.closed.store(true, Ordering::Release);
-        self.etcd.lease_revoke(self.lease)
-    }
-
-    pub(crate) fn lease(&self) -> i64 {
-        self.lease
-    }
-
-    pub(crate) fn done(&self) -> DoneCh {
-        self.done.clone()
-    }
-}
-
 /// Go `util.Watcher` reduced to this package's single use: one watch on the
 /// global schema version key, re-established by `rewatch`. The stream object
 /// itself parks in a thread whose only job is to keep it alive until the
@@ -493,7 +339,9 @@ impl GlobalVerWatcher {
     /// Go `Watcher.Rewatch`: end the old watch, start a fresh one. A new
     /// channel replaces the old, exactly as upstream swaps `watchCh`.
     fn rewatch(&self, ctx: &Context) {
+        let start_time = std::time::Instant::now();
         self.start_watch(ctx, true);
+        tidb_ddl_util::watcher::rewatch_finished(start_time);
     }
 
     fn start_watch(&self, ctx: &Context, replay_current: bool) {
@@ -646,151 +494,14 @@ impl EtcdSyncer {
     /// Go `newSession`, named for its log prefix shape.
     fn new_session(&self, ctx: &Context, retry_count: u64) -> Result<Arc<Session>, String> {
         let log_prefix = format!("[{DDL_PROMPT}] {}", self.self_schema_ver_path);
-        let mut last_error = String::new();
-        for failed_count in 0..retry_count {
-            if let Some(error) = ctx.err() {
-                return Err(error.to_string());
-            }
-            match Session::new(Arc::clone(&self.etcd), ctx, &log_prefix) {
-                Ok(session) => return Ok(self.store_session(session)),
-                Err(error) => {
-                    last_error = error;
-                    if failed_count % 15 == 0 {
-                        bg_logger().warn(
-                            "failed to establish new session to etcd",
-                            &[
-                                Field::new("ownerInfo", Value::Str(log_prefix.clone())),
-                                zap_error(&last_error),
-                            ],
-                        );
-                    }
-                    tidb_goruntime::proc::sleep(NEW_SESSION_RETRY_INTERVAL);
-                }
-            }
-        }
-        Err(last_error)
+        let etcd_cli = Arc::clone(&self.etcd) as Arc<dyn LeaseClient>;
+        let session =
+            new_session_with_metric_label(ctx, &log_prefix, DDL_PROMPT, &etcd_cli, retry_count, SESSION_TTL_SECONDS)?;
+        Ok(self.store_session(session))
     }
 
-    /// Go `jobSchemaVerMatchOrSet`: get-or-create the job's entry, then run
-    /// or install the match predicate -- both under the job-map lock, as
-    /// upstream does.
-    fn job_schema_ver_match_or_set(&self, job_id: i64, match_fn: MatchFn) -> Arc<NodeVersions> {
-        let mut jobs = self
-            .job_node_versions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let item = jobs
-            .entry(job_id)
-            .or_insert_with(|| Arc::new(NodeVersions::new()))
-            .clone();
-        if !item.match_or_set(match_fn) {
-            // Predicate installed; `add` will retry it.
-        }
-        drop(jobs);
-        item
-    }
-}
-
-impl Syncer for EtcdSyncer {
-    /// Go `Init`.
-    fn init(&self, ctx: &Context) -> Result<(), String> {
-        self.etcd
-            .put_if_not_exists(DDL_GLOBAL_SCHEMA_VERSION, INITIAL_VERSION.as_bytes())?;
-        let session = self.new_session(ctx, NEW_SESSION_DEFAULT_RETRY_CNT)?;
-        self.global_ver_watcher.watch(ctx);
-        put_kv_to_etcd(
-            ctx,
-            self.etcd.as_ref(),
-            KEY_OP_DEFAULT_RETRY_CNT,
-            &self.self_schema_ver_path,
-            INITIAL_VERSION,
-            Some(session.lease()),
-        )
-    }
-
-    /// Go `Done`.
-    fn done(&self) -> DoneCh {
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/schemaver/ErrorMockSessionDone", |val| {
-            if val.bool() {
-                let closed = self.load_session().map_or(Ok(()), |session| session.close());
-                // Go `zap.Error(nil)` adds no field.
-                let fields: Vec<Field> = closed.err().map(zap_error).into_iter().collect();
-                ddl_logger().error("close session failed", &fields);
-            }
-        });
-        match self.load_session() {
-            Some(session) => session.done(),
-            None => never_channel(),
-        }
-    }
-
-    /// Go `Restart`.
-    fn restart(&self, ctx: &Context) -> Result<(), String> {
-        let session = self.new_session(ctx, NEW_SESSION_RETRY_UNLIMITED)?;
-        let (child_ctx, _cancel) = Context::with_timeout(ctx, KEY_OP_DEFAULT_TIMEOUT);
-        put_kv_to_etcd(
-            &child_ctx,
-            self.etcd.as_ref(),
-            PUT_KEY_RETRY_UNLIMITED,
-            &self.self_schema_ver_path,
-            INITIAL_VERSION,
-            Some(session.lease()),
-        )
-    }
-
-    /// Go `GlobalVersionCh`.
-    fn global_version_ch(&self) -> GlobalVerRx {
-        self.global_ver_watcher.watch_chan()
-    }
-
-    /// Go `WatchGlobalSchemaVer`.
-    fn watch_global_schema_ver(&self, ctx: &Context) {
-        self.global_ver_watcher.rewatch(ctx);
-    }
-
-    /// Go `UpdateSelfVersion`: MDL ON reports under the job prefix with a
-    /// monotonic CAS write; MDL OFF overwrites the leased self path.
-    fn update_self_version(&self, ctx: &Context, job_id: i64, version: i64) -> Result<(), String> {
-        let version_text = version.to_string();
-        if mdl_enabled() {
-            if job_id == 0 {
-                return Ok(());
-            }
-            let path = format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/{job_id}/{}", self.ddl_id);
-            put_kv_to_etcd_mono(
-                ctx,
-                self.etcd.as_ref(),
-                KEY_OP_DEFAULT_RETRY_CNT,
-                &path,
-                &version_text,
-            )
-        } else {
-            let lease = self.load_session().map(|session| session.lease());
-            put_kv_to_etcd(
-                ctx,
-                self.etcd.as_ref(),
-                PUT_KEY_RETRY_UNLIMITED,
-                &self.self_schema_ver_path,
-                &version_text,
-                lease,
-            )
-        }
-    }
-
-    /// Go `OwnerUpdateGlobalVersion`.
-    fn owner_update_global_version(&self, ctx: &Context, version: i64) -> Result<(), String> {
-        put_kv_to_etcd(
-            ctx,
-            self.etcd.as_ref(),
-            PUT_KEY_RETRY_UNLIMITED,
-            DDL_GLOBAL_SCHEMA_VERSION,
-            &version.to_string(),
-            None,
-        )
-    }
-
-    /// Go `WaitVersionSynced`. See the module doc for the two paths.
-    fn wait_version_synced(
+    /// The wait of Go `WaitVersionSynced`, which that function measures.
+    fn wait_version_synced_unobserved(
         &self,
         ctx: &Context,
         job_id: i64,
@@ -814,79 +525,10 @@ impl Syncer for EtcdSyncer {
             }
 
             if mdl_enabled() {
-                // Rebuild the live-server set every round, keeping the NEWEST
-                // entry per instance (ip:port): a node that restarted has a
-                // new id and the stale one must not be waited on.
-                let server_infos = self.get_servers_for_is_sync(check_assumed_server)?;
-                let (updated_map_mdl, sync_summary) = calculate_updated_map(&server_infos);
-
-                let (notify_tx, notify_rx) = mpsc::unbounded::<()>();
-                let unmatched: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-                let expected = updated_map_mdl.clone();
-                let unmatched_for_fn = Arc::clone(&unmatched);
-                let match_fn: MatchFn = Box::new(move |node_versions| {
-                    if node_versions.is_empty() {
-                        return false;
-                    }
-                    for (tidb_id, info) in &expected {
-                        match node_versions.get(tidb_id) {
-                            Some(node_ver) if *node_ver >= latest_ver => {}
-                            _ => {
-                                *unmatched_for_fn
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                                    Some(info.clone());
-                                return false;
-                            }
-                        }
-                    }
-                    // Go closes notifyCh here; one queued item is the same
-                    // signal on an unbounded channel.
-                    let _ = notify_tx.send(());
-                    true
-                });
-                let item = self.job_schema_ver_match_or_set(job_id, match_fn);
-                let notify_rx = SharedRecv::new(notify_rx);
-                let deadline = std::time::Instant::now() + Duration::from_secs(1);
-                loop {
-                    if let Some(error) = ctx.err() {
-                        item.clear_match_fn();
-                        return Err(error.to_string());
-                    }
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        // Match Go's timeout path: the background mirror owns
-                        // all range reads and watch events; this wait only
-                        // drops its predicate and retries after logging.
-                        item.clear_match_fn();
-                        let info = unmatched
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .clone();
-                        let job_fields = [
-                            Field::new("ddl job id", Value::I64(job_id)),
-                            Field::new("ver", Value::I64(latest_ver)),
-                        ];
-                        match info {
-                            Some(info) => {
-                                let mut fields = vec![Field::new("info", Value::Str(info))];
-                                fields.extend(job_fields);
-                                ddl_logger().info(
-                                    "syncer check all versions, someone is not synced",
-                                    &fields,
-                                )
-                            }
-                            None => ddl_logger().info(
-                                "syncer check all versions, all nodes are not synced",
-                                &job_fields,
-                            ),
-                        }
-                        break;
-                    }
-                    match notify_rx.recv_timeout(remaining.min(Duration::from_millis(2))) {
-                        crate::Recv::Item(()) => return Ok(sync_summary),
-                        crate::Recv::Closed | crate::Recv::Timeout => {}
-                    }
+                if let Some(sync_summary) =
+                    self.wait_version_synced_with_mdl(ctx, job_id, latest_ver, check_assumed_server)?
+                {
+                    return Ok(sync_summary);
                 }
             } else {
                 // Get all the schema versions from etcd.
@@ -930,6 +572,224 @@ impl Syncer for EtcdSyncer {
         }
     }
 
+    /// Go `waitVersionSyncedWithMDL`: one round, `None` when some node has
+    /// not synced within a second.
+    fn wait_version_synced_with_mdl(
+        &self,
+        ctx: &Context,
+        job_id: i64,
+        latest_ver: i64,
+        check_assumed_server: bool,
+    ) -> Result<Option<SyncSummary>, String> {
+        // Rebuild the live-server set every round, keeping the NEWEST
+        // entry per instance (ip:port): a node that restarted has a
+        // new id and the stale one must not be waited on.
+        let server_infos = self.get_servers_for_is_sync(check_assumed_server)?;
+        let (updated_map_mdl, sync_summary) = calculate_updated_map(&server_infos);
+
+        let (notify_tx, notify_rx) = mpsc::unbounded::<()>();
+        let unmatched: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let expected = updated_map_mdl.clone();
+        let unmatched_for_fn = Arc::clone(&unmatched);
+        let match_fn: MatchFn = Box::new(move |node_versions| {
+            if node_versions.is_empty() {
+                return false;
+            }
+            for (tidb_id, info) in &expected {
+                match node_versions.get(tidb_id) {
+                    Some(node_ver) if *node_ver >= latest_ver => {}
+                    _ => {
+                        *unmatched_for_fn
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some(info.clone());
+                        return false;
+                    }
+                }
+            }
+            // Go closes notifyCh here; one queued item is the same
+            // signal on an unbounded channel.
+            let _ = notify_tx.send(());
+            true
+        });
+        let item = self.job_schema_ver_match_or_set(job_id, match_fn);
+        let notify_rx = SharedRecv::new(notify_rx);
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Some(error) = ctx.err() {
+                item.clear_match_fn();
+                return Err(error.to_string());
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                // Match Go's timeout path: the background mirror owns
+                // all range reads and watch events; this wait only
+                // drops its predicate and retries after logging.
+                item.clear_match_fn();
+                let info = unmatched
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                let job_fields = [
+                    Field::new("ddl job id", Value::I64(job_id)),
+                    Field::new("ver", Value::I64(latest_ver)),
+                ];
+                match info {
+                    Some(info) => {
+                        let mut fields = vec![Field::new("info", Value::Str(info))];
+                        fields.extend(job_fields);
+                        ddl_logger().info(
+                            "syncer check all versions, someone is not synced",
+                            &fields,
+                        )
+                    }
+                    None => ddl_logger().info(
+                        "syncer check all versions, all nodes are not synced",
+                        &job_fields,
+                    ),
+                }
+                return Ok(None);
+            }
+            match notify_rx.recv_timeout(remaining.min(Duration::from_millis(2))) {
+                crate::Recv::Item(()) => return Ok(Some(sync_summary)),
+                crate::Recv::Closed | crate::Recv::Timeout => {}
+            }
+        }
+    }
+
+    /// Go `jobSchemaVerMatchOrSet`: get-or-create the job's entry, then run
+    /// or install the match predicate -- both under the job-map lock, as
+    /// upstream does.
+    fn job_schema_ver_match_or_set(&self, job_id: i64, match_fn: MatchFn) -> Arc<NodeVersions> {
+        let mut jobs = self
+            .job_node_versions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let item = jobs
+            .entry(job_id)
+            .or_insert_with(|| Arc::new(NodeVersions::new()))
+            .clone();
+        if !item.match_or_set(match_fn) {
+            // Predicate installed; `add` will retry it.
+        }
+        drop(jobs);
+        item
+    }
+}
+
+impl Syncer for EtcdSyncer {
+    /// Go `Init`.
+    fn init(&self, ctx: &Context) -> Result<(), String> {
+        observed(&DDL_DEPLOY_SYNCER_DURATION, &[SYNCER_INIT], || {
+            self.etcd
+                .put_if_not_exists(DDL_GLOBAL_SCHEMA_VERSION, INITIAL_VERSION.as_bytes())?;
+            let session = self.new_session(ctx, NEW_SESSION_DEFAULT_RETRY_CNT)?;
+            self.global_ver_watcher.watch(ctx);
+            put_kv_to_etcd(
+                ctx,
+                self.etcd.as_ref(),
+                KEY_OP_DEFAULT_RETRY_CNT,
+                &self.self_schema_ver_path,
+                INITIAL_VERSION.as_bytes(),
+                Some(session.lease()),
+            )
+        })
+    }
+
+    /// Go `Done`.
+    fn done(&self) -> DoneCh {
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/schemaver/ErrorMockSessionDone", |val| {
+            if val.bool() {
+                let closed = self.load_session().map_or(Ok(()), |session| session.close());
+                // Go `zap.Error(nil)` adds no field.
+                let fields: Vec<Field> = closed.err().map(zap_error).into_iter().collect();
+                ddl_logger().error("close session failed", &fields);
+            }
+        });
+        match self.load_session() {
+            Some(session) => DoneCh::new(session.done()),
+            None => never_channel(),
+        }
+    }
+
+    /// Go `Restart`.
+    fn restart(&self, ctx: &Context) -> Result<(), String> {
+        observed(&DDL_DEPLOY_SYNCER_DURATION, &[SYNCER_RESTART], || {
+            let session = self.new_session(ctx, NEW_SESSION_RETRY_UNLIMITED)?;
+            let (child_ctx, _cancel) = Context::with_timeout(ctx, KEY_OP_DEFAULT_TIMEOUT);
+            put_kv_to_etcd(
+                &child_ctx,
+                self.etcd.as_ref(),
+                PUT_KEY_RETRY_UNLIMITED,
+                &self.self_schema_ver_path,
+                INITIAL_VERSION.as_bytes(),
+                Some(session.lease()),
+            )
+        })
+    }
+
+    /// Go `GlobalVersionCh`.
+    fn global_version_ch(&self) -> GlobalVerRx {
+        self.global_ver_watcher.watch_chan()
+    }
+
+    /// Go `WatchGlobalSchemaVer`.
+    fn watch_global_schema_ver(&self, ctx: &Context) {
+        self.global_ver_watcher.rewatch(ctx);
+    }
+
+    /// Go `UpdateSelfVersion`: MDL ON reports under the job prefix with a
+    /// monotonic CAS write; MDL OFF overwrites the leased self path.
+    fn update_self_version(&self, ctx: &Context, job_id: i64, version: i64) -> Result<(), String> {
+        // If jobID is 0, it doesn't need to put into etcd `DDLAllSchemaVersionsByJob` key.
+        if mdl_enabled() && job_id == 0 {
+            return Ok(());
+        }
+        let ver = version.to_string();
+        observed(&DDL_UPDATE_SELF_VER_DURATION, &[], || {
+            if mdl_enabled() {
+                let path = format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/{job_id}/{}", self.ddl_id);
+                put_kv_to_etcd_mono(ctx, self.etcd.as_ref(), KEY_OP_DEFAULT_RETRY_CNT, &path, &ver)
+            } else {
+                let lease = self.load_session().map(|session| session.lease());
+                let path = &self.self_schema_ver_path;
+                put_kv_to_etcd(ctx, self.etcd.as_ref(), PUT_KEY_RETRY_UNLIMITED, path, ver.as_bytes(), lease)
+            }
+        })
+    }
+
+    /// Go `OwnerUpdateGlobalVersion`.
+    fn owner_update_global_version(&self, ctx: &Context, version: i64) -> Result<(), String> {
+        observed(&DDL_OWNER_HANDLE_SYNCER_DURATION, &[OWNER_UPDATE_GLOBAL_VERSION], || {
+            put_kv_to_etcd(
+                ctx,
+                self.etcd.as_ref(),
+                PUT_KEY_RETRY_UNLIMITED,
+                DDL_GLOBAL_SCHEMA_VERSION,
+                version.to_string().as_bytes(),
+                None,
+            )
+        })
+    }
+
+    /// Go `WaitVersionSynced`. See the module doc for the two paths.
+    fn wait_version_synced(
+        &self,
+        ctx: &Context,
+        job_id: i64,
+        latest_ver: i64,
+        check_assumed_server: bool,
+    ) -> Result<SyncSummary, String> {
+        // Go starts the timer before the first wait, and its deferred
+        // observation reads an outer `err` that nothing assigns: always "ok".
+        let start_time = std::time::Instant::now();
+        let summary = self.wait_version_synced_unobserved(ctx, job_id, latest_ver, check_assumed_server);
+        DDL_OWNER_HANDLE_SYNCER_DURATION
+            .with_label_values(&[OWNER_CHECK_ALL_VERSIONS, "ok"])
+            .observe(start_time.elapsed().as_secs_f64());
+        summary
+    }
+
     /// Go `SyncJobSchemaVerLoop`.
     fn sync_job_schema_ver_loop(&self, ctx: &Context) {
         loop {
@@ -950,11 +810,11 @@ impl Syncer for EtcdSyncer {
 
     /// Go `Close`.
     fn close(&self) {
-        if let Err(error) = delete_key_from_etcd(
-            self.etcd.as_ref(),
-            KEY_OP_DEFAULT_RETRY_CNT,
-            &self.self_schema_ver_path,
-        ) {
+        // Go `removeSelfVersionPath`.
+        let removed = observed(&DDL_DEPLOY_SYNCER_DURATION, &[SYNCER_CLEAR], || {
+            delete_key_from_etcd(self.etcd.as_ref(), KEY_OP_DEFAULT_RETRY_CNT, &self.self_schema_ver_path)
+        });
+        if let Err(error) = removed {
             ddl_logger().error("remove self version path failed", &[zap_error(error)]);
         }
     }
@@ -1372,20 +1232,23 @@ mod tests {
         }
     }
 
-    impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for FakeEtcd {
+    impl tidb_util::etcd::LeaseClient for FakeEtcd {
         fn lease_grant(&self, _ttl_seconds: i64) -> Result<i64, String> {
             Ok(self.state.leases.fetch_add(1, AtomicOrdering::SeqCst) + 1000)
         }
-        fn lease_keep_alive_once(&self, _lease: i64) -> Result<(), String> {
+        fn lease_keep_alive_ttl(&self, _lease: i64) -> Result<i64, String> {
             if self.state.keepalive_failures.load(AtomicOrdering::Acquire) {
                 Err("lease expired".to_owned())
             } else {
-                Ok(())
+                Ok(1)
             }
         }
         fn lease_revoke(&self, _lease: i64) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for FakeEtcd {
         fn put_with_lease(&self, key: &str, value: &[u8], lease: i64) -> Result<(), String> {
             let mut kv = self.state.kv.lock().unwrap_or_else(|e| e.into_inner());
             let rev = self.state.revision.fetch_add(1, AtomicOrdering::SeqCst) + 1;
@@ -2223,7 +2086,7 @@ mod tests {
             let etcd = etcd.clone();
             let ctx = ctx.clone();
             handles.push(std::thread::spawn(move || {
-                put_kv_to_etcd(&ctx, &etcd, 1, "testKey", "5", None)
+                put_kv_to_etcd(&ctx, &etcd, 1, "testKey", b"5", None)
             }));
         }
         for handle in handles {

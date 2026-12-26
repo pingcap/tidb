@@ -885,8 +885,9 @@ pub struct Session {
     /// Go's session-local `SessionStatsItem`, swept into the statistics
     /// handle independently of statement execution.
     stats_collector: Option<std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>>,
-    /// Go `SessionVars.TxnCtx.TableDeltaMap`, published only after commit.
-    transaction_table_delta: std::sync::Arc<tidb_variable::table_delta::TableDeltaMap>,
+    /// Go `SessionVars.TxnCtx.TableDeltaMap`, published only after commit,
+    /// and `InsertTTLRowsCount`.
+    txn_writes: std::sync::Arc<tidb_variable::table_delta::TxnWrites>,
     /// Parsed-products cache over the raw system-variable text, keyed by
     /// [`vars::SessionVars::generation`]. Go holds these as typed fields on
     /// `SessionVars`, updated by each variable's `SetSession` hook, so a
@@ -1351,9 +1352,7 @@ impl Session {
             ddl_job_history_store: None,
             statement_handles: StatementHandles::default(),
             stats_collector: None,
-            transaction_table_delta: std::sync::Arc::new(
-                tidb_variable::table_delta::TableDeltaMap::new(),
-            ),
+            txn_writes: std::sync::Arc::default(),
             mdl_related_tables: None,
             mdl_statement_locks: MdlStatementLocks::Off,
             mdl_tables_recorded_by_plan_cache: false,
@@ -1575,7 +1574,8 @@ mod gcutil;
 mod mview_session;
 pub mod restricted_sql;
 mod session_telemetry;
-pub mod session_metrics;
+pub mod session_log;
+mod session_metrics;
 mod identity;
 pub mod load_stats_arm;
 mod perfschema_retriever;
@@ -1823,7 +1823,7 @@ impl Session {
         let process = self.process.as_ref()?.transaction_updater();
         Some(tidb_sessionctx::select_lock::LockStateObserver::new(
             move |waiting| {
-                process.transaction_state(if waiting { "LockWaiting" } else { "Running" });
+                process.transaction_lock_waiting(waiting);
             },
         ))
     }
@@ -1833,7 +1833,7 @@ impl Session {
         let Some(process) = self.process.as_ref() else {
             return;
         };
-        process.transaction_state(if waiting { "LockWaiting" } else { "Running" });
+        process.transaction_lock_waiting(waiting);
     }
 
     /// Binds the node's server-info syncer, which is what
@@ -2124,7 +2124,7 @@ impl Session {
 
     /// Publishes Go's committed `TxnCtx.TableDeltaMap` to the session collector.
     pub fn publish_table_delta(&self) {
-        let delta = self.transaction_table_delta.get_delta_and_reset();
+        let delta = self.txn_writes.table_delta_map.get_delta_and_reset();
         if let Some(collector) = &self.stats_collector {
             for (table_id, item) in delta {
                 if table_id > 0 {
@@ -2134,25 +2134,26 @@ impl Session {
         }
     }
 
-    /// Discards Go's rolled-back `TxnCtx.TableDeltaMap`.
-    pub fn clear_table_delta(&self) {
-        self.transaction_table_delta.reset();
+    /// Discards what the rolled-back transaction's rows added to Go's
+    /// `TxnCtx`.
+    pub fn clear_txn_writes(&self) {
+        self.txn_writes.reset();
     }
 
-    /// Clones Go's table-delta part of one transaction savepoint.
+    /// Clones the written rows' part of one transaction savepoint.
     #[must_use]
-    pub fn table_delta_savepoint(
+    pub fn txn_writes_savepoint(
         &self,
-    ) -> tidb_variable::table_delta::TableDeltaSavepoint {
-        self.transaction_table_delta.snapshot()
+    ) -> tidb_variable::table_delta::TxnWritesSavepoint {
+        self.txn_writes.get_current_savepoint()
     }
 
-    /// Restores Go's table-delta part of one transaction savepoint.
-    pub fn restore_table_delta_savepoint(
+    /// Restores the written rows' part of one transaction savepoint.
+    pub fn restore_txn_writes_savepoint(
         &self,
-        savepoint: tidb_variable::table_delta::TableDeltaSavepoint,
+        savepoint: tidb_variable::table_delta::TxnWritesSavepoint,
     ) {
-        self.transaction_table_delta.restore(savepoint);
+        self.txn_writes.restore_by_savepoint(savepoint);
     }
 
     /// Installs the same storage authority `kv.Storage.GetLockWaits` reads in
@@ -3263,11 +3264,7 @@ impl Session {
         execute: impl FnOnce(&mut Self) -> Result<StmtOutput, DriverError>,
     ) -> Result<(StmtOutput, Option<ResultMaterializationAuthority>), DriverError> {
         self.begin_statement_execution(sql)?;
-        let table_delta_savepoint = self.table_delta_savepoint();
         let result = execute(self);
-        if result.is_err() {
-            self.restore_table_delta_savepoint(table_delta_savepoint);
-        }
         let result_authority = (capture_result_authority
             && matches!(&result, Ok(StmtOutput::Rows { .. })))
         .then(|| self.result_materialization_authority());
@@ -4566,6 +4563,10 @@ pub(crate) struct StatementHandles {
     /// published (`publish_statement_resource_group`): its second
     /// publication, after its hints, is skipped when neither changed.
     published_resource_group: std::cell::RefCell<(String, tidb_goruntime::proc::Priority)>,
+    /// The query counter of the last statement's resource group.
+    resource_group_queries: std::cell::RefCell<Option<(String, tikv_client::metrics::ShardedCounter)>>,
+    /// Whether the last observed statement failed in Go's `Compile`.
+    compile_failed: bool,
     /// Go `SetOptionsOnTxnActive`'s values read off the session variables,
     /// kept for the variable-table generation (and restricted flag) they
     /// were read at.
@@ -4786,6 +4787,8 @@ impl Default for StatementHandles {
             mdl_name_ids: Default::default(),
             view_tables: Default::default(),
             published_resource_group: std::cell::RefCell::new((String::new(), tidb_goruntime::proc::Priority::Normal)),
+            resource_group_queries: std::cell::RefCell::new(None),
+            compile_failed: false,
             txn_options_from_vars: Default::default(),
             pipelined_dml_decision: Default::default(),
             kv_kill_signal: Default::default(),

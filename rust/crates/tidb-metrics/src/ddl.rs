@@ -24,7 +24,25 @@
 //! transcribed from the Apache-2.0-licensed pingcap/tidb source tree.
 
 use prometheus::{CounterVec, GaugeVec, HistogramOpts, HistogramVec, Opts};
-use std::sync::LazyLock;
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+
+/// Go `SyncerInit`.
+pub const SYNCER_INIT: &str = "init";
+/// Go `SyncerRestart`.
+pub const SYNCER_RESTART: &str = "restart";
+/// Go `SyncerClear`.
+pub const SYNCER_CLEAR: &str = "clear";
+/// Go `SyncerRewatch`.
+pub const SYNCER_REWATCH: &str = "rewatch";
+/// Go `StateSyncerInit`.
+pub const STATE_SYNCER_INIT: &str = "init_global_state";
+/// Go `OwnerUpdateGlobalVersion`.
+pub const OWNER_UPDATE_GLOBAL_VERSION: &str = "update_global_version";
+/// Go `OwnerCheckAllVersions`.
+pub const OWNER_CHECK_ALL_VERSIONS: &str = "check_all_versions";
+/// Go `UpdateGlobalState`.
+pub const UPDATE_GLOBAL_STATE: &str = "update_global_state";
 
 /// Go `DDLRunningJobCount` (`pkg/metrics`).
 /// Go `RetryableErrorCount`: retryable errors met by DDL's and DXF's retry
@@ -62,14 +80,6 @@ pub static DDL_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
         &["type"],
     ))
 });
-
-/// Materializes the series Go's subsystem startup writes, mirroring the
-/// exported label combinations exactly.
-pub fn init_dashboard_series() {
-    let _ = DDL_RUNNING_JOB_COUNT.with_label_values(&["general"]);
-    let _ = JOBS_GAUGE.with_label_values(&["alter resource group"]);
-    let _ = DDL_COUNTER.with_label_values(&["create_ddl_instance"]);
-}
 
 /// Go `HandleJobHistogram` (`pkg/metrics`).
 pub static DDL_HANDLE_JOB_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
@@ -142,6 +152,105 @@ pub static DDL_OWNER_HANDLE_SYNCER_DURATION: LazyLock<HistogramVec> = LazyLock::
         &["type", "result"],
     ))
 });
+
+/// Go `LblAddIndex`, of [`BACKFILL_PROGRESS_GAUGE`].
+pub const LBL_ADD_INDEX: &str = "add_index";
+/// Go `LblAddIndexMerge`.
+pub const LBL_ADD_INDEX_MERGE: &str = "add_index_merge_tmp";
+/// Go `LblModifyColumn`.
+pub const LBL_MODIFY_COLUMN: &str = "modify_column";
+/// Go `LblReorgPartition`.
+pub const LBL_REORG_PARTITION: &str = "reorganize_partition";
+/// Go `LblAddIdxRate`, of [`BACKFILL_TOTAL_COUNTER`].
+pub const LBL_ADD_IDX_RATE: &str = "add_idx_rate";
+/// Go `LblMergeTmpIdxRate`.
+pub const LBL_MERGE_TMP_IDX_RATE: &str = "merge_tmp_idx_rate";
+/// Go `LblCleanupIdxRate`.
+pub const LBL_CLEANUP_IDX_RATE: &str = "cleanup_idx_rate";
+/// Go `LblUpdateColRate`.
+pub const LBL_UPDATE_COL_RATE: &str = "update_col_rate";
+/// Go `LblReorgPartitionRate`.
+pub const LBL_REORG_PARTITION_RATE: &str = "reorg_partition_rate";
+
+/// Go `BackfillTotalCounter`: the entries a backfill wrote.
+pub static BACKFILL_TOTAL_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
+    crate::register(CounterVec::new(Opts::new("tidb_ddl_add_index_total", "Speed of add index"), &["type"]))
+});
+
+/// Go `BackfillProgressGauge`.
+pub static BACKFILL_PROGRESS_GAUGE: LazyLock<GaugeVec> = LazyLock::new(|| {
+    crate::register(GaugeVec::new(
+        Opts::new("tidb_ddl_backfill_percentage_progress", "Percentage progress of backfill"),
+        &["type"],
+    ))
+});
+
+/// Go `backfillMetricsRegistry`: the type labels of each table's backfill
+/// series, which go when its DDL job ends.
+fn backfill_metrics_registry() -> MutexGuard<'static, HashMap<i64, HashSet<String>>> {
+    static REGISTRY: LazyLock<Mutex<HashMap<i64, HashSet<String>>>> = LazyLock::new(Mutex::default);
+    REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Go `generateReorgLabel`: several columns or indexes come joined by "+".
+fn generate_reorg_label(label: &str, schema_name: &str, table_name: &str, col_or_idx_names: &str) -> String {
+    let mut type_label = format!("{label}-{schema_name}-{table_name}");
+    if !col_or_idx_names.is_empty() {
+        type_label.push('-');
+        type_label.push_str(col_or_idx_names);
+    }
+    type_label
+}
+
+/// Go `GetBackfillTotalByTableID`: the counter, tracked under `table_id` for
+/// [`ddl_clear_backfill_metrics`].
+pub fn get_backfill_total_by_table_id(
+    table_id: i64,
+    label: &str,
+    schema_name: &str,
+    table_name: &str,
+    optional_col_or_idx_name: &str,
+) -> prometheus::Counter {
+    let type_label = generate_reorg_label(label, schema_name, table_name, optional_col_or_idx_name);
+    let counter = BACKFILL_TOTAL_COUNTER.with_label_values(&[type_label.as_str()]);
+    backfill_metrics_registry().entry(table_id).or_default().insert(type_label);
+    counter
+}
+
+/// Go `GetBackfillProgressByTableID`.
+pub fn get_backfill_progress_by_table_id(
+    table_id: i64,
+    label: &str,
+    schema_name: &str,
+    table_name: &str,
+    optional_col_or_idx_name: &str,
+) -> prometheus::Gauge {
+    let type_label = generate_reorg_label(label, schema_name, table_name, optional_col_or_idx_name);
+    let gauge = BACKFILL_PROGRESS_GAUGE.with_label_values(&[type_label.as_str()]);
+    backfill_metrics_registry().entry(table_id).or_default().insert(type_label);
+    gauge
+}
+
+/// Go `DDLClearBackfillMetrics`: removes every backfill series tracked under
+/// `table_id`.
+pub fn ddl_clear_backfill_metrics(table_id: i64) {
+    let labels = backfill_metrics_registry().remove(&table_id).unwrap_or_default();
+    for type_label in &labels {
+        // Each label is a series of one of the two families.
+        let _ = BACKFILL_PROGRESS_GAUGE.remove_label_values(&[type_label.as_str()]);
+        let _ = BACKFILL_TOTAL_COUNTER.remove_label_values(&[type_label.as_str()]);
+    }
+}
+
+/// Go `DDLHasBackfillMetrics`.
+pub fn ddl_has_backfill_metrics() -> bool {
+    !backfill_metrics_registry().is_empty()
+}
+
+/// Go `GetBackfillLabelsForTest`.
+pub fn get_backfill_labels_for_test(table_id: i64) -> HashSet<String> {
+    backfill_metrics_registry().get(&table_id).cloned().unwrap_or_default()
+}
 
 /// The (fq name, help, kind) of every histogram family in this module,
 /// for the exposition header shim that mirrors Go's registered-family output.

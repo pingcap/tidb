@@ -73,9 +73,28 @@ fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
             // that retried.
             let retry_count = &*tidb_metrics::session::STATEMENT_PESSIMISTIC_RETRY_COUNT;
             let (samples, sum) = (retry_count.get_sample_count(), retry_count.get_sample_sum());
+            // Its attempts are timed one by one, and its phases under the
+            // last attempt or the ones the lock error replaced.
+            let counts = || {
+                use tidb_metrics::executor::{get_phase_duration_observer, ExecPhase};
+                let phase = |phase| get_phase_duration_observer(phase, false).get_sample_count();
+                [
+                    tidb_metrics::session::DML_FIRST_ATTEMPT_DURATION.get_sample_count(),
+                    tidb_metrics::session::DML_RETRY_DURATION.get_sample_count(),
+                    phase(ExecPhase::NextFinal),
+                    phase(ExecPhase::NextLocking),
+                ]
+            };
+            let before = counts();
             session.node_conn().execute_write(sql).unwrap();
             let expected = if limit > 0 { (samples + 1, sum + limit as f64) } else { (samples, sum) };
             assert_eq!((retry_count.get_sample_count(), retry_count.get_sample_sum()), expected);
+            let after = counts();
+            assert_eq!(
+                std::array::from_fn::<_, 4, _>(|i| after[i] - before[i]),
+                [1, limit as u64, 1, u64::from(limit > 0)],
+                "{sql} with {limit} retries"
+            );
             session.node_conn().control_transaction("COMMIT").unwrap();
             let second_value = if sql.contains("WHERE") { 20 } else { 21 };
             assert_eq!(

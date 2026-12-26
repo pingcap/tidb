@@ -289,12 +289,7 @@ pub fn spawn_node_stats(
                                     InitialStatsLoad::Lite
                                 )),
                             ),
-                            tidb_log::Field::new(
-                                "duration",
-                                tidb_log::Value::Duration(
-                                    i64::try_from(started.elapsed().as_nanos()).unwrap_or(i64::MAX),
-                                ),
-                            ),
+                            tidb_log::Field::duration("duration", started.elapsed()),
                         ]
                     };
                     // Go `Domain.initStats` -> `Handle.InitStats(Lite)` on the

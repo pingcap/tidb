@@ -23,6 +23,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+pub mod txn_info;
+
 use std::collections::{hash_map::Entry, HashMap, VecDeque};
 
 /// One retained SQL-digest sequence and its transaction digest.

@@ -23,8 +23,10 @@
 //! Copyright note: metric names, help strings, and label schemas are
 //! transcribed from the Apache-2.0-licensed pingcap/tidb source tree.
 
-use prometheus::{Counter, CounterVec, GaugeVec, HistogramOpts, HistogramVec, Opts};
+use prometheus::{Counter, CounterVec, GaugeVec, Histogram, HistogramOpts, HistogramVec, Opts};
 use std::sync::LazyLock;
+
+use tikv_client::metrics::{ShardedCounter, ShardedCounterVec};
 
 /// Go `AffectedRowsCounter` (`pkg/metrics`).
 pub static AFFECTED_ROWS: LazyLock<CounterVec> = LazyLock::new(|| {
@@ -59,8 +61,8 @@ pub static AFFECTED_ROWS_COUNTER_PURGE_MLOG: LazyLock<Counter> = LazyLock::new(|
 pub static AFFECTED_ROWS_COUNTER_REFRESH_MV: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["RefreshMV"]));
 
 /// Go `ExecutorCounter` (`pkg/metrics`).
-pub static EXPENSIVE_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
-    crate::register(CounterVec::new(
+pub static EXPENSIVE_TOTAL: LazyLock<ShardedCounterVec> = LazyLock::new(|| {
+    crate::register(ShardedCounterVec::new(
         Opts::new(
             "tidb_executor_expensive_total",
             "Counter of Expensive Executors.",
@@ -68,10 +70,30 @@ pub static EXPENSIVE_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
         &["type"],
     ))
 });
+/// Go `ExecutorCounterMergeJoinExec`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_COUNTER_MERGE_JOIN_EXEC: LazyLock<ShardedCounter> = LazyLock::new(|| EXPENSIVE_TOTAL.with_label_values(&["MergeJoinExec"]));
+/// Go `ExecutorCountHashJoinExec`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_COUNT_HASH_JOIN_EXEC: LazyLock<ShardedCounter> = LazyLock::new(|| EXPENSIVE_TOTAL.with_label_values(&["HashJoinExec"]));
+/// Go `ExecutorCounterHashAggExec`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_COUNTER_HASH_AGG_EXEC: LazyLock<ShardedCounter> = LazyLock::new(|| EXPENSIVE_TOTAL.with_label_values(&["HashAggExec"]));
+/// Go `ExecutorStreamAggExec`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_STREAM_AGG_EXEC: LazyLock<ShardedCounter> = LazyLock::new(|| EXPENSIVE_TOTAL.with_label_values(&["StreamAggExec"]));
+/// Go `ExecutorCounterSortExec`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_COUNTER_SORT_EXEC: LazyLock<ShardedCounter> = LazyLock::new(|| EXPENSIVE_TOTAL.with_label_values(&["SortExec"]));
+/// Go `ExecutorCounterTopNExec`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_COUNTER_TOPN_EXEC: LazyLock<ShardedCounter> = LazyLock::new(|| EXPENSIVE_TOTAL.with_label_values(&["TopNExec"]));
+/// Go `ExecutorCounterNestedLoopApplyExec`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_COUNTER_NESTED_LOOP_APPLY_EXEC: LazyLock<ShardedCounter> = LazyLock::new(|| EXPENSIVE_TOTAL.with_label_values(&["NestedLoopApplyExec"]));
+/// Go `ExecutorCounterIndexLookUpJoin`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_COUNTER_INDEX_LOOKUP_JOIN: LazyLock<ShardedCounter> = LazyLock::new(|| EXPENSIVE_TOTAL.with_label_values(&["IndexLookUpJoin"]));
+/// Go `ExecutorCounterIndexLookUpExecutor`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_COUNTER_INDEX_LOOKUP_EXECUTOR: LazyLock<ShardedCounter> = LazyLock::new(|| EXPENSIVE_TOTAL.with_label_values(&["IndexLookUpExecutor"]));
+/// Go `ExecutorCounterIndexMergeReaderExecutor`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_COUNTER_INDEX_MERGE_READER_EXECUTOR: LazyLock<ShardedCounter> = LazyLock::new(|| EXPENSIVE_TOTAL.with_label_values(&["IndexMergeReaderExecutor"]));
 
 /// Go `IndexLookUpCopTaskCount` (`pkg/metrics`).
-pub static INDEX_LOOKUP_COP_TASK_COUNT: LazyLock<CounterVec> = LazyLock::new(|| {
-    crate::register(CounterVec::new(
+pub static INDEX_LOOKUP_COP_TASK_COUNT: LazyLock<ShardedCounterVec> = LazyLock::new(|| {
+    crate::register(ShardedCounterVec::new(
         Opts::new(
             "tidb_executor_index_lookup_cop_task_count",
             "Counter for index lookup cop tasks",
@@ -79,10 +101,14 @@ pub static INDEX_LOOKUP_COP_TASK_COUNT: LazyLock<CounterVec> = LazyLock::new(|| 
         &["type"],
     ))
 });
+/// Go `IndexLookUpIndexScanCopTasksNormal`, bound in `InitExecutorMetrics`.
+pub static INDEX_LOOKUP_INDEX_SCAN_COP_TASKS_NORMAL: LazyLock<ShardedCounter> = LazyLock::new(|| INDEX_LOOKUP_COP_TASK_COUNT.with_label_values(&["index_scan_normal"]));
+/// Go `IndexLookUpIndexScanCopTasksWithPushDownEnabled`, bound in `InitExecutorMetrics`.
+pub static INDEX_LOOKUP_INDEX_SCAN_COP_TASKS_WITH_PUSH_DOWN_ENABLED: LazyLock<ShardedCounter> = LazyLock::new(|| INDEX_LOOKUP_COP_TASK_COUNT.with_label_values(&["index_scan_with_lookup_push_down"]));
 
 /// Go `IndexLookRowsCounter` (`pkg/metrics`).
-pub static INDEX_LOOKUP_ROWS: LazyLock<CounterVec> = LazyLock::new(|| {
-    crate::register(CounterVec::new(
+pub static INDEX_LOOKUP_ROWS: LazyLock<ShardedCounterVec> = LazyLock::new(|| {
+    crate::register(ShardedCounterVec::new(
         Opts::new(
             "tidb_executor_index_lookup_rows",
             "Counter of index lookup push-down rows.",
@@ -90,6 +116,12 @@ pub static INDEX_LOOKUP_ROWS: LazyLock<CounterVec> = LazyLock::new(|| {
         &["type"],
     ))
 });
+/// Go `IndexLookUpNormalRowsCounter`, bound in `InitExecutorMetrics`.
+pub static INDEX_LOOKUP_NORMAL_ROWS_COUNTER: LazyLock<ShardedCounter> = LazyLock::new(|| INDEX_LOOKUP_ROWS.with_label_values(&["normal"]));
+/// Go `IndexLookUpPushDownRowsCounterHit`, bound in `InitExecutorMetrics`.
+pub static INDEX_LOOKUP_PUSH_DOWN_ROWS_COUNTER_HIT: LazyLock<ShardedCounter> = LazyLock::new(|| INDEX_LOOKUP_ROWS.with_label_values(&["index_lookup_push_down_hit"]));
+/// Go `IndexLookUpPushDownRowsCounterMiss`, bound in `InitExecutorMetrics`.
+pub static INDEX_LOOKUP_PUSH_DOWN_ROWS_COUNTER_MISS: LazyLock<ShardedCounter> = LazyLock::new(|| INDEX_LOOKUP_ROWS.with_label_values(&["index_lookup_push_down_miss"]));
 
 /// Go `MppCoordinatorStats` (`pkg/metrics`).
 pub static MPP_COORDINATOR_STATS: LazyLock<GaugeVec> = LazyLock::new(|| {
@@ -103,8 +135,8 @@ pub static MPP_COORDINATOR_STATS: LazyLock<GaugeVec> = LazyLock::new(|| {
 });
 
 /// Go `NetworkTransmissionStats` (`pkg/metrics`).
-pub static NETWORK_TRANSMISSION: LazyLock<CounterVec> = LazyLock::new(|| {
-    crate::register(CounterVec::new(
+pub static NETWORK_TRANSMISSION: LazyLock<ShardedCounterVec> = LazyLock::new(|| {
+    crate::register(ShardedCounterVec::new(
         Opts::new(
             "tidb_executor_network_transmission",
             "Counter of network transmission bytes.",
@@ -112,18 +144,34 @@ pub static NETWORK_TRANSMISSION: LazyLock<CounterVec> = LazyLock::new(|| {
         &["type"],
     ))
 });
+/// Go `ExecutorNetworkTransmissionSentTiKVTotal`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_NETWORK_TRANSMISSION_SENT_TIKV_TOTAL: LazyLock<ShardedCounter> = LazyLock::new(|| NETWORK_TRANSMISSION.with_label_values(&["sent_tikv_total"]));
+/// Go `ExecutorNetworkTransmissionSentTiKVCrossZone`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_NETWORK_TRANSMISSION_SENT_TIKV_CROSS_ZONE: LazyLock<ShardedCounter> = LazyLock::new(|| NETWORK_TRANSMISSION.with_label_values(&["sent_tikv_cross_zone"]));
+/// Go `ExecutorNetworkTransmissionSentTiFlashTotal`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_NETWORK_TRANSMISSION_SENT_TIFLASH_TOTAL: LazyLock<ShardedCounter> = LazyLock::new(|| NETWORK_TRANSMISSION.with_label_values(&["sent_tiflash_total"]));
+/// Go `ExecutorNetworkTransmissionSentTiFlashCrossZone`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_NETWORK_TRANSMISSION_SENT_TIFLASH_CROSS_ZONE: LazyLock<ShardedCounter> = LazyLock::new(|| NETWORK_TRANSMISSION.with_label_values(&["sent_tiflash_cross_zone"]));
+/// Go `ExecutorNetworkTransmissionReceivedTiKVTotal`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_NETWORK_TRANSMISSION_RECEIVED_TIKV_TOTAL: LazyLock<ShardedCounter> = LazyLock::new(|| NETWORK_TRANSMISSION.with_label_values(&["received_tikv_total"]));
+/// Go `ExecutorNetworkTransmissionReceivedTiKVCrossZone`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_NETWORK_TRANSMISSION_RECEIVED_TIKV_CROSS_ZONE: LazyLock<ShardedCounter> = LazyLock::new(|| NETWORK_TRANSMISSION.with_label_values(&["received_tikv_cross_zone"]));
+/// Go `ExecutorNetworkTransmissionReceivedTiFlashTotal`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_NETWORK_TRANSMISSION_RECEIVED_TIFLASH_TOTAL: LazyLock<ShardedCounter> = LazyLock::new(|| NETWORK_TRANSMISSION.with_label_values(&["received_tiflash_total"]));
+/// Go `ExecutorNetworkTransmissionReceivedTiFlashCrossZone`, bound in `InitExecutorMetrics`.
+pub static EXECUTOR_NETWORK_TRANSMISSION_RECEIVED_TIFLASH_CROSS_ZONE: LazyLock<ShardedCounter> = LazyLock::new(|| NETWORK_TRANSMISSION.with_label_values(&["received_tiflash_cross_zone"]));
 
 /// Go `StmtNodeCounter` (`pkg/metrics`).
-pub static STATEMENT_TOTAL: LazyLock<tikv_client::metrics::ShardedCounterVec> = LazyLock::new(|| {
-    crate::register(tikv_client::metrics::ShardedCounterVec::new(
+pub static STATEMENT_TOTAL: LazyLock<ShardedCounterVec> = LazyLock::new(|| {
+    crate::register(ShardedCounterVec::new(
         Opts::new("tidb_executor_statement_total", "Counter of StmtNode."),
         &["db", "resource_group", "type"],
     ))
 });
 
 /// Go `DbStmtNodeCounter`.
-pub static DB_STATEMENT_TOTAL: LazyLock<tikv_client::metrics::ShardedCounterVec> = LazyLock::new(|| {
-    crate::register(tikv_client::metrics::ShardedCounterVec::new(
+pub static DB_STATEMENT_TOTAL: LazyLock<ShardedCounterVec> = LazyLock::new(|| {
+    crate::register(ShardedCounterVec::new(
         Opts::new("tidb_executor_statement_db_total", "Counter of StmtNode by Database."),
         &["db", "type"],
     ))
@@ -132,13 +180,44 @@ pub static DB_STATEMENT_TOTAL: LazyLock<tikv_client::metrics::ShardedCounterVec>
 /// Materializes the series Go's subsystem startup writes, mirroring the
 /// exported label combinations exactly.
 pub fn init_dashboard_series() {
-    let _ = AFFECTED_ROWS.with_label_values(&["Delete"]);
-    let _ = EXPENSIVE_TOTAL.with_label_values(&["HashAggExec"]);
-    let _ = INDEX_LOOKUP_COP_TASK_COUNT.with_label_values(&["index_scan_normal"]);
-    let _ = INDEX_LOOKUP_ROWS.with_label_values(&["index_lookup_push_down_hit"]);
+    LazyLock::force(&AFFECTED_ROWS_COUNTER_INSERT);
+    LazyLock::force(&AFFECTED_ROWS_COUNTER_UPDATE);
+    LazyLock::force(&AFFECTED_ROWS_COUNTER_DELETE);
+    LazyLock::force(&AFFECTED_ROWS_COUNTER_REPLACE);
+    LazyLock::force(&AFFECTED_ROWS_COUNTER_NTDML_UPDATE);
+    LazyLock::force(&AFFECTED_ROWS_COUNTER_NTDML_DELETE);
+    LazyLock::force(&AFFECTED_ROWS_COUNTER_NTDML_INSERT);
+    LazyLock::force(&AFFECTED_ROWS_COUNTER_NTDML_REPLACE);
+    LazyLock::force(&AFFECTED_ROWS_COUNTER_PURGE_MLOG);
+    LazyLock::force(&AFFECTED_ROWS_COUNTER_REFRESH_MV);
+    LazyLock::force(&EXECUTOR_COUNTER_MERGE_JOIN_EXEC);
+    LazyLock::force(&EXECUTOR_COUNT_HASH_JOIN_EXEC);
+    LazyLock::force(&EXECUTOR_COUNTER_HASH_AGG_EXEC);
+    LazyLock::force(&EXECUTOR_STREAM_AGG_EXEC);
+    LazyLock::force(&EXECUTOR_COUNTER_SORT_EXEC);
+    LazyLock::force(&EXECUTOR_COUNTER_TOPN_EXEC);
+    LazyLock::force(&EXECUTOR_COUNTER_NESTED_LOOP_APPLY_EXEC);
+    LazyLock::force(&EXECUTOR_COUNTER_INDEX_LOOKUP_JOIN);
+    LazyLock::force(&EXECUTOR_COUNTER_INDEX_LOOKUP_EXECUTOR);
+    LazyLock::force(&EXECUTOR_COUNTER_INDEX_MERGE_READER_EXECUTOR);
+    LazyLock::force(&INDEX_LOOKUP_INDEX_SCAN_COP_TASKS_NORMAL);
+    LazyLock::force(&INDEX_LOOKUP_INDEX_SCAN_COP_TASKS_WITH_PUSH_DOWN_ENABLED);
+    LazyLock::force(&INDEX_LOOKUP_NORMAL_ROWS_COUNTER);
+    LazyLock::force(&INDEX_LOOKUP_PUSH_DOWN_ROWS_COUNTER_HIT);
+    LazyLock::force(&INDEX_LOOKUP_PUSH_DOWN_ROWS_COUNTER_MISS);
+    LazyLock::force(&EXECUTOR_NETWORK_TRANSMISSION_SENT_TIKV_TOTAL);
+    LazyLock::force(&EXECUTOR_NETWORK_TRANSMISSION_SENT_TIKV_CROSS_ZONE);
+    LazyLock::force(&EXECUTOR_NETWORK_TRANSMISSION_SENT_TIFLASH_TOTAL);
+    LazyLock::force(&EXECUTOR_NETWORK_TRANSMISSION_SENT_TIFLASH_CROSS_ZONE);
+    LazyLock::force(&EXECUTOR_NETWORK_TRANSMISSION_RECEIVED_TIKV_TOTAL);
+    LazyLock::force(&EXECUTOR_NETWORK_TRANSMISSION_RECEIVED_TIKV_CROSS_ZONE);
+    LazyLock::force(&EXECUTOR_NETWORK_TRANSMISSION_RECEIVED_TIFLASH_TOTAL);
+    LazyLock::force(&EXECUTOR_NETWORK_TRANSMISSION_RECEIVED_TIFLASH_CROSS_ZONE);
+    LazyLock::force(&INDEX_LOOKUP_EXECUTOR_WITH_PUSH_DOWN_ENABLED_DURATION);
+    LazyLock::force(&INDEX_LOOKUP_EXECUTOR_WITH_PUSH_DOWN_ENABLED_ROW_NUMBER);
     let _ = MPP_COORDINATOR_STATS.with_label_values(&["active"]);
-    let _ = NETWORK_TRANSMISSION.with_label_values(&["received_tiflash_cross_zone"]);
     let _ = STATEMENT_TOTAL.with_label_values(&["", "default", "AnalyzeTable"]);
+    LazyLock::force(&EXEC_PHASE_DURATION);
 }
 
 /// Go `IndexLookUpExecutorDuration` (`pkg/metrics`).
@@ -153,6 +232,10 @@ pub static INDEX_LOOKUP_EXECUTE_DURATION: LazyLock<HistogramVec> = LazyLock::new
     ))
 });
 
+/// Go `IndexLookUpExecutorWithPushDownEnabledDuration`, bound in `InitExecutorMetrics`.
+pub static INDEX_LOOKUP_EXECUTOR_WITH_PUSH_DOWN_ENABLED_DURATION: LazyLock<Histogram> =
+    LazyLock::new(|| INDEX_LOOKUP_EXECUTE_DURATION.with_label_values(&["enable_index_lookup_push_down"]));
+
 /// Go `IndexLookUpExecutorRowNumber` (`pkg/metrics`).
 pub static INDEX_LOOKUP_ROW_NUMBER: LazyLock<HistogramVec> = LazyLock::new(|| {
     crate::register(HistogramVec::new(
@@ -165,6 +248,10 @@ pub static INDEX_LOOKUP_ROW_NUMBER: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `IndexLookUpExecutorWithPushDownEnabledRowNumber`, bound in `InitExecutorMetrics`.
+pub static INDEX_LOOKUP_EXECUTOR_WITH_PUSH_DOWN_ENABLED_ROW_NUMBER: LazyLock<Histogram> =
+    LazyLock::new(|| INDEX_LOOKUP_ROW_NUMBER.with_label_values(&["enable_index_lookup_push_down"]));
+
 /// Go `MppCoordinatorLatency` (`pkg/metrics`).
 pub static MPP_COORDINATOR_LATENCY: LazyLock<HistogramVec> = LazyLock::new(|| {
     crate::register(HistogramVec::new(
@@ -176,6 +263,82 @@ pub static MPP_COORDINATOR_LATENCY: LazyLock<HistogramVec> = LazyLock::new(|| {
         &["type"],
     ))
 });
+
+/// Go `pkg/executor/metrics`' `Phase*` constants, in the order of
+/// [`EXEC_PHASE_DURATION`]'s series.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecPhase {
+    /// `PhaseBuildLocking`.
+    BuildLocking,
+    /// `PhaseOpenLocking`.
+    OpenLocking,
+    /// `PhaseNextLocking`.
+    NextLocking,
+    /// `PhaseLockLocking`.
+    LockLocking,
+    /// `PhaseBuildFinal`.
+    BuildFinal,
+    /// `PhaseOpenFinal`.
+    OpenFinal,
+    /// `PhaseNextFinal`.
+    NextFinal,
+    /// `PhaseLockFinal`.
+    LockFinal,
+    /// `PhaseCommitPrewrite`.
+    CommitPrewrite,
+    /// `PhaseCommitCommit`.
+    CommitCommit,
+    /// `PhaseCommitWaitCommitTS`.
+    CommitWaitCommitTs,
+    /// `PhaseCommitWaitLatestTS`.
+    CommitWaitLatestTs,
+    /// `PhaseCommitWaitLatch`.
+    CommitWaitLatch,
+    /// `PhaseCommitWaitBinlog`.
+    CommitWaitBinlog,
+    /// `PhaseWriteResponse`.
+    WriteResponse,
+}
+
+/// The `phase` label of each [`ExecPhase`], then Go's `ExecUnknown`.
+const EXEC_PHASES: [&str; 16] = [
+    "build:locking",
+    "open:locking",
+    "next:locking",
+    "lock:locking",
+    "build:final",
+    "open:final",
+    "next:final",
+    "lock:final",
+    "commit:prewrite",
+    "commit:commit",
+    "commit:wait:commit-ts",
+    "commit:wait:latest-ts",
+    "commit:wait:local-latch",
+    "commit:wait:prewrite-binlog",
+    "write-response",
+    "unknown",
+];
+
+/// Go `ExecPhaseDuration` (`pkg/metrics`), with every series Go's
+/// `InitMetricsVars` binds: the phases of user statements, then those of
+/// internal ones.
+pub static EXEC_PHASE_DURATION: LazyLock<crate::summary::SummaryVec<{ 2 * EXEC_PHASES.len() }>> = LazyLock::new(|| {
+    crate::register(crate::summary::SummaryVec::new(
+        "tidb_executor_phase_duration_seconds",
+        "Summary of each execution phase duration.",
+        &["phase", "internal"],
+        std::array::from_fn(|index| {
+            let internal = if index < EXEC_PHASES.len() { "0" } else { "1" };
+            vec![EXEC_PHASES[index % EXEC_PHASES.len()].to_owned(), internal.to_owned()]
+        }),
+    ))
+});
+
+/// Go `getPhaseDurationObserver(phase, internal)`.
+pub fn get_phase_duration_observer(phase: ExecPhase, internal: bool) -> &'static tikv_client::metrics::ShardedHistogram {
+    EXEC_PHASE_DURATION.at(phase as usize + if internal { EXEC_PHASES.len() } else { 0 })
+}
 
 /// Go `OngoingTxnDurationHistogram` (`pkg/metrics`).
 pub static ONGOING_TXN_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {

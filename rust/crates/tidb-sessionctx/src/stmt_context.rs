@@ -3090,8 +3090,9 @@ pub struct StmtContextData {
     /// Go `execdetails.RUV2MetricsFromContext(ctx)`: the statement's RU v2
     /// metrics (`SessionVars.RUV2Metrics`), which `exec.Next` records into.
     ruv2_metrics: Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>,
-    /// Go `SessionVars.TxnCtx.TableDeltaMap` for the open transaction.
-    table_delta: Option<Arc<tidb_variable::table_delta::TableDeltaMap>>,
+    /// Go `SessionVars.TxnCtx.TableDeltaMap` and `InsertTTLRowsCount` for the
+    /// open transaction.
+    txn_writes: Option<Arc<tidb_variable::table_delta::TxnWrites>>,
     /// Go `PlanCacheTracker.cacheType`: whether a cached plan for this
     /// statement comes from the non-prepared cache rather than a PREPARE.
     non_prepared_plan_cache: bool,
@@ -3267,7 +3268,7 @@ impl StmtContextData {
         self.executor_runtime_stats_source = None;
         self.explain_target_memory = None;
         self.ruv2_metrics = None;
-        self.table_delta = None;
+        self.txn_writes = None;
         self.chunk_allocator = None;
         self.result_write_chunk = None;
         // The transaction's handles go back to the session, which empties
@@ -3589,10 +3590,11 @@ context_configuration! {
         self
     }
 
-    /// Installs Go `SessionVars.TxnCtx.TableDeltaMap`.
+    /// Installs Go `SessionVars.TxnCtx.TableDeltaMap` and
+    /// `InsertTTLRowsCount`.
     #[must_use]
-    pub fn with_table_delta(mut self, delta: Arc<tidb_variable::table_delta::TableDeltaMap>) -> Self {
-        self.table_delta = Some(delta);
+    pub fn with_txn_writes(mut self, writes: Arc<tidb_variable::table_delta::TxnWrites>) -> Self {
+        self.txn_writes = Some(writes);
         self
     }
 
@@ -5165,7 +5167,7 @@ statement_context_fields! {
             executor_runtime_stats_source: None,
             explain_target_memory: None,
             ruv2_metrics: None,
-            table_delta: None,
+            txn_writes: None,
             non_prepared_plan_cache: false,
             always_warn_skip_plan_cache: false,
 
@@ -6237,8 +6239,15 @@ impl StmtContext {
 
     /// Go `TransactionContext.UpdateDeltaForTable`.
     pub fn update_delta_for_table(&self, physical_table_id: i64, delta: i64, count: i64) {
-        if let Some(table_delta) = &self.table_delta {
-            table_delta.update(physical_table_id, delta, count);
+        if let Some(writes) = &self.txn_writes {
+            writes.table_delta_map.update(physical_table_id, delta, count);
+        }
+    }
+
+    /// Go `TxnCtx.InsertTTLRowsCount++`.
+    pub fn add_insert_ttl_row(&self) {
+        if let Some(writes) = &self.txn_writes {
+            writes.add_insert_ttl_row();
         }
     }
 

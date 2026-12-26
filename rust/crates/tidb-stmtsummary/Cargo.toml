@@ -16,6 +16,7 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-execdetails = { path = "../tidb-execdetails" }
 tidb-logutil = { path = "../tidb-logutil" }
+tidb-metrics = { path = "../tidb-metrics" }
 tidb-plancodec = { path = "../tidb-plancodec" }
 tidb-redact = { path = "../tidb-redact" }
 tidb-ppcpuusage = { path = "../tidb-ppcpuusage" }

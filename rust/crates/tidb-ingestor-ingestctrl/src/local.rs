@@ -8,10 +8,6 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use tidb_gocontext::Context;
 
-fn str_field(key: &'static str, value: &str) -> tidb_log::Field {
-    tidb_log::Field::new(key, tidb_log::Value::Str(value.to_owned()))
-}
-
 /// Go `BackendConfig`, local-sort settings used by DDL.
 #[derive(Clone)]
 pub struct BackendConfig {
@@ -218,7 +214,7 @@ impl Backend {
         let (lf_total_size, lf_length) = e.kv_statistics();
         if lf_total_size == 0 {
             // engine is empty, this is likes because it's a index engine but the table contains no index
-            tidb_log::info("engine contains no kv, skip import", &[str_field("engine", engine_uuid)]);
+            tidb_log::info("engine contains no kv, skip import", &[tidb_log::Field::string("engine", engine_uuid)]);
             return Ok(());
         }
         // split sorted file into range about regionSplitSize per file
@@ -281,7 +277,7 @@ impl Backend {
         tidb_log::info(
             "start import engine",
             &[
-                str_field("uuid", engine_uuid),
+                tidb_log::Field::string("uuid", engine_uuid),
                 tidb_log::Field::new("region ranges", tidb_log::Value::I64(split_keys.len() as i64 - 1)),
                 tidb_log::Field::new("count", tidb_log::Value::I64(lf_length)),
                 tidb_log::Field::new("size", tidb_log::Value::I64(lf_total_size)),
@@ -302,7 +298,7 @@ impl Backend {
         tidb_log::info(
             "import engine success",
             &[
-                str_field("uuid", engine_uuid),
+                tidb_log::Field::string("uuid", engine_uuid),
                 tidb_log::Field::new("size", tidb_log::Value::I64(lf_total_size)),
                 tidb_log::Field::new("kvs", tidb_log::Value::I64(lf_length)),
                 tidb_log::Field::new("importedSize", tidb_log::Value::I64(imported_size)),
@@ -638,7 +634,7 @@ fn get_region_split_keys(
     tidb_log::info(
         "split engine key ranges",
         &[
-            str_field("engine", &engine.id()),
+            tidb_log::Field::string("engine", &engine.id()),
             tidb_log::Field::new("totalSize", tidb_log::Value::I64(engine_file_total_size)),
             tidb_log::Field::new("totalCount", tidb_log::Value::I64(engine_file_length)),
             tidb_log::Field::new("len(keys)", tidb_log::Value::I64(keys.as_ref().map_or(0, |keys| keys.len() as i64))),
@@ -789,7 +785,7 @@ fn tikv_side_check_free_space(importer: &dyn ImportClient) -> bool {
             true
         }
         Err(error) => {
-            tidb_log::info("", &[str_field("error", &error.to_string())]);
+            tidb_log::info("", &[tidb_log::Field::string("error", &error.to_string())]);
             false
         }
     }
@@ -843,7 +839,7 @@ pub fn get_region_split_size_keys(ctx: &Context, cli: &dyn ImportClient) -> Resu
             Ok(conf) => return Ok(conf),
             Err(error) => tidb_log::warn(
                 "get region split size and keys failed",
-                &[str_field("error", &error.to_string()), str_field("store", &status_address)],
+                &[tidb_log::Field::string("error", &error.to_string()), tidb_log::Field::string("store", &status_address)],
             ),
         }
     }

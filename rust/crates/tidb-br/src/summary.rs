@@ -187,10 +187,6 @@ fn log_key_for(key: &str) -> String {
     key.replace(' ', "-")
 }
 
-fn duration_field(key: impl Into<String>, value: Duration) -> Field {
-    Field::new(key, Value::Duration(value.as_nanos() as i64))
-}
-
 impl LogCollector for LogCollectorImpl {
     fn set_unit(&self, unit: &str) {
         let mut state = self.state.lock().expect("summary collector");
@@ -272,7 +268,7 @@ impl LogCollector for LogCollectorImpl {
         ));
 
         for (key, value) in &state.durations {
-            log_fields.push(duration_field(log_key_for(key), *value));
+            log_fields.push(Field::duration(log_key_for(key), *value));
         }
         for (key, value) in &state.ints {
             log_fields.push(Field::new(log_key_for(key), Value::I64(*value)));
@@ -309,7 +305,7 @@ impl LogCollector for LogCollectorImpl {
             let total_dure_time = state
                 .start_time
                 .map_or(Duration::ZERO, |start| start.elapsed());
-            log_fields.push(duration_field("total-take", total_dure_time));
+            log_fields.push(Field::duration("total-take", total_dure_time));
 
             let total_seconds = total_dure_time.as_secs_f64();
             let unit_total = state.failure_unit_count + state.success_unit_count;

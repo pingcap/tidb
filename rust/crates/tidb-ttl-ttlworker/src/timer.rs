@@ -33,7 +33,7 @@ use tidb_ttl_client::context::{CancelFunc, Context};
 use crate::config::get_check_job_interval;
 use crate::job_manager::TtlSummary;
 use crate::timer_sync::{TtlTimerData, TIMER_HOOK_CLASS, TIMER_KEY_PREFIX};
-use crate::{field, Result};
+use crate::{Result};
 
 /// Go `ttlTimerSummary`.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -157,8 +157,8 @@ impl Hook for TtlTimerHook {
                 bg_logger().error(
                     "invalid TTL timer data",
                     &[
-                        field("timerID", timer.id.clone()),
-                        field("timerKey", timer.spec.key.clone()),
+                        tidb_log::Field::string("timerID", timer.id.clone()),
+                        tidb_log::Field::string("timerKey", timer.spec.key.clone()),
                         Field::new("data", tidb_log::Value::ByteString(timer.spec.data.clone())),
                     ],
                 );
@@ -179,15 +179,15 @@ impl Hook for TtlTimerHook {
         let timer = event.timer();
         let event_id = event.event_id().to_owned();
         let logger = bg_logger().with_fields(&[
-            field("key", timer.spec.key.clone()),
-            field("eventID", event_id.clone()),
-            field("eventStart", timer.event_start.format_date_time()),
-            field("tags", timer.spec.tags.join(",")),
+            tidb_log::Field::string("key", timer.spec.key.clone()),
+            tidb_log::Field::string("eventID", event_id.clone()),
+            tidb_log::Field::string("eventStart", timer.event_start.format_date_time()),
+            tidb_log::Field::string("tags", timer.spec.tags.join(",")),
         ]);
 
         logger.info(
             "timer triggered to run TTL job",
-            &[field("manualRequest", timer.event_extra.event_manual_request_id.clone())],
+            &[tidb_log::Field::string("manualRequest", timer.event_extra.event_manual_request_id.clone())],
         );
 
         if let Some(err) = self.ctx.err() {
@@ -242,7 +242,7 @@ impl Hook for TtlTimerHook {
         }
         let job = job.expect("the job was found or submitted");
 
-        let logger = logger.with_fields(&[field("jobRequestID", job.request_id.clone())]);
+        let logger = logger.with_fields(&[tidb_log::Field::string("jobRequestID", job.request_id.clone())]);
         logger.info("start to wait TTL job", &[]);
         self.wait_job_loop_counter.fetch_add(1, Ordering::SeqCst);
         let waiter = JobWaiter {
@@ -286,7 +286,7 @@ impl JobWaiter {
                     break;
                 }
                 Err(err) => {
-                    logger.warn("GetTimerByID failed", &[field("error", err.to_string())]);
+                    logger.warn("GetTimerByID failed", &[tidb_log::Field::string("error", err.to_string())]);
                     continue;
                 }
             };
@@ -294,7 +294,7 @@ impl JobWaiter {
             if timer.event_id != event_id {
                 logger.warn(
                     "stop waiting TTL job because of current event id changed",
-                    &[field("newEventID", timer.event_id.clone())],
+                    &[tidb_log::Field::string("newEventID", timer.event_id.clone())],
                 );
                 break;
             }
@@ -302,7 +302,7 @@ impl JobWaiter {
             let job = match self.adapter.get_job(&self.ctx, data.table_id, data.physical_id, event_id) {
                 Ok(job) => job,
                 Err(err) => {
-                    logger.warn("GetJob error", &[field("error", err)]);
+                    logger.warn("GetJob error", &[tidb_log::Field::string("error", err)]);
                     continue;
                 }
             };
@@ -325,7 +325,7 @@ impl JobWaiter {
             let summary_data = match serde_json::to_vec(&timer_summary) {
                 Ok(summary_data) => summary_data,
                 Err(err) => {
-                    logger.error("marshal summary error", &[field("error", err.to_string())]);
+                    logger.error("marshal summary error", &[tidb_log::Field::string("error", err.to_string())]);
                     continue;
                 }
             };
@@ -336,7 +336,7 @@ impl JobWaiter {
                 event_id,
                 &[with_set_watermark(event_start.clone()), with_set_summary_data(summary_data)],
             ) {
-                logger.warn("CloseTimerEvent error", &[field("error", err.to_string())]);
+                logger.warn("CloseTimerEvent error", &[tidb_log::Field::string("error", err.to_string())]);
                 continue;
             }
 

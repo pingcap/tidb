@@ -48,10 +48,6 @@ pub(crate) fn read(duration: &RwLock<Duration>) -> Duration {
     *duration.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn str_field(name: &str, value: impl Into<String>) -> Field {
-    Field::new(name, Value::Str(value.into()))
-}
-
 #[derive(Default)]
 struct Schedulers {
     scheduler_map: HashMap<i64, Arc<dyn Scheduler>>,
@@ -105,7 +101,7 @@ impl Manager {
     ) -> Arc<Self> {
         let mut logger = tidb_logutil::err_verbose_logger();
         if tidb_intest::in_test() {
-            logger = logger.with_fields(&[str_field("server-id", server_id)]);
+            logger = logger.with_fields(&[tidb_log::Field::string("server-id", server_id)]);
         }
         let (sub_ctx, cancel) = Context::with_cancel(ctx);
         let slot_mgr = Arc::new(SlotManager::new());
@@ -205,7 +201,7 @@ impl Manager {
     /// ownership term, each on its own thread until the manager stops.
     pub(crate) fn start_daemons(self: &Arc<Self>) {
         for (name, factory) in crate::daemon::get_daemon_factories() {
-            let logger = self.logger.with_fields(&[str_field("daemon", name.clone())]);
+            let logger = self.logger.with_fields(&[tidb_log::Field::string("daemon", name.clone())]);
             let Some(mut daemon) = factory(crate::daemon::DaemonParam {
                 store: self.store.clone(),
                 task_manager: Some(Arc::clone(&self.task_mgr)),
@@ -329,7 +325,7 @@ impl Manager {
             self.task_mgr.get_top_unfinished_tasks(&self.ctx)
         }
         .map_err(|err| {
-            self.logger.warn("get unfinished tasks failed", &[str_field("error", err.to_string())]);
+            self.logger.warn("get unfinished tasks failed", &[tidb_log::Field::string("error", err.to_string())]);
             err
         })?;
 
@@ -347,8 +343,8 @@ impl Manager {
                     "unknown task type",
                     &[
                         Field::new("task-id", Value::I64(task.id)),
-                        str_field("task-key", task.key.clone()),
-                        str_field("task-type", task.tp.to_string()),
+                        tidb_log::Field::string("task-key", task.key.clone()),
+                        tidb_log::Field::string("task-type", task.tp.to_string()),
                     ],
                 );
                 self.fail_task(task.id, &task.state, plain("unknown task type"));
@@ -365,7 +361,7 @@ impl Manager {
             return Ok(());
         }
         self.slot_mgr.update(&self.ctx, &self.node_mgr, self.task_mgr.as_ref()).map_err(|err| {
-            self.logger.warn("update used slot failed", &[str_field("error", err.to_string())]);
+            self.logger.warn("update used slot failed", &[tidb_log::Field::string("error", err.to_string())]);
             err
         })?;
         for task in schedulable_tasks {
@@ -388,8 +384,8 @@ impl Manager {
                     "start scheduler without allocating slots",
                     &[
                         Field::new("task-id", Value::I64(task.id)),
-                        str_field("task-key", task.key.clone()),
-                        str_field("state", task.state.to_string()),
+                        tidb_log::Field::string("task-key", task.key.clone()),
+                        tidb_log::Field::string("state", task.state.to_string()),
                     ],
                 );
             }
@@ -403,7 +399,7 @@ impl Manager {
         match self.task_mgr.fail_task(&self.ctx, id, curr_state, Some(as_dyn(err.as_ref()))) {
             Err(err2) => self.logger.warn(
                 "failed to update task state to failed",
-                &[Field::new("task-id", Value::I64(id)), str_field("error", err2.to_string())],
+                &[Field::new("task-id", Value::I64(id)), tidb_log::Field::string("error", err2.to_string())],
             ),
             Ok(()) => on_task_finished(&TASK_STATE_FAILED, Some(as_dyn(err.as_ref()))),
         }
@@ -423,7 +419,7 @@ impl Manager {
                     return;
                 }
                 recv(ticker) -> _ => match self.task_mgr.gc_subtasks(&self.ctx) {
-                    Err(err) => self.logger.warn("subtask history table gc failed", &[str_field("error", err.to_string())]),
+                    Err(err) => self.logger.warn("subtask history table gc failed", &[tidb_log::Field::string("error", err.to_string())]),
                     Ok(()) => self.logger.info("subtask history table gc success", &[]),
                 },
             }
@@ -439,8 +435,8 @@ impl Manager {
                     "get task failed",
                     &[
                         Field::new("task-id", Value::I64(basic_task.id)),
-                        str_field("task-key", basic_task.key.clone()),
-                        str_field("error", err.to_string()),
+                        tidb_log::Field::string("task-key", basic_task.key.clone()),
+                        tidb_log::Field::string("error", err.to_string()),
                     ],
                 );
                 return;
@@ -457,8 +453,8 @@ impl Manager {
                         "acquire task runtime failed",
                         &[
                             Field::new("task-id", Value::I64(basic_task.id)),
-                            str_field("task-key", basic_task.key.clone()),
-                            str_field("error", err.to_string()),
+                            tidb_log::Field::string("task-key", basic_task.key.clone()),
+                            tidb_log::Field::string("error", err.to_string()),
                         ],
                     );
                     return;
@@ -481,7 +477,7 @@ impl Manager {
             },
         );
         if let Err(err) = scheduler.init() {
-            self.logger.error("init scheduler failed", &[str_field("error", err.to_string())]);
+            self.logger.error("init scheduler failed", &[tidb_log::Field::string("error", err.to_string())]);
             self.fail_task(task_id, &task_state, err);
             release_fn();
             return;
@@ -490,7 +486,7 @@ impl Manager {
         if allocate_slots {
             self.slot_mgr.reserve(basic_task, reserved_exec_id);
         }
-        self.logger.info("task scheduler started", &[Field::new("task-id", Value::I64(task_id)), str_field("task-key", task_key.clone())]);
+        self.logger.info("task scheduler started", &[Field::new("task-id", Value::I64(task_id)), tidb_log::Field::string("task-key", task_key.clone())]);
         let manager = Arc::clone(self);
         let basic_task = basic_task.clone();
         let reserved_exec_id = reserved_exec_id.to_owned();
@@ -513,7 +509,7 @@ impl Manager {
                     manager.slot_mgr.un_reserve(&basic_task, &reserved_exec_id);
                 }
                 tidb_dxf_handle::notify_task_change();
-                manager.logger.info("task scheduler exit", &[Field::new("task-id", Value::I64(task_id)), str_field("task-key", task_key)]);
+                manager.logger.info("task scheduler exit", &[Field::new("task-id", Value::I64(task_id)), tidb_log::Field::string("task-key", task_key)]);
             })
             .expect("the task scheduler thread spawns");
         self.scheduler_wg.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(handle);
@@ -552,7 +548,7 @@ impl Manager {
         let tasks = match self.task_mgr.get_cleanup_tasks(&self.ctx) {
             Ok(tasks) => tasks,
             Err(err) => {
-                self.logger.warn("get cleanup tasks failed", &[str_field("error", err.to_string())]);
+                self.logger.warn("get cleanup tasks failed", &[tidb_log::Field::string("error", err.to_string())]);
                 return false;
             }
         };
@@ -566,7 +562,7 @@ impl Manager {
         let transferred_task_count = match self.clean_finished_tasks(tasks) {
             Ok(count) => count,
             Err(err) => {
-                self.logger.warn("task cleanup failed", &[str_field("error", err.to_string())]);
+                self.logger.warn("task cleanup failed", &[tidb_log::Field::string("error", err.to_string())]);
                 return false;
             }
         };
@@ -596,7 +592,7 @@ impl Manager {
         let mut cleaned_tasks = Vec::with_capacity(tasks.len());
         let mut first_err: Option<Error> = None;
         for task in tasks {
-            self.logger.info("cleanup task", &[Field::new("task-id", Value::I64(task.base.id)), str_field("task-key", task.base.key.clone())]);
+            self.logger.info("cleanup task", &[Field::new("task-id", Value::I64(task.base.id)), tidb_log::Field::string("task-key", task.base.key.clone())]);
             if let Some((_, group)) = batch_cleaner_task_groups.iter_mut().find(|(tp, _)| *tp == task.base.tp) {
                 group.tasks.push(task);
                 continue;
@@ -639,7 +635,7 @@ impl Manager {
             tidb_dxf_dxfmetric::SCHEDULE_EVENT_COUNTER
                 .with_label_values(&["-", tidb_dxf_dxfmetric::EVENT_CLEANUP_FAILED])
                 .inc();
-            self.logger.warn("task cleanup failed", &[str_field("error", err.to_string())]);
+            self.logger.warn("task cleanup failed", &[tidb_log::Field::string("error", err.to_string())]);
         }
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockTransferErr").is_some() {
             return Err(tidb_dxf_storage::StorageError::Other("transfer err".to_owned()));
@@ -681,13 +677,13 @@ impl Manager {
     /// Go `collect`.
     fn collect(&self, metric_collector: &tidb_dxf_dxfmetric::Collector) {
         let tasks = self.task_mgr.get_all_tasks(&self.ctx).unwrap_or_else(|err| {
-            self.logger.warn("get all tasks failed", &[str_field("error", err.to_string())]);
+            self.logger.warn("get all tasks failed", &[tidb_log::Field::string("error", err.to_string())]);
             Vec::new()
         });
         let subtasks = match self.task_mgr.get_all_subtasks(&self.ctx) {
             Ok(subtasks) => subtasks,
             Err(err) => {
-                self.logger.warn("get all subtasks failed", &[str_field("error", err.to_string())]);
+                self.logger.warn("get all subtasks failed", &[tidb_log::Field::string("error", err.to_string())]);
                 return;
             }
         };
@@ -703,14 +699,14 @@ impl Manager {
         let manager = match tidb_dxf_storage::get_task_manager() {
             Ok(manager) => manager,
             Err(err) => {
-                self.logger.warn("failed to get task manager", &[str_field("error", err.to_string())]);
+                self.logger.warn("failed to get task manager", &[tidb_log::Field::string("error", err.to_string())]);
                 return;
             }
         };
         let (node_count, node_cpu) = match tidb_dxf_handle::get_nodes_info(&self.ctx, &manager) {
             Ok(info) => info,
             Err(err) => {
-                self.logger.warn("failed to get nodes info", &[str_field("error", err.to_string())]);
+                self.logger.warn("failed to get nodes info", &[tidb_log::Field::string("error", err.to_string())]);
                 return;
             }
         };

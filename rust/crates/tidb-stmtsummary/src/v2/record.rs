@@ -64,8 +64,7 @@
 //!   out of Go `v2/logger.go`, which is NOT otherwise ported here: `record.go`'s
 //!   own upstream test drives them, so they land beside the record they
 //!   marshal. They are SEED evidence for `logger.go`; that file's
-//!   `stmtLogEncoder`, its zap/lumberjack sink, and its
-//!   `metrics.StmtSummaryEvictedLogCounter` wiring are absent.
+//!   `stmtLogEncoder` and its zap/lumberjack sink are absent.
 //! - `config.GetGlobalConfig().GetKeyspaceObservabilityStmtLogFields()` is the
 //!   real `tidb_config::config_tree::get_global_config`.
 //! - `execdetails.LoadTiKVExecDetails` is already applied: v1's

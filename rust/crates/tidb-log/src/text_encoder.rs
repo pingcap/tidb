@@ -140,6 +140,16 @@ impl Field {
             value,
         }
     }
+
+    /// zap `zap.String(key, value)`.
+    pub fn string(key: impl Into<String>, value: impl Into<String>) -> Field {
+        Field::new(key, Value::Str(value.into()))
+    }
+
+    /// zap `zap.Duration(key, value)`.
+    pub fn duration(key: impl Into<String>, value: std::time::Duration) -> Field {
+        Field::new(key, Value::Duration(i64::try_from(value.as_nanos()).unwrap_or(i64::MAX)))
+    }
 }
 
 /// A log entry (the zapcore `Entry` subset the encoder consumes).

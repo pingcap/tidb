@@ -266,11 +266,12 @@ fn run_node_with_log(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
     tidb_metrics::executor::init_dashboard_series();
     tidb_metrics::session::init_dashboard_series();
     tidb_metrics::distsql::init_dashboard_series();
-    tidb_metrics::ddl::init_dashboard_series();
     tidb_metrics::domain::init_dashboard_series();
     tidb_metrics::owner::init_dashboard_series();
     tidb_metrics::log_backup::init_dashboard_series();
-    tidb_metrics::meta::init_dashboard_series();
+    // Go registers this counter, which has no labels, at startup.
+    std::sync::LazyLock::force(&tidb_metrics::meta::AUTOID_CLIENT_CONN_RESET);
+    std::sync::LazyLock::force(&tidb_metrics::session::AUTO_ID_REQ_DURATION);
     tidb_metrics::memory::init_dashboard_series();
     tidb_stats_handle_metrics::init_dashboard_series();
     tidb_metrics::globalsort::init_dashboard_series();
@@ -430,15 +431,6 @@ fn install_server_boot_gauges() {
     tidb_metrics::server::CONFIG_STATUS
         .with_label_values(&["max_connections"])
         .set(i64::from(config.max_server_connections));
-    let start_seconds = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    tidb_metrics::server::SERVER_INFO
-        .with_label_values(&[
-            &tidb_mysql::runtime_versions().server_version,
-            tidb_versioninfo::TIDB_GIT_HASH,
-        ])
-        .set(start_seconds as i64);
 }
 
 

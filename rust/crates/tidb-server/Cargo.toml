@@ -124,6 +124,7 @@ tidb-privilege-ldap = { path = "../tidb-privilege-ldap" }
 tidb-copr = { path = "../tidb-copr" }
 tidb-store-driver = { path = "../tidb-store-driver" }
 tidb-deadlockhistory = { path = "../tidb-deadlockhistory" }
+tidb-execdetails = { path = "../tidb-execdetails" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-dxf-dxfmetric = { path = "../tidb-dxf-dxfmetric" }
 tidb-keyspace = { path = "../tidb-keyspace" }

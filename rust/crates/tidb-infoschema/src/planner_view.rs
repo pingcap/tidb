@@ -356,7 +356,7 @@ impl LazyPlannerSchema {
             // cache dropped goes through Go's load again, which may fail
             // as Go's does (its snapshot may be gone).
             if let Some(key) = &entry.cache_key {
-                if !self.source.table_cached(key) {
+                if !self.source.table_cached_by_name(key) {
                     self.source.table_by_name(database, table, None)?;
                 }
             }

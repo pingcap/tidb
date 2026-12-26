@@ -658,6 +658,22 @@ pub struct RequestSource {
     pub explicit_source_type: String,
 }
 
+impl RequestSource {
+    /// Go `kv.Transaction.SetOption` of the request-source options, the only
+    /// ones `RunInNewTxn` sets.
+    pub fn set_option(&mut self, option: OptionKey, value: crate::TxnOptionValue) {
+        use crate::TxnOptionValue;
+        match (option, value) {
+            (OptionKey::RequestSourceInternal, TxnOptionValue::Bool(internal)) => self.internal = internal,
+            (OptionKey::RequestSourceType, TxnOptionValue::String(source_type)) => self.source_type = source_type.into(),
+            (OptionKey::ExplicitRequestSourceType, TxnOptionValue::String(source_type)) => {
+                self.explicit_source_type = source_type;
+            }
+            (option, value) => unreachable!("RunInNewTxn sets no option {option:?} = {value:?}"),
+        }
+    }
+}
+
 /// Returns the internal source type carried by a typed request context.
 #[must_use]
 pub fn get_internal_source_type(source: Option<&RequestSource>) -> &str {

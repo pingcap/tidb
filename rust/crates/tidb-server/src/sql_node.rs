@@ -131,10 +131,7 @@ impl ShutdownHandle {
         if !wait_time.is_zero() {
             logger.info(
                 "waiting for stray connections before starting shutdown process",
-                &[tidb_log::Field::new(
-                    "waitTime",
-                    tidb_log::Value::Duration(i64::try_from(wait_time.as_nanos()).unwrap_or(i64::MAX)),
-                )],
+                &[tidb_log::Field::duration("waitTime", wait_time)],
             );
             tidb_goruntime::proc::sleep(wait_time);
         }

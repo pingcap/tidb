@@ -5844,6 +5844,64 @@ fn test_unchanged_replace_locks_the_physical_row() {
     }
 }
 
+/// Go `handlePessimisticDML`: a write in a pessimistic transaction locks its
+/// keys before its `EXPLAIN ANALYZE` renders, so the write shows the lock as
+/// one more round (`loops:2`) with its RU, and the foreign-key check whose
+/// key it locked shows the lock's time.
+#[test]
+fn an_explained_write_shows_its_lock_step_as_go_does() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1304)).expect("session opens");
+    for sql in [
+        "use test",
+        "create table lock_p (id int primary key, v int)",
+        "create table lock_c (id int primary key, pid int, foreign key (pid) references lock_p (id))",
+        "insert into lock_p values (1, 1)",
+    ] {
+        rows(&mut session, sql);
+    }
+    let insert = "explain analyze insert into lock_c values (10, 1)";
+    session.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
+    let plan = displayed(rows(&mut session, insert));
+    assert!(plan[0][5].contains("loops:2, ") && !plan[0][5].contains("RU:0.00"), "{plan:?}");
+    assert!(plan[1][5].contains(", check:") && plan[1][5].contains(", lock:"), "{plan:?}");
+    session.node_conn().control_transaction("ROLLBACK").expect("rollback");
+    // An autocommit write is optimistic: it has no lock step.
+    let plan = displayed(rows(&mut session, insert));
+    assert!(plan[0][5].contains("loops:1, "), "{plan:?}");
+}
+
+/// Go `ExecStmt.observePhaseDurations` and the run duration
+/// `FinishExecuteStmt` observes: a query's build, open and read each count
+/// once, under its session's `internal` label.
+#[test]
+fn a_statements_phases_are_observed_as_go_does() {
+    use tidb_metrics::executor::{get_phase_duration_observer, ExecPhase};
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1305)).expect("session opens");
+    rows(&mut session, "create table test.phases (id int primary key, v int)");
+    let run = tidb_metrics::session::SESSION_EXECUTE.with_label_values(&["general"]);
+    let counts = || {
+        let phase = |phase| get_phase_duration_observer(phase, false).get_sample_count();
+        [
+            phase(ExecPhase::BuildFinal),
+            phase(ExecPhase::OpenFinal),
+            phase(ExecPhase::NextFinal),
+            phase(ExecPhase::CommitPrewrite),
+            run.get_sample_count(),
+        ]
+    };
+    for (sql, expected) in [
+        ("select v from test.phases where v > 0", [1, 1, 1, 0, 1]),
+        ("insert into test.phases values (1, 1)", [1, 0, 1, 1, 1]),
+    ] {
+        let before = counts();
+        rows(&mut session, sql);
+        let after = counts();
+        assert_eq!(std::array::from_fn::<_, 5, _>(|i| after[i] - before[i]), expected, "{sql}");
+    }
+}
+
 /// Go `autoCommitAfterStmt`'s `shouldRollbackTxnOnError`: a deadlock in a
 /// pessimistic transaction rolls the whole transaction back, so the victim's
 /// earlier write and lock go and the other transaction proceeds. The lock's
@@ -5873,11 +5931,14 @@ fn a_pessimistic_deadlock_rolls_the_victim_transaction_back() {
         });
         tidb_goruntime::proc::sleep(std::time::Duration::from_millis(300));
         // Closes the cycle: row 1 is the survivor's.
+        let detected = &*tidb_metrics::session::STATEMENT_DEADLOCK_DETECT_DURATION;
+        let before = detected.get_sample_count();
         let error = victim
             .node_conn()
             .execute_write("UPDATE test.deadlock_rb SET v = 2 WHERE id = 1")
             .expect_err("the cycle is a deadlock");
         assert_eq!(error.code, 1213, "{error:?}");
+        assert_eq!(detected.get_sample_count(), before + 1);
         assert!(!victim.in_transaction(), "the deadlock rolled the transaction back");
         let history = tidb_deadlockhistory::GLOBAL_DEADLOCK_HISTORY.get_all();
         assert_eq!(history.len(), 1, "the deadlock is recorded once");

@@ -72,3 +72,40 @@ fn test_tidb_down_before_update_global_version() {
     let _check = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/checkDownBeforeUpdateGlobalVersion", "return(true)");
     tk.must_exec("alter table t add column b int");
 }
+
+/// Go `jobScheduler.deliveryJob` recovers a panic outside the job's steps,
+/// frees the worker and lets the scheduler deliver the unfinished job again.
+#[test]
+fn a_panic_in_the_delivery_of_a_job_does_not_lose_it() {
+    use tidb_metrics::ddl::{DDL_HANDLE_JOB_DURATION, DDL_RUNNING_JOB_COUNT, DDL_WORKER_OPERATION_DURATION, JOBS_GAUGE};
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    let panics = Arc::new(AtomicI64::new(0));
+    let hook = {
+        let panics = Arc::clone(&panics);
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRefreshJob", move |_| {
+            if panics.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("scripted delivery panic");
+            }
+        })
+    };
+    let deliveries = DDL_WORKER_OPERATION_DURATION.with_label_values(&["run_job", "*", "*"]);
+    let before = deliveries.get_sample_count();
+    // An add-column job has more than one step.
+    tk.must_exec("create table t (a int)");
+    tk.must_exec("alter table t add column b int");
+    drop(hook);
+    assert!(panics.load(Ordering::SeqCst) > 1);
+    tk.must_query("select column_name from information_schema.columns where table_name = 't'").check(["a", "b"]);
+
+    let handled = DDL_HANDLE_JOB_DURATION.with_label_values(&["add column", "ok"]);
+    assert_eq!(handled.get_sample_count(), 1);
+    assert_eq!(JOBS_GAUGE.with_label_values(&["add column"]).get(), 0.0);
+    // The last worker answers the statement before it returns to its pool.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let running = DDL_RUNNING_JOB_COUNT.with_label_values(&["general"]);
+    while deliveries.get_sample_count() < before + 3 || running.get() != 0.0 {
+        assert!(std::time::Instant::now() < deadline, "{} deliveries, {} running", deliveries.get_sample_count(), running.get());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}

@@ -221,12 +221,7 @@ pub fn log_bootstrap_successful(started: std::time::Instant) {
     RUN_BOOTSTRAP_SQL_FILE.store(true, std::sync::atomic::Ordering::Release);
     tidb_logutil::bg_logger().info(
         "bootstrap successful",
-        &[tidb_log::Field::new(
-            "take time",
-            tidb_log::Value::Duration(
-                i64::try_from(started.elapsed().as_nanos()).unwrap_or(i64::MAX),
-            ),
-        )],
+        &[tidb_log::Field::duration("take time", started.elapsed())],
     );
 }
 

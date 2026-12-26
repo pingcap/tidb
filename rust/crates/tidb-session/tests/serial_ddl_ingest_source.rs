@@ -225,6 +225,56 @@ fn test_ingest_partition_row_count() {
     assert_eq!(backend.writes.load(Ordering::SeqCst), 3);
 }
 
+/// Go `localRowCntCollector` and `updateDistTaskRowCount`: an ingest ADD
+/// INDEX reports the rows it read, and their speed, before it finishes;
+/// the speed's series goes with the job.
+#[test]
+fn an_ingest_add_index_reports_its_rows_while_it_runs() {
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let _serial = serial();
+    let _interval =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/updateProgressIntervalInMs", "return(50)");
+    for (table, dist, at) in [
+        ("rows_local", "off", "github.com/pingcap/tidb/pkg/ddl/afterPipeLineClose"),
+        ("rows_dist", "on", "github.com/pingcap/tidb/pkg/ddl/pauseAfterDistTaskFinished"),
+    ] {
+        let mut tk = TestKit::new();
+        let _backend = inject_mock_backend_ctx();
+        tk.must_exec("set global tidb_ddl_enable_fast_reorg = on");
+        tk.must_exec(&format!("set global tidb_enable_dist_task = {dist}"));
+        tk.must_exec(&format!("create table {table} (a int primary key, b int)"));
+        tk.must_exec(&format!("insert into {table} values (1, 1), (2, 2), (3, 3)"));
+        let id: i64 = tk
+            .must_query(&format!("select tidb_table_id from information_schema.tables where table_name = '{table}'"))
+            .rows()[0][0]
+            .parse()
+            .unwrap();
+        // The step stops here, past a few progress ticks.
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let watcher = std::sync::Mutex::new(tk.new_tk());
+        let (seen_by_step, index_rate) =
+            (Arc::clone(&seen), format!("add_idx_rate-test-{table}-idx"));
+        let rate_label = index_rate.clone();
+        let _pause = tidb_failpoint::enable_call_for_test(at, move |_| {
+            let mut watcher = watcher.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut rows = String::new();
+            while rows != "3" && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                rows = watcher.must_query("admin show ddl jobs 1").rows()[0][7].clone();
+            }
+            let rate = tidb_metrics::ddl::BACKFILL_TOTAL_COUNTER.with_label_values(&[rate_label.as_str()]).get();
+            *seen_by_step.lock().unwrap() = Some((rows, rate));
+        });
+        tk.must_exec(&format!("alter table {table} add index idx(b)"));
+        assert_eq!(*seen.lock().unwrap(), Some(("3".to_owned(), 3.0)), "{table}");
+        assert!(tidb_metrics::ddl::get_backfill_labels_for_test(id).is_empty(), "{table}");
+        tk.must_exec("set global tidb_enable_dist_task = off");
+    }
+}
+
 /// Go `env_test.go:TestLitBackendCtxMgr`: `ingest.CleanUpTempDir` keeps the
 /// directories of jobs still in `mysql.tidb_ddl_job`, processing or not, and
 /// removes the rest (Go's `filterProcessingJobIDs` on the session).

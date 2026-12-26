@@ -723,22 +723,20 @@ impl RuntimeStats for BasicCopRuntimeStats {
 
 /// Go `StmtCopRuntimeStats`: stores the cop runtime stats of the total
 /// statement.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct StmtCopRuntimeStats {
     /// Go `StmtCopRuntimeStats.TiflashNetworkStats`: stats all mpp tasks'
-    /// network traffic info, `None` if no any mpp tasks' network traffic.
-    pub tiflash_network_stats: Option<Arc<Mutex<TiFlashNetworkTrafficSummary>>>,
+    /// network traffic info, unset if no any mpp tasks' network traffic.
+    pub tiflash_network_stats: std::sync::OnceLock<Mutex<TiFlashNetworkTrafficSummary>>,
 }
 
 impl StmtCopRuntimeStats {
     /// Go `StmtCopRuntimeStats.mergeExecSummary`: merges an
     /// `ExecutorExecutionSummary` into stmt cop runtime stats directly.
-    fn merge_exec_summary(&mut self, summary: &ExecutorExecutionSummary) {
+    fn merge_exec_summary(&self, summary: &ExecutorExecutionSummary) {
         if let Some(tiflash_network_summary) = &summary.tiflash_network_summary {
             self.tiflash_network_stats
-                .get_or_insert_with(|| {
-                    Arc::new(Mutex::new(TiFlashNetworkTrafficSummary::default()))
-                })
+                .get_or_init(Mutex::default)
                 .lock()
                 .expect("TiFlashNetworkTrafficSummary mutex poisoned")
                 .merge_exec_summary(Some(tiflash_network_summary));
@@ -1110,8 +1108,6 @@ pub(crate) struct RuntimeStatsCollInner {
     pub(crate) tiflash_execution_units: PlanMap<crate::tiflash_execution_units::TiFlashExecutionUnits>,
     /// Go `RuntimeStatsColl.copResponseSummaryExpected`.
     cop_response_summary_expected: PlanMap<CopResponseSummaryExpectation>,
-    /// Go `RuntimeStatsColl.stmtCopStats`.
-    stmt_cop_stats: StmtCopRuntimeStats,
 }
 
 impl RuntimeStatsCollInner {
@@ -1310,6 +1306,8 @@ pub fn estimate_scan_bytes(
 #[derive(Default)]
 pub struct RuntimeStatsColl {
     inner: Mutex<RuntimeStatsCollInner>,
+    /// Go `RuntimeStatsColl.stmtCopStats`, which Go reads without `mu`.
+    stmt_cop_stats: StmtCopRuntimeStats,
 }
 
 impl RuntimeStatsColl {
@@ -1331,6 +1329,7 @@ impl RuntimeStatsColl {
                 inner.cop_response_summary_expected.clear();
                 RuntimeStatsColl {
                     inner: Mutex::new(inner),
+                    stmt_cop_stats: StmtCopRuntimeStats::default(),
                 }
             }
             None => RuntimeStatsColl::default(),
@@ -1357,7 +1356,10 @@ impl RuntimeStatsColl {
         if !inner.cop_response_summary_expected.is_empty() {
             inner.cop_response_summary_expected.clear();
         }
-        inner.stmt_cop_stats = StmtCopRuntimeStats::default();
+        drop(inner);
+        if let Some(traffic) = self.stmt_cop_stats.tiflash_network_stats.get() {
+            *traffic.lock().expect("TiFlashNetworkTrafficSummary mutex poisoned") = TiFlashNetworkTrafficSummary::default();
+        }
     }
 
     /// Go's `e.mu.Lock()` for same-package files.
@@ -1471,14 +1473,10 @@ impl RuntimeStatsColl {
     }
 
     /// Go `RuntimeStatsColl.GetStmtCopRuntimeStats`: gets execStat for a
-    /// executor. The returned value shares Go's network-statistics pointer.
+    /// executor.
     #[must_use]
-    pub fn get_stmt_cop_runtime_stats(&self) -> StmtCopRuntimeStats {
-        self.inner
-            .lock()
-            .expect("RuntimeStatsColl mutex poisoned")
-            .stmt_cop_stats
-            .clone()
+    pub fn get_stmt_cop_runtime_stats(&self) -> &StmtCopRuntimeStats {
+        &self.stmt_cop_stats
     }
 
     /// Go `RuntimeStatsColl.GetRootStats`: the root stats for an executor,
@@ -1714,7 +1712,7 @@ impl RuntimeStatsColl {
                         cop.record_summary_evidence(summary);
                         cop.stats.merge_exec_summary(summary);
                         drop(locked_guard);
-                        inner.stmt_cop_stats.merge_exec_summary(summary);
+                        self.stmt_cop_stats.merge_exec_summary(summary);
                         return;
                     }
                     drop(locked_guard);
@@ -1740,7 +1738,7 @@ impl RuntimeStatsColl {
                         cop_val.stats.merge_exec_summary(summary);
                         let cop = RuntimeStatsCollInner::new_cop(&mut inner.spare_cops, cop_val);
                         inner.cop_stats.insert(plan_id, cop);
-                        inner.stmt_cop_stats.merge_exec_summary(summary);
+                        self.stmt_cop_stats.merge_exec_summary(summary);
                         return;
                     }
                     let cop = RuntimeStatsCollInner::new_cop(&mut inner.spare_cops, cop_val);
@@ -1761,7 +1759,7 @@ impl RuntimeStatsColl {
                 cop.record_summary_evidence(summary);
                 cop.stats.merge_exec_summary(summary);
                 drop(cop);
-                inner.stmt_cop_stats.merge_exec_summary(summary);
+                self.stmt_cop_stats.merge_exec_summary(summary);
             }
         };
         if execution_summaries.is_empty() {
@@ -1801,7 +1799,7 @@ impl RuntimeStatsColl {
                 cop.record_summary_evidence(summary);
                 cop.stats.merge_exec_summary(summary);
                 drop(cop);
-                inner.stmt_cop_stats.merge_exec_summary(summary);
+                self.stmt_cop_stats.merge_exec_summary(summary);
             }
         }
         true
@@ -1866,7 +1864,7 @@ impl RuntimeStatsColl {
                 cop.record_summary_evidence(summary);
                 cop.stats.merge_exec_summary(summary);
             }
-            inner.stmt_cop_stats.merge_exec_summary(summary);
+            self.stmt_cop_stats.merge_exec_summary(summary);
         }
         plan_id
     }
@@ -1899,7 +1897,7 @@ impl RuntimeStatsColl {
             cop.record_summary_evidence(summary);
             cop.stats.merge_exec_summary(summary);
         }
-        inner.stmt_cop_stats.merge_exec_summary(summary);
+        self.stmt_cop_stats.merge_exec_summary(summary);
         plan_id
     }
 

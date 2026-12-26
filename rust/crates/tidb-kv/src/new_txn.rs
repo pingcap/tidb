@@ -96,6 +96,21 @@ impl NewTxnError for tidb_terror::TerrorError {
     }
 }
 
+impl NewTxnError for tidb_terror::MysqlError {
+    fn is_retryable(&self) -> bool {
+        use crate::kv_errors::{ERR_TXN_RETRYABLE, ERR_WRITE_CONFLICT, ERR_WRITE_CONFLICT_IN_TI_DB};
+        self.equal(&ERR_TXN_RETRYABLE) || self.equal(&ERR_WRITE_CONFLICT) || self.equal(&ERR_WRITE_CONFLICT_IN_TI_DB)
+    }
+
+    fn txn_retryable() -> Self {
+        Self::from_terror(&crate::kv_errors::ERR_TXN_RETRYABLE)
+    }
+
+    fn new_error(message: &str) -> Self {
+        Self::unknown(message)
+    }
+}
+
 /// Typed context fields consumed by `setRequestSourceForInnerTxn`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RunInNewTxnContext {

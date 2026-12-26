@@ -119,6 +119,40 @@ impl Session {
         }
     }
 
+    /// The plan the running statement's root executor runs and the runtime
+    /// stats it collects (Go `e.RuntimeStats()`), when it does.
+    pub(crate) fn with_running_plan_stats(
+        &self,
+        record: impl FnOnce(
+            &tidb_planner_core_operator_physicalop::PhysicalPlan,
+            &tidb_execdetails::runtime_stats::RuntimeStatsColl,
+        ),
+    ) {
+        use tidb_executor::exec_stmt_observation::ExecStmtObservation as _;
+        if let Some(write) = &self.pending_explain_analyze {
+            if let Some((plan, stats)) = write.plan_and_runtime_stats() {
+                record(plan, stats);
+            }
+            return;
+        }
+        let cell = self.process_plan_info_cell().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let plan = cell.stmt_plan.as_ref().and_then(tidb_stmtctx::StoredPlan::downcast_ref);
+        let stats = cell.stmt_runtime_stats_coll.as_ref().and_then(tidb_stmtctx::StoredPlan::downcast_ref);
+        if let (Some(plan), Some(stats)) = (plan, stats) {
+            record(plan, stats);
+        }
+    }
+
+    /// The running statement's `ExecStmt.phase*Durations`.
+    pub(crate) fn with_executor_phases(
+        &self,
+        record: impl FnOnce(&mut tidb_executor::exec_stmt_observation::ExecPhaseDurations),
+    ) {
+        if let Some(observation) = &self.statement_observation {
+            record(&mut observation.phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner).executor);
+        }
+    }
+
     /// Go `ExecStmt.handlePessimisticLockError`: `retryCount++` and
     /// `retryStartTime = time.Now()` before the running statement is
     /// executed again at a newer for-update timestamp.
@@ -130,8 +164,10 @@ impl Session {
                 .phases
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = tidb_goruntime::time::Instant::now();
             phases.exec_retry_count += 1;
-            phases.retry_start = Some(tidb_goruntime::time::Instant::now());
+            phases.retry_start = Some(now);
+            phases.executor.reset_phase_durations(now);
         }
     }
 
@@ -362,6 +398,7 @@ impl Session {
             .take()
             .map(|spent| (spent.cop_stats, spent.phases))
             .unwrap_or_default();
+        self.statement_handles.compile_failed = false;
         self.statement_observation = Some(StatementObservation {
             source,
             secure_text: None,
@@ -965,6 +1002,29 @@ impl Session {
         });
     }
 
+    /// The last statement's database labels (Go `metricsutil.GetDBNames`)
+    /// and details (Go `StmtCtx.GetExecDetails`), which its connection
+    /// records with the command.
+    pub fn with_statement_metrics(
+        &self,
+        observe: &mut dyn FnMut(tidb_metrics::metricsutil::DbNames<'_>, Option<&tidb_execdetails::exec_details::ExecDetails>),
+    ) {
+        let record_db_label = tidb_config::config_tree::config::get_global_config().status.record_db_label;
+        use tidb_executor::sessionctx::SessionContext as _;
+        let mut labels = |phases: Option<&tidb_executor::exec_stmt_observation::StatementPhases>, details: Option<&_>| {
+            let tables = phases.into_iter().flat_map(|phases| phases.tables.iter().map(|table| table.db.as_str()));
+            observe(
+                tidb_metrics::metricsutil::get_db_names(record_db_label, tables, &self.session_vars().current_db),
+                details,
+            );
+        };
+        let Some(spent) = &self.statement_handles.spent_observation else {
+            return labels(None, None);
+        };
+        let phases = spent.phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        spent.cop_stats.with_exec_details(|details| labels(Some(&phases), details));
+    }
+
     fn publish_observation_records(
         &mut self,
         observation: &StatementObservation,
@@ -1020,6 +1080,7 @@ impl Session {
         // record set's `Close` never reaches `FinishExecuteStmt`, so a detached
         // statement is not summarized, slow-logged or counted.
         if detached {
+            self.count_resource_group_query();
             return;
         }
         let mut phases = observation
@@ -1031,9 +1092,11 @@ impl Session {
         // Go `ExecuteStmt` returns a failed `Compile`'s error before there is
         // an `ExecStmt` to finish.
         if !succeeded && !phases.compile_finished && !phases.execution_started {
+            self.statement_handles.compile_failed = true;
             self.statement_stats.clear_ru_exec_context();
             return;
         }
+        self.count_resource_group_query();
         let compiled = phases.compile_finished || phases.execution_started;
         tidb_executor::exec_stmt_observation::FinishExecuteStmt::finish_execute_stmt(
             self,
@@ -1289,6 +1352,7 @@ fn observe_control_statement_begin(
         user,
     );
     phases.execution_started = true;
+    phases.executor.executor_ready(tidb_goruntime::time::Instant::now());
 }
 
 /// The table hints of a statement that has some, after Go `QBHintHandler`
@@ -1657,13 +1721,15 @@ impl tidb_sessionctx::StatementHooks for SessionStatementHooks {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match phase {
             tidb_sessionctx::StatementPhase::PlanReady => {
+                let now = tidb_goruntime::time::Instant::now();
+                phases.executor.start_build(now);
                 if phases.compile_finished {
                     return;
                 }
                 phases.compile_finished = true;
                 phases.compile_measured = true;
                 phases.compile = match phases.compile_started {
-                    Some(started) => started.elapsed(),
+                    Some(started) => now.duration_since(started),
                     // Retained prepared plans bypass the compile wrapper.
                     None => self
                         .statement_started
@@ -1673,6 +1739,7 @@ impl tidb_sessionctx::StatementHooks for SessionStatementHooks {
                 return;
             }
             tidb_sessionctx::StatementPhase::ExecutorReady => {
+                phases.executor.executor_ready(tidb_goruntime::time::Instant::now());
                 if phases.execution_started {
                     return;
                 }

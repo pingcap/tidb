@@ -18,7 +18,6 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::backtrace::Backtrace;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, LazyLock};
@@ -162,17 +161,9 @@ pub fn run_analyze_stmt<C: AutoAnalyzeSessionContext + ?Sized>(
     })) {
         Ok(result) => result,
         Err(payload) => {
-            let message = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("unknown panic");
             tidb_logutil::bg_logger().warn(
                 "panic in execAnalyzeStmt",
-                &[
-                    Field::new("error", Value::Str(message.to_owned())),
-                    Field::new("stack", Value::Str(Backtrace::force_capture().to_string())),
-                ],
+                &[tidb_logutil::panic_field("error", &*payload), tidb_logutil::zap_stack()],
             );
             Ok((Vec::new(), Vec::new()))
         }
@@ -264,10 +255,7 @@ fn auto_analyze<C: AutoAnalyzeSessionContext + ?Sized>(
                 "auto analyze failed",
                 &[
                     Field::new("sql", Value::Str(escaped)),
-                    Field::new(
-                        "cost_time",
-                        Value::Duration(i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX)),
-                    ),
+                    Field::duration("cost_time", elapsed),
                     Field::new("error", Value::Str(error.to_string())),
                 ],
             );

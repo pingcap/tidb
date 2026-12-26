@@ -49,6 +49,8 @@ use tidb_domain_core::cluster_transactions::{
 };
 use crate::lazy_transaction::{ConstantFuture, LazyClusterTransaction, OracleFuture, TransactionOpener};
 use crate::Session;
+use tidb_metrics::ttl::TTL_INSERT_ROWS_COUNT;
+use tidb_txninfo::txn_info::TxnRunningState;
 
 
 
@@ -323,8 +325,20 @@ pub struct TxnManager {
     /// Go `doCommitWithRetry`'s `isPipelined` of the implicit transaction
     /// last ended, which no retry replays.
     implicit_txn_pipelined: bool,
+    /// The autocommit transaction whose commit failed, until
+    /// [`Self::finish_failed_commit`]: a retry may still commit it.
+    failed_commit: Option<EndedTxn>,
     /// Go `txnManager`'s slow transaction log events.
     events: TxnEvents,
+}
+
+/// What Go's `TxnCtx` still says of a transaction that has ended.
+#[derive(Clone, Copy)]
+struct EndedTxn {
+    pessimistic: bool,
+    /// Go `CreateTime`.
+    created: std::time::Instant,
+    start_ts: u64,
 }
 
 impl TxnManager {
@@ -379,6 +393,7 @@ impl TxnManager {
             could_retry: false,
             autocommit_txn_bytes: 0,
             implicit_txn_pipelined: false,
+            failed_commit: None,
             events: TxnEvents::default(),
         }
     }
@@ -1049,15 +1064,69 @@ impl TxnManager {
         if self.explicit().is_some() || session.in_transaction() {
             return Ok(());
         }
+        // Go `CommitTxn` counts them whether the commit succeeds or not.
+        TTL_INSERT_ROWS_COUNT.inc_by(session.txn_writes.take_insert_ttl_rows_count() as f64);
         // Go `doCommitWithRetry`'s deferred `OnTxnEnd`.
         let start_ts = session.txn_ctx_start_ts();
         let mut commit_trace = None;
+        // Go `doCommitWithRetry` returns for a transaction that is not valid
+        // (never activated); a read's is, a point read's at MaxTS too, and
+        // counts.
+        let ended = self
+            .current()
+            .filter(|_| session.current_tso().value() != 0)
+            .map(|txn| EndedTxn { pessimistic: txn.is_pessimistic(), created: txn.opened_at(), start_ts });
         let outcome = self.commit_autocommit_txn(session, hooks, &mut commit_trace);
         if let Some(commit_trace) = commit_trace {
             commit_trace.finish(session, &outcome);
         }
+        if outcome.is_err() {
+            self.failed_commit = ended;
+        } else {
+            // A replay enters its own `TxnCtx`, whose statements `s.retry`
+            // does not count.
+            let replayed = self.failed_commit.take().is_some();
+            if let Some(ended) = ended {
+                let statements = if replayed { 0 } else { session.txn_ctx_statement_count() };
+                record_on_transaction_execution(session, false, statements, ended);
+            }
+        }
         self.on_txn_end(session, start_ts);
         outcome
+    }
+
+    /// Go `TxnCtx.StartTS` of the autocommit transaction whose commit failed.
+    pub(crate) fn failed_commit_start_ts(&self) -> Option<u64> {
+        self.failed_commit.map(|ended| ended.start_ts)
+    }
+
+    /// [`log_can_not_retry_txn`] of the autocommit transaction whose commit
+    /// failed.
+    pub(crate) fn log_can_not_retry(&self, session: &Session, error: &SqlQueryError) {
+        if let Some(ended) = self.failed_commit {
+            log_can_not_retry_txn(session, error, ended.pessimistic);
+        }
+    }
+
+    /// The end of Go `doCommitWithRetry` for an autocommit transaction that
+    /// failed to commit and is not replayed (any more).
+    pub(crate) fn finish_failed_commit(&mut self, session: &Session, error: &SqlQueryError, replayed: bool) {
+        if let Some(ended) = self.failed_commit.take() {
+            let statements = if replayed { 0 } else { session.txn_ctx_statement_count() };
+            record_on_transaction_execution(session, true, statements, ended);
+            log_commit_failed(session, error);
+        }
+    }
+
+    /// Go `autoCommitAfterStmt`'s rollback of a statement that failed outside
+    /// a transaction. `created` is Go `TxnCtx.CreateTime`.
+    pub(crate) fn record_autocommit_abort(&self, session: &Session, pessimistic: bool, created: std::time::Instant) {
+        // A replay fails inside `doCommitWithRetry`, which records its own.
+        if self.failed_commit.is_some() {
+            return;
+        }
+        tidb_logutil::bg_logger().info("rollbackTxn called due to ddl/autocommit failure", &[]);
+        record_abort_txn_duration(session, pessimistic, created);
     }
 
     /// Go `CommitTxn` of an autocommit statement's transaction.
@@ -1091,7 +1160,7 @@ impl TxnManager {
         *commit_trace = CommitTrace::start(session, &*transaction, self.buffer.is_pipelined(), write_details.0);
         // Go `autoCommitAfterStmt` -> `LazyTxn.Commit`: the transaction is
         // committing from here on.
-        session.publish_transaction_committing();
+        session.update_transaction_state(TxnRunningState::Committing);
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSlowCommit");
         // Built only now: a statement that commits nothing needs none.
         let hooks = hooks.build(session);
@@ -1104,7 +1173,7 @@ impl TxnManager {
                 .set_memory_footprint_change_hook(std::sync::Arc::new(|_: u64| {}));
             let _ = transaction.rollback();
             self.buffer.reset();
-            session.clear_table_delta();
+            session.clear_txn_writes();
             session.reset_txn_fair_locking();
             if let Some(observer) = session.transaction_observer() {
                 observer.finished();
@@ -1148,7 +1217,7 @@ impl TxnManager {
         let outcome = match committed {
             Ok(committed) => match Self::record_commit_ts(session, committed) {
                 Err(error) => {
-                    session.clear_table_delta();
+                    session.clear_txn_writes();
                     Err(error)
                 }
                 Ok(()) => {
@@ -1159,7 +1228,7 @@ impl TxnManager {
             },
             Err(error) => {
                 self.buffer.reset();
-                session.clear_table_delta();
+                session.clear_txn_writes();
                 Err(hooks.rewrite_write_conflict(error))
             }
         };
@@ -1208,6 +1277,8 @@ impl TxnManager {
         session: &mut Session,
         hooks: &dyn CommitHooks,
     ) -> Result<(), SqlQueryError> {
+        // Go `CommitTxn` counts them whether the commit succeeds or not.
+        TTL_INSERT_ROWS_COUNT.inc_by(session.txn_writes.take_insert_ttl_rows_count() as f64);
         let start_ts = session.txn_ctx_start_ts();
         let mut commit_trace = None;
         let result = self.commit_once(session, hooks, &mut commit_trace);
@@ -1302,7 +1373,6 @@ impl TxnManager {
         *commit_trace = CommitTrace::start(session, &*transaction, self.buffer.is_pipelined(), write_details.0);
         let pessimistic = transaction.is_pessimistic();
         let txn_opened_at = transaction.opened_at();
-        let txn_statement_count = transaction.statement_count() as f64;
         // Go `CommitTxn` -> `setLastTxnInfoBeforeTxnEnd`: the start-only
         // record is written before the commit, and the commit hook
         // overwrites it only when a commit really ran.
@@ -1318,6 +1388,10 @@ impl TxnManager {
         // Rollback's dummy hook protects that terminal phase too.
         self.buffer
             .set_memory_footprint_change_hook(std::sync::Arc::new(|_: u64| {}));
+        // Go `doCommit` leaves a read-only transaction uncommitted.
+        if !transaction.is_read_only() || !self.buffer.is_empty() {
+            session.update_transaction_state(TxnRunningState::Committing);
+        }
         // Go `LazyTxn.Commit`, after publishing TxnCommitting.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSlowCommit");
         let commit_result = Self::commit_lazy_txn(transaction, &self.buffer, temporary.is_some());
@@ -1329,20 +1403,17 @@ impl TxnManager {
         // A pending transaction no statement activated has no commit to
         // observe (`doCommitWithRetry` returns for an invalid transaction).
         if start_ts.is_some() {
-            // Go `isInternalTxn`: the `RequestSourceInternal` option, which
-            // the provider sets for a restricted-SQL session.
             record_on_transaction_execution(
+                session,
                 commit_result.is_err(),
-                txn_statement_count,
-                txn_opened_at.elapsed().as_secs_f64(),
-                pessimistic,
-                session.vars().restricted_sql,
+                session.txn_ctx_statement_count(),
+                EndedTxn { pessimistic, created: txn_opened_at, start_ts: start_ts.unwrap_or(0) },
             );
         }
         match commit_result {
             Ok(committed) => match Self::record_commit_ts(session, committed) {
                 Err(error) => {
-                    session.clear_table_delta();
+                    session.clear_txn_writes();
                     Err(error)
                 }
                 Ok(()) => {
@@ -1353,8 +1424,11 @@ impl TxnManager {
             },
             Err(error) => {
                 self.buffer.reset();
-                session.clear_table_delta();
-                Err(hooks.rewrite_write_conflict(error))
+                session.clear_txn_writes();
+                let error = hooks.rewrite_write_conflict(error);
+                log_can_not_retry_txn(session, &error, pessimistic);
+                log_commit_failed(session, &error);
+                Err(error)
             }
         }
     }
@@ -1372,7 +1446,7 @@ impl TxnManager {
 
     fn rollback_explicit(&mut self, session: &mut Session) -> Result<(), SqlQueryError> {
         session.reset_txn_fair_locking();
-        session.clear_table_delta();
+        session.clear_txn_writes();
         session.current_tso().clear();
         self.pin = None;
         let result = match self.take_explicit() {
@@ -1385,6 +1459,7 @@ impl TxnManager {
                 if let Some(start_ts) = start_ts {
                     session.record_started_txn_info(start_ts);
                 }
+                session.update_transaction_state(TxnRunningState::RollingBack);
                 // Go `LazyTxn.Rollback`, after publishing TxnRollingBack.
                 tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSlowRollback");
                 // When rolling back a txn, swap with a dummy hook to avoid
@@ -1615,10 +1690,7 @@ impl TxnEvent {
     fn log_object(&self) -> tidb_log::Value {
         tidb_log::Value::Object(vec![
             tidb_log::Field::new("event", tidb_log::Value::Str(self.logged_event())),
-            tidb_log::Field::new(
-                "gap",
-                tidb_log::Value::Duration(i64::try_from(self.duration.as_nanos()).unwrap_or(i64::MAX)),
-            ),
+            tidb_log::Field::duration("gap", self.duration),
         ])
     }
 }
@@ -1740,10 +1812,7 @@ impl TxnEvents {
             tidb_logutil::bg_logger().info(
                 "slow transaction",
                 &[
-                    tidb_log::Field::new(
-                        "duration",
-                        tidb_log::Value::Duration(i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)),
-                    ),
+                    tidb_log::Field::duration("duration", duration),
                     tidb_log::Field::new("conn", tidb_log::Value::U64(conn)),
                     tidb_log::Field::new("txnStartTS", tidb_log::Value::U64(start_ts)),
                     tidb_log::Field::new(
@@ -1761,10 +1830,74 @@ impl TxnEvents {
     }
 }
 
+/// Go `errIsNoisy`: errors the client made, which are not logged.
+fn err_is_noisy(error: &SqlQueryError) -> bool {
+    [&tidb_kv::ERR_KEY_EXISTS, &tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET]
+        .iter()
+        .any(|noisy| error.identity == Some(noisy.identity()))
+}
+
+/// Go `doCommitWithRetry`'s log of a failed commit it does not retry.
+fn log_can_not_retry_txn(session: &Session, error: &SqlQueryError, pessimistic: bool) {
+    if err_is_noisy(error) {
+        return;
+    }
+    use tidb_log::{Field, Value};
+    let vars = session.vars();
+    session.logger().warn(
+        "can not retry txn",
+        &[
+            Field::new("label", Value::Str(session.get_sql_label().to_owned())),
+            tidb_logutil::zap_error(error.error_string()),
+            Field::new("IsBatchInsert", Value::Bool(vars.batch_insert())),
+            Field::new("IsPessimistic", Value::Bool(pessimistic)),
+            Field::new("InRestrictedSQL", Value::Bool(vars.restricted_sql)),
+            Field::new("tidb_retry_limit", Value::I64(vars.retry_limit())),
+            Field::new("tidb_disable_txn_auto_retry", Value::Bool(ActivationVars { session, in_txn: false }.disable_txn_auto_retry())),
+        ],
+    );
+}
+
+/// Go `doCommitWithRetry`'s last log; the transaction is over, so its
+/// `GoString` is the invalid one.
+fn log_commit_failed(session: &Session, error: &SqlQueryError) {
+    if err_is_noisy(error) {
+        return;
+    }
+    session.logger().warn(
+        "commit failed",
+        &[
+            tidb_log::Field::new("finished txn", tidb_log::Value::Str(INVALID_TXN.to_owned())),
+            tidb_logutil::zap_error(error.error_string()),
+        ],
+    );
+}
+
+/// Go `LazyTxn.GoString` of a transaction that has ended.
+pub(crate) const INVALID_TXN: &str = "Txn{state=invalid}";
+
+/// Go `recordAbortTxnDuration`: a rolled-back transaction's duration.
+pub(crate) fn record_abort_txn_duration(session: &Session, pessimistic: bool, created: std::time::Instant) {
+    use crate::session_metrics as m;
+    let series = match (pessimistic, session.vars().restricted_sql) {
+        (true, true) => &m::TRANSACTION_DURATION_PESSIMISTIC_ABORT_INTERNAL,
+        (true, false) => &m::TRANSACTION_DURATION_PESSIMISTIC_ABORT_GENERAL,
+        (false, true) => &m::TRANSACTION_DURATION_OPTIMISTIC_ABORT_INTERNAL,
+        (false, false) => &m::TRANSACTION_DURATION_OPTIMISTIC_ABORT_GENERAL,
+    };
+    series.observe(created.elapsed().as_secs_f64());
+}
+
 /// Go `session.recordOnTransactionExecution`: a committed (or failed)
 /// transaction's duration and statement count, on Go's bound series.
-fn record_on_transaction_execution(failed: bool, counter: f64, duration: f64, pessimistic: bool, internal: bool) {
+fn record_on_transaction_execution(session: &Session, failed: bool, statements: u64, txn: EndedTxn) {
     use crate::session_metrics as m;
+    let EndedTxn { pessimistic, created, .. } = txn;
+    let duration = created.elapsed().as_secs_f64();
+    let counter = statements as f64;
+    // Go `isInternalTxn`: the `RequestSourceInternal` option, which the
+    // provider sets for a restricted-SQL session.
+    let internal = session.vars().restricted_sql;
     let (duration_series, counter_series) = match (pessimistic, failed, internal) {
         (true, true, true) => (&m::TRANSACTION_DURATION_PESSIMISTIC_ABORT_INTERNAL, &m::STATEMENT_PER_TRANSACTION_PESSIMISTIC_ERROR_INTERNAL),
         (true, true, false) => (&m::TRANSACTION_DURATION_PESSIMISTIC_ABORT_GENERAL, &m::STATEMENT_PER_TRANSACTION_PESSIMISTIC_ERROR_GENERAL),

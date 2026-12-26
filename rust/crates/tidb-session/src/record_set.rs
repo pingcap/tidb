@@ -89,8 +89,8 @@ impl tidb_executor::record_set::RecordSetSession for Session {
     }
 
 
-    fn observe_execute_duration(seconds: f64, internal: bool) {
-        tidb_metrics::session::observe_execute_duration(seconds, internal);
+    fn add_executor_phase_durations(&mut self, open: std::time::Duration, next: std::time::Duration) {
+        self.with_executor_phases(|phases| phases.record_set_ran(open, next));
     }
 }
 

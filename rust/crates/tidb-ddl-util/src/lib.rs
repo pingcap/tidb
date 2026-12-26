@@ -20,7 +20,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-/// Go `DDLOwnerKey`: the ddl owner path that is saved to etcd.
+pub mod watcher;
+
 /// Go `DDLOwnerKey`: the ddl owner path that is saved to etcd.
 pub const DDL_OWNER_KEY: &str = "/tidb/ddl/fg/owner";
 /// Go `DDLAllSchemaVersions`: the path on etcd that is used to store all

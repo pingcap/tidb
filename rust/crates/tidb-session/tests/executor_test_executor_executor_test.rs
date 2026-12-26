@@ -803,3 +803,73 @@ fn test_issue48756() {
         assert!(warnings[0][2].contains("Incorrect time value:"), "expected warning class");
     }
 }
+
+/// The executors a statement's plan builds count once each in Go's
+/// `executorBuilder` metrics, and an index lookup counts its cop tasks and
+/// rows. Expected: Go's `/metrics` before and after each statement.
+#[test]
+fn a_statement_counts_its_executors_as_go_does() {
+    use tidb_metrics::executor as m;
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t (a int primary key, b int, c int, d int, key ib(b), key id(d))");
+    tk.must_exec("insert into t values (1,1,1,1),(2,2,2,2),(3,3,3,3)");
+    let names = [
+        "HashAggExec",
+        "HashJoinExec",
+        "IndexLookUpExecutor",
+        "IndexLookUpJoin",
+        "IndexMergeReaderExecutor",
+        "MergeJoinExec",
+        "NestedLoopApplyExec",
+        "SortExec",
+        "StreamAggExec",
+        "TopNExec",
+    ];
+    let counts = || names.map(|name| m::EXPENSIVE_TOTAL.with_label_values(&[name]).get());
+    let lookups = || {
+        [
+            m::INDEX_LOOKUP_INDEX_SCAN_COP_TASKS_NORMAL.get(),
+            m::INDEX_LOOKUP_INDEX_SCAN_COP_TASKS_WITH_PUSH_DOWN_ENABLED.get(),
+            m::INDEX_LOOKUP_NORMAL_ROWS_COUNTER.get(),
+            m::INDEX_LOOKUP_PUSH_DOWN_ROWS_COUNTER_HIT.get(),
+            m::INDEX_LOOKUP_PUSH_DOWN_ROWS_COUNTER_MISS.get(),
+            m::INDEX_LOOKUP_EXECUTOR_WITH_PUSH_DOWN_ENABLED_DURATION.get_sample_count() as f64,
+            m::INDEX_LOOKUP_EXECUTOR_WITH_PUSH_DOWN_ENABLED_ROW_NUMBER.get_sample_count() as f64,
+            m::INDEX_LOOKUP_EXECUTOR_WITH_PUSH_DOWN_ENABLED_ROW_NUMBER.get_sample_sum(),
+        ]
+    };
+    const NO_LOOKUP: [f64; 8] = [0.0; 8];
+    for (sql, executors, lookup) in [
+        ("select * from t use index(ib) where b < 3", &["IndexLookUpExecutor"][..], [1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        (
+            "select /*+ index_lookup_pushdown(t, ib) */ * from t where b < 3",
+            &["IndexLookUpExecutor"],
+            [0.0, 1.0, 0.0, 2.0, 0.0, 1.0, 1.0, 2.0],
+        ),
+        ("select /*+ use_index_merge(t, ib, id) */ * from t where b = 1 or d = 2", &["IndexMergeReaderExecutor"], NO_LOOKUP),
+        ("select * from t order by c", &["SortExec"], NO_LOOKUP),
+        ("explain select * from t order by c", &["SortExec"], NO_LOOKUP),
+        ("select * from t order by c limit 1", &["TopNExec"], NO_LOOKUP),
+        ("select /*+ hash_agg() */ c, sum(a) from t group by c", &["HashAggExec"], NO_LOOKUP),
+        ("select /*+ stream_agg() */ c, sum(a) from t group by c", &["SortExec", "StreamAggExec"], NO_LOOKUP),
+        ("select /*+ hash_join(x, y) */ * from t x join t y on x.c = y.c", &["HashJoinExec"], NO_LOOKUP),
+        ("select /*+ merge_join(x, y) */ * from t x join t y on x.a = y.a", &["MergeJoinExec"], NO_LOOKUP),
+        ("select /*+ inl_join(y) */ * from t x join t y on x.c = y.a", &["IndexLookUpJoin"], NO_LOOKUP),
+        ("select /*+ inl_hash_join(y) */ * from t x join t y on x.c = y.a", &["IndexLookUpJoin"], NO_LOOKUP),
+        (
+            "select (select /*+ no_decorrelate() */ sum(y.c) from t y where y.a > x.a) from t x",
+            &["HashAggExec", "NestedLoopApplyExec"],
+            NO_LOOKUP,
+        ),
+    ] {
+        let before = (counts(), lookups());
+        tk.must_query(sql);
+        let after = (counts(), lookups());
+        let counted: Vec<_> = std::iter::zip(names, std::iter::zip(after.0, before.0))
+            .flat_map(|(name, (after, before))| std::iter::repeat_n(name, (after - before) as usize))
+            .collect();
+        assert_eq!(counted, executors, "{sql}");
+        assert_eq!(std::array::from_fn::<_, 8, _>(|i| after.1[i] - before.1[i]), lookup, "{sql}");
+    }
+}

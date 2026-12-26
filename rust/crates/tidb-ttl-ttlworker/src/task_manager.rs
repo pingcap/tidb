@@ -37,7 +37,7 @@ use crate::scan::{
 };
 use crate::session::SessionPool;
 use crate::worker::Worker;
-use crate::{field, int_field, str_arg, uint_field, wrap_execute_sql, Result, Session, Store};
+use crate::{int_field, str_arg, uint_field, wrap_execute_sql, Result, Session, Store};
 
 /// Go `setTTLTaskOwnerTemplate`.
 pub const SET_TTL_TASK_OWNER_TEMPLATE: &str = "UPDATE mysql.tidb_ttl_task
@@ -348,7 +348,7 @@ pub fn new_task_manager(
 ) -> TaskManager {
     TaskManager {
         ctx: ctx.clone(),
-        logger: logger.with_fields(&[field("ttl-worker", "task-manager")]),
+        logger: logger.with_fields(&[tidb_log::Field::string("ttl-worker", "task-manager")]),
         sess_pool,
         id: id.to_owned(),
         store,
@@ -373,10 +373,10 @@ impl TaskManager {
     /// Go `resizeWorkersWithSysVar`.
     pub fn resize_workers_with_sys_var(&mut self) {
         if let Err(err) = self.resize_scan_workers(tidb_vardef::TTL_SCAN_WORKER_COUNT.load(Ordering::SeqCst) as usize) {
-            self.logger.warn("fail to resize scan workers", &[field("error", err)]);
+            self.logger.warn("fail to resize scan workers", &[tidb_log::Field::string("error", err)]);
         }
         if let Err(err) = self.resize_del_workers(tidb_vardef::TTL_DELETE_WORKER_COUNT.load(Ordering::SeqCst) as usize) {
-            self.logger.warn("fail to resize delete workers", &[field("error", err)]);
+            self.logger.warn("fail to resize delete workers", &[tidb_log::Field::string("error", err)]);
         }
     }
 
@@ -412,13 +412,13 @@ impl TaskManager {
             let Some(task) = find_task_with_id(&mut self.running_tasks, &job_id, scan_id) else {
                 logger.warn(
                     "task state changed but job not found",
-                    &[field("jobID", job_id), int_field("scanID", scan_id)],
+                    &[tidb_log::Field::string("jobID", job_id), int_field("scanID", scan_id)],
                 );
                 continue;
             };
             logger.debug(
                 "scan task finished",
-                &[field("jobID", job_id), int_field("taskID", scan_id), field("error", scan_err)],
+                &[tidb_log::Field::string("jobID", job_id), int_field("taskID", scan_id), tidb_log::Field::string("error", scan_err)],
             );
             task.result = Some(result);
         }
@@ -460,7 +460,7 @@ impl TaskManager {
             let (ctx, cancel) = Context::with_timeout(&Context::background(), WAIT_WORKER_STOP_TIMEOUT);
             for w in &workers[count..] {
                 if let Err(err) = w.wait_stopped(&ctx, WAIT_WORKER_STOP_TIMEOUT) {
-                    self.logger.warn("fail to stop ttl worker", &[field("error", err.to_string())]);
+                    self.logger.warn("fail to stop ttl worker", &[tidb_log::Field::string("error", err.to_string())]);
                     errs.push(err.to_string());
                 }
             }
@@ -494,7 +494,7 @@ impl TaskManager {
         for result in results {
             let mut fields = result.task.task_log_fields();
             if let Some(err) = &result.err {
-                fields.push(field("error", err.clone()));
+                fields.push(tidb_log::Field::string("error", err.clone()));
             }
             let logger = self.logger.clone();
             let job_id = result.task.task.job_id().to_owned();
@@ -536,7 +536,7 @@ impl TaskManager {
         let tasks = match self.peek_waiting_scan_tasks(se, now) {
             Ok(tasks) => tasks,
             Err(err) => {
-                self.logger.warn("fail to peek scan task", &[field("error", err)]);
+                self.logger.warn("fail to peek scan task", &[tidb_log::Field::string("error", err)]);
                 return;
             }
         };
@@ -546,13 +546,13 @@ impl TaskManager {
         }
 
         if let Err(err) = self.cache().update(se) {
-            self.logger.warn("fail to update infoSchemaCache", &[field("error", err.to_string())]);
+            self.logger.warn("fail to update infoSchemaCache", &[tidb_log::Field::string("error", err.to_string())]);
             return;
         }
 
         for t in tasks {
             let log_fields = vec![
-                field("jobID", t.job_id()),
+                tidb_log::Field::string("jobID", t.job_id()),
                 int_field("scanID", t.scan_id()),
                 int_field("tableID", t.table_id()),
             ];
@@ -567,7 +567,7 @@ impl TaskManager {
                         break;
                     }
                     let mut fields = log_fields;
-                    fields.push(field("error", err));
+                    fields.push(tidb_log::Field::string("error", err));
                     self.logger.warn("fail to lock scan task", &fields);
                     continue;
                 }
@@ -576,7 +576,7 @@ impl TaskManager {
             let idle_worker = idle_scan_workers.remove(0);
             if let Err(err) = idle_worker.schedule(Arc::clone(&task.scan_task)) {
                 let mut fields = log_fields;
-                fields.push(field("error", err));
+                fields.push(tidb_log::Field::string("error", err));
                 self.logger.warn("fail to schedule task", &fields);
                 task.cancel.cancel();
                 continue;
@@ -642,19 +642,19 @@ impl TaskManager {
                     self.logger.info(
                         "try to lock a heartbeat timeout task",
                         &[
-                            field("jobID", task.job_id()),
+                            tidb_log::Field::string("jobID", task.job_id()),
                             int_field("scanID", task.scan_id()),
-                            field("prevOwner", task.task.owner_id.clone()),
-                            field("lastHeartbeat", task.owner_hb_time.format_date_time()),
+                            tidb_log::Field::string("prevOwner", task.task.owner_id.clone()),
+                            tidb_log::Field::string("lastHeartbeat", task.owner_hb_time.format_date_time()),
                         ],
                     );
                 } else if let Some(state) = task.task.state.as_ref().filter(|state| !state.previous_owner.is_empty()) {
                     self.logger.info(
                         "try to lock a task resigned from another instance",
                         &[
-                            field("jobID", task.job_id()),
+                            tidb_log::Field::string("jobID", task.job_id()),
                             int_field("scanID", task.scan_id()),
-                            field("prevOwner", state.previous_owner.clone()),
+                            tidb_log::Field::string("prevOwner", state.previous_owner.clone()),
                         ],
                     );
                 }
@@ -704,7 +704,7 @@ impl TaskManager {
         for task in &self.running_tasks {
             if let Err(err) = self.task_heartbeat_or_resign_owner(ctx, se, now, task, false) {
                 let mut fields = task.scan_task.task_log_fields();
-                fields.push(field("error", err));
+                fields.push(tidb_log::Field::string("error", err));
                 self.logger.warn("fail to update task heart beat", &fields);
             }
         }
@@ -749,8 +749,8 @@ impl TaskManager {
         let task_end_time = task.result.as_ref().map_or_else(GoTime::zero, |result| result.time.clone());
 
         let mut fields = task.scan_task.task_log_fields();
-        fields.push(field("taskEndTime", task_end_time.format_date_time()));
-        fields.push(field("reason", reason));
+        fields.push(tidb_log::Field::string("taskEndTime", task_end_time.format_date_time()));
+        fields.push(tidb_log::Field::string("reason", reason));
         fields.push(uint_field("totalRows", total_rows));
         fields.push(uint_field("processedRows", processed_rows));
         fields.push(uint_field("successRows", success_rows));
@@ -777,7 +777,7 @@ impl TaskManager {
         // Update the task state with heartbeatTask for the last time.
         // The task will be taken over by another instance after timeout.
         if let Err(err) = self.task_heartbeat_or_resign_owner(&self.ctx, se, now, task, true) {
-            fields.push(field("error", err));
+            fields.push(tidb_log::Field::string("error", err));
             self.logger.warn("fail to update the state before resign the task owner", &fields);
         }
 
@@ -807,7 +807,7 @@ impl TaskManager {
             task.cancel.cancel();
             if let Err(err) = self.report_task_finished(se, now, &task) {
                 let mut fields = task.scan_task.task_log_fields();
-                fields.push(field("error", err));
+                fields.push(tidb_log::Field::string("error", err));
                 self.logger.error("fail to report finished task", &fields);
                 still_running_tasks.push(task);
                 continue;
@@ -864,8 +864,8 @@ impl TaskManager {
             let rows = match rows {
                 Ok(rows) => rows,
                 Err(err) => {
-                    fields.push(field("sql", sql));
-                    fields.push(field("error", err.to_string()));
+                    fields.push(tidb_log::Field::string("sql", sql));
+                    fields.push(tidb_log::Field::string("error", err.to_string()));
                     self.logger.warn("fail to execute sql", &fields);
                     task.cancel.cancel();
                     continue;
@@ -879,7 +879,7 @@ impl TaskManager {
             let t = match Task::from_row(&se.get_session_vars().location(), row) {
                 Ok(t) => t,
                 Err(err) => {
-                    fields.push(field("error", err));
+                    fields.push(tidb_log::Field::string("error", err));
                     self.logger.warn("fail to get task", &fields);
                     task.cancel.cancel();
                     continue;
@@ -887,8 +887,8 @@ impl TaskManager {
             };
 
             if t.task.owner_id != self.id {
-                fields.push(field("myOwnerID", self.id.clone()));
-                fields.push(field("taskOwnerID", t.task.owner_id.clone()));
+                fields.push(tidb_log::Field::string("myOwnerID", self.id.clone()));
+                fields.push(tidb_log::Field::string("taskOwnerID", t.task.owner_id.clone()));
                 self.logger.warn("task owner changed", &fields);
                 task.cancel.cancel();
                 continue;

@@ -620,39 +620,13 @@ fn check_incompatible_changefeed(
     Ok(())
 }
 
-/// The server's etcd client as the task register's `clientv3` calls.
-struct RegisterEtcdOps(Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>);
-
-impl crate::utils::register::RegisterEtcd for RegisterEtcdOps {
-    fn get_key_lease(&self, key: &str) -> std::result::Result<Option<i64>, String> {
-        self.0.get_key_lease(key)
-    }
-    fn lease_grant(&self, ttl_seconds: i64) -> std::result::Result<i64, String> {
-        self.0.lease_grant(ttl_seconds)
-    }
-    fn put_with_lease(
-        &self,
-        key: &str,
-        value: &[u8],
-        lease: i64,
-    ) -> std::result::Result<(), String> {
-        self.0.put_with_lease(key, value, lease)
-    }
-    fn lease_keep_alive_once(&self, lease: i64) -> std::result::Result<(), String> {
-        self.0.lease_keep_alive_once(lease)
-    }
-    fn lease_revoke(&self, lease: i64) -> std::result::Result<(), String> {
-        self.0.lease_revoke(lease)
-    }
-}
-
 /// Go `registerTaskToPD`: `/tidb/brie/import/restore/restore-<uuid>`, so
 /// TiCDC and log backup see the restore.
 fn register_task_to_pd(
     etcd: Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>,
 ) -> Result<crate::utils::register::TaskRegister> {
     let mut register = crate::utils::register::TaskRegister::new(
-        Arc::new(RegisterEtcdOps(etcd)),
+        etcd,
         crate::utils::register::RegisterTaskType::Restore,
         &format!("restore-{}", uuid::Uuid::new_v4()),
     );

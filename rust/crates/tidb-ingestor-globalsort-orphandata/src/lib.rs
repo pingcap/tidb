@@ -116,7 +116,7 @@ impl Cleaner {
 
         match self.active_producer_checker.has_active_producers(ctx) {
             Err(err) => {
-                self.warn(ctx, "global sort orphan data cleaner failed to check active producers", &[error_field(err)]);
+                self.warn(ctx, "global sort orphan data cleaner failed to check active producers", &[tidb_logutil::zap_error(err)]);
                 return;
             }
             Ok(true) => return,
@@ -126,7 +126,7 @@ impl Cleaner {
         let storage = match (self.store_factory)(ctx, &storage_uri) {
             Ok(storage) => storage,
             Err(err) => {
-                self.warn(ctx, "global sort orphan data cleaner failed to create storage", &[error_field(err)]);
+                self.warn(ctx, "global sort orphan data cleaner failed to create storage", &[tidb_logutil::zap_error(err)]);
                 return;
             }
         };
@@ -135,7 +135,7 @@ impl Cleaner {
         let stats = match scan_orphan_data(ctx, storage.as_ref(), &self.retained_prefixes) {
             Ok(stats) => stats,
             Err(err) => {
-                self.warn(ctx, "global sort orphan data cleaner failed to scan storage", &[error_field(err)]);
+                self.warn(ctx, "global sort orphan data cleaner failed to scan storage", &[tidb_logutil::zap_error(err)]);
                 return;
             }
         };
@@ -148,7 +148,7 @@ impl Cleaner {
         // can recreate orphan keys; a future sweep will find them.
         match self.active_producer_checker.has_active_producers(ctx) {
             Err(err) => {
-                self.warn(ctx, "global sort orphan data cleaner failed to check active producers", &[error_field(err)]);
+                self.warn(ctx, "global sort orphan data cleaner failed to check active producers", &[tidb_logutil::zap_error(err)]);
                 return;
             }
             Ok(true) => {
@@ -204,10 +204,6 @@ impl Drop for CloseOnDrop {
     fn drop(&mut self) {
         self.0.close();
     }
-}
-
-fn error_field(err: impl std::fmt::Display) -> Field {
-    Field::new("error", Value::Str(err.to_string()))
 }
 
 fn int_field(name: &str, value: i64) -> Field {

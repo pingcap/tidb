@@ -67,6 +67,30 @@ pub fn recover_worker_panic<T>(
     recover_executor_panic(operation)
 }
 
+/// [`recover_worker_panic`] for a goroutine whose deferred function also
+/// logs: `log` receives the panic value.
+pub fn recover_and_log<T>(
+    log: impl FnOnce(&(dyn Any + Send)),
+    operation: impl FnOnce() -> Result<T, ExecError>,
+) -> Result<T, ExecError> {
+    catch_unwind(AssertUnwindSafe(operation)).unwrap_or_else(|payload| {
+        log(payload.as_ref());
+        tidb_traceevent::dump_flight_recorder_to_logger("GetRecoverError");
+        Err(get_recover_error(payload.as_ref()))
+    })
+}
+
+/// zap `zap.Any(name, r)` / `zap.Error(util.GetRecoverError(r))` and
+/// `zap.Stack("stack")` of a recovered panic: an error value prints as the
+/// error.
+pub fn panic_fields(name: &'static str, payload: &(dyn Any + Send)) -> [tidb_log::Field; 2] {
+    let text = match get_recover_error(payload) {
+        ExecError::Internal(message) => message.into_owned(),
+        error => crate::exec::to_mysql_error(error).error_string(),
+    };
+    [tidb_log::Field::new(name, tidb_log::Value::Str(text)), tidb_logutil::zap_stack()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

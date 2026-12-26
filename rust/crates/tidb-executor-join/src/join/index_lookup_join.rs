@@ -519,6 +519,10 @@ impl<C: Columns> OuterWorker<C> {
             Ok(Err(error)) => error,
             Err(panic) => {
                 self.finished.store(true, Ordering::SeqCst);
+                tidb_logutil::bg_logger().warn(
+                    "outerWorker panicked",
+                    &tidb_driver_error::panic_recovery::panic_fields("recover", &*panic),
+                );
                 // Go `util.GetRecoverError(r)`.
                 tidb_driver_error::panic_recovery::get_recover_error(panic.as_ref())
             }
@@ -595,6 +599,10 @@ fn inner_worker_run<C: Columns>(
             .unwrap_or_else(|panic| {
                 // Go `iw.lookup.Finished.Store(true)`.
                 finished.store(true, Ordering::SeqCst);
+                tidb_logutil::bg_logger().warn(
+                    "innerWorker panicked",
+                    &tidb_driver_error::panic_recovery::panic_fields("recover", &*panic),
+                );
                 // Go `util.GetRecoverError(r)`.
                 Err(tidb_driver_error::panic_recovery::get_recover_error(panic.as_ref()))
             });

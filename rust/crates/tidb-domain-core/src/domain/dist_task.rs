@@ -29,10 +29,6 @@ use tidb_log::{Field, Value};
 
 use super::Domain;
 
-fn str_field(name: &str, value: impl Into<String>) -> Field {
-    Field::new(name, Value::Str(value.into()))
-}
-
 /// The DXF framework loop Go's `do.wg` runs, with Go's `do.exit` and the
 /// executor manager's cancel (`do.cancelFns`).
 pub struct DistTaskLoop {
@@ -108,7 +104,7 @@ pub fn calculate_node_resource() -> Result<NodeResource, String> {
         Err(err) => {
             logger.warn(
                 "get storage size failed, use tidb_ddl_disk_quota instead",
-                &[str_field("error", err.to_string())],
+                &[tidb_log::Field::string("error", err.to_string())],
             );
             tidb_vardef::DDL_DISK_QUOTA.load(std::sync::atomic::Ordering::SeqCst)
         }
@@ -119,11 +115,11 @@ pub fn calculate_node_resource() -> Result<NodeResource, String> {
         "initialize node resource",
         &[
             Field::new("total-cpu", Value::I64(total_cpu as i64)),
-            str_field("total-mem", tidb_config_configtypes::bytes_size(total_mem as f64)),
+            tidb_log::Field::string("total-mem", tidb_config_configtypes::bytes_size(total_mem as f64)),
             Field::new("dxf-resource-limit", Value::I64(cfg.dxf_resource_limit)),
             Field::new("dxf-usable-cpu", Value::I64(dxf_node_res.total_cpu as i64)),
-            str_field("dxf-usable-mem", tidb_config_configtypes::bytes_size(dxf_node_res.total_mem as f64)),
-            str_field("total-disk", tidb_config_configtypes::bytes_size(total_disk as f64)),
+            tidb_log::Field::string("dxf-usable-mem", tidb_config_configtypes::bytes_size(dxf_node_res.total_mem as f64)),
+            tidb_log::Field::string("total-disk", tidb_config_configtypes::bytes_size(total_disk as f64)),
         ],
     );
     Ok(dxf_node_res)
@@ -199,7 +195,7 @@ impl Domain {
         if let Err(err) = init_meta {
             // executor manager loop will try to recover meta repeatedly, so we can
             // just log the error here.
-            tidb_logutil::bg_logger().warn("init task executor manager meta failed", &[str_field("error", err.to_string())]);
+            tidb_logutil::bg_logger().warn("init task executor manager meta failed", &[tidb_log::Field::string("error", err.to_string())]);
         }
         let (exit_tx, exit_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let domain = Arc::clone(self);
@@ -210,7 +206,7 @@ impl Domain {
             })
             .map_err(|err| err.to_string())?;
         if let Err(error) = self.transactions.initialize_ingest_parameters() {
-            tidb_logutil::bg_logger().error("initialize global max batch split ranges failed", &[str_field("error", error)]);
+            tidb_logutil::bg_logger().error("initialize global max batch split ranges failed", &[tidb_log::Field::string("error", error)]);
         }
         Ok(DistTaskLoop { exit: Some(exit_tx), manager_cancel, handle: Some(handle), _metering: metering })
     }
@@ -226,7 +222,7 @@ impl Domain {
     ) {
         let logger = tidb_logutil::bg_logger();
         if let Err(err) = executor_manager.start() {
-            logger.error("dist task executor manager start failed", &[str_field("error", err.to_string())]);
+            logger.error("dist task executor manager start failed", &[tidb_log::Field::string("error", err.to_string())]);
             return;
         }
         logger.info("dist task executor manager started", &[]);
@@ -257,10 +253,10 @@ impl Domain {
             if let Some(manager) = scheduler_manager.as_ref().filter(|manager| manager.initialized()) {
                 logger.info(
                     "stopping dist task scheduler manager because the current node is not DDL owner anymore",
-                    &[str_field("id", ddl_id())],
+                    &[tidb_log::Field::string("id", ddl_id())],
                 );
                 manager.stop();
-                logger.info("dist task scheduler manager stopped", &[str_field("id", ddl_id())]);
+                logger.info("dist task scheduler manager stopped", &[tidb_log::Field::string("id", ddl_id())]);
             }
         };
 

@@ -621,12 +621,12 @@ impl Writer {
         tidb_log::info(
             "close writer",
             &[
-                str_field("writerID", &self.writer_id),
-                str_field("minKey", &hex::encode(&self.min_key)),
-                str_field("maxKey", &hex::encode(&self.max_key)),
+                tidb_log::Field::string("writerID", &self.writer_id),
+                tidb_log::Field::string("minKey", &hex::encode(&self.min_key)),
+                tidb_log::Field::string("maxKey", &hex::encode(&self.max_key)),
                 int_field("kv-file-count", self.kv_file_count),
                 int_field("dup-file-count", self.conflict_info.files.len() as i64),
-                str_field(
+                tidb_log::Field::string(
                     "total-size",
                     &tidb_config_configtypes::bytes_size(self.total_size as f64),
                 ),
@@ -806,7 +806,7 @@ impl Writer {
                     tidb_log::warn(
                         "flush sorted kv failed",
                         &[
-                            str_field("error", &e.to_string()),
+                            tidb_log::Field::string("error", &e.to_string()),
                             int_field("retry-count", i as i64),
                         ],
                     );
@@ -820,8 +820,8 @@ impl Writer {
             &[
                 int_field("bytes", self.batch_size as i64),
                 int_field("kv-cnt", batch_kv_cnt as i64),
-                str_field("writer-id", &self.writer_id),
-                str_field("on-dup", &self.on_dup.to_string()),
+                tidb_log::Field::string("writer-id", &self.writer_id),
+                tidb_log::Field::string("on-dup", &self.on_dup.to_string()),
                 int_field("dup-cnt", dup_cnt as i64),
                 int_field("recorded-dup-cnt", dup_locs.len() as i64),
                 int_field("write-time-ms", write_duration.as_millis() as i64),
@@ -1002,10 +1002,6 @@ impl Writer {
     fn get_partitioned_prefix(&mut self) -> String {
         rand_partitioned_prefix(&self.filename_prefix, &mut self.rnd)
     }
-}
-
-pub(crate) fn str_field(key: &'static str, value: &str) -> tidb_log::Field {
-    tidb_log::Field::new(key, tidb_log::Value::Str(value.to_owned()))
 }
 
 pub(crate) fn int_field(key: &'static str, value: i64) -> tidb_log::Field {

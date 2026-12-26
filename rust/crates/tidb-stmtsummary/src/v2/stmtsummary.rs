@@ -31,8 +31,6 @@
 //! - The v1 half of every proxy function is the real
 //!   [`STMT_SUMMARY_BY_DIGEST_MAP`], so `Add`/`Enabled`/`SetGroupByUser` and
 //!   friends dispatch to the same v1 object Go's do.
-//! - `metrics.SetStmtSummaryWindowMetrics` reuses v1's
-//!   [`WindowMetricsSink`] trait rather than declaring a second one.
 //!
 //! Where v2 genuinely diverges from v1:
 //!
@@ -62,10 +60,6 @@
 //!   private `EvictShared` cell so the LRU eviction closure can reach the state
 //!   Go's `s.onEvict` method reads, without the window→summary→window reference
 //!   cycle a captured `&StmtSummary` would create.
-//! - `metrics.StmtSummaryEvictedLogCounter` narrows to the
-//!   [`EvictedLogMetricsSink`] trait, defaulting to
-//!   [`NoopEvictedLogMetricsSink`]; `metrics.SetStmtSummaryWindowMetrics`
-//!   narrows to v1's [`WindowMetricsSink`].
 //! - Go's `timeNow` package variable narrows to [`set_time_now`] /
 //!   [`reset_time_now`] over a process-global hook.
 //! - Go's `s.window` pointer plus `windowLock` narrows to
@@ -80,9 +74,6 @@
 //!   `tidb-log`'s, as Go's is pingcap/log's. The no-op
 //!   `stmtLogEncoder` and zap-core wrapping are ecosystem machinery the
 //!   boundary absorbs. Tests may pass their own [`StmtStorage`].
-//! - `logutil.BgLogger()` has no boundary here: the sync failure and the
-//!   dropped-record report Go logs are surfaced through
-//!   [`StmtSummary::evicted_dropped`] instead of a logger.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -97,7 +88,7 @@ use tidb_datatype::Datum;
 use tidb_kvcache::SimpleLruCache;
 
 use crate::statement_summary::{
-    StmtDigestKey, StmtExecInfo, WindowMetricsSink, STMT_SUMMARY_BY_DIGEST_MAP,
+    StmtDigestKey, StmtExecInfo, STMT_SUMMARY_BY_DIGEST_MAP,
 };
 use crate::v2::column::timestamp_datum;
 use crate::v2::record::{
@@ -273,23 +264,6 @@ pub struct Config {
     pub file_max_backups: i64,
 }
 
-/// Narrowing of `metrics.StmtSummaryEvictedLogCounter`.
-pub trait EvictedLogMetricsSink: Send + Sync {
-    /// Go's `…EvictedLogResultPersisted` counter `Add(n)`.
-    fn add_persisted(&self, count: f64);
-    /// Go's `…EvictedLogResultDropped` counter `Inc()`.
-    fn inc_dropped(&self);
-}
-
-/// The default [`EvictedLogMetricsSink`]: publishes nowhere.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoopEvictedLogMetricsSink;
-
-impl EvictedLogMetricsSink for NoopEvictedLogMetricsSink {
-    fn add_persisted(&self, _count: f64) {}
-    fn inc_dropped(&self) {}
-}
-
 /// The state Go's `s.onEvict` method reads. Held in an [`Arc`] shared with the
 /// LRU eviction closure so the window does not have to reference the summary
 /// that owns it.
@@ -301,7 +275,6 @@ struct EvictShared {
     evicted_tx: Mutex<Option<Sender<StmtRecord>>>,
     /// Go `evictedDropped`.
     evicted_dropped: AtomicU64,
-    metrics: Arc<dyn EvictedLogMetricsSink>,
 }
 
 impl EvictShared {
@@ -329,7 +302,12 @@ impl EvictShared {
             return true;
         }
         self.evicted_dropped.fetch_add(1, Ordering::SeqCst);
-        self.metrics.inc_dropped();
+        tidb_metrics::stmtsummary::EVICTED_LOG_COUNTER
+            .with_label_values(&[
+                tidb_metrics::stmtsummary::STMT_SUMMARY_TYPE_V2,
+                tidb_metrics::stmtsummary::STMT_SUMMARY_EVICTED_LOG_RESULT_DROPPED,
+            ])
+            .inc();
         false
     }
 }
@@ -381,7 +359,6 @@ pub struct StmtSummary {
     closed: AtomicBool,
 
     evict: Arc<EvictShared>,
-    metrics: Arc<dyn WindowMetricsSink>,
 
     shutdown: Arc<Shutdown>,
     /// Go `closeWg`.
@@ -406,15 +383,12 @@ impl StmtSummary {
         refresh_interval: u32,
         capacity: usize,
         storage: Arc<dyn StmtStorage>,
-        metrics: Arc<dyn WindowMetricsSink>,
-        evicted_metrics: Arc<dyn EvictedLogMetricsSink>,
     ) -> (Arc<Self>, Receiver<StmtRecord>) {
         let (tx, rx) = bounded(EVICTED_LOG_CHAN_CAP);
         let evict = Arc::new(EvictShared {
             opt_persist_evicted: AtomicBool::new(false),
             evicted_tx: Mutex::new(Some(tx)),
             evicted_dropped: AtomicU64::new(0),
-            metrics: evicted_metrics,
         });
         let hook = {
             let evict = Arc::clone(&evict);
@@ -432,7 +406,6 @@ impl StmtSummary {
             storage: RwLock::new(storage),
             closed: AtomicBool::new(false),
             evict,
-            metrics,
             shutdown: Arc::new(Shutdown::default()),
             threads: Mutex::new(Vec::new()),
         });
@@ -465,28 +438,6 @@ impl StmtSummary {
             60 * 60 * 24 * 365, // 1 year
             max_stmt_count,
             Arc::new(MockStmtStorage::default()),
-            Arc::new(crate::statement_summary::NoopWindowMetricsSink),
-            Arc::new(NoopEvictedLogMetricsSink),
-        );
-        summary.spawn_evicted_log_loop(rx);
-        summary
-    }
-
-    /// Builds a test summary over caller-supplied sinks, so the upstream tests
-    /// that read Go's process-global Prometheus metrics can read them here.
-    pub fn new_for_test_with_sinks(
-        max_stmt_count: usize,
-        storage: Arc<dyn StmtStorage>,
-        metrics: Arc<dyn WindowMetricsSink>,
-        evicted_metrics: Arc<dyn EvictedLogMetricsSink>,
-    ) -> Arc<Self> {
-        let (summary, rx) = Self::with_options(
-            DEFAULT_MAX_STMT_COUNT,
-            60 * 60 * 24 * 365,
-            max_stmt_count,
-            storage,
-            metrics,
-            evicted_metrics,
         );
         summary.spawn_evicted_log_loop(rx);
         summary
@@ -761,8 +712,9 @@ impl StmtSummary {
         if size > 0 {
             storage.persist(&window, now);
         }
-        // Go logs the sync failure; this port has no logger boundary here.
-        let _ = storage.sync();
+        if let Err(error) = storage.sync() {
+            tidb_logutil::bg_logger().error("sync stmt summary failed", &[tidb_logutil::zap_error(error)]);
+        }
     }
 
     /// Go `(*StmtSummary).rotateLoop`.
@@ -799,7 +751,11 @@ impl StmtSummary {
         let record_count = window.lru.size() as f64;
         #[allow(clippy::cast_precision_loss)]
         let evicted_count = window.evicted_count() as f64;
-        self.metrics.set_window_metrics(record_count, evicted_count);
+        tidb_metrics::stmtsummary::set_stmt_summary_window_metrics(
+            tidb_metrics::stmtsummary::STMT_SUMMARY_TYPE_V2,
+            record_count,
+            evicted_count,
+        );
     }
 
     /// Go `(*StmtSummary).rotate`.
@@ -908,12 +864,17 @@ impl StmtSummary {
         *flush_deadline = None;
     }
 
-    /// Go's `report` closure. Go writes a warning through `logutil.BgLogger`;
-    /// here the running total stays readable through
-    /// [`StmtSummary::evicted_dropped`].
+    /// Go's `report` closure.
     fn report_dropped(&self, last: u64) -> u64 {
         let current = self.evict.evicted_dropped.load(Ordering::SeqCst);
         if current > last {
+            tidb_logutil::bg_logger().warn(
+                "stmt summary evicted log dropped records",
+                &[
+                    tidb_log::Field::new("dropped_total", tidb_log::Value::U64(current)),
+                    tidb_log::Field::new("since_last_report", tidb_log::Value::U64(current - last)),
+                ],
+            );
             current
         } else {
             last
@@ -944,8 +905,6 @@ pub fn new_stmt_summary(cfg: &Config) -> Result<Arc<StmtSummary>, InitError> {
         DEFAULT_REFRESH_INTERVAL,
         DEFAULT_MAX_STMT_COUNT as usize,
         storage,
-        Arc::new(crate::statement_summary::NoopWindowMetricsSink),
-        Arc::new(NoopEvictedLogMetricsSink),
     );
     summary.spawn_rotate_loop();
     summary.spawn_evicted_log_loop(rx);
@@ -1255,7 +1214,6 @@ impl StmtLogWriter for FileLogWriter {
 /// core performs. SEED evidence for `v2/logger.go`.
 pub struct StmtLogStorage {
     writer: Arc<dyn StmtLogWriter>,
-    metrics: Arc<dyn EvictedLogMetricsSink>,
 }
 
 impl std::fmt::Debug for StmtLogStorage {
@@ -1265,20 +1223,18 @@ impl std::fmt::Debug for StmtLogStorage {
 }
 
 impl StmtLogStorage {
-    /// Builds a storage over `writer` with no metrics sink.
+    /// Go `newStmtLogStorage` over `writer`.
     pub fn new(writer: Arc<dyn StmtLogWriter>) -> Self {
-        Self {
-            writer,
-            metrics: Arc::new(NoopEvictedLogMetricsSink),
-        }
+        Self { writer }
     }
 
-    /// Builds a storage over `writer` publishing to `metrics`.
-    pub fn with_metrics(
-        writer: Arc<dyn StmtLogWriter>,
-        metrics: Arc<dyn EvictedLogMetricsSink>,
-    ) -> Self {
-        Self { writer, metrics }
+    /// Go `stmtLogStorage.log`.
+    fn log(&self, r: &StmtRecord) {
+        match marshal_stmt_record(r) {
+            Ok(bytes) => self.writer.write_line(&String::from_utf8_lossy(&bytes)),
+            Err(error) => tidb_logutil::bg_logger()
+                .warn("failed to marshal statement summary", &[tidb_logutil::zap_error(error)]),
+        }
     }
 }
 
@@ -1290,17 +1246,13 @@ impl StmtStorage for StmtLogStorage {
             let mut record = value.lock().expect("record lock poisoned");
             record.begin = begin;
             record.end = end.timestamp();
-            if let Ok(bytes) = marshal_stmt_record(&record) {
-                self.writer.write_line(&String::from_utf8_lossy(&bytes));
-            }
+            self.log(&record);
         }
         let mut evicted = window.evicted.lock().expect("evicted lock poisoned");
         if evicted.other_for_persist.exec_count > 0 {
             evicted.other_for_persist.begin = begin;
             evicted.other_for_persist.end = end.timestamp();
-            if let Ok(bytes) = marshal_stmt_record(&evicted.other_for_persist) {
-                self.writer.write_line(&String::from_utf8_lossy(&bytes));
-            }
+            self.log(&evicted.other_for_persist);
         }
     }
 
@@ -1308,8 +1260,13 @@ impl StmtStorage for StmtLogStorage {
         let mut builder = String::new();
         let mut persisted = 0usize;
         for record in records {
-            let Ok(bytes) = marshal_evicted_stmt_record(record) else {
-                continue;
+            let bytes = match marshal_evicted_stmt_record(record) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    tidb_logutil::bg_logger()
+                        .warn("failed to marshal evicted statement summary", &[tidb_logutil::zap_error(error)]);
+                    continue;
+                }
             };
             if !builder.is_empty() {
                 builder.push('\n');
@@ -1322,7 +1279,12 @@ impl StmtStorage for StmtLogStorage {
         }
         self.writer.write_line(&builder);
         #[allow(clippy::cast_precision_loss)]
-        self.metrics.add_persisted(persisted as f64);
+        tidb_metrics::stmtsummary::EVICTED_LOG_COUNTER
+            .with_label_values(&[
+                tidb_metrics::stmtsummary::STMT_SUMMARY_TYPE_V2,
+                tidb_metrics::stmtsummary::STMT_SUMMARY_EVICTED_LOG_RESULT_PERSISTED,
+            ])
+            .inc_by(persisted as f64);
     }
 
     fn sync(&self) -> std::io::Result<()> {
@@ -1454,43 +1416,18 @@ pub fn set_group_by_user(v: bool) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicU64 as StdAtomicU64;
-
     use chrono::TimeZone;
 
     use super::*;
     use crate::v2::record::generate_stmt_exec_info_4_test;
 
-    /// Go's process-global window gauges, kept per-summary here.
-    #[derive(Debug, Default)]
-    struct RecordingWindowMetrics {
-        record_count: Mutex<f64>,
-        evicted_count: Mutex<f64>,
-    }
-
-    impl WindowMetricsSink for RecordingWindowMetrics {
-        fn set_window_metrics(&self, record_count: f64, evicted_count: f64) {
-            *self.record_count.lock().unwrap() = record_count;
-            *self.evicted_count.lock().unwrap() = evicted_count;
-        }
-    }
-
-    /// Go's process-global `StmtSummaryEvictedLogCounter`.
-    #[derive(Debug, Default)]
-    struct RecordingEvictedMetrics {
-        persisted: StdAtomicU64,
-        dropped: StdAtomicU64,
-    }
-
-    impl EvictedLogMetricsSink for RecordingEvictedMetrics {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        fn add_persisted(&self, count: f64) {
-            self.persisted.fetch_add(count as u64, Ordering::SeqCst);
-        }
-
-        fn inc_dropped(&self) {
-            self.dropped.fetch_add(1, Ordering::SeqCst);
-        }
+    /// Go `readGaugeValue` of the v2 window gauges.
+    fn window_metrics() -> (f64, f64) {
+        use tidb_metrics::stmtsummary::{STMT_SUMMARY_TYPE_V2, WINDOW_EVICTED_COUNT, WINDOW_RECORD_COUNT};
+        (
+            WINDOW_RECORD_COUNT.with_label_values(&[STMT_SUMMARY_TYPE_V2]).get(),
+            WINDOW_EVICTED_COUNT.with_label_values(&[STMT_SUMMARY_TYPE_V2]).get(),
+        )
     }
 
     /// A [`StmtLogWriter`] collecting lines in memory, standing in for Go's
@@ -1655,17 +1592,15 @@ mod tests {
     /// Go `TestStmtSummaryPersistEvictedDoesNotPersistLoggedRecordsAsAggregate`.
     ///
     /// Go builds a `stmtLogStorage` over a zap core writing into a
-    /// `bytes.Buffer` and reads `metrics.StmtSummaryEvictedLogCounter`. Here the
-    /// same [`StmtLogStorage`] writes into a [`BufferWriter`] and publishes to a
-    /// [`RecordingEvictedMetrics`]; the assertions are unchanged.
+    /// `bytes.Buffer`. Here the same [`StmtLogStorage`] writes into a
+    /// [`BufferWriter`]; the assertions are unchanged.
     #[test]
     fn test_stmt_summary_persist_evicted_does_not_persist_logged_records_as_aggregate() {
         let writer = Arc::new(BufferWriter::default());
-        let metrics = Arc::new(RecordingEvictedMetrics::default());
-        let storage = Arc::new(StmtLogStorage::with_metrics(
-            Arc::clone(&writer) as Arc<dyn StmtLogWriter>,
-            Arc::clone(&metrics) as Arc<dyn EvictedLogMetricsSink>,
-        ));
+        let persisted = || {
+            tidb_metrics::stmtsummary::EVICTED_LOG_COUNTER.with_label_values(&["v2", "persisted"]).get()
+        };
+        let storage = Arc::new(StmtLogStorage::new(Arc::clone(&writer) as Arc<dyn StmtLogWriter>));
 
         let ss = StmtSummary::new_stmt_summary_4_test(2);
         ss.set_storage(Arc::clone(&storage) as Arc<dyn StmtStorage>);
@@ -1675,10 +1610,9 @@ mod tests {
         ss.add(&generate_stmt_exec_info_4_test("digest2"));
         ss.add(&generate_stmt_exec_info_4_test("digest3")); // evicts digest1
         ss.add(&generate_stmt_exec_info_4_test("digest4")); // evicts digest2
-        let persisted_before = metrics.persisted.load(Ordering::SeqCst);
+        let persisted_before = persisted();
         ss.close();
-        let persisted_after = metrics.persisted.load(Ordering::SeqCst);
-        assert_eq!(persisted_after - persisted_before, 2);
+        assert_eq!(persisted() - persisted_before, 2.0);
 
         let mut total_exec_count = 0i64;
         let mut evicted_digests: Vec<String> = Vec::new();
@@ -1772,13 +1706,7 @@ mod tests {
     /// Go `TestWindowEvictedCountResetOnRotate`.
     #[test]
     fn test_window_evicted_count_reset_on_rotate() {
-        let metrics = Arc::new(RecordingWindowMetrics::default());
-        let ss = StmtSummary::new_for_test_with_sinks(
-            2,
-            Arc::new(MockStmtStorage::default()),
-            Arc::clone(&metrics) as Arc<dyn WindowMetricsSink>,
-            Arc::new(NoopEvictedLogMetricsSink),
-        );
+        let ss = StmtSummary::new_stmt_summary_4_test(2);
         ss.set_max_stmt_count(2);
 
         // Fill the LRU cache and trigger evictions.
@@ -1793,14 +1721,13 @@ mod tests {
             assert_eq!(window.evicted_count(), 2);
         }
         ss.update_metrics();
-        assert!((*metrics.record_count.lock().unwrap() - 2.0).abs() < f64::EPSILON);
-        assert!((*metrics.evicted_count.lock().unwrap() - 2.0).abs() < f64::EPSILON);
+        assert_eq!(window_metrics(), (2.0, 2.0));
 
         // Rotate creates a new window with a fresh counter.
         ss.rotate(time_now());
         assert_eq!(ss.window().lock().unwrap().evicted_count(), 0);
         ss.update_metrics();
-        assert!((*metrics.evicted_count.lock().unwrap()).abs() < f64::EPSILON);
+        assert_eq!(window_metrics().1, 0.0);
 
         // Add more records in the new window.
         ss.add(&generate_stmt_exec_info_4_test("digest5"));
@@ -1813,8 +1740,7 @@ mod tests {
             assert_eq!(window.lru.size(), 2);
         }
         ss.update_metrics();
-        assert!((*metrics.record_count.lock().unwrap() - 2.0).abs() < f64::EPSILON);
-        assert!((*metrics.evicted_count.lock().unwrap() - 1.0).abs() < f64::EPSILON);
+        assert_eq!(window_metrics(), (2.0, 1.0));
         ss.close();
     }
 

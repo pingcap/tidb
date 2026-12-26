@@ -1768,15 +1768,29 @@ impl Domain {
             return;
         };
         let refresher = self.auto_analyze_refresher(stats_lease);
-        let _ = refresher
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .analyze_highest_priority_tables(&parameters);
+        // Go `handleAutoAnalyze` recovers, so its loop goes on.
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            refresher
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .analyze_highest_priority_tables(&parameters)
+        })) {
+            tidb_stats_handle_logutil::stats_logger().error(
+                "HandleAutoAnalyze panicked",
+                &[tidb_logutil::panic_field("recover", &*panic), tidb_logutil::zap_stack()],
+            );
+        }
     }
 
     /// Go `statsUsageImpl.DumpColStatsUsageToKV`: each batch of Go
     /// `DumpColStatsUsageEntries` one statement on a statistics session.
     pub fn dump_col_stats_usage_to_kv(&self) -> Result<(), String> {
+        dump_with_recover("DumpColStatsUsageToKV", |seconds| tidb_stats_handle_metrics::STATS_USAGE_UPDATE_HISTOGRAM.observe(seconds), || {
+            self.dump_col_stats_usage()
+        })
+    }
+
+    fn dump_col_stats_usage(&self) -> Result<(), String> {
         let pool = self.stats_session_pool()?;
         let mut pending = self
             .stats_usage
@@ -1829,7 +1843,22 @@ impl Domain {
         force_dump: bool,
         target_table_ids: &[i64],
     ) -> Result<(), String> {
+        dump_with_recover("DumpStatsDeltaToKV", |seconds| tidb_stats_handle_metrics::STATS_DELTA_UPDATE_HISTOGRAM.observe(seconds), || {
+            Self::dump_stats_deltas(stats_usage, catalog_store, stats_store, stats_pool, force_dump, target_table_ids)
+        })
+    }
+
+    fn dump_stats_deltas(
+        stats_usage: &tidb_stats_handle_usage::StatsUsageHandle,
+        catalog_store: &InfoCache,
+        stats_store: &SharedStats,
+        stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
+        force_dump: bool,
+        target_table_ids: &[i64],
+    ) -> Result<(), String> {
+        let start = Instant::now();
         let mut pending = stats_usage.session_stats_list().begin_table_delta_dump();
+        warn_if_dump_step_is_slow("Sweeping session list is too slow", pending.table_count(), start.elapsed());
         let table_ids = pending.collect_pending_stats_delta_table_ids(target_table_ids);
         for batch in table_ids.chunks(tidb_stats_handle_usage::DUMP_DELTA_BATCH_SIZE) {
             let batch_time = SystemTime::now();
@@ -1878,6 +1907,11 @@ impl Domain {
                     is_locked: false,
                 });
             }
+            warn_if_dump_step_is_slow(
+                "Collecting batch updates is too slow",
+                original_updates.len(),
+                batch_start.elapsed(),
+            );
             if original_updates.is_empty() {
                 continue;
             }
@@ -1919,6 +1953,7 @@ impl Domain {
             for update in original_updates {
                 pending.mark_persisted(update.table_id);
             }
+            warn_if_dump_step_is_slow("Dumping batch updates is too slow", updates.len(), batch_start.elapsed());
             let unlocked_table_ids: Vec<i64> = updates
                 .iter()
                 .filter(|update| !update.is_locked)
@@ -2301,7 +2336,7 @@ impl AutoAnalyzeWorker {
         let weak = Arc::downgrade(factory);
         let running = Arc::clone(&stop);
         let thread = tidb_worker_stack::sql_worker_thread("auto-analyze")
-            .spawn(move || loop {
+            .spawn(tidb_util::misc::recovered("domain", "autoAnalyzeWorker", move || loop {
                 if running.wait(stats_lease) {
                     return;
                 }
@@ -2312,7 +2347,7 @@ impl AutoAnalyzeWorker {
                     tidb_vardef::RUN_AUTO_ANALYZE.load(std::sync::atomic::Ordering::SeqCst),
                     stats_lease,
                 );
-            })
+            }))
             .expect("auto-analyze worker spawns");
         Self {
             stop,
@@ -2344,7 +2379,7 @@ impl AnalyzeJobsCleanupWorker {
         let weak = Arc::downgrade(factory);
         let running = Arc::clone(&stop);
         let thread = tidb_worker_stack::sql_worker_thread("analyze-jobs-cleanup")
-            .spawn(move || {
+            .spawn(tidb_util::misc::recovered("domain", "analyzeJobsCleanupWorker", move || {
                 let gc_interval = Duration::from_secs(60 * 60);
                 let cleanup_interval = stats_lease.saturating_mul(100);
                 let mut next_gc = std::time::Instant::now() + gc_interval;
@@ -2404,7 +2439,7 @@ impl AnalyzeJobsCleanupWorker {
                         }
                     }
                 }
-            })
+            }))
             .expect("analyze-jobs cleanup worker spawns");
         Self {
             stop,
@@ -2774,13 +2809,13 @@ impl SigningCertLoop {
         let (exit, exited) = tidb_goruntime::chan::unbounded::<()>();
         let thread = tidb_goruntime::go::Builder::new()
             .name("load-signing-cert-loop".to_owned())
-            .spawn(move || {
+            .spawn(tidb_util::misc::recovered("domain", "LoadSigningCertLoop", move || {
                 while let Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) =
                     exited.recv_timeout(tidb_sessionstates::get_load_cert_interval())
                 {
                     tidb_sessionstates::reload_signing_cert();
                 }
-            })
+            }))
             .ok();
         Self {
             exit: Some(exit),
@@ -2807,8 +2842,13 @@ pub(crate) fn spawn_usage_worker(
 ) -> tidb_goruntime::proc::JoinHandle<()> {
     let worker_name = name.to_owned();
     let log_name = worker_name.clone();
+    let func_info = match name {
+        "index-usage-gc" => "indexUsageWorker",
+        "column-stats-usage-dump" => "dumpColStatsUsageWorker",
+        _ => "deltaUpdateTickerWorker",
+    };
     tidb_worker_stack::sql_worker_thread(worker_name)
-        .spawn(move || {
+        .spawn(tidb_util::misc::recovered("domain", func_info, move || {
             while !stop.wait(interval) {
                 let Some(factory) = factory.upgrade() else {
                     return;
@@ -2817,7 +2857,7 @@ pub(crate) fn spawn_usage_worker(
                     log_usage_worker_failure(&log_name, error);
                 }
             }
-        })
+        }))
         .expect("spawning statistics usage worker")
 }
 
@@ -2836,6 +2876,36 @@ pub(crate) fn log_usage_worker_failure(name: &str, error: String) {
             tidb_logutil::bg_logger().warn("dump column stats usage failed", &error);
         }
         _ => tidb_logutil::bg_logger().warn("dump stats delta failed", &error),
+    }
+}
+
+/// Runs a statistics dump under Go's `defer util.Recover(metrics.LabelStats,
+/// name, nil, false)`, after which a panicked dump answers no error, and
+/// observes how long it took.
+fn dump_with_recover(
+    name: &str,
+    observe: impl FnOnce(f64),
+    dump: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let start = Instant::now();
+    let mut result = Ok(());
+    tidb_util::misc::with_recover("stats", name, || result = dump());
+    observe(start.elapsed().as_secs_f64());
+    result
+}
+
+/// Go `tooSlowThreshold` of a statistics delta dump.
+const TOO_SLOW_THRESHOLD: Duration = Duration::from_secs(20);
+
+fn warn_if_dump_step_is_slow(message: &str, table_count: usize, duration: Duration) {
+    if duration > TOO_SLOW_THRESHOLD {
+        tidb_stats_handle_logutil::stats_sample_logger().warn(
+            message,
+            &[
+                tidb_log::Field::new("tableCount", tidb_log::Value::I64(i64::try_from(table_count).unwrap_or(i64::MAX))),
+                tidb_log::Field::duration("duration", duration),
+            ],
+        );
     }
 }
 
@@ -3257,6 +3327,10 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
             },
             &[],
         )
+        .inspect_err(|error| {
+            tidb_stats_handle_logutil::stats_err_verbose_sample_logger()
+                .error("Auto analyze job execution failed", &[tidb_logutil::zap_error(error)]);
+        })
         .is_ok()
             && analyzed
     }

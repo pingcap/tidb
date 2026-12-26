@@ -971,8 +971,10 @@ impl SelectResponseIter {
         // Go `fetchResp`: release the previous response, charge this one.
         if let Some((tracker, charged)) = self.memory_tracker.as_mut() {
             let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-            let _ = tracker.consume(size - *charged);
+            let consumed = tracker.consume(size - *charged);
             *charged = size;
+            // Go's `Consume` panics here: the read ends with that error.
+            consumed.map_err(|stop| response_channel_error(stop.into()))?;
         }
         let response = decode_select_response(bytes)
             .map_err(|error| ResponseChannelError::Decode(error.to_string()))?;

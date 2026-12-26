@@ -46,7 +46,10 @@ impl<'data> RegionJobBaseWorker<'_, 'data> {
                 "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/beforeExecuteRegionJob",
                 &mut self.ctx.clone(),
             );
+            let working = tidb_metrics::globalsort::GLOBAL_SORT_INGEST_WORKER_CNT.with_label_values(&["execute job"]);
+            working.inc();
             let result = self.run_job(&mut job);
+            working.dec();
             if let Some(after) = self.after_run_job_fn {
                 after(&peers);
             }
@@ -232,7 +235,9 @@ mod tests {
                 6 => Err(Error::Ingest(ERR_KV_NOT_LEADER.clone())),
                 _ => Ok(()),
             };
+            let working = tidb_metrics::globalsort::GLOBAL_SORT_INGEST_WORKER_CNT.with_label_values(&["execute job"]);
             let pre = |_: &Context, _: &mut RegionJob<'_>| {
+                assert_eq!(working.get(), 1.0);
                 if case == 7 {
                     Err(Error::Other(
                         "the remaining storage capacity of TiKV is less than 10%".into(),
@@ -269,6 +274,7 @@ mod tests {
             }
             let mut output = Vec::new();
             let result = worker.handle_task(job, &mut |job| output.push(job));
+            assert_eq!(working.get(), 0.0);
             assert_eq!(result.is_err(), case == 3 || case == 7);
             assert_eq!(output.len(), if case == 1 || case == 6 { 3 } else { 1 });
             match case {

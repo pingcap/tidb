@@ -180,6 +180,31 @@ pub(crate) struct Transport {
     pub access_rec: Option<Arc<tidb_objstore_recording::AccessStats>>,
 }
 
+/// Go `activeUploadWorkerCnt`: the parts being uploaded to GCS.
+static ACTIVE_UPLOAD_WORKER_CNT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Go `GetActiveUploadWorkerCount`.
+#[must_use]
+pub fn get_active_upload_worker_count() -> i64 {
+    ACTIVE_UPLOAD_WORKER_CNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One of [`ACTIVE_UPLOAD_WORKER_CNT`], until its part is sent or dropped.
+struct ActiveUploadWorker;
+
+impl ActiveUploadWorker {
+    fn new() -> Self {
+        ACTIVE_UPLOAD_WORKER_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ActiveUploadWorker {
+    fn drop(&mut self) {
+        ACTIVE_UPLOAD_WORKER_CNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl opendal::HttpTransport for Transport {
     async fn fetch(
         &self,
@@ -190,6 +215,7 @@ impl opendal::HttpTransport for Transport {
         };
         // Go `GCSWriter`'s XML multipart requests go around the storage
         // client.
+        let _worker = has("partNumber").then(ActiveUploadWorker::new);
         let retryer = if has("partNumber") {
             Retryer::GcsPart
         } else if has("uploads") || has("uploadId") {

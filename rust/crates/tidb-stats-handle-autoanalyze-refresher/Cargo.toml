@@ -12,6 +12,9 @@ workspace = true
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-log = { path = "../tidb-log" }
+tidb-logutil = { path = "../tidb-logutil" }
+tidb-stats-handle-logutil = { path = "../tidb-stats-handle-logutil" }
 chrono.workspace = true
 tidb-stats-handle-autoanalyze-exec = { path = "../tidb-stats-handle-autoanalyze-exec" }
 tidb-stats-handle-autoanalyze-priorityqueue = { path = "../tidb-stats-handle-autoanalyze-priorityqueue" }

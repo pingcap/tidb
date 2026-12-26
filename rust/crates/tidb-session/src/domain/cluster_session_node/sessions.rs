@@ -373,9 +373,9 @@ impl DomainSessions for Domain {
                         .ok()
                         .and_then(|value| value.parse::<usize>().ok())
                         .unwrap_or(16);
-                    let loaded = historical_catalog
-                        .load_with_ts(&mut metadata, capacity)
-                        .map_err(historical_catalog_error)?;
+                    let loaded = historical_catalog.load_with_ts(&mut metadata, capacity);
+                    tidb_metrics::domain::LOAD_SCHEMA_COUNTER_SNAPSHOT.inc();
+                    let loaded = loaded.map_err(historical_catalog_error)?;
                     let built = cluster_session_catalog_with_templates(
                         &loaded,
                         Some(Arc::clone(&statistics_view)),
@@ -1743,9 +1743,9 @@ fn load_snapshot_catalog(
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(16);
-    let loaded = catalogs
-        .load_with_ts(&mut metadata, capacity)
-        .map_err(historical_catalog_error)?;
+    let loaded = catalogs.load_with_ts(&mut metadata, capacity);
+    tidb_metrics::domain::LOAD_SCHEMA_COUNTER_SNAPSHOT.inc();
+    let loaded = loaded.map_err(historical_catalog_error)?;
     let built = cluster_session_catalog_with_templates(
         &loaded,
         Some(Arc::clone(statistics_view)),

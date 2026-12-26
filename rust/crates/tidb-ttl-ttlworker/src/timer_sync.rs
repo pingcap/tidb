@@ -21,7 +21,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tidb_ast::CiString;
 use tidb_logutil::bg_logger;
-use tidb_metrics::server::TIDB_SERVER_TTL_EVENT_COUNT;
+use tidb_metrics::ttl::TTL_EVENT_COUNTER;
 use tidb_model::{GoShared, PartitionDefinition, TableInfo, TTLInfo};
 use tidb_timer::client::{
     with_key_prefix, with_set_enable, with_set_sched_expr, with_set_tags, TimerClient,
@@ -34,7 +34,7 @@ use tidb_ttl::cache::ttlstatus::{row_to_table_status, select_from_ttl_table_stat
 use tidb_ttl_client::context::Context;
 
 use crate::session::{with_session, SessionPool};
-use crate::{field, mysql_time_to_go, str_arg, InfoSchema, Result, Session};
+use crate::{mysql_time_to_go, str_arg, InfoSchema, Result, Session};
 
 /// Go `timerKeyPrefix`.
 pub const TIMER_KEY_PREFIX: &str = "/tidb/ttl/physical_table/";
@@ -62,7 +62,7 @@ fn timer_ctx() -> tidb_timer::store::Context {
 
 /// Go `metrics.TTLSyncTimerCounter.Inc()`.
 fn inc_sync_timer_counter() {
-    TIDB_SERVER_TTL_EVENT_COUNT.with_label_values(&["sync_one_timer"]).inc();
+    TTL_EVENT_COUNTER.with_label_values(&["sync_one_timer"]).inc();
 }
 
 /// The job a manually triggered timer ran, once known: Go's returned
@@ -200,11 +200,11 @@ impl TtlTimersSyncer {
         self.last_sync_time = (self.now_func)();
         self.last_sync_ver = is.schema_meta_version();
         if since(&self.last_pull_timers) > FULL_REFRESH_TIMERS_CACHE_INTERVAL {
-            TIDB_SERVER_TTL_EVENT_COUNT.with_label_values(&["full_refresh_timers"]).inc();
+            TTL_EVENT_COUNTER.with_label_values(&["full_refresh_timers"]).inc();
             let timers = match self.cli.get_timers(&timer_ctx(), &[with_key_prefix(TIMER_KEY_PREFIX)]) {
                 Ok(timers) => timers,
                 Err(err) => {
-                    bg_logger().warn("failed to pull timers", &[field("error", err.to_string())]);
+                    bg_logger().warn("failed to pull timers", &[tidb_log::Field::string("error", err.to_string())]);
                     return;
                 }
             };
@@ -226,7 +226,7 @@ impl TtlTimersSyncer {
         });
 
         if let Err(err) = result {
-            bg_logger().error("failed to sync TTL timers", &[field("error", err)]);
+            bg_logger().error("failed to sync TTL timers", &[tidb_log::Field::string("error", err)]);
             return;
         }
 
@@ -243,7 +243,7 @@ impl TtlTimersSyncer {
                 match self.cli.delete_timer(&timer_ctx(), &timer_id) {
                     Err(err) => bg_logger().error(
                         "failed to delete timer",
-                        &[field("error", err.to_string()), field("timerID", timer_id.clone())],
+                        &[tidb_log::Field::string("error", err.to_string()), tidb_log::Field::string("timerID", timer_id.clone())],
                     ),
                     Ok(_) => {
                         self.key2_timers.remove(&key);
@@ -254,7 +254,7 @@ impl TtlTimersSyncer {
                 if let Err(err) = self.cli.update_timer(&timer_ctx(), &timer_id, &[with_set_enable(false)]) {
                     bg_logger().error(
                         "failed to disable timer",
-                        &[field("error", err.to_string()), field("timerID", timer_id.clone())],
+                        &[tidb_log::Field::string("error", err.to_string()), tidb_log::Field::string("timerID", timer_id.clone())],
                     );
                 }
 
@@ -264,7 +264,7 @@ impl TtlTimersSyncer {
                     }
                     Err(err) => bg_logger().error(
                         "failed to get timer",
-                        &[field("error", err.to_string()), field("timerID", timer_id.clone())],
+                        &[tidb_log::Field::string("error", err.to_string()), tidb_log::Field::string("timerID", timer_id.clone())],
                     ),
                     Ok(timer) => {
                         self.key2_timers.insert(key, timer);
@@ -280,7 +280,7 @@ impl TtlTimersSyncer {
         let Some(defs) = definitions else {
             let key = build_timer_key(&tbl_info.read(), None);
             if let Err(err) = self.sync_one_timer(ctx, se, schema, tbl_info, None, false) {
-                bg_logger().error("failed to syncOneTimer", &[field("error", err), field("key", key.clone())]);
+                bg_logger().error("failed to syncOneTimer", &[tidb_log::Field::string("error", err), tidb_log::Field::string("key", key.clone())]);
             }
             return vec![key];
         };
@@ -290,7 +290,7 @@ impl TtlTimersSyncer {
             let key = build_timer_key(&tbl_info.read(), Some(partition));
             keys.push(key.clone());
             if let Err(err) = self.sync_one_timer(ctx, se, schema, tbl_info, Some(partition), false) {
-                bg_logger().error("failed to syncOneTimer", &[field("error", err), field("key", key)]);
+                bg_logger().error("failed to syncOneTimer", &[tidb_log::Field::string("error", err), tidb_log::Field::string("key", key)]);
             }
         }
         keys
@@ -347,7 +347,7 @@ impl TtlTimersSyncer {
                 match get_ttl_table_status(ctx, se, &info, partition) {
                     Err(err) => bg_logger().warn(
                         "failed to get TTL table status",
-                        &[field("error", err), field("key", key.clone())],
+                        &[tidb_log::Field::string("error", err), tidb_log::Field::string("key", key.clone())],
                     ),
                     Ok(Some(ttl_table_status)) => {
                         let location = se.get_session_vars().location();
@@ -410,10 +410,10 @@ impl TtlTimersSyncer {
             bg_logger().error(
                 "failed to update timer",
                 &[
-                    field("error", err.to_string()),
-                    field("timerID", timer.id.clone()),
-                    field("key", key),
-                    field("tags", tags.join(",")),
+                    tidb_log::Field::string("error", err.to_string()),
+                    tidb_log::Field::string("timerID", timer.id.clone()),
+                    tidb_log::Field::string("key", key),
+                    tidb_log::Field::string("tags", tags.join(",")),
                 ],
             );
             return Err(err.to_string());

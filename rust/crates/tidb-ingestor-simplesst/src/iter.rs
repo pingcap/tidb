@@ -17,7 +17,7 @@ use crate::byte_reader::{
 };
 use crate::codec::RangeProperty;
 use crate::kv_reader::{KVReader, StatsReader};
-use crate::writer::{str_field, MultipleFilesStat, MAX_MERGE_SORT_OVERLAP_THRESHOLD};
+use crate::writer::{MultipleFilesStat, MAX_MERGE_SORT_OVERLAP_THRESHOLD};
 use crate::{Error, Result};
 
 /// Go `heapElem`. Elements own their bytes, so Go's `cloneInnerFields` has
@@ -186,8 +186,8 @@ impl<R: SortedReader + Send> MergeIter<R> {
                 tidb_log::warn(
                     "failed to close reader",
                     &[
-                        str_field("path", &r.path()),
-                        str_field("error", &e.to_string()),
+                        tidb_log::Field::string("path", &r.path()),
+                        tidb_log::Field::string("error", &e.to_string()),
                     ],
                 );
                 first_err.get_or_insert(e);
@@ -239,8 +239,8 @@ impl<R: SortedReader + Send> MergeIter<R> {
                         tidb_log::warn(
                             "failed to close reader",
                             &[
-                                str_field("path", &rd.path()),
-                                str_field("error", &close_err.to_string()),
+                                tidb_log::Field::string("path", &rd.path()),
+                                tidb_log::Field::string("error", &close_err.to_string()),
                             ],
                         );
                     }
@@ -252,8 +252,8 @@ impl<R: SortedReader + Send> MergeIter<R> {
                     tidb_log::error(
                         "failed to read next element",
                         &[
-                            str_field("path", &rd.path()),
-                            str_field("error", &e.to_string()),
+                            tidb_log::Field::string("path", &rd.path()),
+                            tidb_log::Field::string("error", &e.to_string()),
                         ],
                     );
                     self.err = Some(e);

@@ -22,6 +22,10 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
+use tidb_log::Field;
+use tidb_logutil::{bg_logger, zap_error};
+use tidb_util::etcd::format_lease_id;
+
 use crate::serverinfo::ServerInfo;
 
 /// Go `serverStatusAddressPath`.
@@ -88,6 +92,7 @@ pub struct StatusEndpointClaim {
     endpoint: String,
     key: String,
     local_id: String,
+    keyspace: String,
 }
 
 impl StatusEndpointClaim {
@@ -99,6 +104,7 @@ impl StatusEndpointClaim {
             endpoint,
             key,
             local_id: info.static_info.id.clone(),
+            keyspace: info.static_info.keyspace.clone(),
         }
     }
 
@@ -189,28 +195,40 @@ impl StatusEndpointClaim {
     /// Emits Go's warning-only diagnostics for duplicate or unreadable
     /// claims. Claim outcomes never block server-info registration.
     pub fn report(&self, result: &StatusEndpointClaimResult) {
+        let mut fields = vec![
+            tidb_log::Field::string("advertised-status-endpoint", &result.endpoint),
+            tidb_log::Field::string("claim-key", &result.claim_key),
+            tidb_log::Field::string("local-server-info-id", &result.local_id),
+        ];
+        if !self.keyspace.is_empty() {
+            fields.push(tidb_log::Field::string("keyspace", &self.keyspace));
+        }
         match result.state {
             StatusEndpointClaimState::Conflict => {
-                tracing::warn!(
-                    advertised_status_endpoint = %result.endpoint,
-                    claim_key = %result.claim_key,
-                    local_server_info_id = %result.local_id,
-                    existing_server_info_id = %result.existing_id,
-                    existing_lease_id = result.existing_lease,
-                    "advertised status endpoint already has an active claim"
-                );
+                fields.extend([
+                    tidb_log::Field::string("existing-server-info-id", &result.existing_id),
+                    tidb_log::Field::string("existing-lease-id", &format_lease_id(result.existing_lease)),
+                    tidb_log::Field::string("action", "check for duplicate advertise-address and status-port settings, copied startup configuration, or a TiDB instance outside the intended topology"),
+                ]);
+                bg_logger().warn("advertised status endpoint already has an active claim", &fields);
             }
             StatusEndpointClaimState::CheckFailed => {
-                tracing::warn!(
-                    advertised_status_endpoint = %result.endpoint,
-                    claim_key = %result.claim_key,
-                    local_server_info_id = %result.local_id,
-                    error = ?result.error,
-                    "failed to check advertised status endpoint claim"
-                );
+                fields.push(tidb_log::Field::string("action", "check etcd connectivity and whether the advertised status endpoint claim can be read or updated"));
+                fields.extend(result.error.as_ref().map(zap_error));
+                bg_logger().warn("failed to check advertised status endpoint claim", &fields);
             }
             StatusEndpointClaimState::Skipped | StatusEndpointClaimState::Acquired => {}
         }
+    }
+
+    /// Go `cleanupFields`.
+    pub(crate) fn cleanup_fields(&self, lease: i64) -> Vec<Field> {
+        vec![
+            tidb_log::Field::string("advertised-status-endpoint", &self.endpoint),
+            tidb_log::Field::string("claim-key", &self.key),
+            tidb_log::Field::string("local-server-info-id", &self.local_id),
+            tidb_log::Field::string("lease-id", &format_lease_id(lease)),
+        ]
     }
 
     fn apply_create_result(
@@ -305,18 +323,21 @@ mod tests {
         }
     }
 
-    impl EtcdOps for FakeClaims {
+    impl tidb_util::etcd::LeaseClient for FakeClaims {
         fn lease_grant(&self, _: i64) -> Result<i64, String> {
             let mut lease = self.next_lease.lock().unwrap();
             *lease += 1;
             Ok(*lease)
         }
-        fn lease_keep_alive_once(&self, _: i64) -> Result<(), String> {
-            Ok(())
+        fn lease_keep_alive_ttl(&self, _: i64) -> Result<i64, String> {
+            Ok(1)
         }
         fn lease_revoke(&self, _: i64) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    impl EtcdOps for FakeClaims {
         fn put_with_lease(&self, _: &str, _: &[u8], _: i64) -> Result<(), String> {
             Ok(())
         }

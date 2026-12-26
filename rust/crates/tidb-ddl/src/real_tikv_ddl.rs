@@ -972,9 +972,18 @@ fn refresh_delivered_job(
                 *job_w = next.expect("GetJobByID succeeded");
                 return Ok(true);
             }
-            Some(tidb_ddl_systable::SystemTableManagerError::NotFound) => return Ok(false),
+            Some(tidb_ddl_systable::SystemTableManagerError::NotFound) => {
+                tidb_ddl_logutil::ddl_logger().info(
+                    "job not found, might already finished",
+                    &[tidb_log::Field::new("job_id", tidb_log::Value::I64(job_id))],
+                );
+                return Ok(false);
+            }
             Some(error) => {
-                tidb_ddl_logutil::ddl_logger().error("get job failed", &[zap_error(error)]);
+                tidb_ddl_logutil::ddl_logger().error(
+                    "get job failed",
+                    &[tidb_log::Field::new("job_id", tidb_log::Value::I64(job_id)), zap_error(error)],
+                );
                 wait_retry(Duration::from_millis(500)).map_err(ClusterDdlError::SchemaSync)?;
             }
         }
@@ -1067,7 +1076,9 @@ fn run_delivered_job<S: StoreClient>(
         .as_ref()
         .map(|job| job.read().get_involving_schema_info().snapshot())
         .unwrap_or_default();
-    let outcome = (|| loop {
+    // Go `deliveryJob` recovers a panic and gives the unfinished job back to
+    // the scheduler.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
         let result = transit_one_job_step_and_wait_sync(
             &opener, &mut job_w, &mut schema_state, timeout, job_done, notifier,
             backfiller, schema_sync, check_owner, wait_retry, &reorg_slot,
@@ -1086,7 +1097,14 @@ fn run_delivered_job<S: StoreClient>(
             Err(error) => {
                 let sync_failed = matches!(error, ClusterDdlError::SchemaSync(_));
                 tidb_ddl_logutil::ddl_logger().info(
-                    "transit one job step and wait sync failed", &[zap_error(error)],
+                    "transit one job step and wait sync failed",
+                    &[
+                        zap_error(error),
+                        tidb_log::Field::new(
+                            "job",
+                            tidb_log::Value::Str(job_w.job.as_ref().map_or_else(String::new, |job| job.read().to_string())),
+                        ),
+                    ],
                 );
                 sync_failed
             }
@@ -1114,7 +1132,17 @@ fn run_delivered_job<S: StoreClient>(
             );
             return Ok(PersistedDdlJobOutcome::Rescheduled);
         }
-    })();
+    }))
+    .unwrap_or_else(|payload| {
+        tidb_ddl_logutil::ddl_logger().error(
+            "panic in deliveryJob",
+            &[
+                tidb_log::Field::new("recover", tidb_log::Value::Str(tidb_logutil::panic_text(payload.as_ref()))),
+                tidb_logutil::zap_stack(),
+            ],
+        );
+        Ok(PersistedDdlJobOutcome::Rescheduled)
+    });
     // Go `deliveryJob`'s deferred `afterDeliveryJob` and
     // `wk.sess.ReleaseAllAdvisoryLocks()`: job-scoped locks outlive the
     // steps but not the delivery.
@@ -1161,7 +1189,7 @@ fn wait_before_retry(
     let wait_time = crate::worker::get_wait_time_when_error_occurred();
     let mut fields = vec![
         tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id)),
-        tidb_log::Field::new("waitTime", tidb_log::Value::Duration(i64::try_from(wait_time.as_nanos()).unwrap_or(i64::MAX))),
+        tidb_log::Field::duration("waitTime", wait_time),
     ];
     fields.extend(error.map(|error| zap_error(error)));
     fields.push(tidb_log::Field::new("panicked", tidb_log::Value::Bool(panicked)));
@@ -1326,6 +1354,9 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                         &[zap_error(error)],
                     );
                 }
+                // A partitioned table's ADD INDEX keeps its series by
+                // partition: they go when the infoschema applies the table.
+                tidb_metrics::ddl::ddl_clear_backfill_metrics(job_w.job.as_ref().unwrap().read().table_id);
                 if let Some(job_done) = job_done {
                     job_done.notify_done();
                 }

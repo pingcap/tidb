@@ -1399,6 +1399,9 @@ where
                         // Go `deliveryJob`.
                         trace_delivery_job(&trace_ctx, &job);
                         running_jobs.add_running(job.id, &involving);
+                        let running_count = tidb_metrics::ddl::DDL_RUNNING_JOB_COUNT
+                            .with_label_values(&[if reorg_job { "reorg" } else { "general" }]);
+                        running_count.inc();
                         let job_id = job.id;
                         // A job runs backfill and ingest, whose TiKV import client still blocks
                         // on tokio: an OS thread until those clients run on goroutines.
@@ -1422,12 +1425,14 @@ where
                             let seq_allocator = Arc::clone(&seq_allocator);
                             let pool = Arc::clone(target_pool);
                             let job_desc = job.to_string();
+                            let running_count = running_count.clone();
                             move || {
+                                let start = std::time::Instant::now();
                                 let notifier_ref = notifier.as_ref().map(|client| {
                                     Arc::as_ref(client) as &dyn SchemaVersionNotifier
                                 });
                                 let check_owner = || {
-                                    if stop.load(Ordering::Acquire) || !owner.is_owner() {
+                                    if stop.load(Ordering::Acquire) || !is_owner(owner.as_ref()) {
                                         Err("DDL worker stopped or ownership lost".to_owned())
                                     } else {
                                         Ok(())
@@ -1489,8 +1494,12 @@ where
                                 *generation = generation.wrapping_add(1);
                                 condvar.notify_all();
                                 drop(generation);
+                                running_count.dec();
                                 pool.put();
                                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterDDLWorkerReturned", &mut { reorg_job });
+                                tidb_metrics::ddl::DDL_WORKER_OPERATION_DURATION
+                                    .with_label_values(&["run_job", "*", "*"])
+                                    .observe(start.elapsed().as_secs_f64());
                             }
                         });
                         match worker {
@@ -1501,6 +1510,7 @@ where
                                     &job.get_involving_schema_info().snapshot(),
                                     true,
                                 );
+                                running_count.dec();
                                 target_pool.put();
                                 tidb_ddl_logutil::ddl_logger()
                                     .warn("spawning a DDL job worker failed", &[zap_error(error)]);
@@ -1992,13 +2002,14 @@ where
                 let cleaner = dead_table_lock_cleaner(&scheduler, submitter.clone(), Arc::clone(&catalog));
                 let (owner, etcd) = (Arc::clone(&owner), Arc::clone(etcd));
                 let worker = sql_worker_thread("ddl-clean-dead-table-lock")
-                    .spawn(move || cleaner.run(owner.as_ref(), &etcd))
+                    .spawn(tidb_util::misc::recovered("ddl", "startCleanDeadTableLock", move || cleaner.run(owner.as_ref(), &etcd)))
                     .map_err(|error| error.to_string())?;
                 Some(worker)
             }
             _ => None,
         };
         start_owner(owner.as_ref(), campaign_owner, start_mode)?;
+        tidb_metrics::ddl::DDL_COUNTER.with_label_values(&["create_ddl_instance"]).inc();
         let clean_up_temp_dir_loop = init_ingest_env(&scheduler.session_pool);
         Ok(Self {
             auto_ids: None,
@@ -2175,7 +2186,27 @@ where
         }
     }
 
+    /// Waits for the job as Go `DoDDLJobWrapper` does after submitting it,
+    /// under the action's waiting gauge and duration.
     fn wait_persisted_job_done(
+        &self,
+        job_context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+        ddl_job_id: i64,
+        action: tidb_model::ActionType,
+    ) -> Result<ClusterDdlReport, SqlQueryError> {
+        let start_time = std::time::Instant::now();
+        let action_name = action.to_string();
+        let jobs = tidb_metrics::ddl::JOBS_GAUGE.with_label_values(&[action_name.as_str()]);
+        jobs.inc();
+        let result = self.poll_persisted_job_done(job_context, ddl_job_id, action);
+        jobs.dec();
+        tidb_metrics::ddl::DDL_HANDLE_JOB_DURATION
+            .with_label_values(&[action_name.as_str(), tidb_metrics::ret_label(&result)])
+            .observe(start_time.elapsed().as_secs_f64());
+        result
+    }
+
+    fn poll_persisted_job_done(
         &self,
         job_context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
         ddl_job_id: i64,
@@ -4822,9 +4853,9 @@ impl DdlTransactionAutoIdStore {
         match tidb_kv::storage::TableStorage::get(&mut *storage, &self.key) {
             Ok(value) => tidb_meta::value::parse_int_value(&value)
                 .map(|value| value as u64)
-                .map_err(|error| tidb_autoid::AutoIdStoreError(error.to_string())),
+                .map_err(|error| tidb_terror::MysqlError::of_cause(&error).into()),
             Err(tidb_kv::storage::StorageError::NotFound) => Ok(0),
-            Err(error) => Err(tidb_autoid::AutoIdStoreError(error.to_string())),
+            Err(error) => Err(error.to_mysql_error().into()),
         }
     }
 
@@ -4835,7 +4866,7 @@ impl DdlTransactionAutoIdStore {
             self.key.clone(),
             tidb_meta::value::encode_int_value(end as i64),
         )
-        .map_err(|error| tidb_autoid::AutoIdStoreError(error.to_string()))
+        .map_err(|error| error.to_mysql_error().into())
     }
 }
 
@@ -4959,6 +4990,24 @@ pub fn new_index_backfiller(
     Arc::new(KvTableIndexBackfiller::new(row_ids, session_pool, schema_ver).with_region_store(region_store))
 }
 
+/// Go `ddlCtx.isOwner`.
+fn is_owner(owner: &dyn tidb_owner::Manager) -> bool {
+    let is_owner = owner.is_owner();
+    tidb_ddl_logutil::ddl_logger().debug(
+        "check whether is the DDL owner",
+        &[
+            tidb_log::Field::new("isOwner", tidb_log::Value::Bool(is_owner)),
+            tidb_log::Field::new("selfID", tidb_log::Value::Str(owner.id().to_owned())),
+        ],
+    );
+    if is_owner {
+        tidb_metrics::ddl::DDL_COUNTER
+            .with_label_values(&[format!("owner_{}", tidb_mysql::consts::TIDB_RELEASE_VERSION).as_str()])
+            .inc();
+    }
+    is_owner
+}
+
 impl IndexBackfiller for KvTableIndexBackfiller {
     fn shared(&self) -> Arc<dyn IndexBackfiller + Send> {
         Arc::new(self.clone())
@@ -4974,7 +5023,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
 
     fn check_owner(&self) -> Result<(), String> {
         match &self.owner {
-            Some((owner, stop)) if stop.load(Ordering::Acquire) || !owner.is_owner() => {
+            Some((owner, stop)) if stop.load(Ordering::Acquire) || !is_owner(owner.as_ref()) => {
                 Err("DDL worker stopped or ownership lost".to_owned())
             }
             _ => Ok(()),
@@ -5193,6 +5242,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                         Some(mut combined) => {
                             // Every index walks the same rows.
                             combined.locks.extend(batch.locks);
+                            combined.added += batch.added;
                             combined
                         }
                     });
@@ -5200,15 +5250,6 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                 let mut batch = combined.unwrap_or_default();
                 batch.locks.sort();
                 batch.locks.dedup();
-                // Go 455bee4611b: the job's progress counts the rows scanned
-                // (`scanCount / len(indexes)`), so a partial index whose
-                // predicate excludes rows still reports them; a partition
-                // reorganization builds one element at a time.
-                batch.added = if reorg.partition_phase.is_some() {
-                    batch.scanned * reorg.index_ids.len() as u64
-                } else {
-                    batch.scanned
-                };
                 Ok(AddIndexReorgAnswer::Batch(batch))
             }
             AddIndexReorgWork::CleanUpGlobalIndex {

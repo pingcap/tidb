@@ -74,6 +74,15 @@ pub fn dump_col_stats_usage_batch<C: StatsSessionContext + ?Sized>(
         " ON DUPLICATE KEY UPDATE last_used_at = CASE WHEN last_used_at IS NULL OR TIMESTAMPDIFF(MINUTE, last_used_at, VALUES(last_used_at)) >= %? THEN VALUES(last_used_at) ELSE last_used_at END",
         &[SqlArg::Signed(threshold_minutes)],
     ));
+    let start = std::time::Instant::now();
     exec_rows(sctx, &sql, &[])?;
+    let duration = i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX);
+    tidb_stats_handle_logutil::stats_sample_logger().debug(
+        "column_stats_usage: upsert batch done",
+        &[
+            tidb_log::Field::new("batchSize", tidb_log::Value::I64(i64::try_from(batch.len()).unwrap_or(i64::MAX))),
+            tidb_log::Field::new("duration", tidb_log::Value::Duration(duration)),
+        ],
+    );
     Ok(())
 }

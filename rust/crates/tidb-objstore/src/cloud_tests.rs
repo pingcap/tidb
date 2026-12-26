@@ -136,6 +136,57 @@ fn s3_request_is_sent_again_after_503() {
     assert_eq!((stats.requests.get.load(SeqCst), stats.requests.put.load(SeqCst)), (1, 2));
 }
 
+/// Go `s3like.RecordAPICall` in `TestClientIsObjectExists`,
+/// `TestClientListObjects` and `TestContentMD5OptionForS3Compatible`: each
+/// call counts once, failed or not, and each page of a listing.
+#[test]
+fn s3_api_calls_are_counted() {
+    use tidb_objstore_s3like::metrics as m;
+    let (endpoint, _) = serve(|_, request| {
+        if request.line.starts_with("PUT") {
+            return answer("200 OK", "ETag: \"e\"\r\n", "");
+        }
+        if request.line.starts_with("HEAD") {
+            let status = if request.line.ends_with("/gone") { "404 Not Found" } else { "403 Forbidden" };
+            return answer(status, "", "");
+        }
+        let object = |key: &str| {
+            format!("<Contents><Key>p/{key}</Key><Size>1</Size><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>e</ETag></Contents>")
+        };
+        let body = if request.line.contains("continuation-token=") {
+            format!("<IsTruncated>false</IsTruncated>{}", object("c"))
+        } else {
+            format!(
+                "<IsTruncated>true</IsTruncated><NextContinuationToken>t</NextContinuationToken>{}{}",
+                object("a"),
+                object("b")
+            )
+        };
+        answer("200 OK", "", &format!("<ListBucketResult>{body}</ListBucketResult>"))
+    });
+    let counted = || {
+        [m::API_CALL_PUT_OBJECT, m::API_CALL_HEAD_OBJECTS, m::API_CALL_LIST_OBJECTS]
+            .map(|api| m::S3_API_CALL_COUNTER.with_label_values(&[m::BACKEND_S3, api]).get())
+    };
+    let ctx = Context::background();
+    let storage = open(s3_backend(&endpoint), &Options::default()).0.unwrap();
+    let before = counted();
+    storage.write_file(&ctx, "f", b"data").unwrap();
+    assert!(!storage.file_exists(&ctx, "gone").unwrap());
+    storage.file_exists(&ctx, "denied").unwrap_err();
+    let mut names = Vec::new();
+    let option = crate::storeapi::WalkOption { list_count: 2, ..Default::default() };
+    storage
+        .walk_dir(&ctx, Some(&option), &mut |name, _| {
+            names.push(name.to_owned());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(names, ["a", "b", "c"]);
+    let after = counted();
+    assert_eq!([0, 1, 2].map(|i| after[i] - before[i]), [1.0, 2.0, 2.0]);
+}
+
 /// Go `Storage.doReadFile` and `s3ObjectReader.Read`: a body that breaks off
 /// is read again, the reader's from its position.
 #[test]

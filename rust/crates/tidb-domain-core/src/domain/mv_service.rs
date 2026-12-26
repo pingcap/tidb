@@ -223,15 +223,15 @@ fn spawn_mv_service_loop(
         .name(name.to_owned())
         .spawn(move || {
             if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
-                let text = panic
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_owned())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_default();
                 bg_logger().error(
                     "panic in MVService domain loop",
-                    &[Field::new("loop", Value::Str(name.to_owned())), Field::new("panic", Value::Str(text))],
+                    &[
+                        Field::new("loop", Value::Str(name.to_owned())),
+                        Field::new("panic", Value::Str(tidb_logutil::panic_text(panic.as_ref()))),
+                        tidb_logutil::zap_stack(),
+                    ],
                 );
+                tidb_metrics::panic::PANIC_TOTAL.with_label_values(&["domain"]).inc();
                 tidb_metrics::materialized_view::MV_SERVICE_PANIC_GAUGE.inc();
             }
         })

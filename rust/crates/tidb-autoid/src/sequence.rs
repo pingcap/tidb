@@ -40,17 +40,22 @@ pub const fn decode_cmp_uint_to_int(value: u64) -> i64 {
 pub enum SequenceError {
     /// 4135: no value is left, and the sequence does not `CYCLE`.
     RunOut,
-    /// The shared counter could not be read or advanced (cluster tier). Go
-    /// surfaces the raw meta/KV error here; this tier carries it as text
-    /// because the statement reports the sequence name around it.
-    Store(String),
+    /// The shared counter could not be read or advanced (cluster tier): the
+    /// error Go returns as it is.
+    Store(tidb_terror::MysqlError),
+}
+
+impl From<tidb_terror::MysqlError> for SequenceError {
+    fn from(error: tidb_terror::MysqlError) -> Self {
+        Self::Store(error)
+    }
 }
 
 impl std::fmt::Display for SequenceError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::RunOut => formatter.write_str("sequence has run out"),
-            Self::Store(message) => formatter.write_str(message),
+            Self::Store(error) => formatter.write_str(&error.error_string()),
         }
     }
 }
@@ -192,8 +197,7 @@ struct SequenceStoreState {
 /// what lets two TiDB nodes share the ladder without ever overlapping.
 ///
 /// Go `pkg/meta/autoid/autoid.go`: `AllocSeqCache` -> `alloc4Sequence`,
-/// `RebaseSeq` -> `rebase4Sequence`; `ALTER SEQUENCE ... RESTART` PUTs the
-/// counter directly (`ddl/sequence.go`).
+/// `RebaseSeq` -> `rebase4Sequence`.
 pub trait SequenceCounter: std::fmt::Debug + Send + Sync {
     /// Go `Allocator.AllocSeqCache`: atomically reserve one batch from the
     /// shared counter, returning `(base, end, round)` of the reserved window.
@@ -203,10 +207,6 @@ pub trait SequenceCounter: std::fmt::Debug + Send + Sync {
     /// `required`. `(0, true)` is Go's `alreadySatisfied`, meaning the counter
     /// was already at or past it and nothing was written.
     fn rebase_seq(&self, info: &SequenceInfo, required: i64) -> Result<(i64, bool), SequenceError>;
-
-    /// Go `AlterSequence` with `RESTART`: the stored counter goes one integer
-    /// outside `with`, so the next congruence seek returns `with` itself.
-    fn restart(&self, info: &SequenceInfo, with: i64);
 
     /// Go `allocator.NextGlobalAutoID` of a sequence allocator: one past the
     /// stored counter.
@@ -291,16 +291,6 @@ impl SequenceCounter for LocalSequenceCounter {
             store.stored = required;
         }
         Ok((required, already_satisfied))
-    }
-
-    fn restart(&self, info: &SequenceInfo, with: i64) {
-        let mut store = self.0.lock().expect("sequence store state");
-        store.stored = if info.increment > 0 {
-            with.wrapping_sub(1)
-        } else {
-            with.wrapping_add(1)
-        };
-        store.round = 0;
     }
 }
 

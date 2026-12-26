@@ -116,6 +116,104 @@ pub struct StatementPhases {
     /// Go `StmtCtx.IsSQLRegistered`: `ExecuteStmt` registered the SQL text
     /// with Top SQL.
     pub sql_registered: bool,
+    /// Go `ExecStmt.phaseBuildDurations` and its fellows.
+    pub executor: ExecPhaseDurations,
+}
+
+/// Go `ExecStmt`'s `phaseBuildDurations`, `phaseOpenDurations`,
+/// `phaseNextDurations` and `phaseLockDurations`: the last attempt's time in
+/// each phase, then that of the attempts a lock error replaced.
+#[derive(Clone, Copy, Default)]
+pub struct ExecPhaseDurations {
+    build: [Duration; 2],
+    open: [Duration; 2],
+    next: [Duration; 2],
+    lock: [Duration; 2],
+    /// When `buildExecutor` began, until the executor is ready.
+    building: Option<tidb_goruntime::time::Instant>,
+    /// When the executor was ready, for a statement that runs in one piece
+    /// rather than through a record set, until it ran. Its open is within.
+    running: Option<tidb_goruntime::time::Instant>,
+}
+
+impl ExecPhaseDurations {
+    /// `buildExecutor` begins.
+    pub fn start_build(&mut self, now: tidb_goruntime::time::Instant) {
+        self.building = Some(now);
+        self.running = None;
+    }
+
+    /// `buildExecutor` returned; the executor opens next.
+    pub fn executor_ready(&mut self, now: tidb_goruntime::time::Instant) {
+        if let Some(building) = self.building.take() {
+            self.build[0] += now.duration_since(building);
+        }
+        self.running.get_or_insert(now);
+    }
+
+    /// The statement's record set opened its executor and read it.
+    pub fn record_set_ran(&mut self, open: Duration, next: Duration) {
+        self.running = None;
+        self.open[0] += open;
+        self.next[0] += next;
+    }
+
+    /// The statement ran to its end, at `now`, without a record set.
+    fn ran(&mut self, now: tidb_goruntime::time::Instant) {
+        if let Some(running) = self.running.take() {
+            self.next[0] += now.duration_since(running);
+        }
+    }
+
+    /// The statement ran, and from `started` on its deferred keys were
+    /// locked, or failed to.
+    pub fn locked(&mut self, started: tidb_goruntime::time::Instant, elapsed: Duration) {
+        self.ran(started);
+        self.lock[0] += elapsed;
+    }
+
+    /// Go `ExecStmt.resetPhaseDurations`, before `handlePessimisticLockError`
+    /// builds the executor again.
+    pub fn reset_phase_durations(&mut self, now: tidb_goruntime::time::Instant) {
+        self.ran(now);
+        for phase in [&mut self.build, &mut self.open, &mut self.next, &mut self.lock] {
+            let attempt = std::mem::take(&mut phase[0]);
+            phase[1] += attempt;
+        }
+        self.start_build(now);
+    }
+
+    /// Go `ExecStmt.observePhaseDurations`.
+    fn observe_phase_durations(
+        &self,
+        internal: bool,
+        commit_details: Option<&tidb_execdetails::exec_details::CommitDetails>,
+        write_sql_resp: Duration,
+    ) {
+        use tidb_metrics::executor::{get_phase_duration_observer, ExecPhase};
+        let observe = |duration: Duration, phase| {
+            if !duration.is_zero() {
+                get_phase_duration_observer(phase, internal).observe(duration.as_secs_f64());
+            }
+        };
+        observe(self.build[0], ExecPhase::BuildFinal);
+        observe(self.build[1], ExecPhase::BuildLocking);
+        observe(self.open[0], ExecPhase::OpenFinal);
+        observe(self.open[1], ExecPhase::OpenLocking);
+        observe(self.next[0], ExecPhase::NextFinal);
+        observe(self.next[1], ExecPhase::NextLocking);
+        observe(self.lock[0], ExecPhase::LockFinal);
+        observe(self.lock[1], ExecPhase::LockLocking);
+        if let Some(commit) = commit_details {
+            observe(commit.prewrite_time, ExecPhase::CommitPrewrite);
+            observe(commit.commit_time, ExecPhase::CommitCommit);
+            observe(commit.get_commit_ts_time, ExecPhase::CommitWaitCommitTs);
+            observe(commit.get_latest_ts_time, ExecPhase::CommitWaitLatestTs);
+            observe(commit.local_latch_time, ExecPhase::CommitWaitLatch);
+            observe(commit.wait_prewrite_binlog_time, ExecPhase::CommitWaitBinlog);
+        }
+        observe(write_sql_resp, ExecPhase::WriteResponse);
+    }
 }
 
 impl StatementPhases {
@@ -1543,12 +1641,26 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
             let plan_info = Arc::clone(self.process_plan_info_cell());
             let plan = plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let (txn_ts, _) = self.txn_start_and_for_update_ts();
+            update_network_traffic_stats_and_metrics(observation, &plan);
             self.check_plan_replayer_capture(observation, &plan, txn_ts);
             self.log_slow_query(observation, elapsed, succeeded, result_rows, &plan, phases, statement_ru_total);
             drop(plan);
             self.update_prev_stmt(&log_text);
             self.record_last_query_info(observation, error, statement_ru_total);
             self.record_affected_rows_2_metrics(&observation.label, affected_rows);
+            let internal = self.session_vars().restricted_sql;
+            phases.executor.ran(tidb_goruntime::time::Instant::now());
+            observation.cop_stats.with_exec_details(|details| {
+                phases.executor.observe_phase_durations(
+                    internal,
+                    details.and_then(|details| details.commit_detail.as_ref()),
+                    phases.write_sql_resp,
+                );
+            });
+            // Go `GetExecuteDuration`: since the statement started, less its
+            // compile.
+            let execute_duration = elapsed.saturating_sub(phases.parse).saturating_sub(phases.compile);
+            tidb_metrics::session::observe_execute_duration(execute_duration.as_secs_f64(), internal);
             // Go: restricted SQL helpers already record query durations.
             // One sample per user statement, its total cost including
             // parsing, under each of its database labels.
@@ -1652,6 +1764,72 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
             ttl_job,
         })
     }
+}
+
+/// Go `ExecStmt.updateNetworkTrafficStatsAndMetrics`.
+fn update_network_traffic_stats_and_metrics(observation: &StatementObservation, plan: &crate::ProcessPlanInfo) {
+    use tidb_metrics::executor as metrics;
+    let has_mpp_traffic = update_mpp_network_traffic(&observation.exec_details, plan);
+    let traffic = tidb_variable::slow_log::load_tikv_exec_details(&observation.exec_details).traffic;
+    let bytes = |value: i64| u64::try_from(value).unwrap_or(0);
+    metrics::EXECUTOR_NETWORK_TRANSMISSION_SENT_TIKV_TOTAL.inc_by(bytes(traffic.sent_kv_total));
+    metrics::EXECUTOR_NETWORK_TRANSMISSION_SENT_TIKV_CROSS_ZONE.inc_by(bytes(traffic.sent_kv_cross_zone));
+    metrics::EXECUTOR_NETWORK_TRANSMISSION_RECEIVED_TIKV_TOTAL.inc_by(bytes(traffic.received_kv_total));
+    metrics::EXECUTOR_NETWORK_TRANSMISSION_RECEIVED_TIKV_CROSS_ZONE.inc_by(bytes(traffic.received_kv_cross_zone));
+    if has_mpp_traffic {
+        metrics::EXECUTOR_NETWORK_TRANSMISSION_SENT_TIFLASH_TOTAL.inc_by(bytes(traffic.sent_mpp_total));
+        metrics::EXECUTOR_NETWORK_TRANSMISSION_SENT_TIFLASH_CROSS_ZONE.inc_by(bytes(traffic.sent_mpp_cross_zone));
+        metrics::EXECUTOR_NETWORK_TRANSMISSION_RECEIVED_TIFLASH_TOTAL.inc_by(bytes(traffic.received_mpp_total));
+        metrics::EXECUTOR_NETWORK_TRANSMISSION_RECEIVED_TIFLASH_CROSS_ZONE.inc_by(bytes(traffic.received_mpp_cross_zone));
+    }
+}
+
+/// Go `ExecStmt.updateMPPNetworkTraffic`: the traffic the statement's MPP
+/// tasks reported joins its `ExecDetails`.
+fn update_mpp_network_traffic(details: &tikv_client::util::ExecDetails, plan: &crate::ProcessPlanInfo) -> bool {
+    let traffic = plan
+        .stmt_runtime_stats_coll
+        .as_ref()
+        .and_then(crate::StoredPlan::downcast_ref::<tidb_execdetails::runtime_stats::RuntimeStatsColl>)
+        .and_then(|coll| coll.get_stmt_cop_runtime_stats().tiflash_network_stats.get());
+    let Some(traffic) = traffic else {
+        return false;
+    };
+    traffic
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .update_tikv_exec_details(details);
+    true
+}
+
+/// The network traffic a statement's MPP tasks report joins its details,
+/// which the slow log, the statement summary and the metrics read.
+#[cfg(test)]
+#[test]
+fn a_statement_details_hold_its_mpp_traffic() {
+    let details = tikv_client::util::ExecDetails::default();
+    let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::default());
+    let plan = crate::ProcessPlanInfo {
+        stmt_runtime_stats_coll: Some(crate::StoredPlan::new(Arc::clone(&coll))),
+        ..crate::ProcessPlanInfo::default()
+    };
+    assert!(!update_mpp_network_traffic(&details, &plan), "no task reported any");
+    let summary = tidb_proto::tipb::ExecutorExecutionSummary {
+        tiflash_network_summary: Some(tidb_proto::tipb::TiFlashNetWorkSummary {
+            inner_zone_send_bytes: Some(1),
+            inter_zone_send_bytes: Some(20),
+            inner_zone_receive_bytes: Some(300),
+            inter_zone_receive_bytes: Some(4000),
+        }),
+        ..Default::default()
+    };
+    coll.record_one_cop_task(1, tidb_kv::store_type::StoreType::TiFlash, &summary);
+    assert!(update_mpp_network_traffic(&details, &plan));
+    let traffic = tidb_variable::slow_log::load_tikv_exec_details(&details).traffic;
+    assert_eq!(
+        [traffic.sent_mpp_total, traffic.sent_mpp_cross_zone, traffic.received_mpp_total, traffic.received_mpp_cross_zone],
+        [21, 20, 4300, 4000]
+    );
 }
 
 /// Go `isStatementRUTTLJob`: a TTL job's own scan, delete or commit.

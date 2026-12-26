@@ -432,13 +432,7 @@ pub(crate) fn cause_mysql_error(error: &(dyn std::error::Error + 'static)) -> My
             None => break,
         }
     }
-    if let Some(error) = cause.downcast_ref::<MysqlError>() {
-        return error.clone();
-    }
-    if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
-        return MysqlError::from_terror(error);
-    }
-    MysqlError::unknown(error.to_string())
+    MysqlError::of_cause(error)
 }
 
 /// Go `isAlterMaterializedScheduleInfoUpdateLockContentionErr`.

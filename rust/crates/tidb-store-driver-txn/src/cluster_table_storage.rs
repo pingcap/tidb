@@ -625,9 +625,6 @@ where
     /// Wall clock of BEGIN, Go's
     /// `tidb_session_transaction_duration_seconds` start point.
     opened_at: std::time::Instant,
-    /// Statements executed inside this transaction, Go's
-    /// `tidb_session_transaction_statement_num` observation input.
-    statement_count: std::cell::Cell<u64>,
     /// Whether this is a pessimistic transaction -- decided by the
     /// session's `tidb_txn_mode` at `BEGIN`, Go's `DefTiDBTxnMode`
     /// (pessimistic) being the default.
@@ -793,17 +790,6 @@ impl<S: StoreClient> SessionTransaction<S> {
         self.opened_at
     }
 
-    /// Statements executed so far in this transaction.
-    pub fn statement_count(&self) -> u64 {
-        self.statement_count.get()
-    }
-
-    /// Counts one statement against this transaction (Go's
-    /// `tidb_session_transaction_statement_num` observation input).
-    pub fn note_statement(&self) {
-        self.statement_count.set(self.statement_count.get() + 1);
-    }
-
     /// Changes the resource group stamped on subsequent reads, locks, prewrite,
     /// commit, cleanup, and lock-resolution requests of this transaction.
     /// Go refreshes the transaction option from each statement context; the
@@ -947,7 +933,6 @@ impl<S: StoreClient> SessionTransaction<S> {
         };
         Self {
             opened_at: std::time::Instant::now(),
-            statement_count: std::cell::Cell::new(0),
             shared: TxnShared::new(state),
             start_ts,
             pessimistic,

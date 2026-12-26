@@ -81,7 +81,7 @@ impl Drop for GlobalConfigKeeper {
         self.syncer.stop();
         if let Some(worker) = self.worker.take() {
             if let Err(payload) = worker.join() {
-                crate::domain::log_recovered_panic("globalConfigSyncerKeeper", payload.as_ref());
+                tidb_util::misc::recover("domain", "globalConfigSyncerKeeper", payload);
             }
         }
     }

@@ -43,6 +43,7 @@ mod gcs_tests;
 mod cloud_tests;
 
 pub use cloud::{new_azure_blob_storage, new_gcs_storage, new_s3_storage, CloudStorage};
+pub use gcsclient::get_active_upload_worker_count;
 pub use error::{berrors, stack_msg, Error, ErrorKind};
 pub use hdfs::HdfsStorage;
 pub use local::{LocalStorage, LOCAL_URI_PREFIX, TOMBSTONE_SIZE};

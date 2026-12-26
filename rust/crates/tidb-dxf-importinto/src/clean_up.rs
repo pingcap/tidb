@@ -148,13 +148,7 @@ fn send_meter_on_clean_in_parallel(
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => fail(error),
                     // Go `util.GetRecoverError`: `errors.Errorf("%v", r)`.
-                    Err(payload) => fail(plain(
-                        payload
-                            .downcast_ref::<&str>()
-                            .map(|message| (*message).to_owned())
-                            .or_else(|| payload.downcast_ref::<String>().cloned())
-                            .unwrap_or_else(|| "non-string panic payload".to_owned()),
-                    )),
+                    Err(payload) => fail(plain(tidb_logutil::panic_text(&*payload))),
                 }
             });
         }

@@ -69,7 +69,6 @@ use tidb_datatype::SessionTimeZone;
 use tidb_datatype::{core_time_from_datetime, Datum, Time, TimeType};
 use tidb_hack::raw_bytes::str_to_bytes;
 use tidb_model::ColumnInfo;
-use tidb_plancodec::decode_plan;
 
 use crate::statement_summary::{
     avg_float, avg_float_4_uint, avg_int, avg_sum_float, convert_empty_to_nil, format_backoff_types,
@@ -445,8 +444,7 @@ pub fn column_factory(name: &str) -> Option<ColumnFactory> {
         }
         PLAN_DIGEST_STR => |_, record| Datum::new_string_datum(record.plan_digest.as_bytes()),
         PLAN_STR => |_, record| {
-            // Go logs the decode failure and falls back to the empty plan.
-            let plan = decode_plan(&record.sample_plan).unwrap_or_default();
+            let plan = crate::statement_summary::decode_sample_plan(record.sample_plan.as_ref(), &record.normalized_sql);
             Datum::new_string_datum(plan)
         },
         BINARY_PLAN => |_, record| Datum::new_string_datum(record.sample_binary_plan.as_bytes()),

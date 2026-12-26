@@ -22,16 +22,20 @@ use tidb_jemalloc as _;
 
 use tidb_goruntime::chan::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
 use tidb_goruntime::chan as mpsc;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, OnceLock};
 use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use prometheus::{exponential_buckets, HistogramOpts, HistogramVec};
-use tidb_metrics::ddl::RETRYABLE_ERROR_COUNT;
+use tidb_metrics::ddl::{
+    DDL_DEPLOY_SYNCER_DURATION, DDL_OWNER_HANDLE_SYNCER_DURATION, RETRYABLE_ERROR_COUNT, STATE_SYNCER_INIT,
+    UPDATE_GLOBAL_STATE,
+};
+use tidb_metrics::ret_label;
 use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserializer, Serialize};
 use tidb_log::{Field, Value};
-use tidb_pd_client::{EtcdClient, EtcdError, EtcdLeaseSession, EtcdWatcher};
+use tidb_pd_client::{EtcdClient, EtcdError, EtcdWatcher};
+use tidb_util::etcd::{new_session, LeaseClient, Session, NEW_SESSION_DEFAULT_RETRY_CNT};
 use tidb_gocontext::{Context, CtxError};
 
 /// Go `util.ServerGlobalState`.
@@ -46,65 +50,8 @@ const GET_KEY_TIMEOUT: Duration = Duration::from_secs(1);
 const PUT_KEY_TIMEOUT: Duration = Duration::from_secs(2);
 const GET_KEY_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 const PUT_KEY_RETRY_INTERVAL: Duration = Duration::from_millis(30);
-const NEW_SESSION_RETRY_INTERVAL: Duration = Duration::from_millis(200);
-const SESSION_TTL_SECONDS: i64 = 90;
+const SESSION_TTL_SECONDS: i64 = tidb_ddl_util::SESSION_TTL;
 const STATE_PROMPT: &str = "global-state-syncer";
-
-static DEPLOY_SYNCER_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register_histogram(
-        "tidb_ddl_deploy_syncer_duration_seconds",
-        "Bucketed histogram of processing time (s) of deploy syncer",
-        0.001,
-        20,
-    )
-});
-
-static OWNER_HANDLE_SYNCER_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register_histogram(
-        "tidb_ddl_owner_handle_syncer_duration_seconds",
-        "Bucketed histogram of processing time (s) of handle syncer",
-        0.001,
-        20,
-    )
-});
-
-static NEW_SESSION_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
-    let histogram = HistogramVec::new(
-        HistogramOpts::new(
-            "tidb_owner_new_session_duration_seconds",
-            "Bucketed histogram of processing time (s) of new session.",
-        )
-        .buckets(exponential_buckets(0.0005, 2.0, 22).expect("valid session buckets")),
-        &["type", "result"],
-    )
-    .expect("valid new-session histogram");
-    prometheus::default_registry()
-        .register(Box::new(histogram.clone()))
-        .expect("register new-session histogram");
-    histogram
-});
-
-
-fn register_histogram(name: &str, help: &str, start: f64, count: usize) -> HistogramVec {
-    let histogram = HistogramVec::new(
-        HistogramOpts::new(name, help)
-            .buckets(exponential_buckets(start, 2.0, count).expect("valid syncer buckets")),
-        &["type", "result"],
-    )
-    .expect("valid syncer histogram");
-    prometheus::default_registry()
-        .register(Box::new(histogram.clone()))
-        .expect("register syncer histogram");
-    histogram
-}
-
-fn result_label<T, E>(result: &Result<T, E>) -> &'static str {
-    if result.is_ok() {
-        "ok"
-    } else {
-        "err"
-    }
-}
 
 fn child_timeout(context: &Context, maximum: Duration) -> Result<Duration, Error> {
     if let Some(error) = context.err() {
@@ -286,6 +233,8 @@ impl WatchChannel {
 pub enum Error {
     /// Etcd get/put/watch failure.
     Etcd(EtcdError),
+    /// No etcd session could be made.
+    Session(String),
     /// Stored state is not valid Go `StateInfo` JSON.
     Json(serde_json::Error),
     /// The caller's Go-style context was cancelled or its deadline elapsed.
@@ -296,6 +245,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Etcd(error) => write!(formatter, "{error}"),
+            Self::Session(error) => write!(formatter, "{error}"),
             Self::Json(error) => write!(formatter, "{error}"),
             Self::Context(error) => write!(formatter, "{error}"),
         }
@@ -338,62 +288,13 @@ pub trait Syncer: Send + Sync {
     fn rewatch(&self, context: &Context);
 }
 
-fn create_session(
-    client: &Arc<EtcdClient>,
-    context: &Context,
-    log_prefix: &str,
-) -> Result<EtcdLeaseSession, Error> {
-    let mut last = None;
-    for failed_count in 0..KEY_OP_DEFAULT_RETRY_COUNT {
-        if let Some(error) = context.err() {
-            return Err(error.into());
-        }
-        let timeout = context
-            .deadline()
-            .map_or_else(|| client.timeout(), |deadline| deadline.saturating_duration_since(Instant::now()));
-        let session_context = context.clone();
-        let started = Instant::now();
-        let result = client.lease_session(SESSION_TTL_SECONDS, timeout, move || {
-            session_context.err().is_some()
-        });
-        NEW_SESSION_HISTOGRAM
-            .with_label_values(&[log_prefix, result_label(&result)])
-            .observe(started.elapsed().as_secs_f64());
-        match result {
-            Ok(session) => return Ok(session),
-            Err(error) => {
-                if failed_count % 15 == 0 {
-                    tidb_ddl_logutil::ddl_logger().warn(
-                        "failed to establish new session to etcd",
-                        &[
-                            Field::new("ownerInfo", Value::Str(log_prefix.to_owned())),
-                            Field::new(
-                                "error",
-                                Value::Error {
-                                    basic: error.to_string(),
-                                    verbose: None,
-                                },
-                            ),
-                        ],
-                    );
-                }
-                last = Some(error);
-                tidb_goruntime::proc::sleep(NEW_SESSION_RETRY_INTERVAL);
-            }
-        }
-    }
-    Err(last
-        .expect("the retry loop performs at least one session attempt")
-        .into())
-}
-
 /// Go `etcdSyncer`.
 pub struct EtcdSyncer {
     client: Arc<EtcdClient>,
     path: Vec<u8>,
     cluster_state: RwLock<StateInfo>,
     watcher: Arc<Mutex<Option<(EtcdWatcher, WatchChannel)>>>,
-    session: Mutex<Option<EtcdLeaseSession>>,
+    session: Mutex<Option<Session>>,
 }
 
 impl EtcdSyncer {
@@ -525,9 +426,11 @@ impl Syncer for EtcdSyncer {
     fn init(&self, context: &Context) -> Result<(), Error> {
         let started = Instant::now();
         let result = (|| {
-            let path = String::from_utf8_lossy(&self.path);
+            let log_prefix = format!("[{STATE_PROMPT}] {}", String::from_utf8_lossy(&self.path));
+            let etcd_cli = Arc::clone(&self.client) as Arc<dyn LeaseClient>;
             let session =
-                create_session(&self.client, context, &format!("[{STATE_PROMPT}] {path}"))?;
+                new_session(context, &log_prefix, &etcd_cli, NEW_SESSION_DEFAULT_RETRY_CNT, SESSION_TTL_SECONDS)
+                    .map_err(Error::Session)?;
             *self
                 .session
                 .lock()
@@ -541,8 +444,8 @@ impl Syncer for EtcdSyncer {
             }
             Ok(())
         })();
-        DEPLOY_SYNCER_HISTOGRAM
-            .with_label_values(&["init_global_state", result_label(&result)])
+        DDL_DEPLOY_SYNCER_DURATION
+            .with_label_values(&[STATE_SYNCER_INIT, ret_label(&result)])
             .observe(started.elapsed().as_secs_f64());
         result
     }
@@ -551,8 +454,8 @@ impl Syncer for EtcdSyncer {
         let started = Instant::now();
         let value = state.marshal()?;
         let result = self.put_with_retry(context, &value);
-        OWNER_HANDLE_SYNCER_HISTOGRAM
-            .with_label_values(&["update_global_state", result_label(&result)])
+        DDL_OWNER_HANDLE_SYNCER_DURATION
+            .with_label_values(&[UPDATE_GLOBAL_STATE, ret_label(&result)])
             .observe(started.elapsed().as_secs_f64());
         result
     }
@@ -591,8 +494,8 @@ impl Syncer for EtcdSyncer {
             .cluster_state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = state.clone();
-        OWNER_HANDLE_SYNCER_HISTOGRAM
-            .with_label_values(&["update_global_state", "ok"])
+        DDL_OWNER_HANDLE_SYNCER_DURATION
+            .with_label_values(&[UPDATE_GLOBAL_STATE, "ok"])
             .observe(started.elapsed().as_secs_f64());
         Ok(state)
     }
@@ -631,10 +534,7 @@ impl Syncer for EtcdSyncer {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(watcher);
                 }
-                DEPLOY_SYNCER_HISTOGRAM
-                    .with_label_values(&["rewatch", "ok"])
-                    .observe(started.elapsed().as_secs_f64());
-                tidb_ddl_logutil::ddl_logger().info("syncer rewatch global info finished", &[]);
+                tidb_ddl_util::watcher::rewatch_finished(started);
             });
     }
 }
@@ -761,15 +661,6 @@ mod tests {
             .sum()
     }
 
-    fn histogram_count(histogram: &HistogramVec) -> u64 {
-        histogram
-            .collect()
-            .iter()
-            .flat_map(|family| family.get_metric())
-            .map(|metric| metric.get_histogram().get_sample_count())
-            .sum()
-    }
-
     #[test]
     fn state_info_uses_go_json() {
         let state = StateInfo::new(STATE_UPGRADING);
@@ -855,16 +746,6 @@ mod tests {
             put_started.elapsed() >= PUT_KEY_RETRY_INTERVAL * 3,
             "PutKVToEtcd sleeps 30ms after every failed put, including the last"
         );
-    }
-
-    #[test]
-    fn new_session_metric_records_each_go_retry_attempt() {
-        let _guard = metric_test_guard();
-        let client =
-            Arc::new(EtcdClient::connect(["127.0.0.1:1"], Duration::from_millis(20)).unwrap());
-        let before = histogram_count(&NEW_SESSION_HISTOGRAM);
-        assert!(create_session(&client, &Context::background(), "[test] /state").is_err());
-        assert_eq!(histogram_count(&NEW_SESSION_HISTOGRAM), before + 3);
     }
 
     #[test]

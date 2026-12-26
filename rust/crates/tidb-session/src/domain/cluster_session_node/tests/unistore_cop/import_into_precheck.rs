@@ -13,16 +13,19 @@ use tidb_executor_importer::{self as importer, job, precheck::PrecheckSession};
 #[derive(Default)]
 struct FakeEtcd(Mutex<BTreeMap<String, Vec<u8>>>);
 
-impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for FakeEtcd {
+impl tidb_util::etcd::LeaseClient for FakeEtcd {
     fn lease_grant(&self, _: i64) -> Result<i64, String> {
         Ok(1)
     }
-    fn lease_keep_alive_once(&self, _: i64) -> Result<(), String> {
-        Ok(())
+    fn lease_keep_alive_ttl(&self, _: i64) -> Result<i64, String> {
+        Ok(1)
     }
     fn lease_revoke(&self, _: i64) -> Result<(), String> {
         Ok(())
     }
+}
+
+impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for FakeEtcd {
     fn put_with_lease(&self, key: &str, value: &[u8], _: i64) -> Result<(), String> {
         self.put(key, value)
     }

@@ -32,9 +32,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use prometheus::core::{AtomicF64, GenericCounter, GenericGauge};
 use prometheus::Histogram;
-use tidb_metrics::server::{
-    TIDB_SERVER_TTL_JOB_STATUS, TIDB_SERVER_TTL_PHASE_TIME, TIDB_SERVER_TTL_PROCESSED_EXPIRED_ROWS,
-    TIDB_SERVER_TTL_TASK_STATUS, TIDB_SERVER_TTL_WATERMARK_DELAY, TTL_QUERY_DURATION,
+use tidb_metrics::ttl::{
+    TTL_JOB_STATUS, TTL_PHASE_TIME, TTL_PROCESSED_EXPIRED_ROWS_COUNTER,
+    TTL_TASK_STATUS, TTL_WATERMARK_DELAY, TTL_QUERY_DURATION,
 };
 
 /// Go `PhaseIdle`.
@@ -70,7 +70,7 @@ fn query_duration(sql_type: &str, result: &str) -> Histogram {
 }
 
 fn processed_rows(sql_type: &str, result: &str) -> GenericCounter<AtomicF64> {
-    TIDB_SERVER_TTL_PROCESSED_EXPIRED_ROWS.with(&labels(&[("sql_type", sql_type), ("result", result)]))
+    TTL_PROCESSED_EXPIRED_ROWS_COUNTER.with(&labels(&[("sql_type", sql_type), ("result", result)]))
 }
 
 /// Go `SelectSuccessDuration`.
@@ -98,16 +98,16 @@ pub static DELETE_ERROR_EXPIRED_ROWS: LazyLock<GenericCounter<AtomicF64>> =
 
 /// Go `RunningJobsCnt`.
 pub static RUNNING_JOBS_CNT: LazyLock<GenericGauge<AtomicF64>> =
-    LazyLock::new(|| TIDB_SERVER_TTL_JOB_STATUS.with(&labels(&[("type", "running")])));
+    LazyLock::new(|| TTL_JOB_STATUS.with(&labels(&[("type", "running")])));
 /// Go `CancellingJobsCnt`.
 pub static CANCELLING_JOBS_CNT: LazyLock<GenericGauge<AtomicF64>> =
-    LazyLock::new(|| TIDB_SERVER_TTL_JOB_STATUS.with(&labels(&[("type", "cancelling")])));
+    LazyLock::new(|| TTL_JOB_STATUS.with(&labels(&[("type", "cancelling")])));
 /// Go `ScanningTaskCnt`.
 pub static SCANNING_TASK_CNT: LazyLock<GenericGauge<AtomicF64>> =
-    LazyLock::new(|| TIDB_SERVER_TTL_TASK_STATUS.with(&labels(&[("type", "scanning")])));
+    LazyLock::new(|| TTL_TASK_STATUS.with(&labels(&[("type", "scanning")])));
 /// Go `DeletingTaskCnt`.
 pub static DELETING_TASK_CNT: LazyLock<GenericGauge<AtomicF64>> =
-    LazyLock::new(|| TIDB_SERVER_TTL_TASK_STATUS.with(&labels(&[("type", "deleting")])));
+    LazyLock::new(|| TTL_TASK_STATUS.with(&labels(&[("type", "deleting")])));
 
 /// One entry of Go `WaterMarkScheduleDelayNames`.
 pub struct WaterMarkScheduleDelayName {
@@ -152,7 +152,7 @@ fn init_worker_phases(worker_type: &str) -> HashMap<&'static str, GenericCounter
         .map(|phase| {
             (
                 *phase,
-                TIDB_SERVER_TTL_PHASE_TIME.with(&labels(&[("type", worker_type), ("phase", phase)])),
+                TTL_PHASE_TIME.with(&labels(&[("type", worker_type), ("phase", phase)])),
             )
         })
         .collect()
@@ -271,7 +271,7 @@ pub fn update_delay_metrics(records: &HashMap<i64, DelayMetricsRecord>) {
         *schedule_metrics.entry(name).or_insert(0.0) += 1.0;
     }
     for (delay, value) in schedule_metrics {
-        TIDB_SERVER_TTL_WATERMARK_DELAY
+        TTL_WATERMARK_DELAY
             .with(&labels(&[("type", "schedule"), ("name", delay)]))
             .set(value);
     }
@@ -279,7 +279,7 @@ pub fn update_delay_metrics(records: &HashMap<i64, DelayMetricsRecord>) {
 
 /// Go `ClearDelayMetrics`.
 pub fn clear_delay_metrics() {
-    TIDB_SERVER_TTL_WATERMARK_DELAY.reset();
+    TTL_WATERMARK_DELAY.reset();
 }
 
 #[cfg(test)]

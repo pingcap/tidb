@@ -18,7 +18,7 @@ use tidb_objstore::storeapi::{Storage, WriterOption};
 
 use crate::reader::read_all_data;
 use crate::split::WRITE_STEP_MEM_SHARE_COUNT;
-use crate::{int_field, str_field, Result};
+use crate::{int_field, Result};
 
 /// Go `getEngineMemoryLimit`.
 fn get_engine_memory_limit(mem_capacity: i64) -> i64 {
@@ -118,7 +118,7 @@ impl Engine {
         tidb_log::info(
             "create external engine",
             &[
-                str_field("memLimitForLoadRange", &tidb_config_configtypes::bytes_size(mem_limit as f64)),
+                tidb_log::Field::string("memLimitForLoadRange", &tidb_config_configtypes::bytes_size(mem_limit as f64)),
                 int_field("dataFileCount", cfg.data_files.len() as i64),
                 int_field("jobKeysCount", cfg.job_keys.len() as i64),
                 int_field("splitKeysCount", cfg.split_keys.len() as i64),
@@ -268,7 +268,7 @@ impl Engine {
                 int_field("droppedSize", self.mem_kvs_and_buffers.dropped_size as i64),
                 int_field("loadedKVs", loaded_kvs as i64),
                 int_field("loadedSize", self.mem_kvs_and_buffers.size as i64),
-                str_field("onDup", &self.on_dup.to_string()),
+                tidb_log::Field::string("onDup", &self.on_dup.to_string()),
                 int_field("dupCount", dup_count as i64),
                 int_field("recordedDupCount", recorded as i64),
                 int_field("totalRecordedDupCount", self.recorded_dup_cnt as i64),
@@ -308,7 +308,7 @@ impl Engine {
             .storage
             .create(ctx, &dup_file, Some(&WriterOption { concurrency: 1, part_size: 3 * MIN_UPLOAD_PART_SIZE }))
             .map_err(|e| {
-                tidb_log::error("create dup writer failed", &[str_field("error", &e.to_string())]);
+                tidb_log::error("create dup writer failed", &[tidb_log::Field::string("error", &e.to_string())]);
                 crate::sst(e.into())
             })?;
         self.dup_file = dup_file;
@@ -323,7 +323,7 @@ impl Engine {
             return Ok(());
         };
         writer.close(ctx).map_err(|e| {
-            tidb_log::error("close dup writer failed", &[str_field("error", &e.to_string())]);
+            tidb_log::error("close dup writer failed", &[tidb_log::Field::string("error", &e.to_string())]);
             crate::sst(e.into())
         })
     }

@@ -48,11 +48,16 @@ pub(crate) struct AfFinalResult {
 /// tracker's kill among them) becomes an error on `output`, and the worker's
 /// remaining deferred work still runs.
 pub(crate) fn recover_hash_agg(output: &tidb_goruntime::chan::Sender<AfFinalResult>, body: impl FnOnce()) {
-    if let Err(error) = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
+    let log = |panic: &(dyn std::any::Any + Send)| {
+        tidb_logutil::bg_logger().warn(
+            "parallel hash aggregation panicked",
+            &tidb_driver_error::panic_recovery::panic_fields("error", panic),
+        );
+    };
+    if let Err(error) = tidb_driver_error::panic_recovery::recover_and_log(log, || {
         body();
         Ok(())
     }) {
-        tracing::warn!(?error, "parallel hash aggregation panicked");
         let _ = output.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
     }
 }

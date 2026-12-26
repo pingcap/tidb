@@ -370,13 +370,12 @@ impl ShuffleWorker {
     }
 }
 
+/// Go `recoveryShuffleExec`.
 fn report_panic(output: &Sender<ShuffleOutput>, payload: Box<dyn std::any::Any + Send>) {
-    let message = payload
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| payload.downcast_ref::<&str>().copied())
-        .unwrap_or("shuffle panicked");
-    let _ = output.send(ShuffleOutput::Err(ExecError::internal(message.to_owned())));
+    let error = tidb_driver_error::panic_recovery::get_recover_error(&*payload);
+    let _ = output.send(ShuffleOutput::Err(error));
+    tidb_logutil::bg_logger()
+        .warn("shuffle panicked", &tidb_driver_error::panic_recovery::panic_fields("error", &*payload));
 }
 
 /// Go `partitionSplitter` (`shuffle.go:440`): assigns each input row a worker.

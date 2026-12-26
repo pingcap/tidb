@@ -512,12 +512,12 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.stmt_hints
     }
 
-    fn transaction_table_delta_ref(&self) -> &std::sync::Arc<tidb_variable::table_delta::TableDeltaMap> {
-        &self.transaction_table_delta
+    fn txn_writes_ref(&self) -> &std::sync::Arc<tidb_variable::table_delta::TxnWrites> {
+        &self.txn_writes
     }
 
-    fn transaction_table_delta_mut(&mut self) -> &mut std::sync::Arc<tidb_variable::table_delta::TableDeltaMap> {
-        &mut self.transaction_table_delta
+    fn txn_writes_mut(&mut self) -> &mut std::sync::Arc<tidb_variable::table_delta::TxnWrites> {
+        &mut self.txn_writes
     }
 
 

@@ -633,12 +633,6 @@ impl OpenClusterTransaction for MockSessionTransaction {
         self.cluster.txn_sources.lock().unwrap().push(source);
     }
 
-    fn statement_count(&self) -> u64 {
-        0
-    }
-
-    fn note_statement(&self) {}
-
     fn set_resource_group_name(&self, name: &str) -> Result<(), String> {
         self.cluster.record_resource_group(name);
         Ok(())

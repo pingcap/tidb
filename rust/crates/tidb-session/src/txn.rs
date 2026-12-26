@@ -34,6 +34,7 @@ use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
 use tidb_infoschema::SessionExtendedInfoSchema;
 
 use crate::txn_mode_for_begin;
+use tidb_metrics::ttl::TTL_INSERT_ROWS_COUNT;
 use crate::{Session, SessionTxnMode};
 
 /// A persisted schema image and the storage authority's retained timestamp guard.
@@ -167,8 +168,8 @@ pub(crate) struct Savepoint {
     /// `RollbackMemDBToCheckpoint` truncates back to. `None` for a transaction
     /// no store transaction backs (a stale read).
     buffer: Option<BufferCheckpoint>,
-    /// The Go `TxnCtx.TableDeltaMap` alongside the row checkpoint.
-    table_delta: tidb_variable::table_delta::TableDeltaSavepoint,
+    /// The written rows' part of Go's `TxnCtx` alongside the row checkpoint.
+    txn_writes: tidb_variable::table_delta::TxnWritesSavepoint,
 }
 
 /// The session's LOCAL temporary tables while they are OFF the catalog, and
@@ -630,10 +631,10 @@ impl Session {
         *self.assert_lock_errors.get_or_insert_with(Default::default).entry(name.into()).or_default() += 1;
     }
 
-    /// Go `LazyTxn.Commit`'s `updateState(txninfo.TxnCommitting)`.
-    pub(crate) fn publish_transaction_committing(&self) {
+    /// The `updateState` of Go `LazyTxn.Commit` and `Rollback`.
+    pub(crate) fn update_transaction_state(&self, state: tidb_txninfo::txn_info::TxnRunningState) {
         if let Some(process) = &self.process {
-            process.transaction_state("Committing");
+            process.transaction_state(state);
         }
     }
 
@@ -1021,7 +1022,6 @@ impl Session {
         let Some(txn) = self.take_txn_ctx() else {
             return;
         };
-        self.publish_transaction_committing();
         if let Some((ts, _)) = txn.stale {
             // Go's stale transaction is read-only by construction; its
             // COMMIT publishes nothing, and `setLastTxnInfoBeforeTxnEnd`
@@ -1043,10 +1043,7 @@ impl Session {
             self.record_statement_ended_txn();
         }
         if let Some(ctx) = self.take_txn_ctx() {
-            self.clear_table_delta();
-            if let Some(process) = &self.process {
-                process.transaction_state("RollingBack");
-            }
+            self.clear_txn_writes();
             // Go `setLastTxnInfoBeforeTxnEnd`: an activated transaction that
             // ends without a commit leaves the start-only record. The store
             // transaction records its own; a stale one is recorded here.
@@ -1403,6 +1400,9 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
     }
 
     fn rollback_txn(&mut self, txn: &mut (dyn TxnManagerOps + 'a)) -> Result<(), DriverError> {
+        // Go `finishStmt`: the statement ends outside a transaction, so
+        // `CommitTxn` counts its `TxnCtx`'s rows.
+        TTL_INSERT_ROWS_COUNT.inc_by(self.txn_writes.take_insert_ttl_rows_count() as f64);
         self.leave_txn_ctx_for_rollback();
         // Go `executeRollback`: a valid transaction's duration under the
         // `rollback` label (`RollbackTxn` itself observes nothing).
@@ -1432,11 +1432,11 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
     /// then APPEND the new one, which moves the name to the END of the stack.
     fn add_savepoint(&mut self, name: &str, txn: &mut (dyn TxnManagerOps + 'a)) -> Result<(), DriverError> {
         let buffer = txn.savepoint_checkpoint(self)?;
-        let table_delta = self.table_delta_savepoint();
+        let txn_writes = self.txn_writes_savepoint();
         let Some(ctx) = &mut self.txn_ctx else {
             return Ok(());
         };
-        ctx.savepoints.add(name, Savepoint { buffer, table_delta });
+        ctx.savepoints.add(name, Savepoint { buffer, txn_writes });
         Ok(())
     }
 
@@ -1447,15 +1447,15 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
         let found = self.txn_ctx.as_mut().and_then(|ctx| {
             ctx.savepoints
                 .rollback_to_savepoint(name)
-                .map(|savepoint| (savepoint.buffer.clone(), savepoint.table_delta.clone()))
+                .map(|savepoint| (savepoint.buffer.clone(), savepoint.txn_writes.clone()))
         });
-        let Some((buffer, table_delta)) = found else {
+        let Some((buffer, txn_writes)) = found else {
             return false;
         };
         if let Some(buffer) = &buffer {
             txn.rollback_to_checkpoint(buffer);
         }
-        self.restore_table_delta_savepoint(table_delta);
+        self.restore_txn_writes_savepoint(txn_writes);
         true
     }
 

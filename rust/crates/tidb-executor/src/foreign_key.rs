@@ -1423,6 +1423,24 @@ pub(crate) struct FKCheckRuntimeStats {
     pub(crate) keys: usize,
 }
 
+/// Go `updateFKCheckLockStats`: a pessimistic statement locks the keys its
+/// foreign-key checks deferred after it ran, and `lock` is what that took.
+pub fn update_fk_check_lock_stats(
+    plan: &PhysicalPlan,
+    runtime_stats: &tidb_execdetails::runtime_stats::RuntimeStatsColl,
+    lock: Duration,
+) {
+    let PhysicalPlan::Dml(root) = plan else {
+        return;
+    };
+    for check in root.fk_triggers.iter().filter(|trigger| !matches!(trigger.kind, FkTriggerKind::Cascade { .. })) {
+        runtime_stats.register_stats(
+            i64::from(check.id),
+            Box::new(FKCheckRuntimeStats { total: lock, lock, ..FKCheckRuntimeStats::default() }),
+        );
+    }
+}
+
 impl tidb_execdetails::RuntimeStats for FKCheckRuntimeStats {
     fn string(&self) -> String {
         let mut buf = String::with_capacity(32);

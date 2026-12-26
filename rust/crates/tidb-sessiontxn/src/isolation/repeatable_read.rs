@@ -286,10 +286,6 @@ mod tests {
         fn opened_at(&self) -> std::time::Instant {
             std::time::Instant::now()
         }
-        fn statement_count(&self) -> u64 {
-            0
-        }
-        fn note_statement(&self) {}
         fn set_resource_group_name(&self, _name: &str) -> Result<(), String> {
             Ok(())
         }

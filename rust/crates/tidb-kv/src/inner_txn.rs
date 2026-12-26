@@ -256,12 +256,7 @@ pub fn print_long_time_internal_txn(
     tidb_logutil::bg_logger().info(
         &format!("An internal transaction running by {owner} lasts long time"),
         &[
-            tidb_log::Field::new(
-                "time",
-                tidb_log::Value::Duration(
-                    i64::try_from(observation.elapsed.as_nanos()).unwrap_or(i64::MAX),
-                ),
-            ),
+            tidb_log::Field::duration("time", observation.elapsed),
             tidb_log::Field::new("startTS", tidb_log::Value::U64(observation.start_ts)),
             tidb_log::Field::new(
                 "start time",

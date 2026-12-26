@@ -2546,11 +2546,7 @@ impl<S: QuerySession> Drop for CommandConnection<S> {
 }
 
 fn connection_panic_message(payload: Box<dyn std::any::Any + Send>, connection_id: u64) -> String {
-    let message = payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "non-string panic payload".to_owned());
+    let message = tidb_logutil::panic_text(&*payload);
     // Go `clientConn.Run`'s recover: "connection running loop panic" with
     // `err` and `stack` under the connection's `conn` field.
     tidb_logutil::with_conn_id(&tidb_logutil::bg_logger(), connection_id).error(
@@ -2973,6 +2969,7 @@ fn run_connection_commands<S: QuerySession>(
             engine.metrics_resource_group(),
             engine.metrics_statement_resource_group(),
         );
+        engine.with_statement_metrics(&mut |dbs, details| command_metrics.set_statement(dbs, details));
         if dispatch_result.is_err() {
             crate::query_metrics::record_error();
         }

@@ -468,6 +468,55 @@ mod column_to_proto_tests {
     }
 }
 
+/// Go `Recover`, for the `panic` that `catch_unwind` or a join returned:
+/// logs it and counts it under `metrics_label`. The caller does what Go's
+/// `recoverFn` would.
+pub fn recover(metrics_label: &str, func_info: &str, panic: Box<dyn std::any::Any + Send>) {
+    let text = tidb_logutil::panic_text(panic.as_ref());
+    tidb_logutil::bg_logger().error(
+        "panic in the recoverable goroutine",
+        &[
+            tidb_log::Field::string("label", metrics_label),
+            tidb_log::Field::string("funcInfo", func_info),
+            tidb_log::Field::string("r", &text),
+            tidb_logutil::zap_stack(),
+        ],
+    );
+    tidb_metrics::panic::PANIC_TOTAL.with_label_values(&[metrics_label]).inc();
+    if tidb_intest::in_test() && text.contains("assert failed") {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Runs `f` under Go's `defer Recover(metrics_label, func_info, nil, false)`,
+/// answering whether it returned.
+pub fn with_recover(metrics_label: &str, func_info: &str, f: impl FnOnce()) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .map_err(|panic| recover(metrics_label, func_info, panic))
+        .is_ok()
+}
+
+/// `f` as a goroutine's body under Go's
+/// `defer Recover(metrics_label, func_info, nil, false)`.
+pub fn recovered(metrics_label: &'static str, func_info: &'static str, f: impl FnOnce()) -> impl FnOnce() {
+    move || {
+        with_recover(metrics_label, func_info, f);
+    }
+}
+
+/// `f` as a goroutine's body under Go's
+/// `defer Recover(metrics_label, func_info, nil, true)`: the server does not
+/// work without this goroutine, so its panic ends the process.
+pub fn recovered_or_quit(metrics_label: &'static str, func_info: &'static str, f: impl FnOnce()) -> impl FnOnce() {
+    move || {
+        if !with_recover(metrics_label, func_info, f) {
+            // Wait for metrics to be pushed.
+            tidb_goruntime::proc::sleep(std::time::Duration::from_secs(15));
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Go `RetryInterval`: the retry interval in milliseconds.
 pub const RETRY_INTERVAL: u64 = 500;
 

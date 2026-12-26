@@ -413,10 +413,7 @@ pub fn do_dml_works(s: &mut dyn UpgradeSession) -> UpgradeResult {
             "doDMLWorks failed",
             &[
                 tidb_log::Field::new("error", tidb_log::Value::Str(error.error_string())),
-                tidb_log::Field::new(
-                    "sleeping time",
-                    tidb_log::Value::Duration(i64::try_from(sleep_time.as_nanos()).unwrap_or(i64::MAX)),
-                ),
+                tidb_log::Field::duration("sleeping time", sleep_time),
             ],
         );
         tidb_goruntime::proc::sleep(sleep_time);

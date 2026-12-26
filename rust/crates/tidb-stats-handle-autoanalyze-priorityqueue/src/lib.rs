@@ -992,6 +992,13 @@ pub struct RunningAnalysisJob {
     queue: std::sync::Weak<AnalysisPriorityQueue>,
 }
 
+/// Go `AnalysisJob.String`.
+impl fmt::Display for RunningAnalysisJob {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.job.fmt(formatter)
+    }
+}
+
 impl RunningAnalysisJob {
     /// Go `GetTableID`.
     pub fn table_id(&self) -> i64 {
@@ -1010,16 +1017,23 @@ impl RunningAnalysisJob {
         result
     }
 
-    /// Go `Analyze`, including the registered success/failure hook.
+    /// Go `Analyze`, including the registered success/failure hook, which
+    /// Go defers: it also runs when the job panics.
     pub fn analyze(self) -> bool {
         let Some(queue) = self.queue.upgrade() else {
             return false;
         };
-        let success = self.job.analyze(queue.source.as_ref());
+        let analyzed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.job.analyze(queue.source.as_ref())
+        }));
+        let success = matches!(analyzed, Ok(true));
         if success {
             queue.finish_success(self.job.table_id());
         } else {
             queue.finish_failure(self.job.table_id(), true);
+        }
+        if let Err(panic) = analyzed {
+            std::panic::resume_unwind(panic);
         }
         success
     }
@@ -1065,9 +1079,10 @@ impl AnalysisPriorityQueue {
             let Some(queue) = queue.upgrade() else {
                 return;
             };
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                queue.run(receiver);
-            }));
+            // Go `pq.wg.RunWithRecover(pq.run, nil)`.
+            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| queue.run(receiver))) {
+                tidb_logutil::log_wait_group_panic(panic.as_ref());
+            }
             queue.reset_sync_fields();
         });
         *self.lock_worker() = Some(QueueWorker { stop, join });
@@ -1205,7 +1220,7 @@ impl AnalysisPriorityQueue {
             self.handle_ddl_event_unrecovered(run_auto_analyze, event)
         }))
         .unwrap_or_else(|payload| {
-            tidb_logutil::log_recovered_panic("AnalysisPriorityQueue.HandleDDLEvent", payload.as_ref());
+            tidb_util::misc::recover("stats", "AnalysisPriorityQueue.HandleDDLEvent", payload);
             Ok(())
         })
     }

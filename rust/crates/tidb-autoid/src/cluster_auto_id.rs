@@ -55,27 +55,24 @@
 //! the mechanism that keeps the counters disjoint, so it is a normal event,
 //! not an error.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::RwLock;
 use std::time::{Duration, Instant};
 
+use crate::autoid_errors::{ERR_AUTOINC_READ_FAILED, ERR_INVALID_INCREMENT_AND_OFFSET};
+use crate::counter_txn::run_counter_txn;
 use crate::AutoIdCall;
 use crate::{advance, calc_needed_batch_size, AllocatorRuntimeStats, AutoIdStore, AutoIdStoreError};
-use tidb_meta::{key, value};
+use tidb_gocontext::CtxError;
+use tidb_log::{Field, Value};
+use tidb_meta::key;
+use tidb_metrics::meta::{observe_operation, AUTOID_OPERATION_DURATION, GLOBAL_AUTO_ID, TABLE_AUTO_ID_ALLOC, TABLE_AUTO_ID_REBASE};
+use tidb_metrics::session::AUTO_ID_REQ_DURATION;
 use tidb_model::table_info::TableInfo;
+use tidb_terror::MysqlError;
 use tidb_kv::kv_storage::Storage;
 
-
-/// How many times a reservation re-reads after losing a prewrite race.
-///
-/// Go's `kv.RunInNewTxn` retries `maxRetryCnt` (100) times. The number only
-/// has to outlast the nodes contending for one table's counter; a reservation
-/// covers [`DEFAULT_AUTO_ID_STEP`] ids, so a node reaches this key rarely
-/// enough that even a handful of peers do not queue this deep.
-///
-/// [`DEFAULT_AUTO_ID_STEP`]: crate::DEFAULT_AUTO_ID_STEP
-pub const MAX_RESERVE_RETRIES: usize = 100;
 
 /// Go `autoid.AutoIDLeaderPath`.
 pub const AUTO_ID_LEADER_PATH: &str = "tidb/autoid/leader";
@@ -104,11 +101,10 @@ pub use crate::service_rpc::{
 /// Terminal results of the AutoID service retry loop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AutoIdServiceError {
-    /// The statement/query owner canceled the call (Go `context.Canceled`).
-    Cancelled,
-    /// The caller's absolute RPC deadline elapsed.
-    DeadlineExceeded,
-    /// `increment` or `offset` was outside Go's inclusive `[1, 65535]` range.
+    /// Go `ctx.Err()`: the caller cancelled the call or its deadline passed.
+    Context(CtxError),
+    /// Go `errInvalidIncrementAndOffset`: `increment` or `offset` was outside
+    /// the inclusive `[1, 65535]` range.
     InvalidIncrementAndOffset {
         /// Rejected increment.
         increment: i64,
@@ -117,45 +113,33 @@ pub enum AutoIdServiceError {
     },
     /// A non-retryable discovery, transport, or service failure.
     Rpc(AutoIdServiceRpcError),
-    /// Repeated RPC failures reached the Go client's count-and-duration limit.
-    RpcRetryLimit {
-        /// The operation that exhausted its retry budget.
-        operation: &'static str,
-        /// Number of RPC failures observed for this operation.
-        error_count: usize,
-        /// Time since the first RPC failure.
-        elapsed: Duration,
-        /// The final RPC failure that triggered the limit.
-        last_error: AutoIdServiceRpcError,
-    },
+    /// Go `rpcRetryLimitError`: repeated RPC failures reached the client's
+    /// count-and-duration limit.
+    RpcRetryLimit(MysqlError),
 }
 
+/// Go `err.Error()`.
 impl std::fmt::Display for AutoIdServiceError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Cancelled => formatter.write_str("auto ID service call cancelled"),
-            Self::DeadlineExceeded => formatter.write_str("auto ID service call deadline exceeded"),
-            Self::InvalidIncrementAndOffset { increment, offset } => write!(
-                formatter,
-                "invalid auto ID increment {increment} or offset {offset}"
-            ),
-            // Go returns the response's Errmsg verbatim for both Alloc and Rebase.
-            Self::Rpc(AutoIdServiceRpcError::Service(message)) => formatter.write_str(message),
-            Self::Rpc(error) => write!(formatter, "auto ID service call failed: {error}"),
-            Self::RpcRetryLimit {
-                operation,
-                error_count,
-                elapsed,
-                last_error,
-            } => write!(
-                formatter,
-                "auto ID {operation} failed after {error_count} RPC errors over {elapsed:?}; last RPC error: {last_error}; check AutoID service availability and connectivity, then retry the statement"
-            ),
-        }
+        AutoIdStoreError::from(self.clone()).fmt(formatter)
     }
 }
 
 impl std::error::Error for AutoIdServiceError {}
+
+impl From<AutoIdServiceError> for AutoIdStoreError {
+    fn from(error: AutoIdServiceError) -> Self {
+        match error {
+            AutoIdServiceError::Context(error) => Self::new(error.to_string()),
+            AutoIdServiceError::InvalidIncrementAndOffset { increment, offset } => MysqlError::from_owned_terror(
+                ERR_INVALID_INCREMENT_AND_OFFSET.gen_with_stack_by_args(&[increment.into(), offset.into()]),
+            )
+            .into(),
+            AutoIdServiceError::Rpc(error) => Self::new(error.to_string()),
+            AutoIdServiceError::RpcRetryLimit(error) => Self::rpc_retry_limit(error),
+        }
+    }
+}
 
 /// Go `singlePointAlloc`: an AutoID service client with generation-safe
 /// reconnect and cancellation-aware retries.
@@ -205,11 +189,105 @@ struct AutoIdServiceRetryState {
 
 impl AutoIdServiceRetryState {
     fn observe(&mut self, now: Instant, policy: AutoIdServiceRetryPolicy) -> bool {
-        let first_error = *self.first_error.get_or_insert(now);
         self.error_count += 1;
-        policy.min_errors > 0
-            && self.error_count >= policy.min_errors
-            && now.duration_since(first_error) >= policy.min_duration
+        let elapsed = self.elapsed(now);
+        policy.min_errors > 0 && self.error_count >= policy.min_errors && elapsed >= policy.min_duration
+    }
+
+    /// Go `now.Sub(state.firstError)`.
+    fn elapsed(&mut self, now: Instant) -> Duration {
+        now.duration_since(*self.first_error.get_or_insert(now))
+    }
+}
+
+/// Go `rpcRetryRequestSequence`.
+static RPC_RETRY_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+/// Go `rpcRetryAction`.
+const RPC_RETRY_ACTION: &str = "check AutoID service availability and connectivity, then retry the statement";
+
+/// Go `rpcRetryLogState`: what one request logs about its RPC retries.
+struct RpcRetryLogState {
+    operation: &'static str,
+    keyspace_id: u32,
+    db_id: i64,
+    table_id: i64,
+    request_started: Instant,
+    request_id: u64,
+    rpc_error_count: usize,
+    active: bool,
+    terminal_emitted: bool,
+}
+
+impl RpcRetryLogState {
+    /// Go `newRPCRetryLogState`.
+    fn new(operation: &'static str, keyspace_id: u32, db_id: i64, table_id: i64) -> Self {
+        Self {
+            operation,
+            keyspace_id,
+            db_id,
+            table_id,
+            request_started: Instant::now(),
+            request_id: 0,
+            rpc_error_count: 0,
+            active: false,
+            terminal_emitted: false,
+        }
+    }
+
+    /// The fields every line of the request starts with.
+    fn fields(&self) -> Vec<Field> {
+        vec![
+            Field::new("category", Value::Str("autoid client".to_owned())),
+            Field::new("autoid-request-id", Value::U64(self.request_id)),
+            Field::new("operation", Value::Str(self.operation.to_owned())),
+            Field::new("keyspace-id", Value::U64(u64::from(self.keyspace_id))),
+            Field::new("db-id", Value::I64(self.db_id)),
+            Field::new("table-id", Value::I64(self.table_id)),
+            Field::duration("request-elapsed", self.request_started.elapsed()),
+        ]
+    }
+
+    fn observe_rpc_retry(&mut self) {
+        self.rpc_error_count += 1;
+        if self.active {
+            return;
+        }
+        self.active = true;
+        self.request_id = RPC_RETRY_REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut fields = self.fields();
+        fields.push(Field::new("rpc-error-count", Value::I64(self.rpc_error_count as i64)));
+        tidb_logutil::bg_logger().info("autoid request entered RPC retry", &fields);
+    }
+
+    fn complete<T>(&self, result: &Result<T, AutoIdServiceError>) {
+        if !self.active || self.terminal_emitted {
+            return;
+        }
+        let outcome = match result {
+            Ok(_) => "recovered",
+            Err(AutoIdServiceError::Context(_)) => "context-canceled",
+            Err(_) => "failed",
+        };
+        let mut fields = self.fields();
+        fields.push(Field::new("rpc-error-count", Value::I64(self.rpc_error_count as i64)));
+        fields.push(Field::new("outcome", Value::Str(outcome.to_owned())));
+        if let Err(error) = result {
+            fields.push(tidb_logutil::zap_error(error));
+        }
+        tidb_logutil::bg_logger().info("autoid request completed after RPC retry", &fields);
+    }
+
+    fn fast_fail(&mut self, error_count: usize, elapsed: Duration, error: &AutoIdServiceError) {
+        self.terminal_emitted = true;
+        let mut fields = self.fields();
+        fields.extend([
+            Field::duration("rpc-retry-elapsed", elapsed),
+            Field::new("rpc-error-count", Value::I64(error_count as i64)),
+            Field::new("outcome", Value::Str("fast-failed".to_owned())),
+            Field::new("action", Value::Str(RPC_RETRY_ACTION.to_owned())),
+            tidb_logutil::zap_error(error),
+        ]);
+        tidb_logutil::bg_logger().warn("autoid request stopped after reaching RPC retry limit", &fields);
     }
 }
 
@@ -257,6 +335,7 @@ impl<C: AutoIdServiceRpc + ?Sized> SinglePointAlloc<C> {
     ) -> Result<(i64, i64), AutoIdServiceError> {
         // Go `singlePointAlloc.alloc`'s region.
         let _region = tidb_tracing::start_thread_region_ex("autoid.Alloc");
+        tidb_logutil::bg_logger().info("alloc autoid", &[Field::new("dbID", Value::I64(db_id))]);
         if !(1..=65_535).contains(&increment) || !(1..=65_535).contains(&offset) {
             return Err(AutoIdServiceError::InvalidIncrementAndOffset { increment, offset });
         }
@@ -269,36 +348,76 @@ impl<C: AutoIdServiceRpc + ?Sized> SinglePointAlloc<C> {
             unsigned: self.unsigned,
             keyspace_id: self.keyspace_id,
         };
-        let mut backoff = AutoIdServiceBackoff::default();
-        let mut retry_state = AutoIdServiceRetryState::default();
-        loop {
-            match self.client.alloc_auto_id(call, request) {
-                Ok((min, max)) => {
-                    backoff.reset();
-                    self.update_last_allocated(max);
-                    return Ok((min, max));
+        let start = Instant::now();
+        let (min, max) = self.retry_rpc("alloc", call, db_id, table_id, || {
+            let client_start = Instant::now();
+            let response = self.client.alloc_auto_id(call, request);
+            match &response {
+                // No request was sent.
+                Err(AutoIdServiceRpcError::Other(_)) => {}
+                Err(AutoIdServiceRpcError::Rpc(_)) => {
+                    observe_operation(&AUTOID_OPERATION_DURATION, TABLE_AUTO_ID_ALLOC, &Err::<(), ()>(()), client_start);
                 }
-                Err(error @ AutoIdServiceRpcError::Rpc(_)) => {
-                    stopped(call)?;
-                    let now = Instant::now();
-                    let limit_reached = retry_state.observe(now, self.rpc_retry_policy);
-                    if limit_reached {
-                        stopped(call)?;
-                        let elapsed = retry_state
-                            .first_error
-                            .map_or(Duration::ZERO, |first| now.duration_since(first));
-                        return Err(AutoIdServiceError::RpcRetryLimit {
-                            operation: "alloc",
-                            error_count: retry_state.error_count,
-                            elapsed,
-                            last_error: error,
-                        });
-                    }
-                    backoff.backoff(Some(call))?;
+                Ok(_) | Err(AutoIdServiceRpcError::Service(_)) => {
+                    observe_operation(&AUTOID_OPERATION_DURATION, TABLE_AUTO_ID_ALLOC, &Ok::<(), ()>(()), client_start);
                 }
-                Err(error) => return Err(AutoIdServiceError::Rpc(error)),
             }
+            response
+        })?;
+        AUTO_ID_REQ_DURATION.observe(start.elapsed().as_secs_f64());
+        self.update_last_allocated(max);
+        Ok((min, max))
+    }
+
+    /// The retry loop of Go `singlePointAlloc.alloc` and `rebaseRPC`.
+    fn retry_rpc<T>(
+        &self,
+        operation: &'static str,
+        call: &AutoIdCall,
+        db_id: i64,
+        table_id: i64,
+        mut request: impl FnMut() -> Result<T, AutoIdServiceRpcError>,
+    ) -> Result<T, AutoIdServiceError> {
+        let mut backoff = AutoIdServiceBackoff::default();
+        let mut request_log = RpcRetryLogState::new(operation, self.keyspace_id, db_id, table_id);
+        let mut retry_state = AutoIdServiceRetryState::default();
+        let result = loop {
+            match request() {
+                Ok(response) => break Ok(response),
+                Err(AutoIdServiceRpcError::Rpc(error)) => {
+                    let retried = self
+                        .handle_rpc_retry_error(call, &error, &mut retry_state, &mut request_log)
+                        .and_then(|()| backoff.backoff(Some(call)));
+                    if let Err(error) = retried {
+                        break Err(error);
+                    }
+                }
+                Err(error) => break Err(AutoIdServiceError::Rpc(error)),
+            }
+        };
+        request_log.complete(&result);
+        result
+    }
+
+    /// Go `handleRPCRetryError`; the transport has reset the connection.
+    fn handle_rpc_retry_error(
+        &self,
+        call: &AutoIdCall,
+        rpc_error: &str,
+        state: &mut AutoIdServiceRetryState,
+        request_log: &mut RpcRetryLogState,
+    ) -> Result<(), AutoIdServiceError> {
+        stopped(call)?;
+        let now = Instant::now();
+        request_log.observe_rpc_retry();
+        if !state.observe(now, self.rpc_retry_policy) {
+            return Ok(());
         }
+        stopped(call)?;
+        let elapsed = state.elapsed(now);
+        let error = new_rpc_retry_limit_error(request_log, state.error_count, elapsed, rpc_error);
+        request_log.fast_fail(state.error_count, elapsed, &error);
+        Err(error)
     }
 
     /// Go `singlePointAlloc.rebase`, with the same terminal cancellation rule
@@ -328,8 +447,6 @@ impl<C: AutoIdServiceRpc + ?Sized> SinglePointAlloc<C> {
     ) -> Result<(), AutoIdServiceError> {
         // Go `singlePointAlloc.rebase`'s region.
         let _region = tidb_tracing::start_thread_region_ex("autoid.Rebase");
-        let mut backoff = AutoIdServiceBackoff::default();
-        let mut retry_state = AutoIdServiceRetryState::default();
         let request = AutoIdServiceRebaseRequest {
             db_id,
             table_id,
@@ -338,38 +455,17 @@ impl<C: AutoIdServiceRpc + ?Sized> SinglePointAlloc<C> {
             unsigned: self.unsigned,
             keyspace_id: self.keyspace_id,
         };
-        loop {
-            match self.client.rebase(call, request) {
-                Ok(()) => {
-                    backoff.reset();
-                    if force {
-                        self.last_allocated.store(new_base, Ordering::Release);
-                    } else {
-                        self.update_last_allocated(new_base);
-                    }
-                    return Ok(());
-                }
-                Err(error @ AutoIdServiceRpcError::Rpc(_)) => {
-                    stopped(call)?;
-                    let now = Instant::now();
-                    let limit_reached = retry_state.observe(now, self.rpc_retry_policy);
-                    if limit_reached {
-                        stopped(call)?;
-                        let elapsed = retry_state
-                            .first_error
-                            .map_or(Duration::ZERO, |first| now.duration_since(first));
-                        return Err(AutoIdServiceError::RpcRetryLimit {
-                            operation: "rebase",
-                            error_count: retry_state.error_count,
-                            elapsed,
-                            last_error: error,
-                        });
-                    }
-                    backoff.backoff(Some(call))?;
-                }
-                Err(error) => return Err(AutoIdServiceError::Rpc(error)),
+        let start = Instant::now();
+        let result = self.retry_rpc("rebase", call, db_id, table_id, || self.client.rebase(call, request));
+        if result.is_ok() {
+            if force {
+                self.last_allocated.store(new_base, Ordering::Release);
+            } else {
+                self.update_last_allocated(new_base);
             }
         }
+        observe_operation(&AUTOID_OPERATION_DURATION, TABLE_AUTO_ID_REBASE, &result, start);
+        result
     }
 
     /// Transfers ownership to another database/table identity without
@@ -435,12 +531,32 @@ impl<C: AutoIdServiceRpc + ?Sized> SinglePointAlloc<C> {
     }
 }
 
+/// Go `newRPCRetryLimitError`.
+fn new_rpc_retry_limit_error(
+    request: &RpcRetryLogState,
+    error_count: usize,
+    elapsed: Duration,
+    rpc_error: &str,
+) -> AutoIdServiceError {
+    // Go `elapsed.Round(time.Millisecond)`.
+    let elapsed_ms = (elapsed + Duration::from_micros(500)).as_millis() as i64;
+    AutoIdServiceError::RpcRetryLimit(MysqlError::from_owned_terror(ERR_AUTOINC_READ_FAILED.generate(format!(
+        "autoid {} failed after {error_count} RPC errors over {}; keyspace_id={}, db_id={}, table_id={}; last RPC error: {rpc_error}; {RPC_RETRY_ACTION}",
+        request.operation,
+        tidb_goruntime::go_duration::format_go_duration_ms(elapsed_ms),
+        request.keyspace_id,
+        request.db_id,
+        request.table_id,
+    ))))
+}
+
 #[derive(Debug, Default)]
 struct AutoIdServiceBackoff {
     duration: Duration,
 }
 
 impl AutoIdServiceBackoff {
+    #[cfg(test)]
     fn reset(&mut self) {
         self.duration = AUTO_ID_BACKOFF_MIN;
     }
@@ -466,11 +582,7 @@ impl AutoIdServiceBackoff {
 
 /// Go `ctx.Err()` as the service's error.
 fn stopped(call: &AutoIdCall) -> Result<(), AutoIdServiceError> {
-    match call.cancellation().err() {
-        None => Ok(()),
-        Some(tidb_gocontext::CtxError::Canceled) => Err(AutoIdServiceError::Cancelled),
-        Some(tidb_gocontext::CtxError::DeadlineExceeded) => Err(AutoIdServiceError::DeadlineExceeded),
-    }
+    call.cancellation().err().map_or(Ok(()), |error| Err(AutoIdServiceError::Context(error)))
 }
 
 impl<C: AutoIdServiceRpc + ?Sized> std::fmt::Debug for SinglePointAlloc<C> {
@@ -490,7 +602,7 @@ impl<C: AutoIdServiceRpc + ?Sized> crate::AutoIdService for SinglePointAlloc<C> 
     ) -> Result<(u64, u64), AutoIdStoreError> {
         self.alloc(call, n, increment as i64, offset as i64)
             .map(|(min, max)| (min as u64, max as u64))
-            .map_err(|e| AutoIdStoreError(e.to_string()))
+            .map_err(Into::into)
     }
     fn rebase(
         &self,
@@ -499,7 +611,7 @@ impl<C: AutoIdServiceRpc + ?Sized> crate::AutoIdService for SinglePointAlloc<C> 
         force: bool,
     ) -> Result<(), AutoIdStoreError> {
         self.rebase(call, base as i64, force)
-            .map_err(|e| AutoIdStoreError(e.to_string()))
+            .map_err(Into::into)
     }
     fn base(&self) -> u64 {
         self.last_allocated() as u64
@@ -609,138 +721,72 @@ impl ClusterAutoIdStore {
     ///
     /// # Errors
     ///
-    /// The read, the commit, or too many conflicts.
-    pub fn run_in_new_txn<T>(&self, decide: impl Fn(i64) -> (Option<i64>, T)) -> Result<T, AutoIdStoreError> {
-        self.transact(|stored| {
-            let (next, outcome) = decide(stored as i64);
-            (next.map(|next| next as u64), outcome)
-        })
+    /// `decide`'s, the read's, or the commit's.
+    pub fn run_counter_txn<T>(
+        &self,
+        mut decide: impl FnMut(i64) -> Result<(Option<i64>, T), MysqlError>,
+    ) -> Result<T, MysqlError> {
+        self.transact(None, None, |stored| decide(stored as i64).map(|(next, outcome)| (next.map(|next| next as u64), outcome)))
     }
 
-    /// Runs one read-modify-write attempt against the counter key.
+    /// One read-modify-write of the counter key in `kv.RunInNewTxn`.
     ///
     /// `decide` sees the stored value as its 64-bit pattern -- Go's absent key
     /// reads as 0 (`HGetInt64`) -- and returns what the key should hold plus
     /// what the caller gets back. Returning `None` for the new value commits
     /// nothing, which is Go's "required base satisfied, we don't need to
-    /// update KV".
-    fn transact<T>(&self, decide: impl Fn(u64) -> (Option<u64>, T)) -> Result<T, AutoIdStoreError> {
-        self.transact_in(None, None, decide)
+    /// update KV". `region` is Go's inside the transaction's function
+    /// (`alloc.alloc4Signed` / `alloc.alloc4Unsigned`).
+    fn transact<T>(
+        &self,
+        region: Option<&'static str>,
+        stats: Option<&AllocatorRuntimeStats>,
+        mut decide: impl FnMut(u64) -> Result<(Option<u64>, T), MysqlError>,
+    ) -> Result<T, MysqlError> {
+        run_counter_txn(&*self.opener, self.timeout, stats, |txn| {
+            let _region = region.map(tidb_tracing::start_thread_region);
+            let (next, outcome) = decide(txn.get_counter(&self.counter_key)? as u64)?;
+            if let Some(next) = next {
+                txn.set_counter(&self.counter_key, next as i64)?;
+            }
+            Ok(outcome)
+        })
     }
 
-    /// [`Self::transact`] with Go's region inside `kv.RunInNewTxn`'s
-    /// function (`alloc.alloc4Signed` / `alloc.alloc4Unsigned`). As in Go,
-    /// the transaction begins and reads the counter without the caller's
-    /// span (`store.Begin()`, the meta structure's `context.TODO()`), and
-    /// commits with it.
-    ///
-    /// `stats` are Go's `AllocatorRuntimeStats` from the allocation's
-    /// context: each attempt's snapshot collects into them
-    /// (`txn.SetOption(kv.CollectRuntimeStats, ...)`), and the last commit's
-    /// details merge into them once `RunInNewTxn` returns.
-    fn transact_in<T>(
+    /// [`Self::transact`] whose time and result Go's `AutoIDHistogram` records
+    /// as `operation`.
+    fn observed<T>(
         &self,
+        operation: &str,
         region: Option<&'static str>,
         stats: Option<&AllocatorRuntimeStats>,
         decide: impl Fn(u64) -> (Option<u64>, T),
     ) -> Result<T, AutoIdStoreError> {
-        // Go `getAllocatorStatsFromCtx`'s `context.WithValue(ctx,
-        // tikvutil.CommitDetailCtxKey, &commitDetail)`.
-        let commit_details = stats.map(|_| tikv_client::util::SharedCommitDetails::default());
-        let result = self.transact_attempts(region, stats, commit_details.as_ref(), decide);
-        if let (Some(stats), Some(slot)) = (stats, commit_details) {
-            let detail = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-            stats.merge_commit_detail(detail.as_ref());
-        }
-        result
+        let start_time = Instant::now();
+        let result = self.transact(region, stats, |current| Ok(decide(current)));
+        observe_operation(&AUTOID_OPERATION_DURATION, operation, &result, start_time);
+        Ok(result?)
     }
 
-    fn transact_attempts<T>(
+    /// An allocation, which Go's transaction fails with `ErrAutoincReadFailed`
+    /// when no room is left; the empty range says so to the caller.
+    fn observed_alloc(
         &self,
-        region: Option<&'static str>,
+        unsigned: bool,
         stats: Option<&AllocatorRuntimeStats>,
-        commit_details: Option<&tikv_client::util::SharedCommitDetails>,
-        decide: impl Fn(u64) -> (Option<u64>, T),
-    ) -> Result<T, AutoIdStoreError> {
-        let mut attempts = tidb_kv::InnerTxnAttempts::default();
-        let mut conflicts = 0usize;
-        loop {
-            let call = AutoIdCall::with_timeout(self.timeout);
-            let mut transaction = {
-                let _untraced = tidb_tracing::with_thread_span(None);
-                self.opener
-                    .begin()
-                    .map_err(|error| store_error("open", &error))?
-            };
-            let start_ts = transaction.start_ts();
-            attempts.began(start_ts);
-            // Go `autoid`'s `kv.WithInternalSourceType(ctx, kv.InternalTxnMeta)`.
-            transaction.set_request_source(&tidb_kv::RequestSource {
-                internal: true,
-                source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_META),
-                explicit_source_type: String::new(),
-            });
-            if let Some(stats) = stats {
-                transaction.set_snapshot_runtime_stats(stats.snapshot_handle());
-            }
-            if let Some(slot) = commit_details {
-                transaction.set_commit_details(std::sync::Arc::clone(slot));
-            }
-            let region = region.map(tidb_tracing::start_thread_region);
-            let stored = {
-                let _untraced = tidb_tracing::with_thread_span(None);
-                transaction
-                    .get(
-                        &self.counter_key,
-                        &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0,
-                    )
-                    .map_err(|error| store_error("read", &snapshot_read_error(error)))?
-            };
-            // Go `TxStructure.HGetInt64`: a missing field is zero, and a
-            // stored value is a decimal string.
-            let current = match stored {
-                None => 0i64,
-                Some(bytes) => {
-                    value::parse_int_value(&bytes).map_err(|error| store_error("decode", &error))?
-                }
-            };
-            let (new_value, outcome) = decide(current as u64);
-            drop(region);
-            let Some(new_value) = new_value else {
-                transaction
-                    .rollback()
-                    .map_err(|error| store_error("finish", &error))?;
-                return Ok(outcome);
-            };
-            // Go `HSet` of the counter field.
-            transaction
-                .set(self.counter_key.clone(), value::encode_int_value(new_value as i64))
-                .map_err(|error| store_error("encode", &error))?;
-            match transaction.commit(&call) {
-                Ok(_) => return Ok(outcome),
-                // A peer reserved from this same key first. Go's
-                // `RunInNewTxn` re-reads and tries again on a retryable
-                // error, which is the only answer that keeps the two ranges
-                // disjoint.
-                Err(error) if tidb_kv::is_txn_retryable_error(Some(&*error)) => {
-                    conflicts += 1;
-                    // Go `RunInNewTxn`: after `MaxRetryCnt` attempts the last
-                    // error is the answer; before that, `BackOff(i)` and retry.
-                    if conflicts >= MAX_RESERVE_RETRIES {
-                        return Err(store_error("commit", &error));
-                    }
-                    attempts.retried(start_ts, &error);
-                    tidb_kv::back_off((conflicts - 1) as u32);
-                }
-                Err(error) => return Err(store_error("commit", &error)),
-            }
-        }
+        decide: impl Fn(u64) -> (Option<u64>, (u64, u64)),
+    ) -> Result<(u64, u64), AutoIdStoreError> {
+        let start_time = Instant::now();
+        let result = self.transact(Some(alloc_region(unsigned)), stats, |current| Ok(decide(current)));
+        let exhausted = if matches!(result, Ok((base, end)) if base == end) { Err(()) } else { result.as_ref().map(drop).map_err(drop) };
+        observe_operation(&AUTOID_OPERATION_DURATION, TABLE_AUTO_ID_ALLOC, &exhausted, start_time);
+        Ok(result?)
     }
 }
 
 impl AutoIdStore for ClusterAutoIdStore {
     fn reserve(&self, step: u64, unsigned: bool) -> Result<(u64, u64), AutoIdStoreError> {
-        self.transact_in(Some(alloc_region(unsigned)), None, |current| {
+        self.observed_alloc(unsigned, None, |current| {
             let end = advance(current, step, unsigned);
             // No room left: say so by handing back an empty range instead of
             // writing the key, which is Go returning from inside the
@@ -754,7 +800,7 @@ impl AutoIdStore for ClusterAutoIdStore {
     }
 
     fn next_global(&self) -> Result<u64, AutoIdStoreError> {
-        self.transact(|current| (None, current.wrapping_add(1)))
+        self.observed(GLOBAL_AUTO_ID, None, None, |current| (None, current.wrapping_add(1)))
     }
 
     fn reserve_batch(
@@ -766,7 +812,7 @@ impl AutoIdStore for ClusterAutoIdStore {
         unsigned: bool,
         stats: Option<&AllocatorRuntimeStats>,
     ) -> Result<(u64, u64), AutoIdStoreError> {
-        self.transact_in(Some(alloc_region(unsigned)), stats, |current| {
+        self.observed_alloc(unsigned, stats, |current| {
             batch_reservation(current, minimum_step, n, increment, offset, unsigned)
         })
     }
@@ -777,7 +823,7 @@ impl AutoIdStore for ClusterAutoIdStore {
         unsigned: bool,
         stats: Option<&AllocatorRuntimeStats>,
     ) -> Result<(), AutoIdStoreError> {
-        self.transact_in(None, stats, |current| {
+        self.observed(TABLE_AUTO_ID_REBASE, None, stats, |current| {
             if crate::exceeds(required, current, unsigned) {
                 (Some(required), ())
             } else {
@@ -798,13 +844,13 @@ impl AutoIdStore for ClusterAutoIdStore {
         unsigned: bool,
         stats: Option<&AllocatorRuntimeStats>,
     ) -> Result<(u64, u64), AutoIdStoreError> {
-        self.transact_in(None, stats, |current| {
+        self.observed(TABLE_AUTO_ID_REBASE, None, stats, |current| {
             rebase_reservation(current, required, step, unsigned)
         })
     }
 
     fn force_rebase(&self, required: u64, _unsigned: bool) -> Result<(), AutoIdStoreError> {
-        self.transact(|current| {
+        self.observed(TABLE_AUTO_ID_REBASE, None, None, |current| {
             if current == required {
                 (None, ())
             } else {
@@ -814,7 +860,7 @@ impl AutoIdStore for ClusterAutoIdStore {
     }
 
     fn reset(&self) -> Result<(), AutoIdStoreError> {
-        self.transact(|current| {
+        self.observed(TABLE_AUTO_ID_REBASE, None, None, |current| {
             if current == 0 {
                 (None, ())
             } else {
@@ -878,24 +924,6 @@ fn rebase_reservation(
     }
 }
 
-/// A failed meta read as the meta reader renders it: a storage failure Go's
-/// `ToTiDBErr` gives a SQL identity reads as that error's message, anything
-/// else as a snapshot failure.
-pub fn snapshot_read_error(error: tidb_kv::Error) -> String {
-    match tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>() {
-        Some(terror) => terror.message().to_owned(),
-        None => format!("catalog snapshot read failed: {error}"),
-    }
-}
-
-/// One phrase for every way the counter's home can be out of reach, so the
-/// statement that surfaces it says which step failed.
-fn store_error(step: &str, error: &impl std::fmt::Display) -> AutoIdStoreError {
-    AutoIdStoreError(format!(
-        "the table's auto-increment counter could not be {step}: {error}"
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -907,12 +935,12 @@ mod tests {
         use crate::scripted_store::{not_retryable, write_conflict, ScriptedStore};
         let store = ScriptedStore::new([write_conflict(), Ok(())]);
         let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec(), Duration::from_secs(1));
-        assert_eq!(counter.run_in_new_txn(|stored| (Some(stored + 1), stored)).unwrap(), 0);
+        assert_eq!(counter.run_counter_txn(|stored| Ok((Some(stored + 1), stored))).unwrap(), 0);
         assert_eq!(store.begun(), 2);
 
         let store = ScriptedStore::new([not_retryable()]);
         let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec(), Duration::from_secs(1));
-        let error = counter.run_in_new_txn(|stored| (Some(stored + 1), stored)).unwrap_err();
+        let error = counter.run_counter_txn(|stored| Ok((Some(stored + 1), stored))).unwrap_err();
         assert!(error.to_string().contains("scripted failure"), "{error}");
         assert_eq!(store.begun(), 1);
     }
@@ -926,9 +954,9 @@ mod tests {
         let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec(), Duration::from_secs(1));
         let registered = || [1, 2].map(|start_ts| tidb_kv::GLOBAL_INNER_TXN_START_TS.contains(start_ts));
         counter
-            .run_in_new_txn(|stored| {
+            .run_counter_txn(|stored| {
                 assert_eq!(registered(), [true, false]);
-                (Some(stored + 1), stored)
+                Ok((Some(stored + 1), stored))
             })
             .unwrap();
         assert_eq!(store.begun(), 2);
@@ -940,11 +968,11 @@ mod tests {
     #[test]
     fn run_in_new_txn_answers_the_last_error_after_max_retry_cnt() {
         use crate::scripted_store::{write_conflict, ScriptedStore};
-        let store = ScriptedStore::new((0..MAX_RESERVE_RETRIES).map(|_| write_conflict()));
+        let store = ScriptedStore::new((0..tidb_kv::MAX_RETRY_COUNT).map(|_| write_conflict()));
         let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec(), Duration::from_secs(1));
         let started = std::time::Instant::now();
-        let error = counter.run_in_new_txn(|stored| (Some(stored + 1), stored)).unwrap_err();
-        assert_eq!(store.begun(), MAX_RESERVE_RETRIES);
+        let error = counter.run_counter_txn(|stored| Ok((Some(stored + 1), stored))).unwrap_err();
+        assert_eq!(store.begun(), tidb_kv::MAX_RETRY_COUNT as usize);
         assert!(!error.to_string().contains("could not be reserved"), "{error}");
         assert!(error.to_string().contains("Write conflict, scripted"), "{error}");
         // 99 sleeps drawn from [0, min(100, 2^i)) ms average about 4.6 s.
@@ -1133,7 +1161,7 @@ mod tests {
 
         assert_eq!(
             allocator.alloc(&canceled_call(), 1, 1, 1),
-            Err(AutoIdServiceError::Cancelled)
+            Err(AutoIdServiceError::Context(CtxError::Canceled))
         );
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(client.alloc_calls.load(Ordering::Relaxed), 1);
@@ -1156,7 +1184,7 @@ mod tests {
 
         assert_eq!(
             allocator.rebase(&canceled_call(), 100, false),
-            Err(AutoIdServiceError::Cancelled)
+            Err(AutoIdServiceError::Context(CtxError::Canceled))
         );
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(client.rebase_calls.load(Ordering::Relaxed), 1);
@@ -1319,15 +1347,20 @@ mod tests {
         let err = allocator
             .alloc(&call, 1, 1, 1)
             .expect_err("two RPC errors reach the configured retry limit");
-        assert!(matches!(
-            err,
-            AutoIdServiceError::RpcRetryLimit {
-                operation: "alloc",
-                error_count: 2,
-                last_error: AutoIdServiceRpcError::Rpc(ref message),
-                ..
-            } if message == "final RPC failure"
-        ));
+        let err = AutoIdStoreError::from(err);
+        assert!(err.is_rpc_retry_limit_error());
+        let err = MysqlError::from(err);
+        assert!(err.equal(&ERR_AUTOINC_READ_FAILED));
+        assert_eq!(err.code, 1467);
+        assert!(
+            err.message.starts_with("autoid alloc failed after 2 RPC errors over ")
+                && err.message.ends_with(
+                    "; keyspace_id=0, db_id=1, table_id=1; last RPC error: final RPC failure; check AutoID service \
+                     availability and connectivity, then retry the statement"
+                ),
+            "{}",
+            err.message
+        );
         assert_eq!(failing.alloc_calls.load(Ordering::Relaxed), 2);
     }
 
@@ -1373,7 +1406,7 @@ mod tests {
         let start = Instant::now();
         assert_eq!(
             backoff.backoff(Some(&canceled_call())),
-            Err(AutoIdServiceError::Cancelled)
+            Err(AutoIdServiceError::Context(CtxError::Canceled))
         );
         assert!(start.elapsed() < Duration::from_millis(10));
 
@@ -1388,5 +1421,114 @@ mod tests {
         let _ = backoff.backoff(Some(&call));
         assert!(start.elapsed() < Duration::from_millis(50));
         worker.join().unwrap();
+    }
+
+    fn rpc(message: &str) -> AutoIdServiceRpcError {
+        AutoIdServiceRpcError::Rpc(message.to_owned())
+    }
+
+    /// A service answering `errors` and then successes to both operations.
+    fn scripted(errors: &[AutoIdServiceRpcError]) -> Arc<TransferRecordingRpc> {
+        Arc::new(TransferRecordingRpc {
+            alloc_requests: Mutex::default(),
+            rebase_requests: Mutex::default(),
+            alloc_responses: Mutex::new(errors.iter().cloned().map(Err).chain([Ok((1, 2))]).collect()),
+            rebase_responses: Mutex::new(errors.iter().cloned().map(Err).chain([Ok(())]).collect()),
+        })
+    }
+
+    /// Go `newRPCRetryTestAllocator` and `runOperation`: the answer of
+    /// `operation` and how many requests it sent.
+    fn run_operation(
+        client: &Arc<TransferRecordingRpc>,
+        call: &AutoIdCall,
+        operation: &str,
+    ) -> (Result<(), AutoIdServiceError>, usize) {
+        let mut allocator = SinglePointAlloc::new(Arc::clone(client), 11, 22, false, 33);
+        allocator.rpc_retry_policy = AutoIdServiceRetryPolicy { min_errors: 3, min_duration: Duration::ZERO };
+        if operation == "alloc" {
+            let result = allocator.alloc(call, 1, 1, 1).map(drop);
+            (result, client.alloc_requests.lock().unwrap().len())
+        } else {
+            (allocator.rebase(call, 100, false), client.rebase_requests.lock().unwrap().len())
+        }
+    }
+
+    /// Go `pkg/meta/autoid/autoid_service_test.go::TestAutoIDRPCRetry`.
+    #[test]
+    fn test_auto_id_rpc_retry() {
+        const ENTERED: &str = "autoid request entered RPC retry";
+        const COMPLETED: &str = "autoid request completed after RPC retry";
+        const STOPPED: &str = "autoid request stopped after reaching RPC retry limit";
+        const UNAVAILABLE: &str = "rpc error: code = Unavailable desc = temporary connection failure";
+        let call = || AutoIdCall::new(Duration::from_secs(5), &tidb_gocontext::Context::background());
+        // Go `observeRetryLogs`.
+        let observe = || {
+            let (logger, logs) = tidb_logutil::observer::new(tidb_log::Level::Info);
+            (tidb_log::replace_globals(logger), logs)
+        };
+
+        // reaches the common limit
+        let not_leader = rpc("rpc error: code = Unknown desc = not leader");
+        let last = rpc("rpc error: code = Internal desc = final retry failure at 100%");
+        for (operation, errors) in [
+            ("alloc", [not_leader.clone(), not_leader.clone(), not_leader.clone()]),
+            ("rebase", [not_leader, rpc(UNAVAILABLE), last]),
+        ] {
+            let (restore, logs) = observe();
+            let (result, calls) = run_operation(&scripted(&errors), &call(), operation);
+            restore.restore();
+            let error = AutoIdStoreError::from(result.unwrap_err());
+            assert!(error.is_rpc_retry_limit_error(), "{error}");
+            let text = error.to_string();
+            assert!(text.starts_with("[autoid:1467]"), "{text}");
+            assert!(text.contains("3 RPC errors"), "{text}");
+            assert!(text.contains(&errors[2].to_string()), "{text}");
+            assert!(text.contains(RPC_RETRY_ACTION), "{text}");
+            assert_eq!(calls, 3);
+
+            let (starts, terminals) = (logs.filter_message(ENTERED), logs.filter_message(STOPPED));
+            assert_eq!((starts.len(), terminals.len()), (1, 1));
+            let (start, terminal) = (starts[0].context_map(), terminals[0].context_map());
+            assert_eq!(start["autoid-request-id"], terminal["autoid-request-id"]);
+            assert_eq!(terminal["operation"], operation);
+            assert_eq!(terminal["rpc-error-count"], "3");
+            assert_eq!(terminal["outcome"], "fast-failed");
+            assert!(logs.filter_message(COMPLETED).is_empty());
+        }
+
+        // recovers before the limit
+        for operation in ["alloc", "rebase"] {
+            let (restore, logs) = observe();
+            let (result, calls) = run_operation(&scripted(&[rpc(UNAVAILABLE), rpc(UNAVAILABLE)]), &call(), operation);
+            restore.restore();
+            result.unwrap();
+            assert_eq!(calls, 3);
+            let (starts, completions) = (logs.filter_message(ENTERED), logs.filter_message(COMPLETED));
+            assert_eq!((starts.len(), completions.len()), (1, 1));
+            let (start, completion) = (starts[0].context_map(), completions[0].context_map());
+            assert_eq!(start["autoid-request-id"], completion["autoid-request-id"]);
+            assert_eq!(completion["rpc-error-count"], "2");
+            assert_eq!(completion["outcome"], "recovered");
+            assert!(logs.filter_message(STOPPED).is_empty());
+        }
+
+        // non RPC errors are not retried; normal success adds no retry logs
+        let (restore, logs) = observe();
+        let other = AutoIdServiceRpcError::Other("local validation failed".to_owned());
+        for operation in ["alloc", "rebase"] {
+            for call in [call(), canceled_call()] {
+                let (result, calls) = run_operation(&scripted(&[other.clone()]), &call, operation);
+                let error = result.unwrap_err();
+                assert_eq!(error, AutoIdServiceError::Rpc(other.clone()));
+                assert!(!AutoIdStoreError::from(error).is_rpc_retry_limit_error());
+                assert_eq!(calls, 1);
+            }
+            run_operation(&scripted(&[]), &call(), operation).0.unwrap();
+        }
+        restore.restore();
+        for message in [ENTERED, COMPLETED, STOPPED] {
+            assert!(logs.filter_message(message).is_empty(), "{message}");
+        }
     }
 }

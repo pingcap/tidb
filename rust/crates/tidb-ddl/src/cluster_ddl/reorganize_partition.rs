@@ -1102,6 +1102,7 @@ fn do_partition_reorg_work(
             clean_up_global_index: false,
             partition_phase: Some(phase),
             schema_id: active.job.schema_id,
+            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
         }
     };
     // A phase with nothing to cover is skipped.

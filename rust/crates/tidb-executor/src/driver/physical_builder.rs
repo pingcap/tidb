@@ -1733,6 +1733,7 @@ fn build_hash_agg_from_child_exec(
     let memory = ctx.statement_memory();
     let runtime_stats = ctx.executor_runtime_stats_source().filter(|_| register_runtime_stats).cloned();
     let ctx = ctx.clone();
+    tidb_metrics::executor::EXECUTOR_COUNTER_HASH_AGG_EXEC.inc();
     Ok(Some(Box::new(move |child| {
         let mut executor = tidb_executor_aggregate::agg_hash_executor::HashAggExec::new(
             executor_meta,
@@ -1818,6 +1819,7 @@ fn build_stream_agg_from_child_exec(
     let stmt_mem_tracker = track.then(|| std::sync::Arc::clone(memory.stmt_tracker()));
     let group_checker = tidb_executor_internal_vecgroupchecker::VecGroupChecker::new(group_by);
     let ctx = ctx.clone();
+    tidb_metrics::executor::EXECUTOR_STREAM_AGG_EXEC.inc();
     Ok(Some(Box::new(move |child| {
         tidb_executor_aggregate::agg_stream_executor::StreamAggExec::new(
             executor_meta,
@@ -3411,6 +3413,7 @@ fn build_index_join(
             "an index join's output interleaves its children's columns",
         ));
     };
+    tidb_metrics::executor::EXECUTOR_COUNTER_INDEX_LOOKUP_JOIN.inc();
     build_index_look_up_join(
         plan,
         join,
@@ -3773,6 +3776,7 @@ fn build_hash_join_from_child_execs(
     executor.set_hash_build_is_left(build_child_idx == 0);
     executor.set_parallelism(join.concurrency);
     executor.set_default_values(join.default_values.clone()).map_err(DriverError::Exec)?;
+    tidb_metrics::executor::EXECUTOR_COUNT_HASH_JOIN_EXEC.inc();
     Ok(executor)
 }
 
@@ -4018,6 +4022,7 @@ fn build_hash_join_v2_from_child_execs(
             .cloned(),
         is_ga_for_hash_join_v2(join),
     );
+    tidb_metrics::executor::EXECUTOR_COUNT_HASH_JOIN_EXEC.inc();
     Ok(HashJoinV2FromChildExecs { executor, plan: plan.clone(), output_schema, output_order })
 }
 
@@ -4202,6 +4207,7 @@ fn build_apply(
         apply.can_use_cache,
         ctx.clone(),
     );
+    tidb_metrics::executor::EXECUTOR_COUNTER_NESTED_LOOP_APPLY_EXEC.inc();
     let sink = state.apply_runtime_sink();
     let executor = Box::new(executor.with_runtime_sink(sink.clone()));
     Ok(register_apply_stats_on_close(executor, ctx, plan, sink))
@@ -6922,7 +6928,9 @@ fn build_with_state(
             // Go `buildIndexLookUpReader`: `b.Ti.UseTableLookUp.Store(true)`.
             ctx.telemetry_info().use_table_lookup = true;
             get_snapshot_ts(ctx)?;
-            build_reader_node(plan, catalog, ctx, state)
+            let executor = build_reader_node(plan, catalog, ctx, state)?;
+            tidb_metrics::executor::EXECUTOR_COUNTER_INDEX_LOOKUP_EXECUTOR.inc();
+            Ok(executor)
         }
         PhysicalPlan::IndexMergeReader(reader) => {
             // Go `buildIndexMergeReader`.
@@ -6945,6 +6953,7 @@ fn build_with_state(
             get_snapshot_ts(ctx)?;
             let executor = build_index_merge_reader(plan, reader, catalog, ctx, state)?;
             ctx.mark_physical_table_reader();
+            tidb_metrics::executor::EXECUTOR_COUNTER_INDEX_MERGE_READER_EXECUTOR.inc();
             Ok(executor)
         }
         PhysicalPlan::PointGet(point) => {
@@ -7149,6 +7158,7 @@ fn build_with_state(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let schema = unary_schema(plan, child.as_ref());
+            tidb_metrics::executor::EXECUTOR_COUNTER_SORT_EXEC.inc();
             Ok(Box::new(
                 SortExec::new(
                     meta(ctx, plan, schema),
@@ -7207,6 +7217,7 @@ fn build_with_state(
                 })?;
                 executor = executor.with_rank_prefix(index, topn.prefix_len as i64, field_type);
             }
+            tidb_metrics::executor::EXECUTOR_COUNTER_TOPN_EXEC.inc();
             Ok(Box::new(executor) as Box<dyn Executor>)
         }
         PhysicalPlan::HashAgg(aggregation) => build_aggregation(
@@ -7303,6 +7314,7 @@ fn build_with_state(
             executor
                 .set_default_values(join.default_values.clone())
                 .map_err(DriverError::Exec)?;
+            tidb_metrics::executor::EXECUTOR_COUNTER_MERGE_JOIN_EXEC.inc();
             Ok(Box::new(executor) as Box<dyn Executor>)
         }
         PhysicalPlan::IndexJoin(join) => {

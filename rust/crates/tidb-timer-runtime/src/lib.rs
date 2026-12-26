@@ -38,8 +38,6 @@
 //!   `resume_unwind`.
 //!
 //! Other narrowings, each named at its definition site:
-//! - `metrics.TimerScopeCounter` / `TimerHookWorkerCounter` become
-//!   [`worker::MetricsCounter`], a plain atomic.
 //! - `logutil.BgLogger().With(...)` becomes explicit field slices on
 //!   `tidb_logutil::bg_logger()`.
 //! - `intest.InTest`'s `init()` override of `minTriggerEventInterval` and
@@ -64,10 +62,12 @@ use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use prometheus::Counter;
 use tidb_goruntime::chan::{Receiver, Sender, never};
 use tidb_goruntime::select;
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
+use tidb_metrics::timer::timer_scope_counter;
 
 use tidb_timer::client::{new_default_timer_client, TimerClient};
 use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
@@ -81,7 +81,7 @@ use tidb_timer::uuid::new_uuid_hex;
 
 use cache::{RuntimeProcStatus, TimersCache};
 use worker::{
-    new_hook_worker, new_worker_resp_channel, HookFn, HookWorker, MetricsCounter,
+    new_hook_worker, new_worker_resp_channel, HookFn, HookWorker,
     TriggerEventRequest, TriggerEventResponse,
 };
 
@@ -340,8 +340,8 @@ struct RuntimeShared {
     worker_resp_tx: Sender<TriggerEventResponse>,
     worker_resp_rx: Receiver<TriggerEventResponse>,
     now_func: Mutex<NowFunc>,
-    full_refresh_timer_counter: MetricsCounter,
-    partial_refresh_timer_counter: MetricsCounter,
+    full_refresh_timer_counter: Counter,
+    partial_refresh_timer_counter: Counter,
     retry_loop_wait: AtomicI64,
     ctx_state: Mutex<CtxState>,
     wait_group: Arc<WaitGroup>,
@@ -374,8 +374,8 @@ impl TimerGroupRuntime {
                 worker_resp_tx,
                 worker_resp_rx,
                 now_func: Mutex::new(default_now_func()),
-                full_refresh_timer_counter: MetricsCounter::new(),
-                partial_refresh_timer_counter: MetricsCounter::new(),
+                full_refresh_timer_counter: timer_scope_counter(&format!("runtime.{group_id}"), "full_refresh_timers"),
+                partial_refresh_timer_counter: timer_scope_counter(&format!("runtime.{group_id}"), "partial_refresh_timers"),
                 retry_loop_wait: AtomicI64::new(10 * SECOND),
                 ctx_state: Mutex::new(CtxState {
                     ctx: None,
@@ -422,12 +422,12 @@ impl TimerGroupRuntime {
     }
 
     /// Go's `rt.fullRefreshTimerCounter`.
-    pub fn full_refresh_timer_counter(&self) -> &MetricsCounter {
+    pub fn full_refresh_timer_counter(&self) -> &Counter {
         &self.shared.full_refresh_timer_counter
     }
 
     /// Go's `rt.partialRefreshTimerCounter`.
-    pub fn partial_refresh_timer_counter(&self) -> &MetricsCounter {
+    pub fn partial_refresh_timer_counter(&self) -> &Counter {
         &self.shared.partial_refresh_timer_counter
     }
 

@@ -579,6 +579,8 @@ struct ReorgCtx {
     row_count: Arc<AtomicI64>,
     /// Go `reorgCtx.mu.warnings`.
     warnings: Arc<Mutex<Vec<(u16, String, i64)>>>,
+    /// Go `reorgCtx.maxProgress`.
+    max_progress: f64,
 }
 
 /// The reorganization of one owner run of a job (Go `reorgContexts`, keyed
@@ -615,8 +617,9 @@ impl ReorgSlot {
     /// (`rc.getRowCount`) and the warnings so far (`mergeWarningsIntoJob`).
     fn run(
         &self,
+        reorg: &AddIndexReorg,
+        sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
         step_cancelled: &Arc<AtomicBool>,
-        row_count: i64,
         warnings: &mut Vec<(u16, String, i64)>,
         reorg_fn: impl FnOnce(Arc<AtomicI64>, Arc<Mutex<Vec<(u16, String, i64)>>>) -> Result<ReorgResult, ClusterDdlError>
             + Send
@@ -626,13 +629,19 @@ impl ReorgSlot {
             let mut slot = self.lock();
             let ctx = slot.get_or_insert_with(|| {
                 let (done_tx, done) = tidb_goruntime::chan::bounded(1);
-                let rows = Arc::new(AtomicI64::new(row_count));
+                let rows = Arc::new(AtomicI64::new(reorg.row_count));
                 let reorg_warnings = Arc::new(Mutex::new(Vec::new()));
                 let (thread_rows, thread_warnings) = (Arc::clone(&rows), Arc::clone(&reorg_warnings));
                 tidb_goruntime::go::spawn_os_thread(tidb_cpuprofile::labels::inherit(move || {
                     let _ = done_tx.send(reorg_fn(thread_rows, thread_warnings));
                 }));
-                ReorgCtx { step_cancelled: Arc::clone(step_cancelled), done, row_count: rows, warnings: reorg_warnings }
+                ReorgCtx {
+                    step_cancelled: Arc::clone(step_cancelled),
+                    done,
+                    row_count: rows,
+                    warnings: reorg_warnings,
+                    max_progress: 0.0,
+                }
             });
             (ctx.done.clone(), Arc::clone(&ctx.row_count), Arc::clone(&ctx.warnings))
         };
@@ -642,8 +651,15 @@ impl ReorgSlot {
         };
         match done.recv_timeout(update_progress_interval()) {
             Ok(result) => {
-                self.lock().take();
                 take_warnings(warnings);
+                self.lock().take();
+                // Go returns a cancelled job's error before it looks at the
+                // partial counts.
+                if !matches!(result, Ok(ReorgResult::Interrupted)) {
+                    let rows = rows.load(Ordering::SeqCst);
+                    log_reorg_job_done(reorg.job_id, rows, &result);
+                    self.update_backfill_progress(sess_pool, reorg, rows);
+                }
                 // Go `runReorgJob` returns the reorganization's error as it
                 // is, and every caller answers `ErrWaitReorgTimeout` as its
                 // own wait timing out: the job keeps its state and re-runs.
@@ -657,15 +673,123 @@ impl ReorgSlot {
                 })
             }
             Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {
-                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onRunReorgJobTimeout", &mut ());
+                let rows = rows.load(Ordering::SeqCst);
+                self.update_backfill_progress(sess_pool, reorg, rows);
                 take_warnings(warnings);
-                Ok(ReorgResult::Progress(rows.load(Ordering::SeqCst)))
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onRunReorgJobTimeout", &mut ());
+                Ok(ReorgResult::Progress(rows))
             }
             Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => {
                 self.lock().take();
                 Err(ClusterDdlError::backfill_message("the reorganization ended without a result".to_owned()))
             }
         }
+    }
+
+    /// Go `updateBackfillProgress`: the progress gauge of the job's backfill
+    /// phase, which does not go back while the reorganization runs.
+    fn update_backfill_progress(
+        &self,
+        sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+        reorg: &AddIndexReorg,
+        added_row_count: i64,
+    ) {
+        let label = crate::backfill_metrics::backfill_progress_label(reorg.metric.job_type, reorg.merging);
+        if label.is_empty() {
+            return;
+        }
+        let mut progress = 0.0;
+        if added_row_count != 0 {
+            let total_count = get_table_estimated_count(sess_pool, &reorg.table);
+            // Only update progress when the total is relatively precise.
+            if total_count > 0 && total_count != tidb_stats::table::PSEUDO_ROW_COUNT {
+                progress = (added_row_count as f64 / total_count as f64).min(1.0);
+            }
+            // Go `reorgCtx.setMaxProgress`.
+            if let Some(ctx) = self.lock().as_mut() {
+                ctx.max_progress = ctx.max_progress.max(progress);
+                progress = ctx.max_progress;
+            }
+            tidb_ddl_logutil::ddl_logger().debug(
+                "update backfill progress",
+                &[
+                    tidb_log::Field::new("progress", tidb_log::Value::F64(progress)),
+                    tidb_log::Field::new("addedRowCount", tidb_log::Value::I64(added_row_count)),
+                    tidb_log::Field::new("estimated totalCount", tidb_log::Value::I64(total_count)),
+                ],
+            );
+        }
+        // Go's `reorgInfo.PhysicalTableID` is the partition the handle is at.
+        let physical_table_id = match &reorg.stage {
+            ReorgStageRequest::Run(handle) => handle.physical_id,
+            _ => reorg.table.id,
+        };
+        tidb_metrics::ddl::get_backfill_progress_by_table_id(
+            reorg.metric.backfill_metrics_table_id(physical_table_id, label),
+            label,
+            &reorg.schema_name.to_utf8_lossy_go(),
+            reorg.table.name.original(),
+            &reorg.metric.col_or_idx_name,
+        )
+        .set(progress * 100.0);
+    }
+}
+
+/// Go `runReorgJob`'s "run reorg job done".
+fn log_reorg_job_done(job_id: i64, rows: i64, result: &Result<ReorgResult, ClusterDdlError>) {
+    let error = match result {
+        Err(error) => Some(error.to_string()),
+        Ok(ReorgResult::Failed { message, .. }) => Some(message.clone()),
+        Ok(ReorgResult::AutoPaused { error, .. }) => {
+            Some(error.as_ref().map_or_else(|| "paused".to_owned(), ToString::to_string))
+        }
+        Ok(_) => None,
+    };
+    let mut fields = vec![
+        tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id)),
+        tidb_log::Field::new("handled rows", tidb_log::Value::I64(rows)),
+    ];
+    match error {
+        Some(error) => {
+            fields.push(zap_error(error));
+            tidb_ddl_logutil::ddl_logger().warn("run reorg job done", &fields);
+        }
+        None => tidb_ddl_logutil::ddl_logger().info("run reorg job done", &fields),
+    }
+}
+
+/// Go `getTableEstimatedCount`: the statistics' row count of the table, or
+/// of the partitions a partition reorganization drops; the pseudo count
+/// when it is not known.
+fn get_table_estimated_count(
+    sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    table: &tidb_model::TableInfo,
+) -> i64 {
+    let dropping: Vec<_> = table.get_partition_info().map_or_else(Vec::new, |partition| {
+        partition.read().dropping_definitions.snapshot().iter().map(|def| def.id.to_string()).collect()
+    });
+    let rows = if dropping.is_empty() {
+        sess_pool.exec_restricted_sql_with(
+            "select table_rows from information_schema.tables where tidb_table_id=%?",
+            &[tidb_sqlescape::SqlArg::Signed(table.id)],
+        )
+    } else {
+        // Go passes the IDs as one quoted string, which matches the first
+        // partition only, and reads the DECIMAL sum as an integer.
+        sess_pool.exec_restricted_sql_with(
+            &format!(
+                "select cast(sum(table_rows) as signed) from information_schema.partitions where tidb_partition_id in ({})",
+                dropping.join(",")
+            ),
+            &[],
+        )
+    };
+    match rows.as_deref() {
+        Ok([row]) => match row.first() {
+            Some(count) if !count.is_null() && count.get_int64() != 0 => count.get_int64(),
+            _ => tidb_stats::table::PSEUDO_ROW_COUNT,
+        },
+        _ => tidb_stats::table::PSEUDO_ROW_COUNT,
     }
 }
 
@@ -809,21 +933,21 @@ where
     } else {
         None
     };
-    let (opener, sess_pool, reorg, step_cancelled) =
+    let request = reorg;
+    let (opener, pool, reorg, step_cancelled) =
         (Arc::clone(opener), Arc::clone(sess_pool_arc), reorg.clone(), Arc::clone(step_cancelled_arc));
     if let Some(job) = ingest_job.clone().filter(|job| job.reorg_meta.as_ref().is_some_and(|m| m.read().is_dist_reorg)) {
-        let row_count = reorg.row_count;
-        return reorg_slot.run(step_cancelled_arc, row_count, warnings, move |_, _| {
+        return reorg_slot.run(request, sess_pool, step_cancelled_arc, warnings, move |total, _| {
             // Go `isReorgRunnable(stepCtx, true)`: a distributed
             // reorganization does not check the ownership.
-            dist::execute_dist_task(&opener, sess_pool.as_ref(), &reorg, &job, &|| Ok(()), &step_cancelled)
+            dist::execute_dist_task(&opener, pool.as_ref(), &reorg, &job, &|| Ok(()), &step_cancelled, &total)
         });
     }
     // Go's local `reorgFn` (the txn backfill, the local ingest, the temp
     // index merge) on the job's `reorgCtx`; `isReorgRunnable(ctx, false)`
     // checks the worker's ownership.
-    let (backfiller, handle, row_count) = (backfiller.shared(), handle.clone(), reorg.row_count);
-    reorg_slot.run(step_cancelled_arc, row_count, warnings, move |total, warnings| {
+    let (backfiller, handle) = (backfiller.shared(), handle.clone());
+    reorg_slot.run(request, sess_pool, step_cancelled_arc, warnings, move |total, warnings| {
         let check_owner = || backfiller.check_owner();
         let reorg_fn = || {
             // Go `reorgPartitionDataAndIndex`: after the rows are copied,
@@ -853,7 +977,7 @@ where
                 &opener,
                 timeout,
                 backfiller.as_ref(),
-                &sess_pool,
+                &pool,
                 &reorg,
                 &handle,
                 ingest_job,
@@ -866,13 +990,28 @@ where
         // Go's `reorgFn` of `runReorgJobAndHandleErr`, `doReorgWorkForModifyColumn`,
         // `onDropTablePartition` and `doPartitionReorgWork` recovers a panic as `ErrCancelledDDLJob`,
         // which rolls the job back.
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(reorg_fn)).unwrap_or_else(|_| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(reorg_fn)).unwrap_or_else(|panic| {
+            tidb_util::misc::recover("ddl", reorg_panic_func_info(&reorg), panic);
             let error = tidb_terror::MysqlError::from_terror(
                 &tidb_dbterror::ERR_CANCELLED_DDL_JOB.gen_with_stack(reorg_panic_message(&reorg)),
             );
             Ok(sql_failure(&error.into(), total.load(Ordering::SeqCst)))
         })
     })
+}
+
+/// The `funcInfo` of a recovered reorganization panic: the Go function whose
+/// `reorgFn` recovers it.
+fn reorg_panic_func_info(reorg: &AddIndexReorg) -> &'static str {
+    if reorg.clean_up_global_index {
+        "onDropTablePartition"
+    } else if reorg.partition_phase.is_some() {
+        "doPartitionReorgWork"
+    } else if reorg.column.is_some() {
+        "onModifyColumn"
+    } else {
+        "onCreateIndex"
+    }
 }
 
 /// The message of a recovered reorganization panic: Go's `reorgFn` of each
@@ -916,7 +1055,7 @@ fn run_local_reorg<S>(
     ingest_job: Option<tidb_model::Job>,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
     step_cancelled: &AtomicBool,
-    total: &AtomicI64,
+    total: &Arc<AtomicI64>,
     shared_warnings: &Mutex<Vec<(u16, String, i64)>>,
 ) -> Result<ReorgResult, ClusterDdlError>
 where
@@ -1033,14 +1172,14 @@ where
             if let Some(job)=&ingest_job {
                 let pool=backfiller.session_pool().ok_or_else(||ClusterDdlError::backfill_message("ingest requires the DDL session pool"))?;
                 update_reorg_meta(sess_pool,reorg,&handle);
-                let result = ingest::add_index_with_local_ingest(opener,timeout,backfiller,pool,reorg,job,&handle,check_owner,step_cancelled,warnings);
+                let result = ingest::add_index_with_local_ingest(opener,timeout,backfiller,pool,reorg,job,&handle,check_owner,step_cancelled,total,warnings);
                 flush_warnings(warnings);
                 match result? {
-                    ReorgResult::Done(rows)=>{total.fetch_add(rows,Ordering::SeqCst);continue;},
-                    ReorgResult::Failed{code,message,rows,identity}=>return Ok(ReorgResult::Failed{code,message,rows:total.load(Ordering::SeqCst)+rows,identity}),
+                    ReorgResult::Done(_)=>continue,
                     other=>return Ok(other),
                 }
             }
+            let counters = crate::backfill_metrics::BackfillCounters::new(reorg, handle.physical_id);
             let backfill_data = |start: &[u8], end: &[u8], batch_size: usize| match index_id {
                 Some(index_id) => merge_temp_index_batch(
                     opener,
@@ -1053,6 +1192,7 @@ where
                     batch_size,
                     check_owner,
                     step_cancelled,
+                    &counters.conflict,
                 )
                 // Go `AddIndexMergeDataInTxn`, after the batch.
                 .inspect(|step| {
@@ -1151,6 +1291,7 @@ where
                 backfill_data: &backfill_data,
                 range_end_key: &range_end_key,
                 update_reorg_meta: &update_reorg_meta,
+                metric_counter: counters.metric.clone(),
             };
             // Go `writePhysicalTableRecord`'s `beforeWritePhysicalTableRecord`
             // call with `(reorgInfo.Job, startKey)` (40314ab235e).
@@ -1258,6 +1399,7 @@ where
             }
             None => AddIndexReorgWork::Backfill { physical_id, start, end, batch_size },
         };
+        let index_backfill = matches!(work, AddIndexReorgWork::Backfill { .. });
         let batch = match backfiller.reorg_add_index(reorg, work, snapshot, buffer) {
             Ok(AddIndexReorgAnswer::Batch(batch)) => batch,
             Ok(_) => {
@@ -1270,6 +1412,17 @@ where
                 buffer.reset();
                 return Ok((BatchStep::Failed(error), Vec::new()));
             }
+        };
+        // Go `handleBackfillTask` (455bee4611b): an index backfill's rows are
+        // the ones it scanned, so a partial index whose predicate excludes
+        // rows still reports them; a partition reorganization builds one
+        // element at a time.
+        let row_count = if !index_backfill {
+            batch.added
+        } else if reorg.partition_phase.is_some() {
+            batch.scanned * reorg.index_ids.len() as u64
+        } else {
+            batch.scanned
         };
         let mut mutations = Vec::with_capacity(batch.locks.len());
         for key in &batch.locks {
@@ -1284,6 +1437,7 @@ where
                 done: batch.done,
                 scanned: batch.scanned,
                 added: batch.added,
+                row_count,
                 batch_warnings: batch.warnings,
             },
             mutations,
@@ -1322,6 +1476,7 @@ pub(super) fn merge_temp_index_batch<S>(
     batch_size: usize,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
     step_cancelled: &AtomicBool,
+    conflict_counter: &prometheus::Counter,
 ) -> Result<BatchStep, ClusterDdlError>
 where
     S: StoreClient,
@@ -1359,6 +1514,7 @@ where
         if batch_cnt > 1 {
             batch_cnt /= 2;
         }
+        conflict_counter.inc();
         let backoff = tidb_kv::back_off(attempts);
         tidb_ddl_logutil::ddl_logger().warn(
             "temp index merge worker retry",
@@ -1469,6 +1625,27 @@ mod tests {
         assert_eq!(owner_asked.load(Ordering::SeqCst), 1);
     }
 
+    /// A pool whose statistics say every table has 40 rows.
+    struct FortyRows;
+
+    impl tidb_ddl_build::session_pool::DdlSessionPool for FortyRows {
+        fn system_session(&self) -> Box<dyn tidb_ddl_build::session_context::DdlSessionContext> {
+            unreachable!("only the estimated row count is read")
+        }
+
+        fn restricted_sql_executor(&self) -> Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
+            unreachable!("only the estimated row count is read")
+        }
+
+        fn exec_restricted_sql_with(
+            &self,
+            _: &str,
+            _: &[tidb_sqlescape::SqlArg<'_>],
+        ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
+            Ok(vec![vec![tidb_datatype::Datum::Int(40)]])
+        }
+    }
+
     /// Go `runReorgJob`: the reorganization starts once on its own thread;
     /// each step waits one progress interval and, while it still runs,
     /// answers its rows so far (`ErrWaitReorgTimeout`) with its warnings
@@ -1493,7 +1670,20 @@ mod tests {
             }
         };
         let mut warnings = Vec::new();
-        let first = slot.run(&step_cancelled, 10, &mut warnings, reorg_fn.clone()).unwrap();
+        let mut meta = crate::backfilling_dist_executor::BackfillTaskMeta::default();
+        meta.job.schema_name = "progress".into();
+        let mut table = tidb_model::TableInfo::default();
+        table.id = 8801;
+        table.name = "t".into();
+        let mut reorg = dist::reorg_for_task(&meta, table);
+        reorg.row_count = 10;
+        reorg.metric.job_type = tidb_model::ActionType::ACTION_ADD_INDEX;
+        reorg.metric.col_or_idx_name = "i".to_owned();
+        let progress = || {
+            tidb_metrics::ddl::get_backfill_progress_by_table_id(8801, "add_index", "progress", "t", "i").get()
+        };
+        let first = slot.run(&reorg, &FortyRows, &step_cancelled, &mut warnings, reorg_fn.clone()).unwrap();
+        assert_eq!(progress(), 42.5);
         assert!(matches!(first, ReorgResult::Progress(17)), "{first:?}");
         assert_eq!(warnings, [(1366, "bad value".to_owned(), 2)]);
         // The next step joins the running reorganization: no second start.
@@ -1502,8 +1692,9 @@ mod tests {
             tidb_goruntime::proc::sleep(Duration::from_millis(10));
             let _ = finish_later.send(());
         });
-        let second = slot.run(&step_cancelled, 17, &mut warnings, reorg_fn).unwrap();
+        let second = slot.run(&reorg, &FortyRows, &step_cancelled, &mut warnings, reorg_fn).unwrap();
         assert!(matches!(second, ReorgResult::Done(20)), "{second:?}");
+        assert_eq!(progress(), 50.0);
         assert_eq!(started.load(Ordering::SeqCst), 1);
         assert!(slot.lock().is_none(), "a finished reorganization leaves the slot");
     }

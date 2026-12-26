@@ -35,7 +35,7 @@ use tidb_ttl_metrics::{
 use crate::scan::TtlStatistics;
 use crate::session::{new_table_session, with_session, SessionPool};
 use crate::worker::{BaseWorker, Worker, WorkerStatus};
-use crate::{field, int_field, Result, Session};
+use crate::{int_field, Result, Session};
 
 /// Go `delMaxRetry`.
 pub const DEL_MAX_RETRY: usize = 3;
@@ -195,10 +195,10 @@ impl TtlDeleteTask {
     /// Go `taskLogger`'s fields.
     fn task_log_fields(&self) -> Vec<tidb_log::Field> {
         vec![
-            field("jobID", self.job_id.clone()),
+            tidb_log::Field::string("jobID", self.job_id.clone()),
             int_field("scanID", self.scan_id),
             int_field("tableID", self.tbl.id),
-            field("table", self.tbl.full_name()),
+            tidb_log::Field::string("table", self.tbl.full_name()),
         ]
     }
 
@@ -235,7 +235,7 @@ impl TtlDeleteTask {
                 Err(err) => {
                     self.statistics.inc_error_rows(del_batch.len());
                     let mut fields = self.task_log_fields();
-                    fields.push(field("error", err.to_string()));
+                    fields.push(tidb_log::Field::string("error", err.to_string()));
                     bg_logger().warn("build delete SQL in TTL failed", &fields);
                     break;
                 }
@@ -245,7 +245,7 @@ impl TtlDeleteTask {
             if let Err(err) = limiter.wait_del_token(ctx) {
                 tracer.enter_phase(PHASE_OTHER);
                 let mut fields = self.task_log_fields();
-                fields.push(field("error", err));
+                fields.push(tidb_log::Field::string("error", err));
                 fields.push(int_field("waitDelRowCnt", del_batch.len() as i64));
                 bg_logger().info("wait TTL delete rate limiter interrupted", &fields);
                 retry_rows.extend_from_slice(del_batch);
@@ -261,8 +261,8 @@ impl TtlDeleteTask {
                 // Go calls it after the warning; the warning takes the error.
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ttl/ttlworker/getTTLDeleteError", &mut err);
                 let mut fields = self.task_log_fields();
-                fields.push(field("error", err));
-                fields.push(field("SQL", sql));
+                fields.push(tidb_log::Field::string("error", err));
+                fields.push(tidb_log::Field::string("SQL", sql));
                 fields.push(tidb_log::Field::new("needRetry", tidb_log::Value::Bool(need_retry)));
                 bg_logger().warn("delete SQL in TTL failed", &fields);
 

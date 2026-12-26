@@ -3567,7 +3567,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         let shared = Arc::clone(&pipeline.shared);
         let result_tx = pipeline.result_tx.clone();
         tidb_goruntime::worker_pool::enqueue_public(Box::new(move || {
-            let result = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
+            let result = tidb_driver_error::panic_recovery::recover_and_log(tidb_logutil::log_wait_group_panic, || {
                 Self::probe_batch(&shared, inputs, output)
             });
             // Before the answer: the join may close its build table on it.

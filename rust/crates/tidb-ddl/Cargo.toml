@@ -86,6 +86,7 @@ tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
 tidb-infoschema-isvalidator = { path = "../tidb-infoschema-isvalidator" }
 tidb-metrics = { path = "../tidb-metrics" }
+prometheus = { version = "0.14", default-features = false }
 tikv-client.workspace = true
 serde_json.workspace = true
 serde.workspace = true

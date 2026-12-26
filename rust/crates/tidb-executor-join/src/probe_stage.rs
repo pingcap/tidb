@@ -207,7 +207,7 @@ impl ProbeStage {
                 .clone();
             worker_pool
                 .submit(move || {
-                    let result = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
+                    let result = tidb_driver_error::panic_recovery::recover_and_log(tidb_logutil::log_wait_group_panic, || {
                         run(id, worker, &memory);
                         Ok(())
                     });
@@ -483,7 +483,7 @@ impl ProbeFetcher {
     fn run(self, mut held: GiveBack<Box<dyn Executor>>) {
         let source = held.get_mut().as_mut();
         let result =
-            tidb_driver_error::panic_recovery::recover_worker_panic(|| self.fetch_probe_side_chunks(source));
+            tidb_driver_error::panic_recovery::recover_and_log(tidb_logutil::log_wait_group_panic, || self.fetch_probe_side_chunks(source));
         match result {
             Ok(true) => self.report_done(),
             Ok(false) => {}

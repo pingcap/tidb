@@ -17,7 +17,7 @@ use tidb_ingestor_simplesst::{
 };
 use tidb_objstore::storeapi::Storage;
 
-use crate::{int_field, str_field, Result};
+use crate::{int_field, Result};
 
 /// Go `MaxMergingFilesPerThread`.
 pub const MAX_MERGING_FILES_PER_THREAD: usize = 250;
@@ -333,7 +333,7 @@ fn merge_overlapping_files_internal(
     task.end(
         tidb_log::Level::Error,
         result.as_ref().err().map(|e| e.as_ref() as &(dyn std::error::Error + 'static)),
-        &[str_field("writer-id", writer_id), int_field("file-count", paths.len() as i64)],
+        &[tidb_log::Field::string("writer-id", writer_id), int_field("file-count", paths.len() as i64)],
     );
     result
 }
@@ -400,11 +400,11 @@ fn merge_into_one_file(
         if result.is_ok() {
             result = Err(crate::sst(e));
         } else {
-            tidb_log::warn("close writer failed", &[str_field("error", &e.to_string())]);
+            tidb_log::warn("close writer failed", &[tidb_log::Field::string("error", &e.to_string())]);
         }
     }
     if let Err(e) = iter.close() {
-        tidb_log::warn("close iterator failed", &[str_field("error", &e.to_string())]);
+        tidb_log::warn("close iterator failed", &[tidb_log::Field::string("error", &e.to_string())]);
     }
     result
 }

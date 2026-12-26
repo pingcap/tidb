@@ -843,6 +843,14 @@ pub(crate) struct FinalTableReader {
     pub table_request: Option<crate::cop_reader::PreparedTableReadDag>,
 }
 
+/// The log of Go `handleWorkerPanic`: the recovered error alone.
+fn log_recovered_worker(panic: &(dyn std::any::Any + Send)) {
+    let [error, _stack] = tidb_driver_error::panic_recovery::panic_fields("error", panic);
+    if let tidb_log::Value::Str(message) = error.value {
+        tidb_logutil::bg_logger().warn(&message, &[]);
+    }
+}
+
 impl IndexMergeReaderExecutor {
     /// Builds the reader. `partials` are the access paths in plan order --
     /// intersection requires a handle to appear on ALL of them, so the count
@@ -1362,7 +1370,7 @@ impl Executor for IndexMergeReaderExecutor {
         let result = (|| {
             let memory = self.decode_context.expression().statement_memory();
             if !self.started {
-                tidb_driver_error::panic_recovery::recover_worker_panic(|| self.start_workers())?;
+                tidb_driver_error::panic_recovery::recover_and_log(log_recovered_worker, || self.start_workers())?;
             }
             req.reset();
             loop {
@@ -1385,14 +1393,14 @@ impl Executor for IndexMergeReaderExecutor {
                     }
                 }
                 let wait_started = std::time::Instant::now();
-                let Some(handles) = tidb_driver_error::panic_recovery::recover_worker_panic(|| self.next_table_task())? else {
+                let Some(handles) = tidb_driver_error::panic_recovery::recover_and_log(log_recovered_worker, || self.next_table_task())? else {
                     return Ok(());
                 };
                 let wait = wait_started.elapsed();
                 let task_started = std::time::Instant::now();
                 // Keep the exhausted previous task until the replacement is
                 // complete, as Go getResultTask does while waiting on doneCh.
-                let task = tidb_driver_error::panic_recovery::recover_worker_panic(|| self.execute_table_task(handles))?;
+                let task = tidb_driver_error::panic_recovery::recover_and_log(log_recovered_worker, || self.execute_table_task(handles))?;
                 if let Some(stats) = &self.merge_stats {
                     stats.record_table_task(wait, task_started, task.rows.len());
                 }

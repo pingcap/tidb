@@ -63,10 +63,6 @@ fn verbose_warn(message: &str, fields: &[Field]) {
     tidb_logutil::err_verbose_logger().warn(message, fields);
 }
 
-fn error_field(error: &str) -> Field {
-    Field::new("error", Value::Str(error.to_owned()))
-}
-
 /// Go `Handle`: the entry point of the workload-based learning tasks.
 pub struct Handle {
     sys_session_pool: Arc<dyn SessionPool>,
@@ -110,14 +106,14 @@ impl Handle {
             let start_snapshot_id = find_closest_snapshot_id_by_time(session, start_time).map_err(|error| {
                 verbose_warn(
                     "Failed to query HIST_SNAPSHOTS table to find start snapshot id",
-                    &[error_field(&error)],
+                    &[tidb_logutil::zap_error(&error)],
                 );
                 error
             })?;
             let end_snapshot_id = find_closest_snapshot_id_by_time(session, end_time).map_err(|error| {
                 verbose_warn(
                     "Failed to query HIST_SNAPSHOTS table to find end snapshot id",
-                    &[error_field(&error)],
+                    &[tidb_logutil::zap_error(&error)],
                 );
                 error
             })?;
@@ -133,12 +129,12 @@ impl Handle {
             .map_err(|error| {
                 verbose_warn(
                     "Failed to construct SQL query for ClusterTableTiDBStatementsStats",
-                    &[error_field(&error.to_string())],
+                    &[tidb_logutil::zap_error(&error.to_string())],
                 );
                 error.to_string()
             })?;
             let rows = session.exec_restricted_sql(&sql, &[]).map_err(|error| {
-                verbose_warn("Failed to query CLUSTER_TIDB_STATEMENTS_STATS table", &[error_field(&error)]);
+                verbose_warn("Failed to query CLUSTER_TIDB_STATEMENTS_STATS table", &[tidb_logutil::zap_error(&error)]);
                 error
             })?;
             let mut table_id_to_metrics = HashMap::new();
@@ -158,7 +154,7 @@ impl Handle {
                                     "digest",
                                     Value::Str(String::from_utf8_lossy(row[0].as_raw_bytes().unwrap_or_default()).into_owned()),
                                 ),
-                                error_field(&error),
+                                tidb_logutil::zap_error(&error),
                             ],
                         );
                         continue;
@@ -199,7 +195,7 @@ impl Handle {
                 // where they happened.
                 warn(
                     "get system session failed when fetch data from statements_stats",
-                    &[error_field(&error)],
+                    &[tidb_logutil::zap_error(&error)],
                 );
             }
         }
@@ -218,11 +214,11 @@ impl Handle {
             // Go's deferred Put/Destroy reads the function's `err`: the new
             // transaction, its start timestamp and the commit assign it.
             session.new_txn().map_err(|error| {
-                warn("get txn failed when saving table cost metrics", &[error_field(&error)]);
+                warn("get txn failed when saving table cost metrics", &[tidb_logutil::zap_error(&error)]);
                 error
             })?;
             let version = session.txn_start_ts().map_err(|error| {
-                warn("failed to get txn when saving table cost metrics", &[error_field(&error)]);
+                warn("failed to get txn when saving table cost metrics", &[tidb_logutil::zap_error(&error)]);
                 error
             })?;
             session.enable_non_prepared_plan_cache();
@@ -233,7 +229,7 @@ impl Handle {
                 let metric_bytes = match tidb_model::serde_helpers::to_go_json(metric) {
                     Ok(bytes) => bytes,
                     Err(error) => {
-                        warn("marshal table cost metrics failed", &[error_field(&error.to_string())]);
+                        warn("marshal table cost metrics failed", &[tidb_logutil::zap_error(&error.to_string())]);
                         continue;
                     }
                 };
@@ -250,7 +246,7 @@ impl Handle {
                 .unwrap_or_else(|error| panic!("{error}")));
                 if i % BATCH_INSERT_SIZE == BATCH_INSERT_SIZE - 1 {
                     if let Err(error) = session.exec_restricted_sql(&sql, &[]) {
-                        warn("insert new version table cost metrics failed", &[error_field(&error)]);
+                        warn("insert new version table cost metrics failed", &[tidb_logutil::zap_error(&error)]);
                         return Ok(());
                     }
                     sql = String::from(INSERT);
@@ -263,17 +259,17 @@ impl Handle {
             // same way and runs.
             let last = &sql[..sql.len() - 2];
             if let Err(error) = session.exec_restricted_sql(last, &[]) {
-                warn("insert new version table cost metrics failed", &[error_field(&error)]);
+                warn("insert new version table cost metrics failed", &[tidb_logutil::zap_error(&error)]);
                 return Ok(());
             }
             if let Err(error) = session.commit_txn() {
-                warn("commit txn failed when saving table cost metrics", &[error_field(&error)]);
+                warn("commit txn failed when saving table cost metrics", &[tidb_logutil::zap_error(&error)]);
                 return Err(error);
             }
             Ok(())
         });
         if let Err(error) = outcome {
-            warn("get system session failed when saving table cost metrics", &[error_field(&error)]);
+            warn("get system session failed when saving table cost metrics", &[tidb_logutil::zap_error(&error)]);
         }
     }
 }

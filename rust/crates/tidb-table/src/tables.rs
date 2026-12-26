@@ -2491,7 +2491,7 @@ impl TableCommon {
                 1,
             )
             .map_err(|error| match error {
-                AutoIdError::Store(detail) => KvTableError::Encode(detail.0),
+                AutoIdError::Store(error) => KvTableError::Mysql(error.into()),
                 _ => KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
                     &tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED.gen_with_stack_by_args(&[]),
                 )),
@@ -2526,7 +2526,7 @@ impl TableCommon {
         let format = ShardIdFormat::of_row_id(self.shard_row_id_bits());
         self.row_id_allocator_in(ctx)
             .rebase_allocating((format.incremental_mask() & record_id) as u64)
-            .map_err(|error| KvTableError::from(tidb_kv::storage::StorageError::Backend(error.0)))
+            .map_err(|error| KvTableError::Mysql(error.into()))
     }
 
     /// The handle a row's values produce.
@@ -4566,7 +4566,7 @@ impl TableCommon {
                             stop.to_mysql_error(),
                         ));
                     }
-                    KvTableError::from(tidb_kv::storage::StorageError::Backend(error.0))
+                    KvTableError::Mysql(error.into())
                 })?;
         }
         // Go rebases the AUTO_RANDOM allocator under the same "changed" rule.

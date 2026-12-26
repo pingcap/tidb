@@ -1674,19 +1674,20 @@ impl<T: MetaTransaction> Mutator<T> {
     /// Go `Mutator.GetSchemaDiff`.
     pub fn schema_diff(&self, schema_version: i64) -> Result<Option<SchemaDiff>> {
         let mut transaction = self.lock()?;
-        let stored = meta_structure(&mut *transaction)
-            .get(&key::schema_diff_key(schema_version))?
-            .unwrap_or_default();
-        value::get_schema_diff(&stored)
+        let start_time = std::time::Instant::now();
+        let stored = meta_structure(&mut *transaction).get(&key::schema_diff_key(schema_version));
+        tidb_metrics::meta::observe_operation(&tidb_metrics::meta::META_OPERATION_DURATION, tidb_metrics::meta::GET_SCHEMA_DIFF, &stored, start_time);
+        value::get_schema_diff(&stored?.unwrap_or_default())
     }
 
     /// Go `Mutator.SetSchemaDiff`.
     pub fn set_schema_diff(&self, diff: &SchemaDiff) -> Result<()> {
         let mut transaction = self.lock()?;
-        meta_structure(&mut *transaction).set(
-            &key::schema_diff_key(diff.version),
-            &value::serialize_schema_diff(diff)?,
-        )
+        let data = value::serialize_schema_diff(diff)?;
+        let start_time = std::time::Instant::now();
+        let result = meta_structure(&mut *transaction).set(&key::schema_diff_key(diff.version), &data);
+        tidb_metrics::meta::observe_operation(&tidb_metrics::meta::META_OPERATION_DURATION, tidb_metrics::meta::SET_SCHEMA_DIFF, &result, start_time);
+        result
     }
 
     /// Go test-only `DDLJobHistoryKey`.
@@ -1712,10 +1713,12 @@ impl<T: MetaTransaction> Mutator<T> {
     /// Go `Mutator.getHistoryDDLJob` / `GetHistoryDDLJob`.
     pub fn get_history_ddl_job<J: DdlJobCodec>(&self, job_id: i64) -> Result<Option<J>> {
         let mut transaction = self.lock()?;
-        meta_structure(&mut *transaction)
-            .h_get(key::DDL_JOB_HISTORY, &key::job_id_key(job_id))?
-            .map(|encoded| J::decode(&encoded))
-            .transpose()
+        let start_time = std::time::Instant::now();
+        let job = meta_structure(&mut *transaction)
+            .h_get(key::DDL_JOB_HISTORY, &key::job_id_key(job_id))
+            .and_then(|encoded| encoded.map(|encoded| J::decode(&encoded)).transpose());
+        tidb_metrics::meta::observe_operation(&tidb_metrics::meta::META_OPERATION_DURATION, tidb_metrics::meta::GET_HISTORY_DDL_JOB, &job, start_time);
+        job
     }
 
     /// Go `Mutator.GetHistoryDDLCount`.

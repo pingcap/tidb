@@ -65,6 +65,16 @@ impl std::fmt::Display for QueryResponseError {
 
 impl std::error::Error for QueryResponseError {}
 
+/// Go's `Tracker.Consume` panic, recovered by the response's reader or
+/// worker (`util.GetRecoverError`): the statement's own stop is the error.
+impl From<tidb_memory::KillStop> for QueryResponseError {
+    #[cold]
+    fn from(stop: tidb_memory::KillStop) -> Self {
+        let error = stop.to_mysql_error();
+        Self::Sql { code: error.code, message: error.message }
+    }
+}
+
 /// Non-protobuf CopRuntimeStats data attached to one response subset.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ResponseRuntimeStats {

@@ -17,6 +17,7 @@
 //! accumulates the same map per session.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// A transaction's deltas by table, updated on every row write: foldhash.
@@ -113,5 +114,57 @@ impl TableDeltaMap {
     /// Go `TransactionContext.RestoreBySavepoint`'s table-delta restore.
     pub fn restore(&self, snapshot: TableDeltaSavepoint) {
         *self.delta.lock().expect("table delta lock poisoned") = snapshot;
+    }
+}
+
+/// What a transaction's written rows add to Go's `TransactionContext`: its
+/// `TableDeltaMap` and `InsertTTLRowsCount`.
+#[derive(Default)]
+pub struct TxnWrites {
+    /// Go `TableDeltaMap`.
+    pub table_delta_map: TableDeltaMap,
+    /// Go `InsertTTLRowsCount`: how many rows were inserted into TTL tables.
+    insert_ttl_rows_count: AtomicU64,
+}
+
+/// [`TxnWrites`] at one savepoint (Go `TxnCtxNeedToRestore`).
+#[derive(Clone)]
+pub struct TxnWritesSavepoint {
+    table_delta_map: TableDeltaSavepoint,
+    insert_ttl_rows_count: u64,
+}
+
+impl TxnWrites {
+    /// Go `TxnCtx.InsertTTLRowsCount++`.
+    pub fn add_insert_ttl_row(&self) {
+        self.insert_ttl_rows_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The count, for the transaction's end.
+    pub fn take_insert_ttl_rows_count(&self) -> u64 {
+        match self.insert_ttl_rows_count.load(Ordering::Relaxed) {
+            0 => 0,
+            _ => self.insert_ttl_rows_count.swap(0, Ordering::Relaxed),
+        }
+    }
+
+    /// A fresh `TxnCtx`.
+    pub fn reset(&self) {
+        self.table_delta_map.reset();
+        self.insert_ttl_rows_count.store(0, Ordering::Relaxed);
+    }
+
+    /// Go `TransactionContext.GetCurrentSavepoint`.
+    pub fn get_current_savepoint(&self) -> TxnWritesSavepoint {
+        TxnWritesSavepoint {
+            table_delta_map: self.table_delta_map.snapshot(),
+            insert_ttl_rows_count: self.insert_ttl_rows_count.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Go `TransactionContext.RestoreBySavepoint`.
+    pub fn restore_by_savepoint(&self, savepoint: TxnWritesSavepoint) {
+        self.table_delta_map.restore(savepoint.table_delta_map);
+        self.insert_ttl_rows_count.store(savepoint.insert_ttl_rows_count, Ordering::Relaxed);
     }
 }

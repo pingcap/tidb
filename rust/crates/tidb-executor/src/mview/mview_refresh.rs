@@ -586,13 +586,7 @@ pub fn recover_refresh_panic<T>(f: impl FnOnce() -> Result<T, DriverError>) -> R
                 Ok(error) => return Err(DriverError::Mysql(*error)),
                 Err(panic) => panic,
             };
-            Err(plain(
-                panic
-                    .downcast_ref::<&str>()
-                    .map(|message| (*message).to_owned())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "panic".to_owned()),
-            ))
+            Err(plain(tidb_logutil::panic_text(&*panic)))
         }
     }
 }

@@ -49,6 +49,14 @@ pub static GLOBAL_SORT_ORPHAN_DATA_SIZE: LazyLock<GaugeVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `GlobalSortIngestWorkerCnt`: the ingest workers at work.
+pub static GLOBAL_SORT_INGEST_WORKER_CNT: LazyLock<GaugeVec> = LazyLock::new(|| {
+    crate::register(GaugeVec::new(
+        Opts::new("tidb_global_sort_ingest_worker_cnt", "ingest worker cnt"),
+        &["type"],
+    ))
+});
+
 /// Go `MergeSortReadBytes` (`pkg/metrics`).
 pub static MERGE_SORT_READ_BYTES: LazyLock<Counter> = LazyLock::new(|| {
     crate::register(Counter::new(

@@ -711,6 +711,7 @@ pub fn do_import(
             split_keys as u64,
         )
     };
+    tidb_metrics::globalsort::GLOBAL_SORT_INGEST_WORKER_CNT.with_label_values(&["execute job"]).set(0.0);
     let worker = crate::job_worker::RegionJobBaseWorker {
         ctx: ctx.clone(),
         write_fn: &write,

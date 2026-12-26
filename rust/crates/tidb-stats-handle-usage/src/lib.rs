@@ -348,6 +348,12 @@ impl TableDeltaDump<'_> {
         table_ids
     }
 
+    /// How many tables have a pending delta.
+    #[must_use]
+    pub fn table_count(&self) -> usize {
+        self.delta.len()
+    }
+
     /// One pending table's delta.
     #[must_use]
     pub fn get(&self, table_id: i64) -> Option<TableDelta> {

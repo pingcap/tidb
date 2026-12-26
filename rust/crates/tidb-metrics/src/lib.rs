@@ -46,8 +46,13 @@ pub mod server;
 pub mod session;
 pub mod stats;
 pub mod stmtsummary;
+pub mod summary;
 pub mod telemetry;
+/// Go `pkg/timer/metrics`.
+pub mod timer;
 pub mod topsql;
+/// Go `pkg/metrics/ttl.go`.
+pub mod ttl;
 pub mod ru_v2;
 
 /// Go `prometheus.MustRegister` of a new collector on the default registry.
@@ -65,6 +70,11 @@ pub fn register<C: prometheus::core::Collector + Clone + 'static>(collector: pro
         eprintln!("[[metric skipped as already registered: {error:?} for {names:?}]]");
     }
     collector
+}
+
+/// Go `RetLabel`: `ok` when there is no error, `err` when there is one.
+pub fn ret_label<T, E>(result: &Result<T, E>) -> &'static str {
+    if result.is_ok() { "ok" } else { "err" }
 }
 
 /// client_golang's `MetricVec.DeletePartialMatch(labels)`: removes every

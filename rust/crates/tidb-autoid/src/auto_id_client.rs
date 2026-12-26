@@ -15,7 +15,8 @@
 //! Process-owned AutoID discovery and gRPC connections (Go ClientDiscover).
 
 use crate::cluster_auto_id::{
-    AutoIdServiceAllocRequest, AutoIdServiceRebaseRequest, AutoIdServiceRpc, AutoIdServiceRpcError,
+    get_auto_id_service_leader_etcd_path, AutoIdServiceAllocRequest, AutoIdServiceRebaseRequest, AutoIdServiceRpc,
+    AutoIdServiceRpcError,
 };
 use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use crate::AutoIdCall;
+use tidb_log::{Field, Value};
 use tidb_pd_client::{secure_endpoint, ClusterSecurity, EtcdClient};
 use tikv_client::proto::autoid::{self, auto_id_alloc_client::AutoIdAllocClient};
 use tonic::transport::Channel;
@@ -31,17 +33,18 @@ type Error = AutoIdServiceRpcError;
 
 /// Election lookup shared by every table's allocator.
 pub trait AutoIdLeader: Send + Sync + 'static {
-    /// Earliest-created election candidate, or None before election completes.
-    fn leader(&self) -> Result<Option<String>, Error>;
+    /// The value of the earliest-created key under `path`, or None before
+    /// election completes.
+    fn leader(&self, path: &str) -> Result<Option<String>, Error>;
 }
 
 /// Go WithFirstCreate over the AutoID leader election prefix.
 pub struct EtcdAutoIdLeader(pub Arc<EtcdClient>);
 impl AutoIdLeader for EtcdAutoIdLeader {
-    fn leader(&self) -> Result<Option<String>, Error> {
+    fn leader(&self, path: &str) -> Result<Option<String>, Error> {
         let entries = self
             .0
-            .get_prefix_metadata(b"tidb/autoid/leader")
+            .get_prefix_metadata(path.as_bytes())
             .map_err(|e| Error::Other(e.to_string()))?;
         entries
             .into_iter()
@@ -86,6 +89,7 @@ impl std::fmt::Debug for AutoIdClient {
 
 struct Discovery {
     leader: Arc<dyn AutoIdLeader>,
+    leader_path: &'static str,
     security: ClusterSecurity,
     cached: tokio::sync::Mutex<DiscoveryState>,
 }
@@ -107,7 +111,8 @@ impl Discovery {
         let address = loop {
             if held.lookup.is_none() {
                 let leader = self.leader.clone();
-                held.lookup = Some(tokio::task::spawn_blocking(move || leader.leader()));
+                let path = self.leader_path;
+                held.lookup = Some(tokio::task::spawn_blocking(move || leader.leader(path)));
             }
             let result = held.lookup.as_mut().expect("lookup installed").await;
             held.lookup = None;
@@ -118,19 +123,34 @@ impl Discovery {
             delay = (delay * 2).min(Duration::from_millis(100));
             tokio::time::sleep(delay).await;
         };
-        let channel = secure_endpoint(&address, &self.security)
-            .map_err(|e| Error::Other(e.to_string()))?
-            .connect_lazy();
+        let endpoint = secure_endpoint(&address, &self.security).map_err(|e| Error::Other(e.to_string()))?;
+        log_client("connect to leader", Field::new("addr", Value::Str(address)));
+        let channel = endpoint.connect_lazy();
         held.channel = Some(channel.clone());
         Ok((held.generation, AutoIdAllocClient::new(channel)))
     }
 
-    async fn failed(&self, generation: u64) {
+    /// Go `ClientDiscover.resetConn`: only the first failure of a connection
+    /// resets it.
+    async fn reset_conn(&self, generation: u64, reason: &str) {
         let mut held = self.cached.lock().await;
-        if held.generation == generation {
-            held.generation = held.generation.wrapping_add(1);
-            held.channel = None;
+        if held.generation != generation {
+            return;
         }
+        held.generation = held.generation.wrapping_add(1);
+        held.channel = None;
+        drop(held);
+        log_client("reset grpc connection", Field::new("reason", Value::Str(reason.to_owned())));
+        tidb_metrics::meta::AUTOID_CLIENT_CONN_RESET.inc();
+    }
+
+    /// A failed RPC as grpc-go words it.
+    async fn rpc_error(&self, call: &AutoIdCall, generation: u64, status: tonic::Status) -> Error {
+        let error = tikv_client::Error::from(status).to_string();
+        if call.cancellation().err().is_none() {
+            self.reset_conn(generation, &error).await;
+        }
+        Error::Rpc(error)
     }
 
     async fn alloc(
@@ -162,12 +182,7 @@ impl Discovery {
                 }
                 Ok((response.min, response.max))
             }
-            Err(error) => {
-                if call.cancellation().err().is_none() {
-                    self.failed(generation).await;
-                }
-                Err(Error::Rpc(error.to_string()))
-            }
+            Err(status) => Err(self.rpc_error(call, generation, status).await),
         }
     }
 
@@ -198,14 +213,13 @@ impl Discovery {
                 }
                 Ok(())
             }
-            Err(error) => {
-                if call.cancellation().err().is_none() {
-                    self.failed(generation).await;
-                }
-                Err(Error::Rpc(error.to_string()))
-            }
+            Err(status) => Err(self.rpc_error(call, generation, status).await),
         }
     }
+}
+
+fn log_client(message: &str, field: Field) {
+    tidb_logutil::bg_logger().info(message, &[Field::new("category", Value::Str("autoid client".to_owned())), field]);
 }
 
 /// Go's gRPC call under `ctx`: the reply, or `ctx.Err()` once the context
@@ -223,12 +237,11 @@ async fn bounded<T>(
         tokio::select! {
             result = &mut future => return result,
             () = ctx.done_async() => {
-                return Err(match ctx.err() {
-                    Some(tidb_gocontext::CtxError::DeadlineExceeded) => {
-                        Error::Other("AutoID request deadline exceeded".into())
-                    }
-                    _ => Error::Other("AutoID request canceled".into()),
-                });
+                let error = ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled);
+                return Err(Error::Rpc(tikv_client::Error::from(match error {
+                    tidb_gocontext::CtxError::Canceled => tonic::Status::cancelled(error.to_string()),
+                    tidb_gocontext::CtxError::DeadlineExceeded => tonic::Status::deadline_exceeded(error.to_string()),
+                }).to_string()));
             }
             () = tokio::time::sleep(Duration::from_millis(5)), if call.watches_killer() => {}
         }
@@ -264,8 +277,14 @@ impl AutoIdClient {
             .enable_all()
             .build()
             .map_err(|e| Error::Other(e.to_string()))?;
+        let discovery = Discovery {
+            leader,
+            leader_path: get_auto_id_service_leader_etcd_path(self.keyspace_id),
+            security,
+            cached: tokio::sync::Mutex::new(DiscoveryState::default()),
+        };
         let handle = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
-            .name("tidb-autoid".into()), move || run_worker(&runtime, leader, security, receiver))
+            .name("tidb-autoid".into()), move || run_worker(&runtime, discovery, receiver))
             .map_err(|e| Error::Other(e.to_string()))?;
         *worker = Worker::Started(handle);
         Ok(())
@@ -283,12 +302,11 @@ impl AutoIdClient {
 
 fn run_worker(
     runtime: &tokio::runtime::Runtime,
-    leader: Arc<dyn AutoIdLeader>,
-    security: ClusterSecurity,
+    discovery: Discovery,
     mut receiver: tokio::sync::mpsc::UnboundedReceiver<Command>,
 ) {
     runtime.go_block_on(async move {
-        let discovery = Arc::new(Discovery { leader, security, cached: tokio::sync::Mutex::new(DiscoveryState::default()) });
+        let discovery = Arc::new(discovery);
         let mut requests = tokio::task::JoinSet::new();
         loop {
             tokio::select! {

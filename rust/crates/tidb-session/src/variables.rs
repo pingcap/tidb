@@ -293,6 +293,24 @@ impl Session {
         }
     }
 
+    /// Go `ExecuteStmt`'s `ResourceGroupQueryTotalCounter` of a statement that
+    /// ran.
+    pub(crate) fn count_resource_group_query(&self) {
+        let group = &self.active_resource_group;
+        if group.is_empty() {
+            return;
+        }
+        let mut counted = self.statement_handles.resource_group_queries.borrow_mut();
+        match &*counted {
+            Some((name, counter)) if name == group => counter.inc(),
+            _ => {
+                let counter = tidb_metrics::session::RESOURCE_GROUP_QUERY_TOTAL.with_label_values(&[group, group]);
+                counter.inc();
+                *counted = Some((group.clone(), counter));
+            }
+        }
+    }
+
     /// Publishes the statement's resource group to this connection's
     /// process-list entry.
     pub(crate) fn publish_statement_resource_group(&mut self) {

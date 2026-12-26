@@ -187,20 +187,9 @@ struct Callbacks(Arc<State>);
 // cache processor, and onExit still runs after a recovered onEvict/onReject.
 fn recover_callback(name: &str, action: impl FnOnce()) {
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)) {
-        let message = panic
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or("non-string panic");
         tidb_logutil::bg_logger().warn(
             &format!("panic in {name}"),
-            &[
-                Field::new("error", Value::Str(message.to_owned())),
-                Field::new(
-                    "stack",
-                    Value::Str(std::backtrace::Backtrace::force_capture().to_string()),
-                ),
-            ],
+            &[tidb_logutil::panic_field("error", &*panic), tidb_logutil::zap_stack()],
         );
     }
 }

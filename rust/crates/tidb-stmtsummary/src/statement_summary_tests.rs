@@ -1248,34 +1248,19 @@ fn test_set_max_stmt_count_parallel() {
     ss_map.set_max_stmt_count(3000).unwrap();
 }
 
-/// Go's Prometheus gauges narrow to a sink that keeps the last values
-/// published, which is what `readGaugeValue` reads back.
-#[derive(Clone, Default)]
-struct RecordingWindowMetricsSink(Arc<Mutex<(f64, f64)>>);
-
-impl WindowMetricsSink for RecordingWindowMetricsSink {
-    fn set_window_metrics(&self, record_count: f64, evicted_count: f64) {
-        *self.0.lock().unwrap() = (record_count, evicted_count);
-    }
-}
-
-/// A map wired exactly as `StmtSummaryByDigestMap::new` wires one, except
-/// that the window metrics land in a readable sink.
-fn map_with_recorded_metrics() -> (StmtSummaryByDigestMap, RecordingWindowMetricsSink) {
-    let evicted = Arc::new(Mutex::new(StmtSummaryByDigestEvicted::new()));
-    let recorder = RecordingWindowMetricsSink::default();
-    let ss_map = StmtSummaryByDigestMap::new_stmt_summary_by_digest_map(Box::new(evicted), Box::new(recorder.clone()));
-    (ss_map, recorder)
+/// Go `readGaugeValue` of the v1 window gauges.
+fn window_metrics() -> (f64, f64) {
+    use tidb_metrics::stmtsummary::{STMT_SUMMARY_TYPE_V1, WINDOW_EVICTED_COUNT, WINDOW_RECORD_COUNT};
+    (
+        WINDOW_RECORD_COUNT.with_label_values(&[STMT_SUMMARY_TYPE_V1]).get(),
+        WINDOW_EVICTED_COUNT.with_label_values(&[STMT_SUMMARY_TYPE_V1]).get(),
+    )
 }
 
 /// Go `TestStmtSummaryMetrics`.
-///
-/// Go reads `metrics.StmtSummaryWindowRecordCount` /
-/// `...WindowEvictedCount` off the process-global Prometheus registry; the
-/// sink this map publishes to holds the same two numbers.
 #[test]
 fn test_stmt_summary_metrics() {
-    let (ss_map, metrics) = map_with_recorded_metrics();
+    let ss_map = StmtSummaryByDigestMap::new();
     ss_map.set_max_stmt_count(2).unwrap();
 
     ss_map.set_begin_time_for_cur_interval(unix_now() + 60);
@@ -1285,25 +1270,25 @@ fn test_stmt_summary_metrics() {
     ss_map.add_statement(&info);
     info.digest = "digest2".to_owned().into();
     ss_map.add_statement(&info);
-    assert_eq!(*metrics.0.lock().unwrap(), (2.0, 0.0));
+    assert_eq!(window_metrics(), (2.0, 0.0));
 
     info.digest = "digest3".to_owned().into();
     ss_map.add_statement(&info);
-    assert_eq!(*metrics.0.lock().unwrap(), (2.0, 1.0));
+    assert_eq!(window_metrics(), (2.0, 1.0));
 
     ss_map.set_begin_time_for_cur_interval(unix_now() - ss_map.refresh_interval() - 1);
     info.digest = "digest3".to_owned().into();
     ss_map.add_statement(&info);
-    assert_eq!(*metrics.0.lock().unwrap(), (2.0, 0.0));
+    assert_eq!(window_metrics(), (2.0, 0.0));
 
     ss_map.clear();
-    assert_eq!(*metrics.0.lock().unwrap(), (0.0, 0.0));
+    assert_eq!(window_metrics(), (0.0, 0.0));
 }
 
 /// Go `TestStmtSummaryMetricsAfterCapacityChange`.
 #[test]
 fn test_stmt_summary_metrics_after_capacity_change() {
-    let (ss_map, metrics) = map_with_recorded_metrics();
+    let ss_map = StmtSummaryByDigestMap::new();
     ss_map.set_max_stmt_count(3).unwrap();
 
     ss_map.set_begin_time_for_cur_interval(unix_now() + 60);
@@ -1315,10 +1300,10 @@ fn test_stmt_summary_metrics_after_capacity_change() {
     ss_map.add_statement(&info);
     info.digest = "digest3".to_owned().into();
     ss_map.add_statement(&info);
-    assert_eq!(*metrics.0.lock().unwrap(), (3.0, 0.0));
+    assert_eq!(window_metrics(), (3.0, 0.0));
 
     ss_map.set_max_stmt_count(1).unwrap();
-    assert_eq!(*metrics.0.lock().unwrap(), (1.0, 0.0));
+    assert_eq!(window_metrics(), (1.0, 0.0));
 }
 
 /// Go `TestDisableStmtSummary`.

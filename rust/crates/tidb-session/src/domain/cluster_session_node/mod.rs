@@ -1257,6 +1257,12 @@ impl<'s> ClusterServerSession<'s> {
         let Some(in_transaction) = state else {
             return Ok(None);
         };
+        // Go `runStmt` counts the statement in the transaction it leaves the
+        // session in (a BEGIN in the one it opened), before `finishStmt`
+        // commits.
+        self.session.count_txn_statement(
+            matches!(control, Some(TransactionControl::Begin { .. })) || self.node.txn.explicit().is_none(),
+        );
         match control {
             Some(TransactionControl::Commit) => {
                 // Go `allowInReadOnlyMode` (`CommitStmt` case): reject a
@@ -3068,11 +3074,6 @@ impl<'s> ClusterServerSession<'s> {
     /// Go `PrepareTxnCtx` and `ResetContextOfStmt`: once per statement,
     /// before it is compiled.
     fn begin_statement(&mut self) {
-        // Go `TxnCtx.StatementCount`: every statement inside an explicit
-        // transaction counts toward its COMMIT observation.
-        if let Some(transaction) = self.node.txn.explicit() {
-            transaction.note_statement();
-        }
         // Go builds a fresh `TxnCtx` -- membuffer and GLOBAL temporary rows --
         // for every statement no transaction continues into: neither this
         // node's explicit transaction nor one the session itself opened.
@@ -3656,7 +3657,10 @@ fn with_exec_option_of<H, T>(
         Ok(())
     })();
     let started = std::time::Instant::now();
-    let result = applied.and_then(|()| run(holder));
+    let result = applied.and_then(|()| {
+        tidb_metrics::session::RESTRICTED_SQL_TOTAL.inc();
+        run(holder)
+    });
     let session = session_of(holder);
     // Go `ExecRestrictedSQL`: a restricted operation that answered its rows
     // is one `internal` sample in both duration histograms, under the

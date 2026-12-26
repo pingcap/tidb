@@ -806,7 +806,6 @@ impl ClusterTransactions for StepTransactions {
             start_ts: self.start_ts,
             binding: self.binding.clone(),
             opened_at: std::time::Instant::now(),
-            statements: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -818,7 +817,6 @@ struct StepTransaction {
     start_ts: u64,
     binding: Option<(u64, tidb_store_driver_txn::cluster_storage::NativeMemDb)>,
     opened_at: std::time::Instant,
-    statements: std::sync::atomic::AtomicU64,
 }
 
 impl tidb_domain_core::cluster_transactions::OpenClusterTransaction for StepTransaction {
@@ -841,14 +839,6 @@ impl tidb_domain_core::cluster_transactions::OpenClusterTransaction for StepTran
 
     fn opened_at(&self) -> std::time::Instant {
         self.opened_at
-    }
-
-    fn statement_count(&self) -> u64 {
-        self.statements.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn note_statement(&self) {
-        self.statements.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn set_resource_group_name(&self, _name: &str) -> Result<(), String> {

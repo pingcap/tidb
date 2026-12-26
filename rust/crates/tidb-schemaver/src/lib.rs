@@ -45,17 +45,6 @@
 //!
 //! The key constants below are Go `pkg/ddl/util/util.go`'s, spelled
 //! identically on the wire. [`SESSION_TTL_SECONDS`] is Go `util.SessionTTL`.
-//!
-//! # What rides here and what does not
-//!
-//! * Go `metrics.DeploySyncerHistogram` /
-//!   `UpdateSelfVersionHistogram` / `OwnerHandleSyncerHistogram`: this tier
-//!   has no metrics registry yet, so the observations are dropped. Control
-//!   flow never reads them.
-//! * `pkg/ddl/util/util.go`'s PUT helpers are ported into
-//!   [`etcd_syncer`] as free functions over the [`etcd_syncer::EtcdWatchOps`]
-//!   seam, because they are the exact retry/CAS loops the syncer's contract
-//!   rests on.
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
@@ -80,19 +69,11 @@ pub const SESSION_TTL_SECONDS: i64 = tidb_ddl_util::SESSION_TTL;
 pub const INITIAL_VERSION: &str = "0";
 
 /// Go `util.KeyOpDefaultRetryCnt`.
-pub(crate) const KEY_OP_DEFAULT_RETRY_CNT: u32 = 3;
+pub(crate) const KEY_OP_DEFAULT_RETRY_CNT: usize = 3;
 /// Go `putKeyRetryUnlimited` (`math.MaxInt64`).
-pub(crate) const PUT_KEY_RETRY_UNLIMITED: u32 = u32::MAX;
-/// Go `util.KeyOpRetryInterval`.
-pub(crate) const KEY_OP_RETRY_INTERVAL: Duration = Duration::from_millis(30);
+pub(crate) const PUT_KEY_RETRY_UNLIMITED: usize = usize::MAX;
 /// Go `etcd.KeyOpDefaultTimeout`.
 pub(crate) const KEY_OP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
-/// Go `util.NewSessionDefaultRetryCnt`.
-pub(crate) const NEW_SESSION_DEFAULT_RETRY_CNT: u64 = 3;
-/// Go `util.NewSessionRetryUnlimited` (`math.MaxInt64`).
-pub(crate) const NEW_SESSION_RETRY_UNLIMITED: u64 = i64::MAX as u64;
-/// Go `newSessionRetryInterval`.
-pub(crate) const NEW_SESSION_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 /// Go `checkVersInterval`.
 pub(crate) const CHECK_VERS_INTERVAL: Duration = Duration::from_millis(20);
 /// Go `ddlPrompt`.

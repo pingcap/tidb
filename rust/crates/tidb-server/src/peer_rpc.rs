@@ -87,7 +87,22 @@ impl PeerService {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute)) {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => error_response(error),
-            Err(_) => error_response("panic while executing TiDB coprocessor request".into()),
+            Err(panic) => {
+                tidb_logutil::bg_logger().warn(
+                    "panic when RPC server handing coprocessor",
+                    &[
+                        tidb_logutil::panic_field("r", &*panic),
+                        tidb_log::Field::new(
+                            "stack trace",
+                            tidb_log::Value::Str(std::backtrace::Backtrace::force_capture().to_string()),
+                        ),
+                    ],
+                );
+                error_response(format!(
+                    "panic when RPC server handing coprocessor, stack:{}",
+                    tidb_logutil::panic_text(&*panic)
+                ))
+            }
         }
     }
 
@@ -468,16 +483,19 @@ mod tests {
     }
 
     struct Discovery(Vec<(String, Vec<u8>)>);
-    impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for Discovery {
+    impl tidb_util::etcd::LeaseClient for Discovery {
         fn lease_grant(&self, _: i64) -> Result<i64, String> {
             Err("read-only discovery".into())
         }
-        fn lease_keep_alive_once(&self, _: i64) -> Result<(), String> {
+        fn lease_keep_alive_ttl(&self, _: i64) -> Result<i64, String> {
             Err("read-only discovery".into())
         }
         fn lease_revoke(&self, _: i64) -> Result<(), String> {
             Err("read-only discovery".into())
         }
+    }
+
+    impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for Discovery {
         fn put_with_lease(&self, _: &str, _: &[u8], _: i64) -> Result<(), String> {
             Err("read-only discovery".into())
         }

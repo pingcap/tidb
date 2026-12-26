@@ -50,7 +50,10 @@ pub(super) enum BatchStep {
         done: bool,
         /// Rows (or temporary entries) the batch scanned.
         scanned: u64,
+        /// Entries the batch wrote.
         added: u64,
+        /// What the batch adds to the job's row count.
+        row_count: u64,
         batch_warnings: Vec<(u16, String, i64)>,
     },
     /// The job is no longer runnable (Go `isReorgRunnable`).
@@ -97,6 +100,8 @@ pub(super) struct BackfillExecutor<'a> {
     /// Go `reorgInfo.UpdateReorgMeta(nextKey, sessPool)`; a failure is only
     /// logged.
     pub update_reorg_meta: &'a (dyn Fn(&[u8]) + Sync),
+    /// Go `backfiller.AddMetricInfo`'s counter.
+    pub metric_counter: prometheus::Counter,
 }
 
 /// Go `reorgBackfillTask`.
@@ -110,6 +115,7 @@ struct ReorgBackfillTask {
 struct BackfillResult {
     task_id: usize,
     added_count: u64,
+    scan_count: u64,
     next_key: Vec<u8>,
     warnings: Vec<(u16, String, i64)>,
     /// Whether the task's range is exhausted; a task stopped part way (the
@@ -304,6 +310,7 @@ pub(super) fn load_table_ranges(
 /// runnable.
 fn handle_backfill_task(
     exec: &BackfillExecutor<'_>,
+    worker_id: usize,
     task: ReorgBackfillTask,
     batch_cnt: usize,
     stop: &AtomicBool,
@@ -312,11 +319,22 @@ fn handle_backfill_task(
     let mut result = BackfillResult {
         task_id: task.id,
         added_count: 0,
+        scan_count: 0,
         next_key: task.start_key.clone(),
         warnings: Vec::new(),
         done: false,
         err: None,
     };
+    let task_name = format!(
+        "taskID: {}, physicalTableID: {}, range: [{}, {}), jobID: {}",
+        task.id,
+        exec.physical_id,
+        hex::encode(&task.start_key),
+        hex::encode(&task.end_key),
+        exec.job_id
+    );
+    let start_time = Instant::now();
+    let (mut last_log_count, mut last_log_time) = (0, start_time);
     let mut start = task.start_key;
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -326,24 +344,61 @@ fn handle_backfill_task(
             Ok(BatchStep::Advanced {
                 next_key,
                 done,
+                scanned,
                 added,
+                row_count,
                 batch_warnings,
-                ..
             }) => {
+                exec.metric_counter.inc_by(added as f64);
                 result.added_count += added;
+                result.scan_count += scanned;
                 // Go: "Collect progress and warnings after each committed
                 // batch rather than from the total task result"
                 // (`rc.increaseRowCount`), so the job's row count moves
                 // while the task runs.
-                total.fetch_add(added as i64, Ordering::SeqCst);
+                total.fetch_add(row_count as i64, Ordering::SeqCst);
                 merge_warnings(&mut result.warnings, batch_warnings);
                 result.next_key = next_key.clone();
+                let num = result.scan_count - last_log_count;
+                if num >= 90_000 {
+                    last_log_count = result.scan_count;
+                    info(
+                        "backfill worker back fill index",
+                        vec![
+                            tidb_log::Field::new("worker", tidb_log::Value::I64(worker_id as i64)),
+                            tidb_log::Field::new("addedCount", tidb_log::Value::I64(result.added_count as i64)),
+                            tidb_log::Field::new("scanCount", tidb_log::Value::I64(result.scan_count as i64)),
+                            hex_field("next key", &next_key),
+                            tidb_log::Field::new(
+                                "speed(rows/s)",
+                                tidb_log::Value::F64(num as f64 / last_log_time.elapsed().as_secs_f64()),
+                            ),
+                        ],
+                    );
+                    last_log_time = Instant::now();
+                }
                 start = next_key;
                 if done {
                     result.done = true;
                     tidb_failpoint::inject_call(
                         "github.com/pingcap/tidb/pkg/ddl/afterHandleBackfillTask",
                         &mut exec.job_id.clone(),
+                    );
+                    info(
+                        "backfill worker finish task",
+                        vec![
+                            tidb_log::Field::new("worker", tidb_log::Value::I64(worker_id as i64)),
+                            tidb_log::Field::new("task", tidb_log::Value::Str(task_name)),
+                            tidb_log::Field::new("added count", tidb_log::Value::I64(result.added_count as i64)),
+                            tidb_log::Field::new("scan count", tidb_log::Value::I64(result.scan_count as i64)),
+                            hex_field("next key", &result.next_key),
+                            tidb_log::Field::new(
+                                "take time",
+                                tidb_log::Value::Str(tidb_goruntime::go_duration::format_go_duration(
+                                    start_time.elapsed().as_nanos() as i64,
+                                )),
+                            ),
+                        ],
                     );
                     return result;
                 }
@@ -429,6 +484,7 @@ pub(super) fn write_physical_table_record(
                         let result = BackfillResult {
                             task_id: task.id,
                             added_count: 0,
+                            scan_count: 0,
                             next_key: Vec::new(),
                             warnings: Vec::new(),
                             done: false,
@@ -453,17 +509,23 @@ pub(super) fn write_physical_table_record(
                     // task reports `ErrReorgPanic`.
                     let task_id = task.id;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        handle_backfill_task(exec, task, batch_cnt.load(Ordering::SeqCst), stop, total)
+                        handle_backfill_task(exec, id, task, batch_cnt.load(Ordering::SeqCst), stop, total)
                     }))
-                    .unwrap_or_else(|_| BackfillResult {
-                        task_id,
-                        added_count: 0,
-                        next_key: Vec::new(),
-                        warnings: Vec::new(),
-                        done: false,
-                        err: Some(TableRecordOutcome::Failed(LockSqlError::from(
-                            tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_REORG_PANIC.gen_with_stack_by_args(&[])),
-                        ))),
+                    .unwrap_or_else(|panic| {
+                        tidb_util::misc::recover("ddl", "backfillWorker.run", panic);
+                        BackfillResult {
+                            task_id,
+                            added_count: 0,
+                            scan_count: 0,
+                            next_key: Vec::new(),
+                            warnings: Vec::new(),
+                            done: false,
+                            err: Some(TableRecordOutcome::Failed(LockSqlError::from(
+                                tidb_terror::MysqlError::from_terror(
+                                    &tidb_dbterror::ERR_REORG_PANIC.gen_with_stack_by_args(&[]),
+                                ),
+                            ))),
+                        }
                     });
                     let failed = result.err.is_some();
                     if result_tx.send(result).is_err() || failed {
@@ -580,6 +642,7 @@ pub(super) fn write_physical_table_record(
                 tidb_ddl_logutil::ddl_logger().warn(
                     "backfill worker failed",
                     &[
+                        tidb_log::Field::new("job ID", tidb_log::Value::I64(exec.job_id)),
                         tidb_log::Field::new("total added count", tidb_log::Value::I64(total.load(Ordering::SeqCst))),
                         hex_field("start key", start_key),
                         hex_field("result next key", &result.next_key),
@@ -720,7 +783,7 @@ mod tests {
             if start == b"f" && end == b"j" {
                 return Ok(BatchStep::Failed(LockSqlError::from(tidb_terror::MysqlError::unknown("dup"))));
             }
-            Ok(BatchStep::Advanced { next_key: end.to_vec(), done: true, scanned: 1, added: 1, batch_warnings: Vec::new() })
+            Ok(BatchStep::Advanced { next_key: end.to_vec(), done: true, scanned: 1, added: 1, row_count: 1, batch_warnings: Vec::new() })
         };
         // Row tasks shrink to the last row (`GetRangeEndKey`).
         let range_end = |_start: &[u8], end: &[u8]| Ok(if end == b"k" { b"j".to_vec() } else { end.to_vec() });
@@ -738,6 +801,7 @@ mod tests {
             backfill_data: &backfill,
             range_end_key: &range_end,
             update_reorg_meta: &update,
+            metric_counter: prometheus::Counter::new("backfilled", "test").unwrap(),
         };
         let (total, mut warnings) = (AtomicI64::new(0), Vec::new());
         let (outcome, next) = write_physical_table_record(&exec, b"a", b"z", &total, &mut warnings).unwrap();
@@ -823,7 +887,7 @@ mod tests {
             tidb_goruntime::proc::sleep(Duration::from_millis(400));
             running.fetch_sub(1, Ordering::SeqCst);
             seen.lock().unwrap().push(batch);
-            Ok(BatchStep::Advanced { next_key: end.to_vec(), done: true, scanned: 1, added: 1, batch_warnings: Vec::new() })
+            Ok(BatchStep::Advanced { next_key: end.to_vec(), done: true, scanned: 1, added: 1, row_count: 1, batch_warnings: Vec::new() })
         };
         let range_end = |_: &[u8], end: &[u8]| Ok(end.to_vec());
         let update = |_: &[u8]| {};
@@ -839,6 +903,7 @@ mod tests {
             backfill_data: &backfill,
             range_end_key: &range_end,
             update_reorg_meta: &update,
+            metric_counter: prometheus::Counter::new("backfilled", "test").unwrap(),
         };
         let (total, mut warnings) = (AtomicI64::new(0), Vec::new());
         let (outcome, next) = write_physical_table_record(&exec, b"a", b"m", &total, &mut warnings).unwrap();

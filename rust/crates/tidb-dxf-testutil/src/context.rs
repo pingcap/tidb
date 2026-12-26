@@ -365,9 +365,7 @@ impl TestDxfContext {
 
     fn run_with_log(&self, f: impl FnOnce() + Send + 'static) {
         let handle = tidb_goruntime::go::spawn_os_thread(move || {
-            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-                tidb_logutil::log_recovered_panic("dxf test context", panic.as_ref());
-            }
+            tidb_logutil::run_with_log(f);
         });
         self.wg.lock().unwrap().push(handle);
     }

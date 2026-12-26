@@ -50,17 +50,13 @@ pub(crate) fn int(name: &'static str, value: usize) -> Field {
     Field::new(name, Value::I64(i64::try_from(value).unwrap_or(i64::MAX)))
 }
 
-pub(crate) fn text(name: &'static str, value: impl Into<String>) -> Field {
-    Field::new(name, Value::Str(value.into()))
-}
-
 pub(crate) fn boolean(name: &'static str, value: bool) -> Field {
     Field::new(name, Value::Bool(value))
 }
 
 /// Go `zap.Stack("stack")`.
 pub(crate) fn stack() -> Field {
-    text("stack", std::backtrace::Backtrace::force_capture().to_string())
+    tidb_logutil::zap_stack()
 }
 
 /// Go `formatRanges`: every range of the task, for complete debugging.
@@ -70,7 +66,7 @@ pub(crate) fn format_ranges(ranges: &KeyRanges) -> Field {
         let need_redact = tidb_redact::need_redact();
         let bound = |name, key: &[u8]| {
             if need_redact {
-                text(name, "?")
+                Field::string(name, "?")
             } else {
                 Field::new(name, Value::Binary(key.to_vec()))
             }
@@ -223,7 +219,7 @@ fn pd_region_fields(
     let pd = match pd {
         Ok(pd) => pd,
         Err(error) => {
-            fields.push(text("error", error.to_string()));
+            fields.push(Field::string("error", error.to_string()));
             return;
         }
     };
@@ -256,21 +252,21 @@ pub(super) fn build_exceeds_bound_diag_fields<S: NativeCopStore + ?Sized>(
     let region = region_of(task);
     let mut fields = vec![
         uint("connID", metadata.connection_id),
-        text("connAlias", metadata.connection_alias.clone()),
+        Field::string("connAlias", metadata.connection_alias.clone()),
         uint("txnStartTS", metadata.start_ts),
         uint("regionID", region.0),
         uint("regionVer", region.2),
         uint("regionConfVer", region.1),
         uint("bucketsVer", task.buckets_version),
         uint("latestBucketsVer", latest_buckets_version),
-        text("storeType", metadata.store_type.name()),
-        text("peerAddr", task.store_addr.as_str()),
+        Field::string("storeType", metadata.store_type.name()),
+        Field::string("peerAddr", task.store_addr.as_str()),
         boolean("skipBuckets", task.skip_buckets),
         int("exceedsBoundRetry", task.exceeds_bound_retry as usize),
         int("maxExceedsBoundRetries", MAX_EXCEEDS_BOUND_RETRIES as usize),
         int("rangeCount", task.ranges.len()),
         range_issues_field("rangeIssues", range_issues_for_key_ranges(&task.ranges)),
-        text("error", other_error),
+        Field::string("error", other_error),
     ];
     if let Some((min_start, max_end)) = min_start_and_max_end_key_of_key_ranges(&task.ranges) {
         let first = task.ranges.ref_at(0);
@@ -312,7 +308,7 @@ pub(super) fn build_exceeds_bound_diag_fields<S: NativeCopStore + ?Sized>(
             diag_start = range.start_key.as_bytes().to_vec();
             fields.extend([
                 int("outOfBoundRangeIndex", index),
-                text("outOfBoundReason", reason.name()),
+                Field::string("outOfBoundReason", reason.name()),
                 key_field("outOfBoundRangeStartKey", range.start_key.as_bytes()),
                 key_field("outOfBoundRangeEndKey", range.end_key.as_bytes()),
             ]);
@@ -377,7 +373,7 @@ pub(super) fn log_out_of_bound_location<S: NativeCopStore + ?Sized>(
         int("locationRangeCount", ranges.len()),
         range_issues_field("locationRangeIssues", range_issues_for_key_ranges(ranges)),
         int("outOfBoundRangeIndex", bad_index),
-        text("outOfBoundReason", reason.name()),
+        Field::string("outOfBoundReason", reason.name()),
         key_field("outOfBoundRangeStartKey", bad.start_key.as_bytes()),
         key_field("outOfBoundRangeEndKey", bad.end_key.as_bytes()),
         uint("regionID", region.0),

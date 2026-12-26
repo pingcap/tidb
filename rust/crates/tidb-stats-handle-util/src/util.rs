@@ -330,19 +330,13 @@ where
             })
         })
     }));
-    match result {
-        Ok(result) => result,
-        Err(payload)
-            if tidb_intest::in_test()
-                && tidb_logutil::panic_text(payload.as_ref()).contains("assert failed") =>
-        {
-            resume_unwind(payload)
-        }
-        // A panic is returned as an error: callers use the callback's
-        // results when the error is nil (TableStatsFromStorage would return
-        // the cached table as newly loaded statistics).
-        Err(_) => Err(error("panic in CallWithSCtx")),
-    }
+    // A panic is returned as an error: callers use the callback's results when
+    // the error is nil (TableStatsFromStorage would return the cached table as
+    // newly loaded statistics).
+    result.unwrap_or_else(|payload| {
+        tidb_util::misc::recover("stats", "CallWithSCtx", payload);
+        Err(error("panic in CallWithSCtx"))
+    })
 }
 
 /// Go `GetCurrentPruneMode`.

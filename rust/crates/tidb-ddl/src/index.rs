@@ -246,12 +246,12 @@ pub fn estimate_table_row_size<S: tikv_client::PdClient>(
         }
         estimate_row_size_from_region(store, table_id)
     };
-    // Go `defer util.Recover(...)`: a panic estimates 0.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(estimate))
-        .unwrap_or_else(|_| Err("panic in estimateTableRowSize".to_owned()));
-    let (size, error) = match result {
-        Ok(size) => (size, None),
-        Err(error) => (0, Some(error)),
+    // Go's deferred log runs before its `util.Recover`, so a panic logs size 0
+    // without an error.
+    let (size, error, panic) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(estimate)) {
+        Ok(Ok(size)) => (size, None, None),
+        Ok(Err(error)) => (0, Some(error), None),
+        Err(panic) => (0, None, Some(panic)),
     };
     let mut fields = vec![
         Field::new("tableID", Value::I64(table_id)),
@@ -261,6 +261,9 @@ pub fn estimate_table_row_size<S: tikv_client::PdClient>(
         fields.push(zap_error(&error));
     }
     tidb_ddl_logutil::ddl_logger().info("estimate row size", &fields);
+    if let Some(panic) = panic {
+        tidb_util::misc::recover("ddl", "estimateTableRowSize", panic);
+    }
     size
 }
 

@@ -118,7 +118,7 @@ impl JobSubmitter {
         let (limit_job_ch, receiver) = tidb_goruntime::chan::bounded(BATCH_ADDING_JOBS);
         tidb_goruntime::go::Builder::new()
             .name("ddl-job-submitter".to_owned())
-            .spawn(move || {
+            .spawn(tidb_util::misc::recovered_or_quit("ddl", "submitLoop", move || {
                 submit_loop(
                     receiver,
                     &opener,
@@ -127,7 +127,7 @@ impl JobSubmitter {
                     &ddl_job_done_ch_map,
                     server_state.as_ref(),
                 )
-            })
+            }))
             .expect("the DDL job submitter thread starts");
         Self { limit_job_ch }
     }

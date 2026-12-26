@@ -789,10 +789,7 @@ fn init_stats_with_session(
 fn log_duration(message: &str, start: std::time::Instant) {
     tidb_stats_handle_logutil::stats_logger().info(
         message,
-        &[tidb_log::Field::new(
-            "duration",
-            tidb_log::Value::Duration(i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX)),
-        )],
+        &[tidb_log::Field::duration("duration", start.elapsed())],
     );
 }
 

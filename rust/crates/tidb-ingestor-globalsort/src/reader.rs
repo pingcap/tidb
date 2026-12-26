@@ -12,7 +12,7 @@ use tidb_ingestor_simplesst::{KVPair, KVReader, CONCURRENT_READER_BUFFER_SIZE_PE
 use tidb_objstore::storeapi::Storage;
 
 use crate::engine::MemKVsAndBuffers;
-use crate::{int_field, str_field, Result};
+use crate::{int_field, Result};
 
 /// Go `readAllDataConcThreshold`: a file range needs this many concurrent
 /// reader buffers before it is read concurrently.
@@ -42,8 +42,8 @@ pub(crate) fn read_all_data(
         &[
             int_field("data-file-count", data_files.len() as i64),
             int_field("stat-file-count", stats_files.len() as i64),
-            str_field("start-key", &hex::encode(start_key)),
-            str_field("end-key", &hex::encode(end_key)),
+            tidb_log::Field::string("start-key", &hex::encode(start_key)),
+            tidb_log::Field::string("end-key", &hex::encode(end_key)),
         ],
     );
     let result = read_all_data_inner(
@@ -91,7 +91,7 @@ fn read_all_data_inner(
             tidb_log::info(
                 "found hotspot file in readAllData",
                 &[
-                    str_field("filename", &stats_files[i]),
+                    tidb_log::Field::string("filename", &stats_files[i]),
                     int_field("startOffset", start_offsets[i] as i64),
                     int_field("endOffset", estimated_end_offsets[i] as i64),
                     int_field("expectedConc", expected_conc as i64),
@@ -102,7 +102,7 @@ fn read_all_data_inner(
     }
     tidb_log::info(
         "estimated file size of this range group",
-        &[str_field("totalSize", &tidb_config_configtypes::bytes_size(total_file_size as f64))],
+        &[tidb_log::Field::string("totalSize", &tidb_config_configtypes::bytes_size(total_file_size as f64))],
     );
 
     let read_conn = 1000.min(data_files.len());

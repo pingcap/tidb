@@ -1001,32 +1001,9 @@ impl<E: SqlExecutor, D: PlanReplayerDumper> PlanReplayerTaskDumpWorker<E, D> {
             // Go defers `util.Recover(metrics.LabelDomain,
             // "PlanReplayerTaskDumpWorker", ...)` inside handleTask: a
             // panicking dump is swallowed and the worker loop survives.
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.handle_task(&task)));
-            if let Err(payload) = result {
-                let recovered = payload
-                    .downcast_ref::<&str>()
-                    .map(|message| (*message).to_owned())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_default();
-                tidb_logutil::bg_logger().error(
-                    "panic in the recoverable goroutine",
-                    &[
-                        tidb_log::Field::new("label", tidb_log::Value::Str("domain".to_owned())),
-                        tidb_log::Field::new(
-                            "funcInfo",
-                            tidb_log::Value::Str("PlanReplayerTaskDumpWorker".to_owned()),
-                        ),
-                        tidb_log::Field::new("r", tidb_log::Value::Str(recovered)),
-                        tidb_log::Field::new(
-                            "stack",
-                            tidb_log::Value::Str(
-                                std::backtrace::Backtrace::force_capture().to_string(),
-                            ),
-                        ),
-                    ],
-                );
-            }
+            tidb_util::misc::with_recover("domain", "PlanReplayerTaskDumpWorker", || {
+                self.handle_task(&task);
+            });
         }
     }
 
@@ -1036,10 +1013,6 @@ impl<E: SqlExecutor, D: PlanReplayerDumper> PlanReplayerTaskDumpWorker<E, D> {
     /// Returns the `(check, occupy, handle)` triple that Go logs, because
     /// those three booleans are the whole observable outcome of this method
     /// and Go's own debug line is the only place they surface.
-    ///
-    /// boundary: Go `util.Recover(metrics.LabelDomain,
-    /// "PlanReplayerTaskDumpWorker", nil, false)` — a panicking dump is
-    /// swallowed there and propagates here.
     pub fn handle_task(&self, task: &PlanReplayerDumpTask) -> (bool, bool, bool) {
         let mut check = true;
         let mut occupy = true;

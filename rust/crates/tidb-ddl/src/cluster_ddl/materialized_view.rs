@@ -2985,6 +2985,7 @@ pub(super) fn on_create_materialized_view(
                         clean_up_global_index: false,
                         partition_phase: None,
                         schema_id,
+                        metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
                     }),
                 });
                 }

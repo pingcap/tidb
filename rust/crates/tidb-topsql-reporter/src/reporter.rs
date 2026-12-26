@@ -280,59 +280,63 @@ impl RemoteTopSqlReporter {
     /// tsr.collecting, and evict the data that is not in top N. All the
     /// evicted cpuRecords will be summary into the others.
     pub fn process_cpu_time_data(&self, timestamp: u64, data: CpuRecords) {
-        // Get top N cpuRecords of each round cpuRecords. Collect the top N to
-        // tsr.collecting for each round. SQL meta will not be evicted, since
-        // the evicted SQL can be appeared on other components (TiKV) TopN
-        // DataRecords.
-        let n = GLOBAL_STATE.max_statement_count.load(std::sync::atomic::Ordering::SeqCst);
-        let (top, evicted) = cpu_records_top_n(data, n.max(0) as usize);
-        let mut collecting = self.lock_collecting();
-        for r in &top {
-            collecting
-                .get_or_create_record(&r.sql_digest, &r.plan_digest)
-                .append_cpu_time(timestamp, r.cpu_time_ms);
-        }
-        if evicted.is_empty() {
-            return;
-        }
-        let mut total_evicted_cpu_time = 0u32;
-        for e in &evicted {
-            total_evicted_cpu_time = total_evicted_cpu_time.wrapping_add(e.cpu_time_ms);
-            // Mark which digests are evicted under each timestamp. We will
-            // determine whether the corresponding CPUTime has been evicted
-            // when collecting stmtstats. If so, then we can ignore it directly.
-            collecting.mark_as_evicted(timestamp, &e.sql_digest, &e.plan_digest);
-        }
-        collecting.append_others_cpu_time(timestamp, total_evicted_cpu_time);
+        tidb_util::misc::with_recover("top-sql", "processCPUTimeData", || {
+            // Get top N cpuRecords of each round cpuRecords. Collect the top N to
+            // tsr.collecting for each round. SQL meta will not be evicted, since
+            // the evicted SQL can be appeared on other components (TiKV) TopN
+            // DataRecords.
+            let n = GLOBAL_STATE.max_statement_count.load(std::sync::atomic::Ordering::SeqCst);
+            let (top, evicted) = cpu_records_top_n(data, n.max(0) as usize);
+            let mut collecting = self.lock_collecting();
+            for r in &top {
+                collecting
+                    .get_or_create_record(&r.sql_digest, &r.plan_digest)
+                    .append_cpu_time(timestamp, r.cpu_time_ms);
+            }
+            if evicted.is_empty() {
+                return;
+            }
+            let mut total_evicted_cpu_time = 0u32;
+            for e in &evicted {
+                total_evicted_cpu_time = total_evicted_cpu_time.wrapping_add(e.cpu_time_ms);
+                // Mark which digests are evicted under each timestamp. We will
+                // determine whether the corresponding CPUTime has been evicted
+                // when collecting stmtstats. If so, then we can ignore it directly.
+                collecting.mark_as_evicted(timestamp, &e.sql_digest, &e.plan_digest);
+            }
+            collecting.append_others_cpu_time(timestamp, total_evicted_cpu_time);
+        });
     }
 
     /// Go `processStmtStatsData` collects tsr.stmtStatsBuffer into
     /// tsr.collecting. All the evicted items will be summary into the others.
     pub fn process_stmt_stats_data(&self) {
-        let buffer = std::mem::take(&mut *self.lock_stmt_stats_buffer());
-        let k = GLOBAL_STATE.max_statement_count.load(std::sync::atomic::Ordering::SeqCst).max(0) as usize;
-        let mut collecting = self.lock_collecting();
-        for (timestamp, data) in buffer {
-            let kth_network_bytes = find_kth_network_bytes(&data, k);
-            for (digest, item) in data.0 {
-                let (sql_digest, plan_digest) = (&digest.sql_digest.0, &digest.plan_digest.0);
-                // Note, by filtering with the kthNetworkBytes, we get fewer
-                // than N records(N - 1 records, at most time). The actual
-                // picked records count is decided by the count of duplicated
-                // kthNetworkBytes, if kthNetworkBytes is unique, For
-                // performance reason, do not convert the whole map into a
-                // slice and pick exactly topN records.
-                if item.network_in_bytes + item.network_out_bytes > kth_network_bytes
-                    || !collecting.has_evicted(timestamp, sql_digest, plan_digest)
-                {
-                    collecting
-                        .get_or_create_record(sql_digest, plan_digest)
-                        .append_stmt_stats_item(timestamp, item);
-                } else {
-                    collecting.append_others_stmt_stats_item(timestamp, item);
+        tidb_util::misc::with_recover("top-sql", "processStmtStatsData", || {
+            let buffer = std::mem::take(&mut *self.lock_stmt_stats_buffer());
+            let k = GLOBAL_STATE.max_statement_count.load(std::sync::atomic::Ordering::SeqCst).max(0) as usize;
+            let mut collecting = self.lock_collecting();
+            for (timestamp, data) in buffer {
+                let kth_network_bytes = find_kth_network_bytes(&data, k);
+                for (digest, item) in data.0 {
+                    let (sql_digest, plan_digest) = (&digest.sql_digest.0, &digest.plan_digest.0);
+                    // Note, by filtering with the kthNetworkBytes, we get fewer
+                    // than N records(N - 1 records, at most time). The actual
+                    // picked records count is decided by the count of duplicated
+                    // kthNetworkBytes, if kthNetworkBytes is unique, For
+                    // performance reason, do not convert the whole map into a
+                    // slice and pick exactly topN records.
+                    if item.network_in_bytes + item.network_out_bytes > kth_network_bytes
+                        || !collecting.has_evicted(timestamp, sql_digest, plan_digest)
+                    {
+                        collecting
+                            .get_or_create_record(sql_digest, plan_digest)
+                            .append_stmt_stats_item(timestamp, item);
+                    } else {
+                        collecting.append_others_stmt_stats_item(timestamp, item);
+                    }
                 }
             }
-        }
+        });
     }
 
     /// Go `takeDataAndSendToReportChan` takes records data and then send to
@@ -401,10 +405,12 @@ impl RemoteTopSqlReporter {
 
     /// Go `doReport` sends ReportData to DataSinks.
     fn do_report(&self, data: ReportData) {
-        if !data.has_data() {
-            return;
-        }
-        let _ = self.try_send(Arc::new(data), Instant::now() + REPORT_TIMEOUT);
+        tidb_util::misc::with_recover("top-sql", "doReport", || {
+            if !data.has_data() {
+                return;
+            }
+            let _ = self.try_send(Arc::new(data), Instant::now() + REPORT_TIMEOUT);
+        });
     }
 
     /// Go `trySend` sends ReportData to all internal registered DataSinks.
@@ -520,14 +526,14 @@ impl TopSqlReporter for RemoteTopSqlReporter {
         workers.extend(
             tidb_goruntime::go::Builder::new()
                 .name("topsql-collect-worker".to_owned())
-                .spawn(move || tsr.collect_worker())
+                .spawn(tidb_util::misc::recovered("top-sql", "collectWorker", move || tsr.collect_worker()))
                 .ok(),
         );
         let tsr = Arc::clone(&self);
         workers.extend(
             tidb_goruntime::go::Builder::new()
                 .name("topsql-report-worker".to_owned())
-                .spawn(move || tsr.report_worker())
+                .spawn(tidb_util::misc::recovered("top-sql", "reportWorker", move || tsr.report_worker()))
                 .ok(),
         );
     }

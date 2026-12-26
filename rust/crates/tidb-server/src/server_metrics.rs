@@ -29,12 +29,11 @@
 //! together with the dispatch scope guard.
 
 
-use prometheus::{
-    CounterVec, Opts,
-};
 use std::sync::LazyLock;
 
 use tidb_metrics::server::*;
+use tidb_metrics::timer::TIMER_EVENT_COUNTER;
+use tidb_metrics::ttl::*;
 
 /// Go `pkg/server/metrics` disconnect bindings, as label values.
 pub mod disconnect {
@@ -45,14 +44,6 @@ pub mod disconnect {
     /// Go `DisconnectErrorUndetermined`.
     pub const UNDETERMINED: &str = "undetermined";
 }
-
-/// Go `TimerEventCounter` (`pkg/metrics`).
-pub static TIDB_SERVER_TIMER_EVENT_COUNT: LazyLock<CounterVec> = LazyLock::new(|| {
-    tidb_metrics::register(CounterVec::new(
-        Opts::new("tidb_server_timer_event_count", "Counter of timer event."),
-        &["scope", "type"],
-    ))
-});
 
 /// Go's unistore bootstrap materializes these series through subsystem
 /// startup; mirror the same label combinations so the dashboards see the
@@ -96,14 +87,14 @@ pub(crate) fn init_dashboard_series() {
     let _ = TIDB_SERVER_RUNAWAY_SYNCER_TOTAL.with_label_values(&["error", "sync"]);
     let _ = SLOW_QUERY_TOTAL.with_label_values(&["general"]);
     let _ =
-        TIDB_SERVER_TIMER_EVENT_COUNT.with_label_values(&["runtime.ttl", "full_refresh_timers"]);
-    let _ = TIDB_SERVER_TTL_EVENT_COUNT.with_label_values(&["full_refresh_timers"]);
-    LazyLock::force(&TIDB_SERVER_TTL_INSERT_ROWS);
-    let _ = TIDB_SERVER_TTL_JOB_STATUS.with_label_values(&["cancelling"]);
-    let _ = TIDB_SERVER_TTL_PHASE_TIME.with_label_values(&["begin_txn", "delete_worker"]);
-    let _ = TIDB_SERVER_TTL_PROCESSED_EXPIRED_ROWS.with_label_values(&["error", "delete"]);
-    let _ = TIDB_SERVER_TTL_TASK_STATUS.with_label_values(&["deleting"]);
-    let _ = TIDB_SERVER_TTL_WATERMARK_DELAY.with_label_values(&["01 hour", "schedule"]);
+        TIMER_EVENT_COUNTER.with_label_values(&["runtime.ttl", "full_refresh_timers"]);
+    let _ = TTL_EVENT_COUNTER.with_label_values(&["full_refresh_timers"]);
+    LazyLock::force(&TTL_INSERT_ROWS_COUNT);
+    let _ = TTL_JOB_STATUS.with_label_values(&["cancelling"]);
+    let _ = TTL_PHASE_TIME.with_label_values(&["begin_txn", "delete_worker"]);
+    let _ = TTL_PROCESSED_EXPIRED_ROWS_COUNTER.with_label_values(&["error", "delete"]);
+    let _ = TTL_TASK_STATUS.with_label_values(&["deleting"]);
+    let _ = TTL_WATERMARK_DELAY.with_label_values(&["01 hour", "schedule"]);
 }
 
 /// Aggregates every histogram-family (fq name, help) definition across the

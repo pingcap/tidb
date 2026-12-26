@@ -563,11 +563,12 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             match entry {
                 crate::TableEntry::Kv(table) => table
                     .next_global_row_ids(Some(&ctx as &dyn tidb_tblctx::MutateContext))
-                    .map_err(|error| DriverError::from(tidb_terror::MysqlError::unknown(error.0))),
+                    .map_err(|error| DriverError::from(tidb_terror::MysqlError::from(error))),
                 crate::TableEntry::View(_) => Ok(vec![unused_row_id()]),
                 crate::TableEntry::Sequence(sequence) => {
-                    let next = sequence.allocator.next_global_auto_id().map_err(|error| {
-                        DriverError::from(tidb_terror::MysqlError::unknown(error.to_string()))
+                    let next = sequence.allocator.next_global_auto_id().map_err(|error| match error {
+                        tidb_autoid::sequence::SequenceError::Store(error) => DriverError::from(error),
+                        error => DriverError::from(tidb_terror::MysqlError::unknown(error.to_string())),
                     })?;
                     Ok(vec![unused_row_id(), (String::new(), next, "SEQUENCE")])
                 }

@@ -541,6 +541,7 @@ fn clean_global_index_entries_from_dropped_partitions(
             clean_up_global_index: true,
             partition_phase: None,
             schema_id: active.job.schema_id,
+            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
         };
     match outcome.map(|outcome| &outcome.result) {
         // Only an index reorganization answers an error.

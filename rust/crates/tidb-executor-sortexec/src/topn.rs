@@ -86,7 +86,7 @@ use tidb_memory::{ArcAction, Tracker};
 use tidb_variable::mem_quota::StatementMemory;
 use crate::{less_row, build_key_columns};
 use tidb_expression_aggregation::ByItems;
-use tidb_driver_error::panic_recovery::recover_worker_panic;
+use tidb_driver_error::panic_recovery::recover_and_log;
 use crate::topn_chunk_heap::TopNChunkHeap;
 use crate::topn_spill::{SpilledRun, TopNSpillAction, SPILL_CHUNK_SIZE};
 
@@ -662,7 +662,7 @@ where
             });
         }
 
-        let fetch_result = recover_worker_panic(|| {
+        let fetch_result = recover_and_log(crate::log_panic, || {
             loop {
                 self.memory.check().map_err(ExecError::from)?;
                 let mut chunk = self.child.new_chunk();
@@ -677,7 +677,7 @@ where
                 let completion_sender = completed_tx.clone();
                 in_flight += 1;
                 tidb_goruntime::worker_pool::enqueue_public(Box::new(move || {
-                    let result = recover_worker_panic(|| worker.process_chunk(chunk));
+                    let result = recover_and_log(crate::log_panic, || worker.process_chunk(chunk));
                     // Exactly one completion per admitted worker, and capacity
                     // for all workers: publication never parks a CPU thread.
                     let _ = completion_sender.send((worker, result));
@@ -691,7 +691,7 @@ where
                     let outcomes = tidb_goruntime::worker_pool::map(
                         std::mem::take(&mut idle).into_iter().map(|mut worker| {
                             move || {
-                                let result = recover_worker_panic(|| worker.spill());
+                                let result = recover_and_log(crate::log_panic, || worker.spill());
                                 (worker, result)
                             }
                         }),
@@ -717,7 +717,7 @@ where
         let results = tidb_goruntime::worker_pool::map(
             idle.into_iter().map(|mut worker| {
                 move || {
-                    recover_worker_panic(|| {
+                    recover_and_log(crate::log_panic, || {
                         worker.spill()?;
                         Ok(ParallelTopNWorkerResult {
                             runs: std::mem::take(&mut worker.runs),
@@ -1067,14 +1067,14 @@ where
         if !self.fetched {
             // Go `fetchChunks` and `executeTopN` recover a panic into the
             // result channel.
-            tidb_driver_error::panic_recovery::recover_executor_panic(|| self.fetch_and_select())?;
+            recover_and_log(crate::log_panic, || self.fetch_and_select())?;
             self.fetched = true;
         }
         if !self.runs.is_empty() {
             if let [only] = self.runs.as_mut_slice() {
                 only.generate_top_n_results_when_spill_only_once();
             }
-            return tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+            return recover_and_log(crate::log_panic, || {
                 self.next_merged(req)
             });
         }

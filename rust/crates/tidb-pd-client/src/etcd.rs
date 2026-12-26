@@ -631,25 +631,6 @@ impl EtcdClient {
         response.recv().unwrap_or(Err(EtcdError::Closed))
     }
 
-    /// Grants and continuously refreshes a lease until the supplied context
-    /// predicate fires or the lease can no longer be refreshed.
-    pub fn lease_session(
-        &self,
-        ttl_seconds: i64,
-        operation_timeout: Duration,
-        is_cancelled: impl Fn() -> bool + Send + 'static,
-    ) -> Result<EtcdLeaseSession, EtcdError> {
-        let (lease, granted_ttl) = self.lease_grant_with_timeout(ttl_seconds, operation_timeout)?;
-        EtcdLeaseSession::spawn(
-            self.shared.endpoints.clone(),
-            self.shared.timeout,
-            Arc::clone(&self.shared.security),
-            lease,
-            granted_ttl.max(1),
-            is_cancelled,
-        )
-    }
-
     /// Revokes a lease; every key stored under it expires immediately --
     /// the graceful-shutdown half of the serverinfo session.
     pub fn lease_revoke(&self, id: i64) -> Result<(), EtcdError> {
@@ -1528,6 +1509,20 @@ pub struct WatchResponse {
     pub cancel_reason: String,
 }
 
+impl WatchResponse {
+    /// clientv3 `WatchResponse.Err` of a canceled watch.
+    #[must_use]
+    pub fn cancel_error(&self) -> String {
+        if self.compact_revision != 0 {
+            "etcdserver: mvcc: required revision has been compacted".to_owned()
+        } else if self.cancel_reason.is_empty() {
+            "etcdserver: mvcc: required revision is a future revision".to_owned()
+        } else {
+            self.cancel_reason.clone()
+        }
+    }
+}
+
 /// What the watch goroutine has observed, for tests and for operators.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct EtcdWatchStats {
@@ -1553,183 +1548,6 @@ impl WatchCounters {
             events: self.events.load(Ordering::Acquire),
             reconnects: self.reconnects.load(Ordering::Acquire),
         }
-    }
-}
-
-/// A Go `concurrency.Session`-style lease refresher.
-///
-/// Dropping the handle or canceling its context stops refreshes and lets the
-/// lease expire. It deliberately does not revoke the lease: pinned
-/// `pkg/ddl/serverstate` retains a session but never calls `Session.Close`.
-#[derive(Debug)]
-pub struct EtcdLeaseSession {
-    shutdown: watch::Sender<bool>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl EtcdLeaseSession {
-    fn spawn<I, S>(
-        endpoints: I,
-        timeout: Duration,
-        security: Arc<ClusterSecurity>,
-        lease: i64,
-        ttl_seconds: i64,
-        is_cancelled: impl Fn() -> bool + Send + 'static,
-    ) -> Result<Self, EtcdError>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let endpoints = normalize_endpoints(endpoints, false)?;
-        if endpoints.is_empty() {
-            return Err(EtcdError::NoEndpoint);
-        }
-        let (shutdown, shutdown_rx) = watch::channel(false);
-        let worker = tidb_goruntime::proc::go(ETCD_GOROUTINE_STACK, move || {
-            block_on(keep_lease_alive(
-                &endpoints,
-                timeout,
-                &security,
-                lease,
-                ttl_seconds,
-                &is_cancelled,
-                shutdown_rx,
-            ));
-        })
-        .map_err(|error| EtcdError::Runtime(error.to_string()))?;
-        Ok(Self {
-            shutdown,
-            worker: Some(worker),
-        })
-    }
-
-    /// Stops refreshing and waits for the session worker. The lease is left
-    /// to expire, matching a canceled Go session context.
-    pub fn shutdown(&mut self) {
-        let _ = self.shutdown.send(true);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-impl Drop for EtcdLeaseSession {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-const LEASE_RECONNECT_DELAY: Duration = Duration::from_millis(500);
-
-async fn keep_lease_alive(
-    endpoints: &[String],
-    timeout: Duration,
-    security: &ClusterSecurity,
-    lease: i64,
-    ttl_seconds: i64,
-    is_cancelled: &(impl Fn() -> bool + Send + 'static),
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let ttl = Duration::from_secs(u64::try_from(ttl_seconds).unwrap_or(1));
-    let first_response_timeout = timeout
-        .checked_add(Duration::from_secs(1))
-        .unwrap_or(Duration::MAX);
-    let mut deadline = std::time::Instant::now()
-        .checked_add(first_response_timeout)
-        .unwrap_or(std::time::Instant::now());
-
-    'reconnect: loop {
-        if *shutdown.borrow() || is_cancelled() || std::time::Instant::now() >= deadline {
-            return;
-        }
-        for endpoint in endpoints {
-            let client = tokio::select! {
-                result = Connection::connect(endpoint, security, timeout, None) => {
-                    let Ok(client) = result else { continue; };
-                    client
-                }
-                _ = shutdown.changed() => return,
-                () = wait_until_cancelled(is_cancelled) => return,
-                () = WorkerSleep::until(deadline) => return,
-            };
-            // clientv3 `KeepAlive`: the first request, and its response
-            // validated (a TTL <= 0 is a lease the server no longer has).
-            let (keeper, requests) = futures::channel::mpsc::unbounded();
-            if keeper.unbounded_send(LeaseKeepAliveRequest { id: lease }).is_err() {
-                continue;
-            }
-            let mut stream = tokio::select! {
-                result = first_keep_alive(&client, requests) => {
-                    let Ok(stream) = result else { continue; };
-                    stream
-                }
-                _ = shutdown.changed() => return,
-                () = wait_until_cancelled(is_cancelled) => return,
-                () = WorkerSleep::until(deadline) => return,
-            };
-
-            // `lease_keep_alive` has already sent and validated the first
-            // response. Subsequent sends follow etcd/clientv3's TTL/3 cadence;
-            // while a response is overdue it retries every 500ms.
-            deadline = std::time::Instant::now()
-                .checked_add(ttl)
-                .unwrap_or(std::time::Instant::now());
-            let mut next_send = std::time::Instant::now()
-                .checked_add(ttl / 3)
-                .unwrap_or(std::time::Instant::now());
-            loop {
-                let message = tokio::select! {
-                    result = stream.message() => Some(result),
-                    () = WorkerSleep::until(next_send) => {
-                        if keeper.unbounded_send(LeaseKeepAliveRequest { id: lease }).is_err() {
-                            break;
-                        }
-                        next_send = std::time::Instant::now()
-                            .checked_add(LEASE_RECONNECT_DELAY)
-                            .unwrap_or(std::time::Instant::now());
-                        None
-                    }
-                    _ = shutdown.changed() => return,
-                    () = wait_until_cancelled(is_cancelled) => return,
-                    () = WorkerSleep::until(deadline) => return,
-                };
-                let Some(message) = message else {
-                    continue;
-                };
-                let Ok(Some(response)) = message else {
-                    break;
-                };
-                if response.ttl <= 0 {
-                    return;
-                }
-                let response_ttl = Duration::from_secs(u64::try_from(response.ttl).unwrap_or(1));
-                let received = std::time::Instant::now();
-                deadline = received.checked_add(response_ttl).unwrap_or(received);
-                next_send = received.checked_add(response_ttl / 3).unwrap_or(received);
-            }
-        }
-
-        tokio::select! {
-            () = WorkerSleep::new(LEASE_RECONNECT_DELAY) => continue 'reconnect,
-            _ = shutdown.changed() => return,
-            () = wait_until_cancelled(is_cancelled) => return,
-            () = WorkerSleep::until(deadline) => return,
-        }
-    }
-}
-
-/// Opens a keepalive stream whose requests come from `requests` and reads
-/// its first response (etcd-client `LeaseClient::keep_alive`): a TTL <= 0
-/// means the server no longer has the lease.
-async fn first_keep_alive(
-    client: &Connection,
-    requests: futures::channel::mpsc::UnboundedReceiver<LeaseKeepAliveRequest>,
-) -> Result<tonic::codec::Streaming<tidb_proto::etcdserverpb::LeaseKeepAliveResponse>, Status> {
-    let mut stream = client.lease().lease_keep_alive(tonic::Request::new(requests)).await?.into_inner();
-    match stream.message().await? {
-        Some(response) if response.ttl > 0 => Ok(stream),
-        Some(_) => Err(Status::not_found("lease not found")),
-        None => Err(Status::unavailable("failed to create lease keeper")),
     }
 }
 
@@ -2262,25 +2080,6 @@ mod tests {
         let _ = stop_sender.send(());
         drop(client);
         blocker.join().unwrap();
-    }
-
-    #[test]
-    fn lease_session_worker_stops_with_its_context() {
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let worker_cancelled = Arc::clone(&cancelled);
-        let mut session = EtcdLeaseSession::spawn(
-            ["127.0.0.1:1"],
-            Duration::from_secs(5),
-            Arc::new(ClusterSecurity::plaintext()),
-            1,
-            90,
-            move || worker_cancelled.load(Ordering::Acquire),
-        )
-        .unwrap();
-        cancelled.store(true, Ordering::Release);
-        let started = std::time::Instant::now();
-        session.worker.take().unwrap().join().unwrap();
-        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

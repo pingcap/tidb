@@ -17,7 +17,6 @@
 //! runtime with the outcome.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
@@ -26,6 +25,8 @@ use tidb_goruntime::chan::{Receiver, SendUnlessError, Sender, TrySendError, boun
 use tidb_goruntime::select_biased;
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
+use tidb_metrics::timer::timer_hook_worker_counter;
+use prometheus::Counter;
 
 use tidb_timer::error::TimerError;
 use tidb_timer::go_time::{MINUTE, SECOND};
@@ -43,38 +44,6 @@ pub const WORKER_RESP_CHAN_CAP: usize = 128;
 pub const WORKER_EVENT_DEFAULT_RETRY_INTERVAL: i64 = 10 * SECOND;
 /// Go `chanBlockInterval`.
 pub const CHAN_BLOCK_INTERVAL: i64 = MINUTE;
-
-/// `boundary:` Go's `metrics.TimerHookWorkerCounter` / `TimerScopeCounter`,
-/// which return `prometheus.Counter`s. This workspace has no Prometheus
-/// registry, so a counter is a plain atomic — enough for the upstream tests,
-/// which replace the real counters with `mockutil.MetricsCounter` and read the
-/// accumulated value back.
-#[derive(Debug, Default)]
-pub struct MetricsCounter {
-    value: AtomicU64,
-}
-
-impl MetricsCounter {
-    /// A fresh zeroed counter.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Go `counter.Inc()`.
-    pub fn inc(&self) {
-        self.value.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// Go `mockutil.MetricsCounter.Val()`.
-    pub fn val(&self) -> u64 {
-        self.value.load(Ordering::SeqCst)
-    }
-
-    /// Go's test helper that swaps a fresh counter in.
-    pub fn reset(&self) {
-        self.value.store(0, Ordering::SeqCst);
-    }
-}
 
 /// Go `triggerEventRequest`.
 #[derive(Clone)]
@@ -182,20 +151,34 @@ impl TimerShedEvent for TimerEvent {
 pub type HookFn = Arc<dyn Fn() -> Option<Arc<dyn Hook>> + Send + Sync>;
 
 /// The six per-hook-class counters `newHookWorker` builds.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct WorkerCounters {
     /// Go `triggerRequestCounter`.
-    pub trigger_request: MetricsCounter,
+    pub trigger_request: Counter,
     /// Go `onPreSchedEventCounter`.
-    pub on_pre_sched_event: MetricsCounter,
+    pub on_pre_sched_event: Counter,
     /// Go `onPreSchedEventErrCounter`.
-    pub on_pre_sched_event_err: MetricsCounter,
+    pub on_pre_sched_event_err: Counter,
     /// Go `onPreSchedEventDelayCounter`.
-    pub on_pre_sched_event_delay: MetricsCounter,
+    pub on_pre_sched_event_delay: Counter,
     /// Go `onSchedEventCounter`.
-    pub on_sched_event: MetricsCounter,
+    pub on_sched_event: Counter,
     /// Go `onSchedEventErrCounter`.
-    pub on_sched_event_err: MetricsCounter,
+    pub on_sched_event_err: Counter,
+}
+
+impl WorkerCounters {
+    fn new(hook_class: &str) -> Self {
+        let counter = |event| timer_hook_worker_counter(hook_class, event);
+        Self {
+            trigger_request: counter("trigger"),
+            on_pre_sched_event: counter("OnPreSchedEvent"),
+            on_pre_sched_event_err: counter("OnPreSchedEvent_error"),
+            on_pre_sched_event_delay: counter("OnPreSchedEvent_delay"),
+            on_sched_event: counter("OnSchedEvent"),
+            on_sched_event_err: counter("OnSchedEvent_error"),
+        }
+    }
 }
 
 /// Go `hookWorker`.
@@ -234,7 +217,7 @@ impl HookWorker {
             ch,
             receiver: Mutex::new(None),
             now_func: super::default_now_func(),
-            counters: WorkerCounters::default(),
+            counters: WorkerCounters::new(""),
             retry_loop_wait: 10 * SECOND,
             retry_request_wait: 5 * SECOND,
         }
@@ -636,7 +619,7 @@ pub fn new_hook_worker_with_retry(
         ch: sender,
         receiver: Mutex::new(Some(receiver)),
         now_func: now_func.unwrap_or_else(super::default_now_func),
-        counters: WorkerCounters::default(),
+        counters: WorkerCounters::new(hook_class),
         retry_loop_wait,
         retry_request_wait,
     });

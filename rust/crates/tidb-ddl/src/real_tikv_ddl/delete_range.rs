@@ -98,12 +98,7 @@ fn run_emulator<S>(
                 "encountered error",
                 &[
                     tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                    tidb_log::Field::new(
-                        "stack",
-                        tidb_log::Value::Str(
-                            std::backtrace::Backtrace::force_capture().to_string(),
-                        ),
-                    ),
+                    tidb_logutil::zap_stack(),
                 ],
             );
         }

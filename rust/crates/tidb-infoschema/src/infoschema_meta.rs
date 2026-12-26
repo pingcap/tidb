@@ -115,13 +115,7 @@ impl InfoColumn {
         field_type.set_flag(self.flag);
         if self.name == "STATE" && self.tp == FieldTypeCode::Enum {
             field_type.set_elems(
-                [
-                    "Idle",
-                    "Running",
-                    "LockWaiting",
-                    "Committing",
-                    "RollingBack",
-                ]
+                tidb_txninfo::txn_info::TXN_RUNNING_STATE_STRS
                 .into_iter()
                 .map(GoString::from)
                 .collect::<Vec<_>>(),

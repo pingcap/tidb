@@ -1508,20 +1508,20 @@ impl EvictedSink for NoopEvictedSink {
     fn clear(&mut self) {}
 }
 
-/// Narrowing of Go `metrics.SetStmtSummaryWindowMetrics(metrics.StmtSummaryTypeV1, ...)`.
-pub trait WindowMetricsSink: Send + Sync {
-    /// Publishes the current window's record and eviction counts.
-    fn set_window_metrics(&self, record_count: f64, evicted_count: f64);
-}
-
-/// The default [`WindowMetricsSink`]: publishes nowhere.
-///
-/// Go's `metrics.SetStmtSummaryWindowMetrics` has no in-crate equivalent.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoopWindowMetricsSink;
-
-impl WindowMetricsSink for NoopWindowMetricsSink {
-    fn set_window_metrics(&self, _record_count: f64, _evicted_count: f64) {}
+/// The plan text of a sampled plan, empty when it cannot be decoded.
+pub(crate) fn decode_sample_plan(plan: &[u8], query: &str) -> Vec<u8> {
+    tidb_plancodec::decode_plan(plan).unwrap_or_else(|error| {
+        let text = |bytes: &[u8]| tidb_log::Value::ByteString(bytes.to_vec());
+        tidb_logutil::bg_logger().error(
+            "decode plan in statement summary failed",
+            &[
+                tidb_log::Field::new("plan", text(plan)),
+                tidb_log::Field::new("query", text(query.as_bytes())),
+                tidb_logutil::zap_error(error),
+            ],
+        );
+        Vec::new()
+    })
 }
 
 type SummaryCache = SimpleLruCache<StmtDigestKey, Arc<Mutex<StmtSummaryByDigest>>>;
@@ -1571,8 +1571,6 @@ pub struct StmtSummaryByDigestMap {
     touched: Mutex<Vec<(StmtDigestKey, Arc<Mutex<StmtSummaryByDigest>>)>>,
     /// Orders those hits: a digest's `lru_stamp` is this clock at its latest.
     access_clock: AtomicU64,
-
-    metrics: Box<dyn WindowMetricsSink>,
 }
 
 impl Default for StmtSummaryByDigestMap {
@@ -1587,10 +1585,7 @@ impl StmtSummaryByDigestMap {
     pub fn new() -> Self {
         // Go's `other: newStmtSummaryByDigestEvicted()`.
         let evicted = Arc::new(Mutex::new(StmtSummaryByDigestEvicted::new()));
-        let mut map = Self::new_stmt_summary_by_digest_map(
-            Box::new(Arc::clone(&evicted)),
-            Box::new(NoopWindowMetricsSink),
-        );
+        let mut map = Self::new_stmt_summary_by_digest_map(Box::new(Arc::clone(&evicted)));
         map.other_evicted = Some(evicted);
         map
     }
@@ -1601,9 +1596,8 @@ impl StmtSummaryByDigestMap {
         self.other_evicted.as_ref()
     }
 
-    /// Go `newStmtSummaryByDigestMap` with the two narrowed collaborators
-    /// injected.
-    pub fn new_stmt_summary_by_digest_map(evicted: Box<dyn EvictedSink>, metrics: Box<dyn WindowMetricsSink>) -> Self {
+    /// Go `newStmtSummaryByDigestMap` over another rollup of evicted digests.
+    pub fn new_stmt_summary_by_digest_map(evicted: Box<dyn EvictedSink>) -> Self {
         // This initializes the map with "compiled defaults" (which are
         // regrettably duplicated from sessionctx/variable/tidb_vars.go).
         // Unfortunately we need to do this to avoid circular dependencies, but
@@ -1645,7 +1639,6 @@ impl StmtSummaryByDigestMap {
             current_window_evicted_count: evicted_count,
             touched: Mutex::new(Vec::new()),
             access_clock: AtomicU64::new(0),
-            metrics,
         }
     }
 
@@ -2074,7 +2067,8 @@ impl StmtSummaryByDigestMap {
 
     /// Go `(*stmtSummaryByDigestMap).updateMetricsLocked`.
     fn update_metrics_locked(&self, inner: &MapInner) {
-        self.metrics.set_window_metrics(
+        tidb_metrics::stmtsummary::set_stmt_summary_window_metrics(
+            tidb_metrics::stmtsummary::STMT_SUMMARY_TYPE_V1,
             inner.summary_map.size() as f64,
             self.current_window_evicted_count.load(Ordering::SeqCst) as f64,
         );

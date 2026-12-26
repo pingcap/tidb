@@ -664,6 +664,16 @@ impl InfoSchemaV2 {
             self.schema_meta_version,
         )
     }
+    /// [`Self::table_cached`] for a lookup by name, which Go's
+    /// `TableByName` times when the cache answers it.
+    pub(crate) fn table_cached_by_name(&self, key: &TableCacheKey) -> bool {
+        let start = std::time::Instant::now();
+        let hit = self.table_cached(key);
+        if hit {
+            observe_table_by_name(start, TableLookup::Hit);
+        }
+        hit
+    }
     /// Whether the table cache holds `key`, as a lookup: Go's
     /// `TableByName` hit (it marks the entry and counts the hit).
     pub(crate) fn table_cached(&self, key: &TableCacheKey) -> bool {
@@ -719,6 +729,7 @@ impl InfoSchemaV2 {
                 .ok_or_else(|| not_exists(schema, table));
         }
         self.keep_alive();
+        let start = std::time::Instant::now();
         let item = self
             .data
             .indexes
@@ -727,7 +738,9 @@ impl InfoSchemaV2 {
             .by_name
             .get_by_name(&key.0, &key.1, self.schema_meta_version)
             .ok_or_else(|| not_exists(schema, table))?;
-        self.table_for_item(&item, refill.unwrap_or(true))
+        let (table, lookup) = self.lookup_item(&item, refill.unwrap_or(true))?;
+        observe_table_by_name(start, lookup);
+        Ok(table)
     }
     /// Go `infoschemaV2.TableByID`; None uses Go's default refill=false.
     pub fn table_by_id(&self, id: i64, refill: Option<bool>) -> Option<Arc<CachedTable>> {
@@ -756,6 +769,13 @@ impl InfoSchemaV2 {
         item: &TableItem,
         refill: bool,
     ) -> Result<Arc<CachedTable>, ClusterCatalogError> {
+        self.lookup_item(item, refill).map(|(table, _)| table)
+    }
+    fn lookup_item(
+        &self,
+        item: &TableItem,
+        refill: bool,
+    ) -> Result<(Arc<CachedTable>, TableLookup), ClusterCatalogError> {
         if is_special_db(item.db_name.lowercase()) {
             return self
                 .data
@@ -766,6 +786,7 @@ impl InfoSchemaV2 {
                 .get(item.db_name.lowercase())
                 .and_then(|(_, tables)| tables.get(item.table_name.lowercase()))
                 .cloned()
+                .map(|table| (table, TableLookup::Special))
                 .ok_or_else(|| not_exists(item.db_name.original(), item.table_name.original()));
         }
         let key = TableCacheKey {
@@ -773,13 +794,13 @@ impl InfoSchemaV2 {
             schema_version: item.schema_version,
         };
         if let Some(table) = self.data.table_cache.get(&key) {
-            return Ok(table);
+            return Ok((table, TableLookup::Hit));
         }
         let table = self.load_table_info(item.table_id, item.db_id)?;
         if refill {
             self.data.table_cache.set(key, table.clone(), table.size);
         }
-        Ok(table)
+        Ok((table, TableLookup::Miss))
     }
     /// Go `infoschemaV2.loadTableInfo`, including singleflight and flashback retry.
     pub fn load_table_info(
@@ -1006,6 +1027,27 @@ fn not_exists(schema: &str, table: &str) -> ClusterCatalogError {
 #[cfg(test)]
 mod tests;
 
+/// How the V2 table cache answered a lookup.
+#[derive(Clone, Copy)]
+enum TableLookup {
+    /// A table of a special schema, which the cache does not hold.
+    Special,
+    Hit,
+    Miss,
+}
+
+/// Go `TableByName`'s duration, in nanoseconds.
+fn observe_table_by_name(start: std::time::Instant, lookup: TableLookup) {
+    use tidb_metrics::domain::{TABLE_BY_NAME_HIT_DURATION, TABLE_BY_NAME_MISS_DURATION};
+    let duration = match lookup {
+        TableLookup::Special => return,
+        TableLookup::Hit => &TABLE_BY_NAME_HIT_DURATION,
+        TableLookup::Miss => &TABLE_BY_NAME_MISS_DURATION,
+    };
+    duration.observe(start.elapsed().as_nanos() as f64);
+}
+
+
 /// Borrowed Rust catalog consumers retain tables for the lifetime of their
 /// reader, as Go callers retain table.Table pointers. The clones of one
 /// reader share its pins (see [`PinSet`]); the shared Data cache never owns
@@ -1084,16 +1126,22 @@ impl ReaderPins {
         database: &str,
         table: &str,
         refill: bool,
+        by_name: bool,
         (key, pinned): (&'a crate::CatalogTableKey, &'a Arc<Pinned>),
     ) -> Result<Option<(&'a crate::CatalogTableKey, &'a Arc<CachedTable>)>, ClusterCatalogError> {
         if self.is_validated(pinned.index) {
             return Ok(Some((key, &pinned.table)));
         }
         if let Some(cache_key) = &pinned.cache_key {
+            let start = std::time::Instant::now();
+            let mut lookup = TableLookup::Hit;
             if !is.table_cached(cache_key) {
                 if let Some(item) = is.table_item_by_name(database, table) {
-                    is.table_for_item(&item, refill)?;
+                    (_, lookup) = is.lookup_item(&item, refill)?;
                 }
+            }
+            if by_name {
+                observe_table_by_name(start, lookup);
             }
         }
         self.mark_validated(pinned.index);
@@ -1120,7 +1168,9 @@ impl ReaderPins {
         key: crate::CatalogTableKey,
         refill: bool,
     ) -> Result<(&'a crate::CatalogTableKey, &'a Arc<CachedTable>), ClusterCatalogError> {
-        let table = is.table_for_item(item, refill)?;
+        let start = std::time::Instant::now();
+        let (table, lookup) = is.lookup_item(item, refill)?;
+        observe_table_by_name(start, lookup);
         let cache_key = (!is_special_db(item.db_name.lowercase())).then(|| TableCacheKey {
             table_id: item.table_id,
             schema_version: item.schema_version,
@@ -1141,7 +1191,7 @@ impl ReaderPins {
     {
         is.keep_alive();
         if let Some(entry) = self.shared.get().and_then(|set| set.entries.get(key)) {
-            return self.revalidate(is, &key.database, &key.table, refill, entry);
+            return self.revalidate(is, &key.database, &key.table, refill, true, entry);
         }
         let Some(item) = is.table_item_by_name(&key.database, &key.table) else {
             return Ok(None);
@@ -1158,7 +1208,7 @@ impl ReaderPins {
     {
         is.keep_alive();
         if let Some(entry) = self.shared.get().and_then(|set| set.entries.get_by_strs(database, table)) {
-            return self.revalidate(is, database, table, refill, entry);
+            return self.revalidate(is, database, table, refill, true, entry);
         }
         let Some(item) = is.table_item_by_name(database, table) else {
             return Ok(None);
@@ -1179,7 +1229,7 @@ impl ReaderPins {
             return Ok(None);
         };
         is.keep_alive();
-        self.revalidate(is, &key.database, &key.table, false, (key, pinned))
+        self.revalidate(is, &key.database, &key.table, false, false, (key, pinned))
     }
     /// Files the pin of `key` under its table ID. A partition's ID is not
     /// filed, and only a set still handed to clones is worth filing in: what

@@ -1275,6 +1275,8 @@ pub struct MergeContext<S: StoreClient> {
     pub physical_id: i64,
     /// Go `idxInfo.ID`.
     pub index_id: i64,
+    /// Go `conflictCounter`.
+    pub conflict_counter: prometheus::Counter,
 }
 
 /// Go `MergeTempIndexOperator`: merges the temporary index records into the
@@ -1406,6 +1408,7 @@ impl<S: StoreClient + 'static> MergeTempIndexWorker<S> {
             self.batch_cnt,
             &check_owner,
             &stopped,
+            &merge.conflict_counter,
         );
         let error = match step {
             Ok(BatchStep::Advanced { next_key, done, scanned, added, .. }) => {

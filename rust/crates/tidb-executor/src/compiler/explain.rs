@@ -367,16 +367,11 @@ pub trait ExplainCompile: super::CompilerSession {
                     )));
                 }
                 };
-                // Go `runStmt` commits an autocommit `IsExplainAnalyzeDML`
-                // statement before its record set renders, so the RU
-                // stats and the rows wait for the statement's commit.
-                if self.in_txn() {
-                    // Nothing commits inside the transaction.
-                    analyzed.render(None)?
-                } else {
-                    self.defer_explain_analyze_render(analyzed);
-                    (Vec::new(), Vec::new())
-                }
+                // Go locks a pessimistic write's keys, and `runStmt` commits
+                // an autocommit `IsExplainAnalyzeDML` statement, before its
+                // record set renders: the RU stats and the rows wait.
+                self.defer_explain_analyze_render(analyzed);
+                (Vec::new(), Vec::new())
             }
             // Go's `DDLExec` ran in `handleNoDelay` before the EXPLAIN
             // renders (the server node runs the target first).

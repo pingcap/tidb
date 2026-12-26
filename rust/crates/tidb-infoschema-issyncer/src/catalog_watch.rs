@@ -448,6 +448,7 @@ impl InfoCache {
         capacity: usize,
     ) -> Result<Arc<SessionExtendedInfoSchema>, tidb_infoschema::cluster_catalog::ClusterCatalogError>
     {
+        let _total = tidb_metrics::domain::LOAD_SCHEMA_DURATION_TOTAL.start_timer();
         let version = crate::catalog_reload::get_schema_version_with_non_empty_diff(snapshot)?;
         let start_ts = snapshot.start_ts();
         let mut schema_ts = if version > 0 { snapshot.schema_commit_ts(version).unwrap_or(0) } else { 0 };
@@ -610,6 +611,7 @@ impl InfoCache {
         tidb_infoschema::cluster_catalog::ClusterCatalogError,
     > {
         use crate::catalog_reload::ReloadedCatalog;
+        let _total = tidb_metrics::domain::LOAD_SCHEMA_DURATION_TOTAL.start_timer();
         let version = crate::catalog_reload::get_schema_version_with_non_empty_diff(snapshot)?;
         let use_v2 = tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::SeqCst) > 0;
         if current.uses_infoschema_v2() == use_v2 && version == current.schema_meta_version() {
@@ -946,7 +948,7 @@ impl Syncer {
         let worker_stats = Arc::clone(&stats);
         let worker = tidb_goruntime::go::Builder::new()
             .name("catalog-reloader".to_owned())
-            .spawn(move || {
+            .spawn(tidb_util::misc::recovered_or_quit("domain", "SyncLoop", move || {
                 let (lock, condvar) = &*worker_signal;
                 loop {
                     // Waiting on the condvar rather than sleeping is what makes
@@ -988,7 +990,7 @@ impl Syncer {
                     *count.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
                     waiting.notify_all();
                 }
-            })
+            }))
             .map_err(|error| CatalogReloadError::Spawn(error.to_string()))?;
         Ok(Self {
             signal,

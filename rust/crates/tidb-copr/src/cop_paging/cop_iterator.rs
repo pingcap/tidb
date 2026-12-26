@@ -1239,24 +1239,26 @@ fn recover(
     next: impl FnOnce() -> Result<Option<QueryResultSubset>, QueryResponseError>,
 ) -> Result<Option<QueryResultSubset>, QueryResponseError> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(next)).unwrap_or_else(|panic| {
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("non-string panic payload");
-        tidb_logutil::bg_logger().warn(
-            "copIteratorWork meet panic",
-            &[
-                super::log_fields::text("r", message),
-                super::log_fields::text(
-                    "stack trace",
-                    std::backtrace::Backtrace::force_capture().to_string(),
-                ),
-            ],
-        );
+        let message = tidb_logutil::panic_text(&*panic);
+        log_worker_panic(message.clone());
         // Go `util.GetRecoverError(r)`: `errors.Errorf("%v", r)`.
-        Err(QueryResponseError::Source(message.to_owned()))
+        Err(QueryResponseError::Source(message))
     })
+}
+
+/// The warning of `handleTask` and `liteSendReq` for a recovered panic.
+#[cold]
+pub(super) fn log_worker_panic(message: String) {
+    tidb_logutil::bg_logger().warn(
+        "copIteratorWork meet panic",
+        &[
+            tidb_log::Field::string("r", message),
+            tidb_log::Field::string(
+                "stack trace",
+                std::backtrace::Backtrace::force_capture().to_string(),
+            ),
+        ],
+    );
 }
 
 #[cfg(test)]

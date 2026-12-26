@@ -41,11 +41,7 @@ use tidb_terror::MysqlError;
 
 /// zap `NamedError("err", err)`.
 fn err_field(error: impl std::fmt::Display) -> Field {
-    str_field("err", error)
-}
-
-fn str_field(key: &'static str, value: impl std::fmt::Display) -> Field {
-    Field::new(key, Value::Str(value.to_string()))
+    tidb_log::Field::string("err", error.to_string())
 }
 
 /// Go `errWrongValueForVar.GenWithStackByArgs(name, value)`.
@@ -61,7 +57,7 @@ fn run_with_recover(what: &str, run: impl FnOnce()) {
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
         bg_logger().info(
             &format!("workload repository {what} panic"),
-            &[str_field("err", tidb_logutil::panic_text(&*panic)), tidb_logutil::zap_stack()],
+            &[tidb_log::Field::string("err", tidb_logutil::panic_text(&*panic)), tidb_logutil::zap_stack()],
         );
     }
 }
@@ -297,7 +293,7 @@ fn run_query(
 ) -> Result<Vec<Vec<SqlArg>>, String> {
     let result = session.execute(sql, args);
     if tidb_log::get_level() <= tidb_log::Level::Debug {
-        let mut fields = vec![str_field("sql", sql)];
+        let mut fields = vec![tidb_log::Field::string("sql", sql)];
         fields.extend(result.as_ref().err().map(err_field));
         bg_logger().debug("workload repository execute SQL", &fields);
     }
@@ -721,7 +717,7 @@ impl Worker {
                     match self.take_snapshot_inner() {
                         Ok(snap_id) => bg_logger().info(
                             "workload repository ran snapshot",
-                            &[str_field("owner", &self.instance_id), Field::new("snapID", Value::U64(snap_id))],
+                            &[tidb_log::Field::string("owner", &self.instance_id), Field::new("snapID", Value::U64(snap_id))],
                         ),
                         Err(error) => bg_logger().info("workload repository snapshot failed", &[err_field(error)]),
                     }
@@ -737,7 +733,7 @@ impl Worker {
                     Ok(snap_id) => self.snapshot_all(snap_id),
                     Err(error) => bg_logger().info(
                         "workload repository snapshot failed: could not parse snapID",
-                        &[str_field("snapID", String::from_utf8_lossy(&value)), err_field(error)],
+                        &[tidb_log::Field::string("snapID", String::from_utf8_lossy(&value)), err_field(error)],
                     ),
                 }
             }
@@ -801,14 +797,14 @@ impl Worker {
             Ok(snap_id) => {
                 bg_logger().info(
                     "workload repository ran manual snapshot",
-                    &[str_field("owner", &self.instance_id), Field::new("snapID", Value::U64(snap_id))],
+                    &[tidb_log::Field::string("owner", &self.instance_id), Field::new("snapID", Value::U64(snap_id))],
                 );
                 Ok(())
             }
             Err(error) => {
                 bg_logger().info(
                     "workload repository manual snapshot failed",
-                    &[str_field("owner", &self.instance_id), err_field(error)],
+                    &[tidb_log::Field::string("owner", &self.instance_id), err_field(error)],
                 );
                 Err(MysqlError::from_terror(
                     &workloadrepo_errors::ERR_COULD_NOT_START_SNAPSHOT.gen_with_stack_by_args(&[]),
@@ -977,7 +973,7 @@ impl Worker {
             Err(error) => {
                 bg_logger().info(
                     "workload repository sampling failed: could not generate insert statement",
-                    &[str_field("tbl", &table.dest_table), err_field(error)],
+                    &[tidb_log::Field::string("tbl", &table.dest_table), err_field(error)],
                 );
                 return;
             }
@@ -985,7 +981,7 @@ impl Worker {
         if let Err(error) = run_query(session.as_mut(), &insert, &[SqlArg::String(self.instance_id.clone())]) {
             bg_logger().info(
                 "workload repository sampling failed: could not run insert statement",
-                &[str_field("tbl", &table.dest_table), err_field(error)],
+                &[tidb_log::Field::string("tbl", &table.dest_table), err_field(error)],
             );
         }
     }
@@ -1107,13 +1103,13 @@ impl Worker {
         let info = session.table_info(WORKLOAD_SCHEMA, table).inspect_err(|error| {
             bg_logger().info(
                 "workload repository cannot get table",
-                &[str_field("tbl", table), err_field(error)],
+                &[tidb_log::Field::string("tbl", table), err_field(error)],
             );
         })?;
         let (skip, definitions) = generate_partition_ranges(&info.partitions, now).inspect_err(|error| {
             bg_logger().info(
                 "workload repository cannot generate partition definitions",
-                &[str_field("table", table), err_field(error)],
+                &[tidb_log::Field::string("table", table), err_field(error)],
             );
         })?;
         if !skip {
@@ -1121,7 +1117,7 @@ impl Worker {
             Self::execute_retry(session, &sql, &[]).inspect_err(|error| {
                 bg_logger().info(
                     "workload repository cannot add partitions",
-                    &[str_field("parts", &sql), err_field(error)],
+                    &[tidb_log::Field::string("parts", &sql), err_field(error)],
                 );
             })?;
         }

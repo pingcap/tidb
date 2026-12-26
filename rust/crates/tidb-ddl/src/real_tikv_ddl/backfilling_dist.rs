@@ -146,6 +146,7 @@ pub(super) fn reorg_for_task(meta: &BackfillTaskMeta, table: tidb_model::TableIn
         clean_up_global_index: false,
         partition_phase: None,
         schema_id: meta.job.schema_id,
+        metric: crate::backfill_metrics::JobMetricInfo::of(&meta.job),
     }
 }
 /// Go `LitBackfillScheduler` with the framework base.
@@ -1275,11 +1276,19 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
         let index_id = tidb_tablecodec::table_key::decode_index_id(&start)
             .map_err(|e| Box::new(std::io::Error::other(e.to_string())) as tidb_dxf_execute::Error)?
             & tidb_tablecodec::INDEX_ID_MASK;
-        if !self.table.indices.iter_deref().any(|index| index.read().id == index_id) {
+        let Some(index_name) = self
+            .table
+            .indices
+            .iter_deref()
+            .find(|index| index.read().id == index_id)
+            .map(|index| index.read().name.lowercase().to_owned())
+        else {
             return Err(Box::new(std::io::Error::other(format!("index (id={index_id}) not found"))));
-        }
+        };
         let mut reorg = reorg_for_task(&meta, self.table.clone_like_go());
         reorg.merging = true;
+        let counters =
+            crate::backfill_metrics::BackfillCounters::of_merge_subtask(&reorg, sm.physical_table_id, &index_name);
         // Go `job.ReorgMeta.GetBatchSize()` and `GetResource().CPU.Capacity()`.
         let batch_cnt = reorg.batch_size;
         let concurrency = (self.get_resource().cpu.capacity() as usize).max(1);
@@ -1292,6 +1301,7 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
             reorg: Arc::new(reorg),
             physical_id,
             index_id,
+            conflict_counter: counters.conflict,
         });
         // Go `workerpool.NewContext(ctx)` and `mergeTempIndexCollector`.
         let wctx = Arc::new(operator::Context::with_parent(ctx.done()));
@@ -1311,6 +1321,7 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
         super::ingest::execute_and_close_pipeline(&wctx, &pipe, None, None, 0, &check, &stopped)
             .map_err(pipeline_error)?;
         let added = collector.add_count.load(Ordering::SeqCst);
+        counters.metric.inc_by(added as f64);
         self.summary.row_cnt.fetch_add(added, Ordering::SeqCst);
         tidb_logutil::bg_logger().info(
             "merge temp index executor finish subtask",
@@ -1648,6 +1659,7 @@ impl<S: StoreClient> ReadIndexStepExecutor<S> {
             })
         };
         let concurrency = reorg.concurrency;
+        let row_cnt_collector = Arc::new(DistTaskRowCntCollector::new(&self.summary, &reorg, sm.physical_table_id));
         let scan = Arc::new(super::operators::ScanContext {
             opener: Arc::clone(&self.ddl.opener),
             timeout: self.ddl.timeout,
@@ -1669,7 +1681,7 @@ impl<S: StoreClient> ReadIndexStepExecutor<S> {
             meta.estimate_row_size,
             concurrency,
             &self.get_resource(),
-            Arc::new(DistTaskRowCntCollector { summary: Arc::clone(&self.summary) }),
+            row_cnt_collector,
             // Go `r.backend.GetTiKVCodec()`.
             self.backend.lock().unwrap().as_ref().map(|backend| backend.get_tikv_codec()),
         );
@@ -1823,6 +1835,7 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
                 })
                 .collect::<Vec<_>>();
             let engines = bc.register(&reorg.index_ids, &uniques, &self.table)?;
+            let row_cnt_collector = Arc::new(DistTaskRowCntCollector::new(&self.summary, &reorg, sm.physical_table_id));
             // Go `workerpool.NewContext(ctx)` over the subtask's context.
             let wctx = Arc::new(operator::Context::with_parent(ctx.done()));
             let scan = Arc::new(super::operators::ScanContext {
@@ -1845,7 +1858,7 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
                 meta.job.reorg_meta.clone(),
                 meta.estimate_row_size,
                 reorg.concurrency,
-                Arc::new(DistTaskRowCntCollector { summary: Arc::clone(&self.summary) }),
+                row_cnt_collector,
             );
             *self.curr_pipe.lock().unwrap() = Some(Arc::clone(&pipe));
             let check = || ctx.err().map_or(Ok(()), |e| Err(e.to_string()));
@@ -2106,6 +2119,14 @@ fn pipeline_error(error: super::ingest::PipelineError) -> tidb_dxf_execute::Erro
 /// Go `distTaskRowCntCollector`: the subtask's realtime summary.
 struct DistTaskRowCntCollector {
     summary: Arc<SubtaskSummary>,
+    counter: prometheus::Counter,
+}
+
+impl DistTaskRowCntCollector {
+    /// Go `newDistTaskRowCntCollector`.
+    fn new(summary: &Arc<SubtaskSummary>, reorg: &AddIndexReorg, table_id: i64) -> Self {
+        Self { summary: Arc::clone(summary), counter: crate::backfill_metrics::ingest_counter(reorg, table_id) }
+    }
 }
 
 impl tidb_dxf_execute::Collector for DistTaskRowCntCollector {
@@ -2118,6 +2139,7 @@ impl tidb_dxf_execute::Collector for DistTaskRowCntCollector {
     fn processed(&self, bytes: i64, rows: i64) {
         self.summary.processed.fetch_add(bytes, Ordering::SeqCst);
         self.summary.row_cnt.fetch_add(rows, Ordering::SeqCst);
+        self.counter.inc_by(rows as f64);
     }
 }
 
@@ -2153,6 +2175,7 @@ pub(super) fn execute_dist_task<S: StoreClient>(
     job: &Job,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
     step_cancelled: &AtomicBool,
+    row_count: &AtomicI64,
 ) -> Result<ReorgResult, ClusterDdlError> {
     let ctx = Context::background();
     let builder = crate::index::TaskKeyBuilder::new().set_merge_temp_index(reorg.merging);
@@ -2248,11 +2271,14 @@ pub(super) fn execute_dist_task<S: StoreClient>(
                 last.2,
             );
         });
-        let result = wait_dist_task(opener, sess_pool, reorg, job, check_owner, step_cancelled, &ctx, &key, &manager, &task);
+        let result = wait_dist_task(opener, sess_pool, reorg, job, check_owner, step_cancelled, &ctx, &key, &manager, &task, row_count);
         drop(done_tx);
         result
     })
 }
+
+/// Go `UpdateBackfillJobRowCountInterval`.
+const UPDATE_BACKFILL_JOB_ROW_COUNT_INTERVAL: Duration = Duration::from_secs(3);
 
 /// What the job does next about its task's state.
 #[derive(Debug, PartialEq, Eq)]
@@ -2297,8 +2323,22 @@ fn wait_dist_task<S: StoreClient>(
     key: &str,
     manager: &Arc<tidb_dxf_storage::TaskManager>,
     task: &Task,
+    row_count: &AtomicI64,
 ) -> Result<ReorgResult, ClusterDdlError> {
+    // Go `worker.updateDistTaskRowCount`.
+    let update_dist_task_row_count = || match manager.get_subtask_row_count(ctx, task.base.id, BACKFILL_STEP_READ_INDEX) {
+        Ok(rows) => row_count.store(rows, Ordering::SeqCst),
+        Err(error) => tidb_ddl_logutil::ddl_logger().warn(
+            "cannot get subtask row count",
+            &[tidb_log::Field::new("task_key", tidb_log::Value::Str(key.to_owned())), tidb_logutil::zap_error(error)],
+        ),
+    };
+    let mut row_count_updated = std::time::Instant::now();
     loop {
+        if row_count_updated.elapsed() >= UPDATE_BACKFILL_JOB_ROW_COUNT_INTERVAL {
+            row_count_updated = std::time::Instant::now();
+            update_dist_task_row_count();
+        }
         if !reorg_runnable(step_cancelled, check_owner)? {
             if let Some(job) = latest_job(sess_pool, reorg.job_id)? {
                 if job.state == JobState::PAUSING || job.state == JobState::PAUSED {
@@ -2325,9 +2365,8 @@ fn wait_dist_task<S: StoreClient>(
             tidb_dxf_handle::resume_task(ctx, key).map_err(|e| ClusterDdlError::backfill(&e))?;
         }
         if next == TaskWait::Finished {
-            let rows = manager
-                .get_subtask_row_count(&ctx, task.base.id, BACKFILL_STEP_READ_INDEX)
-                .map_err(|e| ClusterDdlError::backfill(&e))?;
+            update_dist_task_row_count();
+            let rows = row_count.load(Ordering::SeqCst);
             let found = tidb_dxf_handle::wait_task_done_or_paused_with_result(&ctx, task.base.id);
             match found {
                 Ok(_) => {

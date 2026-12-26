@@ -1691,7 +1691,7 @@ fn flush_stats_delta_tracks_partition_physical_ids() {
 }
 
 #[test]
-fn flush_stats_delta_restores_statement_and_savepoint_deltas() {
+fn flush_stats_delta_restores_savepoint_deltas_only() {
     let mut session = Session::new();
     session
         .run("CREATE TABLE flush_rollback_delta (a INT PRIMARY KEY)")
@@ -1720,8 +1720,11 @@ fn flush_stats_delta_restores_statement_and_savepoint_deltas() {
         .run("FLUSH STATS_DELTA test.flush_rollback_delta")
         .unwrap();
 
+    // Go answers 4 and 3: the savepoint takes its rows back, while a
+    // statement that fails inside a transaction leaves the two rows it added
+    // in `TxnCtx.TableDeltaMap`.
     let (_, modify, count) = stats_meta_counts(&mut session, "flush_rollback_delta")[0].clone();
-    assert_eq!((count, modify), (2, 1));
+    assert_eq!((count, modify), (4, 3));
 }
 
 /// Go `TestIssue64137`: a high-count TopN is removed from the index histogram;

@@ -146,6 +146,21 @@ impl CloudStorage {
         }
     }
 
+    /// Go `s3like.RecordAPICall` of the S3-compatible stores: one per API
+    /// call, not per attempt.
+    fn record_api_calls(&self, api: &str, calls: usize) {
+        use tidb_objstore_s3like::metrics as m;
+        let backend = match (self.flavor, &self.client) {
+            (Flavor::S3, CloudClient::Oss(_)) => m::BACKEND_OSS,
+            (Flavor::S3, _) => m::BACKEND_S3,
+            (Flavor::Ks3, _) => m::BACKEND_KS3,
+            (Flavor::Gcs | Flavor::Azure, _) => return,
+        };
+        for _ in 0..calls {
+            m::record_api_call(backend, api);
+        }
+    }
+
     fn file_info(&self, name: &str) -> String {
         match self.flavor {
             Flavor::S3 | Flavor::Ks3 => format!("file info: input.bucket='{}', input.key='{}'", self.bucket, self.key(name)),
@@ -163,6 +178,7 @@ impl CloudStorage {
 
 impl Storage for CloudStorage {
     fn write_file(&self, ctx: &Context, name: &str, data: &[u8]) -> Result<()> {
+        self.record_api_calls(tidb_objstore_s3like::metrics::API_CALL_PUT_OBJECT, 1);
         run(ctx, self.op.write(&self.op_key(name), data.to_vec()))
             .map_err(|e| e.annotate(format!("failed to write file, {}", self.file_info(name))))?;
         if let Some(rec) = &self.access_rec {
@@ -183,6 +199,7 @@ impl Storage for CloudStorage {
     }
 
     fn file_exists(&self, ctx: &Context, name: &str) -> Result<bool> {
+        self.record_api_calls(tidb_objstore_s3like::metrics::API_CALL_HEAD_OBJECTS, 1);
         run(ctx, self.op.exists(&self.op_key(name)))
     }
 
@@ -258,6 +275,7 @@ impl Storage for CloudStorage {
             Flavor::Gcs if !opt.start_after.is_empty() => Some(self.key(&opt.start_after)),
             _ => None,
         };
+        self.record_api_calls(tidb_objstore_s3like::metrics::API_CALL_LIST_OBJECTS, 1);
         let entries = run(ctx, async {
             let op_prefix = match self.flavor {
                 Flavor::S3 | Flavor::Ks3 => protect_key(list_prefix.clone()),
@@ -269,6 +287,11 @@ impl Storage for CloudStorage {
             }
             builder.await
         })?;
+        // `opendal` asked for the pages after the first one itself.
+        self.record_api_calls(
+            tidb_objstore_s3like::metrics::API_CALL_LIST_OBJECTS,
+            entries.len().div_ceil(page).saturating_sub(1),
+        );
         let mut keys: Vec<(String, i64)> = entries
             .into_iter()
             .filter(|e| !e.metadata().is_dir() || e.path().ends_with('/'))

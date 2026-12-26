@@ -434,12 +434,7 @@ fn dag_envelope(dag: &tidb_proto::tipb::DagRequest) -> RequestEnvelope {
 /// Go copIteratorWorker/liteCopIteratorWorker turns task panics into errors.
 fn scan_result<T>(task: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).unwrap_or_else(|payload| {
-        let message = payload
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or("non-string panic payload");
-        Err(format!("coprocessor scan panicked: {message}"))
+        Err(format!("coprocessor scan panicked: {}", tidb_logutil::panic_text(&*payload)))
     })
 }
 

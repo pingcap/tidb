@@ -1185,6 +1185,13 @@ impl AnalyzedWrite {
         &self.ctx
     }
 
+    /// The write's plan and the stats its execution collects.
+    #[must_use]
+    pub fn plan_and_runtime_stats(&self) -> Option<(&PhysicalPlan, &tidb_execdetails::runtime_stats::RuntimeStatsColl)> {
+        let source: &dyn std::any::Any = self.ctx.executor_runtime_stats_source()?.as_ref();
+        Some((&self.physical, source.downcast_ref()?))
+    }
+
     /// Go `executeAnalyzeExec`'s `RURuntimeStats` registration, then
     /// `RenderResult`.
     ///

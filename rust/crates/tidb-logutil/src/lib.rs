@@ -1613,26 +1613,13 @@ pub fn zap_stack() -> tidb_log::Field {
 
 /// The text a panic was raised with (Go's recovered value printed).
 pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|message| (*message).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_default()
+    tidb_goruntime::recovered::sprint(payload)
 }
 
-/// Go `util.Recover(metrics.LabelDomain, funcInfo, nil, false)`'s line for a
-/// domain worker whose panic surfaced when it was joined. The panicking
-/// thread's stack is gone by then, so the entry carries no `stack` field.
-pub fn log_recovered_panic(func_info: &str, payload: &(dyn std::any::Any + Send)) {
-    let recovered = panic_text(payload);
-    crate::bg_logger().error(
-        "panic in the recoverable goroutine",
-        &[
-            tidb_log::Field::new("label", tidb_log::Value::Str("domain".to_owned())),
-            tidb_log::Field::new("funcInfo", tidb_log::Value::Str(func_info.to_owned())),
-            tidb_log::Field::new("r", tidb_log::Value::Str(recovered)),
-        ],
-    );
+/// zap `zap.Any(name, r)` of a recovered panic value, `name` being the key
+/// each of Go's sites gives it.
+pub fn panic_field(name: &'static str, payload: &(dyn std::any::Any + Send)) -> tidb_log::Field {
+    tidb_log::Field::new(name, tidb_log::Value::Str(panic_text(payload)))
 }
 
 /// Serializes tests that touch the process-wide logger: `logutil`'s tests
@@ -1650,9 +1637,23 @@ pub fn global_logger_test_guard() -> tidb_goruntime::sync::MutexGuard<'static, (
 /// propagated.
 pub fn run_with_log(f: impl FnOnce()) {
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        bg_logger().error(
-            "panic in the recoverable goroutine",
-            &[Field::new("r", tidb_log::Value::Str(tidb_goruntime::recovered::sprint(panic.as_ref()).into()))],
-        );
+        log_wait_group_panic(panic.as_ref());
     }
+}
+
+/// The log Go's `util.WithRecovery` writes about the panic it recovered.
+pub fn log_with_recovery(panic: &(dyn std::any::Any + Send)) {
+    bg_logger().error(
+        "panic in the recoverable goroutine",
+        &[panic_field("r", panic), Field { key: "stack trace".into(), ..zap_stack() }],
+    );
+}
+
+/// The log `util.WaitGroupWrapper`'s `RunWithLog` and `RunWithRecover` write
+/// for the `panic` they recovered.
+pub fn log_wait_group_panic(panic: &(dyn std::any::Any + Send)) {
+    bg_logger().error(
+        "panic in the wait group",
+        &[Field::new("recover", tidb_log::Value::Str(panic_text(panic))), zap_stack()],
+    );
 }

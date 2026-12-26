@@ -354,6 +354,7 @@ mod tests {
     impl tidb_autoid::auto_id_client::AutoIdLeader for RefusedLeader {
         fn leader(
             &self,
+            _path: &str,
         ) -> Result<Option<String>, tidb_autoid::cluster_auto_id::AutoIdServiceRpcError> {
             Err(tidb_autoid::cluster_auto_id::AutoIdServiceRpcError::Other(
                 "service discovery reached".into(),
@@ -439,7 +440,7 @@ mod tests {
         );
         assert!(next(first.clone())
             .unwrap_err()
-            .0
+            .to_string()
             .contains("service discovery reached"));
         let mut rebased = table.clone();
         rebased.auto_inc_id = 100;
@@ -447,7 +448,7 @@ mod tests {
         assert!(!first.same_allocator_as(&after_ddl));
         assert!(next(after_ddl)
             .unwrap_err()
-            .0
+            .to_string()
             .contains("service discovery reached"));
         let mut renamed = table.clone();
         renamed.auto_id_schema_id = 1;

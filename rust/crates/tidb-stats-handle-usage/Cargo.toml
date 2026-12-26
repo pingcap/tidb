@@ -11,6 +11,8 @@ description = "TiDB session statistics and column-usage collection."
 workspace = true
 
 [dependencies]
+tidb-log = { path = "../tidb-log" }
+tidb-stats-handle-logutil = { path = "../tidb-stats-handle-logutil" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 chrono.workspace = true
 tidb-sqlescape = { path = "../tidb-sqlescape" }

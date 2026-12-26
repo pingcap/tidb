@@ -335,11 +335,6 @@ pub(crate) fn str_arg(value: &str) -> Datum {
     Datum::new_string_datum(value.as_bytes().to_vec())
 }
 
-/// Shorthand for a string log field.
-pub(crate) fn field(key: &str, value: impl Into<String>) -> tidb_log::Field {
-    tidb_log::Field::new(key, tidb_log::Value::Str(value.into()))
-}
-
 /// Shorthand for an integer log field.
 pub(crate) fn int_field(key: &str, value: i64) -> tidb_log::Field {
     tidb_log::Field::new(key, tidb_log::Value::I64(value))

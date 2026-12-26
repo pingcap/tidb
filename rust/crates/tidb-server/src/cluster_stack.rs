@@ -763,12 +763,7 @@ fn run_in_bootstrap_session(process: &NodeProcess<'_>, ver: i64) -> Result<(), R
         "bootstrap cluster finished",
         &[
             tidb_log::Field::new("bootMode", tidb_log::Value::Str(start_mode.as_str().into())),
-            tidb_log::Field::new(
-                "cost",
-                tidb_log::Value::Duration(
-                    i64::try_from(start_time.elapsed().as_nanos()).unwrap_or(i64::MAX),
-                ),
-            ),
+            tidb_log::Field::duration("cost", start_time.elapsed()),
         ],
     );
     result
@@ -854,12 +849,7 @@ fn bootstrap(
             upgrade(domain, upgrade_store, tidb_session::upgrade_run::LegacyMdlMigration::Skip)?;
             tidb_logutil::bg_logger().info(
                 "upgrade successful in bootstrap",
-                &[tidb_log::Field::new(
-                    "take time",
-                    tidb_log::Value::Duration(
-                        i64::try_from(start_time.elapsed().as_nanos()).unwrap_or(i64::MAX),
-                    ),
-                )],
+                &[tidb_log::Field::duration("take time", start_time.elapsed())],
             );
             return Ok(());
         }
@@ -1050,7 +1040,6 @@ fn new_cluster_domain(
     tidb_domain_serverinfo::serverinfo_syncer::set_global_syncer(Some(Arc::clone(&server_info)));
     let server_info_runner = match tidb_domain_serverinfo::serverinfo_syncer::SyncerRunner::start(
         Arc::clone(&server_info),
-        tidb_domain_serverinfo::serverinfo_syncer::SyncIntervals::default(),
     ) {
         Ok(runner) => Some(runner),
         Err(error) => {

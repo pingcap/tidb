@@ -278,6 +278,7 @@ fn load_catalog_at_for_mode(opener: &dyn Storage, timeout: Duration, use_v2: boo
         let lease_grant_ts = transaction.start_ts();
         let mut catalog = {
             let mut snapshot = TransactionMetaSnapshot::new(transaction.as_mut(), timeout);
+            let _total = tidb_metrics::domain::LOAD_SCHEMA_DURATION_TOTAL.start_timer();
             crate::catalog_reload::load_info_schema_for_mode(&mut snapshot, use_v2)?
         };
         if catalog.schema_meta_version() > 0 {
@@ -292,23 +293,21 @@ fn load_catalog_at_for_mode(opener: &dyn Storage, timeout: Duration, use_v2: boo
 
 /// Go `Syncer.Reload`'s two `LoadWithTS` calls: `load` at a fresh timestamp,
 /// and while FLASHBACK CLUSTER holds the regions, again at the latest
-/// timestamp before the flashback.
+/// timestamp before the flashback; counted in `LoadSchemaCounter`.
 fn load_with_ts<T>(
     opener: &dyn Storage,
     load: &dyn Fn(Box<dyn Transaction>) -> Result<T, ClusterCatalogError>,
 ) -> Result<T, ClusterCatalogError> {
-    let loaded = load(opener.begin_read_only().map_err(coordinator_catalog_error)?);
-    let Err(error) = &loaded else {
-        return loaded;
-    };
-    match get_flashback_start_ts_from_error_msg(error) {
-        0 => loaded,
-        version => load(
-            opener
-                .begin_read_only_at(version - 1)
-                .map_err(coordinator_catalog_error)?,
-        ),
+    let mut loaded = load(opener.begin_read_only().map_err(coordinator_catalog_error)?);
+    if let Err(error) = &loaded {
+        let version = get_flashback_start_ts_from_error_msg(error);
+        if version != 0 {
+            loaded = load(opener.begin_read_only_at(version - 1).map_err(coordinator_catalog_error)?);
+        }
     }
+    let counted = if loaded.is_ok() { "succ" } else { "failed" };
+    tidb_metrics::domain::LOAD_SCHEMA_COUNTER.with_label_values(&[counted]).inc();
+    loaded
 }
 
 /// Go `getFlashbackStartTSFromErrorMsg`: 0 when the error is another one.

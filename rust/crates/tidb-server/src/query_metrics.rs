@@ -16,10 +16,15 @@
 use prometheus::Opts;
 use tidb_ast::{DmlStmt, Stmt};
 use tikv_client::metrics::{ShardedCounter, ShardedCounterVec};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::LazyLock;
+
+use tidb_execdetails::exec_details::{get_ia_remote_read_segment_stats, ExecDetails, IaRemoteReadSegmentStats};
+use tidb_metrics::local_series::with_series;
+use tidb_metrics::metricsutil::DbNames;
 
 tidb_goruntime::goroutine_local! {
     static COMMAND_FAILED: Cell<bool> = const { Cell::new(false) };
@@ -185,7 +190,6 @@ struct GroupMetrics {
     name: String,
     fast_counters: RefCell<[Option<CommandCounters>; 32]>,
     counters: RefCell<HashMap<u8, CommandCounters, foldhash::fast::FixedState>>,
-    durations: RefCell<Vec<(&'static str, tikv_client::metrics::ShardedHistogram)>>,
 }
 
 fn group_metrics(name: &str) -> Rc<GroupMetrics> {
@@ -202,7 +206,6 @@ fn group_metrics(name: &str) -> Rc<GroupMetrics> {
             name: name.to_owned(),
             fast_counters: RefCell::new(std::array::from_fn(|_| None)),
             counters: RefCell::default(),
-            durations: RefCell::new(Vec::new()),
         });
         groups.insert(name.to_owned(), Rc::clone(&group));
         group
@@ -276,7 +279,10 @@ pub(crate) struct CommandMetrics {
     /// statement, `Other` until it is known.
     pub(crate) query_sql_type: QuerySqlType,
     group: Rc<GroupMetrics>,
-    duration_group: Rc<GroupMetrics>,
+    /// Go `StmtCtx.ResourceGroupName`, the durations' label; none until the
+    /// command ran.
+    statement_group: Option<Rc<GroupMetrics>>,
+    statement: StatementMetrics,
     code: u8,
     started: tidb_goruntime::time::Instant,
 }
@@ -301,7 +307,8 @@ impl CommandMetrics {
             sql_type: "general",
             multi_statement: false,
             query_sql_type: QuerySqlType::Other,
-            duration_group: Rc::clone(&group),
+            statement_group: None,
+            statement: StatementMetrics::default(),
             group,
             code,
             started,
@@ -309,7 +316,58 @@ impl CommandMetrics {
     }
 }
 
+/// What the command's last statement read, for Go `addQueryMetrics`.
+#[derive(Default)]
+struct StatementMetrics {
+    /// The database labels; none is the one empty label.
+    dbs: Vec<String>,
+    request_count: i64,
+    scan: Option<ScanMetrics>,
+}
+
+/// The parts of Go `ExecDetails.ScanDetail` a command records.
+struct ScanMetrics {
+    processed_keys: i64,
+    ia_cache_hit_count: u64,
+    ia: IaRemoteReadSegmentStats,
+}
+
+impl StatementMetrics {
+    /// The histograms and counters of one database label.
+    fn observe(&self, sql_type: &str, db: &str) {
+        use tidb_metrics::server as m;
+        let labels = &[sql_type, db];
+        with_series(&m::QUERY_STATEMENT_RPC_COUNT, labels, |rpc| rpc.observe(self.request_count as f64));
+        let Some(scan) = &self.scan else {
+            return;
+        };
+        with_series(&m::QUERY_STATEMENT_PROCESSED_KEYS, labels, |keys| keys.observe(scan.processed_keys as f64));
+        with_series(&m::IA_CACHE_HIT_COUNT, labels, |hits| hits.inc_by(scan.ia_cache_hit_count));
+        with_series(&m::IA_REMOTE_READ_SEGMENT_COUNT, labels, |count| count.inc_by(scan.ia.count));
+        with_series(&m::IA_REMOTE_READ_SEGMENT_SIZE_BYTES, labels, |size| size.inc_by(scan.ia.bytes));
+        if !scan.ia.wait_time.is_zero() {
+            with_series(&m::IA_REMOTE_READ_SEGMENT_WAIT_DURATION, labels, |wait| {
+                wait.observe(scan.ia.wait_time.as_secs_f64());
+            });
+        }
+    }
+}
+
 impl CommandMetrics {
+    /// Takes what the command's last statement leaves the metrics.
+    pub(crate) fn set_statement(&mut self, dbs: DbNames<'_>, details: Option<&ExecDetails>) {
+        let scan = details.and_then(|details| details.cop_exec_details.scan_detail.as_ref());
+        self.statement = StatementMetrics {
+            dbs: dbs.filter(|db| !db.is_empty()).map(Cow::into_owned).collect(),
+            request_count: details.map_or(0, |details| details.request_count),
+            scan: scan.map(|scan| ScanMetrics {
+                processed_keys: scan.processed_keys,
+                ia_cache_hit_count: scan.ia_cache_hit_count,
+                ia: get_ia_remote_read_segment_stats(Some(scan)),
+            }),
+        };
+    }
+
     pub(crate) fn set_resource_groups(&mut self, current: &str, statement: &str) {
         note_resource_group_move(&self.group.name, current);
         if self.group.name != current {
@@ -320,33 +378,32 @@ impl CommandMetrics {
             self.group = Rc::clone(&rebound.group);
             rebound.skip = true;
         }
-        if self.duration_group.name != statement {
-            self.duration_group = group_metrics(statement);
-        }
+        self.statement_group =
+            Some(if self.group.name == statement { Rc::clone(&self.group) } else { group_metrics(statement) });
     }
 }
 
 impl Drop for CommandMetrics {
     fn drop(&mut self) {
         if !self.skip {
-            // Go `addQueryMetrics`: `CommandDurationHistogram`, labeled
-            // `MultiStmt` for a multi-statement COM_QUERY. Go GetDBNames
-            // returns the empty label by default: Status.RecordDBLabel is
-            // disabled in the server configuration.
-            let sql_type = if self.code == 3 && self.multi_statement { "MultiStmt" } else { self.sql_type };
+            // Go `addQueryMetrics`: `CommandDurationHistogram` is labeled
+            // `MultiStmt` for a multi-statement COM_QUERY, the statement's
+            // metrics by its last statement.
+            let command_sql_type = if self.code == 3 && self.multi_statement { "MultiStmt" } else { self.sql_type };
             let elapsed = self.started.elapsed().as_secs_f64();
-            let mut durations = self.duration_group.durations.borrow_mut();
-            if let Some((_, hist)) = durations
-                .iter()
-                .find(|(ty, _)| std::ptr::eq(*ty, sql_type) || *ty == sql_type)
-            {
-                hist.observe(elapsed);
-            } else {
-                let hist = tidb_metrics::server::COMMAND_DURATION_HISTOGRAM
-                    .with_label_values(&[sql_type, "", &self.duration_group.name]);
-                hist.observe(elapsed);
-                durations.push((sql_type, hist));
+            let group = &self.statement_group.as_ref().unwrap_or(&self.group).name;
+            let observe = |db: &str| {
+                with_series(
+                    &tidb_metrics::server::COMMAND_DURATION_HISTOGRAM,
+                    &[command_sql_type, db, group],
+                    |duration| duration.observe(elapsed),
+                );
+                self.statement.observe(self.sql_type, db);
+            };
+            if self.statement.dbs.is_empty() {
+                observe("");
             }
+            self.statement.dbs.iter().for_each(|db| observe(db));
             let failed = COMMAND_FAILED.get();
             if (self.code as usize) < 32 {
                 if let Some(counters) = &mut self.group.fast_counters.borrow_mut()[self.code as usize] {
@@ -381,16 +438,57 @@ mod tests {
         assert_eq!(ok.get(), 1.0);
         assert_eq!(error.get(), 1.0);
         assert_eq!(
-            group
-                .durations
-                .borrow()
-                .iter()
-                .find(|(k, _)| *k == "general")
-                .unwrap()
-                .1
+            tidb_metrics::server::COMMAND_DURATION_HISTOGRAM
+                .with_label_values(&["general", "", "scope-test"])
                 .get_sample_count(),
             2
         );
+    }
+
+    /// Go `addQueryMetrics` records what the command's last statement read
+    /// under the statement's type, once per database label.
+    #[test]
+    fn a_command_records_what_its_statement_read() {
+        use tidb_metrics::server as m;
+        let mut details = ExecDetails { request_count: 3, ..Default::default() };
+        let observe = |details: Option<&ExecDetails>| {
+            let mut command = CommandMetrics::start(3, "statement-read");
+            command.sql_type = "Select";
+            command.multi_statement = true;
+            command.set_statement(
+                tidb_metrics::metricsutil::get_db_names(true, ["rd1", "rd2", "rd1"], ""),
+                details,
+            );
+        };
+        observe(Some(&details));
+        let labels = &["Select", "rd1"];
+        let rpc = m::QUERY_STATEMENT_RPC_COUNT.with_label_values(labels);
+        let keys = m::QUERY_STATEMENT_PROCESSED_KEYS.with_label_values(labels);
+        assert_eq!((rpc.get_sample_count(), rpc.get_sample_sum()), (1, 3.0));
+        assert_eq!(keys.get_sample_count(), 0, "no scan details");
+
+        details.cop_exec_details.scan_detail = Some(tikv_client::util::ScanDetail {
+            processed_keys: 7,
+            ia_cache_hit_count: 2,
+            ia_remote_read_segment_count: 4,
+            ia_remote_read_segment_bytes: 1024,
+            ia_remote_read_segment_duration: std::time::Duration::from_millis(500),
+            ..Default::default()
+        });
+        observe(Some(&details));
+        assert_eq!((rpc.get_sample_count(), rpc.get_sample_sum()), (2, 6.0));
+        assert_eq!((keys.get_sample_count(), keys.get_sample_sum()), (1, 7.0));
+        assert_eq!(m::IA_CACHE_HIT_COUNT.with_label_values(labels).get(), 2.0);
+        assert_eq!(m::IA_REMOTE_READ_SEGMENT_COUNT.with_label_values(labels).get(), 4.0);
+        assert_eq!(m::IA_REMOTE_READ_SEGMENT_SIZE_BYTES.with_label_values(labels).get(), 1024.0);
+        assert_eq!(m::IA_REMOTE_READ_SEGMENT_WAIT_DURATION.with_label_values(labels).get_sample_sum(), 0.5);
+        for db in ["rd1", "rd2"] {
+            let duration = m::COMMAND_DURATION_HISTOGRAM.with_label_values(&["MultiStmt", db, "statement-read"]);
+            assert_eq!(duration.get_sample_count(), 2, "{db}");
+        }
+        // A command after no statement still counts its zero requests.
+        observe(None);
+        assert_eq!((rpc.get_sample_count(), rpc.get_sample_sum()), (3, 6.0));
     }
 
     /// Go `TestStatementDurationMetrics`, "command label boundaries": a
@@ -433,7 +531,6 @@ mod tests {
                 + first.counters.borrow().len(),
             1
         );
-        assert_eq!(first.durations.borrow().len(), 1);
         for index in 0..128 {
             group_metrics(&format!("cache-{index}"));
         }

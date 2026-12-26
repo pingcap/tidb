@@ -33,7 +33,9 @@ use tidb_goruntime::chan::{Receiver, Sender};
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::compare::ColumnCompareFunc;
 use tidb_datatype::FieldType;
-use tidb_driver_error::panic_recovery::{recover_executor_panic, recover_worker_panic};
+use tidb_driver_error::panic_recovery::{recover_and_log, recover_executor_panic, recover_worker_panic};
+
+use crate::log_panic;
 use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::Executor;
 use tidb_exprctx::Columns;
@@ -391,7 +393,7 @@ where
     let mut workers = Workers::new(concurrency);
     let mut sorted_rows_in_disk = Vec::new();
 
-    let fetched = recover_executor_panic(|| {
+    let fetched = recover_and_log(log_panic, || {
         fetch_chunks_from_child(keys, child, sort, &mut workers, &mut sorted_rows_in_disk)
     });
     workers.note(fetched);
@@ -437,7 +439,7 @@ where
         memory_usage += worker.total_memory_usage;
         if worker.has_rows() {
             active.push(worker);
-        } else if let Err(error) = recover_worker_panic(|| {
+        } else if let Err(error) = recover_and_log(log_panic, || {
             worker.inject_fail_point_for_parallel_sort_worker(100);
             Ok(())
         }) {
@@ -445,7 +447,7 @@ where
         }
     }
     for worker_id in created..concurrency {
-        if let Err(error) = recover_worker_panic(|| {
+        if let Err(error) = recover_and_log(log_panic, || {
             inject_fail_point_for_worker_id(worker_id, 100);
             Ok(())
         }) {
@@ -460,7 +462,7 @@ where
             active.into_iter().map(|mut worker| {
                 let keys = Arc::clone(keys);
                 move || {
-                    recover_worker_panic(|| {
+                    recover_and_log(log_panic, || {
                         worker.inject_fail_point_for_parallel_sort_worker(100);
                         worker.sort_local_rows(&keys)
                     })
@@ -589,7 +591,7 @@ impl Workers {
         let (completed, keys) = (completed.clone(), Arc::clone(keys));
         self.in_flight += 1;
         tidb_goruntime::worker_pool::enqueue_public(Box::new(move || {
-            let result = recover_worker_panic(|| worker.process_chunk(chunk, memory_usage, &keys));
+            let result = recover_and_log(log_panic, || worker.process_chunk(chunk, memory_usage, &keys));
             let _ = completed.send((worker, result));
         }));
     }
@@ -631,7 +633,7 @@ fn fetch_chunks_from_child<C: Columns + Send + Sync + 'static>(
         if worker.batch.num_rows() + row_count >= worker.max_sorted_rows_limit {
             workers.sort_on_pool(worker, chunk, memory_usage, keys);
         } else {
-            let result = recover_worker_panic(|| worker.process_chunk(chunk, memory_usage, keys));
+            let result = recover_and_log(log_panic, || worker.process_chunk(chunk, memory_usage, keys));
             workers.idle.push_back(worker);
             workers.note(result);
             if workers.first_error.is_some() {

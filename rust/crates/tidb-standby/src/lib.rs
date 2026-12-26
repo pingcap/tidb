@@ -377,7 +377,7 @@ impl LoadKeyspaceController {
             "receiving exit request",
             &[
                 Field::new("graceful", Value::Bool(options.graceful)),
-                Field::new("wait", Value::Duration(i64::try_from(options.wait.as_nanos()).unwrap_or(i64::MAX))),
+                Field::duration("wait", options.wait),
                 Field::new("skip_auto_id_owner", Value::Bool(options.skip_auto_id_owner)),
                 Field::new("need_mgr_free", Value::Bool(options.need_mgr_free)),
             ],
@@ -547,7 +547,7 @@ impl LoadKeyspaceController {
         }
         bg_logger().info(
             "waiting for tiproxy to migrate and close all connections",
-            &[Field::new("maxWaitTime", Value::Duration(i64::try_from(max_wait_time.as_nanos()).unwrap_or(i64::MAX)))],
+            &[Field::duration("maxWaitTime", max_wait_time)],
         );
         let (done, finished) = tidb_goruntime::chan::bounded(1);
         let waiting = Arc::clone(svr);

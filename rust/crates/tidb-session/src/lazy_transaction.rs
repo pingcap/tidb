@@ -142,7 +142,6 @@ impl Pending {
 struct Shared {
     pessimistic: bool,
     created_at: Instant,
-    statements: std::sync::atomic::AtomicU64,
     state: Mutex<Pending>,
 }
 
@@ -304,7 +303,6 @@ impl LazyClusterTransaction {
             shared: Arc::new(Shared {
                 pessimistic,
                 created_at: Instant::now(),
-                statements: std::sync::atomic::AtomicU64::new(0),
                 state: Mutex::new(state),
             }),
         }
@@ -442,18 +440,6 @@ impl OpenClusterTransaction for LazyClusterTransaction {
 
     fn opened_at(&self) -> Instant {
         self.shared.created_at
-    }
-
-    fn statement_count(&self) -> u64 {
-        self.shared
-            .statements
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn note_statement(&self) {
-        self.shared
-            .statements
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn set_activation_resource_group(&self, name: &str) -> Result<(), String> {

@@ -120,10 +120,6 @@ fn storage(error: StorageError) -> Error {
     Arc::new(error)
 }
 
-fn str_field(name: &str, value: impl Into<String>) -> Field {
-    Field::new(name, Value::Str(value.into()))
-}
-
 /// Go `Scheduler`: manages the lifetime of a task, submitting its subtasks
 /// and updating its status.
 pub trait Scheduler: Extension {
@@ -160,15 +156,15 @@ impl BaseScheduler {
     /// Go `NewBaseScheduler`.
     #[must_use]
     pub fn new(ctx: &Context, task: Task, param: Param) -> Self {
-        let mut fields = vec![Field::new("task-id", Value::I64(task.base.id)), str_field("task-key", task.base.key.clone())];
+        let mut fields = vec![Field::new("task-id", Value::I64(task.base.id)), tidb_log::Field::string("task-key", task.base.key.clone())];
         if tidb_intest::in_test() {
-            fields.push(str_field("server-id", param.server_id.clone()));
+            fields.push(tidb_log::Field::string("server-id", param.server_id.clone()));
         }
         let logger = tidb_logutil::err_verbose_logger().with_fields(&fields);
         let sample_logger = tidb_dxf_handle::new_sample_err_verbose_logger(&fields);
         logger.info(
             "create base scheduler",
-            &[str_field("task-type", task.base.tp.to_string()), Field::new("allocated-slots", Value::Bool(param.allocated_slots))],
+            &[tidb_log::Field::string("task-type", task.base.tp.to_string()), Field::new("allocated-slots", Value::Bool(param.allocated_slots))],
         );
         Self {
             ctx: ctx.clone(),
@@ -217,10 +213,10 @@ impl BaseScheduler {
         self.logger.info(
             "schedule task",
             &[
-                str_field("state", task.base.state.to_string()),
-                str_field("step", step_2_str(&task.base.tp, task.base.step)),
+                tidb_log::Field::string("state", task.base.state.to_string()),
+                tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step)),
                 Field::new("requiredSlots", Value::I64(task.base.required_slots as i64)),
-                str_field("prepare-mode", task.base.extra_params.prepare_mode.to_string()),
+                tidb_log::Field::string("prepare-mode", task.base.extra_params.prepare_mode.to_string()),
             ],
         );
         self.schedule_task_loop();
@@ -257,10 +253,10 @@ impl BaseScheduler {
             self.logger.info(
                 "task state/step changed by user or other scheduler",
                 &[
-                    str_field("old-state", task.base.state.to_string()),
-                    str_field("new-state", new_task_base.state.to_string()),
-                    str_field("old-step", step_2_str(&task.base.tp, task.base.step)),
-                    str_field("new-step", step_2_str(&task.base.tp, new_task_base.step)),
+                    tidb_log::Field::string("old-state", task.base.state.to_string()),
+                    tidb_log::Field::string("new-state", new_task_base.state.to_string()),
+                    tidb_log::Field::string("old-step", step_2_str(&task.base.tp, task.base.step)),
+                    tidb_log::Field::string("new-step", step_2_str(&task.base.tp, new_task_base.step)),
                 ],
             );
             let new_task = self.task_mgr().get_task_by_id(&self.ctx, task.base.id)?;
@@ -290,7 +286,7 @@ impl BaseScheduler {
                     self.logger.debug("task not found, might be reverted/succeed/failed", &[]);
                     return;
                 }
-                self.sample_logger.warn("refresh task failed", &[str_field("error", err.to_string())]);
+                self.sample_logger.warn("refresh task failed", &[tidb_log::Field::string("error", err.to_string())]);
                 continue;
             }
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/afterRefreshTask", &mut self.get_task());
@@ -319,7 +315,7 @@ impl BaseScheduler {
                 // 4. resume the task.
                 // 5. node2 scheduler call refreshTask and get task with resuming state.
                 if !self.param.allocated_slots {
-                    self.logger.info("scheduler exit since not allocated slots", &[str_field("state", state.to_string())]);
+                    self.logger.info("scheduler exit since not allocated slots", &[tidb_log::Field::string("state", state.to_string())]);
                     return;
                 }
                 self.on_resuming()
@@ -334,7 +330,7 @@ impl BaseScheduler {
                 // 3. node B's scheduler call refreshTask and get task with pending
                 //    state, but this scheduler has not allocated slots.
                 if !self.param.allocated_slots {
-                    self.logger.info("scheduler exit since not allocated slots", &[str_field("state", state.to_string())]);
+                    self.logger.info("scheduler exit since not allocated slots", &[tidb_log::Field::string("state", state.to_string())]);
                     return;
                 }
                 self.on_pending()
@@ -347,7 +343,7 @@ impl BaseScheduler {
                 // 5. node1 start another scheduler and transfer the node from resuming to running state.
                 // 6. node2 scheduler call refreshTask and get task with running state.
                 if !self.param.allocated_slots {
-                    self.logger.info("scheduler exit since not allocated slots", &[str_field("state", state.to_string())]);
+                    self.logger.info("scheduler exit since not allocated slots", &[tidb_log::Field::string("state", state.to_string())]);
                     return;
                 }
                 self.on_running()
@@ -364,7 +360,7 @@ impl BaseScheduler {
                 Ok(())
             };
             if let Err(err) = result {
-                self.sample_logger.info("schedule task meet err, reschedule it", &[str_field("error", err.to_string())]);
+                self.sample_logger.info("schedule task meet err, reschedule it", &[tidb_log::Field::string("error", err.to_string())]);
             }
 
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockOwnerChange", &mut ());
@@ -376,7 +372,7 @@ impl BaseScheduler {
         let task = self.get_task();
         self.logger.info(
             "on cancelling state",
-            &[str_field("state", task.base.state.to_string()), str_field("step", step_2_str(&task.base.tp, task.base.step))],
+            &[tidb_log::Field::string("state", task.base.state.to_string()), tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step))],
         );
         self.revert_task(Some(plain(tidb_dxf_storage::TASK_CANCEL_MESSAGE)))
     }
@@ -386,15 +382,15 @@ impl BaseScheduler {
         let mut task = self.get_task_clone();
         self.sample_logger.info(
             "on pausing state",
-            &[str_field("state", task.base.state.to_string()), str_field("step", step_2_str(&task.base.tp, task.base.step))],
+            &[tidb_log::Field::string("state", task.base.state.to_string()), tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step))],
         );
         let cnt_by_states = self.task_mgr().get_subtask_cnt_group_by_states(&self.ctx, task.base.id, task.base.step).map_err(|err| {
-            self.logger.warn("check task failed", &[str_field("error", err.to_string())]);
+            self.logger.warn("check task failed", &[tidb_log::Field::string("error", err.to_string())]);
             storage(err)
         })?;
         let running_pending_cnt = cnt(&cnt_by_states, &SUBTASK_STATE_RUNNING) + cnt(&cnt_by_states, &SUBTASK_STATE_PENDING);
         if running_pending_cnt > 0 {
-            self.logger.debug("on pausing state, this task keeps current state", &[str_field("state", task.base.state.to_string())]);
+            self.logger.debug("on pausing state, this task keeps current state", &[tidb_log::Field::string("state", task.base.state.to_string())]);
             return Ok(());
         }
         let sub_task_errs = self.get_subtask_errors_if_any_failed_or_canceled(&task, &cnt_by_states)?;
@@ -402,7 +398,7 @@ impl BaseScheduler {
         if paused_failed {
             self.logger.info(
                 "converted failed disk-full subtasks to paused, keep task pausing",
-                &[str_field("state", task.base.state.to_string())],
+                &[tidb_log::Field::string("state", task.base.state.to_string())],
             );
             return Ok(());
         }
@@ -441,7 +437,7 @@ impl BaseScheduler {
         let task = self.get_task();
         self.logger.info(
             "on paused state",
-            &[str_field("state", task.base.state.to_string()), str_field("step", step_2_str(&task.base.tp, task.base.step))],
+            &[tidb_log::Field::string("state", task.base.state.to_string()), tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step))],
         );
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockDMLExecutionOnPausedState", &mut ());
         Ok(())
@@ -453,10 +449,10 @@ impl BaseScheduler {
         let mut task = self.get_task_clone();
         self.sample_logger.info(
             "on resuming state",
-            &[str_field("state", task.base.state.to_string()), str_field("step", step_2_str(&task.base.tp, task.base.step))],
+            &[tidb_log::Field::string("state", task.base.state.to_string()), tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step))],
         );
         let cnt_by_states = self.task_mgr().get_subtask_cnt_group_by_states(&self.ctx, task.base.id, task.base.step).map_err(|err| {
-            self.logger.warn("check task failed", &[str_field("error", err.to_string())]);
+            self.logger.warn("check task failed", &[tidb_log::Field::string("error", err.to_string())]);
             storage(err)
         })?;
         if cnt(&cnt_by_states, &SUBTASK_STATE_PAUSED) == 0 {
@@ -477,14 +473,14 @@ impl BaseScheduler {
         let mut task = self.get_task_clone();
         self.logger.debug(
             "on reverting state",
-            &[str_field("state", task.base.state.to_string()), str_field("step", step_2_str(&task.base.tp, task.base.step))],
+            &[tidb_log::Field::string("state", task.base.state.to_string()), tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step))],
         );
         // Go master f964de317be: batched step publication can leave paused
         // subtasks beyond task.Step. Drain the whole task before deciding
         // whether reversion is complete.
         self.task_mgr().cancel_paused_subtasks(&self.ctx, task.base.id).map_err(storage)?;
         let cnt_by_states = self.task_mgr().get_subtask_cnt_group_by_states(&self.ctx, task.base.id, task.base.step).map_err(|err| {
-            self.logger.warn("check task failed", &[str_field("error", err.to_string())]);
+            self.logger.warn("check task failed", &[tidb_log::Field::string("error", err.to_string())]);
             storage(err)
         })?;
         let runnable_subtask_cnt = cnt(&cnt_by_states, &SUBTASK_STATE_PENDING)
@@ -501,7 +497,7 @@ impl BaseScheduler {
         }
         // Wait all subtasks in this step finishes.
         self.ext().on_tick(&self.ctx, &task);
-        self.logger.debug("on reverting state, this task keeps current state", &[str_field("state", task.base.state.to_string())]);
+        self.logger.debug("on reverting state, this task keeps current state", &[tidb_log::Field::string("state", task.base.state.to_string())]);
         Ok(())
     }
 
@@ -511,7 +507,7 @@ impl BaseScheduler {
         let mut task = self.get_task_clone();
         self.logger.debug(
             "on pending state",
-            &[str_field("state", task.base.state.to_string()), str_field("step", step_2_str(&task.base.tp, task.base.step))],
+            &[tidb_log::Field::string("state", task.base.state.to_string()), tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step))],
         );
         if task.base.step == STEP_INIT && task.base.extra_params.prepare_mode == tidb_dxf::PREPARE_MODE_REQUIRED {
             if let Err(err) = self.ext().on_prepare(&self.ctx, self, &mut task) {
@@ -536,11 +532,11 @@ impl BaseScheduler {
         let task = self.get_task();
         self.logger.debug(
             "on running state",
-            &[str_field("state", task.base.state.to_string()), str_field("step", step_2_str(&task.base.tp, task.base.step))],
+            &[tidb_log::Field::string("state", task.base.state.to_string()), tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step))],
         );
         // check current step finishes.
         let cnt_by_states = self.task_mgr().get_subtask_cnt_group_by_states(&self.ctx, task.base.id, task.base.step).map_err(|err| {
-            self.logger.warn("check task failed", &[str_field("error", err.to_string())]);
+            self.logger.warn("check task failed", &[tidb_log::Field::string("error", err.to_string())]);
             storage(err)
         })?;
         if cnt(&cnt_by_states, &SUBTASK_STATE_FAILED) > 0 || cnt(&cnt_by_states, &SUBTASK_STATE_CANCELED) > 0 {
@@ -553,12 +549,12 @@ impl BaseScheduler {
                     cnt(&cnt_by_states, &SUBTASK_STATE_FAILED),
                     cnt(&cnt_by_states, &SUBTASK_STATE_CANCELED)
                 ));
-                self.logger.warn("subtasks encounter failed/canceled states without error", &[str_field("error", task_err.to_string())]);
+                self.logger.warn("subtasks encounter failed/canceled states without error", &[tidb_log::Field::string("error", task_err.to_string())]);
                 return self.revert_task_or_manual_recover(Some(task_err));
             }
             self.logger.warn(
                 "subtasks encounter errors",
-                &[str_field(
+                &[tidb_log::Field::string(
                     "subtask-errs",
                     format!("{:?}", sub_task_errs.iter().map(|err| err.as_ref().map_or_else(|| "<nil>".to_owned(), ToString::to_string)).collect::<Vec<_>>()),
                 )],
@@ -581,7 +577,7 @@ impl BaseScheduler {
 
         // Wait all subtasks in this step finishes.
         self.ext().on_tick(&self.ctx, &task);
-        self.logger.debug("on running state, this task keeps current state", &[str_field("state", task.base.state.to_string())]);
+        self.logger.debug("on running state, this task keeps current state", &[tidb_log::Field::string("state", task.base.state.to_string())]);
         Ok(())
     }
 
@@ -595,7 +591,7 @@ impl BaseScheduler {
             return Ok(Vec::new());
         }
         self.task_mgr().get_subtask_errors(&self.ctx, task.base.id).map_err(|err| {
-            self.logger.warn("collect subtask error failed", &[str_field("error", err.to_string())]);
+            self.logger.warn("collect subtask error failed", &[tidb_log::Field::string("error", err.to_string())]);
             storage(err)
         })
     }
@@ -604,7 +600,7 @@ impl BaseScheduler {
     /// scheduler should be recreated.
     fn on_modifying(&self) -> std::result::Result<bool, Error> {
         let mut task = self.get_task_clone();
-        self.sample_logger.info("on modifying state", &[str_field("param", format!("{:?}", task.modify_param))]);
+        self.sample_logger.info("on modifying state", &[tidb_log::Field::string("param", format!("{:?}", task.modify_param))]);
         let mut recreate_scheduler = false;
         let mut meta_modifies: Vec<Modification> = Vec::with_capacity(task.modify_param.modifications.len());
         for m in &task.modify_param.modifications {
@@ -638,7 +634,7 @@ impl BaseScheduler {
             }
         }
         if !meta_modifies.is_empty() {
-            self.logger.info("modify task meta", &[str_field("modifies", format!("{meta_modifies:?}"))]);
+            self.logger.info("modify task meta", &[tidb_log::Field::string("modifies", format!("{meta_modifies:?}"))]);
             task.meta = self.ext().modify_meta(&task.meta, &meta_modifies)?;
         }
         self.task_mgr().modified_task(&self.ctx, &task).map_err(storage)?;
@@ -651,7 +647,7 @@ impl BaseScheduler {
     /// Go `onFinished`.
     fn on_finished(&self) {
         let task = self.get_task();
-        self.logger.debug("schedule task, task is finished", &[str_field("state", task.base.state.to_string())]);
+        self.logger.debug("schedule task, task is finished", &[tidb_log::Field::string("state", task.base.state.to_string())]);
     }
 
     /// Go `switch2NextStep`: the next step's subtasks, or the task's success.
@@ -661,8 +657,8 @@ impl BaseScheduler {
         self.logger.info(
             "switch to next step",
             &[
-                str_field("current-step", step_2_str(&task.base.tp, task.base.step)),
-                str_field("next-step", step_2_str(&task.base.tp, next_step)),
+                tidb_log::Field::string("current-step", step_2_str(&task.base.tp, task.base.step)),
+                tidb_log::Field::string("next-step", step_2_str(&task.base.tp, next_step)),
                 Field::new("required-slots", Value::I64(task.base.required_slots as i64)),
                 Field::new("runtime-slots", Value::I64(task.base.get_runtime_slots() as i64)),
             ],
@@ -696,7 +692,7 @@ impl BaseScheduler {
         let metas = match self.ext().on_next_subtasks_batch(&self.ctx, self, &mut task, node_cnt, next_step) {
             Ok(metas) => metas,
             Err(err) => {
-                self.logger.warn("generate part of subtasks failed", &[str_field("error", err.to_string())]);
+                self.logger.warn("generate part of subtasks failed", &[tidb_log::Field::string("error", err.to_string())]);
                 return self.handle_prepare_or_plan_err(err);
             }
         };
@@ -722,8 +718,8 @@ impl BaseScheduler {
         self.logger.info(
             "schedule subtasks",
             &[
-                str_field("state", task.base.state.to_string()),
-                str_field("step", step_2_str(&task.base.tp, subtask_step)),
+                tidb_log::Field::string("state", task.base.state.to_string()),
+                tidb_log::Field::string("step", step_2_str(&task.base.tp, subtask_step)),
                 Field::new("requiredSlots", Value::I64(task.base.required_slots as i64)),
                 Field::new("subtasks", Value::I64(metas.len() as i64)),
             ],
@@ -761,7 +757,7 @@ impl BaseScheduler {
             // subtask to the instance in a round-robin way.
             let pos = i % adjusted_eligible_nodes.len();
             let instance_id = adjusted_eligible_nodes[pos].clone();
-            self.logger.debug("create subtasks", &[str_field("instanceID", instance_id.clone())]);
+            self.logger.debug("create subtasks", &[tidb_log::Field::string("instanceID", instance_id.clone())]);
             sub_tasks.push(Subtask::new(
                 subtask_step,
                 task.base.id,
@@ -832,7 +828,7 @@ impl BaseScheduler {
         let task = self.get_task();
         self.logger.warn(
             "prepare or generate plan failed",
-            &[str_field("error", err.to_string()), str_field("state", task.base.state.to_string())],
+            &[tidb_log::Field::string("error", err.to_string()), tidb_log::Field::string("state", task.base.state.to_string())],
         );
         if self.ext().is_retryable_err(err.as_ref()) {
             tidb_dxf_dxfmetric::SCHEDULE_EVENT_COUNTER
@@ -957,7 +953,7 @@ impl TaskHandle for BaseScheduler {
             self.task_mgr().get_all_subtasks_by_step_and_state(&self.ctx, task_id, step, &SUBTASK_STATE_SUCCEED).map_err(|err| {
                 self.logger.warn(
                     "get previous succeed subtask failed",
-                    &[str_field("step", step_2_str(&self.get_task().base.tp, step))],
+                    &[tidb_log::Field::string("step", step_2_str(&self.get_task().base.tp, step))],
                 );
                 err
             })?;

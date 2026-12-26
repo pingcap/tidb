@@ -78,6 +78,8 @@ pub struct AddIndexReorg {
     /// The table's database, whose auto-ID counters a partition copy may
     /// draw a fresh `_tidb_rowid` from.
     pub schema_id: i64,
+    /// What the backfill's metrics read of the job.
+    pub metric: crate::backfill_metrics::JobMetricInfo,
 }
 
 /// Go `reorgPartitionDataAndIndex`'s phases, in order.
@@ -2139,6 +2141,7 @@ pub(super) fn do_reorg_work_for_create_index(
             clean_up_global_index: false,
             partition_phase: None,
             schema_id: active.job.schema_id,
+            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
         };
     // Go `runReorgJobAndHandleErr`'s entry, with the job's index infos.
     let mut all_index_infos: Vec<IndexInfo> = indexes.iter().map(|index| index.read().clone()).collect();

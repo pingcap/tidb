@@ -639,7 +639,7 @@ for foreign_key in table.read_meta().foreign_keys.iter_deref() {
     if let Some(next) = with_allocators
         .then(|| table.next_auto_increment_for_show(Some(ctx as &dyn tidb_tblctx::MutateContext)))
         .transpose()
-        .map_err(|e| DriverError::from(tidb_terror::MysqlError::unknown(e.0)))?
+        .map_err(|e| DriverError::from(tidb_terror::MysqlError::from(e)))?
         .flatten()
         .filter(|next| *next > 1)
     {
@@ -655,7 +655,7 @@ for foreign_key in table.read_meta().foreign_keys.iter_deref() {
     if let Some(base) = with_allocators
         .then(|| table.next_auto_random_for_show())
         .transpose()
-        .map_err(|e| DriverError::from(tidb_terror::MysqlError::unknown(e.0)))?
+        .map_err(|e| DriverError::from(tidb_terror::MysqlError::from(e)))?
         .flatten()
         .filter(|base| *base > 1)
     {

@@ -323,14 +323,24 @@ fn get_binding_plan_digest(sctx: &mut dyn PlanExploreSession, schema: &str, bind
     let (original_baseline, original_db) = (sctx.use_plan_baselines(), sctx.current_db());
     sctx.set_use_plan_baselines(false);
     sctx.set_current_db(schema);
-    let mut plan_digest = String::new();
-    if let Ok(stmt) = tidb_parser::parse(binding_sql) {
+    let plan_digest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match tidb_parser::parse(binding_sql) {
         // A '?' (`create binding using select a from t where a=?`) could
         // make the plan digest wrong.
-        if !crate::binding_plan_generation::has_param(&stmt) {
-            plan_digest = sctx.calculate_plan_digest(&stmt).unwrap_or_default();
+        Ok(stmt) if !crate::binding_plan_generation::has_param(&stmt) => {
+            sctx.calculate_plan_digest(&stmt).unwrap_or_default()
         }
-    }
+        _ => String::new(),
+    }))
+    .unwrap_or_else(|panic| {
+        tidb_logutil::with_category(&tidb_logutil::bg_logger(), "sql-bind").error(
+            "panic when filling plan digest for binding",
+            &[
+                tidb_log::Field::new("binding_sql", tidb_log::Value::Str(binding_sql.to_owned())),
+                tidb_logutil::panic_field("panic", &*panic),
+            ],
+        );
+        String::new()
+    });
     sctx.set_use_plan_baselines(original_baseline);
     sctx.set_current_db(&original_db);
     plan_digest

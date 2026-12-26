@@ -25,29 +25,13 @@ use std::sync::{Arc, LazyLock};
 use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Instant;
 
-use prometheus::{exponential_buckets, HistogramOpts, HistogramVec};
+use tidb_metrics::ddl::DDL_JOB_TABLE_DURATION;
 use tidb_datatype::Datum;
 use tidb_sqlexec::{ExecutionContext, RecordSet};
 use tidb_sqlescape::SqlArg;
 
 /// Go `kv.InternalTxnDDL`.
 pub const INTERNAL_TXN_DDL: &str = "ddl";
-
-static DDL_JOB_TABLE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    let histogram = HistogramVec::new(
-        HistogramOpts::new(
-            "tidb_ddl_job_table_duration_seconds",
-            "Bucketed histogram of processing time (s) of the 3 DDL job tables",
-        )
-        .buckets(exponential_buckets(0.001, 2.0, 20).expect("valid DDL job-table buckets")),
-        &["type"],
-    )
-    .expect("valid DDL job-table histogram");
-    prometheus::default_registry()
-        .register(Box::new(histogram.clone()))
-        .expect("register DDL job-table histogram");
-    histogram
-});
 
 struct DdlJobTableTimer<'a> {
     started: Instant,

@@ -103,10 +103,6 @@ fn debug_analyze_job_operation(message: &str, fields: impl FnOnce() -> Vec<tidb_
     });
 }
 
-fn str_field(key: &str, value: &str) -> tidb_log::Field {
-    tidb_log::Field::new(key, tidb_log::Value::Str(value.to_owned()))
-}
-
 fn log_update_analyze_job_failed(logger: &tidb_logutil::Logger, update: String, error: impl std::fmt::Display) {
     logger.warn(
         "failed to update analyze job",
@@ -150,10 +146,10 @@ where
             Ok(()) => {
                 debug_analyze_job_operation("InsertAnalyzeJob", || {
                     vec![
-                        str_field("table_schema", &spec.schema),
-                        str_field("table_name", &spec.table),
-                        str_field("partition_name", &spec.partition),
-                        str_field("job_info", &String::from_utf8_lossy(&spec.job_info.as_bytes()[..spec.job_info.len().min(TEXT_MAX_LENGTH)])),
+                        tidb_log::Field::string("table_schema", &spec.schema),
+                        tidb_log::Field::string("table_name", &spec.table),
+                        tidb_log::Field::string("partition_name", &spec.partition),
+                        tidb_log::Field::string("job_info", String::from_utf8_lossy(&spec.job_info.as_bytes()[..spec.job_info.len().min(TEXT_MAX_LENGTH)])),
                         tidb_log::Field::new("job_id", tidb_log::Value::U64(job_id.unwrap_or_default())),
                     ]
                 });
@@ -188,7 +184,7 @@ where
             );
         }
         debug_analyze_job_operation("StartAnalyzeJob", || {
-            vec![str_field("start_time", &start_time), tidb_log::Field::new("job id", tidb_log::Value::U64(job_id))]
+            vec![tidb_log::Field::string("start_time", &start_time), tidb_log::Field::new("job id", tidb_log::Value::U64(job_id))]
         });
     }
 
@@ -279,7 +275,7 @@ where
         }
         debug_analyze_job_operation("FinishAnalyzeJob", || {
             let mut fields =
-                vec![str_field("end_time", &end_time), tidb_log::Field::new("job id", tidb_log::Value::U64(job_id))];
+                vec![tidb_log::Field::string("end_time", &end_time), tidb_log::Field::new("job id", tidb_log::Value::U64(job_id))];
             if kind == tidb_stats_handle_types::analyze_jobs::AnalyzeJobKind::Table {
                 fields.push(tidb_log::Field::new("increase processed_rows", tidb_log::Value::I64(processed_rows)));
             }

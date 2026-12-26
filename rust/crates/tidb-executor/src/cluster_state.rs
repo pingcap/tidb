@@ -23,6 +23,7 @@
 //! drains into its own warnings.
 
 use tidb_datatype::{Datum, FieldType};
+use tidb_txninfo::txn_info::{TxnRunningState, TXN_RUNNING_STATE_STRS};
 use crate::SessionExtendedInfoSchema;
 use crate::DriverError;
 
@@ -590,9 +591,9 @@ use tidb_charset::Collation;
                 // statement reading `TIDB_TRX` sees its own row that way.
                 // The rows here are built while the statement still runs.
                 if Some(transaction.session_id) == own_connection
-                    && transaction.state == "Running"
+                    && transaction.state == TxnRunningState::Running
                 {
-                    transaction.state = "Idle";
+                    transaction.state = TxnRunningState::Idle;
                     transaction.current_sql_digest = None;
                 }
                 transaction
@@ -652,14 +653,8 @@ use tidb_charset::Collation;
                         )
                     })
                     .unwrap_or(Datum::Null);
-                let state_index = match transaction.state {
-                    "Idle" => 1,
-                    "Running" => 2,
-                    "LockWaiting" => 3,
-                    "Committing" => 4,
-                    "RollingBack" => 5,
-                    _ => 1,
-                };
+                // Go `types.NewMysqlEnum(int(info.State + 1))`.
+                let state_index = transaction.state as u64 + 1;
                 vec![
                     Datum::UInt(transaction.start_ts),
                     start,
@@ -672,7 +667,7 @@ use tidb_charset::Collation;
                         .map(Datum::new_string_datum)
                         .unwrap_or(Datum::Null),
                     Datum::new_enum(
-                        MysqlEnum::new(transaction.state, state_index),
+                        MysqlEnum::new(TXN_RUNNING_STATE_STRS[transaction.state as usize], state_index),
                         Collation::Utf8Mb4Bin,
                     ),
                     waiting_start,

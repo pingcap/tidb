@@ -64,6 +64,8 @@ pub(crate) enum NativeCopError {
     Client(tikv_client::Error),
     /// A TiDB error raised on the request path (the runaway checker's).
     Terror(tidb_terror::TerrorError),
+    /// Go's `Consume` panic of a response the statement's quota refuses.
+    Killed(tidb_memory::KillStop),
     /// Go `ErrMaxKeysReadExceeded`.
     MaxKeysRead,
     /// Go `kv.ErrWriteConflict.FastGen("%s", otherErr)`.
@@ -85,6 +87,7 @@ impl std::fmt::Display for NativeCopError {
         match self {
             Self::Client(error) => error.fmt(formatter),
             Self::Terror(error) => error.fmt(formatter),
+            Self::Killed(stop) => QueryResponseError::from(stop.clone()).fmt(formatter),
             Self::MaxKeysRead => formatter.write_str(MAX_KEYS_READ_EXCEEDED),
             Self::WriteConflict(message) | Self::Other(message) => formatter.write_str(message),
             Self::Cancelled => formatter.write_str("context canceled"),
@@ -122,6 +125,7 @@ impl From<NativeCopError> for QueryResponseError {
                 Self::Sql { code: tidb_errno::errcode::ErrWriteConflict, message }
             }
             NativeCopError::Cancelled => Self::Cancelled,
+            NativeCopError::Killed(stop) => stop.into(),
             // Go `handleTaskOnce`: `derr.ToTiDBErr(err)` of every send error.
             NativeCopError::Client(error) => {
                 match tidb_store_driver_error::driver_error::to_tidb_err(&error) {

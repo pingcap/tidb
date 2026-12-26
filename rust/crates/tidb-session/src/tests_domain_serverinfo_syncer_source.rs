@@ -64,16 +64,19 @@ impl FakeEtcd {
     }
 }
 
-impl EtcdOps for FakeEtcd {
+impl tidb_util::etcd::LeaseClient for FakeEtcd {
     fn lease_grant(&self, _ttl_seconds: i64) -> Result<i64, String> {
         Ok(self.next_lease.fetch_add(1, Ordering::SeqCst) + 1)
     }
-    fn lease_keep_alive_once(&self, _lease: i64) -> Result<(), String> {
-        Ok(())
+    fn lease_keep_alive_ttl(&self, _lease: i64) -> Result<i64, String> {
+        Ok(1)
     }
     fn lease_revoke(&self, _lease: i64) -> Result<(), String> {
         Ok(())
     }
+}
+
+impl EtcdOps for FakeEtcd {
     fn put_with_lease(&self, key: &str, value: &[u8], lease: i64) -> Result<(), String> {
         self.keys
             .lock()

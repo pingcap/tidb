@@ -64,7 +64,7 @@ pub fn sync_upgrade_state(
             return Err("context deadline exceeded".to_owned());
         }
 
-        let child = tidb_owner::Context::with_timeout(Duration::from_secs(3));
+        let child = tidb_owner::Context::with_timeout(&tidb_owner::Context::background(), Duration::from_secs(3)).0;
         let op = tidb_owner::get_owner_op_value(&child, etcd_cli, DDL_OWNER_KEY);
         if op.as_ref().is_ok_and(|op| op.is_synced_upgrading_state()) {
             break;

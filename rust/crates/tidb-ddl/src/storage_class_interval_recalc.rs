@@ -290,7 +290,7 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
         if let Err(panic) = round {
             warn(
                 "storage class interval recalculation panicked",
-                &[field("recover", tidb_log::Value::Str(panic_message(&panic)))],
+                &[tidb_logutil::panic_field("recover", &*panic)],
             );
             count_failed();
         }
@@ -369,7 +369,7 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
             Ok(Err(error)) => (false, Some(error)),
             Err(panic) => {
                 warn("storage class interval recalculation panicked", &[]);
-                (false, Some(format!("storage class interval recalculation panicked: {}", panic_message(&panic))))
+                (false, Some(format!("storage class interval recalculation panicked: {}", tidb_logutil::panic_text(&*panic))))
             }
         }
     }
@@ -429,14 +429,6 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
         );
         Ok(())
     }
-}
-
-fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
-    panic
-        .downcast_ref::<&str>()
-        .map(|message| (*message).to_owned())
-        .or_else(|| panic.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".to_owned())
 }
 
 #[cfg(test)]

@@ -53,6 +53,8 @@ use tidb_exprctx::Columns;
 use tidb_memory::{ArcAction, Tracker};
 
 use tidb_variable::mem_quota::StatementMemory;
+use tidb_driver_error::panic_recovery::recover_and_log;
+
 use crate::parallel_sort::{
     ParallelSortContext, ParallelSortSpillAction, ParallelSortSpillHelper, SortKeys,
 };
@@ -523,7 +525,7 @@ where
     /// in-memory run to disk (`spillSortedRowsInMemory`).
     fn after_parallel_batch(&mut self) -> Result<(), ExecError> {
         let in_memory = self.parallel_in_memory;
-        tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+        recover_and_log(log_panic, || {
             parallel_sort::inject_parallel_sort_random_fail(if in_memory { 3 } else { 1 });
             Ok(())
         })?;
@@ -550,7 +552,7 @@ where
         let tracker = Arc::clone(&self.tracker);
         let memory_usage = self.parallel_memory_usage;
         let mut released = false;
-        let result = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+        let result = recover_and_log(log_panic, || {
             parallel_sort::spill_impl(&sort, merged, &mut sorted_rows_in_disk, || {
                 let _ = tracker.consume(-memory_usage);
                 released = true;
@@ -758,6 +760,12 @@ where
     fn new_chunk(&self) -> Chunk {
         self.meta.new_chunk()
     }
+}
+
+/// The log of Go `processPanicAndLog`, whose error goes to the caller.
+fn log_panic(panic: &(dyn std::any::Any + Send)) {
+    tidb_logutil::bg_logger()
+        .warn("executor panicked", &tidb_driver_error::panic_recovery::panic_fields("error", panic));
 }
 
 #[cfg(test)]

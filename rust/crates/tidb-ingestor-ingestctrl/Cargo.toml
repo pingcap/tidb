@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 tidb-infoschema = { path = "../tidb-infoschema" }
+tidb-metrics = { path = "../tidb-metrics" }
 tidb-util-engine = { path = "../tidb-util-engine" }
 tidb-compress = { path = "../tidb-compress" }
 tidb-goruntime = { path = "../tidb-goruntime" }
