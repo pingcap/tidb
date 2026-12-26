@@ -1527,53 +1527,6 @@ impl SessionExtendedInfoSchema {
         if self.is_v2() { self.update_info_schema_bundles_v2(); }
     }
 
-    /// Go `CheckPlacementPolicyNotInUseFromInfoSchema`: the first table or
-    /// partition still pointing at `name`, if any.
-    ///
-    /// Go refuses `DROP PLACEMENT POLICY` while anything references it
-    /// (8241), because dropping it would leave those objects naming a policy
-    /// that no longer exists.
-    #[must_use]
-    pub fn check_placement_policy_not_in_use_from_info_schema(&self, name: &str) -> bool {
-        let folded = tidb_ast::CiString::new(name).lowercase().to_owned();
-        if let Some(v2) = self.v2() {
-            if v2.list_tables_with_special_attribute(|t| {
-                t.placement_policy_ref.as_ref().is_some_and(|p| p.read().name.lowercase() == folded)
-                    || t.partition.as_ref().is_some_and(|p| p.read().definitions.with_visible(|defs| defs.iter().any(|d| d.placement_policy_ref.as_ref().is_some_and(|p| p.read().name.lowercase() == folded))))
-            }).iter().any(|(_, tables)| !tables.is_empty()) { return true; }
-        }
-        self.schema.databases.values().any(|database| {
-            // Go `checkPlacementPolicyNotInUseFromInfoSchema` checks each
-            // schema's default before its tables.
-            database
-                .placement_policy()
-                .is_some_and(|reference| reference.name.lowercase() == folded)
-                || database.tables.values().any(|entry| {
-                    let crate::TableEntry::Kv(table) = &**entry else {
-                        return false;
-                    };
-                    if table
-                        .placement_policy()
-                        .is_some_and(|reference| reference.name.lowercase() == folded)
-                    {
-                        return true;
-                    }
-                    table.read_meta().get_partition_info().is_some_and(|pi| {
-                        pi.read().definitions.with_visible(|definitions| {
-                            definitions.iter().any(|definition| {
-                                definition
-                                    .placement_policy_ref
-                                    .as_ref()
-                                    .is_some_and(|reference| {
-                                        reference.read().name.lowercase() == folded
-                                    })
-                            })
-                        })
-                    })
-                })
-        })
-    }
-
     /// Go `infoschema.Builder.createSchemaTablesForDB`'s schema half: a
     /// database loaded from meta, under its stored id, charset and collation.
     /// The mock catalog already contains `test`, `mysql` and `sys`; loading

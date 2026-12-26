@@ -39,7 +39,7 @@ pub(super) fn foreign_key_name(
     }
 }
 
-/// Go `executor.CreateForeignKey`'s jobs: the `createIndex` job when no
+/// The jobs of Go `executor.CreateForeignKey`: the `createIndex` job when no
 /// index covers the key's columns, then the key's own.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_add_foreign_key_jobs<S: MetaSnapshot>(

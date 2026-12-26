@@ -599,19 +599,10 @@ pub(crate) fn string_cast_flen(ft: &FieldType) -> i64 {
 /// "I cannot name Go's signature", never a claim that Go would refuse the
 /// call.
 pub fn gl_signature(args: &[Expression]) -> Option<GlSignature> {
-    let typed: Vec<FieldType> = args
-        .iter()
-        .filter_map(|arg| arg.static_type().cloned())
-        .collect();
-    if typed.len() != args.len() || typed.is_empty() {
+    if args.is_empty() || args.iter().any(|arg| arg.static_type().is_none()) {
         return None;
     }
-    let aggregated = tidb_datatype::agg_field_type(&typed);
-    let cmp_string_mode = gl_cmp_string_mode(&aggregated, &typed);
-    // `fieldTimeType`: `GLRetDate` only for an aggregate that is literally
-    // `mysql.TypeDate`, which is what `builtinGreatestTimeSig`'s `cmpAsDate`
-    // carries into `getAccurateTimeTypeForGLRet`.
-    let ret_date = aggregated.code() == FieldTypeCode::Date;
+    let (aggregated, ret_date, cmp_string_mode) = crate::builtin_compare::resolve_type_4_extremum(args);
     let arg_type = if cmp_string_mode == GlCmpStringMode::Directly {
         match aggregated.eval_type() {
             // `unsupportedJSONComparison` warns and then compares as text.
@@ -626,33 +617,6 @@ pub fn gl_signature(args: &[Expression]) -> Option<GlSignature> {
         cmp_string_mode,
         ret_date,
     })
-}
-
-/// Go `resolveType4Extremum`'s `cmpStringMode` half: when GREATEST/LEAST's
-/// arguments aggregate to a STRING kind that is not itself temporal, and at
-/// least one argument IS a date or datetime, Go compares every argument as a
-/// parsed time instead of as text.
-fn gl_cmp_string_mode(aggregated: &FieldType, typed: &[FieldType]) -> GlCmpStringMode {
-    if !aggregated.eval_type().is_string_kind() || aggregated.code().is_type_temporal() {
-        return GlCmpStringMode::Directly;
-    }
-    // Go scans for a temporal argument but PREFERS a DATETIME one, so a
-    // (DATE, DATETIME, string) list compares as datetime rather than as date.
-    let mut temporal: Option<FieldTypeCode> = None;
-    for ft in typed {
-        if ft.code().is_type_temporal()
-            && (temporal.is_none() || ft.code() == FieldTypeCode::Datetime)
-        {
-            temporal = Some(ft.code());
-        }
-    }
-    match temporal {
-        Some(FieldTypeCode::Date) => GlCmpStringMode::AsDate,
-        Some(code) if code.is_temporal_with_date() => GlCmpStringMode::AsDatetime,
-        // A DURATION is temporal but carries no date, so Go leaves the mode
-        // alone and the plain string signature runs.
-        _ => GlCmpStringMode::Directly,
-    }
 }
 
 #[cfg(test)]

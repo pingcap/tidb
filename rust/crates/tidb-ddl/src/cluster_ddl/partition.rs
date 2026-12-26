@@ -600,18 +600,9 @@ fn check_add_partition_too_many_partitions(count: usize) -> Result<(), DdlPlanEr
     Ok(())
 }
 
-/// Go `strconv.Atoi` of a stored bound, as `checkAddPartitionValue` reads
-/// it.
+/// A stored bound as Go `checkAddPartitionValue` reads it.
 fn atoi(text: &str) -> Result<i64, DdlPlanError> {
-    text.parse::<i64>().map_err(|error| {
-        let reason = match error.kind() {
-            std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-                "value out of range"
-            }
-            _ => "invalid syntax",
-        };
-        DdlPlanError::Encode(format!("strconv.Atoi: parsing {text:?}: {reason}"))
-    })
+    tidb_go_strconv::atoi(text).map_err(|(_, error)| DdlPlanError::Encode(error.to_string()))
 }
 
 /// Go `checkAddPartitionValue`: a RANGE table's new bounds keep increasing

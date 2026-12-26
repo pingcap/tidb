@@ -1516,7 +1516,8 @@ pub fn alter_schema<E: ExecutorStore>(
     Ok(report)
 }
 
-/// Go `executor.AlterTableSetTiFlashReplica`.
+/// Runs [`crate::cluster_ddl::alter_table::alter_table_set_ti_flash_replica`]
+/// against the store's latest schema and submits its job.
 pub fn alter_table_set_tiflash_replica<E: ExecutorStore>(
     executor: &E,
     schema: &str,

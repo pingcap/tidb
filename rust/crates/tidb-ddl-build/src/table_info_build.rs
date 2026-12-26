@@ -734,26 +734,9 @@ fn build_table_info_with_column_types(
                 tidb_dbterror::ERR_UNSUPPORTED_CREATE_PARTITION.generate(message),
             ));
         }
-        let names = table
-            .columns
-            .iter_deref()
-            .map(|column| column.read().name.original().to_owned())
-            .collect::<Vec<_>>();
-        let indexes = table
-            .indices
-            .iter_deref()
-            .map(|index| index.read().clone())
-            .collect::<Vec<_>>();
-        // `handle_offsets` is the CLUSTERED primary key's, already resolved
-        // above: it is no entry in `indices` -- its encoding IS the row key
-        // -- which is why Go reports the unique-key rule against
-        // `CLUSTERED INDEX` rather than against an index name.
         if let Some((mut metadata, spec)) = crate::table_partition::build_partition_metadata(
             create,
-            &names,
-            &fields,
-            &indexes,
-            &handle_offsets,
+            &table,
             &mut || 0,
             context,
         )
@@ -775,7 +758,7 @@ fn build_table_info_with_column_types(
             // indexes, and the partition records what was written.
             let partitioning = create.partitioning.as_ref().expect("the clause was built above");
             if !partitioning.update_indexes.is_empty() {
-                let updated = crate::table_partition::apply_update_indexes(partitioning, &indexes, &handle_offsets)
+                let updated = crate::table_partition::apply_update_indexes(partitioning, &table)
                     .map_err(partition_refusal)?;
                 for (index, updated) in table.indices.iter_deref().zip(updated) {
                     let mut index = index.write();
@@ -1365,7 +1348,7 @@ fn check_generated_columns(
     .map_err(generated_column_admission_error)
 }
 
-/// Go `BuildIndexInfo`'s partial-index half for `index` on `table`:
+/// The partial-index half of Go `BuildIndexInfo` for `index` on `table`:
 /// `CheckAndBuildIndexConditionString`, then `buildAffectColumn` over the
 /// stored condition. An index with no condition is left as it is.
 pub fn build_index_condition(
@@ -2091,7 +2074,7 @@ pub fn build_columnar_info_with_check(
     }
 }
 
-/// Go `BuildIndexInfo` for a columnar index, `index_option` being the job's
+/// The columnar half of Go `BuildIndexInfo`, `index_option` being the job's
 /// `ast.IndexOption`.
 ///
 /// # Errors
@@ -2129,7 +2112,7 @@ pub fn build_columnar_index_info(
     )
     .map_err(default_admission_error)?;
     let tp = IndexType(index_option.tp);
-    let index = IndexInfo {
+    let mut index = IndexInfo {
         name: index_name.clone(),
         columns: index_columns.into(),
         state,
@@ -2148,6 +2131,7 @@ pub fn build_columnar_index_info(
         full_text_info: columnar.full_text_info.clone().map(GoShared::new),
         ..IndexInfo::default()
     };
+    crate::index::set_global_index_version(table, &mut index);
     Ok((index, columnar))
 }
 

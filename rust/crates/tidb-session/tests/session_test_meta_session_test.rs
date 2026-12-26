@@ -96,6 +96,8 @@ fn a_transaction_counts_the_states_it_enters() {
 #[test]
 fn each_statement_moves_the_transaction_metrics_as_go_does() {
     use tidb_metrics::session::{RESOURCE_GROUP_QUERY_TOTAL, STATEMENT_PER_TRANSACTION, TRANSACTION_DURATION};
+    // NextGen commits an autocommit write pessimistically by default.
+    let _optimistic = tidb_session::testkit::update_global_config(|config| config.pessimistic_txn.pessimistic_auto_commit.0 = false);
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("create table mt (a int primary key, b int)");

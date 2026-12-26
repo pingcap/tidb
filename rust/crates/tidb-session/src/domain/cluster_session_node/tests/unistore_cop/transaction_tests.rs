@@ -5851,6 +5851,8 @@ fn test_unchanged_replace_locks_the_physical_row() {
 #[test]
 fn an_explained_write_shows_its_lock_step_as_go_does() {
     let (stack, _users) = cop_backed_stack();
+    // NextGen commits an autocommit write pessimistically by default.
+    let _optimistic = crate::testkit::update_global_config(|config| config.pessimistic_txn.pessimistic_auto_commit.0 = false);
     let mut session = stack.factory.open_session(session_context(1304)).expect("session opens");
     for sql in [
         "use test",

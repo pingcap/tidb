@@ -22,8 +22,6 @@
 use tidb_ast::{PartitionDefinition, PartitionMethod, PartitionType, TablePartitioning};
 use tidb_datatype::FieldType;
 use tidb_terror::MysqlError;
-use tidb_hack::GoCaseCompare;
-use tidb_model::index::IndexInfo;
 use tidb_model::table_info::TableInfo;
 use tidb_model::partition::{partition_name_position, PartitionDefinition as StoredDefinition};
 use tidb_table::partition_routing::{PartitionKind, PartitionExpr, RangeColumnBound};
@@ -85,15 +83,6 @@ impl<'a> PartitionedTable<'a> {
             .get_partition_info()
             .map(|pi| pi.read().expr.clone())
             .unwrap_or_default()
-    }
-
-    /// Go `TableInfo.Indices`.
-    fn indexes(&self) -> Vec<IndexInfo> {
-        self.meta
-            .indices
-            .iter_deref()
-            .map(|index| index.read().clone())
-            .collect()
     }
 }
 
@@ -737,48 +726,6 @@ pub fn plan_last_partition_less_than(
     Ok((added_definitions, added_kind, rewrite))
 }
 
-/// Go `TableInfo.Columns`' names and types, the list the partition builders
-/// resolve against.
-fn names_and_types(meta: &TableInfo) -> (Vec<String>, Vec<FieldType>) {
-    meta
-        .columns
-        .iter_deref()
-        .map(|column| {
-            let column = column.read();
-            (column.name.original().to_owned(), column.field_type.clone())
-        })
-        .unzip()
-}
-
-/// The clustered primary key's column offsets in [`names_and_types`]:
-/// Go `GetPkColInfo` for an integer handle, the PRIMARY index's columns for a
-/// common handle, none for a heap table.
-fn handle_offsets(table: &PartitionedTable<'_>) -> Vec<usize> {
-    let meta = table.meta;
-    let names = names_and_types(table.meta).0;
-    let offset_of = |name: &str| names.iter().position(|candidate| candidate.go_lower_eq(name));
-    if meta.pk_is_handle {
-        return meta
-            .columns
-            .iter_deref()
-            .find(|column| column.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
-            .and_then(|column| offset_of(column.read().name.original()))
-            .into_iter()
-            .collect();
-    }
-    if meta.is_common_handle {
-        if let Some(primary) = meta.indices.iter_deref().find(|index| index.read().primary) {
-            return primary
-                .read()
-                .columns
-                .iter_deref()
-                .filter_map(|column| offset_of(column.read().name.original()))
-                .collect();
-        }
-    }
-    Vec::new()
-}
-
 /// What a partition reorganization needs from the catalog that owns the
 /// table: the ids Go's submitter allocates, and the placement policies a new
 /// definition may name.
@@ -1079,17 +1026,17 @@ fn rebuild_table_partitioning(
         definitions,
         update_indexes: Vec::new(),
     };
-    let (names, types) = names_and_types(meta);
     // The indexes are checked on their own, one by one, as the job stages
     // their replacements.
+    let mut columns = meta.clone_like_go();
+    columns.indices = Vec::new().into();
+    columns.pk_is_handle = false;
+    columns.is_common_handle = false;
     let (spec, info) = table_partition::build_table_partition_info(
         &clause,
         None,
         Some((schema, meta.name.lowercase())),
-        &names,
-        &types,
-        &[],
-        &[],
+        &columns,
         &mut || 0,
         ctx,
     )?;
@@ -1145,17 +1092,12 @@ pub fn alter_table_partitioning(
 ) -> Result<PartitionReorgPlan, MysqlError> {
     let (spec, mut info, source_ids) = {
         refuse_affinity(table, "ALTER TABLE PARTITIONING")?;
-        let (names, types) = names_and_types(table.meta);
-        let handle_offsets = handle_offsets(table);
         let table_name = table.meta.name.lowercase().to_owned();
         let (spec, mut info) = table_partition::build_table_partition_info(
             partitioning,
             None,
             Some((schema, &table_name)),
-            &names,
-            &types,
-            &table.indexes(),
-            &handle_offsets,
+            table.meta,
             &mut || 0,
             ctx,
         )?;
@@ -1185,7 +1127,7 @@ pub fn alter_table_partitioning(
             ));
         }
         // Go `buildTablePartitionInfo`'s UPDATE INDEXES checks.
-        table_partition::apply_update_indexes(partitioning, &table.indexes(), &handle_offsets)?;
+        table_partition::apply_update_indexes(partitioning, table.meta)?;
         let source_ids = match table.partition() {
             Some(_) => table.definitions().iter().map(|definition| definition.id).collect(),
             None => vec![table.meta.id],

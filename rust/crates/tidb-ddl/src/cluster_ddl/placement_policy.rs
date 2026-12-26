@@ -58,40 +58,61 @@ pub fn get_range_placement_policy_name(range_bundle_id: &str) -> Result<String, 
 
 /// Go `checkPlacementPolicyNotInUseFromRange`: neither special range uses
 /// the policy.
-fn check_placement_policy_not_in_use_from_range(policy: &CiString) -> Result<(), DdlPlanError> {
+fn check_placement_policy_not_in_use_from_range(policy: &tidb_model::PolicyInfo) -> Result<(), DdlPlanError> {
     for range_bundle_id in [
         tidb_placement::TIDB_BUNDLE_RANGE_PREFIX_FOR_GLOBAL,
         tidb_placement::TIDB_BUNDLE_RANGE_PREFIX_FOR_META,
     ] {
         let policy_name = get_range_placement_policy_name(range_bundle_id)
             .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::plain(error)))?;
-        if policy_name == policy.lowercase() {
-            return Err(coded_refusal(
-                &tidb_dbterror::ERR_PLACEMENT_POLICY_IN_USE,
-                format!("Placement policy '{}' is still in use", policy.original()),
-            ));
+        if policy_name == policy.name.lowercase() {
+            return Err(policy_in_use(policy));
         }
     }
     Ok(())
 }
 
+fn policy_in_use(policy: &tidb_model::PolicyInfo) -> DdlPlanError {
+    coded_refusal(
+        &tidb_dbterror::ERR_PLACEMENT_POLICY_IN_USE,
+        format!("Placement policy '{}' is still in use", policy.name.original()),
+    )
+}
+
+/// Whether a database, table or partition refers to `policy`, by its id.
+fn refers(reference: &Option<GoShared<tidb_model::PolicyRefInfo>>, policy: &tidb_model::PolicyInfo) -> bool {
+    reference.as_ref().is_some_and(|reference| reference.read().id == policy.id)
+}
+
 /// Go `CheckPlacementPolicyNotInUseFromInfoSchema`: no database, table or
-/// partition may still name the policy.
-fn check_policy_not_in_use(
+/// partition may still refer to the policy.
+fn check_placement_policy_not_in_use_from_info_schema(
     catalog: &SessionExtendedInfoSchema,
-    policy: &CiString,
+    policy: &tidb_model::PolicyInfo,
 ) -> Result<(), DdlPlanError> {
-    let named_by_database = catalog.stored_schemas().iter().any(|database| {
-        database
-            .read().placement_policy_ref
-            .as_ref()
-            .is_some_and(|reference| reference.read().name.lowercase() == policy.lowercase())
-    });
-    if named_by_database || policy_referenced(catalog, policy) {
-        return Err(coded_refusal(
-            &tidb_dbterror::ERR_PLACEMENT_POLICY_IN_USE,
-            format!("Placement policy '{}' is still in use", policy.original()),
-        ));
+    if catalog.stored_schemas().iter().any(|database| refers(&database.read().placement_policy_ref, policy)) {
+        return Err(policy_in_use(policy));
+    }
+    for (_, tables) in catalog.list_tables_with_special_attribute(super::placement_policy_attribute) {
+        for table in tables {
+            check_placement_policy_not_used_by_table(&table.read(), policy)?;
+        }
+    }
+    Ok(())
+}
+
+/// Go `checkPlacementPolicyNotUsedByTable`.
+fn check_placement_policy_not_used_by_table(
+    table: &tidb_model::TableInfo,
+    policy: &tidb_model::PolicyInfo,
+) -> Result<(), DdlPlanError> {
+    if refers(&table.placement_policy_ref, policy) {
+        return Err(policy_in_use(policy));
+    }
+    let Some(partition) = &table.partition else { return Ok(()) };
+    let definitions = partition.read().definitions.snapshot();
+    if definitions.iter().any(|definition| refers(&definition.placement_policy_ref, policy)) {
+        return Err(policy_in_use(policy));
     }
     Ok(())
 }
@@ -263,7 +284,7 @@ pub fn drop_placement_policy<S: MetaSnapshot>(
             }
             return Err(policy_not_exists(name));
         };
-        check_policy_not_in_use(&catalog, &found.name)?;
+        check_placement_policy_not_in_use_from_info_schema(&catalog, &found)?;
         (
             ActionType::ACTION_DROP_PLACEMENT_POLICY,
             CiString::new(name.to_owned()),
@@ -517,8 +538,8 @@ pub(super) fn on_drop_placement_policy(
     let policy_id = policy_args(active)?.read().policy_id;
     let mut policy = check_placement_policy_exist_and_cancel_non_exist_job(txn, active, policy_id)?;
     // Go `checkPlacementPolicyNotInUse`: the schema, then the ranges.
-    check_policy_not_in_use(catalog, &policy.name)
-        .and_then(|()| check_placement_policy_not_in_use_from_range(&policy.name))
+    check_placement_policy_not_in_use_from_info_schema(catalog, &policy)
+        .and_then(|()| check_placement_policy_not_in_use_from_range(&policy))
         .map_err(|error| {
             if error.identity() == Some(tidb_dbterror::ERR_PLACEMENT_POLICY_IN_USE.identity()) {
                 cancel_ddl_job(active, error)

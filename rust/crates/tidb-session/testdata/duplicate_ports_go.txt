@@ -92,3 +92,43 @@ select `ex_concat(test.rl.b, q)` from rl group by concat(b,'q') with rollup;
 => RS NULL;xq;yq
 select a+1 from rl group by a+1 with rollup having `ex_plus(test.rl.a, 1)` > 1;
 => ERR 1054 Unknown column 'ex_plus(test.rl.a, 1)' in 'having clause'
+## key_partitioning_skips_an_expression_index
+create table g1(a int not null, b int not null, unique key x((a+1)) global, unique key y(b)) partition by key() partitions 4;
+show create table g1;
+=> RS g1|CREATE TABLE `g1` (\n  `a` int NOT NULL,\n  `b` int NOT NULL,\n  UNIQUE KEY `x` ((`a` + 1)) /*T![global_index] GLOBAL */,\n  UNIQUE KEY `y` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY KEY () PARTITIONS 4
+insert into g1 values (1,10),(2,20),(3,30),(4,40),(5,50),(6,60),(7,70),(8,80);
+select a from g1 partition(p0) order by a;
+=> RS 4;8
+select a from g1 partition(p1) order by a;
+=> RS 1;5
+select a from g1 partition(p2) order by a;
+=> RS 2;6
+select a from g1 partition(p3) order by a;
+=> RS 3;7
+create table k1(a int not null, b int not null, unique key ((a+1)), unique key(b)) partition by key() partitions 4;
+=> ERR 8264 Global Index is needed for index 'expression_index', since the unique index is not including all partitioning columns, and GLOBAL is not given as IndexOption
+create table k2(a int not null, b int not null, unique key u1(a) where b > 3, unique key u2(b)) partition by key() partitions 4;
+=> ERR 8264 Global Index is needed for index 'u1', since the unique index is not including all partitioning columns, and GLOBAL is not given as IndexOption
+create table g2(a int not null, b int not null, unique key x((a+1)));
+alter table g2 partition by key() partitions 2;
+=> ERR 1105 expression should not be an empty string
+show create table g2;
+=> RS g2|CREATE TABLE `g2` (\n  `a` int NOT NULL,\n  `b` int NOT NULL,\n  UNIQUE KEY `x` ((`a` + 1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table g2 add unique key y(b);
+alter table g2 partition by key() partitions 2 update indexes (x global);
+show create table g2;
+=> RS g2|CREATE TABLE `g2` (\n  `a` int NOT NULL,\n  `b` int NOT NULL,\n  UNIQUE KEY `y` (`b`),\n  UNIQUE KEY `x` ((`a` + 1)) /*T![global_index] GLOBAL */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY KEY (`b`) PARTITIONS 2
+## lock_stats_names_its_partitions
+create table s1(a int);
+create table s2(a int) partition by hash(a) partitions 2;
+lock stats s1 partition p0;
+=> ERR 1105 table test.s1 is not a partition table
+lock stats s2 partition p0, p9;
+=> ERR 1735 Unknown partition 'p9' in table 's2'
+lock stats s2 partition P0;
+show stats_locked;
+=> RS test|s2|p0|locked
+unlock stats s2 partition p9;
+=> ERR 1735 Unknown partition 'p9' in table 's2'
+unlock stats s1 partition p0;
+=> ERR 1105 table test.s1 is not a partition table

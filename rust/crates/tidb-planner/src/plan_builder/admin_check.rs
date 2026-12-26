@@ -360,7 +360,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         Ok(plan)
     }
 
-    /// Go `ColumnInfos2ColumnsAndNames`: a column and its name per public
+    /// Go `ColumnInfos2ColumnsNoExpr`: a column and its name per public
     /// table column.
     fn table_columns_and_names(&self, db_name: &str, tbl_info: &TableInfo) -> (Schema, Vec<FieldName>) {
         let table_name = tbl_info.name.original().to_owned();
@@ -368,7 +368,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut names = Vec::new();
         for col in tbl_info.cols().iter_deref() {
             let col = col.read();
-            let name = self.table_field_name(db_name, &table_name, &table_name, col.name.original(), false, col.hidden);
+            let name = self.table_field_name(db_name, &table_name, &table_name, col.name.original(), false, false);
             let mut column = Column::new(self.column_ids.alloc(), col.field_type.clone());
             column.id = col.id;
             column.index = col.offset;

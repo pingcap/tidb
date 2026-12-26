@@ -583,41 +583,6 @@ fn partition_has_placement(partition: &PartitionInfo) -> bool {
     })
 }
 
-/// Go `CheckPlacementPolicyNotInUseFromInfoSchema`: whether any table or
-/// partition still names this policy.
-fn policy_referenced(catalog: &SessionExtendedInfoSchema, policy: &CiString) -> bool {
-    catalog
-        .list_tables_with_special_attribute(placement_policy_attribute)
-        .into_iter()
-        .any(|(_, tables)| {
-        tables.into_iter().any(|table| {
-            let table = table.read();
-            if table
-                .placement_policy_ref
-                .as_ref()
-                .is_some_and(|reference| reference.read().name.lowercase() == policy.lowercase())
-            {
-                return true;
-            }
-            table.partition.as_ref().is_some_and(|partition| {
-                partition
-                    .read()
-                    .definitions
-                    .snapshot()
-                    .iter()
-                    .any(|definition| {
-                        definition
-                            .placement_policy_ref
-                            .as_ref()
-                            .is_some_and(|reference| {
-                                reference.read().name.lowercase() == policy.lowercase()
-                            })
-                    })
-            })
-        })
-    })
-}
-
 pub(crate) fn placement_settings_from_options(
     options: &[tidb_ast::PlacementOption],
 ) -> Result<tidb_model::PlacementSettings, DdlAdmissionError> {
@@ -6160,8 +6125,8 @@ pub(crate) fn handle_auto_inc_id<T: tidb_meta::transaction::MetaTransaction>(
     Ok(())
 }
 
-/// Go `checkModifyCharsetAndCollation` under `AlterTableCharsetAndCollate`,
-/// which rewords the indexed-collation refusal for the column.
+/// [`tidb_ddl_build::modify_column_type::check_modify_charset_and_collation`]
+/// as Go `AlterTableCharsetAndCollate` calls it, which rewords the indexed-collation refusal for the column.
 fn check_modify_charset_and_collation(
     to_charset: &str,
     to_collate: &str,
@@ -6352,7 +6317,7 @@ struct CreatedForeignKey {
     needs_index: bool,
 }
 
-/// Go `CreateForeignKey`: `name` is already settled, as `AlterTable` names
+/// The checks of Go `CreateForeignKey`: `name` is already settled, as `AlterTable` names
 /// an anonymous key `fk_{MaxForeignKeyID+n}` before any spec runs.
 fn create_foreign_key(
     catalog: &SessionExtendedInfoSchema,

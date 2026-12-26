@@ -1479,7 +1479,7 @@ pub fn check_pk_columns(info: &TableInfo, index: &IndexInfo) -> Result<(), DdlAd
     crate::table_info_build::check_pk_on_generated_column(info, parts.iter().map(String::as_str))
 }
 
-/// Go `BuildIndexInfo`'s `buildIndexColumns` over the table's columns, the new
+/// The call of `buildIndexColumns` in Go `BuildIndexInfo`, over the table's columns, the new
 /// hidden ones included: the index's key parts resolved to their columns and
 /// normalized lengths. Returns the columns, each part's offset and length.
 pub fn resolve_index_columns(

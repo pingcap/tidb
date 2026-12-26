@@ -457,9 +457,8 @@ fn drop_placement_policy_in_use_reports_8241_even_under_if_exists() {
 /// put; DROP of the policy is refused (8241) while any dependent table
 /// exists and only succeeds after the last one goes; afterwards the policy
 /// is gone from the schema. Go's per-table dependency list comes from the
-/// meta KV (`testGetPolicyDependency`); here the current schema's own
-/// reference tracking (`check_placement_policy_not_in_use_from_info_schema`) stands in for it, which is the same
-/// information.
+/// meta KV (`testGetPolicyDependency`); here the DROP's
+/// own check of the current schema stands in for it.
 #[test]
 fn policy_cache_and_dependency_alter_seen_by_tables_drop_blocked_until_last_use() {
     let mut tk = TestKit::new();
@@ -502,14 +501,12 @@ fn policy_cache_and_dependency_alter_seen_by_tables_drop_blocked_until_last_use(
 
     // Drop the first dependent: still in use because of t2.
     tk.must_exec("drop table if exists t");
-    assert!(tk.info_schema().check_placement_policy_not_in_use_from_info_schema("x"));
     tk.must_get_err_code("drop placement policy x", 8241);
     assert!(policy_exists(&tk, "x"), "the policy object survives the failed drops");
 
     // Drop the last dependent: the policy becomes droppable, and after the
     // drop it is gone.
     tk.must_exec("drop table if exists t2");
-    assert!(!tk.info_schema().check_placement_policy_not_in_use_from_info_schema("x"));
     tk.must_exec("drop placement policy x");
     assert!(!policy_exists(&tk, "x"));
 }
@@ -598,7 +595,6 @@ fn drop_partition_with_placement_frees_the_policy_only_after_the_partition_goes(
     tk.must_exec("alter table tp drop partition p0");
 
     // And with the partition gone, the policy is free.
-    assert!(!tk.info_schema().check_placement_policy_not_in_use_from_info_schema("p2"));
     tk.must_exec("drop placement policy p2");
 }
 
@@ -639,9 +635,8 @@ fn truncate_table_with_placement_keeps_table_and_partition_refs() {
     assert!(definitions[2].placement_policy_ref.is_none());
 
     // Both policies are still referenced, so neither drops.
-    let schema = tk.info_schema();
-    assert!(schema.check_placement_policy_not_in_use_from_info_schema("p1"));
-    assert!(schema.check_placement_policy_not_in_use_from_info_schema("p2"));
+    tk.must_get_err_code("drop placement policy p1", 8241);
+    tk.must_get_err_code("drop placement policy p2", 8241);
 }
 
 /// Go `AlterSchema`: ENCRYPTION is ignored, and the charset change and the

@@ -178,6 +178,43 @@ impl Plan {
         Ok(plan)
     }
 
+    /// Go `LoadDataController.checkFieldParams`, which reads the plan only.
+    pub fn check_field_params(&self) -> Result<(), DriverError> {
+        let p = self;
+        if p.data_source_type == "file" && p.path.is_empty() {
+            return Err(DriverError::from(
+                tidb_exeerrors::ERR_LOAD_DATA_EMPTY_PATH.gen_with_stack_by_args(&[]),
+            ));
+        }
+        if p.in_import_into {
+            if !matches!(p.format.as_str(), "csv" | "parquet" | "sql" | "auto") {
+                return Err(DriverError::from(
+                    tidb_exeerrors::ERR_LOAD_DATA_UNSUPPORTED_FORMAT
+                        .gen_with_stack_by_args(&[p.format.as_str().into()]),
+                ));
+            }
+        } else {
+            if p.null_value_opt_enclosed && p.fields_enclosed_by.is_empty() {
+                return Err(wrong_format("must specify FIELDS [OPTIONALLY] ENCLOSED BY when use NULL DEFINED BY OPTIONALLY ENCLOSED"));
+            }
+            if p.lines_terminated_by.is_empty() {
+                return Err(wrong_format("LINES TERMINATED BY is empty"));
+            }
+            if p.fields_terminated_by.is_empty() {
+                return Err(wrong_format("load data with empty field terminator"));
+            }
+        }
+        if !p.fields_enclosed_by.is_empty()
+            && (p.fields_enclosed_by.starts_with(&p.fields_terminated_by)
+                || p.fields_terminated_by.starts_with(&p.fields_enclosed_by))
+        {
+            return Err(wrong_format(
+                "FIELDS ENCLOSED BY and TERMINATED BY must not be prefix of each other",
+            ));
+        }
+        Ok(())
+    }
+
     /// Go `Plan.initOptions`: retain each validated value for the controller.
     pub fn init_options(
         &mut self,
@@ -426,47 +463,10 @@ impl LoadDataController {
             total_real_size: 0,
             global_sort_store: None,
         };
-        controller.check_field_params()?;
+        controller.plan.check_field_params()?;
         let names = controller.init_field_mappings()?;
         controller.init_load_columns(names)?;
         Ok(controller)
-    }
-
-    /// Go `LoadDataController.checkFieldParams`.
-    pub fn check_field_params(&self) -> Result<(), DriverError> {
-        let p = &self.plan;
-        if p.data_source_type == "file" && p.path.is_empty() {
-            return Err(DriverError::from(
-                tidb_exeerrors::ERR_LOAD_DATA_EMPTY_PATH.gen_with_stack_by_args(&[]),
-            ));
-        }
-        if p.in_import_into {
-            if !matches!(p.format.as_str(), "csv" | "parquet" | "sql" | "auto") {
-                return Err(DriverError::from(
-                    tidb_exeerrors::ERR_LOAD_DATA_UNSUPPORTED_FORMAT
-                        .gen_with_stack_by_args(&[p.format.as_str().into()]),
-                ));
-            }
-        } else {
-            if p.null_value_opt_enclosed && p.fields_enclosed_by.is_empty() {
-                return Err(wrong_format("must specify FIELDS [OPTIONALLY] ENCLOSED BY when use NULL DEFINED BY OPTIONALLY ENCLOSED"));
-            }
-            if p.lines_terminated_by.is_empty() {
-                return Err(wrong_format("LINES TERMINATED BY is empty"));
-            }
-            if p.fields_terminated_by.is_empty() {
-                return Err(wrong_format("load data with empty field terminator"));
-            }
-        }
-        if !p.fields_enclosed_by.is_empty()
-            && (p.fields_enclosed_by.starts_with(&p.fields_terminated_by)
-                || p.fields_terminated_by.starts_with(&p.fields_enclosed_by))
-        {
-            return Err(wrong_format(
-                "FIELDS ENCLOSED BY and TERMINATED BY must not be prefix of each other",
-            ));
-        }
-        Ok(())
     }
 
     /// Go `LoadDataController.initFieldMappings` / `buildFieldMappings`.

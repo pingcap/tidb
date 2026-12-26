@@ -28,7 +28,7 @@ use tidb_terror::MysqlError;
 use super::add_index::action_step;
 use super::*;
 
-/// Go `executor.createMaskingPolicyWithInfo`: the job before `doDDLJob2`.
+/// The job of Go `executor.createMaskingPolicyWithInfo`.
 pub fn create_masking_policy_with_info(
     policy: &MaskingPolicyInfo,
     replace_on_exist: bool,

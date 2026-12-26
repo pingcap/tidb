@@ -102,7 +102,7 @@ fn unsupported_option(name: &str, reason: &str) -> DriverError {
     )
 }
 
-fn bytes_text(bytes: &[u8]) -> OptionValue {
+fn option_text(bytes: &[u8]) -> OptionValue {
     // The plan is stored as JSON, which has no bytes outside UTF-8.
     OptionValue::Text(String::from_utf8_lossy(bytes).into_owned())
 }
@@ -115,8 +115,8 @@ fn classify(value: &Expr) -> OptionValue {
         Expr::CharsetString { value, .. } => OptionValue::Text(value.clone()),
         // A hex or bit literal is the string of its bytes, `TypeVarString` too.
         Expr::Hex(digits) => tidb_datatype::parse_hex_str(&format!("0x{digits}"))
-            .map_or(OptionValue::Other, |literal| bytes_text(literal.as_bytes())),
-        Expr::Bit(value) => bytes_text(value.as_bytes()),
+            .map_or(OptionValue::Other, |literal| option_text(literal.as_bytes())),
+        Expr::Bit(value) => option_text(value.as_bytes()),
         Expr::CharsetBinary { value, .. } => classify(value),
         Expr::Int(text) => text.parse::<i64>().map_or(OptionValue::Other, OptionValue::Int),
         Expr::Unary(UnaryOp::Plus, inner) => match classify(inner) {
@@ -188,7 +188,7 @@ fn is_valid_name(name: &str, max_len: usize) -> bool {
 /// format checks of `checkFieldParams`.
 pub fn validate_import_into_options(stmt: &ImportIntoStmt, allowed_endpoints: &str) -> Result<(), DriverError> {
     validate_import_into_options_with_cloud_storage(stmt, "", allowed_endpoints)?;
-    check_field_params(stmt)
+    crate::import::Plan::new_import_plan(stmt, 1, "")?.check_field_params()
 }
 
 /// Go `Plan.initOptions`: validation before controller construction.
@@ -382,29 +382,5 @@ pub(crate) fn validate_import_into_options_with_cloud_storage(
         ));
     }
 
-    Ok(())
-}
-
-/// Go `LoadDataController.checkFieldParams`: invoked after plan construction.
-pub(crate) fn check_field_params(stmt: &ImportIntoStmt) -> Result<(), DriverError> {
-    let (format, path) = match &stmt.source {
-        ImportSource::File { path, format } => (
-            format.as_deref().map_or_else(|| "auto".to_owned(), str::to_ascii_lowercase),
-            Some(path.as_str()),
-        ),
-        ImportSource::Select(_) => ("auto".to_owned(), None),
-    };
-    if let Some("") = path {
-        return Err(code(
-            &tidb_exeerrors::ERR_LOAD_DATA_EMPTY_PATH,
-            "The value of INFILE must not be empty when LOAD DATA from LOCAL".to_owned(),
-        ));
-    }
-    if !matches!(format.as_str(), "csv" | "parquet" | "sql" | "auto") {
-        return Err(code(
-            &tidb_exeerrors::ERR_LOAD_DATA_UNSUPPORTED_FORMAT,
-            format!("The FORMAT '{format}' is not supported"),
-        ));
-    }
     Ok(())
 }

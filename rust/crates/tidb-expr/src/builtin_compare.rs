@@ -1834,7 +1834,7 @@ impl crate::builtin::FunctionClass for CoalesceFunctionClass {
 
 /// Go `resolveType4Extremum`: the aggregated type, whether it is a DATE
 /// (`GLRetDate`), and how string arguments compare.
-fn resolve_type_4_extremum(args: &[Expression]) -> (FieldType, bool, GlCmpStringMode) {
+pub(crate) fn resolve_type_4_extremum(args: &[Expression]) -> (FieldType, bool, GlCmpStringMode) {
     let arg_types: Vec<FieldType> = args.iter().map(crate::wrap_cast::type_of).cloned().collect();
     let agg_type = tidb_datatype::agg_field_type(&arg_types);
     let mut cmp_string_mode = GlCmpStringMode::Directly;

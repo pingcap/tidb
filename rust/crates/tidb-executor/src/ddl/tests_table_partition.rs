@@ -95,10 +95,7 @@ fn routes_the_same_way(sql: &str) {
     let mut next = 100;
     let built = tidb_ddl_build::table_partition::build_partition_metadata(
         create,
-        &names,
-        &types,
-        &[],
-        &[],
+        &table_info(&names, &types, &[], &[]),
         &mut || {
             next += 1;
             next
@@ -164,10 +161,7 @@ fn a_global_unique_index_is_exempt_from_the_partition_covering_rule() {
     let indexes = vec![index_info("uv", true, true, &["v"])];
     build_table_partitioning(
         create,
-        &names,
-        &types,
-        &indexes,
-        &[],
+        &table_info(&names, &types, &[], &indexes),
         &mut || 1,
         &crate::ddl::new_metabuild_context_with_sctx(&crate::StmtContext::for_query()),
     )
@@ -254,10 +248,7 @@ fn key_clause_dependencies(
     let names = vec!["id".to_owned(), "id1".to_owned()];
     build_table_partitioning(
         create,
-        &names,
-        types,
-        indexes,
-        handle_offsets,
+        &table_info(&names, types, handle_offsets, indexes),
         &mut || 1,
         &crate::ddl::new_metabuild_context_with_sctx(&crate::StmtContext::for_query()),
     )
@@ -373,10 +364,7 @@ fn partition_clause_error(expr: &str) -> Option<u16> {
         .collect::<Vec<_>>();
     build_table_partitioning(
         create,
-        &names,
-        &types,
-        &[],
-        &[],
+        &table_info(&names, &types, &[], &[]),
         &mut || 1,
         &crate::ddl::new_metabuild_context_with_sctx(&crate::StmtContext::for_query()),
     )
@@ -411,6 +399,45 @@ fn a_bound_needing_escaping_survives_the_round_trip() {
         "CREATE TABLE t (id BIGINT, v VARCHAR(16)) PARTITION BY LIST COLUMNS (v) \
          (PARTITION p0 VALUES IN ('it''s'), PARTITION p1 VALUES IN ('a\\\\b'))",
     );
+}
+
+/// The table the partition builders read: public columns of `types`, the
+/// column at `handle_offsets` (at most one) as the integer handle, and
+/// `indexes` over them.
+fn table_info(
+    names: &[String],
+    types: &[FieldType],
+    handle_offsets: &[usize],
+    indexes: &[tidb_model::index::IndexInfo],
+) -> tidb_model::table_info::TableInfo {
+    let columns = names.iter().zip(types).enumerate().map(|(offset, (name, field_type))| {
+        let mut column = tidb_model::ColumnInfo {
+            id: offset as i64 + 1,
+            offset: offset as i64,
+            name: tidb_ast::CiString::new(name.clone()),
+            field_type: field_type.clone(),
+            state: tidb_model::SchemaState::PUBLIC,
+            ..Default::default()
+        };
+        if handle_offsets.contains(&offset) {
+            column.field_type.add_flags(tidb_datatype::FieldTypeFlags::PRI_KEY);
+        }
+        column
+    });
+    let indices = indexes.iter().map(|index| {
+        for column in index.columns.iter_deref() {
+            let mut column = column.write();
+            let offset = names.iter().position(|name| name.as_str() == column.name.original());
+            column.offset = offset.expect("the index names a column") as i64;
+        }
+        index.clone()
+    });
+    tidb_model::table_info::TableInfo {
+        columns: columns.collect::<Vec<_>>().into(),
+        indices: indices.collect::<Vec<_>>().into(),
+        pk_is_handle: !handle_offsets.is_empty(),
+        ..Default::default()
+    }
 }
 
 /// A Go `IndexInfo` over the named columns, for the partition builders.

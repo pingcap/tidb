@@ -22,20 +22,17 @@
 //! to the store's `SplitRegions`; the answer is how many regions they created
 //! and the fraction that finished scattering.
 
-use tidb_table::tables::TableHandle;
 use tidb_table::tables::TableCommon;
 use tidb_table::tables::Index;
 use crate::{DriverError, ExecError, MysqlError, StmtContext};
-use tidb_tablecodec::table_key::{encode_record_key, encode_table_index_prefix, RecordHandle};
+use tidb_tablecodec::table_key::encode_record_key;
+use tidb_util_regionsplit::{
+    build_handle_cols_for_split, get_split_idx_physical_start_and_other_idx_keys, get_split_index_keys,
+    get_split_table_keys, SplitHandleCols,
+};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone};
 use tidb_hack::GoCaseCompare;
-use tidb_hack::GoToLower;
 use tidb_log::{Field, Value};
-
-/// Go `config.SplitRegionMaxNum`'s default.
-const SPLIT_REGION_MAX_NUM: i64 = 1000;
-/// Go `regionsplit.MinRegionStepValue`.
-const MIN_REGION_STEP_VALUE: i64 = 1000;
 
 /// Go `buildSplitRegionsSchema`: `TOTAL_SPLIT_REGION` and
 /// `SCATTER_FINISH_RATIO`, both built by `buildColumnWithName`, which marks a
@@ -104,23 +101,21 @@ pub fn split_region(
     let meta = table.meta();
     let meta = meta.read();
     let converter = ValueConverter { catalog, current_db, table: (database, &meta), ctx };
+    let zone = ctx.session_zone();
     let keys = match stmt.index.as_deref() {
         Some(index_name) if !index_name.is_empty() => {
             let (index, values) =
                 plan_index_split(stmt, index_name, table, table_name, &converter)?;
-            let mut keys = Vec::new();
-            for physical_id in physical_ids(stmt, table, table_name)? {
-                index_split_keys(table, index, physical_id, &values, ctx, &mut keys)?;
-            }
-            keys
+            physical_ids(stmt, &meta)?.into_iter().try_fold(Vec::new(), |keys, physical_id| {
+                index_split_keys(table, &meta, index, physical_id, &values, &zone, keys)
+            })?
         }
         _ => {
             let values = plan_table_split(stmt, table, &converter)?;
-            let mut keys = Vec::new();
-            for physical_id in physical_ids(stmt, table, table_name)? {
-                table_split_keys(table, table_name, physical_id, &values, ctx, &mut keys)?;
-            }
-            keys
+            let handle_cols = build_handle_cols_for_split(&meta)?;
+            physical_ids(stmt, &meta)?.into_iter().try_fold(Vec::new(), |keys, physical_id| {
+                table_split_keys(&meta, &handle_cols, physical_id, &values, &zone, keys)
+            })?
         }
     };
     // Go `SplitTableRegionExec.splitTableRegion` / `splitIndexRegion`: a
@@ -341,9 +336,10 @@ fn plan_table_split(
 
 /// The `REGIONS n` checks both builders make after converting the bounds.
 fn checked_region_num(regions: i64, what: &str) -> Result<usize, DriverError> {
-    if regions > SPLIT_REGION_MAX_NUM {
+    let max_split_region_num = tidb_config::config_tree::config::get_global_config().split_region_max_num as i64;
+    if regions > max_split_region_num {
         return Err(unknown(format!(
-            "Split {what} region num exceeded the limit {SPLIT_REGION_MAX_NUM}"
+            "Split {what} region num exceeded the limit {max_split_region_num}"
         )));
     }
     if regions < 1 {
@@ -355,251 +351,89 @@ fn checked_region_num(regions: i64, what: &str) -> Result<usize, DriverError> {
 }
 
 /// The physical tables the executor splits: the table itself, every
-/// partition, or the named ones (Go `tables.FindPartitionByName`).
+/// partition, or the named ones.
 fn physical_ids(
     stmt: &tidb_ast::SplitRegionStmt,
-    table: &TableCommon,
-    table_name: &str,
+    tb_info: &tidb_model::TableInfo,
 ) -> Result<Vec<i64>, DriverError> {
-    let Some(pi) = table.read_meta().get_partition_info() else {
-        return Ok(vec![table.table_id()]);
+    let Some(pi) = tb_info.get_partition_info() else {
+        return Ok(vec![tb_info.id]);
     };
-    let definitions = pi.read().definitions.snapshot();
     if stmt.partitions.is_empty() {
-        return Ok(definitions.iter().map(|definition| definition.id).collect());
+        return Ok(pi.read().definitions.map_visible(|definition| definition.id));
     }
     stmt.partitions
         .iter()
-        .map(|name| {
-            definitions
-                .iter()
-                .find(|definition| definition.name.lowercase().go_equal_fold(&name.go_to_lower()))
-                .map(|definition| definition.id)
-                .ok_or_else(|| {
-                    DriverError::from(
-                        tidb_table::table_errors::ERR_UNKNOWN_PARTITION
-                            .gen_with_stack_by_args(&[
-                                name.go_to_lower().into(),
-                                table_name.to_owned().into(),
-                            ]),
-                    )
-                })
-        })
+        .map(|name| Ok(tidb_table::partition_routing::find_partition_by_name(tb_info, name)?))
         .collect()
 }
 
-/// Go `getSplitIdxPhysicalKeysFromValueList` / `GetSplitIndexKeys` for one
-/// physical table.
+/// Go `getSplitIdxPhysicalKeysFromValueList` and
+/// `getSplitIdxPhysicalKeysFromBound`: `keys` with one physical table's after.
 fn index_split_keys(
     table: &TableCommon,
+    tb_info: &tidb_model::TableInfo,
     index: &Index,
     physical_id: i64,
     values: &SplitValues,
-    ctx: &StmtContext,
-    keys: &mut Vec<Vec<u8>>,
-) -> Result<(), DriverError> {
-    let zone = ctx.session_zone();
-    let start_and_end = |keys: &mut Vec<Vec<u8>>| {
-        // Go `GetSplitIdxPhysicalStartAndOtherIdxKeys`: the first index's
-        // start key would only cut off the useless `[t{id}, t{id}_i1)`.
-        if table
-            .indexes()
-            .first()
-            .is_some_and(|first| first.read().id != index.read().id)
-        {
-            keys.push(encode_table_index_prefix(physical_id, index.read().id));
-        }
-        keys.push(encode_table_index_prefix(physical_id, index.read().id + 1));
-    };
-    let index_key = |values: &[Datum]| {
-        table
-            .split_index_key(index, values.to_vec(), physical_id, &zone)
-            .map_err(|error| DriverError::from(ExecError::from(error)))
-    };
+    zone: &SessionTimeZone,
+    mut keys: Vec<Vec<u8>>,
+) -> Result<Vec<Vec<u8>>, DriverError> {
     match values {
         SplitValues::Lists(lists) => {
-            start_and_end(keys);
+            get_split_idx_physical_start_and_other_idx_keys(tb_info, &index.read(), physical_id, &mut keys);
             for list in lists {
-                keys.push(index_key(list)?);
+                let key = table
+                    .split_index_key(index, list.clone(), physical_id, zone)
+                    .map_err(|error| DriverError::from(ExecError::from(error)))?;
+                keys.push(key);
             }
+            Ok(keys)
         }
-        SplitValues::Bounds { lower, upper, num } => {
-            start_and_end(keys);
-            let lower_key = index_key(lower)?;
-            let upper_key = index_key(upper)?;
-            if lower_key >= upper_key {
-                return Err(DriverError::Mysql(MysqlError::from_terror(
-                    &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES
-                        .gen_with_stack_by_args(&[(format!(
-                    "Split index `{}` region lower value {} should less than the upper value {}",
-                    index.read().name,
-                    datums_text(lower),
-                    datums_text(upper)
-                ))
-                        .into()]),
-                )));
-            }
-            tidb_util::split::get_values_list(&lower_key, &upper_key, *num, keys);
-        }
+        SplitValues::Bounds { lower, upper, num } => Ok(get_split_index_keys(
+            zone,
+            tb_info,
+            &index.info,
+            physical_id,
+            lower,
+            upper,
+            *num,
+            keys,
+            &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES,
+        )?),
     }
-    Ok(())
 }
 
-/// Go `getSplitTablePhysicalKeysFromValueList` / `GetSplitTableKeys` for one
-/// physical table.
+/// Go `getSplitTablePhysicalKeysFromValueList` and
+/// `getSplitTablePhysicalKeysFromBound`: `keys` with one physical table's after.
 fn table_split_keys(
-    table: &TableCommon,
-    table_name: &str,
+    tb_info: &tidb_model::TableInfo,
+    handle_cols: &SplitHandleCols,
     physical_id: i64,
     values: &SplitValues,
-    ctx: &StmtContext,
-    keys: &mut Vec<Vec<u8>>,
-) -> Result<(), DriverError> {
-    let zone = ctx.session_zone();
-    let record_prefix = tidb_tablecodec::table_key::gen_table_record_prefix(physical_id);
-    let common_handle = !table.common_handle_offsets().is_empty();
+    zone: &SessionTimeZone,
+    mut keys: Vec<Vec<u8>>,
+) -> Result<Vec<Vec<u8>>, DriverError> {
     match values {
         SplitValues::Lists(lists) => {
+            let record_prefix = tidb_tablecodec::table_key::gen_table_record_prefix(physical_id);
             for list in lists {
-                let handle = build_handle(table, common_handle, list, &zone)?;
-                keys.push(encode_record_key(&record_prefix, &handle));
+                keys.push(encode_record_key(&record_prefix, &handle_cols.build_handle_by_datums(zone, list)?));
             }
+            Ok(keys)
         }
-        SplitValues::Bounds { lower, upper, num } => {
-            // Split a separate region for the indexes, unless the only one
-            // is a clustered primary key, which has no entries of its own.
-            let indexes = table.indexes().len();
-            if indexes > 0 && !(common_handle && indexes == 1) {
-                keys.push(record_prefix.clone());
-            }
-            if !common_handle {
-                let (low, step) = int_bound_and_step(table, lower, upper, *num)?;
-                let mut record_id = low;
-                for _ in 1..*num {
-                    record_id = record_id.wrapping_add(step);
-                    keys.push(encode_record_key(
-                        &record_prefix,
-                        &RecordHandle::Int(record_id),
-                    ));
-                }
-                return Ok(());
-            }
-            let lower_handle = build_handle(table, true, lower, &zone)?;
-            let upper_handle = build_handle(table, true, upper, &zone)?;
-            if handle_bytes(&lower_handle) >= handle_bytes(&upper_handle) {
-                return Err(DriverError::Mysql(MysqlError::from_terror(
-        &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES
-            .gen_with_stack_by_args(&[(format!(
-                    "Split table `{table_name}` region lower value {} should less than the upper value {}",
-                    datums_text(lower),
-                    datums_text(upper)
-                )).into()]),
-    )));
-            }
-            let low = encode_record_key(&record_prefix, &lower_handle);
-            let up = encode_record_key(&record_prefix, &upper_handle);
-            tidb_util::split::get_values_list(&low, &up, *num, keys);
-        }
+        SplitValues::Bounds { lower, upper, num } => Ok(get_split_table_keys(
+            zone,
+            tb_info,
+            handle_cols,
+            physical_id,
+            lower,
+            upper,
+            *num,
+            keys,
+            &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES,
+        )?),
     }
-    Ok(())
-}
-
-/// Go `HandleCols.BuildHandleByDatums` for the handle `buildHandleColsForSplit`
-/// makes: the first value's int64 bits, or the encoded primary-key tuple.
-fn build_handle(
-    table: &TableCommon,
-    common_handle: bool,
-    values: &[Datum],
-    zone: &SessionTimeZone,
-) -> Result<RecordHandle, DriverError> {
-    if !common_handle {
-        return Ok(RecordHandle::Int(
-            values.first().map_or(0, |value| int64_bits(value) as i64),
-        ));
-    }
-    match table
-        .common_handle_of_values(values, zone)
-        .map_err(|error| DriverError::from(ExecError::from(error)))?
-    {
-        TableHandle::Common(bytes) => Ok(RecordHandle::Common(bytes)),
-        TableHandle::Int(value) => Ok(RecordHandle::Int(value)),
-    }
-}
-
-fn handle_bytes(handle: &RecordHandle) -> &[u8] {
-    match handle {
-        RecordHandle::Common(bytes) => bytes,
-        _ => &[],
-    }
-}
-
-/// Go `calculateIntBoundValue`: the lower handle and the step, compared and
-/// divided as unsigned when the handle is an UNSIGNED primary key.
-fn int_bound_and_step(
-    table: &TableCommon,
-    lower: &[Datum],
-    upper: &[Datum],
-    num: usize,
-) -> Result<(i64, i64), DriverError> {
-    let lower_bits = lower.first().map_or(0, int64_bits);
-    let upper_bits = upper.first().map_or(0, int64_bits);
-    let (low, step) = if table.unsigned_pk_handle() {
-        if upper_bits <= lower_bits {
-            return Err(DriverError::Mysql(MysqlError::from_terror(
-                &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES
-                    .gen_with_stack_by_args(&[(format!(
-                        "lower value {lower_bits} should less than the upper value {upper_bits}"
-                    ))
-                    .into()]),
-            )));
-        }
-        (
-            lower_bits as i64,
-            ((upper_bits - lower_bits) / num as u64) as i64,
-        )
-    } else {
-        let (low, up) = (lower_bits as i64, upper_bits as i64);
-        if up <= low {
-            return Err(DriverError::Mysql(MysqlError::from_terror(
-                &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES
-                    .gen_with_stack_by_args(&[(format!(
-                        "lower value {low} should less than the upper value {up}"
-                    ))
-                    .into()]),
-            )));
-        }
-        (low, (up.wrapping_sub(low) as u64 / num as u64) as i64)
-    };
-    if step < MIN_REGION_STEP_VALUE {
-        return Err(DriverError::Mysql(MysqlError::from_terror(
-        &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES
-            .gen_with_stack_by_args(&[(format!(
-            "the region size is too small, expected at least {MIN_REGION_STEP_VALUE}, but got {step}"
-        )).into()]),
-    )));
-    }
-    Ok((low, step))
-}
-
-/// Go `Datum.GetInt64` / `GetUint64`: an integer datum's 64 bits.
-fn int64_bits(value: &Datum) -> u64 {
-    match value {
-        Datum::Int(value) => *value as u64,
-        Datum::UInt(value) => *value,
-        _ => 0,
-    }
-}
-
-/// Go `regionsplit.datumSliceToString`.
-fn datums_text(values: &[Datum]) -> String {
-    let mut parts = Vec::with_capacity(values.len());
-    for value in values {
-        match value.sql_string() {
-            Ok(text) => parts.push(text),
-            Err(_) => return format!("{values:?}"),
-        }
-    }
-    format!("({})", parts.join(","))
 }
 
 /// Go `PlanBuilder.convertValue` over the statement's table: a constant

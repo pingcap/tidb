@@ -66,6 +66,7 @@ use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 
 use tidb_table::generated_column::TableColumnResolver;
 use tidb_model::index::IndexInfo;
+use tidb_model::table_info::TableInfo;
 use tidb_model::partition::{PartitionDefinition as StoredDefinition, PartitionInfo};
 use tidb_table::partition_routing::{PartitionKind, PartitionExpr, RangeBound, RangeColumnBound};
 use tidb_terror::MysqlError;
@@ -78,11 +79,9 @@ pub const MAX_PARTITIONS: u64 = 8192;
 
 /// Builds a table's partitioning from its `PARTITION BY` clause.
 ///
-/// `names`/`types` are the table's own columns (the partition expression is
-/// resolved against them and evaluated by their offsets); `indexes` are the
-/// indexes already built for the table, which the unique-key rule reads;
-/// `handle_offsets` are the clustered primary key's column offsets, which
-/// carry the same rule without being an entry in `indexes`.
+/// `table` is the table built so far: the partition expression is resolved
+/// against its columns, and its indexes and clustered primary key carry the
+/// unique-key rule.
 /// `allocate_id` yields one physical table id per partition, in definition
 /// order, so the partitions occupy a contiguous ascending block.
 ///
@@ -106,10 +105,7 @@ pub const MAX_PARTITIONS: u64 = 8192;
 /// values to show.
 pub fn build_table_partitioning(
     create: &CreateTableStmt,
-    names: &[String],
-    types: &[FieldType],
-    indexes: &[IndexInfo],
-    handle_offsets: &[usize],
+    table: &TableInfo,
     allocate_id: &mut dyn FnMut() -> i64,
     ctx: &tidb_metabuild::Context,
 ) -> Result<Option<(PartitionExpr, PartitionInfo)>, MysqlError> {
@@ -140,10 +136,7 @@ pub fn build_table_partitioning(
                 partitioning,
                 create.name.last().map(|part| part.as_str()),
                 None,
-                names,
-                types,
-                indexes,
-                handle_offsets,
+                table,
                 allocate_id,
                 ctx,
             )?;
@@ -170,10 +163,7 @@ pub fn build_table_partition_info(
     partitioning: &tidb_ast::TablePartitioning,
     source_table: Option<&str>,
     stored_names: Option<(&str, &str)>,
-    names: &[String],
-    types: &[FieldType],
-    indexes: &[IndexInfo],
-    handle_offsets: &[usize],
+    table: &TableInfo,
     allocate_id: &mut dyn FnMut() -> i64,
     ctx: &tidb_metabuild::Context,
 ) -> Result<(PartitionExpr, PartitionInfo), MysqlError> {
@@ -181,10 +171,7 @@ pub fn build_table_partition_info(
         partitioning,
         source_table,
         stored_names,
-        names,
-        types,
-        indexes,
-        handle_offsets,
+        table,
         allocate_id,
         ctx,
     )?;
@@ -200,10 +187,7 @@ fn build_table_partitioning_inner(
     // `checkPartitionFuncType` reads `PartitionInfo.Expr` (text) and so
     // names a column by its `OrigName`, `schema.table.col`.
     stored_names: Option<(&str, &str)>,
-    names: &[String],
-    types: &[FieldType],
-    indexes: &[IndexInfo],
-    handle_offsets: &[usize],
+    table: &TableInfo,
     allocate_id: &mut dyn FnMut() -> i64,
     // The SESSION's context: a RANGE bound is FOLDED here, and its value can
     // depend on the session `time_zone`. Go threads its `BuildContext` down
@@ -247,6 +231,8 @@ fn build_table_partitioning_inner(
         ));
     }
 
+    let (names, types) = names_and_types(table);
+    let (names, types) = (names.as_slice(), types.as_slice());
     // The partition expression with Go `checkPartitionFuncValid`, or the
     // column list with `checkColumnsPartitionType`.
     let mut unresolved_with_keys = false;
@@ -264,7 +250,7 @@ fn build_table_partitioning_inner(
         None => {
             let (dependencies, field_types) = if method.kind == PartitionType::KEY {
                 let (dependencies, unresolved) =
-                    build_key_partition_columns(&method.columns, names, types, handle_offsets, indexes)?;
+                    build_key_partition_columns(&method.columns, names, types, table)?;
                 unresolved_with_keys = unresolved;
                 (dependencies, Vec::new())
             } else {
@@ -305,8 +291,8 @@ fn build_table_partitioning_inner(
                 .expect("the partition columns were resolved")
         })
         .collect::<Vec<_>>();
-    let indexes = apply_update_indexes(partitioning, indexes, handle_offsets)?;
-    check_unique_keys_include_partition_columns(&indexes, names, handle_offsets, &dependency_offsets)?;
+    let indexes = apply_update_indexes(partitioning, table)?;
+    check_unique_keys_include_partition_columns(&indexes, names, &handle_offsets(table), &dependency_offsets)?;
 
     let columns = if method.expr.is_some() { &[][..] } else { dependencies.as_slice() };
     let (definitions, kind) = partitions.check_constraints(columns)?;
@@ -534,17 +520,20 @@ impl BuiltPartitions {
 /// since that key has no index to move.
 pub fn apply_update_indexes(
     partitioning: &tidb_ast::TablePartitioning,
-    indexes: &[IndexInfo],
-    handle_offsets: &[usize],
+    table: &TableInfo,
 ) -> Result<Vec<IndexInfo>, MysqlError> {
-    let mut updated = indexes.to_vec();
+    let mut updated = table
+        .indices
+        .iter_deref()
+        .map(|index| index.read().clone())
+        .collect::<Vec<_>>();
     let mut seen = std::collections::HashSet::new();
     for update in &partitioning.update_indexes {
         let Some(index) = updated
             .iter_mut()
             .find(|index| index.name.original().go_equal_fold(&update.name))
         else {
-            if update.name.go_equal_fold("primary") && !handle_offsets.is_empty() {
+            if update.name.go_equal_fold("primary") && !handle_offsets(table).is_empty() {
                 return Err(tidb_terror::MysqlError::from_terror(
                     &tidb_dbterror::ERR_UNIQUE_KEY_NEED_ALL_FIELDS_IN_PF
                         .gen_with_stack_by_args(&[("CLUSTERED INDEX".to_owned())
@@ -587,38 +576,26 @@ fn build_key_partition_columns(
     columns: &[tidb_ast::NamePath],
     names: &[String],
     types: &[FieldType],
-    handle_offsets: &[usize],
-    indexes: &[IndexInfo],
+    table: &TableInfo,
 ) -> Result<(Vec<String>, bool), MysqlError> {
     let mut unresolved_with_keys = false;
     let selected: Vec<String> = if columns.is_empty() {
-        if handle_offsets.is_empty() {
-            // Go `buildTablePartitionInfo` (`ddl/partition.go:631`): with no
-            // written column list, `PARTITION BY KEY` takes the PRIMARY KEY
-            // when it is the handle, and OTHERWISE what
-            // `TableInfo.GetPrimaryKey` returns -- the explicit PRIMARY
-            // index, clustered or NOT, and failing that the first unique key
-            // whose columns are all NOT NULL.
-            //
-            // Reading only the clustered handle left `dependencies` EMPTY for
-            // a table with a nonclustered primary key or a NOT NULL unique
-            // key, and `key_partition_index` then hashes the empty byte
-            // stream: crc32 of nothing is 0, so every row routed to partition
-            // 0 and `PARTITION (p1)` came back empty.
-            let resolved = primary_or_implicit_key_columns(indexes, names, types);
-            // Go `getPartitionColSlices` (`ddl/partition.go:781`) ends with a
-            // bare `errors.Errorf`, which reaches the client as 1105 -- but
-            // only from `checkPartitioningKeysConstraints`, the LAST check
-            // `checkTableInfoValidWithStmt` runs (`create_table.go:533`).
-            // Raising it here made it win over 1499, 1517, 1652 and 1504,
-            // every one of which Go reports first.
-            unresolved_with_keys = resolved.is_empty() && !indexes.is_empty();
-            resolved
+        if table.pk_is_handle {
+            vec![table.get_pk_name().original().to_owned()]
         } else {
-            handle_offsets
-                .iter()
-                .filter_map(|offset| names.get(*offset).cloned())
-                .collect()
+            let resolved: Vec<String> = table.get_primary_key().map_or_else(Vec::new, |key| {
+                key.read()
+                    .columns
+                    .iter_deref()
+                    .map(|column| column.read().name.original().to_owned())
+                    .collect()
+            });
+            // Go `getPartitionColSlices` ends with a bare `errors.Errorf`, 1105
+            // on the wire, but only from `checkPartitioningKeysConstraints`,
+            // the last check `checkTableInfoValidWithStmt` runs: 1499, 1517,
+            // 1652 and 1504 are reported first.
+            unresolved_with_keys = resolved.is_empty() && !table.indices.is_empty();
+            resolved
         }
     } else {
         columns
@@ -673,46 +650,42 @@ fn index_key_parts(index: &IndexInfo, names: &[String]) -> (Vec<usize>, Vec<i64>
         .unzip()
 }
 
-/// Go `TableInfo.GetPrimaryKey` (`meta/model/table.go:504`): the columns
-/// `PARTITION BY KEY ()` routes by when the table has no clustered handle.
-///
-/// The EXPLICIT primary key wins as soon as it is met, whether or not it is
-/// clustered. Otherwise the first UNIQUE key whose every column carries NOT
-/// NULL becomes the implicit primary key. A table with neither has an empty
-/// list.
-fn primary_or_implicit_key_columns(
-    indexes: &[IndexInfo],
-    names: &[String],
-    types: &[FieldType],
-) -> Vec<String> {
-    let columns_of = |index: &IndexInfo| {
-        index_key_parts(index, names)
-            .0
-            .iter()
-            .filter_map(|offset| names.get(*offset).cloned())
-            .collect::<Vec<_>>()
-    };
-    let mut implicit: Option<&IndexInfo> = None;
-    for index in indexes {
-        if index.primary {
-            return columns_of(index);
-        }
-        // Go guards this: an index with no columns is never a primary key.
-        if index.columns.is_empty() {
-            continue;
-        }
-        if implicit.is_none() && index.unique {
-            let all_not_null = index_key_parts(index, names).0.iter().all(|offset| {
-                types.get(*offset).is_some_and(|field_type| {
-                    field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
-                })
-            });
-            if all_not_null {
-                implicit = Some(index);
-            }
+/// The names and types of the table's columns.
+pub(crate) fn names_and_types(meta: &TableInfo) -> (Vec<String>, Vec<FieldType>) {
+    meta
+        .columns
+        .iter_deref()
+        .map(|column| {
+            let column = column.read();
+            (column.name.original().to_owned(), column.field_type.clone())
+        })
+        .unzip()
+}
+
+/// The clustered primary key's column offsets in [`names_and_types`]:
+/// Go `GetPkColInfo` for an integer handle, the PRIMARY index's columns for a
+/// common handle, none for a heap table.
+fn handle_offsets(meta: &TableInfo) -> Vec<usize> {
+    let names = names_and_types(meta).0;
+    let offset_of = |name: &str| names.iter().position(|candidate| candidate.go_lower_eq(name));
+    if meta.pk_is_handle {
+        return meta
+            .get_pk_col_info()
+            .and_then(|column| offset_of(column.read().name.original()))
+            .into_iter()
+            .collect();
+    }
+    if meta.is_common_handle {
+        if let Some(primary) = meta.indices.iter_deref().find(|index| index.read().primary) {
+            return primary
+                .read()
+                .columns
+                .iter_deref()
+                .filter_map(|column| offset_of(column.read().name.original()))
+                .collect();
         }
     }
-    implicit.map(columns_of).unwrap_or_default()
+    Vec::new()
 }
 
 /// Go `isValidKeyPartitionColType` (`ddl/partition.go:798`): only LOB/JSON/
@@ -1789,19 +1762,13 @@ fn check_unique_keys_include_partition_columns(
 /// Whatever [`build_table_partitioning`] raises for the clause.
 pub fn build_partition_metadata(
     create: &CreateTableStmt,
-    names: &[String],
-    types: &[FieldType],
-    indexes: &[IndexInfo],
-    handle_offsets: &[usize],
+    table: &TableInfo,
     allocate_id: &mut dyn FnMut() -> i64,
     ctx: &tidb_metabuild::Context,
 ) -> Result<Option<(PartitionInfo, PartitionExpr)>, MysqlError> {
     Ok(build_table_partitioning(
         create,
-        names,
-        types,
-        indexes,
-        handle_offsets,
+        table,
         allocate_id,
         ctx,
     )?
