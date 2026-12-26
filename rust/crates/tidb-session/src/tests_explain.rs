@@ -9976,14 +9976,18 @@ fn assert_response_memory(actual: &str, go: &str, context: &str) {
 /// the worker's tracker and cuts the next task before the table worker charges
 /// this one's handles, reader, chunks and rows; and an unordered task's reader
 /// returns only the schema's columns, no `_tidb_rowid` beside them.
+///
+/// With several tasks the table worker may charge the first before the index
+/// worker cuts the next, 0.44 KB more at the peak: 59 of 14,376 runs of Go
+/// master on a loaded 16-core machine.
 #[test]
 fn an_index_join_charges_its_inner_index_lookup_like_go() {
     for (heap, lookup_size, memory) in [
-        (false, None, "4.81 KB"),
-        (false, Some(10), "6.14 KB"),
-        (false, Some(40), "6.90 KB"),
-        (true, None, "4.15 KB"),
-        (true, Some(10), "5.34 KB"),
+        (false, None, &["4.81 KB"][..]),
+        (false, Some(10), &["6.14 KB", "6.58 KB"]),
+        (false, Some(40), &["6.90 KB"]),
+        (true, None, &["4.15 KB"]),
+        (true, Some(10), &["5.34 KB", "5.78 KB"]),
     ] {
         let mut session = Session::new();
         session
@@ -10014,7 +10018,11 @@ fn an_index_join_charges_its_inner_index_lookup_like_go() {
             .find(|row| row[0].contains("IndexLookUp_") && row[0].ends_with("(Probe)"))
             .unwrap_or_else(|| panic!("{rows:?}"));
         assert_eq!(lookup[2], "50", "{rows:?}");
-        assert_eq!(lookup[7], memory, "heap={heap} lookup_size={lookup_size:?}: {rows:?}");
+        assert!(
+            memory.contains(&lookup[7].as_str()),
+            "heap={heap} lookup_size={lookup_size:?}: {} not in {memory:?}: {rows:?}",
+            lookup[7]
+        );
         assert_eq!(row_text(session.run(sql)).len(), 50);
     }
 }

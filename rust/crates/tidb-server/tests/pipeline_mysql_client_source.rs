@@ -5338,6 +5338,30 @@ fn counter_value(name: &str, labels: &[(&str, &str)]) -> f64 {
 fn test_add_query_metrics() {
     let node = serve_node(std::time::Duration::from_secs(10));
     let (mut client, mut reader) = client_with_capabilities(node.address, 1 << 16);
+    // A command is counted after its answer is sent: a setup statement's own
+    // count lands before the next one is measured. DDL is not counted.
+    let setup = |client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str| {
+        let counted = || -> f64 {
+            ["default", "query_total_test"]
+                .iter()
+                .flat_map(|group| {
+                    let labels = [("type", "Query"), ("result", "OK"), ("resource_group", *group)];
+                    let typed = [&labels[..], &[("sql_type", "Other")]].concat();
+                    [
+                        counter_value("tidb_server_query_total", &labels),
+                        counter_value("tidb_server_query_by_sql_type_total", &typed),
+                    ]
+                })
+                .sum()
+        };
+        let want = counted() + 2.0;
+        run_write(client, reader, sql);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while counted() < want {
+            assert!(std::time::Instant::now() < deadline, "{sql} not counted");
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
+        }
+    };
     run_write(&mut client, &mut reader, "create table test.query_total_test (id int primary key)");
 
     let check = |client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, payload: &[u8], label: &str, result: &str, group: &str, sql_type: &str| {
@@ -5412,9 +5436,9 @@ fn test_add_query_metrics() {
 
     // Another resource group; a text EXECUTE counts as what it runs.
     run_write(&mut client, &mut reader, "create resource group query_total_test RU_PER_SEC = UNLIMITED");
-    run_write(&mut client, &mut reader, "set resource group query_total_test");
-    run_write(&mut client, &mut reader, "prepare query_total_read from 'select id from test.query_total_test'");
-    run_write(&mut client, &mut reader, "prepare query_total_set_operation from 'select 1 union all select 2'");
+    setup(&mut client, &mut reader, "set resource group query_total_test");
+    setup(&mut client, &mut reader, "prepare query_total_read from 'select id from test.query_total_test'");
+    setup(&mut client, &mut reader, "prepare query_total_set_operation from 'select 1 union all select 2'");
     for (sql, result, sql_type) in [
         ("execute query_total_read", "OK", "Select"),
         ("execute query_total_set_operation", "OK", "Select"),
