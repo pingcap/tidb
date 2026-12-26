@@ -144,7 +144,16 @@ func TestIfNull(t *testing.T) {
 		}
 	}
 
-	_, err := funcs[ast.Ifnull].getFunction(ctx, []Expression{NewZero(), NewZero()})
+	// An invalid path returns both a NULL flag and an error. IFNULL must propagate the error.
+	args := primitiveValsToConstants(ctx, []any{jsonInt.GetMysqlJSON(), "$["})
+	extract, err := newFunctionForTest(ctx, ast.JSONExtract, args...)
+	require.NoError(t, err)
+	ifNull, err := newFunctionForTest(ctx, ast.Ifnull, extract, args[0])
+	require.NoError(t, err)
+	_, err = ifNull.Eval(ctx, chunk.Row{})
+	require.True(t, types.ErrInvalidJSONPath.Equal(err))
+
+	_, err = funcs[ast.Ifnull].getFunction(ctx, []Expression{NewZero(), NewZero()})
 	require.NoError(t, err)
 
 	_, err = funcs[ast.Ifnull].getFunction(ctx, []Expression{NewZero()})
