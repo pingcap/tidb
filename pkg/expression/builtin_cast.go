@@ -1588,7 +1588,7 @@ func (b *builtinCastDecimalAsIntSig) evalInt(ctx EvalContext, row chunk.Row) (re
 
 	if types.ErrOverflow.Equal(err) {
 		ec := errCtx(ctx)
-		warnErr := types.ErrTruncatedWrongVal.GenWithStackByArgs("DECIMAL", val)
+		warnErr := types.ErrTruncatedWrongVal.GenWithStackByArgs("DECIMAL", val.String())
 		err = ec.HandleErrorWithAlias(err, err, warnErr)
 	}
 
