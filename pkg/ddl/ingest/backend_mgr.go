@@ -60,9 +60,9 @@ type BackendCtxBuilder struct {
 	etcdClient *clientv3.Client
 	importTS   uint64
 
-	sessPool   *sess.Pool
-	physicalID int64
-	checkDup   bool
+	checkpointSession *sess.Session
+	physicalID        int64
+	checkDup          bool
 }
 
 // WithImportDistributedLock needs a etcd client to maintain a distributed lock during partial import.
@@ -72,12 +72,13 @@ func (b *BackendCtxBuilder) WithImportDistributedLock(etcdCli *clientv3.Client, 
 	return b
 }
 
-// WithCheckpointManagerParam only is used by non-DXF local ingest mode.
-func (b *BackendCtxBuilder) WithCheckpointManagerParam(
-	sessPool *sess.Pool,
+// WithCheckpointSession lends the non-DXF coordinator's session to the
+// checkpoint manager until BackendCtx.Close returns.
+func (b *BackendCtxBuilder) WithCheckpointSession(
+	se *sess.Session,
 	physicalID int64,
 ) *BackendCtxBuilder {
-	b.sessPool = sessPool
+	b.checkpointSession = se
 	b.physicalID = physicalID
 	return b
 }
@@ -111,8 +112,8 @@ func (b *BackendCtxBuilder) Build(cfg *local.BackendConfig, bd *local.Backend) (
 	//nolint: forcetypeassert
 	pdCli := store.(tikv.Storage).GetRegionCache().PDClient()
 	var cpMgr *CheckpointManager
-	if b.sessPool != nil {
-		cpMgr, err = NewCheckpointManager(ctx, b.sessPool, b.physicalID, job.ID, jobSortPath, pdCli)
+	if b.checkpointSession != nil {
+		cpMgr, err = NewCheckpointManager(ctx, b.checkpointSession, b.physicalID, job.ID, jobSortPath, pdCli)
 		if err != nil {
 			logutil.Logger(ctx).Warn("create checkpoint manager failed",
 				zap.Int64("jobID", job.ID),

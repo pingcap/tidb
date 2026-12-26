@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ngaut/pools"
 	"github.com/pingcap/tidb/pkg/ddl/ingest"
@@ -55,15 +56,11 @@ func TestCheckpointManager(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("insert into mysql.tidb_ddl_reorg (job_id, ele_id, ele_type) values (1, 1, '_idx_');")
-	rs := pools.NewResourcePool(func() (pools.Resource, error) {
-		newTk := testkit.NewTestKit(t, store)
-		return newTk.Session(), nil
-	}, 8, 8, 0)
-	ctx := context.Background()
-	sessPool := session.NewSessionPool(rs)
+	ctx := t.Context()
+	se := session.NewSession(testkit.NewTestKit(t, store).Session())
 	tmpFolder := t.TempDir()
 	createDummyFile(t, tmpFolder)
-	mgr, err := ingest.NewCheckpointManager(ctx, sessPool, 1, 1, tmpFolder, &mockGetTSClient{pts: 12, lts: 34})
+	mgr, err := ingest.NewCheckpointManager(ctx, se, 1, 1, tmpFolder, &mockGetTSClient{pts: 12, lts: 34})
 	require.NoError(t, err)
 	defer mgr.Close()
 
@@ -136,20 +133,30 @@ func TestCheckpointManagerUpdateReorg(t *testing.T) {
 	rs := pools.NewResourcePool(func() (pools.Resource, error) {
 		newTk := testkit.NewTestKit(t, store)
 		return newTk.Session(), nil
-	}, 8, 8, 0)
-	ctx := context.Background()
+	}, 2, 2, 0)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	sessPool := session.NewSessionPool(rs)
 	tmpFolder := t.TempDir()
 	createDummyFile(t, tmpFolder)
 	expectedTS := oracle.ComposeTS(13, 35)
-	mgr, err := ingest.NewCheckpointManager(ctx, sessPool, 1, 1, tmpFolder, &mockGetTSClient{pts: 12, lts: 34})
+	// The coordinator and a busy worker hold every session during a partial import.
+	coordinator, err := sessPool.Get()
 	require.NoError(t, err)
+	defer sessPool.Put(coordinator)
+	mgr, err := ingest.NewCheckpointManager(ctx, session.NewSession(coordinator), 1, 1, tmpFolder, &mockGetTSClient{pts: 12, lts: 34})
+	require.NoError(t, err)
+	defer mgr.Close()
+	worker, err := sessPool.Get()
+	require.NoError(t, err)
+	defer sessPool.Put(worker)
+	require.Zero(t, rs.Available())
 
 	mgr.Register(0, []byte{'1', '9'})
 	mgr.UpdateTotalKeys(0, 100, true)
 	mgr.UpdateWrittenKeys(0, 100)
 	require.NoError(t, mgr.AdvanceWatermark(true))
-	mgr.Close() // Wait the global checkpoint to be updated to the reorg table.
+	// The checkpoint must be durable before the import returns, even before Close.
 	r, err := tk.Exec("select reorg_meta from mysql.tidb_ddl_reorg where job_id = 1 and ele_id = 1;")
 	require.NoError(t, err)
 	req := r.NewChunk(nil)
@@ -187,15 +194,11 @@ func TestCheckpointManagerResumeReorg(t *testing.T) {
 	reorgMetaRaw, err := json.Marshal(reorgMeta)
 	require.NoError(t, err)
 	tk.MustExec("insert into mysql.tidb_ddl_reorg (job_id, ele_id, ele_type, reorg_meta) values (1, 1, '_idx_', ?);", reorgMetaRaw)
-	rs := pools.NewResourcePool(func() (pools.Resource, error) {
-		newTk := testkit.NewTestKit(t, store)
-		return newTk.Session(), nil
-	}, 8, 8, 0)
-	ctx := context.Background()
-	sessPool := session.NewSessionPool(rs)
+	ctx := t.Context()
+	se := session.NewSession(testkit.NewTestKit(t, store).Session())
 	tmpFolder := t.TempDir()
 	// checkpoint manager should not use local checkpoint if the folder is empty
-	mgr, err := ingest.NewCheckpointManager(ctx, sessPool, 1, 1, tmpFolder, nil)
+	mgr, err := ingest.NewCheckpointManager(ctx, se, 1, 1, tmpFolder, nil)
 	require.NoError(t, err)
 	defer mgr.Close()
 	require.True(t, mgr.IsKeyProcessed([]byte{'1', '9'}))
@@ -206,7 +209,8 @@ func TestCheckpointManagerResumeReorg(t *testing.T) {
 	require.EqualValues(t, 123456, mgr.GetTS())
 
 	createDummyFile(t, tmpFolder)
-	mgr2, err := ingest.NewCheckpointManager(ctx, sessPool, 1, 1, tmpFolder, nil)
+	se2 := session.NewSession(testkit.NewTestKit(t, store).Session())
+	mgr2, err := ingest.NewCheckpointManager(ctx, se2, 1, 1, tmpFolder, nil)
 	require.NoError(t, err)
 	defer mgr2.Close()
 	require.True(t, mgr2.IsKeyProcessed([]byte{'1', '9'}))
