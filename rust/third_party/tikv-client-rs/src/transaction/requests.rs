@@ -905,6 +905,7 @@ impl Shardable for kvrpcpb::PrewriteRequest {
     // adds its regions to `PrewriteRegionNum`, and the first one's batches
     // are `prewriteTotalReqNum`.
     fn observe_grouping(&self, region_groups: usize, batches: usize, _regroup: bool) {
+        crate::stats::observe_two_pc_regions("2pc_prewrite", self.context.as_ref(), region_groups);
         if let Some(committer) =
             crate::util::committer_detail_from_context(&crate::trace::current_trace_context())
         {
@@ -1125,6 +1126,15 @@ impl Shardable for kvrpcpb::CommitRequest {
         take_commit_shards_blocking(self, pd_client, |batch| batch)
     }
 
+    // client-go groups all of a commit's keys once. An ordinary commit sends
+    // its primary batch and the others as two requests, so the committer
+    // counted that grouping (`primary_commit_batch`).
+    fn observe_grouping(&self, region_groups: usize, _batches: usize, regroup: bool) {
+        if regroup || self.use_async_commit {
+            crate::stats::observe_two_pc_regions("2pc_commit", self.context.as_ref(), region_groups);
+        }
+    }
+
     // client-go's 2PC batch executor keeps each batch's Backoffer apart.
     fn absorbs_forked_backoff(&self) -> bool {
         false
@@ -1244,6 +1254,14 @@ impl Shardable for kvrpcpb::BatchRollbackRequest {
         two_pc_key_shards::<Self>(std::mem::take(&mut self.keys), pd_client)
     }
 
+    // The committer counts the first grouping, whose primary batch it sends
+    // as a request of its own (`rollback_with_retry_owner_blocking`).
+    fn observe_grouping(&self, region_groups: usize, _batches: usize, regroup: bool) {
+        if regroup {
+            crate::stats::observe_two_pc_regions("2pc_cleanup", self.context.as_ref(), region_groups);
+        }
+    }
+
     // client-go's 2PC batch executor keeps each batch's Backoffer apart.
     fn absorbs_forked_backoff(&self) -> bool {
         false
@@ -1335,6 +1353,10 @@ impl Shardable for kvrpcpb::PessimisticRollbackRequest {
         pd_client: &'a Arc<impl PdClient>,
     ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         two_pc_key_shards::<Self>(std::mem::take(&mut self.keys), pd_client)
+    }
+
+    fn observe_grouping(&self, region_groups: usize, _batches: usize, _regroup: bool) {
+        crate::stats::observe_two_pc_regions("2pc_pessimistic_rollback", self.context.as_ref(), region_groups);
     }
 
     // client-go's 2PC batch executor keeps each batch's Backoffer apart.
@@ -1569,6 +1591,7 @@ impl Shardable for kvrpcpb::PessimisticLockRequest {
         if !regroup {
             return;
         }
+        crate::stats::observe_two_pc_regions("2pc_pessimistic_lock", self.context.as_ref(), region_groups);
         if let Some(details) =
             crate::util::lock_keys_details_from_context(&crate::trace::current_trace_context())
         {

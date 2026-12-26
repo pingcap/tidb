@@ -2241,7 +2241,7 @@ impl<PdC: PdClient> BatchGet<PdC> {
         keys: Vec<Key>,
         need_commit_ts: bool,
     ) -> Result<BTreeMap<Key, ValueEntry>> {
-        let _timer = crate::stats::snapshot_command_timer("batch_get", self.internal);
+        let _timer = crate::stats::txn_command_timer("batch_get", self.internal);
         let settings = self.settings;
         let snapshot_version = settings.timestamp.version();
         let keyspace = settings.keyspace;
@@ -2323,7 +2323,7 @@ impl<PdC: PdClient> BatchGet<PdC> {
     /// Sends the BatchGet for the physical `keys` and returns the pairs that
     /// exist, with physical keys.
     pub(crate) async fn run(self, keys: Vec<Key>) -> Result<Vec<KvPair>> {
-        let _timer = crate::stats::snapshot_command_timer("batch_get", self.internal);
+        let _timer = crate::stats::txn_command_timer("batch_get", self.internal);
         let settings = self.settings;
         let snapshot_version = settings.timestamp.version();
         let keyspace = settings.keyspace;
@@ -3903,7 +3903,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             // backoffer, recording metrics, or checking visibility.
             return Ok(Vec::<KvPair>::new().into_iter());
         }
-        let _timer = crate::stats::snapshot_command_timer(
+        let _timer = crate::stats::txn_command_timer(
             "batch_get",
             self.commit_settings.request_source.is_internal(),
         );
@@ -4572,6 +4572,10 @@ impl<PdC: PdClient> Transaction<PdC> {
         // exitAggressiveLockingIfInapplicable. Keep the callback alive across
         // every later return (and future cancellation), but do not invoke it
         // when that source preflight rejects shared aggressive locking.
+        let _timer = crate::stats::txn_command_timer(
+            if context.in_share_mode { "shared_lock_keys" } else { "lock_keys" },
+            self.commit_settings.request_source.is_internal(),
+        );
         let _callback = LockKeysCallbackGuard::new(callback);
         if self.aggressive_locking.is_some() && !self.is_pessimistic() {
             return Err(Error::StringError(
@@ -5260,6 +5264,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             fail::remove("tikvclient/mockCommitErrorOpt");
             return Err(Error::StringError("mock commit error".to_owned()));
         }
+        let _timer = crate::stats::txn_command_timer("commit", self.commit_settings.request_source.is_internal());
 
         // client-go initializes the pipelined committer eagerly, then treats an
         // untouched MemBuffer as an ordinary read-only commit. Do not rotate an
@@ -5790,6 +5795,10 @@ impl<PdC: PdClient> Transaction<PdC> {
             }
         }
 
+        // client-go observes a rollback that reached its end; nothing below
+        // returns an error.
+        let _timer = crate::stats::txn_command_timer("rollback", self.commit_settings.request_source.is_internal());
+
         // Go `KVTxn.Rollback`: this test hook leaves only pessimistic locks behind.
         if matches!(self.options.kind, TransactionKind::Pessimistic(_)) && !prewritten {
             if let Some(value) = crate::util::eval_failpoint_blocking("onRollback", crate::util::FailpointValue).ok().flatten() {
@@ -5875,6 +5884,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         ) {
             return Some(Err(crate::error::StaticError::InvalidTransaction.into()));
         }
+        let _timer = crate::stats::txn_command_timer("rollback", self.commit_settings.request_source.is_internal());
         self.set_status(TransactionStatus::Rolledback);
         Some(Ok(()))
     }
@@ -7106,6 +7116,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 located = Some(self.store.rpc.region_for_key_blocking(key)?);
             }
             let region_num = request.mutations.len() as i32;
+            crate::stats::observe_two_pc_regions("2pc_pessimistic_lock", request.context.as_ref(), request.mutations.len());
             crate::trace::with_active_trace_context(|context| {
                 if let Some(details) = crate::util::lock_keys_details_from_context(context) {
                     details.lock().unwrap().region_num = region_num;
@@ -7330,13 +7341,14 @@ impl<PdC: PdClient> Transaction<PdC> {
             .collect::<Result<Vec<_>>>()?;
         // client-go `doActionOnGroupMutations`: a pessimistic lock sets
         // `Stats.RegionNum` to the number of region groups.
+        let mut regions = located_shards
+            .iter()
+            .map(|(_, region)| region.id())
+            .collect::<Vec<_>>();
+        regions.dedup();
+        crate::stats::observe_two_pc_regions("2pc_pessimistic_lock", request.context.as_ref(), regions.len());
         crate::trace::with_active_trace_context(|context| {
             if let Some(details) = crate::util::lock_keys_details_from_context(context) {
-                let mut regions = located_shards
-                    .iter()
-                    .map(|(_, region)| region.id())
-                    .collect::<Vec<_>>();
-                regions.dedup();
                 details.lock().unwrap().region_num = regions.len() as i32;
             }
         });
@@ -11678,16 +11690,33 @@ impl<PdC: PdClient> Committer<PdC> {
     async fn primary_commit_batch(&self, primary_key: &Key) -> Result<Vec<Key>> {
         // A pipelined commit names the primary alone; the flushed locks are
         // resolved by range (client-go `commitFlushedMutations`).
+        let internal = self.settings.request_source.is_internal();
         if self.settings.pipelined.enable {
+            crate::stats::observe_committer_regions("2pc_commit", internal, 1);
             return Ok(vec![primary_key.clone()]);
         }
         let region = self.rpc.region_for_key(primary_key).await?;
-        let mut keys: Vec<&Key> = self
-            .mutations
-            .iter()
-            .map(|mutation| <&Key>::from(&mutation.key))
-            .filter(|key| region.contains(key))
-            .collect();
+        let mut keys: Vec<&Key> = Vec::new();
+        // client-go `groupMutations`: the regions of all the keys, which are
+        // in key order.
+        let mut regions = 0;
+        let mut in_primary_region = false;
+        let mut other: Option<RegionWithLeader> = None;
+        for mutation in &self.mutations {
+            let key = <&Key>::from(&mutation.key);
+            if region.contains(key) {
+                regions += usize::from(!in_primary_region);
+                in_primary_region = true;
+                keys.push(key);
+            } else {
+                in_primary_region = false;
+                if !other.as_ref().is_some_and(|other| other.contains(key)) {
+                    other = Some(self.rpc.region_for_key(key).await?);
+                    regions += 1;
+                }
+            }
+        }
+        crate::stats::observe_committer_regions("2pc_commit", internal, regions);
         keys.sort_unstable();
         let limit = if crate::util::eval_failpoint_async("twoPCRequestBatchSizeLimit", crate::util::FailpointValue).await.ok().flatten().is_some() { 1 }
             else { crate::kv::TXN_COMMIT_BATCH_SIZE.load(atomic::Ordering::Relaxed) };
@@ -12222,6 +12251,9 @@ impl<PdC: PdClient> Committer<PdC> {
                     .collect::<Vec<_>>())
                     .into_iter()
                     .collect::<Result<Vec<_>>>()?;
+                let mut regions = located_shards.iter().map(|(_, region)| region.id()).collect::<Vec<_>>();
+                regions.dedup();
+                crate::stats::observe_committer_regions("2pc_cleanup", self.settings.request_source.is_internal(), regions.len());
                 let primary_key = self.primary_key.as_ref().map(<&[u8]>::from);
                 let primary_batch = (located_shards.len() > 1)
                     .then(|| {
@@ -22353,6 +22385,81 @@ mod tests {
         assert!(stats.lock_rpc_time_ns > 0);
         assert_ne!(stats.detail.slowest_region, 0);
         assert_eq!(stats.backoff_time_ns, 0);
+    }
+
+    /// client-go `doActionOnGroupMutations` counts the regions of each of a
+    /// transaction's phases once, and `LockKeys`, `Commit` and `Rollback`
+    /// time themselves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_a_transaction_records_its_phases() {
+        use crate::stats::{observed_txn_commands, observed_txn_regions};
+        let refuse = Arc::new(AtomicBool::new(false));
+        let refused = Arc::clone(&refuse);
+        let rpc = Arc::new(MockPdClient::with_client_and_regions(
+            MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
+                if request.is::<kvrpcpb::PessimisticLockRequest>() {
+                    return Ok(Box::<kvrpcpb::PessimisticLockResponse>::default() as Box<dyn Any>);
+                }
+                if request.is::<kvrpcpb::PrewriteRequest>() {
+                    let mut response = kvrpcpb::PrewriteResponse::default();
+                    if refused.load(Ordering::SeqCst) {
+                        response.errors.push(kvrpcpb::KeyError { abort: "refused".to_owned(), ..Default::default() });
+                    }
+                    return Ok(Box::new(response) as Box<dyn Any>);
+                }
+                if request.is::<kvrpcpb::CommitRequest>() {
+                    return Ok(Box::<kvrpcpb::CommitResponse>::default() as Box<dyn Any>);
+                }
+                if request.is::<kvrpcpb::BatchRollbackRequest>() {
+                    return Ok(Box::<kvrpcpb::BatchRollbackResponse>::default() as Box<dyn Any>);
+                }
+                assert!(request.is::<kvrpcpb::PessimisticRollbackRequest>());
+                Ok(Box::<kvrpcpb::PessimisticRollbackResponse>::default() as Box<dyn Any>)
+            }),
+            vec![MockPdClient::region1(), MockPdClient::region2(), MockPdClient::region3()],
+        ));
+        rpc.set_timestamp(Timestamp::from_version(10));
+        let begin = || {
+            Transaction::new(
+                Timestamp::from_version(5),
+                Arc::clone(&rpc),
+                TransactionOptions::new_pessimistic()
+                    .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                    .drop_check(CheckLevel::None),
+                Keyspace::Disable,
+            )
+        };
+        let keys = || [vec![1], vec![2], vec![20], vec![250, 250]];
+
+        let mut committed = begin();
+        committed.lock_keys(keys()).await.unwrap();
+        for key in keys() {
+            committed.put(key, b"v".to_vec()).await.unwrap();
+        }
+        committed.commit().await.unwrap();
+        let mut rolled_back = begin();
+        rolled_back.lock_keys(keys()).await.unwrap();
+        rolled_back.rollback().await.unwrap();
+        assert_eq!(observed_txn_regions("2pc_pessimistic_lock"), (2, 6.0));
+        assert_eq!(observed_txn_regions("2pc_prewrite"), (1, 3.0));
+        assert_eq!(observed_txn_regions("2pc_commit"), (1, 3.0));
+        assert_eq!(observed_txn_regions("2pc_pessimistic_rollback"), (1, 3.0));
+        assert_eq!(observed_txn_regions("2pc_cleanup"), (0, 0.0));
+
+        refuse.store(true, Ordering::SeqCst);
+        let mut failed = begin();
+        for key in keys() {
+            failed.put(key, b"v".to_vec()).await.unwrap();
+        }
+        failed.commit().await.unwrap_err();
+        let started = std::time::Instant::now();
+        while observed_txn_regions("2pc_cleanup").0 == 0 && started.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(observed_txn_regions("2pc_cleanup"), (1, 3.0));
+        assert_eq!(observed_txn_commands("lock_keys"), 2);
+        assert_eq!(observed_txn_commands("commit"), 2);
+        assert_eq!(observed_txn_commands("rollback"), 1);
     }
 
     /// client-go's committer charges `CommitDetails` per batch: the prewrite

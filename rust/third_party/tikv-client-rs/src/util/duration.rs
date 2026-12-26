@@ -8,7 +8,13 @@ use std::time::Duration;
 /// Go `util.FormatDuration` (`util/execdetails.go`): the duration with less
 /// precision, for the runtime statistics of EXPLAIN ANALYZE.
 pub fn format_duration(duration: Duration) -> String {
-    go_duration_string(prune_precision(duration_nanos(duration)))
+    go_duration_string(prune_precision(go_duration(duration)))
+}
+
+/// The duration as Go's `time.Duration`, whose arithmetic wraps: a counter
+/// that TiKV sent below zero, as a `u64`, is a negative duration.
+pub(crate) fn go_duration(duration: Duration) -> i64 {
+    duration.as_nanos() as i64
 }
 
 fn prune_precision(d: i64) -> i64 {
@@ -27,7 +33,7 @@ fn prune_precision(d: i64) -> i64 {
     let scale = if d < 10 * unit { 100.0 } else { 10.0 };
     // Go rounds the float, so 1.145ms (0.145*100 is 14.499...) is 1.14ms.
     let decimal = (decimal * scale).round() / scale;
-    integer + (decimal * unit as f64) as i64
+    integer.wrapping_add((decimal * unit as f64) as i64)
 }
 
 /// Go's `time.Duration` is a signed int64 nanosecond count.
@@ -282,6 +288,19 @@ mod tests {
             (Duration::from_micros(1_155), "1.16ms"),
         ] {
             assert_eq!(format_duration(duration), expected);
+        }
+    }
+
+    /// client-go prints a wrapped counter as a negative duration.
+    #[test]
+    fn formats_wrapped_durations_as_client_go() {
+        for (nanos, expected) in [
+            (i64::MAX, "-2562047h47m16.809551616s"),
+            (i64::MAX - 1_000_000_000, "2562047h47m15.9s"),
+            (-125, "-125ns"),
+            (-5_000_000, "-5ms"),
+        ] {
+            assert_eq!(format_duration(Duration::from_nanos(nanos as u64)), expected);
         }
     }
 

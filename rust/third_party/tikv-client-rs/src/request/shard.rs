@@ -382,7 +382,7 @@ pub trait Shardable {
     /// `region_groups` regions and `batches` batches: on the request's first
     /// grouping, and again (`regroup`) when a region error relocates a batch
     /// (`handleRegionError` running the action's `doActionOnMutations`).
-    /// Only prewrite and pessimistic lock record it.
+    /// The 2PC actions record it.
     fn observe_grouping(&self, _region_groups: usize, _batches: usize, _regroup: bool) {}
 
     /// client-go's batch executor finished one concurrent batch on its own

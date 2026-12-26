@@ -307,15 +307,18 @@ pub(crate) fn keyspace_id(keyspace: Keyspace) -> u32 {
 
 fn build_http_client() -> Result<Client> {
     let config = get_global_config();
+    // As Go's own `http.Transport`: no proxy, and with TLS only the cluster's
+    // CA is trusted.
     let mut builder = Client::builder()
+        .no_proxy()
         .timeout(Duration::from_millis(build_txn_file_max_backoff_ms()))
         .pool_idle_timeout(TXN_FILE_HTTP_IDLE_TIMEOUT)
         .pool_max_idle_per_host(20);
     if !config.security.cluster_ssl_ca.is_empty() {
         let ca = fs::read(&config.security.cluster_ssl_ca)?;
-        let certificate = Certificate::from_pem(&ca)
+        let certificates = Certificate::from_pem_bundle(&ca)
             .map_err(|error| Error::StringError(format!("failed to append ca certs: {error}")))?;
-        builder = builder.add_root_certificate(certificate);
+        builder = builder.tls_certs_only(certificates);
         if !config.security.cluster_ssl_cert.is_empty()
             && !config.security.cluster_ssl_key.is_empty()
         {

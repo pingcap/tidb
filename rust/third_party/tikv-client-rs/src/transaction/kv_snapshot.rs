@@ -431,7 +431,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             let internal = mu.request_source.is_internal();
             if let Some(entry) = mu.cache.get(&key, return_commit_ts) {
                 drop(mu);
-                let _timer = crate::stats::snapshot_command_timer("get", internal);
+                let _timer = crate::stats::txn_command_timer("get", internal);
                 return Ok(entry);
             }
             let leader_read = !mu.replica_read_config.read_type.is_follower_read()
@@ -492,7 +492,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         let Some((internal, _trace, cache_key, attempt)) = direct else {
             return crate::go::block_on(self.get_planned(key, return_commit_ts, None));
         };
-        let timer = crate::stats::snapshot_command_timer("get", internal);
+        let timer = crate::stats::txn_command_timer("get", internal);
         match attempt.run()? {
             crate::transaction::transaction::DirectGet::Done(entry) => {
                 if let Some(cache_key) = cache_key {
@@ -575,7 +575,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         &self,
         key: Key,
         return_commit_ts: bool,
-        timer: Option<crate::stats::SnapshotCommandTimer>,
+        timer: Option<crate::stats::TxnCommandTimer>,
     ) -> Result<Option<ValueEntry>> {
         let (internal, trace, cache_key, run_entry) = {
             let mu = self.read_mu();
@@ -660,7 +660,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             }
         };
         let read = async move {
-            let _timer = timer.unwrap_or_else(|| crate::stats::snapshot_command_timer("get", internal));
+            let _timer = timer.unwrap_or_else(|| crate::stats::txn_command_timer("get", internal));
             // client-go `KVSnapshot.get` opens its span and discards the
             // derived ctx.
             let entry = crate::trace::detached_client_span("tikvSnapshot.get", run_entry).await?;
