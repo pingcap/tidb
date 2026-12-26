@@ -143,8 +143,15 @@ themselves:
   step deletes only groups whose ID and range both match. It retries transient PD
   errors without a limit and keeps the error that started the rollback as the
   job result.
-- `DROP AFFINITY TABLE GROUP` can be cancelled while the group is public. Its
-  second step runs in the delete-only state: it deletes the PD groups by ID,
+- Creating a member table (`CREATE TABLE ... AFFINITY TABLE GROUP = g`) takes a
+  member slot in the transaction that submits the job. The slot determines the
+  partition IDs, while the table ID is an ordinary global ID. Slots are never
+  returned, even if the job is cancelled. Such a job is submitted alone, so it is
+  not merged by fast create table. It depends on the group in shared mode, and the
+  owner checks the group and the partition IDs again. A member has no PD groups of
+  its own, so the table affinity paths above, including the reconciler, skip it.
+- `DROP AFFINITY TABLE GROUP` fails while the group has member tables. It can be
+  cancelled while the group is public. Its second step runs in the delete-only state: it deletes the PD groups by ID,
   checks that they are gone, and removes the metadata. Errors in this state are
   retried until the job finishes.
 

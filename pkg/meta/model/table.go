@@ -1709,6 +1709,16 @@ func (t *SoftdeleteInfo) Clone() *SoftdeleteInfo {
 type TableAffinityInfo struct {
 	// Level indicates the affinity level of the table.
 	Level string `json:"level"`
+	// GroupID and GroupName refer to the affinity table group of a member table.
+	// The ID identifies the group, and the name is only for display.
+	GroupID   int64  `json:"group_id,omitempty"`
+	GroupName string `json:"group_name,omitempty"`
+}
+
+// IsAffinityTableGroupMember returns whether the table is a member of an
+// affinity table group. A member has no PD affinity groups of its own.
+func (t *TableInfo) IsAffinityTableGroupMember() bool {
+	return t.Affinity != nil && t.Affinity.Level == ast.TableAffinityLevelPartitionGroup
 }
 
 // NewTableAffinityInfoWithLevel creates a new TableAffinityInfo with level

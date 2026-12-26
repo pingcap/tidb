@@ -1660,7 +1660,9 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 		}
 	}
 
-	if tableInfo.Affinity != nil {
+	if tableInfo.IsAffinityTableGroupMember() {
+		fmt.Fprintf(buf, " /*T![%s] AFFINITY TABLE GROUP=%s */", tidb.FeatureIDAffinityTableGroup, stringutil.Escape(tableInfo.Affinity.GroupName, sqlMode))
+	} else if tableInfo.Affinity != nil {
 		fmt.Fprintf(buf, " /*T![%s] AFFINITY='%s' */", tidb.FeatureIDAffinity, tableInfo.Affinity.Level)
 	}
 

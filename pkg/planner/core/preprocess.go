@@ -1461,7 +1461,8 @@ func (p *preprocessor) checkCreateTableGrammar(stmt *ast.CreateTableStmt) {
 			}
 		}
 	}
-	if p.err = checkUnsupportedTableOptions(stmt.Options); p.err != nil {
+	// ADMIN REPAIR TABLE keeps the old physical IDs, so it cannot create a member.
+	if p.err = checkUnsupportedTableOptions(stmt.Options, p.flag&inRepairTable == 0); p.err != nil {
 		return
 	}
 	if stmt.Select != nil {
@@ -1930,7 +1931,7 @@ func (p *preprocessor) checkAlterTableGrammar(stmt *ast.AlterTableStmt) {
 				return
 			}
 		}
-		if p.err = checkUnsupportedTableOptions(spec.Options); p.err != nil {
+		if p.err = checkUnsupportedTableOptions(spec.Options, false); p.err != nil {
 			return
 		}
 		switch spec.Tp {
@@ -1999,7 +2000,7 @@ func checkIndexInfo(indexName string, indexPartSpecifications []*ast.IndexPartSp
 }
 
 // checkUnsupportedTableOptions checks if there exists unsupported table options
-func checkUnsupportedTableOptions(options []*ast.TableOption) error {
+func checkUnsupportedTableOptions(options []*ast.TableOption, allowAffinityTableGroup bool) error {
 	var err error
 	for _, option := range options {
 		switch option.Tp {
@@ -2010,8 +2011,9 @@ func checkUnsupportedTableOptions(options []*ast.TableOption) error {
 		case ast.TableOptionEngine:
 			err = checkTableEngine(option.StrValue)
 		case ast.TableOptionAffinityTableGroup:
-			// TODO: remove this case when DDL handles the AFFINITY TABLE GROUP option.
-			err = plannererrors.ErrNotSupportedYet.GenWithStackByArgs("AFFINITY TABLE GROUP")
+			if !allowAffinityTableGroup {
+				err = plannererrors.ErrNotSupportedYet.GenWithStackByArgs("AFFINITY TABLE GROUP")
+			}
 		}
 		if err != nil {
 			return err

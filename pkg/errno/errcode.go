@@ -1197,6 +1197,9 @@ const (
 	ErrInvalidAffinityTableGroup      = 8282
 	ErrAffinityTableGroupIDBudget     = 8283
 	ErrAffinityTableGroupInconsistent = 8284
+	ErrAffinityTableGroupInUse        = 8285
+	ErrAffinityTableGroupSlotsUsedUp  = 8286
+	ErrAffinityTableGroupMember       = 8287
 
 	// [8800, 8900) are reserved for a downstream fork
 

@@ -1721,6 +1721,21 @@ error = '''
 Affinity table group conflicts with PD: %s
 '''
 
+["ddl:8285"]
+error = '''
+Affinity table group '%-.192s' still has member tables
+'''
+
+["ddl:8286"]
+error = '''
+All %d member slots of affinity table group '%-.192s' are used up; create a new group for more tables
+'''
+
+["ddl:8287"]
+error = '''
+Invalid operation or definition for a member table of an affinity table group: %s
+'''
+
 ["ddl:9014"]
 error = '''
 TiFlash backfill index failed: %s

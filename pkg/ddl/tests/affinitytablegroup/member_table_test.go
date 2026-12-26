@@ -1,0 +1,399 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package affinitytablegroup
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func (e *testEnv) table(name string) *model.TableInfo {
+	tbl, err := e.dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr(name))
+	require.NoError(e, err)
+	return tbl.Meta()
+}
+
+func (e *testEnv) nextSlot(group *model.AffinityTableGroupInfo) int64 {
+	slot, err := e.meta().GetAffinityTableGroupNextSlot(group.ID)
+	require.NoError(e, err)
+	return slot
+}
+
+// requireMember checks the reference to the group and the physical IDs of a
+// member table, and returns its slot.
+func (e *testEnv) requireMember(name string, group *model.AffinityTableGroupInfo) int64 {
+	tblInfo := e.table(name)
+	require.Equal(e, &model.TableAffinityInfo{Level: "partition_group", GroupID: group.ID, GroupName: group.Name.O}, tblInfo.Affinity)
+	require.Len(e, tblInfo.Partition.Definitions, int(group.Partitions))
+	slot := tblInfo.Partition.Definitions[0].ID - group.StartID
+	require.GreaterOrEqual(e, slot, int64(0))
+	require.Less(e, slot, e.nextSlot(group))
+	for i, def := range tblInfo.Partition.Definitions {
+		require.Equal(e, group.StartID+int64(i)*group.MemberSlots+slot, def.ID)
+	}
+	return slot
+}
+
+func TestCreateMemberTable(t *testing.T) {
+	e := newTestEnv(t)
+	e.tk.MustExec("create affinity table group `G``1` partitions 3 member_slots = 10")
+	group := e.group("g`1")
+
+	before := e.globalID()
+	e.tk.MustExec("create table t0 (a int, b int, primary key (a, b) clustered, key (b)) affinity table group = `g``1` partition by hash (a) partitions 3")
+	e.tk.MustQuery("show warnings").Check(testkit.Rows())
+	require.EqualValues(t, 0, e.requireMember("t0", group))
+	// Only the table and the job take global IDs.
+	require.Equal(t, before+1, e.table("t0").ID)
+	require.Equal(t, before+2, e.globalID())
+	e.tk.MustExec("insert into t0 values (1, 1), (2, 2), (3, 3)")
+	e.tk.MustQuery("select a from t0 partition (p1)").Check(testkit.Rows("1"))
+
+	// The allowed variants, which are recreated from SHOW CREATE TABLE. A retry of
+	// the submission takes no other slot.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockGenGIDRetryableError", "1*return(true)")
+	e.tk.MustExec("create table t1 (a tinyint unsigned, b bigint as (a) stored) shard_row_id_bits = 2 affinity table group 'G`1' " +
+		"partition by linear hash (b) (partition x, partition y comment 'c', partition z)")
+	require.EqualValues(t, 1, e.requireMember("t1", group))
+	createSQL := e.tk.MustQuery("show create table t1").Rows()[0][1].(string)
+	require.Contains(t, createSQL, "/*T![affinity_table_group] AFFINITY TABLE GROUP=`G``1` */\nPARTITION BY HASH (`b`)\n(PARTITION `x`")
+	e.tk.MustExec(strings.Replace(createSQL, "`t1`", "`t2`", 1))
+	require.EqualValues(t, 2, e.requireMember("t2", group))
+	e.tk.MustQuery("select tidb_affinity from information_schema.tables where table_name = 't2'").Check(testkit.Rows("partition_group"))
+
+	// An existing table takes no slot, whatever the state of the switch is.
+	e.tk.MustExec("set global tidb_enable_affinity_table_group = off")
+	const ifNotExists = "create table if not exists t2 (a int) affinity table group = `g``1` partition by hash (a) partitions 3"
+	e.tk.MustExec(ifNotExists)
+	e.tk.MustQuery("show warnings").Check(testkit.Rows("Note 1050 Table 'test.t2' already exists"))
+	require.EqualValues(t, 3, e.nextSlot(group))
+	e.tk.MustExec("set global tidb_enable_affinity_table_group = on")
+
+	// Dropping a member does not return its slot.
+	e.tk.MustExec("drop table t2")
+	e.tk.MustExec(ifNotExists)
+	require.EqualValues(t, 3, e.requireMember("t2", group))
+
+	// The last slot leaves less than 10% of the slots.
+	for i := 4; i < 9; i++ {
+		e.tk.MustExec(fmt.Sprintf("create table s%d (a int) affinity table group = `g``1` partition by hash (a) partitions 3", i))
+		e.tk.MustQuery("show warnings").Check(testkit.Rows())
+	}
+	e.tk.MustExec("create table s9 (a int) affinity table group = `g``1` partition by hash (a) partitions 3")
+	e.tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1105 affinity table group 'G`1' has 0 of 10 member slots left"))
+	before = e.globalID()
+	e.tk.MustGetErrCode("create table s10 (a int) affinity table group = `g``1` partition by hash (a) partitions 3", errno.ErrAffinityTableGroupSlotsUsedUp)
+	require.Equal(t, before, e.globalID())
+	require.Equal(t, e.pdGroups(group), e.pd.snapshot())
+}
+
+func TestMemberTableAdmission(t *testing.T) {
+	e := newTestEnv(t)
+	config.UpdateGlobal(func(conf *config.Config) { conf.EnableStorageClass = true })
+	defer config.UpdateGlobal(func(conf *config.Config) { conf.EnableStorageClass = false })
+	e.tk.MustExec("create affinity table group g partitions 2 member_slots = 100")
+	group := e.group("g")
+	e.tk.MustExec("create placement policy p followers = 1")
+	defer e.tk.MustExec("drop placement policy p")
+	e.tk.MustExec("create database db_policy placement policy = p")
+	defer e.tk.MustExec("drop database db_policy")
+	e.tk.MustExec("create table parent (a int primary key)")
+
+	const hash = " affinity table group = g partition by hash (a) partitions 2"
+	before := e.globalID()
+	for _, tc := range []struct {
+		sql     string
+		code    int
+		message string
+	}{
+		{"t (a int) affinity table group = g", errno.ErrAffinityTableGroupMember, "HASH"},
+		{"t (a int) affinity table group = g partition by key (a) partitions 2", errno.ErrAffinityTableGroupMember, "HASH"},
+		{"t (a int) affinity table group = g partition by hash (a) partitions 3", errno.ErrAffinityTableGroupMember, "3 partitions, but the group has 2"},
+		{"t (a int) affinity table group = g partition by hash (a+1) partitions 2", errno.ErrAffinityTableGroupMember, "integer column"},
+		{"t (a year)" + hash, errno.ErrAffinityTableGroupMember, "integer column"},
+		{"t (a bit(8))" + hash, errno.ErrAffinityTableGroupMember, "integer column"},
+		{"t (a varchar(8))" + hash, errno.ErrFieldTypeNotAllowedAsPartitionField, ""},
+		{"t (b int, a int as (b) virtual)" + hash, errno.ErrAffinityTableGroupMember, "virtual generated column"},
+		{"t (a int, b int, unique key (b))" + hash, errno.ErrGlobalIndexNotExplicitlySet, ""},
+		{"t (a int, b int, unique key (b) global)" + hash, errno.ErrAffinityTableGroupMember, "global index 'b'"},
+		{"t (a int, foreign key (a) references parent (a))" + hash, errno.ErrForeignKeyOnPartitioned, ""},
+		{"t (a int, foreign key (a) references missing (a))" + hash, errno.ErrForeignKeyOnPartitioned, ""},
+		{"t (a int, v vector(3), vector index ((vec_cosine_distance(v))))" + hash, errno.ErrAffinityTableGroupMember, "index 'vector_index'"},
+		{"t (a int) affinity = 'none'" + hash, errno.ErrAffinityTableGroupMember, "AFFINITY option"},
+		{"t (a int primary key clustered) pre_split_regions = 2" + hash, errno.ErrAffinityTableGroupMember, "PRE_SPLIT_REGIONS"},
+		{"t (a int)" + hash + " split between (0) and (100) regions 2", errno.ErrAffinityTableGroupMember, "SPLIT"},
+		{"t (a int) placement policy = p" + hash, errno.ErrAffinityTableGroupMember, "placement policy 'p'"},
+		{"t (a int) affinity table group = g partition by hash (a) (partition x placement policy = p, partition y)", errno.ErrAffinityTableGroupMember, "of partition 'x'"},
+		{"db_policy.t (a int)" + hash, errno.ErrAffinityTableGroupMember, "PLACEMENT POLICY = DEFAULT"},
+		{"t (a int) storage_class = 'IA'" + hash, errno.ErrAffinityTableGroupMember, "storage class"},
+		{"t (a int) affinity table group = missing partition by hash (a) partitions 2", errno.ErrAffinityTableGroupNotExists, ""},
+	} {
+		if strings.Contains(tc.sql, "missing (a)") {
+			e.tk.MustExec("set foreign_key_checks = 0")
+		}
+		err := e.tk.ExecToErr("create table " + tc.sql)
+		e.tk.MustExec("set foreign_key_checks = 1")
+		require.ErrorContains(t, err, fmt.Sprintf(":%d]", tc.code), tc.sql)
+		require.ErrorContains(t, err, tc.message, tc.sql)
+	}
+	for _, sql := range []string{
+		"create temporary table t (a int) affinity table group = g",
+		"create global temporary table t (a int) affinity table group = g on commit delete rows",
+	} {
+		e.tk.MustGetErrCode(sql, errno.ErrOptOnTemporaryTable)
+	}
+	e.tk.MustExec("set global tidb_enable_affinity_table_group = off")
+	e.tk.MustGetErrCode("create table t (a int)"+hash, errno.ErrAffinityTableGroupUnavailable)
+	e.tk.MustExec("set global tidb_enable_affinity_table_group = on")
+	require.Equal(t, before, e.globalID())
+	require.Zero(t, e.nextSlot(group))
+
+	e.tk.MustExec("create table db_policy.t (a int) placement policy = default" + hash)
+	// The session default for pre-splitting is ignored, unlike the table option.
+	e.tk.MustExec("set tidb_shard_row_id_bits = 2, tidb_pre_split_regions = 2")
+	e.tk.MustExec("create table t (a int)" + hash)
+	e.tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1105 tidb_pre_split_regions is ignored for a member table of an affinity table group"))
+	require.Zero(t, e.table("t").PreSplitRegions)
+	e.requireMember("t", group)
+}
+
+// TestConcurrentMemberTables submits members in one batch with ordinary tables.
+func TestConcurrentMemberTables(t *testing.T) {
+	e := newTestEnv(t)
+	e.tk.MustExec("set global tidb_enable_fast_create_table = on")
+	defer e.tk.MustExec("set global tidb_enable_fast_create_table = default")
+	e.tk.MustExec("create affinity table group g partitions 2 member_slots = 3")
+	group := e.group("g")
+
+	const members = 5
+	sqls := []string{"create table n0 (a int)", "create table n1 (a int)"}
+	for i := range members {
+		sqls = append(sqls, fmt.Sprintf("create table m%d (a int) affinity table group = g partition by hash (a) partitions 2", i))
+	}
+	var batched atomic.Bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", func(ch chan *ddl.JobWrapper) {
+		if batched.CompareAndSwap(false, true) {
+			// Do not use require, which would stop the submitter and hang the statements.
+			assert.Eventually(t, func() bool { return len(ch) == len(sqls)-1 }, 10*time.Second, time.Millisecond)
+		}
+	})
+	errs := make([]error, len(sqls))
+	var wg sync.WaitGroup
+	for i, sql := range sqls {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tk := testkit.NewTestKit(t, e.store)
+			tk.MustExec("use test")
+			errs[i] = tk.ExecToErr(sql)
+		}()
+	}
+	wg.Wait()
+
+	require.NoError(t, errs[0])
+	require.NoError(t, errs[1])
+	slots := make(map[int64]struct{})
+	for i, err := range errs[2:] {
+		if err == nil {
+			slot := e.requireMember(fmt.Sprintf("m%d", i), group)
+			require.NotContains(t, slots, slot)
+			slots[slot] = struct{}{}
+			continue
+		}
+		// DDLExec reports 8028 instead if another job has already changed the schema version.
+		require.Regexp(t, `^\[(ddl:8286|domain:8028)\]`, err.Error())
+	}
+	require.Equal(t, map[int64]struct{}{0: {}, 1: {}, 2: {}}, slots)
+	require.EqualValues(t, 3, e.nextSlot(group))
+}
+
+func TestMemberTableAndDropGroup(t *testing.T) {
+	e := newTestEnv(t)
+	const (
+		createGroup = "create affinity table group g partitions 2 member_slots = 10"
+		dropGroup   = "drop affinity table group g"
+		createTable = "create table t (a int) affinity table group = g partition by hash (a) partitions 2"
+	)
+	// runDuring submits sql while the first step of a job with the type is about to run.
+	runDuring := func(tp model.ActionType, sql, during string) (err, duringErr error) {
+		var once sync.Once
+		done := make(chan error, 1)
+		e.onStep(tp, func(*model.Job) {
+			once.Do(func() {
+				go func() {
+					tk := testkit.NewTestKit(t, e.store)
+					tk.MustExec("use test")
+					done <- tk.ExecToErr(during)
+				}()
+				tk := testkit.NewTestKit(t, e.store)
+				// Do not use require, which would stop the DDL worker and hang the statements.
+				assert.Eventually(t, func() bool {
+					return tk.MustQuery("select count(*) from mysql.tidb_ddl_job").Rows()[0][0] == "2"
+				}, 10*time.Second, 10*time.Millisecond)
+			})
+		})
+		err = e.tk.ExecToErr(sql)
+		duringErr = <-done
+		e.onStep(tp, func(*model.Job) {})
+		return err, duringErr
+	}
+
+	e.tk.MustExec(createGroup)
+	group := e.group("g")
+	err, duringErr := runDuring(model.ActionCreateTable, createTable, dropGroup)
+	require.NoError(t, err)
+	require.ErrorContains(t, duringErr, "[ddl:8285]")
+	require.Equal(t, group, e.group("g"))
+	e.requireMember("t", group)
+
+	// The executor rejects the statement before it allocates a job ID.
+	before := e.globalID()
+	e.tk.MustGetErrCode(dropGroup, errno.ErrAffinityTableGroupInUse)
+	require.Equal(t, before, e.globalID())
+	e.tk.MustExec("drop table t")
+
+	// A creation that waits for the drop fails, although a new group has the same name.
+	err, duringErr = runDuring(model.ActionDropAffinityTableGroup, dropGroup, createTable)
+	require.NoError(t, err)
+	require.ErrorContains(t, duringErr, "[schema:8280]")
+	e.requireNoGroup()
+
+	e.tk.MustExec(createGroup)
+	require.Zero(t, e.nextSlot(e.group("g")))
+	var recreateOnce sync.Once
+	e.onStep(model.ActionCreateTable, func(job *model.Job) {
+		recreateOnce.Do(func() {
+			args, err := model.GetCreateTableArgs(job)
+			require.NoError(t, err)
+			// The job was submitted for the first group.
+			args.TableInfo.Affinity.GroupID = group.ID
+			job.FillArgs(args)
+			_, err = job.Encode(true)
+			require.NoError(t, err)
+		})
+	})
+	e.tk.MustGetErrCode(createTable, errno.ErrAffinityTableGroupNotExists)
+	e.tk.MustExec(dropGroup)
+}
+
+func TestMemberTableOwnerChecks(t *testing.T) {
+	e := newTestEnv(t)
+	e.tk.MustExec("create affinity table group g partitions 2 member_slots = 10")
+	group := e.group("g")
+	const createTable = "create table t (a int) affinity table group = g partition by hash (a) partitions 2"
+
+	for _, tc := range []struct {
+		name   string
+		change func(defs []model.PartitionDefinition)
+	}{
+		{"unallocated slot", func(defs []model.PartitionDefinition) {
+			for i := range defs {
+				defs[i].ID++
+			}
+		}},
+		// The job takes slot 1, so both slots are allocated.
+		{"different slots", func(defs []model.PartitionDefinition) { defs[1].ID-- }},
+		{"other ordinals", func(defs []model.PartitionDefinition) { defs[0].ID, defs[1].ID = defs[1].ID, defs[0].ID }},
+	} {
+		e.onStep(model.ActionCreateTable, func(job *model.Job) {
+			args, err := model.GetCreateTableArgs(job)
+			require.NoError(t, err)
+			tc.change(args.TableInfo.Partition.Definitions)
+			job.FillArgs(args)
+			_, err = job.Encode(true)
+			require.NoError(t, err)
+		})
+		require.ErrorContains(t, e.tk.ExecToErr(createTable), "[ddl:8204]", tc.name)
+		require.Equal(t, model.JobStateCancelled, e.lastJob().State, tc.name)
+	}
+
+	// A cancelled job keeps its slot and leaves the groups in PD alone.
+	e.onStep(model.ActionCreateTable, func(job *model.Job) { require.Equal(t, "successful", e.cancel(job)) })
+	e.tk.MustGetErrCode(createTable, errno.ErrCancelledDDLJob)
+	require.Equal(t, e.pdGroups(group), e.pd.snapshot())
+
+	e.onStep(model.ActionCreateTable, func(*model.Job) {})
+	e.tk.MustExec(createTable)
+	require.EqualValues(t, 4, e.requireMember("t", group))
+}
+
+// TestMemberTableOtherDDL covers the statements that would break a member or
+// treat it as a table with affinity groups of its own.
+func TestMemberTableOtherDDL(t *testing.T) {
+	e := newTestEnv(t)
+	e.tk.MustExec("create affinity table group g partitions 2 member_slots = 10")
+	group := e.group("g")
+	atomic.StoreUint32(&ddl.EnableSplitTableRegion, 1)
+	defer atomic.StoreUint32(&ddl.EnableSplitTableRegion, 0)
+	e.tk.MustExec("set tidb_scatter_region = 'table'")
+	const definition = " (a int) affinity table group = g partition by hash (a) partitions 2"
+	e.tk.MustExec("create table t" + definition)
+	e.tk.MustExec("create table ordinary (a int) partition by hash (a) partitions 2")
+	countSplits := func(name string) (count int) {
+		for _, row := range e.tk.MustQuery("show table " + name + " regions").Rows() {
+			for _, def := range e.table(name).Partition.Definitions {
+				if strings.HasPrefix(row[1].(string), fmt.Sprintf("t_%d_", def.ID)) {
+					count++
+				}
+			}
+		}
+		return count
+	}
+	require.Equal(t, 2, countSplits("ordinary"))
+	require.Zero(t, countSplits("t"))
+
+	for _, sql := range []string{
+		"create table t2 like t",
+		"truncate table t",
+		"alter table t truncate partition p0",
+		"alter table t affinity = 'none'",
+		"alter table t affinity = 'partition'",
+		"alter table t affinity_policy = 'fixed'",
+		"alter table t partition p0 affinity_policy = 'fixed'",
+	} {
+		e.tk.MustGetErrCode(sql, errno.ErrAffinityTableGroupMember)
+	}
+	member := e.table("t").Clone()
+	member.Name = ast.NewCIStr("t2")
+	err := e.dom.DDLExecutor().CreateTableWithInfo(e.tk.Session(), ast.NewCIStr("test"), member, nil, ddl.WithIDAllocated(true))
+	require.ErrorContains(t, err, "[ddl:8287]")
+	require.EqualValues(t, 0, e.requireMember("t", group))
+	require.EqualValues(t, 1, e.nextSlot(group))
+
+	// Dropping members never touches the groups in PD.
+	e.pd.setHook(func(string) error { return pdError("400 Bad Request") })
+	e.tk.MustExec("drop table t")
+	e.tk.MustExec("create database d")
+	e.tk.MustExec("create table d.t" + definition)
+	e.tk.MustExec("drop database d")
+	e.pd.setHook(nil)
+	require.Equal(t, e.pdGroups(group), e.pd.snapshot())
+	e.tk.MustExec("drop affinity table group g")
+}
