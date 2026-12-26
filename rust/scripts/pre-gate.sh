@@ -25,6 +25,9 @@ check go-lock-audit env -C crates python3 ../scripts/go-lock-audit.py --check
 check go-shape-audit python3 -I scripts/go-shape-audit.py $master
 check go-copy-audit python3 -I scripts/go-copy-audit.py $master
 check go-copy-audit-test python3 -I scripts/tests/test_go_copy_audit.py
+check go-metric-audit python3 -I scripts/go-metric-audit.py $master --check
+check go-log-audit python3 -I scripts/go-log-audit.py $master
+check go-metric-audit-test python3 -I scripts/tests/test_go_metric_audit.py
 
 test=(env CARGO_INCREMENTAL=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
   cargo nextest run --cargo-profile gate --no-fail-fast)

@@ -4,8 +4,6 @@ code	tidb-ast::redact_url tidb-br::storage_url_for_restore_hash	51
 code	tidb-autoid-service::alloc_auto_id tidb-autoid::alloc	44
 code	tidb-copr::build_exceeds_bound_diag_fields tidb-copr::handle_cop_other_error	125
 code	tidb-copr::mpp_error_fields tidb-executor::dispatch_log_fields	41
-code	tidb-copr::recover tidb-ddl::recover_ddl_action	46
-code	tidb-copr::recover tidb-executor::scan_result	60
 code	tidb-datatype::calendar_time tidb-ddl-build::statement_instant_text	80
 code	tidb-datatype::default_field_type_for_value tidb-datatype::parser_default_field_type_for_value	370
 code	tidb-ddl-build::add_index_column_flag tidb-ddl::drop_index_column_flag	41
@@ -40,15 +38,12 @@ code	tidb-ddl::on_create_materialized_view tidb-ddl::on_create_materialized_view
 code	tidb-ddl::on_create_materialized_view_log tidb-ddl::on_create_materialized_view_shadow	103
 code	tidb-ddl::on_recover_schema tidb-ddl::on_recover_table	281
 code	tidb-ddl::on_reorganize_partition tidb-ddl::rollback_like_drop_partition	101
-code	tidb-ddl::panic_message tidb-mvservice::safe_execute	40
 code	tidb-ddl::partition_of tidb-infoschema::physical_table_info_by_id	42
 code	tidb-ddl::plan_persisted_check_constraint_job_step tidb-planner::update_assignment_targets_table	41
 code	tidb-ddl::prepare_executor_job tidb-infoschema::table_info_by_id	42
-code	tidb-ddl::recover_ddl_action tidb-executor::scan_result	42
 code	tidb-ddl::split_subtask_meta_for_one_kv_meta_group tidb-dxf-importinto::split_for_one_subtask	99
 code	tidb-ddl::stage tidb-session::apply	77
 code	tidb-ddl::validate_masking_policy_expression_of_job tidb-ddl::validate_masking_policy_target	118
-code	tidb-domain-core::spawn_mv_service_loop tidb-ttl-ttlworker::run_loop	40
 code	tidb-domain-core::table_and_partition_ids tidb-ingestor-ingestctrl::physical_table_ids	40
 code	tidb-domain::get tidb-variable::get_session_states_system_var	41
 code	tidb-domain::get tidb-variable::system_value	41
@@ -59,7 +54,6 @@ code	tidb-domain::reset_instance tidb-variable::set_system	69
 code	tidb-domain::write tidb-variable::set_system	69
 code	tidb-dxf-importinto-conflictedkv::table_handle tidb-executor::table_handle_of	44
 code	tidb-dxf-importinto::run tidb-dxf-importinto::run	156
-code	tidb-dxf-importinto::send_meter_on_clean_in_parallel tidb-server::connection_panic_message	40
 code	tidb-dxf-scheduler::collect_loop tidb-dxf-taskexecutor::handle_tasks_loop	41
 code	tidb-dxf-scheduler::on_pausing tidb-dxf-scheduler::on_resuming	108
 code	tidb-dxf-scheduler::on_pausing tidb-dxf-scheduler::on_reverting	117
@@ -153,7 +147,6 @@ code	tidb-stmtsummary::add tidb-stmtsummary::add_statement_with_key	114
 code	tidb-timer-tablestore::create tidb-timer::create	40
 code	tidb-ttl-client::wait_cmd_response tidb-ttl-ttlworker::scan_with_generator	40
 idle	tidb-ast::get_full_text_parser_type_by_name	14
-idle	tidb-autoid::get_auto_id_service_leader_etcd_path	7
 idle	tidb-autoid::transfer	21
 idle	tidb-bindinfo::set_binding	13
 idle	tidb-bitmap::unsafe_is_set	7
@@ -235,7 +228,6 @@ idle	tidb-dxf-testutil::new_test_dxf_context	5
 idle	tidb-dxf::get_task_disk_resource	5
 idle	tidb-errctx::with_err_group_levels	6
 idle	tidb-execdetails::merge_exec_details	11
-idle	tidb-execdetails::update_tikv_exec_details	14
 idle	tidb-executor-join::append_build_row_to_cached_build_rows_v1	21
 idle	tidb-executor-join::append_build_row_to_cached_build_rows_v_2	19
 idle	tidb-executor-join::clear_all_segments_in_row_table	5
@@ -348,7 +340,6 @@ idle	tidb-objstore::format_backend_url	35
 idle	tidb-objstore::get_http_range	9
 idle	tidb-objstore::parse_compress_type	9
 idle	tidb-objstore::try_lock_remote	7
-idle	tidb-owner::get_owner_key_info	13
 idle	tidb-parser-format::write_keyword_with_special_comments	6
 idle	tidb-parser-types::restore_as_cast_type	63
 idle	tidb-parser-types::toggle_flag	4
@@ -518,7 +509,6 @@ name	decode_uvarint	2
 name	decode_value	2
 name	dedup_index_columns	2
 name	dedup_stats_objects	2
-name	delete_owner_key_by_id	2
 name	divide_2_batches	2
 name	elapsed_nanos	2
 name	enable_top_sql	2
@@ -530,7 +520,6 @@ name	encode_varint	2
 name	engine_error	2
 name	entry_by_code	2
 name	error_equal	2
-name	error_field	5
 name	error_text	2
 name	eval_expire_time	2
 name	eval_int	3	Go's EvalInt of three receivers: a function argument, an aggregate's argument, a key constant
@@ -587,6 +576,7 @@ name	is_space	4
 name	is_string	2
 name	is_type_time	2
 name	json_value	2
+name	keep_alive	2	an RPC method of the transport and the etcd session's own loop
 name	keep_or_set	2
 name	key_next	3
 name	key_of	3
@@ -667,7 +657,6 @@ name	set_level	3
 name	set_own_schema	2
 name	set_var	2
 name	setup_top_profiling	2
-name	sleep_until_stopped	2
 name	sort_by_item_to_pb	2
 name	source_min	2
 name	split_bootstrap_tables	2
@@ -682,7 +671,6 @@ name	sql_worker_thread	2
 name	stats_meta_count_and_modify_count	2
 name	std_err_msg	2
 name	step_session	2
-name	str_field	10
 name	symmetric_op	2
 name	table_handle	2
 name	table_ids	2
@@ -720,7 +708,7 @@ name	worker_loop	2
 name	wrap_txn	2
 name	write_redact	2
 name	wrong_value	2
-name	zap_error	5
+name	zap_error	4
 name	zero_time	3
 name	zone_name	3
 near	tidb-ast::format_double_quoted_string tidb-domain::toml_quoted	83
@@ -760,7 +748,7 @@ near	tidb-ddl::delete_create_materialized_view_refresh_info tidb-ddl::delete_mat
 near	tidb-ddl::finish_alter_table_job tidb-ddl::new_check_constraint_job	61
 near	tidb-ddl::finish_alter_table_job tidb-ddl::partition_job	57
 near	tidb-ddl::finish_masking_policy_job tidb-ddl::group_step	89
-near	tidb-ddl::group_step tidb-ddl::policy_step	105
+near	tidb-ddl::group_step tidb-ddl::policy_step	104
 near	tidb-ddl::init_create_materialized_view_build_session tidb-executor::inject_tiflash_session_vars_applied	49
 near	tidb-ddl::insert_masking_policy_into_sys_table tidb-ddl::update_masking_policy_in_sys_table	150
 near	tidb-ddl::insert_masking_policy_into_sys_table tidb-ddl::update_masking_policy_names_in_sys_table	64
@@ -784,7 +772,6 @@ near	tidb-dxf-scheduler::answer tidb-dxf-scheduler::answer_with_task	89
 near	tidb-dxf-scheduler::answer tidb-dxf-scheduler::get_cleanup_tasks	78
 near	tidb-dxf-scheduler::answer tidb-dxf-scheduler::take	31
 near	tidb-dxf-scheduler::answer_with_task tidb-dxf-scheduler::take	31
-near	tidb-dxf-scheduler::get_subtask_errors_if_any_failed_or_canceled tidb-dxf-scheduler::on_resuming	63
 near	tidb-dxf-scheduler::on_cancelling tidb-dxf-scheduler::on_paused	57
 near	tidb-dxf-scheduler::on_cancelling tidb-dxf-scheduler::schedule_task	53
 near	tidb-dxf-scheduler::on_paused tidb-dxf-scheduler::schedule_task	53
@@ -816,7 +803,6 @@ near	tidb-executor::explain_ddl_plan tidb-executor::explain_field_types	53
 near	tidb-executor::get_data_from_session_variables tidb-executor::set_data_for_variables_info	83
 near	tidb-executor::lock_refresh_info_row tidb-executor::read_refresh_info_snapshot	54
 near	tidb-executor::new_analyze_handle_global_stats_job tidb-stats-handle-globalstats::find_column_name_by_id	51
-near	tidb-executor::next tidb-executor::next_inner	61
 near	tidb-executor::open tidb-executor::open_self	55
 near	tidb-executor::plan_columns tidb-executor::show_next_row_id_exec	54
 near	tidb-executor::remove_record tidb-executor::update_record	81
@@ -1107,9 +1093,9 @@ same	tidb-logutil-consistency::sprint_handles tidb-ranger::ranges_to_go_string	3
 same	tidb-logutil::sample_err_verbose_logger_factory tidb-logutil::sample_logger_factory	67
 same	tidb-memory::wake tidb-mvservice::wake	31
 same	tidb-meta::code tidb-structure::code	30
-same	tidb-meta::database tidb-meta::get_history_ddl_job	48
 same	tidb-meta::databases tidb-meta::policies	48
 same	tidb-meta::gen_masking_policy_id tidb-meta::gen_placement_policy_id	41
+same	tidb-metrics::get_backfill_progress_by_table_id tidb-metrics::get_backfill_total_by_table_id	52	Go GetBackfillProgressByTableID and GetBackfillTotalByTableID are the same pair
 same	tidb-metrics::register_once@server.rs tidb-metrics::register_once@stats.rs	46
 same	tidb-model::decode@history.rs tidb-model::decode@job.rs	65
 same	tidb-model::decode@history.rs tidb-model::decode@reorg.rs	65
@@ -1125,7 +1111,6 @@ same	tidb-pd-client::delete_count_with_timeout tidb-pd-client::delete_if_mod_rev
 same	tidb-pd-client::delete_count_with_timeout tidb-pd-client::get_with_timeout	61
 same	tidb-pd-client::delete_if_mod_revision tidb-pd-client::get_with_timeout	61
 same	tidb-pd-client::lease_keep_alive_once tidb-pd-client::lease_revoke	51
-same	tidb-pd-client::shutdown@etcd.rs tidb-pd-client::shutdown@etcd.rs	39
 same	tidb-planner-core-operator-logicalop::column_sort_items_equal tidb-planner-core-operator-logicalop::sort_items_equal	58
 same	tidb-planner-core-operator-logicalop::derive_stats@limit.rs tidb-planner-core-operator-logicalop::derive_stats@topn.rs	100
 same	tidb-planner-core-operator-logicalop::derive_stats@max_one_row.rs tidb-planner-core-operator-logicalop::derive_stats@show.rs	85
@@ -1195,6 +1180,7 @@ text	@@timestamp's MinValue is 0	2
 text	ALTER TABLE ... PARTITION BY	2
 text	AUTO_ID_CACHE needs an integer value	2
 text	Auto Capture is not supported	2
+text	Auto analyze job execution failed	2	Go's worker logs it once; Rust's domain also runs one job without the worker
 text	Azure bearer credentials require HTTPS	2
 text	Cannot enable baseline evolution feature, it is not generally available now	3
 text	China National Standard GB18030	2
@@ -1241,7 +1227,6 @@ text	can't drop reserved resource group	2
 text	can't use directory as log file name	2
 text	cannot set RU mode and Raw mode options at the same time	2
 text	cannot set read timestamp to a future time, readTS	2
-text	catalog snapshot read failed	2
 text	close external engine failed	2
 text	cluster CA contains no certificates	2
 text	cluster session factory is stopped	4
@@ -1253,8 +1238,8 @@ text	doesn't have related storage compressType	2
 text	encoding/hex: odd length hex string	2
 text	etcd-cli delete key failed	2
 text	etcd-cli put kv failed	3
+text	etcdserver: mvcc: required revision has been compacted	2	the second is the error the mockCompaction failpoint makes
 text	failed to create file	3
-text	failed to establish new session to etcd	2
 text	failed to open file	3
 text	failed to parse duration	2
 text	failed to validate metadata	2
@@ -1287,6 +1272,7 @@ text	join right child has no schema	2
 text	left outer semi join	2
 text	load data with empty field terminator	2
 text	lock type not match	2
+text	lost connection to PD	2	two Go messages, server.go:652 and domain.go:3007
 text	max allowed auto_random shard bits is 15, but got	2
 text	must specify FIELDS [OPTIONALLY] ENCLOSED BY when use NULL DEFINED BY OPTIONALLY ENCLOSED	2
 text	no handle in index key or value	4
@@ -1297,7 +1283,6 @@ text	only a pessimistic transaction advances its for-update timestamp	2
 text	only a pessimistic transaction reads at a statement timestamp	2
 text	other error for mpp stream	2
 text	overflows the incremental bits, max allowed base is	2
-text	panic in the recoverable goroutine	3
 text	partition handle in a row key	2
 text	partition processor received an unpartitioned table	2
 text	partitioned logical table is absent from the catalog	2
@@ -1346,10 +1331,10 @@ text	value out of range	8
 tiny	tidb-ast::from tidb-hack::from	23
 tiny	tidb-autoid-service::seek_to_first_auto_id_signed tidb-autoid::seek_to_first_auto_id_unsigned	30
 tiny	tidb-autoid-service::seek_to_first_auto_id_unsigned tidb-autoid::seek_to_first_auto_id_unsigned	30
+tiny	tidb-autoid::call tidb-store-driver-txn::call	15	a one-line deadline of each transaction type
 tiny	tidb-br::enclose_name tidb-executor::enclose_name	15
 tiny	tidb-br::enclose_name tidb-planner::escape	15
 tiny	tidb-br::from_session tidb-expensivequery::new	19
-tiny	tidb-br::log_str tidb-workloadrepo::str_field	15
 tiny	tidb-br::now_unix tidb-standby::now_unix	26
 tiny	tidb-br::quote_identifier tidb-executor::enclose_name	15
 tiny	tidb-br::quote_identifier tidb-planner::escape	15
@@ -1359,62 +1344,28 @@ tiny	tidb-cdcutil::null_as_default tidb-sessionstates::null_default	19
 tiny	tidb-checksum::close tidb-encrypt::close	16
 tiny	tidb-chunk::read_shared tidb-stats::read	19
 tiny	tidb-chunk::vector_view tidb-expr::decoded	17
-tiny	tidb-copr::text tidb-domain-core::str_field	15
-tiny	tidb-copr::text tidb-dxf-importinto::str_field	15
-tiny	tidb-copr::text tidb-dxf-scheduler::str_field	15
-tiny	tidb-copr::text tidb-dxf-taskexecutor::str_field	15
-tiny	tidb-copr::text tidb-gcworker::str_field	15
-tiny	tidb-copr::text tidb-ttl-ttlworker::field	15
 tiny	tidb-datatype::to_vec tidb-executor-aggfuncs::keys	15
 tiny	tidb-datatype::to_vec tidb-set::to_list	15
 tiny	tidb-ddl-build::has_no_scope_def tidb-model::has_no_scope_def	27
 tiny	tidb-ddl-build::wrap_in_single_quotes tidb-domain-core::sql_string_literal	22
 tiny	tidb-ddl-notifier::zap_error tidb-ddl::zap_error	15
-tiny	tidb-ddl-notifier::zap_error tidb-dxf-importinto::error_field	15
-tiny	tidb-ddl-notifier::zap_error tidb-ingestor-globalsort-orphandata::error_field	15
 tiny	tidb-ddl-notifier::zap_error tidb-logutil::zap_error	15
-tiny	tidb-ddl-notifier::zap_error tidb-schemaver::zap_error	15
 tiny	tidb-ddl-notifier::zap_error tidb-stats-handle-autoanalyze::zap_error	15
 tiny	tidb-ddl::drop tidb-dxf-importinto::drop	28
 tiny	tidb-ddl::is_revertible_sub_job tidb-model::rollback_multi_schema_change	23
-tiny	tidb-ddl::zap_error tidb-dxf-importinto::error_field	15
-tiny	tidb-ddl::zap_error tidb-ingestor-globalsort-orphandata::error_field	15
 tiny	tidb-ddl::zap_error tidb-logutil::zap_error	15
-tiny	tidb-ddl::zap_error tidb-schemaver::zap_error	15
 tiny	tidb-ddl::zap_error tidb-stats-handle-autoanalyze::zap_error	15
-tiny	tidb-ddl::zap_error tidb-workloadlearning::error_field	15
 tiny	tidb-deadlockhistory::lock tidb-session::state	21
 tiny	tidb-distsql::int_bits tidb-expr::int_arg	37
-tiny	tidb-domain-core::str_field tidb-dxf-importinto::str_field	15
-tiny	tidb-domain-core::str_field tidb-dxf-scheduler::str_field	15
-tiny	tidb-domain-core::str_field tidb-dxf-taskexecutor::str_field	15
-tiny	tidb-domain-core::str_field tidb-gcworker::str_field	15
-tiny	tidb-domain-core::str_field tidb-ttl-ttlworker::field	15
+tiny	tidb-domain-serverinfo::session tidb-schemaver::load_session	25	a getter of each type's own locked session
 tiny	tidb-domain::create_file tidb-session::create_file	27
 tiny	tidb-domain::exec_restricted_stmt tidb-session::exec_restricted_stmt	25
 tiny	tidb-driver-error::fmt tidb-table::fmt	19
 tiny	tidb-dxf-example::fmt tidb-dxf-taskexecutor::fmt	16
 tiny	tidb-dxf-importinto::cleanup_engine tidb-executor-importer::close_and_cleanup_engine	27
-tiny	tidb-dxf-importinto::error_field tidb-ingestor-globalsort-orphandata::error_field	15
-tiny	tidb-dxf-importinto::error_field tidb-logutil::zap_error	15
-tiny	tidb-dxf-importinto::error_field tidb-schemaver::zap_error	15
-tiny	tidb-dxf-importinto::error_field tidb-stats-handle-autoanalyze::zap_error	15
-tiny	tidb-dxf-importinto::str_field tidb-dxf-scheduler::str_field	15
-tiny	tidb-dxf-importinto::str_field tidb-dxf-taskexecutor::str_field	15
-tiny	tidb-dxf-importinto::str_field tidb-gcworker::str_field	15
-tiny	tidb-dxf-importinto::str_field tidb-ingestor-globalsort::str_field	15
-tiny	tidb-dxf-importinto::str_field tidb-ingestor-ingestctrl::str_field	15
-tiny	tidb-dxf-importinto::str_field tidb-ingestor-simplesst::str_field	15
-tiny	tidb-dxf-importinto::str_field tidb-stats-handle-autoanalyze::str_field	15
-tiny	tidb-dxf-importinto::str_field tidb-ttl-ttlworker::field	15
 tiny	tidb-dxf-scheduler::get_task tidb-dxf-taskexecutor::get_task	18
 tiny	tidb-dxf-scheduler::set_extension tidb-dxf-taskexecutor::set_extension	21
 tiny	tidb-dxf-scheduler::store_task tidb-dxf-taskexecutor::store_task	21
-tiny	tidb-dxf-scheduler::str_field tidb-dxf-taskexecutor::str_field	15
-tiny	tidb-dxf-scheduler::str_field tidb-gcworker::str_field	15
-tiny	tidb-dxf-scheduler::str_field tidb-ttl-ttlworker::field	15
-tiny	tidb-dxf-taskexecutor::str_field tidb-gcworker::str_field	15
-tiny	tidb-dxf-taskexecutor::str_field tidb-ttl-ttlworker::field	15
 tiny	tidb-errno::message_by_code tidb-mysql::message_by_code	17
 tiny	tidb-execdetails::duration_nanos_i64 tidb-executor-aggregate::nanos	15
 tiny	tidb-execdetails::duration_nanos_i64 tidb-executor-join::nanos	15
@@ -1450,7 +1401,6 @@ tiny	tidb-extsort::message tidb-parser::plain	17
 tiny	tidb-extworkload::keyspace_id tidb-gcworker::keyspace_id_of	24
 tiny	tidb-extworkload::keyspace_id tidb-unistore::keyspace_id	24
 tiny	tidb-gcworker::keyspace_id_of tidb-unistore::keyspace_id	24
-tiny	tidb-gcworker::str_field tidb-ttl-ttlworker::field	15
 tiny	tidb-globalconn::build_value tidb-versioninfo::build_value	21
 tiny	tidb-gocontext::sleep tidb-timer::wait_done	20
 tiny	tidb-infoschema::common_handle_version tidb-planner-core-operator-logicalop::common_handle_version	25
@@ -1469,21 +1419,11 @@ tiny	tidb-infoschema::set_partition_definition_ids tidb-planner-core-operator-lo
 tiny	tidb-infoschema::set_table_name tidb-planner-core-operator-logicalop::set_table_name	28
 tiny	tidb-infoschema::set_tiflash_replica tidb-planner-core-operator-logicalop::set_tiflash_replica	21
 tiny	tidb-infoschema::table_id tidb-planner-core-operator-logicalop::table_id	25
-tiny	tidb-ingestor-globalsort-orphandata::error_field tidb-logutil::zap_error	15
-tiny	tidb-ingestor-globalsort-orphandata::error_field tidb-schemaver::zap_error	15
-tiny	tidb-ingestor-globalsort-orphandata::error_field tidb-stats-handle-autoanalyze::zap_error	15
 tiny	tidb-ingestor-globalsort::go_heap_push tidb-ingestor-simplesst::heap_push	31
-tiny	tidb-ingestor-globalsort::str_field tidb-ingestor-ingestctrl::str_field	15
-tiny	tidb-ingestor-globalsort::str_field tidb-ingestor-simplesst::str_field	15
-tiny	tidb-ingestor-globalsort::str_field tidb-stats-handle-autoanalyze::str_field	15
-tiny	tidb-ingestor-ingestctrl::str_field tidb-ingestor-simplesst::str_field	15
-tiny	tidb-ingestor-ingestctrl::str_field tidb-stats-handle-autoanalyze::str_field	15
-tiny	tidb-ingestor-simplesst::str_field tidb-stats-handle-autoanalyze::str_field	15
 tiny	tidb-kv::base64_bytes tidb-server::bytes_json	22
 tiny	tidb-lightning-duplicate::message tidb-parser::plain	17
 tiny	tidb-lightning-membuf::lock tidb-schemaver::lock	21
 tiny	tidb-lightning-membuf::lock tidb-topsql-stmtstats::lock	21
-tiny	tidb-logutil::zap_error tidb-schemaver::zap_error	15
 tiny	tidb-logutil::zap_error tidb-stats-handle-autoanalyze::zap_error	15
 tiny	tidb-model::builtin_string tidb-timer-tablestore::as_str	22
 tiny	tidb-model::null_default tidb-sem-v2::null_as_default	22
@@ -1498,7 +1438,6 @@ tiny	tidb-planner-core-operator-logicalop::with_id tidb-planner-core-operator-ph
 tiny	tidb-resourcemanager-pool-workerpool::last_tuner_ts tidb-resourcemanager-pool::last_tuner_ts	15
 tiny	tidb-resourcemanager-util::new tidb-stats-asyncload::new	20
 tiny	tidb-schemaver::lock tidb-topsql-stmtstats::lock	21
-tiny	tidb-schemaver::zap_error tidb-stats-handle-autoanalyze::zap_error	15
 tiny	tidb-server::hex tidb-unistore-tikv::hex	22
 tiny	tidb-store-driver-error::error_string tidb-terror::error_string	35
 tiny	tidb-store-driver-txn::block_on_pd_http tidb-store-helper::block_on_pd	19

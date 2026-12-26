@@ -31,7 +31,7 @@ long	tidb-ddl::plan_persisted_check_constraint_job_step	374
 long	tidb-ddl::plan_persisted_ddl_job_with	305
 long	tidb-ddl::poll_once	172
 long	tidb-ddl::recover_table_by_job_or_name	168
-long	tidb-ddl::reorg_add_index	191
+long	tidb-ddl::reorg_add_index	187
 long	tidb-ddl::reorganize_partitions_job	219
 long	tidb-ddl::run_local_reorg	253
 long	tidb-ddl::transit_one_job_step_and_wait_sync	162
@@ -150,7 +150,7 @@ long	tidb-session::open_statement_result	153
 long	tidb-session::open_storage_session_over	278
 long	tidb-session::plan_and_execute_parsed_statement	320
 long	tidb-session::plan_with_executor	172
-long	tidb-session::unbootstrapped	246
+long	tidb-session::unbootstrapped	245
 long	tidb-session::unistore_cluster_session_stack_from_for_keyspace	381
 long	tidb-stmtsummary::add_fast	220
 long	tidb-stmtsummary::apply_record_field	213
@@ -235,7 +235,6 @@ twice	createforeignkey	2
 twice	createmaskingpolicywithinfo	2
 twice	createsessionmanager	2
 twice	dedupstatsobjects	2
-twice	deleteownerkeybyid	2
 twice	deliveryjob	2
 twice	dial	2
 twice	divide2batches	2
@@ -269,5 +268,4 @@ twice	runinnewtxn	4
 twice	scheduletaskloop	2
 twice	settelemetryinfo	2
 twice	spillheap	2
-twice	storeserverinfo	2
 twice	updateservicegcsafepoint	2

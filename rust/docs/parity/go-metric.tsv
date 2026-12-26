@@ -1,0 +1,11 @@
+# Metrics Go records and Rust does not: kind, family, reason. Only shrinks.
+undefined	tidb_ingestor_write_ingest_api_duration	with NextGen ingest through the TiKV worker (go-shape-refactors-execplan.md P1b)
+unrecorded	tidb_memory_arbitration_duration_seconds	with the global memory arbitrator (go-shape-refactors-execplan.md P1b)
+unrecorded	tidb_memory_arbitrator_event	with the global memory arbitrator (go-shape-refactors-execplan.md P1b)
+unrecorded	tidb_memory_arbitrator_magnifi_ratio	with the global memory arbitrator (go-shape-refactors-execplan.md P1b)
+unrecorded	tidb_memory_arbitrator_quota_bytes	with the global memory arbitrator (go-shape-refactors-execplan.md P1b)
+unrecorded	tidb_memory_arbitrator_root_pool	with the global memory arbitrator (go-shape-refactors-execplan.md P1b)
+unrecorded	tidb_memory_arbitrator_task_exec	with the global memory arbitrator (go-shape-refactors-execplan.md P1b)
+unrecorded	tidb_memory_arbitrator_waiting_task	with the global memory arbitrator (go-shape-refactors-execplan.md P1b)
+unrecorded	tidb_memory_arbitrator_work_mode	with the global memory arbitrator (go-shape-refactors-execplan.md P1b)
+undefined	tidb_tikvclient_pessimistic_lock_keys_duration	recorded by the client: client_go_metrics::observe_pessimistic_lock_keys_duration
