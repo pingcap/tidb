@@ -224,6 +224,20 @@ type SelectLockExec struct {
 	tblID2PhysTblIDColIdx map[int64]int
 }
 
+// getSelectLockWaitTime returns the pessimistic lock wait time in milliseconds for
+// a SELECT ... FOR UPDATE / FOR SHARE statement. defaultWaitTime is the session
+// variable innodb_lock_wait_timeout in milliseconds.
+func getSelectLockWaitTime(lock *ast.SelectLockInfo, defaultWaitTime int64) int64 {
+	switch lock.LockType {
+	case ast.SelectLockForUpdateNoWait, ast.SelectLockForShareNoWait:
+		return tikvstore.LockNoWait
+	case ast.SelectLockForUpdateWaitN:
+		return plannercore.WaitSecToMillis(lock.WaitSec)
+	default:
+		return defaultWaitTime
+	}
+}
+
 // Open implements the Executor Open interface.
 func (e *SelectLockExec) Open(ctx context.Context) error {
 	if len(e.tblID2PhysTblIDCol) > 0 {
@@ -283,13 +297,7 @@ func (e *SelectLockExec) Next(ctx context.Context, req *chunk.Chunk) error {
 		}
 		return nil
 	}
-	lockWaitTime := e.Ctx().GetSessionVars().LockWaitTimeout
-	switch e.Lock.LockType {
-	case ast.SelectLockForUpdateNoWait, ast.SelectLockForShareNoWait:
-		lockWaitTime = tikvstore.LockNoWait
-	case ast.SelectLockForUpdateWaitN:
-		lockWaitTime = int64(e.Lock.WaitSec) * 1000
-	}
+	lockWaitTime := getSelectLockWaitTime(e.Lock, e.Ctx().GetSessionVars().LockWaitTimeout)
 
 	if err := checkMaxExecutionTimeExceeded(e.Ctx()); err != nil {
 		return err

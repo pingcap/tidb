@@ -15,11 +15,13 @@
 package executor
 
 import (
+	"math"
 	"testing"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
@@ -259,4 +261,19 @@ func TestMViewDataReaderBuilderSnapshots(t *testing.T) {
 			require.Nil(t, b.stmtCtxLock)
 		})
 	}
+}
+
+func TestGetSelectLockWaitTime(t *testing.T) {
+	require.Equal(t, int64(50000), getSelectLockWaitTime(&ast.SelectLockInfo{LockType: ast.SelectLockForUpdate}, 50000))
+	require.Equal(t, int64(-1), getSelectLockWaitTime(&ast.SelectLockInfo{LockType: ast.SelectLockForUpdateNoWait}, 50000))
+	require.Equal(t, int64(-1), getSelectLockWaitTime(&ast.SelectLockInfo{LockType: ast.SelectLockForShareNoWait}, 50000))
+	require.Equal(t, int64(1000), getSelectLockWaitTime(&ast.SelectLockInfo{LockType: ast.SelectLockForUpdateWaitN, WaitSec: 1}, 50000))
+	require.Equal(t, int64(9223372036854775000), getSelectLockWaitTime(&ast.SelectLockInfo{
+		LockType: ast.SelectLockForUpdateWaitN,
+		WaitSec:  uint64(math.MaxInt64 / 1000),
+	}, 50000))
+	require.Equal(t, int64(math.MaxInt64), getSelectLockWaitTime(&ast.SelectLockInfo{
+		LockType: ast.SelectLockForUpdateWaitN,
+		WaitSec:  math.MaxUint64,
+	}, 50000))
 }
