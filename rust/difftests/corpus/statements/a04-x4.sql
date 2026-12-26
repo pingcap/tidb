@@ -1,0 +1,25 @@
+create table t16(a int, b varchar(9), d decimal(5,2), c double, k int primary key)
+insert into t16 values(2,'2',2,2,2)
+select a from t16 where a=('5x' div 2)
+select a from t16 where ('5x' div 2)=a
+select a from t16 where a>('5x' div 2)
+select a from t16 where a<=>('5x' div 2)
+select a from t16 where a in (('5x' div 2),3)
+select a from t16 where a not in (('5x' div 2),3)
+select a from t16 where a<>('5x' div 2)
+select a from t16 where a+0=('5x' div 2)
+select a from t16 where k=('5x' div 2)
+select a from t16 where a=('5x' div 2) or a=1
+select a from t16 where not a=('5x' div 2)
+select a=('5x' div 2) from t16
+select * from t16 x join t16 y on x.a=y.a and x.a=('5x' div 2)
+select a from t16 where a=abs('5x' div 2)
+select a from t16 where a=('5x' div 2)+0
+select a from t16 where a=('5x'+0)
+select a from t16 where a=('5x' % 3)
+select a from t16 where a=round(1.5,'1x')
+select a from t16 where b=left('ab','1x')
+select a from t16 where a=2 and a=('5x' div 2)
+select a from t16 having a=('5x' div 2)
+select a from t16 group by a having a=('5x' div 2)
+update t16 set c=1 where a=('5x' div 2)

@@ -25,6 +25,7 @@ pkg/ddl	affinity_reconcile.go	Info	reconcile deleting orphan affinity groups fro
 pkg/ddl	affinity_reconcile.go	Info	skip affinity orphan deletion due to in-flight schema-level or batch-create DDL
 pkg/ddl	affinity_reconcile.go	Info	skip affinity reconcile on Classic TiDB with API V2 keyspace
 pkg/ddl	affinity_reconcile.go	Info	skip affinity reconcile round due to in-flight cluster flashback
+pkg/ddl	affinity_reconcile.go	Recover	affinityReconciler.runOneTick
 pkg/ddl	affinity_reconcile.go	Warn	affinity reconcile failed
 pkg/ddl	affinity_reconcile.go	Warn	existing affinity group in PD has no key ranges
 pkg/ddl	affinity_reconcile.go	Warn	failed to build expected affinity groups during reconcile; protecting table ID
@@ -330,6 +331,10 @@ pkg/domain	domain.go	Info	readTableCostWorker exited.
 pkg/domain	domain.go	Info	start load stats sub workers
 pkg/domain	domain.go	Info	tidb server adaptive closest replica read is changed
 pkg/domain	domain.go	Info	topNSlowQueryLoop exited.
+pkg/domain	domain.go	Recover	loadBindingLoop
+pkg/domain	domain.go	Recover	planCacheEvictTrigger
+pkg/domain	domain.go	Recover	planCacheMetricsAndVars
+pkg/domain	domain.go	Recover	topNSlowQueryLoop
 pkg/domain	domain.go	Warn	LoadSysVarCacheLoop loop watch channel closed
 pkg/domain	domain.go	Warn	campaign owner failed
 pkg/domain	domain.go	Warn	gcStatsWorker exit preprocessing timeout, force exiting

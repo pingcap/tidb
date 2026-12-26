@@ -1,0 +1,14 @@
+drop table if exists k1,k2,k3,k4,k5;
+create table k1(a int not null, b int not null, unique key ((a+1)), unique key(b)) partition by key() partitions 4;
+show create table k1;
+create table k2(a int not null, b int not null, unique key u1(a) where b > 3, unique key u2(b)) partition by key() partitions 4;
+show create table k2;
+create table k3(a int not null, b int not null, unique key u1(a), unique key u2(a,b)) partition by key() partitions 4;
+insert into k3 values (1,1),(2,2),(3,3),(4,4),(5,5),(6,6);
+select a from k3 partition(p0) order by a;
+select a from k3 partition(p1) order by a;
+create table k4(a int not null, b int not null, unique key u2(a), primary key(a,b) nonclustered) partition by key() partitions 4;
+create table k5(a int not null, b int not null invisible, unique key u2(b), unique key(a)) partition by key() partitions 4;
+show create table k5;
+create table k6(a int, b int, unique key u2(b)) partition by key() partitions 4;
+create table k7(a varchar(10) not null, b int, unique key u2(a(3))) partition by key() partitions 4;

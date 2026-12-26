@@ -2,6 +2,7 @@
 """Compares what each SQL statement does to the metrics of two servers.
 
     compare-metrics.py GO_PORT GO_STATUS_PORT RUST_PORT RUST_STATUS_PORT FILE.sql
+    compare-metrics.py GO_PORT GO_STATUS_PORT RUST_PORT RUST_STATUS_PORT --present
 
 Runs every line of FILE.sql on both servers, reads `/metrics` before and after
 it, and prints the series whose change differs. A series counts by its value,
@@ -11,6 +12,9 @@ statement's. Exits 1 when a statement differs. Needs pymysql.
 
     --runs N        run the file N times (default 3)
     --only REGEX    compare only the series that match
+    --present       compare what `/metrics` shows now: the families only one server
+                    has, and the label values only one of them has. Run the same
+                    statements on both first (`corpus/metrics/`).
     --all           also print the series that change alike, after "="
 """
 import argparse
@@ -62,6 +66,31 @@ class Server:
         return {k: v - before.get(k, 0) for k, v in after.items() if v != before.get(k, 0)}, error
 
 
+def families(url):
+    """{family: {label set}}, the `le` of a bucket left out."""
+    found = {}
+    with urllib.request.urlopen(url) as answer:
+        for line in answer.read().decode().splitlines():
+            series = re.match(r"(tidb_\w+?)(?:_bucket|_sum|_count)?(?:\{(.*)\})? \S+$", line)
+            if series:
+                labels = re.findall(r'(\w+)="((?:[^"\\]|\\.)*)"', series[2] or "")
+                found.setdefault(series[1], set()).add(tuple((k, v) for k, v in labels if k != "le"))
+    return found
+
+
+def compare_present(go, rust):
+    """Prints the families and label sets one server lacks."""
+    for name in sorted(set(go) | set(rust)):
+        if name not in rust or name not in go:
+            print(f"only {'Go' if name in go else 'Rust'}: {name} ({len(go.get(name) or rust[name])} series)")
+            continue
+        for side, extra in (("Go", go[name] - rust[name]), ("Rust", rust[name] - go[name])):
+            if extra:
+                shown = "; ".join(",".join(f"{k}={v}" for k, v in labels) or "no labels" for labels in sorted(extra)[:6])
+                print(f"{name}: only {side} ({len(extra)}): {shown}")
+    return go != rust
+
+
 def smallest(runs):
     """The change of each series that every run saw."""
     names = set(runs[0]).intersection(*runs[1:])
@@ -72,11 +101,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ("go_port", "go_status_port", "rust_port", "rust_status_port"):
         parser.add_argument(name, type=int)
-    parser.add_argument("file")
+    parser.add_argument("file", nargs="?")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--only")
+    parser.add_argument("--present", action="store_true")
     parser.add_argument("--all", action="store_true")
     args = parser.parse_args()
+    if args.present:
+        ports = (args.go_status_port, args.rust_status_port)
+        sys.exit(compare_present(*(families(f"http://127.0.0.1:{port}/metrics") for port in ports)))
+    if not args.file:
+        parser.error("name a FILE.sql, or --present")
     with open(args.file) as file:
         lines = [line.strip().rstrip(";") for line in file]
     statements = [line for line in lines if line and not line.startswith("--")]

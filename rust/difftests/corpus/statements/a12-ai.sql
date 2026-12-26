@@ -1,0 +1,17 @@
+create database a12ai;
+use a12ai;
+create table ai (id int unsigned not null auto_increment primary key, v int);
+insert into ai (v) values (1);
+alter table ai auto_increment=500;
+insert into ai (v) values (2);
+alter table ai auto_increment=10;
+insert into ai (v) values (3);
+select id, v from ai order by id;
+create table ab (id int not null auto_increment primary key, v int);
+insert into ab (v) values (1);
+alter table ab auto_increment=500;
+insert into ab (v) values (2);
+alter table ab auto_increment=10;
+insert into ab (v) values (3);
+select id, v from ab order by id;
+drop database a12ai;

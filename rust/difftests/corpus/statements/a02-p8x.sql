@@ -1,0 +1,10 @@
+drop database if exists z8;create database z8;use z8;
+create table t1_0 (a int not null, b int not null, c int, d varchar(20), primary key (a) clustered);
+create table t1_1 (a int not null, b int, c int, d varchar(20), primary key (a) clustered);
+explain select y.b, sum(y.c) from t1_0 x join t1_1 y on x.a = y.d where y.d = 'bb16' group by y.b;
+explain select y.b, sum(y.c) from t1_0 x join t1_1 y on x.a = y.d where y.d = '16' group by y.b;
+explain select y.b, sum(y.c) from t1_0 x join t1_1 y on x.a = y.d group by y.b;
+explain select y.b, sum(y.c) from t1_0 x join t1_1 y on x.a = y.d where x.a=5 group by y.b;
+explain select y.b, sum(y.c) from t1_0 x join t1_1 y on x.a = y.c where y.c = 16 group by y.b;
+explain select y.b, sum(y.c) from t1_0 x join t1_1 y on x.a = y.c+1 where y.d = 'bb16' group by y.b;
+explain select y.b, sum(y.c) from t1_0 x join t1_1 y on x.a = y.c+1 where y.c = 16 group by y.b;

@@ -8,7 +8,8 @@
     go-log-audit.py GO_MASTER_TREE --list      the missing ones per package
 
 A message is the literal first argument of Info, Warn, Error, Debug, Fatal or
-Panic. Rust logs it when product code holds the same literal.
+Panic, or the function name `util.Recover` reports a recovered panic under
+(level `Recover`). Rust logs it when product code holds the same literal.
 
 `docs/parity/go-log.tsv` lists the known gaps: package, file, level, message.
 A message absent from Rust usually marks a branch of the Go function that was
@@ -27,6 +28,7 @@ HEADER = "# Messages Go logs and Rust does not: package, file, level, message. O
 # Test support, and what a tidb-server process does not run.
 GO_SKIP = ("/testkit", "/mock", "/testutil", "/testdata", "/lightning", "/parser/", "/util/testleak", "_testutil", "/_")
 LOG = re.compile(r'\.(Info|Warn|Error|Debug|Fatal|Panic)\(\s*"((?:[^"\\]|\\.)*)"')
+RECOVER = re.compile(r'\bRecover\(\s*[\w."]+\s*,\s*"((?:[^"\\]|\\.)*)"')
 # A shorter literal is not a sentence anyone searches a log for.
 SHORTEST = 6
 TEST_MODULE = re.compile(r"\n#\[cfg\(test\)\]\n(?:#\[[^\n]*\n)*(?:pub(?:\([^)]*\))? )?mod \w+ \{.*?\n\}(?=\n|$)", re.S)
@@ -48,7 +50,7 @@ def go_messages(root):
             if not name.endswith(".go") or name.endswith("_test.go"):
                 continue
             text = re.sub(r"(?m)^\s*//.*$", "", read(os.path.join(d, name)))
-            for level, message in LOG.findall(text):
+            for level, message in LOG.findall(text) + [("Recover", name) for name in RECOVER.findall(text)]:
                 if len(message) >= SHORTEST:
                     messages.add((package, name, level, message))
     return messages

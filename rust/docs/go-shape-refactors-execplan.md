@@ -62,14 +62,13 @@ Steps:
   and Rust does not (`idle`). Some have a live function that cites the same Go
   function; the rest are dead, live under another name, or unported behaviour, and
   each is read against Go's caller. `go-metric-audit.py` compares
-  the metric families with Go's, `go-log-audit.py` the log messages (1,459 of
-  3,069 have no Rust counterpart; the number only shrinks), and
-  `difftests/compare-metrics.py` what one statement does to the metrics of two
-  running servers. The copy check's `std` kind names Go standard-library behaviour
+  the metric families with Go's, `go-log-audit.py` the log messages and the names of recovered panics
+  (`docs/parity/go-log.tsv`), `go-unported-audit.py` the functions and tests Rust
+  never names (`docs/parity/go-unported.tsv`), and `difftests/compare-*.py` two
+  running servers: statements, random plans, metrics, system variables. The copy check's `std` kind names Go standard-library behaviour
   written outside its shared crate (strconv, URLs, hex, base64, JSON). Open:
-  configuration defaults written as constants beside the setting; Go's
-  `util.Recover` sites beside the log check; the Go test ledger and the Go commit
-  ledger; random plans in the pre-gate (F7).
+  configuration defaults written as constants beside the setting; the Go commit
+  ledger; reading the 3,900 Go tests Rust never names, package by package; random plans in the pre-gate (F7).
 - [ ] P1 Copies between crates (G6), bugs first. It starts by rechecking the 36
   groups found by reading (12 already lost at least one copy) and listing the
   open ones here:
