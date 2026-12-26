@@ -9126,6 +9126,7 @@ pub fn tables(
             SessionExtendedInfoSchema::register_virtual_schema(
                 INFORMATION_SCHEMA_DB_ID,
                 "INFORMATION_SCHEMA",
+                tidb_model::SchemaState::PUBLIC,
                 &tables,
             );
             tables

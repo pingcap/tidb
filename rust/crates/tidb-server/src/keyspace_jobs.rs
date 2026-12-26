@@ -125,6 +125,7 @@ struct ActiveJobsInput {
 }
 
 fn decode_input(body: &str) -> Result<ActiveJobsInput, String> {
+    tidb_goruntime::go_json_scanner::check_valid(body.as_bytes()).map_err(|error| error.to_string())?;
     let value: serde_json::Value = serde_json::from_str(body).map_err(|error| error.to_string())?;
     let mut input = ActiveJobsInput::default();
     let object = match value {
@@ -172,7 +173,8 @@ fn decode_input(body: &str) -> Result<ActiveJobsInput, String> {
     Ok(input)
 }
 
-fn json_kind(value: &serde_json::Value) -> &'static str {
+/// Go `json.UnmarshalTypeError.Value` of a value.
+pub(crate) fn json_kind(value: &serde_json::Value) -> &'static str {
     match value {
         serde_json::Value::Null => "null",
         serde_json::Value::Bool(_) => "bool",

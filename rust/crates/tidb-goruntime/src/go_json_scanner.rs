@@ -387,6 +387,56 @@ pub fn check_valid(data: &[u8]) -> Result<(), SyntaxError> {
     Err(SyntaxError::UnexpectedEnd)
 }
 
+/// Why Go's `json.Decoder.Decode` finds no value in its input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// Go `io.EOF`: nothing but white space.
+    Eof,
+    /// Go `io.ErrUnexpectedEOF`: the input ends inside a value.
+    UnexpectedEof,
+    /// The value leaves JSON's grammar.
+    Syntax(SyntaxError),
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eof => f.write_str("EOF"),
+            Self::UnexpectedEof => f.write_str("unexpected EOF"),
+            Self::Syntax(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// Go `json.Decoder.readValue` over a whole input: the bytes of its first
+/// value, whatever follows them.
+///
+/// # Errors
+/// Go's `Decode` errors for an input without a value.
+pub fn first_value(data: &[u8]) -> Result<&[u8], DecodeError> {
+    let mut scanner = Scanner { state: State::BeginValue, stack: Vec::new() };
+    for (at, &c) in data.iter().enumerate() {
+        let step = scanner.step(c);
+        if scanner.state == State::EndTop {
+            // A closing bracket ends the value it belongs to; a number, a
+            // string or a literal ends before the byte that is not part of it.
+            let closes = step.is_ok() && matches!(c, b'}' | b']');
+            return Ok(&data[..at + usize::from(closes)]);
+        }
+        step.map_err(DecodeError::Syntax)?;
+    }
+    let _ = scanner.step(b' ');
+    if scanner.state == State::EndTop {
+        Ok(data)
+    } else if data.iter().all(|&c| is_space(c)) {
+        Err(DecodeError::Eof)
+    } else {
+        Err(DecodeError::UnexpectedEof)
+    }
+}
+
 /// Go `json.Valid`: whether `data` is exactly one JSON value, surrounding
 /// whitespace aside.
 #[must_use]
@@ -396,7 +446,34 @@ pub fn valid(data: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_valid, valid};
+    use super::{check_valid, first_value, valid};
+
+    /// Go `json.NewDecoder(strings.NewReader(text)).Decode(&raw)`.
+    #[test]
+    fn first_value_is_what_gos_decoder_reads() {
+        for (text, value) in [
+            ("{} x", "{}"),
+            (" [1, {\"a\": 2}]]", " [1, {\"a\": 2}]"),
+            ("12", "12"),
+            ("12 13", "12"),
+            ("1}", "1"),
+            ("\"a}\"b", "\"a}\""),
+            ("null", "null"),
+        ] {
+            assert_eq!(first_value(text.as_bytes()), Ok(value.as_bytes()), "{text}");
+        }
+        for (text, error) in [
+            ("", "EOF"),
+            (" \n", "EOF"),
+            ("{", "unexpected EOF"),
+            ("tru", "unexpected EOF"),
+            ("\"a", "unexpected EOF"),
+            ("trux", "invalid character 'x' in literal true (expecting 'e')"),
+            ("}", "invalid character '}' looking for beginning of value"),
+        ] {
+            assert_eq!(first_value(text.as_bytes()).unwrap_err().to_string(), error, "{text}");
+        }
+    }
 
     #[test]
     fn messages_match_go() {

@@ -182,10 +182,10 @@ pub(crate) fn schema_storage(factory: &Arc<Domain>) -> crate::http_status::Schem
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn stack() -> tidb_session::domain::unistore_node::UnistoreClusterStack {
+    pub(crate) fn stack() -> tidb_session::domain::unistore_node::UnistoreClusterStack {
         let mut config = crate::parse_node_config([
             "tidb-server",
             "--store",
@@ -819,7 +819,7 @@ mod tests {
             .unwrap()
     }
 
-    fn run(factory: &Arc<Domain>, sql: &str) {
+    pub(crate) fn run(factory: &Arc<Domain>, sql: &str) {
         factory
             .advanced_sys_session_pool()
             .with_session(|session| {
@@ -1482,7 +1482,6 @@ mod tests {
             )
             .unwrap()
         };
-        let _api = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/enableTestAPI", "return");
         run(factory, "create table test.hooked (a int)");
         run(factory, "insert into test.hooked values (1)");
         assert_eq!(hook("GET", "ddl_hook=ctc_hook").unwrap_err(), "This api only support POST method");

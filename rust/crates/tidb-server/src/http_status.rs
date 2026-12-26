@@ -178,9 +178,8 @@ fn stats_priority_queue_response(path: &str, source: Option<&StatsPriorityQueue>
 /// db, table)`: the response's JSON text.
 pub type TtlJobTrigger = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
 
-/// Go's `enableTestAPI`-failpoint `TTLJobTriggerHandler`
-/// (`/test/ttl/trigger/{db}/{table}`), with which tests accelerate a TTL
-/// job's schedule.
+/// Go `TTLJobTriggerHandler` (`/test/ttl/trigger/{db}/{table}`): starts a TTL
+/// job now instead of at its schedule.
 fn ttl_job_trigger_response(
     path: &str,
     request: &str,
@@ -189,7 +188,6 @@ fn ttl_job_trigger_response(
     let route = &*url_path(path);
     let rest = route.strip_prefix("/test/ttl/trigger/")?;
     let (db, table) = rest.split_once('/').filter(|(db, table)| !db.is_empty() && !table.is_empty() && !table.contains('/'))?;
-    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/enableTestAPI")?;
     if request.split_whitespace().next() != Some("POST") {
         return Some(Err("This api only support POST method".to_owned()));
     }
@@ -502,7 +500,7 @@ fn traceevent_response(body: &str) -> axum::response::Response {
         .expect("status response headers")
 }
 
-/// Go's `enableTestAPI`-failpoint `DDLHookHandler` at `/test/ddl/hook`: POST `ddl_hook=ctc_hook` makes
+/// Go `DDLHookHandler` at `/test/ddl/hook`: POST `ddl_hook=ctc_hook` makes
 /// each step of a `MODIFY COLUMN` job in a delete-only, write-only or
 /// write-reorganization state wait half a second before it runs
 /// (`beforeRunOneJobStep`), and `default_hook` removes that.
@@ -512,7 +510,6 @@ pub(crate) fn ddl_hook_answer(path: &str, request: &str) -> Option<Result<String
     if route != "/test/ddl/hook" {
         return None;
     }
-    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/enableTestAPI")?;
     if request.split(' ').next() != Some("POST") {
         return Some(Err("This api only support POST method".to_owned()));
     }
@@ -1456,6 +1453,7 @@ fn route_response_with_context(
                 "application/json; charset=utf-8",
                 format!("{}\n", tidb_stringutil::go_json_html_escape(&body)),
             ),
+            Ok(body) if body.is_empty() => (200, "", body),
             Ok(body) => (200, "application/json", write_data(&body)),
             Err(message) => (400, "text/plain; charset=utf-8", message),
         }
@@ -1465,7 +1463,7 @@ fn route_response_with_context(
         .and_then(|source| schema_response(path, source.as_ref()))
     {
         match answer {
-            Ok(body) => (200, "application/json", write_data(&body)),
+            Ok(body) => (200, "application/json", body),
             // Go `handler.WriteError`: 400 with the error text.
             Err(message) => (400, "text/plain; charset=utf-8", message),
         }
@@ -1489,7 +1487,7 @@ fn route_response_with_context(
         match answer {
             Ok(Some(body)) => (200, "application/json", write_data(&body)),
             // A status report that succeeds writes nothing.
-            Ok(None) => (200, "text/plain; charset=utf-8", String::new()),
+            Ok(None) => (200, "", String::new()),
             Err(message) => (400, "text/plain; charset=utf-8", message),
         }
     } else if let Some(answer) = crate::upgrade_handler::cluster_upgrade_response(
@@ -1506,6 +1504,14 @@ fn route_response_with_context(
             ),
             Err(message) => (400, "text/plain; charset=utf-8", message),
         }
+    } else if let Some(answer) = stats_dump_response(path, routes.stats_dump.as_ref())
+        .or_else(|| stats_priority_queue_response(path, routes.stats_priority_queue.as_ref()))
+    {
+        // Go's statistics handlers set the type before they know the answer.
+        match answer {
+            Ok(body) => (200, "application/json", write_data(&body)),
+            Err(message) => (400, "application/json", message),
+        }
     } else if let Some(answer) = routes
         .schema
         .as_ref()
@@ -1515,10 +1521,8 @@ fn route_response_with_context(
         .or_else(|| info_response(path, routes.server_info.as_deref(), routes.ddl_owner.as_deref()))
         .or_else(|| ddl_resign_owner_response(path, request, routes.ddl_owner.as_deref()))
         .or_else(|| ddl_history_response(path, routes.ddl_history.as_deref()))
-        .or_else(|| stats_dump_response(path, routes.stats_dump.as_ref()))
         .or_else(|| schema_storage_response(path, routes.schema_storage.as_ref()))
         .or_else(|| ttl_job_trigger_response(path, request, routes.ttl_job_trigger.as_ref()))
-        .or_else(|| stats_priority_queue_response(path, routes.stats_priority_queue.as_ref()))
         .or_else(|| {
             let (store, schema) = routes.regions.as_ref().zip(routes.schema.as_ref())?;
             crate::region_routes::region_response(path, store.as_ref(), schema.as_ref(), &routes.security)
@@ -1538,9 +1542,10 @@ fn route_response_with_context(
     } else {
         return http_error(404, "404 page not found");
     };
-    axum::http::Response::builder()
-        .status(code)
-        .header("content-type", content_type)
+    // Go's `net/http` sets no `Content-Type` of its own on an empty answer.
+    let response = axum::http::Response::builder().status(code);
+    let response = if content_type.is_empty() { response } else { response.header("content-type", content_type) };
+    response
         .header("content-length", body.len())
         .header("connection", "close")
         .body(axum::body::Body::from(body))
@@ -1685,7 +1690,7 @@ mod tests {
         );
         assert_eq!(
             debug_gogc_response("POST /debug/gogc HTTP/1.1\r\n\r\n200"),
-            (200, "text/plain; charset=utf-8", String::new())
+            (200, "", String::new())
         );
         assert_eq!(tidb_util::gogc::get_gogc(), 200);
         assert_eq!(
@@ -2082,7 +2087,7 @@ fn info_response(
 /// columnar store type.
 fn flash_replica_summary_response(path: &str, request: &str, routes: &StatusRoutes) -> (u16, &'static str, String) {
     if request.split_whitespace().next() != Some("GET") {
-        return (405, "text/plain; charset=utf-8", String::new());
+        return (405, "", String::new());
     }
     let query = raw_query(path);
     // Go `parseFlashReplicaReloadQuery` over `URL.Query().Get("reload")`.
@@ -2148,8 +2153,8 @@ fn txn_gc_states_response(
             200,
             "application/json",
             write_data(&format!(
-                "{{\"KeyspaceID\":{},\"TxnSafePoint\":{},\"GCSafePoint\":{}}}",
-                state.keyspace_id, state.txn_safe_point, state.gc_safe_point
+                "{{\"KeyspaceID\":{},\"IsKeyspaceLevelGC\":{},\"TxnSafePoint\":{},\"GCSafePoint\":{}}}",
+                state.keyspace_id, state.is_keyspace_level_gc, state.txn_safe_point, state.gc_safe_point
             )),
         ),
         Err(message) => (400, "text/plain; charset=utf-8", message),
@@ -2245,8 +2250,11 @@ fn number_response(
         }
         _ => Ok(String::new()),
     };
-    let (code, body) = result.map_or_else(|error| (400, error), |body| (200, body));
-    (code, "text/plain; charset=utf-8", body)
+    match result {
+        Ok(body) if body.is_empty() => (200, "", body),
+        Ok(body) => (200, "text/plain; charset=utf-8", body),
+        Err(error) => (400, "text/plain; charset=utf-8", error),
+    }
 }
 
 /// Go `DDLResignOwnerHandler` (`/ddl/owner/resign`): POST resigns this
@@ -2277,6 +2285,61 @@ fn labels_field(labels: &std::collections::HashMap<String, String>) -> tidb_log:
     tidb_log::Field::new("labels", tidb_log::Value::Reflect(serde_json::to_string(&sorted).unwrap_or_default()))
 }
 
+/// Why [`decode_body`] has no value.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BodyError {
+    /// Go `io.EOF`: the body holds no value.
+    Eof,
+    /// Any other error, by its text.
+    Other(String),
+}
+
+impl BodyError {
+    /// Go `error.Error()`.
+    pub(crate) fn text(self) -> String {
+        match self {
+            Self::Eof => "EOF".to_owned(),
+            Self::Other(text) => text,
+        }
+    }
+}
+
+/// Go `json.NewDecoder(req.Body).Decode(v)`: the body's first JSON value,
+/// what follows it left unread; `null` leaves the zero value.
+pub(crate) fn decode_body<T: serde::de::DeserializeOwned + Default>(body: &str) -> Result<T, BodyError> {
+    use tidb_goruntime::go_json_scanner::{first_value, DecodeError};
+    let value = first_value(body.as_bytes()).map_err(|error| match error {
+        DecodeError::Eof => BodyError::Eof,
+        error => BodyError::Other(error.to_string()),
+    })?;
+    serde_json::from_slice::<Option<T>>(value)
+        .map(Option::unwrap_or_default)
+        .map_err(|error| BodyError::Other(error.to_string()))
+}
+
+/// Go's decoding of the posted labels into a `map[string]string`.
+fn decode_labels(body: &str) -> Result<std::collections::HashMap<String, String>, String> {
+    use serde_json::Value;
+    let kind = crate::keyspace_jobs::json_kind;
+    let members = match decode_body::<Value>(body).map_err(BodyError::text)? {
+        Value::Null => return Ok(Default::default()),
+        Value::Object(members) => members,
+        other => {
+            return Err(format!("json: cannot unmarshal {} into Go value of type map[string]string", kind(&other)))
+        }
+    };
+    members
+        .into_iter()
+        .map(|(key, value)| match value {
+            Value::String(text) => Ok((key, text)),
+            Value::Null => Ok((key, String::new())),
+            other => {
+                Err(format!("json: cannot unmarshal {} into Go struct field .{key} of type string", kind(&other)))
+            }
+        })
+        .collect()
+}
+
 /// Go `LabelHandler.ServeHTTP` (`/labels`): a POSTed JSON object of labels
 /// is merged over the configured ones, republished through the server-info
 /// syncer (a failure is logged, as Go does) and stored in the global config;
@@ -2293,10 +2356,9 @@ fn labels_response(
     if request.split_whitespace().next() != Some("POST") {
         return Some(Err("This api only support POST method".to_owned()));
     }
-    let body = request.split_once("\r\n\r\n").map_or("", |(_, body)| body);
-    let mut labels: std::collections::HashMap<String, String> = match serde_json::from_str(body) {
+    let mut labels = match decode_labels(request.split_once("\r\n\r\n").map_or("", |(_, body)| body)) {
         Ok(labels) => labels,
-        Err(error) => return Some(Err(error.to_string())),
+        Err(error) => return Some(Err(error)),
     };
     if !labels.is_empty() {
         let mut config = (*tidb_config::config_tree::config::get_global_config()).clone();
@@ -2385,7 +2447,7 @@ fn value_response(path: &str) -> Option<Result<String, String>> {
             .collect();
         let [bin] = row_bin.as_slice() else {
             return Err(format!(
-                "Invalid Query:[{}]",
+                "Invalid Query:[{}] bad request",
                 row_bin.join(" ")
             ));
         };
@@ -2429,6 +2491,16 @@ fn get_table_by_id_str(
         .ok_or_else(|| format!("[schema:1146]Table which ID = {table_id} does not exist."))
 }
 
+/// Go `manualWriteJSONArray`: each item indented on its own, between the
+/// brackets of an array.
+fn manual_write_json_array(items: impl Iterator<Item = Result<String, String>>) -> Result<String, String> {
+    let items = items.map(|item| item.map(|item| write_data(&item))).collect::<Result<Vec<_>, _>>()?;
+    if items.is_empty() {
+        return Ok("[]".to_owned());
+    }
+    Ok(format!("[\n{}\n]", items.join(",\n")))
+}
+
 /// Go `SchemaHandler.ServeHTTP` (`tikvhandler/tikv_handler.go`): the three
 /// `/schema` routes and the three form values they read, answered from the
 /// node's current catalog.
@@ -2463,7 +2535,7 @@ fn schema_response(
             encode(tidb_infoschema::cluster_catalog::stored_table_info_json(&found)).map(|body| (found.id, body))
         };
         if let Some(id) = form("table_id") {
-            return Some(table_json(&id).map(|(_, body)| body));
+            return Some(table_json(&id).map(|(_, body)| write_data(&body)));
         }
         if let Some(ids) = form("table_ids") {
             // Go builds a map keyed by the table's id, skipping ids it
@@ -2478,14 +2550,14 @@ fn schema_response(
                 return Some(Err("All tables are not found".to_owned()));
             }
             let members: Vec<String> = found.iter().map(|(id, body)| format!("\"{id}\":{body}")).collect();
-            return Some(Ok(format!("{{{}}}", members.join(","))));
+            return Some(Ok(write_data(&format!("{{{}}}", members.join(",")))));
         }
     }
     match parts.as_slice() {
         // All databases' schemas: Go `WriteData(w, schema.AllSchemas())`.
         [] => {
             let mut out = String::from("[");
-            for (index, database) in catalog.stored_schemas().iter().enumerate() {
+            for (index, database) in catalog.all_schemas().iter().enumerate() {
                 if index > 0 {
                     out.push(',');
                 }
@@ -2497,43 +2569,26 @@ fn schema_response(
                 }
             }
             out.push(']');
-            Some(Ok(out))
+            Some(Ok(write_data(&out)))
         }
-        // One database's tables: Go `WriteDBTablesData`, a JSON array of
-        // TableInfo, and an EMPTY array rather than null when it has none.
+        // One database's tables: Go `WriteDBTablesData`.
         [database] => {
-            let Some(found) = catalog.stored_schemas().into_iter().find(|candidate| {
-                candidate
-                    .read().name
-                    .original()
-                    .eq_ignore_ascii_case(database)
-            }) else {
+            if catalog.schema_by_name(database).is_none() {
                 return Some(Err(format!("[schema:1049]Unknown database '{database}'")));
-            };
+            }
             // Go `SchemaSimpleTableInfos`: `{id, name}` per table, for a
             // caller that wants the listing without every column.
             if form("id_name_only").as_deref() == Some("true") {
-                let mut out = String::from("[");
-                for (index, table) in catalog.schema_simple_table_infos(found.read().name.original()).into_iter().enumerate() {
-                    if index > 0 { out.push(','); }
-                    out.push_str(&serde_json::json!({"id": table.table_id, "name": {"O": table.table_name.original(), "L": table.table_name.lowercase()}}).to_string());
-                }
-                out.push(']');
-                return Some(Ok(out));
+                return Some(manual_write_json_array(catalog.schema_simple_table_infos(database).into_iter().map(|table| {
+                    let info = tidb_model::table::TableNameInfo { id: table.table_id, name: table.table_name };
+                    serde_json::to_string(&info).map_err(|error| error.to_string())
+                })));
             }
-            let mut out = String::from("[");
-            let tables = match catalog.schema_table_infos(found.read().name.original()) { Ok(tables) => tables, Err(error) => return Some(Err(error.to_string())) };
-            for (index, table) in tables.into_iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                match encode(tidb_infoschema::cluster_catalog::stored_table_info_json(&table.read())) {
-                    Ok(body) => out.push_str(&body),
-                    Err(error) => return Some(Err(error)),
-                }
-            }
-            out.push(']');
-            Some(Ok(out))
+            Some(catalog.schema_table_infos(database).map_err(|error| error.to_string()).and_then(|tables| {
+                manual_write_json_array(tables.into_iter().map(|table| {
+                    encode(tidb_infoschema::cluster_catalog::stored_table_info_json(&table.read()))
+                }))
+            }))
         }
         // One table: Go `WriteData(w, data.Meta())`.
         [database, table] => {
@@ -2542,9 +2597,10 @@ fn schema_response(
                 Err(error) => return Some(Err(error.to_string())),
             };
             match found {
-                Some(found) => Some(encode(tidb_infoschema::cluster_catalog::stored_table_info_json(
-                    &found.read(),
-                ))),
+                Some(found) => Some(
+                    encode(tidb_infoschema::cluster_catalog::stored_table_info_json(&found.read()))
+                        .map(|body| write_data(&body)),
+                ),
                 None => Some(Err(format!(
                     "[schema:1146]Table '{database}.{table}' doesn't exist"
                 ))),
@@ -2591,6 +2647,37 @@ mod schema_route_tests {
             name: tidb_ast::CiString::new(name),
             state: tidb_model::SchemaState::PUBLIC,
             ..tidb_model::TableInfo::default()
+        }
+    }
+
+    /// Go `SchemaHandler` over `InfoSchema.AllSchemas`: the stored schemas by
+    /// descending name, then the memory schemas, which `/schema/{db}` finds
+    /// as well.
+    #[test]
+    fn the_schema_route_lists_the_memory_schemas() {
+        let stack = crate::node_status::tests::stack();
+        crate::node_status::tests::run(&stack.factory, "create database zz");
+        let schema = || stack.factory.catalog_snapshot();
+        let answer = |path: &str| schema_response(path, &schema).unwrap().unwrap();
+        let names = |body: &str| -> Vec<String> {
+            serde_json::from_str::<Vec<serde_json::Value>>(body)
+                .unwrap()
+                .iter()
+                .map(|info| info.get("db_name").or_else(|| info.get("name")).unwrap()["L"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        // Go sets the state of the information schema only.
+        for info in serde_json::from_str::<Vec<serde_json::Value>>(&answer("/schema")).unwrap() {
+            let unset = ["metrics_schema", "performance_schema"].contains(&info["db_name"]["L"].as_str().unwrap());
+            assert_eq!(info["state"], if unset { 0 } else { 5 }, "{info}");
+        }
+        let mut all = names(&answer("/schema"));
+        let mut memory = all.split_off(all.iter().position(|name| name == "mysql").unwrap() + 1);
+        assert_eq!(all, ["zz", "test", "sys", "mysql"]);
+        memory.sort();
+        assert_eq!(memory, ["information_schema", "metrics_schema", "performance_schema"]);
+        for path in ["/schema/information_schema", "/schema/information_schema?id_name_only=true"] {
+            assert!(names(&answer(path)).iter().any(|name| name == "tidb_trx"), "{path}");
         }
     }
 
@@ -2649,7 +2736,21 @@ mod schema_route_tests {
         assert_eq!(tidb_config::config_tree::config::get_global_config().labels["zone"], "z1");
         // An empty object changes nothing and answers the labels.
         assert_eq!(labels_response("/labels", &post("{}"), None).unwrap().unwrap(), r#"{"host":"h2","zone":"z1"}"#);
-        assert!(labels_response("/labels", &post("nope"), None).unwrap().is_err());
+        // The texts are Go's `json.Decoder`'s; what follows the object is not read.
+        for (body, error) in [
+            ("", "EOF"),
+            ("  ", "EOF"),
+            ("{", "unexpected EOF"),
+            ("x", "invalid character 'x' looking for beginning of value"),
+            ("{a:1}", "invalid character 'a' looking for beginning of object key string"),
+            ("[]", "json: cannot unmarshal array into Go value of type map[string]string"),
+            (r#"{"a":1}"#, "json: cannot unmarshal number into Go struct field .a of type string"),
+        ] {
+            assert_eq!(labels_response("/labels", &post(body), None).unwrap().unwrap_err(), error, "{body}");
+        }
+        for body in ["null", r#"{"zone":"z1"} trailing"#] {
+            assert_eq!(labels_response("/labels", &post(body), None).unwrap().unwrap(), r#"{"host":"h2","zone":"z1"}"#);
+        }
         assert!(labels_response("/labelsx", &post("{}"), None).is_none());
     }
 
@@ -2862,7 +2963,9 @@ mod schema_route_tests {
             decode("a/8/0/20").unwrap_err(),
             "strconv.ParseInt: parsing \"a\": invalid syntax"
         );
-        assert_eq!(value_response("/tables/1/8/0/20").unwrap().unwrap_err(), "Invalid Query:[]");
+        assert_eq!(value_response("/tables/1/8/0/20").unwrap().unwrap_err(), "Invalid Query:[] bad request");
+        // NULL for a column ID reads as 0; the row ends before the next value.
+        assert_eq!(value_response("/tables/1/3/0/11?rowBin=AAAA").unwrap().unwrap_err(), "invalid encoded key");
         assert!(value_response("/tables/test/t/regions").is_none());
     }
 
@@ -2879,13 +2982,9 @@ mod schema_route_tests {
         let listing = schema_response("/schema/test?id_name_only=true", source.as_ref())
             .expect("a schema route")
             .expect("serialises");
-        assert!(
-            listing.contains("\"id\":31") && listing.contains("\"t1\""),
-            "{listing}"
-        );
-        assert!(
-            !listing.contains("\"cols\""),
-            "id_name_only must not carry column definitions: {listing}"
+        assert_eq!(
+            listing,
+            "[\n{\n \"id\": 31,\n \"name\": {\n  \"O\": \"t1\",\n  \"L\": \"t1\"\n }\n},\n{\n \"id\": 32,\n \"name\": {\n  \"O\": \"t2\",\n  \"L\": \"t2\"\n }\n}\n]"
         );
 
         // A single id answers a bare TableInfo.
@@ -2898,7 +2997,7 @@ mod schema_route_tests {
         let many = schema_response("/schema?table_ids=31,32,999999", source.as_ref())
             .expect("a schema route")
             .expect("serialises");
-        assert!(many.starts_with("{\"31\":"), "{many}");
+        assert!(many.starts_with("{\n \"31\": {\n  \"id\": 31,"), "{many}");
         assert!(many.contains("\"32\":"), "{many}");
         assert!(!many.contains("999999"), "a missing id is skipped: {many}");
 
@@ -3340,14 +3439,14 @@ mod schema_route_tests {
         );
         let failing: StatsPriorityQueue = Arc::new(|| Err("priority queue not initialized".to_owned()));
         let routes = StatusRoutes { stats_priority_queue: Some(failing), ..StatusRoutes::default() };
-        let (code, _, body) = routed("/stats/priority-queue", &routes);
+        let (code, header, body) = routed("/stats/priority-queue", &routes);
+        // Go sets the type before it fails.
+        assert_eq!(header, "application/json|");
         assert_eq!((code, String::from_utf8(body).unwrap().as_str()), (400, "priority queue not initialized"));
     }
 
     /// Go `TTLJobTriggerHandler`: POST only, the names lowered, the
-    /// response written with `WriteData` and an error with `WriteError`; no
-    /// route without `enableTestAPI`.
-    #[cfg(feature = "failpoints")]
+    /// response written with `WriteData` and an error with `WriteError`.
     #[test]
     fn ttl_trigger_route_is_gos_post_only_handler() {
         let trigger: TtlJobTrigger = Arc::new(|db: &str, table: &str| {
@@ -3368,8 +3467,6 @@ mod schema_route_tests {
                 .unwrap();
             (code, String::from_utf8(body.to_vec()).unwrap())
         };
-        assert_eq!(post("/test/ttl/trigger/test/t1").0, 404);
-        let _api = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/enableTestAPI", "return");
         assert_eq!(
             post("/test/ttl/trigger/Test/T1"),
             (

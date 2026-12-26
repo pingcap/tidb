@@ -711,7 +711,9 @@ impl SessionExtendedInfoSchema {
 
     /// Go `InfoSchema.SchemaSimpleTableInfos`: enumerate IDs and names without loads.
     pub fn schema_simple_table_infos(&self, schema: &str) -> Vec<infoschema_v2::TableItem> {
-        if let Some(v2) = self.v2() { return v2.schema_simple_table_infos(schema); }
+        if let Some(v2) = self.v2().filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower())) {
+            return v2.schema_simple_table_infos(schema);
+        }
         let Some(db) = self.schema_by_name(schema) else { return Vec::new(); };
         let db = db.read();
         db.deprecated_tables.iter_deref().map(|table| {
@@ -940,6 +942,7 @@ impl SessionExtendedInfoSchema {
     pub fn register_virtual_schema(
         db_id: i64,
         name: &str,
+        state: tidb_model::SchemaState,
         tables: &std::collections::HashMap<String, Arc<TableEntry>>,
     ) {
         let tables = tables
@@ -955,7 +958,7 @@ impl SessionExtendedInfoSchema {
                 name: tidb_ast::CiString::new(name.to_owned()),
                 charset: tidb_mysql::charset::DefaultCharset.to_owned(),
                 collate: tidb_mysql::charset::DefaultCollationName.to_owned(),
-                state: tidb_model::SchemaState::PUBLIC,
+                state,
                 deprecated_tables: tables.into(),
                 ..tidb_model::db::DBInfo::default()
             },
@@ -1389,6 +1392,23 @@ impl SessionExtendedInfoSchema {
             .collect();
         schemas.sort_by_key(|info| info.read().id);
         schemas
+    }
+
+    /// Go `InfoSchema.AllSchemas`: the stored schemas by descending name, as
+    /// `infoschemaV2.allSchemas` walks them, then the memory schemas, which
+    /// Go keeps in a map and are taken by name here.
+    #[must_use]
+    pub fn all_schemas(&self) -> Vec<tidb_model::GoShared<tidb_model::db::DBInfo>> {
+        let mut stored = Vec::new();
+        let mut memory = Vec::new();
+        for database in self.schema.databases.values() {
+            let to = if database.id() & (1 << 62) == 0 { &mut stored } else { &mut memory };
+            to.push(database.info.clone());
+        }
+        stored.sort_by(|a, b| b.read().name.lowercase().cmp(a.read().name.lowercase()));
+        memory.sort_by(|a, b| a.read().name.lowercase().cmp(b.read().name.lowercase()));
+        stored.append(&mut memory);
+        stored
     }
 
     /// The stored schemas whose `DBInfo.ReadOnly` is set, as

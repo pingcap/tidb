@@ -126,16 +126,12 @@ fn status_response(message: &str) -> String {
     format!(r#"{{"status":{},"message":{}}}"#, tidb_goruntime::go_json_literal("success"), tidb_goruntime::go_json_literal(message))
 }
 
-/// Go `json.NewDecoder(req.Body).Decode(&payload)`, `io.EOF` accepted: the
-/// first JSON value of the body, an empty body leaving the payload zero.
-fn decode_body<T: serde::de::DeserializeOwned + Default>(body: &str) -> Result<T, String> {
-    if body.trim().is_empty() {
-        return Ok(T::default());
-    }
-    match serde_json::Deserializer::from_str(body).into_iter::<T>().next() {
-        Some(Ok(value)) => Ok(value),
-        Some(Err(error)) => Err(format!("invalid request body: {error}")),
-        None => Ok(T::default()),
+/// The handlers' `json.NewDecoder(req.Body).Decode(&payload)`, `io.EOF`
+/// accepted: an empty body leaves the payload zero.
+fn decode_payload<T: serde::de::DeserializeOwned + Default>(body: &str) -> Result<T, String> {
+    match crate::http_status::decode_body(body) {
+        Err(crate::http_status::BodyError::Eof) => Ok(T::default()),
+        payload => payload.map_err(|error| format!("invalid request body: {}", error.text())),
     }
 }
 
@@ -235,7 +231,7 @@ fn reset_password(
     if username.is_empty() {
         return fail(StatusCode::BAD_REQUEST, "missing username".to_owned());
     }
-    let payload: ResetPasswordRequest = match decode_body(request.body) {
+    let payload: ResetPasswordRequest = match decode_payload(request.body) {
         Ok(payload) => payload,
         Err(error) => return fail(StatusCode::BAD_REQUEST, error),
     };
@@ -355,7 +351,7 @@ fn create_user(
     if let Err(error) = require_mtls(config) {
         return fail(&audit_stmt, StatusCode::FORBIDDEN, error);
     }
-    let payload: CreateUserRequest = match decode_body(request.body) {
+    let payload: CreateUserRequest = match decode_payload(request.body) {
         Ok(payload) => payload,
         Err(error) => return fail(&audit_stmt, StatusCode::BAD_REQUEST, error),
     };
@@ -437,7 +433,7 @@ fn grant_roles(
     if username.is_empty() {
         return fail(&audit_stmt, StatusCode::BAD_REQUEST, "missing username".to_owned());
     }
-    let mut payload: BindRolesRequest = match decode_body(request.body) {
+    let mut payload: BindRolesRequest = match decode_payload(request.body) {
         Ok(payload) => payload,
         Err(error) => return fail(&audit_stmt, StatusCode::BAD_REQUEST, error),
     };

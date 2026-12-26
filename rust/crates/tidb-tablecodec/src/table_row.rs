@@ -520,7 +520,8 @@ fn decode_legacy_row_into_map(
             decode_varint(id)?
         } else {
             let (tail, id) = decode_one(remaining)?;
-            let id = id.as_int().ok_or(TableRowError::InvalidDatum("column ID"))?;
+            // Go `cid.GetInt64()`, 0 for a value that holds no integer.
+            let id = id.as_int().or_else(|| id.as_uint().map(|id| id as i64)).unwrap_or(0);
             (tail, id)
         };
         let (encoded, tail) = cut_one(tail)?;

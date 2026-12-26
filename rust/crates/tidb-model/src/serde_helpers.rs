@@ -1707,24 +1707,6 @@ pub fn to_go_json<T: Serialize>(value: &T) -> Result<Vec<u8>, serde_json::Error>
     Ok(out)
 }
 
-/// Serializes an empty slice as `null` rather than `[]`.
-///
-/// A Go slice field that is never explicitly allocated stays nil, and
-/// `encoding/json` writes nil as `null`. TiDB's catalog writer leaves these
-/// slices nil whenever they are empty, so emitting `null` is what makes a
-/// value read from TiKV re-serialize to the same bytes.
-pub fn null_if_empty<S, T>(value: &[T], serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-    T: Serialize,
-{
-    if value.is_empty() {
-        serializer.serialize_none()
-    } else {
-        value.serialize(serializer)
-    }
-}
-
 /// Go `len(v) == 0` for the `omitempty` check on a slice.
 #[expect(clippy::ptr_arg, reason = "serde's skip_serializing_if signature")]
 pub fn is_empty_vec<T>(value: &Vec<T>) -> bool {
