@@ -585,7 +585,7 @@ impl RangerEvaluator for StatementRangerEvaluator<'_> {
 
 /// Evaluate an expression without execution bindings.
 pub fn evaluate_static(expression: &Expression) -> Result<Datum, tidb_exprctx::EvalError> {
-    expression.eval(&tidb_exprctx::NoColumns, tidb_chunk::row::Row::empty())
+    expression.eval_datum(&tidb_exprctx::NoColumns, tidb_chunk::row::Row::empty())
 }
 
 impl Default for Builder<'_> {

@@ -288,3 +288,33 @@ fn natural_precision(decimal: &Decimal) -> usize {
         + decimal.storage_scale() as usize)
         .max(1)
 }
+
+/// A product that fills the nine words keeps fewer fraction digits than its
+/// operands have together; Go's `EncodeDecimal(nil, d, 0, 0)` writes those.
+#[test]
+fn a_truncated_product_is_encoded_with_the_digits_it_kept() {
+    for (left, right, expected) in [
+        (
+            "12345678901234567890123456789012345678901234567890",
+            "1.234567890123456789012345678901",
+            "4d1b803b89227f12d631dfcc9f14f43fd013a18f8801f68e5a0ef41743361e147b261793fc",
+        ),
+        (
+            "12345678901234567890123456789012345678901234567890123456789012345",
+            "1.234567890123456789012345678901",
+            "4a098f0e6633010e3c5c0e1470c8df020b47491e01b8ed2cb953162fbd735a29350dc0",
+        ),
+        (
+            "12345678901234567890123456789012345678901234567890",
+            "1.2345678901234567890123",
+            "4816803b89227f12d631dfcc9e2ef2362f1c895637387f719f02868afd3ad5cddb01d6",
+        ),
+    ] {
+        let (left, right) = (parse_decimal(left), parse_decimal(right));
+        let (product, _) = left.mul_mysql(&right);
+        let mut encoded = Vec::new();
+        let result = encode_decimal_fixed(&mut encoded, &product, 0, 0);
+        let hex: String = encoded.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!((hex.as_str(), result), (expected, Ok(())), "{left} * {right}");
+    }
+}

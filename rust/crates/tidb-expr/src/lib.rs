@@ -357,7 +357,7 @@ pub fn eval_expression_once(
 ) -> Result<Datum, EvalError> {
     let mut dual = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
     dual.set_num_virtual_rows(1);
-    expression.eval(ctx, dual.get_row(0))
+    expression.eval_datum(ctx, dual.get_row(0))
 }
 
 /// Applies a binary operator to already-evaluated operands. Exposed so callers

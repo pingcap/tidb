@@ -289,6 +289,8 @@ impl Constant {
 
     /// Go `Constant.getLazyDatum/Eval`: lazy values come from this execution,
     /// while the planning value and expression remain immutable.
+    /// A stored value comes back as it is; only the typed `EvalDecimal` gives a
+    /// decimal its result type's scale.
     pub fn eval_in(&self, ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
         self.eval_lazy_in(ctx, |expression| {
             crate::eval_expression_once(expression, ctx)
@@ -304,7 +306,17 @@ impl Constant {
         ctx: &dyn crate::Columns,
         row: tidb_chunk::row::Row<'_>,
     ) -> Result<Datum, (Datum, EvalError)> {
-        self.eval_lazy_in(ctx, |expression| expression.eval(ctx, row))
+        let value = self.eval_lazy_in(ctx, |expression| expression.eval(ctx, row))?;
+        if self.param_marker.is_some() || self.deferred_expr.is_some() {
+            return Ok(value);
+        }
+        // A stored value is read here as Go's typed `EvalDecimal` reads it:
+        // through `adjustDecimal`.
+        let target = self
+            .ret_type
+            .as_deref()
+            .filter(|target| target.code() == tidb_datatype::FieldTypeCode::NewDecimal);
+        adjust_decimal(value, target).map_err(|error| (self.value.clone(), error))
     }
 
     /// What a function reads of a constant argument: Go's typed `EvalInt`,
@@ -343,12 +355,7 @@ impl Constant {
         } else if let Some(deferred) = self.deferred_expr.as_deref() {
             evaluate_deferred(deferred).map_err(|error| (self.value.clone(), error))?
         } else {
-            // Go `Constant.EvalDecimal` runs `adjustDecimal` on every constant.
-            let target = self
-                .ret_type
-                .as_deref()
-                .filter(|target| target.code() == tidb_datatype::FieldTypeCode::NewDecimal);
-            return adjust_decimal(self.value.clone(), target).map_err(|error| (self.value.clone(), error));
+            return Ok(self.value.clone());
         };
         if self.deferred_expr.is_none() || value.is_null() {
             return Ok(value);
