@@ -856,11 +856,11 @@ func buildFKCheck(ctx base.PlanContext, tbl table.Table, cols []ast.CIStr, faile
 
 func buildFKCascade(ctx base.PlanContext, tp FKCascadeType, referredFK *model.ReferredFKInfo, childTable table.Table, fk *model.FKInfo) (*FKCascade, error) {
 	cols := make([]*model.ColumnInfo, len(fk.Cols))
-	childTableColumns := childTable.Meta().Columns
+	childTableInfo := childTable.Meta()
 	for i, c := range fk.Cols {
-		col := model.FindColumnInfo(childTableColumns, c.L)
+		col := model.FindColumnInfo(childTableInfo.Columns, c.L)
 		if col == nil {
-			return nil, errors.Errorf("foreign key column %s is not found in table %s", c.L, childTable.Meta().Name)
+			return nil, errors.Errorf("foreign key column %s is not found in table %s", c.L, childTableInfo.Name)
 		}
 		cols[i] = col
 	}
@@ -871,16 +871,20 @@ func buildFKCascade(ctx base.PlanContext, tp FKCascadeType, referredFK *model.Re
 		FK:         fk,
 		FKCols:     cols,
 	}.Init(ctx)
-	if childTable.Meta().PKIsHandle && len(cols) == 1 {
-		refColInfo := model.FindColumnInfo(childTableColumns, cols[0].Name.L)
-		if refColInfo != nil && mysql.HasPriKeyFlag(refColInfo.GetFlag()) {
-			return fkCascade, nil
+	if childTableInfo.PKIsHandle && len(cols) == 1 && mysql.HasPriKeyFlag(cols[0].GetFlag()) {
+		return fkCascade, nil
+	}
+	// MDL can hide newly public indexes from an older transaction's snapshot.
+	// With no usable index hint, the cascade can still scan by its foreign key predicate.
+	useInvisibleIndexes := ctx.GetSessionVars().OptimizerUseInvisibleIndexes
+	for _, idx := range childTableInfo.Indices {
+		if !idx.IsPublic() || idx.IsColumnarIndex() || (idx.Invisible && !useInvisibleIndexes) {
+			continue
+		}
+		if model.IsIndexPrefixCoveredForForeignKey(childTableInfo, idx, fk.Cols...) {
+			fkCascade.FKIdx = idx
+			break
 		}
 	}
-	indexForFK := model.FindIndexByColumnsForForeignKey(childTable.Meta(), childTable.Meta().Indices, fk.Cols...)
-	if indexForFK == nil {
-		return nil, errors.Errorf("Missing index for '%s' foreign key columns in the table '%s'", fk.Name, childTable.Meta().Name)
-	}
-	fkCascade.FKIdx = indexForFK
 	return fkCascade, nil
 }
