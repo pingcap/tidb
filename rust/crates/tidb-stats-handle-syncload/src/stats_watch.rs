@@ -1911,4 +1911,27 @@ mod tests {
             .is_none());
         assert!(full.get(7).is_some());
     }
+
+    /// A statement caches a new table's `PseudoTable` and ANALYZE publishes
+    /// the real statistics right after it: the second write finds the first
+    /// one still queued for admission, and the LFU then keeps the first (Go
+    /// ristretto does the same). In test builds an update waits until it is
+    /// admitted, so a test reads what the last ANALYZE wrote.
+    #[test]
+    fn an_analyze_right_after_a_stats_miss_is_what_statements_read() {
+        let info = tidb_model::TableInfo::default();
+        let shared = shared_stats(StatsSnapshot::new());
+        for table_id in 1..=200 {
+            assert!(shared
+                .get_physical_table_stats(table_id, false, true, || tidb_stats::pseudo_table(&info, false, true))
+                .is_none());
+            let (_, analyzed) = loaded_at(table_id, 1);
+            shared.publish_analyzed_table(table_id, Arc::clone(analyzed.loaded().unwrap()));
+        }
+        shared.cache.wait_for_async_updates();
+        let stale = (1..=200)
+            .filter(|table_id| shared.get(*table_id).unwrap().hist_coll.pseudo)
+            .collect::<Vec<_>>();
+        assert!(stale.is_empty(), "tables that lost their ANALYZE: {stale:?}");
+    }
 }

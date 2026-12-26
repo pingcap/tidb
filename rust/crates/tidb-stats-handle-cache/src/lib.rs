@@ -211,12 +211,21 @@ impl StatsCacheImpl {
 
     /// Go `UpdateStatsCache`: applies the updates and deletions to the
     /// current cache in place.
+    ///
+    /// The LFU admits a new table in the background and rejects a second
+    /// write of a table it has not admitted yet, keeping the older one, as
+    /// Go's does. A test build waits for the admission, so tests see what
+    /// they wrote last.
     pub fn update_stats_cache(&self, update: CacheUpdate) {
-        self.load().update(
+        let cache = self.load();
+        cache.update(
             &update.updated,
             &update.deleted,
             update.options.skip_move_forward,
         );
+        if tidb_intest::in_test() {
+            cache.wait_for_async_updates();
+        }
     }
 
     /// Go `GetNextCheckVersionWithOffset`, with the handle-owned lease explicit.
