@@ -1041,3 +1041,20 @@ func TestPlanMetadataCompatibility(t *testing.T) {
 	}
 	require.NotContains(t, actual, "LineFieldsInfo")
 }
+
+func TestMatchDataSourceGlob(t *testing.T) {
+	// [.-0] covers '/', so it must not select objects in subdirectories.
+	require.True(t, matchDataSourceGlob("data/p[.-0]x.csv", "data/p0x.csv"))
+	require.False(t, matchDataSourceGlob("data/p[.-0]x.csv", "data/p/x.csv"))
+	require.True(t, matchDataSourceGlob("data/p[0-9]x.csv", "data/p0x.csv"))
+	require.True(t, matchDataSourceGlob("data/*.csv", "data/a.csv"))
+	require.False(t, matchDataSourceGlob("data/*.csv", "data/sub/a.csv"))
+	require.True(t, matchDataSourceGlob("*.csv", "a.csv"))
+	// a '/' inside a class is not a path separator.
+	require.True(t, matchDataSourceGlob("data/[a/b]x.csv", "data/ax.csv"))
+	require.False(t, matchDataSourceGlob("data/[a/b]x.csv", "data//x.csv"))
+	require.False(t, matchDataSourceGlob("data/[a/b]x.csv", "data/a/x.csv"))
+	require.False(t, matchDataSourceGlob("data/[^a]x.csv", "data/p/x.csv"))
+	require.True(t, matchDataSourceGlob(`data/[\]/]x.csv`, "data/]x.csv"))
+	require.True(t, matchDataSourceGlob("data/sub/*.csv", "data/sub/a.csv"))
+}
