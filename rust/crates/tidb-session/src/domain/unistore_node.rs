@@ -818,7 +818,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         }
     };
     let cluster_ddl = Arc::new(
-        RealClusterDdl::new_with_min_job_id_refresher(
+        RealClusterDdl::new(
             opener.clone(),
             Arc::clone(&catalog),
             IN_PROCESS_TIMEOUT,
@@ -828,23 +828,10 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             Arc::clone(&server_info),
             Some(schema_sync_ack.syncer()),
             Arc::clone(&schema_validator),
-            config.run_ddl,
             min_job_id_refresher,
             Arc::clone(&ddl_session_pool) as _,
             Arc::clone(&node_auto_ids),
-            tidb_ddl::StartMode::Bootstrap,
         )
-        .map_err(|error| {
-            crate::domain::real_tikv_node::RunConfiguredNodeError::Engine(SqlQueryError::unknown(format!(
-                "campaign DDL owner failed: {error}"
-            )))
-        })?
-        // Go's mockstore reports no delete-range support, so the DDL layer
-        // emulates it.
-        .new_del_range_manager()
-        .map_err(|error| {
-            crate::domain::real_tikv_node::RunConfiguredNodeError::Engine(SqlQueryError::unknown(error))
-        })?
         .with_auto_ids(auto_id_service)
         .with_region_store(Arc::clone(&region_store)),
     );
@@ -873,7 +860,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             opener.clone(),
             IN_PROCESS_TIMEOUT,
         )),
-        cluster_ddl,
+        Arc::clone(&cluster_ddl) as _,
         Arc::new(tidb_domain_core::cluster_account_seam::RealClusterAccountWriter::new(
             users.accounts(),
             None,
@@ -943,8 +930,14 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     ))
     .bind(&factory);
     // The pool's sessions are the node's, so it is bound once the node's
-    // session services are: the job scheduler takes one as soon as it can.
+    // session services are, and the DDL that uses them starts then.
     ddl_session_pool.bind(&factory);
+    // Go's mockstore reports no delete-range support, so the DDL layer
+    // emulates it.
+    cluster_ddl
+        .new_del_range_manager()
+        .and_then(|()| cluster_ddl.start(tidb_ddl::StartMode::Bootstrap, config.run_ddl))
+        .map_err(|error| engine(SqlQueryError::unknown(error)))?;
     let schema_sync_ack = start_mdl_check_loop(schema_sync_ack)?;
     crate::domain::real_tikv_node::new_privilege_handle(&users, factory.advanced_sys_session_pool());
     // Go `LoadPrivilegeLoop`, before `LoadSysVarCacheLoop` (`bootstrapSessionImpl`).

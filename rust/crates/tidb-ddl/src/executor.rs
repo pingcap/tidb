@@ -685,7 +685,7 @@ fn after_create_tables<S: StoreClient>(
             continue;
         };
         let table = table.read().clone();
-        if executor.scheduler.start_mode != crate::StartMode::Br {
+        if executor.scheduler.start_mode() != crate::StartMode::Br {
             if let Some(regions) = regions.as_ref() {
                 crate::pre_split::pre_split_and_scatter_table(
                     regions.as_ref(),
@@ -938,7 +938,7 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
                         &self.scheduler.schema_ver,
                     )
                     .with_region_store(self.scheduler.region_store.get().cloned())
-                    .with_start_mode(self.scheduler.start_mode),
+                    .with_start_mode(self.scheduler.start_mode()),
                     &spec,
                 )
                 .map_err(cluster_ddl_error)?;
@@ -1011,7 +1011,7 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
     ) -> Result<bool, DdlPlanError> {
         KvTableIndexBackfiller::new(&self.scheduler.row_ids, &self.scheduler.session_pool, &self.scheduler.schema_ver)
             .with_region_store(self.scheduler.region_store.get().cloned())
-            .with_start_mode(self.scheduler.start_mode)
+            .with_start_mode(self.scheduler.start_mode())
             .has_null_value(schema, table, column_id)
             .map_err(|error| {
                 DdlPlanError::from_mysql_error(

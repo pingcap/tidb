@@ -1170,7 +1170,7 @@ fn new_cluster_domain(
     // client-go backoff (20s-40s). Using the 5s `CONTROL_PLANE_TIMEOUT` here
     // aborts user DDLs during brief TiKV restarts or lock contention.
     let cluster_ddl = Arc::new(
-        RealClusterDdl::new_with_min_job_id_refresher(
+        RealClusterDdl::new(
             authority.transaction_opener(),
             Arc::clone(&catalog),
             TRANSACTION_RPC_TIMEOUT,
@@ -1178,17 +1178,10 @@ fn new_cluster_domain(
             Arc::clone(&server_info),
             schema_version_syncer,
             Arc::clone(&schema_validator),
-            config.run_ddl,
             min_job_id_refresher,
             Arc::clone(&ddl_session_pool) as _,
             Arc::clone(&node_auto_ids),
-            start_mode,
         )
-        .map_err(|error| {
-            RunConfiguredNodeError::Engine(SqlQueryError::unknown(format!(
-                "campaign DDL owner failed: {error}"
-            )))
-        })?
         .with_auto_ids(auto_id_service.clone())
         .with_region_store(Arc::clone(region_store)),
     );
@@ -1275,7 +1268,7 @@ fn new_cluster_domain(
             authority.transaction_opener(),
             TRANSACTION_RPC_TIMEOUT,
         )),
-        cluster_ddl,
+        Arc::clone(&cluster_ddl) as _,
         Arc::new(
             RealClusterAccountWriter::new(users.accounts(), etcd.clone())
             .with_server_id(Arc::clone(&server_id)),
@@ -1338,8 +1331,11 @@ fn new_cluster_domain(
     ))
     .bind(&factory);
     // The pool's sessions are the node's, so it is bound once the node's
-    // session services are: the job scheduler takes one as soon as it can.
+    // session services are, and the DDL that uses them starts then.
     ddl_session_pool.bind(&factory);
+    cluster_ddl
+        .start(start_mode, config.run_ddl)
+        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
     let schema_sync_ack = start_mdl_check_loop(schema_sync_ack)?;
     tidb_session::domain::real_tikv_node::new_privilege_handle(&users, factory.advanced_sys_session_pool());
     Ok(ClusterDomain {

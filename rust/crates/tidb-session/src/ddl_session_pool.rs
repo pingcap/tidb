@@ -141,15 +141,14 @@ impl NodeDdlSessionPool {
         info.static_info.id = tidb_domain_serverinfo::serverinfo_syncer::new_node_id();
         info.static_info.version_info.version = tidb_mysql::runtime_versions().tidb_release_version;
         let server_info = Arc::new(tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(info, None));
-        let ddl = Arc::new(tidb_ddl::worker::RealClusterDdl::new_with_min_job_id_refresher(
+        let ddl = Arc::new(tidb_ddl::worker::RealClusterDdl::new(
             opener.clone(), Arc::clone(&catalog), timeout, None, server_info, None,
             Arc::clone(&schema_validator),
-            bootstrap, Arc::new(tidb_ddl_systable::MinJobIdRefresher::new()),
+            Arc::new(tidb_ddl_systable::MinJobIdRefresher::new()),
             worker_pool.clone(), Arc::clone(&row_ids),
-            if bootstrap { tidb_ddl::StartMode::Bootstrap } else { tidb_ddl::StartMode::Normal },
-        )?);
+        ));
         let domain = Domain::new(
-            Arc::new(RealClusterTransactions::new(opener.clone(), timeout)), ddl,
+            Arc::new(RealClusterTransactions::new(opener.clone(), timeout)), Arc::clone(&ddl) as _,
             Arc::new(tidb_domain_core::cluster_account_seam::RealClusterAccountWriter::new(
                 privileges.clone(), None,
             )),
@@ -168,6 +167,7 @@ impl NodeDdlSessionPool {
             ),
         )).bind(&domain);
         worker_pool.bind(&domain);
+        ddl.start(if bootstrap { tidb_ddl::StartMode::Bootstrap } else { tidb_ddl::StartMode::Normal }, bootstrap)?;
         // The DDL's own pool retains only a Weak domain pointer, avoiding
         // a domain -> DDL -> pool -> domain cycle.
         let pool = Arc::new(Self { mock_storage, store_domain: Some(StoreDomain { domain: Arc::clone(&domain), _reloader: reloader }), ..Self::default() });

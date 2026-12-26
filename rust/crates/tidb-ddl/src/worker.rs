@@ -1176,7 +1176,7 @@ where
     /// Go `ddlCtx.autoidCli`, bound once the node has its AutoID service.
     auto_ids: Arc<std::sync::OnceLock<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>>,
     /// Go `ddlCtx.startMode`.
-    start_mode: crate::StartMode,
+    start_mode: std::sync::OnceLock<crate::StartMode>,
     /// Go `ddlCtx.schemaVersionManager`.
     schema_ver: Arc<crate::SchemaVersionManager>,
     /// Go `ownerListener.ddlExecutor`'s job submitter, which the owner's
@@ -1189,6 +1189,11 @@ impl<S> PersistedDdlScheduler<S>
 where
     S: StoreClient,
 {
+    /// Go `executor.startMode`, which `ddl.Start` sets.
+    pub(crate) fn start_mode(&self) -> crate::StartMode {
+        self.start_mode.get().copied().unwrap_or(crate::StartMode::Normal)
+    }
+
     fn notify(&self) {
         let (generation, condvar) = &*self.wake;
         let mut generation = generation
@@ -1616,7 +1621,7 @@ where
                 let session_pool = Arc::clone(&self.session_pool);
                 let region_store = Arc::clone(&self.region_store);
                 let auto_ids = Arc::clone(&self.auto_ids);
-                let start_mode = self.start_mode;
+                let start_mode = self.start_mode();
                 let schema_ver = Arc::clone(&self.schema_ver);
                 let submitter = self.submitter.get().cloned();
                 let owner = self
@@ -1683,6 +1688,7 @@ where
     /// Whether `owner` is the process's owner manager (Go
     /// `getOwnerManager`), whose session outlives this DDL.
     owner_is_global: bool,
+    server_info: Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>,
     server_state: Arc<dyn Syncer>,
     /// Go `ddl.cancel` of the context the state syncer runs under.
     server_state_cancel: tidb_gocontext::CancelFunc,
@@ -1690,8 +1696,8 @@ where
     /// statement still waiting for its job (`DoDDLJobWrapper`).
     ctx: GoContext,
     min_job_id_refresher: Arc<MinJobIdRefresher>,
-    min_job_id_stop: Sender<()>,
-    min_job_id_worker: Mutex<Option<JoinHandle<()>>>,
+    /// Go `ddl.Start`'s `minJobIDRefresher.Start`.
+    min_job_id_worker: Mutex<Option<(Sender<()>, JoinHandle<()>)>>,
     /// Go `ddl.Start`'s `CleanUpTempDirLoop`, while the ingest environment
     /// is initialized.
     clean_up_temp_dir_loop: Mutex<Option<(Sender<()>, JoinHandle<()>)>>,
@@ -1743,34 +1749,6 @@ fn ddl_switch(
     })
 }
 
-/// Go `ddl.Start`'s owner half.
-fn start_owner(
-    owner: &dyn tidb_owner::Manager,
-    campaign_owner: bool,
-    start_mode: crate::StartMode,
-) -> Result<(), String> {
-    // Go `ddl.Start` (`ddl.go:872`): an upgrading node runs the upgrade's
-    // DDL itself.
-    if start_mode == crate::StartMode::Upgrade {
-        if !campaign_owner {
-            return Err("DDL must be enabled when upgrading".to_owned());
-        }
-
-        tidb_ddl_logutil::ddl_logger().info("DDL is in upgrade mode, force to be owner", &[]);
-        owner.force_to_be_owner(&tidb_owner::Context::background())?;
-    }
-    // Go `ddl.Start` (`ddl.go:871`, `:926`): only `Instance.TiDBEnableDDL`
-    // (`--run-ddl`) campaigns and runs the worker; a node with it off
-    // submits its DDL to whichever node owns the cluster's queue. This
-    // tier's owner loop runs the CHECK CONSTRAINT job types only, so the
-    // switch is how a mixed cluster keeps every other job type on a
-    // node that executes it.
-    if campaign_owner {
-        owner.campaign_owner(&[])?;
-    }
-    Ok(())
-}
-
 impl<S> RealClusterDdl<S>
 where
     S: StoreClient,
@@ -1778,13 +1756,13 @@ where
     /// Go `newDelRangeManager` for a store without delete-range support
     /// (`SupportDeleteRange` false, the embedded store): the owner works off
     /// `mysql.gc_delete_range` itself.
-    pub fn new_del_range_manager(self) -> Result<Self, String> {
+    pub fn new_del_range_manager(&self) -> Result<(), String> {
         let emulator = crate::real_tikv_ddl::delete_range::start_del_range_emulator(
             Arc::clone(&self.opener),
             Arc::clone(&self.scheduler.session_pool),
         )?;
         let _ = self.scheduler.del_range.set(emulator);
-        Ok(self)
+        Ok(())
     }
 
     /// DDL rebases use the process AutoID service rather than stale IID metadata.
@@ -1802,8 +1780,11 @@ where
         self
     }
 
-    /// Binds the writer to an already-connected authority and the catalog slot
-    /// the reload thread publishes into.
+    /// Go `newDDL`: the DDL of an already-connected store and the catalog slot
+    /// the reload thread publishes into, which does nothing before
+    /// [`Self::start`]. Go's domain owns one `MinJobIDRefresher`; both the
+    /// scheduler and `refreshMDLCheckTableInfo` read that same monotonic lower
+    /// bound.
     pub fn new(
         opener: TikvStorage<S>,
         catalog: Arc<InfoCache>,
@@ -1812,43 +1793,10 @@ where
         server_info: Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>,
         schema_version_syncer: Option<Arc<dyn tidb_schemaver::Syncer>>,
         schema_validator: Arc<SchemaValidator>,
-        campaign_owner: bool,
-        session_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
-        row_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds>,
-    ) -> Result<Self, String> {
-        Self::new_with_min_job_id_refresher(
-            opener,
-            catalog,
-            timeout,
-            notifier,
-            server_info,
-            schema_version_syncer,
-            schema_validator,
-            campaign_owner,
-            Arc::new(MinJobIdRefresher::new()),
-            session_pool,
-            row_ids,
-            crate::StartMode::Normal,
-        )
-    }
-
-    /// Constructs the DDL owner with a refresher shared by the schema ACK
-    /// loop. Go's domain owns one `MinJobIDRefresher`; both the scheduler and
-    /// `refreshMDLCheckTableInfo` read that same monotonic lower bound.
-    pub fn new_with_min_job_id_refresher(
-        opener: TikvStorage<S>,
-        catalog: Arc<InfoCache>,
-        timeout: Duration,
-        notifier: Option<Arc<EtcdClient>>,
-        server_info: Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>,
-        schema_version_syncer: Option<Arc<dyn tidb_schemaver::Syncer>>,
-        schema_validator: Arc<SchemaValidator>,
-        campaign_owner: bool,
         min_job_id_refresher: Arc<MinJobIdRefresher>,
         session_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
         row_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds>,
-        start_mode: crate::StartMode,
-    ) -> Result<Self, String> {
+    ) -> Self {
         // Go Loader keeps the allocator requirement for every load caller.
         catalog.set_row_ids(Arc::clone(&row_ids));
         // Go `newDDL`: with etcd, the DDL campaigns through the process's
@@ -1860,18 +1808,7 @@ where
             || server_info.get_local_server_info().static_info.id,
             |manager| manager.id().to_owned(),
         );
-        // Go `ddl.Start`: on the classic kernel, settle the job version and
-        // the global index V1 key format before any job is submitted.
         let opener = Arc::new(opener);
-        let job_version_detector = if tidb_config_kerneltype::is_classic() {
-            detect_and_update_classic_compatibility(
-                notifier.is_some(),
-                &server_info,
-                Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&opener), timeout)),
-            )
-        } else {
-            None
-        };
         let (server_state_context, server_state_cancel) = GoContext::with_cancel(&GoContext::background());
         let server_state: Arc<dyn Syncer> = match notifier.as_ref() {
             Some(etcd) => Arc::new(EtcdSyncer::new(
@@ -1880,30 +1817,6 @@ where
             )),
             None => Arc::new(MemSyncer::new()),
         };
-        server_state
-            .init(&server_state_context)
-            .map_err(|error| error.to_string())?;
-        let (min_job_id_stop, min_job_id_stopped) = unbounded();
-        let min_job_id_worker = tidb_worker_stack::sql_worker_thread("ddl-min-job-id-refresher")
-            .spawn({
-                let refresher = Arc::clone(&min_job_id_refresher);
-                let session_pool = Arc::clone(&session_pool);
-                move || {
-                    // Go `MinJobIDRefresher.refresh`: `sysTblMgr.GetMinJobID`
-                    // on a session of `ddl.sessPool`.
-                    refresher.start(&min_job_id_stopped, |previous| {
-                        match session_pool.sess_pool() {
-                            Some(pool) => tidb_ddl_systable::Manager::get_min_job_id(
-                                &tidb_ddl_systable::SystemTableManager::new(pool),
-                                previous,
-                            )
-                            .map_err(|error| error.to_string()),
-                            None => Err("the DDL session pool has no sessions".to_owned()),
-                        }
-                    });
-                }
-            })
-            .map_err(|error| error.to_string())?;
         let schema_sync = Arc::new(ClusterSchemaSync {
             opener: Arc::clone(&opener),
             catalog: Arc::clone(&catalog),
@@ -1912,12 +1825,6 @@ where
             notifier: notifier.clone(),
             schema_version_syncer,
             owner_id: owner_id.clone(),
-        });
-        // Go `ddl.Start`: `d.executor.startMode = startMode`, then
-        // `mockBRStartMode`.
-        let mut executor_start_mode = start_mode;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockBRStartMode", |_| {
-            executor_start_mode = crate::StartMode::Br;
         });
         let scheduler = Arc::new(PersistedDdlScheduler {
             opener: Arc::clone(&opener),
@@ -1935,7 +1842,7 @@ where
             session_pool,
             region_store: Arc::default(),
             auto_ids: Arc::default(),
-            start_mode: executor_start_mode,
+            start_mode: std::sync::OnceLock::new(),
             schema_ver: Arc::new(crate::SchemaVersionManager::new(Arc::new(
                 tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&opener), timeout),
             ))),
@@ -1964,7 +1871,6 @@ where
             .owner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&owner));
-        owner.set_listener(Arc::clone(&scheduler) as Arc<dyn tidb_owner::Listener>);
         crate::real_tikv_ddl::add_index_reorg::dist::register_backfill_task(Arc::new(
             crate::real_tikv_ddl::add_index_reorg::dist::BackfillDdl {
                 opener:opener.clone(),timeout,etcd:notifier.clone(),
@@ -1972,27 +1878,13 @@ where
                 backfiller:Arc::new({let scheduler=Arc::downgrade(&scheduler);move |region_store| {
                     let scheduler=scheduler.upgrade().expect("DDL owns backfill task factories");
                     Arc::new(KvTableIndexBackfiller::new(&scheduler.row_ids,&scheduler.session_pool,&scheduler.schema_ver)
-                        .with_start_mode(scheduler.start_mode).with_region_store(region_store.or_else(||scheduler.region_store.get().cloned()))
+                        .with_start_mode(scheduler.start_mode()).with_region_store(region_store.or_else(||scheduler.region_store.get().cloned()))
                         .with_auto_ids(scheduler.auto_ids.get().cloned())) as Arc<dyn IndexBackfiller>
                 }}),
             }
         ));
-        tidb_variable::domain_slots::set_ddl_switch(ddl_switch(&owner, server_info));
-        let clean_dead_table_lock_loop = match notifier.as_ref() {
-            Some(etcd) if tidb_config::config_tree::config::table_lock_enabled() => {
-                let cleaner = dead_table_lock_cleaner(&scheduler, submitter.clone(), Arc::clone(&catalog));
-                let (owner, etcd) = (Arc::clone(&owner), Arc::clone(etcd));
-                let worker = tidb_worker_stack::sql_worker_thread("ddl-clean-dead-table-lock")
-                    .spawn(tidb_util::misc::recovered("ddl", "startCleanDeadTableLock", move || cleaner.run(owner.as_ref(), &etcd)))
-                    .map_err(|error| error.to_string())?;
-                Some(worker)
-            }
-            _ => None,
-        };
-        start_owner(owner.as_ref(), campaign_owner, start_mode)?;
-        tidb_metrics::ddl::DDL_COUNTER.with_label_values(&["create_ddl_instance"]).inc();
-        let clean_up_temp_dir_loop = init_ingest_env(&scheduler.session_pool);
-        Ok(Self {
+        tidb_variable::domain_slots::set_ddl_switch(ddl_switch(&owner, Arc::clone(&server_info)));
+        Self {
             auto_ids: None,
             opener,
             timeout,
@@ -2006,13 +1898,97 @@ where
             server_state_cancel,
             ctx: server_state_context.clone(),
             min_job_id_refresher,
-            min_job_id_stop,
-            min_job_id_worker: Mutex::new(Some(min_job_id_worker)),
-            clean_up_temp_dir_loop: Mutex::new(clean_up_temp_dir_loop),
-            clean_dead_table_lock_loop: Mutex::new(clean_dead_table_lock_loop),
-            job_version_detector: Mutex::new(job_version_detector),
+            min_job_id_worker: Mutex::default(),
+            clean_up_temp_dir_loop: Mutex::default(),
+            clean_dead_table_lock_loop: Mutex::default(),
+            job_version_detector: Mutex::default(),
             enable_tiflash_poll: AtomicBool::new(true),
-        })
+            server_info,
+        }
+    }
+
+    /// Go `ddl.Start`, once the session pool has sessions. `campaign_owner` is
+    /// `Instance.TiDBEnableDDL` (`--run-ddl`): a node with it off submits its
+    /// DDL to whichever node owns the cluster's queue.
+    pub fn start(&self, mut start_mode: crate::StartMode, campaign_owner: bool) -> Result<(), String> {
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeDDLStart", &mut start_mode);
+        let put = |slot: &Mutex<_>, worker| *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = worker;
+        // On the classic kernel, settle the job version and the global index
+        // V1 key format before any job is submitted.
+        if tidb_config_kerneltype::is_classic() {
+            put(&self.job_version_detector, detect_and_update_classic_compatibility(
+                self.notifier.is_some(),
+                &self.server_info,
+                Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&self.opener), self.timeout)),
+            ));
+        }
+        // An upgrading node runs the upgrade's DDL itself.
+        if start_mode == crate::StartMode::Upgrade {
+            if !campaign_owner {
+                return Err("DDL must be enabled when upgrading".to_owned());
+            }
+            tidb_ddl_logutil::ddl_logger().info("DDL is in upgrade mode, force to be owner", &[]);
+            self.owner.force_to_be_owner(&tidb_owner::Context::background())?;
+        }
+        tidb_ddl_logutil::ddl_logger().info(
+            "start DDL",
+            &[
+                tidb_log::Field::string("ID", self.owner.id()),
+                tidb_log::Field::new("runWorker", tidb_log::Value::Bool(campaign_owner)),
+                tidb_log::Field::string("jobVersion", tidb_model::get_job_ver_in_use().to_string()),
+                tidb_log::Field::string("startMode", start_mode.as_str()),
+            ],
+        );
+        let mut executor_start_mode = start_mode;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockBRStartMode", |_| {
+            executor_start_mode = crate::StartMode::Br;
+        });
+        let _ = self.scheduler.start_mode.set(executor_start_mode);
+
+        // Go `MinJobIDRefresher.refresh`: `sysTblMgr.GetMinJobID` on a
+        // session of `ddl.sessPool`.
+        let (stop, stopped) = unbounded();
+        let refresher = Arc::clone(&self.min_job_id_refresher);
+        let session_pool = Arc::clone(&self.scheduler.session_pool);
+        let worker = tidb_worker_stack::sql_worker_thread("ddl-min-job-id-refresher")
+            .spawn(move || {
+                refresher.start(&stopped, |previous| match session_pool.sess_pool() {
+                    Some(pool) => tidb_ddl_systable::Manager::get_min_job_id(
+                        &tidb_ddl_systable::SystemTableManager::new(pool),
+                        previous,
+                    )
+                    .map_err(|error| error.to_string()),
+                    None => Err("the DDL session pool has no sessions".to_owned()),
+                });
+            })
+            .map_err(|error| error.to_string())?;
+        put(&self.min_job_id_worker, Some((stop, worker)));
+
+        tidb_ddl_logutil::ddl_logger().info(
+            "start delRangeManager OK",
+            &[tidb_log::Field::new("is a emulator", tidb_log::Value::Bool(self.scheduler.del_range.get().is_some()))],
+        );
+        self.server_state.init(&self.ctx).map_err(|error| {
+            let error = error.to_string();
+            tidb_ddl_logutil::ddl_logger().warn("start DDL init state syncer failed", &[zap_error(&error)]);
+            error
+        })?;
+        self.owner.set_listener(Arc::clone(&self.scheduler) as Arc<dyn tidb_owner::Listener>);
+        if let Some(etcd) = self.notifier.as_ref().filter(|_| tidb_config::config_tree::config::table_lock_enabled()) {
+            let cleaner =
+                dead_table_lock_cleaner(&self.scheduler, self.submitter.clone(), Arc::clone(&self.schema_sync.catalog));
+            let (owner, etcd) = (Arc::clone(&self.owner), Arc::clone(etcd));
+            let worker = tidb_worker_stack::sql_worker_thread("ddl-clean-dead-table-lock")
+                .spawn(tidb_util::misc::recovered("ddl", "startCleanDeadTableLock", move || cleaner.run(owner.as_ref(), &etcd)))
+                .map_err(|error| error.to_string())?;
+            *self.clean_dead_table_lock_loop.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(worker);
+        }
+        if campaign_owner {
+            self.owner.campaign_owner(&[])?;
+        }
+        tidb_metrics::ddl::DDL_COUNTER.with_label_values(&["create_ddl_instance"]).inc();
+        put(&self.clean_up_temp_dir_loop, init_ingest_env(&self.scheduler.session_pool));
+        Ok(())
     }
 
     /// Test support: one round of Go `startCleanDeadTableLock` when only
@@ -2510,36 +2486,86 @@ mod schema_sync_tests {
     }
 
 
+    /// A DDL over its own embedded store, not started.
+    fn new_ddl(
+        session_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
+    ) -> RealClusterDdl<impl StoreClient> {
+        let (_pd, opener) = crate::embedded_store::in_process_write_stack().unwrap();
+        let mut info = tidb_domain_serverinfo::serverinfo::ServerInfo::default();
+        info.static_info.id = tidb_domain_serverinfo::serverinfo_syncer::new_node_id();
+        RealClusterDdl::new(
+            opener,
+            Arc::new(InfoCache::new(tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 0))),
+            Duration::from_secs(20),
+            None,
+            Arc::new(tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(info, None)),
+            None,
+            Arc::new(SchemaValidator::new(Duration::from_secs(45))),
+            Arc::new(MinJobIdRefresher::new()),
+            session_pool,
+            Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
+        )
+    }
+
+    fn becomes_owner(owner: &dyn tidb_owner::Manager, within: Duration) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        while !owner.is_owner() && std::time::Instant::now() < deadline {
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
+        }
+        owner.is_owner()
+    }
+
     /// Go `ddl.Start`: an upgrade needs a DDL-enabled node, which it makes
     /// the owner; otherwise only a DDL-enabled node campaigns.
     #[test]
     fn upgrade_mode_requires_and_takes_the_ddl_owner() {
-        let manager = |id: &str| {
-            tidb_owner::MockManager::new(
-                tidb_owner::Context::background(),
-                id,
-                Some(&format!("start-owner-{id}")),
-                DDL_OWNER_KEY,
-            )
-        };
-        let refused = manager("refused");
+        let new_ddl = || new_ddl(Arc::new(tidb_session::ddl_session_pool::NodeDdlSessionPool::default()));
+        let refused = new_ddl();
         assert_eq!(
-            start_owner(&refused, false, crate::StartMode::Upgrade),
+            refused.start(crate::StartMode::Upgrade, false),
             Err("DDL must be enabled when upgrading".to_owned())
         );
-        assert!(!tidb_owner::Manager::is_owner(&refused));
+        assert!(!refused.owner.is_owner());
 
-        let upgrading = manager("upgrading");
-        start_owner(&upgrading, true, crate::StartMode::Upgrade).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !tidb_owner::Manager::is_owner(&upgrading) && std::time::Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
+        let upgrading = new_ddl();
+        upgrading.start(crate::StartMode::Upgrade, true).unwrap();
+        assert!(becomes_owner(upgrading.owner.as_ref(), Duration::from_secs(10)));
+
+        let normal = new_ddl();
+        normal.start(crate::StartMode::Normal, false).unwrap();
+        assert!(!normal.owner.is_owner());
+    }
+
+    /// Go `newDDL` only builds the DDL: nothing asks for a session of the
+    /// pool, which has none yet, until `ddl.Start` gets the domain's.
+    #[test]
+    fn a_ddl_takes_no_session_before_it_starts() {
+        #[derive(Debug, Default)]
+        struct Asked(AtomicBool);
+        impl tidb_ddl_build::session_pool::DdlSessionPool for Asked {
+            fn sess_pool(&self) -> Option<Arc<tidb_ddl_session::DynPool>> {
+                self.0.store(true, Ordering::SeqCst);
+                None
+            }
+            fn system_session(&self) -> Box<dyn tidb_ddl_build::session_context::DdlSessionContext> {
+                panic!("no session is taken")
+            }
+            fn restricted_sql_executor(&self) -> Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
+                panic!("no statement is run")
+            }
         }
-        assert!(tidb_owner::Manager::is_owner(&upgrading));
+        let pool = Arc::new(Asked::default());
+        let ddl = new_ddl(Arc::clone(&pool) as _);
+        assert!(!becomes_owner(ddl.owner.as_ref(), Duration::from_millis(300)));
+        assert!(!pool.0.load(Ordering::SeqCst));
 
-        let normal = manager("normal");
-        start_owner(&normal, false, crate::StartMode::Normal).unwrap();
-        assert!(!tidb_owner::Manager::is_owner(&normal));
+        ddl.start(crate::StartMode::Normal, true).unwrap();
+        assert!(becomes_owner(ddl.owner.as_ref(), Duration::from_secs(10)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !pool.0.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "the min job ID refresher asks for a session");
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Go `GetAllDDLJobs` in the store-level worker harness.
@@ -4145,8 +4171,8 @@ where
     fn stop(&self) {
         self.server_state_cancel.cancel();
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterDDLCloseCancel", &mut ());
-        let _ = self.min_job_id_stop.send(());
-        if let Some(worker) = take_slot(&self.min_job_id_worker) {
+        if let Some((stop, worker)) = take_slot(&self.min_job_id_worker) {
+            let _ = stop.send(());
             let _ = worker.join();
         }
         if let Some((stop, worker)) = take_slot(&self.job_version_detector) {

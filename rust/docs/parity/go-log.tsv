@@ -71,11 +71,8 @@ pkg/ddl	ddl.go	Info	DDL closed
 pkg/ddl	ddl.go	Info	change global index V1 support
 pkg/ddl	ddl.go	Info	change job version in use
 pkg/ddl	ddl.go	Info	cluster compatibility checks remain pending, start detecting
-pkg/ddl	ddl.go	Info	start DDL
-pkg/ddl	ddl.go	Info	start delRangeManager OK
 pkg/ddl	ddl.go	Info	stop DDL
 pkg/ddl	ddl.go	Warn	parse server version failed
-pkg/ddl	ddl.go	Warn	start DDL init state syncer failed
 pkg/ddl	ddl.go	Warn	unknown server version, might be changed directly in config
 pkg/ddl	ddl_history.go	Info	failpoint history-ddl-jobs-limit
 pkg/ddl	ddl_tiflash_api.go	Debug	columnarProgress
@@ -393,7 +390,6 @@ pkg/executor	batch_checker.go	Warn	get key string failed
 pkg/executor	brie.go	Info	BRIE job canceled.
 pkg/executor	check_table_index.go	Error	close record set failed
 pkg/executor	check_table_index.go	Info	check index handle failed
-pkg/executor	check_table_mv_index.go	Warn	compare mv-index checksum by bucket reaches time limit
 pkg/executor	checksum.go	Info	got one checksum result
 pkg/executor	compact_table.go	Info	Begin compacting table in a store
 pkg/executor	compact_table.go	Info	Compact physical table skipped
