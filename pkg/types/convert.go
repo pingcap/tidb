@@ -186,20 +186,7 @@ func ConvertFloatToUint(flags Flags, fval float64, upperBound uint64, tp byte) (
 // 1E6 => 1000000, .12345E+5 => 12345
 func convertScientificNotation(str string) (string, error) {
 	// https://golang.org/ref/spec#Floating-point_literals
-	eIdx := -1
-	point := -1
-	for i := range len(str) {
-		if str[i] == '.' {
-			point = i
-		}
-		if str[i] == 'e' || str[i] == 'E' {
-			eIdx = i
-			if point == -1 {
-				point = i
-			}
-			break
-		}
-	}
+	eIdx := strings.IndexAny(str, "eE")
 	if eIdx == -1 {
 		return str, nil
 	}
@@ -209,24 +196,37 @@ func convertScientificNotation(str string) (string, error) {
 	}
 
 	f := str[:eIdx]
-	if exp == 0 {
-		return f, nil
-	} else if exp > 0 { // move point right
-		if point+int(exp) == len(f)-1 { // 123.456 >> 3 = 123456. = 123456
-			return f[:point] + f[point+1:], nil
-		} else if point+int(exp) < len(f)-1 { // 123.456 >> 2 = 12345.6
-			return f[:point] + f[point+1:point+1+int(exp)] + "." + f[point+1+int(exp):], nil
-		}
-		// 123.456 >> 5 = 12345600
-		return f[:point] + f[point+1:] + strings.Repeat("0", point+int(exp)-len(f)+1), nil
+	// Separate the sign so it does not shift the decimal point position.
+	sign := ""
+	if strings.HasPrefix(f, "-") {
+		sign = "-"
+		f = f[1:]
+	} else if strings.HasPrefix(f, "+") {
+		f = f[1:]
 	}
-	// move point left
-	exp = -exp
-	if int(exp) < point { // 123.456 << 2 = 1.23456
-		return f[:point-int(exp)] + "." + f[point-int(exp):point] + f[point+1:], nil
+	point := strings.Index(f, ".")
+	if point != -1 && strings.Index(f[point+1:], ".") != -1 {
+		return "", errors.Errorf("invalid decimal string %q", str)
 	}
-	// 123.456 << 5 = 0.00123456
-	return "0." + strings.Repeat("0", int(exp)-point) + f[:point] + f[point+1:], nil
+	digits := strings.Replace(f, ".", "", 1)
+	if digits == "" {
+		return "", errors.Errorf("invalid decimal string %q", str)
+	}
+	if point == -1 {
+		// An integer mantissa has its point after the last digit.
+		point = len(digits)
+	}
+	newPoint := int64(point) + exp
+	var body string
+	switch {
+	case newPoint <= 0:
+		body = "0." + strings.Repeat("0", int(-newPoint)) + digits
+	case newPoint >= int64(len(digits)):
+		body = digits + strings.Repeat("0", int(newPoint)-len(digits))
+	default:
+		body = digits[:newPoint] + "." + digits[newPoint:]
+	}
+	return sign + body, nil
 }
 
 func convertDecimalStrToUint(str string, upperBound uint64, tp byte) (uint64, error) {
