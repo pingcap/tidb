@@ -443,6 +443,43 @@ func getInt64FromNUM(num interface{}) (val int64, errMsg string) {
 	}
 }
 
+// completeColumnDef checks the column options that the grammar accepts but that are not valid for the column.
+// It also sets the character set of the column type if it is specified after COMPRESSED.
+// The DDL code checks if the column type supports COMPRESSED.
+func completeColumnDef(l yyLexer, colDef *ast.ColumnDef, typeCharset *ast.OptBinary) error {
+	if err := colDef.Validate(); err != nil {
+		return err
+	}
+	compressed := false
+	for _, opt := range colDef.Options {
+		if opt.Tp != ast.ColumnOptionMariaDBCompressed {
+			continue
+		}
+		if compressed {
+			return l.Errorf("Multiple COMPRESSED column options.")
+		}
+		compressed = true
+	}
+	if typeCharset == nil {
+		return nil
+	}
+
+	tp := colDef.Tp
+	if tp.GetCharset() != "" || !types.HasCharset(tp) {
+		return l.Errorf("The column type doesn't allow a character set after COMPRESSED.")
+	}
+	// Keep this consistent with the StringType rules.
+	tp.SetCharset(typeCharset.Charset)
+	if typeCharset.Charset == charset.CharsetBin && types.IsTypeBlob(tp.GetType()) {
+		tp.AddFlag(mysql.BinaryFlag)
+		tp.SetCollate(charset.CollationBin)
+	}
+	if typeCharset.IsBinary {
+		tp.AddFlag(mysql.BinaryFlag)
+	}
+	return nil
+}
+
 func isRevokeAllGrant(roleOrPrivList []*ast.RoleOrPriv) bool {
 	if len(roleOrPrivList) != 2 {
 		return false

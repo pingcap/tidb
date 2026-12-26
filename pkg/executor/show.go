@@ -1251,6 +1251,11 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 			buf.WriteString(",\n")
 		}
 		fmt.Fprintf(buf, "  %s %s", stringutil.Escape(col.Name.O, sqlMode), col.GetTypeDesc())
+		if col.Compressed {
+			// This is the same comment, and at the same position, as in MariaDB.
+			// It is a normal comment for MySQL and TiDB.
+			buf.WriteString(" /*M!100301 COMPRESSED*/")
+		}
 		if field_types.HasCharset(&col.FieldType) {
 			if col.GetCharset() != tblCharset {
 				fmt.Fprintf(buf, " CHARACTER SET %s", col.GetCharset())

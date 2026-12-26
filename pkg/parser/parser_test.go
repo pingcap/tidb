@@ -8887,7 +8887,7 @@ func TestExplainExplore(t *testing.T) {
 	require.Nil(t, explain.Stmt)
 }
 
-// TestCompatMariaDB is to test for MariaDB specific table options
+// TestCompatMariaDB is to test for MariaDB specific table and column options
 func TestCompatMariaDB(t *testing.T) {
 	cases := []testCase{
 		{`CREATE TABLE uuid (uuid int)`, true, "CREATE TABLE `uuid` (`uuid` INT)"},
@@ -8903,8 +8903,109 @@ func TestCompatMariaDB(t *testing.T) {
 		{`CREATE TABLE t (id int PRIMARY KEY) TRANSACTIONAL=0`, true, "CREATE TABLE `t` (`id` INT PRIMARY KEY) TRANSACTIONAL = 0"},
 		{`CREATE TABLE t (id int PRIMARY KEY) IETF_QUOTES=YES`, true, "CREATE TABLE `t` (`id` INT PRIMARY KEY) IETF_QUOTES = YES"},
 		{`CREATE TABLE t (id int PRIMARY KEY) SEQUENCE=1`, true, "CREATE TABLE `t` (`id` INT PRIMARY KEY) SEQUENCE = 1"},
+		{`CREATE TABLE t (a TEXT COMPRESSED)`, true, "CREATE TABLE `t` (`a` TEXT COMPRESSED)"},
+		{`CREATE TABLE t (a VARCHAR(100) COMPRESSED NOT NULL DEFAULT 'x' COMMENT 'c')`, true, "CREATE TABLE `t` (`a` VARCHAR(100) COMPRESSED NOT NULL DEFAULT _UTF8MB4'x' COMMENT 'c')"},
+		{`CREATE TABLE t (a VARCHAR(100) NOT NULL COMPRESSED)`, true, "CREATE TABLE `t` (`a` VARCHAR(100) NOT NULL COMPRESSED)"},
+		{`ALTER TABLE t ADD COLUMN a BLOB COMPRESSED`, true, "ALTER TABLE `t` ADD COLUMN `a` BLOB COMPRESSED"},
+		{`ALTER TABLE t MODIFY COLUMN a BLOB COMPRESSED`, true, "ALTER TABLE `t` MODIFY COLUMN `a` BLOB COMPRESSED"},
+		{`ALTER TABLE t CHANGE COLUMN a b BLOB COMPRESSED`, true, "ALTER TABLE `t` CHANGE COLUMN `a` `b` BLOB COMPRESSED"},
+		// COMPRESSED is not reserved, so it is still valid as an identifier.
+		{`CREATE TABLE compressed (compressed TEXT COMPRESSED)`, true, "CREATE TABLE `compressed` (`compressed` TEXT COMPRESSED)"},
 	}
 	RunTest(t, cases, false, false)
+
+	// The COMPRESSED column option has no effect, so it must return a warning.
+	p := parser.New()
+	for _, sql := range []string{
+		"CREATE TABLE t (a TEXT COMPRESSED)",
+		"ALTER TABLE t ADD COLUMN a TEXT COMPRESSED",
+		"ALTER TABLE t MODIFY COLUMN a TEXT COMPRESSED",
+		"ALTER TABLE t CHANGE COLUMN a b TEXT COMPRESSED",
+	} {
+		_, warns, err := p.Parse(sql, "", "")
+		require.NoError(t, err, sql)
+		require.Len(t, warns, 1, sql)
+		require.ErrorContains(t, warns[0], "The COMPRESSED column option is parsed but ignored.", sql)
+	}
+
+	// The parser accepts COMPRESSED for all types, the DDL code checks the type.
+	compressedColumns := []string{
+		"CREATE TABLE t (a %s COMPRESSED)",
+		"CREATE TABLE t (a %s NOT NULL COMPRESSED)",
+		"ALTER TABLE t ADD COLUMN a %s COMPRESSED",
+		"ALTER TABLE t MODIFY COLUMN a %s COMPRESSED",
+		"ALTER TABLE t CHANGE COLUMN a b %s COMPRESSED",
+		// The grammar has separate rules for a column that is named masking.
+		"ALTER TABLE t ADD masking %s COMPRESSED",
+		"ALTER TABLE t MODIFY masking %s COMPRESSED",
+	}
+	for _, tp := range []string{
+		"VARCHAR(10)", "CHAR VARYING(10)", "NVARCHAR(10)", "NATIONAL VARCHAR(10)", "VARBINARY(10)",
+		"TINYBLOB", "BLOB", "BLOB(100)", "MEDIUMBLOB", "LONGBLOB",
+		"TINYTEXT", "TEXT", "TEXT(100)", "MEDIUMTEXT", "LONGTEXT",
+		"LONG", "LONG VARCHAR", "LONG VARBINARY", "JSON", "INT", "SERIAL",
+	} {
+		for _, format := range compressedColumns {
+			sql := fmt.Sprintf(format, tp)
+			_, _, err := p.Parse(sql, "", "")
+			require.NoError(t, err, sql)
+		}
+	}
+
+	// The character set can be before or after COMPRESSED, and the result must be the same.
+	for _, tp := range []string{"VARCHAR(10)", "NVARCHAR(10)", "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT", "LONG", "LONG VARCHAR"} {
+		for _, cs := range []string{
+			"CHARACTER SET latin1", "CHARSET latin1 BINARY", "BINARY CHARACTER SET latin1", "BINARY", "CHARACTER SET binary",
+		} {
+			for _, format := range []string{
+				"CREATE TABLE t (a %s %s %s NOT NULL)",
+				"ALTER TABLE t MODIFY COLUMN a %s %s %s NOT NULL",
+				"ALTER TABLE t ADD masking %s %s %s NOT NULL",
+			} {
+				sql := fmt.Sprintf(format, tp, "COMPRESSED", cs)
+				stmt, err := p.ParseOneStmt(sql, "", "")
+				require.NoError(t, err, sql)
+				expected, err := p.ParseOneStmt(fmt.Sprintf(format, tp, cs, "COMPRESSED"), "", "")
+				require.NoError(t, err, sql)
+				CleanNodeText(stmt)
+				CleanNodeText(expected)
+				require.Equal(t, expected, stmt, sql)
+			}
+		}
+	}
+
+	RunTest(t, []testCase{
+		{"CREATE TABLE t (a TEXT COMPRESSED CHARACTER SET latin1 COLLATE latin1_bin NOT NULL)", true, "CREATE TABLE `t` (`a` TEXT CHARACTER SET LATIN1 COMPRESSED COLLATE latin1_bin NOT NULL)"},
+		{"CREATE TABLE t (a TEXT COMPRESSED ASCII, b TEXT COMPRESSED BYTE)", true, "CREATE TABLE `t` (`a` TEXT CHARACTER SET LATIN1 COMPRESSED,`b` BLOB COMPRESSED)"},
+		{"CREATE TABLE t (a TEXT COMPRESSED NOT NULL CHARACTER SET latin1)", false, ""},
+		{"CREATE TABLE t (a TEXT CHARACTER SET latin1 COMPRESSED CHARACTER SET latin1)", false, ""},
+		{"CREATE TABLE t (a TEXT BINARY COMPRESSED CHARACTER SET latin1)", false, ""},
+		{"CREATE TABLE t (a TEXT COMPRESSED CHARACTER SET latin1 CHARACTER SET latin1)", false, ""},
+		{"CREATE TABLE t (a BLOB COMPRESSED CHARACTER SET latin1)", false, ""},
+		{"CREATE TABLE t (a VARBINARY(10) COMPRESSED CHARACTER SET latin1)", false, ""},
+		{"CREATE TABLE t (a JSON COMPRESSED CHARACTER SET latin1)", false, ""},
+		{"CREATE TABLE t (a INT COMPRESSED CHARACTER SET latin1)", false, ""},
+		{"CREATE TABLE t (a SERIAL COMPRESSED CHARACTER SET latin1)", false, ""},
+
+		// zlib is the only compression method, and also the default.
+		{"CREATE TABLE t (a TEXT COMPRESSED=zlib)", true, "CREATE TABLE `t` (`a` TEXT COMPRESSED)"},
+		{"CREATE TABLE t (a TEXT COMPRESSED=`zlib`)", true, "CREATE TABLE `t` (`a` TEXT COMPRESSED)"},
+		{"CREATE TABLE t (a TEXT COMPRESSED:=zlib)", true, "CREATE TABLE `t` (`a` TEXT COMPRESSED)"},
+		{"CREATE TABLE t (a TEXT NOT NULL COMPRESSED=zlib)", true, "CREATE TABLE `t` (`a` TEXT NOT NULL COMPRESSED)"},
+		{"CREATE TABLE t (a TEXT COMPRESSED=zlib CHARACTER SET latin1)", true, "CREATE TABLE `t` (`a` TEXT CHARACTER SET LATIN1 COMPRESSED)"},
+		{"CREATE TABLE t (a TEXT COMPRESSED=ZLIB)", false, ""},
+		{"CREATE TABLE t (a TEXT COMPRESSED=lz4)", false, ""},
+		{"CREATE TABLE t (a TEXT COMPRESSED='zlib')", false, ""},
+		{"CREATE TABLE t (a TEXT COMPRESSED zlib)", false, ""},
+
+		// COMPRESSED can only be used once.
+		{"CREATE TABLE t (a TEXT COMPRESSED COMPRESSED)", false, ""},
+		{"CREATE TABLE t (a TEXT COMPRESSED=zlib COMPRESSED=zlib)", false, ""},
+		{"CREATE TABLE t (a TEXT COMPRESSED DEFAULT 'x' COMPRESSED)", false, ""},
+		{"CREATE TABLE t (a TEXT COMPRESSED CHARACTER SET latin1 COMPRESSED)", false, ""},
+		{"CREATE TABLE t (a TEXT COMPRESSED CHARACTER SET latin1 COMPRESSED CHARACTER SET latin1)", false, ""},
+		{"CREATE TABLE t (a TEXT COMPRESSED, b TEXT COMPRESSED)", true, "CREATE TABLE `t` (`a` TEXT COMPRESSED,`b` TEXT COMPRESSED)"},
+	}, false, false)
 }
 
 func TestUUIDTypeMariaDBEnabled(t *testing.T) {

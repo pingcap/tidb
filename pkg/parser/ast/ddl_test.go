@@ -360,6 +360,7 @@ func TestDDLColumnOptionRestore(t *testing.T) {
 		{"STORAGE MEMORY", "STORAGE MEMORY"},
 		{"AUTO_RANDOM (3)", "AUTO_RANDOM(3)"},
 		{"AUTO_RANDOM", "AUTO_RANDOM"},
+		{"COMPRESSED", "COMPRESSED"},
 	}
 	extractNodeFunc := func(node Node) Node {
 		return node.(*CreateTableStmt).Cols[0].Options[0]

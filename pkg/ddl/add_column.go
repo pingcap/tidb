@@ -769,6 +769,11 @@ func columnDefToCol(ctx *metabuild.Context, offset int, colDef *ast.ColumnDef, o
 				// The last SRID wins, as in MySQL; checkGeometryColumn validates it.
 				col.HasSRID = true
 				col.SRID = v.SRID
+			case ast.ColumnOptionMariaDBCompressed:
+				if err := checkCompressedColumn(col.ColumnInfo); err != nil {
+					return nil, nil, errors.Trace(err)
+				}
+				col.Compressed = true
 			case ast.ColumnOptionCheck:
 				if !vardef.EnableCheckConstraint.Load() {
 					ctx.AppendWarning(errCheckConstraintIsOff)

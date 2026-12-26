@@ -874,6 +874,17 @@ func checkGeometryColumn(col *model.ColumnInfo) error {
 	return nil
 }
 
+// checkCompressedColumn checks if the column type supports the MariaDB COMPRESSED attribute.
+// These are the same types as in MariaDB, which stores JSON as LONGTEXT.
+func checkCompressedColumn(col *model.ColumnInfo) error {
+	switch col.GetType() {
+	case mysql.TypeVarchar, mysql.TypeTinyBlob, mysql.TypeBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeJSON:
+		return nil
+	default:
+		return types.ErrWrongFieldSpec.GenWithStackByArgs(col.Name.O)
+	}
+}
+
 // checkColumnAttributes check attributes for single column.
 func checkColumnAttributes(colName string, tp *types.FieldType) error {
 	switch tp.GetType() {
