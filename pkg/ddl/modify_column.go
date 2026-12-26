@@ -3013,6 +3013,11 @@ func processModifyColumnOptions(ctx sessionctx.Context, col *table.Column, optio
 			col.SRID = opt.SRID
 		// Ignore ColumnOptionAutoRandom. It will be handled later.
 		case ast.ColumnOptionAutoRandom:
+		case ast.ColumnOptionMariaDBCompressed:
+			if err := checkCompressedColumn(col.ColumnInfo); err != nil {
+				return errors.Trace(err)
+			}
+			col.Compressed = true
 		default:
 			return errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs(fmt.Sprintf("unknown column option type: %d", opt.Tp)))
 		}

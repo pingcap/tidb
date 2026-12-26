@@ -1305,6 +1305,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	ColumnOptionList                       "column definition option list"
 	VirtualOrStored                        "indicate generated column is stored or not"
 	ColumnOptionListOpt                    "optional column definition option list"
+	MariaDBCompressed                      "MariaDB COMPRESSED column option"
 	CommonTableExpr                        "Common table expression"
 	CompletionTypeWithinTransaction        "overwrite system variable completion_type within current transaction"
 	ConnectionOption                       "single connection options"
@@ -1698,6 +1699,9 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	OptBinary                              "Optional BINARY"
 	OptBinMod                              "Optional BINARY mode"
 	OptCharsetWithOptBinary                "Optional BINARY or ASCII or UNICODE or BYTE"
+	CharsetWithOptBinary                   "BINARY or character set or ASCII or UNICODE or BYTE"
+	CharsetShorthand                       "ASCII or UNICODE or BYTE"
+	BinaryOrCharset                        "BINARY or character set"
 	OptVectorElementType                   "Optional vector element type setting"
 	IgnoreLines                            "Ignore num(int) lines"
 	Int64Num                               "a number that can be safely converted to int64"
@@ -1830,6 +1834,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	CharsetName                     "Character set name"
 	CollationName                   "Collation name"
 	ColumnFormat                    "Column format"
+	CompressionMethodOpt            "Optional MariaDB compression method"
 	DBName                          "Database Name"
 	PolicyName                      "Placement Policy Name"
 	ResourceGroupName               "Resource Group Name"
@@ -2677,7 +2682,7 @@ AlterTableSpec:
 			Tp:      $3.(*types.FieldType),
 			Options: $4.(ast.ColumnOptionList).Options,
 		}
-		if err := colDef.Validate(); err != nil {
+		if err := completeColumnDef(yylex, colDef, $4.(ast.ColumnOptionList).TypeCharset); err != nil {
 			yylex.AppendError(err)
 			return 1
 		}
@@ -2700,7 +2705,7 @@ AlterTableSpec:
 			Tp:      tp,
 			Options: options,
 		}
-		if err := colDef.Validate(); err != nil {
+		if err := completeColumnDef(yylex, colDef, $4.(ast.ColumnOptionList).TypeCharset); err != nil {
 			yylex.AppendError(err)
 			return 1
 		}
@@ -2771,7 +2776,7 @@ AlterTableSpec:
 			Tp:      $3.(*types.FieldType),
 			Options: $4.(ast.ColumnOptionList).Options,
 		}
-		if err := colDef.Validate(); err != nil {
+		if err := completeColumnDef(yylex, colDef, $4.(ast.ColumnOptionList).TypeCharset); err != nil {
 			yylex.AppendError(err)
 			return 1
 		}
@@ -2794,7 +2799,7 @@ AlterTableSpec:
 			Tp:      tp,
 			Options: options,
 		}
-		if err := colDef.Validate(); err != nil {
+		if err := completeColumnDef(yylex, colDef, $4.(ast.ColumnOptionList).TypeCharset); err != nil {
 			yylex.AppendError(err)
 			return 1
 		}
@@ -3998,7 +4003,7 @@ ColumnDef:
 	ColumnName Type ColumnOptionListOpt
 	{
 		colDef := &ast.ColumnDef{Name: $1.(*ast.ColumnName), Tp: $2.(*types.FieldType), Options: $3.(ast.ColumnOptionList).Options}
-		if err := colDef.Validate(); err != nil {
+		if err := completeColumnDef(yylex, colDef, $3.(ast.ColumnOptionList).TypeCharset); err != nil {
 			yylex.AppendError(err)
 			return 1
 		}
@@ -4012,7 +4017,7 @@ ColumnDef:
 		options = append(options, $3.(ast.ColumnOptionList).Options...)
 		tp.AddFlag(mysql.UnsignedFlag)
 		colDef := &ast.ColumnDef{Name: $1.(*ast.ColumnName), Tp: tp, Options: options}
-		if err := colDef.Validate(); err != nil {
+		if err := completeColumnDef(yylex, colDef, $3.(ast.ColumnOptionList).TypeCharset); err != nil {
 			yylex.AppendError(err)
 			return 1
 		}
@@ -4335,6 +4340,29 @@ ColumnOption:
 		}
 		$$ = &ast.ColumnOption{Tp: ast.ColumnOptionSRID, SRID: uint32(srid)}
 	}
+|	MariaDBCompressed
+
+MariaDBCompressed:
+	"COMPRESSED" CompressionMethodOpt
+	{
+		$$ = &ast.ColumnOption{Tp: ast.ColumnOptionMariaDBCompressed}
+		yylex.AppendError(yylex.Errorf("The COMPRESSED column option is parsed but ignored."))
+		parser.lastErrorAsWarn()
+	}
+
+CompressionMethodOpt:
+	{
+		$$ = "zlib"
+	}
+|	EqOrAssignmentEq Identifier
+	{
+		// MariaDB only supports zlib, and the name is case-sensitive.
+		if $2 != "zlib" {
+			yylex.AppendError(yylex.Errorf("Unknown compression method: %s", $2))
+			return 1
+		}
+		$$ = $2
+	}
 
 AutoRandomOpt:
 	{
@@ -4425,6 +4453,22 @@ ColumnOptionListOpt:
 		$$ = ast.ColumnOptionList{}
 	}
 |	ColumnOptionList
+|	MariaDBCompressed CharsetWithOptBinary
+	{
+		// MariaDB has COMPRESSED between the type and its character set.
+		$$ = ast.ColumnOptionList{
+			Options:     []*ast.ColumnOption{$1.(*ast.ColumnOption)},
+			TypeCharset: $2.(*ast.OptBinary),
+		}
+	}
+|	MariaDBCompressed CharsetWithOptBinary ColumnOptionList
+	{
+		// This isn't recursive, so that the options are only copied once.
+		columnOptionList := $3.(ast.ColumnOptionList)
+		columnOptionList.Options = append([]*ast.ColumnOption{$1.(*ast.ColumnOption)}, columnOptionList.Options...)
+		columnOptionList.TypeCharset = $2.(*ast.OptBinary)
+		$$ = columnOptionList
+	}
 
 ConstraintElem:
 	"PRIMARY" "KEY" IndexNameAndTypeOpt '(' IndexPartSpecificationList ')' IndexOptionList
@@ -15433,7 +15477,14 @@ TextType:
 
 OptCharsetWithOptBinary:
 	OptBinary
-|	"ASCII"
+|	CharsetShorthand
+
+CharsetWithOptBinary:
+	BinaryOrCharset
+|	CharsetShorthand
+
+CharsetShorthand:
+	"ASCII"
 	{
 		$$ = &ast.OptBinary{
 			IsBinary: false,
@@ -15593,7 +15644,10 @@ OptBinary:
 			Charset:  "",
 		}
 	}
-|	"BINARY" OptCharset
+|	BinaryOrCharset
+
+BinaryOrCharset:
+	"BINARY" OptCharset
 	{
 		$$ = &ast.OptBinary{
 			IsBinary: true,

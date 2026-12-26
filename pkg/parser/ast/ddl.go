@@ -545,6 +545,7 @@ const (
 	ColumnOptionMariaDBRowEnd
 	// ColumnOptionSRID is the SRID attribute of a geometry column.
 	ColumnOptionSRID
+	ColumnOptionMariaDBCompressed
 )
 
 var (
@@ -559,6 +560,8 @@ var (
 type ColumnOptionList struct {
 	HasCollateOption bool
 	Options          []*ColumnOption
+	// TypeCharset is the character set of the column type, if it is specified after COMPRESSED.
+	TypeCharset *OptBinary
 }
 
 // ColumnOption is used for parsing column constraint info from SQL.
@@ -713,6 +716,8 @@ func (n *ColumnOption) Restore(ctx *format.RestoreCtx) error {
 	case ColumnOptionSRID:
 		ctx.WriteKeyWord("SRID ")
 		ctx.WritePlainf("%d", n.SRID)
+	case ColumnOptionMariaDBCompressed:
+		ctx.WriteKeyWord("COMPRESSED")
 	default:
 		return errors.New("An error occurred while splicing ColumnOption")
 	}
