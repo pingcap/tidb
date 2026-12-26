@@ -2939,8 +2939,6 @@ impl Session {
         (&self.last_result_output_names, &self.last_result_current_db)
     }
 
-    /// Parses and executes one SQL statement, reducing the output to rows
-    /// or an affected count.
     /// The autocommit `EXPLAIN ANALYZE` write the statement left to render
     /// once it committed.
     pub(crate) fn take_pending_explain_analyze(&mut self) -> Option<tidb_executor::AnalyzedWrite> {
@@ -2958,6 +2956,7 @@ impl Session {
     /// Runs `sql` and returns its rows or affected count: the tests' entry,
     /// where an ANALYZE first waits for the rows it is to count.
     pub fn run(&mut self, sql: &str) -> Result<StmtResult, DriverError> {
+        #[cfg(any(test, feature = "testkit"))]
         testkit::commits_land_before_analyze(self, sql);
         Ok(match self.run_with_columns(sql)? {
             StmtOutput::Rows { rows, .. } => StmtResult::Rows(rows),

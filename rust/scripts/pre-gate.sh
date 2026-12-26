@@ -30,6 +30,9 @@ check go-log-audit python3 -I scripts/go-log-audit.py $master
 check go-unported-audit python3 -I scripts/go-unported-audit.py $master
 check go-metric-audit-test python3 -I scripts/tests/test_go_metric_audit.py
 
+# The server as it is shipped: the test builds turn the test features on.
+check product-build env CARGO_INCREMENTAL=1 CARGO_PROFILE_DEV_DEBUG=0 cargo check --quiet --locked -p tidb-server --bin tidb-server
+
 test=(env CARGO_INCREMENTAL=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
   cargo nextest run --cargo-profile gate --no-fail-fast)
 check parser-tests $test -p difftest -p tidb-parser

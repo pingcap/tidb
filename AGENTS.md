@@ -9,7 +9,7 @@ Guidance for agents working in this repository. MUST is required, SHOULD is the 
 3. Keep diffs minimal: no unrelated refactors, renames or formatting churn.
 4. Do not hand-edit generated code; regenerate it.
 5. A bug fix adds a regression test that fails before the fix and passes after it, or states why that is infeasible.
-6. Before pushing a branch with `rust/` changes: `cd rust && cargo build --locked -p tidb-server` passes (the gate's `cargo test --locked --no-run` covers it: its tidb-server integration tests build the binary).
+6. Before pushing a branch with `rust/` changes: `cd rust && cargo build --locked -p tidb-server` passes. A test build does not show it: it turns on the test features, so a product call of test-only code compiles there. `pre-gate.sh` checks the plain build.
 7. Never put credentials or secrets (storage URLs with keys, passwords, tokens) into logs, errors or metric labels; redact URLs first (`ast.RedactURL`).
 
 ## Work Efficiently
