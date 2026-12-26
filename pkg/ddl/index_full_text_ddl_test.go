@@ -58,6 +58,7 @@ func TestFullTextIndexCreateTableEndToEnd(t *testing.T) {
 		"title varchar(200), " +
 		"body text, " +
 		"fulltext key ft_title (title), " +
+		"fulltext key ft_ja (body) with parser japanese, " +
 		"fulltext index ft_body (body with (NGRAM(MIN_GRAM = 2, MAX_GRAM = 4), PATH_HIERARCHY(DELIMITER = '.'))), " +
 		"fulltext (body))")
 
@@ -93,11 +94,20 @@ func TestFullTextIndexCreateTableEndToEnd(t *testing.T) {
 	// SHOW CREATE TABLE must round-trip through the parser and recreate the same metadata.
 	showCreate := tk.MustQuery("show create table docs").Rows()[0][1].(string)
 	require.Contains(t, showCreate, "FULLTEXT INDEX `ft_title`(`title`) WITH PARSER STANDARD")
+	require.Contains(t, showCreate, "FULLTEXT INDEX `ft_ja`(`body`) WITH PARSER JAPANESE")
 	require.Contains(t, showCreate, "WITH (NGRAM(MIN_GRAM = 2, MAX_GRAM = 4, GRANULARITY = 'word'), PATH_HIERARCHY(DELIMITER = '.'))")
 	tk.MustExec("drop table docs")
 	tk.MustExec(showCreate)
 	tbl, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("docs"))
 	require.NoError(t, err)
+	rtJapanese := tbl.Meta().FindIndexByName("ft_ja")
+	require.NotNil(t, rtJapanese)
+	require.Equal(t, ast.FullTextParserTypeJapaneseV1, rtJapanese.FullTextInfo.ParserType)
+	require.Len(t, rtJapanese.FullTextInfo.IndexFields, 1)
+	require.Equal(t, ast.FullTextIndexFieldOption{
+		AnalyzerType: ast.FullTextParserTypeJapaneseV1,
+		EnableBM25:   true,
+	}, rtJapanese.FullTextInfo.IndexFields[0].IndexFieldOption)
 	rtBody := tbl.Meta().FindIndexByName("ft_body")
 	require.NotNil(t, rtBody)
 	require.Equal(t, ast.FullTextParserTypeNgramV1, rtBody.FullTextInfo.IndexFields[0].IndexFieldOption.AnalyzerType)
@@ -125,7 +135,7 @@ func TestFullTextIndexAddAndCreateEndToEnd(t *testing.T) {
 	tk.MustContainErrMsg("alter table t add fulltext index ft_body (body)", "columnar replica must exist")
 	tk.MustExec("alter table t set tiflash replica 1")
 	tk.MustExec("alter table t add fulltext index ft_body (body)")
-	tk.MustExec("create fulltext index ft_title on t (title with (MULTILINGUAL))")
+	tk.MustExec("create fulltext index ft_title on t (title with (MULTILINGUAL, JAPANESE))")
 	tk.MustExec("create fulltext index ft_multi on t (title, body)")
 
 	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
@@ -139,7 +149,9 @@ func TestFullTextIndexAddAndCreateEndToEnd(t *testing.T) {
 	ftTitle := tbl.Meta().FindIndexByName("ft_title")
 	require.NotNil(t, ftTitle)
 	require.Empty(t, ftTitle.FullTextInfo.ParserType)
+	require.Len(t, ftTitle.FullTextInfo.IndexFields, 2)
 	require.Equal(t, ast.FullTextParserTypeMultilingualV1, ftTitle.FullTextInfo.IndexFields[0].IndexFieldOption.AnalyzerType)
+	require.Equal(t, ast.FullTextParserTypeJapaneseV1, ftTitle.FullTextInfo.IndexFields[1].IndexFieldOption.AnalyzerType)
 
 	ftMulti := tbl.Meta().FindIndexByName("ft_multi")
 	require.NotNil(t, ftMulti)

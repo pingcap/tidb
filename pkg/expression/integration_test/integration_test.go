@@ -264,7 +264,7 @@ func TestFTSSyntax(t *testing.T) {
 		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/MockCheckColumnarIndexProcess"))
 	}()
 
-	tk.MustExec("create table t(title TEXT, body TEXT, FULLTEXT INDEX(title WITH (standard), body WITH (multilingual, exact)))")
+	tk.MustExec("create table t(title TEXT, body TEXT, code INT, FULLTEXT INDEX(title WITH (standard, japanese), body WITH (multilingual, exact, ngram, path_hierarchy), code WITH (exact)))")
 	tbl, _ := domain.GetDomain(tk.Session()).InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
 	tbl.Meta().TiFlashReplica = &model.TiFlashReplicaInfo{
 		Count:     1,
@@ -272,7 +272,7 @@ func TestFTSSyntax(t *testing.T) {
 	}
 
 	// Parser-less queries use the first parser of each column: STANDARD for title,
-	// MULTILINGUAL for body. Exact equality is the supported filter on EXACT fields.
+	// MULTILINGUAL for body. Explicit selectors override the default per field.
 	tk.MustQuery("select * from t where fts_match_word('hello', title)")
 	tk.MustQuery("select * from t where fts_match_word('hello', body)")
 	tk.MustQuery("explain select * from t where fts_match_word('hello', title, body)")
@@ -280,8 +280,29 @@ func TestFTSSyntax(t *testing.T) {
 	tk.MustQuery("explain select * from t where fts_match_word('hello', body WITH PARSER MULTILINGUAL)")
 	tk.MustQuery("select * from t where fts_match_word('hello', title) AND body = ''")
 
-	tk.MustContainErrMsg("select * from t where fts_match_word('hello', body WITH PARSER EXACT)", "FTS_MATCH_WORD does not support fields using the EXACT parser")
-	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title, body WITH PARSER EXACT)", "FTS_MATCH_WORD does not support fields using the EXACT parser")
+	tk.MustContainErrMsg("explain select * from t where fts_match_word('7', code, distance => 1)", "FTS_MATCH_WORD requires a string column")
+	tk.MustQuery("explain select * from t where fts_match_word('hello', body WITH PARSER EXACT)")
+	tk.MustQuery("explain select * from t where fts_match_word('hello', title, body WITH PARSER EXACT, distance => 2, last_as_prefix => true)")
+	tk.MustQuery("explain select fts_match_word('foo bar', title, operator => 'and', distance => 1) from t where fts_match_word('foo bar', title, distance => 1, operator => 'AND')")
+	tk.MustQuery("explain select fts_match_word('foo', title) from t where fts_match_word('foo', title, distance => 0, last_as_prefix => false)")
+	tk.MustContainErrMsg("explain select fts_match_word('foo', title) from t where fts_match_word('foo', title, distance => 1)", "must match the one in WHERE")
+
+	t.Run("word options bind independently under boolean scoring", func(t *testing.T) {
+		const fuzzy = "fts_match_word('東京', title with parser japanese, body, distance => 1)"
+		const prefix = "fts_match_word('東京', title, operator => 'AND', last_as_prefix => true)"
+		const query = "explain format='brief' select fts_score() from t where " + fuzzy + " and not " + prefix + " order by fts_score() desc limit 5"
+		plan := fmt.Sprint(tk.MustQuery(query).Rows())
+		require.Contains(t, plan, "ftsIndex:top5 (東京 IN test.t.title WITH PARSER JAPANESE [operator=OR, distance=1, last_as_prefix=false], "+
+			"test.t.body WITH PARSER MULTILINGUAL [operator=OR, distance=1, last_as_prefix=false] AND "+
+			"NOT(東京 IN test.t.title WITH PARSER STANDARD [operator=AND, distance=0, last_as_prefix=true]))->_FTS_SCORE")
+		tk.MustContainErrMsg("explain select "+fuzzy+" from t where "+fuzzy+" and not "+prefix, "Use FTS_SCORE()")
+	})
+	for _, parser := range []string{"NGRAM", "PATH_HIERARCHY"} {
+		stmt := "explain select * from t where fts_match_word('hello', title, body WITH PARSER " + parser
+		tk.MustQuery(stmt + ", operator => 'OR', distance => 0, last_as_prefix => false)")
+		tk.MustContainErrMsg(stmt+", distance => 1)", "not supported by the "+parser+" parser")
+		tk.MustContainErrMsg(stmt+", last_as_prefix => true)", "not supported by the "+parser+" parser")
+	}
 	tk.MustContainErrMsg("select * from t where (fts_match_word('hello', title)) > 0", "matching current TiFlash full-text index path")
 	tk.MustContainErrMsg("select * from t where match() against ('hello')", `You have an error in your SQL syntax`)
 	tk.MustExec("set @@tidb_opt_enable_alternative_logical_plans=ON")
@@ -5022,7 +5043,8 @@ func TestFTSUnsupportedCases(t *testing.T) {
 	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', body) OR id > 10", "full-text search index title does not cover column test.t.body")
 	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title) OR id > 10", "matching current TiFlash full-text index path")
 	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title) > 0", "matching current TiFlash full-text index path")
-	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title) AND fts_match_word('hello body', title)", "Currently 'FTS_MATCH_WORD()' must be used alone")
+	tk.MustQuery("explain select fts_score() from t where fts_match_word('hello', title) AND fts_match_word('hello body', title)")
+	tk.MustContainErrMsg("explain select fts_match_word('hello', title) from t where fts_match_word('hello', title) AND fts_match_word('hello body', title)", "Use FTS_SCORE()")
 
 	tk.MustContainErrMsg("explain select * from t order by fts_match_word('hello', title) limit 10", "It must be used with a WHERE clause and must be used alone")
 	tk.MustContainErrMsg("explain select * from t order by fts_match_word('hello', title)", "Currently 'FTS_MATCH_WORD()' in ORDER BY without a LIMIT clause is not supported")

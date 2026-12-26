@@ -627,7 +627,7 @@ type ColumnNameExpr struct {
 }
 
 // FTSQueryFieldExpr is a column reference with an optional full-text analyzer
-// selector. It is only produced for FTS_MATCH_WORD arguments.
+// selector. It is only produced for full-text match arguments.
 type FTSQueryFieldExpr struct {
 	exprNode
 
@@ -665,7 +665,7 @@ func (n *FTSQueryFieldExpr) Accept(v Visitor) (Node, bool) {
 	n = newNode.(*FTSQueryFieldExpr)
 	// Visit through ColumnNameExpr so ORDER BY/HAVING resolvers can append the
 	// referenced column as an auxiliary select field, matching unqualified
-	// column resolution for FTS_MATCH_WORD arguments.
+	// column resolution for full-text match arguments.
 	node, ok := n.Expr.Accept(v)
 	if !ok {
 		return n, false

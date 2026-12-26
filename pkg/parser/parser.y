@@ -968,6 +968,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	builtinDateAdd
 	builtinDateSub
 	builtinExtract
+	builtinFTSMatchPhrase
 	builtinFTSMatchWord
 	builtinGroupConcat
 	builtinMax
@@ -1049,20 +1050,21 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	hexLit "hexadecimal literal"
 
 	/*yy:token "%b"     */
-	bitLit       "bit literal"
-	andnot       "&^"
-	assignmentEq ":="
-	eq           "="
-	ge           ">="
-	le           "<="
-	jss          "->"
-	juss         "->>"
-	lsh          "<<"
-	neq          "!="
-	neqSynonym   "<>"
-	nulleq       "<=>"
-	paramMarker  "?"
-	rsh          ">>"
+	bitLit        "bit literal"
+	andnot        "&^"
+	assignmentEq  ":="
+	namedArgArrow "=>"
+	eq            "="
+	ge            ">="
+	le            "<="
+	jss           "->"
+	juss          "->>"
+	lsh           "<<"
+	neq           "!="
+	neqSynonym    "<>"
+	nulleq        "<=>"
+	paramMarker   "?"
+	rsh           ">>"
 
 %token not2
 %type	<expr>
@@ -1358,7 +1360,8 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	FullTextParserParamListOpt             "optional fulltext parser parameter list"
 	FullTextParserParamList                "fulltext parser parameter list"
 	FullTextParserParam                    "fulltext parser parameter"
-	FTSMatchWordArgs                       "full-text match word argument list"
+	FTSMatchArgs                           "full-text match argument list"
+	FTSMatchOptionValue                    "literal full-text match option"
 	PluginNameList                         "Plugin Name List"
 	ShowImportJobTarget                    "IMPORT JOB target with optional RAW keyword"
 	ShowImportJobsTarget                   "IMPORT JOBS target with optional RAW keyword"
@@ -8680,7 +8683,8 @@ TiDBKeyword:
 |	"RUN"
 
 NotKeywordToken:
-	builtinFTSMatchWord
+	builtinFTSMatchPhrase
+|	builtinFTSMatchWord
 |	"ADDDATE"
 |	"APPROX_COUNT_DISTINCT"
 |	"APPROX_PERCENTILE"
@@ -8862,6 +8866,7 @@ ProcedureCall:
 
 ProcedureIdentifier:
 	identifier
+|	builtinFTSMatchPhrase
 |	builtinFTSMatchWord
 |	"STANDARD"
 |	"MULTILINGUAL"
@@ -9827,9 +9832,13 @@ FunctionCallNonKeyword:
 	{
 		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.FTSMatchWord)}
 	}
-|	builtinFTSMatchWord '(' FTSMatchWordArgs ')'
+|	builtinFTSMatchPhrase '(' ')'
 	{
-		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.FTSMatchWord), Args: $3.([]ast.ExprNode)}
+		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.FTSMatchPhrase)}
+	}
+|	FTSMatchArgs ')'
+	{
+		$$ = $1.(*ast.FuncCallExpr)
 	}
 |	builtinCurTime '(' FuncDatetimePrecListOpt ')'
 	{
@@ -10327,14 +10336,58 @@ OptGConcatSeparator:
 		$$ = ast.NewValueExpr($2, parser.charset, parser.collation)
 	}
 
-FTSMatchWordArgs:
-	Expression
+FTSMatchArgs:
+	builtinFTSMatchWord '(' Expression
 	{
-		$$ = []ast.ExprNode{$1.(ast.ExprNode)}
+		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.FTSMatchWord), Args: []ast.ExprNode{$3.(ast.ExprNode)}}
 	}
-|	FTSMatchWordArgs ',' FTSQueryField
+|	builtinFTSMatchPhrase '(' Expression
 	{
-		$$ = append($1.([]ast.ExprNode), $3.(ast.ExprNode))
+		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.FTSMatchPhrase), Args: []ast.ExprNode{$3.(ast.ExprNode)}}
+	}
+|	FTSMatchArgs ',' FTSQueryField
+	{
+		call := $1.(*ast.FuncCallExpr)
+		if call.FTSOptions != nil {
+			yylex.AppendError(yylex.Errorf("%s columns must precede named options", strings.ToUpper(call.FnName.L)))
+			return 1
+		}
+		call.Args = append(call.Args, $3.(ast.ExprNode))
+		$$ = call
+	}
+|	FTSMatchArgs ',' Identifier "=>" FTSMatchOptionValue
+	{
+		call := $1.(*ast.FuncCallExpr)
+		if len(call.Args) < 2 {
+			yylex.AppendError(yylex.Errorf("%s requires at least one column", strings.ToUpper(call.FnName.L)))
+			return 1
+		}
+		if call.FTSOptions == nil {
+			call.FTSOptions = &ast.FTSMatchOptions{}
+		}
+		if err := call.FTSOptions.Set(call.FnName.L, $3, $5); err != nil {
+			yylex.AppendError(err)
+			return 1
+		}
+		$$ = call
+	}
+
+FTSMatchOptionValue:
+	stringLit
+	{
+		$$ = $1
+	}
+|	SignedNum
+	{
+		$$ = $1
+	}
+|	"TRUE"
+	{
+		$$ = true
+	}
+|	"FALSE"
+	{
+		$$ = false
 	}
 
 FTSQueryField:

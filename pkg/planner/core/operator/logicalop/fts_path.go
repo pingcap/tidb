@@ -40,24 +40,43 @@ import (
 	"github.com/pingcap/tipb/go-tipb"
 )
 
-// FTSMatchWordDirtyTxnErrMsg is the single planner error text for full-text
+// FTSDirtyTxnErrMsg is the single planner error text for full-text
 // searches against transaction-local changes.
-const FTSMatchWordDirtyTxnErrMsg = "FTS_MATCH_WORD() cannot be used in a transaction with uncommitted changes"
+const FTSDirtyTxnErrMsg = "%s() cannot be used in a transaction with uncommitted changes"
 
-var ftsScoreFieldType = func() types.FieldType {
-	tp := *types.NewFieldType(mysql.TypeFloat)
-	tp.SetFlag(mysql.NotNullFlag)
-	return tp
-}()
-
-// NewFTSScoreFieldType returns the logical full-text score column type.
-func NewFTSScoreFieldType() *types.FieldType {
-	return ftsScoreFieldType.Clone()
+// FTSScoreColumn returns the scan's virtual score column, if requested.
+func (ds *DataSource) FTSScoreColumn() *expression.Column {
+	cols := ds.Schema().Columns
+	if len(cols) > 0 && cols[len(cols)-1].ID == model.VirtualColFTSScoreID {
+		return cols[len(cols)-1]
+	}
+	return nil
 }
 
-// resolveFTSWherePredicate binds the one legal FTS predicate owned by this
-// DataSource, preserving the logical conditions independently of which ones
-// the selected index executes. Unsupported bindings are rejected by the final rule.
+// EnsureFTSScoreColumn lets FTS_SCORE() and single-match projections
+// share the same scan output, even when ORDER BY is its only consumer.
+func (ds *DataSource) EnsureFTSScoreColumn() *expression.Column {
+	if col := ds.FTSScoreColumn(); col != nil {
+		return col
+	}
+	col := &expression.Column{
+		UniqueID: ds.SCtx().GetSessionVars().AllocPlanColumnID(),
+		ID:       model.VirtualColFTSScoreID,
+		RetType:  expression.NewFTSScoreFieldType(),
+		OrigName: "_FTS_SCORE",
+	}
+	ds.Columns = append(ds.Columns, &model.ColumnInfo{
+		Name:      ast.NewCIStr(col.OrigName),
+		ID:        col.ID,
+		FieldType: *col.RetType,
+	})
+	ds.Schema().Append(col)
+	ds.SetOutputNames(append(ds.OutputNames(), types.EmptyName))
+	return col
+}
+
+// resolveFTSWherePredicate binds all FTS conjuncts owned by this DataSource
+// to a single index, preserving the logical predicates for subsequent rules.
 func (ds *DataSource) resolveFTSWherePredicate() error {
 	if ds.FTSQueryInfo() != nil {
 		// Repeated PPD keeps the bound query and score column. Reclassify the
@@ -79,33 +98,20 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 			if expression.ContainsFullTextSearchFn(cond) && !slices.ContainsFunc(path.AccessConds, func(access expression.Expression) bool {
 				return access.Equal(ctx, cond)
 			}) {
-				return plannererrors.ErrWrongUsage.FastGen("FTS_MATCH_WORD() must be a direct top-level conjunct owned by one data source")
+				return plannererrors.ErrWrongUsage.FastGen("all full-text predicates must be covered by the same full-text index query")
 			}
 		}
 		return nil
 	}
 	ftsCondIndexes := collectFTSConditionIndexes(ds.PushedDownConds)
-	// TODO: we only support single search function in this phase,
-	// we will extend this in the next dev round.
-	if ftsCondIndexes.Len() != 1 {
-		return nil
-	}
-	matchedCondIndex, ok := ftsCondIndexes.Next(0)
-	if !ok {
-		return nil
-	}
-	searchExpr := unwrapFTSPredicate(ds.PushedDownConds[matchedCondIndex])
-	if searchExpr == nil {
-		return nil
-	}
-	if !ftsConditionsOwned(ds, ftsCondIndexes) {
+	if ftsCondIndexes.IsEmpty() || !ftsConditionsOwned(ds, ftsCondIndexes) {
 		return nil
 	}
 	if !hasPublicFTSIndex(ds.TableInfo) {
 		return plannererrors.ErrWrongUsage.FastGen("full text search can only be used with a matching current TiFlash full-text index path")
 	}
 	if util.TableHasDirtyContent(ds.SCtx(), ds.TableInfo) {
-		return plannererrors.ErrWrongUsage.FastGen(FTSMatchWordDirtyTxnErrMsg)
+		return plannererrors.ErrWrongUsage.FastGen(FTSDirtyTxnErrMsg, strings.ToUpper(expression.FullTextSearchFuncName(ds.PushedDownConds...)))
 	}
 	if len(ds.IndexMergeHints) > 0 {
 		return plannererrors.ErrWrongUsage.FastGen("INDEX_MERGE hints are incompatible with full-text index access")
@@ -127,26 +133,25 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 	if selected == nil || !selected.matchedCondIndexes.Equals(ftsCondIndexes) {
 		return nil
 	}
-	if _, ok := selected.requiredRebuilt[matchedCondIndex]; !ok {
-		return plannererrors.ErrWrongUsage.FastGen("failed to rebuild the full-text query expression")
+	// Check the original conjuncts. Generated matches for ordinary SQL filters
+	// must not turn a negative-only branch into a valid full-text query.
+	if !slices.ContainsFunc(ds.PushedDownConds, requiresPositiveFTSMatch) {
+		return plannererrors.ErrWrongUsage.FastGen("each matching branch must require a positive full-text match")
 	}
 	removableCondIndexes := selected.removableCondIndexes
 	rebuiltConds := selected.rebuiltConds
-	if len(rebuiltConds) == 0 {
+	if len(selected.requiredRebuilt) != ftsCondIndexes.Len() || len(rebuiltConds) < ftsCondIndexes.Len() {
 		return plannererrors.ErrWrongUsage.FastGen("failed to rebuild the full-text query expression")
 	}
 	if removableCondIndexes.Len() > ftsCondIndexes.Len() {
 		if !ftsConditionsOwned(ds, removableCondIndexes) {
 			// Keep all rebuilt conditions as safe FTS prefilters, but fall back to
-			// marking only the explicit lossless FTS predicate as exact. Exact rewrites
+			// marking only explicit lossless FTS predicates as exact. Exact rewrites
 			// are still necessary conditions when their originals remain residual.
 			removableCondIndexes = ftsCondIndexes
 		}
 	}
 	rebuiltExpr := expression.ComposeCNFCondition(ds.SCtx().GetExprCtx(), rebuiltConds...)
-	if !containsPositiveFTSMatch(rebuiltExpr) {
-		return plannererrors.ErrWrongUsage.FastGen("scored pure-negative FTS match expression is not supported")
-	}
 	if !expression.CanExprsPushDown(
 		util.GetPushDownCtx(ds.SCtx()),
 		[]expression.Expression{rebuiltExpr},
@@ -164,8 +169,6 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 	}
 	maxTopK := ^uint32(0)
 	queryInfo := &tipb.FTSQueryInfo{
-		// Only projection and TopN bind the score column. Otherwise pruning
-		// removes it and the storage reader requires an unscored request.
 		QueryType: tipb.FTSQueryType_FTSQueryTypeNoScore,
 		IndexId:   selected.index.ID,
 		TopK:      &maxTopK,
@@ -173,16 +176,10 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 		MatchExpr: []tipb.Expr{matchExpr},
 	}
 
-	scoreColumnInfo := &model.ColumnInfo{
-		Name:      ast.NewCIStr("_FTS_SCORE"),
-		ID:        model.VirtualColFTSScoreID,
-		FieldType: *NewFTSScoreFieldType(),
-	}
-	scoreColumn := &expression.Column{
-		UniqueID: ds.SCtx().GetSessionVars().AllocPlanColumnID(),
-		ID:       model.VirtualColFTSScoreID,
-		RetType:  NewFTSScoreFieldType(),
-		OrigName: "_FTS_SCORE",
+	// FTS_SCORE() was bound during plan building and survived column pruning.
+	// Legacy match projections are resolved later against the selected index.
+	if ds.FTSScoreColumn() != nil {
+		queryInfo.QueryType = tipb.FTSQueryType_FTSQueryTypeWithScore
 	}
 
 	hadForceKeepOrder := selected.path.ForceKeepOrder
@@ -211,8 +208,7 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 	}
 	ds.PossibleAccessPaths = []*util.AccessPath{selected.path}
 	ds.AllPossibleAccessPaths = ds.PossibleAccessPaths
-	ds.Columns = append(ds.Columns, scoreColumnInfo)
-	ds.Schema().Append(scoreColumn)
+	ds.EnsureFTSScoreColumn()
 	if hadForceKeepOrder {
 		ds.SCtx().GetSessionVars().StmtCtx.SetHintWarning("Optimizer Hint ORDER_INDEX is inapplicable for a full-text index because it does not provide natural order")
 	}
@@ -231,24 +227,22 @@ func hasPublicFTSIndex(table *model.TableInfo) bool {
 	return false
 }
 
-// containsPositiveFTSMatch mirrors the scored-query validation in the columnar
-// engine. A match below NOT does not make that subtree positive.
-func containsPositiveFTSMatch(expr expression.Expression) bool {
+// requiresPositiveFTSMatch checks all paths without expanding the tree into
+// disjunctive normal form. An AND can anchor both sides with either child,
+// while each side of an OR can match independently. NOT only excludes rows.
+func requiresPositiveFTSMatch(expr expression.Expression) bool {
 	scalar, ok := expr.(*expression.ScalarFunction)
 	if !ok {
 		return false
 	}
 	switch scalar.FuncName.L {
-	case ast.FTSMatchWord:
+	case ast.FTSMatchWord, ast.FTSMatchPhrase:
 		return true
-	case ast.LogicAnd, ast.LogicOr, ast.IsTruthWithNull:
-		for _, child := range scalar.GetArgs() {
-			if containsPositiveFTSMatch(child) {
-				return true
-			}
-		}
-	case ast.UnaryNot:
-		return false
+	case ast.LogicAnd, ast.IsTruthWithNull:
+		return slices.ContainsFunc(scalar.GetArgs(), requiresPositiveFTSMatch)
+	case ast.LogicOr:
+		args := scalar.GetArgs()
+		return requiresPositiveFTSMatch(args[0]) && requiresPositiveFTSMatch(args[1])
 	}
 	return false
 }
@@ -274,7 +268,7 @@ func (bindings ftsIndexBindings) collectFTSIndexCoveredConditions(
 		}
 
 		candidate := unwrapFTSPredicate(condition)
-		// Conditions containing FTS_MATCH_WORD cannot remain as TiDB-side
+		// Conditions containing explicit full-text matches cannot remain as TiDB-side
 		// residual filters. They are accepted only through the lossless path.
 		rebuilt, ok := bindings.rebuildCoveredPredicate(
 			ds.SCtx().GetExprCtx(), candidate, ds.TableInfo, index,
@@ -316,12 +310,14 @@ func collectFTSConditionIndexes(conditions []expression.Expression) intset.FastI
 func resolveFTSQueryClause(index *model.IndexInfo, info *expression.FTSInfo) (*expression.QueryClause, error) {
 	clause := *info.Clause
 	clause.Fields = make([]expression.QueryField, 0, len(info.Columns))
+	seen := make(map[expression.QueryField]struct{}, len(info.Columns))
 	for i, column := range info.Columns {
 		indexFields := index.FullTextInfo.IndexFieldsForColumn(column.ID)
 		if len(indexFields) == 0 {
 			return nil, errors.Errorf("full-text search index does not cover column %s", column.OrigName)
 		}
 
+		field := indexFields[0]
 		var parserType ast.FullTextParserType
 		requestedParser := info.Clause.Fields[i].IndexField
 		if requestedParser != "" {
@@ -329,45 +325,70 @@ func resolveFTSQueryClause(index *model.IndexInfo, info *expression.FTSInfo) (*e
 			if parserType == ast.FullTextParserTypeInvalid {
 				return nil, errors.Errorf("unknown full-text parser type %q", requestedParser)
 			}
-			if !index.FullTextInfo.HasAnalyzerTypeForColumn(column.ID, parserType) {
+			pos := slices.IndexFunc(indexFields, func(f ast.FullTextIndexFieldInfo) bool {
+				return f.IndexFieldOption.AnalyzerType == parserType
+			})
+			if pos < 0 {
 				return nil, errors.Errorf(
 					"full-text index %s does not provide parser %s for column %s",
 					index.Name, requestedParser, column.OrigName,
 				)
 			}
+			field = indexFields[pos]
 		} else {
 			// Keep parser-less queries compatible with legacy syntax by using
 			// the first parser declared for this column.
-			storedType := indexFields[0].IndexFieldOption.AnalyzerType
+			storedType := field.IndexFieldOption.AnalyzerType
 			parserType = ast.GetFullTextParserTypeByName(string(storedType))
 			if parserType == ast.FullTextParserTypeInvalid {
 				return nil, errors.Errorf("unknown full-text parser type %q", storedType)
 			}
 		}
-		if parserType == ast.FullTextParserTypeExactV1 {
-			return nil, errors.NewNoStackError(
-				"FTS_MATCH_WORD does not support fields using the EXACT parser; use = or IN predicates instead",
-			)
+		if info.FuncName == ast.FTSMatchPhrase {
+			switch parserType {
+			case ast.FullTextParserTypeStandardV1, ast.FullTextParserTypeMultilingualV1, ast.FullTextParserTypeJapaneseV1:
+				// Filter-only fields use basic postings without token positions.
+				if !field.IndexFieldOption.EnableBM25 {
+					return nil, errors.Errorf("FTS_MATCH_PHRASE requires indexed positions for column %s", column.OrigName)
+				}
+			default:
+				return nil, errors.Errorf("FTS_MATCH_PHRASE does not support the %s parser for column %s", parserType.SQLName(), column.OrigName)
+			}
+		}
+		switch parserType {
+		case ast.FullTextParserTypeExactV1:
+			if column.RetType == nil || !types.IsNonBinaryStr(column.RetType) {
+				return nil, errors.Errorf("FTS_MATCH_WORD requires a text column for the EXACT parser, got %s", column.OrigName)
+			}
+		case ast.FullTextParserTypeNgramV1, ast.FullTextParserTypePathHierarchyV1:
+			if clause.WordOptions.Distance > 0 || clause.WordOptions.LastAsPrefix {
+				return nil, errors.Errorf("FTS_MATCH_WORD distance > 0 or last_as_prefix = TRUE is not supported by the %s parser for column %s", parserType.SQLName(), column.OrigName)
+			}
 		}
 
-		clause.Fields = append(clause.Fields, expression.QueryField{
-			ColID:      column.ID,
-			IndexField: string(parserType),
-		})
+		// The same column may use different analyzers, but an implicit
+		// selector can resolve to the same field as an explicit one.
+		resolved := expression.QueryField{ColID: column.ID, IndexField: string(parserType)}
+		if _, duplicate := seen[resolved]; duplicate {
+			return nil, errors.Errorf("%s contains duplicate field for column %s with parser %s",
+				strings.ToUpper(info.FuncName), column.OrigName, parserType.SQLName())
+		}
+		seen[resolved] = struct{}{}
+		clause.Fields = append(clause.Fields, resolved)
 	}
 	return &clause, nil
 }
 
-func analyzeFTSMatchWord(match *expression.ScalarFunction) (*expression.FTSInfo, error) {
+func analyzeFTSMatch(match *expression.ScalarFunction) (*expression.FTSInfo, error) {
 	query, ok := match.GetArgs()[0].(*expression.Constant)
 	if !ok || query.RetType == nil || !query.RetType.EvalType().IsStringKind() ||
 		!isStaticNonNullFTSConstant(query) {
-		return nil, errors.NewNoStackError("invalid FTS_MATCH_WORD query argument")
+		return nil, errors.Errorf("invalid %s query argument", strings.ToUpper(match.FuncName.L))
 	}
 	info := expression.InterpretFullTextSearchExpr(match)
 	if info == nil || info.Clause == nil || len(info.Columns) == 0 ||
 		len(info.Columns) != len(info.Clause.Fields) {
-		return nil, errors.NewNoStackError("invalid FTS_MATCH_WORD query expression")
+		return nil, errors.Errorf("invalid %s query expression", strings.ToUpper(match.FuncName.L))
 	}
 	for i := range info.Columns {
 		parserName := info.Clause.Fields[i].IndexField
@@ -514,6 +535,27 @@ func findCurrentFTSPath(paths []*util.AccessPath, indexID int64) *util.AccessPat
 	return nil
 }
 
+// BindEmptyFTSScore preserves a single matching projection when constant
+// folding will remove the scan. For nonempty plans the selected index must
+// resolve the parser choices before the planner can compare the two matches.
+func (p *LogicalSelection) BindEmptyFTSScore(match *expression.ScalarFunction) expression.Expression {
+	ds, ok := p.Children()[0].(*DataSource)
+	if !ok || !slices.ContainsFunc(p.Conditions, func(cond expression.Expression) bool {
+		return IsConstFalse(p.SCtx().GetSessionVars().StmtCtx, cond)
+	}) {
+		return match
+	}
+	indexes := collectFTSConditionIndexes(p.Conditions)
+	if indexes.Len() != 1 {
+		return match
+	}
+	i, _ := indexes.Next(0)
+	if !match.Equal(p.SCtx().GetExprCtx().GetEvalCtx(), unwrapFTSPredicate(p.Conditions[i])) {
+		return match
+	}
+	return ds.EnsureFTSScoreColumn()
+}
+
 func unwrapFTSPredicate(predicate expression.Expression) expression.Expression {
 	wrapper, ok := predicate.(*expression.ScalarFunction)
 	if !ok || wrapper.FuncName.L != ast.IsTruthWithNull || len(wrapper.GetArgs()) != 1 {
@@ -523,8 +565,8 @@ func unwrapFTSPredicate(predicate expression.Expression) expression.Expression {
 }
 
 func ftsQueryFunc(expr expression.Expression) tipb.ScalarFuncSig {
-	if scalar, ok := expr.(*expression.ScalarFunction); ok && scalar.FuncName.L == ast.FTSMatchWord {
-		return tipb.ScalarFuncSig_FTSMatchWord
+	if scalar, ok := expr.(*expression.ScalarFunction); ok && expression.IsFTSMatchFunction(scalar.FuncName.L) {
+		return scalar.Function.PbCode()
 	}
 	return tipb.ScalarFuncSig_FTSMatchExpression
 }
@@ -672,7 +714,7 @@ func (bindings ftsIndexBindings) rebuildCoveredPredicate(
 }
 
 // buildColumnarFTSPrefilter derives a necessary full-text condition from expr.
-// It must only be used when expr contains no FTS_MATCH_WORD: the original expr
+// It must only be used when expr contains no full-text match: the original expr
 // remains as a TiDB-side residual filter to remove false positives.
 func (bindings ftsIndexBindings) buildColumnarFTSPrefilter(
 	ctx expression.BuildContext,
@@ -741,6 +783,22 @@ func (bindings ftsIndexBindings) buildColumnarFTSPrefilterRecursive(
 	}
 }
 
+// A missing index field is a non-match. Negating it would turn SQL UNKNOWN
+// into TRUE. Explicit full-text matches already have two-valued semantics.
+func hasNullableSQLFilter(expr expression.Expression) bool {
+	switch e := expr.(type) {
+	case *expression.Column:
+		return !mysql.HasNotNullFlag(e.RetType.GetFlag())
+	case *expression.ScalarFunction:
+		// Nested exclusions have already been checked during the rebuild.
+		if expression.IsFTSMatchFunction(e.FuncName.L) || e.FuncName.L == ast.UnaryNot {
+			return false
+		}
+		return slices.ContainsFunc(e.GetArgs(), hasNullableSQLFilter)
+	}
+	return false
+}
+
 func (bindings ftsIndexBindings) checkExprCoveredByColumnarFTSAndRebuild(
 	ctx expression.BuildContext,
 	expr expression.Expression,
@@ -770,6 +828,11 @@ func (bindings ftsIndexBindings) checkExprCoveredByColumnarFTSAndRebuild(
 		}
 		if e.FuncName.L == ast.IsTruthWithNull {
 			return child, true, nil
+		}
+		if hasNullableSQLFilter(e.GetArgs()[0]) {
+			// A standalone SQL filter can stay residual. An inseparable FTS
+			// subtree must report the unsupported condition to the caller.
+			return nil, false, errors.NewNoStackError("cannot negate a nullable SQL filter inside a full-text query")
 		}
 		rebuilt, ok := rebuildFTSScalarFunction(ctx, e, child)
 		return rebuilt, ok, nil
@@ -818,8 +881,8 @@ func (bindings ftsIndexBindings) checkExprCoveredByColumnarFTSAndRebuild(
 			equalities = append(equalities, equality)
 		}
 		return expression.ComposeDNFCondition(ctx, equalities...), true, nil
-	case ast.FTSMatchWord:
-		rebuilt, err := bindings.bindFTSMatchWord(e, table, index)
+	case ast.FTSMatchWord, ast.FTSMatchPhrase:
+		rebuilt, err := bindings.bindFTSMatch(e, table, index)
 		return rebuilt, err == nil, err
 	default:
 		return nil, false, nil
@@ -1344,12 +1407,12 @@ func selectNgramPrefilterLiterals(
 	return candidates, len(candidates) > 0
 }
 
-func (bindings ftsIndexBindings) bindFTSMatchWord(
+func (bindings ftsIndexBindings) bindFTSMatch(
 	original *expression.ScalarFunction,
 	table *model.TableInfo,
 	index *model.IndexInfo,
 ) (expression.Expression, error) {
-	info, err := analyzeFTSMatchWord(original)
+	info, err := analyzeFTSMatch(original)
 	if err != nil {
 		return nil, err
 	}
