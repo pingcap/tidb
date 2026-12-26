@@ -2,10 +2,10 @@ use crate::pd::{PdClient, PdRpcClient};
 use crate::transaction::sync_client::safe_block_on;
 use crate::{
     BoundRange, GetOption, Key, KvPair, Priority, ReplicaReadAdjuster, ReplicaReadConfig,
-    ReplicaReadType, Result, RpcInterceptorHandle, RuDetails, Snapshot, Value, ValueEntry,
+    ReplicaReadType, Result, RpcInterceptorHandle, RuDetails, Snapshot, SnapshotIterator, Value,
+    ValueEntry,
 };
 use std::collections::BTreeMap;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,73 +20,27 @@ pub struct SyncSnapshot<PdC: PdClient = PdRpcClient> {
 
 /// Blocking counterpart of [`crate::SnapshotIterator`].
 pub struct SyncSnapshotIterator<'a, PdC: PdClient = PdRpcClient> {
-    snapshot: &'a mut SyncSnapshot<PdC>,
-    range: BoundRange,
-    reverse: bool,
-    batch_size: u32,
-    buffered: VecDeque<KvPair>,
-    exhausted: bool,
-    valid: bool,
+    inner: SnapshotIterator<'a, PdC>,
+    runtime: &'a tokio::runtime::Runtime,
 }
 
-impl<'a, PdC: PdClient> SyncSnapshotIterator<'a, PdC> {
-    fn new(snapshot: &'a mut SyncSnapshot<PdC>, range: BoundRange, reverse: bool) -> Self {
-        Self {
-            batch_size: snapshot.inner.iterator_batch_size(),
-            snapshot,
-            range,
-            reverse,
-            buffered: VecDeque::new(),
-            exhausted: false,
-            valid: true,
-        }
-    }
-
-    fn refill(&mut self) -> Result<()> {
-        if !self.valid {
-            return Err(crate::Error::StringError(
-                "scanner iterator is invalid".to_owned(),
-            ));
-        }
-        if !self.buffered.is_empty() {
-            return Ok(());
-        }
-        if self.exhausted {
-            self.valid = false;
-            return Ok(());
-        }
-        let batch = safe_block_on(
-            &self.snapshot.runtime,
-            self.snapshot
-                .inner
-                .iterator_batch(self.range.clone(), self.batch_size, self.reverse),
-        )?;
-        let pairs = batch.pairs;
-        self.range = batch.next_range;
-        self.exhausted = batch.exhausted;
-        if pairs.is_empty() {
-            self.valid = false;
-            return Ok(());
-        }
-        self.buffered = pairs.into();
-        Ok(())
-    }
-
+impl<PdC: PdClient> SyncSnapshotIterator<'_, PdC> {
     /// Fetch and return the next pair, or `None` after the scan is exhausted.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<KvPair>> {
-        self.refill()?;
-        Ok(self.buffered.pop_front())
+        // A fetched pair needs no trip through the runtime.
+        if let Some(pair) = self.inner.buffered.pop_front() {
+            return Ok(Some(pair));
+        }
+        safe_block_on(self.runtime, self.inner.next())
     }
 
     pub fn is_valid(&self) -> bool {
-        self.valid
+        self.inner.is_valid()
     }
 
     pub fn close(&mut self) {
-        self.buffered.clear();
-        self.exhausted = true;
-        self.valid = false;
+        self.inner.close();
     }
 }
 
@@ -385,9 +339,10 @@ impl<PdC: PdClient> SyncSnapshot<PdC> {
 
     /// Create and prefetch a blocking stateful forward scanner.
     pub fn iter(&mut self, range: impl Into<BoundRange>) -> Result<SyncSnapshotIterator<'_, PdC>> {
-        let mut iterator = SyncSnapshotIterator::new(self, range.into(), false);
-        iterator.refill()?;
-        Ok(iterator)
+        Ok(SyncSnapshotIterator {
+            inner: safe_block_on(&self.runtime, self.inner.iter(range))?,
+            runtime: &self.runtime,
+        })
     }
 
     /// Create and prefetch a blocking stateful reverse scanner.
@@ -395,9 +350,10 @@ impl<PdC: PdClient> SyncSnapshot<PdC> {
         &mut self,
         range: impl Into<BoundRange>,
     ) -> Result<SyncSnapshotIterator<'_, PdC>> {
-        let mut iterator = SyncSnapshotIterator::new(self, range.into(), true);
-        iterator.refill()?;
-        Ok(iterator)
+        Ok(SyncSnapshotIterator {
+            inner: safe_block_on(&self.runtime, self.inner.iter_reverse(range))?,
+            runtime: &self.runtime,
+        })
     }
 
     /// Scan a range, return at most `limit` key-value pairs that lie in the range.

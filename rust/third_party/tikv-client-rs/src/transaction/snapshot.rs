@@ -59,7 +59,7 @@ pub struct SnapshotIterator<'a, PdC: PdClient = PdRpcClient> {
     range: BoundRange,
     reverse: bool,
     batch_size: u32,
-    buffered: VecDeque<KvPair>,
+    pub(super) buffered: VecDeque<KvPair>,
     exhausted: bool,
     valid: bool,
 }
@@ -92,7 +92,8 @@ impl<'a, PdC: PdClient> SnapshotIterator<'a, PdC> {
         }
         let batch = self
             .snapshot
-            .iterator_batch(self.range.clone(), self.batch_size, self.reverse)
+            .transaction
+            .scan_iterator_batch(self.range.clone(), self.batch_size, self.reverse)
             .await?;
         let pairs = batch.pairs;
         self.range = batch.next_range;
@@ -133,21 +134,6 @@ impl<PdC: PdClient> Snapshot<PdC> {
             "try to get snapshot with a large ts {version}"
         );
         Self { transaction }
-    }
-
-    pub(crate) fn iterator_batch_size(&self) -> u32 {
-        self.transaction.snapshot_scan_batch_size()
-    }
-
-    pub(crate) async fn iterator_batch(
-        &mut self,
-        range: BoundRange,
-        batch_size: u32,
-        reverse: bool,
-    ) -> Result<super::transaction::SnapshotScannerBatch> {
-        self.transaction
-            .scan_iterator_batch(range, batch_size, reverse)
-            .await
     }
 
     /// Reset the read timestamp for subsequent snapshot operations.
