@@ -17,6 +17,7 @@
 //! bodies through `utilfuncp.Attach2Task4X`; the task types are
 //! `tidb_planner_core_operator_physicalop::task`'s (Go `physicalop/task_base.go`).
 
+use tidb_hack::collect::CollectResults;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_planner_property::MppPartitionType;
 use tidb_kv::store_type::StoreType;
@@ -270,7 +271,7 @@ fn attach_hash_agg_to_mpp(
                             "MPP HashAgg partition key must be a column",
                         )),
                     })
-                    .collect::<Result<Vec<_>, _>>()?
+                    .collect_results()?
             } else {
                 requested_partition_cols
             };

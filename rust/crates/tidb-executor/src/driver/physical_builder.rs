@@ -19,6 +19,7 @@
 //! access, aggregation, join, sort, or reader policy; the AST is used only
 //! for client-visible result-column labels.
 
+use tidb_hack::collect::CollectResults;
 use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 use crate::mem_table_retrieval::StmtMemTableRetrieval as _;
 use std::collections::HashMap;
@@ -1185,7 +1186,7 @@ fn build_table_sample(
                     DriverError::unsupported("physical table-sample ID is absent from the catalog")
                 })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     let table = tables
         .first()
         .ok_or_else(|| DriverError::unsupported("a physical table sample has no table"))?;
@@ -1212,7 +1213,7 @@ fn build_table_sample(
                     ))
                 })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     let stores = tables
         .iter()
         .map(|_| crate::statement_store(ctx))
@@ -1450,7 +1451,7 @@ fn build_mem_table(
                     )
                 })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     // The extractor's claimed predicates left the Selection above this scan;
     // Go's reader requests only what they keep, so the whole materialized
     // table is filtered by them here.
@@ -1474,9 +1475,9 @@ fn build_mem_table(
                             )
                         })
                     })
-                    .collect::<Result<Vec<_>, _>>()
+                    .collect_results()
             })
-            .collect::<Result<Vec<_>, DriverError>>()
+            .collect_results()
     };
     let meta = meta(ctx, plan, plan_schema(plan)?);
     // Go's builder gives a `memtableRetriever` table's reader a tracker
@@ -1858,7 +1859,7 @@ fn build_window(
         .partition_by
         .iter()
         .map(|item| resolve_expression(Expression::Column(item.col.clone()), child_schema))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     let order_by = window
         .order_by
         .iter()
@@ -2227,7 +2228,7 @@ fn physical_join_output_offsets(
                         DriverError::unsupported("semi join output is absent from its outer schema")
                     })
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect_results()?;
             offsets.push(left_schema.len());
             Ok(offsets)
         }
@@ -2358,7 +2359,7 @@ fn index_join_probe_key_domains(
                         )
                     })
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect_results()?;
         // Go `fillIndexPath` (`DataSource::handle_cols_to_append`): a
         // non-unique, non-primary secondary index carries the table's handle
         // columns after its declared columns (either the integer handle or the
@@ -2410,7 +2411,7 @@ fn index_join_probe_key_domains(
                         )
                     })
             })
-            .collect::<Result<Vec<_>, _>>()?
+            .collect_results()?
     } else {
         vec![table
             .pk_handle_offset()
@@ -3350,7 +3351,7 @@ fn build_index_join(
                 collation,
             )
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     let key_flags = |key: &tidb_expr::column::Column| key.ret_type.as_deref().map_or(0, FieldType::raw_flags);
     let hash_key_flags: Vec<(u64, u64)> = left_keys
         .iter()
@@ -3373,7 +3374,7 @@ fn build_index_join(
                     resolve_expression(argument.clone(), outer.schema())
                         .map(|arg| LookupProbeBound { arg })
                 })
-                .collect::<Result<Vec<_>, _>>()
+                .collect_results()
         })
         .transpose()?
         .unwrap_or_default();
@@ -3652,7 +3653,7 @@ fn build_join_over_children(
                 None,
             )
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     // Go's null-aware anti-join keeps its `NAEQConditions` on its own field,
     // separate from `EqualConditions`/`OtherConditions`
     // (`buildHashJoinFromChildExecs`, `builder.go`); kept separate here too
@@ -3668,7 +3669,7 @@ fn build_join_over_children(
                     &condition_schema,
                 )
             })
-            .collect::<Result<Vec<_>, _>>()?
+            .collect_results()?
     } else {
         Vec::new()
     };
@@ -4064,7 +4065,7 @@ fn build_apply(
         .cloned()
         .map(Expression::from)
         .map(|condition| resolve_expression(condition, &condition_schema))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     conditions.extend(resolve_expressions(
         &apply.hash_join.other_conditions,
         &condition_schema,
@@ -4401,7 +4402,7 @@ fn table_output_columns(
                     ))
                 })
         })
-        .collect()
+        .collect_results()
 }
 
 fn point_range_values(
@@ -4455,7 +4456,7 @@ fn point_handles(
                 )),
             }
         })
-        .collect()
+        .collect_results()
 }
 
 /// The casts of Go `EncodeUniqueIndexValuesForKey`: each key value in its
@@ -4825,7 +4826,7 @@ fn batch_partition_routes(
             // "Skip on any error, like: No matching partition, overflow etc."
             Ok(table.row_partition_route(&row, ctx).ok().flatten().map(|(_, id)| id))
         })
-        .collect::<Result<Vec<_>, DriverError>>()
+        .collect_results()
         .map(Some)
 }
 
@@ -5685,7 +5686,7 @@ fn build_partial_table_worker(
             usize::try_from(schema.column_index(column))
                 .map_err(|_| DriverError::unsupported("an index-merge table partial's order column is absent from its scan"))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     Ok(crate::index_merge_reader::PartialTableWorker {
         reader: partial_reader,
         tables,
@@ -6461,7 +6462,7 @@ fn build_shuffle(
             .iter()
             .cloned()
             .map(|item| resolve_expression(item, &schema))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect_results()?;
         splitters.push(match shuffle.splitter_type {
             PartitionSplitterType::Hash => {
                 Box::new(PartitionHashSplitter::new(shuffle.concurrency, items))
@@ -6766,7 +6767,7 @@ fn build_cluster_table_scan(
                     )
                 })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     // `pushLimitDownToTiDBCop` keeps the scan in handle order for its pushed
     // Limit: Go's slow-query retriever then reads its files forwards, or
     // backwards for a descending scan (`SlowQueryExtractor.Desc`).
@@ -6795,9 +6796,9 @@ fn build_cluster_table_scan(
                             )
                         })
                     })
-                    .collect::<Result<Vec<_>, _>>()
+                    .collect_results()
             })
-            .collect::<Result<Vec<_>, DriverError>>()?;
+            .collect_results()?;
         if let Some(position) = handle_position {
             rows.sort_by(|left, right| {
                 let order = left[position]
@@ -7156,7 +7157,7 @@ fn build_with_state(
                         nulls_high: item.nulls_high,
                     })
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect_results()?;
             let schema = unary_schema(plan, child.as_ref());
             tidb_metrics::executor::EXECUTOR_COUNTER_SORT_EXEC.inc();
             Ok(Box::new(
@@ -7184,7 +7185,7 @@ fn build_with_state(
                         nulls_high: item.nulls_high,
                     })
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect_results()?;
             let schema = unary_schema(plan, child.as_ref());
             let output_offsets = inline_projection_offsets(&schema, child.schema());
             let child_schema = child.schema().clone();
@@ -7347,7 +7348,7 @@ fn build_with_state(
                 .children()
                 .iter()
                 .map(|child| build_with_state(child, catalog, ctx, state))
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect_results()?;
             Ok(Box::new(crate::union_all::UnionExec::new(
                 meta(ctx, plan, plan_schema(plan)?),
                 children,

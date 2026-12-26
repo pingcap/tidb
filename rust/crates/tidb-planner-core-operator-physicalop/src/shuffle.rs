@@ -14,6 +14,7 @@
 
 //! The shuffle boundary from `physicalop/physical_shuffle.go`.
 
+use tidb_hack::collect::CollectResults;
 use super::{BasePhysicalPlan, PhysicalPlan};
 use tidb_planner_core_base::PlanError;
 use tidb_expr::expression::Expression;
@@ -73,7 +74,7 @@ impl PhysicalShuffle {
                 self.referenced_plan(*id)
                     .map(|plan| plan.explain_id(ignore_suffix))
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect_results()?;
         Ok(format!(
             "execution info: concurrency:{}, data sources:[{}]",
             self.concurrency,

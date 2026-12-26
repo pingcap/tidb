@@ -783,7 +783,9 @@ impl Collector {
             Enter(&'a LogicalPlan),
             Exit(&'a LogicalPlan),
         }
-        let mut work = vec![Step::Enter(root)];
+        // A plan's depth twice over; most fit without growing.
+        let mut work = smallvec::SmallVec::<[Step<'_>; 16]>::new();
+        work.push(Step::Enter(root));
         while let Some(step) = work.pop() {
             match step {
                 Step::Enter(plan) => {

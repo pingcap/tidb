@@ -23,6 +23,7 @@
 //! clones the result into the child, so the parent keeps final-mode
 //! descriptors exactly as Go leaves them.
 
+use tidb_hack::collect::CollectResults;
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_expression_aggregation::{names, AggFuncDesc, AggFunctionMode, ByItems};
 use tidb_expr::column::Column;
@@ -966,7 +967,7 @@ fn agg_push_down(ctx: &RuleContext<'_>, plan: LogicalPlan) -> Result<LogicalPlan
         let new_children = children
             .into_iter()
             .map(|child| agg_push_down(ctx, child))
-            .collect::<Result<Vec<_>, PlanError>>()?;
+            .collect_results()?;
         plan.set_children(new_children);
     }
     Ok(plan)

@@ -18,6 +18,7 @@
 //! which [`crate::init`] installs as `expression.BuildSimpleExpr`.
 
 
+use tidb_hack::collect::CollectResults;
 use tidb_expr::wrap_cast::{
     wrap_with_cast_as_decimal, wrap_with_cast_as_duration, wrap_with_cast_as_int,
     wrap_with_cast_as_real, wrap_with_cast_as_string,
@@ -894,7 +895,7 @@ fn construct_binary_op_function(
         construct_binary_op_function(arg(l), arg(r), op, resolver)
     };
     if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::NullEq) {
-        let funcs = (0..l_len).map(|i| pair(op, i)).collect::<Result<Vec<_>, _>>()?;
+        let funcs = (0..l_len).map(|i| pair(op, i)).collect_results()?;
         let join = if op == BinaryOp::Ne { "or" } else { "and" };
         return Ok(compose_condition_with_binary_op(funcs, join, resolver));
     }
@@ -2128,7 +2129,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             let args = items
                 .iter()
                 .map(|item| rewrite_expr_resolved(item, resolver))
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect_results()?;
             // Go `rowToScalarFunc`. The planner expands this row constructor
             // when comparing subquery operands.
             new_function("row", args, resolver)
@@ -2152,7 +2153,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             let cols = columns
                 .iter()
                 .map(|path| rewrite_expr_resolved(&Expr::Column(path.clone()), resolver))
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect_results()?;
             let against = rewrite_expr_resolved(against, resolver)?;
             match_against_to_expression(expr, *modifier, columns, against, cols, resolver)
         }
@@ -2284,7 +2285,7 @@ fn func_call_to_expression_with_plan_ctx(args: &[Expr], resolver: &impl ColumnRe
     let args = args
         .iter()
         .map(|arg| rewrite_expr_resolved(arg, resolver))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     // Go `funcCallToExpression`: every argument is one column.
     ensure_single_column(&args.iter().collect::<Vec<_>>())?;
     if !resolver.has_plan_ctx() {
@@ -2434,7 +2435,7 @@ fn char_call(
             (true, Expr::RawString(charset)) => Ok(constant_string(charset)),
             _ => rewrite_expr_resolved(arg, child_resolver),
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     // go's charFunctionClass.getFunction validates the charset
     // argument at build time: an unknown name fails the plan with
     // the bare 1105 `Unknown charset <name>`, AFTER the argument

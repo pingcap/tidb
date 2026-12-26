@@ -18,6 +18,7 @@
 //! `PhysicalTopN`, `PhysicalLimit`, `PhysicalHashAgg`, `PhysicalStreamAgg`)
 //! and `aggregation.AggFuncToPBExpr`.
 
+use tidb_hack::collect::CollectResults;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_proto::tipb;
 
@@ -98,7 +99,7 @@ pub(crate) fn construct_dag_req(
         dag_req.executors = plans
             .iter()
             .map(|plan| plan.to_pb(&pb_ctx, tidb_kv::store_type::StoreType::TiKv))
-            .collect::<Result<_, _>>()?;
+            .collect_results()?;
     }
     set_encode_type(ctx, &mut dag_req);
     Ok(dag_req)

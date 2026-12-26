@@ -63,6 +63,7 @@ pub mod runtime_filter;
 pub mod range_rebuild;
 pub mod tiflash_predicate_push_down;
 pub use part_info::PhysPlanPartInfo;
+use tidb_hack::collect::CollectResults;
 use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_planner_cardinality::derive_stats::ScaleByExpectCnt;
 pub mod shuffle;
@@ -938,7 +939,7 @@ impl ColWithCmpFuncManager {
                 )
                 .map_err(|error| PlanError::internal(format!("{error:?}")))
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect_results()?;
         let ranges = tidb_ranger::ranger::build_column_range(&exprs, &target_type, self.col_length, 0)
             .map_err(|error| PlanError::internal(format!("{error:?}")))?;
         Ok(ranges.ranges)

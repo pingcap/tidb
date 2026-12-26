@@ -1617,7 +1617,7 @@ pub fn prune_columns(
     let mut rewrite = PruneColumns {
         ctx,
         failure: RewriteFailure::default(),
-        stash: Vec::new(),
+        stash: Vec::with_capacity(8),
     };
     let (plan, ()) = fold_owned(&mut rewrite, plan, parent_used_cols);
     (plan, rewrite.failure.take())
