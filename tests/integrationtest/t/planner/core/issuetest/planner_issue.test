@@ -932,3 +932,16 @@ execute _ldbstmt;
 drop database if exists lock_db1;
 drop database if exists lock_db2;
 deallocate prepare _ldbstmt;
+
+# TestIssue74895: an NDV estimate beyond the int range must not make the Shuffle concurrency negative.
+drop table if exists t74895;
+create table t74895 (a int);
+set @@tidb_window_concurrency = 5;
+set @@tidb_streamagg_concurrency = 5;
+explain format='brief' select count(*) over (partition by c) from (select count(*) over (partition by t1.a) c from t74895 t1, t74895 t2, t74895 t3, t74895 t4, t74895 t5) x;
+select count(*) over (partition by c) from (select count(*) over (partition by t1.a) c from t74895 t1, t74895 t2, t74895 t3, t74895 t4, t74895 t5) x;
+explain format='brief' select /*+ stream_agg() */ count(*) from (select count(*) over (partition by t1.a) c from t74895 t1, t74895 t2, t74895 t3, t74895 t4, t74895 t5) x group by c;
+select /*+ stream_agg() */ count(*) from (select count(*) over (partition by t1.a) c from t74895 t1, t74895 t2, t74895 t3, t74895 t4, t74895 t5) x group by c;
+set @@tidb_window_concurrency = default;
+set @@tidb_streamagg_concurrency = default;
+drop table t74895;

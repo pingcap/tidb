@@ -82,7 +82,12 @@ func optimizeByShuffle4Window(pp *physicalop.PhysicalWindow, ctx base.PlanContex
 	if ndv <= 1 {
 		return nil
 	}
-	concurrency = min(concurrency, int(ndv))
+	// ndv is an estimate that can exceed the int range (for example, after cartesian joins on tables
+	// without stats). Compare it as float64 so that an out-of-range conversion never yields a
+	// negative concurrency.
+	if ndv < float64(concurrency) {
+		concurrency = int(ndv)
+	}
 
 	byItems := make([]expression.Expression, 0, len(pp.PartitionBy))
 	for _, item := range pp.PartitionBy {
@@ -123,7 +128,12 @@ func optimizeByShuffle4StreamAgg(pp *physicalop.PhysicalStreamAgg, ctx base.Plan
 	if ndv <= 1 {
 		return nil
 	}
-	concurrency = min(concurrency, int(ndv))
+	// ndv is an estimate that can exceed the int range (for example, after cartesian joins on tables
+	// without stats). Compare it as float64 so that an out-of-range conversion never yields a
+	// negative concurrency.
+	if ndv < float64(concurrency) {
+		concurrency = int(ndv)
+	}
 
 	reqProp := &property.PhysicalProperty{ExpectedCnt: math.MaxFloat64}
 	shuffle := physicalop.PhysicalShuffle{
