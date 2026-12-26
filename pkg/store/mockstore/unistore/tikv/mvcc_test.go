@@ -1881,3 +1881,159 @@ func TestRcReadCheckTS(t *testing.T) {
 	conflictErr = getConflictErr(scanRes)
 	require.NotNil(t, conflictErr)
 }
+
+func TestOptimisticPrewriteConflictWithCommittedOpLock(t *testing.T) {
+	store := NewTestStore("optimistic_oplock_db", "optimistic_oplock_log", t)
+
+	// Case 1: primary Op_Lock committed with commitTS > startTS must trigger WriteConflict.
+	key := []byte("tpk_lock")
+	MustPrewriteLock(key, key, 15, store)
+	require.NoError(t, store.MvccStore.Commit(store.newReqCtx(), [][]byte{key}, 15, 20))
+
+	err := store.MvccStore.Prewrite(store.newReqCtx(), &kvrpcpb.PrewriteRequest{
+		Mutations:    []*kvrpcpb.Mutation{newMutation(kvrpcpb.Op_Del, key, nil)},
+		PrimaryLock:  key,
+		StartVersion: 10,
+		LockTtl:      100,
+	})
+	var conflictErr *kverrors.ErrConflict
+	require.ErrorAs(t, err, &conflictErr)
+	require.Equal(t, uint64(10), conflictErr.StartTS)
+	require.Equal(t, uint64(15), conflictErr.ConflictTS)
+	require.Equal(t, uint64(20), conflictErr.ConflictCommitTS)
+
+	// Case 2: secondary Op_Lock committed with commitTS > startTS must trigger WriteConflict.
+	primary := []byte("tchild_pk")
+	secKey := []byte("tparent_sec")
+	err = store.MvccStore.Prewrite(store.newReqCtx(), &kvrpcpb.PrewriteRequest{
+		Mutations: []*kvrpcpb.Mutation{
+			newMutation(kvrpcpb.Op_Put, primary, []byte("v")),
+			newMutation(kvrpcpb.Op_Lock, secKey, nil),
+		},
+		PrimaryLock:  primary,
+		StartVersion: 15,
+		LockTtl:      100,
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.MvccStore.Commit(store.newReqCtx(), [][]byte{primary, secKey}, 15, 20))
+
+	err = store.MvccStore.Prewrite(store.newReqCtx(), &kvrpcpb.PrewriteRequest{
+		Mutations:    []*kvrpcpb.Mutation{newMutation(kvrpcpb.Op_Del, secKey, nil)},
+		PrimaryLock:  secKey,
+		StartVersion: 10,
+		LockTtl:      100,
+	})
+	conflictErr = nil
+	require.ErrorAs(t, err, &conflictErr)
+	require.Equal(t, uint64(20), conflictErr.ConflictCommitTS)
+
+	// Case 3: older startTS with newer commitTS must still be detected despite desc startTS order.
+	// Prewrite txn 5 as secondary and txn 12 on the same key with non-overlapping lock isn't possible on one key,
+	// so write the two committed Op_Lock extraTxnStatus entries directly (txn 5 committed at 25, txn 12 committed at 13).
+	orderKey := []byte("torder_lock")
+	batch := store.MvccStore.dbWriter.NewWriteBatch(5, 25, nil)
+	batch.Commit(orderKey, &mvcc.Lock{StartTS: 5, Primary: orderKey, Op: uint8(kvrpcpb.Op_Lock)})
+	require.NoError(t, store.MvccStore.dbWriter.Write(batch))
+	batch2 := store.MvccStore.dbWriter.NewWriteBatch(12, 13, nil)
+	batch2.Commit(orderKey, &mvcc.Lock{StartTS: 12, Primary: orderKey, Op: uint8(kvrpcpb.Op_Lock)})
+	require.NoError(t, store.MvccStore.dbWriter.Write(batch2))
+
+	err = store.MvccStore.Prewrite(store.newReqCtx(), &kvrpcpb.PrewriteRequest{
+		Mutations:    []*kvrpcpb.Mutation{newMutation(kvrpcpb.Op_Put, orderKey, []byte("x"))},
+		PrimaryLock:  orderKey,
+		StartVersion: 20,
+		LockTtl:      100,
+	})
+	conflictErr = nil
+	require.ErrorAs(t, err, &conflictErr)
+	require.Equal(t, uint64(5), conflictErr.ConflictTS)
+	require.Equal(t, uint64(25), conflictErr.ConflictCommitTS)
+
+	// Case 4: rolled-back Op_Lock (commitTS == 0) and committed Op_Lock with commitTS <= startTS must not conflict.
+	okKey := []byte("tok_lock")
+	MustRollbackKey(okKey, 30, store)
+	MustPrewriteLock(okKey, okKey, 8, store)
+	require.NoError(t, store.MvccStore.Commit(store.newReqCtx(), [][]byte{okKey}, 8, 10))
+	err = store.MvccStore.Prewrite(store.newReqCtx(), &kvrpcpb.PrewriteRequest{
+		Mutations:    []*kvrpcpb.Mutation{newMutation(kvrpcpb.Op_Del, okKey, nil)},
+		PrimaryLock:  okKey,
+		StartVersion: 10,
+		LockTtl:      100,
+	})
+	require.NoError(t, err)
+
+	// Case 5: longer key sharing a prefix must not cause a false conflict.
+	shortKey := []byte("ttarget")
+	longKey := []byte("ttargetx")
+	MustPrewriteLock(longKey, longKey, 15, store)
+	require.NoError(t, store.MvccStore.Commit(store.newReqCtx(), [][]byte{longKey}, 15, 20))
+	err = store.MvccStore.Prewrite(store.newReqCtx(), &kvrpcpb.PrewriteRequest{
+		Mutations:    []*kvrpcpb.Mutation{newMutation(kvrpcpb.Op_Put, shortKey, []byte("v"))},
+		PrimaryLock:  shortKey,
+		StartVersion: 10,
+		LockTtl:      100,
+	})
+	require.NoError(t, err)
+
+	// Case 6: pessimistic lock must see the max commitTS across extraTxnStatus entries
+	// even when a higher startTS secondary Op_Lock has a lower commitTS.
+	pessKey := []byte("tpess_lock")
+	MustPrewritePut(pessKey, pessKey, []byte("v1"), 1, store)
+	require.NoError(t, store.MvccStore.Commit(store.newReqCtx(), [][]byte{pessKey}, 1, 2))
+	secBatch := store.MvccStore.dbWriter.NewWriteBatch(12, 13, nil)
+	secBatch.Commit(pessKey, &mvcc.Lock{StartTS: 12, Primary: []byte("tpess_other"), Op: uint8(kvrpcpb.Op_Lock)})
+	require.NoError(t, store.MvccStore.dbWriter.Write(secBatch))
+	primBatch := store.MvccStore.dbWriter.NewWriteBatch(5, 25, nil)
+	primBatch.Commit(pessKey, &mvcc.Lock{StartTS: 5, Primary: pessKey, Op: uint8(kvrpcpb.Op_Lock)})
+	require.NoError(t, store.MvccStore.dbWriter.Write(primBatch))
+
+	_, err = store.MvccStore.PessimisticLock(store.newReqCtx(), &kvrpcpb.PessimisticLockRequest{
+		Mutations:    []*kvrpcpb.Mutation{newMutation(kvrpcpb.Op_PessimisticLock, pessKey, nil)},
+		PrimaryLock:  pessKey,
+		StartVersion: 20,
+		ForUpdateTs:  20,
+		LockTtl:      100,
+	}, &kvrpcpb.PessimisticLockResponse{})
+	conflictErr = nil
+	require.ErrorAs(t, err, &conflictErr)
+	require.Equal(t, kvrpcpb.WriteConflict_PessimisticRetry, conflictErr.Reason)
+	require.Equal(t, uint64(5), conflictErr.ConflictTS)
+	require.Equal(t, uint64(25), conflictErr.ConflictCommitTS)
+
+	_, err = store.MvccStore.PessimisticLock(store.newReqCtx(), &kvrpcpb.PessimisticLockRequest{
+		Mutations:    []*kvrpcpb.Mutation{newMutation(kvrpcpb.Op_PessimisticLock, pessKey, nil)},
+		PrimaryLock:  pessKey,
+		StartVersion: 30,
+		ForUpdateTs:  30,
+		LockTtl:      100,
+	}, &kvrpcpb.PessimisticLockResponse{})
+	require.NoError(t, err)
+
+	// Case 7: MvccGetByKey reports committed Op_Lock with its commitTS and rollbacks as Op_Rollback.
+	mvccInfo, err := store.MvccStore.MvccGetByKey(store.newReqCtx(), secKey)
+	require.NoError(t, err)
+	var foundCommittedLock bool
+	for _, w := range mvccInfo.Writes {
+		if w.StartTs == 15 && w.Type == kvrpcpb.Op_Lock && w.CommitTs == 20 {
+			foundCommittedLock = true
+		}
+	}
+	require.True(t, foundCommittedLock, "expected committed secondary Op_Lock (start=15, commit=20) in MvccInfo")
+
+	okInfo, err := store.MvccStore.MvccGetByKey(store.newReqCtx(), okKey)
+	require.NoError(t, err)
+	var foundRollback bool
+	for _, w := range okInfo.Writes {
+		if w.StartTs == 30 && w.Type == kvrpcpb.Op_Rollback && w.CommitTs == 30 {
+			foundRollback = true
+		}
+	}
+	require.True(t, foundRollback, "expected rollback record (start=30, commit=30) in MvccInfo")
+
+	// Case 8: GCCompactionFilter retains committed Op_Lock when startTS < safePoint <= commitTS.
+	filter := &GCCompactionFilter{safePoint: 10}
+	extraKey := mvcc.EncodeExtraTxnStatusKey([]byte("tgc_lock"), 5)
+	require.Equal(t, badger.DecisionKeep, filter.Filter(extraKey, nil, mvcc.NewDBUserMeta(5, 25)))
+	require.Equal(t, badger.DecisionDrop, filter.Filter(extraKey, nil, mvcc.NewDBUserMeta(5, 9)))
+	require.Equal(t, badger.DecisionDrop, filter.Filter(extraKey, nil, mvcc.NewDBUserMeta(5, 0)))
+}
