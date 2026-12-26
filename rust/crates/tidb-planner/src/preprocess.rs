@@ -534,20 +534,22 @@ impl Preprocessor<'_> {
     /// `WARN`.
     fn check_select_noop_funcs(&mut self, select: &tidb_ast::SelectStmt) {
         use tidb_variable::set_hooks::NoopFuncsMode;
+        // Go rewrites a shared lock to the FOR UPDATE path before the check
+        // when shared-lock promotion is on.
+        let shared_lock = share_lock(&select.lock) && !self.ctx.shared_lock_promotion();
+        let ordered_group = select.group_by.iter().any(|item| item.desc.is_some());
+        let clauses = [
+            shared_lock.then_some("LOCK IN SHARE MODE"),
+            ordered_group.then_some("GROUP BY expr ASC|DESC"),
+        ];
+        if clauses == [None, None] {
+            return;
+        }
         let mode = self.ctx.noop_funcs_mode();
         if mode == NoopFuncsMode::On || self.ctx.preprocessed_at_prepare() {
             return;
         }
-        let mut clauses = Vec::new();
-        // Go rewrites a shared lock to the FOR UPDATE path before the check
-        // when shared-lock promotion is on.
-        if share_lock(&select.lock) && !self.ctx.shared_lock_promotion() {
-            clauses.push("LOCK IN SHARE MODE");
-        }
-        if select.group_by.iter().any(|item| item.desc.is_some()) {
-            clauses.push("GROUP BY expr ASC|DESC");
-        }
-        for clause in clauses {
+        for clause in clauses.into_iter().flatten() {
             let error = PlanError::from(
                 tidb_expr::expression_errors::ERR_FUNCTIONS_NOOP_IMPL
                     .gen_with_stack_by_args(&[clause.into()]),
@@ -680,134 +682,155 @@ fn check_commit_ts_write(columns: &[&str], assignments: &[tidb_ast::Assignment])
     Ok(())
 }
 
+// Both methods are inlined into the walk, where the node's type is known: the
+// tests fold to the one arm that takes the node, if any does.
 impl tidb_ast::VisitorRef for Preprocessor<'_> {
+    #[inline(always)]
     fn enter(&mut self, node: &dyn Any) -> bool {
-        // Most nodes are expressions; no other arm takes one.
         if let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() {
-            match expr {
-                tidb_ast::Expr::ParamMarker { .. } => self.result.has_param_marker = true,
-                // Go `*ast.TableNameExpr`: NEXTVAL's sequence is a table name
-                // as any other.
-                tidb_ast::Expr::TableName(path) => self.collect_table_name(path),
-                // Go `*ast.VariableExpr`.
-                tidb_ast::Expr::Assign { name, .. } => {
-                    let name = go_to_lower(&name);
-                    self.result.readonly_user_vars.remove(&name);
-                    self.vars_mutable.insert(name);
-                }
-                tidb_ast::Expr::UserVar(name)
-                    if matches!(
-                        self.stmt_tp,
-                        StmtType::Select | StmtType::Update | StmtType::Insert | StmtType::Delete
-                    ) =>
-                {
-                    let name = go_to_lower(&name);
-                    if !self.vars_mutable.contains(&name) {
-                        self.result.readonly_user_vars.insert(name);
-                    }
-                }
-                // Go `*ast.FuncCastExpr` (`JSON_SUM_CRC32` is an
-                // `*ast.JSONSumCrc32Expr` there).
-                tidb_ast::Expr::Cast(cast) if cast.style != tidb_ast::CastStyle::JsonSumCrc32 => {
-                    self.err = check_spatial_cast(cast)
-                        .or_else(|| check_func_cast_expr(cast).err().map(PlanError::eval));
-                }
-                tidb_ast::Expr::Cast(cast) => self.err = check_spatial_cast(cast),
-                // Go `*ast.FuncCallExpr`: stored procedures are not supported.
-                tidb_ast::Expr::GenericFuncCall { schema, name, .. } => {
-                    // A backquoted name the parser gives no schema is looked
-                    // up in the current database.
-                    let schema = if schema.is_empty() { self.ctx.current_db() } else { schema };
-                    self.err = Some(function_not_exists(schema, name));
-                }
-                _ => {}
+            self.enter_expr(expr);
+        } else if let Some(admin) = node.downcast_ref::<tidb_ast::AdminStmt>() {
+            if matches!(admin, tidb_ast::AdminStmt::CreateBinding(_) | tidb_ast::AdminStmt::DropBinding(_)) {
+                // Go `*ast.CreateBindingStmt` and `*ast.DropBindingStmt`:
+                // their statements are not walked, so they may hold parameter
+                // markers.
+                return true;
             }
-            return self.err.is_some();
-        }
-        if matches!(
-            node.downcast_ref::<tidb_ast::AdminStmt>(),
-            Some(tidb_ast::AdminStmt::CreateBinding(_) | tidb_ast::AdminStmt::DropBinding(_))
-        ) {
-            // Go `*ast.CreateBindingStmt` and `*ast.DropBindingStmt`: their
-            // statements are not walked, so they may hold parameter markers.
-            return true;
-        }
-        if let Some(call) = node.downcast_ref::<tidb_ast::CallStmt>() {
+        } else if let Some(call) = node.downcast_ref::<tidb_ast::CallStmt>() {
             // Go walks the procedure as an `*ast.FuncCallExpr`.
             if let [schema, name] = &call.name[..] {
                 self.err = Some(function_not_exists(schema.as_str(), name.as_str()));
-                return true;
             }
-        }
-        if let Some(select) = node.downcast_ref::<tidb_ast::SelectStmt>() {
-            // Go `foundRowsPreprocessor.Enter`, before the preprocessor's own.
-            match self.found_rows.check_select(self.ctx.noop_funcs_mode(), select) {
-                Err(err) => self.err = Some(err),
-                Ok(Some(crate::calc_found_rows::UnsupportedCalcFoundRows::Ignore(warning))) => {
-                    self.result.ignore_calc_found_rows = true;
-                    if let Some(warning) = warning {
-                        if !self.result.noop_warnings.iter().any(|existing| existing.to_string() == warning.to_string()) {
-                            self.result.noop_warnings.push(warning);
-                        }
-                    }
-                }
-                Ok(None) => {}
-            }
-            self.stmt_tp = StmtType::Select;
-            if self.err.is_none() {
-                self.check_select_noop_funcs(select);
-            }
+        } else if let Some(select) = node.downcast_ref::<tidb_ast::SelectStmt>() {
+            self.enter_select(select);
         } else if node.is::<tidb_ast::DeleteStmt>() {
             self.stmt_tp = StmtType::Delete;
         } else if let Some(update) = node.downcast_ref::<tidb_ast::UpdateStmt>() {
-            self.stmt_tp = StmtType::Update;
-            if let Err(error) = check_commit_ts_write(&[], &update.assignments) {
-                self.err = Some(error);
-            }
+            self.enter_update(update);
         } else if let Some(insert) = node.downcast_ref::<tidb_ast::InsertStmt>() {
-            self.stmt_tp = StmtType::Insert;
-            // Go's walk reaches the target after the SELECT.
-            self.result.select_reads_table |= insert.source.is_some();
-            // Go `node.Columns`: the column list, or a SET form's targets.
-            let columns: Vec<&str> = insert
-                .columns
-                .iter()
-                .chain(insert.set_columns.iter())
-                .filter_map(|path| path.last().map(|part| part.as_str()))
-                .collect();
-            if let Err(error) = check_commit_ts_write(&columns, &insert.on_duplicate) {
-                self.err = Some(error);
-            }
+            self.enter_insert(insert);
         } else if let Some(table_ref) = node.downcast_ref::<tidb_ast::TableRef>() {
-            if table_ref.as_of.is_some() {
-                self.result.has_as_of = true;
-            }
-            self.collect_table_name(&table_ref.name);
+            self.enter_table_ref(table_ref);
         }
         self.err.is_some()
     }
 
+    #[inline(always)]
     fn leave(&mut self, node: &dyn Any) -> bool {
         if let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() {
-            // Go `Leave`'s `*ast.FuncCallExpr` arm: NAME_CONST's arguments are
-            // constants.
-            if let tidb_ast::Expr::Func { name, args, .. } = expr {
-                if tidb_mysql::lowercase_equal(name, "name_const") {
-                    if let Err(error) = check_name_const_args(args) {
-                        self.err = Some(PlanError::eval(error));
-                    }
-                }
-            }
-            // An expression writes no database.
-            return self.err.is_none();
-        }
-        if let Some(insert) = node.downcast_ref::<tidb_ast::InsertStmt>() {
+            self.leave_expr(expr);
+        } else if let Some(insert) = node.downcast_ref::<tidb_ast::InsertStmt>() {
             // The INSERT target, which Go's `Enter` resolves before the rest.
             self.collect_table_name(&insert.table);
         }
         // Go `Leave`'s `p.checkSchemaReadOnlyInStmt(in)` (bf712cf67f6).
         self.check_schema_read_only_in_stmt(node);
         self.err.is_none()
+    }
+}
+
+impl Preprocessor<'_> {
+    fn enter_expr(&mut self, expr: &tidb_ast::Expr) {
+        match expr {
+            tidb_ast::Expr::ParamMarker { .. } => self.result.has_param_marker = true,
+            // Go `*ast.TableNameExpr`: NEXTVAL's sequence is a table name
+            // as any other.
+            tidb_ast::Expr::TableName(path) => self.collect_table_name(path),
+            // Go `*ast.VariableExpr`.
+            tidb_ast::Expr::Assign { name, .. } => {
+                let name = go_to_lower(&name);
+                self.result.readonly_user_vars.remove(&name);
+                self.vars_mutable.insert(name);
+            }
+            tidb_ast::Expr::UserVar(name)
+                if matches!(
+                    self.stmt_tp,
+                    StmtType::Select | StmtType::Update | StmtType::Insert | StmtType::Delete
+                ) =>
+            {
+                let name = go_to_lower(&name);
+                if !self.vars_mutable.contains(&name) {
+                    self.result.readonly_user_vars.insert(name);
+                }
+            }
+            // Go `*ast.FuncCastExpr` (`JSON_SUM_CRC32` is an
+            // `*ast.JSONSumCrc32Expr` there).
+            tidb_ast::Expr::Cast(cast) if cast.style != tidb_ast::CastStyle::JsonSumCrc32 => {
+                self.err = check_spatial_cast(cast)
+                    .or_else(|| check_func_cast_expr(cast).err().map(PlanError::eval));
+            }
+            tidb_ast::Expr::Cast(cast) => self.err = check_spatial_cast(cast),
+            // Go `*ast.FuncCallExpr`: stored procedures are not supported.
+            tidb_ast::Expr::GenericFuncCall { schema, name, .. } => {
+                // A backquoted name the parser gives no schema is looked
+                // up in the current database.
+                let schema = if schema.is_empty() { self.ctx.current_db() } else { schema };
+                self.err = Some(function_not_exists(schema, name));
+            }
+            _ => {}
+        }
+    }
+
+    fn leave_expr(&mut self, expr: &tidb_ast::Expr) {
+        // Go `Leave`'s `*ast.FuncCallExpr` arm: NAME_CONST's arguments are
+        // constants.
+        if let tidb_ast::Expr::Func { name, args, .. } = expr {
+            if tidb_mysql::lowercase_equal(name, "name_const") {
+                if let Err(error) = check_name_const_args(args) {
+                    self.err = Some(PlanError::eval(error));
+                }
+            }
+        }
+    }
+
+    fn enter_select(&mut self, select: &tidb_ast::SelectStmt) {
+        // Go `foundRowsPreprocessor.Enter`, before the preprocessor's own.
+        match self.found_rows.check_select(|| self.ctx.noop_funcs_mode(), select) {
+            Err(err) => self.err = Some(err),
+            Ok(Some(crate::calc_found_rows::UnsupportedCalcFoundRows::Ignore(warning))) => {
+                self.result.ignore_calc_found_rows = true;
+                if let Some(warning) = warning {
+                    if !self.result.noop_warnings.iter().any(|existing| existing.to_string() == warning.to_string()) {
+                        self.result.noop_warnings.push(warning);
+                    }
+                }
+            }
+            Ok(None) => {}
+        }
+        self.stmt_tp = StmtType::Select;
+        if self.err.is_none() {
+            self.check_select_noop_funcs(select);
+        }
+    }
+
+    fn enter_update(&mut self, update: &tidb_ast::UpdateStmt) {
+        self.stmt_tp = StmtType::Update;
+        if let Err(error) = check_commit_ts_write(&[], &update.assignments) {
+            self.err = Some(error);
+        }
+    }
+
+    fn enter_insert(&mut self, insert: &tidb_ast::InsertStmt) {
+        self.stmt_tp = StmtType::Insert;
+        // Go's walk reaches the target after the SELECT.
+        self.result.select_reads_table |= insert.source.is_some();
+        // Go `node.Columns`: the column list, or a SET form's targets.
+        let columns: Vec<&str> = insert
+            .columns
+            .iter()
+            .chain(insert.set_columns.iter())
+            .filter_map(|path| path.last().map(|part| part.as_str()))
+            .collect();
+        if let Err(error) = check_commit_ts_write(&columns, &insert.on_duplicate) {
+            self.err = Some(error);
+        }
+    }
+
+    fn enter_table_ref(&mut self, table_ref: &tidb_ast::TableRef) {
+        if table_ref.as_of.is_some() {
+            self.result.has_as_of = true;
+        }
+        self.collect_table_name(&table_ref.name);
     }
 }
 
@@ -845,6 +868,77 @@ fn path_schema(path: &[tidb_ast::Name], current_db: &str) -> String {
     match path {
         [schema, _] => schema.to_string(),
         _ => current_db.to_owned(),
+    }
+}
+
+/// The databases a DDL statement writes.
+fn ddl_schemas(ddl: &tidb_ast::DdlStmt, current_db: &str) -> Vec<String> {
+    use tidb_ast::DdlStmt;
+    let schema = |path: &[tidb_ast::Name]| path_schema(path, current_db);
+    match ddl {
+        DdlStmt::CreateTable(create) => vec![schema(&create.name)],
+        DdlStmt::CreateView(view) => vec![schema(&view.name)],
+        DdlStmt::AlterView(view) => vec![schema(&view.name)],
+        DdlStmt::CreateMaterializedView(view) => vec![schema(&view.view_name)],
+        DdlStmt::CreateMaterializedViewLog(log) => vec![schema(&log.table)],
+        DdlStmt::DropMaterializedView(view) => vec![schema(&view.view_name)],
+        DdlStmt::DropMaterializedViewLog(log) => vec![schema(&log.table)],
+        DdlStmt::AlterMaterializedViewLog(log) => vec![schema(&log.table)],
+        DdlStmt::AlterMaterializedView(view) => vec![schema(&view.view_name)],
+        DdlStmt::DropTable(drop) => drop.names.iter().map(|name| schema(name)).collect(),
+        DdlStmt::DropView { names, .. } => names.iter().map(|name| schema(name)).collect(),
+        DdlStmt::RenameTable(rename) => rename
+            .pairs
+            .iter()
+            .flat_map(|(old, new)| [schema(old), schema(new)])
+            .collect(),
+        DdlStmt::AlterDatabase { name, options } => {
+            let db = name.clone().unwrap_or_else(|| current_db.to_owned());
+            // Changing READ ONLY itself stays allowed, so a
+            // read-only database can be switched back.
+            options
+                .iter()
+                .filter(|option| !matches!(option, tidb_ast::DatabaseOption::ReadOnly(_)))
+                .map(|_| db.clone())
+                .collect()
+        }
+        DdlStmt::DropDatabase { name, .. } => vec![name.clone()],
+        DdlStmt::CreateIndex(create) => vec![schema(&create.table)],
+        DdlStmt::AlterTable(alter) => {
+            let mut names = vec![schema(&alter.name)];
+            // Go `spec.NewTable`: RENAME TO's target and EXCHANGE
+            // PARTITION's table.
+            for action in &alter.actions {
+                match action {
+                    tidb_ast::AlterTableAction::RenameTable { new_name } => names.push(schema(new_name)),
+                    tidb_ast::AlterTableAction::Partition(tidb_ast::AlterPartitionAction::Exchange {
+                        table,
+                        ..
+                    }) => names.push(schema(table)),
+                    _ => {}
+                }
+            }
+            names
+        }
+        DdlStmt::TruncateTable(table) => vec![schema(table)],
+        DdlStmt::DropIndex(drop) => vec![schema(&drop.table)],
+        DdlStmt::CreateSequence(create) => vec![schema(&create.name)],
+        DdlStmt::AlterSequence(alter) => vec![schema(&alter.name)],
+        DdlStmt::DropSequence(drop) => drop.names.iter().map(|name| schema(name)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The databases an ADMIN-class statement writes.
+fn admin_schemas(admin: &tidb_ast::AdminStmt, current_db: &str) -> Vec<String> {
+    let schema = |path: &[tidb_ast::Name]| path_schema(path, current_db);
+    match admin {
+        tidb_ast::AdminStmt::AdminRecoverIndex(recover) | tidb_ast::AdminStmt::AdminCleanupIndex(recover) => {
+            vec![schema(&recover.table)]
+        }
+        tidb_ast::AdminStmt::RefreshMaterializedView(refresh) => vec![schema(&refresh.view_name)],
+        tidb_ast::AdminStmt::PurgeMaterializedViewLog(purge) => vec![schema(&purge.table)],
+        _ => Vec::new(),
     }
 }
 
@@ -983,181 +1077,127 @@ impl Preprocessor<'_> {
     }
 
     /// Go `extractSchema` (bf712cf67f6): the databases `node` writes.
+    ///
+    /// Inlined into the walk, where the node's type is known: the tests fold
+    /// away, and a node that writes no database costs nothing.
+    #[inline(always)]
     fn extract_schema(&mut self, node: &dyn Any) -> Vec<String> {
-        use tidb_ast::DdlStmt;
-        // Borrowed through the context reference, not copied per node: the
-        // walk leaves every node of the statement through here.
-        let ctx = self.ctx;
-        let current_db = ctx.current_db();
-        let schema = |path: &[tidb_ast::Name]| path_schema(path, current_db);
-        if let Some(ddl) = node.downcast_ref::<DdlStmt>() {
-            return match ddl {
-                DdlStmt::CreateTable(create) => vec![schema(&create.name)],
-                DdlStmt::CreateView(view) => vec![schema(&view.name)],
-                DdlStmt::AlterView(view) => vec![schema(&view.name)],
-                DdlStmt::CreateMaterializedView(view) => vec![schema(&view.view_name)],
-                DdlStmt::CreateMaterializedViewLog(log) => vec![schema(&log.table)],
-                DdlStmt::DropMaterializedView(view) => vec![schema(&view.view_name)],
-                DdlStmt::DropMaterializedViewLog(log) => vec![schema(&log.table)],
-                DdlStmt::AlterMaterializedViewLog(log) => vec![schema(&log.table)],
-                DdlStmt::AlterMaterializedView(view) => vec![schema(&view.view_name)],
-                DdlStmt::DropTable(drop) => drop.names.iter().map(|name| schema(name)).collect(),
-                DdlStmt::DropView { names, .. } => names.iter().map(|name| schema(name)).collect(),
-                DdlStmt::RenameTable(rename) => rename
-                    .pairs
-                    .iter()
-                    .flat_map(|(old, new)| [schema(old), schema(new)])
-                    .collect(),
-                DdlStmt::AlterDatabase { name, options } => {
-                    let db = name.clone().unwrap_or_else(|| current_db.to_owned());
-                    // Changing READ ONLY itself stays allowed, so a
-                    // read-only database can be switched back.
-                    options
-                        .iter()
-                        .filter(|option| !matches!(option, tidb_ast::DatabaseOption::ReadOnly(_)))
-                        .map(|_| db.clone())
-                        .collect()
-                }
-                DdlStmt::DropDatabase { name, .. } => vec![name.clone()],
-                DdlStmt::CreateIndex(create) => vec![schema(&create.table)],
-                DdlStmt::AlterTable(alter) => {
-                    let mut names = vec![schema(&alter.name)];
-                    // Go `spec.NewTable`: RENAME TO's target and EXCHANGE
-                    // PARTITION's table.
-                    for action in &alter.actions {
-                        match action {
-                            tidb_ast::AlterTableAction::RenameTable { new_name } => names.push(schema(new_name)),
-                            tidb_ast::AlterTableAction::Partition(tidb_ast::AlterPartitionAction::Exchange {
-                                table,
-                                ..
-                            }) => names.push(schema(table)),
-                            _ => {}
-                        }
-                    }
-                    names
-                }
-                DdlStmt::TruncateTable(table) => vec![schema(table)],
-                DdlStmt::DropIndex(drop) => vec![schema(&drop.table)],
-                DdlStmt::CreateSequence(create) => vec![schema(&create.name)],
-                DdlStmt::AlterSequence(alter) => vec![schema(&alter.name)],
-                DdlStmt::DropSequence(drop) => drop.names.iter().map(|name| schema(name)).collect(),
-                _ => Vec::new(),
-            };
-        }
-        if let Some(admin) = node.downcast_ref::<tidb_ast::AdminStmt>() {
-            return match admin {
-                tidb_ast::AdminStmt::AdminRecoverIndex(recover) | tidb_ast::AdminStmt::AdminCleanupIndex(recover) => {
-                    vec![schema(&recover.table)]
-                }
-                tidb_ast::AdminStmt::RefreshMaterializedView(refresh) => vec![schema(&refresh.view_name)],
-                tidb_ast::AdminStmt::PurgeMaterializedViewLog(purge) => vec![schema(&purge.table)],
-                _ => Vec::new(),
-            };
-        }
-        if let Some(import) = node.downcast_ref::<tidb_ast::ImportIntoStmt>() {
+        if let Some(ddl) = node.downcast_ref::<tidb_ast::DdlStmt>() {
+            ddl_schemas(ddl, self.ctx.current_db())
+        } else if let Some(admin) = node.downcast_ref::<tidb_ast::AdminStmt>() {
+            admin_schemas(admin, self.ctx.current_db())
+        } else if let Some(import) = node.downcast_ref::<tidb_ast::ImportIntoStmt>() {
             // An in-flight physical import may keep writing after a later
             // read-only transition: read-only mode is checked only at
             // statement entry.
-            return vec![schema(&import.table)];
+            vec![path_schema(&import.table, self.ctx.current_db())]
+        } else if let Some(load) = node.downcast_ref::<tidb_ast::LoadDataStmt>() {
+            self.extract_target_schema(&load.table)
+        } else if let Some(insert) = node.downcast_ref::<tidb_ast::InsertStmt>() {
+            self.extract_target_schema(&insert.table)
+        } else if let Some(delete) = node.downcast_ref::<tidb_ast::DeleteStmt>() {
+            self.extract_delete_schemas(delete)
+        } else if let Some(update) = node.downcast_ref::<tidb_ast::UpdateStmt>() {
+            self.extract_update_schemas(update)
+        } else if let Some(select) = node.downcast_ref::<tidb_ast::SelectStmt>() {
+            self.extract_locked_schemas(select)
+        } else {
+            Vec::new()
         }
-        if let Some(load) = node.downcast_ref::<tidb_ast::LoadDataStmt>() {
-            let table = load.table.clone();
-            self.check_local_temporary_table_read_only(&table);
-            return vec![schema(&load.table)];
-        }
-        if let Some(insert) = node.downcast_ref::<tidb_ast::InsertStmt>() {
-            let table = insert.table.clone();
-            self.check_local_temporary_table_read_only(&table);
-            return vec![schema(&insert.table)];
-        }
-        if let Some(delete) = node.downcast_ref::<tidb_ast::DeleteStmt>() {
-            return match &delete.kind {
-                tidb_ast::DeleteKind::Multi { targets, from, .. } => {
-                    let ctes: Vec<String> = delete
-                        .with
-                        .as_ref()
-                        .map(|with| with.ctes.iter().map(|cte| go_to_lower(&cte.name)).collect())
-                        .unwrap_or_default();
-                    self.extract_multi_delete_schemas(targets, from, &ctes)
-                }
-                tidb_ast::DeleteKind::Single(table) => {
-                    let path = table.name.clone();
-                    self.check_local_temporary_table_read_only(&path);
-                    vec![schema(&path)]
-                }
-            };
-        }
-        if let Some(update) = node.downcast_ref::<tidb_ast::UpdateStmt>() {
-            return self.extract_update_schemas(update);
-        }
-        if let Some(select) = node.downcast_ref::<tidb_ast::SelectStmt>() {
-            let Some(lock) = select.lock.as_ref() else {
-                return Vec::new();
-            };
-            // Go `IsSelectForUpdateLockType(LockType) ||
-            // (IsSelectForShareLockType(LockType) && SharedLockPromotion)`:
-            // SKIP LOCKED is neither, nor is FOR SHARE WAIT N.
-            use tidb_planner_core_operator_logicalop::lock::{
-                is_select_for_share_lock_type, is_select_for_update_lock_type,
-            };
-            use tidb_planner_core_operator_logicalop::SelectLockType;
-            let lock_type = match (lock.kind, lock.wait) {
-                (_, tidb_ast::LockWait::SkipLocked) => None,
-                (tidb_ast::LockKind::Update, tidb_ast::LockWait::Default) => Some(SelectLockType::ForUpdate),
-                (tidb_ast::LockKind::Update, tidb_ast::LockWait::NoWait) => Some(SelectLockType::ForUpdateNoWait),
-                (tidb_ast::LockKind::Update, tidb_ast::LockWait::Wait(_)) => Some(SelectLockType::ForUpdateWaitN),
-                (tidb_ast::LockKind::Share, tidb_ast::LockWait::Default) => Some(SelectLockType::ForShare),
-                (tidb_ast::LockKind::Share, tidb_ast::LockWait::NoWait) => Some(SelectLockType::ForShareNoWait),
-                (tidb_ast::LockKind::Share, tidb_ast::LockWait::Wait(_)) => Some(SelectLockType::ForShareWaitN),
-            };
-            let writes = lock_type.is_some_and(|lock_type| {
-                is_select_for_update_lock_type(lock_type)
-                    || (is_select_for_share_lock_type(lock_type) && self.ctx.shared_lock_promotion())
-            });
-            if !writes {
-                return Vec::new();
+    }
+
+    /// The database of an INSERT's or LOAD DATA's target.
+    fn extract_target_schema(&mut self, table: &[tidb_ast::Name]) -> Vec<String> {
+        self.check_local_temporary_table_read_only(table);
+        vec![path_schema(table, self.ctx.current_db())]
+    }
+
+    fn extract_delete_schemas(&mut self, delete: &tidb_ast::DeleteStmt) -> Vec<String> {
+        match &delete.kind {
+            tidb_ast::DeleteKind::Multi { targets, from, .. } => {
+                let ctes: Vec<String> = delete
+                    .with
+                    .as_ref()
+                    .map(|with| with.ctes.iter().map(|cte| go_to_lower(&cte.name)).collect())
+                    .unwrap_or_default();
+                self.extract_multi_delete_schemas(targets, from, &ctes)
             }
-            let mut refs = Vec::new();
-            if let Some(from) = select.from.as_ref() {
-                collect_join_tables(from, &mut refs);
+            tidb_ast::DeleteKind::Single(table) => {
+                self.check_local_temporary_table_read_only(&table.name);
+                vec![path_schema(&table.name, self.ctx.current_db())]
             }
-            let tables: Vec<(tidb_ast::NamePath, String)> =
-                refs.iter().map(|table| (table.name.clone(), table_ref_visible_name(table))).collect();
-            // Go resolves each OF name to the FROM source it names: an alias,
-            // or the table itself.
-            let of: Vec<(tidb_ast::NamePath, String)> = lock
-                .of
-                .iter()
-                .map(|name| {
-                    let visible = name.last().map(|part| part.to_string()).unwrap_or_default();
-                    let source = match name.as_slice() {
-                        [single] => tables
-                            .iter()
-                            .find(|(_, alias)| tidb_mysql::lowercase_equal(&alias, &single))
-                            .map(|(path, _)| path.clone()),
-                        _ => None,
-                    };
-                    (source.unwrap_or_else(|| name.clone()), visible)
-                })
-                .collect();
-            let mut names = self.schemas_for_matching_tables(&of, |_, _| true);
-            if names.is_empty() {
-                // No OF clause, or only CTE targets: the executor locks the
-                // direct tables of this query block.
-                names = self.schemas_for_matching_tables(&tables, |_, _| true);
-            }
-            return names;
         }
-        Vec::new()
+    }
+
+    /// The databases a locking read locks rows of.
+    fn extract_locked_schemas(&mut self, select: &tidb_ast::SelectStmt) -> Vec<String> {
+        let Some(lock) = select.lock.as_ref() else {
+            return Vec::new();
+        };
+        // Go `IsSelectForUpdateLockType(LockType) ||
+        // (IsSelectForShareLockType(LockType) && SharedLockPromotion)`:
+        // SKIP LOCKED is neither, nor is FOR SHARE WAIT N.
+        use tidb_planner_core_operator_logicalop::lock::{
+            is_select_for_share_lock_type, is_select_for_update_lock_type,
+        };
+        use tidb_planner_core_operator_logicalop::SelectLockType;
+        let lock_type = match (lock.kind, lock.wait) {
+            (_, tidb_ast::LockWait::SkipLocked) => None,
+            (tidb_ast::LockKind::Update, tidb_ast::LockWait::Default) => Some(SelectLockType::ForUpdate),
+            (tidb_ast::LockKind::Update, tidb_ast::LockWait::NoWait) => Some(SelectLockType::ForUpdateNoWait),
+            (tidb_ast::LockKind::Update, tidb_ast::LockWait::Wait(_)) => Some(SelectLockType::ForUpdateWaitN),
+            (tidb_ast::LockKind::Share, tidb_ast::LockWait::Default) => Some(SelectLockType::ForShare),
+            (tidb_ast::LockKind::Share, tidb_ast::LockWait::NoWait) => Some(SelectLockType::ForShareNoWait),
+            (tidb_ast::LockKind::Share, tidb_ast::LockWait::Wait(_)) => Some(SelectLockType::ForShareWaitN),
+        };
+        let writes = lock_type.is_some_and(|lock_type| {
+            is_select_for_update_lock_type(lock_type)
+                || (is_select_for_share_lock_type(lock_type) && self.ctx.shared_lock_promotion())
+        });
+        if !writes {
+            return Vec::new();
+        }
+        let mut refs = Vec::new();
+        if let Some(from) = select.from.as_ref() {
+            collect_join_tables(from, &mut refs);
+        }
+        let tables: Vec<(tidb_ast::NamePath, String)> =
+            refs.iter().map(|table| (table.name.clone(), table_ref_visible_name(table))).collect();
+        // Go resolves each OF name to the FROM source it names: an alias,
+        // or the table itself.
+        let of: Vec<(tidb_ast::NamePath, String)> = lock
+            .of
+            .iter()
+            .map(|name| {
+                let visible = name.last().map(|part| part.to_string()).unwrap_or_default();
+                let source = match name.as_slice() {
+                    [single] => tables
+                        .iter()
+                        .find(|(_, alias)| tidb_mysql::lowercase_equal(&alias, &single))
+                        .map(|(path, _)| path.clone()),
+                    _ => None,
+                };
+                (source.unwrap_or_else(|| name.clone()), visible)
+            })
+            .collect();
+        let mut names = self.schemas_for_matching_tables(&of, |_, _| true);
+        if names.is_empty() {
+            // No OF clause, or only CTE targets: the executor locks the
+            // direct tables of this query block.
+            names = self.schemas_for_matching_tables(&tables, |_, _| true);
+        }
+        names
     }
 
     /// Go `checkSchemaReadOnlyInStmt` / `checkSchemaReadOnly` (bf712cf67f6).
+    #[inline(always)]
     fn check_schema_read_only_in_stmt(&mut self, node: &dyn Any) {
         if self.err.is_some() {
             return;
         }
-        for db in self.extract_schema(node) {
-            self.check_schema_read_only(db);
+        let schemas = self.extract_schema(node);
+        if !schemas.is_empty() {
+            schemas.into_iter().for_each(|db| self.check_schema_read_only(db));
         }
     }
 
