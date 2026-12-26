@@ -114,6 +114,24 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			tk.MustContainErrMsg(query+predicate, "matching 'FTS_MATCH_WORD()' in WHERE")
 		}
 	})
+	t.Run("word options in a single scored match", func(t *testing.T) {
+		const fuzzy = "fts_match_word('starter', title, distance => 2)"
+		const exact = "fts_match_word('starter', title)"
+		const query = "select id, " + fuzzy + " from t1 where "
+		tk.MustQuery(query + fuzzy + " and false").Check(testkit.Rows())
+		tk.MustContainErrMsg(query+exact+" and false", "matching 'FTS_MATCH_WORD()' in WHERE")
+		tk.MustContainErrMsg("explain select id from t1 where "+exact+" order by "+fuzzy+" desc limit 5", "must match the one in WHERE")
+		tk.MustQuery("explain " + query + fuzzy + " limit 5")
+		explain := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*core.Explain)
+		for _, op := range core.FlattenPhysicalPlan(explain.TargetPlan, false).Main {
+			if scan, ok := op.Origin.(*physicalop.PhysicalTableScan); ok {
+				require.Contains(t, scan.ExplainInfo(), "starter IN test.t1.title WITH PARSER STANDARD [operator=OR, distance=2, last_as_prefix=false]")
+				require.Contains(t, scan.ExplainNormalizedInfo(), "? IN test.t1.title WITH PARSER STANDARD [operator=?, distance=?, last_as_prefix=?]")
+				return
+			}
+		}
+		t.Fatal("missing full-text scan")
+	})
 	t.Run("score request matches the pruned scan schema", func(t *testing.T) {
 		const match = "fts_match_word('starter', title)"
 		for _, tc := range []struct {
