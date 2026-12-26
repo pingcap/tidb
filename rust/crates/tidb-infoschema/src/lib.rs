@@ -479,6 +479,10 @@ pub struct SessionExtendedInfoSchema {
     /// clones of one image build the view once between them; a mutator
     /// gives its catalog a fresh cell.
     planner_view: Arc<tidb_goruntime::sync::OnceLock<Arc<PlannerSchemaView>>>,
+    /// The part of [`Self::planner_view`] that holds no reader: kept, unlike
+    /// the view, when the same schema is published again at a newer timestamp.
+    /// Every schema reload does that, and it holds hundreds of memory tables.
+    planner_image: Arc<tidb_goruntime::sync::OnceLock<Arc<planner_view::PlannerSchemaImage>>>,
     /// Go InfoSchema's table-ID index. Positions resolve against this image's
     /// current entries without retaining a second copy of table storage.
     pub table_id_names: Arc<tidb_goruntime::sync::OnceLock<V1TableNameIndex>>,
@@ -632,6 +636,7 @@ impl SessionExtendedInfoSchema {
     /// resolved in it ([`Self::name_resolution_image`]) start over.
     fn start_new_image(&mut self) {
         self.planner_view = Arc::default();
+        self.planner_image = Arc::default();
         self.names = Arc::default();
     }
 
@@ -1071,6 +1076,7 @@ impl SessionExtendedInfoSchema {
             }),
             names: Arc::default(),
             planner_view: Arc::default(),
+            planner_image: Arc::default(),
             table_id_names: Arc::default(),
             local_temporary: Vec::new(),
             overlay_versions: None,
@@ -1744,8 +1750,8 @@ impl SessionExtendedInfoSchema {
     pub fn set_schema_ts(&mut self, ts: u64) {
         // The same schema read at another timestamp: its names resolve as
         // before, so the sessions still on the earlier copy see that they
-        // are on the latest schema. The planner's view reads the policies
-        // through the cache this replaces.
+        // are on the latest schema. The planner's view reads the stored tables
+        // at the timestamp this replaces; its image is of the schema alone.
         self.planner_view = Arc::default();
         let mut cache = self.schema.masking_policies.clone_for_builder();
         cache.set_snapshot_ts(ts);

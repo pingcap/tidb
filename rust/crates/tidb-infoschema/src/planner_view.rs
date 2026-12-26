@@ -742,8 +742,9 @@ impl SessionExtendedInfoSchema {
     /// a dozen allocations per statement.)
     pub fn planner_schema_view(&self) -> Arc<PlannerSchemaView> {
         let shared = self.planner_view.get_or_init(|| {
+            let image = self.planner_image.get_or_init(|| Arc::new(self.build_planner_schema_view(true)));
             Arc::new(PlannerSchemaView {
-                image: Arc::new(self.build_planner_schema_view(true)),
+                image: Arc::clone(image),
                 lazy: None,
                 shared_lazy: Default::default(),
             })

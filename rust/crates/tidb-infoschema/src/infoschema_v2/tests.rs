@@ -1450,6 +1450,37 @@ fn clones_build_the_planner_image_once_and_a_mutated_clone_rebuilds_it() {
     assert!(statement.planner_schema_view().shares_image_with(&built));
 }
 
+/// Every schema reload publishes the same schema at a newer timestamp, and
+/// the sessions follow it: the planner's image stays, and what is read from
+/// storage from then on is read at the newer timestamp.
+#[test]
+fn the_planner_image_outlives_a_newer_schema_timestamp() {
+    use crate::table_source::TableSource;
+    let store = Arc::new(Store::default());
+    store.tables.lock().unwrap().insert((1, 10), table(10, "test"));
+    let mut db = database(1, "testDB");
+    db.table_name2id = Some(GoShared::new(BTreeMap::from([("test".to_owned(), 10)])));
+    let mut schema =
+        crate::SessionExtendedInfoSchema::init_with_db_infos(vec![GoShared::new(db)], vec![], vec![], 2);
+    schema.set_schema_ts(42);
+    schema.init_with_db_infos_v2(Arc::new(Data::new()), store.clone(), 1 << 20);
+    let mut reloaded = schema.clone();
+    reloaded.set_schema_ts(43);
+    let before = schema.planner_schema_view();
+    let after = reloaded.planner_schema_view();
+    assert!(after.shares_image_with(&before), "also when it is built after the reload");
+    assert!(!Arc::ptr_eq(&after, &before));
+    let found = reloaded.planner_catalog("testDB", None).try_find_table("testDB", "test").map(|table| table.is_some());
+    assert_eq!(found, Ok(true));
+    assert_eq!(store.reads.lock().unwrap().last().unwrap().2, 43);
+
+    assert!(reloaded.get_mut_in("testDB", "test").is_some());
+    let changed = reloaded.planner_schema_view();
+    assert!(!changed.shares_image_with(&after), "a changed schema has its own image");
+    reloaded.set_schema_ts(44);
+    assert!(reloaded.planner_schema_view().shares_image_with(&changed));
+}
+
 /// Regression test for same-worker goroutine deadlock on `planner_view`:
 /// `build_planner_schema_view` acquires goroutine-aware `memory_planner_part`
 /// (`tidb_goruntime::sync::Mutex`), so a goroutine initializing `planner_view`
