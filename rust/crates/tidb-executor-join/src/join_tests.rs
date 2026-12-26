@@ -907,6 +907,23 @@ fn parallel_exact_integer_probe_fills_the_caller_chunk_across_probe_chunks() {
     );
 }
 
+/// Go `HashJoinV1Exec.Close` stops and waits for the probe workers, then
+/// closes the row container: a join left early keeps no build row and no
+/// charge, whatever its workers were doing.
+#[test]
+fn a_closed_join_releases_its_build_table_with_probe_runs_unread() {
+    let rows = |count: i64| (0..count).map(|key| vec![Datum::Int(key), Datum::Int(key)]).collect::<Vec<_>>();
+    let mut join = join_of(JoinKind::Inner, vec![eq_on(0, 0, 2)], rows(50_000), rows(1_000), 2);
+    join.set_hash_build_is_left(false);
+    join.open().unwrap();
+    let mut req = join.new_chunk();
+    join.next(&mut req).unwrap();
+    assert!(join.parallel_probe_windows() > 1, "several runs are with the workers");
+    assert!(join.tracker.bytes_consumed() > 0);
+    join.close().unwrap();
+    assert_eq!(join.tracker.bytes_consumed(), 0);
+}
+
 /// TPC-H q13 builds the preserved customer side and probes orders. Parallel
 /// workers must report matches back to the session thread so the post-probe
 /// scan emits only truly unmatched build rows.

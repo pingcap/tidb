@@ -283,6 +283,9 @@ struct ParallelProbeShared<C> {
     ctx: C,
     residual_conditions: Vec<Expression>,
     condition_types: Vec<FieldType>,
+    /// Go `HashJoinCtx.finished`: the join is closing, so a worker takes no
+    /// further probe chunk.
+    finished: std::sync::atomic::AtomicBool,
 }
 
 /// Go `hash_join_v2.go`'s probe pipeline, with the session thread in the roles
@@ -302,6 +305,9 @@ struct ParallelProbePipeline<C> {
     /// the fetcher's "never wait while nothing is in flight" rule is the same
     /// whatever the run length is.
     in_flight: usize,
+    /// Runs whose worker has not answered yet. A worker lets go of `shared`
+    /// before it answers.
+    runs_in_flight: usize,
     inputs_allocated: usize,
     outputs_allocated: usize,
     next_seq: u64,
@@ -316,6 +322,17 @@ struct ParallelProbePipeline<C> {
     batch_target: usize,
     /// Finished runs waiting for an earlier run still in flight.
     reorder: BTreeMap<u64, ParallelProbeBatch>,
+}
+
+/// Go `HashJoinV1Exec.Close`'s `finished.Store(true)` and `waiterWg.Wait()`:
+/// once the pipeline is gone no worker holds the build table.
+impl<C> Drop for ParallelProbePipeline<C> {
+    fn drop(&mut self) {
+        self.shared.finished.store(true, std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..self.runs_in_flight {
+            let _ = self.result_rx.recv();
+        }
+    }
 }
 
 /// The most probe chunks one pool task takes in a run. Each run costs one
@@ -3355,6 +3372,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             ctx: self.ctx.clone(),
             residual_conditions: self.residual_conditions.clone(),
             condition_types: self.condition_types.clone(),
+            finished: std::sync::atomic::AtomicBool::new(false),
         };
         let (result_tx, result_rx) = tidb_goruntime::chan::unbounded();
         self.parallel_probe = Some(ParallelProbePipeline {
@@ -3362,6 +3380,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             result_tx,
             result_rx,
             in_flight: 0,
+            runs_in_flight: 0,
             inputs_allocated: 0,
             outputs_allocated: 0,
             next_seq: 0,
@@ -3543,14 +3562,16 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         let seq = pipeline.next_seq;
         pipeline.next_seq += 1;
         pipeline.in_flight += inputs.len();
+        pipeline.runs_in_flight += 1;
         pipeline.batch_target = (pipeline.batch_target * 2).min(PARALLEL_PROBE_MAX_BATCH);
         let shared = Arc::clone(&pipeline.shared);
         let result_tx = pipeline.result_tx.clone();
         tidb_goruntime::worker_pool::enqueue_public(Box::new(move || {
-            // A dropped receiver means the join is already closed or failed.
             let result = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
                 Self::probe_batch(&shared, inputs, output)
             });
+            // Before the answer: the join may close its build table on it.
+            drop(shared);
             let _ = result_tx.send((seq, result));
         }));
         Ok(true)
@@ -3573,6 +3594,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         let mut build_buf_rows = 0;
         let mut scratch = ProbeBatchScratch::new(&shared.build_types, &shared.condition_types);
         for input in inputs {
+            if shared.finished.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             // The unique exact-integer worker appends a whole probe chunk's
             // matches as one range, without a per-row fullness check, because
             // a unique build yields at most one joined row per probe row; the
@@ -3647,6 +3671,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             let Ok((seq, result)) = message else {
                 break;
             };
+            pipeline.runs_in_flight -= 1;
             let batch = result?;
             pipeline.in_flight = pipeline.in_flight.saturating_sub(batch.inputs.len());
             pipeline.reorder.insert(seq, batch);
@@ -5806,15 +5831,16 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for JoinExec<C> {
     /// so the next statement is not left with a dangling one.
     fn close(&mut self) -> Result<(), ExecError> {
         self.release_nested();
+        self.parallel_probe = None;
         // Go closes the hash row container here (deletes any spill file and
         // releases its tracker charge). The state itself stays in place: the
         // execution-path receipts it carries (probe-window counts) remain
         // observable to focused regression tests after Close, exactly as they
         // were before the pool-based probe.
         if let Some(hash) = self.hash.as_mut() {
-            if let Some(table) = Arc::get_mut(&mut hash.table) {
-                table.close();
-            }
+            Arc::get_mut(&mut hash.table)
+                .expect("the probe workers are done with the build table")
+                .close();
         }
         if let Some(mut state) = self.merge_state.take() {
             self.tracker.consume(-state.left.chunk_bytes)?;
