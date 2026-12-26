@@ -408,9 +408,19 @@ Executor:
   rows for a `LIMIT 1`. An index lookup returns the rows it is asked for, which is
   one row for a `LIMIT 1`, and each skipped row would again cost one lock call.
   `SelectLockExec` therefore asks the child for the rows the output needs at first
-  and doubles that number each time a lock call skipped rows, up to the maximum
-  chunk size: 40 skipped rows cost 6 lock calls (1, 2, 4, 8, 16 and 32 candidates)
-  instead of 41 in a trial implementation.
+  and doubles that number each time a lock call skipped rows: 40 skipped rows cost
+  6 lock calls (1, 2, 4, 8, 16 and 32 candidates) instead of 41 in a trial
+  implementation.
+  One lock call takes at most 32 candidates, or as many as the output still
+  requires if that is more. TiKV takes the latches of all keys of a request,
+  including the keys after the limit, so the requests of concurrent queue pops wait
+  for each other. In the queue benchmark with a trial implementation (one region,
+  hold time 10 ms, 32 workers, `LIMIT 1`), requests of 32 keys gave 1289 rows/s,
+  96 keys 741, 256 keys 52 and about 800 keys 25; with 4 keys per request the
+  result was 960 and with one key 548, because more requests are needed. With 256
+  keys the latch wait of a lock request was 28 ms on average against 1.4 ms with
+  32 keys, and 82% of the lock requests failed with `WriteConflict` against 43%.
+  With 8 workers, 256 keys per request made no difference.
   `SelectLockExec` itself holds no statement-wide buffer — its memory use is bounded
   by a single chunk. (This bound is scoped to the lock operator: the no-index TopN
   fallback above it retains up to `Offset + Count` rows in its heap, with spilling
@@ -698,11 +708,11 @@ where a request carries fewer keys (see Transaction Client).
   every pessimistic lock request, not only skip-locked ones, and passes the unit
   tests of TiKV's storage module; whether it should be limited to skip-locked
   requests is open.
-- How many candidates one request may carry. TiKV takes the latches of all keys of
-  a request, including the keys after the limit, so requests of concurrent queue
-  pops that carry the same candidates run one after another in the TiKV scheduler.
-  The statement of the benchmark above (a table scan) passes 32 candidates per
-  request. The effect of other numbers is not measured.
+- The value of the limit on the candidates of one lock call. 32 comes from one
+  machine with one TiKV, one region and one run per condition; requests of 45 to 60
+  keys (`LIMIT 10`) were as good, and the throughput fell from 96 keys on with 32
+  workers. Whether TiKV could take the latches of the keys after the limit later
+  or not at all is not examined.
 - Whether candidates in index order on several regions can be locked with fewer
   requests. One option is to lock a window of candidates in parallel without a
   limit and to roll back the locks beyond the rows needed; other transactions
