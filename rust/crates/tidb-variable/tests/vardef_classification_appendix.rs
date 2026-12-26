@@ -35,6 +35,16 @@ fn design_doc() -> std::path::PathBuf {
 
 /// The registry scope of `sysvar`, as Go spells it.
 fn registry_scope(sysvar: &str) -> String {
+    // Both kernels generate the same appendix. Only the classic registry
+    // includes the two global task limits.
+    if matches!(sysvar, "tidb_ddl_reorg_task_concurrency_limit" | "tidb_dxf_task_concurrency_limit") {
+        if tidb_config_kerneltype::is_next_gen() {
+            assert!(get_sys_var(sysvar).is_none());
+        } else {
+            assert_eq!(get_sys_var(sysvar).unwrap().scope, SCOPE_GLOBAL);
+        }
+        return "GLOBAL (classic only)".to_owned();
+    }
     let def = get_sys_var(sysvar).unwrap_or_else(|| panic!("{sysvar} is not a registered system variable"));
     let scopes: Vec<&str> = [(SCOPE_GLOBAL, "GLOBAL"), (SCOPE_SESSION, "SESSION"), (SCOPE_INSTANCE, "INSTANCE")]
         .into_iter()

@@ -1110,7 +1110,7 @@ How the global statics are kept per keyspace (`tidb_vardef::snapshot`):
 
 <!-- BEGIN generated: vardef classification -->
 
-98 statics: 57 global (56 kept per keyspace so far), 33 instance, 8 internal.
+100 statics: 56 global (55 kept per keyspace so far), 36 instance, 8 internal.
 
 | Static | System variable | Registry scope | Class | Per keyspace | Governs |
 | --- | --- | --- | --- | --- | --- |
@@ -1123,8 +1123,8 @@ How the global statics are kept per keyspace (`tidb_vardef::snapshot`):
 | `MAX_AUTO_ANALYZE_TIME` | `tidb_max_auto_analyze_time` | GLOBAL | global | yes | the keyspace's auto-analyze |
 | `ENABLE_WORKLOAD_BASED_LEARNING` | -- | -- | internal | -- | no system variable |
 | `WORKLOAD_BASED_LEARNING_INTERVAL` | -- | -- | internal | -- | no system variable |
-| `DDL_REORG_TASK_CONCURRENCY_LIMIT` | `tidb_ddl_reorg_task_concurrency_limit` | GLOBAL (classic only) | instance | -- | the process DDL worker limit |
-| `DXF_TASK_CONCURRENCY_LIMIT` | `tidb_dxf_task_concurrency_limit` | GLOBAL (classic only) | instance | -- | the process DXF worker limit |
+| `DDL_REORG_TASK_CONCURRENCY_LIMIT` | `tidb_ddl_reorg_task_concurrency_limit` | GLOBAL (classic only) | instance | -- | the process DDL worker concurrency |
+| `DXF_TASK_CONCURRENCY_LIMIT` | `tidb_dxf_task_concurrency_limit` | GLOBAL (classic only) | instance | -- | the process DXF worker concurrency |
 | `ENABLE_FAST_CREATE_TABLE` | `tidb_enable_fast_create_table` | GLOBAL | global | yes | the keyspace's DDL submission |
 | `IS_SAND_BOX_MODE_ENABLED` | -- | -- | internal | -- | process config (`security.disconnect-on-expired-password`) |
 | `STORAGE_CLASS_INTERVAL_RECALC_PERIOD` | `tidb_storage_class_interval_recalc_period` | GLOBAL | instance | -- | the DDL owner's storage-class recalculation loop, which reads it outside any keyspace |
@@ -1210,7 +1210,7 @@ How the global statics are kept per keyspace (`tidb_vardef::snapshot`):
 | `PREPARED_PLAN_CACHE_MEMORY_GUARD_RATIO` | `tidb_prepared_plan_cache_memory_guard_ratio` | GLOBAL | instance | -- | process memory |
 | `ANALYZE_COLUMN_OPTIONS` | `tidb_analyze_column_options` | GLOBAL | global | yes | the keyspace's statistics |
 | `ADVANCER_CHECK_POINT_LAG_LIMIT` | `tidb_advancer_check_point_lag_limit` | GLOBAL | global | yes | the keyspace's log backup |
-| `GLOBAL_LOG_MAX_DAYS` | `tidb_log_file_max_days` | INSTANCE | instance | -- | the running process loggers |
+| `GLOBAL_LOG_MAX_DAYS` | `tidb_log_file_max_days` | INSTANCE | instance | -- | the process log retention |
 | `ENABLE_LOCAL_TXN` | `tidb_enable_local_txn` | GLOBAL | global | yes | the keyspace's transactions |
 | `DDL_REORG_MAX_WRITE_SPEED` | `tidb_ddl_reorg_max_write_speed` | GLOBAL | global | yes | the keyspace's DDL jobs |
 | `DDL_SLOW_OPR_THRESHOLD` | `ddl_slow_threshold` | INSTANCE | instance | -- | Go `ScopeInstance`: the process's log |
@@ -1242,7 +1242,7 @@ the cluster's value and cannot set it, and its cache rebuild never writes it.
 
 <!-- BEGIN generated: set-global hook destinations -->
 
-150 variables with a `SetGlobal` hook: 57 keyspace, 93 process.
+152 variables with a `SetGlobal` hook: 57 keyspace, 95 process.
 
 | System variable | Registry scope | Hook writes | Class |
 | --- | --- | --- | --- |
@@ -1269,6 +1269,7 @@ the cluster's value and cannot set it, and its cache rebuild never writes it.
 | `authentication_ldap_simple_tls` | GLOBAL | the process LDAP authentication | process |
 | `authentication_ldap_simple_user_search_attr` | GLOBAL | the process LDAP authentication | process |
 | `ddl_slow_threshold` | INSTANCE | the process vardef static `DDL_SLOW_OPR_THRESHOLD` | process |
+| `foreign_key_checks` | GLOBAL \| SESSION | none outside the session | keyspace |
 | `max_connections` | INSTANCE | the process configuration | process |
 | `max_user_connections` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `password_history` | GLOBAL | the keyspace vardef snapshot | keyspace |
@@ -1293,8 +1294,8 @@ the cluster's value and cannot set it, and its cache rebuild never writes it.
 | `tidb_ddl_reorg_batch_size` | GLOBAL \| SESSION | the keyspace vardef snapshot | keyspace |
 | `tidb_ddl_reorg_max_write_speed` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_ddl_reorg_worker_cnt` | GLOBAL \| SESSION | the keyspace vardef snapshot | keyspace |
-| `tidb_ddl_reorg_task_concurrency_limit` | GLOBAL (classic only) | the process DDL worker limit | process |
-| `tidb_dxf_task_concurrency_limit` | GLOBAL (classic only) | the process DXF worker limit | process |
+| `tidb_dxf_task_concurrency_limit` | GLOBAL (classic only) | the process task concurrency limit | process |
+| `tidb_ddl_reorg_task_concurrency_limit` | GLOBAL (classic only) | the process task concurrency limit | process |
 | `tidb_enable_auto_analyze` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_enable_batch_dml` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_enable_batch_query_region` | GLOBAL | the process vardef static `ENABLE_BATCH_QUERY_REGION` | process |

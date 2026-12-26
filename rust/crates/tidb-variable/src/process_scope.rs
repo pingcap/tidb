@@ -85,6 +85,7 @@ pub const HOOK_DESTINATIONS: &[HookDestination] = &[
     HookDestination { sysvar: "authentication_ldap_simple_tls", scope: HookScope::Process, writes: "the process LDAP authentication" },
     HookDestination { sysvar: "authentication_ldap_simple_user_search_attr", scope: HookScope::Process, writes: "the process LDAP authentication" },
     HookDestination { sysvar: "ddl_slow_threshold", scope: HookScope::Process, writes: "the process vardef static `DDL_SLOW_OPR_THRESHOLD`" },
+    HookDestination { sysvar: "foreign_key_checks", scope: HookScope::Keyspace, writes: "none outside the session" },
     HookDestination { sysvar: "max_connections", scope: HookScope::Process, writes: "the process configuration" },
     HookDestination { sysvar: "max_user_connections", scope: HookScope::Keyspace, writes: "the keyspace vardef snapshot" },
     HookDestination { sysvar: "password_history", scope: HookScope::Keyspace, writes: "the keyspace vardef snapshot" },
