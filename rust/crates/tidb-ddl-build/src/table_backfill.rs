@@ -56,9 +56,7 @@ pub(crate) fn reorg_row_decoder(
 }
 
 fn key_next(key: &[u8]) -> Vec<u8> {
-    let mut next = key.to_vec();
-    next.push(0);
-    next
+    Key::from(key).next().into_bytes()
 }
 
 /// Go `GetRangeEndKey`: the key past the last record in `[start, end)` at

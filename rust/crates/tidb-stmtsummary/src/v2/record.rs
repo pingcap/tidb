@@ -74,6 +74,7 @@
 //! - Go's `sql[:maxSQLLength]` byte slice becomes a UTF-8 boundary-safe
 //!   truncation, as in v1's `format_sql`.
 
+use tidb_execdetails::exec_details::{duration_from_i64_nanos, duration_nanos_i64};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -783,9 +784,9 @@ impl StmtRecord {
             self.min_result_rows = 0;
         }
         if let Some(tikv) = info.tikv_exec_details.as_ref() {
-            self.sum_kv_total += nanos_to_duration(tikv.wait_kv_response_duration_ns);
-            self.sum_pd_total += nanos_to_duration(tikv.wait_pd_response_duration_ns);
-            self.sum_backoff_total += nanos_to_duration(tikv.backoff_duration_ns);
+            self.sum_kv_total += duration_from_i64_nanos(tikv.wait_kv_response_duration_ns);
+            self.sum_pd_total += duration_from_i64_nanos(tikv.wait_pd_response_duration_ns);
+            self.sum_backoff_total += duration_from_i64_nanos(tikv.backoff_duration_ns);
         }
         self.sum_write_sql_resp_total += info.write_sql_resp_duration;
         self.sum_tidb_cpu = self
@@ -979,12 +980,6 @@ impl StmtRecord {
     }
 }
 
-/// Go `time.Duration(int64)` for non-negative nanosecond counts; negative
-/// counts (which `time.Duration` allows and `Duration` does not) clamp to zero.
-pub(crate) fn nanos_to_duration(nanos: i64) -> Duration {
-    Duration::from_nanos(u64::try_from(nanos).unwrap_or(0))
-}
-
 /// Go `formatSQL`: truncates SQL to `maxSQLLength` bytes and appends its full
 /// length in bytes.
 pub fn format_sql(sql: &str) -> String {
@@ -1105,11 +1100,6 @@ impl Serialize for StmtRecord {
     }
 }
 
-/// Go's `time.Duration` marshals as its nanosecond count.
-fn nanos(d: Duration) -> i64 {
-    i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
-}
-
 impl StmtRecord {
     /// Emits Go's JSON field order for `StmtRecord`, including the fields Go
     /// flattens out of the two embedded summaries.
@@ -1142,24 +1132,24 @@ impl StmtRecord {
         map.serialize_entry("exec_count", &self.exec_count)?;
         map.serialize_entry("sum_errors", &self.sum_errors)?;
         map.serialize_entry("sum_warnings", &self.sum_warnings)?;
-        map.serialize_entry("sum_latency", &nanos(self.sum_latency))?;
-        map.serialize_entry("max_latency", &nanos(self.max_latency))?;
-        map.serialize_entry("min_latency", &nanos(self.min_latency))?;
-        map.serialize_entry("sum_parse_latency", &nanos(self.sum_parse_latency))?;
-        map.serialize_entry("max_parse_latency", &nanos(self.max_parse_latency))?;
-        map.serialize_entry("sum_compile_latency", &nanos(self.sum_compile_latency))?;
-        map.serialize_entry("max_compile_latency", &nanos(self.max_compile_latency))?;
+        map.serialize_entry("sum_latency", &duration_nanos_i64(self.sum_latency))?;
+        map.serialize_entry("max_latency", &duration_nanos_i64(self.max_latency))?;
+        map.serialize_entry("min_latency", &duration_nanos_i64(self.min_latency))?;
+        map.serialize_entry("sum_parse_latency", &duration_nanos_i64(self.sum_parse_latency))?;
+        map.serialize_entry("max_parse_latency", &duration_nanos_i64(self.max_parse_latency))?;
+        map.serialize_entry("sum_compile_latency", &duration_nanos_i64(self.sum_compile_latency))?;
+        map.serialize_entry("max_compile_latency", &duration_nanos_i64(self.max_compile_latency))?;
         map.serialize_entry("sum_num_cop_tasks", &self.sum_num_cop_tasks)?;
-        map.serialize_entry("max_cop_process_time", &nanos(self.max_cop_process_time))?;
+        map.serialize_entry("max_cop_process_time", &duration_nanos_i64(self.max_cop_process_time))?;
         map.serialize_entry("max_cop_process_address", &self.max_cop_process_address)?;
-        map.serialize_entry("max_cop_wait_time", &nanos(self.max_cop_wait_time))?;
+        map.serialize_entry("max_cop_wait_time", &duration_nanos_i64(self.max_cop_wait_time))?;
         map.serialize_entry("max_cop_wait_address", &self.max_cop_wait_address)?;
-        map.serialize_entry("sum_process_time", &nanos(self.sum_process_time))?;
-        map.serialize_entry("max_process_time", &nanos(self.max_process_time))?;
-        map.serialize_entry("sum_wait_time", &nanos(self.sum_wait_time))?;
-        map.serialize_entry("max_wait_time", &nanos(self.max_wait_time))?;
-        map.serialize_entry("sum_backoff_time", &nanos(self.sum_backoff_time))?;
-        map.serialize_entry("max_backoff_time", &nanos(self.max_backoff_time))?;
+        map.serialize_entry("sum_process_time", &duration_nanos_i64(self.sum_process_time))?;
+        map.serialize_entry("max_process_time", &duration_nanos_i64(self.max_process_time))?;
+        map.serialize_entry("sum_wait_time", &duration_nanos_i64(self.sum_wait_time))?;
+        map.serialize_entry("max_wait_time", &duration_nanos_i64(self.max_wait_time))?;
+        map.serialize_entry("sum_backoff_time", &duration_nanos_i64(self.sum_backoff_time))?;
+        map.serialize_entry("max_backoff_time", &duration_nanos_i64(self.max_backoff_time))?;
         map.serialize_entry("sum_total_keys", &self.sum_total_keys)?;
         map.serialize_entry("max_total_keys", &self.max_total_keys)?;
         map.serialize_entry("sum_processed_keys", &self.sum_processed_keys)?;
@@ -1223,27 +1213,27 @@ impl StmtRecord {
         )?;
         map.serialize_entry(
             "sum_ia_remote_read_segment_wait_time",
-            &nanos(self.sum_ia_remote_read_segment_wait_time),
+            &duration_nanos_i64(self.sum_ia_remote_read_segment_wait_time),
         )?;
         map.serialize_entry(
             "max_ia_remote_read_segment_wait_time",
-            &nanos(self.max_ia_remote_read_segment_wait_time),
+            &duration_nanos_i64(self.max_ia_remote_read_segment_wait_time),
         )?;
         map.serialize_entry("commit_count", &self.commit_count)?;
         map.serialize_entry(
             "sum_get_commit_ts_time",
-            &nanos(self.sum_get_commit_ts_time),
+            &duration_nanos_i64(self.sum_get_commit_ts_time),
         )?;
         map.serialize_entry(
             "max_get_commit_ts_time",
-            &nanos(self.max_get_commit_ts_time),
+            &duration_nanos_i64(self.max_get_commit_ts_time),
         )?;
-        map.serialize_entry("sum_prewrite_time", &nanos(self.sum_prewrite_time))?;
-        map.serialize_entry("max_prewrite_time", &nanos(self.max_prewrite_time))?;
-        map.serialize_entry("sum_commit_time", &nanos(self.sum_commit_time))?;
-        map.serialize_entry("max_commit_time", &nanos(self.max_commit_time))?;
-        map.serialize_entry("sum_local_latch_time", &nanos(self.sum_local_latch_time))?;
-        map.serialize_entry("max_local_latch_time", &nanos(self.max_local_latch_time))?;
+        map.serialize_entry("sum_prewrite_time", &duration_nanos_i64(self.sum_prewrite_time))?;
+        map.serialize_entry("max_prewrite_time", &duration_nanos_i64(self.max_prewrite_time))?;
+        map.serialize_entry("sum_commit_time", &duration_nanos_i64(self.sum_commit_time))?;
+        map.serialize_entry("max_commit_time", &duration_nanos_i64(self.max_commit_time))?;
+        map.serialize_entry("sum_local_latch_time", &duration_nanos_i64(self.sum_local_latch_time))?;
+        map.serialize_entry("max_local_latch_time", &duration_nanos_i64(self.max_local_latch_time))?;
         map.serialize_entry("sum_commit_backoff_time", &self.sum_commit_backoff_time)?;
         map.serialize_entry("max_commit_backoff_time", &self.max_commit_backoff_time)?;
         map.serialize_entry("sum_resolve_lock_time", &self.sum_resolve_lock_time)?;
@@ -1276,12 +1266,12 @@ impl StmtRecord {
         map.serialize_entry("sum_disk", &self.sum_disk)?;
         map.serialize_entry("max_disk", &self.max_disk)?;
         map.serialize_entry("sum_affected_rows", &self.sum_affected_rows)?;
-        map.serialize_entry("sum_kv_total", &nanos(self.sum_kv_total))?;
-        map.serialize_entry("sum_pd_total", &nanos(self.sum_pd_total))?;
-        map.serialize_entry("sum_backoff_total", &nanos(self.sum_backoff_total))?;
+        map.serialize_entry("sum_kv_total", &duration_nanos_i64(self.sum_kv_total))?;
+        map.serialize_entry("sum_pd_total", &duration_nanos_i64(self.sum_pd_total))?;
+        map.serialize_entry("sum_backoff_total", &duration_nanos_i64(self.sum_backoff_total))?;
         map.serialize_entry(
             "sum_write_sql_resp_total",
-            &nanos(self.sum_write_sql_resp_total),
+            &duration_nanos_i64(self.sum_write_sql_resp_total),
         )?;
         map.serialize_entry("sum_tidb_cpu", &self.sum_tidb_cpu)?;
         map.serialize_entry("sum_tikv_cpu", &self.sum_tikv_cpu)?;
@@ -1295,7 +1285,7 @@ impl StmtRecord {
         map.serialize_entry("plan_cache_hits", &self.plan_cache_hits)?;
         map.serialize_entry("plan_in_binding", &self.plan_in_binding)?;
         map.serialize_entry("exec_retry_count", &self.exec_retry_count)?;
-        map.serialize_entry("exec_retry_time", &nanos(self.exec_retry_time))?;
+        map.serialize_entry("exec_retry_time", &duration_nanos_i64(self.exec_retry_time))?;
         if !self.keyspace_name.is_empty() {
             map.serialize_entry("keyspace_name", &self.keyspace_name)?;
         }
@@ -1306,10 +1296,10 @@ impl StmtRecord {
         // Go's embedded StmtRUSummary.
         map.serialize_entry("sum_rru", &self.ru.sum_rru)?;
         map.serialize_entry("sum_wru", &self.ru.sum_wru)?;
-        map.serialize_entry("sum_ru_wait_duration", &nanos(self.ru.sum_ru_wait_duration))?;
+        map.serialize_entry("sum_ru_wait_duration", &duration_nanos_i64(self.ru.sum_ru_wait_duration))?;
         map.serialize_entry("max_rru", &self.ru.max_rru)?;
         map.serialize_entry("max_wru", &self.ru.max_wru)?;
-        map.serialize_entry("max_ru_wait_duration", &nanos(self.ru.max_ru_wait_duration))?;
+        map.serialize_entry("max_ru_wait_duration", &duration_nanos_i64(self.ru.max_ru_wait_duration))?;
         map.serialize_entry(
             "plan_cache_unqualified_count",
             &self.plan_cache_unqualified_count,

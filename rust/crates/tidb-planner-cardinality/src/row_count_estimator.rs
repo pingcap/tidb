@@ -470,20 +470,6 @@ fn encode_datums(values: &[Datum]) -> Vec<u8> {
     encode_key(values).unwrap()
 }
 
-/// Go `kv.Key.PrefixNext`.
-fn prefix_next(key: &[u8]) -> Vec<u8> {
-    let mut buf = key.to_vec();
-    for index in (0..buf.len()).rev() {
-        buf[index] = buf[index].wrapping_add(1);
-        if buf[index] != 0 {
-            return buf;
-        }
-    }
-    let mut buf = key.to_vec();
-    buf.push(0);
-    buf
-}
-
 /// A range endpoint as the histogram stores its own bounds: Go
 /// `getColumnRowCount`'s first three lines
 /// (`row_count_column.go:126-132`).
@@ -1708,10 +1694,10 @@ pub fn get_index_row_count_for_stats_v2(
 
         // Case 2: an interval, normalized to [low, high).
         if range.low_exclude {
-            lb = prefix_next(&lb);
+            tidb_ranger::types::prefix_next(&mut lb);
         }
         if !range.high_exclude {
-            rb = prefix_next(&rb);
+            tidb_ranger::types::prefix_next(&mut rb);
         }
         let low_is_null = lb == null_key;
         if is_single_col_idx && low_is_null {

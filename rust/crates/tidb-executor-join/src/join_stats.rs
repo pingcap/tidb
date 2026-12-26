@@ -17,6 +17,7 @@
 //! join registers on its plan when it closes (`inner:{total, concurrency,
 //! task, construct, fetch, build}, probe:..`).
 
+use tidb_execdetails::exec_details::{duration_from_i64_nanos, duration_nanos_i64};
 use std::any::Any;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
@@ -32,10 +33,6 @@ pub struct InnerWorkerRuntimeStats {
     fetch: AtomicI64,
     build: AtomicI64,
     join: AtomicI64,
-}
-
-fn nanos(duration: Duration) -> i64 {
-    i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)
 }
 
 /// Go `indexLookUpJoinRuntimeStats` while the join runs: workers update it
@@ -62,42 +59,42 @@ impl IndexLookUpJoinRuntimeStats {
         self.inner_worker.task.fetch_add(1, Ordering::Relaxed);
         self.inner_worker
             .construct
-            .fetch_add(nanos(elapsed), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(elapsed), Ordering::Relaxed);
         self.inner_worker
             .total_time
-            .fetch_add(nanos(elapsed), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(elapsed), Ordering::Relaxed);
     }
 
     /// Go `fetchInnerResults`' deferred `fetch`.
     pub fn record_fetch(&self, elapsed: Duration) {
         self.inner_worker
             .fetch
-            .fetch_add(nanos(elapsed), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(elapsed), Ordering::Relaxed);
         self.inner_worker
             .total_time
-            .fetch_add(nanos(elapsed), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(elapsed), Ordering::Relaxed);
     }
 
     /// Go `buildLookUpMap`'s deferred `build`.
     pub fn record_build(&self, elapsed: Duration) {
         self.inner_worker
             .build
-            .fetch_add(nanos(elapsed), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(elapsed), Ordering::Relaxed);
         self.inner_worker
             .total_time
-            .fetch_add(nanos(elapsed), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(elapsed), Ordering::Relaxed);
     }
 
     /// Go `IndexNestedLoopHashJoin`'s `join`, the inner workers' join time.
     pub fn record_join(&self, elapsed: Duration) {
         self.inner_worker
             .join
-            .fetch_add(nanos(elapsed), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(elapsed), Ordering::Relaxed);
     }
 
     /// Go `IndexLookUpJoin.Next`'s `probe`.
     pub fn record_probe(&self, elapsed: Duration) {
-        self.probe.fetch_add(nanos(elapsed), Ordering::Relaxed);
+        self.probe.fetch_add(duration_nanos_i64(elapsed), Ordering::Relaxed);
     }
 
     /// The stats as Close registers them.
@@ -136,7 +133,7 @@ pub struct IndexLookUpJoinRuntimeStatsSnapshot {
 }
 
 fn fmt(nanos: i64) -> String {
-    format_duration(Duration::from_nanos(u64::try_from(nanos).unwrap_or(0)))
+    format_duration(duration_from_i64_nanos(nanos))
 }
 
 impl RuntimeStats for IndexLookUpJoinRuntimeStatsSnapshot {

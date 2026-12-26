@@ -1758,10 +1758,7 @@ fn insert_generated_columns_are_expressions_over_the_whole_row() {
     let (names, types): (Vec<String>, Vec<FieldType>) = generated.catalog.tables[0]
         .columns
         .iter()
-        .map(|column| {
-            let column = column.read();
-            (column.name.original().to_owned(), column.field_type.clone())
-        })
+        .map(|column| column.read().name_and_type())
         .unzip();
     std::sync::Arc::make_mut(&mut generated.catalog.tables[0].columns)[2].generated = Some(
         tidb_table::generated_column::build_generated_expr(

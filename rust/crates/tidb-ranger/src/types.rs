@@ -956,7 +956,7 @@ pub(super) fn go_g_float(value: f64) -> String {
 /// incremented until one does not wrap to zero; the length is kept (`01 ff`
 /// is `02 00`), and a key of only `0xff` bytes is itself with a zero byte
 /// appended.
-pub(crate) fn prefix_next(key: &mut Vec<u8>) {
+pub fn prefix_next(key: &mut Vec<u8>) {
     if let Some(index) = key.iter().rposition(|&byte| byte != u8::MAX) {
         key[index] += 1;
         key[index + 1..].fill(0);

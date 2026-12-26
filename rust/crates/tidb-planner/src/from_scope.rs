@@ -240,18 +240,8 @@ impl ColumnResolver for ScopeResolver<'_> {
     /// A constant of this execution (a prepared parameter) is only
     /// readable in the statement context the scope was built with.
     fn eval_constant(&self, expression: &Expression) -> Result<Datum, tidb_exprctx::EvalError> {
-        match &self.scope.constant_context {
-            Some(ctx) => {
-                let bookmark = tidb_exprctx::Columns::warning_count(ctx);
-                let value = tidb_expr::eval_expression_once(expression, ctx);
-                tidb_expr::constant_fold::move_live_warnings_to_stash(ctx, bookmark);
-                value
-            }
-            None => tidb_expr::eval_expression_once(
-                expression,
-                &tidb_expr::constant_fold::FoldWarningContext::new(self.time_zone()),
-            ),
-        }
+        let context = self.scope.constant_context.as_ref().map(|ctx| ctx as &dyn tidb_exprctx::Columns);
+        eval_constant_in(context, self.time_zone(), expression)
     }
 
     fn fold_constant(&self, expression: &mut Expression, mode: tidb_expr::ConstantFoldMode) {
@@ -369,4 +359,20 @@ pub struct FromTable {
     pub columns: std::sync::Arc<[(String, FieldType)]>,
     /// The offset of the table's first column in the joined row.
     pub offset: usize,
+}
+
+/// A constant's value under `context`, its warnings kept for the statement
+/// that runs; without a statement, under `zone` alone.
+pub(crate) fn eval_constant_in(
+    context: Option<&dyn tidb_exprctx::Columns>,
+    zone: tidb_datatype::SessionTimeZone,
+    expression: &Expression,
+) -> Result<Datum, tidb_exprctx::EvalError> {
+    let Some(context) = context else {
+        return tidb_expr::eval_expression_once(expression, &tidb_expr::constant_fold::FoldWarningContext::new(zone));
+    };
+    let bookmark = context.warning_count();
+    let value = tidb_expr::eval_expression_once(expression, context);
+    tidb_expr::constant_fold::move_live_warnings_to_stash(context, bookmark);
+    value
 }

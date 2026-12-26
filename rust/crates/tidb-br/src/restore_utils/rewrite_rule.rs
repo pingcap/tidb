@@ -784,14 +784,7 @@ mod tests {
 
     /// Go `kv.Key.PrefixNext`, needed by `TestRewriteFileKeys`.
     fn prefix_next(key: &[u8]) -> Vec<u8> {
-        let mut buf = key.to_vec();
-        for i in (0..buf.len()).rev() {
-            buf[i] = buf[i].wrapping_add(1);
-            if buf[i] != 0 {
-                return buf;
-            }
-        }
-        vec![0xff; key.len().max(1)]
+        tidb_kv::Key::from(key).prefix_next().into_bytes()
     }
 
     /// Go `TestValidateFileRewriteRule` (`rewrite_rule_test.go`).

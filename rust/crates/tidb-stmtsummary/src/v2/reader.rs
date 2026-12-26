@@ -43,7 +43,8 @@ use tidb_model::ColumnInfo;
 use tidb_parser::auth::UserIdentity;
 
 use crate::v2::column::{make_column_factories, ColumnFactory, ColumnInfoSource};
-use crate::v2::record::{nanos_to_duration, StmtRecord};
+use crate::v2::record::StmtRecord;
+use tidb_execdetails::exec_details::duration_from_i64_nanos;
 use crate::v2::stmtsummary::{time_now, LockedStmtRecord, StmtSummary, StmtWindow};
 
 /// Go `logFileTimeFormat`: depends on lumberjack's `backupTimeFormat`.
@@ -362,30 +363,30 @@ fn apply_record_field(
         "exec_count" => record.exec_count = as_i64(key, member)?,
         "sum_errors" => record.sum_errors = as_i64(key, member)?,
         "sum_warnings" => record.sum_warnings = as_i64(key, member)?,
-        "sum_latency" => record.sum_latency = nanos_to_duration(as_i64(key, member)?),
-        "max_latency" => record.max_latency = nanos_to_duration(as_i64(key, member)?),
-        "min_latency" => record.min_latency = nanos_to_duration(as_i64(key, member)?),
-        "sum_parse_latency" => record.sum_parse_latency = nanos_to_duration(as_i64(key, member)?),
-        "max_parse_latency" => record.max_parse_latency = nanos_to_duration(as_i64(key, member)?),
+        "sum_latency" => record.sum_latency = duration_from_i64_nanos(as_i64(key, member)?),
+        "max_latency" => record.max_latency = duration_from_i64_nanos(as_i64(key, member)?),
+        "min_latency" => record.min_latency = duration_from_i64_nanos(as_i64(key, member)?),
+        "sum_parse_latency" => record.sum_parse_latency = duration_from_i64_nanos(as_i64(key, member)?),
+        "max_parse_latency" => record.max_parse_latency = duration_from_i64_nanos(as_i64(key, member)?),
         "sum_compile_latency" => {
-            record.sum_compile_latency = nanos_to_duration(as_i64(key, member)?);
+            record.sum_compile_latency = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "max_compile_latency" => {
-            record.max_compile_latency = nanos_to_duration(as_i64(key, member)?);
+            record.max_compile_latency = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "sum_num_cop_tasks" => record.sum_num_cop_tasks = as_i64(key, member)?,
         "max_cop_process_time" => {
-            record.max_cop_process_time = nanos_to_duration(as_i64(key, member)?);
+            record.max_cop_process_time = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "max_cop_process_address" => record.max_cop_process_address = as_string(key, member)?,
-        "max_cop_wait_time" => record.max_cop_wait_time = nanos_to_duration(as_i64(key, member)?),
+        "max_cop_wait_time" => record.max_cop_wait_time = duration_from_i64_nanos(as_i64(key, member)?),
         "max_cop_wait_address" => record.max_cop_wait_address = as_string(key, member)?,
-        "sum_process_time" => record.sum_process_time = nanos_to_duration(as_i64(key, member)?),
-        "max_process_time" => record.max_process_time = nanos_to_duration(as_i64(key, member)?),
-        "sum_wait_time" => record.sum_wait_time = nanos_to_duration(as_i64(key, member)?),
-        "max_wait_time" => record.max_wait_time = nanos_to_duration(as_i64(key, member)?),
-        "sum_backoff_time" => record.sum_backoff_time = nanos_to_duration(as_i64(key, member)?),
-        "max_backoff_time" => record.max_backoff_time = nanos_to_duration(as_i64(key, member)?),
+        "sum_process_time" => record.sum_process_time = duration_from_i64_nanos(as_i64(key, member)?),
+        "max_process_time" => record.max_process_time = duration_from_i64_nanos(as_i64(key, member)?),
+        "sum_wait_time" => record.sum_wait_time = duration_from_i64_nanos(as_i64(key, member)?),
+        "max_wait_time" => record.max_wait_time = duration_from_i64_nanos(as_i64(key, member)?),
+        "sum_backoff_time" => record.sum_backoff_time = duration_from_i64_nanos(as_i64(key, member)?),
+        "max_backoff_time" => record.max_backoff_time = duration_from_i64_nanos(as_i64(key, member)?),
         "sum_total_keys" => record.sum_total_keys = as_i64(key, member)?,
         "max_total_keys" => record.max_total_keys = as_i64(key, member)?,
         "sum_processed_keys" => record.sum_processed_keys = as_i64(key, member)?,
@@ -434,27 +435,27 @@ fn apply_record_field(
             record.max_ia_remote_read_segment_size = as_u64(key, member)?;
         }
         "sum_ia_remote_read_segment_wait_time" => {
-            record.sum_ia_remote_read_segment_wait_time = nanos_to_duration(as_i64(key, member)?);
+            record.sum_ia_remote_read_segment_wait_time = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "max_ia_remote_read_segment_wait_time" => {
-            record.max_ia_remote_read_segment_wait_time = nanos_to_duration(as_i64(key, member)?);
+            record.max_ia_remote_read_segment_wait_time = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "commit_count" => record.commit_count = as_i64(key, member)?,
         "sum_get_commit_ts_time" => {
-            record.sum_get_commit_ts_time = nanos_to_duration(as_i64(key, member)?);
+            record.sum_get_commit_ts_time = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "max_get_commit_ts_time" => {
-            record.max_get_commit_ts_time = nanos_to_duration(as_i64(key, member)?);
+            record.max_get_commit_ts_time = duration_from_i64_nanos(as_i64(key, member)?);
         }
-        "sum_prewrite_time" => record.sum_prewrite_time = nanos_to_duration(as_i64(key, member)?),
-        "max_prewrite_time" => record.max_prewrite_time = nanos_to_duration(as_i64(key, member)?),
-        "sum_commit_time" => record.sum_commit_time = nanos_to_duration(as_i64(key, member)?),
-        "max_commit_time" => record.max_commit_time = nanos_to_duration(as_i64(key, member)?),
+        "sum_prewrite_time" => record.sum_prewrite_time = duration_from_i64_nanos(as_i64(key, member)?),
+        "max_prewrite_time" => record.max_prewrite_time = duration_from_i64_nanos(as_i64(key, member)?),
+        "sum_commit_time" => record.sum_commit_time = duration_from_i64_nanos(as_i64(key, member)?),
+        "max_commit_time" => record.max_commit_time = duration_from_i64_nanos(as_i64(key, member)?),
         "sum_local_latch_time" => {
-            record.sum_local_latch_time = nanos_to_duration(as_i64(key, member)?);
+            record.sum_local_latch_time = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "max_local_latch_time" => {
-            record.max_local_latch_time = nanos_to_duration(as_i64(key, member)?);
+            record.max_local_latch_time = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "sum_commit_backoff_time" => record.sum_commit_backoff_time = as_i64(key, member)?,
         "max_commit_backoff_time" => record.max_commit_backoff_time = as_i64(key, member)?,
@@ -476,11 +477,11 @@ fn apply_record_field(
         "sum_disk" => record.sum_disk = as_i64(key, member)?,
         "max_disk" => record.max_disk = as_i64(key, member)?,
         "sum_affected_rows" => record.sum_affected_rows = as_u64(key, member)?,
-        "sum_kv_total" => record.sum_kv_total = nanos_to_duration(as_i64(key, member)?),
-        "sum_pd_total" => record.sum_pd_total = nanos_to_duration(as_i64(key, member)?),
-        "sum_backoff_total" => record.sum_backoff_total = nanos_to_duration(as_i64(key, member)?),
+        "sum_kv_total" => record.sum_kv_total = duration_from_i64_nanos(as_i64(key, member)?),
+        "sum_pd_total" => record.sum_pd_total = duration_from_i64_nanos(as_i64(key, member)?),
+        "sum_backoff_total" => record.sum_backoff_total = duration_from_i64_nanos(as_i64(key, member)?),
         "sum_write_sql_resp_total" => {
-            record.sum_write_sql_resp_total = nanos_to_duration(as_i64(key, member)?);
+            record.sum_write_sql_resp_total = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "sum_tidb_cpu" => record.sum_tidb_cpu = as_i64(key, member)?,
         "sum_tikv_cpu" => record.sum_tikv_cpu = as_i64(key, member)?,
@@ -494,19 +495,19 @@ fn apply_record_field(
         "plan_cache_hits" => record.plan_cache_hits = as_i64(key, member)?,
         "plan_in_binding" => record.plan_in_binding = as_bool(key, member)?,
         "exec_retry_count" => record.exec_retry_count = as_u64(key, member)?,
-        "exec_retry_time" => record.exec_retry_time = nanos_to_duration(as_i64(key, member)?),
+        "exec_retry_time" => record.exec_retry_time = duration_from_i64_nanos(as_i64(key, member)?),
         "keyspace_name" => record.keyspace_name = as_string(key, member)?,
         "keyspace_id" => record.keyspace_id = as_u32(key, member)?,
         "resource_group_name" => record.resource_group_name = as_string(key, member)?,
         "sum_rru" => record.ru.sum_rru = as_f64(key, member)?,
         "sum_wru" => record.ru.sum_wru = as_f64(key, member)?,
         "sum_ru_wait_duration" => {
-            record.ru.sum_ru_wait_duration = nanos_to_duration(as_i64(key, member)?);
+            record.ru.sum_ru_wait_duration = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "max_rru" => record.ru.max_rru = as_f64(key, member)?,
         "max_wru" => record.ru.max_wru = as_f64(key, member)?,
         "max_ru_wait_duration" => {
-            record.ru.max_ru_wait_duration = nanos_to_duration(as_i64(key, member)?);
+            record.ru.max_ru_wait_duration = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "plan_cache_unqualified_count" => {
             record.plan_cache_unqualified_count = as_i64(key, member)?;

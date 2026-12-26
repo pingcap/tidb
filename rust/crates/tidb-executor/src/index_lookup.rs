@@ -798,18 +798,9 @@ impl IndexLookUpExecutor {
     /// Go `buildTableKeyRanges`: one key-range group a range group and
     /// physical table.
     fn build_table_key_ranges(&self) -> Result<Vec<Vec<tidb_kv::KeyRange>>, ExecError> {
-        // Go `corColInAccess`: the ranges rebuilt over the outer row, and
-        // `groupedRanges` with them when the scan groups them.
         let (ranges, grouped_ranges) = match &self.range_rebuild {
             Some(rebuild) => {
-                let ranges = rebuild().map_err(|error| ExecError::Internal(format!("{error:?}").into()))?;
-                let grouped_ranges = tidb_planner::find_best_task::match_property::group_ranges_by_cols(
-                    &ranges,
-                    &self.group_by_col_idxs,
-                    &self.nulls_high_col_idxs,
-                )
-                .map_err(|error| ExecError::Internal(error.into()))?;
-                (ranges, grouped_ranges)
+                crate::access_path::rebuild_ranges(rebuild, &self.group_by_col_idxs, &self.nulls_high_col_idxs)?
             }
             None => (self.ranges.clone(), self.grouped_ranges.clone()),
         };

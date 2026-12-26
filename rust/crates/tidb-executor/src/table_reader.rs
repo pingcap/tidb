@@ -1080,14 +1080,9 @@ impl Executor for TableReaderExecutor {
         self.kv_ranges = None;
         self.results.clear();
         self.cur = 0;
-        // Go `corColInAccess`: the ranges rebuilt over the outer row, and
-        // `groupedRanges` with them when it was set.
         if let Some(rebuild) = &self.range_rebuild {
-            let ranges = rebuild().map_err(|error| ExecError::Internal(format!("{error:?}").into()))?;
-            self.grouped_ranges =
-                tidb_planner::find_best_task::match_property::group_ranges_by_cols(&ranges, &self.group_by_col_idxs, &[])
-                    .map_err(|error| ExecError::Internal(error.into()))?;
-            self.ranges = ranges.into();
+            let (ranges, grouped_ranges) = crate::access_path::rebuild_ranges(rebuild, &self.group_by_col_idxs, &[])?;
+            (self.ranges, self.grouped_ranges) = (ranges.into(), grouped_ranges);
         }
         // To make the code more clean, we use a unified `groupedRanges` to
         // represent the ranges to be read, no matter whether they are from

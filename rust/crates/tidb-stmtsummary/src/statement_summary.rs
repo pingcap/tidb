@@ -1161,9 +1161,9 @@ impl StmtSummaryStats {
             self.min_result_rows = 0;
         }
         if let Some(tikv) = sei.tikv_exec_details {
-            self.sum_kv_total += nanos_to_duration(tikv.wait_kv_response_duration_ns);
-            self.sum_pd_total += nanos_to_duration(tikv.wait_pd_response_duration_ns);
-            self.sum_backoff_total += nanos_to_duration(tikv.backoff_duration_ns);
+            self.sum_kv_total += tidb_execdetails::exec_details::duration_from_i64_nanos(tikv.wait_kv_response_duration_ns);
+            self.sum_pd_total += tidb_execdetails::exec_details::duration_from_i64_nanos(tikv.wait_pd_response_duration_ns);
+            self.sum_backoff_total += tidb_execdetails::exec_details::duration_from_i64_nanos(tikv.backoff_duration_ns);
         }
         self.sum_write_sql_resp_total += sei.write_sql_resp_duration;
         self.sum_tidb_cpu = self.sum_tidb_cpu.wrapping_add(sei.cpu_usages.tidb_cpu_time);
@@ -1178,12 +1178,6 @@ impl StmtSummaryStats {
         self.storage_kv = sei.storage_kv;
         self.storage_mpp = sei.storage_mpp;
     }
-}
-
-/// Go `time.Duration(int64)` for non-negative nanosecond counts; negative
-/// counts (which `time.Duration` allows and `Duration` does not) clamp to zero.
-fn nanos_to_duration(nanos: i64) -> Duration {
-    Duration::from_nanos(u64::try_from(nanos).unwrap_or(0))
 }
 
 /// Go `stmtSummaryByDigestElement`: the summary for each type of statements in

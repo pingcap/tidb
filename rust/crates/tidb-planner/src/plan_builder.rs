@@ -1830,18 +1830,7 @@ impl ColumnResolver for PlanScopeResolver<'_> {
     /// A constant of this execution (a prepared parameter) is only
     /// readable in the live statement context.
     fn eval_constant(&self, expression: &Expression) -> Result<tidb_datatype::Datum, EvalError> {
-        match self.warning_context {
-            Some(context) => {
-                let bookmark = context.warning_count();
-                let value = tidb_expr::eval_expression_once(expression, context);
-                tidb_expr::constant_fold::move_live_warnings_to_stash(context, bookmark);
-                value
-            }
-            None => tidb_expr::eval_expression_once(
-                expression,
-                &tidb_expr::constant_fold::FoldWarningContext::new(self.time_zone()),
-            ),
-        }
+        crate::from_scope::eval_constant_in(self.warning_context, self.time_zone(), expression)
     }
 
     /// Evaluates materialized constants in the LIVE statement context when

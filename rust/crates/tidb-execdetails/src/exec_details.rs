@@ -670,11 +670,15 @@ pub fn get_ia_remote_read_segment_stats(
     }
 }
 
-fn duration_nanos_i64(duration: Duration) -> i64 {
+/// Go's `int64(d)`.
+#[must_use]
+pub fn duration_nanos_i64(duration: Duration) -> i64 {
     i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)
 }
 
-fn duration_from_i64_nanos(nanos: i64) -> Duration {
+/// Go's `time.Duration(nanos)`, of what is never negative.
+#[must_use]
+pub fn duration_from_i64_nanos(nanos: i64) -> Duration {
     Duration::from_nanos(nanos.max(0) as u64)
 }
 

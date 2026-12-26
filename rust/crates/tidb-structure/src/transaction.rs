@@ -15,7 +15,7 @@
 //! The KV transaction Go `pkg/structure` reads and writes through (Go's
 //! `kv.Retriever` / `kv.RetrieverMutator` handles of `NewStructure`).
 
-use crate::{prefix_next, StructureError};
+use crate::StructureError;
 
 /// Streaming raw iterator used by Go's `structure.ReverseHashIterator`.
 ///
@@ -139,7 +139,7 @@ pub trait RawTransaction {
         let Some(lower) = lower_inclusive.filter(|lower| *lower > prefix) else {
             return self.reverse_scan_prefix(prefix, None);
         };
-        let end = prefix_next(prefix);
+        let end = tidb_kv::Key::from(prefix).prefix_next().into_bytes();
         let mut entries = Vec::new();
         self.iterate_range(lower, &end, &mut |key, value| {
             entries.push((key.to_vec(), value.to_vec()));

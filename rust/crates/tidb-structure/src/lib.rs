@@ -152,21 +152,6 @@ pub fn parse_int_value(value: &[u8]) -> Result<i64, StructureError> {
         .map_err(|_| StructureError::InvalidIntValue)
 }
 
-/// Go `kv.Key.PrefixNext`: the smallest key strictly greater than every key
-/// carrying `key` as a prefix.
-fn prefix_next(key: &[u8]) -> Vec<u8> {
-    let mut next = key.to_vec();
-    for byte in next.iter_mut().rev() {
-        *byte = byte.wrapping_add(1);
-        if *byte != 0 {
-            return next;
-        }
-    }
-    let mut next = key.to_vec();
-    next.push(0);
-    next
-}
-
 /// Callback shape for Go `IterateHashWithBoundedKey`: hash key, field, value.
 pub type BoundedHashVisitor<'a, E> = dyn FnMut(&[u8], &[u8], &[u8]) -> Result<(), E> + 'a;
 
@@ -507,7 +492,7 @@ impl<'a, T: RawTransaction> TxStructure<'a, T> {
     /// Go `TxStructure.IterateHash`: every field of one hash, in field order.
     pub fn iterate_hash(&mut self, key: &[u8], visit: &mut RawRangeVisitor<'_, T::Error>) -> Result<(), T::Error> {
         let data_prefix = self.hash_data_key_prefix(key);
-        let end = prefix_next(&data_prefix);
+        let end = tidb_kv::Key::from(data_prefix.as_slice()).prefix_next().into_bytes();
         let prefix = self.prefix.clone();
         self.transaction
             .iterate_range(&data_prefix, &end, &mut |encoded, stored| {

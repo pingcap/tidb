@@ -63,8 +63,8 @@
 //!   failure is not logged, it only yields Go's empty plan string — the same
 //!   treatment v1's `reader.rs` gives it.
 
+use tidb_execdetails::exec_details::{duration_nanos_i64};
 use chrono::{DateTime, TimeZone};
-use std::time::Duration;
 use tidb_datatype::SessionTimeZone;
 use tidb_datatype::{core_time_from_datetime, Datum, Time, TimeType};
 use tidb_hack::raw_bytes::str_to_bytes;
@@ -128,12 +128,6 @@ pub trait ColumnInfoSource {
 
 /// Go `columnFactory`.
 pub type ColumnFactory = fn(&dyn ColumnInfoSource, &StmtRecord) -> Datum;
-
-/// Go `time.Duration` rendered as the `int64` nanosecond count the columns
-/// report.
-fn nanos(duration: Duration) -> i64 {
-    i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)
-}
 
 /// Go `types.NewDatum(string)` / `types.NewDatum(nil)` for the `any` that
 /// `convertEmptyToNil` returns.
@@ -204,44 +198,44 @@ pub fn column_factory(name: &str) -> Option<ColumnFactory> {
         EXEC_COUNT_STR => |_, record| Datum::new_int(record.exec_count),
         SUM_ERRORS_STR => |_, record| Datum::new_int(record.sum_errors),
         SUM_WARNINGS_STR => |_, record| Datum::new_int(record.sum_warnings),
-        SUM_LATENCY_STR => |_, record| Datum::new_int(nanos(record.sum_latency)),
-        MAX_LATENCY_STR => |_, record| Datum::new_int(nanos(record.max_latency)),
-        MIN_LATENCY_STR => |_, record| Datum::new_int(nanos(record.min_latency)),
+        SUM_LATENCY_STR => |_, record| Datum::new_int(duration_nanos_i64(record.sum_latency)),
+        MAX_LATENCY_STR => |_, record| Datum::new_int(duration_nanos_i64(record.max_latency)),
+        MIN_LATENCY_STR => |_, record| Datum::new_int(duration_nanos_i64(record.min_latency)),
         AVG_LATENCY_STR => {
-            |_, record| Datum::new_int(avg_int(nanos(record.sum_latency), record.exec_count))
+            |_, record| Datum::new_int(avg_int(duration_nanos_i64(record.sum_latency), record.exec_count))
         }
         AVG_PARSE_LATENCY_STR => {
-            |_, record| Datum::new_int(avg_int(nanos(record.sum_parse_latency), record.exec_count))
+            |_, record| Datum::new_int(avg_int(duration_nanos_i64(record.sum_parse_latency), record.exec_count))
         }
-        MAX_PARSE_LATENCY_STR => |_, record| Datum::new_int(nanos(record.max_parse_latency)),
+        MAX_PARSE_LATENCY_STR => |_, record| Datum::new_int(duration_nanos_i64(record.max_parse_latency)),
         AVG_COMPILE_LATENCY_STR => |_, record| {
             Datum::new_int(avg_int(
-                nanos(record.sum_compile_latency),
+                duration_nanos_i64(record.sum_compile_latency),
                 record.exec_count,
             ))
         },
-        MAX_COMPILE_LATENCY_STR => |_, record| Datum::new_int(nanos(record.max_compile_latency)),
+        MAX_COMPILE_LATENCY_STR => |_, record| Datum::new_int(duration_nanos_i64(record.max_compile_latency)),
         SUM_COP_TASK_NUM_STR => |_, record| Datum::new_int(record.sum_num_cop_tasks),
-        MAX_COP_PROCESS_TIME_STR => |_, record| Datum::new_int(nanos(record.max_cop_process_time)),
+        MAX_COP_PROCESS_TIME_STR => |_, record| Datum::new_int(duration_nanos_i64(record.max_cop_process_time)),
         MAX_COP_PROCESS_ADDRESS_STR => {
             |_, record| opt_string_datum(convert_empty_to_nil(&record.max_cop_process_address))
         }
-        MAX_COP_WAIT_TIME_STR => |_, record| Datum::new_int(nanos(record.max_cop_wait_time)),
+        MAX_COP_WAIT_TIME_STR => |_, record| Datum::new_int(duration_nanos_i64(record.max_cop_wait_time)),
         MAX_COP_WAIT_ADDRESS_STR => {
             |_, record| opt_string_datum(convert_empty_to_nil(&record.max_cop_wait_address))
         }
         AVG_PROCESS_TIME_STR => {
-            |_, record| Datum::new_int(avg_int(nanos(record.sum_process_time), record.exec_count))
+            |_, record| Datum::new_int(avg_int(duration_nanos_i64(record.sum_process_time), record.exec_count))
         }
-        MAX_PROCESS_TIME_STR => |_, record| Datum::new_int(nanos(record.max_process_time)),
+        MAX_PROCESS_TIME_STR => |_, record| Datum::new_int(duration_nanos_i64(record.max_process_time)),
         AVG_WAIT_TIME_STR => {
-            |_, record| Datum::new_int(avg_int(nanos(record.sum_wait_time), record.exec_count))
+            |_, record| Datum::new_int(avg_int(duration_nanos_i64(record.sum_wait_time), record.exec_count))
         }
-        MAX_WAIT_TIME_STR => |_, record| Datum::new_int(nanos(record.max_wait_time)),
+        MAX_WAIT_TIME_STR => |_, record| Datum::new_int(duration_nanos_i64(record.max_wait_time)),
         AVG_BACKOFF_TIME_STR => {
-            |_, record| Datum::new_int(avg_int(nanos(record.sum_backoff_time), record.exec_count))
+            |_, record| Datum::new_int(avg_int(duration_nanos_i64(record.sum_backoff_time), record.exec_count))
         }
-        MAX_BACKOFF_TIME_STR => |_, record| Datum::new_int(nanos(record.max_backoff_time)),
+        MAX_BACKOFF_TIME_STR => |_, record| Datum::new_int(duration_nanos_i64(record.max_backoff_time)),
         AVG_TOTAL_KEYS_STR => {
             |_, record| Datum::new_int(avg_int(record.sum_total_keys, record.exec_count))
         }
@@ -316,32 +310,32 @@ pub fn column_factory(name: &str) -> Option<ColumnFactory> {
         }
         AVG_IA_REMOTE_READ_SEGMENT_WAIT_TIME_STR => |_, record| {
             Datum::new_int(avg_int(
-                nanos(record.sum_ia_remote_read_segment_wait_time),
+                duration_nanos_i64(record.sum_ia_remote_read_segment_wait_time),
                 record.exec_count,
             ))
         },
         MAX_IA_REMOTE_READ_SEGMENT_WAIT_TIME_STR => {
-            |_, record| Datum::new_int(nanos(record.max_ia_remote_read_segment_wait_time))
+            |_, record| Datum::new_int(duration_nanos_i64(record.max_ia_remote_read_segment_wait_time))
         }
         AVG_PREWRITE_TIME_STR => |_, record| {
             Datum::new_int(avg_int(
-                nanos(record.sum_prewrite_time),
+                duration_nanos_i64(record.sum_prewrite_time),
                 record.commit_count,
             ))
         },
-        MAX_PREWRITE_TIME_STR => |_, record| Datum::new_int(nanos(record.max_prewrite_time)),
+        MAX_PREWRITE_TIME_STR => |_, record| Datum::new_int(duration_nanos_i64(record.max_prewrite_time)),
         AVG_COMMIT_TIME_STR => {
-            |_, record| Datum::new_int(avg_int(nanos(record.sum_commit_time), record.commit_count))
+            |_, record| Datum::new_int(avg_int(duration_nanos_i64(record.sum_commit_time), record.commit_count))
         }
-        MAX_COMMIT_TIME_STR => |_, record| Datum::new_int(nanos(record.max_commit_time)),
+        MAX_COMMIT_TIME_STR => |_, record| Datum::new_int(duration_nanos_i64(record.max_commit_time)),
         AVG_GET_COMMIT_TS_TIME_STR => |_, record| {
             Datum::new_int(avg_int(
-                nanos(record.sum_get_commit_ts_time),
+                duration_nanos_i64(record.sum_get_commit_ts_time),
                 record.commit_count,
             ))
         },
         MAX_GET_COMMIT_TS_TIME_STR => {
-            |_, record| Datum::new_int(nanos(record.max_get_commit_ts_time))
+            |_, record| Datum::new_int(duration_nanos_i64(record.max_get_commit_ts_time))
         }
         AVG_COMMIT_BACKOFF_TIME_STR => {
             |_, record| Datum::new_int(avg_int(record.sum_commit_backoff_time, record.commit_count))
@@ -353,12 +347,12 @@ pub fn column_factory(name: &str) -> Option<ColumnFactory> {
         MAX_RESOLVE_LOCK_TIME_STR => |_, record| Datum::new_int(record.max_resolve_lock_time),
         AVG_LOCAL_LATCH_WAIT_TIME_STR => |_, record| {
             Datum::new_int(avg_int(
-                nanos(record.sum_local_latch_time),
+                duration_nanos_i64(record.sum_local_latch_time),
                 record.commit_count,
             ))
         },
         MAX_LOCAL_LATCH_WAIT_TIME_STR => {
-            |_, record| Datum::new_int(nanos(record.max_local_latch_time))
+            |_, record| Datum::new_int(duration_nanos_i64(record.max_local_latch_time))
         }
         AVG_WRITE_KEYS_STR => {
             |_, record| Datum::new_real(avg_float(record.sum_write_keys, record.commit_count))
@@ -384,7 +378,7 @@ pub fn column_factory(name: &str) -> Option<ColumnFactory> {
         SUM_EXEC_RETRY_STR => {
             |_, record| Datum::new_int(i64::try_from(record.exec_retry_count).unwrap_or(i64::MAX))
         }
-        SUM_EXEC_RETRY_TIME_STR => |_, record| Datum::new_int(nanos(record.exec_retry_time)),
+        SUM_EXEC_RETRY_TIME_STR => |_, record| Datum::new_int(duration_nanos_i64(record.exec_retry_time)),
         SUM_BACKOFF_TIMES_STR => |_, record| Datum::new_int(record.sum_backoff_times),
         BACKOFF_TYPES_STR => |_, record| {
             format_backoff_types(&record.backoff_types).map_or(Datum::Null, Datum::new_string_datum)
@@ -398,17 +392,17 @@ pub fn column_factory(name: &str) -> Option<ColumnFactory> {
         AVG_DISK_STR => |_, record| Datum::new_int(avg_int(record.sum_disk, record.exec_count)),
         MAX_DISK_STR => |_, record| Datum::new_int(record.max_disk),
         AVG_KV_TIME_STR => {
-            |_, record| Datum::new_int(avg_int(nanos(record.sum_kv_total), record.exec_count))
+            |_, record| Datum::new_int(avg_int(duration_nanos_i64(record.sum_kv_total), record.exec_count))
         }
         AVG_PD_TIME_STR => {
-            |_, record| Datum::new_int(avg_int(nanos(record.sum_pd_total), record.exec_count))
+            |_, record| Datum::new_int(avg_int(duration_nanos_i64(record.sum_pd_total), record.exec_count))
         }
         AVG_BACKOFF_TOTAL_TIME_STR => {
-            |_, record| Datum::new_int(avg_int(nanos(record.sum_backoff_total), record.exec_count))
+            |_, record| Datum::new_int(avg_int(duration_nanos_i64(record.sum_backoff_total), record.exec_count))
         }
         AVG_WRITE_SQL_RESP_TIME_STR => |_, record| {
             Datum::new_int(avg_int(
-                nanos(record.sum_write_sql_resp_total),
+                duration_nanos_i64(record.sum_write_sql_resp_total),
                 record.exec_count,
             ))
         },
@@ -461,11 +455,11 @@ pub fn column_factory(name: &str) -> Option<ColumnFactory> {
         MAX_REQUEST_UNIT_WRITE => |_, record| Datum::new_real(record.ru.max_wru),
         AVG_QUEUED_RC_TIME_STR => |_, record| {
             Datum::new_int(avg_int(
-                nanos(record.ru.sum_ru_wait_duration),
+                duration_nanos_i64(record.ru.sum_ru_wait_duration),
                 record.exec_count,
             ))
         },
-        MAX_QUEUED_RC_TIME_STR => |_, record| Datum::new_int(nanos(record.ru.max_ru_wait_duration)),
+        MAX_QUEUED_RC_TIME_STR => |_, record| Datum::new_int(duration_nanos_i64(record.ru.max_ru_wait_duration)),
         RESOURCE_GROUP_NAME => |_, record| Datum::new_string_datum(record.resource_group_name.as_bytes()),
         PLAN_CACHE_UNQUALIFIED_STR => {
             |_, record| Datum::new_int(record.plan_cache_unqualified_count)
@@ -525,6 +519,8 @@ pub fn make_column_factories(columns: &[ColumnInfo]) -> Vec<ColumnFactory> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use tidb_ast::CiString;
     use tidb_chunk::mutrow::MutRow;
     use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
@@ -662,10 +658,10 @@ mod tests {
                 SAMPLE_USER_STR => assert_eq!(column, Datum::new_string_datum(info.user.as_bytes())),
                 EXEC_COUNT_STR => assert_eq!(column, Datum::new_int(1)),
                 SUM_LATENCY_STR => {
-                    assert_eq!(column, Datum::new_int(nanos(record.sum_latency)));
+                    assert_eq!(column, Datum::new_int(duration_nanos_i64(record.sum_latency)));
                 }
                 MAX_LATENCY_STR => {
-                    assert_eq!(column, Datum::new_int(nanos(record.max_latency)));
+                    assert_eq!(column, Datum::new_int(duration_nanos_i64(record.max_latency)));
                 }
                 AVG_ROCKSDB_DELETE_SKIPPED_COUNT_STR
                 | AVG_ROCKSDB_KEY_SKIPPED_COUNT_STR
@@ -798,11 +794,11 @@ mod tests {
         );
         assert_eq!(
             factories[5](&MockColumnInfo, &record),
-            Datum::new_int(nanos(Duration::from_micros(2500)))
+            Datum::new_int(duration_nanos_i64(Duration::from_micros(2500)))
         );
         assert_eq!(
             factories[6](&MockColumnInfo, &record),
-            Datum::new_int(nanos(Duration::from_millis(5)))
+            Datum::new_int(duration_nanos_i64(Duration::from_millis(5)))
         );
     }
 
@@ -835,7 +831,7 @@ mod tests {
         assert_eq!(row.get_uint64(2), 3);
         assert!((row.get_float64(3) - 2048.0).abs() < f64::EPSILON);
         assert_eq!(row.get_uint64(4), 4096);
-        assert_eq!(row.get_int64(5), nanos(Duration::from_micros(2500)));
-        assert_eq!(row.get_int64(6), nanos(Duration::from_millis(5)));
+        assert_eq!(row.get_int64(5), duration_nanos_i64(Duration::from_micros(2500)));
+        assert_eq!(row.get_int64(6), duration_nanos_i64(Duration::from_millis(5)));
     }
 }

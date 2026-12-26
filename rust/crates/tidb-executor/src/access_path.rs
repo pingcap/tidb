@@ -276,6 +276,23 @@ pub enum HandleOutputColumn {
 pub(crate) type RangeRebuilder =
     std::sync::Arc<dyn Fn() -> Result<Vec<Range>, ExecError> + Send + Sync>;
 
+/// Go `corColInAccess` in the readers' `Open`: the ranges rebuilt over the
+/// outer row, and `groupedRanges` with them when the scan groups them.
+pub(crate) fn rebuild_ranges(
+    rebuild: &RangeRebuilder,
+    group_by_col_idxs: &[usize],
+    nulls_high_col_idxs: &[usize],
+) -> Result<(Vec<Range>, Vec<Vec<Range>>), ExecError> {
+    let ranges = rebuild().map_err(|error| ExecError::Internal(format!("{error:?}").into()))?;
+    let grouped_ranges = tidb_planner::find_best_task::match_property::group_ranges_by_cols(
+        &ranges,
+        group_by_col_idxs,
+        nulls_high_col_idxs,
+    )
+    .map_err(|error| ExecError::Internal(error.into()))?;
+    Ok((ranges, grouped_ranges))
+}
+
 pub(crate) fn calculate_lookup_batch_size_with_cap(
     estimated_rows: Option<f64>,
     initial_batch_size: usize,

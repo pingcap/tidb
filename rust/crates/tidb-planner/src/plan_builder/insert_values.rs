@@ -436,7 +436,7 @@ pub fn resolve_insert_target(
         if column.hidden {
             hidden.push(column.name.original().to_owned());
         } else {
-            columns.push((column.name.original().to_owned(), column.field_type.clone()));
+            columns.push(column.name_and_type());
             generated.push(column.is_generated());
         }
     }

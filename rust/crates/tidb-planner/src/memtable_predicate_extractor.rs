@@ -1291,7 +1291,7 @@ impl MetricTableExtractor {
             "PromQL:{prom_ql}, start_time:{}, end_time:{}, step:{}",
             format_metric_time(self.start_time, &tz),
             format_metric_time(self.end_time, &tz),
-            format_go_duration_seconds(env.metric_schema_step()),
+            tidb_goruntime::go_duration::format_go_duration(env.metric_schema_step().wrapping_mul(1_000_000_000)),
         )
     }
 
@@ -1328,23 +1328,6 @@ impl MetricTableExtractor {
 impl Default for MetricTableExtractor {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Go `time.Duration.String()` for a whole number of seconds.
-fn format_go_duration_seconds(seconds: i64) -> String {
-    if seconds == 0 {
-        return "0s".to_owned();
-    }
-    let sign = if seconds < 0 { "-" } else { "" };
-    let total = seconds.unsigned_abs();
-    let (hours, minutes, secs) = (total / 3600, total % 3600 / 60, total % 60);
-    if hours > 0 {
-        format!("{sign}{hours}h{minutes}m{secs}s")
-    } else if minutes > 0 {
-        format!("{sign}{minutes}m{secs}s")
-    } else {
-        format!("{sign}{secs}s")
     }
 }
 

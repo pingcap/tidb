@@ -851,10 +851,7 @@ fn fast_dml_point_output(table: &TableCommon) -> FastPointOutput {
     let mut columns = table
         .columns()
         .iter()
-        .map(|column| {
-            let column = column.read();
-            (column.name.original().to_owned(), column.field_type.clone())
-        })
+        .map(|column| column.read().name_and_type())
         .collect::<Vec<_>>();
     if let Some((offset, field_type)) = extra_handle_output(table) {
         offsets.push(offset);
