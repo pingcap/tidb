@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test-impact selection (rust/docs/dev-speed-execplan.md, milestone 3).
+"""Test-impact selection.
 
 record  Builds the test binaries with coverage instrumentation, runs every
         test in its own process, and records which workspace source files

@@ -4,8 +4,7 @@
 A goroutine shares its worker thread with the goroutines placed beside it.
 A wait that blocks the thread (a std or crossbeam channel, a std condvar,
 thread::sleep, joining a scoped thread) stalls all of them, and deadlocks
-when one of them holds what the waiter needs (the read_only sysbench hang,
-rust/docs/goroutine-runtime-execplan.md). Go's waits park the goroutine;
+when one of them holds what the waiter needs. Go's waits park the goroutine;
 the port's are tidb_goruntime::{chan, select!, sync, sleep}.
 
 Counts each primitive in production code (test files and test modules

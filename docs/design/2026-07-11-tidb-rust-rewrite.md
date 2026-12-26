@@ -2,7 +2,7 @@
 
 - Author: qiliu
 - Status: active
-- Last revised: 2026-07-23
+- Last revised: 2026-12-26
 
 ## Outcome
 
@@ -52,8 +52,8 @@ explicit equivalent disposition:
   cancellation, concurrency, and wire/storage encodings.
 
 Translation follows the Go control flow first. Rust-native ownership, crate
-splits, arenas, RAII, typed registries, and supervised async tasks are welcome
-when they remove complexity without changing behavior. Optimizer, SQL,
+splits, arenas, RAII and typed registries are welcome when they remove
+complexity without changing behavior. Optimizer, SQL,
 transaction, protocol, and storage redesigns wait until parity.
 
 Keep source files and source test names recognizable during transcreation.
@@ -110,10 +110,11 @@ package moves.
 
 ## Runtime rules
 
-- Tokio owns network I/O, timers, cancellation, and supervised long-lived
-  tasks. Every task has an owner, shutdown path, and error policy.
-- Parsing, planning, and expression evaluation stay synchronous until profiling
-  proves that bounded offload is useful.
+- Connections, statements, storage requests and background loops run on
+  goroutines (`tidb-goruntime`): stackful tasks, pinned to a worker thread, with
+  Go's channels, `select`, locks and `context.Context`. Code is synchronous, as in
+  Go; a wait parks the goroutine and never blocks its thread. Every loop has an
+  owner, a shutdown path, and an error policy.
 - Statement-scoped trees use arenas or indexed ownership where appropriate.
   Packets and row batches are reused with bounded retention.
 - MySQL error number, SQLSTATE, message, warnings, affected rows, and status

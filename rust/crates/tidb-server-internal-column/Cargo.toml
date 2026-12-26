@@ -8,7 +8,7 @@ repository.workspace = true
 description = "TiDB pkg/server/internal/column (Rust)."
 
 [lib]
-# No unit tests: no test harness to compile, link and run (dev-speed-execplan).
+# No unit tests: no test harness to compile, link and run.
 test = false
 
 [lints]
