@@ -17,7 +17,8 @@
 //! through them, and a slot nobody filled is Go's noop.
 
 use std::sync::Arc;
-use tidb_goruntime::sync::RwLock;
+use std::sync::atomic::Ordering::SeqCst;
+use tidb_goruntime::sync::{Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 use crate::error::VarError;
@@ -30,27 +31,32 @@ pub type PdClientDynamicOption = Arc<dyn Fn(&str, &str) -> Result<(), VarError> 
 pub type LowResolutionTsoUpdateInterval = Arc<dyn Fn(Duration) -> Result<(), VarError> + Send + Sync>;
 
 static SET_PD_CLIENT_DYNAMIC_OPTION: RwLock<Option<PdClientDynamicOption>> = RwLock::new(None);
-/// Go `variable.SetStatsCacheCapacity`'s function type.
-pub type StatsCacheCapacity = Arc<dyn Fn(i64) + Send + Sync>;
+/// Go `variable.SetStatsCacheCapacity`'s function type. It answers whether
+/// its cache is still there.
+pub type StatsCacheCapacity = Box<dyn Fn(i64) -> bool + Send + Sync>;
 
-static SET_STATS_CACHE_CAPACITY: RwLock<Option<StatsCacheCapacity>> = RwLock::new(None);
+/// Every open keyspace has a statistics cache of its own, and the quota is
+/// the process's: it holds for each of them.
+static STATS_CACHES: Mutex<Vec<StatsCacheCapacity>> = Mutex::new(Vec::new());
 
-/// Go `variable.SetStatsCacheCapacity.Store(&do.setStatsCacheCapacity)`.
-pub fn set_stats_cache_capacity_func(set: StatsCacheCapacity) {
-    *SET_STATS_CACHE_CAPACITY
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(set);
+/// Go `variable.SetStatsCacheCapacity.Store(&do.setStatsCacheCapacity)`: one
+/// more cache, which takes the quota of now: it may have changed since the
+/// cache was made.
+pub fn add_stats_cache_capacity_func(set: StatsCacheCapacity) {
+    let mut caches = lock_stats_caches();
+    if set(tidb_vardef::STATS_CACHE_MEM_QUOTA.load(SeqCst)) {
+        caches.push(set);
+    }
 }
 
-/// Go `(*SetStatsCacheCapacity.Load())(v)`.
-pub fn stats_cache_capacity(capacity: i64) {
-    let set = SET_STATS_CACHE_CAPACITY
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    if let Some(set) = set {
-        set(capacity);
-    }
+/// Go `(*SetStatsCacheCapacity.Load())(v)`: every cache takes the quota of
+/// now. The caches that are gone are forgotten.
+pub fn stats_cache_capacity() {
+    lock_stats_caches().retain(|set| set(tidb_vardef::STATS_CACHE_MEM_QUOTA.load(SeqCst)));
+}
+
+fn lock_stats_caches() -> MutexGuard<'static, Vec<StatsCacheCapacity>> {
+    STATS_CACHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 static SET_LOW_RESOLUTION_TSO_UPDATE_INTERVAL: RwLock<Option<LowResolutionTsoUpdateInterval>> =

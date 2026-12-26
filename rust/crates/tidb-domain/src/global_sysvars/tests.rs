@@ -302,10 +302,15 @@ mod session_vars {
         };
         // Go `SetStatsCacheCapacity`: called when the quota changes.
         let capacities = Arc::new(std::sync::Mutex::new(Vec::new()));
-        tidb_variable::domain_slots::set_stats_cache_capacity_func(Arc::new({
-            let capacities = Arc::clone(&capacities);
-            move |capacity| capacities.lock().unwrap().push(capacity)
+        tidb_variable::domain_slots::add_stats_cache_capacity_func(Box::new({
+            let capacities = Arc::downgrade(&capacities);
+            move |capacity| {
+                let Some(capacities) = capacities.upgrade() else { return false };
+                capacities.lock().unwrap().push(capacity);
+                true
+            }
         }));
+        capacities.lock().unwrap().clear();
         let globals = GlobalSysvars::new();
 
         globals

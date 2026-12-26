@@ -121,7 +121,7 @@ set_global! {
     set_tidb_stats_cache_mem_quota => |vd, s| {
         let v = crate::varsutil::tidb_opt_int64(s, tidb_vardef::defaults::DEF_TIDB_STATS_CACHE_MEM_QUOTA);
         if tidb_vardef::STATS_CACHE_MEM_QUOTA.swap(v, SeqCst) != v {
-            crate::domain_slots::stats_cache_capacity(v);
+            crate::domain_slots::stats_cache_capacity();
         }
     };
     set_tidb_memory_usage_alarm_keep_record_num => |vd, s| if let Ok(v) = s.parse::<i64>() {
