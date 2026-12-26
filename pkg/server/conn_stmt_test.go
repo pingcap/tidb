@@ -689,28 +689,6 @@ func TestCursorFetchReset(t *testing.T) {
 		}
 	})
 
-	t.Run("prepared column packet sequence and charset", func(t *testing.T) {
-		tk.MustExec("set character_set_results = utf8mb4")
-		defer tk.MustExec("set character_set_results = utf8mb4")
-		c.lastCommand.Type = mysql.ComStmtExecute
-		col := &column.Info{Name: "测试", Charset: mysql.UTF8MB4DefaultCollationID, Type: mysql.TypeVarString}
-		for i, chs := range []string{"utf8mb4", "utf8mb4", "utf8mb4", "utf8", "utf8", "utf8mb4"} {
-			if i == 5 {
-				col = &column.Info{Name: "new", Type: mysql.TypeLong}
-			}
-			tk.MustExec("set character_set_results = " + chs)
-			c.initResultEncoder(ctx)
-			var buf bytes.Buffer
-			c.pkt.ResetBufWriter(&buf)
-			c.pkt.SetSequence(uint8(i))
-			require.NoError(t, c.writeColumnInfo([]*column.Info{col}))
-			require.NoError(t, c.flush(ctx))
-			require.Equal(t, uint8(i+1), buf.Bytes()[8])
-			require.Equal(t, col.Dump(nil, c.rsEncoder), buf.Bytes()[9:])
-			c.releaseResultEncoder()
-		}
-	})
-
 	t.Run("lazy cursor column charset", func(t *testing.T) {
 		c.ctx.GetSessionVars().EnableLazyCursorFetch = true
 		tk.MustExec("set character_set_results = gbk")

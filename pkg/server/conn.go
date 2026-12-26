@@ -184,7 +184,6 @@ type clientConn struct {
 	lastCommand  packetio.Command // latest command, currently used for logging errors.
 	querySQLType string           // SQL type of the current command, if known.
 	cmdMetrics   commandMetrics
-	lastColumn   columnPacket
 	// ShowProcess() and mysql.ComChangeUser both visit this field, ShowProcess() read information through
 	// the TiDBContext and mysql.ComChangeUser re-create it, so a lock is required here.
 	ctx struct {
@@ -2635,36 +2634,11 @@ func (cc *clientConn) writeResultSet(ctx context.Context, rs resultset.ResultSet
 	return false, cc.flush(ctx)
 }
 
-// columnPacket holds one small UTF-8 column definition for repeated binary
-// results. Its header is rewritten by WritePacket on every send.
-type columnPacket struct {
-	info    *column.Info
-	charset string
-	data    []byte
-}
-
 func (cc *clientConn) writeColumnInfo(columns []*column.Info) error {
 	data := cc.alloc.AllocWithLen(4, 1024)
 	data = dump.LengthEncodedInt(data, uint64(len(columns)))
 	if err := cc.writePacket(data); err != nil {
 		return err
-	}
-	// Prepared point reads reuse immutable column descriptors. Cache only a
-	// repeated descriptor, so ad hoc queries never allocate a packet copy.
-	if len(columns) == 1 && cc.lastCommand.Type == mysql.ComStmtExecute && mysql.IsUTF8Charset(cc.resultCharset) {
-		cached := &cc.lastColumn
-		if cached.info == columns[0] && cached.charset == cc.resultCharset {
-			if len(cached.data) == 0 {
-				data = columns[0].Dump(data[:4], cc.rsEncoder)
-				if len(data) <= 512 {
-					cached.data = append(cached.data, data...)
-				}
-				return cc.writePacket(data)
-			}
-			return cc.writePacket(cached.data)
-		}
-		cached.info, cached.charset = columns[0], cc.resultCharset
-		cached.data = cached.data[:0]
 	}
 	for _, v := range columns {
 		data = data[0:4]
