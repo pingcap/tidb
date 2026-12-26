@@ -77,12 +77,8 @@ pub trait DdlSessionContext: Send + Sync {
     fn table_lock_context(&self) -> Option<tidb_sessionctx::SessionTableLocks> {
         None
     }
-    /// Go `SessionVars.User` as `(username, hostname)`.
-    fn ddl_login_user(&self) -> Option<(String, String)> {
-        None
-    }
-    /// Go `SessionVars.User.String()`.
-    fn ddl_current_user(&self) -> Option<String> {
+    /// Go `SessionVars.User`.
+    fn session_user(&self) -> Option<&tidb_parser::auth::UserIdentity> {
         None
     }
     /// Go `privilege.HasExplicitReplicaWriterAdmin` (bf712cf67f6): an
@@ -182,12 +178,8 @@ impl<T: DdlSessionContext + ?Sized> DdlSessionContext for std::sync::Arc<T> {
         (**self).table_lock_context()
     }
 
-    fn ddl_login_user(&self) -> Option<(String, String)> {
-        (**self).ddl_login_user()
-    }
-
-    fn ddl_current_user(&self) -> Option<String> {
-        (**self).ddl_current_user()
+    fn session_user(&self) -> Option<&tidb_parser::auth::UserIdentity> {
+        (**self).session_user()
     }
 
     fn has_explicit_replica_writer_admin(&self) -> bool {

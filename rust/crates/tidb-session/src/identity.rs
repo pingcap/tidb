@@ -36,7 +36,9 @@ use tidb_hack::go_to_lower;
 impl Session {
     /// Go `authenticateWithPlugin`: retain authorization callbacks only after a successful login.
     pub fn set_auth_plugin(&mut self, name: &str) {
-        self.vars.auth_plugin = name.to_owned();
+        if let Some(user) = &mut self.vars.user {
+            Arc::make_mut(user).auth_plugin = name.to_owned();
+        }
         let auth_plugin = tidb_extension::get_extensions()
             .expect("extensions setup before authentication")
             .and_then(|es| es.get_auth_plugins().remove(name))
@@ -182,11 +184,11 @@ impl Session {
     /// tables they read live), the active roles and the bypass flag, plus the
     /// [`PrivilegeExtras`] fields, whose setters drop them.
     pub(crate) fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
-        let identity = self.vars.current_user.as_deref();
+        let identity = self.vars.user.as_ref();
         let roles = self.active_roles();
         let mut cached = self.privilege_extras.checks.write();
         if let Some(cached) = cached.as_ref().filter(|cached| {
-            cached.identity.as_deref() == identity
+            cached.identity.as_ref() == identity
                 && cached.bypassed == self.privilege_bypassed
                 && cached.roles == roles
                 && match (&cached.registry, &self.privileges) {
@@ -206,7 +208,7 @@ impl Session {
             session: enforced.map(session_privilege_check_over),
         };
         *cached = Some(CachedPrivilegeChecks {
-            identity: identity.map(str::to_owned),
+            identity: identity.cloned(),
             registry: self.privileges.clone(),
             roles: roles.to_vec(),
             bypassed: self.privilege_bypassed,
@@ -308,8 +310,7 @@ impl Session {
         tidb_executor::account_state::AccountState {
             privileges: self.privileges.clone(),
             privilege_bypassed: self.privilege_bypassed,
-            login_user: self.vars.login_user.as_deref().map(str::to_owned),
-            current_user: self.vars.current_user.as_deref().map(str::to_owned),
+            user: self.vars.user.clone(),
             active_roles: self.vars.active_roles.to_vec(),
             restricted_sql: self.restricted_sql_executor(),
         }
@@ -1175,14 +1176,14 @@ impl Session {
             .statement_observation
             .as_ref()
             .map(|observation| Arc::clone(&observation.phases));
-        let identity = self.vars.current_user.as_deref();
+        let identity = self.vars.user.as_ref();
         let roles = self.active_roles();
         let mut cached = self
             .privilege_extras
             .plan_check
             .write();
         if let Some(cached) = cached.as_ref().filter(|cached| {
-            cached.identity.as_deref() == identity
+            cached.identity.as_ref() == identity
                 && cached.bypassed == self.privilege_bypassed
                 && cached.roles == roles
                 && match (&cached.registry, &self.privileges) {
@@ -1203,7 +1204,7 @@ impl Session {
         }
         let check = tidb_executor::table_privilege::plan_privilege_check_any(self.plan_privilege_check());
         *cached = Some(CachedPlanPrivilegeCheck {
-            identity: identity.map(str::to_owned),
+            identity: identity.cloned(),
             registry: self.privileges.clone(),
             roles: roles.to_vec(),
             bypassed: self.privilege_bypassed,
@@ -1376,7 +1377,7 @@ fn check_privilege_requests(
 }
 
 impl Session {
-    /// The `user@host` this session authenticated as, as Go's
+    /// The account this session authenticated as, as Go's
     /// `AuthUsername`/`AuthHostname` pair. `None` for a session with no front
     /// end.
     #[must_use]
@@ -1389,9 +1390,8 @@ impl Session {
     /// Go sets `SessionVars.User` once the connection authenticates; a
     /// front end that has no user leaves it unset and the builtins answer
     /// NULL, which is what Go does for a session without one.
-    pub fn set_user(&mut self, current_user: String, login_user: String) {
-        self.vars.current_user = Some(current_user.into());
-        self.vars.login_user = Some(login_user.into());
+    pub fn set_user(&mut self, user: tidb_parser::auth::UserIdentity) {
+        self.vars.user = Some(Arc::new(user));
     }
 
     /// Grants or revokes this session's `PROCESS` privilege.
@@ -1629,12 +1629,10 @@ impl Session {
         self.vars.active_roles.as_slice()
     }
 
-    /// Splits the `CURRENT_USER()` identity (`user@host`) this session
-    /// authenticated as, for privilege-registry lookups. `None` for a
-    /// session with no front end.
+    /// The account this session authenticated as, for privilege-registry
+    /// lookups. `None` for a session with no front end.
     pub fn current_identity(&self) -> Option<(&str, &str)> {
-        let identity = self.vars.current_user.as_deref()?;
-        identity.split_once('@')
+        self.vars.user.as_deref().map(tidb_parser::auth::UserIdentity::auth_account)
     }
 
     /// Records the connection identifier `CONNECTION_ID()` reports, which Go
@@ -1947,9 +1945,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
     }
 
     fn auth_user(&self) -> Option<(String, String)> {
-        self.vars.current_user.as_ref().and_then(|identity| {
-            identity.split_once('@').map(|(user, host)| (user.to_owned(), host.to_owned()))
-        })
+        self.current_identity().map(|(user, host)| (user.to_owned(), host.to_owned()))
     }
 
     fn in_prepare(&self) -> bool {
@@ -2090,7 +2086,7 @@ impl PrivilegeExtras {
 
 /// The plan privilege check and the session inputs it captured.
 struct CachedPlanPrivilegeCheck {
-    identity: Option<String>,
+    identity: Option<Arc<tidb_parser::auth::UserIdentity>>,
     registry: Option<tidb_privilege::PrivilegeRegistry>,
     roles: Vec<tidb_privilege::Account>,
     bypassed: bool,
@@ -2100,7 +2096,7 @@ struct CachedPlanPrivilegeCheck {
 
 /// The statement privilege checks and the session inputs they captured.
 struct CachedPrivilegeChecks {
-    identity: Option<String>,
+    identity: Option<Arc<tidb_parser::auth::UserIdentity>>,
     registry: Option<tidb_privilege::PrivilegeRegistry>,
     roles: Vec<tidb_privilege::Account>,
     bypassed: bool,

@@ -38,7 +38,7 @@ fn run(session: &mut Session, sql: &str) {
 fn resource_groups_follow_go() {
     let privs = tidb_privilege::PrivilegeRegistry::default();
     let mut session = bootstrap_session(&privs);
-    session.set_user("root@%".into(), "root@%".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "%", "root", "%"));
     let groups = "select * from information_schema.resource_groups order by name";
     assert_eq!(
         row_text(session.run(groups)),
@@ -169,7 +169,7 @@ fn resource_groups_follow_go() {
 fn session_falls_back_from_dropped_resource_group() {
     let privs = tidb_privilege::PrivilegeRegistry::default();
     let mut root = bootstrap_session(&privs);
-    root.set_user("root@%".into(), "root@%".into());
+    root.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "%", "root", "%"));
     for sql in [
         "use test",
         "create table t (id int primary key)",
@@ -224,7 +224,7 @@ fn a_statement_runs_its_goroutine_at_its_resource_groups_priority() {
     use tidb_goruntime::proc::Priority;
     let privs = tidb_privilege::PrivilegeRegistry::default();
     let mut session = bootstrap_session(&privs);
-    session.set_user("root@%".into(), "root@%".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "%", "root", "%"));
     run(&mut session, "create resource group rg_high ru_per_sec = 100 priority = high");
     run(&mut session, "create resource group rg_low ru_per_sec = 100 priority = low");
     let mut classes = Vec::new();

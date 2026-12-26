@@ -2114,9 +2114,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_primary_key_required(!vars.restricted_sql && snapshot.primary_key_required)
                     // The session's identity.
                     .with_current_db(current_db)
-                    .with_user(vars.current_user.as_ref(), vars.login_user.as_ref())
-                    .with_connection_info(vars.connection_info.as_ref(), &vars.auth_plugin)
-                    .with_active_roles(vars.current_user.as_ref().map(|_| &vars.active_roles))
+                    .with_user(vars.user.as_ref())
+                    .with_connection_info(vars.connection_info.as_ref())
+                    .with_active_roles(vars.user.as_ref().map(|_| &vars.active_roles))
                     .with_connection_id(vars.connection_id)
                     .with_user_vars(self.user_vars())
                     .with_readonly_user_vars(self.readonly_user_vars_ref())

@@ -390,7 +390,7 @@ impl Session {
             if !self.vars.resource_control_strict_mode()
                 || (self.privilege_bypassed
                     || self.privileges.is_none()
-                    || self.vars.current_user.is_none())
+                    || self.vars.user.is_none())
                 || self.has_dynamic_privilege("RESOURCE_GROUP_ADMIN", false)
                 || self.has_dynamic_privilege("RESOURCE_GROUP_USER", false)
             {

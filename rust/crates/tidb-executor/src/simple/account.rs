@@ -55,10 +55,6 @@ fn password_validation_error(error: PwdError<VarError>) -> DriverError {
     }
 }
 
-fn identity_username(identity: &str) -> &str {
-    identity.rsplit_once('@').map_or(identity, |(user, _)| user)
-}
-
 /// Which non-global `GRANT`/`REVOKE` scope a privilege list is being
 /// validated against -- selects between Go's `mysql.AllDBPrivs` and
 /// `mysql.AllTablePrivs`.
@@ -467,14 +463,9 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         if !enabled {
             return Ok(());
         }
-        let user = self.session_vars().current_user.as_deref().map(|current| PasswordUser {
-            auth_username: identity_username(current).into(),
-            username: self
-                .session_vars().login_user
-                .as_deref()
-                .map(identity_username)
-                .unwrap_or_else(|| identity_username(current))
-                .into(),
+        let user = self.session_vars().user.as_deref().map(|user| PasswordUser {
+            auth_username: user.auth_username.as_str().into(),
+            username: user.username.as_str().into(),
         });
         let password = tidb_goruntime::GoString::from(password);
         password_validation::validate_password(&password, user.as_ref(), &globals)

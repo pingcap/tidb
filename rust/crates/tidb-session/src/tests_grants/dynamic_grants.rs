@@ -210,7 +210,7 @@ fn super_is_the_fallback_for_every_dynamic_privilege() {
 #[test]
 fn user_privileges_table_reports_static_and_dynamic_rows() {
     let mut session = session_with_privileges();
-    session.set_user("root@%".to_owned(), "root@127.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "127.0.0.1", "root", "%"));
     session.run("CREATE USER 'zz'@'%'").unwrap();
     session.run("CREATE USER 'aa'@'%'").unwrap();
     session.run("GRANT SELECT ON *.* TO 'aa'@'%'").unwrap();
@@ -241,7 +241,7 @@ fn user_privileges_table_reports_static_and_dynamic_rows() {
 #[test]
 fn user_privileges_does_not_render_grant_option_as_usage() {
     let mut session = session_with_privileges();
-    session.set_user("root@%".to_owned(), "root@127.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "127.0.0.1", "root", "%"));
     session.run("CREATE USER 'grant_only'@'%'").unwrap();
     session
         .run("GRANT GRANT OPTION ON *.* TO 'grant_only'@'%'")
@@ -284,7 +284,7 @@ fn user_privileges_uses_raw_host_patterns_and_mysql_schema_select() {
     let mut alice = Session::with_catalog(admin.shared_catalog());
     // The login host is the address the raw USER_PRIVILEGES cache matches;
     // CURRENT_USER holds the most-specific mysql.user row selected by auth.
-    alice.set_user("alice@localhost".to_owned(), "alice@127.0.0.1".to_owned());
+    alice.set_user(tidb_parser::auth::UserIdentity::authenticated("alice", "127.0.0.1", "alice", "localhost"));
     alice.attach_privileges(registry.clone());
 
     let own_rows = row_text(

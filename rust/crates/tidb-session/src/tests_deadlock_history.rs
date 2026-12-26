@@ -206,7 +206,7 @@ fn deadlocks_table_exposes_package_rows_and_requires_process() {
     assert_eq!(schema[3].1.flags(), 1 | 32);
     assert_eq!(schema[8].1.flags(), 1 | 32);
 
-    session.set_user("bob@%".to_owned(), "bob@127.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("bob", "127.0.0.1", "bob", "%"));
     let error = session
         .run_with_columns("SELECT * FROM information_schema.DEADLOCKS")
         .unwrap_err()
@@ -294,7 +294,7 @@ fn deadlocks_table_exposes_package_rows_and_requires_process() {
 #[test]
 fn skip_grant_bypasses_process_for_deadlocks_table() {
     let mut session = Session::new();
-    session.set_user("recovery@%".to_owned(), "recovery@127.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("recovery", "127.0.0.1", "recovery", "%"));
     session.enable_privilege_bypass();
     session.attach_privileges(tidb_privilege::PrivilegeRegistry::default());
 

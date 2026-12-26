@@ -253,7 +253,7 @@ impl Session {
             hooks.statement_started = observation.started;
             keep_arc(&mut hooks.ru_details, &observation.ru_details);
             // Compared before it is cloned: the kept user is usually this one.
-            let user = self.vars.current_user.as_ref().filter(|identity| identity.contains('@'));
+            let user = self.vars.user.as_ref();
             match (&hooks.user, user) {
                 (Some(current), Some(user)) if Arc::ptr_eq(current, user) => {}
                 _ => hooks.user = user.cloned(),
@@ -278,7 +278,7 @@ impl Session {
                 restricted_sql: self.vars.restricted_sql,
                 statement_started: observation.started,
                 ru_details: Arc::clone(&observation.ru_details),
-                user: self.top_ru_user(),
+                user: self.vars.user.clone(),
                 // Go `ExecStmt.Exec`'s `SetProcessInfo` after `buildExecutor`:
                 // the process row's `State` is the status the build left.
                 process: self
@@ -678,12 +678,6 @@ impl Session {
             .map(|pending| Arc::clone(pending.source.digest.shared_str()))
     }
 
-    /// Go `vars.User.String()` for Top RU: `user@host`, empty with no user.
-    /// The session keeps the identity as that text already.
-    fn top_ru_user(&self) -> Option<Arc<str>> {
-        self.vars.current_user.clone().filter(|identity| identity.contains('@'))
-    }
-
     /// The session's statement ctx values, shared with the transactions and
     /// snapshots its statements use; see [`tidb_kv::StatementKvContextCell`].
     #[must_use]
@@ -763,7 +757,6 @@ impl Session {
         {
             return;
         }
-        let user = self.top_ru_user();
         let mut started = false;
         if let Some(observation) = &mut self.statement_observation {
             started = observation.label.is_empty();
@@ -776,7 +769,7 @@ impl Session {
                     stmt,
                     &self.statement_stats,
                     self.vars.restricted_sql,
-                    user.as_deref().unwrap_or_default(),
+                    self.vars.user.as_deref(),
                 );
             }
             observation.label = std::borrow::Cow::Borrowed(stmt.label());
@@ -1245,7 +1238,7 @@ impl Session {
                     tidb_log::Value::Str(observation.source.text.to_string()),
                 ));
             }
-            fields.push(tidb_log::Field::new("user", tidb_log::Value::Str(self.vars.current_user.as_deref().unwrap_or_default().to_owned())));
+            fields.push(tidb_log::Field::new("user", tidb_log::Value::Str(self.session_user_for_log())));
             tidb_logutil::bg_logger().info("CRUCIAL OPERATION", &fields);
             return;
         }
@@ -1281,7 +1274,7 @@ impl Session {
             ),
             tidb_log::Field::new(
                 "user",
-                tidb_log::Value::Str(self.vars.login_user.as_deref().unwrap_or_default().to_owned()),
+                tidb_log::Value::Str(self.vars.user.as_deref().map(|user| user.login_string()).unwrap_or_default()),
             ),
             tidb_log::Field::new("schemaVersion", tidb_log::Value::I64(schema_version)),
             tidb_log::Field::new("txnStartTS", tidb_log::Value::U64(start_ts)),
@@ -1329,7 +1322,7 @@ fn observe_control_statement_begin(
     stmt: &Stmt,
     stats: &Arc<tidb_topsql_stmtstats::StatementStats>,
     restricted_sql: bool,
-    user: &str,
+    user: Option<&tidb_parser::auth::UserIdentity>,
 ) {
     let mut phases = observation
         .phases
@@ -1672,10 +1665,6 @@ impl tidb_executor::exec_stmt_observation::FinishExecuteStmt for Session {
         &self.statement_stats
     }
 
-    fn top_ru_user(&self) -> String {
-        Session::top_ru_user(self).as_deref().unwrap_or_default().to_owned()
-    }
-
     fn statement_ru_session_facts(&self) -> tidb_executor::exec_stmt_observation::StatementRuSessionFacts {
         tidb_executor::exec_stmt_observation::StatementRuSessionFacts {
             root_eof: self.stmt_ctx_shared.statement_ru_root_eof(),
@@ -1705,7 +1694,7 @@ pub(crate) struct SessionStatementHooks {
     restricted_sql: bool,
     statement_started: tidb_goruntime::time::Instant,
     ru_details: Arc<tikv_client::RuDetails>,
-    user: Option<Arc<str>>,
+    user: Option<Arc<tidb_parser::auth::UserIdentity>>,
     process: Option<tidb_sessmgr::StatementStateUpdater>,
     autocommit: bool,
     in_trans_after_build: crate::txn::InTransAfterBuild,
@@ -1786,7 +1775,7 @@ impl tidb_sessionctx::StatementHooks for SessionStatementHooks {
             phases.sql_registered,
             &plan,
             &self.ru_details,
-            self.user.as_deref().unwrap_or_default(),
+            self.user.as_deref(),
         );
     }
 

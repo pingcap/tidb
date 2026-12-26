@@ -1897,11 +1897,10 @@ fn throw_err_if_in_mem_or_sys_db(
     context: &dyn DdlSessionContext,
     db: &str,
 ) -> Result<(), SqlQueryError> {
-    let login = context.ddl_login_user();
     tidb_ddl_build::table_lock::throw_err_if_in_mem_or_sys_db(
-        login
-            .as_ref()
-            .map(|(user, host)| (user.as_str(), host.as_str())),
+        context
+            .session_user()
+            .map(|user| (user.username.as_str(), user.hostname.as_str())),
         db,
     )
     .map_err(mysql_query_error)

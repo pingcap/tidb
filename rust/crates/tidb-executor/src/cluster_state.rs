@@ -575,10 +575,7 @@ use tidb_charset::Collation;
         else {
             return Ok(Vec::new());
         };
-        let login_username = self
-            .login_user
-            .as_deref()
-            .and_then(|identity| identity.split_once('@').map(|(user, _)| user));
+        let login_username = self.user.as_deref().map(|user| user.username.as_str());
         let has_process = self.has_process;
         let own_connection = self.own_process_id;
         let transactions: Vec<_> = registry
@@ -782,12 +779,11 @@ use tidb_charset::Collation;
     ) -> crate::table_reader::TiDbStoreReader {
         // Go carries Username/Hostname (the presented login), not AuthHostname.
         let user = self
-            .login_user
+            .user
             .as_deref()
-            .and_then(|identity| identity.split_once('@'))
-            .map(|(name, host)| tidb_proto::tipb::UserIdentity {
-                user_name: Some(name.to_owned()),
-                user_host: Some(host.to_owned()),
+            .map(|user| tidb_proto::tipb::UserIdentity {
+                user_name: Some(user.username.clone()),
+                user_host: Some(user.hostname.clone()),
             });
         let client: Arc<dyn tidb_kv::Client> = match (&self.server_info_syncer, &self.cluster_peer) {
             (Some(syncer), Some(peer)) => {

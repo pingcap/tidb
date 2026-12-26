@@ -23,7 +23,7 @@ use crate::*;
 fn root_session() -> (tidb_privilege::PrivilegeRegistry, Session) {
     let registry = tidb_privilege::PrivilegeRegistry::default();
     let mut session = Session::on_accounts(&registry);
-    session.set_user("root@%".to_owned(), "root@127.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "127.0.0.1", "root", "%"));
     (registry, session)
 }
 
@@ -346,15 +346,15 @@ fn dual_password_privilege_gates_match_go() {
         .unwrap();
 
     let shared = session.shared_catalog();
-    let open = |identity: &str| {
+    let open = |user: &str| {
         let mut peer = Session::with_catalog(SharedCatalog::clone(&shared));
         peer.attach_privileges(registry.clone());
-        peer.set_user(identity.to_owned(), identity.to_owned());
+        peer.set_user(tidb_parser::auth::UserIdentity::authenticated(user, "%", user, "%"));
         peer
     };
 
     // APPLICATION_PASSWORD_ADMIN alone is not authority over OTHERS.
-    let mut aponly = open("dpaponly@%");
+    let mut aponly = open("dpaponly");
     crate::tests_support::assert_err(
         aponly.run("alter user dpvictim identified by 'v2' retain current password"),
         1227,
@@ -373,14 +373,14 @@ fn dual_password_privilege_gates_match_go() {
     );
 
     // Self-service without APPLICATION_PASSWORD_ADMIN: denied, naming it.
-    let mut selfish = open("dpself@%");
+    let mut selfish = open("dpself");
     crate::tests_support::assert_err(selfish.run("set password = 's2' retain current password"), 1227, "Access denied; you need (at least one of) the APPLICATION_PASSWORD_ADMIN privilege(s) for this operation");
     crate::tests_support::assert_err(selfish.run("alter user 'dpself'@'%' identified by 's2' retain current password"), 1227, "Access denied; you need (at least one of) the APPLICATION_PASSWORD_ADMIN privilege(s) for this operation");
     // ... and ALTER USER USER() goes through the same gate.
     crate::tests_support::assert_err(selfish.run("alter user user() identified by 's2' retain current password"), 1227, "Access denied; you need (at least one of) the APPLICATION_PASSWORD_ADMIN privilege(s) for this operation");
 
     // With it: allowed, secondary set; DISCARD via USER() clears it.
-    let mut selfadmin = open("dpselfadmin@%");
+    let mut selfadmin = open("dpselfadmin");
     selfadmin
         .run("set password = 's2' retain current password")
         .unwrap();
@@ -406,7 +406,7 @@ fn dual_password_privilege_gates_match_go() {
 
     // Self-service dual-password must NOT piggy-back COMMENT: the extra
     // statement-level option routes it through the CREATE USER admin check.
-    let mut selfadmin2 = open("dpselfadmin@%");
+    let mut selfadmin2 = open("dpselfadmin");
     crate::tests_support::assert_err(
         selfadmin2.run("alter user 'dpselfadmin'@'%' discard old password comment 'x'"),
         1227,

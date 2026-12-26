@@ -131,9 +131,9 @@ pub fn fetch_show_tables(
     if !ctx.privilege_manager().db_is_visible(database) {
         let (user, host) = ctx
             .session_vars()
-            .current_user
+            .user
             .as_deref()
-            .and_then(|identity| identity.split_once('@'))
+            .map(tidb_parser::auth::UserIdentity::auth_account)
             .unwrap_or_default();
         return Err(crate::DriverError::from(
             tidb_plannererrors::ERR_DBACCESS_DENIED.gen_with_stack_by_args(&[

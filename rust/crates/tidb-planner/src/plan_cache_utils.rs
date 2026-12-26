@@ -1318,10 +1318,10 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
             .with_user_identity(
                 session
                     .get_session_vars()
-                    .current_user
+                    .user
                     .as_deref()
-                    .unwrap_or_default()
-                    .to_owned(),
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
             )
             .with_pessimistic_transaction(pessimistic_transaction)
             .with_read_only_mode(in_restricted_sql, restricted_read_only, super_read_only)

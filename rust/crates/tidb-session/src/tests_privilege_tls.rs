@@ -25,7 +25,7 @@ fn admission_policy_batch_tls_json_matches_go_order_omission_and_escaping() {
         let registry = PrivilegeRegistry::default();
         let mut session = Session::new();
         session.attach_privileges(registry.clone());
-        session.set_user("root@%".into(), "root@127.0.0.1".into());
+        session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "127.0.0.1", "root", "%"));
         let user = format!("encoding{index}");
         session
             .run(&format!(

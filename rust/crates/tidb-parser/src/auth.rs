@@ -55,6 +55,24 @@ pub struct UserIdentity {
 }
 
 impl UserIdentity {
+    /// The login `username`@`hostname` that matched the account
+    /// `auth_username`@`auth_hostname`.
+    pub fn authenticated(username: &str, hostname: &str, auth_username: &str, auth_hostname: &str) -> Self {
+        Self {
+            username: username.to_owned(),
+            hostname: hostname.to_owned(),
+            auth_username: auth_username.to_owned(),
+            auth_hostname: auth_hostname.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// The account the login matched.
+    #[must_use]
+    pub fn auth_account(&self) -> (&str, &str) {
+        (&self.auth_username, &self.auth_hostname)
+    }
+
     /// Restores the identity exactly as Go `UserIdentity.Restore` does.
     pub fn restore<W: RestoreWriter>(&self, context: &mut RestoreCtx<W>) {
         if self.current_user {

@@ -2150,7 +2150,7 @@ fn session_states_carry_the_variables_a_new_session_holds() {
 fn skip_init_globals_are_read_through_once_then_kept() {
     let (mut setter, mut reader, _) = two_sessions_sharing_globals();
     let mut unread = Session::with_catalog(setter.shared_catalog());
-    unread.set_user("root@%".to_owned(), "root@%".to_owned());
+    unread.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "%", "root", "%"));
     let read = |session: &mut Session| {
         scalar_text(session, "SELECT @@tidb_opt_tiflash_concurrency_factor")
     };

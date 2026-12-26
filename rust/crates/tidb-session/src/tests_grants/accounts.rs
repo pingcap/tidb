@@ -21,7 +21,7 @@ fn account_authentication_strings_follow_go_encode_password() {
 
     let registry = tidb_privilege::PrivilegeRegistry::default();
     let mut session = Session::on_accounts(&registry);
-    session.set_user("root@%".to_owned(), "root@127.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "127.0.0.1", "root", "%"));
 
     session
         .run("CREATE USER 'bob'@'%' IDENTIFIED BY 'bobpw'")
@@ -75,7 +75,7 @@ fn account_authentication_strings_follow_go_encode_password() {
 fn create_user_identified_with_stores_the_plugin_and_validates_credentials() {
     let registry = tidb_privilege::PrivilegeRegistry::default();
     let mut session = Session::on_accounts(&registry);
-    session.set_user("root@%".to_owned(), "root@127.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "127.0.0.1", "root", "%"));
 
     // `BY` hashes the caching_sha2 way and is a real 70-byte `$A$...` shape,
     // not the native `*40HEX` shape.
@@ -234,7 +234,7 @@ fn revoke_from_current_user_names_the_session_account() {
         .unwrap();
     let mut u4 = Session::with_catalog(session.shared_catalog());
     u4.attach_privileges(registry.clone());
-    u4.set_user("u4@%".to_owned(), "u4@localhost".to_owned());
+    u4.set_user(tidb_parser::auth::UserIdentity::authenticated("u4", "localhost", "u4", "%"));
     u4.run("REVOKE ALL ON *.* FROM CURRENT_USER()").unwrap();
     let grants = row_text(session.run("SHOW GRANTS FOR u4"));
     assert!(
@@ -455,7 +455,7 @@ fn show_create_user_reports_cannot_user_for_a_missing_account() {
 #[test]
 fn show_create_user_current_user_resolves_the_session_identity() {
     let mut session = session_with_privileges();
-    session.set_user("root@%".to_owned(), "root@127.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "127.0.0.1", "root", "%"));
     let rows = row_text(session.run("SHOW CREATE USER CURRENT_USER()"));
     assert!(rows[0][0].starts_with("CREATE USER `root`@`%` IDENTIFIED WITH"));
 }
@@ -713,7 +713,7 @@ fn show_create_user_renders_the_mysql_user_row() {
 fn account_statements_write_the_privilege_tables_like_go() {
     let privs = tidb_privilege::PrivilegeRegistry::default();
     let mut session = bootstrap_session(&privs);
-    session.set_user("root@%".into(), "root@%".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "%", "root", "%"));
     let rows = |session: &mut Session, sql: &str| row_text(session.run(sql));
     let run = |session: &mut Session, sql: &str| {
         session
@@ -972,5 +972,56 @@ fn alter_user_preserves_require() {
     assert_eq!(
         row_text(session.run("SHOW CREATE USER 'token_only'@'%'")),
         [["CREATE USER `token_only`@`%` IDENTIFIED WITH 'tidb_auth_token' AS '' REQUIRE NONE token_issuer issuer-abc PASSWORD EXPIRE DEFAULT ACCOUNT LOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT"]]
+    );
+}
+
+/// Go keeps `SessionVars.User` as separate fields, so a name's own `@` never
+/// ends it: `'root@x'@'%'` is not `'root'@'x@%'`, which the `'root'@'%'` row
+/// would match.
+#[test]
+fn a_user_named_like_root_with_an_at_sign_has_no_rights_of_root() {
+    let registry = tidb_privilege::PrivilegeRegistry::default();
+    let mut root = Session::on_accounts(&registry);
+    root.run("CREATE TABLE test.t (a INT)").unwrap();
+    root.run("CREATE USER 'root@x'@'%'").unwrap();
+    let mut session = session_as(&registry, root.shared_catalog(), "root@x", "%");
+    assert_err(
+        session.run("SELECT * FROM test.t"),
+        1142,
+        "SELECT command denied to user 'root@x'@'%' for table 't'",
+    );
+    assert_eq!(session.run("CREATE USER bob").unwrap_err().to_mysql_error().code, 1227);
+    assert!(!registry.user_exists("bob", "%"));
+}
+
+/// The statements that read the session's own account find one whose name
+/// holds an `@`.
+#[test]
+fn a_user_name_with_an_at_sign_works_as_any_other() {
+    let registry = tidb_privilege::PrivilegeRegistry::default();
+    let mut root = Session::on_accounts(&registry);
+    root.run("CREATE TABLE test.t (a INT)").unwrap();
+    root.run("CREATE USER 'a@b'@'%'").unwrap();
+    root.run("GRANT ALL ON *.* TO 'a@b'@'%'").unwrap();
+    root.run("CREATE ROLE rr").unwrap();
+    root.run("GRANT rr TO 'a@b'@'%'").unwrap();
+    let mut session = session_as(&registry, root.shared_catalog(), "a@b", "%");
+    session.run("USE test").unwrap();
+    session.run("INSERT INTO t VALUES (1)").unwrap();
+    assert_eq!(row_text(session.run("SELECT * FROM t")), [["1"]]);
+    assert_eq!(
+        row_text(session.run("SELECT CURRENT_USER(), USER()")),
+        [["a@b@%", "a@b@%"]]
+    );
+    assert_eq!(
+        row_text(session.run("SHOW GRANTS"))[0],
+        ["GRANT ALL PRIVILEGES ON *.* TO `a@b`@`%`"]
+    );
+    session.run("SET ROLE rr").unwrap();
+    assert_eq!(row_text(session.run("SELECT CURRENT_ROLE()")), [["`rr`@`%`"]]);
+    session.run("SET PASSWORD = 'x'").unwrap();
+    assert_eq!(
+        registry.auth_string("a@b", "%"),
+        Some(tidb_privilege::encode_password("x"))
     );
 }

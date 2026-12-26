@@ -166,7 +166,7 @@ fn extension_func_ctx() {
         user: "u1".into(),
         ..Default::default()
     }));
-    tk1.vars.auth_plugin = tidb_mysql::AuthNativePassword.into();
+    tk1.set_auth_plugin(tidb_mysql::AuthNativePassword);
     assert_eq!(row_text(tk1.run("select custom_get_ctx()")), [["done"]]);
 
     let (user, current_db, active_roles, conn) = seen.lock().unwrap().take().expect("invoked");

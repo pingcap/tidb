@@ -134,26 +134,12 @@ impl Session {
     }
     /// Go `stmtEventInfo.User`.
     pub fn extension_user(&self) -> Option<UserIdentity> {
-        let login = self.vars.login_user.as_deref()?;
-        let (username, hostname) = login.rsplit_once('@').unwrap_or((login, ""));
-        let (auth_username, auth_hostname) = self.current_identity().unwrap_or_default();
-        Some(UserIdentity {
-            username: username.into(),
-            hostname: hostname.into(),
-            auth_username: auth_username.into(),
-            auth_hostname: auth_hostname.into(),
-            auth_plugin: self.vars.auth_plugin.clone(),
-            current_user: false,
-        })
+        self.vars.user.as_deref().cloned()
     }
     /// Go `SessionVars.User.String()`: the matched account when there is
     /// one, else the login; empty for a session with no user.
     pub fn session_user_for_log(&self) -> String {
-        match self.extension_user() {
-            Some(user) if !user.auth_username.is_empty() => format!("{}@{}", user.auth_username, user.auth_hostname),
-            Some(user) => format!("{}@{}", user.username, user.hostname),
-            None => String::new(),
-        }
+        self.vars.user.as_deref().map(ToString::to_string).unwrap_or_default()
     }
 
     /// Go `clientConn.onExtensionConnEvent`'s session fields.

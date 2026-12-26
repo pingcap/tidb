@@ -4094,10 +4094,7 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
     }
 
     fn login_user(&self) -> Option<String> {
-        // Go `SessionVars.User.Username`: the name the process list shows.
-        self.current_identity()
-            .is_some()
-            .then(|| self.process_list_user())
+        self.vars.user.as_deref().map(|user| user.username.clone())
     }
 
     fn user_identity(&self) -> Option<(String, String)> {

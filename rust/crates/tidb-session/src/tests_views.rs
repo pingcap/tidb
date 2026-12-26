@@ -530,7 +530,7 @@ fn show_create_view_prints_the_stored_definition() {
 #[test]
 fn show_create_view_preserves_creator_identity_and_connection_collation() {
     let mut session = Session::new();
-    session.set_user("root@%".to_owned(), "root@127.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "127.0.0.1", "root", "%"));
     session
         .run("SET NAMES utf8mb4 COLLATE utf8mb4_general_ci")
         .unwrap();

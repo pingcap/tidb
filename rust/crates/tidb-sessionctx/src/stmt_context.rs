@@ -1953,33 +1953,6 @@ struct StmtSessionVars {
     global_sysvars: Option<Arc<dyn GlobalSysvarAccessor>>,
 }
 
-/// Go `SessionVars.User` of a session that matched the account
-/// `current_user` from the login `login_user` (each `user@host`; the login
-/// defaults to the account, and an unmatched login has empty
-/// `AuthUsername` / `AuthHostname`); `None` when neither is known.
-fn session_user(
-    current_user: Option<&str>,
-    login_user: Option<&str>,
-    auth_plugin: &str,
-) -> Option<Arc<tidb_parser::auth::UserIdentity>> {
-    let split = |identity: &str| {
-        let (user, host) = identity.rsplit_once('@').unwrap_or((identity, ""));
-        (user.to_owned(), host.to_owned())
-    };
-    login_user.or(current_user).map(|login| {
-        let (auth_username, auth_hostname) = current_user.map(split).unwrap_or_default();
-        let (username, hostname) = split(login);
-        Arc::new(tidb_parser::auth::UserIdentity {
-            username,
-            hostname,
-            current_user: false,
-            auth_username,
-            auth_hostname,
-            auth_plugin: auth_plugin.to_owned(),
-        })
-    })
-}
-
 impl tidb_expropt::SessionVars for StmtSessionVars {
     fn user(&self) -> Option<Arc<tidb_parser::auth::UserIdentity>> {
         self.user.clone()
@@ -2723,10 +2696,9 @@ pub struct StmtContextData {
     /// DDL workers use reorganization flags independently of statement class.
     reorg: bool,
     current_db: Option<Arc<str>>,
-    current_user: Option<Arc<str>>,
-    auth_plugin: std::borrow::Cow<'static, str>,
+    /// Go `SessionVars.User`.
+    user: Option<Arc<tidb_parser::auth::UserIdentity>>,
     connection_info: Option<Arc<tidb_variable::connection_info::ConnectionInfo>>,
-    login_user: Option<Arc<str>>,
     /// Go `tablelock.TableLockContext` of the session running the statement.
     table_lock_context: Option<SessionTableLocks>,
     /// Go `SessionVars.ActiveRoles`; `CURRENT_ROLE()` renders this only when
@@ -4017,14 +3989,10 @@ context_configuration! {
         self
     }
 
-    /// Go `SessionVars.ConnectionInfo` and `SessionVars.User.AuthPlugin`.
+    /// Go `SessionVars.ConnectionInfo`.
     #[must_use]
-    pub fn with_connection_info(mut self, info: Option<&Arc<tidb_variable::connection_info::ConnectionInfo>>, plugin: &str) -> Self {
+    pub fn with_connection_info(mut self, info: Option<&Arc<tidb_variable::connection_info::ConnectionInfo>>) -> Self {
         keep_or_set(&mut self.connection_info, info);
-        self.auth_plugin = static_or_owned(
-            plugin,
-            &["mysql_native_password", "caching_sha2_password", "tidb_sm3_password", "auth_socket", "tidb_auth_token", "authentication_ldap_sasl", "authentication_ldap_simple", ""],
-        );
         self
     }
 
@@ -4035,9 +4003,8 @@ context_configuration! {
     }
 
     /// Go `SessionVars.User`.
-    pub fn with_user(mut self, current_user: Option<&Arc<str>>, login_user: Option<&Arc<str>>) -> Self {
-        keep_or_set(&mut self.current_user, current_user);
-        keep_or_set(&mut self.login_user, login_user);
+    pub fn with_user(mut self, user: Option<&Arc<tidb_parser::auth::UserIdentity>>) -> Self {
+        keep_or_set(&mut self.user, user);
         self
     }
 
@@ -4993,8 +4960,7 @@ statement_context_fields! {
     // unchanged handle costs no count. The blacklists' would be written by
     // every connection.
     sticky{
-        current_user: None,
-        login_user: None,
+        user: None,
         connection_info: None,
         active_roles: None,
         column_stats_usage: None,
@@ -5037,7 +5003,6 @@ statement_context_fields! {
             string_type_flags: tidb_datatype::ConversionFlags::default(),
             reorg: false,
             current_db: None,
-            auth_plugin: std::borrow::Cow::Borrowed(""),
             table_lock_context: None,
             connection_id: None,
             selected_lock_keys: None,
@@ -6499,14 +6464,10 @@ impl StmtContext {
         self.table_lock_context.as_ref()
     }
 
-    /// Go `SessionVars.User`, as `user@host`.
-    pub fn login_user_name(&self) -> Option<&str> {
-        self.login_user.as_deref()
-    }
-
-    /// Go `SessionVars.User.String()` (the current user).
-    pub fn current_user_name(&self) -> Option<&str> {
-        self.current_user.as_deref()
+    /// Go `SessionVars.User`.
+    #[must_use]
+    pub fn session_user(&self) -> Option<&tidb_parser::auth::UserIdentity> {
+        self.user.as_deref()
     }
 
     /// The privilege answer the planner asks for a DEFINER view's definer.
@@ -6604,7 +6565,7 @@ impl StmtContext {
     /// The authenticated account used for `CURRENT_USER()`.
     #[must_use]
     pub fn authenticated_identity(&self) -> Option<(&str, &str)> {
-        self.current_user.as_deref()?.split_once('@')
+        self.user.as_deref().map(tidb_parser::auth::UserIdentity::auth_account)
     }
 
     /// Re-parses this statement's own text under its `sql_mode`. Every entry
@@ -8567,7 +8528,7 @@ impl StmtContext {
     /// Go `sctx.GetSessionVars()` as the statement's builtins see it.
     fn session_vars(&self) -> StmtSessionVars {
         StmtSessionVars {
-            user: session_user(self.current_user.as_deref(), self.login_user.as_deref(), &self.auth_plugin),
+            user: self.user.clone(),
             active_roles: self
                 .active_roles
                 .iter()
@@ -9339,10 +9300,7 @@ impl Columns for StmtContext {
     }
 
     fn auth_user(&self) -> Option<(String, String)> {
-        self.current_user.as_deref().map(|identity| {
-            let (user, host) = identity.rsplit_once('@').unwrap_or((identity, ""));
-            (user.to_owned(), host.to_owned())
-        })
+        self.authenticated_identity().map(|(user, host)| (user.to_owned(), host.to_owned()))
     }
 
     /// Go `shouldRemoveColumnNumbers` (`expression/column.go:456`).
@@ -10346,20 +10304,20 @@ mod tests {
     #[test]
     fn cached_stmt_ctx_keeps_session_handles_and_replaces_changed_ones() {
         let cache = CachedStmtCtx::new();
-        let first: Arc<str> = Arc::from("u1@%");
-        let second: Arc<str> = Arc::from("u2@%");
+        let first = Arc::new(tidb_parser::auth::UserIdentity::authenticated("u1", "localhost", "u1", "%"));
+        let second = Arc::new(tidb_parser::auth::UserIdentity::authenticated("u2", "localhost", "u2", "%"));
         let acquire = || cache.acquire_for_query(StatementMemory::default(), StmtContextSessionState::default());
-        drop(acquire().with_user(Some(&first), Some(&first)));
+        drop(acquire().with_user(Some(&first)));
         let ctx = acquire();
-        assert_eq!(ctx.current_user_name(), Some("u1@%"), "the reused context keeps the session's handle");
-        let ctx = ctx.with_user(Some(&first), Some(&first));
-        assert_eq!(Arc::strong_count(&first), 1 + 2);
+        assert_eq!(ctx.session_user(), Some(&*first), "the reused context keeps the session's handle");
+        let ctx = ctx.with_user(Some(&first));
+        assert_eq!(Arc::strong_count(&first), 1 + 1);
         drop(ctx);
-        let ctx = acquire().with_user(Some(&second), Some(&second));
-        assert_eq!(ctx.current_user_name(), Some("u2@%"));
+        let ctx = acquire().with_user(Some(&second));
+        assert_eq!(ctx.session_user(), Some(&*second));
         drop(ctx);
-        let ctx = acquire().with_user(None, None);
-        assert_eq!(ctx.current_user_name(), None);
+        let ctx = acquire().with_user(None);
+        assert_eq!(ctx.session_user(), None);
     }
 
     #[test]

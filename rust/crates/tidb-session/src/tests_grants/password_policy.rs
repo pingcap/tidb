@@ -79,7 +79,7 @@ fn validate_password_enforces_account_writes_and_scores_sql_values() {
         .run("CREATE USER 'operator'@'%' IDENTIFIED BY '!Abc87654321'")
         .unwrap();
     let original = registry.auth_string("operator", "%").unwrap();
-    session.set_user("operator@%".to_owned(), "operator@127.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("operator", "127.0.0.1", "operator", "%"));
 
     crate::tests_support::assert_err(session.run("ALTER USER CURRENT_USER() IDENTIFIED BY '1234'"), 1819, "Your password does not satisfy the current policy requirements (Require Password Length: 8)");
     assert_eq!(

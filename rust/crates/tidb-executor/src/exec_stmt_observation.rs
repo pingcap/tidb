@@ -728,10 +728,10 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         let (storage_kv, storage_mpp) =
             if observation.routed { (false, false) } else { (plan.facts().is_tikv, plan.facts().is_tiflash) };
         let login = self
-            .session_vars().login_user
+            .session_vars()
+            .user
             .as_deref()
-            .and_then(|identity| identity.split_once('@'))
-            .map(|(user, host)| (user.to_owned(), host.to_owned()));
+            .map(|user| (user.username.clone(), user.hostname.clone()));
         let keyspace_name = tidb_keyspace::get_keyspace_name_by_settings();
         let items = tidb_variable::slow_log::SlowQueryLogItems {
             txn_ts,
@@ -923,7 +923,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             conn_id,
             sess_alias: session_alias,
             txn_ts,
-            user: self.session_vars().current_user.as_deref().unwrap_or_default().to_owned(),
+            user: self.session_vars().user.as_deref().map(ToString::to_string).unwrap_or_default(),
             db: self.session_vars().current_db.clone(),
             table_ids,
             index_names: items.index_names,
@@ -1528,7 +1528,6 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
     /// The session's Top SQL statement stats (`sctx.GetStmtStats()`).
     fn statement_stats(&self) -> &Arc<tidb_topsql_stmtstats::StatementStats>;
     /// Go's Top RU user of the session.
-    fn top_ru_user(&self) -> String;
     /// What statement RU's terminal reads off the session.
     fn statement_ru_session_facts(&self) -> StatementRuSessionFacts;
 
@@ -1661,7 +1660,7 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
                 exec_duration_ns: i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX),
                 top_ru_enabled: top_ru,
                 ru_details: top_ru.then(|| Arc::clone(&observation.ru_details)),
-                user: if top_ru { self.top_ru_user() } else { String::new() },
+                user: self.session_vars().user.as_deref().filter(|_| top_ru).map(ToString::to_string).unwrap_or_default(),
                 total_ru_v2: statement_ru_total,
                 ..tidb_topsql_stmtstats::ExecFinishInfo::default()
             }),
@@ -1879,7 +1878,7 @@ pub fn observe_stmt_begin_for_top_profiling(
     sql_registered: bool,
     plan: &TopProfilingPlan,
     ru_details: &Arc<tikv_client::RuDetails>,
-    user: &str,
+    user: Option<&tidb_parser::auth::UserIdentity>,
 ) {
     use tidb_topsql_stmtstats::StatementObserver as _;
     if plan.is_fast_plan && !top_profiling {
@@ -1929,7 +1928,7 @@ pub fn observe_stmt_begin_for_top_profiling(
 #[must_use]
 pub fn top_profiling_begin_info(
     ru_details: &Arc<tikv_client::RuDetails>,
-    user: &str,
+    user: Option<&tidb_parser::auth::UserIdentity>,
 ) -> tidb_topsql_stmtstats::ExecBeginInfo {
     let top_ru = tidb_topsql_state::top_ru_enabled();
     let mut info = tidb_topsql_stmtstats::ExecBeginInfo {
@@ -1938,7 +1937,7 @@ pub fn top_profiling_begin_info(
     };
     if top_ru {
         info.ru_details = Some(Arc::clone(ru_details));
-        info.user = user.to_owned();
+        info.user = user.map(ToString::to_string).unwrap_or_default();
         // Go `stmtstats.NormalizeRUVersion(do.GetRUVersion())`.
         info.ru_version = tidb_topsql_stmtstats::normalize_ru_version(
             tidb_topsql_stmtstats::bound_ru_version(),

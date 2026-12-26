@@ -62,7 +62,7 @@ fn joined(session: &mut Session, sql: &str) -> String {
 #[test]
 fn a_failed_digest_fails_the_whole_history_batch() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session.run("CREATE TABLE t1(a INT, b INT, c INT, INDEX ia(a))").unwrap();
     session.run("CREATE TABLE t2(a INT, b INT, c INT, INDEX ia(a))").unwrap();
     session.run("INSERT INTO t1 SELECT * FROM t2 WHERE a = 1").unwrap();

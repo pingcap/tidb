@@ -68,7 +68,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
     /// Go `ErrMustChangePassword`.
     fn check_sandbox_mode(&self, specs: &[tidb_ast::CreateUserSpec]) -> Result<(), DriverError> {
         // Go `SessionVars.User.Username`, the claimed name.
-        let session_user = self.session_vars().login_user.as_deref().and_then(|user| user.rsplit_once('@')).map(|(user, _)| user);
+        let session_user = self.session_vars().user.as_deref().map(|user| user.username.as_str());
         for spec in specs {
             let has_auth_string = matches!(
                 spec.auth,

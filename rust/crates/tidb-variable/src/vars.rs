@@ -677,17 +677,12 @@ pub struct SessionVars {
     pub stmt_type_is_do: bool,
     /// Go `SessionVars.SysErrorCount`.
     pub sys_error_count: usize,
-    /// Go `SessionVars.User` in its two spellings: the matched grant
-    /// identity `CURRENT_USER()` reports and the login identity `USER()`
-    /// reports. Empty until a front end authenticates one.
-    /// (Go `SessionVars.User (rendered)`.)
-    pub current_user: Option<std::sync::Arc<str>>,
-    /// Go `SessionVars.User.AuthPlugin`.
-    pub auth_plugin: String,
+    /// Go `SessionVars.User`: the login and the account it matched, `None`
+    /// until a front end authenticates one. A name may hold any character,
+    /// `@` too: never join its parts to split them again.
+    pub user: Option<std::sync::Arc<tidb_parser::auth::UserIdentity>>,
     /// Go `SessionVars.ConnectionInfo`.
     pub connection_info: Option<std::sync::Arc<crate::connection_info::ConnectionInfo>>,
-    /// Go `SessionVars.User.AuthUsername@AuthHostname (rendered)`.
-    pub login_user: Option<std::sync::Arc<str>>,
     /// Go `SessionVars.ActiveRoles`: the `(user, host)` of each role `SET
     /// ROLE` activated for this session.
     pub active_roles: std::sync::Arc<Vec<(String, String)>>,
@@ -1168,11 +1163,9 @@ impl Default for SessionVars {
             stmt_type_is_set: false,
             stmt_type_is_do: false,
             sys_error_count: 0,
-            current_user: None,
-            auth_plugin: String::new(),
+            user: None,
             connection_info: None,
             active_roles: std::sync::Arc::default(),
-            login_user: None,
             connection_id: None,
             client_capability: 0,
             enable_row_level_checksum: tidb_vardef::ENABLE_ROW_LEVEL_CHECKSUM

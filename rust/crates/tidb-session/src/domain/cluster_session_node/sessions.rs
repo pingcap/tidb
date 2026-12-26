@@ -149,10 +149,12 @@ impl DomainSessions for Domain {
         session.set_restricted_sql(identity.is_internal());
         // Go's internal sessions have no `SessionVars.User`.
         if !identity.is_internal() {
-            session.set_user(
-                format!("{}@{}", identity.username(), identity.host()),
-                format!("{}@{}", identity.username(), context.peer_addr.host()),
-            );
+            session.set_user(tidb_parser::auth::UserIdentity::authenticated(
+                identity.username(),
+                &context.peer_addr.host(),
+                identity.username(),
+                identity.host(),
+            ));
         }
         session.set_client_capability(context.client_capability);
         session.set_tls_state(context.tls_state.clone());

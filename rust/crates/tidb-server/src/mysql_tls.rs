@@ -1062,7 +1062,7 @@ mod account_tls_batch_tests {
         assert!(session.run("ALTER INSTANCE RELOAD TLS").is_err());
         assert!(Arc::ptr_eq(&manager.current().unwrap().certificate, &reloaded.certificate));
         session.attach_privileges(tidb_privilege::PrivilegeRegistry::default());
-        session.set_user("limited@%".into(), "limited@localhost".into());
+        session.set_user(tidb_parser::auth::UserIdentity::authenticated("limited", "localhost", "limited", "%"));
         let error = session
             .run("ALTER INSTANCE RELOAD TLS")
             .unwrap_err()

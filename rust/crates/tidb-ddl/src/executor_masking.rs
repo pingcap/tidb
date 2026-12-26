@@ -328,7 +328,7 @@ impl MaskingExec<'_> {
             restrict_ops,
             created_at: now,
             updated_at: now,
-            created_by: self.context.ddl_current_user().unwrap_or_default(),
+            created_by: self.context.session_user().map(ToString::to_string).unwrap_or_default(),
             updated_by: String::new(),
             state: SchemaState::NONE,
         })
@@ -404,11 +404,8 @@ impl MaskingExec<'_> {
         ) == Some(false)
         {
             let (user, host) = context
-                .ddl_current_user()
-                .map(|identity| {
-                    let (user, host) = identity.rsplit_once('@').unwrap_or((&identity, ""));
-                    (user.to_owned(), host.to_owned())
-                })
+                .session_user()
+                .map(|user| (user.auth_username.clone(), user.auth_hostname.clone()))
                 .unwrap_or_default();
             return Err(MysqlError::from_terror(
                 &tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[

@@ -906,7 +906,7 @@ fn slow_query_cache_queues_only_select() {
     let dir = log_dir("cache-queues-only-select");
     let (slow, _) = install_loggers(&dir);
     let mut tk = Session::new();
-    tk.set_user("root@%".into(), "root@localhost".into());
+    tk.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     tk.run(&format!("set @@tidb_slow_query_file='{slow}'")).unwrap();
     tk.run("create table only_select (a int)").unwrap();
     tk.run("prepare only_select_ps from 'select 31 from only_select'").unwrap();

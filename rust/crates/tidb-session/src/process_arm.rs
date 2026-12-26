@@ -40,15 +40,6 @@ impl Session {
         }))
     }
 
-    /// The `User` column: Go reports the bare user name, while this session
-    /// stores the login identity as `user@host`.
-    pub(crate) fn process_list_user(&self) -> String {
-        match &self.vars.login_user {
-            Some(user) => user.split('@').next().unwrap_or_default().to_owned(),
-            None => String::new(),
-        }
-    }
-
     /// Installs the node's process registry for a session with no process
     /// entry (see `Session::domain_process_registry`).
     pub(crate) fn set_domain_process_registry(&mut self, registry: tidb_sessmgr::ProcessRegistry) {
@@ -66,14 +57,10 @@ impl Session {
             domain_registry: self.vars.restricted_sql.then(|| self.domain_process_registry.clone()).flatten(),
             connection_id: self.vars.connection_id.unwrap_or(0),
             own_process_id: self.process.as_ref().map(|guard| guard.id()),
-            process_user: self.process_list_user(),
             current_db: self.vars.current_db.clone(),
             status: self.server_status_2_str(),
             resource_group: self.active_resource_group.clone(),
-            login_user: self.vars.login_user.as_deref().map(str::to_owned),
-            auth_identity: self
-                .current_identity()
-                .map(|(user, host)| (user.to_owned(), host.to_owned())),
+            user: self.vars.user.clone(),
             scan_concurrency: self.dist_sql_scan_concurrency(),
             visibility: self.schema_visibility(),
             index_usage: std::sync::Arc::clone(&self.index_usage_collector),
@@ -116,7 +103,7 @@ impl Session {
                     )
                 })
             })
-            || self.vars.login_user.is_none()
+            || self.vars.user.is_none()
     }
 
 }

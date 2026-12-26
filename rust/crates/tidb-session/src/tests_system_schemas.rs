@@ -445,7 +445,7 @@ fn data_lock_waits_reads_the_storage_provider_with_go_privilege_and_encoding() {
     }]));
 
     let mut session = Session::new();
-    session.set_user("alice@%".to_owned(), "alice@127.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("alice", "127.0.0.1", "alice", "%"));
     session.set_data_lock_waits_provider(provider);
     let error = session
         .run("SELECT * FROM information_schema.DATA_LOCK_WAITS")
@@ -478,7 +478,7 @@ fn tidb_trx_reads_live_transactions_with_go_visibility_and_digest_history() {
     let registry = process::ProcessRegistry::default();
 
     let mut alice = Session::new();
-    alice.set_user("alice@%".to_owned(), "alice@10.0.0.1".to_owned());
+    alice.set_user(tidb_parser::auth::UserIdentity::authenticated("alice", "10.0.0.1", "alice", "%"));
     let alice_guard = registry.register(
         11,
         "alice".to_owned(),
@@ -490,7 +490,7 @@ fn tidb_trx_reads_live_transactions_with_go_visibility_and_digest_history() {
     alice.run("BEGIN").unwrap();
 
     let mut bob = Session::new();
-    bob.set_user("bob@%".to_owned(), "bob@10.0.0.2".to_owned());
+    bob.set_user(tidb_parser::auth::UserIdentity::authenticated("bob", "10.0.0.2", "bob", "%"));
     let bob_guard = registry.register(
         22,
         "bob".to_owned(),
@@ -1538,7 +1538,7 @@ fn tidb_index_usage_records_a_partitioned_global_index_point_read() {
 #[test]
 fn tidb_statements_stats_reads_the_global_cumulative_summary() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     let sql = "SELECT 101112 + 131415 AS observation_cumulative";
     let (_, digest) = normalize_statement_digest(sql);
     session.run(sql).unwrap();
@@ -1573,7 +1573,7 @@ fn client_errors_summary_uses_the_shared_counters_and_process_rules() {
     increment_error(1146, "bob", "host-b");
 
     let mut session = Session::new();
-    session.set_user("alice@%".to_owned(), "alice@host-a".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("alice", "host-a", "alice", "%"));
     assert!(session
         .run("SELECT * FROM information_schema.CLIENT_ERRORS_SUMMARY_GLOBAL")
         .is_err());
@@ -1639,7 +1639,7 @@ fn transaction_observation_batch_summary_completion_visibility_and_physical_iden
             "{rows:?}"
         );
     }
-    session.set_user("alice@%".into(), "alice@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("alice", "localhost", "alice", "%"));
     assert!(row_text(session.run("SELECT * FROM information_schema.TRX_SUMMARY")).is_empty());
     session.set_process_privilege(true);
     assert!(!row_text(session.run("SELECT * FROM information_schema.TRX_SUMMARY")).is_empty());

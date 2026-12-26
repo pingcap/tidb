@@ -21,7 +21,7 @@ use tidb_topsql_stmtstats::{global_aggregator, Collector, StatementStatsMap};
 #[test]
 fn observation_batch_completed_sql_reaches_summary_reader() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session.run("SELECT 918273 + 4").unwrap();
     let (_, rows) = tests_support::query_text(
         &mut session,
@@ -38,7 +38,7 @@ fn observation_batch_completed_sql_reaches_summary_reader() {
 #[test]
 fn the_summary_keeps_the_plans_index_names_and_digest() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session.run("create table summary_idx (a int, b int, key kb(b))").unwrap();
     session.run("select a from summary_idx use index(kb) where b = 3").unwrap();
     let (_, rows) = tests_support::query_text(
@@ -56,7 +56,7 @@ fn the_summary_keeps_the_plans_index_names_and_digest() {
 #[test]
 fn mock_plan_row_count_reaches_the_summary_plan() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session.run("create table mock_rows (a int, b varchar(10), key k(a))").unwrap();
     let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/planner/core/mockPlanRowCount", "return(100)");
     session.run("select * from mock_rows where a=2").unwrap();
@@ -89,7 +89,7 @@ fn observation_batch_completed_sql_reaches_topsql_aggregator() {
     let aggregator = global_aggregator();
     aggregator.register_collector(collector.clone());
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session.run("SELECT 765432 + 9").unwrap();
     let stats = Arc::clone(&session.statement_stats);
     assert!(!stats.finished());
@@ -129,7 +129,7 @@ fn summary_execution_count(sql: &str) -> u64 {
 #[test]
 fn observation_batch_streaming_result_publishes_once_at_close() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     let sql = "SELECT 123 AS observation_close";
     let before = summary_execution_count(sql);
     let mut result =
@@ -177,7 +177,7 @@ fn observation_batch_persistent_sql_reads_memory_and_disk_and_flushes() {
     })
     .unwrap();
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     let sql = "SELECT 789 AS observation_persistent";
     let (_, digest) = normalize_statement_digest(sql);
     session.run(sql).unwrap();
@@ -239,7 +239,7 @@ fn stmt_summary_sample_redaction() {
     });
 
     let mut tk = Session::new();
-    tk.set_user("root@%".into(), "root@localhost".into());
+    tk.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     let (_, old_mode) = tests_support::query_text(&mut tk, "select @@global.tidb_redact_log");
     tk.run("set global tidb_redact_log = ON").unwrap();
     // client-go's logs follow the same switch.
@@ -304,7 +304,7 @@ fn stmt_summary_v2_sample_keeps_arguments_and_secure_text() {
     });
 
     let mut tk = Session::new();
-    tk.set_user("root@%".into(), "root@localhost".into());
+    tk.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     tk.run("set tidb_enable_non_prepared_plan_cache = 0").unwrap();
     tk.run("create table sample_args (a varchar(64), b int)").unwrap();
     tk.run("prepare s from 'select * from sample_args where a = ? and b = ?'").unwrap();
@@ -349,7 +349,7 @@ fn stmt_summary_v2_sample_keeps_arguments_and_secure_text() {
 #[test]
 fn stmt_summary_sample_follows_tidb_redact_log() {
     let mut tk = Session::new();
-    tk.set_user("root@%".into(), "root@localhost".into());
+    tk.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     tk.run("set tidb_enable_non_prepared_plan_cache = 0").unwrap();
     tk.run("create table sample_mode (a varchar(64))").unwrap();
     tk.run("set global tidb_redact_log = ON").unwrap();
@@ -383,7 +383,7 @@ fn stmt_summary_sample_follows_tidb_redact_log() {
 #[test]
 fn stmt_summary_commit_prev_sample_follows_tidb_redact_log() {
     let mut tk = Session::new();
-    tk.set_user("root@%".into(), "root@localhost".into());
+    tk.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     tk.run("create table prev_redaction (a varchar(64))").unwrap();
     tk.run("set global tidb_redact_log = ON").unwrap();
     tk.run("begin").unwrap();
@@ -408,7 +408,7 @@ fn stmt_summary_commit_prev_sample_follows_tidb_redact_log() {
 fn observation_batch_disabled_summary_clears_commit_predecessor() {
     use tidb_stmtsummary::v2::stmtsummary::{enabled, set_enabled};
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session.run("SELECT 1 AS observation_enabled").unwrap();
     assert!(session.previous_summary_statement.is_some());
     let sql = "SELECT 2 AS observation_disabled";
@@ -426,15 +426,12 @@ fn observation_batch_disabled_summary_clears_commit_predecessor() {
 #[test]
 fn observation_batch_reader_filters_statements_by_authenticated_user() {
     let mut root = Session::new();
-    root.set_user("root@%".into(), "root@localhost".into());
+    root.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     let sql = "SELECT 314159 AS observation_private";
     root.run(sql).unwrap();
     let (_, digest) = normalize_statement_digest(sql);
     let mut alice = Session::new();
-    alice.set_user(
-        "observation_alice@%".into(),
-        "observation_alice@localhost".into(),
-    );
+    alice.set_user(tidb_parser::auth::UserIdentity::authenticated("observation_alice", "localhost", "observation_alice", "%"));
     let (_, rows) = tests_support::query_text(
         &mut alice,
         &format!(
@@ -450,7 +447,7 @@ fn observation_batch_reader_filters_statements_by_authenticated_user() {
 #[test]
 fn observation_batch_prepared_execution_records_original_sql() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     let sql = "SELECT ? AS observation_prepared";
     let prepared = crate::tests_support::prepare_binary(&mut session, sql);
     let before = summary_execution_count(sql);
@@ -461,7 +458,7 @@ fn observation_batch_prepared_execution_records_original_sql() {
 #[test]
 fn observation_batch_routed_completion_waits_for_durable_outcome() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     let sql = "SET @observation_durable = 19";
     let stmt = session.parse_statement(sql).unwrap();
     let before = summary_execution_count(sql);
@@ -488,7 +485,7 @@ fn observation_batch_routed_completion_waits_for_durable_outcome() {
 #[test]
 fn observation_batch_sql_execute_uses_retained_statement_digest() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     let sql = "SELECT ? AS observation_named_execute";
     session
         .run("PREPARE observation_named FROM 'SELECT ? AS observation_named_execute'")
@@ -543,7 +540,7 @@ fn observation_batch_persistent_instance_getters_read_live_config() {
 #[test]
 fn observation_batch_dml_scratch_success_waits_for_durable_failure() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session
         .run("CREATE TABLE observation_durable_dml (id BIGINT PRIMARY KEY)")
         .unwrap();
@@ -563,7 +560,7 @@ fn observation_batch_dml_scratch_success_waits_for_durable_failure() {
 #[test]
 fn observation_batch_durable_named_execute_keeps_retained_sql() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session
         .run("CREATE TABLE observation_named_dml (id BIGINT PRIMARY KEY)")
         .unwrap();
@@ -607,7 +604,7 @@ fn observation_batch_failed_physical_planning_is_not_an_execution() {
 #[test]
 fn observation_batch_tables_and_phase_times_follow_real_statement() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session
         .run("CREATE TABLE observation_attribution_table (id INT)")
         .unwrap();
@@ -636,7 +633,7 @@ fn observation_batch_tables_and_phase_times_follow_real_statement() {
 #[test]
 fn observation_batch_real_query_records_parse_and_compile_phases() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     let sql = "SELECT 901 AS observation_phase_clock";
     session.run(sql).unwrap();
     let (_, digest) = normalize_statement_digest(sql);
@@ -662,7 +659,7 @@ fn observation_batch_prepared_cache_keeps_tables_and_one_execution_per_call() {
     use tidb_topsql_state::{disable_top_sql, enable_top_sql};
     enable_top_sql();
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session
         .run("CREATE TABLE observation_prepared_table (id INT PRIMARY KEY)")
         .unwrap();
@@ -708,7 +705,7 @@ fn observation_batch_prepared_cache_keeps_tables_and_one_execution_per_call() {
 #[test]
 fn observation_batch_frontend_parse_is_transferred_and_not_reused() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     let sql = "SELECT 902 AS observation_frontend_parse";
     let mut result = crate::tests_support::execute_stmt(&mut session, sql).expect("rows expected");
     result.source().close().unwrap();
@@ -810,7 +807,7 @@ fn observation_plan_samples(sql: &str) -> (String, String) {
 #[test]
 fn observation_plan_batch_encoded_plan_reaches_summary() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session
         .run("CREATE TABLE observation_encoded (id INT)")
         .unwrap();
@@ -855,7 +852,7 @@ fn observation_plan_batch_binary_switch_is_live_across_sessions() {
 #[test]
 fn observation_plan_batch_binary_prepared_keeps_summary_plan() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session
         .run("CREATE TABLE observation_binary_prepared (id INT PRIMARY KEY)")
         .unwrap();
@@ -977,7 +974,7 @@ fn observation_plan_batch_topsql_disabled_and_disable_mid_execution() {
 #[test]
 fn observation_plan_batch_join_cte_and_dml_keep_tree_ownership() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session
         .run("CREATE TABLE observation_tree (id INT PRIMARY KEY, v INT)")
         .unwrap();
@@ -1049,7 +1046,7 @@ fn observation_plan_batch_disabled_set_skips_begin_but_dml_does_not() {
 #[test]
 fn cte_scope_batch_summary_attributes_real_table_shadowed_in_sibling() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session.run("CREATE TABLE cte_observation (a INT)").unwrap();
     let sql = "SELECT t.a FROM cte_observation t JOIN (WITH cte_observation AS (SELECT 1 AS a) SELECT a FROM cte_observation) d ON TRUE";
     session.run(sql).unwrap();
@@ -1068,7 +1065,7 @@ fn cte_scope_batch_summary_attributes_real_table_shadowed_in_sibling() {
 #[test]
 fn ddl_visit_batch_summary_keeps_both_rename_tables_and_like_source() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session
         .run("CREATE TABLE ddl_visit_source (a INT)")
         .unwrap();
@@ -1153,7 +1150,7 @@ fn kv_exec_counter_batch_admission_and_request_enable_windows() {
 fn sensitive_statements_reach_the_summary_redacted() {
     let registry = tidb_privilege::PrivilegeRegistry::default();
     let mut session = tests_support::bootstrap_session(&registry);
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session
         .run("create user user_sensitive_b69 identified by '123456789'")
         .unwrap();
@@ -1320,7 +1317,7 @@ fn statement_context_carries_statement_kv_context() {
 #[test]
 fn failed_statement_summary_counts_no_warning_for_its_error_row() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session.run("use test").unwrap();
     session
         .run("create table stmt_summary_err_row(id int primary key)")
@@ -1353,7 +1350,7 @@ fn observation_binary_point_get_reaches_summary_and_top_sql() {
     use tidb_topsql_state::{disable_top_sql, enable_top_sql};
     enable_top_sql();
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session
         .run("CREATE TABLE observation_point_get (id INT PRIMARY KEY)")
         .unwrap();
@@ -1485,7 +1482,7 @@ fn observation_batch_top_sql_registers_texts_and_labels_the_thread() {
 #[test]
 fn observation_batch_summary_records_the_profilers_tidb_cpu_time() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     let usages = std::sync::Arc::clone(session.sql_cpu_usages());
     let profiler = std::thread::spawn(move || {
         tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
@@ -1513,7 +1510,7 @@ fn observation_batch_summary_records_the_profilers_tidb_cpu_time() {
 #[test]
 fn observation_batch_summary_records_why_the_plan_cache_was_refused() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     let sql = "SELECT ? + 1 AS observation_unqualified";
     let prepared = crate::tests_support::prepare_binary(&mut session, sql);
     crate::tests_support::execute_binary(&mut session, &prepared, &[1]);
@@ -1538,7 +1535,7 @@ fn observation_batch_summary_records_why_the_plan_cache_was_refused() {
 #[test]
 fn observation_batch_summary_keeps_no_refusal_reason_from_the_previous_statement() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session
         .run("CREATE TABLE observation_qualified (id BIGINT PRIMARY KEY)")
         .unwrap();

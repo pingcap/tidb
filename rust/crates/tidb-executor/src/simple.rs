@@ -43,9 +43,9 @@ pub fn execute_use(
     if !ctx.privilege_manager().db_is_visible(name) {
         let vars = ctx.session_vars();
         let (user, host) = vars
-            .current_user
+            .user
             .as_deref()
-            .and_then(|identity| identity.split_once('@'))
+            .map(tidb_parser::auth::UserIdentity::auth_account)
             .unwrap_or_default();
         return Err(DriverError::from(
             tidb_plannererrors::ERR_DBACCESS_DENIED.gen_with_stack_by_args(&[
@@ -115,10 +115,9 @@ pub fn execute_set_role(
     }
     let account = ctx
         .session_vars()
-        .current_user
+        .user
         .as_deref()
-        .and_then(|identity| identity.split_once('@'))
-        .map(|(user, host)| (user.to_owned(), host.to_owned()))
+        .map(|user| (user.auth_username.clone(), user.auth_hostname.clone()))
         .ok_or_else(|| {
             DriverError::unsupported("CURRENT_USER requires a session with an authenticated identity")
         })?;

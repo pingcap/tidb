@@ -299,7 +299,7 @@ impl BudgetSession {
         let counts = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<&str, u64>::new()));
         let sent = std::sync::Arc::clone(&counts);
         self.session.set_store_send_hook(Some(std::sync::Arc::new(move |request| {
-            let internal = request.tikv_context().is_some_and(|context| context.request_source.starts_with("internal"));
+            let internal = request.tikv_context().is_some_and(|context| context.request_source.contains("internal"));
             if let (false, Some(command)) = (internal, request.command()) {
                 *sent.lock().unwrap().entry(command.name()).or_default() += 1;
             }
@@ -777,7 +777,7 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
     tidb_logutil::set_level("info").unwrap();
     let mut session = Session::new();
     // A connection has a user; without one the statement summary skips it.
-    session.set_user("root@%".to_owned(), "root@%".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "%", "root", "%"));
     session
         .run("create table sbtest1 (id int not null auto_increment, k int not null default 0, c char(120) not null default '', pad char(60) not null default '', primary key (id), key k_1 (k))")
         .unwrap();

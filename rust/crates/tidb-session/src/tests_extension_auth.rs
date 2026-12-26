@@ -114,10 +114,12 @@ fn login(
         .authenticate_native(user, "localhost", &[], response)
         .unwrap();
     let mut session = store.new_session().unwrap();
-    session.set_user(
-        format!("{}@{}", identity.username(), identity.host()),
-        format!("{user}@localhost"),
-    );
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated(
+        user,
+        "localhost",
+        identity.username(),
+        identity.host(),
+    ));
     session.attach_privileges(users.accounts());
     session.set_auth_plugin(identity.auth_plugin());
     session
