@@ -4,7 +4,6 @@ code	tidb-ast::redact_url tidb-br::storage_url_for_restore_hash	51
 code	tidb-autoid-service::alloc_auto_id tidb-autoid::alloc	44
 code	tidb-copr::build_exceeds_bound_diag_fields tidb-copr::handle_cop_other_error	125
 code	tidb-copr::mpp_error_fields tidb-executor::dispatch_log_fields	41
-code	tidb-datatype::calendar_time tidb-ddl-build::statement_instant_text	80
 code	tidb-datatype::default_field_type_for_value tidb-datatype::parser_default_field_type_for_value	370
 code	tidb-ddl-build::add_index_column_flag tidb-ddl::drop_index_column_flag	41
 code	tidb-ddl-build::build_column tidb-ddl-build::process_modify_column_options	147
@@ -96,7 +95,7 @@ code	tidb-planner-core-operator-logicalop::deep_clone tidb-planner-core-operator
 code	tidb-planner-core-operator-physicalop::adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio tidb-planner-core-operator-physicalop::adjust_three_stage_single_distinct	247
 code	tidb-planner-core-operator-physicalop::adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio tidb-planner::heavy_topn_split	43
 code	tidb-planner-core-operator-physicalop::append_extra_handle_col tidb-planner::convert_mpp_join_partition_keys_if_need	49
-code	tidb-planner-core-operator-physicalop::partition_table_scan_to_pb_for_flash tidb-planner-core-operator-physicalop::to_pb	132
+code	tidb-planner-core-operator-physicalop::partition_table_scan_to_pb_for_flash tidb-planner-core-operator-physicalop::to_pb	127
 code	tidb-planner-core-rule::discounted_handle_prefix tidb-planner::partial_handle_columns	51
 code	tidb-planner::build_compare_materialized_view tidb-planner::build_ddl	177
 code	tidb-planner::build_complete_diff_handle_cols tidb-planner::build_mv_table_pk_handle_cols	103
@@ -222,7 +221,7 @@ idle	tidb-expr::extract_columns_set_from_expressions	12
 idle	tidb-expr::filter_out_in_place	15
 idle	tidb-expr::find_field_name_idx_by_col_name	5
 idle	tidb-expr::get_extra_handle_column	10
-idle	tidb-expr::get_time_value	81
+idle	tidb-expr::get_time_value	78
 idle	tidb-expr::in_column_array	5
 idle	tidb-expr::maketime_row	21
 idle	tidb-expr::pos_from_position_expr	14
@@ -1229,7 +1228,7 @@ text	infoSyncer is not initialized	2
 text	ingest parameter metadata is unavailable from this storage owner	2
 text	invalid bytes to decode value	2	client-go keeps its own util/codec beside pkg/util/codec
 text	invalid encoded key flag	2	Go codec.DecodeOne's text inside the record-key error; tidb-structure's belongs to its own key format
-text	invalid index column offset	3
+text	invalid index column offset	2
 text	invalid marker byte, group bytes	2	client-go keeps its own util/codec beside pkg/util/codec
 text	invalid padding byte, group bytes	2	client-go keeps its own util/codec beside pkg/util/codec
 text	invalid validate_password numeric setting	2
@@ -1409,11 +1408,9 @@ type	tidb-charset::Charset tidb-format-textrow::ResultCharset	7
 type	tidb-charset::Charset tidb-lightning-mydump::SourceCharset	6
 type	tidb-charset::Encoding tidb-format-textrow::ResultCharset	6
 type	tidb-config::AsyncCommit tikv-client-rs::AsyncCommit	4
-type	tidb-config::CoprocessorCache tidb-copr::CoprCacheConfig	4
 type	tidb-config::CoprocessorCache tikv-client-rs::CoprocessorCache	4
 type	tidb-config::RuV2TiKVConfig tikv-client-rs::Ruv2TiKvConfig	9
 type	tidb-config::TiKVClient tikv-client-rs::TiKvClient	31
-type	tidb-copr::CoprCacheConfig tikv-client-rs::CoprocessorCache	4
 type	tidb-datatype::Datum tidb-planner::PreparedParameterType	18
 type	tidb-datatype::DatumKind tidb-planner::PreparedParameterType	18
 type	tidb-datatype::DecimalError tidb-datatype::DecimalParseError	4
@@ -1509,7 +1506,6 @@ type	tikv-client-rs::MicroserviceMember tikv-client-rs::ServiceRegistryEntry	5
 type	tikv-client-rs::MicroserviceMember tikv-client-rs::ServiceRegistryEntryWire	5
 type	tikv-client-rs::Region tikv-client-rs::RegionWithLeaderData	4
 type	tikv-client-rs::ServiceRegistryEntry tikv-client-rs::ServiceRegistryEntryWire	6
-type	tikv-client-rs::SnapshotIterator tikv-client-rs::SyncSnapshotIterator	7
 type	tikv-client-rs::SnapshotRequestType tikv-client-rs::SnapshotRpcCommand	4
 type	tikv-client-rs::TrafficDetails tikv-client-rs::TrafficDetailsSnapshot	8
 words	tidb-ast::deserialize tidb-ddl-serverstate::deserialize	17
@@ -1789,7 +1785,6 @@ words	tidb-planner::point_get_value tidb-planner::point_get_value_overflowed	8
 words	tidb-planner::resolve_from_plan_name tidb-planner::source_name	20
 words	tidb-planner::rewrite_gby_exprs_with_plan tidb-planner::rewrite_on_condition	8
 words	tidb-planner::row_number_partition_is_unique tidb-planner::window_is_topn	22
-words	tidb-planner::split_index_filter_conditions@mv_index.rs tidb-planner::split_index_filter_conditions@ordinary.rs	3
 words	tidb-planner::view_invalid tidb-session::view_invalid	4
 words	tidb-planner::write_redact tidb-redact::write_redact	2
 words	tidb-privilege::export_attributes tidb-privilege::patch	14
@@ -1842,7 +1837,6 @@ words	tikv-client-rs::append_go_json_value tikv-client-rs::append_protobuf_value
 words	tikv-client-rs::append_protobuf_value tikv-client-rs::go_json_is_empty	13
 words	tikv-client-rs::apply_store tikv-client-rs::set_single_region_store	35
 words	tikv-client-rs::batch_get_with_options@kv_snapshot.rs tikv-client-rs::batch_get_with_options@union_store.rs	8
-words	tikv-client-rs::close@snapshot.rs tikv-client-rs::close@sync_snapshot.rs	4
 words	tikv-client-rs::current_timestamp tikv-client-rs::store_timestamp_blocking	7
 words	tikv-client-rs::end_bound tikv-client-rs::key_in_range	4
 words	tikv-client-rs::extract_key_error tikv-client-rs::from	19
@@ -1858,10 +1852,8 @@ words	tikv-client-rs::leader_store_state@client.rs tikv-client-rs::leader_store_
 words	tikv-client-rs::merge@requests.rs tikv-client-rs::merge@requests.rs	6
 words	tikv-client-rs::name tikv-client-rs::normalize_connectivity_state	8
 words	tikv-client-rs::new_with_config@client.rs tikv-client-rs::new_with_config@client.rs	22
-words	tikv-client-rs::next@snapshot.rs tikv-client-rs::next@sync_snapshot.rs	4
 words	tikv-client-rs::now_epoch_secs tikv-client-rs::unix_now	5
 words	tikv-client-rs::protobuf_text tikv-client-rs::reflect	10
-words	tikv-client-rs::refill@snapshot.rs tikv-client-rs::refill@sync_snapshot.rs	18
 words	tikv-client-rs::scan tikv-client-rs::scan_with	9
 words	tikv-client-rs::set_external_timestamp@client.rs tikv-client-rs::set_external_timestamp@retry.rs	4
 words	tikv-client-rs::sleep_until_opt tikv-client-rs::until	5

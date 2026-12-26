@@ -20,6 +20,7 @@
 //! The process store supplies effective TiKV settings and owns Close. Values
 //! are shared through Arc; admission/publication belongs to tidb-ristretto.
 
+use tidb_config::tikvcfg::CoprocessorCache;
 use std::fmt;
 use std::sync::Arc;
 use tidb_ristretto::{Cache, Callback, Config, Item};
@@ -173,19 +174,6 @@ impl fmt::Display for CoprCacheValue {
     }
 }
 
-/// Source-shaped subset of TiKV's coprocessor-cache configuration.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct CoprCacheConfig {
-    /// Cache capacity in MiB. Zero disables the cache.
-    pub capacity_mb: f64,
-    /// Maximum admitted range count; zero means unlimited.
-    pub admission_max_ranges: u64,
-    /// Maximum admitted result size in MiB.
-    pub admission_max_result_mb: f64,
-    /// Minimum TiKV processing time in milliseconds.
-    pub admission_min_process_ms: u64,
-}
-
 /// Deterministic request and response admission state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CoprCacheAdmission {
@@ -272,7 +260,7 @@ impl CoprCacheAdmission {
     /// Validates configuration and creates admission state.
     ///
     /// `Ok(None)` is the source's disabled-cache result for zero capacity.
-    pub fn from_config(config: &CoprCacheConfig) -> Result<Option<Self>, CoprCacheError> {
+    pub fn from_config(config: &CoprocessorCache) -> Result<Option<Self>, CoprCacheError> {
         if config.capacity_mb == 0.0 {
             return Ok(None);
         }
@@ -328,22 +316,8 @@ impl CoprCacheAdmission {
 }
 
 impl CoprCache {
-    /// Builds the enabled cache, or returns `None` for the source's disabled
-    /// zero-capacity surface.
-    pub fn from_config(config: &CoprCacheConfig) -> Result<Option<Self>, CoprCacheError> {
-        Self::from_optional_config(Some(config))
-    }
-
-    /// Builds from Go's nullable configuration pointer.
-    ///
-    /// An absent configuration and an explicit zero capacity are the same
-    /// disabled state in `newCoprCache`.
-    pub fn from_optional_config(
-        config: Option<&CoprCacheConfig>,
-    ) -> Result<Option<Self>, CoprCacheError> {
-        let Some(config) = config else {
-            return Ok(None);
-        };
+    /// Go `newCoprCache`: `None` when the capacity is zero.
+    pub fn from_config(config: &CoprocessorCache) -> Result<Option<Self>, CoprCacheError> {
         let Some(admission) = CoprCacheAdmission::from_config(config)? else {
             return Ok(None);
         };

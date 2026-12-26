@@ -24,7 +24,6 @@ use std::time::Duration;
 
 use tidb_copr::cop_paging::CopRuntimeConfig;
 use tidb_copr::copr_cache::CoprCache;
-use tidb_copr::copr_cache::CoprCacheConfig;
 use tidb_kv::driver::tikv_store::TikvStore;
 
 /// The production node's coprocessor transport: Go's `pkg/store/copr` over
@@ -40,20 +39,6 @@ pub struct ProductionReadSessionFactory {
     tikv_store: Arc<TikvStore>,
     default_timeout: Duration,
     copr_cache: Option<CoprCache>,
-}
-
-/// Construct the process cache from the same effective TiKV settings used by
-/// server startup. Zero capacity is a valid disabled store, with no workers.
-pub fn configured_coprocessor_cache(
-    config: &tidb_config::tikvcfg::CoprocessorCache,
-) -> Result<Option<CoprCache>, ProcessAuthorityError> {
-    CoprCache::from_config(&CoprCacheConfig {
-        capacity_mb: config.capacity_mb,
-        admission_max_ranges: config.admission_max_ranges,
-        admission_max_result_mb: config.admission_max_result_mb,
-        admission_min_process_ms: config.admission_min_process_ms,
-    })
-    .map_err(|error| ProcessAuthorityError::Transport(error.to_string()))
 }
 
 impl RealTiKvSessionTransportFactory for ProductionReadSessionFactory {
@@ -158,11 +143,8 @@ impl ProductionReadProcessAuthority {
     where
         F: FnOnce(&TikvStorage) -> Result<(), String>,
     {
-        let copr_cache = configured_coprocessor_cache(
-            &tidb_config::tikvcfg::get_global_config()
-                .tikv_client
-                .copr_cache,
-        )?;
+        let copr_cache = CoprCache::from_config(&tidb_config::tikvcfg::get_global_config().tikv_client.copr_cache)
+            .map_err(|error| ProcessAuthorityError::Transport(error.to_string()))?;
         let factory = ProductionReadSessionFactory {
             tikv_store: Arc::new(tikv_store.clone()),
             default_timeout: timeout,
@@ -228,29 +210,5 @@ impl ProductionReadProcessAuthority {
         self.tikv_store
             .close()
             .map_err(|error| ReadProcessShutdownError::StoreClose(error.to_string()))
-    }
-}
-
-#[cfg(test)]
-mod coprocessor_cache_configuration_tests {
-    use super::*;
-
-    #[test]
-    fn process_cache_uses_effective_tikv_configuration_and_allows_disabled() {
-        let mut config = tidb_config::tikvcfg::CoprocessorCache {
-            capacity_mb: 0.0,
-            admission_max_ranges: 2,
-            admission_max_result_mb: 0.5,
-            admission_min_process_ms: 11,
-        };
-        assert!(configured_coprocessor_cache(&config).unwrap().is_none());
-        config.capacity_mb = 1.0;
-        let cache = configured_coprocessor_cache(&config).unwrap().unwrap();
-        assert!(cache.check_request_admission(2));
-        assert!(!cache.check_request_admission(3));
-        assert!(!cache.check_response_admission(10, 10_000_000, 0));
-        assert!(cache.check_response_admission(10, 11_000_000, 0));
-        assert!(!cache.check_response_admission(524_289, 11_000_000, 0));
-        cache.close();
     }
 }

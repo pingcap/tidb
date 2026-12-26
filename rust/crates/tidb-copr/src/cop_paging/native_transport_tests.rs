@@ -36,7 +36,8 @@ use super::cop_worker::CopTaskResult;
 use super::native_transport::{NativeCopError, NativeCopResponse, NativeCopTransport};
 use super::CopRuntimeConfig;
 use crate::cop_store::{CopBackoffer, NativeCopStore};
-use crate::copr_cache::{CoprCache, CoprCacheConfig};
+use crate::copr_cache::CoprCache;
+use tidb_config::tikvcfg::CoprocessorCache;
 use crate::coprocessor_request::CoprocessorRequestEnvelope;
 use crate::region_task::RegionTaskEnvelope;
 
@@ -798,7 +799,7 @@ fn a_range_beyond_its_region_is_retried_without_buckets() {
 /// a hit serves the cached data with the cached range, whose keys count.
 #[test]
 fn a_cached_page_serves_its_data_range_and_keys() {
-    let cache = CoprCache::from_config(&CoprCacheConfig {
+    let cache = CoprCache::from_config(&CoprocessorCache {
         capacity_mb: 1.0,
         admission_max_ranges: 0,
         admission_max_result_mb: 1.0,

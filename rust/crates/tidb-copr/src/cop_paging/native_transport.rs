@@ -222,11 +222,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopTransport<S> {
         // tikv.TxnStartKey(), req.StartTs)` for the whole iterator, its task
         // building, sends, backoffers and lock resolution.
         let kv_context = request.kv_context().with_txn_start_ts(metadata.start_ts);
-        let cache = match self.config.shared_cache.clone() {
-            Some(cache) => Some(cache),
-            None => CoprCache::from_optional_config(self.config.cache.as_ref())
-                .map_err(|error| error.to_string())?,
-        };
+        let cache = self.config.shared_cache.clone();
         let bound_at = request.bound_at().map_err(|e| format!("{e:?}"))?;
         // Go copr's `ctx`: the request scope, bounded by the query deadline
         // when the statement has one.

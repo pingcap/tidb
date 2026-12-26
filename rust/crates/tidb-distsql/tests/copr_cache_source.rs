@@ -18,7 +18,7 @@ use prost::Message;
 use tidb_copr::copr_cache::build_copr_cache_key;
 use tidb_copr::copr_cache::CoprCache;
 use tidb_copr::copr_cache::CoprCacheAdmission;
-use tidb_copr::copr_cache::CoprCacheConfig;
+use tidb_config::tikvcfg::CoprocessorCache;
 use tidb_copr::copr_cache::CoprCacheError;
 use tidb_copr::copr_cache::CoprCacheRequestContext;
 use tidb_copr::copr_cache::CoprCacheResponseContext;
@@ -30,18 +30,26 @@ use tidb_proto::{CoprocessorKeyRange, CoprocessorResponse};
 
 const MILLISECOND: i64 = 1_000_000;
 
-fn admission(config: CoprCacheConfig) -> CoprCacheAdmission {
+/// Go's zero `config.CoprocessorCache`.
+const UNSET: CoprocessorCache = CoprocessorCache {
+    capacity_mb: 0.0,
+    admission_max_ranges: 0,
+    admission_max_result_mb: 0.0,
+    admission_min_process_ms: 0,
+};
+
+fn admission(config: CoprocessorCache) -> CoprCacheAdmission {
     CoprCacheAdmission::from_config(&config)
         .expect("valid source config")
         .expect("enabled source config")
 }
 
 fn cache() -> CoprCache {
-    CoprCache::from_config(&CoprCacheConfig {
+    CoprCache::from_config(&CoprocessorCache {
         admission_min_process_ms: 5,
         admission_max_result_mb: 1.0,
         capacity_mb: 1.0,
-        ..CoprCacheConfig::default()
+        ..UNSET
     })
     .expect("valid source config")
     .expect("enabled source config")
@@ -142,11 +150,11 @@ fn test_build_cache_key() {
 
 #[test]
 fn test_admission() {
-    let cache = admission(CoprCacheConfig {
+    let cache = admission(CoprocessorCache {
         admission_min_process_ms: 5,
         admission_max_result_mb: 1.0,
         capacity_mb: 1.0,
-        ..CoprCacheConfig::default()
+        ..UNSET
     });
 
     assert!(cache.check_request(0));
@@ -164,7 +172,7 @@ fn test_admission() {
     assert!(cache.check_response(1024, 4 * MILLISECOND, 1));
     assert!(!cache.check_response(1024, 4 * MILLISECOND, 51));
 
-    let cache = admission(CoprCacheConfig {
+    let cache = admission(CoprocessorCache {
         admission_max_ranges: 5,
         admission_min_process_ms: 5,
         admission_max_result_mb: 1.0,
@@ -177,11 +185,9 @@ fn test_admission() {
 
 #[test]
 fn test_disable() {
-    assert!(CoprCache::from_optional_config(None).unwrap().is_none());
-
-    let mut disabled = CoprCache::from_config(&CoprCacheConfig {
+    let mut disabled = CoprCache::from_config(&CoprocessorCache {
         capacity_mb: 0.0,
-        ..CoprCacheConfig::default()
+        ..UNSET
     })
     .unwrap();
     assert!(disabled.is_none());
@@ -202,37 +208,37 @@ fn test_disable() {
         .is_some_and(|cache| { cache.check_response_admission(1024, 5_000 * MILLISECOND, 0) }));
 
     assert_eq!(
-        CoprCache::from_config(&CoprCacheConfig {
+        CoprCache::from_config(&CoprocessorCache {
             capacity_mb: 0.001,
-            ..CoprCacheConfig::default()
+            ..UNSET
         })
         .unwrap_err(),
         CoprCacheError::AdmissionMaxResultMustBePositive
     );
 
-    assert!(CoprCache::from_config(&CoprCacheConfig {
+    assert!(CoprCache::from_config(&CoprocessorCache {
         capacity_mb: 0.001,
         admission_max_result_mb: 1.0,
-        ..CoprCacheConfig::default()
+        ..UNSET
     })
     .unwrap()
     .is_some());
 
     let less_than_one_byte_mb = 0.5 / (1024.0 * 1024.0);
     assert_eq!(
-        CoprCache::from_config(&CoprCacheConfig {
+        CoprCache::from_config(&CoprocessorCache {
             capacity_mb: less_than_one_byte_mb,
             admission_max_result_mb: 1.0,
-            ..CoprCacheConfig::default()
+            ..UNSET
         })
         .unwrap_err(),
         CoprCacheError::CapacityMustBePositive
     );
     assert_eq!(
-        CoprCache::from_config(&CoprCacheConfig {
+        CoprCache::from_config(&CoprocessorCache {
             capacity_mb: 1.0,
             admission_max_result_mb: less_than_one_byte_mb,
-            ..CoprCacheConfig::default()
+            ..UNSET
         })
         .unwrap_err(),
         CoprCacheError::AdmissionMaxResultMustBePositive
@@ -398,11 +404,11 @@ fn test_get_set_and_live_request_response_lifecycle() {
 
 #[test]
 fn request_eligibility_and_bounded_storage_stay_inside_the_owner() {
-    let cache = CoprCache::from_config(&CoprCacheConfig {
+    let cache = CoprCache::from_config(&CoprocessorCache {
         capacity_mb: 0.0003,
         admission_max_ranges: 1,
         admission_max_result_mb: 1.0,
-        ..CoprCacheConfig::default()
+        ..UNSET
     })
     .unwrap()
     .unwrap();
@@ -648,11 +654,11 @@ fn negative_request_type_keeps_go_uint8_low_byte() {
 
 #[test]
 fn test_issue_24118() {
-    let error = CoprCacheAdmission::from_config(&CoprCacheConfig {
+    let error = CoprCacheAdmission::from_config(&CoprocessorCache {
         admission_min_process_ms: 5,
         admission_max_result_mb: 1.0,
         capacity_mb: -1.0,
-        ..CoprCacheConfig::default()
+        ..UNSET
     })
     .unwrap_err();
     assert_eq!(
@@ -663,10 +669,10 @@ fn test_issue_24118() {
 
 #[test]
 fn frequently_read_coprocessor_result_survives_cold_admission() {
-    let cache = CoprCache::from_config(&CoprCacheConfig {
+    let cache = CoprCache::from_config(&CoprocessorCache {
         capacity_mb: 300.0 / 1_048_576.0,
         admission_max_result_mb: 1.0,
-        ..CoprCacheConfig::default()
+        ..UNSET
     })
     .unwrap()
     .unwrap();
