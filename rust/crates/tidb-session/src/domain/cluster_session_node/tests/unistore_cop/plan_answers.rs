@@ -88,10 +88,11 @@ go_answers! { "plan_answers_go.txt":
 }
 
 /// Go `GetStatsTable` counts each table a statement plans from without
-/// statistics (counts read from Go master's `/metrics`).
+/// statistics (counts read from Go master's `/metrics`). The counter is the
+/// process's: NextGen's task loop, whose own queries it counts too, is off.
 #[test]
 fn pseudo_estimates_are_counted() {
-    let (stack, _users) = cop_backed_stack();
+    let (stack, _users) = dxf_cop_backed_stack();
     let mut tk = session(&stack, 911);
     exec_all(&mut tk, &[
         "create table t(id int primary key, a int, b int)",

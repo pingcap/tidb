@@ -3029,7 +3029,8 @@ fn remaining_information_schema_tables_answer_as_go() {
         if status_served {
             assert!(
                 !got.is_empty() && got.iter().all(|row| row[0] == "tidb"),
-                "{server_info}: {got:?}"
+                "{server_info}: {got:?} {:?}",
+                rows(&mut session, "show warnings")
             );
         } else {
             assert!(got.is_empty(), "{server_info}: {got:?}");

@@ -148,7 +148,6 @@ impl TestKit {
             }
             return Ok(first.expect("at least one statement"));
         }
-        commits_land_before_analyze(&self.session, sql);
         let result = self.session.run(sql).map_err(|error| error.to_mysql_error());
         self.affected_rows = match &result {
             Ok(StmtResult::Affected(rows)) => *rows,

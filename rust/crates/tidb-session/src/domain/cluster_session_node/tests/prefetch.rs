@@ -27,18 +27,31 @@ use crate::domain::cluster_session_node::DomainSessions as _;
 use super::node_fixture::{rows, session_context};
 use super::unistore_cop::cop_backed_stack;
 
-/// The point reads (`Get` / `BatchGet` keys) the store receives while `run`
-/// runs.
-fn point_reads(stack: &crate::domain::unistore_node::UnistoreClusterStack, run: impl FnOnce()) -> usize {
+/// The physical tables of the `test` database.
+fn test_tables(session: &mut crate::Session) -> Vec<i64> {
+    let ids = "select tidb_table_id from information_schema.tables where table_schema = 'test' \
+               union select tidb_partition_id from information_schema.partitions \
+               where table_schema = 'test' and tidb_partition_id is not null";
+    text(session, ids).iter().map(|id| id.parse().unwrap()).collect()
+}
+
+/// The point reads (`Get` / `BatchGet` keys) of `tables` the store receives
+/// while `run` runs; the node's own background reads are of other tables.
+fn point_reads(
+    stack: &crate::domain::unistore_node::UnistoreClusterStack,
+    tables: &[i64],
+    run: impl FnOnce(),
+) -> usize {
     use tikv_client::proto::kvrpcpb;
+    let tables = tables.to_vec();
     let keys = Arc::new(Mutex::new(0));
     let counted = Arc::clone(&keys);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();
         let n = if let Some(get) = any.downcast_ref::<kvrpcpb::GetRequest>() {
-            usize::from(!get.key.is_empty())
+            usize::from(tables.contains(&tidb_tablecodec::table_key::decode_table_id(&get.key)))
         } else if let Some(batch) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
-            batch.keys.len()
+            batch.keys.iter().filter(|key| tables.contains(&tidb_tablecodec::table_key::decode_table_id(key))).count()
         } else {
             0
         };
@@ -130,23 +143,24 @@ fn a_multi_statement_query_prefetches_its_point_writes_like_go() {
                  update prefetch set c = c + 1 where a = 2 and b = 2;\
                  update prefetch set c = c + 1 where a = 3 and b = 3;";
 
+    let tables = test_tables(&mut session);
     // Outside a transaction Go prefetches nothing.
     let statements = session.split_statements(query, true).unwrap();
-    assert_eq!(point_reads(&stack, || session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap()), 0);
+    assert_eq!(point_reads(&stack, &tables, || session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap()), 0);
 
     rows(&mut session, "begin optimistic");
     rows(&mut session, "update prefetch set c = c + 1 where a = 2 and b = 2");
     // A `use` statement anywhere in the query stops the prefetch.
     let with_use = format!("use test;{query}");
     let used = session.split_statements(&with_use, true).unwrap();
-    assert_eq!(point_reads(&stack, || session.node_conn().prefetch_point_plan_keys(&used, &with_use).unwrap()), 0);
+    assert_eq!(point_reads(&stack, &tables, || session.node_conn().prefetch_point_plan_keys(&used, &with_use).unwrap()), 0);
     let statements = session.split_statements(query, true).unwrap();
     // The prefetch reads the unique index keys, then the rows they name.
-    let prefetched = point_reads(&stack, || session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap());
+    let prefetched = point_reads(&stack, &tables, || session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap());
     assert!(prefetched > 0);
     // The statements read nothing more from the store.
     assert_eq!(
-        point_reads(&stack, || {
+        point_reads(&stack, &tables, || {
             for statement in &statements {
                 rows(&mut session, statement);
             }
@@ -159,7 +173,7 @@ fn a_multi_statement_query_prefetches_its_point_writes_like_go() {
     // Without the prefetch each point write reads its own keys.
     rows(&mut session, "begin optimistic");
     assert!(
-        point_reads(&stack, || {
+        point_reads(&stack, &tables, || {
             for statement in &statements {
                 rows(&mut session, statement);
             }
@@ -185,6 +199,7 @@ fn a_multi_statement_query_prefetches_batch_and_partitioned_deletes_like_go() {
     rows(&mut session, "insert prefetch values (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)");
     rows(&mut session, "create table prefetch_p (a int primary key, b int) partition by hash(a) partitions 4");
     rows(&mut session, "insert prefetch_p values (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)");
+    let tables = test_tables(&mut session);
     for (table, query) in [
         ("prefetch", "delete from prefetch where a in (2,3);delete from prefetch where a in (4,5);"),
         (
@@ -195,9 +210,9 @@ fn a_multi_statement_query_prefetches_batch_and_partitioned_deletes_like_go() {
         rows(&mut session, "begin optimistic");
         rows(&mut session, &format!("delete from {table} where a = 1"));
         let statements = session.split_statements(query, true).unwrap();
-        assert!(point_reads(&stack, || session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap()) > 0);
+        assert!(point_reads(&stack, &tables, || session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap()) > 0);
         assert_eq!(
-            point_reads(&stack, || {
+            point_reads(&stack, &tables, || {
                 for statement in &statements {
                     rows(&mut session, statement);
                 }

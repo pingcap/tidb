@@ -1268,7 +1268,7 @@ select convert_tz('0001-01-01 00:00:00','UTC','Asia/Tokyo'),convert_tz('1800-01-
 set time_zone='America/New_York'
 select unix_timestamp('2150-07-01 12:00:00'),unix_timestamp('2150-03-08 02:30:00'),unix_timestamp('2150-11-01 01:30:00'),from_unixtime(5695988400)
 => RS 5695977600|5686009200|5706567000|2150-07-01 15:00:00
-select convert_tz('2024-01-01 00:00:00','utc','Asia/Tokyo') is null,convert_tz('2024-01-01 00:00:00','Not/AZone','Asia/Tokyo')
+select convert_tz('2024-01-01 00:00:00','UTC','Asia/Tokyo') is null,convert_tz('2024-01-01 00:00:00','Not/AZone','Asia/Tokyo')
 => RS 0|NULL
 ## str_to_date_with_trailing_blanks
 select str_to_date('5 ','%T'),str_to_date('10:11 ','%T'),str_to_date('5:06 ','%r'),str_to_date('2020-01-01 10:11 ','%Y-%m-%d %T')

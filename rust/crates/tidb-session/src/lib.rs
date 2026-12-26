@@ -2954,8 +2954,10 @@ impl Session {
         result
     }
 
-    /// Runs `sql` and returns its rows or affected count.
+    /// Runs `sql` and returns its rows or affected count: the tests' entry,
+    /// where an ANALYZE first waits for the rows it is to count.
     pub fn run(&mut self, sql: &str) -> Result<StmtResult, DriverError> {
+        testkit::commits_land_before_analyze(self, sql);
         Ok(match self.run_with_columns(sql)? {
             StmtOutput::Rows { rows, .. } => StmtResult::Rows(rows),
             StmtOutput::Affected(count) => StmtResult::Affected(count),
