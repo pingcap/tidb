@@ -354,6 +354,16 @@ impl StatsCacheImpl {
         self.read_published(|cache| cache.get(table_id))
     }
 
+    /// The table for whoever passes it on. It counts neither as a use of the
+    /// table, which would keep it in the cache, nor as a lookup.
+    #[must_use]
+    pub fn peek(&self, table_id: i64) -> Option<Arc<Table>> {
+        if Self::get_returns_nil() {
+            return None;
+        }
+        self.read_published(|cache| cache.inner.peek(table_id))
+    }
+
     /// Go `Get` when only the presence of cached statistics is needed.
     #[must_use]
     #[inline]
