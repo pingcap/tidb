@@ -240,10 +240,11 @@ func TestIndexLookUpHelperScan(t *testing.T) {
 		fpFirst = "github.com/pingcap/tidb/pkg/executor/indexLookUpHelperFirst"
 		fpNever = "github.com/pingcap/tidb/pkg/executor/indexLookUpHelperNever"
 		fpError = "github.com/pingcap/tidb/pkg/executor/indexLookUpHelperError"
+		fpPanic = "github.com/pingcap/tidb/pkg/executor/indexLookUpHelperFallbackSetupPanic"
 	)
 	// A failed check must not leave a failpoint on for the tests that follow.
 	t.Cleanup(func() {
-		for _, fp := range []string{fpFirst, fpNever, fpError} {
+		for _, fp := range []string{fpFirst, fpNever, fpError, fpPanic} {
 			_ = failpoint.Disable(fp)
 		}
 	})
@@ -346,6 +347,12 @@ func TestIndexLookUpHelperScan(t *testing.T) {
 		require.NotContains(t, analyze, "fallback:{", analyze)
 		require.Regexp(t, "skipped:[1-9]", analyze)
 	}
+	// A panic while the fallback is set up, as from the memory quota, fails the statement and
+	// leaves nothing locked: closing the reader must not block, and the next statement runs.
+	require.NoError(t, failpoint.Enable(fpPanic, "return"))
+	require.ErrorContains(t, tk.QueryToErr(query("t", 10, "created, id", "100")), "indexLookUpHelperFallbackSetupPanic")
+	require.NoError(t, failpoint.Disable(fpPanic))
+	checkAll()
 	require.NoError(t, failpoint.Disable(fpFirst))
 
 	// The helper never finishes.

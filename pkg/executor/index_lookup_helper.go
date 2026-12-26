@@ -528,55 +528,68 @@ func (e *IndexLookUpExecutor) switchToFallback(ctx context.Context, helperHandle
 	h := e.helper
 	start := time.Now()
 	// Stop the walk the same way Close does, then set up a fresh context for the lookups so
-	// that Close keeps working afterwards.
-	h.lifecycle.Lock()
-	if h.closed {
-		h.lifecycle.Unlock()
-		return context.Canceled
-	}
-	e.cancelFunc()
-	close(e.finished)
-	channel.Clear(e.resultCh)
-	e.idxWorkerWg.Wait()
-	e.tblWorkerWg.Wait()
-	if e.resultCurr != nil {
-		e.resultCurr.abortAdaptiveLimitReservation(e.adaptiveLimitController)
-		if e.resultCurr.memTracker != nil {
-			e.resultCurr.memTracker.Consume(-e.resultCurr.memUsage)
-		}
-		e.resultCurr = nil
-	}
-	e.workerCtx, e.cancelFunc = context.WithCancel(ctx)
-	e.finished = make(chan struct{})
-	h.fallbackActive = true
-
-	h.memTracker.Consume(int64(helperHandles.Len()) * size.SizeOfInterface)
-	todo := make([]kv.Handle, 0, helperHandles.Len())
-	helperHandles.Range(func(handle kv.Handle, _ any) bool {
-		if _, ok := h.emitted.Get(handle); !ok {
-			todo = append(todo, handle)
-		}
-		return true
-	})
-	slices.SortFunc(todo, func(a, b kv.Handle) int { return a.Compare(b) })
-
-	tasks := make([]*lookupTableTask, 0, len(todo)/indexLookUpHelperFallbackBatch+1)
-	for i := 0; i < len(todo); i += indexLookUpHelperFallbackBatch {
-		tasks = append(tasks, &lookupTableTask{
-			id:      len(tasks),
-			handles: todo[i:min(i+indexLookUpHelperFallbackBatch, len(todo))],
-			doneCh:  make(chan error, 1),
-		})
-	}
+	// that Close keeps working afterwards. The setup runs in a function so that the lock is
+	// released when it panics, as the memory charge does when the quota is exceeded: Close
+	// takes the same lock.
 	var (
+		tasks    []*lookupTableTask
+		workers  int
+		todoCnt  int
 		next     atomic.Int64
 		firstErr atomic.Pointer[error]
 	)
-	workers := min(max(e.indexLookupConcurrency, 1), len(tasks))
-	// Registered before Close can get in, so that it waits for these lookups.
-	h.fallbackWg.Add(workers)
-	workerCtx, finished := e.workerCtx, e.finished
-	h.lifecycle.Unlock()
+	workerCtx, finished, err := func() (context.Context, chan struct{}, error) {
+		h.lifecycle.Lock()
+		defer h.lifecycle.Unlock()
+		if h.closed {
+			return nil, nil, context.Canceled
+		}
+		e.cancelFunc()
+		close(e.finished)
+		channel.Clear(e.resultCh)
+		e.idxWorkerWg.Wait()
+		e.tblWorkerWg.Wait()
+		if e.resultCurr != nil {
+			e.resultCurr.abortAdaptiveLimitReservation(e.adaptiveLimitController)
+			if e.resultCurr.memTracker != nil {
+				e.resultCurr.memTracker.Consume(-e.resultCurr.memUsage)
+			}
+			e.resultCurr = nil
+		}
+		e.workerCtx, e.cancelFunc = context.WithCancel(ctx)
+		e.finished = make(chan struct{})
+		h.fallbackActive = true
+
+		failpoint.Inject("indexLookUpHelperFallbackSetupPanic", func() {
+			panic("indexLookUpHelperFallbackSetupPanic")
+		})
+		h.memTracker.Consume(int64(helperHandles.Len()) * size.SizeOfInterface)
+		todo := make([]kv.Handle, 0, helperHandles.Len())
+		helperHandles.Range(func(handle kv.Handle, _ any) bool {
+			if _, ok := h.emitted.Get(handle); !ok {
+				todo = append(todo, handle)
+			}
+			return true
+		})
+		todoCnt = len(todo)
+		slices.SortFunc(todo, func(a, b kv.Handle) int { return a.Compare(b) })
+
+		tasks = make([]*lookupTableTask, 0, len(todo)/indexLookUpHelperFallbackBatch+1)
+		for i := 0; i < len(todo); i += indexLookUpHelperFallbackBatch {
+			tasks = append(tasks, &lookupTableTask{
+				id:      len(tasks),
+				handles: todo[i:min(i+indexLookUpHelperFallbackBatch, len(todo))],
+				doneCh:  make(chan error, 1),
+			})
+		}
+		workers = min(max(e.indexLookupConcurrency, 1), len(tasks))
+		// Registered before Close can get in, so that it waits for these lookups.
+		h.fallbackWg.Add(workers)
+		return e.workerCtx, e.finished, nil
+	}()
+	if err != nil {
+		return err
+	}
 	for range workers {
 		go func() {
 			defer h.fallbackWg.Done()
@@ -618,7 +631,7 @@ func (e *IndexLookUpExecutor) switchToFallback(ctx context.Context, helperHandle
 	}
 	if e.stats != nil {
 		atomic.StoreInt64(&e.stats.fallbackTime, int64(time.Since(start)))
-		atomic.StoreInt64(&e.stats.fallbackHandles, int64(len(todo)))
+		atomic.StoreInt64(&e.stats.fallbackHandles, int64(todoCnt))
 		atomic.StoreInt64(&e.stats.fallbackRows, int64(len(h.fallbackRows)))
 	}
 	return nil
