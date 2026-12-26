@@ -64,6 +64,8 @@ With a Go master server and a Rust server running, `difftests/` compares them:
 | `compare-plans.py` | random queries: plans and rows |
 | `compare-metrics.py` | what each statement does to `/metrics` (`corpus/metrics/`); `--present`: the families and labels only one server has |
 | `compare-sysvars.py` | every system variable set to its own and to given values |
+| `compare-ddl-history.py` | the finished jobs a DDL script leaves in `/ddl/history` (`corpus/ddl/history.sql`) |
+| `compare-routes.py` | the status routes: status, Content-Type and body (`corpus/routes.txt`) |
 
 `difftests/record-go-answers.py` records what Go's test kit answers, classic and
 NextGen, in the form the `go_answers!` tests of tidb-session read.

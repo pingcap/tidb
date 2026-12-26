@@ -12,10 +12,6 @@ pkg/config	config.go	Warn	skip invalid error message extension config
 pkg/ddl	add_column.go	Error	set default value failed
 pkg/ddl	add_column.go	Info	run add column job
 pkg/ddl	add_column.go	Warn	decode enum binary literal to utf-8 failed
-pkg/ddl	affinity.go	Warn	failed to delete retired affinity groups during rolling upgrade
-pkg/ddl	affinity.go	Warn	failed to inspect job args for post-commit affinity cleanup
-pkg/ddl	affinity.go	Warn	failed to resolve retired affinity groups during rolling upgrade
-pkg/ddl	affinity.go	Warn	unknown TiDB topology, keep retired affinity groups for GC after the safe point
 pkg/ddl	affinity_reconcile.go	Debug	skip affinity reconcile because PD does not support affinity API
 pkg/ddl	affinity_reconcile.go	Debug	skip affinity reconcile round because InfoCache has not synced snapshot schema version
 pkg/ddl	affinity_reconcile.go	Info	abort affinity reconcile 

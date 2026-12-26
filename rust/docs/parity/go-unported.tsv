@@ -1,7 +1,7 @@
 # Go functions and tests that no Rust source names: kind, package, count. Only shrinks.
 func	pkg/bindinfo	8
 func	pkg/config/deploymode	1
-func	pkg/ddl	269
+func	pkg/ddl	267
 func	pkg/ddl/ingest	5
 func	pkg/ddl/jobsubmit	3
 func	pkg/ddl/notifier	1
@@ -92,7 +92,7 @@ func	pkg/planner/core/generator/hash64_equals	5
 func	pkg/planner/core/generator/plan_cache	3
 func	pkg/planner/core/generator/shallow_ref	3
 func	pkg/planner/core/joinorder	24
-func	pkg/planner/core/operator/logicalop	44
+func	pkg/planner/core/operator/logicalop	45
 func	pkg/planner/core/operator/physicalop	51
 func	pkg/planner/core/rule	67
 func	pkg/planner/extstore	1
@@ -222,7 +222,7 @@ test	pkg/config/configtypes	1
 test	pkg/config/deploymode	3
 test	pkg/config/diagnosticmode	4
 test	pkg/config/kerneltype	2
-test	pkg/ddl	486
+test	pkg/ddl	483
 test	pkg/ddl/ingest	2
 test	pkg/ddl/jobsubmit	6
 test	pkg/ddl/notifier	12

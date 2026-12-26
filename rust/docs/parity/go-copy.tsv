@@ -22,10 +22,10 @@ code	tidb-ddl::create_placement_policy_with_info tidb-ddl::drop_placement_policy
 code	tidb-ddl::do_modify_column_index_reorg tidb-ddl::do_modify_column_type_with_data	635
 code	tidb-ddl::get_modifiable_column_job tidb-planner::update_assignment_targets_table	42
 code	tidb-ddl::index_contains_other_reorg tidb-planner::rebuild_table_scan	43
-code	tidb-ddl::modify_column_with_info tidb-ddl::rename_column	210
+code	tidb-ddl::modify_column_with_info tidb-ddl::rename_column	135
 code	tidb-ddl::modify_schema_charset_and_collate tidb-ddl::modify_schema_default_placement	183
 code	tidb-ddl::on_alter_materialized_view tidb-ddl::on_alter_materialized_view_log_purge	148
-code	tidb-ddl::on_create_materialized_view tidb-ddl::on_create_materialized_view_log	130
+code	tidb-ddl::on_create_materialized_view tidb-ddl::on_create_materialized_view_log	172	Go writes onCreateMaterializedView and onCreateMaterializedViewLog out as two steps with different checks
 code	tidb-ddl::on_create_materialized_view tidb-ddl::on_create_materialized_view_shadow	103
 code	tidb-ddl::on_create_materialized_view_log tidb-ddl::on_create_materialized_view_shadow	103
 code	tidb-ddl::on_recover_schema tidb-ddl::on_recover_table	281
@@ -154,7 +154,7 @@ idle	tidb-chunk::append_cell_from_raw_data	44
 idle	tidb-chunk::append_rows_by_col_idxs	19	TopN appends one held row at a time through append_row_by_col_idxs
 idle	tidb-chunk::shallow_copy_partial_row	14
 idle	tidb-chunk::swap_column	16	Rust cannot borrow one chunk twice: swap_column_with is the live two-chunk form
-idle	tidb-codec::decode_comparable_varint	27
+idle	tidb-codec::decode_comparable_varint	23
 idle	tidb-codec::encode_bytes_ext	7
 idle	tidb-config::init_by_ld_flags	6
 idle	tidb-config::initialize_config	18
@@ -740,15 +740,12 @@ near	tidb-ddl::best_effort_update_materialized_schedule_info_next_unix_seconds t
 near	tidb-ddl::check_index_operation_materialized_view_constraints tidb-ddl::check_table_materialized_view_constraints	51
 near	tidb-ddl::create_sequence tidb-ddl::create_table	128
 near	tidb-ddl::delete_create_materialized_view_refresh_info tidb-ddl::delete_materialized_view_log_purge_info	80
-near	tidb-ddl::finish_alter_table_job tidb-ddl::new_check_constraint_job	61
-near	tidb-ddl::finish_alter_table_job tidb-ddl::partition_job	57
 near	tidb-ddl::finish_masking_policy_job tidb-ddl::group_step	89
 near	tidb-ddl::group_step tidb-ddl::policy_step	104
 near	tidb-ddl::init_create_materialized_view_build_session tidb-executor::inject_tiflash_session_vars_applied	49
 near	tidb-ddl::insert_masking_policy_into_sys_table tidb-ddl::update_masking_policy_in_sys_table	150
 near	tidb-ddl::insert_masking_policy_into_sys_table tidb-ddl::update_masking_policy_names_in_sys_table	64
 near	tidb-ddl::masking_policy_job tidb-ddl::resource_group_job	90
-near	tidb-ddl::new_check_constraint_job tidb-ddl::partition_job	57
 near	tidb-ddl::update_masking_policy_in_sys_table tidb-ddl::update_masking_policy_names_in_sys_table	83
 near	tidb-distsql::fill_chunk tidb-distsql::next_row	68
 near	tidb-domain-affinity::manager tidb-domain-affinity::set_pd_client_for_test	39
@@ -1230,8 +1227,11 @@ text	in 'generated column function	2
 text	index value contains no handle	2
 text	infoSyncer is not initialized	2
 text	ingest parameter metadata is unavailable from this storage owner	2
+text	invalid bytes to decode value	2	client-go keeps its own util/codec beside pkg/util/codec
 text	invalid encoded key flag	2	Go codec.DecodeOne's text inside the record-key error; tidb-structure's belongs to its own key format
 text	invalid index column offset	3
+text	invalid marker byte, group bytes	2	client-go keeps its own util/codec beside pkg/util/codec
+text	invalid padding byte, group bytes	2	client-go keeps its own util/codec beside pkg/util/codec
 text	invalid validate_password numeric setting	2
 text	is a reserved name for default auth plugins	2
 text	is in flashback progress, FlashbackStartTS is	2
@@ -1559,6 +1559,8 @@ words	tidb-checksum::flush_buffer tidb-encrypt::flush_buffer	14
 words	tidb-checksum::write tidb-encrypt::write	13
 words	tidb-chunk::datum_with_type tidb-expr::value	22
 words	tidb-codec::append_hash_group_key_in_timezone tidb-codec::append_value_iter	36	Go's HashGroupKey and encode: different flags for integers, bits, decimals and strings
+words	tidb-codec::decode_comparable_uvarint tikv-client-rs::decode_comparable_uvarint	9	client-go keeps its own util/codec beside pkg/util/codec, and its signed decoder keeps the first byte of a one-byte value
+words	tidb-codec::decode_comparable_varint tikv-client-rs::decode_comparable_varint	9	client-go keeps its own util/codec beside pkg/util/codec, and its signed decoder keeps the first byte of a one-byte value
 words	tidb-codec::decode_datum tidb-codec::decode_one	25
 words	tidb-codec::encode_comparable_uvarint tikv-client-rs::encode_comparable_uvarint	4
 words	tidb-codec::temporal tidb-datatype::as_time	12

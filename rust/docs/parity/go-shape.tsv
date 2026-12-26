@@ -31,7 +31,7 @@ long	tidb-ddl::plan_persisted_ddl_job_with	305
 long	tidb-ddl::poll_once	172
 long	tidb-ddl::recover_table_by_job_or_name	168
 long	tidb-ddl::reorg_add_index	182
-long	tidb-ddl::reorganize_partitions_job	219
+long	tidb-ddl::reorganize_partitions_job	215
 long	tidb-ddl::run_local_reorg	253
 long	tidb-ddl::transit_one_job_step_and_wait_sync	158
 long	tidb-domain-core::new	156
@@ -161,7 +161,6 @@ merged	tidb-ddl-build::build_column	5
 merged	tidb-ddl-build::build_table_info_with_column_types	4
 merged	tidb-ddl::alter_table_masking_policy	4
 merged	tidb-ddl::check_modify_generated_column	5
-merged	tidb-ddl::create_index_with_info	4
 merged	tidb-ddl::do_reorg_work_for_create_index	4
 merged	tidb-ddl::on_refresh_materialized_view_complete_out_of_place_cutover	5
 merged	tidb-ddl::plan_persisted_alter_table_job_step	15
