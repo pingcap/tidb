@@ -153,7 +153,13 @@ func (p *PacketIO) readOnePacket() ([]byte, error) {
 		r = p.compressedReader
 	}
 	if p.readTimeout > 0 {
-		if err := p.bufReadConn.SetReadDeadline(time.Now().Add(p.readTimeout)); err != nil {
+		var err error
+		if p.readLoop != nil && p.compressionAlgorithm == mysql.CompressionNone {
+			err = p.bufReadConn.SetPacketReadTimeout(p.readTimeout)
+		} else {
+			err = p.bufReadConn.SetReadDeadline(time.Now().Add(p.readTimeout))
+		}
+		if err != nil {
 			return nil, err
 		}
 	}

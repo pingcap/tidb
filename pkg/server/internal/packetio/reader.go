@@ -75,10 +75,9 @@ func (p *PacketIO) runReadLoop(loop *packetReadLoop) {
 	for {
 		// Continue past pending bytes to observe EOF or TLS close_notify
 		// without consuming any bytes needed for the next packet.
-		for p.bufReadConn.Buffered() < p.bufReadConn.Size() {
-			if _, err := p.bufReadConn.Peek(p.bufReadConn.Buffered() + 1); err != nil {
-				break
-			}
+		err := p.bufReadConn.PrepareIdleRead()
+		for err == nil && p.bufReadConn.Buffered() < p.bufReadConn.Size() {
+			_, err = p.bufReadConn.Peek(p.bufReadConn.Buffered() + 1)
 		}
 		// The buffer filled, the handler interrupted Peek, or the transport
 		// failed. There is no more work until the handler reads a packet.
@@ -133,9 +132,11 @@ func (p *PacketIO) readWithPrefetch(loop *packetReadLoop) (data []byte, err erro
 		data, err = nil, net.ErrClosed
 	}, false)
 	data, err = p.readPacket()
-	// Never leave wait_timeout armed during idle prefetch. A permanent
-	// KILL interrupt cannot be cleared by this call.
-	if clearErr := p.bufReadConn.SetReadDeadline(time.Time{}); err == nil {
+	// Uncompressed reads can defer the transport timer update until the
+	// next header or idle prefetch. Both paths still check for KILL/Close.
+	if err == nil && p.compressionAlgorithm == mysql.CompressionNone && p.readTimeout > 0 {
+		err = p.bufReadConn.SetPacketReadTimeout(0)
+	} else if clearErr := p.bufReadConn.SetReadDeadline(time.Time{}); err == nil {
 		err = clearErr
 	}
 	if p.compressionAlgorithm == mysql.CompressionNone {

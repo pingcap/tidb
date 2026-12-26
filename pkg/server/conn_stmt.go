@@ -91,7 +91,7 @@ func (cc *clientConn) HandleStmtPrepare(ctx context.Context, sql string) error {
 	}
 
 	cc.initResultEncoder(ctx)
-	defer cc.rsEncoder.Clean()
+	defer cc.releaseResultEncoder()
 	if len(params) > 0 {
 		for i := range params {
 			data = data[0:4]
@@ -157,7 +157,7 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 	stmtID := binary.LittleEndian.Uint32(data[0:4])
 	pos += 4
 
-	stmt := cc.ctx.GetStatement(int(stmtID))
+	stmt := cc.ctx.stmts[int(stmtID)]
 	if stmt == nil {
 		return mysql.NewErr(mysql.ErrUnknownStmtHandler,
 			strconv.FormatUint(uint64(stmtID), 10), "stmt_execute")
@@ -196,7 +196,6 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 		paramTypes  []byte
 		paramValues []byte
 	)
-	cc.initInputEncoder(ctx)
 	numParams := stmt.NumParams()
 	args := make([]param.BinaryParam, numParams)
 	if numParams > 0 {
@@ -226,6 +225,7 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 
 		err = stmt.CheckLongDataSize()
 		if err == nil {
+			cc.initInputEncoder(ctx)
 			err = parseBinaryParams(args, stmt.BoundParams(), nullBitmaps, stmt.GetParamsType(), paramValues, cc.inputDecoder)
 		}
 		// This `.Reset` resets the arguments, so it's fine to just ignore the error (and the it'll be reset again in the following routine)
@@ -370,8 +370,6 @@ func (cc *clientConn) executeWithCursor(ctx context.Context, stmt PreparedStatem
 	failpoint.Inject("avoidEagerCursorFetch", func() {
 		failpoint.Return(false, errors.New("failpoint avoids eager cursor fetch"))
 	})
-	cc.initResultEncoder(ctx)
-	defer cc.rsEncoder.Clean()
 	// fetch all results of the resultSet, and stored them locally, so that the future `FETCH` command can read
 	// the rows directly to avoid running executor and accessing shared params/variables in the session
 	// NOTE: chunk should not be allocated from the connection allocator, which will reset after executing this command
@@ -454,6 +452,9 @@ func (cc *clientConn) writeExecuteResultWithCursor(ctx context.Context, stmt Pre
 	stmt.StoreResultSet(rs)
 	stmt.SetCursorActive(true)
 
+	// Both lazy and eager cursors need the current result charset.
+	cc.initResultEncoder(ctx)
+	defer cc.releaseResultEncoder()
 	if err = cc.writeColumnInfo(rs.Columns()); err != nil {
 		return err
 	}

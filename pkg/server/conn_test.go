@@ -3670,6 +3670,16 @@ func TestConnIACacheMetrics(t *testing.T) {
 			require.Equal(t, wantMisses, promtestutils.ToFloat64(misses)-missesBefore)
 		})
 	}
+	// Switching labels must rebind the scan counters too.
+	for _, stmtType := range []string{"Update", "Select"} {
+		vars.StmtCtx.StmtType = stmtType
+		vars.StmtCtx.SyncExecDetails.Reset()
+		vars.StmtCtx.MergeScanDetail(&tikvutil.ScanDetail{IaCacheHitCount: 2})
+		counter := metrics.IACacheHitCount.WithLabelValues(stmtType, dbNames[0])
+		before := promtestutils.ToFloat64(counter)
+		cc.addQueryMetrics(mysql.ComQuery, time.Now(), nil)
+		require.Equal(t, before+2, promtestutils.ToFloat64(counter))
+	}
 	count, err := promtestutils.GatherAndCount(prometheus.DefaultGatherer, "tidb_server_ia_cache_hit_count")
 	require.NoError(t, err)
 	require.Positive(t, count)

@@ -37,7 +37,8 @@ type BufferedReadConn struct {
 	rb              *bufio.Reader
 	done            chan struct{} // Closed under mu; also records that Close has begun.
 	terminalReadErr error         // Only the reader accesses this retained terminal error.
-	deadline        time.Time     // Protected by mu.
+	deadline        time.Time     // Requested read deadline, protected by mu.
+	armed           time.Time     // Transport deadline, protected by mu.
 	readLoopWG      tidbutil.WaitGroupWrapper
 	mu              sync.Mutex // Serializes Close, deadlines, and permanent interruption.
 	alive           atomic.Int32
@@ -103,8 +104,12 @@ func (conn *BufferedReadConn) shouldRetryReadTimeout(err error) bool {
 	}
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	return conn.readStopped() == nil &&
-		(conn.deadline.IsZero() || time.Now().Before(conn.deadline))
+	if conn.readStopped() != nil || (!conn.deadline.IsZero() && !time.Now().Before(conn.deadline)) {
+		return false
+	}
+	// An earlier packet's timer may have fired midway through a header.
+	// Install this read's original deadline without restarting its timeout.
+	return conn.applyReadDeadlineLocked(conn.deadline) == nil
 }
 
 // Buffered reports the number of bytes available without a transport read.
@@ -181,9 +186,55 @@ func (conn *BufferedReadConn) SetReadDeadline(deadline time.Time) error {
 	if err := conn.readStopped(); err != nil {
 		return err
 	}
+	return conn.setReadDeadlineLocked(deadline)
+}
+
+// SetPacketReadTimeout allows consecutive packet headers to share a transport
+// timer. A shorter timeout always takes effect immediately. An earlier timer
+// firing during Read is handled by shouldRetryReadTimeout.
+func (conn *BufferedReadConn) SetPacketReadTimeout(timeout time.Duration) error {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if err := conn.readStopped(); err != nil {
+		return err
+	}
+	if timeout == 0 {
+		// There are no transport reads until the next packet or idle Peek.
+		conn.deadline = time.Time{}
+		return nil
+	}
+	now := time.Now()
+	deadline := now.Add(timeout)
+	if conn.armed.After(now) && !conn.armed.After(deadline) {
+		conn.deadline = deadline
+		return nil
+	}
+	return conn.applyReadDeadlineLocked(deadline)
+}
+
+// PrepareIdleRead applies a deferred deadline clear before prefetch. A racing
+// wakeup from the handler has already replaced both deadlines and must win.
+func (conn *BufferedReadConn) PrepareIdleRead() error {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if err := conn.readStopped(); err != nil {
+		return err
+	}
+	return conn.applyReadDeadlineLocked(conn.deadline)
+}
+
+func (conn *BufferedReadConn) applyReadDeadlineLocked(deadline time.Time) error {
+	if conn.armed == deadline {
+		return nil
+	}
+	return conn.setReadDeadlineLocked(deadline)
+}
+
+func (conn *BufferedReadConn) setReadDeadlineLocked(deadline time.Time) error {
 	if err := conn.Conn.SetReadDeadline(deadline); err != nil {
 		return err
 	}
+	conn.armed = deadline
 	conn.deadline = deadline
 	return nil
 }

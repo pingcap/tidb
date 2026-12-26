@@ -462,6 +462,24 @@ func TestShouldInstallConnectionAlive(t *testing.T) {
 		})
 	}
 
+	t.Run("late cleanup preserves the next probe", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		cc := &clientConn{}
+		cc.SetCtx(&TiDBContext{Session: tk.Session()})
+		probe := &tk.Session().GetSessionVars().SQLKiller.IsConnectionAlive
+		first := cc.setSQLKillerConnectionAlive()
+		second := cc.setSQLKillerConnectionAlive()
+		current := probe.Load()
+		require.NotNil(t, current)
+		first()
+		first()
+		require.Same(t, current, probe.Load())
+		second()
+		second()
+		require.Nil(t, probe.Load())
+	})
+
 	t.Run("denylisted lazy result set", func(t *testing.T) {
 		store, dom := testkit.CreateMockStoreAndDomain(t)
 		srv := CreateMockServer(t, store)
@@ -669,6 +687,48 @@ func TestCursorFetchReset(t *testing.T) {
 			require.Nil(t, cursorStmt.GetResultSet())
 			require.False(t, cursorStmt.GetCursorActive())
 		}
+	})
+
+	t.Run("prepared column packet sequence and charset", func(t *testing.T) {
+		tk.MustExec("set character_set_results = utf8mb4")
+		defer tk.MustExec("set character_set_results = utf8mb4")
+		c.lastCommand.Type = mysql.ComStmtExecute
+		col := &column.Info{Name: "测试", Charset: mysql.UTF8MB4DefaultCollationID, Type: mysql.TypeVarString}
+		for i, chs := range []string{"utf8mb4", "utf8mb4", "utf8mb4", "utf8", "utf8", "utf8mb4"} {
+			if i == 5 {
+				col = &column.Info{Name: "new", Type: mysql.TypeLong}
+			}
+			tk.MustExec("set character_set_results = " + chs)
+			c.initResultEncoder(ctx)
+			var buf bytes.Buffer
+			c.pkt.ResetBufWriter(&buf)
+			c.pkt.SetSequence(uint8(i))
+			require.NoError(t, c.writeColumnInfo([]*column.Info{col}))
+			require.NoError(t, c.flush(ctx))
+			require.Equal(t, uint8(i+1), buf.Bytes()[8])
+			require.Equal(t, col.Dump(nil, c.rsEncoder), buf.Bytes()[9:])
+			c.releaseResultEncoder()
+		}
+	})
+
+	t.Run("lazy cursor column charset", func(t *testing.T) {
+		c.ctx.GetSessionVars().EnableLazyCursorFetch = true
+		tk.MustExec("set character_set_results = gbk")
+		defer tk.MustExec("set character_set_results = utf8mb4")
+		stmt, _, _, err := c.Context().Prepare("select id_1 as 测试 from t")
+		require.NoError(t, err)
+		defer stmt.Close()
+		// The preceding command has already released its encoder.
+		c.initResultEncoder(ctx)
+		c.releaseResultEncoder()
+		var buf bytes.Buffer
+		c.pkt.ResetBufWriter(&buf)
+		require.NoError(t, c.Dispatch(ctx, append(
+			appendUint32([]byte{mysql.ComStmtExecute}, uint32(stmt.ID())),
+			mysql.CursorTypeReadOnly, 1, 0, 0, 0,
+		)))
+		require.Nil(t, stmt.GetRowContainer(), "cursor should be lazy")
+		require.True(t, bytes.Contains(buf.Bytes(), []byte{178, 226, 202, 212}), "expected GBK column alias, got %x", buf.Bytes())
 	})
 
 	t.Run("successful lazy cursor stays open until release", func(t *testing.T) {

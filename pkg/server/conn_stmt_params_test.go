@@ -337,6 +337,28 @@ func TestParseExecArgsAndEncode(t *testing.T) {
 		util.NewInputDecoder("gbk"))
 	require.NoError(t, err)
 	require.Equal(t, "测试", dt[0].(*expression.Constant).Value.GetString())
+
+	t.Run("connection charset changes", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		cc := &clientConn{}
+		cc.SetCtx(&TiDBContext{Session: tk.Session()})
+		ctx := context.Background()
+		for _, chs := range []string{"utf8mb4", "utf8mb4", "gbk", "utf8mb4"} {
+			tk.MustExec("set names " + chs)
+			cc.initInputEncoder(ctx)
+			cc.initResultEncoder(ctx)
+			wire := []byte("测试")
+			if chs == "gbk" {
+				wire = []byte{178, 226, 202, 212}
+			}
+			require.Equal(t, "测试", string(cc.inputDecoder.DecodeInput(wire)))
+			require.Equal(t, wire, cc.rsEncoder.EncodeMeta([]byte("测试")))
+			cc.releaseResultEncoder()
+			if chs == "gbk" {
+				require.Nil(t, cc.rsEncoder)
+			}
+		}
+	})
 }
 
 func TestParseExecArgsForDecimal(t *testing.T) {

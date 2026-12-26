@@ -107,12 +107,23 @@ func TestPacketIOReadLoopContinuations(t *testing.T) {
 	}
 }
 
+type deadlineTrackingConn struct {
+	net.Conn
+	deadlines []time.Time
+}
+
+func (c *deadlineTrackingConn) SetReadDeadline(deadline time.Time) error {
+	c.deadlines = append(c.deadlines, deadline)
+	return c.Conn.SetReadDeadline(deadline)
+}
+
 func TestPacketIOReadLoopDeadline(t *testing.T) {
 	t.Run("idle read between commands", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			client, server := net.Pipe()
 			defer client.Close()
-			observed := &observedTLSReadConn{Conn: server}
+			transport := &deadlineTrackingConn{Conn: server}
+			observed := &observedTLSReadConn{Conn: transport}
 			conn := util.NewBufferedReadConn(observed)
 			defer conn.Close()
 			p := New(conn)
@@ -121,13 +132,20 @@ func TestPacketIOReadLoopDeadline(t *testing.T) {
 			synctest.Wait()
 			require.True(t, observed.reading.Load(), "startup immediately watches for disconnects")
 
-			for range 2 {
+			var updates int
+			for i := range 2 {
 				p.SetSequence(0)
 				go func() { _, _ = client.Write([]byte{1, 0, 0, 0, mysql.ComPing}) }()
 				cmd, err := p.ReadCommand()
 				require.NoError(t, err)
 				require.Equal(t, mysql.ComPing, cmd.Type)
 				synctest.Wait()
+				if i == 0 {
+					updates = len(transport.deadlines)
+					require.False(t, transport.deadlines[updates-1].IsZero())
+				} else {
+					require.Len(t, transport.deadlines, updates, "short commands share the transport timer")
+				}
 				// The second read must extend the first idle deadline.
 				time.Sleep(idlePrefetchDelay / 2)
 				synctest.Wait()
@@ -137,9 +155,49 @@ func TestPacketIOReadLoopDeadline(t *testing.T) {
 			time.Sleep(idlePrefetchDelay / 2)
 			synctest.Wait()
 			require.True(t, observed.reading.Load(), "idle prefetch resumes while SQL runs")
+			require.True(t, transport.deadlines[len(transport.deadlines)-1].IsZero())
 			require.NoError(t, client.Close())
 			synctest.Wait()
 			require.Equal(t, 0, conn.IsAlive())
+		})
+	})
+
+	t.Run("earlier timer during a fragmented header", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			conn := util.NewBufferedReadConn(server)
+			defer conn.Close()
+			p := New(conn)
+			p.SetReadTimeout(10 * time.Millisecond)
+			p.StartReadLoop()
+			synctest.Wait()
+
+			packet := []byte{1, 0, 0, 0, mysql.ComPing}
+			go func() { _, _ = client.Write(packet) }()
+			_, err := p.ReadCommand()
+			require.NoError(t, err)
+			synctest.Wait()
+			time.Sleep(4 * time.Millisecond)
+
+			// The second header straddles the first timer (10ms) but
+			// finishes before its own deadline (14ms).
+			p.SetSequence(0)
+			go func() {
+				_, _ = client.Write(packet[:2])
+				time.Sleep(7 * time.Millisecond)
+				_, _ = client.Write(packet[2:])
+			}()
+			cmd, err := p.ReadCommand()
+			require.NoError(t, err)
+			require.Equal(t, mysql.ComPing, cmd.Type)
+
+			// A smaller wait_timeout must shorten the armed deadline.
+			p.SetReadTimeout(time.Millisecond)
+			start := time.Now()
+			_, err = p.ReadCommand()
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			require.Equal(t, time.Millisecond, time.Since(start))
 		})
 	})
 
