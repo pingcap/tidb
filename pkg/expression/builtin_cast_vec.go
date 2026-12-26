@@ -1976,7 +1976,7 @@ func (b *builtinCastJSONAsDurationSig) vecEvalDuration(ctx EvalContext, input *c
 
 		switch val.TypeCode {
 		case types.JSONTypeCodeDate, types.JSONTypeCodeDatetime, types.JSONTypeCodeTimestamp:
-			time := val.GetTimeWithFsp(b.tp.GetDecimal())
+			time := val.GetTimeWithFsp(types.MaxFsp)
 			d, err := time.ConvertToDuration()
 			if err != nil {
 				return err

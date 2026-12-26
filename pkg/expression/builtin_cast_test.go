@@ -1034,6 +1034,30 @@ func TestCastFuncSig(t *testing.T) {
 		require.Equal(t, c.after.String(), res.GetMysqlDuration().String())
 	}
 
+	t.Run("JSONDatetimeToDuration", func(t *testing.T) {
+		col := &Column{RetType: types.NewFieldType(mysql.TypeJSON), Index: 0}
+		tp := types.NewFieldType(mysql.TypeDuration)
+		tp.SetDecimal(0)
+		cast, err := BuildCastFunctionWithCheck(ctx, col, tp, false, false)
+		require.NoError(t, err)
+		require.True(t, cast.Vectorized())
+		input := chunk.NewChunkWithCapacity([]*types.FieldType{col.RetType}, 2)
+		for _, us := range []int{499999, 500000} {
+			dt := types.NewTime(types.FromDate(2024, 1, 1, 23, 59, 59, us), mysql.TypeDatetime, types.MaxFsp)
+			input.AppendJSON(0, types.CreateBinaryJSON(dt))
+		}
+		result := chunk.NewColumn(tp, input.NumRows())
+		require.NoError(t, cast.VecEvalDuration(ctx, input, result))
+		for i, want := range []time.Duration{24*time.Hour - time.Second, 24 * time.Hour} {
+			got, isNull, err := cast.EvalDuration(ctx, input.GetRow(i))
+			require.NoError(t, err)
+			require.False(t, isNull)
+			require.Equal(t, want, got.Duration)
+			require.False(t, result.IsNull(i))
+			require.Equal(t, want, result.GoDurations()[i])
+		}
+	})
+
 	castToDurationCases2 := []struct {
 		before *Column
 		after  types.Duration
