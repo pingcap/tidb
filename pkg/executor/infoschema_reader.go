@@ -1300,7 +1300,7 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 		columnType := ft.InfoSchemaStr()
 		columnDesc := table.NewColDesc(table.ToColumn(col))
 		if tbl.IsView() && ft != &(col.FieldType) {
-			if field_types.HasCharset(ft) {
+			if types.IsString(ft.GetType()) && ft.GetCharset() != "" && ft.GetCharset() != charset.CharsetBin {
 				columnDesc.Charset = ft.GetCharset()
 				columnDesc.Collation = ft.GetCollate()
 			} else {
