@@ -4453,9 +4453,17 @@ ColumnOptionListOpt:
 		$$ = ast.ColumnOptionList{}
 	}
 |	ColumnOptionList
-|	MariaDBCompressed CharsetWithOptBinary ColumnOptionListOpt
+|	MariaDBCompressed CharsetWithOptBinary
 	{
 		// MariaDB has COMPRESSED between the type and its character set.
+		$$ = ast.ColumnOptionList{
+			Options:     []*ast.ColumnOption{$1.(*ast.ColumnOption)},
+			TypeCharset: $2.(*ast.OptBinary),
+		}
+	}
+|	MariaDBCompressed CharsetWithOptBinary ColumnOptionList
+	{
+		// This isn't recursive, so that the options are only copied once.
 		columnOptionList := $3.(ast.ColumnOptionList)
 		columnOptionList.Options = append([]*ast.ColumnOption{$1.(*ast.ColumnOption)}, columnOptionList.Options...)
 		columnOptionList.TypeCharset = $2.(*ast.OptBinary)

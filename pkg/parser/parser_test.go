@@ -9006,6 +9006,10 @@ func TestCompatMariaDB(t *testing.T) {
 		{"CREATE TABLE t (a TEXT COMPRESSED CHARACTER SET latin1 COMPRESSED CHARACTER SET latin1)", false, ""},
 		{"CREATE TABLE t (a TEXT COMPRESSED, b TEXT COMPRESSED)", true, "CREATE TABLE `t` (`a` TEXT COMPRESSED,`b` TEXT COMPRESSED)"},
 	}, false, false)
+
+	// The parser must stop at the second character set, and not first collect all of the repeated options.
+	_, _, err := p.Parse("CREATE TABLE t (a TEXT COMPRESSED ASCII COMPRESSED ASCII COMPRESSED ASCII)", "", "")
+	require.ErrorContains(t, err, `near "ASCII COMPRESSED ASCII)"`)
 }
 
 func TestUUIDTypeMariaDBEnabled(t *testing.T) {
