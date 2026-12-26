@@ -3175,6 +3175,29 @@ fn explain_analyze_reports_operator_memory_and_disk() {
     assert_eq!((scan[7].as_str(), scan[8].as_str()), ("N/A", "N/A"), "{scan:?}");
 }
 
+/// Go `Explain.RenderResult` under the memory debug mode, captured from TiDB:
+/// `Sort` prints `1.22 KB(Total: 1.22 KB)`, the other rows as ever, and the
+/// JSON root has `totalMemoryConsumed`.
+#[test]
+fn explain_analyze_in_memory_debug_mode_prints_the_session_total() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (id INT PRIMARY KEY, b INT)").unwrap();
+    session.run("INSERT INTO t VALUES (1,3),(2,2),(3,1)").unwrap();
+    let analyze = "EXPLAIN ANALYZE SELECT * FROM t ORDER BY b";
+    let json = "EXPLAIN ANALYZE FORMAT = 'tidb_json' SELECT * FROM t ORDER BY b";
+    let totals = |session: &mut Session| {
+        let rows = row_text(session.run(analyze));
+        let json = row_text(session.run(json)).remove(0).remove(0);
+        (rows.iter().map(|row| row[7].contains("(Total: ")).collect::<Vec<_>>(), json.matches("\"totalMemoryConsumed\": \"").count())
+    };
+    let run = |session: &mut Session, sql: &str| drop(session.run(sql).unwrap());
+    assert_eq!(totals(&mut session), (vec![false; 3], 0));
+    run(&mut session, "SET tidb_memory_debug_mode_min_heap_inuse = -1");
+    assert_eq!(totals(&mut session), (vec![false; 3], 0), "both settings are needed");
+    run(&mut session, "SET tidb_memory_debug_mode_alarm_ratio = 1");
+    assert_eq!(totals(&mut session), (vec![true, false, false], 1));
+}
+
 /// Go `copIterator.memTracker`: the TableReader's tracker (the request's
 /// `MemTracker`) holds each coprocessor response's `MemSize` while it is
 /// queued, beside the select result's chunk. Go's `EXPLAIN ANALYZE` of a

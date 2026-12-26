@@ -176,7 +176,6 @@ tokio = { workspace = true }
 tonic.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 signal-hook = { workspace = true }
-base64 = { workspace = true }
 chrono = { workspace = true }
 tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 flate2 = { workspace = true }
@@ -189,6 +188,7 @@ serde_json = { workspace = true }
 tikv-client = { workspace = true }
 tidb-hack = { path = "../tidb-hack" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
+tidb-allocator-stats = { path = "../tidb-allocator-stats" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-hint = { path = "../tidb-hint" }
 tidb-chunk = { path = "../tidb-chunk" }

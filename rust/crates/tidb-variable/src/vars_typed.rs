@@ -1877,6 +1877,25 @@ impl SessionVars {
         self.metric_schema_range_duration
     }
 
+    /// Go `tidb_memory_debug_mode_min_heap_inuse`'s `SetSession`.
+    pub(crate) fn set_session_memory_debug_mode_min_heap_in_use(&mut self, value: &str) -> Result<(), VarError> {
+        self.memory_debug_mode_min_heap_in_use = value.parse().unwrap_or(0);
+        Ok(())
+    }
+
+    /// Go `tidb_memory_debug_mode_alarm_ratio`'s `SetSession`.
+    pub(crate) fn set_session_memory_debug_mode_alarm_ratio(&mut self, value: &str) -> Result<(), VarError> {
+        self.memory_debug_mode_alarm_ratio = value.parse().unwrap_or(0);
+        Ok(())
+    }
+
+    /// Go `SessionVars.MemoryDebugModeMinHeapInUse` and
+    /// `MemoryDebugModeAlarmRatio`.
+    #[must_use]
+    pub const fn memory_debug_mode(&self) -> (i64, i64) {
+        (self.memory_debug_mode_min_heap_in_use, self.memory_debug_mode_alarm_ratio)
+    }
+
     /// Go `tidb_enable_parallel_apply`'s `SetSession`.
     pub(crate) fn set_session_enable_parallel_apply(&mut self, value: &str) -> Result<(), VarError> {
         self.enable_parallel_apply = parse_enable_parallel_apply(value);

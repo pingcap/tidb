@@ -457,12 +457,6 @@ pkg/executor	distsql.go	Error	build table reader failed
 pkg/executor	distsql.go	Error	build table reader from handles failed
 pkg/executor	distsql.go	Error	close Select result failed
 pkg/executor	distsql.go	Warn	table reader fetch next chunk failed
-pkg/executor	explain.go	Error	Memory Debug Mode
-pkg/executor	explain.go	Error	Memory Debug Mode Exit
-pkg/executor	explain.go	Info	Memory Debug Mode
-pkg/executor	explain.go	Warn	Memory Debug Mode
-pkg/executor	explain.go	Warn	Memory Debug Mode, Log all executors that consumes more than threshold * 20%
-pkg/executor	explain.go	Warn	Memory Debug Mode, Log the tracker tree
 pkg/executor	grant.go	Error	rollback error occur at grant privilege
 pkg/executor	import_into.go	Error	close importer failed
 pkg/executor	import_into.go	Error	flush stats failed

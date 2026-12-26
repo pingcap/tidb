@@ -34,7 +34,6 @@ mod row_decoder_source;
 mod table_mode_transition_source;
 mod tagged_ptr_source;
 mod window_executor_source;
-mod explain_exec_source;
 mod analyze_commit_size_source;
 
 mod analyze_panic_error_source;

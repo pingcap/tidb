@@ -18,9 +18,8 @@
 //! `EXPLAIN ANALYZE` attaches row counters while draining that executor tree;
 //! plain `EXPLAIN` only renders it and never executes the target statement.
 
-
-mod exec;
-pub use exec::*;
+mod memory_debug;
+pub(crate) use memory_debug::MemoryDebugMode;
 use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_planner::explain::{
@@ -596,7 +595,7 @@ fn render_physical_plan(
         return Ok(if matches!(format, ExplainFormat::TidbJson) {
             (
                 vec![("TiDB_JSON".to_owned(), field_type)],
-                vec![vec![text(&explain_tidb_json(&roots, analyze))]],
+                vec![vec![text(&explain_tidb_json(&roots, analyze, total_memory_consumed(statement_context, analyze)))]],
             )
         } else {
             (
@@ -677,7 +676,19 @@ fn render_physical_plan(
                 .map(|row| row.iter().map(|value| text(value)).collect::<Vec<_>>()),
         );
     }
+    if let (Some(total), Some(row)) = (total_memory_consumed(statement_context, analyze), rows.first_mut()) {
+        // Go `row[7] = row[7] + "(Total: " + ... + ")"`, whatever column that is.
+        row[7] = text(&format!("{}(Total: {total})", row[7].sql_string().unwrap_or_default()));
+    }
     Ok((columns, rows))
+}
+
+/// Go `Explain.RenderResult` under the memory debug mode: the most the
+/// session's tracker held.
+fn total_memory_consumed(ctx: &crate::StmtContext, analyze: bool) -> Option<String> {
+    let (min_heap_in_use, alarm_ratio) = ctx.memory_debug_mode();
+    (analyze && min_heap_in_use != 0 && alarm_ratio > 0)
+        .then(|| tidb_memory::format_bytes(ctx.statement_memory().session_tracker().max_consumed()))
 }
 
 

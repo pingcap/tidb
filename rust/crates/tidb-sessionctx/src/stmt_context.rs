@@ -2571,6 +2571,9 @@ pub struct StmtVars {
     /// which a `metrics_schema` scan's PromQL and its retriever read.
     metric_schema_step: i64,
     metric_schema_range_duration: i64,
+    /// Go `SessionVars.MemoryDebugModeMinHeapInUse` and
+    /// `MemoryDebugModeAlarmRatio`, which an `EXPLAIN ANALYZE` reads.
+    memory_debug_mode: (i64, i64),
     /// `@@tidb_mem_quota_apply_cache`, captured once for this statement so
     /// every Apply operator uses the same session-visible cache budget.
     apply_cache_capacity: i64,
@@ -3526,16 +3529,6 @@ context_configuration! {
         self
     }
 
-    /// Installs Go `StmtCtx.IndexUsageCollector`.
-    #[must_use]
-    pub fn with_index_usage_collector(
-        mut self,
-        collector: Option<Arc<tidb_stats_handle_usage_indexusage::StmtIndexUsageCollector>>,
-    ) -> Self {
-        self.index_usage_collector = collector;
-        self
-    }
-
     /// Go `NewStmtIndexUsageCollector(session)` for this statement: a
     /// reused context resets the collector it kept for the same session
     /// (Go `StmtIndexUsageCollector.Reset`) instead of allocating another.
@@ -3818,17 +3811,6 @@ context_configuration! {
     }
 
 
-    /// Shares the session's planning-phase clocks (Go `SessionVars`'
-    /// `RewritePhaseInfo` and `DurationOptimizer`) with this statement.
-    #[must_use]
-    pub fn with_phase_durations(
-        mut self,
-        durations: tidb_variable::phase_durations::SessionPhaseDurations,
-    ) -> Self {
-        Arc::make_mut(&mut self.handles).phase_durations = durations;
-        self
-    }
-
     /// Attaches the session's request source to the statement's DistSQL
     /// requests (Go `SetFromSessionVars`).
     #[must_use]
@@ -3884,18 +3866,8 @@ context_configuration! {
         self
     }
 
-    /// Attaches Go's query-scoped per-store coprocessor limiter to this
-    /// statement. All remote scans cloned from the context share this Arc.
-    #[must_use]
-    pub fn with_query_cop_store_limiter(
-        mut self,
-        limiter: Option<Arc<tidb_kv::QueryCopStoreLimiter>>,
-    ) -> Self {
-        self.query_cop_store_limiter = limiter;
-        self
-    }
-
-    /// The statement's limiter for `limit` (Go `NewQueryCopStoreLimiter`):
+    /// The statement's per-store coprocessor limiter for `limit` (Go
+    /// `NewQueryCopStoreLimiter`), which its remote scans share:
     /// a reused context empties the one it kept, when nothing else holds it
     /// and its limit is the same, instead of allocating another.
     #[must_use]
@@ -4505,9 +4477,16 @@ stmt_vars_configuration! {
     /// The statement's snapshot of `tidb_metric_query_step` and
     /// `tidb_metric_query_range_duration`.
     #[must_use]
-    pub fn with_metric_schema(mut self, step: i64, range_duration: i64) -> Self {
-        self.metric_schema_step = step;
-        self.metric_schema_range_duration = range_duration;
+    pub fn with_metric_schema(mut self, step_and_range: (i64, i64)) -> Self {
+        (self.metric_schema_step, self.metric_schema_range_duration) = step_and_range;
+        self
+    }
+
+    /// The statement's snapshot of `tidb_memory_debug_mode_min_heap_inuse`
+    /// and `tidb_memory_debug_mode_alarm_ratio`.
+    #[must_use]
+    pub fn with_memory_debug_mode(mut self, memory_debug_mode: (i64, i64)) -> Self {
+        self.memory_debug_mode = memory_debug_mode;
         self
     }
     /// Go EnableParallelApply, captured at statement start.
@@ -5650,6 +5629,13 @@ impl StmtContext {
     pub fn with_spill_storage(mut self, storage: Arc<SpillStorage>) -> Self {
         self.memory.get_mut().set_spill_storage(storage);
         self
+    }
+
+    /// Go `SessionVars.MemoryDebugModeMinHeapInUse` and
+    /// `MemoryDebugModeAlarmRatio`.
+    #[must_use]
+    pub fn memory_debug_mode(&self) -> (i64, i64) {
+        self.vars.memory_debug_mode
     }
 
     /// Initial capacity and maximum rows for this statement's ordinary executors.
@@ -10777,6 +10763,7 @@ fn build_statement_default_vars() -> Arc<StmtVars> {
             group_concat_max_len: 1024,
             metric_schema_step: tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_STEP,
             metric_schema_range_duration: tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_RANGE_DURATION,
+            memory_debug_mode: (0, 0),
             apply_cache_capacity: tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_APPLY_CACHE,
             enable_parallel_apply: false,
             allow_derive_topn: false,

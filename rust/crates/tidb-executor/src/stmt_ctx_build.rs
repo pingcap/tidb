@@ -138,8 +138,9 @@ pub struct StatementVarSnapshot {
     max_allowed_packet: u64,
     group_concat_max_len: u64,
     /// Go `SessionVars.MetricSchemaStep` and `MetricSchemaRangeDuration`.
-    metric_schema_step: i64,
-    metric_schema_range_duration: i64,
+    metric_schema: (i64, i64),
+    /// Go `SessionVars.MemoryDebugModeMinHeapInUse` and `MemoryDebugModeAlarmRatio`.
+    memory_debug_mode: (i64, i64),
     enable_parallel_apply: bool,
     /// Go `SessionVars.EnableChunkRPC` (`tidb_enable_chunk_rpc`).
     enable_chunk_rpc: bool,
@@ -1410,8 +1411,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             group_concat_max_len: self
                 .session_vars()
                 .group_concat_max_len(),
-            metric_schema_step: self.session_vars().metric_schema_step(),
-            metric_schema_range_duration: self.session_vars().metric_schema_range_duration(),
+            metric_schema: (self.session_vars().metric_schema_step(), self.session_vars().metric_schema_range_duration()),
+            memory_debug_mode: self.session_vars().memory_debug_mode(),
             enable_parallel_apply: self.session_vars().enable_parallel_apply(),
             enable_chunk_rpc: self
                 .session_vars()
@@ -1698,7 +1699,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_pipelined_window_exec(snapshot.enable_pipelined_window_exec)
                 .with_max_allowed_packet(snapshot.max_allowed_packet)
                 .with_group_concat_max_len(snapshot.group_concat_max_len)
-                .with_metric_schema(((snapshot.metric_schema_step, snapshot.metric_schema_range_duration)).0, ((snapshot.metric_schema_step, snapshot.metric_schema_range_duration)).1)
+                .with_metric_schema(snapshot.metric_schema)
+                .with_memory_debug_mode(snapshot.memory_debug_mode)
                 .with_apply_cache_capacity(apply_cache_capacity)
                 .with_parallel_apply(snapshot.enable_parallel_apply)
                 .with_enable_chunk_rpc(snapshot.enable_chunk_rpc)

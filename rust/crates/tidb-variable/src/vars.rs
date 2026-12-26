@@ -999,6 +999,10 @@ pub struct SessionVars {
     pub(crate) metric_schema_step: i64,
     /// Go `SessionVars.MetricSchemaRangeDuration`, maintained by `tidb_metric_query_range_duration`'s `SetSession`.
     pub(crate) metric_schema_range_duration: i64,
+    /// Go `SessionVars.MemoryDebugModeMinHeapInUse`, maintained by `tidb_memory_debug_mode_min_heap_inuse`'s `SetSession`.
+    pub(crate) memory_debug_mode_min_heap_in_use: i64,
+    /// Go `SessionVars.MemoryDebugModeAlarmRatio`, maintained by `tidb_memory_debug_mode_alarm_ratio`'s `SetSession`.
+    pub(crate) memory_debug_mode_alarm_ratio: i64,
     /// Go `SessionVars.EnableParallelApply`, maintained by `tidb_enable_parallel_apply`'s `SetSession`.
     pub(crate) enable_parallel_apply: bool,
     /// Go `SessionVars.AllowDeriveTopN`, maintained by `tidb_opt_derive_topn`'s `SetSession`.
@@ -1257,6 +1261,8 @@ impl Default for SessionVars {
             max_chunk_size: crate::vars_typed::registry_max_chunk_size(),
             metric_schema_step: crate::vars_typed::registry_metric_schema_step(),
             metric_schema_range_duration: crate::vars_typed::registry_metric_schema_range_duration(),
+            memory_debug_mode_min_heap_in_use: 0,
+            memory_debug_mode_alarm_ratio: 0,
             enable_parallel_apply: crate::vars_typed::registry_enable_parallel_apply(),
             allow_derive_topn: crate::vars_typed::registry_allow_derive_topn(),
             mem_quota_apply_cache: crate::vars_typed::registry_mem_quota_apply_cache(),

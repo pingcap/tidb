@@ -8747,12 +8747,14 @@ pub(crate) fn execute_for_explain(
     };
     let mut root = build_with_state(physical, catalog, ctx, &mut state)?;
     crate::notify_before_executor_first_run(ctx)?;
+    let mut memory_debug_mode = None;
     let result = (|| {
         // Go `ExplainExec.Open` opens the analyzed tree; the connection then
         // takes its write chunk (`rs.NewChunk`) before `Next` runs the tree.
         root.open()?;
         ctx.new_result_write_chunk(explain_fields);
         ctx.set_reading_rows();
+        memory_debug_mode = crate::explain::MemoryDebugMode::start(ctx);
         let mut req = root.new_chunk();
         loop {
             super::next_executor(root.as_mut(), &mut req, &ctx.statement_memory())?;
@@ -8769,10 +8771,21 @@ pub(crate) fn execute_for_explain(
     })();
     // Go `executeAnalyzeExec` registers the RU before its deferred `Close`.
     crate::explain::register_ru_runtime_stats(ctx, i64::from(physical.id()));
-    let close_result = root.close().map_err(DriverError::from);
-    result?;
-    close_result?;
-    Ok(())
+    drop(memory_debug_mode);
+    with_close_error(result, root.close().map_err(DriverError::from))
+}
+
+/// Go `executeAnalyzeExec`'s deferred close: its error joins the drain's, as
+/// `errors.New(err.Error() + ", " + err1.Error())`.
+fn with_close_error(result: Result<(), DriverError>, close_result: Result<(), DriverError>) -> Result<(), DriverError> {
+    match (result, close_result) {
+        (Err(error), Err(close_error)) => Err(DriverError::from(tidb_terror::MysqlError::unknown(format!(
+            "{}, {}",
+            error.error_string(),
+            close_error.error_string()
+        )))),
+        (result, close_result) => result.and(close_result),
+    }
 }
 
 /// Go `executor.EvalSubqueryFirstRow` (`pkg/executor/select.go:598`): build
@@ -8893,6 +8906,16 @@ mod tests {
 use super::*;
     
     use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalCTE, PhysicalCTETable, PhysicalMaxOneRow, PhysicalSelection, PhysicalTableDual, PhysicalTableReader, PhysicalUnionAll};
+
+    /// Go `TestExplainAnalyzeInvokeNextAndClose`: "next error, close error".
+    #[test]
+    fn an_analyzed_statement_reports_its_drain_and_close_errors() {
+        let error = |text: &str| Err(DriverError::from(tidb_terror::MysqlError::unknown(text)));
+        let text = |result: Result<(), DriverError>| result.expect_err("an error").error_string();
+        assert_eq!(text(with_close_error(error("next error"), error("close error"))), "next error, close error");
+        assert_eq!(text(with_close_error(Ok(()), error("close error"))), "close error");
+        assert_eq!(text(with_close_error(error("next error"), Ok(()))), "next error");
+    }
 
     /// Go `LimitExec.Close`: a close that takes over a millisecond records
     /// `limitExec.Close` from when the close began, under the span the

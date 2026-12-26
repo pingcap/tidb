@@ -3561,6 +3561,7 @@ fn explain_info_for_encode(operator: &ExplainOperator, analyze: bool) -> Explain
         operator_info: operator.operator_info.clone(),
         memory_info,
         disk_info,
+        total_memory_consumed: String::new(),
         sub_operators: operator
             .children
             .iter()
@@ -3572,12 +3573,17 @@ fn explain_info_for_encode(operator: &ExplainOperator, analyze: bool) -> Explain
 /// Go `JSONToString`: `json.Encoder` with a four-space indent and HTML
 /// escaping off, so the text ends in the encoder's newline. Go also escapes
 /// U+2028 and U+2029, which `serde_json` leaves raw.
-pub fn explain_tidb_json(roots: &[ExplainOperator], analyze: bool) -> String {
+///
+/// `total_memory_consumed` is the root's, under the memory debug mode.
+pub fn explain_tidb_json(roots: &[ExplainOperator], analyze: bool, total_memory_consumed: Option<String>) -> String {
     use serde::Serialize;
-    let encodes: Vec<ExplainInfoForEncode> = roots
+    let mut encodes: Vec<ExplainInfoForEncode> = roots
         .iter()
         .map(|root| explain_info_for_encode(root, analyze))
         .collect();
+    if let Some(root) = encodes.first_mut() {
+        root.total_memory_consumed = total_memory_consumed.unwrap_or_default();
+    }
     let mut buffer = Vec::new();
     let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
     let mut serializer = serde_json::Serializer::with_formatter(&mut buffer, formatter);
@@ -3692,6 +3698,8 @@ struct ExplainInfoForEncode {
     memory_info: String,
     #[serde(rename = "diskInfo", skip_serializing_if = "String::is_empty")]
     disk_info: String,
+    #[serde(rename = "totalMemoryConsumed", skip_serializing_if = "String::is_empty")]
+    total_memory_consumed: String,
     #[serde(rename = "subOperators", skip_serializing_if = "Vec::is_empty")]
     sub_operators: Vec<ExplainInfoForEncode>,
 }

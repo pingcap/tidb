@@ -1089,17 +1089,31 @@ fn ingest(
 /// Go `ingestcli.NewIngestAPIError` with `extractRegionFromErr`: the store's
 /// error, with the region that replaced the job's.
 fn new_ingest_api_error(error: errorpb::Error, region: &RegionInfo, metas: &[sst::SstMeta]) -> Error {
-    let leader = region.leader.as_ref();
-    let replacement = error.epoch_not_match.as_ref().and_then(|epoch| {
-        let candidate =
-            epoch.current_regions.iter().find(|candidate| crate::localhelper::inside_region(candidate, metas))?;
-        let peer = candidate.peers.iter().find(|peer| leader.is_some_and(|leader| peer.store_id == leader.store_id))?;
-        Some(RegionInfo { region: candidate.clone(), leader: Some(*peer) })
-    });
+    let replacement = error
+        .epoch_not_match
+        .as_ref()
+        .and_then(|epoch| extract_region_from_err(region, metas, &epoch.current_regions));
     match (ingest_api_error(error), replacement) {
         (Error::Ingest(error), Some(region)) => Error::IngestRegion { error, region },
         (error, _) => error,
     }
+}
+
+/// Go `extractRegionFromErr`: the region the SSTs still fit, led by the store
+/// that led `region`. A NextGen store reports only the region of the same ID,
+/// never all that now cover the range, so its answer is not used.
+fn extract_region_from_err(
+    region: &RegionInfo,
+    metas: &[sst::SstMeta],
+    current_regions: &[metapb::Region],
+) -> Option<RegionInfo> {
+    if tidb_config_kerneltype::is_next_gen() {
+        return None;
+    }
+    let current = current_regions.iter().find(|current| crate::localhelper::inside_region(current, metas))?;
+    let store = region.leader?.store_id;
+    let leader = current.peers.iter().find(|peer| peer.store_id == store)?;
+    Some(RegionInfo { region: current.clone(), leader: Some(*leader) })
 }
 
 /// Go `Backend.doIngest`: remove successfully imported SSTs before retrying.
@@ -2430,32 +2444,6 @@ pub fn new_region_jobs<'a>(
     }
     jobs
 }
-/// Go `extractRegionFromErr`, retaining the leader store if SSTs still fit.
-pub fn extract_region_from_err(
-    job: &RegionJob<'_>,
-    regions: &[metapb::Region],
-    nextgen: bool,
-) -> Option<RegionInfo> {
-    if nextgen {
-        return None;
-    }
-    let metas = &job.write_result.as_ref()?.sst_meta;
-    let store = job.region.as_ref()?.leader?.store_id;
-    for region in regions {
-        if crate::localhelper::inside_region(region, metas) {
-            let leader = region
-                .peers
-                .iter()
-                .find(|peer| peer.store_id == store)
-                .copied()?;
-            return Some(RegionInfo {
-                region: region.clone(),
-                leader: Some(leader),
-            });
-        }
-    }
-    None
-}
 
 #[cfg(test)]
 mod job_tests {
@@ -2502,21 +2490,30 @@ mod job_tests {
             );
         }
     }
-    /// Go `TestExtractRegionFromErrForNextGen`.
+    /// Go `TestExtractRegionFromErrForNextGen`, and the classic answer to the
+    /// same store error.
     #[test]
     fn test_extract_region_from_err_for_next_gen() {
-        let region = RegionInfo {
-            region: metapb::Region {
-                id: 1,
-                ..Default::default()
-            },
-            leader: Some(metapb::Peer {
-                store_id: 1,
-                ..Default::default()
-            }),
+        let leader = metapb::Peer { id: 1, ..Default::default() };
+        let region = |version| metapb::Region {
+            id: 1,
+            start_key: vec![1],
+            end_key: vec![3],
+            region_epoch: Some(metapb::RegionEpoch { conf_ver: 1, version }),
+            peers: vec![leader],
+            ..Default::default()
         };
-        let job = RegionJob::new(region.clone(), None, vec![1], vec![3], 0, 0);
-        assert!(extract_region_from_err(&job, &[region.region], true).is_none());
+        let meta = |start| sst::SstMeta {
+            range: Some(sst::Range { start, end: vec![2] }),
+            ..Default::default()
+        };
+        let job_region = RegionInfo { region: region(1), leader: Some(leader) };
+        let error = errorpb::Error {
+            epoch_not_match: Some(errorpb::EpochNotMatch { current_regions: vec![region(2)] }),
+            ..Default::default()
+        };
+        let error = new_ingest_api_error(error, &job_region, &[meta(vec![1]), meta(vec![1, 1])]);
+        assert_eq!(matches!(error, Error::IngestRegion { .. }), !tidb_config_kerneltype::is_next_gen());
     }
 }
 

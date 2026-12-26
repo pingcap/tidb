@@ -4577,7 +4577,6 @@ dependencies = [
  "async-trait",
  "azure_core",
  "azure_identity",
- "base64",
  "chrono",
  "http",
  "opendal",
@@ -4631,6 +4630,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-fixcontrol",
+ "tidb-go-strconv",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-hint",
@@ -4703,7 +4703,6 @@ name = "tidb-br"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "base64",
  "chrono",
  "getrandom 0.4.3",
  "hex",
@@ -5353,7 +5352,6 @@ dependencies = [
 name = "tidb-ddl"
 version = "0.0.0"
 dependencies = [
- "base64",
  "chrono",
  "foldhash 0.2.0",
  "hex",
@@ -5677,7 +5675,6 @@ dependencies = [
 name = "tidb-ddl-ingest"
 version = "0.0.0"
 dependencies = [
- "base64",
  "hex",
  "nix",
  "serde",
@@ -6690,7 +6687,6 @@ dependencies = [
 name = "tidb-domain-affinity"
 version = "0.0.0"
 dependencies = [
- "base64",
  "serde",
  "tidb-dev-unify",
  "tidb-errno",
@@ -7312,7 +7308,6 @@ dependencies = [
 name = "tidb-dxf-importinto"
 version = "0.0.0"
 dependencies = [
- "base64",
  "chrono",
  "crc32fast",
  "hex",
@@ -8079,7 +8074,6 @@ name = "tidb-executor"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
- "base64",
  "chrono",
  "flate2",
  "futures",
@@ -8094,6 +8088,7 @@ dependencies = [
  "smallvec",
  "snap",
  "tempfile",
+ "tidb-allocator-stats",
  "tidb-ast",
  "tidb-autoid",
  "tidb-bindinfo",
@@ -8407,7 +8402,6 @@ dependencies = [
 name = "tidb-executor-importer"
 version = "0.0.0"
 dependencies = [
- "base64",
  "chrono",
  "hex",
  "prost",
@@ -9503,6 +9497,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-extworkload",
  "tidb-failpoint",
+ "tidb-go-strconv",
  "tidb-go-time-layout",
  "tidb-goruntime",
  "tidb-infoschema",
@@ -9580,7 +9575,6 @@ dependencies = [
 name = "tidb-go-http"
 version = "0.0.0"
 dependencies = [
- "base64",
  "bytes",
  "http",
  "http-body-util",
@@ -9620,6 +9614,7 @@ dependencies = [
  "serde_json",
  "tidb-dev-unify",
  "tidb-go-regexp",
+ "tidb-go-strconv",
  "tidb-go-url",
  "tidb-goruntime",
  "tidb-jemalloc",
@@ -10260,7 +10255,6 @@ dependencies = [
 name = "tidb-ingestor-simplesst"
 version = "0.0.0"
 dependencies = [
- "base64",
  "hex",
  "serde",
  "serde_json",
@@ -10413,7 +10407,6 @@ name = "tidb-kv"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "base64",
  "bytes",
  "chrono",
  "foldhash 0.2.0",
@@ -11369,7 +11362,6 @@ name = "tidb-objstore"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "base64",
  "chrono",
  "flate2",
  "hex",
@@ -11435,7 +11427,6 @@ dependencies = [
 name = "tidb-objstore-s3like"
 version = "0.0.0"
 dependencies = [
- "base64",
  "prometheus",
  "serde_json",
  "tidb-dev-unify",
@@ -11450,7 +11441,6 @@ dependencies = [
 name = "tidb-oss-sdk"
 version = "0.0.0"
 dependencies = [
- "base64",
  "chrono",
  "hex",
  "hmac",
@@ -11599,6 +11589,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -11672,7 +11663,6 @@ dependencies = [
 name = "tidb-placement"
 version = "0.0.0"
 dependencies = [
- "base64",
  "regex",
  "serde",
  "serde_json",
@@ -13551,6 +13541,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-go-strconv",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",
@@ -13599,7 +13590,6 @@ dependencies = [
  "async-trait",
  "axum",
  "backtrace",
- "base64",
  "chrono",
  "difftest-result-tests",
  "flate2",
@@ -14290,7 +14280,6 @@ dependencies = [
 name = "tidb-sessionstates"
 version = "0.0.0"
 dependencies = [
- "base64",
  "chrono",
  "openssl",
  "serde",
@@ -15342,8 +15331,6 @@ dependencies = [
 name = "tidb-stats-handle-storage"
 version = "0.0.0"
 dependencies = [
- "base64",
- "base64-simd",
  "chrono",
  "serde_json",
  "tidb-ast",
@@ -16648,6 +16635,8 @@ name = "tidb-timer-tablestore"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "serde",
+ "serde_json",
  "tidb-ast",
  "tidb-cgroup",
  "tidb-copr",
@@ -16865,7 +16854,6 @@ name = "tidb-traceevent"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
- "base64",
  "bytes",
  "serde",
  "serde_json",
@@ -17678,6 +17666,7 @@ dependencies = [
  "tidb-executor",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-go-strconv",
  "tidb-go-time-layout",
  "tidb-go-zoneinfo",
  "tidb-goruntime",
