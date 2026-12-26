@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/cardinality"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -2083,6 +2084,55 @@ func CanDeduplicateJoinKey(eq *expression.ScalarFunction, inner base.LogicalPlan
 	return true
 }
 
+// canDeduplicateInnerBytes reports whether inner rows with byte-identical join
+// keys can be merged before the join, and returns the keys that need it because
+// CanDeduplicateJoinKey rejects grouping them under their collation. Rows with
+// identical bytes match the same outer rows, so removing them is safe whatever
+// the comparison does. Rows that are only equal under the collation remain, so
+// the caller must still deduplicate by the outer handle after the join.
+func canDeduplicateInnerBytes(eqs []*expression.ScalarFunction, inner base.LogicalPlan) (byteKeys []*expression.Column, ok bool) {
+	evalCtx := inner.SCtx().GetExprCtx().GetEvalCtx()
+	for _, eq := range eqs {
+		if CanDeduplicateJoinKey(eq, inner) {
+			continue
+		}
+		key, isCol := eq.GetArgs()[1].(*expression.Column)
+		if !isCol || eq.GetArgs()[0].GetType(evalCtx).EvalType() != types.ETString {
+			return nil, false
+		}
+		tp := key.GetType(evalCtx)
+		// Other character sets are converted by CAST AS BINARY, which need not
+		// keep different stored values apart.
+		if !types.IsString(tp.GetType()) || (tp.GetCharset() != charset.CharsetUTF8MB4 && tp.GetCharset() != charset.CharsetUTF8) {
+			return nil, false
+		}
+		byteKeys = append(byteKeys, key)
+	}
+	return byteKeys, len(byteKeys) > 0
+}
+
+// buildInnerByteDedup groups the inner join keys by their exact bytes. The key
+// columns stay in GroupByItems so that an index join can still probe below the
+// aggregation, and each CAST AS BINARY splits their collation groups by bytes.
+func (p *LogicalJoin) buildInnerByteDedup(inner base.LogicalPlan, byteKeys []*expression.Column) (*LogicalAggregation, error) {
+	innerKeys := p.ExtractJoinKeys(1)
+	agg, err := BuildDistinctForSchema(inner, innerKeys, nil, innerKeys.Columns)
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range byteKeys {
+		tp := types.NewFieldType(mysql.TypeVarString)
+		types.SetBinChsClnFlag(tp)
+		cast := expression.BuildCastFunction(p.SCtx().GetExprCtx(), key.Clone(), tp)
+		// The cast takes the key's length, which counts characters, and applies
+		// it to bytes. Clear it so that multibyte keys are not truncated.
+		cast.GetType(p.SCtx().GetExprCtx().GetEvalCtx()).SetFlen(types.UnspecifiedLength)
+		agg.GroupByItems = append(agg.GroupByItems, cast)
+	}
+	agg.BuildSelfKeyInfo(agg.Schema())
+	return agg, nil
+}
+
 // SemiJoinRewrite rewrites semi join to inner join with aggregation.
 // It applies to semi joins from EXISTS or IN when SEMI_JOIN_REWRITE() or
 // tidb_opt_enable_semi_join_rewrite is enabled.
@@ -2153,6 +2203,13 @@ func (p *LogicalJoin) SemiJoinRewrite() (base.LogicalPlan, error) {
 				p.SCtx().GetSessionVars().StmtCtx.SetHintWarning("SEMI_JOIN_REWRITE() is inapplicable because neither inner keys nor an outer handle can safely deduplicate matches.")
 			}
 			return p.Self(), nil
+		}
+		if byteKeys, ok := canDeduplicateInnerBytes(p.EqualConditions, innerSource); ok {
+			subAgg, err := p.buildInnerByteDedup(innerChild, byteKeys)
+			if err != nil {
+				return nil, err
+			}
+			innerChild = subAgg
 		}
 	}
 	innerJoin := LogicalJoin{
