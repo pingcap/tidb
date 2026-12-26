@@ -391,3 +391,74 @@ fn assumed_role_is_kept_until_it_expires() {
         assert_eq!(provider.0.load(SeqCst), calls);
     }
 }
+
+/// Every request asks for the service version of Go's SDK (azblob
+/// `generated.ServiceVersion`), whichever client sends it.
+#[test]
+fn azure_requests_name_the_sdks_service_version() {
+    let (endpoint, seen) = serve(|_, request| {
+        let copied = "x-ms-copy-id: c\r\nx-ms-copy-status: success\r\n";
+        match request.line.split(' ').next() {
+            Some("PUT") if request.header("x-ms-copy-source").is_some() => answer("202 Accepted", copied, ""),
+            Some("PUT") => answer("201 Created", "", ""),
+            Some("HEAD") => answer("200 OK", copied, ""),
+            _ => answer("200 OK", "", ""),
+        }
+    });
+    let azure = tidb_proto::backup::AzureBlobStorage {
+        endpoint,
+        bucket: "c".into(),
+        account_name: "acct".into(),
+        shared_key: "a2V5".into(),
+        ..Default::default()
+    };
+    let ctx = Context::background();
+    let storage = crate::cloud::new_azure_blob_storage(&ctx, &azure, &Options::default()).unwrap();
+    storage.write_file(&ctx, "f", b"data").unwrap();
+    let spec = crate::storeapi::CopySpec { from: "f".into(), to: "g".into() };
+    storage.as_copier().unwrap().copy_from(&ctx, &storage, &spec).unwrap();
+    let seen = seen.lock().unwrap();
+    let requests = seen.iter().map(|s| (s.line.as_str(), s.header("x-ms-version"))).collect::<Vec<_>>();
+    let version = Some("2025-11-05");
+    assert_eq!(
+        requests,
+        [("GET /c?restype=container", version), ("PUT /c/f", version), ("PUT /c/g", version), ("HEAD /c/g", version)]
+    );
+    assert!(seen.iter().all(|s| s.header("authorization").is_some_and(|v| v.starts_with("SharedKey acct:"))));
+}
+
+/// Go's `RecordRequests` is the last Finalize step: a request without
+/// credentials never reaches it, on either of the storage's paths.
+#[test]
+fn an_unsigned_s3_request_is_not_counted() {
+    #[derive(Debug)]
+    struct Refused;
+    impl reqsign_core::ProvideCredential for Refused {
+        type Credential = tidb_aws_sdk::AwsCredential;
+        async fn provide_credential(
+            &self,
+            _: &reqsign_core::Context,
+        ) -> reqsign_core::Result<Option<tidb_aws_sdk::AwsCredential>> {
+            Ok(None)
+        }
+    }
+    let stats = Arc::new(tidb_objstore_recording::AccessStats::default());
+    let http = crate::s3client::http_client().unwrap();
+    let mut signer = crate::s3_transport::Signer {
+        ctx: tidb_aws_sdk::signing_context(http),
+        credentials: Some(Arc::new(Refused)),
+        region: "r".into(),
+        bucket: "b".into(),
+        path_style: true,
+        ks3: false,
+        access_rec: Some(Arc::clone(&stats)),
+    };
+    let request = || http::Request::get("http://127.0.0.1:1/b/f").body(()).unwrap();
+    crate::cloud::RUNTIME.block_on(async {
+        assert_eq!(signer.sign(request()).await.unwrap_err(), "get identity: get credentials failed");
+        assert_eq!(stats.requests.get.load(SeqCst), 0);
+        signer.credentials = None;
+        signer.sign(request()).await.unwrap();
+        assert_eq!(stats.requests.get.load(SeqCst), 1);
+    });
+}

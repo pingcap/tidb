@@ -18,7 +18,6 @@
 
 use std::time::Duration;
 
-use opendal::HttpTransport as _;
 
 use crate::error::{berrors, Error, Result};
 use crate::retry::SendError;
@@ -27,9 +26,6 @@ use crate::retry::SendError;
 const PREMISED_COPY_SPEED_PER_MILLISECOND: u64 = 100 * 1024 * 1024 / 1000;
 /// Go `azblobCopyPollPendingMinimalDuration`.
 const COPY_POLL_PENDING_MINIMAL_DURATION: Duration = Duration::from_secs(2);
-/// The Blob service version the requests ask for.
-const API_VERSION: &str = "2023-11-03";
-
 /// Go `AzureBlobStorage`'s container client: the storage's endpoint,
 /// container and credential, as `opendal`'s `Azblob` service holds them.
 pub(crate) struct AzureClient {
@@ -37,19 +33,15 @@ pub(crate) struct AzureClient {
     /// Go `resolvedServiceEndpoint`.
     pub endpoint: String,
     pub container: String,
-    /// The storage's credential (`None` without credentials), shared with
-    /// its [`Transport`].
-    pub credentials: Option<std::sync::Arc<tidb_azure_sdk::Credentials>>,
+    pub signer: tidb_azure_sdk::Signer,
 }
 
-/// Go `AzureBlobStorage`'s upload options and its pipeline's authorization,
-/// at `opendal`'s HTTP boundary: an upload carries the access tier
-/// (`PutBlob` / `CommitBlockList`'s `Tier`) and the encryption scope
-/// (`CPKScopeInfo`); every request is signed with the storage's shared key
-/// or bearer token, or carries its SAS.
+/// Go `AzureBlobStorage`'s upload options at `opendal`'s HTTP boundary: an
+/// upload carries the access tier (`PutBlob` / `CommitBlockList`'s `Tier`)
+/// and the encryption scope (`CPKScopeInfo`).
 pub(crate) struct Transport {
-    pub sender: opendal_http_transport_reqwest::ReqwestTransport,
-    pub credentials: Option<std::sync::Arc<tidb_azure_sdk::Credentials>>,
+    /// The SDK client, which authorizes each request it sends.
+    pub client: tidb_azure_sdk::Transport,
     pub tier: String,
     pub scope: String,
 }
@@ -59,7 +51,7 @@ impl opendal::HttpTransport for Transport {
         &self,
         mut req: http::Request<opendal::Buffer>,
     ) -> opendal::Result<http::Response<opendal::HttpBody>> {
-        let error = || opendal::Error::new(opendal::ErrorKind::Unexpected, "Azure request signing failed");
+        let error = || opendal::Error::new(opendal::ErrorKind::Unexpected, "invalid Azure upload option");
         let upload = req.method() == http::Method::PUT
             && !req.uri().query().is_some_and(|q| q.split('&').any(|p| p == "comp=block"));
         if upload && !self.tier.is_empty() {
@@ -68,29 +60,7 @@ impl opendal::HttpTransport for Transport {
         if upload && !self.scope.is_empty() {
             req.headers_mut().insert("x-ms-encryption-scope", self.scope.parse().map_err(|_| error())?);
         }
-        crate::retry::Retryer::Azure.fetch(|| self.send(req.clone())).await
-    }
-}
-
-impl Transport {
-    /// One attempt, authorized with the storage's credential.
-    async fn send(&self, mut req: http::Request<opendal::Buffer>) -> opendal::Result<http::Response<opendal::HttpBody>> {
-        let error = || opendal::Error::new(opendal::ErrorKind::Unexpected, "Azure request signing failed");
-        let Some(credentials) = &self.credentials else {
-            return self.sender.fetch(req).await;
-        };
-        if credentials.is_bearer() && req.uri().scheme_str() != Some("https") {
-            return Err(opendal::Error::new(opendal::ErrorKind::ConfigInvalid, "Azure bearer credentials require HTTPS"));
-        }
-        let cred = credentials.load().await.map_err(|_| error())?;
-        req.headers_mut().remove(http::header::AUTHORIZATION);
-        // Go's SAS client: the token is the request URL's query.
-        let req = cred.sign(req).await.map_err(|()| error())?;
-        let response = self.sender.fetch(req).await?;
-        if response.status() == http::StatusCode::UNAUTHORIZED {
-            credentials.expire();
-        }
-        Ok(response)
+        crate::retry::Retryer::Azure.fetch(|| self.client.fetch(req.clone())).await
     }
 }
 
@@ -118,23 +88,26 @@ impl AzureClient {
         Ok(crate::retry::Retryer::Azure.run(|| self.send_once(req.clone())).await?)
     }
 
-    async fn send_once(&self, mut req: http::Request<Vec<u8>>) -> std::result::Result<reqwest::Response, SendError> {
-        let now = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
-        let headers = req.headers_mut();
-        headers.insert("x-ms-version", http::HeaderValue::from_static(API_VERSION));
-        headers.insert("x-ms-date", now.parse().map_err(|_| Error::other("invalid Azure request date"))?);
-        if let Some(credentials) = &self.credentials {
-            let credential = credentials.load().await.map_err(|_| Error::other("cannot load the Azure credential"))?;
-            req = credential
-                .sign(req)
-                .await
-                .map_err(|()| Error::other("cannot sign the Azure request"))?;
+    async fn send_once(&self, req: http::Request<Vec<u8>>) -> std::result::Result<reqwest::Response, SendError> {
+        let req = self.signer.sign(req).await.map_err(Error::other)?;
+        let response = crate::retry::execute(&self.http, "Azure", req).await?;
+        self.signer.answered(response.status());
+        Ok(response)
+    }
+
+    /// Go `containerClient.GetProperties`.
+    pub(crate) async fn get_container_properties(&self) -> Result<()> {
+        let mut target = reqwest::Url::parse(&url_of_object_by_endpoint(&self.endpoint, &self.container, "")?)
+            .map_err(|_| Error::other("invalid Azure endpoint"))?;
+        target.query_pairs_mut().append_pair("restype", "container");
+        let req = http::Request::get(target.as_str())
+            .body(Vec::new())
+            .map_err(|_| Error::other("invalid Azure properties request"))?;
+        let response = self.send(req).await?;
+        if !response.status().is_success() {
+            return Err(Error::other(format!("Azure container properties: HTTP {}", response.status().as_u16())));
         }
-        let req = reqwest::Request::try_from(req).map_err(|_| Error::other("invalid Azure request"))?;
-        self.http.execute(req).await.map_err(|cause| {
-            let cause = cause.without_url();
-            SendError { error: Error::other(format!("Azure: {cause}")), cause: Some(cause) }
-        })
+        Ok(())
     }
 
     fn header(resp: &reqwest::Response, name: &str) -> String {

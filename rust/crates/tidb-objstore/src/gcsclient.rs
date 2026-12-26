@@ -257,14 +257,10 @@ impl GcsClient {
                 req = http::Request::from_parts(parts, body);
             }
         }
-        let req = reqwest::Request::try_from(req).map_err(|_| Error::other("invalid GCS rewrite request"))?;
         if let Some(rec) = &self.access_rec {
             rec.rec_request(Some(req.method().as_str()));
         }
-        self.http.execute(req).await.map_err(|cause| {
-            let cause = cause.without_url();
-            SendError { error: Error::other(format!("GCS rewrite: {cause}")), cause: Some(cause) }
-        })
+        crate::retry::execute(&self.http, "GCS rewrite", req).await
     }
 
     /// Go `ObjectHandle.CopierFrom(src).Run`: the rewrite of `src_bucket` /

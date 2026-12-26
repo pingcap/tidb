@@ -22,6 +22,8 @@ use std::error::Error as StdError;
 use std::future::Future;
 use std::time::Duration;
 
+use crate::error::Error;
+
 /// Go `maxAttempts` of `s3store` and `ossstore`.
 const MAX_ATTEMPTS: u32 = 20;
 /// Go `azblobRetryTimes`.
@@ -263,6 +265,21 @@ impl Retryer {
             result => result,
         }
     }
+}
+
+/// Sends one attempt of a storage client's own request. The error names the
+/// `service`, not the URL, which may hold a SAS.
+pub(crate) async fn execute(
+    http: &reqwest::Client,
+    service: &str,
+    request: http::Request<Vec<u8>>,
+) -> Result<reqwest::Response, SendError> {
+    let request =
+        reqwest::Request::try_from(request).map_err(|_| Error::other(format!("{service}: invalid request")))?;
+    http.execute(request).await.map_err(|cause| {
+        let cause = cause.without_url();
+        SendError { error: Error::other(format!("{service}: {cause}")), cause: Some(cause) }
+    })
 }
 
 /// azcore `shared.RetryAfter`: the service's wait, from

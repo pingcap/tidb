@@ -613,40 +613,65 @@ impl Credentials {
         }
     }
 }
+/// Go `generated.ServiceVersion` (azblob v1.6.3): the Blob service version
+/// each request asks for.
+const SERVICE_VERSION: &str = "2025-11-05";
+
+/// The storage's credential (`None` without credentials), as the SDK
+/// client's pipeline applies it to each attempt.
+#[derive(Clone)]
+pub struct Signer(pub Option<Arc<Credentials>>);
+
+impl Signer {
+    /// Authorizes one attempt: the shared key's signature, the bearer token,
+    /// or the SAS on the URL (Go's SAS client keeps it in the service URL).
+    pub async fn sign<B>(&self, mut req: http::Request<B>) -> Result<http::Request<B>, &'static str> {
+        const SIGNING_FAILED: &str = "Azure request signing failed";
+        let now = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let headers = req.headers_mut();
+        headers.insert("x-ms-version", http::HeaderValue::from_static(SERVICE_VERSION));
+        headers.insert("x-ms-date", now.parse().map_err(|_| SIGNING_FAILED)?);
+        let Some(credentials) = &self.0 else {
+            return Ok(req);
+        };
+        if credentials.is_bearer() && req.uri().scheme_str() != Some("https") {
+            return Err("Azure bearer credentials require HTTPS");
+        }
+        let cred = credentials.load().await.map_err(|_| "cannot load the Azure credential")?;
+        req.headers_mut().remove(http::header::AUTHORIZATION);
+        cred.sign(req).await.map_err(|()| SIGNING_FAILED)
+    }
+
+    /// Go `BearerTokenPolicy.handleChallenge`: a refused token is not sent
+    /// again.
+    pub fn answered(&self, status: http::StatusCode) {
+        if let (http::StatusCode::UNAUTHORIZED, Some(credentials)) = (status, &self.0) {
+            credentials.expire();
+        }
+    }
+}
+
 /// Go Azure storage pipeline authorization at the final HTTP request boundary.
 pub struct Transport {
     /// Go `Options.Transport`: what sends the signed requests.
     pub sender: opendal_http_transport_reqwest::ReqwestTransport,
-    /// The storage's credential.
-    pub credentials: Arc<Credentials>,
+    /// What authorizes each of them.
+    pub signer: Signer,
 }
+
 impl opendal::HttpTransport for Transport {
     /// Go `sharedKeyPolicy.Do` / `BearerTokenPolicy.Do`: authenticate each request.
     async fn fetch(
         &self,
         request: http::Request<opendal::Buffer>,
     ) -> opendal::Result<http::Response<opendal::HttpBody>> {
-        let error = || {
-            opendal::Error::new(
-                opendal::ErrorKind::Unexpected,
-                "Azure request authentication failed",
-            )
-        };
-        if self.credentials.is_bearer() && request.uri().scheme_str() != Some("https") {
-            return Err(opendal::Error::new(
-                opendal::ErrorKind::ConfigInvalid,
-                "Azure bearer credentials require HTTPS",
-            ));
-        }
-        let credential = self.credentials.load().await.map_err(|_| error())?;
-        let mut request = request;
-        request.headers_mut().remove(http::header::AUTHORIZATION);
-        // Go's SAS client: the token is the request URL's query.
-        let request = credential.sign(request).await.map_err(|()| error())?;
+        let request = self
+            .signer
+            .sign(request)
+            .await
+            .map_err(|text| opendal::Error::new(opendal::ErrorKind::Unexpected, text))?;
         let response = self.sender.fetch(request).await?;
-        if response.status() == http::StatusCode::UNAUTHORIZED {
-            self.credentials.expire();
-        }
+        self.signer.answered(response.status());
         Ok(response)
     }
 }
@@ -892,7 +917,7 @@ mod transport_tests {
             });
             let transport = Transport {
                 sender: opendal_http_transport_reqwest::ReqwestTransport::new(reqwest::Client::new()),
-                credentials: credentials.clone(),
+                signer: Signer(Some(credentials.clone())),
             };
             let request = http::Request::get("http://127.0.0.1:1/container/blob")
                 .body(opendal::Buffer::new())
@@ -902,9 +927,12 @@ mod transport_tests {
             credentials.load().await.unwrap();
             credentials.load().await.unwrap();
             assert_eq!(native.0.load(Ordering::SeqCst), 1);
-            credentials.expire();
-            credentials.load().await.unwrap();
-            assert_eq!(native.0.load(Ordering::SeqCst), 2);
+            // A refused token is not sent again; another answer keeps it.
+            for (status, asked) in [(http::StatusCode::FORBIDDEN, 1), (http::StatusCode::UNAUTHORIZED, 2)] {
+                transport.signer.answered(status);
+                credentials.load().await.unwrap();
+                assert_eq!(native.0.load(Ordering::SeqCst), asked, "{status}");
+            }
         });
     }
 }

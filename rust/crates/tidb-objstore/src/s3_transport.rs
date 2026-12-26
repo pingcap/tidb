@@ -18,26 +18,61 @@
 //! place of SigV4.
 use hmac::{KeyInit as _, Mac};
 use http::{HeaderMap, Request, Response};
-use opendal::HttpTransport as _;
 use reqsign_core::{ProvideCredential as _, SignRequest as _};
 
 pub(crate) struct Transport {
     /// Sends the signed request.
     pub sender: opendal_http_transport_reqwest::ReqwestTransport,
-    /// What credentials load and requests sign through.
-    pub ctx: reqsign_core::Context,
-    /// `None` sends the request anonymously (Go `NoCredentials`).
-    pub credentials: Option<tidb_aws_sdk::SharedAwsCredentials>,
-    pub region: String,
-    pub bucket: String,
-    pub path_style: bool,
-    pub ks3: bool,
+    pub signer: Signer,
     pub acl: String,
     /// Go `SSEKMSEncryptionContext` of `PutObject` and
     /// `CreateMultipartUpload`; empty sends none.
     pub sse_kms_encryption_context: String,
+}
+
+/// What the storage's client does to each request before it goes out.
+#[derive(Clone)]
+pub(crate) struct Signer {
+    /// What credentials load and requests sign through.
+    pub ctx: reqsign_core::Context,
+    /// `None` sends the request anonymously (Go `NoCredentials`).
+    pub credentials: crate::s3client::Credentials,
+    pub region: String,
+    pub bucket: String,
+    pub path_style: bool,
+    pub ks3: bool,
     /// Go `opts.AccessRecording`.
     pub access_rec: Option<std::sync::Arc<tidb_objstore_recording::AccessStats>>,
+}
+
+impl Signer {
+    /// The request of one attempt: signed with SigV4, or as the KS3 SDK's
+    /// `v2.Sign`, then counted. Go counts in the last Finalize middleware
+    /// (KS3: a Send handler), so a request that is not signed is no request.
+    pub(crate) async fn sign<B>(&self, mut req: Request<B>) -> Result<Request<B>, &'static str> {
+        const SIGNING_FAILED: &str = "object storage signing failed";
+        const NO_CREDENTIALS: &str = "get identity: get credentials failed";
+        if let Some(credentials) = &self.credentials {
+            let cred =
+                credentials.provide_credential(&self.ctx).await.ok().flatten().ok_or(NO_CREDENTIALS)?;
+            req.headers_mut().remove(http::header::AUTHORIZATION);
+            if self.ks3 {
+                req.headers_mut().remove("x-amz-date");
+                req.headers_mut().remove("x-amz-content-sha256");
+                let url = url::Url::parse(&req.uri().to_string()).map_err(|_| SIGNING_FAILED)?;
+                let method = req.method().as_str().to_owned();
+                let now = chrono::Utc::now();
+                sign_v2(&method, &url, req.headers_mut(), &self.bucket, self.path_style, &cred, now)
+                    .map_err(|()| SIGNING_FAILED)?;
+            } else {
+                req = sign_v4(&self.ctx, &self.region, req, &cred).await.map_err(|()| SIGNING_FAILED)?;
+            }
+        }
+        if let Some(rec) = &self.access_rec {
+            rec.rec_request(Some(req.method().as_str()));
+        }
+        Ok(req)
+    }
 }
 
 /// The prefix of the texts of this crate's own transport errors, which
@@ -111,67 +146,30 @@ impl opendal::HttpTransport for Transport {
             || req.method() == http::Method::POST && has("uploads");
         if creates {
             let mut headers = vec![("x-amz-acl", &self.acl)];
-            if !self.ks3 {
+            if !self.signer.ks3 {
                 headers.push(("x-amz-server-side-encryption-context", &self.sse_kms_encryption_context));
             }
             for (name, value) in headers {
                 if !value.is_empty() {
-                    req.headers_mut().insert(name, value.parse().map_err(|_| signing_failed())?);
+                    req.headers_mut().insert(name, value.parse().map_err(|_| own_error("invalid request header"))?);
                 }
             }
         }
-        crate::retry::Retryer::S3.fetch(|| self.send(req.clone())).await
-    }
-}
-
-fn signing_failed() -> opendal::Error {
-    opendal::Error::new(opendal::ErrorKind::Unexpected, format!("{OWN_ERROR}object storage signing failed"))
-}
-
-fn no_credentials() -> opendal::Error {
-    opendal::Error::new(opendal::ErrorKind::Unexpected, format!("{OWN_ERROR}get identity: get credentials failed"))
-}
-
-impl Transport {
-    /// One attempt: signed with SigV4, or as the KS3 SDK's `v2.Sign`.
-    async fn send(&self, mut req: Request<opendal::Buffer>) -> opendal::Result<Response<opendal::HttpBody>> {
-        let error = signing_failed;
-        if let Some(rec) = &self.access_rec {
-            rec.rec_request(Some(req.method().as_str()));
-        }
-        let Some(credentials) = &self.credentials else {
-            return self.sender.fetch(req).await;
-        };
-        let cred = credentials
-            .provide_credential(&self.ctx)
+        crate::retry::Retryer::S3
+            .fetch(|| {
+                let req = req.clone();
+                async move { self.sender.fetch(self.signer.sign(req).await.map_err(own_error)?).await }
+            })
             .await
-            .map_err(|_| no_credentials())?
-            .ok_or_else(no_credentials)?;
-        req.headers_mut().remove(http::header::AUTHORIZATION);
-        if self.ks3 {
-            req.headers_mut().remove("x-amz-date");
-            req.headers_mut().remove("x-amz-content-sha256");
-            let url = url::Url::parse(&req.uri().to_string()).map_err(|_| error())?;
-            let method = req.method().as_str().to_owned();
-            sign_v2(
-                &method,
-                &url,
-                req.headers_mut(),
-                &self.bucket,
-                self.path_style,
-                &cred,
-                chrono::Utc::now(),
-            )
-            .map_err(|_| error())?;
-        } else {
-            req = sign_v4(&self.ctx, &self.region, req, &cred).await.map_err(|()| error())?;
-        }
-        self.sender.fetch(req).await
     }
+}
+
+fn own_error(text: &str) -> opendal::Error {
+    opendal::Error::new(opendal::ErrorKind::Unexpected, format!("{OWN_ERROR}{text}"))
 }
 
 /// SigV4-signs `req` for S3 in `region` with `cred` (`aws-sdk`'s signer).
-pub(crate) async fn sign_v4<B>(
+async fn sign_v4<B>(
     ctx: &reqsign_core::Context,
     region: &str,
     req: Request<B>,

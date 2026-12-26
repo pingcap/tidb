@@ -375,7 +375,7 @@ impl Storage for CloudStorage {
         }
         if let CloudClient::Oss(client) = &self.client {
             check_ctx(ctx)?;
-            return client.presign(&self.bucket, &self.key(file_name), expire);
+            return client.presign(&self.key(file_name), expire);
         }
         run(ctx, self.op.presign_read(&self.op_key(file_name), expire)).map(|req| req.uri().to_string())
     }
@@ -434,7 +434,10 @@ impl storeapi::Copier for CloudStorage {
                 // replaces, so that object goes first.
                 (CloudClient::S3(client), CloudClient::S3(source_client)) if self.flavor == Flavor::Ks3 => {
                     let client = crate::s3client::S3Client {
-                        credentials: source_client.credentials.clone(),
+                        signer: crate::s3_transport::Signer {
+                            credentials: source_client.signer.credentials.clone(),
+                            ..client.signer.clone()
+                        },
                         ..client.clone()
                     };
                     loop {
@@ -451,7 +454,7 @@ impl storeapi::Copier for CloudStorage {
                     }
                 }
                 (CloudClient::Oss(client), _) => client
-                    .copy_object(&source.bucket, &from, &self.bucket, &to)
+                    .copy_object(&source.bucket, &from, &to)
                     .await
                     .map_err(|e| e.annotate(format!("failed to copy object, bucket={} from={from} to={to}", self.bucket))),
                 (CloudClient::S3(client), _) => client
@@ -686,22 +689,26 @@ pub fn new_s3_storage(ctx: &Context, backend: &mut S3, opts: &Options) -> Result
     let http = crate::s3client::http_client()?;
     let credentials = crate::s3client::credentials(s3, region, opts, &http, ks3)?;
     let endpoint = crate::s3client::configured_endpoint(s3, opts);
-    let build = |region: &str| -> Result<opendal::Operator> {
+    let mut signer = crate::s3_transport::Signer {
+        ctx: tidb_aws_sdk::signing_context(http.clone()),
+        credentials: credentials.clone(),
+        region: region.to_owned(),
+        bucket: s3.bucket.clone(),
+        path_style: s3.force_path_style,
+        ks3,
+        access_rec: opts.access_recording.clone(),
+    };
+    let build = |signer: crate::s3_transport::Signer| -> Result<opendal::Operator> {
         let _guard = tidb_goruntime::proc::enter(RUNTIME.handle());
         // The transport adds Go's canned ACL and signs (SigV4, or KS3's V2).
         let transport = crate::s3_transport::Transport {
             sender: opendal_http_transport_reqwest::ReqwestTransport::new(http.clone()),
-            ctx: tidb_aws_sdk::signing_context(http.clone()),
-            credentials: credentials.clone(),
-            region: region.to_owned(),
-            bucket: s3.bucket.clone(),
-            path_style: s3.force_path_style,
-            ks3,
             acl: s3.acl.clone(),
             sse_kms_encryption_context: s3.sse_kms_encryption_context.clone(),
-            access_rec: opts.access_recording.clone(),
+            signer,
         };
-        let mut builder = opendal::services::S3::default().bucket(&s3.bucket).region(region);
+        let mut builder =
+            opendal::services::S3::default().bucket(&s3.bucket).region(&transport.signer.region);
         if ks3 {
             builder = builder.disable_list_objects_v2();
         }
@@ -729,18 +736,12 @@ pub fn new_s3_storage(ctx: &Context, backend: &mut S3, opts: &Options) -> Result
             .with_context(opendal::OperationContext::new().with_http_transport(opendal::HttpTransporter::new(transport))))
     };
     let mut s3_client = crate::s3client::S3Client {
-        ctx: tidb_aws_sdk::signing_context(http.clone()),
         http: http.clone(),
-        credentials: credentials.clone(),
-        region: region.to_owned(),
+        signer: signer.clone(),
         endpoint: crate::s3client::bucket_endpoint(s3, region, endpoint.as_deref()),
         sse: s3.sse.clone(),
         sse_kms_key_id: s3.sse_kms_key_id.clone(),
         sse_kms_encryption_context: s3.sse_kms_encryption_context.clone(),
-        bucket: s3.bucket.clone(),
-        ks3,
-        path_style: s3.force_path_style,
-        access_rec: opts.access_recording.clone(),
     };
     // Go: only the official S3 detects the bucket's region
     // (`manager.GetBucketRegion`, a HEAD of the bucket signed with the
@@ -756,10 +757,11 @@ pub fn new_s3_storage(ctx: &Context, backend: &mut S3, opts: &Options) -> Result
             )));
         }
         s3_client.endpoint = crate::s3client::bucket_endpoint(s3, &detected, endpoint.as_deref());
-        s3_client.region.clone_from(&detected);
+        signer.region.clone_from(&detected);
+        s3_client.signer = signer.clone();
         backend.region = detected;
     }
-    let op = build(&s3_client.region)?;
+    let op = build(signer)?;
     let storage = CloudStorage {
         op,
         flavor: if ks3 { Flavor::Ks3 } else { Flavor::S3 },
@@ -920,44 +922,20 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
     if tidb_go_url::parse(&endpoint).is_err() {
         return Err(berrors::annotate(berrors::ERR_STORAGE_INVALID_CONFIG, "invalid Azure endpoint URL"));
     }
-    let http = crate::s3client::http_client()?;
-    // Go `containerClient.GetProperties`.
-    if let Some(credentials) = &credentials {
-        let mut target = reqwest::Url::parse(&endpoint).map_err(|_| Error::other("invalid Azure endpoint"))?;
-        let path = format!("{}/{}", target.path().trim_end_matches('/'), az.bucket);
-        target.set_path(&path);
-        let mut query = target.query().map(str::to_owned).unwrap_or_default();
-        if !query.is_empty() {
-            query.push('&');
-        }
-        query.push_str("restype=container");
-        target.set_query(Some(&query));
-        let request = async {
-            if credentials.is_bearer() && target.scheme() != "https" {
-                return Err(Error::other("Azure bearer credentials require HTTPS"));
-            }
-            let attempt = || async {
-                let cred = credentials.load().await.map_err(|_| Error::other("cannot load Azure credentials"))?;
-                let mut request = http::Request::get(target.as_str())
-                    .header("x-ms-version", "2022-11-02")
-                    .body(Vec::<u8>::new())
-                    .map_err(|_| Error::other("invalid Azure request"))?;
-                if !matches!(cred, tidb_azure_sdk::AzureStorageCredential::SharedAccessSignature(..)) {
-                    request = cred.sign(request).await.map_err(|()| Error::other("Azure signing failed"))?;
-                }
-                let request = reqwest::Request::try_from(request).map_err(|_| Error::other("invalid Azure request"))?;
-                http.execute(request).await.map_err(|cause| crate::retry::SendError {
-                    error: Error::other("Azure container properties request failed"),
-                    cause: Some(cause),
-                })
-            };
-            let response = crate::retry::Retryer::Azure.run(attempt).await?;
-            if !response.status().is_success() {
-                return Err(Error::other(format!("Azure container properties: HTTP {}", response.status().as_u16())));
-            }
-            Ok(())
-        };
-        run_client(ctx, request)?;
+    // The SAS is sent as the endpoint's query; the data endpoint drops it
+    // and the signer appends it once.
+    let mut data_endpoint = reqwest::Url::parse(&endpoint).map_err(|_| Error::other("invalid Azure endpoint"))?;
+    if explicit_sas {
+        data_endpoint.set_query(None);
+    }
+    let azure_client = crate::azclient::AzureClient {
+        http: crate::s3client::http_client()?,
+        endpoint: data_endpoint.as_str().trim_end_matches('/').to_owned(),
+        container: az.bucket.clone(),
+        signer: tidb_azure_sdk::Signer(credentials),
+    };
+    if azure_client.signer.0.is_some() {
+        run_client(ctx, azure_client.get_container_properties())?;
     }
     let has_key = az.encryption_key.is_some();
     if (!az.encryption_scope.is_empty() || has_key) && !az.storage_class.is_empty() {
@@ -976,13 +954,6 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
         "Hot" | "hot" => "Hot",
         other => other,
     };
-    // The SAS is sent as the endpoint's query; the data endpoint drops it
-    // and the transport's credential appends it once.
-    let mut data_endpoint = reqwest::Url::parse(&endpoint).map_err(|_| Error::other("invalid Azure endpoint"))?;
-    if explicit_sas {
-        data_endpoint.set_query(None);
-    }
-    let data_endpoint = data_endpoint.as_str().trim_end_matches('/').to_owned();
     let op = {
         let _guard = tidb_goruntime::proc::enter(RUNTIME.handle());
         // The transport authenticates every request; `opendal` signs none
@@ -990,7 +961,7 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
         let mut builder = opendal::services::Azblob::default()
             .skip_signature()
             .container(&az.bucket)
-        .endpoint(&data_endpoint)
+        .endpoint(&azure_client.endpoint)
         .account_name(&account);
         if let Some(key) = &az.encryption_key {
             builder = builder
@@ -999,20 +970,16 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
                 .encryption_key_sha256(&key.encryption_key_sha256);
         }
         let transport = crate::azclient::Transport {
-            sender: opendal_http_transport_reqwest::ReqwestTransport::new(http.clone()),
-            credentials: credentials.clone(),
+            client: tidb_azure_sdk::Transport {
+                sender: opendal_http_transport_reqwest::ReqwestTransport::new(azure_client.http.clone()),
+                signer: azure_client.signer.clone(),
+            },
             tier: tier.to_owned(),
             scope: az.encryption_scope.clone(),
         };
         opendal::Operator::new(builder)
             .map_err(|e| native_error(&e))?
             .with_context(opendal::OperationContext::new().with_http_transport(opendal::HttpTransporter::new(transport)))
-    };
-    let azure_client = crate::azclient::AzureClient {
-        http,
-        endpoint: data_endpoint,
-        container: az.bucket.clone(),
-        credentials,
     };
     let storage = CloudStorage {
         op,
@@ -1072,7 +1039,7 @@ fn check_permission(ctx: &Context, storage: &CloudStorage, perm: storeapi::Permi
     let (status, body) = match &storage.client {
         CloudClient::S3(client) => run_client(ctx, client.permission_request(perm, prefix, &key))?,
         CloudClient::Oss(client) => {
-            run_client(ctx, crate::ossstore::permission_request(client, &storage.bucket, perm, prefix, &key))?
+            run_client(ctx, crate::ossstore::permission_request(client, perm, prefix, &key))?
         }
         CloudClient::Gcs(_) | CloudClient::Azure(_) => return Ok(()),
     };

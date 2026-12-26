@@ -159,73 +159,22 @@ pub(crate) fn bucket_endpoint(s3: &S3, region: &str, configured: Option<&str>) -
 #[derive(Clone)]
 pub(crate) struct S3Client {
     pub http: reqwest::Client,
-    /// What credentials load and requests sign through.
-    pub ctx: reqsign_core::Context,
-    pub credentials: Credentials,
-    pub region: String,
+    pub signer: crate::s3_transport::Signer,
     /// The bucket's URL ([`bucket_endpoint`]).
     pub endpoint: String,
     pub sse: String,
     pub sse_kms_key_id: String,
     pub sse_kms_encryption_context: String,
-    /// The bucket, for KS3's V2 signature.
-    pub bucket: String,
-    /// Go `KS3Storage`: V2-signed requests and ListObjects (V1).
-    pub ks3: bool,
-    pub path_style: bool,
-    /// Go `opts.AccessRecording`.
-    pub access_rec: Option<Arc<tidb_objstore_recording::AccessStats>>,
 }
 
 /// Go `noSuchKey`.
 pub(crate) const NO_SUCH_KEY: &str = "NoSuchKey";
 
 impl S3Client {
-    /// Signs `request` as the storage's service checks it: SigV4, or KS3's V2.
-    async fn sign(
-        &self,
-        mut request: http::Request<Vec<u8>>,
-        credential: &tidb_aws_sdk::AwsCredential,
-    ) -> std::result::Result<http::Request<Vec<u8>>, ()> {
-        if !self.ks3 {
-            return crate::s3_transport::sign_v4(&self.ctx, &self.region, request, credential).await;
-        }
-        let url = reqwest::Url::parse(&request.uri().to_string()).map_err(|_| ())?;
-        let method = request.method().as_str().to_owned();
-        crate::s3_transport::sign_v2(
-            &method,
-            &url,
-            request.headers_mut(),
-            &self.bucket,
-            self.path_style,
-            credential,
-            chrono::Utc::now(),
-        )?;
-        Ok(request)
-    }
-
     /// One attempt of `request`, signed and counted.
-    async fn send_once(&self, mut request: http::Request<Vec<u8>>) -> std::result::Result<reqwest::Response, SendError> {
-        use reqsign_core::ProvideCredential as _;
-        if let Some(loader) = &self.credentials {
-            let credential = loader
-                .provide_credential(&self.ctx)
-                .await
-                .map_err(|_| Error::other("cannot load S3 credentials"))?
-                .ok_or_else(|| Error::other("S3 credentials not found"))?;
-            request = self
-                .sign(request, &credential)
-                .await
-                .map_err(|()| Error::other("signing failed"))?;
-        }
-        let request = reqwest::Request::try_from(request).map_err(|_| Error::other("invalid request"))?;
-        if let Some(rec) = &self.access_rec {
-            rec.rec_request(Some(request.method().as_str()));
-        }
-        self.http
-            .execute(request)
-            .await
-            .map_err(|cause| SendError { error: Error::other("HTTP request failed"), cause: Some(cause) })
+    async fn send_once(&self, request: http::Request<Vec<u8>>) -> std::result::Result<reqwest::Response, SendError> {
+        let request = self.signer.sign(request).await.map_err(Error::other)?;
+        crate::retry::execute(&self.http, "S3", request).await
     }
 
     /// Sends `request` as the SDK does, with its retries.
@@ -301,7 +250,7 @@ impl S3Client {
         let method = match perm {
             P::AccessBuckets => reqwest::Method::HEAD,
             P::ListObjects => {
-                if !self.ks3 {
+                if !self.signer.ks3 {
                     url.query_pairs_mut().append_pair("list-type", "2");
                 }
                 url.query_pairs_mut().append_pair("max-keys", "1").append_pair("prefix", prefix);
@@ -350,11 +299,9 @@ impl S3Client {
         if status.is_success() && !body.contains("<Error>") {
             return Ok(());
         }
-        let code = body
-            .split_once("<Code>")
-            .and_then(|(_, rest)| rest.split_once("</Code>"))
-            .map_or("", |(code, _)| code);
-        Err((code.to_owned(), Error::other(format!("S3 CopyObject: status {}, code {code}", status.as_u16()))))
+        let code = crate::cloud::service_error_code(body.as_bytes());
+        let error = Error::other(format!("S3 CopyObject: status {}, code {code}", status.as_u16()));
+        Err((code, error))
     }
 }
 

@@ -361,10 +361,12 @@ fn make_cloud_operator(config: &MeteringConfig) -> Result<opendal::Operator, Str
                 .is_some_and(|host| host.parse::<std::net::IpAddr>().is_ok());
             let transport = tidb_oss_sdk::Transport {
                 sender: opendal_http_transport_reqwest::ReqwestTransport::new(client),
-                credentials: provider,
-                region: config.region.clone(),
-                bucket: config.bucket.clone(),
-                path_style,
+                signer: Arc::new(tidb_oss_sdk::Signer {
+                    credentials: provider,
+                    region: config.region.clone(),
+                    bucket: config.bucket.clone(),
+                    path_style,
+                }),
             };
             let mut builder = opendal::services::Oss::default()
                 .skip_signature()
@@ -415,7 +417,7 @@ fn make_cloud_operator(config: &MeteringConfig) -> Result<opendal::Operator, Str
             let provider = Arc::new(tidb_azure_sdk::Credentials::new(credential_config, false)?);
             let transport = tidb_azure_sdk::Transport {
                 sender: opendal_http_transport_reqwest::ReqwestTransport::new(reqwest::Client::new()),
-                credentials: provider,
+                signer: tidb_azure_sdk::Signer(Some(provider)),
             };
             // The transport authenticates every request (the SAS included);
             // `opendal` signs none and consults no ambient credential chain.
