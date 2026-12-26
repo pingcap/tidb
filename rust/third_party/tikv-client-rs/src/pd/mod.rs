@@ -29,7 +29,7 @@ pub use self::client::PdRpcClient;
 pub use self::client::{get_store_liveness_timeout, set_store_liveness_timeout};
 pub use self::client::{LeaderUpdate, PdClient, ReplicaRouting};
 pub(crate) use self::client::round_up_duration_to_seconds;
-pub(crate) use self::cluster::grpc_error_text;
+pub use self::cluster::grpc_error_text;
 pub use self::cluster::Cluster;
 pub use self::cluster::Connection;
 pub use self::codec::{CodecPdClient, PdRegionCodec};

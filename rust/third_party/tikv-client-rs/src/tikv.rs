@@ -263,7 +263,8 @@ pub struct EtcdSafePointKv {
     endpoints: Vec<String>,
     security: Arc<SecurityManager>,
     prefix: String,
-    channel: AsyncMutex<Option<Channel>>,
+    /// The endpoint in use, by its place in `endpoints`, and its connection.
+    channel: AsyncMutex<(usize, Option<Channel>)>,
     closed: AtomicBool,
 }
 
@@ -282,7 +283,7 @@ impl EtcdSafePointKv {
             endpoints,
             security,
             prefix: prefix.into(),
-            channel: AsyncMutex::new(None),
+            channel: AsyncMutex::new((0, None)),
             closed: AtomicBool::new(false),
         };
         this.channel().await?;
@@ -293,20 +294,24 @@ impl EtcdSafePointKv {
         format!("{}{}", self.prefix, key).into_bytes()
     }
 
-    async fn channel(&self) -> Result<Channel> {
+    /// The connection in use; without one, the first endpoint that answers,
+    /// starting after the last one used.
+    async fn channel(&self) -> Result<(usize, Channel)> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::StringError("safe-point KV is closed".to_owned()));
         }
-        let mut channel = self.channel.lock().await;
-        if let Some(existing) = channel.as_ref() {
-            return Ok(existing.clone());
+        let mut current = self.channel.lock().await;
+        let (start, channel) = &*current;
+        if let Some(channel) = channel {
+            return Ok((*start, channel.clone()));
         }
         let mut last_error = None;
-        for endpoint in &self.endpoints {
-            match self.security.connect(endpoint, |channel| channel).await {
+        for offset in 0..self.endpoints.len() {
+            let index = (start + offset) % self.endpoints.len();
+            match self.security.connect(&self.endpoints[index], |channel| channel).await {
                 Ok(connected) => {
-                    *channel = Some(connected.clone());
-                    return Ok(connected);
+                    *current = (index, Some(connected.clone()));
+                    return Ok((index, connected));
                 }
                 Err(error) => last_error = Some(error),
             }
@@ -314,6 +319,16 @@ impl EtcdSafePointKv {
         Err(last_error.unwrap_or_else(|| Error::StringError("cannot connect to etcd".to_owned())))
     }
 
+    /// The next call goes to the endpoint after `index`.
+    async fn leave_endpoint(&self, index: usize) {
+        let mut current = self.channel.lock().await;
+        if current.0 == index {
+            *current = ((index + 1) % self.endpoints.len(), None);
+        }
+    }
+
+    /// One call. As etcd's `clientv3` does, an endpoint that is unavailable
+    /// hands the call to the next one.
     async fn unary<Req, Resp>(
         &self,
         request: Req,
@@ -321,24 +336,37 @@ impl EtcdSafePointKv {
         timeout: Duration,
     ) -> Result<Resp>
     where
-        Req: Message + Default + Send + Sync + 'static,
+        Req: Message + Default + Clone + Send + Sync + 'static,
         Resp: Message + Default + Send + Sync + 'static,
     {
-        let channel = self.channel().await?;
-        let mut grpc = tonic::client::Grpc::new(channel);
-        grpc.ready()
-            .await
-            .map_err(|error| Error::StringError(format!("etcd service unavailable: {error}")))?;
-        let mut request = TonicRequest::new(request);
-        request.set_timeout(timeout);
-        Ok(grpc
-            .unary(
-                request,
-                PathAndQuery::from_static(path),
-                ProstCodec::default(),
-            )
-            .await?
-            .into_inner())
+        let deadline = Instant::now() + timeout;
+        let mut endpoints_left = self.endpoints.len();
+        loop {
+            let (index, channel) = self.channel().await?;
+            let mut request = TonicRequest::new(request.clone());
+            request.set_timeout(deadline.saturating_duration_since(Instant::now()));
+            let mut grpc = tonic::client::Grpc::new(channel);
+            let result = match grpc.ready().await {
+                Ok(()) => grpc
+                    .unary(request, PathAndQuery::from_static(path), ProstCodec::default())
+                    .await,
+                Err(error) => Err(tonic::Status::unavailable(format!(
+                    "etcd service unavailable: {error}"
+                ))),
+            };
+            let status = match result {
+                Ok(response) => return Ok(response.into_inner()),
+                Err(status) => status,
+            };
+            endpoints_left -= 1;
+            if status.code() != tonic::Code::Unavailable {
+                return Err(status.into());
+            }
+            self.leave_endpoint(index).await;
+            if endpoints_left == 0 {
+                return Err(status.into());
+            }
+        }
     }
 }
 
@@ -406,7 +434,7 @@ impl SafePointKv for EtcdSafePointKv {
 
     async fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::Release);
-        self.channel.lock().await.take();
+        self.channel.lock().await.1.take();
         Ok(())
     }
 }
@@ -1943,6 +1971,99 @@ mod tests {
         assert_eq!(kv.get("/a/1").await.unwrap(), "11");
         save_safe_point(&kv, 42).await.unwrap();
         assert_eq!(load_safe_point(&kv).await.unwrap(), 42);
+    }
+
+    /// An etcd member that answers every read with its own name until it is
+    /// `gone`.
+    #[derive(Clone)]
+    struct EtcdMember {
+        name: &'static str,
+        gone: Arc<AtomicBool>,
+    }
+
+    impl EtcdMember {
+        async fn start(name: &'static str) -> (String, Arc<AtomicBool>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let member = Self { name, gone: Arc::default() };
+            let gone = member.gone.clone();
+            tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(member)
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+            );
+            (address, gone)
+        }
+    }
+
+    impl tonic::server::NamedService for EtcdMember {
+        const NAME: &'static str = "etcdserverpb.KV";
+    }
+
+    impl tonic::codegen::Service<TonicRequest<EtcdRangeRequest>> for EtcdMember {
+        type Response = tonic::Response<EtcdRangeResponse>;
+        type Error = tonic::Status;
+        type Future = std::future::Ready<std::result::Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: TonicRequest<EtcdRangeRequest>) -> Self::Future {
+            std::future::ready(if self.gone.load(Ordering::SeqCst) {
+                Err(tonic::Status::unavailable("the member stopped"))
+            } else {
+                Ok(tonic::Response::new(EtcdRangeResponse {
+                    kvs: vec![EtcdKeyValue {
+                        key: request.into_inner().key,
+                        value: self.name.as_bytes().to_vec(),
+                    }],
+                }))
+            })
+        }
+    }
+
+    impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> for EtcdMember {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+            let member = self.clone();
+            Box::pin(async move {
+                Ok(tonic::server::Grpc::new(ProstCodec::default())
+                    .unary(member, request)
+                    .await)
+            })
+        }
+    }
+
+    /// client-go's `EtcdSafePointKV` reads through etcd's `clientv3`, which
+    /// moves to another member when the one in use goes away.
+    #[tokio::test]
+    async fn an_etcd_safe_point_is_read_from_the_next_member_when_one_is_gone() {
+        let (first, first_gone) = EtcdMember::start("first").await;
+        let (second, second_gone) = EtcdMember::start("second").await;
+        let kv = EtcdSafePointKv::new(vec![first, second], Arc::new(SecurityManager::default()), "")
+            .await
+            .unwrap();
+        assert_eq!(kv.get("/k").await.unwrap(), "first");
+        first_gone.store(true, Ordering::SeqCst);
+        assert_eq!(kv.get("/k").await.unwrap(), "second");
+        second_gone.store(true, Ordering::SeqCst);
+        assert!(kv.get("/k").await.is_err());
+        first_gone.store(false, Ordering::SeqCst);
+        assert_eq!(kv.get("/k").await.unwrap(), "first");
     }
 
     #[tokio::test]

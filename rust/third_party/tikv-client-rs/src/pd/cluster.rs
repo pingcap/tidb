@@ -1339,7 +1339,8 @@ impl Cluster {
 }
 
 /// grpc-go's `status.Error` text, `rpc error: code = <Code> desc = <message>`.
-pub(crate) fn grpc_error_text(status: &tonic::Status) -> String {
+#[must_use]
+pub fn grpc_error_text(status: &tonic::Status) -> String {
     let code = match status.code() {
         tonic::Code::Ok => "OK",
         tonic::Code::Cancelled => "Canceled",

@@ -363,7 +363,7 @@ pub use crate::pd::resource_manager_client as pd_resource_manager;
 pub use crate::pd::service_discovery as pd_service_discovery;
 pub use crate::pd::tso_batch as pd_tso_batch;
 #[doc(inline)]
-pub use crate::pd::{LeaderUpdate, PdClient};
+pub use crate::pd::{grpc_error_text, LeaderUpdate, PdClient};
 #[doc(inline)]
 pub use crate::pd::{get_store_liveness_timeout, set_store_liveness_timeout};
 #[doc(inline)]
