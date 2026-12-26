@@ -2231,32 +2231,82 @@ func (b *PlanBuilder) setUnionFlen(resultTp *types.FieldType, cols []expression.
 	}
 }
 
-func (b *PlanBuilder) buildProjection4Union(_ context.Context, u *logicalop.LogicalUnionAll) error {
-	unionCols := make([]*expression.Column, 0, u.Children()[0].Schema().Len())
-	names := make([]*types.FieldName, 0, u.Children()[0].Schema().Len())
-
-	// Infer union result types by its children's schema.
-	for i, col := range u.Children()[0].Schema().Columns {
-		tmpExprs := make([]expression.Expression, 0, len(u.Children()))
+func (b *PlanBuilder) inferSetOprFieldTypes(opName string, children []base.LogicalPlan) ([]*types.FieldType, error) {
+	colNum := children[0].Schema().Len()
+	mergedTypes := make([]*types.FieldType, 0, colNum)
+	for i := range colNum {
+		tmpExprs := make([]expression.Expression, 0, len(children))
+		col := children[0].Schema().Columns[i]
 		tmpExprs = append(tmpExprs, col)
-		resultTp := col.RetType
-		for j := 1; j < len(u.Children()); j++ {
-			tmpExprs = append(tmpExprs, u.Children()[j].Schema().Columns[i])
-			childTp := u.Children()[j].Schema().Columns[i].RetType
-			resultTp = unionJoinFieldType(resultTp, childTp)
+		resultTp := col.RetType.Clone()
+		for j := 1; j < len(children); j++ {
+			childCol := children[j].Schema().Columns[i]
+			tmpExprs = append(tmpExprs, childCol)
+			resultTp = unionJoinFieldType(resultTp, childCol.RetType)
 		}
-		collation, err := expression.CheckAndDeriveCollationFromExprs(b.ctx.GetExprCtx(), "UNION", resultTp.EvalType(), tmpExprs...)
+		collation, err := expression.CheckAndDeriveCollationFromExprs(b.ctx.GetExprCtx(), opName, resultTp.EvalType(), tmpExprs...)
 		if err != nil || collation.Coer == expression.CoercibilityNone {
-			return collate.ErrIllegalMixCollation.GenWithStackByArgs("UNION")
+			return nil, collate.ErrIllegalMixCollation.GenWithStackByArgs(opName)
 		}
 		resultTp.SetCharset(collation.Charset)
 		resultTp.SetCollate(collation.Collation)
 		b.setUnionFlen(resultTp, tmpExprs)
+		mergedTypes = append(mergedTypes, resultTp)
+	}
+	return mergedTypes, nil
+}
+
+func (b *PlanBuilder) castPlanForSetOpr(child base.LogicalPlan, mergedTypes []*types.FieldType) base.LogicalPlan {
+	needCast := false
+	for i, srcCol := range child.Schema().Columns {
+		if !srcCol.RetType.Equal(mergedTypes[i]) {
+			needCast = true
+			break
+		}
+	}
+	if !needCast {
+		return child
+	}
+	exprs := make([]expression.Expression, len(child.Schema().Columns))
+	cols := make([]*expression.Column, len(child.Schema().Columns))
+	for i, srcCol := range child.Schema().Columns {
+		dstType := mergedTypes[i]
+		if !srcCol.RetType.Equal(dstType) {
+			// CAST can infer an unspecified string length from this branch.
+			// Do not narrow the shared set-operator type or other branches' casts.
+			exprs[i] = expression.BuildCastFunction4Union(b.ctx.GetExprCtx(), srcCol, dstType.Clone())
+			cols[i] = &expression.Column{
+				RetType:  exprs[i].GetType(b.ctx.GetExprCtx().GetEvalCtx()),
+				UniqueID: b.ctx.GetSessionVars().AllocPlanColumnID(),
+				ID:       srcCol.ID,
+			}
+		} else {
+			exprs[i] = srcCol
+			cols[i] = srcCol.Clone().(*expression.Column)
+		}
+	}
+	b.optFlag |= rule.FlagEliminateProjection
+	proj := logicalop.LogicalProjection{Exprs: exprs}.Init(b.ctx, b.getSelectOffset())
+	proj.SetSchema(expression.NewSchema(cols...))
+	proj.SetOutputNames(child.OutputNames())
+	proj.SetChildren(child)
+	return proj
+}
+
+func (b *PlanBuilder) buildProjection4Union(_ context.Context, u *logicalop.LogicalUnionAll) error {
+	mergedTypes, err := b.inferSetOprFieldTypes("UNION", u.Children())
+	if err != nil {
+		return err
+	}
+	unionCols := make([]*expression.Column, 0, len(mergedTypes))
+	names := make([]*types.FieldName, 0, len(mergedTypes))
+
+	for i, col := range u.Children()[0].Schema().Columns {
 		// UNION outputs have no single source table. Masking resolves policy
 		// provenance through each branch instead of the output field names.
 		names = append(names, &types.FieldName{ColName: u.Children()[0].OutputNames()[i].ColName})
 		unionCols = append(unionCols, &expression.Column{
-			RetType:  resultTp,
+			RetType:  mergedTypes[i],
 			UniqueID: b.ctx.GetSessionVars().AllocPlanColumnID(),
 			ID:       col.ID,
 		})
@@ -2401,34 +2451,46 @@ func (b *PlanBuilder) buildSetOpr(ctx context.Context, setOpr *ast.SetOprStmt) (
 }
 
 func (b *PlanBuilder) buildSemiJoinForSetOperator(
-	leftOriginPlan base.LogicalPlan,
-	rightPlan base.LogicalPlan,
-	joinType base.JoinType) (leftPlan base.LogicalPlan, err error) {
-	leftPlan, err = b.buildDistinct(leftOriginPlan, leftOriginPlan.Schema().Len())
+	plans []base.LogicalPlan,
+	joinType base.JoinType) (base.LogicalPlan, error) {
+	opName := "INTERSECT"
+	if joinType == base.AntiSemiJoin {
+		opName = "EXCEPT"
+	}
+	mergedTypes, err := b.inferSetOprFieldTypes(opName, plans)
 	if err != nil {
 		return nil, err
 	}
-
-	joinPlan := logicalop.LogicalJoin{JoinType: joinType}.Init(b.ctx, b.getSelectOffset())
-	joinPlan.SetChildren(leftPlan, rightPlan)
-	joinPlan.SetSchema(leftPlan.Schema())
-	joinPlan.SetOutputNames(make([]*types.FieldName, leftPlan.Schema().Len()))
-	copy(joinPlan.OutputNames(), leftPlan.OutputNames())
-	for j := range rightPlan.Schema().Columns {
-		leftCol, rightCol := leftPlan.Schema().Columns[j], rightPlan.Schema().Columns[j]
-		eqCond, err := expression.NewFunction(b.ctx.GetExprCtx(), ast.NullEQ, types.NewFieldType(mysql.TypeTiny), leftCol, rightCol)
+	leftPlan := b.castPlanForSetOpr(plans[0], mergedTypes)
+	for _, rightOriginPlan := range plans[1:] {
+		rightPlan := b.castPlanForSetOpr(rightOriginPlan, mergedTypes)
+		leftPlan, err = b.buildDistinct(leftPlan, leftPlan.Schema().Len())
 		if err != nil {
 			return nil, err
 		}
-		sf := eqCond.(*expression.ScalarFunction)
-		_, _, ok := expression.IsColOpCol(sf)
-		if leftCol.RetType.GetType() != rightCol.RetType.GetType() || !ok {
-			joinPlan.OtherConditions = append(joinPlan.OtherConditions, eqCond)
-		} else {
-			joinPlan.EqualConditions = append(joinPlan.EqualConditions, sf)
+
+		joinPlan := logicalop.LogicalJoin{JoinType: joinType}.Init(b.ctx, b.getSelectOffset())
+		joinPlan.SetChildren(leftPlan, rightPlan)
+		joinPlan.SetSchema(leftPlan.Schema())
+		joinPlan.SetOutputNames(make([]*types.FieldName, leftPlan.Schema().Len()))
+		copy(joinPlan.OutputNames(), leftPlan.OutputNames())
+		for j := range rightPlan.Schema().Columns {
+			leftCol, rightCol := leftPlan.Schema().Columns[j], rightPlan.Schema().Columns[j]
+			eqCond, err := expression.NewFunction(b.ctx.GetExprCtx(), ast.NullEQ, types.NewFieldType(mysql.TypeTiny), leftCol, rightCol)
+			if err != nil {
+				return nil, err
+			}
+			sf := eqCond.(*expression.ScalarFunction)
+			_, _, ok := expression.IsColOpCol(sf)
+			if leftCol.RetType.GetType() != rightCol.RetType.GetType() || !ok {
+				joinPlan.OtherConditions = append(joinPlan.OtherConditions, eqCond)
+			} else {
+				joinPlan.EqualConditions = append(joinPlan.EqualConditions, sf)
+			}
 		}
+		leftPlan = joinPlan
 	}
-	return joinPlan, nil
+	return leftPlan, nil
 }
 
 // buildIntersect build the set operator for 'intersect'. It is called before buildExcept and buildUnion because of its
@@ -2453,6 +2515,8 @@ func (b *PlanBuilder) buildIntersect(ctx context.Context, selects []ast.Node) (b
 	}
 
 	columnNums := leftPlan.Schema().Len()
+	plans := make([]base.LogicalPlan, 1, len(selects))
+	plans[0] = leftPlan
 	for i := 1; i < len(selects); i++ {
 		var rightPlan base.LogicalPlan
 		switch x := selects[i].(type) {
@@ -2475,10 +2539,11 @@ func (b *PlanBuilder) buildIntersect(ctx context.Context, selects []ast.Node) (b
 		if rightPlan.Schema().Len() != columnNums {
 			return nil, nil, plannererrors.ErrWrongNumberOfColumnsInSelect.GenWithStackByArgs()
 		}
-		leftPlan, err = b.buildSemiJoinForSetOperator(leftPlan, rightPlan, base.SemiJoin)
-		if err != nil {
-			return nil, nil, err
-		}
+		plans = append(plans, rightPlan)
+	}
+	leftPlan, err = b.buildSemiJoinForSetOperator(plans, base.SemiJoin)
+	if err != nil {
+		return nil, nil, err
 	}
 	return leftPlan, afterSetOperator, nil
 }
@@ -2499,7 +2564,15 @@ func (b *PlanBuilder) buildExcept(ctx context.Context, selects []base.LogicalPla
 			if err != nil {
 				return nil, err
 			}
-			leftPlan, err = b.buildSemiJoinForSetOperator(leftPlan, rightPlan, base.AntiSemiJoin)
+			exceptPlans := []base.LogicalPlan{leftPlan, rightPlan}
+			for i+1 < len(selects) && *afterSetOpts[i+1] == ast.Except {
+				i++
+				if selects[i].Schema().Len() != columnNums {
+					return nil, plannererrors.ErrWrongNumberOfColumnsInSelect.GenWithStackByArgs()
+				}
+				exceptPlans = append(exceptPlans, selects[i])
+			}
+			leftPlan, err = b.buildSemiJoinForSetOperator(exceptPlans, base.AntiSemiJoin)
 			if err != nil {
 				return nil, err
 			}
