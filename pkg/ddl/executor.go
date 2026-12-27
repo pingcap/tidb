@@ -3660,12 +3660,11 @@ func checkExchangePartitionTableDefCompatible(source *model.TableInfo, target *m
 		if compatIdx == nil {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
-		// Partitioned tables do not support partial indexes, so only compatIdx can have a condition.
-		intest.Assert(!sourceIdx.HasCondition(), "partitioned table should not have a partial index")
-		// Index type is not compatible
+		// Index type is not compatible; partial indexes are not supported in EXCHANGE PARTITION.
 		if sourceIdx.Tp != compatIdx.Tp ||
 			sourceIdx.Unique != compatIdx.Unique ||
 			sourceIdx.Primary != compatIdx.Primary ||
+			sourceIdx.HasCondition() ||
 			compatIdx.HasCondition() {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}

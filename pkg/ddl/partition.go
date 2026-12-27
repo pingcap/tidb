@@ -3564,6 +3564,11 @@ func (w *worker) validateReorganizePartition(job *model.Job, tblInfo *model.Tabl
 		if len(w.infoCache.GetLatest().GetTableReferredForeignKeys(job.SchemaName, tblInfo.Name.L)) > 0 {
 			return infoschema.ErrForeignKeyOnPartitioned
 		}
+		for _, idx := range tblInfo.Indices {
+			if idx.HasCondition() {
+				return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs("partial index is not supported on partitioned table")
+			}
+		}
 	}
 	if tblInfo.Affinity != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("REORGANIZE PARTITION of a table with AFFINITY option")

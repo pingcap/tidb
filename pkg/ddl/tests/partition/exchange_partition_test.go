@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -26,6 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/external"
+	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/stretchr/testify/require"
 )
 
@@ -385,4 +387,107 @@ func TestIssue74272ExchangePartitionPartialIndex(t *testing.T) {
 		tk.MustExec(`ADMIN CHECK TABLE staging3`)
 		tk.MustExec(`ADMIN CHECK TABLE events3`)
 	})
+}
+
+func TestConcurrentAddPartialIndexAndPartitionBy(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	if model.GetJobVerInUse() == model.JobVersion1 {
+		t.Skip("JobVersion1 job args do not carry the partial index condition")
+	}
+	standalone := kv.StandAloneTiDB
+	fastReorg := vardef.EnableFastReorg.Swap(true)
+	kv.StandAloneTiDB = true
+	t.Cleanup(func() {
+		kv.StandAloneTiDB = standalone
+		vardef.EnableFastReorg.Store(fastReorg)
+	})
+
+	newKit := func() *testkit.TestKit {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		return tk
+	}
+
+	waitForDDLJob := func(tk *testkit.TestKit, tableName, jobType, state, schemaState string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			rows := tk.MustQuery("ADMIN SHOW DDL JOBS 20").Rows()
+			for _, row := range rows {
+				if fmt.Sprint(row[2]) != tableName {
+					continue
+				}
+				if fmt.Sprint(row[3]) != jobType {
+					continue
+				}
+				if state != "" && fmt.Sprint(row[11]) != state {
+					continue
+				}
+				if schemaState != "" && fmt.Sprint(row[4]) != schemaState {
+					continue
+				}
+				return true
+			}
+			return false
+		}, 15*time.Second, 50*time.Millisecond,
+			"timed out waiting for DDL job table=%s type=%s state=%s schemaState=%s",
+			tableName, jobType, state, schemaState)
+	}
+
+	tk1 := newKit()
+	tk2 := newKit()
+	tk3 := newKit()
+	tk4 := newKit()
+	tkMonitor := newKit()
+
+	tk1.MustExec("DROP TABLE IF EXISTS h1_pt")
+	tk1.MustExec("CREATE TABLE h1_pt (id INT, v INT, w INT, PRIMARY KEY (id, w))")
+	tk1.MustExec("INSERT INTO h1_pt VALUES (1, 3, 1), (2, 20, 1), (3, 5, 1), (4, 30, 150), (5, 2, 150)")
+
+	// Session 2 holds an active MDL read lock on h1_pt.
+	tk2.MustExec("BEGIN")
+	tk2.MustQuery("SELECT COUNT(*) FROM h1_pt").Check(testkit.Rows("5"))
+
+	// Session 3 blocks in delete-only state waiting on Session 2's MDL.
+	errCh3 := make(chan error, 1)
+	go func() {
+		_, err := tk3.Exec("ALTER TABLE h1_pt ADD INDEX tmp_w (w)")
+		errCh3 <- err
+	}()
+	waitForDDLJob(tkMonitor, "h1_pt", "add index", "running", "delete only")
+
+	// Session 4 enqueues ADD INDEX ... WHERE while Session 3 holds the table queue.
+	errCh4 := make(chan error, 1)
+	go func() {
+		_, err := tk4.Exec("ALTER TABLE h1_pt ADD INDEX iv (v) WHERE v > 10")
+		errCh4 <- err
+	}()
+	waitForDDLJob(tkMonitor, "h1_pt", "add index", "queueing", "")
+
+	// Session 1 enqueues PARTITION BY after the partial index job.
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, err := tk1.Exec(`ALTER TABLE h1_pt PARTITION BY RANGE (w) (
+			PARTITION p0 VALUES LESS THAN (100),
+			PARTITION p1 VALUES LESS THAN (MAXVALUE)
+		)`)
+		errCh1 <- err
+	}()
+	waitForDDLJob(tkMonitor, "h1_pt", model.ActionAlterTablePartitioning.String(), "queueing", "")
+
+	// Release MDL so all queued jobs execute in order.
+	tk2.MustExec("COMMIT")
+
+	require.NoError(t, <-errCh3)
+	require.NoError(t, <-errCh4)
+	partErr := <-errCh1
+	require.Error(t, partErr)
+	require.True(t, dbterror.ErrUnsupportedAddPartialIndex.Equal(partErr), "unexpected error: %v", partErr)
+
+	tblInfo := external.GetTableByName(t, tkMonitor, "test", "h1_pt").Meta()
+	require.Nil(t, tblInfo.Partition)
+	iv := tblInfo.FindIndexByName("iv")
+	require.NotNil(t, iv)
+	require.True(t, iv.HasCondition())
+	tkMonitor.MustExec("ADMIN CHECK TABLE h1_pt")
+	tkMonitor.MustExec("ADMIN CHECK INDEX h1_pt iv")
 }
