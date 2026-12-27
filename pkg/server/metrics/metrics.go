@@ -23,10 +23,20 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
+var querySQLTypes = map[string]struct{}{
+	"Select":  {},
+	"Insert":  {},
+	"Update":  {},
+	"Delete":  {},
+	"Replace": {},
+	"Other":   {},
+}
+
 // server metrics vars
 var (
-	QueryTotalCountOk  []prometheus.Counter
-	QueryTotalCountErr []prometheus.Counter
+	QueryTotalCountOk        []prometheus.Counter
+	QueryTotalCountErr       []prometheus.Counter
+	QueryTotalCountBySQLType map[byte]map[string]struct{ ok, err prometheus.Counter }
 
 	DisconnectNormal            prometheus.Counter
 	DisconnectByClientWithError prometheus.Counter
@@ -76,6 +86,23 @@ func CmdToString(cmd byte) string {
 	return strconv.Itoa(int(cmd))
 }
 
+// QuerySQLType returns the SQL type label used by the query counter.
+func QuerySQLType(stmtLabel string) string {
+	if _, ok := querySQLTypes[stmtLabel]; ok {
+		return stmtLabel
+	}
+	return "Other"
+}
+
+// CachedQueryTotalCountBySQLType returns the cached SQL type specific counter for the default resource group.
+func CachedQueryTotalCountBySQLType(cmd byte, result, sqlType string) prometheus.Counter {
+	counters := QueryTotalCountBySQLType[cmd][sqlType]
+	if result == "Error" {
+		return counters.err
+	}
+	return counters.ok
+}
+
 // InitMetricsVars init server metrics vars.
 func InitMetricsVars() {
 	QueryTotalCountOk = []prometheus.Counter{
@@ -107,6 +134,26 @@ func InitMetricsVars() {
 		mysql.ComStmtSendLongData: metrics.QueryTotalCounter.WithLabelValues("StmtSendLongData", "Error", resourcegroup.DefaultResourceGroupName),
 		mysql.ComStmtReset:        metrics.QueryTotalCounter.WithLabelValues("StmtReset", "Error", resourcegroup.DefaultResourceGroupName),
 		mysql.ComSetOption:        metrics.QueryTotalCounter.WithLabelValues("SetOption", "Error", resourcegroup.DefaultResourceGroupName),
+	}
+
+	QueryTotalCountBySQLType = make(map[byte]map[string]struct{ ok, err prometheus.Counter })
+	for cmd, counter := range QueryTotalCountOk {
+		if counter == nil {
+			continue
+		}
+		command := byte(cmd)
+		commandLabel := CmdToString(command)
+		QueryTotalCountBySQLType[command] = make(map[string]struct{ ok, err prometheus.Counter })
+		for sqlType := range querySQLTypes {
+			// create cached counters of all SQL types for query/execute, and "Other" for other commands.
+			if sqlType != "Other" && command != mysql.ComQuery && command != mysql.ComStmtExecute {
+				continue
+			}
+			QueryTotalCountBySQLType[command][sqlType] = struct{ ok, err prometheus.Counter }{
+				ok:  metrics.QueryBySQLTypeTotalCounter.WithLabelValues(commandLabel, "OK", resourcegroup.DefaultResourceGroupName, sqlType),
+				err: metrics.QueryBySQLTypeTotalCounter.WithLabelValues(commandLabel, "Error", resourcegroup.DefaultResourceGroupName, sqlType),
+			}
+		}
 	}
 
 	DisconnectNormal = metrics.DisconnectionCounter.WithLabelValues(metrics.LblOK)

@@ -25,7 +25,7 @@ SQL → DDL module:
 
 Job execution (owner worker):
 
-- Worker dispatch: `pkg/ddl/job_worker.go` (`case model.ActionAddTablePartition`, `...Drop...`, `...Truncate...`, `...Reorganize...`, `...Exchange...`)
+- Worker dispatch: `pkg/ddl/action_spec.go` (`model.ActionAddTablePartition`, `...Drop...`, `...Truncate...`, `...Reorganize...`, `...Exchange...`, invoked by `pkg/ddl/job_worker.go:runOneJobStep`)
 - Handlers live in: `pkg/ddl/partition.go`
 
 Schema diff helpers (used by schema sync/apply diff):
@@ -96,7 +96,7 @@ Finalization:
 
 - Clears `DroppingDefinitions`, sets `args.OldPhysicalTblIDs` (for schema diff / delete-range)
 - Emits notifier event: `notifier.NewDropPartitionEvent` (via `asyncNotifyEvent`)
-- Job finishes and delete-range GC will clean old partitions later: `pkg/ddl/delete_range.go` (`ActionDropTablePartition` cases)
+- Job finishes and delete-range GC will clean old partitions later: `pkg/ddl/delete_range.go` (`insertDropTablePartitionDelRange`, registered via `pkg/ddl/action_spec.go`)
 
 ## TRUNCATE PARTITION (`ActionTruncateTablePartition`)
 

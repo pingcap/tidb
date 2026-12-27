@@ -187,6 +187,90 @@ func TestDupDetectIterator(t *testing.T) {
 		require.Equal(t, dupPairs[i].Key, detectedPairs[i].Key)
 		require.Equal(t, dupPairs[i].Val, detectedPairs[i].Val)
 	}
+
+	t.Run("bounds", func(t *testing.T) {
+		db, err := pebble.Open(filepath.Join(t.TempDir(), "kv"), &pebble.Options{})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		dupDB, err := pebble.Open(filepath.Join(t.TempDir(), "duplicates"), &pebble.Options{})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, dupDB.Close()) }()
+		for _, key := range []string{"a", "b", "c"} {
+			for _, rowID := range []int64{-1, 1} {
+				encodedKey := keyAdapter.Encode(nil, []byte(key), common.EncodeIntRowID(rowID))
+				require.NoError(t, db.Set(encodedKey, []byte(strconv.FormatInt(rowID, 10)), nil))
+			}
+		}
+		// TableFilter only applies to flushed tables.
+		require.NoError(t, db.Flush())
+
+		type boundIter interface {
+			Iter
+			First() bool
+		}
+		for _, constructor := range []struct {
+			name    string
+			newIter func(*pebble.IterOptions) boundIter
+		}{
+			{"detect", func(opts *pebble.IterOptions) boundIter {
+				return newDupDetectIter(db, keyAdapter, opts, dupDB, log.L(), common.DupDetectOpt{}, pool.NewBuffer())
+			}},
+			{"duplicates", func(opts *pebble.IterOptions) boundIter {
+				return newDupDBIter(db, keyAdapter, opts)
+			}},
+		} {
+			t.Run(constructor.name, func(t *testing.T) {
+				for _, testCase := range []struct {
+					name         string
+					lower, upper []byte
+					want         []string
+				}{
+					{"bounded", []byte("b"), []byte("c"), []string{"b"}},
+					{"lower only", []byte("b"), nil, []string{"b", "c"}},
+					{"upper only", nil, []byte("b"), []string{"a"}},
+					{"nil bounds", nil, nil, []string{"a", "b", "c"}},
+					{"empty bounds", []byte{}, []byte{}, []string{"a", "b", "c"}},
+				} {
+					t.Run(testCase.name, func(t *testing.T) {
+						opts := &pebble.IterOptions{LowerBound: slices.Clone(testCase.lower), UpperBound: slices.Clone(testCase.upper)}
+						iter := constructor.newIter(opts)
+						var keys, values []string
+						for valid := iter.First(); valid; valid = iter.Next() {
+							keys = append(keys, string(iter.Key()))
+							values = append(values, string(iter.Value()))
+						}
+						require.NoError(t, iter.Error())
+						require.NoError(t, iter.Close())
+						var wantKeys, wantValues []string
+						for _, key := range testCase.want {
+							wantKeys = append(wantKeys, key)
+							wantValues = append(wantValues, "-1")
+							if constructor.name == "duplicates" {
+								wantKeys = append(wantKeys, key)
+								wantValues = append(wantValues, "1")
+							}
+						}
+						require.Equal(t, wantKeys, keys)
+						require.Equal(t, wantValues, values)
+						require.Equal(t, &pebble.IterOptions{LowerBound: testCase.lower, UpperBound: testCase.upper}, opts)
+					})
+				}
+				t.Run("table filter", func(t *testing.T) {
+					filterCalls := 0
+					opts := &pebble.IterOptions{TableFilter: func(map[string]string) bool {
+						filterCalls++
+						return false
+					}}
+					iter := constructor.newIter(opts)
+					require.False(t, iter.First())
+					require.NoError(t, iter.Error())
+					require.NoError(t, iter.Close())
+					require.Positive(t, filterCalls)
+					require.NotNil(t, opts.TableFilter)
+				})
+			})
+		}
+	})
 }
 
 func TestKeyAdapterEncoding(t *testing.T) {

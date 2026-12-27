@@ -23,16 +23,20 @@ import (
 
 // workerPool is used to new worker.
 type workerPool struct {
-	t       jobType
-	exit    atomic.Bool
-	resPool *pools.ResourcePool
+	t               jobType
+	exit            atomic.Bool
+	resPool         *pools.ResourcePool
+	defaultCapacity int
+	limit           int // admission limit, read and written only by the scheduler
 }
 
 func newDDLWorkerPool(resPool *pools.ResourcePool, tp jobType) *workerPool {
 	return &workerPool{
-		t:       tp,
-		exit:    *atomic.NewBool(false),
-		resPool: resPool,
+		t:               tp,
+		exit:            *atomic.NewBool(false),
+		resPool:         resPool,
+		defaultCapacity: int(resPool.Capacity()),
+		limit:           int(resPool.Capacity()),
 	}
 }
 
@@ -85,5 +89,17 @@ func (wp *workerPool) tp() jobType {
 }
 
 func (wp *workerPool) available() int {
-	return int(wp.resPool.Available())
+	idle := int(wp.resPool.Available())
+	// Exclude idle slots above the current admission limit.
+	return max(0, idle-max(0, int(wp.resPool.Capacity())-wp.limit))
+}
+
+// Only grow the physical pool. Shrinking it calls worker.Close synchronously,
+// which can block the scheduler on a returned worker's background reorg work.
+func (wp *workerPool) resize(limit int) error {
+	wp.limit = max(wp.defaultCapacity, limit)
+	if int(wp.resPool.Capacity()) >= wp.limit {
+		return nil
+	}
+	return wp.resPool.SetCapacity(wp.limit)
 }

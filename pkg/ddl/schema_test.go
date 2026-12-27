@@ -27,6 +27,7 @@ import (
 	"github.com/ngaut/pools"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
+	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -298,6 +299,59 @@ func TestSchema(t *testing.T) {
 	job = testDropSchema(t, ctx, de, dbInfo1)
 	testCheckSchemaState(t, store, dbInfo1, model.StateNone)
 	testCheckJobDone(t, store, job.ID, false)
+}
+
+func TestDropSchemaWithManyPartitions(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create database many_parts")
+	tk.MustExec("use many_parts")
+	const tableCnt = 2
+	for i := range tableCnt {
+		tk.MustExec(fmt.Sprintf("create table t%d (a int) partition by hash(a) partitions %d", i, mysql.PartitionCountLimit))
+	}
+
+	// Keep the delete ranges so they can be counted below.
+	originGC := ddlutil.IsEmulatorGCEnable()
+	ddlutil.EmulatorGCDisable()
+	originBatchSize := ddl.SetBatchInsertDeleteRangeSize(ddl.DefaultBatchInsertDeleteRangeSize)
+	// The schema change event of all the tables together is larger than this limit,
+	// so the tables must be split into several events by their size.
+	originLimit := kv.TxnEntrySizeLimit.Load()
+	kv.TxnEntrySizeLimit.Store(600 * 1024)
+	defer func() {
+		kv.TxnEntrySizeLimit.Store(originLimit)
+		ddl.SetBatchInsertDeleteRangeSize(originBatchSize)
+		if originGC {
+			ddlutil.EmulatorGCEnable()
+		}
+	}()
+
+	// Report the first failed step instead of waiting for the statement to return.
+	var stepErr atomic.Pointer[terror.Error]
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+		if job.Type == model.ActionDropSchema && job.Error != nil {
+			stepErr.CompareAndSwap(nil, job.Error)
+		}
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := tk.Exec("drop database many_parts")
+		done <- err
+	}()
+	for finished := false; !finished; {
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+			finished = true
+		case <-time.After(10 * time.Millisecond):
+			if jobErr := stepErr.Load(); jobErr != nil {
+				require.FailNow(t, "drop database step failed", jobErr.Error())
+			}
+		}
+	}
+	tk.MustQuery("select count(*) from mysql.gc_delete_range").Check(testkit.Rows(
+		strconv.Itoa(tableCnt * (mysql.PartitionCountLimit + 1))))
 }
 
 func TestSchemaWaitJob(t *testing.T) {
@@ -749,9 +803,11 @@ func TestAlterDBReadOnlyBlockByTxn(t *testing.T) {
 			scanned := make(chan struct{})
 			observed := make(chan struct{})
 			var scanOnce, observeOnce sync.Once
+			var polls atomic.Int32
 			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/checkUncommittedTxns", func(ids map[int64]struct{}) {
 				if _, ok := ids[txnID]; len(ids) == 1 && ok {
-					if observe {
+					// Keep the transaction open until a later poll still sees it.
+					if polls.Add(1) >= 2 && observe {
 						observeOnce.Do(func() { close(observed) })
 					}
 					scanOnce.Do(func() { close(scanned) })
@@ -764,7 +820,7 @@ func TestAlterDBReadOnlyBlockByTxn(t *testing.T) {
 			defer func() {
 				tk1.Session().RollbackTxn(context.Background())
 				cancel()
-				wg.Wait()
+				waitSchemaReadOnlyWorkers(t, &wg, store)
 			}()
 			wg.Add(1)
 			go func() {
@@ -789,9 +845,18 @@ func TestAlterDBReadOnlyBlockByTxn(t *testing.T) {
 			select {
 			case <-observed:
 				observationSucceeded = true
+			case err := <-alterDone:
+				t.Fatalf("ALTER completed before COMMIT: %v", err)
 			case <-timer.C:
 			case <-ctx.Done():
 				t.Fatal("transaction observation exceeded the deadline")
+			}
+			if observe {
+				select {
+				case err := <-alterDone:
+					t.Fatalf("ALTER completed before COMMIT: %v", err)
+				default:
+				}
 			}
 			tk1.MustExec("commit")
 			select {

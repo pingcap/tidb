@@ -359,8 +359,8 @@ retry:
 func (sp *singlePointAlloc) Alloc(ctx context.Context, n uint64, increment, offset int64) (minv, maxv int64, retErr error) {
 	sp.stateMu.RLock()
 	defer sp.stateMu.RUnlock()
-	if !validIncrementAndOffset(increment, offset) {
-		return 0, 0, errInvalidIncrementAndOffset.GenWithStackByArgs(increment, offset)
+	if !ValidIncrementAndOffset(increment, offset) {
+		return 0, 0, ErrInvalidIncrementAndOffset.GenWithStackByArgs(increment, offset)
 	}
 	return sp.alloc(ctx, n, increment, offset)
 }

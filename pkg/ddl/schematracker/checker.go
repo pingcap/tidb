@@ -149,7 +149,9 @@ func (d *Checker) checkTableInfo(ctx sessionctx.Context, dbName, tableName ast.C
 	}
 
 	result := bytes.NewBuffer(make([]byte, 0, 512))
-	err := ConstructResultOfShowCreateTable(ctx, dbName, tableInfo.Meta(), autoid.Allocators{}, result)
+	// The tracker only maintains btree indexes, so ignore the other index
+	// types created by the real executor before comparing.
+	err := ConstructResultOfShowCreateTable(ctx, dbName, withoutUnsupportedIndexes(tableInfo.Meta()), autoid.Allocators{}, result)
 	if err != nil {
 		panic(err)
 	}
@@ -600,6 +602,16 @@ func (*Checker) DropPlacementPolicy(_ sessionctx.Context, _ *ast.DropPlacementPo
 func (*Checker) AlterPlacementPolicy(_ sessionctx.Context, _ *ast.AlterPlacementPolicyStmt) error {
 	//TODO implement me
 	panic("implement me")
+}
+
+// CreateAffinityTableGroup implements the DDL interface.
+func (d *Checker) CreateAffinityTableGroup(ctx sessionctx.Context, stmt *ast.CreateAffinityTableGroupStmt) error {
+	return d.realExecutor.CreateAffinityTableGroup(ctx, stmt)
+}
+
+// DropAffinityTableGroup implements the DDL interface.
+func (d *Checker) DropAffinityTableGroup(ctx sessionctx.Context, stmt *ast.DropAffinityTableGroupStmt) error {
+	return d.realExecutor.DropAffinityTableGroup(ctx, stmt)
 }
 
 // AddResourceGroup implements the DDL interface.

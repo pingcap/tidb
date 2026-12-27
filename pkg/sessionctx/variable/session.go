@@ -1265,6 +1265,9 @@ type SessionVars struct {
 	// EnableVectorizedExpression  enables the vectorized expression evaluation.
 	EnableVectorizedExpression bool
 
+	// EnableOnDuplicateExprReuse enables reusing common expressions in ON DUPLICATE KEY UPDATE assignments.
+	EnableOnDuplicateExprReuse bool
+
 	// EnableTiKVShortCircuitExpression enables short-circuit expression evaluation in TiKV.
 	EnableTiKVShortCircuitExpression bool
 
@@ -1739,7 +1742,8 @@ type SessionVars struct {
 	// ranges would exceed the limit, it chooses less accurate ranges such as full range. 0 indicates that there is no
 	// memory limit for ranges.
 	RangeMaxSize int64
-	// RangeMaxCount is the range-count threshold for preferring more equality/IN predicates in skyline pruning.
+	// RangeMaxCount is the range-count threshold above which skyline pruning stops preferring more equality/IN
+	// predicates and full-key unique index lookups may consider shorter prefix-scan alternatives.
 	// It does not limit range construction. 0 disables the threshold.
 	RangeMaxCount int64
 
@@ -1851,8 +1855,10 @@ type SessionVars struct {
 	// RelevantOptVars is a map of relevant optimizer variables to be recorded.
 	RelevantOptVars map[string]struct{}
 
-	// RelevantOptFixes is a map of relevant optimizer fixes to be recorded.
-	RelevantOptFixes map[uint64]struct{}
+	// RelevantOptFixes is a map of relevant optimizer fixes to be recorded. The value holds the
+	// distinct defaults the optimizer applied where it read the fix: a fix control has no
+	// registered default, and the same fix can be read with different defaults in different places.
+	RelevantOptFixes map[uint64][]string
 
 	// EnableMPPSharedCTEExecution indicates whether we enable the shared CTE execution strategy on MPP side.
 	EnableMPPSharedCTEExecution bool
@@ -1983,15 +1989,18 @@ func (s *SessionVars) RecordRelevantOptVar(varName string) {
 	s.RelevantOptVars[varName] = struct{}{}
 }
 
-// RecordRelevantOptFix records the optimizer fix that is relevant to the current query.
-func (s *SessionVars) RecordRelevantOptFix(fixID uint64) {
+// RecordRelevantOptFix records the optimizer fix that is relevant to the current query, together
+// with the default the caller uses when the fix is not set in tidb_opt_fix_control.
+func (s *SessionVars) RecordRelevantOptFix(fixID uint64, defaultVal string) {
 	if !s.RecordRelevantOptVarsAndFixes {
 		return
 	}
 	if s.RelevantOptFixes == nil {
-		s.RelevantOptFixes = make(map[uint64]struct{})
+		s.RelevantOptFixes = make(map[uint64][]string)
 	}
-	s.RelevantOptFixes[fixID] = struct{}{}
+	if !slices.Contains(s.RelevantOptFixes[fixID], defaultVal) {
+		s.RelevantOptFixes[fixID] = append(s.RelevantOptFixes[fixID], defaultVal)
+	}
 }
 
 // GetSessionVars implements the `SessionVarsProvider` interface.
@@ -2472,6 +2481,7 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		SelectivityFactor:                vardef.DefOptSelectivityFactor,
 		enableForceInlineCTE:             vardef.DefOptForceInlineCTE,
 		EnableVectorizedExpression:       vardef.DefEnableVectorizedExpression,
+		EnableOnDuplicateExprReuse:       vardef.DefTiDBEnableOnDuplicateExpressionReuse,
 		EnableTiKVShortCircuitExpression: vardef.DefTiDBEnableTiKVShortCircuitExpression,
 		CommandValue:                     uint32(mysql.ComSleep),
 		TiDBOptJoinReorderThreshold:      vardef.DefTiDBOptJoinReorderThreshold,
@@ -3124,6 +3134,24 @@ func (s *SessionVars) GetSessionStatesSystemVar(name string) (string, bool, erro
 		return val, true, nil
 	}
 	return "", false, nil
+}
+
+// SaveSnapshotState returns a function that restores tidb_snapshot and any
+// pending tx_read_ts after a temporary snapshot override.
+func (s *SessionVars) SaveSnapshotState() func() {
+	snapshot, ok := s.systems[vardef.TiDBSnapshot]
+	ts, is := s.SnapshotTS, s.SnapshotInfoschema
+	// Setting a non-empty tidb_snapshot replaces TxnReadTS, leaving the original used flag intact.
+	txnReadTS := s.TxnReadTS
+	return func() {
+		if ok {
+			s.systems[vardef.TiDBSnapshot] = snapshot
+		} else {
+			delete(s.systems, vardef.TiDBSnapshot)
+		}
+		s.SnapshotTS, s.SnapshotInfoschema = ts, is
+		s.TxnReadTS = txnReadTS
+	}
 }
 
 // getSnapshotTSState preserves the effective timestamp, which can differ from
@@ -3969,6 +3997,7 @@ func (s *SessionVars) HasReadOnlySkippedMDL() bool {
 
 // EnableForceInlineCTE returns the session variable enableForceInlineCTE
 func (s *SessionVars) EnableForceInlineCTE() bool {
+	s.RecordRelevantOptVar(vardef.TiDBOptForceInlineCTE)
 	return s.enableForceInlineCTE
 }
 
@@ -4134,6 +4163,7 @@ func RuntimeFilterModeStringToMode(name string) (RuntimeFilterMode, bool) {
 // GetOptObjective return the session variable "tidb_opt_objective".
 // Please see comments of SessionVars.OptObjective for details.
 func (s *SessionVars) GetOptObjective() string {
+	s.RecordRelevantOptVar(vardef.TiDBOptObjective)
 	return s.OptObjective
 }
 

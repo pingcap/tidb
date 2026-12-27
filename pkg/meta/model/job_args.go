@@ -705,6 +705,26 @@ func GetResourceGroupArgs(job *Job) (*ResourceGroupArgs, error) {
 	return getOrDecodeArgs[*ResourceGroupArgs](&ResourceGroupArgs{}, job)
 }
 
+// AffinityTableGroupArgs is the arguments for affinity table group jobs.
+type AffinityTableGroupArgs struct {
+	// GroupInfo only carries the ID and the name for ActionDropAffinityTableGroup.
+	GroupInfo *AffinityTableGroupInfo `json:"group_info,omitempty"`
+}
+
+func (a *AffinityTableGroupArgs) getArgsV1(*Job) []any {
+	return []any{a.GroupInfo}
+}
+
+func (a *AffinityTableGroupArgs) decodeV1(job *Job) error {
+	a.GroupInfo = &AffinityTableGroupInfo{}
+	return errors.Trace(job.decodeArgs(a.GroupInfo))
+}
+
+// GetAffinityTableGroupArgs gets the affinity table group args.
+func GetAffinityTableGroupArgs(job *Job) (*AffinityTableGroupArgs, error) {
+	return getOrDecodeArgs[*AffinityTableGroupArgs](&AffinityTableGroupArgs{}, job)
+}
+
 // RebaseAutoIDArgs is the arguments for ActionRebaseAutoID DDL.
 // It is also for ActionRebaseAutoRandomBase.
 type RebaseAutoIDArgs struct {
@@ -1559,12 +1579,13 @@ const (
 //	Rename index: IndexName
 type IndexArg struct {
 	// Global is never used, we only use Global in IndexOption. Can be deprecated later.
-	Global                  bool                          `json:"-"`
-	Unique                  bool                          `json:"unique,omitempty"`
-	IndexName               ast.CIStr                     `json:"index_name,omitempty"`
-	IndexPartSpecifications []*ast.IndexPartSpecification `json:"index_part_specifications"`
-	IndexOption             *ast.IndexOption              `json:"index_option,omitempty"`
-	HiddenCols              []*ColumnInfo                 `json:"hidden_cols,omitempty"`
+	Global                          bool                                  `json:"-"`
+	Unique                          bool                                  `json:"unique,omitempty"`
+	IndexName                       ast.CIStr                             `json:"index_name,omitempty"`
+	IndexPartSpecifications         []*ast.IndexPartSpecification         `json:"index_part_specifications"`
+	IndexOption                     *ast.IndexOption                      `json:"index_option,omitempty"`
+	HiddenCols                      []*ColumnInfo                         `json:"hidden_cols,omitempty"`
+	FullTextIndexPartSpecifications []*ast.FullTextIndexPartSpecification `json:"fulltext_index_part_specifications,omitempty"`
 
 	// For vector index
 	FuncExpr string `json:"func_expr,omitempty"`
@@ -1624,7 +1645,7 @@ type IndexArgSplitOpt struct {
 }
 
 // ModifyIndexArgs is the argument for add/drop/rename index jobs,
-// which includes PK and vector index.
+// which includes PK and columnar indexes.
 type ModifyIndexArgs struct {
 	IndexArgs []*IndexArg `json:"index_args,omitempty"`
 
@@ -1656,7 +1677,11 @@ func (a *ModifyIndexArgs) getArgsV1(job *Job) []any {
 		return []any{indexNames, ifExists}
 	}
 
-	// Add columnar index
+	// Add columnar index. JobVersion1 args carry only the first index part and drop
+	// FullTextIndexPartSpecifications, so a multi-column or column-level-parser
+	// FULLTEXT job would be silently truncated. FULLTEXT requires Starter/NextGen,
+	// where the job version is always JobVersion2, so this is not reachable today;
+	// reject such statements if FULLTEXT is ever enabled in classic mode.
 	if job.Type == ActionAddColumnarIndex {
 		arg := a.IndexArgs[0]
 		return []any{arg.IndexName, arg.IndexPartSpecifications[0], arg.IndexOption, arg.FuncExpr, arg.ColumnarIndexType}
@@ -1830,7 +1855,7 @@ func (a *ModifyIndexArgs) getFinishedArgsV1(job *Job) []any {
 		for i, arg := range a.IndexArgs {
 			indexIDs[i] = arg.IndexID
 			ifExists[i] = arg.IfExist
-			isGlobals[i] = arg.Global
+			isGlobals[i] = arg.IsGlobal
 		}
 		return []any{indexIDs, ifExists, a.PartitionIDs, isGlobals}
 	}
@@ -1869,6 +1894,11 @@ func GetModifyIndexArgs(job *Job) (*ModifyIndexArgs, error) {
 func GetDropIndexArgs(job *Job) (*ModifyIndexArgs, error) {
 	if job.Version == JobVersion2 {
 		return getOrDecodeArgsV2[*ModifyIndexArgs](job)
+	}
+	// V1 persists the decoded arguments after each step. A rolling back ADD INDEX
+	// must retain the partition IDs for delete-range cleanup.
+	if job.IsRollingback() {
+		return GetFinishedModifyIndexArgs(job)
 	}
 
 	// For add index jobs(ActionAddIndex, etc.) in v1, it can store both drop index arguments and add index arguments.
@@ -2057,7 +2087,8 @@ func (a *ModifyTableEngineAttributeArgs) decodeV1(job *Job) error {
 	return errors.Trace(job.decodeArgs(&a.EngineAttribute))
 }
 
-// GetModifyTableEngineAttributeArgs gets the args for ActionModifyTableEngineAttribute.
+// GetModifyTableEngineAttributeArgs gets the args for ActionModifyTableEngineAttribute
+// and ActionRecalculateStorageClassInterval.
 func GetModifyTableEngineAttributeArgs(job *Job) (*ModifyTableEngineAttributeArgs, error) {
 	return getOrDecodeArgs[*ModifyTableEngineAttributeArgs](&ModifyTableEngineAttributeArgs{}, job)
 }

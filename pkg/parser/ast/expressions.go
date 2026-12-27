@@ -30,6 +30,7 @@ var (
 	_ ExprNode = &BinaryOperationExpr{}
 	_ ExprNode = &CaseExpr{}
 	_ ExprNode = &ColumnNameExpr{}
+	_ ExprNode = &FTSQueryFieldExpr{}
 	_ ExprNode = &TableNameExpr{}
 	_ ExprNode = &CompareSubqueryExpr{}
 	_ ExprNode = &DefaultExpr{}
@@ -625,6 +626,54 @@ type ColumnNameExpr struct {
 	Name *ColumnName
 }
 
+// FTSQueryFieldExpr is a column reference with an optional full-text analyzer
+// selector. It is only produced for FTS_MATCH_WORD arguments.
+type FTSQueryFieldExpr struct {
+	exprNode
+
+	// Expr starts as a column reference. Name resolution may replace it with the expression behind a SELECT alias.
+	Expr       ExprNode
+	ParserName string
+}
+
+// Restore implements Node interface.
+func (n *FTSQueryFieldExpr) Restore(ctx *format.RestoreCtx) error {
+	if err := n.Expr.Restore(ctx); err != nil {
+		return errors.Trace(err)
+	}
+	if n.ParserName != "" {
+		ctx.WriteKeyWord(" WITH PARSER ")
+		ctx.WriteKeyWord(n.ParserName)
+	}
+	return nil
+}
+
+// Format formats the expression into a writer.
+func (n *FTSQueryFieldExpr) Format(w io.Writer) {
+	n.Expr.Format(w)
+	if n.ParserName != "" {
+		fmt.Fprintf(w, " WITH PARSER %s", n.ParserName)
+	}
+}
+
+// Accept implements Node interface.
+func (n *FTSQueryFieldExpr) Accept(v Visitor) (Node, bool) {
+	newNode, skipChildren := v.Enter(n)
+	if skipChildren {
+		return v.Leave(newNode)
+	}
+	n = newNode.(*FTSQueryFieldExpr)
+	// Visit through ColumnNameExpr so ORDER BY/HAVING resolvers can append the
+	// referenced column as an auxiliary select field, matching unqualified
+	// column resolution for FTS_MATCH_WORD arguments.
+	node, ok := n.Expr.Accept(v)
+	if !ok {
+		return n, false
+	}
+	n.Expr = node.(ExprNode)
+	return v.Leave(n)
+}
+
 // Restore implements Node interface.
 func (n *ColumnNameExpr) Restore(ctx *format.RestoreCtx) error {
 	if err := n.Name.Restore(ctx); err != nil {
@@ -977,7 +1026,8 @@ func (n *PatternLikeOrIlikeExpr) Restore(ctx *format.RestoreCtx) error {
 		return errors.Annotate(err, "An error occurred while restore PatternLikeOrIlikeExpr.Pattern")
 	}
 
-	if n.EscapeExplicit && n.Escape != '\\' {
+	// Under NO_BACKSLASH_ESCAPES an implicit escape can differ from an explicit backslash.
+	if n.EscapeExplicit && (n.Escape != '\\' || ctx.Flags.HasRestoreForExpressionKey()) {
 		ctx.WriteKeyWord(" ESCAPE ")
 		if n.Escape == 0 {
 			// ESCAPE '' means no escape character
@@ -1684,34 +1734,50 @@ func (n *SetCollationExpr) Accept(v Visitor) (Node, bool) {
 	return v.Leave(n)
 }
 
+// exprCleaner clears the parts of each node that record how an expression was
+// written rather than what it is, so reflect.DeepEqual compares only meaning.
+// It keeps every cleared state so restore can put it back.
 type exprCleaner struct {
-	// for Text Position clean.
-	oldTextPos []int
-	restore    bool
-	// for Name.O clean, ast.FuncCallExpr should be case-insensitive.
-	oldOriginFuncName []string
+	saved []cleanedNode
 }
 
-func (e *exprCleaner) BeginRestore() {
-	e.restore = true
+// cleanedNode is the state exprCleaner cleared from one node.
+type cleanedNode struct {
+	n Node
+	// Source-text state (position, text and its encoding cache). Only offset is
+	// used for a Node that does not embed node.
+	text node
+	// FnName.O of a *FuncCallExpr: function names compare case-insensitively.
+	fnNameO string
+}
+
+// textHolder is implemented by every Node that embeds node.
+type textHolder interface {
+	textState() *node
+}
+
+func (n *node) textState() *node {
+	return n
 }
 
 func (e *exprCleaner) Enter(n Node) bool {
-	if e.restore {
-		n.SetOriginTextPosition(e.oldTextPos[0])
-		e.oldTextPos = e.oldTextPos[1:]
-		if f, ok := n.(*FuncCallExpr); ok {
-			f.FnName.O = e.oldOriginFuncName[0]
-			e.oldOriginFuncName = e.oldOriginFuncName[1:]
-		}
-		return false
+	saved := cleanedNode{n: n}
+	// The source text and its position say how an expression was written, not
+	// what it is: `a+1` in a select list carries no text, while the same `a+1`
+	// inside `GROUP BY (a+1)` keeps "a+1" from the parentheses rule.
+	if h, ok := n.(textHolder); ok {
+		state := h.textState()
+		saved.text = *state
+		*state = node{}
+	} else {
+		saved.text.offset = n.OriginTextPosition()
+		n.SetOriginTextPosition(0)
 	}
-	e.oldTextPos = append(e.oldTextPos, n.OriginTextPosition())
-	n.SetOriginTextPosition(0)
 	if f, ok := n.(*FuncCallExpr); ok {
-		e.oldOriginFuncName = append(e.oldOriginFuncName, f.FnName.O)
+		saved.fnNameO = f.FnName.O
 		f.FnName.O = f.FnName.L
 	}
+	e.saved = append(e.saved, saved)
 	return false
 }
 
@@ -1719,16 +1785,29 @@ func (e *exprCleaner) Leave(Node) bool {
 	return true
 }
 
+// restore undoes the cleaning from the last saved node to the first. A node
+// reached more than once, within one expression or from both, is saved first
+// with its original state and later with the cleared one, so undoing in
+// reverse writes the original back last.
+func (e *exprCleaner) restore() {
+	for i := len(e.saved) - 1; i >= 0; i-- {
+		saved := e.saved[i]
+		if h, ok := saved.n.(textHolder); ok {
+			*h.textState() = saved.text
+		} else {
+			saved.n.SetOriginTextPosition(saved.text.offset)
+		}
+		if f, ok := saved.n.(*FuncCallExpr); ok {
+			f.FnName.O = saved.fnNameO
+		}
+	}
+}
+
 // ExpressionDeepEqual compares the equivalence of two expressions.
 func ExpressionDeepEqual(a ExprNode, b ExprNode) bool {
-	cleanerA := &exprCleaner{}
-	cleanerB := &exprCleaner{}
-	Walk(a, cleanerA)
-	Walk(b, cleanerB)
-	result := reflect.DeepEqual(a, b)
-	cleanerA.BeginRestore()
-	cleanerB.BeginRestore()
-	Walk(a, cleanerA)
-	Walk(b, cleanerB)
-	return result
+	cleaner := &exprCleaner{}
+	defer cleaner.restore()
+	Walk(a, cleaner)
+	Walk(b, cleaner)
+	return reflect.DeepEqual(a, b)
 }

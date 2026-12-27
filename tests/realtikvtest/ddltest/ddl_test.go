@@ -15,19 +15,127 @@
 package ddltest_test
 
 import (
+	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/tests/realtikvtest"
 	"github.com/stretchr/testify/require"
 )
+
+func TestExchangeHashPartitionValidationOnTiKV(t *testing.T) {
+	store := realtikvtest.CreateMockStoreAndSetup(t)
+	newTestKit := func(t *testing.T) *testkit.TestKit {
+		t.Helper()
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set @@tidb_enable_exchange_partition = 1")
+		tk.MustExec("drop table if exists pt, nt")
+		return tk
+	}
+
+	requirePushedDown := func(t *testing.T, tk *testkit.TestKit, partition string) {
+		t.Helper()
+		type validationQuery struct {
+			sql    string
+			params []any
+		}
+		var captured atomic.Pointer[validationQuery]
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeExchangePartitionValidationQuery", func(sql string, params []any) {
+			captured.Store(&validationQuery{sql: sql, params: append([]any(nil), params...)})
+		})
+		tk.MustGetErrCode("alter table pt exchange partition "+partition+" with table nt", errno.ErrRowDoesNotMatchPartition)
+		query := captured.Load()
+		require.NotNil(t, query)
+		ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+		exec := tk.Session().GetRestrictedSQLExecutor()
+		rows, _, err := exec.ExecRestrictedSQL(ctx, nil, "explain format = 'row' "+query.sql, query.params...)
+		require.NoError(t, err)
+		hashPushedDown := false
+		for _, row := range rows {
+			if strings.Contains(row.GetString(0), "Selection") {
+				require.Equal(t, "cop[tikv]", row.GetString(2), row.GetString(4))
+				hashPushedDown = hashPushedDown || strings.Contains(row.GetString(4), "mod(")
+			}
+		}
+		require.True(t, hashPushedDown, "HASH validation predicate should run in TiKV")
+	}
+
+	t.Run("unsigned", func(t *testing.T) {
+		tk := newTestKit(t)
+		tk.MustExec("create table pt (a bigint unsigned) partition by hash (a) partitions 3")
+		tk.MustExec("create table nt (a bigint unsigned)")
+		tk.MustExec("insert into nt values (18446744073709551615)")
+		requirePushedDown(t, tk, "p0")
+		tk.MustExec("alter table pt exchange partition p1 with table nt")
+		tk.MustQuery("select a from pt partition (p1)").Check(testkit.Rows("18446744073709551615"))
+	})
+
+	t.Run("bit_overflow", func(t *testing.T) {
+		tk := newTestKit(t)
+		tk.MustExec("create table pt (a bit(64)) partition by hash (a) partitions 3")
+		tk.MustExec("create table nt (a bit(64))")
+		tk.MustExec("insert into nt values (0x8000000000000001)")
+		// The signed remainder alone would allow p1. Bare BIT routing rejects the high bit.
+		requirePushedDown(t, tk, "p1")
+		tk.MustQuery("select hex(a) from nt").Check(testkit.Rows("8000000000000001"))
+	})
+
+	t.Run("different_bit_lengths", func(t *testing.T) {
+		tk := newTestKit(t)
+		tk.MustExec("create table pt (a bit(55)) partition by hash (a) partitions 3")
+		tk.MustExec("create table nt (a bit(56))")
+		tk.MustExec("insert into nt values (1)")
+		for _, validation := range []string{"with validation", "without validation"} {
+			tk.MustGetErrCode("alter table pt exchange partition p1 with table nt "+validation, errno.ErrTablesDifferentMetadata)
+		}
+		tk.MustQuery("select hex(a) from nt").Check(testkit.Rows("1"))
+	})
+
+	for _, tt := range []struct {
+		name, expr, reject, accept string
+	}{
+		{"bit_column", "a", "p1", "p2"},
+		{"bit_expression", "a + 1", "p2", "p0"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tk := newTestKit(t)
+			tk.MustExec("create table pt (a bit(55)) partition by hash (" + tt.expr + ") partitions 3")
+			tk.MustExec("create table nt (a bit(55))")
+			// HASH(a) routes (1<<54)+1 to p2, while HASH(a + 1) routes it to p0.
+			tk.MustExec("insert into nt values (0x40000000000001)")
+			requirePushedDown(t, tk, tt.reject)
+			tk.MustExec("alter table pt exchange partition " + tt.accept + " with table nt")
+			tk.MustQuery("select hex(a) from pt partition (" + tt.accept + ")").Check(testkit.Rows("40000000000001"))
+		})
+	}
+
+	t.Run("bit_check", func(t *testing.T) {
+		tk := newTestKit(t)
+		tk.MustExec("set @old_check = @@global.tidb_enable_check_constraint")
+		tk.MustExec("set global tidb_enable_check_constraint = 1")
+		t.Cleanup(func() { tk.MustExec("set global tidb_enable_check_constraint = @old_check") })
+		tk.MustExec("create table pt (a bit(55), check (a + 0 > 0)) partition by hash (a) partitions 3")
+		tk.MustExec("create table nt (a bit(55))")
+		// Zero routes to p0 and fails the CHECK.
+		tk.MustExec("insert into nt values (0)")
+		requirePushedDown(t, tk, "p0")
+		tk.MustQuery("select hex(a) from nt").Check(testkit.Rows("0"))
+		tk.MustExec("update nt set a = 3")
+		tk.MustExec("alter table pt exchange partition p0 with table nt")
+		tk.MustQuery("select hex(a) from pt partition (p0)").Check(testkit.Rows("3"))
+	})
+}
 
 func init() {
 	config.UpdateGlobal(func(conf *config.Config) {

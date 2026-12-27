@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/rule"
+	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/coreusage"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -48,6 +49,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
+	sliceutil "github.com/pingcap/tidb/pkg/util/slice"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
 )
 
@@ -182,7 +184,7 @@ func buildSimpleExpr(ctx expression.BuildContext, node ast.ExprNode, opts ...exp
 	return expr, err
 }
 
-func (b *PlanBuilder) rewriteInsertOnDuplicateUpdate(ctx context.Context, exprNode ast.ExprNode, mockPlan base.LogicalPlan, insertPlan *physicalop.Insert) (expression.Expression, error) {
+func (b *PlanBuilder) rewriteInsertOnDuplicateUpdate(ctx context.Context, exprNode ast.ExprNode, mockPlan base.LogicalPlan, insertPlan *physicalop.Insert, onDupMemo *onDuplicateExprMemo) (expression.Expression, error) {
 	defer b.enterMaskedValueContext()()
 	b.rewriterCounter++
 	defer func() { b.rewriterCounter-- }()
@@ -200,6 +202,19 @@ func (b *PlanBuilder) rewriteInsertOnDuplicateUpdate(ctx context.Context, exprNo
 	rewriter.planCtx.insertPlan = insertPlan
 	rewriter.asScalar = true
 	rewriter.allowBuildCastArray = b.allowBuildCastArray
+	if onDupMemo != nil {
+		onDupMemo.resetPerAssignmentState()
+		onDupMemo.prepareAssignment(exprNode)
+		rewriter.onDuplicateMemo = onDupMemo
+		originalCtx := rewriter.sctx
+		rewriter.sctx = onDupMemo.shared.WithContext(originalCtx)
+		defer func() {
+			rewriter.sctx = originalCtx
+			rewriter.onDuplicateMemo = nil
+			rewriter.onDuplicateMemoDisableDepth = 0
+			onDupMemo.resetPerAssignmentState()
+		}()
+	}
 
 	expr, _, err := rewriteExprNode(rewriter, exprNode, true)
 	return expr, err
@@ -257,10 +272,29 @@ func (b *PlanBuilder) rewriteWithPreprocess(
 // rewriterSchemaAndNames returns the schema and names an expression rewriter
 // over p resolves column references against.
 func rewriterSchemaAndNames(p base.LogicalPlan) (*expression.Schema, types.NameSlice) {
-	if join, ok := p.(*logicalop.LogicalJoin); ok && join.FullSchema != nil {
-		return join.FullSchema, join.FullNames
+	switch x := p.(type) {
+	case *logicalop.LogicalJoin:
+		if x.FullSchema != nil {
+			return x.FullSchema, x.FullNames
+		}
+	case *logicalop.LogicalApply:
+		if x.FullSchema != nil {
+			return x.FullSchema, x.FullNames
+		}
 	}
 	return p.Schema(), p.OutputNames()
+}
+
+// onClauseJoinPlan returns the join whose ON condition is being rewritten when p
+// is a join or a LATERAL apply. Both reject ON rewrites that change the plan.
+func onClauseJoinPlan(p base.LogicalPlan) *logicalop.LogicalJoin {
+	switch x := p.(type) {
+	case *logicalop.LogicalJoin:
+		return x
+	case *logicalop.LogicalApply:
+		return &x.LogicalJoin
+	}
+	return nil
 }
 
 // rewriterNames returns the names an expression rewriter over p resolves column
@@ -299,6 +333,8 @@ func (b *PlanBuilder) getExpressionRewriter(ctx context.Context, p base.LogicalP
 	rewriter.ctxNameStk = rewriter.ctxNameStk[:0]
 	rewriter.ctx = ctx
 	rewriter.err = nil
+	rewriter.onDuplicateMemo = nil
+	rewriter.onDuplicateMemoDisableDepth = 0
 	rewriter.planCtx.plan = p
 	rewriter.planCtx.curClause = b.curClause
 	rewriter.planCtx.aggrMap = nil
@@ -411,7 +447,157 @@ type expressionRewriter struct {
 
 	astNodeStack []ast.Node
 
-	planCtx *exprRewriterPlanCtx
+	planCtx                     *exprRewriterPlanCtx
+	onDuplicateMemo             *onDuplicateExprMemo
+	onDuplicateMemoDisableDepth int
+}
+
+// onDuplicateExprMemo caches rewritten expression subtrees across ON DUPLICATE KEY UPDATE assignments.
+type onDuplicateExprMemo struct {
+	// cache maps an AST subtree key to the expression produced by the expression rewriter.
+	cache map[onDuplicateMemoKey]expression.Expression
+	// shared includes cached nodes and their children, including implicit casts.
+	shared expression.SharedExpressions
+	// frames mirrors the AST visitor stack and carries memo state from Enter to Leave.
+	frames     []onDuplicateMemoFrame
+	keyBuilder onDuplicateExprKeyBuilder
+
+	// keyableNodes contains subtrees that are worth building keys for in the current assignment.
+	keyableNodes map[ast.Node]struct{}
+	// depthFrames is a temporary stack used by prepareAssignment to track subtree depths and eligibility.
+	depthFrames []onDuplicateExprDepthFrame
+}
+
+const maxOnDuplicateExprReuseKeyDepth = 16
+
+type onDuplicateMemoKey struct {
+	expr string
+	// Ordinary folding can retain warnings that try-folding suppresses.
+	tryFold bool
+}
+
+type onDuplicateMemoFrame struct {
+	// key is the memo key for the current node if valid is true.
+	key onDuplicateMemoKey
+	// stackLen records ctxStack length before entering the node, so Leave can validate the rewrite result.
+	stackLen int
+	// warnCount is recorded before rewriting children, so warnings also prevent caching ancestors.
+	warnCount int
+	// hit means the current node has already been rewritten and pushed from cache in Enter.
+	hit bool
+	// valid means the current node has a usable memo key and can populate cache after Leave.
+	valid bool
+	// disableMemo marks nodes such as SetCollationExpr that disable memo for their whole subtree.
+	disableMemo bool
+}
+
+type onDuplicateExprDepthFrame struct {
+	// maxChildDepth tracks the largest child expression depth while walking bottom-up.
+	maxChildDepth int
+	// An ineligible child also prevents restoring a key for any ancestor.
+	unreusable bool
+}
+
+func newOnDuplicateExprMemo() *onDuplicateExprMemo {
+	return &onDuplicateExprMemo{
+		cache:        make(map[onDuplicateMemoKey]expression.Expression),
+		shared:       make(expression.SharedExpressions),
+		keyableNodes: make(map[ast.Node]struct{}),
+	}
+}
+
+func (m *onDuplicateExprMemo) resetPerAssignmentState() {
+	m.frames = m.frames[:0]
+	m.depthFrames = m.depthFrames[:0]
+	clear(m.keyableNodes)
+}
+
+func (m *onDuplicateExprMemo) prepareAssignment(expr ast.ExprNode) {
+	if expr == nil {
+		return
+	}
+	preparer := onDuplicateExprReusePreparer{memo: m}
+	expr.Accept(&preparer)
+	m.depthFrames = m.depthFrames[:0]
+}
+
+type onDuplicateExprReusePreparer struct {
+	memo *onDuplicateExprMemo
+}
+
+func (p *onDuplicateExprReusePreparer) Enter(in ast.Node) (ast.Node, bool) {
+	p.memo.depthFrames = append(p.memo.depthFrames, onDuplicateExprDepthFrame{})
+	return in, false
+}
+
+func (p *onDuplicateExprReusePreparer) Leave(in ast.Node) (ast.Node, bool) {
+	frame := p.memo.depthFrames[len(p.memo.depthFrames)-1]
+	p.memo.depthFrames = p.memo.depthFrames[:len(p.memo.depthFrames)-1]
+	if call, ok := in.(*ast.FuncCallExpr); ok && (call.Schema.L != "" ||
+		!expression.IsFunctionSafeToReuse(call.FnName.L) || !isOnDuplicateFuncCallSafeToRestore(call)) {
+		frame.unreusable = true
+	}
+
+	// Reject large literals before Restore allocates an escaped copy at each level.
+	if value, ok := in.(*driver.ValueExpr); ok && len(value.GetBytes()) > maxOnDuplicateExprKeyBytes {
+		frame.unreusable = true
+	}
+
+	depth := frame.maxChildDepth
+	if _, ok := in.(ast.ExprNode); ok {
+		depth++
+	}
+	if depth > maxOnDuplicateExprReuseKeyDepth+1 {
+		depth = maxOnDuplicateExprReuseKeyDepth + 1
+	}
+	if !frame.unreusable && depth <= maxOnDuplicateExprReuseKeyDepth && isOnDuplicateFunctionLikeExprNode(in) {
+		p.memo.keyableNodes[in] = struct{}{}
+	}
+	if len(p.memo.depthFrames) > 0 {
+		parentFrame := &p.memo.depthFrames[len(p.memo.depthFrames)-1]
+		if depth > parentFrame.maxChildDepth {
+			parentFrame.maxChildDepth = depth
+		}
+		parentFrame.unreusable = parentFrame.unreusable || frame.unreusable
+	}
+	return in, true
+}
+
+func (m *onDuplicateExprMemo) pushFrame(frame onDuplicateMemoFrame) {
+	m.frames = append(m.frames, frame)
+}
+
+func (m *onDuplicateExprMemo) popFrame() onDuplicateMemoFrame {
+	frame := m.frames[len(m.frames)-1]
+	m.frames = m.frames[:len(m.frames)-1]
+	return frame
+}
+
+func (m *onDuplicateExprMemo) buildKey(node ast.Node) (string, bool) {
+	exprNode, ok := node.(ast.ExprNode)
+	if !ok {
+		return "", false
+	}
+	if _, ok := m.keyableNodes[node]; !ok {
+		return "", false
+	}
+	switch v := node.(type) {
+	case *driver.ParamMarkerExpr:
+		return "", false
+	case *ast.SubqueryExpr, *ast.CompareSubqueryExpr, *ast.ExistsSubqueryExpr, *ast.AggregateFuncExpr,
+		*ast.WindowFuncExpr, *ast.VariableExpr:
+		return "", false
+	case *ast.PatternInExpr:
+		if v.Sel != nil {
+			return "", false
+		}
+	}
+	const unsafeFlags = ast.FlagHasSubquery | ast.FlagHasAggregateFunc | ast.FlagHasWindowFunc |
+		ast.FlagHasVariable | ast.FlagHasParamMarker | ast.FlagHasDefault
+	if exprNode.GetFlag()&unsafeFlags != 0 {
+		return "", false
+	}
+	return m.keyBuilder.build(node)
 }
 
 func (er *expressionRewriter) ctxStackLen() int {
@@ -606,6 +792,49 @@ func (er *expressionRewriter) requirePlanCtx(inNode ast.Node, detail string) (ct
 // Enter implements InPlaceVisitor interface.
 func (er *expressionRewriter) Enter(inNode ast.Node) bool {
 	er.astNodeStack = append(er.astNodeStack, inNode)
+	if er.onDuplicateMemo != nil {
+		frame := onDuplicateMemoFrame{stackLen: er.ctxStackLen()}
+		switch node := inNode.(type) {
+		case *ast.SetCollationExpr:
+			// SetCollationExpr is produced by expressions like `expr COLLATE utf8mb4_bin`.
+			// Its Leave mutates or wraps the rewritten child expression with explicit collation and
+			// coercibility. If assignments such as `(if(...) COLLATE utf8mb4_bin)` and
+			// `(if(...) COLLATE utf8mb4_general_ci)` shared the same cached inner `if(...)`, one
+			// assignment could overwrite the other's FieldType collation. Disable memo for the
+			// whole COLLATE subtree so those side effects stay local to each assignment.
+			frame.disableMemo = true
+		case *ast.FuncCallExpr:
+			// Children must be rewritten with this scope's folding rules.
+			_, frame.disableMemo = expression.DisableFoldFunctions[node.FnName.L]
+		case *ast.CaseExpr:
+			_, frame.disableMemo = expression.DisableFoldFunctions[ast.Case]
+		}
+		if frame.disableMemo {
+			er.onDuplicateMemoDisableDepth++
+		}
+		if er.onDuplicateMemoDisableDepth == 0 {
+			key, ok := er.onDuplicateMemo.buildKey(inNode)
+			if !ok {
+				er.onDuplicateMemo.pushFrame(frame)
+				return er.enterWithoutOnDuplicateMemo(inNode)
+			}
+			frame.valid = true
+			frame.key = onDuplicateMemoKey{expr: key, tryFold: er.tryFoldCounter > 0}
+			if expr, ok := er.onDuplicateMemo.cache[frame.key]; ok {
+				frame.hit = true
+				er.ctxStackAppend(expr, types.EmptyName)
+				er.onDuplicateMemo.pushFrame(frame)
+				return true
+			}
+			frame.warnCount = er.sctx.GetEvalCtx().WarningCount()
+		}
+		er.onDuplicateMemo.pushFrame(frame)
+	}
+
+	return er.enterWithoutOnDuplicateMemo(inNode)
+}
+
+func (er *expressionRewriter) enterWithoutOnDuplicateMemo(inNode ast.Node) bool {
 	enterWithPlanCtx := func(fn func(*exprRewriterPlanCtx) bool) bool {
 		planCtx, err := er.requirePlanCtx(inNode, "")
 		if err != nil {
@@ -732,9 +961,22 @@ func (er *expressionRewriter) Enter(inNode ast.Node) bool {
 	case *ast.VariableExpr:
 		er.asScalar = true
 		er.enterMaskingStateWrite(v, 1)
+		// A rebuild can repeat a user variable assignment or read the value it left behind.
+		if er.planCtx != nil && !v.IsSystem {
+			er.planCtx.builder.ctx.GetSessionVars().StmtCtx.SkipAlternativeLogicalPlans = true
+		}
 	case *ast.FuncCallExpr:
 		er.asScalar = true
 		er.enterMaskingStateWrite(v, 1)
+		// A scalar subquery can call NEXTVAL() during planning. Rebuilding for
+		// a different predicate would advance the sequence again.
+		if er.planCtx != nil {
+			vars := er.planCtx.builder.ctx.GetSessionVars()
+			if vars.EnableAlternativeLogicalPlans && !vars.StmtCtx.SkipAlternativeLogicalPlans &&
+				!expression.IsFunctionSafeToReuse(v.FnName.L) {
+				vars.StmtCtx.SkipAlternativeLogicalPlans = true
+			}
+		}
 		if _, ok := expression.DisableFoldFunctions[v.FnName.L]; ok {
 			er.disableFoldCounter++
 		}
@@ -1265,13 +1507,39 @@ func (er *expressionRewriter) handleExistSubquery(ctx context.Context, planCtx *
 		semiJoinRewrite = false
 	}
 
-	if b.disableSubQueryPreprocessing || len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0 || hasCTEConsumerInSubPlan(np) {
+	hasCorrelatedCols := len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0
+	hasCTE := hasCTEConsumerInSubPlan(np)
+	if b.disableSubQueryPreprocessing || hasCorrelatedCols || hasCTE {
+		// When preprocessing is disabled (a DEFINER view body), an uncorrelated
+		// EXISTS subquery in a JOIN ON condition cannot be folded into a constant
+		// nor turned into an Apply over the whole join: the ON handler rejects a
+		// changed plan. Attach it to the join's right child instead, so the ON
+		// condition can reference the resulting boolean column as an expression.
+		if planCtx.curClause == onClause && b.disableSubQueryPreprocessing && !hasCorrelatedCols && !hasCTE {
+			if joinPlan := onClauseJoinPlan(planCtx.plan); joinPlan != nil {
+				boolCol, err := b.attachExistsSubqueryToJoinRight(joinPlan, np, v.Not, semiJoinRewrite, noDecorrelate)
+				if err != nil {
+					er.err = err
+					return true
+				}
+				// The attachment may insert hidden columns into the join's FullSchema
+				// (right-first order for RIGHT JOIN), so refresh the cached schema
+				// and names pair before resolving later column references.
+				er.schema, er.names = rewriterSchemaAndNames(planCtx.plan)
+				er.ctxStackAppend(boolCol, types.EmptyName)
+				return true
+			}
+		}
 		planCtx.plan, er.err = b.buildSemiApply(planCtx.plan, np, nil, er.asScalar, v.Not, semiJoinRewrite, noDecorrelate)
 		if er.err != nil || !er.asScalar {
 			return true
 		}
 		er.ctxStackAppend(planCtx.plan.Schema().Columns[planCtx.plan.Schema().Len()-1], planCtx.plan.OutputNames()[planCtx.plan.Schema().Len()-1])
 	} else {
+		if err := b.checkSubQueryPrivilege(ctx); err != nil {
+			er.err = err
+			return true
+		}
 		// We don't want nth_plan hint to affect separately executed subqueries here, so disable nth_plan temporarily.
 		nthPlanBackup := b.ctx.GetSessionVars().StmtCtx.StmtHints.ForceNthPlan
 		b.ctx.GetSessionVars().StmtCtx.StmtHints.ForceNthPlan = -1
@@ -1386,6 +1654,213 @@ func (er *expressionRewriter) buildInSubqueryConditions(left expression.Expressi
 	return onConds, nil
 }
 
+// inSubqueryDistinctKeys returns the inner comparison keys, or nil if DISTINCT
+// cannot safely group them. Grouping must agree with equality after coercion,
+// including the comparison collation. For example, '1' and '01' are distinct
+// strings but both match the number 1, so grouping the raw strings would
+// duplicate the outer row.
+func (er *expressionRewriter) inSubqueryDistinctKeys(left expression.Expression, onConds []expression.Expression, inner base.LogicalPlan) []expression.Expression {
+	innerCols := inner.Schema().Columns
+	evalCtx := er.sctx.GetEvalCtx()
+	keys := make([]expression.Expression, len(innerCols))
+	for i, col := range innerCols {
+		lhs := left
+		if len(innerCols) > 1 {
+			lhs = expression.GetFuncArg(left, i)
+		}
+		// Check the operands' original collations before considering the coerced key.
+		if !collate.CompatibleCollate(lhs.GetType(evalCtx).GetCollate(), col.GetType(evalCtx).GetCollate()) {
+			return nil
+		}
+		eq, ok := onConds[i].(*expression.ScalarFunction)
+		if !ok || eq.FuncName.L != ast.EQ {
+			return nil
+		}
+		args := eq.GetArgs()
+		key := args[1]
+		if !isInnerColumnOrCastOf(key, col) || !logicalop.CanDeduplicateJoinKey(eq, inner) {
+			return nil
+		}
+		keys[i] = key
+	}
+	return keys
+}
+
+// projectInSubqueryKeys projects implicit casts below DISTINCT and updates the
+// join conditions to use the same projected columns as DISTINCT.
+func (b *PlanBuilder) projectInSubqueryKeys(inner base.LogicalPlan, keys, onConds []expression.Expression) base.LogicalPlan {
+	var proj *logicalop.LogicalProjection
+	for i, key := range keys {
+		if _, ok := key.(*expression.Column); ok {
+			continue
+		}
+		if proj == nil {
+			proj = logicalop.LogicalProjection{Exprs: keys}.Init(b.ctx, inner.QueryBlockOffset())
+			proj.SetChildren(inner)
+			proj.SetSchema(expression.NewSchema(slices.Clone(inner.Schema().Columns)...))
+		}
+		col := &expression.Column{UniqueID: b.ctx.GetSessionVars().AllocPlanColumnID(), RetType: key.GetType(b.ctx.GetExprCtx().GetEvalCtx()).Clone()}
+		col.SetCoercibility(key.Coercibility())
+		if col.RetType.EvalType() == types.ETString {
+			col.SetRepertoire(key.Repertoire())
+		}
+		proj.Schema().Columns[i] = col
+		eq := onConds[i].(*expression.ScalarFunction)
+		eq.GetArgs()[1] = col
+		eq.CleanHashCode()
+	}
+	if proj != nil {
+		return proj
+	}
+	return inner
+}
+
+func isInnerColumnOrCastOf(expr expression.Expression, col *expression.Column) bool {
+	if c, ok := expr.(*expression.Column); ok {
+		return c.EqualColumn(col)
+	}
+	sf, ok := expr.(*expression.ScalarFunction)
+	if !ok || sf.FuncName.L != ast.Cast {
+		return false
+	}
+	c, ok := sf.GetArgs()[0].(*expression.Column)
+	return ok && c.EqualColumn(col)
+}
+
+// inSubqueryPredicatesAreImmutable checks the WHERE and ON predicates directly
+// below the subquery's SELECT projection. Join reordering and correlated Apply
+// can change how often these predicates are evaluated.
+func inSubqueryPredicatesAreImmutable(p base.LogicalPlan) bool {
+	if proj, ok := p.(*logicalop.LogicalProjection); ok {
+		p = proj.Children()[0]
+	}
+	if sel, ok := p.(*logicalop.LogicalSelection); ok {
+		if !sliceutil.AllOf(sel.Conditions, expression.IsImmutableFunc) {
+			return false
+		}
+		p = sel.Children()[0]
+		if proj, ok := p.(*logicalop.LogicalProjection); ok {
+			// WHERE can directly reference a volatile derived column by name.
+			for _, col := range expression.ExtractColumnsFromExpressions(sel.Conditions, nil) {
+				if i := proj.Schema().ColumnIndex(col); i >= 0 && !expression.IsImmutableFunc(proj.Exprs[i]) {
+					return false
+				}
+			}
+		}
+	}
+	if apply, ok := p.(*logicalop.LogicalApply); ok {
+		p = &apply.LogicalJoin
+	}
+	if join, ok := p.(*logicalop.LogicalJoin); ok {
+		// At plan construction, equal conditions compare plain columns.
+		return sliceutil.AllOf(join.LeftConditions, expression.IsImmutableFunc) &&
+			sliceutil.AllOf(join.RightConditions, expression.IsImmutableFunc) &&
+			sliceutil.AllOf(join.OtherConditions, expression.IsImmutableFunc)
+	}
+	return true
+}
+
+// canCorrelateInInner checks expressions that an Apply would reevaluate for
+// each outer key. A LIMIT can hide a volatile projection or predicate below it.
+func canCorrelateInInner(p base.LogicalPlan) bool {
+	if !sliceutil.AllOf(p.Children(), canCorrelateInInner) {
+		return false
+	}
+	immutableOrder := func(item *util.ByItems) bool { return expression.IsImmutableFunc(item.Expr) }
+	switch x := p.(type) {
+	case *logicalop.DataSource, *logicalop.LogicalLimit:
+		return true
+	case *logicalop.LogicalProjection:
+		return sliceutil.AllOf(x.Exprs, expression.IsImmutableFunc)
+	case *logicalop.LogicalSelection:
+		return sliceutil.AllOf(x.Conditions, expression.IsImmutableFunc)
+	case *logicalop.LogicalJoin, *logicalop.LogicalApply:
+		return inSubqueryPredicatesAreImmutable(p)
+	case *logicalop.LogicalSort:
+		return sliceutil.AllOf(x.ByItems, immutableOrder)
+	case *logicalop.LogicalTopN:
+		return sliceutil.AllOf(x.ByItems, immutableOrder)
+	case *logicalop.LogicalAggregation:
+		for _, agg := range x.AggFuncs {
+			if !sliceutil.AllOf(agg.Args, expression.IsImmutableFunc) || !sliceutil.AllOf(agg.OrderByItems, immutableOrder) {
+				return false
+			}
+		}
+		return sliceutil.AllOf(x.GroupByItems, expression.IsImmutableFunc)
+	default:
+		return false
+	}
+}
+
+// A global aggregate returns one row even on empty input. NestedLoopApplyExec
+// treats that row as unmatched without probing, which can change the IN result.
+func hasOuterScalarAggregation(p base.LogicalPlan) bool {
+	if agg, ok := p.(*logicalop.LogicalAggregation); ok && len(agg.GroupByItems) == 0 {
+		return true
+	}
+	// Keep looking below joins: IndexJoin exposes only its outer child to
+	// aggExecutorTreeInputEmpty, so it can still see the empty aggregate input.
+	return slices.ContainsFunc(p.Children(), hasOuterScalarAggregation)
+}
+
+// canCorrelateInFilter checks whether a filtering NOT IN or one IN predicate
+// under OR can probe the inner plan by outer key in a correlated Apply. For example,
+//
+//	WHERE t.id IN (SELECT task_id FROM a) OR t.id IN (SELECT task_id FROM b)
+//
+// Each IN produces a match flag because the other branch can still keep the row.
+// The caller checks that the filter treats UNKNOWN like FALSE for positive IN.
+// For NOT IN, buildInSubqueryConditions marks nullable comparisons with InOperand,
+// so they cannot use an ordinary equality probe.
+func canCorrelateInFilter(conds []expression.Expression, outer, inner base.LogicalPlan) bool {
+	if len(conds) != 1 {
+		return false
+	}
+	eq, ok := conds[0].(*expression.ScalarFunction)
+	if !ok || eq.FuncName.L != ast.EQ {
+		return false
+	}
+	left, right, ok := expression.IsColOpCol(eq)
+	if !ok || left.InOperand || right.InOperand || !left.RetType.Equal(right.RetType) {
+		return false
+	}
+	return !hasOuterScalarAggregation(outer) && canProbeInFilterInner(inner)
+}
+
+// Probing per outer key can change how often expressions run. Accept only
+// simple joins and filters, without barriers such as LIMIT or aggregation.
+func canProbeInFilterInner(p base.LogicalPlan) bool {
+	stable := func(e expression.Expression) bool {
+		return !e.IsCorrelated() && expression.IsImmutableFunc(e)
+	}
+	switch x := p.(type) {
+	case *logicalop.DataSource:
+		// Reopening the inner executor for each outer key does not reset the sampler.
+		return x.SampleInfo == nil
+	case *logicalop.LogicalProjection:
+		for _, expr := range x.Exprs {
+			if _, ok := expr.(*expression.Column); !ok {
+				return false
+			}
+		}
+	case *logicalop.LogicalSelection:
+		if !sliceutil.AllOf(x.Conditions, stable) {
+			return false
+		}
+	case *logicalop.LogicalJoin:
+		// EqualConditions are already column equalities.
+		if x.JoinType != base.InnerJoin ||
+			!sliceutil.AllOf(x.LeftConditions, stable) ||
+			!sliceutil.AllOf(x.RightConditions, stable) ||
+			!sliceutil.AllOf(x.OtherConditions, stable) {
+			return false
+		}
+	default:
+		return false
+	}
+	return sliceutil.AllOf(p.Children(), canProbeInFilterInner)
+}
+
 func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exprRewriterPlanCtx, v *ast.PatternInExpr) bool {
 	intest.AssertNotNil(planCtx)
 	ci := planCtx.builder.prepareCTECheckForSubQuery()
@@ -1425,15 +1900,6 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 		return true
 	}
 
-	// The inner join rewrite adds a DISTINCT that groups by the inner key's
-	// collation. If that groups values differently from the join comparison,
-	// the rewrite can change the result. See TestCollateSubQuery.
-	rhsCollation := np.Schema().Columns[0].GetType(er.sctx.GetEvalCtx()).GetCollate()
-	if lLen > 1 {
-		// Preserve the row-level check: the former RHS ROW used the connection collation.
-		_, rhsCollation = er.sctx.GetCharsetInfo()
-	}
-	collFlag := collate.CompatibleCollate(lexpr.GetType(er.sctx.GetEvalCtx()).GetCollate(), rhsCollation)
 	corCols := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, planCtx.plan.Schema())
 	noDecorrelate := isNoDecorrelate(planCtx, corCols, hintFlags, handlingInSubquery)
 	// When EnableCorrelateSubquery is ON (set by the correlate alternative round),
@@ -1448,112 +1914,122 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 		}
 	}
 
-	// If it's not the form of `not in (SUBQUERY)`,
-	// and has no correlated column from the current level plan(if the correlated column is from upper level,
-	// we can treat it as constant, because the upper LogicalApply cannot be eliminated since current node is a join node),
-	// and don't need to append a scalar value, we can rewrite it to inner join.
-	// When EnableCorrelateSubquery is ON (set by the correlate alternative round), skip the
-	// InnerJoin+Agg rewrite so that a SemiJoin is built instead; the CorrelateSolver rule can
-	// then convert it to a correlated Apply with index lookups.
-	canRewriteToJoinAgg := planCtx.builder.ctx.GetSessionVars().GetAllowInSubqToJoinAndAgg() && !v.Not && !asScalar && len(corCols) == 0 && collFlag
-	if canRewriteToJoinAgg {
-		// Record that the alternative logical plans variable is relevant — toggling it
-		// changes whether we take the InnerJoin+Agg path or the SemiApply path.
-		planCtx.builder.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
-		// Signal that a correlate alternative round is worth attempting.
-		if planCtx.builder.ctx.GetSessionVars().EnableAlternativeLogicalPlans {
-			planCtx.builder.ctx.GetSessionVars().StmtCtx.MarkAlternativeLogicalPlanPreferCorrelate()
+	sessVars := planCtx.builder.ctx.GetSessionVars()
+	// The IN conditions can reference columns that hide volatile expressions
+	// in either input's top projection. Inlining such a projection after the
+	// rewrite can evaluate the same column more than once per row. For example,
+	// both occurrences of k in (k, k) IN (...) must see the same RAND() value.
+	projectionIsImmutable := func(p base.LogicalPlan) bool {
+		proj, ok := p.(*logicalop.LogicalProjection)
+		return !ok || sliceutil.AllOf(proj.Exprs, expression.IsImmutableFunc)
+	}
+	var keys []expression.Expression
+	var outerHandle []*expression.Column
+	outer := planCtx.plan
+	outerSchema, outerNames := outer.Schema(), outer.OutputNames()
+	isCrossTableEQ := func(cond expression.Expression) bool {
+		eq, ok := cond.(*expression.ScalarFunction)
+		return ok && eq.FuncName.L == ast.EQ &&
+			expression.ExprReferenceSchema(eq.GetArgs()[0], outerSchema) &&
+			expression.ExprReferenceSchema(eq.GetArgs()[1], np.Schema())
+	}
+	// Rewrite a positive IN used as a filter, where only TRUE retains the outer row.
+	// The subquery must be independent of the current outer row. References to
+	// higher query blocks are constant for each invocation of this query block.
+	//
+	// To return each matching outer row once, try these rewrites in order:
+	//   1. InnerJoin(outer, Distinct(inner comparison keys))
+	//   2. Aggregate(InnerJoin(outer, inner), group by outer handle)
+	// The second plan evaluates the original comparisons before deduplication.
+	// Grouping by handle keeps distinct outer rows with identical values.
+	// If neither plan is safe, fall back to SemiApply.
+	if !v.Not && !asScalar && len(corCols) == 0 && !sessVars.StmtCtx.HasAllowInSubqToJoinAndAggHint {
+		// A USE_TOJA hint overrides the variable, which then has no effect on this statement.
+		sessVars.RecordRelevantOptVar(vardef.TiDBOptInSubqToJoinAndAgg)
+	}
+	if sessVars.GetAllowInSubqToJoinAndAgg() && !v.Not && !asScalar && len(corCols) == 0 &&
+		sliceutil.AllOf(onConds, expression.IsImmutableFunc) && projectionIsImmutable(planCtx.plan) && projectionIsImmutable(np) {
+		// The correlate alternative skips both rewrites so CorrelateSolver can
+		// turn the semi join into a correlated Apply with index lookups.
+		sessVars.RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
+		if sessVars.EnableAlternativeLogicalPlans && inSubqueryPredicatesAreImmutable(np) {
+			sessVars.StmtCtx.MarkAlternativeLogicalPlanPreferCorrelate()
+		}
+		// When Cartesian joins are disabled, the inner join needs a cross-table equality.
+		allowCartesian := AllowCartesianProduct.Load()
+		if !sessVars.EnableCorrelateSubquery && (allowCartesian || slices.ContainsFunc(onConds, isCrossTableEQ)) {
+			keys = er.inSubqueryDistinctKeys(lexpr, onConds, np)
+			if keys == nil && allowCartesian && !planCtx.builder.buildingCTE && inSubqueryPredicatesAreImmutable(np) {
+				// Deduplicating after the join lets reorder introduce a Cartesian
+				// join between the outer table and a table from the subquery.
+				outerHandle = logicalop.ExposeOuterHandle(outer)
+			}
 		}
 	}
-	if canRewriteToJoinAgg && !planCtx.builder.ctx.GetSessionVars().EnableCorrelateSubquery {
-		// We need to try to eliminate the agg and the projection produced by this operation.
-		planCtx.builder.optFlag |= rule.FlagEliminateAgg
+	if keys != nil || outerHandle != nil {
 		planCtx.builder.optFlag |= rule.FlagEliminateProjection
 		planCtx.builder.optFlag |= rule.FlagJoinReOrder
 		planCtx.builder.optFlag |= rule.FlagEmptySelectionEliminator
-		distinctChild := np
-		distinctLen := np.Schema().Len()
-		// IN-subquery rewrite turns:
-		//   outer_col IN (SELECT inner_col ...)
-		// into:
-		//   outer JOIN DISTINCT(inner_col) ON outer_col = inner_col
-		//
-		// DISTINCT must be applied on the same comparison domain as the join predicate.
-		// If "=" injects an implicit cast on the RHS (e.g. blob/string -> number), deduplicating
-		// raw inner values is insufficient: different raw values may become equal after cast and
-		// multiply outer rows in the rewritten inner join.
-		//
-		// To keep semantics equivalent to IN, we project the RHS comparison expression first,
-		// then distinct on that projected key.
-		if lLen == 1 {
-			if eqCond, ok := onConds[0].(*expression.ScalarFunction); ok && eqCond.FuncName.L == ast.EQ {
-				rhs := eqCond.GetArgs()[1]
-				if expression.ExprFromSchema(rhs, np.Schema()) {
-					if _, isCol := rhs.(*expression.Column); !isCol {
-						// rhs is computed from inner columns (typically with an implicit cast generated
-						// by type coercion rules). Materialize it as an inner projection column so both
-						// DISTINCT and JOIN use exactly this coerced key.
-						proj := logicalop.LogicalProjection{Exprs: []expression.Expression{rhs}}.Init(planCtx.builder.ctx, planCtx.builder.getSelectOffset())
-						projCol := &expression.Column{
-							UniqueID: planCtx.builder.ctx.GetSessionVars().AllocPlanColumnID(),
-							RetType:  rhs.GetType(er.sctx.GetEvalCtx()).Clone(),
-						}
-						proj.SetChildren(np)
-						proj.SetSchema(expression.NewSchema(projCol))
-						proj.SetOutputNames([]*types.FieldName{types.EmptyName})
-						distinctChild = proj
-						distinctLen = 1
-						// Rebuild join condition against the projected key; this preserves
-						// the same coercion behavior while preventing duplicate matches.
-						onConds[0], err = er.constructBinaryOpFunction(lexpr, projCol, ast.EQ)
-						if err != nil {
-							er.err = err
-							return true
-						}
-					}
-				}
+		if keys != nil {
+			planCtx.builder.optFlag |= rule.FlagEliminateAgg
+			distinctChild := planCtx.builder.projectInSubqueryKeys(np, keys, onConds)
+			np, er.err = planCtx.builder.buildDistinct(distinctChild, len(keys))
+			if er.err != nil {
+				return true
 			}
 		}
-		// Build distinct for the inner query.
-		agg, err := planCtx.builder.buildDistinct(distinctChild, distinctLen)
-		if err != nil {
-			er.err = err
-			return true
-		}
-		// Build inner join above the aggregation.
 		join := logicalop.LogicalJoin{JoinType: base.InnerJoin}.Init(planCtx.builder.ctx, planCtx.builder.getSelectOffset())
-		join.SetChildren(planCtx.plan, agg)
-		join.SetSchema(expression.MergeSchema(planCtx.plan.Schema(), agg.Schema()))
-		join.SetOutputNames(make([]*types.FieldName, planCtx.plan.Schema().Len()+agg.Schema().Len()))
-		copy(join.OutputNames(), planCtx.plan.OutputNames())
-		copy(join.OutputNames()[planCtx.plan.Schema().Len():], agg.OutputNames())
+		join.SetChildren(outer, np)
+		join.SetSchema(expression.MergeSchema(outer.Schema(), np.Schema()))
+		join.SetOutputNames(make([]*types.FieldName, join.Schema().Len()))
+		copy(join.OutputNames(), outer.OutputNames())
+		copy(join.OutputNames()[outer.Schema().Len():], np.OutputNames())
 		join.AttachOnConds(onConds)
-		// set FullSchema and FullNames for this join
-		if left, ok := planCtx.plan.(*logicalop.LogicalJoin); ok && left.FullSchema != nil {
+		// Preserve qualified references to columns hidden by USING or NATURAL JOIN.
+		if left, ok := outer.(*logicalop.LogicalJoin); ok && left.FullSchema != nil {
 			join.FullSchema = left.FullSchema
 			join.FullNames = left.FullNames
 		}
-		// Set join hint for this join.
 		if planCtx.builder.TableHints() != nil {
 			join.SetPreferredJoinTypeAndOrder(planCtx.builder.TableHints())
 		}
 		planCtx.plan = join
+		if outerHandle != nil {
+			planCtx.plan, er.err = planCtx.builder.buildDistinctForSchema(join, outerSchema, outerNames, outerHandle)
+			if er.err != nil {
+				return true
+			}
+		}
 	} else {
+		// A different subquery may have requested the correlate round for the
+		// whole statement. Check eligibility separately for each SemiApply.
+		preferCorrelate := false
+		// An IN under OR needs a marker, but a positive AND/OR filter only
+		// observes whether it is TRUE. Check each branch independently.
+		filterMarker := asScalar && !markInOperand
+		if len(corCols) == 0 && !v.Not && !filterMarker {
+			sessVars.RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
+			preferCorrelate = sessVars.EnableCorrelateSubquery &&
+				!hasOuterScalarAggregation(outer) && canCorrelateInInner(np)
+		} else if len(corCols) == 0 && lLen == 1 && (filterMarker || (v.Not && !asScalar)) {
+			evalCtx := er.sctx.GetEvalCtx()
+			lhs, rhs := lexpr.GetType(evalCtx), np.Schema().Columns[0].GetType(evalCtx)
+			if collate.CompatibleCollate(lhs.GetCollate(), rhs.GetCollate()) && canCorrelateInFilter(onConds, outer, np) {
+				sessVars.RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
+				if sessVars.EnableAlternativeLogicalPlans {
+					sessVars.StmtCtx.MarkAlternativeLogicalPlanPreferCorrelate()
+				}
+				preferCorrelate = sessVars.EnableCorrelateSubquery
+			}
+		}
 		semiRewrite := hintFlags&hint.HintFlagSemiJoinRewrite > 0
 		planCtx.plan, er.err = planCtx.builder.buildSemiApply(planCtx.plan, np, onConds, asScalar, v.Not, semiRewrite, noDecorrelate)
 		if er.err != nil {
 			return true
 		}
-		// When EnableCorrelateSubquery is ON (set by the correlate alternative round)
-		// and the subquery is non-correlated, mark the join so that CorrelateSolver
-		// converts it to a correlated Apply.
-		if len(corCols) == 0 && !v.Not {
-			planCtx.builder.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
-			if planCtx.builder.ctx.GetSessionVars().EnableCorrelateSubquery {
-				if ap, ok := planCtx.plan.(*logicalop.LogicalApply); ok {
-					ap.PreferCorrelate = true
-				}
-			}
+		if ap, ok := planCtx.plan.(*logicalop.LogicalApply); ok {
+			ap.PreferCorrelate = preferCorrelate
+			ap.CanTreatUnknownAsFalse = filterMarker
 		}
 	}
 
@@ -1670,7 +2146,34 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 	correlatedColumn := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, planCtx.plan.Schema())
 	noDecorrelate := isNoDecorrelate(planCtx, correlatedColumn, hintFlags, handlingScalarSubquery)
 
-	if planCtx.builder.disableSubQueryPreprocessing || len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0 || hasCTEConsumerInSubPlan(np) {
+	hasCorrelatedCols := len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0
+	hasCTE := hasCTEConsumerInSubPlan(np)
+	if planCtx.builder.disableSubQueryPreprocessing || hasCorrelatedCols || hasCTE {
+		// See handleExistSubquery: attach an uncorrelated scalar subquery in a JOIN
+		// ON condition to the join's right child when preprocessing is disabled.
+		if planCtx.curClause == onClause && planCtx.builder.disableSubQueryPreprocessing && !hasCorrelatedCols && !hasCTE {
+			if joinPlan := onClauseJoinPlan(planCtx.plan); joinPlan != nil {
+				newCols := planCtx.builder.attachScalarSubqueryToJoinRight(joinPlan, np, noDecorrelate)
+				// See handleExistSubquery: refresh the cached schema and names pair
+				// after the attachment modifies the join's FullSchema.
+				er.schema, er.names = rewriterSchemaAndNames(planCtx.plan)
+				if len(newCols) > 1 {
+					exprs := make([]expression.Expression, 0, len(newCols))
+					for _, col := range newCols {
+						exprs = append(exprs, col)
+					}
+					expr, err1 := er.newFunction(ast.RowFunc, newCols[0].GetType(er.sctx.GetEvalCtx()), exprs...)
+					if err1 != nil {
+						er.err = err1
+						return true
+					}
+					er.ctxStackAppend(expr, types.EmptyName)
+				} else {
+					er.ctxStackAppend(newCols[0], types.EmptyName)
+				}
+				return true
+			}
+		}
 		planCtx.plan = planCtx.builder.buildApplyWithJoinType(planCtx.plan, np, base.LeftOuterJoin, noDecorrelate)
 		if np.Schema().Len() > 1 {
 			newCols := make([]expression.Expression, 0, np.Schema().Len())
@@ -1686,6 +2189,10 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 		} else {
 			er.ctxStackAppend(planCtx.plan.Schema().Columns[planCtx.plan.Schema().Len()-1], planCtx.plan.OutputNames()[planCtx.plan.Schema().Len()-1])
 		}
+		return true
+	}
+	if err := planCtx.builder.checkSubQueryPrivilege(ctx); err != nil {
+		er.err = err
 		return true
 	}
 	// We don't want nth_plan hint to affect separately executed subqueries here, so disable nth_plan temporarily.
@@ -1808,6 +2315,18 @@ func (er *expressionRewriter) Leave(originInNode ast.Node) bool {
 			er.astNodeStack = er.astNodeStack[:len(er.astNodeStack)-1]
 		}
 	}()
+	var onDupFrame onDuplicateMemoFrame
+	var hasOnDupFrame bool
+	if er.onDuplicateMemo != nil {
+		onDupFrame = er.onDuplicateMemo.popFrame()
+		hasOnDupFrame = true
+		if onDupFrame.disableMemo {
+			er.onDuplicateMemoDisableDepth--
+		}
+		if onDupFrame.hit {
+			return true
+		}
+	}
 	if er.err != nil {
 		return false
 	}
@@ -1828,6 +2347,14 @@ func (er *expressionRewriter) Leave(originInNode ast.Node) bool {
 	switch v := inNode.(type) {
 	case *ast.AggregateFuncExpr, *ast.ColumnNameExpr, *ast.ParenthesesExpr, *ast.WhenClause,
 		*ast.SubqueryExpr, *ast.ExistsSubqueryExpr, *ast.CompareSubqueryExpr, *ast.ValuesExpr, *ast.WindowFuncExpr, *ast.TableNameExpr:
+	case *ast.FTSQueryFieldExpr:
+		if er.ctxStackLen() == 0 {
+			er.err = plannererrors.ErrWrongUsage.FastGen("invalid FTS_MATCH_WORD field")
+			break
+		}
+		if _, ok := er.ctxStack[er.ctxStackLen()-1].(*expression.Column); !ok {
+			er.err = plannererrors.ErrWrongUsage.FastGen("FTS_MATCH_WORD fields must be columns")
+		}
 	case *driver.ValueExpr:
 		// set right not null flag for constant value
 		retType := v.Type.Clone()
@@ -2059,7 +2586,18 @@ func (er *expressionRewriter) Leave(originInNode ast.Node) bool {
 		return false
 	}
 
-	return er.err == nil
+	if er.err != nil {
+		return false
+	}
+	if hasOnDupFrame && onDupFrame.valid && er.ctxStackLen() == onDupFrame.stackLen+1 &&
+		er.sctx.GetEvalCtx().WarningCount() == onDupFrame.warnCount {
+		expr := er.ctxStack[len(er.ctxStack)-1]
+		if !expression.IsMutableEffectsExpr(expr) {
+			er.onDuplicateMemo.shared.Mark(expr)
+			er.onDuplicateMemo.cache[onDupFrame.key] = expr
+		}
+	}
+	return true
 }
 
 // buildCtx returns the context to build functions with. A result expression
@@ -3391,6 +3929,14 @@ func (er *expressionRewriter) funcCallToExpression(v *ast.FuncCallExpr) {
 		}
 	}
 
+	if v.FnName.L == ast.FTSMatchWord {
+		parserArg, err := ftsMatchWordParserArg(v)
+		if err != nil {
+			er.err = err
+			return
+		}
+		args = append(args, parserArg)
+	}
 	var function expression.Expression
 	er.ctxStackPop(len(v.Args))
 	_, forceDeferred := er.deferredFunctions[v.FnName.L]
@@ -3412,6 +3958,26 @@ func (er *expressionRewriter) funcCallToExpression(v *ast.FuncCallExpr) {
 		function, er.err = er.newFunction(v.FnName.L, v.Type.DeepCopy(), args...)
 		er.ctxStackAppend(function, types.EmptyName)
 	}
+}
+
+// Keep WITH PARSER selectors in the expression arguments so rebuilding the
+// function from its arguments preserves the SQL meaning.
+func ftsMatchWordParserArg(call *ast.FuncCallExpr) (*expression.Constant, error) {
+	if len(call.Args) < 2 {
+		return nil, expression.ErrIncorrectParameterCount.GenWithStackByArgs(call.FnName.O)
+	}
+	names := make([]string, len(call.Args)-1)
+	for i, arg := range call.Args[1:] {
+		switch field := arg.(type) {
+		case *ast.FTSQueryFieldExpr:
+			names[i] = field.ParserName
+		case *ast.ColumnNameExpr:
+			// A field without WITH PARSER is an ordinary column reference.
+		default:
+			return nil, plannererrors.ErrWrongUsage.FastGen("FTS_MATCH_WORD fields must be columns")
+		}
+	}
+	return expression.NewFTSParserArg(names)
 }
 
 // Now TableName in expression only used by sequence function like nextval(seq).
@@ -3727,7 +4293,10 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 			RetType: types.NewFieldType(col.GetType()),
 		}
 	default:
-		// for other columns, just use what it is
+		// GetColDefaultValue can evaluate NEXTVAL() through a rewriter without a plan context.
+		if er.planCtx != nil && col.DefaultIsExpr {
+			er.planCtx.builder.ctx.GetSessionVars().StmtCtx.SkipAlternativeLogicalPlans = true
+		}
 		d, err := table.GetColDefaultValue(er.sctx, col)
 		if err != nil {
 			er.err = err

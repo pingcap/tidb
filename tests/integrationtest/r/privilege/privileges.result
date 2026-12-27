@@ -86,6 +86,22 @@ drop user mask_drop;
 drop user mask_none;
 drop user mask_only_creator;
 drop table privilege__privileges.mask_t;
+CREATE USER affinity_group_admin;
+CREATE AFFINITY TABLE GROUP g PARTITIONS 4;
+Error 1227 (42000): Access denied; you need (at least one of) the SUPER or AFFINITY_TABLE_GROUP_ADMIN privilege(s) for this operation
+DROP AFFINITY TABLE GROUP IF EXISTS g;
+Error 1227 (42000): Access denied; you need (at least one of) the SUPER or AFFINITY_TABLE_GROUP_ADMIN privilege(s) for this operation
+GRANT AFFINITY_TABLE_GROUP_ADMIN ON *.* TO affinity_group_admin;
+SHOW GRANTS FOR affinity_group_admin;
+Grants for affinity_group_admin@%
+GRANT USAGE ON *.* TO `affinity_group_admin`@`%`
+GRANT AFFINITY_TABLE_GROUP_ADMIN ON *.* TO `affinity_group_admin`@`%`
+CREATE AFFINITY TABLE GROUP g PARTITIONS 4;
+Error 8281 (HY000): Affinity table groups are unavailable: tidb_enable_affinity_table_group is OFF
+DROP AFFINITY TABLE GROUP g;
+Error 8280 (HY000): Unknown affinity table group 'g'
+DROP AFFINITY TABLE GROUP IF EXISTS g;
+DROP USER affinity_group_admin;
 CREATE USER resource_group_admin;
 CREATE USER resource_group_user;
 set @@global.tidb_enable_resource_control = 1;

@@ -32,7 +32,10 @@ import (
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
+	tikvkv "github.com/tikv/client-go/v2/kv"
+	"github.com/tikv/client-go/v2/testutils"
 	"github.com/tikv/client-go/v2/tikv"
+	pd "github.com/tikv/pd/client"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -191,4 +194,87 @@ func TestCheckpointStorageLogRedaction(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(logged), "context-value")
 	require.Contains(t, cfg.CheckpointStorage, "context-value")
+}
+
+type splitRegionTestPD struct{ pd.Client }
+
+func (splitRegionTestPD) LoadKeyspace(context.Context, string) (*keyspacepb.KeyspaceMeta, error) {
+	return &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 27},
+		Name:     "restore",
+		State:    keyspacepb.KeyspaceState_ENABLED,
+	}, nil
+}
+
+func TestInvalidateRestoreSplitRegions(t *testing.T) {
+	for _, version := range []string{"V1", "V2"} {
+		t.Run(version, func(t *testing.T) {
+			ctx := context.Background()
+			client, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
+			require.NoError(t, err)
+			defer client.Close()
+			defer pdClient.Close()
+
+			codecPD := tikv.NewCodecPDClient(tikv.ModeTxn, pdClient)
+			if version == "V2" {
+				codecPD, err = tikv.NewCodecPDClientWithKeyspace(tikv.ModeTxn, splitRegionTestPD{pdClient}, "restore")
+				require.NoError(t, err)
+			}
+			codec := codecPD.GetCodec()
+			require.Nil(t, newSplitRegionInvalidator(nil, codec))
+			encode := func(s string) []byte { return codec.EncodeKey([]byte(s)) }
+			_, regions, _ := testutils.BootstrapWithMultiRegions(cluster, encode("b"), encode("x"))
+			cache := tikv.NewRegionCache(codecPD)
+			defer cache.Close()
+			bo := tikv.NewBackoffer(ctx, 1000)
+			_, err = cache.LocateKey(bo, []byte("c"))
+			require.NoError(t, err)
+			_, err = cache.LocateKey(bo, []byte("z"))
+			require.NoError(t, err)
+
+			invalidate := newSplitRegionInvalidator(cache, codec)
+			parent := regions[1]
+			for _, key := range []string{"f", "k", "u"} {
+				next, peer := cluster.AllocID(), cluster.AllocID()
+				cluster.Split(parent, next, encode(key), []uint64{peer}, peer)
+				parent = next
+			}
+
+			req := []tikvkv.KeyRange{{StartKey: []byte("c"), EndKey: []byte("w")}}
+			before, err := cache.BatchLocateKeyRanges(bo, req)
+			require.NoError(t, err)
+			require.Len(t, before, 1)
+
+			// Empty keys, aligned boundaries, and uncached ranges provide no evidence of a split.
+			noChange := [][]byte{nil, encode("a"), encode("b"), encode("x")}
+			if version == "V2" {
+				foreign := encode("c")
+				foreign[len(codec.GetKeyspace())-1] ^= 1
+				noChange = append(noChange, foreign, codec.GetKeyspace())
+			}
+			invalidate(ctx, noChange)
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			invalidate(canceled, [][]byte{encode("f")})
+			require.NotNil(t, cache.TryLocateKey([]byte("c")))
+			require.NotNil(t, cache.TryLocateKey([]byte("z")))
+			require.Nil(t, cache.TryLocateKey([]byte("a")))
+
+			keys := [][]byte{encode("b"), encode("f"), encode("f"), encode("k"), encode("u"), encode("x")}
+			invalidate(ctx, keys)
+			require.Nil(t, cache.TryLocateKey([]byte("c")), "cached parent still spans a restored split point")
+			require.NotNil(t, cache.TryLocateKey([]byte("z")), "unchanged neighbor was invalidated")
+
+			after, err := cache.BatchLocateKeyRanges(bo, req)
+			require.NoError(t, err)
+			require.Len(t, after, 4)
+			invalidate(ctx, keys)
+			for _, key := range []string{"b", "f", "k", "u", "x"} {
+				require.NotNil(t, cache.TryLocateKey([]byte(key)), "aligned route at %s was invalidated", key)
+			}
+
+			invalidate(ctx, [][]byte{encode("zz")})
+			require.Nil(t, cache.TryLocateKey([]byte("z")), "last cached range has an unbounded end")
+		})
+	}
 }

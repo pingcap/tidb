@@ -87,6 +87,10 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 			return nil
 		}
 	}
+	if hint.ContainTableHintInStmtNode(node.Node, hint.HintSkipScan) && ctx.GetSessionVars().GetEnableSkipScan() {
+		// Resolve the hint through the normal builder so it can report inapplicability.
+		return nil
+	}
 	if checkStableResultMode(ctx) || fixcontrol.GetBoolWithDefault(ctx.GetSessionVars().OptimizerFixControl, fixcontrol.Fix52592, false) {
 		// the rule of stabilizing results has not taken effect yet, so cannot generate a plan here in this mode
 		// or Fix52592 is turn on to disable fast path for select, update and delete

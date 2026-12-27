@@ -89,28 +89,33 @@ func (s *SelectIntoExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 func (*SelectIntoExec) considerEncloseOpt(et types.EvalType) bool {
 	return et == types.ETString || et == types.ETDuration ||
 		et == types.ETTimestamp || et == types.ETDatetime ||
-		et == types.ETJson
+		et == types.ETJson || et == types.ETVectorFloat32
 }
 
-func (s *SelectIntoExec) escapeField(f []byte) []byte {
-	if len(s.FieldsEscapedBy) == 0 {
+func (s *SelectIntoExec) escapeField(f []byte, enclosure string, escapeLineTerminator, doubleEnclosure bool) []byte {
+	hasEscape := len(s.FieldsEscapedBy) > 0
+	if !hasEscape && !doubleEnclosure {
 		return f
 	}
 	s.escapeBuf = s.escapeBuf[:0]
 	for _, b := range f {
 		escape := false
 		switch {
+		case doubleEnclosure && b == enclosure[0]:
+			// LOAD DATA reads a doubled enclosure as one literal byte.
+			s.escapeBuf = append(s.escapeBuf, b)
+		case !hasEscape:
+			// Copy bytes other than the enclosure verbatim when escaping is disabled.
 		case b == 0:
 			// we always escape 0
 			escape = true
 			b = '0'
-		case b == s.FieldsEscapedBy[0] || (len(s.FieldsEnclosedBy) > 0 && b == s.FieldsEnclosedBy[0]):
+		case b == s.FieldsEscapedBy[0] || (len(enclosure) > 0 && b == enclosure[0]):
 			escape = true
 		case !s.enclosed && len(s.FieldsTerminatedBy) > 0 && b == s.FieldsTerminatedBy[0]:
 			// if field is enclosed, we only escape line terminator, otherwise both field and line terminator will be escaped
 			escape = true
-		case len(s.LinesTerminatedBy) > 0 && b == s.LinesTerminatedBy[0]:
-			// we always escape line terminator
+		case escapeLineTerminator && len(s.LinesTerminatedBy) > 0 && b == s.LinesTerminatedBy[0]:
 			escape = true
 		}
 		if escape {
@@ -132,6 +137,25 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 		encloseFlag = true
 		encloseOpt = s.FieldsOptEnclosed
 	}
+	// A matching line prefix can swallow the opening enclosure or look like
+	// a doubled closing enclosure to LOAD DATA.
+	optionalEnclosureStartsLineTerminator := encloseOpt && len(s.LinesTerminatedBy) > 0 &&
+		s.LinesTerminatedBy[0] == encloseByte
+	// LOAD DATA decodes these bytes as control characters after an escape.
+	bitEnclosureNeedsLiteral := false
+	if len(s.FieldsEscapedBy) > 0 && encloseByte != s.FieldsEscapedBy[0] {
+		switch encloseByte {
+		case '0', 'b', 'n', 'r', 't', 'Z':
+			bitEnclosureNeedsLiteral = true
+		}
+	}
+	// LOAD DATA recognizes unquoted terminators before escapes.
+	escapeIsTerminator := len(s.FieldsEscapedBy) > 0 &&
+		(s.FieldsEscapedBy == s.FieldsTerminatedBy || s.FieldsEscapedBy == s.LinesTerminatedBy)
+	escapeUnquoted := !escapeIsTerminator && len(s.FieldsTerminatedBy) <= 1 && len(s.LinesTerminatedBy) <= 1
+	// LOAD DATA recognizes enclosure before escaping, including inside quoted
+	// fields. Preserve legacy BIT bytes when both use the same character.
+	keepBitLiteral := encloseFlag && s.FieldsEscapedBy == s.FieldsEnclosedBy
 	nullTerm := []byte("\\N")
 	if len(s.FieldsEscapedBy) > 0 {
 		nullTerm[0] = s.FieldsEscapedBy[0]
@@ -152,13 +176,22 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 				s.lineBuf = append(s.lineBuf, nullTerm...)
 				continue
 			}
-			et := col.GetType(s.Ctx().GetExprCtx().GetEvalCtx()).EvalType()
-			if (encloseFlag && !encloseOpt) ||
-				(encloseFlag && encloseOpt && s.considerEncloseOpt(et)) {
+			typeInfo := col.GetType(s.Ctx().GetExprCtx().GetEvalCtx())
+			et := typeInfo.EvalType()
+			isBit := typeInfo.GetType() == mysql.TypeBit
+			keepVectorLiteral := et == types.ETVectorFloat32 && optionalEnclosureStartsLineTerminator
+			// LOAD DATA treats an escaped N alone or an unquoted NULL as SQL NULL.
+			encloseBitNullMarker := false
+			if isBit && encloseOpt && encloseByte == 'N' &&
+				len(s.FieldsEscapedBy) > 0 && !keepBitLiteral && escapeUnquoted && !optionalEnclosureStartsLineTerminator {
+				switch string(row.GetBytes(j)) {
+				case "N", "NULL":
+					encloseBitNullMarker = true
+				}
+			}
+			s.enclosed = encloseFlag && (!encloseOpt || encloseBitNullMarker || (!keepVectorLiteral && s.considerEncloseOpt(et)))
+			if s.enclosed {
 				s.lineBuf = append(s.lineBuf, encloseByte)
-				s.enclosed = true
-			} else {
-				s.enclosed = false
 			}
 			s.fieldBuf = s.fieldBuf[:0]
 			switch col.GetType(s.Ctx().GetExprCtx().GetEvalCtx()).GetType() {
@@ -180,8 +213,7 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 				mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeBlob:
 				s.fieldBuf = append(s.fieldBuf, row.GetBytes(j)...)
 			case mysql.TypeBit:
-				// bit value won't be escaped anyway (verified on MySQL, test case added)
-				s.lineBuf = append(s.lineBuf, row.GetBytes(j)...)
+				s.fieldBuf = append(s.fieldBuf, row.GetBytes(j)...)
 			case mysql.TypeDate, mysql.TypeDatetime, mysql.TypeTimestamp:
 				s.fieldBuf = append(s.fieldBuf, row.GetTime(j).String()...)
 			case mysql.TypeDuration:
@@ -196,14 +228,26 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 				s.fieldBuf = append(s.fieldBuf, row.GetVectorFloat32(j).String()...)
 			}
 
-			switch col.GetType(s.Ctx().GetExprCtx().GetEvalCtx()).EvalType() {
-			case types.ETString, types.ETJson:
-				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf)...)
-			default:
+			isVectorOrBit := et == types.ETVectorFloat32 || isBit
+			useVectorOrBitEscaping := isVectorOrBit && (s.enclosed || escapeUnquoted) &&
+				!(isBit && keepBitLiteral) && !keepVectorLiteral
+			if et == types.ETString || et == types.ETJson || useVectorOrBitEscaping {
+				// LOAD DATA treats line terminators inside enclosed fields as data.
+				escapeLineTerminator := !isVectorOrBit || !s.enclosed
+				// Doubling an enclosed BIT 'N' avoids the LOAD DATA NULL marker.
+				doubleEnclosure := s.enclosed && (et == types.ETVectorFloat32 || (isBit && encloseByte == 'N'))
+				enclosure := s.FieldsEnclosedBy
+				if isBit && bitEnclosureNeedsLiteral {
+					doubleEnclosure = s.enclosed
+					if !s.enclosed {
+						enclosure = ""
+					}
+				}
+				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, enclosure, escapeLineTerminator, doubleEnclosure)...)
+			} else {
 				s.lineBuf = append(s.lineBuf, s.fieldBuf...)
 			}
-			if (encloseFlag && !encloseOpt) ||
-				(encloseFlag && encloseOpt && s.considerEncloseOpt(et)) {
+			if s.enclosed {
 				s.lineBuf = append(s.lineBuf, encloseByte)
 			}
 		}

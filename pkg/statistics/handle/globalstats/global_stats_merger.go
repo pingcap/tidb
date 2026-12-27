@@ -24,7 +24,6 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/statistics"
@@ -295,7 +294,7 @@ func (a *globalStatsMerger) ioWorker(sctx sessionctx.Context, isIndex bool) (err
 	return nil
 }
 
-func (a *globalStatsMerger) cpuWorker(stmtCtx *stmtctx.StatementContext, killer *sqlkiller.SQLKiller, opts map[ast.AnalyzeOptionType]uint64, isIndex bool) (err error) {
+func (a *globalStatsMerger) cpuWorker(stmtCtx *stmtctx.StatementContext, killer *sqlkiller.SQLKiller, opts statistics.HistogramOptions, isIndex bool) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			statslogutil.StatsLogger().Warn("cpuWorker panic", zap.Stack("stack"), zap.Any("error", r))
@@ -331,7 +330,7 @@ func (a *globalStatsMerger) Result() *GlobalStats {
 // MergePartitionStats2GlobalStats merges partition stats to global stats.
 func (a *globalStatsMerger) MergePartitionStats2GlobalStats(
 	sctx sessionctx.Context,
-	opts map[ast.AnalyzeOptionType]uint64,
+	opts statistics.HistogramOptions,
 	isIndex bool,
 ) error {
 	a.skipMissingPartitionStats = sctx.GetSessionVars().SkipMissingPartitionStats
@@ -497,7 +496,7 @@ func (a *globalStatsMerger) dealFMSketch() {
 	}
 }
 
-func (a *globalStatsMerger) dealHistogramAndTopN(stmtCtx *stmtctx.StatementContext, killer *sqlkiller.SQLKiller, opts map[ast.AnalyzeOptionType]uint64, isIndex bool) (err error) {
+func (a *globalStatsMerger) dealHistogramAndTopN(stmtCtx *stmtctx.StatementContext, killer *sqlkiller.SQLKiller, opts statistics.HistogramOptions, isIndex bool) (err error) {
 	failpoint.Inject("dealHistogramAndTopNErr", func(val failpoint.Value) {
 		if val, _ := val.(bool); val {
 			failpoint.Return(errors.New("dealHistogramAndTopNErr returned error"))
@@ -522,9 +521,7 @@ func (a *globalStatsMerger) dealHistogramAndTopN(stmtCtx *stmtctx.StatementConte
 			a.globalStats.TopN[item.idx], *globalHg, err = statistics.MergePartTopNAndHistToGlobal(
 				stmtCtx, killer,
 				wrapper.AllTopN, wrapper.AllHg,
-				uint32(opts[ast.AnalyzeOptNumTopN]),
-				int64(opts[ast.AnalyzeOptNumBuckets]),
-				isIndex,
+				opts, isIndex,
 			)
 			if err != nil {
 				return err

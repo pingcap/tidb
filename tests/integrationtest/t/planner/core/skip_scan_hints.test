@@ -1,0 +1,166 @@
+drop table if exists skip_scan_hints;
+create table skip_scan_hints (
+    g int,
+    n int,
+    primary key (g, n) clustered,
+    key idx_gn (g, n),
+    key idx_ng (n, g)
+);
+insert into skip_scan_hints
+with recursive seq(n) as (select 0 union all select n + 1 from seq where n < 119)
+select n % 3, n from seq;
+analyze table skip_scan_hints;
+
+set @@session.sql_mode = 'ONLY_FULL_GROUP_BY';
+set @@session.tidb_opt_enable_skip_scan = ON;
+set @@session.tidb_opt_index_scan_cost_factor = 1000;
+
+# Automatic Skip Scan and an explicit hint for an eligible or ineligible index.
+explain format='brief' select /*+ stream_agg() */ g, min(n) from skip_scan_hints group by g;
+explain format='brief' select /*+ skip_scan(s, idx_gn) */ g, min(n) from skip_scan_hints s group by g;
+show warnings;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_ng) */ g, min(n) from skip_scan_hints s group by g;
+show warnings;
+
+# A bound hint must warn when a predicate prevents Skip Scan before path matching.
+explain format='brief' select /*+ skip_scan(s, idx_gn) */ g, min(n) from skip_scan_hints s where g > 0 group by g;
+show warnings;
+
+# Statement, table, and index scopes.
+explain format='brief' select /*+ stream_agg() no_skip_scan() */ g, min(n) from skip_scan_hints group by g;
+explain format='brief' select /*+ stream_agg() no_skip_scan(s) */ g, min(n) from skip_scan_hints s group by g;
+explain format='brief' select /*+ stream_agg() no_skip_scan(s, primary, idx_gn) */ g, min(n) from skip_scan_hints s group by g;
+set @@session.tidb_opt_index_scan_cost_factor = 0.001;
+explain format='brief' select /*+ stream_agg() no_skip_scan(s, primary) */ g, min(n) from skip_scan_hints s group by g;
+set @@session.tidb_opt_index_scan_cost_factor = 1000;
+
+# Overlapping scopes, disjoint indexes, and competing positive hints.
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) no_skip_scan() */ g, min(n) from skip_scan_hints s group by g;
+show warnings;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) no_skip_scan(s) */ g, min(n) from skip_scan_hints s group by g;
+show warnings;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) no_skip_scan(s, idx_gn) */ g, min(n) from skip_scan_hints s group by g;
+show warnings;
+explain format='brief' select /*+ skip_scan(s, idx_gn) no_skip_scan(s, primary) */ g, min(n) from skip_scan_hints s group by g;
+show warnings;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) skip_scan(s, primary) */ g, min(n) from skip_scan_hints s group by g;
+show warnings;
+
+# Compatible and conflicting index-selection hints.
+explain format='brief' select /*+ skip_scan(s, idx_gn) use_index(s, idx_gn, idx_ng) */ g, min(n) from skip_scan_hints s group by g;
+show warnings;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) use_index(s, idx_ng) */ g, min(n) from skip_scan_hints s group by g;
+show warnings;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) force_index(s, idx_ng) */ g, min(n) from skip_scan_hints s group by g;
+show warnings;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) ignore_index(s, idx_gn) */ g, min(n) from skip_scan_hints s group by g;
+show warnings;
+
+# Statement-wide disable also applies to subqueries.
+explain format='brief' select /*+ no_skip_scan() */ * from
+    (select /*+ stream_agg() skip_scan(s, idx_gn) */ g, min(n) from skip_scan_hints s group by g) q;
+show warnings;
+
+# StreamAgg can use either order of the grouping columns in the index prefix.
+drop table if exists skip_scan_order;
+create table skip_scan_order (
+    a int,
+    b int,
+    c int,
+    d int,
+    key idx_ab (a, b, c),
+    key idx_ba (b, a, c),
+    key idx_gap (b, a, d, c),
+    key idx_wrong (a, c, b)
+);
+insert into skip_scan_order select g, n % 5, n, n % 2 from skip_scan_hints;
+analyze table skip_scan_order;
+set @@session.tidb_opt_index_scan_cost_factor = DEFAULT;
+
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ab) */ a, b, min(c) from skip_scan_order s group by a, b;
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, min(c) from skip_scan_order s group by a, b;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_ba) */ a, b, min(c) from skip_scan_order s group by a, b;
+show warnings;
+
+# The aggregate target must follow the grouping prefix, and the prefix must contain both grouping columns.
+explain format='brief' select /*+ stream_agg() use_index(s, idx_gap) */ a, b, min(c) from skip_scan_order s group by a, b;
+explain format='brief' select /*+ stream_agg() use_index(s, idx_wrong) */ a, b, min(c) from skip_scan_order s group by a, b;
+
+# MAX uses a reverse scan. An ascending ORDER BY still requires ascending output.
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, max(c) from skip_scan_order s group by a, b order by b desc, a desc;
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, max(c) from skip_scan_order s group by a, b order by b, a;
+
+# Aggregates on grouping columns do not affect the target or scan direction.
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, max(a), min(c) from skip_scan_order s group by a, b;
+explain format='brief' select /*+ stream_agg() use_index(s, idx_gap) */ a, b, min(d) from skip_scan_order s group by a, b;
+
+# Skip Scan requires a supported aggregate on a plain column and a single target and direction.
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, count(*) from skip_scan_order s group by a, b;
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, min(distinct c) from skip_scan_order s group by a, b;
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, min(c + 1) from skip_scan_order s group by a, b;
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, min(c), max(c) from skip_scan_order s group by a, b;
+explain format='brief' select /*+ stream_agg() use_index(s, idx_gap) */ a, b, min(d), min(c) from skip_scan_order s group by a, b;
+
+# A Skip Scan hint still requires the target to follow the grouping prefix.
+explain format='brief' select /*+ stream_agg() use_index(s, idx_gap) skip_scan(s, idx_gap) */ a, b, min(c) from skip_scan_order s group by a, b;
+show warnings;
+
+# Filtering rows before aggregation can change the representative row.
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, min(c) from skip_scan_order s where c % 2 = 0 group by a, b;
+
+# The reverse grouping prefix does not directly provide ORDER BY a, b.
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, min(c) from skip_scan_order s group by a, b order by a, b;
+
+# Keep the computed projection below aggregation so it is not folded into MIN.
+insert into mysql.opt_rule_blacklist values ('aggregation_push_down');
+admin reload opt_rule_blacklist;
+explain format='brief' select /*+ stream_agg() */ a, b, min(x) from
+    (select /*+ use_index(s, idx_ba) */ a, b, c + 1 as x from skip_scan_order s) q group by a, b;
+delete from mysql.opt_rule_blacklist where name = 'aggregation_push_down';
+admin reload opt_rule_blacklist;
+
+# Computing after aggregation still allows Skip Scan.
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, min(c) + 1 from skip_scan_order s group by a, b;
+
+# Extrema over unsupported types or virtual columns and prefix-indexed targets cannot use Skip Scan.
+drop table if exists skip_scan_target_types;
+create table skip_scan_target_types (
+    a int,
+    b int,
+    c int,
+    e enum('z', 'a'),
+    sv set('z', 'a'),
+    ts timestamp,
+    v int generated always as (c + 1) virtual,
+    p varchar(16),
+    key idx_enum (a, b, e),
+    key idx_set (a, b, sv),
+    key idx_ts (a, b, ts),
+    key idx_virtual (a, b, v),
+    key idx_prefix (a, b, p(3))
+);
+insert into skip_scan_target_types (a, b, c, e, sv, ts, p)
+select a, b, c, elt(1 + c % 2, 'z', 'a'), elt(1 + c % 2, 'z', 'a'),
+    timestampadd(second, c, '2024-01-01 00:00:00'), concat('abc', c)
+from skip_scan_order;
+analyze table skip_scan_target_types;
+explain format='brief' select /*+ stream_agg() use_index(s, idx_enum) */ a, b, min(e) from skip_scan_target_types s group by a, b;
+explain format='brief' select /*+ stream_agg() use_index(s, idx_set) */ a, b, min(sv) from skip_scan_target_types s group by a, b;
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ts) */ a, b, min(ts) from skip_scan_target_types s group by a, b;
+explain format='brief' select /*+ stream_agg() use_index(s, idx_virtual) */ a, b, min(v) from skip_scan_target_types s group by a, b;
+explain format='brief' select /*+ stream_agg() use_index(s, idx_prefix) */ a, b, min(p) from skip_scan_target_types s group by a, b;
+drop table skip_scan_target_types;
+
+drop table skip_scan_order;
+set @@session.tidb_opt_index_scan_cost_factor = 1000;
+
+# The session variable gates both automatic and explicit Skip Scan.
+set @@session.tidb_opt_enable_skip_scan = OFF;
+explain format='brief' select /*+ stream_agg() */ g, min(n) from skip_scan_hints group by g;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) */ g, min(n) from skip_scan_hints s group by g;
+show warnings;
+
+set @@session.tidb_opt_index_scan_cost_factor = DEFAULT;
+set @@session.tidb_opt_enable_skip_scan = DEFAULT;
+set @@session.sql_mode = DEFAULT;
+drop table skip_scan_hints;

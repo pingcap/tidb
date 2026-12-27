@@ -48,35 +48,30 @@ The submitter-side wait loop assumes this simplified sequence (see the comment i
 - resumable (persist progress needed for the next step),
 - safe under partial failures (e.g., crash after meta write but before schema sync).
 
-Internal SQL can move earlier metadata writes out of the current statement buffer.
-Steps that use `jobContext.mustRollbackTxnOnError` discard the entire transaction
-on error before persisting either a retry or a cancelled job. Actions migrated to
-the unified step-boundary contract (`stepSavepoint` and `stepOutcome` in
-`pkg/ddl/step_savepoint.go`, such as `ActionModifyEngineAttribute`,
-`ActionMultiSchemaChange`, and recovered step panics) capture an entry
-`MemDBCheckpoint` (when `txn.Len() == 0`), `TransactionContext` savepoint, and
-entry job bytes before `runOneJobStep`; on discard, they either roll back
-in-place on the same optimistic TSO or fall back to transaction rollback, reopen,
-and `checkJobMetaUnchanged` while restoring a fresh `*model.Job` baseline from the
-captured bytes. This also protects TRUNCATE TABLE when masking-policy SQL has
-already flushed the old table deletion; `sess.Reset()` alone only discards the
-current statement buffer.
+Internal SQL can move earlier metadata writes out of the current statement buffer
+(so `sess.Reset()` alone cannot discard them). All DDL actions run under the
+unified step-boundary contract (`stepSavepoint` and `stepOutcome` in
+`pkg/ddl/step_savepoint.go`): before `runOneJobStep`, `transitOneJobStep`
+captures a `MemDBCheckpoint` (when `txn.Len() == 0`), `TransactionContext`
+savepoint, and immutable entry job bytes. On error, cancellation, or panic,
+`applyStepOutcome` discards uncommitted and statement-committed writes — either
+in-place on the same optimistic TSO or by rolling back, reopening, and verifying
+`checkJobMetaUnchanged` — and restores a fresh `*model.Job` baseline from the
+captured bytes. Rollback converters that intentionally publish rollback metadata
+and a schema version before returning their trigger error explicitly opt into
+keeping those writes via `keepRollbackTransition`.
 
-For unmigrated actions, a full transaction rollback restores the job's schema
-state, binlog information and resume reason, and clears the last schema version
-before job persistence. This also applies when the job enters cancellation or
-rollback, preserving the sub-job states that record those decisions. For a retry
-after full transaction rollback or `sess.Reset()` statement rollback, the worker
-also restores the multi-schema sub-jobs and keeps the previous raw arguments.
-Error accounting and durable `ReorgMeta` choices (such as `UseCloudStorage` and
-terminal `AnalyzeState` transitions) survive restoration.
-When a multi-schema rollback or non-revertible step panics, the worker discards
-its partial writes and keeps retrying from the persisted state even past the DDL
-error limit, so pending rollback cleanup and irreversible roll-forward work are
-never abandoned with residual non-public metadata.
+Restoring the entry baseline preserves error accounting, standalone reorg row
+counts, durable `ReorgMeta` choices (`UseCloudStorage`, terminal `AnalyzeState`
+transitions, and retryable reorg warnings), `ErrDDLReorgElementNotExist`
+handle-recreation resets, and cancellation or non-panicked rollback state
+transitions. When a multi-schema rollback or non-revertible step panics, the worker discards its partial writes
+and keeps retrying from the persisted state even past the DDL error limit, so
+pending rollback cleanup and irreversible roll-forward work are never abandoned
+with residual non-public metadata.
 
-`ALTER SCHEMA ... READ ONLY` retains its schema state after a failed step.
-The rollback handler uses `StatePendingReadOnly` to distinguish a job that
+`ALTER SCHEMA ... READ ONLY` retains `StatePendingReadOnly` after a failed or
+panicked step so `rollbackModifySchemaReadOnly` can distinguish a job that
 attempted a metadata change from a job cancelled while queued.
 
 If a partition-affinity table has gained partitions since job submission,
@@ -85,7 +80,7 @@ with the job in one transaction, before any external group creation. Retries
 and cancellation reload these IDs from the committed job arguments.
 
 Rolling back the DDL transaction does not undo changes a step has made in PD.
-Affinity groups follow two rules:
+Affinity groups of tables and partitions follow two rules:
 
 - Groups that the new metadata replaces stay until the job commits as done.
   `ALTER TABLE ... AFFINITY` deletes the old groups in the done-job branch of
@@ -101,16 +96,14 @@ Affinity groups follow two rules:
   `affinity.GetGroupsByPrefix` (older PD ignores the prefix and returns all
   groups), filter locally by keyspace and `AllDroppedTableIDs`, and keep
   `mysql.gc_delete_range` rows pending on transient PD errors so later GC
-  passes retry and delete every retired group. During a rolling upgrade,
-  `transitOneJobStep` falls back to post-commit deletion (scoped strictly to
-  the table and partition IDs retired by that job) only when the server
-  topology shows a serving TiDB server without `gc_affinity_groups`. An
-  unknown topology (a lookup error or no complete eligible server set) keeps
-  the groups for GC so `RECOVER` and `FLASHBACK` retain the groups and their
-  PD balance policies; if an older GC leader consumes `mysql.gc_delete_range`
-  rows first (for example after handover to an older DDL owner, an unknown
-  topology, or a timed-out fallback cleanup), unused retired groups may remain
-  in PD.
+  passes retry and delete every retired group. Keeping retired groups until GC
+  allows `RECOVER` and `FLASHBACK` within the GC window to retain both the
+  groups and their PD balance policies. During a rolling upgrade, if an older
+  GC leader consumes `mysql.gc_delete_range` rows without deleting retired PD
+  affinity groups, any unused retired groups left behind in PD (as well as
+  active groups missing in PD) are later reconciled by the DDL owner's
+  background affinity reconciler (`pkg/ddl/affinity_reconcile.go`). Groups that
+  this reconciler creates use the default balance policy.
 - When a CREATE TABLE, materialized view shadow creation, batch create,
   TRUNCATE TABLE, TRUNCATE PARTITION, or ALTER TABLE ... AFFINITY job ends
   cancelled, `deleteAffinityGroupsOfCancelledJob` runs before cancellation commits. It
@@ -134,7 +127,26 @@ Affinity groups follow two rules:
   error count limit.
   PD deletion is best effort and uses a 10-second timeout from the DDL owner's
   context. If deletion fails or times out, the worker logs the failure and
-  continues cancellation, so unused groups may remain in PD.
+  continues cancellation; any leftover orphan groups in PD are later reclaimed
+  by the DDL owner's background affinity reconciler (`pkg/ddl/affinity_reconcile.go`).
+
+The affinity groups of an affinity table group (`pkg/ddl/affinity_table_group.go`)
+belong to no table, so the reconciler and GC do not touch them. The jobs clean up
+themselves:
+
+- `CREATE AFFINITY TABLE GROUP` reserves its physical IDs when the job is
+  submitted. The owner creates the PD groups in one step, reads them back, and
+  then publishes the metadata. `skip_exist_check` only compares IDs, so the owner
+  compares the key ranges from the region label rules. Cancellation, the error
+  count limit, a range conflict, or a request that PD rejects moves the job to
+  `JobStateRollingback`, because a cancelled job never runs again. The rollback
+  step deletes only groups whose ID and range both match. It retries transient PD
+  errors without a limit and keeps the error that started the rollback as the
+  job result.
+- `DROP AFFINITY TABLE GROUP` can be cancelled while the group is public. Its
+  second step runs in the delete-only state: it deletes the PD groups by ID,
+  checks that they are gone, and removes the metadata. Errors in this state are
+  retried until the job finishes.
 
 ## Schema version + diff and cluster-wide synchronization
 

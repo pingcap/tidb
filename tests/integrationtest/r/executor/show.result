@@ -891,6 +891,7 @@ vec_l2_distance
 vec_l2_norm
 vec_negative_inner_product
 version
+version_with_update
 vitess_hash
 week
 weekday

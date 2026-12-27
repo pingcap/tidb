@@ -637,6 +637,21 @@ func TestResourceGroupArgs(t *testing.T) {
 	}
 }
 
+func TestAffinityTableGroupArgs(t *testing.T) {
+	inArgs := &AffinityTableGroupArgs{GroupInfo: &AffinityTableGroupInfo{
+		ID: 100, Name: ast.NewCIStr("Group1"), Partitions: 4, MemberSlots: 8, StartID: 101,
+	}}
+	for _, tp := range []ActionType{ActionCreateAffinityTableGroup, ActionDropAffinityTableGroup} {
+		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+			j2 := &Job{}
+			require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, tp)))
+			args, err := GetAffinityTableGroupArgs(j2)
+			require.NoError(t, err)
+			require.Equal(t, inArgs, args)
+		}
+	}
+}
+
 func TestGetAlterSequenceArgs(t *testing.T) {
 	inArgs := &AlterSequenceArgs{
 		Ident: ast.Ident{
@@ -1362,7 +1377,7 @@ func TestAddIndexArgs(t *testing.T) {
 			SQLMode:                 mysql.ModeANSI,
 			IndexID:                 1,
 			IfExist:                 false,
-			IsGlobal:                false,
+			IsGlobal:                true,
 			FuncExpr:                "test_string",
 			SplitOpt:                &IndexArgSplitOpt{Num: 4},
 		}},
@@ -1492,6 +1507,115 @@ func TestAddIndexArgs(t *testing.T) {
 		require.Equal(t, inArgs.IndexArgs[0].IsGlobal, a.IsGlobal)
 		require.Equal(t, inArgs.PartitionIDs, args.PartitionIDs)
 	}
+
+	// Each rollback step decodes the drop arguments and persists them for the next owner.
+	inArgs.OpType = OpRollbackAddIndex
+	job = &Job{}
+	require.NoError(t, job.Decode(getFinishedJobBytes(t, inArgs, JobVersion1, ActionAddIndex)))
+	job.State = JobStateRollingback
+	_, err = GetDropIndexArgs(job)
+	require.NoError(t, err)
+	data, err := job.Encode(true)
+	require.NoError(t, err)
+	next := &Job{}
+	require.NoError(t, next.Decode(data))
+	rollbackArgs, err := GetFinishedModifyIndexArgs(next)
+	require.NoError(t, err)
+	require.Equal(t, inArgs.PartitionIDs, rollbackArgs.PartitionIDs)
+}
+
+func TestAddFullTextIndexArgsV2(t *testing.T) {
+	minGram := uint64(3)
+	delimiter := "/"
+	fullTextParts := []*ast.FullTextIndexPartSpecification{
+		{
+			Column: &ast.ColumnName{Name: ast.NewCIStr("title")},
+			ParserSpecs: []*ast.FullTextParserSpec{
+				{ParserType: ast.FullTextParserTypeMultilingualV1},
+				{
+					ParserType: ast.FullTextParserTypeNgramV1,
+					Ngram:      &ast.FullTextNgramParserParams{MinGram: &minGram},
+				},
+			},
+		},
+		{
+			Column: &ast.ColumnName{Name: ast.NewCIStr("path")},
+			ParserSpecs: []*ast.FullTextParserSpec{
+				{ParserType: ast.FullTextParserTypeExactV1},
+				{
+					ParserType:    ast.FullTextParserTypePathHierarchyV1,
+					PathHierarchy: &ast.FullTextPathHierarchyParserParams{Delimiter: &delimiter},
+				},
+			},
+		},
+	}
+	inArgs := &ModifyIndexArgs{
+		IndexArgs: []*IndexArg{
+			{
+				IndexName:                       ast.NewCIStr("idx_fts"),
+				IndexPartSpecifications:         ast.FullTextIndexPartsToIndexParts(fullTextParts),
+				FullTextIndexPartSpecifications: fullTextParts,
+				IndexOption:                     &ast.IndexOption{Tp: ast.IndexTypeFulltext},
+				IsColumnar:                      true,
+				ColumnarIndexType:               ColumnarIndexTypeFulltext,
+			},
+		},
+		OpType: OpAddIndex,
+	}
+
+	job := &Job{}
+	require.NoError(t, job.Decode(getJobBytes(t, inArgs, JobVersion2, ActionAddColumnarIndex)))
+	decoded, err := GetModifyIndexArgs(job)
+	require.NoError(t, err)
+	require.Equal(t, fullTextParts, decoded.IndexArgs[0].FullTextIndexPartSpecifications)
+}
+
+func TestAddLegacyFullTextIndexArgsV2RollingUpgrade(t *testing.T) {
+	indexOption := &ast.IndexOption{
+		Tp: ast.IndexTypeFulltext,
+		FullTextParser: &ast.FullTextParserSpec{
+			ParserType: ast.FullTextParserTypeMultilingualV1,
+		},
+	}
+	indexOption.FillLegacyFullTextParserName()
+	newArgs := &ModifyIndexArgs{IndexArgs: []*IndexArg{{
+		IndexName:         ast.NewCIStr("idx_fts"),
+		IndexOption:       indexOption,
+		IsColumnar:        true,
+		ColumnarIndexType: ColumnarIndexTypeFulltext,
+	}}}
+
+	newJob := &Job{Version: JobVersion2, Type: ActionAddColumnarIndex}
+	newJob.FillArgs(newArgs)
+	_, err := newJob.Encode(true)
+	require.NoError(t, err)
+	var legacyPayload struct {
+		IndexArgs []struct {
+			IndexOption struct {
+				ParserName ast.CIStr
+			} `json:"index_option"`
+		} `json:"index_args"`
+	}
+	require.NoError(t, json.Unmarshal(newJob.RawArgs, &legacyPayload))
+	require.Equal(t, ast.NewCIStr("MULTILINGUAL"), legacyPayload.IndexArgs[0].IndexOption.ParserName)
+
+	legacyArgs := &ModifyIndexArgs{IndexArgs: []*IndexArg{{
+		IndexName: ast.NewCIStr("idx_fts"),
+		IndexOption: &ast.IndexOption{
+			Tp:         ast.IndexTypeFulltext,
+			ParserName: ast.NewCIStr("MULTILINGUAL"),
+		},
+		IsColumnar:        true,
+		ColumnarIndexType: ColumnarIndexTypeFulltext,
+	}}}
+	decodedJob := &Job{}
+	require.NoError(t, decodedJob.Decode(getJobBytes(t, legacyArgs, JobVersion2, ActionAddColumnarIndex)))
+	decodedArgs, err := GetModifyIndexArgs(decodedJob)
+	require.NoError(t, err)
+	decodedOption := decodedArgs.IndexArgs[0].IndexOption
+	require.Nil(t, decodedOption.FullTextParser)
+	decodedOption.NormalizeLegacyFullTextParserName()
+	require.Equal(t, indexOption.FullTextParser, decodedOption.FullTextParser)
 }
 
 func TestDropIndexArguements(t *testing.T) {
@@ -1610,6 +1734,19 @@ func TestAlterTableAffinityArgs(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, args, decoded)
 			}
+		}
+	}
+}
+
+func TestModifyTableEngineAttributeArgs(t *testing.T) {
+	inArgs := &ModifyTableEngineAttributeArgs{EngineAttribute: `{"storage_class":{"tier":"IA","less_than":"INTERVAL 1 YEAR"}}`}
+	for _, tp := range []ActionType{ActionModifyEngineAttribute, ActionRecalculateStorageClassInterval} {
+		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+			j2 := &Job{}
+			require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, tp)))
+			args, err := GetModifyTableEngineAttributeArgs(j2)
+			require.NoError(t, err)
+			require.Equal(t, inArgs, args)
 		}
 	}
 }

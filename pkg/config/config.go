@@ -378,6 +378,15 @@ type Config struct {
 	IsTiFlashComputeFixedPool    bool   `toml:"is-tiflashcompute-fixed-pool" json:"is-tiflashcompute-fixed-pool"`
 	AutoScalerClusterID          string `toml:"autoscaler-cluster-id" json:"autoscaler-cluster-id"`
 	UseAutoScaler                bool   `toml:"use-autoscaler" json:"use-autoscaler"`
+	// UseColumnar is used to control whether to enable columnar execution.
+	UseColumnar bool `toml:"use-columnar" json:"use-columnar"`
+	// UseColumnarFTS controls whether TiDB forwards full-text search (FTS) requests to columnar TiFlash nodes
+	// when TiDB is in disaggregated-tiflash mode.
+	//
+	// When DisaggregatedTiFlash=true, UseAutoScaler=true and UseColumnar=true, TiDB historically
+	// forces FTS requests to AutoScaler TiFlash nodes. Enable this config to route FTS requests to
+	// columnar TiFlash nodes instead.
+	UseColumnarFTS bool `toml:"use-columnar-fts" json:"use-columnar-fts"`
 
 	// TiDBMaxReuseChunk indicates max cached chunk num
 	TiDBMaxReuseChunk uint32 `toml:"tidb-max-reuse-chunk" json:"tidb-max-reuse-chunk"`
@@ -420,19 +429,35 @@ type RUV2Config struct {
 	// calculation outcomes; result reports total, SQL-type and per-engine RU consumption.
 	ReportMode string `toml:"report-mode" json:"report-mode"`
 
-	// Statement weights convert RU v2 raw work units to RU. They must be finite
-	// and non-negative; zero disables the corresponding charge. Their defaults
-	// are uncalibrated internal placeholders, not billing values.
+	// RUFormula contains the startup-only statement RU formulas.
+	RUFormula RUFormula `toml:"ru_formula" json:"-"`
+
+	// StmtWeights retains the legacy statement RU configuration. Statement RU
+	// calculation uses a formula calculator instead; these weights remain validated for compatibility.
 	ruv2.StmtWeights `toml:"stmt-weights" json:"stmt-weights"`
 
 	// DDLWeights convert DDL RU v2 byte units to RU.
 	DDLWeights ruv2.DDLWeights `toml:"ddl-weights" json:"ddl-weights"`
 }
 
+// RUFormula holds the startup-only statement RU formulas.
+type RUFormula struct {
+	TotalRU   string `toml:"total_ru" json:"-"`
+	TiDBRU    string `toml:"tidb_ru" json:"-"`
+	TiKVRU    string `toml:"tikv_ru" json:"-"`
+	TiFlashRU string `toml:"tiflash_ru" json:"-"`
+}
+
+// DefaultRUFormula returns formulas that charge zero RU.
+func DefaultRUFormula() RUFormula {
+	return RUFormula{TotalRU: "0", TiDBRU: "0", TiKVRU: "0", TiFlashRU: "0"}
+}
+
 // DefaultRUV2Config returns the default legacy, statement, and DDL RU v2 configuration.
 func DefaultRUV2Config() RUV2Config {
 	return RUV2Config{
 		ReportMode: RUReportModeResult,
+		RUFormula:  DefaultRUFormula(),
 
 		StmtWeights: ruv2.DefaultWeights(),
 		DDLWeights:  ruv2.DefaultDDLWeights(),
@@ -1733,6 +1758,10 @@ func (c *Config) Valid() error {
 	case RUReportModeResult, RUReportModeFull:
 	default:
 		return fmt.Errorf("invalid ru-v2.report-mode %q, expected result or full", c.RUV2.ReportMode)
+	}
+	formula := c.RUV2.RUFormula
+	if _, err := ruv2.CompileFormula(formula.TiDBRU, formula.TiKVRU, formula.TiFlashRU, formula.TotalRU); err != nil {
+		return fmt.Errorf("invalid ru-v2.ru_formula: %w", err)
 	}
 	if err := naming.CheckKeyspaceName(c.KeyspaceName); err != nil {
 		return errors.Annotate(err, "invalid keyspace name")

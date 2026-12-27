@@ -23,7 +23,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cockroachdb/errors"
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -95,6 +95,7 @@ func (g *joinGroup) merge(other *joinGroup) {
 
 func extractJoinGroup(p base.LogicalPlan) (resJoinGroup *joinGroup) {
 	if sel, isSel := p.(*logicalop.LogicalSelection); isSel {
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptJoinReorderThroughSel)
 		if p.SCtx().GetSessionVars().TiDBOptJoinReorderThroughSel &&
 			!slices.ContainsFunc(sel.Conditions, expression.IsMutableEffectsExpr) {
 			childGroup := extractJoinGroup(sel.Children()[0])
@@ -320,6 +321,7 @@ func optimizeForJoinGroup(ctx base.PlanContext, group *joinGroup) (p base.Logica
 
 	// Use DP for any join group under the configured threshold. ConflictDetector
 	// is responsible for validating both inner and non-inner join transitions.
+	ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptJoinReorderThreshold)
 	useGreedy := len(group.vertexes) > ctx.GetSessionVars().TiDBOptJoinReorderThreshold
 	if useGreedy {
 		joinOrderGreedy := newJoinOrderGreedy(ctx, group)

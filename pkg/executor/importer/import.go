@@ -906,7 +906,18 @@ func (p *Plan) initOptions(ctx context.Context, seCtx sessionctx.Context, option
 		// set cloud storage uri to empty string to force uses local sort when
 		// the global variable is set.
 		if v != "" {
-			b, err := objstore.ParseBackend(v, nil)
+			u, err := objstore.ParseRawURL(v)
+			if err != nil {
+				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
+			}
+			allowed, err := objstore.IsAllowedEndpoint(u, seCtx.GetSessionVars().GlobalVarsAccessor)
+			if err != nil {
+				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
+			}
+			if !allowed {
+				return exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(opt.Name, "storage endpoint is not allowed by "+vardef.TiDBCloudStorageAllowedEndpoints)
+			}
+			b, err := objstore.ParseBackendFromURL(u, nil)
 			if err != nil {
 				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
 			}

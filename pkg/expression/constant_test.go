@@ -195,6 +195,31 @@ func TestConstantPropagation(t *testing.T) {
 	}
 }
 
+func TestTryToReplaceCondSkipsFTSMatchWord(t *testing.T) {
+	setupStarterFTSTest(t)
+	ctx := mock.NewContext()
+	fieldType := types.NewFieldType(mysql.TypeVarchar)
+	fieldType.SetCharset("binary")
+	fieldType.SetCollate("binary")
+	source := newColumnWithType(1, fieldType)
+	target := newColumnWithType(2, fieldType.Clone())
+	parserArg, err := NewFTSParserArg([]string{"NGRAM"})
+	require.NoError(t, err)
+	match := NewFunctionInternal(
+		ctx,
+		ast.FTSMatchWord,
+		types.NewFieldType(mysql.TypeDouble),
+		NewStrConst("ignored"),
+		source,
+		parserArg,
+	).(*ScalarFunction)
+
+	replaced, unsafeToPropagate, result := tryToReplaceCond(ctx, source, target, match, false)
+	require.False(t, replaced)
+	require.True(t, unsafeToPropagate)
+	require.Same(t, match, result)
+}
+
 func TestConstantFolding(t *testing.T) {
 	tests := []struct {
 		condition       func(ctx BuildContext) Expression

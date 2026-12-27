@@ -17,6 +17,7 @@ package ddl
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -87,6 +88,26 @@ func (s *JobSubmitter) submitLoop() {
 
 // addBatchDDLJobs gets global job IDs and puts the DDL jobs in the DDL queue.
 func (s *JobSubmitter) addBatchDDLJobs(jobWs []*JobWrapper) {
+	// BDR denies storage class interval recalculation, and a denied job fails
+	// its whole batch, so these background jobs are submitted apart from user
+	// DDL.
+	if recalcJobWs, otherJobWs := splitStorageClassIntervalRecalcJobs(jobWs); len(recalcJobWs) > 0 && len(otherJobWs) > 0 {
+		s.addBatchDDLJobs(otherJobWs)
+		s.addBatchDDLJobs(recalcJobWs)
+		return
+	}
+	// A job creating an affinity table group fails if it would use up the global
+	// ID budget. Submit it alone so that it does not fail other jobs.
+	if i := slices.IndexFunc(jobWs, func(jobW *JobWrapper) bool {
+		return jobW.Type == model.ActionCreateAffinityTableGroup
+	}); i >= 0 && len(jobWs) > 1 {
+		for _, part := range [][]*JobWrapper{jobWs[:i], jobWs[i : i+1], jobWs[i+1:]} {
+			if len(part) > 0 {
+				s.addBatchDDLJobs(part)
+			}
+		}
+		return
+	}
 	startTime := time.Now()
 	var (
 		err   error
@@ -119,6 +140,17 @@ func (s *JobSubmitter) addBatchDDLJobs(jobWs []*JobWrapper) {
 		zap.Int("batch count", len(jobWs)),
 		zap.String("jobs", jobs),
 		zap.Bool("fast_create", fastCreate))
+}
+
+func splitStorageClassIntervalRecalcJobs(jobWs []*JobWrapper) (recalcJobWs, otherJobWs []*JobWrapper) {
+	for _, jobW := range jobWs {
+		if jobW.Type == model.ActionRecalculateStorageClassInterval {
+			recalcJobWs = append(recalcJobWs, jobW)
+		} else {
+			otherJobWs = append(otherJobWs, jobW)
+		}
+	}
+	return recalcJobWs, otherJobWs
 }
 
 // mergeCreateTableJobs merges CreateTable jobs to CreateTables.

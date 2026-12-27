@@ -36,6 +36,7 @@ import (
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/etcd"
 	"github.com/pingcap/tidb/pkg/util/hack"
+	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/versioninfo"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -611,23 +612,39 @@ func getInfo(ctx context.Context, etcdCli *clientv3.Client, key string, retryCnt
 	return nil, errors.Trace(err)
 }
 
+var affinityTableGroupCapabilityForTest atomic.Bool
+
+// AffinityTableGroupCapability reports whether this node supports affinity table
+// groups. The feature is incomplete, so only tests can turn it on.
+func AffinityTableGroupCapability() bool {
+	return intest.InTest && affinityTableGroupCapabilityForTest.Load()
+}
+
+// SetAffinityTableGroupCapabilityForTest makes the server info built afterwards
+// advertise the affinity table group capability. It returns a restore function.
+func SetAffinityTableGroupCapabilityForTest() func() {
+	old := affinityTableGroupCapabilityForTest.Swap(true)
+	return func() { affinityTableGroupCapabilityForTest.Store(old) }
+}
+
 // getServerInfo gets self tidb server information.
 func getServerInfo(id string, serverIDGetter func() uint64, assumedKS string, disableRPC bool) *ServerInfo {
 	cfg := config.GetGlobalConfig()
 	info := &ServerInfo{
 		StaticInfo: StaticInfo{
-			ID:               id,
-			IP:               cfg.AdvertiseAddress,
-			Port:             cfg.Port,
-			StatusPort:       cfg.Status.StatusPort,
-			Lease:            cfg.Lease,
-			StartTimestamp:   time.Now().Unix(),
-			Keyspace:         config.GetGlobalKeyspaceName(),
-			AssumedKeyspace:  assumedKS,
-			ServerIDGetter:   serverIDGetter,
-			DisableRPC:       disableRPC,
-			SchemaReadOnly:   true,
-			GCAffinityGroups: true,
+			ID:                   id,
+			IP:                   cfg.AdvertiseAddress,
+			Port:                 cfg.Port,
+			StatusPort:           cfg.Status.StatusPort,
+			Lease:                cfg.Lease,
+			StartTimestamp:       time.Now().Unix(),
+			Keyspace:             config.GetGlobalKeyspaceName(),
+			AssumedKeyspace:      assumedKS,
+			ServerIDGetter:       serverIDGetter,
+			DisableRPC:           disableRPC,
+			SchemaReadOnly:       true,
+			StorageClassInterval: true,
+			AffinityTableGroup:   AffinityTableGroupCapability(),
 		},
 		DynamicInfo: DynamicInfo{
 			Labels: maps.Clone(cfg.Labels),
