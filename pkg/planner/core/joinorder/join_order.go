@@ -353,15 +353,21 @@ func optimizeForJoinGroup(ctx base.PlanContext, group *joinGroup) (p base.Logica
 	return p, nil
 }
 
-// dpKillCheckMask makes the DP search look for a kill signal once every 1024
-// candidate pairs.
-const dpKillCheckMask = 1<<10 - 1
+// dpKillCheckMask makes the DP search look for a kill signal once every 65536
+// pairs of subsets, which is a few times per millisecond.
+const dpKillCheckMask = 1<<16 - 1
 
 // dpMaxCandidateJoins is the number of candidate joins the DP search may build
 // for one join group. Each one costs about 10 microseconds, and a star join of
 // 18 tables has about 300 thousand of them, so beyond this the group is ordered
 // by the greedy algorithm instead.
 const dpMaxCandidateJoins = 10000
+
+// dpMaxNodes is the largest join group the DP search takes. The search visits
+// every pair of disjoint subsets, about 3^n/2 of them, and keeps a plan for each
+// of the 2^n subsets, whatever the shape of the join: 17 nodes are 65 million
+// pairs (about 0.2 seconds), 21 nodes are 10 billion.
+const dpMaxNodes = 17
 
 var errDPSearchTooLarge = errors.New("the DP join reorder search is too large")
 
@@ -411,10 +417,8 @@ func (j *joinOrderDP) optimizeWithDetector(detector *ConflictDetector, nodes []*
 	}
 
 	nodeCount := len(nodes)
-	if nodeCount >= 63 {
-		// Sanity check: TiDBOptJoinReorderThreshold should prevent this from happening, but we check it here just in case.
-		// And 63 for TiDBOptJoinReorderThreshold is too large, we need to decrease it later.
-		return nil, false, errors.Errorf("DP join reorder supports at most 62 nodes, got %d", nodeCount)
+	if nodeCount > dpMaxNodes {
+		return nil, false, errDPSearchTooLarge
 	}
 
 	bestPlan := make([]*Node, 1<<uint(nodeCount))
@@ -430,12 +434,20 @@ func (j *joinOrderDP) optimizeWithDetector(detector *ConflictDetector, nodes []*
 
 	cartesianFactor := j.ctx.GetSessionVars().CartesianJoinOrderThreshold
 	fullMask := (uint64(1) << uint(nodeCount)) - 1
-	var candidates, built uint64
+	var visited, built uint64
 	for subset := uint64(1); subset <= fullMask; subset++ {
 		if bits.OnesCount64(subset) == 1 {
 			continue
 		}
 		for left := (subset - 1) & subset; left > 0; left = (left - 1) & subset {
+			// The search is exponential in the number of nodes, so it has to stop
+			// when the statement is killed. Count every pair, also the ones skipped
+			// below: most pairs of a sparse join group are.
+			if visited++; visited&dpKillCheckMask == 0 {
+				if err := j.ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
+					return nil, false, err
+				}
+			}
 			right := subset ^ left
 			if left > right {
 				// We only need to consider one direction of the partition (left, right) and skip the other (right, left) to avoid duplicate work,
@@ -451,13 +463,6 @@ func (j *joinOrderDP) optimizeWithDetector(detector *ConflictDetector, nodes []*
 				continue
 			}
 
-			if candidates++; candidates&dpKillCheckMask == 0 {
-				// The search is exponential in the number of nodes, so it has to
-				// stop when the statement is killed or runs out of time.
-				if err := j.ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
-					return nil, false, err
-				}
-			}
 			var checkResult *CheckConnectionResult
 			var newNode *Node
 			var err error

@@ -453,9 +453,18 @@ func TestDPJoinReorderSearchSize(tt *testing.T) {
 		tk.MustQuery(chain).Check(testkit.Rows("2"))
 		require.False(t, tooLarge())
 
-		// A star of 18 tables has hundreds of thousands of connected pairs.
-		star := "select count(*) from f, " + strings.Join(names, ", ") + " where " + strings.Join(starConds, " and ")
-		tk.MustQuery(star).Check(testkit.Rows("1"))
+		// A star of 16 tables has hundreds of thousands of connected pairs.
+		star := func(dims int) string {
+			return "select count(*) from f, " + strings.Join(names[:dims], ", ") + " where " + strings.Join(starConds[:dims], " and ")
+		}
+		tk.MustQuery(star(15)).Check(testkit.Rows("1"))
+		require.True(t, tooLarge())
+
+		// 18 tables are more than the search takes, whatever the shape.
+		tk.MustQuery(star(17)).Check(testkit.Rows("1"))
+		require.True(t, tooLarge())
+		tk.MustQuery("select count(*) from f, " + strings.Join(names, ", ") + " where f.d1_id = d1.id and " + strings.Join(chainConds, " and ")).
+			Check(testkit.Rows("1"))
 		require.True(t, tooLarge())
 
 		// A small star still gets the full search.
