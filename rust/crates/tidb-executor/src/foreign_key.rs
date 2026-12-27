@@ -69,6 +69,7 @@
 //!   default `OFF`; and the deferred lock's time is not attributed back to
 //!   the checks' runtime stats (`updateFKCheckLockStats`).
 
+use crate::batch_checker::ToBeCheckedRow;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -233,10 +234,7 @@ impl WithForeignKeyTrigger {
         row: &[Datum],
         ctx: &crate::StmtContext,
     ) -> Result<bool, DriverError> {
-        let mut rows = [ToBeCheckedRow {
-            row: row.to_vec(),
-            ignored: false,
-        }];
+        let mut rows = [ToBeCheckedRow::of_row(row)];
         self.check_rows(catalog, database, table, &mut rows, ctx)?;
         Ok(rows[0].ignored)
     }
@@ -247,7 +245,7 @@ impl WithForeignKeyTrigger {
         catalog: &SessionExtendedInfoSchema,
         database: &str,
         table: &str,
-        rows: &mut [ToBeCheckedRow],
+        rows: &mut [ToBeCheckedRow<'_>],
         ctx: &crate::StmtContext,
     ) -> Result<(), DriverError> {
         let store = crate::statement_store(ctx);
@@ -276,14 +274,6 @@ impl WithForeignKeyTrigger {
             .iter_mut()
             .filter(move |fkc| targets(&fkc.plan, database, table))
     }
-}
-
-/// Go `toBeCheckedRow`'s row and `ignored` mark, as `checkRows` reads them.
-pub(crate) struct ToBeCheckedRow {
-    /// The candidate row.
-    pub(crate) row: Vec<Datum>,
-    /// Whether a check skipped it.
-    pub(crate) ignored: bool,
 }
 
 /// The table a trigger reads its row values from: the statement's own table,
@@ -794,7 +784,7 @@ impl FKCheckExec {
         &mut self,
         catalog: &SessionExtendedInfoSchema,
         store: &dyn tidb_kv::storage::TableStorage,
-        rows: &mut [ToBeCheckedRow],
+        rows: &mut [ToBeCheckedRow<'_>],
         ctx: &crate::StmtContext,
     ) -> Result<(), DriverError> {
         let source = ctx.executor_runtime_stats_source().cloned();
@@ -812,7 +802,7 @@ impl FKCheckExec {
         &mut self,
         catalog: &SessionExtendedInfoSchema,
         store: &dyn tidb_kv::storage::TableStorage,
-        rows: &mut [ToBeCheckedRow],
+        rows: &mut [ToBeCheckedRow<'_>],
         ctx: &crate::StmtContext,
     ) -> Result<(), DriverError> {
         if rows.is_empty() {
@@ -825,7 +815,7 @@ impl FKCheckExec {
                 fk_check_keys.push(None);
                 continue;
             }
-            let vals = self.helper.fetch_fk_values(&row.row)?;
+            let vals = self.helper.fetch_fk_values(row.row)?;
             if has_null_value(&vals) {
                 fk_check_keys.push(None);
                 continue;

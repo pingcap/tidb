@@ -147,6 +147,7 @@ pub mod mppcoordmanager;
 pub mod dag_request;
 pub mod driver;
 pub mod explain;
+mod batch_checker;
 pub(crate) mod foreign_key;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 #[cfg(test)]

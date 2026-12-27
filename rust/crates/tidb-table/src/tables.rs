@@ -865,26 +865,6 @@ fn read_stored_record(
     Ok(None)
 }
 
-/// The conflicting handle and its original constraint diagnostic travel together.
-/// Go's duplicate-check path retains both instead of reading the same key again.
-#[derive(Debug)]
-pub struct RowConflict {
-    /// The conflicting row's handle.
-    pub handle: TableHandle,
-    /// The table or partition holding the conflicting row: hidden row ids of
-    /// different partitions may be equal (EXCHANGE PARTITION).
-    pub physical_id: i64,
-    /// The constraint error the conflict reports.
-    pub error: KvTableError,
-    /// Whether the candidate's own record key collided (Go's
-    /// `toBeCheckedRow.handleKey`) rather than one of its unique keys; REPLACE
-    /// in `LOAD DATA` counts the two removals differently.
-    pub on_record_key: bool,
-    /// The candidate's key that collided (Go `keyValueWithDupInfo.newKey`):
-    /// its record key, or the unique index entry's key.
-    pub key: Vec<u8>,
-}
-
 mod cache_size;
 mod error;
 
@@ -1470,7 +1450,7 @@ impl TableCommon {
         ))
     }
 
-    /// Verifies the partition selected for one INSERT row.
+    /// Verifies the partition selected for one INSERT row, and returns it.
     ///
     /// Reads may narrow their physical key ranges, but an INSERT must still
     /// route the completed row normally and then reject it when that route is
@@ -1482,9 +1462,10 @@ impl TableCommon {
         row: &[Datum],
         selected: &[i64],
         ctx: &dyn tidb_exprctx::Columns,
-    ) -> Result<(), KvTableError> {
-        if selected.contains(&self.record_physical_id(row, ctx)?) {
-            Ok(())
+    ) -> Result<i64, KvTableError> {
+        let physical_id = self.record_physical_id(row, ctx)?;
+        if selected.contains(&physical_id) {
+            Ok(physical_id)
         } else {
             Err(KvTableError::Mysql(
                 tidb_terror::MysqlError::from_terror(
@@ -1510,7 +1491,8 @@ impl TableCommon {
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<(), KvTableError> {
         self.validate_insert_partitions(old_row, selected, ctx)?;
-        self.validate_insert_partitions(new_row, selected, ctx)
+        self.validate_insert_partitions(new_row, selected, ctx)?;
+        Ok(())
     }
 
     /// The definition ordinal and physical table id each HANDLE routes to.
@@ -3109,281 +3091,22 @@ impl TableCommon {
         }
     }
 
-    /// The handles of the rows a candidate row would collide with: the
-    /// clustered key first, then every unique index it duplicates.
-    ///
-    /// Go's `REPLACE` and `ON DUPLICATE KEY UPDATE` both start here
-    /// (`addRecord` reports the conflicting handle rather than only the
-    /// error), which is why a single REPLACE can delete more than one row --
-    /// captured: replacing a row that duplicates one row's primary key and
-    /// another row's unique key deletes BOTH.
-    ///
-    /// An UPDATE reports a conflict as Go's table layer does (`addIndices`,
-    /// `getDuplicateError`): the key's values, a prefix column cut to its
-    /// prefix.
-    pub fn row_conflicts(
-        &self,
-        store: &dyn TableStorage,
-        row: &[Datum],
-        ctx: &dyn tidb_exprctx::Columns,
-    ) -> Result<Vec<RowConflict>, KvTableError> {
-        self.row_conflicts_reported_as(store, row, ctx, DuplicateText::TableLayer)
-    }
-
-    /// An INSERT's conflicts, reported as Go's batch checker does
-    /// (`getKeysNeedCheckOneRow`). A `_tidb_rowid` the statement supplies is
-    /// not among the checked keys; writing it reports the duplicate.
-    pub fn insert_row_conflicts(
-        &self,
-        store: &dyn TableStorage,
-        row: &[Datum],
-        ctx: &dyn tidb_exprctx::Columns,
-    ) -> Result<Vec<RowConflict>, KvTableError> {
-        self.row_conflicts_reported_as(store, row, ctx, DuplicateText::BatchChecker)
-    }
-
-    /// Go `getOldRow`: the stored row `conflict` names, read from its own
-    /// partition; `None` (Go's `kv.ErrNotExist`) when the key names no row.
+    /// Go `getOldRow`: the stored row of `handle` in the table or partition
+    /// `physical_id`; `None` (Go's `kv.ErrNotExist`) when there is none.
     ///
     /// # Errors
     ///
     /// The row cannot be read or decoded.
-    pub fn conflicting_row(
+    pub fn get_old_row(
         &self,
         store: &dyn TableStorage,
-        conflict: &RowConflict,
+        physical_id: i64,
+        handle: &TableHandle,
         context: &RowDecodeContext,
     ) -> Result<Option<Vec<Datum>>, KvTableError> {
-        read_stored_record_one(store, conflict.physical_id, &conflict.handle)?
-            .map(|(_, entry)| self.decode_row_entry(&conflict.handle, &entry, context))
+        read_stored_record_one(store, physical_id, handle)?
+            .map(|(_, entry)| self.decode_row_entry(handle, &entry, context))
             .transpose()
-    }
-
-    fn row_conflicts_reported_as(
-        &self,
-        store: &dyn TableStorage,
-        row: &[Datum],
-        ctx: &dyn tidb_exprctx::Columns,
-        text: DuplicateText,
-    ) -> Result<Vec<RowConflict>, KvTableError> {
-        let zone = ctx.time_zone();
-        let physical_id = self.record_physical_id(row, ctx)?;
-        let mut found: Vec<RowConflict> = Vec::new();
-        let clustered = self.pk_handle_offset.is_some() || !self.common_handle_offsets.is_empty();
-        if clustered {
-            let handle = self.handle_of_row(row, &zone, 0, None)?;
-            if read_stored_record_one(&*store, physical_id, &handle)?.is_some() {
-                // Go `getKeysNeedCheckOneRow`: a common handle reports its
-                // columns' row values through `dataToStrings`, an integer
-                // handle its value.
-                let value = match (text, self.pk_handle_offset) {
-                    (DuplicateText::TableLayer, _) => clustered_key_text(self, row),
-                    (DuplicateText::BatchChecker, Some(offset)) => {
-                        datum_text(row.get(offset).unwrap_or(&Datum::Null))
-                    }
-                    (DuplicateText::BatchChecker, None) => batch_check_key_text(
-                        self.common_handle_offsets
-                            .iter()
-                            .map(|offset| row.get(*offset).unwrap_or(&Datum::Null)),
-                    ),
-                };
-                found.push(RowConflict {
-                    key: encode_row_key_with_handle(physical_id, &handle.record_handle()),
-                    handle,
-                    physical_id,
-                    error: KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
-                        &tidb_kv::kv_errors::ERR_KEY_EXISTS.fast_gen_by_args(&[
-                            value.into(),
-                            (self.qualified_key("PRIMARY")).into(),
-                        ]),
-                    )),
-                    on_record_key: true,
-                });
-            }
-        }
-        // Go walks `t.Indices()` keeping the writable ones: an index a DDL is
-        // still adding counts too.
-        for (index, state) in self.writable_unique_check_indexes() {
-            if !index.read().unique
-                || index.clustered_primary
-                || !self.index_condition_holds(index, row, &zone)?
-            {
-                continue;
-            }
-            // A distinct entry's key does not carry the handle, so the
-            // candidate handle below is only a placeholder for the key build.
-            // A multi-valued index checks every element key (Go
-            // `getKeysNeedCheckOneRow` iterates `GenIndexKVIter`).
-            for (key, distinct) in
-                self.index_keys_for_row(index, row, &TableHandle::Int(0), physical_id, &zone)?
-            {
-                if !distinct {
-                    continue;
-                }
-                let (key, temp_key_ver) = state.check_key(key)?;
-                let Some(duplicated) = self.fetch_duplicated_handle(store, &key, temp_key_ver)? else {
-                    continue;
-                };
-                let handle = index_entries::convert_handle(&duplicated);
-                // A global index's entry names its row's partition.
-                let physical_id = duplicated.partition_id().unwrap_or(physical_id);
-                if !found
-                    .iter()
-                    .any(|conflict| conflict.handle == handle && conflict.physical_id == physical_id)
-                {
-                    found.push(RowConflict {
-                        handle,
-                        physical_id,
-                        error: KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
-                            &tidb_kv::kv_errors::ERR_KEY_EXISTS.fast_gen_by_args(&[
-                                // Both renderings read the key's values: Go's
-                                // batch checker formats `FetchValues` after
-                                // `GenIndexKVIter`'s `Next` cut them in place.
-                                match text {
-                                    DuplicateText::BatchChecker => {
-                                        batch_check_key_text(self.projected_index_values(index, row))
-                                    }
-                                    DuplicateText::TableLayer => {
-                                        self.index_duplicate_value_text(index, row)
-                                    }
-                                }
-                                .into(),
-                                self.qualified_key(index.read().name.original()).into(),
-                            ]),
-                        )),
-                        on_record_key: false,
-                        key,
-                    });
-                }
-            }
-        }
-        Ok(found)
-    }
-
-    /// Go `getKeysNeedCheckOneRow`'s keys for one INSERT row: the record key
-    /// of its clustered handle and the key of every distinct unique-index
-    /// entry it would file.
-    fn insert_check_keys(
-        &self,
-        row: &[Datum],
-        ctx: &dyn tidb_exprctx::Columns,
-    ) -> Result<(Option<Key>, Vec<Key>), KvTableError> {
-        let zone = ctx.time_zone();
-        let physical_id = self.record_physical_id(row, ctx)?;
-        let clustered = self.pk_handle_offset.is_some() || !self.common_handle_offsets.is_empty();
-        let handle_key = if clustered {
-            let handle = self.handle_of_row(row, &zone, 0, None)?;
-            Some(Key::from_bytes(encode_row_key_with_handle(
-                physical_id,
-                &handle.record_handle(),
-            )))
-        } else {
-            None
-        };
-        let mut unique_keys = Vec::new();
-        for (index, state) in self.writable_unique_check_indexes() {
-            if !index.read().unique
-                || index.clustered_primary
-                || !self.index_condition_holds(index, row, &zone)?
-            {
-                continue;
-            }
-            for (key, distinct) in
-                self.index_keys_for_row(index, row, &TableHandle::Int(0), physical_id, &zone)?
-            {
-                if distinct {
-                    unique_keys.push(Key::from_bytes(state.check_key(key)?.0));
-                }
-            }
-        }
-        Ok((handle_key, unique_keys))
-    }
-
-    /// Go `prefetchUniqueIndices`: one `BatchGet` of every row's handle and
-    /// unique keys, filling the snapshot cache the rows' own duplicate
-    /// checks then read. Returns the entries found.
-    pub fn prefetch_unique_indices(
-        &self,
-        store: &dyn TableStorage,
-        rows: &[&[Datum]],
-        ctx: &dyn tidb_exprctx::Columns,
-    ) -> Result<std::collections::HashMap<Key, Vec<u8>>, KvTableError> {
-        let _region = tidb_tracing::start_thread_region_ex("prefetchUniqueIndices");
-        let mut keys = Vec::new();
-        for row in rows {
-            // A row whose keys cannot be built (Go `getKeysNeedCheckOneRow`
-            // marks an unroutable row `ignored`) is left to its own check,
-            // which reports it; the prefetch only fills the cache.
-            let Ok((handle_key, unique_keys)) = self.insert_check_keys(row, ctx) else {
-                continue;
-            };
-            keys.extend(handle_key);
-            for key in unique_keys {
-                // Duplicate resolution may need the current owner in the
-                // normal index.
-                let origin = tidb_tablecodec::table_key::is_temp_index_key(key.as_ref())
-                    .then(|| {
-                        let mut origin = key.as_ref().to_vec();
-                        tidb_tablecodec::temp_index_key_to_index_key(&mut origin)
-                            .map_err(|error| KvTableError::Encode(format!("{error:?}")))?;
-                        Ok::<_, KvTableError>(Key::from_bytes(origin))
-                    })
-                    .transpose()?;
-                keys.push(key);
-                keys.extend(origin);
-            }
-        }
-        // Go `tikvTxn.BatchGet`, the driver transaction's read.
-        let _batch_get = tidb_tracing::start_thread_region_ex("tikvTxn.BatchGet");
-        store.batch_get(&keys).map_err(KvTableError::from)
-    }
-
-    /// Go `prefetchConflictedOldRows`: one `BatchGet` of the rows the found
-    /// unique keys point at, which an ON DUPLICATE KEY UPDATE or a REPLACE
-    /// reads next.
-    pub fn prefetch_conflicted_old_rows(
-        &self,
-        store: &dyn TableStorage,
-        rows: &[&[Datum]],
-        values: &std::collections::HashMap<Key, Vec<u8>>,
-        ctx: &dyn tidb_exprctx::Columns,
-    ) -> Result<(), KvTableError> {
-        let _region = tidb_tracing::start_thread_region_ex("prefetchConflictedOldRows");
-        let mut keys = Vec::new();
-        for row in rows {
-            let Ok(physical_id) = self.record_physical_id(row, ctx) else {
-                continue;
-            };
-            let Ok((_, unique_keys)) = self.insert_check_keys(row, ctx) else {
-                continue;
-            };
-            for key in unique_keys {
-                let Some(value) = values.get(&key) else {
-                    continue;
-                };
-                // If it is a temp index, the value cannot be decoded by
-                // DecodeHandleInIndexValue. Since this function is an
-                // optimization, we can skip prefetching the rows referenced by
-                // temp indexes.
-                if tidb_tablecodec::table_key::is_temp_index_key(key.as_ref()) {
-                    continue;
-                }
-                let handle = tidb_tablecodec::decode_handle_in_index_value(value)
-                    .map_err(|e| KvTableError::Decode(format!("{e:?}")))?
-                    .ok_or_else(|| {
-                        KvTableError::Decode("index value contains no handle".to_owned())
-                    })?;
-                let physical_id = handle.partition_id().unwrap_or(physical_id);
-                let handle = index_entries::convert_handle(&handle);
-                keys.push(Key::from_bytes(encode_row_key_with_handle(
-                    physical_id,
-                    &handle.record_handle(),
-                )));
-            }
-        }
-        let _batch_get = tidb_tracing::start_thread_region_ex("tikvTxn.BatchGet");
-        store.batch_get(&keys).map_err(KvTableError::from)?;
-        Ok(())
     }
 
     /// Checks a batch of ordinary clustered INSERT record keys with one
@@ -4830,54 +4553,6 @@ impl TableCommon {
     }
 }
 
-/// Which of Go's two renderings a duplicate entry takes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DuplicateText {
-    /// `batch_checker.go`'s `getKeysNeedCheckOneRow` (INSERT IGNORE, ON
-    /// DUPLICATE KEY UPDATE, REPLACE): `dataToStrings` over a unique index's
-    /// cut values, but over a common handle's uncut row values (only
-    /// `buildHandleFromDatumRow`'s copies are cut).
-    BatchChecker,
-    /// The table layer's `addIndices` and `getDuplicateError` (UPDATE):
-    /// `genIndexKeyStrs` over the key's values, cut by `TruncateIndexValues`.
-    TableLayer,
-}
-
-/// Go `batch_checker.go`'s `dataToStrings`, joined as `GenKeyExistsErr`
-/// joins it: a binary string, a BIT or a binary literal drops its trailing
-/// `0x00` bytes (keeping one, binary strings only) and shows each
-/// non-printable byte as `\xNN` (`util.FmtNonASCIIPrintableCharToHex`).
-fn batch_check_key_text(values: impl Iterator<Item = impl std::borrow::Borrow<Datum>>) -> String {
-    values
-        .map(|value| {
-            let value = value.borrow();
-            let bytes: Option<(&[u8], bool)> = match value {
-                Datum::Bytes(bytes) => Some((bytes, true)),
-                Datum::String(text) if text.collation() == tidb_charset::Collation::Binary => {
-                    Some((text.bytes(), true))
-                }
-                Datum::Bit(literal) | Datum::BinaryLiteral(literal) => {
-                    Some((literal.as_bytes(), false))
-                }
-                _ => None,
-            };
-            let Some((mut bytes, trim_zeros)) = bytes else {
-                return datum_text(value);
-            };
-            if trim_zeros {
-                let kept = bytes.iter().rposition(|byte| *byte != 0).map_or(0, |last| last + 1);
-                bytes = if kept == 0 { &[0] } else { &bytes[..kept] };
-            }
-            tidb_stringutil::fmt_non_ascii_printable_char_to_hex(bytes, bytes.len(), true)
-        })
-        .collect::<Vec<_>>()
-        .join("-")
-}
-
-/// The text a clustered-key duplicate reports: the key columns joined by `-`,
-/// as Go's `ErrKeyExists` formats them. Every part goes through the one
-/// [`datum_text`] renderer, so a composite key can never disagree with a
-/// single-column one about how a value prints.
 /// A partition route's failure as the write's error.
 fn routing_error(error: crate::partition_routing::RoutingError) -> KvTableError {
     match error {
@@ -4917,6 +4592,10 @@ fn primary_duplicate_hint(
     (Cow::Owned(value), Cow::Owned(table.qualified_key("PRIMARY")))
 }
 
+/// The text a clustered-key duplicate reports: the key columns joined by `-`,
+/// as Go's `ErrKeyExists` formats them. Every part goes through the one
+/// [`datum_text`] renderer, so a composite key can never disagree with a
+/// single-column one about how a value prints.
 fn clustered_key_text(table: &TableCommon, row: &[Datum]) -> String {
     if let Some(offset) = table.pk_handle_offset {
         return row.get(offset).map(datum_text).unwrap_or_default();

@@ -20,6 +20,12 @@ use super::sql_kit::{answer, exec_all, go_answers, q, session, OptimisticAutoCom
 use super::*;
 
 go_answers! { "fix_a17_go.txt":
+    /// Go `getKeysNeedCheck` routes every row of the batch before the first
+    /// one is written.
+    the_rows_of_a_batch_are_checked_for_their_partitions_first,
+    /// Go `replaceRow`, `batchCheckAndInsert` and `batchUpdateDupRows` over a
+    /// record key, unique keys and a prefix key.
+    a_replaced_rows_duplicates_are_all_removed,
     /// Go `evalRow` completes the warnings of a value's evaluation with those
     /// of its cast.
     an_evaluation_warning_of_a_listed_value_names_its_column,

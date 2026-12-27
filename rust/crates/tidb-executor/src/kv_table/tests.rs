@@ -695,7 +695,7 @@ fn update_rewrites_only_index_entries_whose_bytes_change() {
 }
 
 #[test]
-fn row_conflicts_only_include_matching_partial_indexes() {
+fn only_a_matching_partial_index_has_a_key_to_check() {
     let mut store = tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0;
     let mut table = test_table();
     table.set_name("partial_conflicts");
@@ -732,22 +732,23 @@ fn row_conflicts_only_include_matching_partial_indexes() {
             &tidb_exprctx::NoColumns,
         )
         .unwrap();
-    assert!(table
-        .row_conflicts(&mut store, &[Datum::Int(-1), Datum::Bytes(b"same".to_vec())],
-            &tidb_exprctx::NoColumns
-        )
-        .unwrap()
-        .is_empty());
-    let conflicts = table
-        .row_conflicts(&mut store, &[Datum::Int(2), Datum::Bytes(b"same".to_vec())],
-            &tidb_exprctx::NoColumns,
-        )
-        .unwrap();
-    assert_eq!(conflicts.len(), 1);
-    assert_eq!(conflicts[0].handle, TableHandle::Int(1));
-    assert!(matches!(&conflicts[0].error, KvTableError::Mysql(error)
-        if error.equal(&tidb_kv::kv_errors::ERR_KEY_EXISTS)
-            && error.message == "Duplicate entry 'same' for key 'partial_conflicts.unique_s'"));
+    let ctx = crate::StmtContext::default();
+    let duplicate = |row: &[Datum]| {
+        let checked =
+            crate::batch_checker::get_keys_need_check(&ctx, &table, None, false, std::iter::once(row)).unwrap();
+        let checked = checked.into_iter().next().unwrap();
+        checked.unique_keys.first().map(|uk| {
+            (
+                uk.fetch_duplicated_handle(&table, &store, checked.physical_id).unwrap().unwrap().1,
+                uk.dup_err(&table, row),
+            )
+        })
+    };
+    assert!(duplicate(&[Datum::Int(-1), Datum::Bytes(b"same".to_vec())]).is_none());
+    let (handle, error) = duplicate(&[Datum::Int(2), Datum::Bytes(b"same".to_vec())]).unwrap();
+    assert_eq!(handle, TableHandle::Int(1));
+    assert!(error.equal(&tidb_kv::kv_errors::ERR_KEY_EXISTS));
+    assert_eq!(error.message, "Duplicate entry 'same' for key 'partial_conflicts.unique_s'");
 }
 
 /// Go `GenTempIdxKeyByState` with `index.create`/`index.Delete`: a

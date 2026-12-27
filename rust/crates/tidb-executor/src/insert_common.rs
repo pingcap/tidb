@@ -18,6 +18,7 @@
 //! writes of the finished rows.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_autoid::AutoIdError;
@@ -28,10 +29,13 @@ use tidb_expr::expression::Expression;
 use tidb_goruntime::sync::Mutex;
 use tidb_infoschema::{split_table_path, SessionExtendedInfoSchema, TableEntry};
 use tidb_table::tables::auto_increment::get_auto_record_id;
-use tidb_table::tables::{RowConflict, TableCommon};
+use tidb_kv::storage::TableStorage;
+use tidb_kv::Key;
+use tidb_table::tables::{index_entries, TableCommon, TableHandle};
 use tidb_terror::MysqlError;
 use tidb_variable::mem_quota;
 
+use crate::batch_checker::{self, KeyValueWithDupInfo, ToBeCheckedRow};
 use crate::driver::batch_dml::BatchDml;
 use crate::driver::delete_record::DeleteRecords;
 use crate::driver::exchange_partition::{exchange_partition_check, ExchangePartitionCheck};
@@ -41,7 +45,7 @@ use crate::driver::write_cast::{
     materialize_generated_for_write, CastShape, GeneratedWrite,
 };
 use crate::driver::{
-    column_metadata, handle_partition_write_error, kv_column_metadata, kv_read_error, kv_write_error,
+    column_metadata, kv_column_metadata, kv_read_error, kv_write_error,
     materialize_column_default, planner_bridge, planner_error_to_driver,
     update_record, ColumnDefaultMeta, DefaultUse, DmlSourceCursor, MLogTables, PlannedInsert,
 };
@@ -769,16 +773,6 @@ impl<'a> InsertValues<'a> {
         Ok(())
     }
 
-    /// The stored part of a finished row and the `_tidb_rowid` it was written
-    /// with. The handle is no column: it must not reach row equality or the
-    /// foreign-key checks.
-    pub(crate) fn split_extra_handle<'r>(&self, row: &'r [Datum]) -> (&'r [Datum], Option<&'r Datum>) {
-        match (self.layout.extra_handle_offset, row.split_last()) {
-            (Some(_), Some((handle, row))) => (row, Some(handle)),
-            _ => (row, None),
-        }
-    }
-
     /// Go `adjustImplicitRowID`'s reading of a written `_tidb_rowid`: the
     /// handle the statement asked for, or `None` for "allocate one". A zero is
     /// a handle only under `NO_AUTO_VALUE_ON_ZERO`.
@@ -847,7 +841,7 @@ impl<'a> InsertValues<'a> {
         let layout = self.layout;
         let table = &*layout.table;
         let store = crate::statement_store_ref(ctx);
-        let (row, extra_handle) = self.split_extra_handle(row);
+        let (row, extra_handle) = self.layout.split_extra_handle(row);
         let row_id = extra_handle.and_then(|handle| self.written_row_id(handle));
         // Go `mlogTable.AddRecord`: the REPLACE marker is consumed before the
         // base add, so a failed add cannot leak it to a later row.
@@ -898,59 +892,37 @@ impl<'a> InsertValues<'a> {
         Ok(())
     }
 
-    /// The stored rows whose keys `row` collides with. A row that belongs in
-    /// no partition, or in none the statement names, is an error.
-    pub(crate) fn row_conflicts(&self, row: &[Datum]) -> Result<Vec<RowConflict>, DriverError> {
-        let table = &self.layout.table;
-        if let Some(partitions) = &self.selected_partitions {
-            table.validate_insert_partitions(row, partitions, self.ctx).map_err(kv_write_error)?;
-        }
-        table
-            .insert_row_conflicts(crate::statement_store_ref(self.ctx), row, self.ctx)
-            .map_err(kv_write_error)
+    /// Go `getKeysNeedCheck(e.Ctx(), e.Table, rows)`. `ignore_err` is whether a
+    /// row without a partition is a warning.
+    pub(crate) fn get_keys_need_check<'r>(
+        &self,
+        rows: &'r [Vec<Datum>],
+        ignore_err: bool,
+    ) -> Result<Vec<ToBeCheckedRow<'r>>, DriverError>
+    where
+        'a: 'r,
+    {
+        let layout = self.layout;
+        batch_checker::get_keys_need_check(
+            self.ctx,
+            &layout.table,
+            self.selected_partitions.as_deref(),
+            ignore_err,
+            rows.iter().map(|row| layout.split_extra_handle(row).0),
+        )
     }
 
     /// Go `InsertValues.prefetchDataCache`: one read of the rows' keys and one
     /// of the rows they name.
-    pub(crate) fn prefetch_data_cache(&self, rows: &[Vec<Datum>]) -> Result<(), DriverError> {
-        let table = &self.layout.table;
+    pub(crate) fn prefetch_data_cache(&self, rows: &[ToBeCheckedRow<'_>]) -> Result<(), DriverError> {
         // A temporary table's data is in memory.
-        if table.is_temporary() {
+        if self.layout.table.is_temporary() {
             return Ok(());
         }
         let _region = tidb_tracing::start_thread_region("prefetchDataCache");
         let store = crate::statement_store_ref(self.ctx);
-        let rows = self.stored_rows(rows);
-        let values = table.prefetch_unique_indices(store, &rows, self.ctx).map_err(kv_write_error)?;
-        table
-            .prefetch_conflicted_old_rows(store, &rows, &values, self.ctx)
-            .map_err(kv_write_error)
-    }
-
-    fn stored_rows<'r>(&self, rows: &'r [Vec<Datum>]) -> Vec<&'r [Datum]> {
-        rows.iter().map(|row| self.split_extra_handle(row).0).collect()
-    }
-
-    /// Go `fkc.checkRows` of `batchCheckAndInsert`: which rows a foreign key
-    /// rejects. Empty for a table without checks.
-    fn check_fk_rows(&mut self, rows: &[Vec<Datum>]) -> Result<Vec<bool>, DriverError> {
-        let layout = self.layout;
-        if !self.fk.borrow().has_triggers(&layout.database, &layout.table_name) {
-            return Ok(Vec::new());
-        }
-        let mut checked: Vec<_> = self
-            .stored_rows(rows)
-            .into_iter()
-            .map(|row| crate::foreign_key::ToBeCheckedRow { row: row.to_vec(), ignored: false })
-            .collect();
-        self.fk.borrow_mut().check_rows(
-            self.catalog,
-            &layout.database,
-            &layout.table_name,
-            &mut checked,
-            self.ctx,
-        )?;
-        Ok(checked.into_iter().map(|row| row.ignored).collect())
+        let values = prefetch_unique_indices(store, rows)?;
+        prefetch_conflicted_old_rows(store, rows, &values)
     }
 
     /// Go `InsertValues.batchCheckAndInsert`: a row with a duplicate is a
@@ -958,42 +930,35 @@ impl<'a> InsertValues<'a> {
     pub(crate) fn batch_check_and_insert(&mut self, rows: &[Vec<Datum>], replace: bool) -> Result<(), DriverError> {
         let _region = tidb_tracing::start_thread_region("InsertValues.batchCheckAndInsert");
         let ctx = self.ctx;
+        let layout = self.layout;
+        let table = &*layout.table;
+        let store = crate::statement_store_ref(ctx);
         let start = std::time::Instant::now();
-        let fk_ignored = self.check_fk_rows(rows)?;
+        let mut to_be_checked_rows = self.get_keys_need_check(rows, true)?;
+        self.fk.borrow_mut().check_rows(
+            self.catalog,
+            &layout.database,
+            &layout.table_name,
+            &mut to_be_checked_rows,
+            ctx,
+        )?;
         let prefetch_start = std::time::Instant::now();
-        let table = &self.layout.table;
+        // A temporary table's data is in memory.
         if !table.is_temporary() {
-            table
-                .prefetch_unique_indices(crate::statement_store_ref(ctx), &self.stored_rows(rows), ctx)
-                .map_err(kv_write_error)?;
+            prefetch_unique_indices(store, &to_be_checked_rows)?;
         }
         if let Some(stats) = self.stats {
             let mut stats = stats.borrow_mut();
             stats.fk_check_time += prefetch_start.duration_since(start);
             stats.prefetch += prefetch_start.elapsed();
         }
-        for (i, candidate) in rows.iter().enumerate() {
-            if fk_ignored.get(i) == Some(&true) {
-                continue;
-            }
-            let row = self.split_extra_handle(candidate).0;
-            let conflicts = match self.row_conflicts(row) {
-                Ok(conflicts) => conflicts,
-                Err(error) => {
-                    handle_partition_write_error(error, true, ctx)?;
-                    continue;
-                }
-            };
-            if replace {
-                if self.remove_conflicts(row, conflicts)? {
-                    continue;
-                }
-            } else if let Some(conflict) = conflicts.into_iter().next() {
-                self.handle_duplicate_key(conflict);
+        for (row, checked) in rows.iter().zip(&mut to_be_checked_rows) {
+            if checked.ignored || self.check_duplicates(checked, replace)? {
                 continue;
             }
             self.copied_rows += 1;
-            if let Err(error) = self.add_record(candidate, DupKeyCheckMode::Skip) {
+            // All its keys are checked.
+            if let Err(error) = self.add_record(row, DupKeyCheckMode::Skip) {
                 if !error.equal(&tidb_table::table_errors::ERR_CHECK_CONSTRAINT_VIOLATED) {
                     return Err(error);
                 }
@@ -1008,51 +973,94 @@ impl<'a> InsertValues<'a> {
         Ok(())
     }
 
-    /// Go `InsertValues.handleDuplicateKey` of a row that is not replaced: the
-    /// duplicate is a warning, and the key joins the pessimistic locks.
-    fn handle_duplicate_key(&self, conflict: RowConflict) {
-        if self.ctx.pessimistic_transaction() && self.ctx.lock_unchanged_keys() {
-            if let Some(keys) = self.ctx.selected_lock_keys() {
-                keys.insert(conflict.key);
-            }
-        }
-        self.handle_warning(&kv_write_error(conflict.error).to_mysql_error());
-    }
-
-    /// Removes the rows `row` collides with until none is left: a removal can
-    /// expose another (a temporary index's history names the next handle).
-    /// `true` when one of them equals `row`, which then stays.
-    pub(crate) fn remove_conflicts(
-        &mut self,
-        row: &[Datum],
-        mut conflicts: Vec<RowConflict>,
-    ) -> Result<bool, DriverError> {
-        while !conflicts.is_empty() {
-            for conflict in &conflicts {
-                // Go's LOAD DATA removes a record-key duplicate with
-                // `inReplace` off.
-                let in_replace = !self.in_load_data || !conflict.on_record_key;
-                if self.remove_row(conflict, row, in_replace)? {
-                    if !in_replace {
-                        self.copied_rows += 1;
-                    }
+    /// The key checks of Go's `batchCheckAndInsert` loop: `true` when the row
+    /// is not to be added.
+    #[inline(never)] // its frame is not under the row's writes
+    fn check_duplicates(&mut self, r: &mut ToBeCheckedRow<'_>, replace: bool) -> Result<bool, DriverError> {
+        let table = &*self.layout.table;
+        let store = crate::statement_store_ref(self.ctx);
+        let exists = |key: &Key| {
+            table.get_key_in_txn(store, key).map(|value| value.is_some()).map_err(kv_write_error)
+        };
+        if let Some((handle, key)) = &r.handle_key {
+            if exists(&key.new_key)? {
+                if !replace {
+                    self.report_duplicate(key, r.row);
+                    return Ok(true);
+                }
+                if self.remove_row(r.physical_id, handle, r.row, false)? {
+                    // The identical row is not added again, but it counts as
+                    // if it were.
+                    self.copied_rows += 1;
                     return Ok(true);
                 }
             }
-            conflicts = self.row_conflicts(row)?;
+        }
+        for uk in &mut r.unique_keys {
+            if exists(&uk.new_key)? {
+                if self.handle_duplicate_key(uk, replace, r.row, r.physical_id)? {
+                    return Ok(true);
+                }
+            } else if uk.is_temp_index_key() {
+                uk.new_key = uk.origin_key()?;
+                if exists(&uk.new_key)? && self.handle_duplicate_key(uk, replace, r.row, r.physical_id)? {
+                    return Ok(true);
+                }
+            }
         }
         Ok(false)
+    }
+
+    /// Go `InsertValues.handleDuplicateKey`: `true` when the row is not to be
+    /// added.
+    fn handle_duplicate_key(
+        &mut self,
+        uk: &KeyValueWithDupInfo<'_>,
+        replace: bool,
+        row: &[Datum],
+        physical_id: i64,
+    ) -> Result<bool, DriverError> {
+        // A temporary key can retain history after its duplicate owner has
+        // changed or disappeared.
+        if replace || uk.is_temp_index_key() {
+            let store = crate::statement_store_ref(self.ctx);
+            let Some((physical_id, handle)) = uk.fetch_duplicated_handle(&self.layout.table, store, physical_id)?
+            else {
+                return Ok(false);
+            };
+            if replace {
+                return self.remove_row(physical_id, &handle, row, true);
+            }
+        }
+        self.report_duplicate(uk, row);
+        Ok(true)
+    }
+
+    /// The duplicate of a row that is not replaced is a warning, and its key
+    /// joins the pessimistic locks.
+    fn report_duplicate(&self, key: &KeyValueWithDupInfo<'_>, row: &[Datum]) {
+        self.handle_warning(&key.dup_err(&self.layout.table, row));
+        if self.ctx.pessimistic_transaction() && self.ctx.lock_unchanged_keys() {
+            if let Some(keys) = self.ctx.selected_lock_keys() {
+                keys.insert(key.new_key.as_ref().to_vec());
+            }
+        }
     }
 
     /// Go `InsertValues.removeRow`: removes the row a key of `row` names,
     /// unless both rows are the same (`true`); that one stays, its keys locked
     /// as an unchanged row's.
-    fn remove_row(&mut self, conflict: &RowConflict, row: &[Datum], in_replace: bool) -> Result<bool, DriverError> {
+    pub(crate) fn remove_row(
+        &mut self,
+        physical_id: i64,
+        handle: &TableHandle,
+        row: &[Datum],
+        in_replace: bool,
+    ) -> Result<bool, DriverError> {
         let ctx = self.ctx;
         let layout = self.layout;
-        let handle = &conflict.handle;
         let old_row = self
-            .get_old_row(conflict)
+            .get_old_row(physical_id, handle)
             .and_then(|old_row| {
                 old_row.ok_or_else(|| {
                     DriverError::from(MysqlError::unknown(format!(
@@ -1095,10 +1103,10 @@ impl<'a> InsertValues<'a> {
         Ok(identical)
     }
 
-    /// Go `getOldRow`: the stored row `conflict` names. An error of a virtual
-    /// generated column names the columns `schema.table.column`, as Go's
-    /// `ColumnInfos2ColumnsAndNames` does; a table without one reads no name.
-    pub(crate) fn get_old_row(&self, conflict: &RowConflict) -> Result<Option<Vec<Datum>>, DriverError> {
+    /// Go `getOldRow`. An error of a virtual generated column names the
+    /// columns `schema.table.column`, as Go's `ColumnInfos2ColumnsAndNames`
+    /// does; a table without one reads no name.
+    pub(crate) fn get_old_row(&self, physical_id: i64, handle: &TableHandle) -> Result<Option<Vec<Datum>>, DriverError> {
         let table = &self.layout.table;
         let mut decode = tidb_table::tables::RowDecodeContext::for_write(self.ctx);
         if table
@@ -1109,13 +1117,71 @@ impl<'a> InsertValues<'a> {
             decode = decode.with_qualifier(&self.layout.database, &table.name());
         }
         table
-            .conflicting_row(crate::statement_store_ref(self.ctx), conflict, &decode)
+            .get_old_row(crate::statement_store_ref(self.ctx), physical_id, handle, &decode)
             .map_err(|error| kv_read_error("row read failed", error))
     }
 
     fn consume(&self, bytes: i64) -> Result<(), DriverError> {
         self.mem_tracker.consume_checked(bytes).map_err(DriverError::from)
     }
+}
+
+/// Go `prefetchUniqueIndices`: one `BatchGet` of every row's record and unique
+/// keys, filling the snapshot cache the rows' own duplicate checks then read.
+/// Returns the entries found.
+pub(crate) fn prefetch_unique_indices(
+    store: &dyn TableStorage,
+    rows: &[ToBeCheckedRow<'_>],
+) -> Result<HashMap<Key, Vec<u8>>, DriverError> {
+    let _region = tidb_tracing::start_thread_region_ex("prefetchUniqueIndices");
+    let mut keys = Vec::with_capacity(rows.iter().map(|r| 1 + r.unique_keys.len()).sum());
+    for r in rows.iter().filter(|r| !r.ignored) {
+        keys.extend(r.handle_key.iter().map(|(_, key)| key.new_key.clone()));
+        for uk in &r.unique_keys {
+            keys.push(uk.new_key.clone());
+            // Duplicate resolution may need the current owner in the normal
+            // index.
+            if uk.is_temp_index_key() {
+                keys.push(uk.origin_key()?);
+            }
+        }
+    }
+    // Go `tikvTxn.BatchGet`, the driver transaction's read.
+    let _batch_get = tidb_tracing::start_thread_region_ex("tikvTxn.BatchGet");
+    store.batch_get(&keys).map_err(DriverError::from)
+}
+
+/// Go `prefetchConflictedOldRows`: one `BatchGet` of the rows the found unique
+/// keys point at, which an ON DUPLICATE KEY UPDATE or a REPLACE reads next.
+fn prefetch_conflicted_old_rows(
+    store: &dyn TableStorage,
+    rows: &[ToBeCheckedRow<'_>],
+    values: &HashMap<Key, Vec<u8>>,
+) -> Result<(), DriverError> {
+    let _region = tidb_tracing::start_thread_region_ex("prefetchConflictedOldRows");
+    let mut keys = Vec::new();
+    for r in rows {
+        for uk in &r.unique_keys {
+            let Some(value) = values.get(&uk.new_key) else {
+                continue;
+            };
+            // If it is a temp index, the value cannot be decoded by
+            // DecodeHandleInIndexValue. Since this function is an
+            // optimization, we can skip prefetching the rows referenced by
+            // temp indexes.
+            if uk.is_temp_index_key() {
+                continue;
+            }
+            let handle = index_entries::handle_of_index_value(value).map_err(kv_write_error)?;
+            keys.push(Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(
+                handle.partition_id().unwrap_or(r.physical_id),
+                &index_entries::convert_handle(&handle).record_handle(),
+            )));
+        }
+    }
+    let _batch_get = tidb_tracing::start_thread_region_ex("tikvTxn.BatchGet");
+    store.batch_get(&keys).map_err(DriverError::from)?;
+    Ok(())
 }
 
 /// Go `types.EstimatedMemUsage(rows[0], len(rows))`.
@@ -1256,6 +1322,18 @@ pub(crate) struct InsertTargetLayout {
     /// travels with the row and is taken off it as the record HANDLE rather
     /// than stored as a column.
     pub(crate) extra_handle_offset: Option<usize>,
+}
+
+impl InsertTargetLayout {
+    /// The stored part of a finished row and the `_tidb_rowid` it was written
+    /// with. The handle is no column: it must not reach row equality or the
+    /// foreign-key checks.
+    pub(crate) fn split_extra_handle<'r>(&self, row: &'r [Datum]) -> (&'r [Datum], Option<&'r Datum>) {
+        match (self.extra_handle_offset, row.split_last()) {
+            (Some(_), Some((handle, row))) => (row, Some(handle)),
+            _ => (row, None),
+        }
+    }
 }
 
 /// Go's message for writing `_tidb_rowid` without `tidb_opt_write_row_id`,

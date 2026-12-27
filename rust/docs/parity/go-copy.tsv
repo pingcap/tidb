@@ -1053,7 +1053,6 @@ text	grpc-keepalive-timeout should be at least 0.05, but got	2
 text	has already been registered	2
 text	ignore_plan_cache hint used in SQL query	2
 text	in 'generated column function	2
-text	index value contains no handle	2
 text	infoSyncer is not initialized	2
 text	ingest parameter metadata is unavailable from this storage owner	2
 text	invalid bytes to decode value	2	client-go keeps its own util/codec beside pkg/util/codec

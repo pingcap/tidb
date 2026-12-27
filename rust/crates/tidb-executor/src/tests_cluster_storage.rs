@@ -669,7 +669,20 @@ use tidb_kv::Key;
                         &[Datum::Int(1), Datum::Int(3)],
                         &ctx,
                     ),
-                    "conflicts" => table.row_conflicts(&mut store, &candidate, &ctx).map(|_| ()),
+                    "conflicts" => {
+                        let checked = crate::batch_checker::get_keys_need_check(
+                            &ctx,
+                            &table,
+                            None,
+                            false,
+                            std::iter::once(candidate.as_slice()),
+                        )
+                        .unwrap();
+                        checked[0]
+                            .unique_keys
+                            .iter()
+                            .try_for_each(|uk| table.get_key_in_txn(&store, &uk.new_key).map(|_| ()))
+                    }
                     _ => unreachable!(),
                 };
                 match result {

@@ -113,6 +113,14 @@ pub struct IndexEntryKey<V = Datum> {
     pub values: Vec<V>,
 }
 
+/// `tablecodec.DecodeHandleInIndexValue` of a distinct entry, whose value
+/// always holds its row's handle.
+pub fn handle_of_index_value(value: &[u8]) -> Result<tidb_kv::Handle, KvTableError> {
+    decode_handle_in_index_value(value)
+        .map_err(|error| KvTableError::Decode(format!("{error:?}")))?
+        .ok_or_else(|| KvTableError::Decode("index value contains no handle".to_owned()))
+}
+
 pub(crate) struct UniquePointRead {
     physical_ids: Vec<i64>,
     index_id: i64,
@@ -141,11 +149,7 @@ impl UniquePointRead {
             ));
             match store.get(&key) {
                 Ok(entry) => {
-                    let handle = decode_handle_in_index_value(&entry)
-                        .map_err(|e| KvTableError::Decode(format!("{e:?}")))?;
-                    let handle = handle.ok_or_else(|| {
-                        KvTableError::Decode("index value contains no handle".to_owned())
-                    })?;
+                    let handle = handle_of_index_value(&entry)?;
                     return Ok(Some((convert_handle(&handle), handle.partition_id())));
                 }
                 Err(StorageError::NotFound) => {}
@@ -565,7 +569,9 @@ impl TableCommon {
         })
     }
 
-    pub(crate) fn index_keys_for_row(
+    /// Go `GenIndexKVIter` without the values: the key of each entry `row`
+    /// files in `index`, and whether it is distinct.
+    pub fn index_keys_for_row(
         &self,
         index: &Index,
         row: &[Datum],
@@ -1186,7 +1192,7 @@ impl TableCommon {
                 let previous = if entry.distinct {
                     let probe = temp_key.as_deref().unwrap_or(key.as_bytes());
                     let (duplicate, previous) =
-                        self.fetch_duplicated_handle_for_temp_index_key(store, probe, key_version)?;
+                        self.fetch_duplicated_handle_for_temp_index_key(store, &Key::from_bytes(probe.to_vec()), key_version)?;
                     if duplicate.is_some() {
                         return Err(key_exists());
                     }
@@ -1321,7 +1327,7 @@ impl TableCommon {
                 None => None,
                 Some(temp_key) => {
                     let previous = if index.read().unique {
-                        self.get_key_in_txn(store, temp_key)?.unwrap_or_default()
+                        self.get_key_in_txn(store, &Key::from_bytes(temp_key.clone()))?.unwrap_or_default()
                     } else {
                         Vec::new()
                     };
@@ -1343,7 +1349,7 @@ impl TableCommon {
                 // row.
                 let replaced = distinct
                     && state.backfill != tidb_model::BackfillState::INAPPLICABLE
-                    && match self.get_key_in_txn(store, &key)? {
+                    && match self.get_key_in_txn(store, &Key::from_bytes(key.clone()))? {
                         None => false,
                         Some(origin) => {
                             let origin = decode_handle_in_index_value(&origin)
@@ -1836,11 +1842,7 @@ impl TableCommon {
                 entries
                     .get(key)
                     .map(|entry| {
-                        let handle = decode_handle_in_index_value(entry)
-                            .map_err(|error| KvTableError::Decode(format!("{error:?}")))?
-                            .ok_or_else(|| {
-                                KvTableError::Decode("index value contains no handle".to_owned())
-                            })?;
+                        let handle = handle_of_index_value(entry)?;
                         Ok((
                             convert_handle(&handle),
                             route.or_else(|| handle.partition_id()),
@@ -1906,11 +1908,7 @@ pub fn index_entry_handle(
     // rowcodec payload, and a version-1 common-handle table stores its three
     // version bytes.
     if index.read().unique && index_kv_is_unique(value) {
-        let handle = decode_handle_in_index_value(value)
-            .map_err(|e| KvTableError::Decode(format!("{e:?}")))?;
-        let handle = handle
-            .ok_or_else(|| KvTableError::Decode("index value contains no handle".to_owned()))?;
-        return Ok(convert_handle(&handle));
+        return Ok(convert_handle(&handle_of_index_value(value)?));
     }
     // The handle is appended to the key after the indexed values.
     let rest = skip_index_key_columns(key, index.column_offsets.len())

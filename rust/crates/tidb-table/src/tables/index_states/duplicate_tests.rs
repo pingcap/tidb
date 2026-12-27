@@ -13,9 +13,8 @@
 // limitations under the License.
 
 //! Go `pkg/table/tables/index_test.go`'s
-//! `TestUniqueIndexMergeDeleteMarkerSameHandle` and `pkg/executor`'s
-//! `TestPrefetchUniqueIndicesWithRetainedTempPuts` (b0a5f4353f). Each
-//! scenario writes one unique key `v` through indexes in different backfill
+//! `TestUniqueIndexMergeDeleteMarkerSameHandle` (b0a5f4353f). Each scenario
+//! writes one unique key `v` through indexes in different backfill
 //! states, as sessions on different schema versions do.
 
 use super::*;
@@ -102,7 +101,7 @@ impl Fixture {
             Ok(()) => None,
             Err(KvTableError::Mysql(error)) if error.equal(&tidb_kv::kv_errors::ERR_KEY_EXISTS) => {
                 let (key, version) = IndexState::of(index).check_key(self.normal_key(value)).unwrap();
-                let owner = self.table.fetch_duplicated_handle(&self.store, &key, version).unwrap();
+                let owner = self.table.fetch_duplicated_handle(&self.store, &Key::from_bytes(key.clone()), version).unwrap();
                 Some(int_handle(&owner.expect("the duplicate's owner")))
             }
             Err(error) => panic!("{error:?}"),
@@ -159,7 +158,7 @@ impl Fixture {
     fn owner(&self, reader: u8) -> (Duplicate, Vec<u8>) {
         let (handle, raw) = self
             .table
-            .fetch_duplicated_handle_for_temp_index_key(&self.store, &self.temp_key(VALUE), reader)
+            .fetch_duplicated_handle_for_temp_index_key(&self.store, &Key::from_bytes(self.temp_key(VALUE)), reader)
             .unwrap();
         (handle.as_ref().map(int_handle), raw.unwrap_or_default())
     }
@@ -280,7 +279,7 @@ fn test_unique_index_merge_delete_marker_same_handle() {
     t.delete(&running(), VALUE, 2);
     assert_eq!(t.create(&running(), VALUE, 1), None);
     t.delete(&merging(), VALUE, 1);
-    let origin = t.table.get_key_in_txn(&t.store, &t.normal_key(VALUE)).unwrap().expect("the stale normal key");
+    let origin = t.table.get_key_in_txn(&t.store, &Key::from_bytes(t.normal_key(VALUE))).unwrap().expect("the stale normal key");
     assert_eq!(decode_handle_in_index_value(&origin).unwrap().as_ref().map(int_handle), Some(2));
     assert_eq!(t.create(&merging(), VALUE, 1), None);
 
@@ -327,33 +326,4 @@ fn test_unique_index_merge_delete_marker_same_handle() {
             assert_eq!((elements.len(), elements[1].delete, elements[1].key_version), (2, false, M), "{name}");
         }
     }
-}
-
-/// Go `TestPrefetchUniqueIndicesWithRetainedTempPuts`: one batch read warms
-/// each row's temporary key and the normal key its duplicate check may need.
-#[test]
-fn test_prefetch_unique_indices_with_retained_temp_puts() {
-    let mut t = Fixture::new();
-    let index = merging();
-    t.table.add_nonpublic_index(index.clone());
-    let rows: Vec<[Datum; 2]> = (0..4).map(|i| [Datum::Int(100 + i), Datum::Int(i)]).collect();
-    for i in 0..4 {
-        assert_eq!(t.create(&index, i, i + 1), None);
-    }
-    let rows: Vec<&[Datum]> = rows.iter().map(|row| row.as_slice()).collect();
-    let found = t.table.prefetch_unique_indices(&t.store, &rows, &tidb_exprctx::NoColumns).unwrap();
-    assert_eq!(found.len(), 8);
-    for i in 0..4 {
-        assert!(found.contains_key(&Key::from_bytes(t.normal_key(i))));
-        assert!(found.contains_key(&Key::from_bytes(t.temp_key(i))));
-        let conflicts = t.table.insert_row_conflicts(&t.store, rows[i as usize], &tidb_exprctx::NoColumns).unwrap();
-        assert_eq!(conflicts.iter().map(|conflict| conflict.handle.clone()).collect::<Vec<_>>(), [TableHandle::Int(i + 1)]);
-    }
-
-    // Changes of the same statement override what the prefetch read.
-    t.store.delete(Key::from_bytes(t.normal_key(0))).unwrap();
-    assert!(t.table.insert_row_conflicts(&t.store, rows[0], &tidb_exprctx::NoColumns).unwrap().is_empty());
-    t.set(t.normal_key(1), put(100, M).value);
-    let conflicts = t.table.insert_row_conflicts(&t.store, rows[1], &tidb_exprctx::NoColumns).unwrap();
-    assert_eq!(conflicts[0].handle, TableHandle::Int(100));
 }

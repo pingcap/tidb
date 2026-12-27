@@ -17,13 +17,14 @@
 use tidb_datatype::{Datum, FieldType};
 use tidb_driver_error::{DriverError, ExecError};
 use tidb_expr::expression::Expression;
-use tidb_table::tables::RowConflict;
+use tidb_table::tables::TableHandle;
 
+use crate::batch_checker::ToBeCheckedRow;
 use crate::driver::batch_dml::BatchDml;
 use crate::driver::update_record::UpdateRecords;
 use crate::driver::write_cast::{cast_value_for_assignment, complete_new_warnings, GeneratedWrite};
 use crate::driver::{
-    handle_partition_write_error, kv_write_error, planner_error_to_driver, row_chunk, DmlSourceCursor,
+    planner_error_to_driver, row_chunk, DmlSourceCursor,
     PlannedInsert, PreparedOnUpdateNow,
 };
 use crate::insert_common::{
@@ -166,23 +167,17 @@ impl<'v, 'a> InsertExec<'v, 'a> {
     /// duplicates, and adds the others.
     fn batch_update_dup_rows(&mut self, rows: &[Vec<Datum>]) -> Result<(), DriverError> {
         let start = std::time::Instant::now();
-        self.values.prefetch_data_cache(rows)?;
+        let to_be_checked_rows = self.values.get_keys_need_check(rows, self.values.ignore_err)?;
+        let prefetch_start = std::time::Instant::now();
+        self.values.prefetch_data_cache(&to_be_checked_rows)?;
         if let Some(stats) = self.values.stats {
-            stats.borrow_mut().prefetch += start.elapsed();
+            stats.borrow_mut().prefetch += prefetch_start.elapsed();
         }
         let dup_key_check = self.values.optimize_dup_key_check_for_normal_insert();
-        for (i, candidate) in rows.iter().enumerate() {
-            let row = self.values.split_extra_handle(candidate).0;
-            let conflicts = match self.values.row_conflicts(row) {
-                Ok(conflicts) => conflicts,
-                Err(error) => {
-                    self.warn_unmatched_partitions(&rows[i..]);
-                    return Err(error);
-                }
-            };
-            match conflicts.first() {
-                Some(conflict) => self.update_dup_row(i, candidate, conflict)?,
-                None => self.values.add_record(candidate, dup_key_check)?,
+        for (i, (row, checked)) in rows.iter().zip(&to_be_checked_rows).enumerate() {
+            // A row without a partition has no keys: adding it fails.
+            if !self.update_duplicate(i, row, checked)? {
+                self.values.add_record(row, dup_key_check)?;
             }
         }
         if let Some(stats) = self.values.stats {
@@ -191,47 +186,62 @@ impl<'v, 'a> InsertExec<'v, 'a> {
         Ok(())
     }
 
-    /// Go `getKeysNeedCheck` under IGNORE, which warns of every row of the
-    /// batch that belongs in no partition; adding the first one then fails.
-    fn warn_unmatched_partitions(&self, rows: &[Vec<Datum>]) {
-        let e = &self.values;
-        if !e.ignore_err {
-            return;
-        }
-        for row in rows {
-            let row = e.split_extra_handle(row).0;
-            let checked = match &e.selected_partitions {
-                Some(partitions) => e.layout.table.validate_insert_partitions(row, partitions, e.ctx),
-                None => e.layout.table.locate_partition(row, e.ctx).map(|_| ()),
-            };
-            if let Err(error) = checked {
-                // A failure of another kind is the one the caller returns.
-                let _ = handle_partition_write_error(kv_write_error(error), true, e.ctx);
+    /// The key checks of Go's `batchUpdateDupRows` loop: `true` when `row`
+    /// updated the row it duplicates.
+    #[inline(never)] // its frame is not under the batch's reads
+    fn update_duplicate(
+        &mut self,
+        idx_in_batch: usize,
+        row: &[Datum],
+        r: &ToBeCheckedRow<'_>,
+    ) -> Result<bool, DriverError> {
+        if let Some((handle, _)) = &r.handle_key {
+            if self.update_dup_row(idx_in_batch, row, r.physical_id, handle)? {
+                return Ok(true);
             }
         }
+        for uk in &r.unique_keys {
+            let store = crate::statement_store_ref(self.values.ctx);
+            let Some((physical_id, handle)) =
+                uk.fetch_duplicated_handle(&self.values.layout.table, store, r.physical_id)?
+            else {
+                continue;
+            };
+            if !self.update_dup_row(idx_in_batch, row, physical_id, &handle)? {
+                // A unique key names the handle, but the handle points to
+                // nothing.
+                tidb_logutil::bg_logger().error(
+                    "get old row failed when insert on dup",
+                    &[
+                        tidb_log::Field::string(
+                            "uniqueKey",
+                            tidb_goruntime::go_hex::encode_to_string(uk.new_key.as_ref()),
+                        ),
+                        tidb_log::Field::string("handle", handle.to_string()),
+                        tidb_log::Field::string("toBeInsertedRow", tidb_datatype::datums_to_str_no_err(r.row)),
+                    ],
+                );
+                return Err(DriverError::from(tidb_kv::kv_errors::ERR_NOT_EXIST.clone()));
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
-    /// Go `InsertExec.updateDupRow`.
-    #[inline(never)] // its frame is not under the batch's reads
+    /// Go `InsertExec.updateDupRow`: `false` (Go's `kv.ErrNotExist`) when the
+    /// handle names no row.
     fn update_dup_row(
         &mut self,
         idx_in_batch: usize,
         candidate: &[Datum],
-        conflict: &RowConflict,
-    ) -> Result<(), DriverError> {
-        let old_row = self.values.get_old_row(conflict)?.ok_or_else(|| {
-            // A unique key names the handle, but the handle points to nothing.
-            tidb_logutil::bg_logger().error(
-                "get old row failed when insert on dup",
-                &[
-                    tidb_log::Field::string("uniqueKey", tidb_goruntime::go_hex::encode_to_string(&conflict.key)),
-                    tidb_log::Field::string("handle", conflict.handle.to_string()),
-                    tidb_log::Field::string("toBeInsertedRow", tidb_datatype::datums_to_str_no_err(candidate)),
-                ],
-            );
-            DriverError::from(tidb_kv::kv_errors::ERR_NOT_EXIST.clone())
-        })?;
-        self.do_dup_row_update(idx_in_batch, candidate, conflict, &old_row)
+        physical_id: i64,
+        handle: &TableHandle,
+    ) -> Result<bool, DriverError> {
+        let Some(old_row) = self.values.get_old_row(physical_id, handle)? else {
+            return Ok(false);
+        };
+        self.do_dup_row_update(idx_in_batch, candidate, handle, &old_row)?;
+        Ok(true)
     }
 
     /// Go `InsertExec.doDupRowUpdate`: the assignments read the EXISTING row
@@ -241,7 +251,7 @@ impl<'v, 'a> InsertExec<'v, 'a> {
         &mut self,
         idx_in_batch: usize,
         candidate: &[Datum],
-        conflict: &RowConflict,
+        handle: &TableHandle,
         old_row: &[Datum],
     ) -> Result<(), DriverError> {
         let Self { values: e, on_duplicate, touched_rows } = self;
@@ -255,10 +265,10 @@ impl<'v, 'a> InsertExec<'v, 'a> {
         };
         let old_handle = layout.extra_handle_offset.map(|_| {
             Datum::Int(
-                crate::driver::extra_handle_value(&conflict.handle).expect("heap row has an integer handle"),
+                crate::driver::extra_handle_value(handle).expect("heap row has an integer handle"),
             )
         });
-        let (row, extra_handle) = e.split_extra_handle(candidate);
+        let (row, extra_handle) = layout.split_extra_handle(candidate);
         let new_row = sql_row(row, extra_handle.cloned());
         // `VALUES(col)` reads Go's `CurrInsertValues`.
         ctx.set_current_insert_values(new_row.clone());
@@ -300,7 +310,7 @@ impl<'v, 'a> InsertExec<'v, 'a> {
             e.catalog,
             &layout.database,
             &layout.table_name,
-            &conflict.handle,
+            handle,
             old_row,
             &mut new_data,
             e.selected_partitions.as_deref(),

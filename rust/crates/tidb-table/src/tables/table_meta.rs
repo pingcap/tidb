@@ -260,8 +260,10 @@ pub(crate) struct NonPublicIndex {
 /// the index key, the temporary index's key, or both. A partition under
 /// reorganization has indexes in a state of its own.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct IndexState {
+pub struct IndexState {
+    /// Go `IndexInfo.State`.
     pub state: tidb_model::SchemaState,
+    /// Go `IndexInfo.BackfillState`.
     pub backfill: tidb_model::BackfillState,
 }
 

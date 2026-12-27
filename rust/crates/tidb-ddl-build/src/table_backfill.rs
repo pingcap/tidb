@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use tidb_kv::Key;
 use tidb_store_driver_txn::txn_error::extract_key_exists_err_from_index;
 
-use tidb_table::tables::index_entries::convert_handle;
+use tidb_table::tables::index_entries::{convert_handle, handle_of_index_value};
 use tidb_table::tables::{Index, TableCommon, KvTableError, RowDecodeContext, TableHandle};
 use tidb_tablecodec::{TEMP_INDEX_KEY_TYPE_DELETE, TEMP_INDEX_KEY_TYPE_MERGE};
 
@@ -401,15 +401,7 @@ impl KvTableBackfill for TableCommon {
                             Ok(value) if !value.is_empty() => {
                                 if entry.distinct {
                                     let stored =
-                                        tidb_tablecodec::decode_handle_in_index_value(&value)
-                                            .map_err(|error| {
-                                                KvTableError::Decode(format!("{error:?}"))
-                                            })?
-                                            .ok_or_else(|| {
-                                                KvTableError::Decode(
-                                                    "index value contains no handle".to_owned(),
-                                                )
-                                            })?;
+                                        handle_of_index_value(&value)?;
                                     let partition = stored.partition_id().unwrap_or(physical_id);
                                     Some((convert_handle(&stored), partition, Some(value)))
                                 } else {

@@ -101,9 +101,8 @@ Steps:
 - [ ] P2 The merged and oversized functions, with their files (F6, G5).
   The copies inside one crate go with the function that holds them; what is
   left is merged at the end of the step. In this order:
-  a. INSERT, REPLACE and LOAD DATA are split (`insert_common.rs`, `insert.rs`,
-     `replace.rs`). Left: port `batch_checker.go`, so that a row's keys are
-     built once instead of two or three times;
+  a. (done) INSERT, REPLACE and LOAD DATA: `insert_common.rs`, `insert.rs`,
+     `replace.rs`, `batch_checker.rs`;
   b. ALTER TABLE: `build_alter_table_spec` (873),
      `plan_persisted_alter_table_job_step` (795), `on_reorganize_partition` (524);
   c. plan search: `attach2_task_in` (835), `exhaust_physical_plans` (773),
