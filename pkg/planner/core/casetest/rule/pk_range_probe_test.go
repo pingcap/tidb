@@ -162,6 +162,26 @@ func TestPKRangeProbeSessionVar(t *testing.T) {
 
 		tk.MustExec("set tidb_opt_generate_pk_filter = OFF")
 		require.NotContains(t, explainString(tk, query), "pk_range_probe")
+
+		// EXPLAIN FORMAT='vars' lists the variable for a scan it decides on, whatever its value.
+		listsVar := func(sql string) bool {
+			for _, row := range tk.MustQuery("explain format='vars' " + sql).Rows() {
+				if row[1] == "tidb_opt_generate_pk_filter" {
+					return true
+				}
+			}
+			return false
+		}
+		for _, value := range []string{"OFF", "ON"} {
+			tk.MustExec("set tidb_opt_generate_pk_filter = " + value)
+			require.True(t, listsVar(query), value)
+			// The scan is too small, no index is fixed, the plan reads the index, or the hint decides.
+			require.False(t, listsVar("select /*+ use_index(t_small, primary) */ a from t_small where b = 4"), value)
+			require.False(t, listsVar("select /*+ use_index(t_big, primary) */ count(*) from t_big where b > 123"), value)
+			require.False(t, listsVar("select a from t_big where b = 123"), value)
+			require.False(t, listsVar("select /*+ pk_filter(t_big), use_index(t_big, primary) */ count(*) from t_big where b = 123"), value)
+		}
+		tk.MustExec("set tidb_opt_generate_pk_filter = OFF")
 	})
 }
 

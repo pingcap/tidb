@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 )
 
@@ -87,7 +88,14 @@ func buildPKRangeProbes(sctx base.PlanContext, reader *physicalop.PhysicalTableR
 		return nil
 	}
 	ts, ok := reader.TablePlans[0].(*physicalop.PhysicalTableScan)
-	if !ok || (!ts.PKFilterHinted && !sctx.GetSessionVars().AllowGeneratePKFilter) {
+	if !ok {
+		return nil
+	}
+	vars := sctx.GetSessionVars()
+	enabled := ts.PKFilterHinted || vars.AllowGeneratePKFilter
+	// With the feature off, the scan is still examined when the statement records the
+	// variables that are relevant to it, to tell whether the variable would change it.
+	if !enabled && !vars.RecordRelevantOptVarsAndFixes {
 		return nil
 	}
 	sel, ok := reader.TablePlans[1].(*physicalop.PhysicalSelection)
@@ -111,6 +119,13 @@ func buildPKRangeProbes(sctx base.PlanContext, reader *physicalop.PhysicalTableR
 		if probe := buildPKRangeProbe(tbl, idx, sel.Conditions); probe != nil {
 			probes = append(probes, probe)
 		}
+	}
+	if len(probes) > 0 && !ts.PKFilterHinted {
+		// The variable decides whether this scan is probed. With the hint it has no effect.
+		vars.RecordRelevantOptVar(vardef.TiDBOptGeneratePKFilter)
+	}
+	if !enabled {
+		return nil
 	}
 	return probes
 }
