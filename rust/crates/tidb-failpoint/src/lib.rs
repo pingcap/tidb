@@ -90,10 +90,34 @@ static ACTIVE_FAILPOINTS: std::sync::atomic::AtomicUsize =
 /// older reading land last and hide an enabled failpoint from `eval`.
 static CONFIGURE: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
 
-/// Applies one configuration change and republishes the active count.
-fn configure<R>(change: impl FnOnce() -> R) -> R {
+/// A failpoint's configurations.
+#[derive(Default)]
+struct Configured {
+    /// How many there were: a `pause` term holds its goroutines until the
+    /// next one (Go `Failpoint.Pause`'s wait on `waitChan`).
+    count: u64,
+    /// The terms of the last one, as they were given.
+    terms: String,
+}
+
+static CONFIGURED: std::sync::LazyLock<
+    tidb_goruntime::sync::Mutex<std::collections::HashMap<String, Configured>>,
+> = std::sync::LazyLock::new(Default::default);
+static RECONFIGURED: tidb_goruntime::sync::Condvar = tidb_goruntime::sync::Condvar::new();
+
+/// Applies one configuration change of `name` to `terms`, which gets the
+/// number of this configuration, and republishes the active count.
+fn configure<R>(name: &str, terms: &str, change: impl FnOnce(u64) -> R) -> R {
     let _serialized = CONFIGURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let result = change();
+    let configuration = {
+        let mut configured = CONFIGURED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let configured = configured.entry(name.to_owned()).or_default();
+        configured.count += 1;
+        configured.terms = terms.to_owned();
+        configured.count
+    };
+    RECONFIGURED.notify_all();
+    let result = change(configuration);
     ACTIVE_FAILPOINTS.store(fail::list().len(), std::sync::atomic::Ordering::Release);
     result
 }
@@ -118,6 +142,23 @@ pub fn eval(name: &str) -> Option<Value> {
     }
 }
 
+/// Go's `pause` and `sleep` hold the goroutine that evaluates them. `fail`'s
+/// hold its thread, and every other goroutine that runs there: alone, they
+/// are configured as callbacks, which `fail` runs with no lock held.
+fn waiting_term(name: &str, terms: &str, configuration: u64) -> Option<Box<dyn Fn() + Send + Sync>> {
+    if terms == "pause" {
+        let name = name.to_owned();
+        return Some(Box::new(move || {
+            let mut configured = CONFIGURED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while configured.get(&name).is_some_and(|configured| configured.count == configuration) {
+                configured = RECONFIGURED.wait(configured).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }));
+    }
+    let millis = terms.strip_prefix("sleep(")?.strip_suffix(')')?.parse().ok()?;
+    Some(Box::new(move || tidb_goruntime::proc::sleep(std::time::Duration::from_millis(millis))))
+}
+
 /// Go `failpoint.Inject(name, f)`.
 #[inline]
 pub fn inject(name: &str, f: impl FnOnce(Value)) {
@@ -135,7 +176,10 @@ pub fn enable(name: &str, terms: &str) -> Result<(), String> {
         cfg!(feature = "failpoints"),
         "failpoint {name} is enabled in a build without tidb-failpoint/failpoints"
     );
-    configure(|| fail::cfg(name, &go_panic_terms(terms)))
+    configure(name, terms, |configuration| match waiting_term(name, terms, configuration) {
+        Some(wait) => fail::cfg_callback(name, wait),
+        None => fail::cfg(name, &go_panic_terms(terms)),
+    })
 }
 
 /// Go failpoint's `init`: `GO_FAILPOINTS` is
@@ -234,7 +278,7 @@ pub fn enable_call(
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(name.to_owned(), std::sync::Arc::new(f));
-    configure(|| fail::cfg(name, "return"))
+    configure(name, "return", |_| fail::cfg(name, "return"))
 }
 
 /// Go `testfailpoint.EnableCall(t, name, fn)`: the failpoint is disabled
@@ -291,13 +335,20 @@ pub fn enable_call_ref_for_test<F: ?Sized + Send + Sync + 'static>(name: &str, f
 /// Go `failpoint.List()` with each failpoint's terms (Go `Status`).
 #[must_use]
 pub fn list() -> Vec<(String, String)> {
+    let configured = CONFIGURED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     fail::list()
+        .into_iter()
+        .map(|(name, terms)| {
+            let terms = configured.get(&name).map_or(terms, |configured| configured.terms.clone());
+            (name, terms)
+        })
+        .collect()
 }
 
 /// Go `failpoint.Disable(name)`.
 pub fn disable(name: &str) {
     CALLS.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(name);
-    configure(|| fail::remove(name));
+    configure(name, "", |_| fail::remove(name));
 }
 
 /// Go `testfailpoint.Enable(t, name, terms)`: the failpoint is disabled when
@@ -361,6 +412,29 @@ mod tests {
         assert_eq!(message("panic").as_deref(), Some("failpoint panic"));
         assert_eq!(message("1*panic(3)").as_deref(), Some("failpoint panic: 3"));
         assert_eq!(go_panic_terms("2*return(1)->panic"), "2*return(1)->panic(failpoint panic)");
+    }
+
+    /// Go's `pause` and `sleep` stop one goroutine: the others of its thread
+    /// go on.
+    #[test]
+    fn waiting_terms_hold_only_their_goroutine() {
+        let name = "github.com/pingcap/tidb/pkg/failpoint/wait";
+        for terms in ["pause", "sleep(200)"] {
+            enable(name, terms).unwrap();
+            assert!(list().contains(&(name.to_owned(), terms.to_owned())), "{terms}");
+            let (evaluated, wait) = tidb_goruntime::chan::bounded(1);
+            tidb_goruntime::proc::spawn(1 << 20, move || {
+                let held = tidb_goruntime::proc::spawn_local(1 << 20, || eval(name)).unwrap();
+                // It runs on this goroutine's thread, and is held there.
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
+                assert!(!held.is_finished(), "{terms}");
+                disable(name);
+                evaluated.send(held.join().unwrap()).unwrap();
+            })
+            .unwrap();
+            let limit = std::time::Duration::from_secs(10);
+            assert_eq!(wait.recv_timeout(limit), Ok(None), "{terms}: the thread was held");
+        }
     }
 
     type Borrowing = dyn Fn(&str, &mut Option<String>) + Send + Sync;
