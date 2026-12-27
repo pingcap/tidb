@@ -4,11 +4,13 @@
 //   tia-runner BINARY ARGS... --exact TEST
 //
 // The coverage runtime writes its raw profile (tens of megabytes for the
-// session tests) into a pipe, so no profile reaches the disk. A record is
+// session tests) into an anonymous pipe: no profile reaches the disk, and macOS
+// reports no file event for each write, as it does for a named one. A record is
 // "kernel\tbinary id\ttest\tcount\n" and `count` 64-bit function name hashes;
 // count -1 says the profile could not be read (the test aborted).
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -24,20 +26,21 @@ static size_t len, cap;
 static int fd;
 static volatile int done;
 
-static void drain(void) {
-  for (;;) {
-    if (cap - len < 1 << 20) buf = realloc(buf, cap = cap ? 2 * cap : 64 << 20);
-    ssize_t n = read(fd, buf + len, cap - len);
-    if (n > 0) { len += n; continue; }
-    if (n < 0 && errno == EINTR) continue;
-    return;
-  }
-}
-
+// Reads until the test and its children closed the pipe, or, when a child
+// outlives the test, until the pipe is empty after the test ended.
 static void *reader(void *unused) {
-  while (!done) { drain(); usleep(500); }
-  drain();
-  return unused;
+  struct pollfd p = {fd, POLLIN, 0};
+  for (;;) {
+    int last = done;
+    if (poll(&p, 1, last ? 0 : 20) > 0) {
+      if (cap - len < 1 << 20) buf = realloc(buf, cap = cap ? 2 * cap : 64 << 20);
+      ssize_t n = read(fd, buf + len, cap - len);
+      if (n > 0) len += n;
+      else if (n == 0) return unused;
+    } else if (last) {
+      return unused;
+    }
+  }
 }
 
 // InstrProfData.inc, raw version 11 (LLVM 23).
@@ -54,8 +57,9 @@ static size_t profile(size_t at) {
   uint64_t h[HEADER]; memcpy(h, buf + at, sizeof h);
   if (h[MAGIC] != 0xff6c70726f667281ull || (h[VERSION] & 0xffffffff) != 11) return 0;
   size_t data = at + 8 * HEADER + h[BINARY_IDS], counters = data + h[NUM_DATA] * sizeof(struct data) + h[PAD_COUNTERS];
-  size_t end = counters + 8 * h[NUM_COUNTERS] + h[PAD_AFTER_COUNTERS] + h[NUM_BITMAP] + h[PAD_AFTER_BITMAP] + 8 * h[NUM_UNIFORM] +
-               h[PAD_AFTER_UNIFORM] + ((h[NAMES_SIZE] + 7) & ~7ull);
+  // The names after the counters are not needed, nor always there: the runtime
+  // seeks over them, which a pipe cannot do.
+  size_t end = counters + 8 * h[NUM_COUNTERS];
   if (end > len) return 0;
   for (uint64_t i = 0; i < h[NUM_DATA]; i++) {
     struct data d; memcpy(&d, buf + data + i * sizeof d, sizeof d);
@@ -67,7 +71,7 @@ static size_t profile(size_t at) {
     if (nhits == chits) hits = realloc(hits, 8 * (chits = chits ? 2 * chits : 1 << 16));
     hits[nhits++] = d.name;
   }
-  // Value data, if any, up to the next profile.
+  // The rest, up to the next profile.
   while (end < len && !(len - end >= 8 && *(uint64_t *)(buf + end) == 0xff6c70726f667281ull)) end += 8;
   return end - at;
 }
@@ -77,20 +81,24 @@ int main(int argc, char **argv) {
   int exact = 0;
   for (int i = 2; i < argc; i++) if (!strcmp(argv[i], "--exact")) exact = 1; else if (argv[i][0] != '-' && !test) test = argv[i];
   if (!out || !id || !exact || !test) { execv(argv[1], argv + 1); _exit(127); }
-  char pipe_path[1024], record[1024];
-  snprintf(pipe_path, sizeof pipe_path, "%s/%d.pipe", out, getpid());
+  char pipe_path[64], record[1024];
   snprintf(record, sizeof record, "%s/%d.hits", out, getpid());
-  mkfifo(pipe_path, 0600);
-  fd = open(pipe_path, O_RDWR | O_NONBLOCK);
+  int ends[2];
+  if (pipe(ends)) { perror("tia-runner: pipe"); return 127; }
+  fd = ends[0];
+  // A high descriptor, which no test expects to be free.
+  int sink = fcntl(ends[1], F_DUPFD, 200);
+  close(ends[1]);
   fcntl(fd, F_SETFD, FD_CLOEXEC);
+  snprintf(pipe_path, sizeof pipe_path, "/dev/fd/%d", sink);
   pid_t child = fork();
   if (!child) { setenv("LLVM_PROFILE_FILE", pipe_path, 1); execv(argv[1], argv + 1); _exit(127); }
+  close(sink);
   pthread_t thread; pthread_create(&thread, 0, reader, 0);
   int status;
   while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
   done = 1;
   pthread_join(thread, 0);
-  unlink(pipe_path);
   long count = 0;
   for (size_t at = 0, n; at < len; at += n) if (!(n = profile(at))) { count = -1; break; }
   if (!len) count = -1;

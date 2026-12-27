@@ -123,7 +123,9 @@ def record(args):
     subprocess.run(["cc", "-O2", "-o", runner, os.path.join(ROOT, "scripts", "tia-runner.c")], check=True)
     # No incremental caches: this is a second variant of every crate.
     env = dict(os.environ, CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0",
-               RUSTC_WRAPPER=wrapper, CARGO_TARGET_DIR=args.target)
+               RUSTC_WRAPPER=wrapper, CARGO_TARGET_DIR=args.target,
+               # What runs outside tia-runner (build scripts, the listing of the tests).
+               LLVM_PROFILE_FILE="/dev/null")
     env.pop("TIDB_TEST_KERNEL", None)
     base = ["--cargo-profile", "gate", "--workspace"]
     listed = subprocess.run(["cargo", "nextest", "list", *base, "--list-type", "binaries-only", "--message-format", "json"],
@@ -143,7 +145,7 @@ def record(args):
                               cwd=ROOT, env=run_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
         print(f"tia record: {kernel}: " + "; ".join(l.strip() for l in done.stderr.splitlines() if "Summary" in l), flush=True)
 
-    executed, tests = {}, []
+    executed, lost = {}, 0
     for path in glob.glob(os.path.join(scratch, "*.hits")):
         with open(path, "rb") as f:
             while line := f.readline():
@@ -152,10 +154,13 @@ def record(args):
                 if int(count) > 0:
                     hashes.frombytes(f.read(8 * int(count)))
                     executed[(kernel, binary, test)] = hashes
-                # A test whose profile was lost is left out: it always runs.
-    shutil.rmtree(scratch, ignore_errors=True)
+                else:
+                    lost += 1
     tests = sorted(executed)
-    print(f"tia record: {len(tests)} tests with a profile", flush=True)
+    # A test whose profile was lost is left out of the map: it always runs.
+    print(f"tia record: {len(tests)} tests with a profile, {lost} without", flush=True)
+    if lost > len(tests) // 50:
+        sys.exit(f"tia record: too many profiles are unreadable; see {scratch}")
 
     spans, of_function = {}, collections.defaultdict(set)
     with concurrent.futures.ProcessPoolExecutor(10) as pool:
@@ -163,6 +168,7 @@ def record(args):
             for name, path, lo, hi in found:
                 of_function[name].add(spans.setdefault((path, lo, hi), len(spans)))
     print(f"tia record: {len(spans)} functions", flush=True)
+    shutil.rmtree(scratch, ignore_errors=True)
 
     ran = [bytearray((len(tests) + 7) // 8) for _ in spans]
     for i, test in enumerate(tests):
