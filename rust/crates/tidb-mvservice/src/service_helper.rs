@@ -658,6 +658,7 @@ fn derive_schedule_next_for_manual_cancel(
         next_expr,
         schedule_sql_mode,
         sctx.statement_now(),
+        &|_, _, _| {},
     )
     .map_err(|err| MvsError::Other(err.to_string()))?;
     if !should_update {

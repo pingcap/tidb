@@ -206,7 +206,7 @@ fn insert_job_into_delete_range_table(
                 .ok_or_else(|| missing_args(job))?;
             let table_ids = args.read().all_dropped_table_ids.get().snapshot();
             for batch in table_ids.chunks(BATCH_INSERT_DELETE_RANGE_SIZE) {
-                batch_delete_tables_range(wrapper, job_id, batch, alloc)?;
+                batch_delete_tables_range(wrapper, job_id, batch, alloc, "drop schema: table IDs")?;
             }
         }
         ActionType::ACTION_DROP_TABLE
@@ -218,14 +218,14 @@ fn insert_job_into_delete_range_table(
                 .ok_or_else(|| missing_args(job))?;
             let partition_ids = args.read().old_partition_ids.clone();
             if !partition_ids.is_empty() {
-                batch_delete_tables_range(wrapper, job_id, &partition_ids, alloc)?;
+                batch_delete_tables_range(wrapper, job_id, &partition_ids, alloc, "drop table: partition table IDs")?;
             }
             // The logical table may hold global index regions.
-            batch_delete_tables_range(wrapper, job_id, &[job.table_id], alloc)?;
+            batch_delete_tables_range(wrapper, job_id, &[job.table_id], alloc, "drop table: table ID")?;
         }
         ActionType::ACTION_CREATE_MATERIALIZED_VIEW => {
             if job.is_rollback_done() && job.table_id != 0 {
-                batch_delete_tables_range(wrapper, job_id, &[job.table_id], alloc)?;
+                batch_delete_tables_range(wrapper, job_id, &[job.table_id], alloc, "create materialized view rollback: table ID")?;
             }
         }
         ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER => {
@@ -242,7 +242,7 @@ fn insert_job_into_delete_range_table(
             } else {
                 vec![args.old_mview_id]
             };
-            batch_delete_tables_range(wrapper, job_id, &table_ids, alloc)?;
+            batch_delete_tables_range(wrapper, job_id, &table_ids, alloc, "refresh materialized view out-of-place cutover: retired table ID")?;
         }
         ActionType::ACTION_TRUNCATE_TABLE => {
             let args = tidb_model::get_finished_truncate_table_args(job)
@@ -250,16 +250,16 @@ fn insert_job_into_delete_range_table(
                 .ok_or_else(|| missing_args(job))?;
             let partition_ids = args.read().old_partition_ids.get().snapshot();
             if !partition_ids.is_empty() {
-                batch_delete_tables_range(wrapper, job_id, &partition_ids, alloc)?;
+                batch_delete_tables_range(wrapper, job_id, &partition_ids, alloc, "truncate table: partition table IDs")?;
             }
-            batch_delete_tables_range(wrapper, job_id, &[job.table_id], alloc)?;
+            batch_delete_tables_range(wrapper, job_id, &[job.table_id], alloc, "truncate table: table ID")?;
         }
         ActionType::ACTION_DROP_TABLE_PARTITION => {
             let args = tidb_model::get_finished_table_partition_args(job)
                 .map_err(args_error)?
                 .ok_or_else(|| missing_args(job))?;
             let ids = args.read().old_physical_table_ids.get().snapshot();
-            batch_delete_tables_range(wrapper, job_id, &ids, alloc)?;
+            batch_delete_tables_range(wrapper, job_id, &ids, alloc, "drop partition: physical table ID(s)")?;
         }
         ActionType::ACTION_REORGANIZE_PARTITION
         | ActionType::ACTION_REMOVE_PARTITIONING
@@ -275,17 +275,18 @@ fn insert_job_into_delete_range_table(
                     index.table_id,
                     &[index.index_id],
                     alloc,
+                    "reorganize partition, replaced global indexes",
                 )?;
             }
             let ids = args.old_physical_table_ids.get().snapshot();
-            batch_delete_tables_range(wrapper, job_id, &ids, alloc)?;
+            batch_delete_tables_range(wrapper, job_id, &ids, alloc, "reorganize partition: physical table ID(s)")?;
         }
         ActionType::ACTION_TRUNCATE_TABLE_PARTITION => {
             let args = tidb_model::get_truncate_table_args(job)
                 .map_err(args_error)?
                 .ok_or_else(|| missing_args(job))?;
             let ids = args.read().old_partition_ids.get().snapshot();
-            batch_delete_tables_range(wrapper, job_id, &ids, alloc)?;
+            batch_delete_tables_range(wrapper, job_id, &ids, alloc, "truncate partition: physical table ID(s)")?;
         }
         // Add index records its ranges because a cancelled one rolls back.
         ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY => {
@@ -308,7 +309,7 @@ fn insert_job_into_delete_range_table(
                     vec![temp_index_id]
                 };
                 if index.is_global {
-                    batch_delete_indices_range(wrapper, job_id, job.table_id, &index_ids, alloc)?;
+                    batch_delete_indices_range(wrapper, job_id, job.table_id, &index_ids, alloc, "add index: physical table ID(s)")?;
                 } else {
                     for physical_id in &physical_ids {
                         batch_delete_indices_range(
@@ -317,6 +318,7 @@ fn insert_job_into_delete_range_table(
                             *physical_id,
                             &index_ids,
                             alloc,
+                            "add index: physical table ID(s)",
                         )?;
                     }
                 }
@@ -336,7 +338,7 @@ fn insert_job_into_delete_range_table(
             let partition_ids = args.partition_ids.snapshot();
             // No partition ids: a global index, even on a partitioned table.
             if partition_ids.is_empty() {
-                batch_delete_indices_range(wrapper, job_id, job.table_id, &[index_id], alloc)?;
+                batch_delete_indices_range(wrapper, job_id, job.table_id, &[index_id], alloc, "drop index: table ID")?;
             } else {
                 tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/checkDropGlobalIndex", |val| {
                     if val.bool() {
@@ -344,7 +346,7 @@ fn insert_job_into_delete_range_table(
                     }
                 });
                 for physical_id in partition_ids {
-                    batch_delete_indices_range(wrapper, job_id, physical_id, &[index_id], alloc)?;
+                    batch_delete_indices_range(wrapper, job_id, physical_id, &[index_id], alloc, "drop index: partition table ID")?;
                 }
             }
         }
@@ -361,6 +363,7 @@ fn insert_job_into_delete_range_table(
                         job.table_id,
                         &args.index_ids,
                         alloc,
+                        "drop column: table ID",
                     )?;
                 } else {
                     for physical_id in &args.partition_ids {
@@ -370,6 +373,7 @@ fn insert_job_into_delete_range_table(
                             *physical_id,
                             &args.index_ids,
                             alloc,
+                            "drop column: partition table ID",
                         )?;
                     }
                 }
@@ -384,7 +388,7 @@ fn insert_job_into_delete_range_table(
                 return Ok(());
             }
             if args.partition_ids.is_empty() {
-                batch_delete_indices_range(wrapper, job_id, job.table_id, &args.index_ids, alloc)?;
+                batch_delete_indices_range(wrapper, job_id, job.table_id, &args.index_ids, alloc, "modify column: table ID")?;
             } else {
                 for physical_id in &args.partition_ids {
                     batch_delete_indices_range(
@@ -393,6 +397,7 @@ fn insert_job_into_delete_range_table(
                         *physical_id,
                         &args.index_ids,
                         alloc,
+                        "modify column: partition table ID",
                     )?;
                 }
             }
@@ -409,7 +414,17 @@ fn batch_delete_indices_range(
     table_id: i64,
     index_ids: &[i64],
     alloc: &mut ElementIdAlloc,
+    comment: &str,
 ) -> Result<(), DdlPlanError> {
+    ddl_logger().info(
+        "insert into delete-range indices",
+        &[
+            Field::new("jobID", Value::I64(job_id)),
+            Field::new("tableID", Value::I64(table_id)),
+            Field::new("indexIDs", Value::Array(index_ids.iter().map(|id| Value::I64(*id)).collect())),
+            Field::string("comment", comment),
+        ],
+    );
     let mut sql = String::from(INSERT_DELETE_RANGE_SQL_PREFIX);
     wrapper.prepare_params_list(index_ids.len() * 5);
     let Some(table_id) = wrapper.rewrite_table_id(table_id) else {
@@ -439,7 +454,16 @@ fn batch_delete_tables_range(
     job_id: i64,
     table_ids: &[i64],
     alloc: &mut ElementIdAlloc,
+    comment: &str,
 ) -> Result<(), DdlPlanError> {
+    ddl_logger().info(
+        "insert into delete-range table",
+        &[
+            Field::new("jobID", Value::I64(job_id)),
+            Field::new("tableIDs", Value::Array(table_ids.iter().map(|id| Value::I64(*id)).collect())),
+            Field::string("comment", comment),
+        ],
+    );
     let mut sql = String::from(INSERT_DELETE_RANGE_SQL_PREFIX);
     wrapper.prepare_params_list(table_ids.len() * 5);
     let mut row_count = 0;

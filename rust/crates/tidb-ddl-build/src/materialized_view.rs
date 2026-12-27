@@ -630,7 +630,8 @@ pub fn eval_materialized_schedule_expr(
 /// purge or refresh time (unix seconds, `None` for NULL) a DDL stores for a
 /// `START WITH` / `NEXT` schedule, and whether the stored value is replaced.
 /// A `START WITH` within ten seconds of `now` defers to `NEXT` when there is
-/// one.
+/// one. `log_null_update` hears the clause that evaluated to NULL and the two
+/// trimmed expressions (Go `logNullUpdate`).
 ///
 /// # Errors
 ///
@@ -640,27 +641,34 @@ pub fn derive_materialized_schedule_next_unix_seconds(
     next_expr: &str,
     schedule_sql_mode: i64,
     now: chrono::DateTime<chrono::Utc>,
+    log_null_update: &dyn Fn(&str, &str, &str),
 ) -> Result<(Option<i64>, bool), MysqlError> {
     let (start_expr, next_expr) = (start_expr.trim(), next_expr.trim());
     if start_expr.is_empty() && next_expr.is_empty() {
         return Ok((None, true));
     }
     let eval = |expr: &str| eval_materialized_schedule_expr(expr, schedule_sql_mode, now);
-    let unix = |time: Option<tidb_datatype::Time>| time.map(materialized_schedule_time_to_unix_seconds).transpose();
+    let next_time = || match eval(next_expr)? {
+        Some(next_at) => Ok((Some(materialized_schedule_time_to_unix_seconds(next_at)?), true)),
+        None => {
+            log_null_update("NEXT", start_expr, next_expr);
+            Ok((None, true))
+        }
+    };
     if !start_expr.is_empty() {
         let Some(start_at) = eval(start_expr)? else {
+            log_null_update("START WITH", start_expr, next_expr);
             return Ok((None, true));
         };
-        if next_expr.is_empty() {
-            return Ok((unix(Some(start_at))?, true));
-        }
         let near_now = now + chrono::Duration::seconds(10);
-        if start_at.go_time(&chrono::Utc).map_err(|error| MysqlError::unknown(error.to_string()))? < near_now {
-            return Ok((unix(eval(next_expr)?)?, true));
+        if !next_expr.is_empty()
+            && start_at.go_time(&chrono::Utc).map_err(|error| MysqlError::unknown(error.to_string()))? < near_now
+        {
+            return next_time();
         }
-        return Ok((unix(Some(start_at))?, true));
+        return Ok((Some(materialized_schedule_time_to_unix_seconds(start_at)?), true));
     }
-    Ok((unix(eval(next_expr)?)?, true))
+    next_time()
 }
 
 #[cfg(test)]
@@ -762,7 +770,7 @@ mod tests {
         use chrono::TimeZone as _;
         let now = chrono::Utc.with_ymd_and_hms(2026, 11, 18, 3, 4, 5).unwrap();
         let mode = 1_436_549_152; // Go's default SQL mode.
-        let derive = |start: &str, next: &str| derive_materialized_schedule_next_unix_seconds(start, next, mode, now);
+        let derive = |start: &str, next: &str| derive_materialized_schedule_next_unix_seconds(start, next, mode, now, &|_, _, _| {});
         assert_eq!(derive("", "").unwrap(), (None, true));
         assert_eq!(
             derive("NOW()", "DATE_ADD(NOW(), INTERVAL 1 HOUR)").unwrap(),

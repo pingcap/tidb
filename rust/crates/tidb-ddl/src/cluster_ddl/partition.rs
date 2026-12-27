@@ -541,8 +541,8 @@ fn clean_global_index_entries_from_dropped_partitions(
             metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
         };
     match outcome.map(|outcome| &outcome.result) {
-        // Only an index reorganization answers an error.
-        Some(ReorgResult::Error(error) | ReorgResult::StepError(error)) => Err(error.clone()),
+        // The job retries with the error counted.
+        Some(ReorgResult::Failed { error, .. } | ReorgResult::StepError(error)) => Err(error.clone()),
         // Go `getReorgInfoFromPartitions`: the first visit persists the
         // snapshot.
         None if active.job.snapshot_version == 0 => {
@@ -575,10 +575,6 @@ fn clean_global_index_entries_from_dropped_partitions(
         Some(ReorgResult::Done(rows)) => {
             active.job.row_count = *rows;
             Ok(None)
-        }
-        // The job retries with the error counted.
-        Some(ReorgResult::Failed { code, message, identity, .. }) => {
-            Err(crate::cluster_ddl::reorg_failure(*code, message, *identity))
         }
         Some(ReorgResult::Checked(_) | ReorgResult::AutoPaused { .. } | ReorgResult::Built(_)) => Err(DdlPlanError::Encode(
             "a global-index cleanup got a check's outcome".to_owned(),

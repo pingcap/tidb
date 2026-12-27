@@ -74,19 +74,29 @@ fn a_transaction_counts_the_states_it_enters() {
         ["idle", "executing_sql", "acquiring_lock", "committing", "rolling_back"]
             .map(|state| TXN_STATE_ENTERING_COUNT.with_label_values(&[state]).get() as u64)
     };
-    for (sql, states) in [
-        ("begin", [1, 1, 0, 0, 0]),
-        ("insert into tidb values ('t1', '', '')", [1, 2, 1, 0, 0]),
-        ("commit", [0, 1, 0, 1, 0]),
-        ("begin", [1, 1, 0, 0, 0]),
-        ("insert into tidb values ('t2', '', '')", [1, 2, 1, 0, 0]),
-        ("rollback", [0, 1, 0, 0, 1]),
-    ] {
-        let before = entered();
-        tk.must_exec(sql);
-        let now = entered();
-        assert_eq!(std::array::from_fn::<u64, 5, _>(|state| now[state] - before[state]), states, "{sql}");
+    // The counters are the process's: a background session's transaction adds
+    // to them now and then, so each statement's own count is its smallest.
+    let mut counted = [[u64::MAX; 5]; 6];
+    for round in 0..5 {
+        for (sql, counted) in [
+            "begin".to_owned(),
+            format!("insert into tidb values ('t1-{round}', '', '')"),
+            "commit".to_owned(),
+            "begin".to_owned(),
+            format!("insert into tidb values ('t2-{round}', '', '')"),
+            "rollback".to_owned(),
+        ]
+        .iter()
+        .zip(&mut counted)
+        {
+            let before = entered();
+            tk.must_exec(sql);
+            let now = entered();
+            *counted = std::array::from_fn(|state| counted[state].min(now[state] - before[state]));
+        }
     }
+    let (begin, insert) = ([1, 1, 0, 0, 0], [1, 2, 1, 0, 0]);
+    assert_eq!(counted, [begin, insert, [0, 1, 0, 1, 0], begin, insert, [0, 1, 0, 0, 1]]);
 }
 
 /// Go `recordOnTransactionExecution`, `recordAbortTxnDuration` and

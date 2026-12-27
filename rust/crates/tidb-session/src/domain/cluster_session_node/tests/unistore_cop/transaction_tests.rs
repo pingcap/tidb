@@ -5227,6 +5227,7 @@ fn a_step_sessions_statements_all_commit_with_the_step_as_go() {
                 tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::new(stack.opener.clone()), std::time::Duration::from_secs(20)),
             ))),
             seq_allocator: Default::default(),
+            check_owner: Arc::new(|| Ok(())),
         };
         for a in [1, 2, 3] {
             step.execute(

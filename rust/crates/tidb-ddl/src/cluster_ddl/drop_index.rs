@@ -237,6 +237,29 @@ fn check_drop_index(
     Ok((stored, Ok(indexes)))
 }
 
+/// The step in which `onDropIndex` removes `indexes`: they leave the table,
+/// and TiFlash learns of a dropped columnar index. Returns the removed IDs.
+pub(super) fn drop_index_infos(
+    txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    info: &mut TableInfo,
+    indexes: &[GoShared<IndexInfo>],
+    start_ts: u64,
+) -> Result<(super::DdlWrite, Vec<i64>), DdlPlanError> {
+    let index_ids: Vec<i64> = indexes.iter().map(|index| index.read().id).collect();
+    for index_id in &index_ids {
+        remove_index_and_hidden_columns(info, *index_id);
+    }
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockExceedErrorLimit").is_some_and(|val| val.bool()) {
+        panic!("panic test in cancelling add index");
+    }
+    let write = update_version_and_table_info(txn, active, active.job.schema_id, info, true, start_ts)?;
+    if indexes[0].read().is_columnar_index() {
+        sync_dropped_columnar_index(info.id);
+    }
+    Ok((write, index_ids))
+}
+
 /// Go `onDropIndex` for a DROP INDEX / DROP PRIMARY KEY job.
 pub(super) fn on_drop_index(
     txn: &mut JobTxn<'_>,
@@ -304,16 +327,7 @@ pub(super) fn on_drop_index(
     }
     // Delete-reorganization -> absent.
     let first = indexes[0].read().clone_like_go();
-    let mut index_ids = Vec::new();
-    for index in &indexes {
-        let index_id = index.read().id;
-        index_ids.push(index_id);
-        remove_index_and_hidden_columns(&mut info, index_id);
-    }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockExceedErrorLimit").is_some_and(|val| val.bool()) {
-        panic!("panic test in cancelling add index");
-    }
-    let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+    let (write, index_ids) = drop_index_infos(txn, active, &mut info, &indexes, start_ts)?;
     active.job.finish_table_job(
         JobState::DONE,
         SchemaState::NONE,
@@ -333,6 +347,7 @@ pub(super) fn on_drop_index(
             let mut arg = arg.write();
             arg.index_id = index_ids[0];
             arg.is_columnar = first.is_columnar_index();
+            arg.columnar_index_type = first.get_columnar_index_type();
         }
         if !first.global {
             args.partition_ids = partition_ids(&stored).into();
@@ -347,6 +362,17 @@ pub(super) fn on_drop_index(
         run_error: None,
         reorg: None,
     })
+}
+
+/// Go `onDropIndex`, a columnar index's: TiFlash is told of the new schema,
+/// and a failure to is only logged.
+pub(super) fn sync_dropped_columnar_index(table_id: i64) {
+    if let Err(error) = tidb_domain_infosync::tiflash_manager::sync_tiflash_table_schema(table_id) {
+        tidb_ddl_logutil::ddl_logger().warn(
+            "run drop column index but syncing TiFlash schema failed",
+            &[tidb_logutil::zap_error(error)],
+        );
+    }
 }
 
 /// Go `rollingbackDropIndex`: only a job whose index is still public can be

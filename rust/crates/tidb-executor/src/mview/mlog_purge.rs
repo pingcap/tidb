@@ -163,17 +163,16 @@ fn derive_mlog_purge_next_unix_seconds(target: &PurgeTarget) -> Result<(Option<i
     if info.purge_next.trim().is_empty() {
         return Ok((None, true));
     }
-    let (next, should_update) = tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
+    tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
         "",
         &info.purge_next,
         info.purge_schedule_sql_mode,
         chrono::Utc::now(),
+        &|_, _, next| {
+            log_runtime_materialized_view_log_purge_next_unix_seconds_update_null(&target.schema, &target.mlog_name, next);
+        },
     )
-    .map_err(DriverError::Mysql)?;
-    if next.is_none() && should_update {
-        log_runtime_materialized_view_log_purge_next_unix_seconds_update_null(&target.schema, &target.mlog_name, &info.purge_next);
-    }
-    Ok((next, should_update))
+    .map_err(DriverError::Mysql)
 }
 
 /// Go master `logRuntimeMaterializedViewLogPurgeNextUnixSecondsUpdateNull`.

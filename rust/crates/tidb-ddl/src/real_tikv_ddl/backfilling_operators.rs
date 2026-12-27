@@ -1526,6 +1526,13 @@ impl TempIndexResultSink {
     }
 }
 
+/// Go `tempIndexResultSink.collectResult`'s `<-s.ctx.Done()`.
+fn temp_index_sink_canceled(ctx: &Context) -> OperatorError {
+    let error = ctx.err().unwrap_or_else(OperatorError::canceled);
+    tidb_logutil::bg_logger().info("temp index result sink context done", &[tidb_logutil::zap_error(&error)]);
+    error
+}
+
 /// Go `tempIndexResultSink.collectResult`.
 fn collect_temp_index_result(
     ctx: &Context,
@@ -1536,8 +1543,8 @@ fn collect_temp_index_result(
     let [own, parent] = ctx.done();
     loop {
         tidb_goruntime::select! {
-            recv(own) -> _ => return Err(ctx.err().unwrap_or_else(OperatorError::canceled)),
-            recv(parent) -> _ => return Err(ctx.err().unwrap_or_else(OperatorError::canceled)),
+            recv(own) -> _ => return Err(temp_index_sink_canceled(ctx)),
+            recv(parent) -> _ => return Err(temp_index_sink_canceled(ctx)),
             recv(receiver) -> result => {
                 let Ok(result) = result else {
                     return Ok(());

@@ -706,18 +706,18 @@ pub(super) fn on_flashback_cluster(
             let region_store = flashback_region_store(sessions)?;
             let concurrency = tidb_vardef::get_ddl_flashback_concurrency() as usize;
             split_regions_by_key_ranges(&tidb_gocontext::Context::background(), region_store.as_ref(), &key_ranges);
-            let mut total_regions = 0_u64;
+            let total_regions = std::sync::Arc::default();
             for (start_key, end_key) in &key_ranges {
-                total_regions += region_store
-                    .prepare_flashback_to_version(flashback_ts, start_ts, start_key, end_key, concurrency)
-                    .map_err(unknown)?;
+                region_store
+                    .prepare_flashback_to_version(flashback_ts, start_ts, start_key, end_key, concurrency, &total_regions)
+                    .map_err(flashback_failed)?;
             }
             // We should get commitTS here to avoid lost commitTS when TiDB
             // crashed during send flashback RPC.
             let commit_ts = pool.current_version().map_err(DdlPlanError::from_mysql_error)?;
             {
                 let mut args = args.write();
-                args.locked_region_cnt = total_regions;
+                args.locked_region_cnt = total_regions.load(std::sync::atomic::Ordering::Acquire);
                 args.commit_ts = commit_ts;
             }
             active.job.fill_args(Some(args.clone()));
@@ -735,14 +735,27 @@ pub(super) fn on_flashback_cluster(
                 return Ok(args_step(job_only_write(active.job.id, mutations)));
             }
             let (flashback_ts, start_ts, key_ranges) = flashback_rpc_args(&args.read());
-            let commit_ts = args.read().commit_ts;
+            let (commit_ts, locked_regions) = {
+                let args = args.read();
+                (args.commit_ts, args.locked_region_cnt)
+            };
+            let completed_regions = std::sync::Arc::default();
             let region_store = flashback_region_store(sessions)?;
             let concurrency = tidb_vardef::get_ddl_flashback_concurrency() as usize;
             for (start_key, end_key) in &key_ranges {
                 // Use same startTS as prepare phase to simulate 1PC txn.
                 region_store
-                    .flashback_to_version(flashback_ts, start_ts, commit_ts, start_key, end_key, concurrency)
-                    .map_err(unknown)?;
+                    .flashback_to_version(
+                        flashback_ts,
+                        start_ts,
+                        commit_ts,
+                        start_key,
+                        end_key,
+                        concurrency,
+                        &completed_regions,
+                        locked_regions,
+                    )
+                    .map_err(flashback_failed)?;
             }
             append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::flashback_cluster())])?;
             let step = flashback_schema_version_step(txn, active, mutations)?;
@@ -752,6 +765,11 @@ pub(super) fn on_flashback_cluster(
         }
         _ => Ok(args_step(job_only_write(active.job.id, Vec::new()))),
     }
+}
+
+fn flashback_failed(error: String) -> DdlPlanError {
+    tidb_ddl_logutil::ddl_logger().warn("Get error when do flashback", &[tidb_logutil::zap_error(&error)]);
+    unknown(error)
 }
 
 type FlashbackRanges = Vec<(Vec<u8>, Vec<u8>)>;
@@ -826,6 +844,14 @@ pub fn flashback_cluster_job(
     flashback_ts: u64,
     job_context: &dyn DdlSessionContext,
 ) -> tidb_ddl_jobsubmit::JobSpec {
+    let time = chrono::DateTime::from_timestamp_millis(physical(flashback_ts)).unwrap_or_default();
+    tidb_ddl_logutil::ddl_logger().info(
+        "get flashback cluster job",
+        &[tidb_log::Field::string(
+            "flashbackTS",
+            tidb_go_time_layout::go_time_string(time.with_timezone(&chrono::Local)),
+        )],
+    );
     let mut job = session_job(job_context, ActionType::ACTION_FLASHBACK_CLUSTER);
     // FLASHBACK CLUSTER affects all schemas and tables.
     job.involving_schema_info = GoSharedSlice::from_vec(vec![tidb_model::InvolvingSchemaInfo {

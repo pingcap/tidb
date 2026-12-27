@@ -88,6 +88,7 @@ fn run_emulator<S>(
 ) where
     S: StoreClient,
 {
+    tidb_ddl_logutil::ddl_logger().info("start delRange emulator", &[]);
     while woken.recv().is_ok() {
         if !tidb_ddl_util::is_emulator_gc_enable() {
             continue;

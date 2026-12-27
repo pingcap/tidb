@@ -198,8 +198,8 @@ pub enum ClusterDdlError {
     ConcurrentSchemaChange {
         /// The version this statement planned to produce.
         planned_version: i64,
-        /// TiKV's own conflict diagnostic.
-        detail: String,
+        /// The conflict, as the store reported it.
+        error: SqlQueryError,
     },
     /// A determinate commit failure with the exact driver error identity Go
     /// exposes through `ToTiDBErr`.
@@ -230,12 +230,13 @@ impl fmt::Display for ClusterDdlError {
             Self::Transaction(error) => write!(formatter, "catalog transaction: {error}"),
             Self::ConcurrentSchemaChange {
                 planned_version,
-                detail,
+                error,
             } => write!(
                 formatter,
                 "another DDL changed the catalog while this statement was preparing schema \
                  version {planned_version}; this node performs DDL as the single catalog \
-                 writer and refuses to interleave: {detail}"
+                 writer and refuses to interleave: {}",
+                error.message
             ),
             // Go `pkg/parser/terror/terror.go:265-269`:
             // `mysql.Message("execution result undetermined", nil)`.
@@ -850,6 +851,22 @@ pub(crate) fn is_retryable_job_error(error: &DdlPlanError, error_count: i64, lim
     error_count.wrapping_add(1) < limit && crate::index::is_retryable_error(error, true)
 }
 
+/// Go `kv.IsTxnRetryableError` of an error's identity.
+fn is_txn_retryable_identity(identity: Option<tidb_terror::TerrorIdentity>) -> bool {
+    [
+        &tidb_kv::kv_errors::ERR_TXN_RETRYABLE,
+        &tidb_kv::kv_errors::ERR_WRITE_CONFLICT,
+        &tidb_kv::kv_errors::ERR_WRITE_CONFLICT_IN_TI_DB,
+    ]
+    .iter()
+    .any(|retryable| identity == Some(retryable.identity()))
+}
+
+/// Go `kv.IsTxnRetryableError` of a job's error.
+pub(crate) fn is_txn_retryable_job_error(error: &DdlPlanError) -> bool {
+    is_txn_retryable_identity(error.identity())
+}
+
 // Go worker.loadGlobalVars uses an independent session: a SET GLOBAL committed
 // after the action snapshot must affect this error. Failed refresh retains the
 // process value published by the previous refresh or local SET GLOBAL.
@@ -873,12 +890,7 @@ pub(crate) fn refresh_ddl_error_count_limit(
     match refreshed {
         Ok(Some(limit)) => tidb_vardef::set_ddl_error_count_limit(limit),
         Ok(None) => {}
-        // Go's `jobCtx.logger` is `DDLLogger().With(zap.Int64("jobID", ...))`.
-        Err(error) => tidb_ddl_logutil::ddl_logger()
-            .with_fields(&[tidb_log::Field::new(
-                "jobID",
-                tidb_log::Value::I64(ddl_job_id),
-            )])
+        Err(error) => crate::cluster_ddl::job_logger(ddl_job_id)
             .error("load DDL global variable failed", &[zap_error(error)]),
     }
     tidb_vardef::ddl_error_count_limit()
@@ -1214,9 +1226,7 @@ fn clean_mdl_info(
 /// Go `jobCtx.logger`, with `zap.Stringer("job", job)`.
 fn log_job(job: &tidb_model::Job, message: &str, mut fields: Vec<tidb_log::Field>) {
     fields.push(tidb_log::Field::string("job", job.to_string()));
-    tidb_ddl_logutil::ddl_logger()
-        .with_fields(&[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id))])
-        .info(message, &fields);
+    crate::cluster_ddl::job_logger(job.id).info(message, &fields);
 }
 
 /// Go `waitVersionSynced` / `waitVersionSyncedWithoutMDL`.
@@ -1293,6 +1303,27 @@ fn handle_job_done(
         job_done.notify_done();
     }
     tidb_metrics::ddl::observe_ddl_worker_operation("handle_job_done", "*", "*", started);
+}
+
+/// Deletes what the nodes wrote about a finished job's versions.
+fn clean_job_versions(schema_sync: &dyn DdlSchemaSync, job_id: i64) {
+    if let Err(error) = schema_sync.clean_job_versions(job_id) {
+        tidb_ddl_logutil::ddl_logger().warn(
+            "delete versions failed",
+            &[tidb_log::Field::new("job ID", tidb_log::Value::I64(job_id)), zap_error(error)],
+        );
+    }
+}
+
+/// The line of a committed step that published no schema version; a
+/// reorganization still in progress has none.
+fn log_unchanged_schema_version(job: &tidb_model::Job) {
+    if job.state != tidb_model::JobState::RUNNING || job.schema_state != tidb_model::SchemaState::WRITE_REORGANIZATION {
+        tidb_ddl_logutil::ddl_logger().info(
+            "schema version doesn't change",
+            &[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id))],
+        );
+    }
 }
 
 /// Go `jobScheduler.transitOneJobStepAndWaitSync`: recover the previous
@@ -1411,15 +1442,7 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
             DdlPhaseOutcome::Committed(committed) if committed.persisted_job_terminal => {
                 handle_job_done(schema_state, &committed.job, job_done, started);
                 if schema_state.mdl_enabled {
-                    if let Err(error) = schema_sync.clean_job_versions(ddl_job_id) {
-                        tidb_ddl_logutil::ddl_logger().warn(
-                            "delete versions failed",
-                            &[
-                                tidb_log::Field::new("job ID", tidb_log::Value::I64(ddl_job_id)),
-                                zap_error(error),
-                            ],
-                        );
-                    }
+                    clean_job_versions(schema_sync, ddl_job_id);
                 }
                 let mut job = committed.job;
                 mock_down_before_update_global_version(&committed.report)?;
@@ -1446,6 +1469,7 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                 // calls it now.
                 let mut job = committed.job;
                 if schema_state.pending_version.is_none() {
+                    log_unchanged_schema_version(&job);
                     tidb_failpoint::inject_call(
                         "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced",
                         &mut ((*job).clone(), 0_i64),
@@ -1979,6 +2003,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
                 pool: Arc::clone(&sess_pool), buffer: buffer.clone(),
                 sql: Arc::clone(&step_sql), start_mode: backfiller.start_mode(),
                 step_ctx: Default::default(), schema_ver: Arc::clone(&schema_ver), seq_allocator: Arc::clone(&seq_allocator),
+                check_owner: Arc::new(|| Ok(())),
             }, start_ts, write.ddl_job_id, write.schema_version, owner_id,
         );
         if let Err(error) = registered {
@@ -2070,20 +2095,11 @@ pub fn classify_session_ddl_commit_error(
             "the session transaction returned no commit verdict".to_owned(),
         );
     }
-    // Go `kv.IsTxnRetryableError`. Every catalog change writes
-    // `SchemaVersionKey` from a value it read, so a write conflict here means
-    // the same thing it means on the meta-only path: something else committed
-    // over this transaction's snapshot.
-    let retryable = [
-        &tidb_kv::kv_errors::ERR_TXN_RETRYABLE,
-        &tidb_kv::kv_errors::ERR_WRITE_CONFLICT,
-        &tidb_kv::kv_errors::ERR_WRITE_CONFLICT_IN_TI_DB,
-    ];
-    if retryable.iter().any(|retryable| error.identity == Some(retryable.identity())) {
-        ClusterDdlError::ConcurrentSchemaChange {
-            planned_version,
-            detail: error.message,
-        }
+    // Every catalog change writes `SchemaVersionKey` from a value it read, so
+    // a write conflict here means the same thing it means on the meta-only
+    // path: something else committed over this transaction's snapshot.
+    if is_txn_retryable_identity(error.identity) {
+        ClusterDdlError::ConcurrentSchemaChange { planned_version, error }
     } else {
         ClusterDdlError::Commit(error)
     }

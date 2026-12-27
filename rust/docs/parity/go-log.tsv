@@ -10,7 +10,6 @@ pkg/bindinfo	utils.go	Debug	unexpected statement type when generating bind SQL
 pkg/bindinfo	utils.go	Info	update binding usage info to storage
 pkg/config	config.go	Warn	skip invalid error message extension config
 pkg/ddl	add_column.go	Error	set default value failed
-pkg/ddl	add_column.go	Info	run add column job
 pkg/ddl	add_column.go	Warn	decode enum binary literal to utf-8 failed
 pkg/ddl	affinity_reconcile.go	Debug	skip affinity reconcile because PD does not support affinity API
 pkg/ddl	affinity_reconcile.go	Debug	skip affinity reconcile round because InfoCache has not synced snapshot schema version
@@ -29,182 +28,56 @@ pkg/ddl	affinity_reconcile.go	Warn	get session for affinity reconcile failed
 pkg/ddl	affinity_reconcile.go	Warn	reconcile failed to create missing affinity groups in PD
 pkg/ddl	affinity_reconcile.go	Warn	reconcile failed to delete orphan affinity groups from PD
 pkg/ddl	affinity_reconcile.go	Warn	session pool is unavailable for affinity reconcile
-pkg/ddl	backfilling.go	Debug	backfill worker got task
 pkg/ddl	backfilling.go	Error	adjust ddl job config failed
-pkg/ddl	backfilling.go	Error	cannot register new engine
-pkg/ddl	backfilling.go	Info	backfill worker exit
 pkg/ddl	backfilling.go	Info	backfill worker exit on context done
-pkg/ddl	backfilling.go	Info	backfill worker exit on error
-pkg/ddl	backfilling.go	Info	get backfill range task, change end key
-pkg/ddl	backfilling.go	Info	get backfill range task, get reverse key failed
 pkg/ddl	backfilling_clean_s3.go	Warn	failed to parse cloud storage uri
 pkg/ddl	backfilling_dist_scheduler.go	Error	meet empty kv group when getting subtask summary
-pkg/ddl	backfilling_dist_scheduler.go	Info	available local disk space resource
-pkg/ddl	backfilling_dist_scheduler.go	Info	calculate region batch
-pkg/ddl	backfilling_dist_scheduler.go	Warn	invalid modify type
-pkg/ddl	backfilling_merge_temp.go	Info	initialize merge temp index executor by meta
-pkg/ddl	backfilling_merge_temp.go	Info	merge temp index executor clean up subtask env
-pkg/ddl	backfilling_merge_temp.go	Info	merge temp index executor run subtask
-pkg/ddl	backfilling_operators.go	Info	temp index result sink context done
-pkg/ddl	backfilling_read_index.go	Error	cannot register new engine
 pkg/ddl	backfilling_read_index.go	Error	get table range error
-pkg/ddl	cluster.go	Info	flashback cluster stats
-pkg/ddl	cluster.go	Info	send flashback request
-pkg/ddl	cluster.go	Info	send prepare flashback request
-pkg/ddl	cluster.go	Warn	Get error when do flashback
 pkg/ddl	cluster.go	Warn	flashback miss resp body
 pkg/ddl	cluster.go	Warn	prepare flashback miss resp body
-pkg/ddl	cluster.go	Warn	send request meets error
 pkg/ddl	column.go	Debug	txn fetches handle info
 pkg/ddl	column.go	Error	Element type for updateColumnWorker incorrect
-pkg/ddl	column.go	Info	start to update table row
-pkg/ddl	create_table.go	Info	Set TiFlash replica pd rule for partitioned table when creating
-pkg/ddl	create_table.go	Info	Set TiFlash replica pd rule when creating
 pkg/ddl	create_table.go	Warn	failed to roll back TTL table registration in external workload controller
-pkg/ddl	ddl.go	Debug	Job ID from meta is not consistent with requested job id,
 pkg/ddl	ddl.go	Error	Error publish schema change event
-pkg/ddl	ddl.go	Info	DDL closed
-pkg/ddl	ddl.go	Info	change global index V1 support
-pkg/ddl	ddl.go	Info	change job version in use
-pkg/ddl	ddl.go	Info	cluster compatibility checks remain pending, start detecting
-pkg/ddl	ddl.go	Info	stop DDL
-pkg/ddl	ddl.go	Warn	parse server version failed
-pkg/ddl	ddl.go	Warn	unknown server version, might be changed directly in config
 pkg/ddl	ddl_history.go	Info	failpoint history-ddl-jobs-limit
-pkg/ddl	ddl_tiflash_api.go	Debug	columnarProgress
-pkg/ddl	ddl_tiflash_api.go	Debug	tiflashProgress
-pkg/ddl	ddl_tiflash_api.go	Debug	updateTiFlashWriteStores finished
 pkg/ddl	ddl_tiflash_api.go	Error	failed to get session for pollTiFlashReplicaStatus
 pkg/ddl	ddl_tiflash_api.go	Error	failed to get sessionPool for refreshTiFlashTicker
 pkg/ddl	ddl_tiflash_api.go	Error	get tiflash sync progress from cache failed
 pkg/ddl	ddl_tiflash_api.go	Error	update tiflash sync progress cache failed
 pkg/ddl	ddl_tiflash_api.go	Fatal	TiFlashManagement init failed
-pkg/ddl	ddl_tiflash_api.go	Info	table has no TiFlash replica
 pkg/ddl	ddl_tiflash_api.go	Warn	refreshTiFlashPlacementRules returns error
 pkg/ddl	ddl_workerpool.go	Info	closing workerPool
-pkg/ddl	delete_range.go	Info	insert into delete-range indices
-pkg/ddl	delete_range.go	Info	insert into delete-range table
-pkg/ddl	delete_range.go	Info	start delRange emulator
 pkg/ddl	engine_attribute.go	Info	storage class: alter table settings
 pkg/ddl	engine_attribute.go	Info	storage class: create table with settings
 pkg/ddl	engine_attribute.go	Info	storage class: get settings from table info
-pkg/ddl	executor.go	Debug	DDL job is not in history, maybe not run
 pkg/ddl	executor.go	Error	Can't find related PARTITION definition in prepare stmt
-pkg/ddl	executor.go	Info	DDL job is failed
-pkg/ddl	executor.go	Info	DDL job is finished
-pkg/ddl	executor.go	Info	DDL job submitted
-pkg/ddl	executor.go	Info	DDL warnings doesn't match the warnings count
-pkg/ddl	executor.go	Info	abort batch add TiFlash replica
-pkg/ddl	executor.go	Info	finish batch add TiFlash replica
-pkg/ddl	executor.go	Info	get flashback cluster job
-pkg/ddl	executor.go	Info	processing schema table error
-pkg/ddl	executor.go	Info	skip processing table
-pkg/ddl	executor.go	Info	skip repeated processing table
-pkg/ddl	executor.go	Info	start batch add TiFlash replicas
 pkg/ddl	executor.go	Info	system variable tidb_analyze_version not found, use default value
 pkg/ddl	executor.go	Info	system variable tidb_scatter_region not found, use default value
 pkg/ddl	executor.go	Info	system variable tidb_stats_update_during_ddl not found, use default value
-pkg/ddl	executor.go	Info	too many unavailable tables, timeout
-pkg/ddl	executor.go	Info	too many unavailable tables, wait
-pkg/ddl	executor.go	Warn	Kill command could not cancel DDL job
 pkg/ddl	executor.go	Warn	admin check table before drop
 pkg/ddl	executor.go	Warn	discard internal session because tidb_enable_fast_table_check change failed
 pkg/ddl	executor.go	Warn	failed to read tidb_columnar_storage_enabled for columnar storage check: domain is unavailable
 pkg/ddl	index.go	Debug	txn fetches handle info
 pkg/ddl	index.go	Error	Element type for addIndexTxnWorker incorrect
 pkg/ddl	index.go	Error	find next partition ID failed
-pkg/ddl	index.go	Info	DDL is not the DDL owner
-pkg/ddl	index.go	Info	[ddl] run add columnar index job done
-pkg/ddl	index.go	Info	[ddl] run add index job
-pkg/ddl	index.go	Info	adjusted add-index task required slots
-pkg/ddl	index.go	Info	analyze table after create index context done
-pkg/ddl	index.go	Info	check if temp index is empty failed
-pkg/ddl	index.go	Info	index backfill state ready to merge
-pkg/ddl	index.go	Info	index backfill state running
-pkg/ddl	index.go	Info	index backfill state running, check columnar index process
-pkg/ddl	index.go	Info	job update reorg info
-pkg/ddl	index.go	Info	job update reorgInfo
-pkg/ddl	index.go	Info	run add index job done
-pkg/ddl	index.go	Info	start to add table index
-pkg/ddl	index.go	Info	start to clean up index
-pkg/ddl	index.go	Info	start to merge temp index
-pkg/ddl	index.go	Info	table is empty, skipping reorg work
-pkg/ddl	index.go	Info	task succeed, start to resume the ddl job
-pkg/ddl	index.go	Info	temp index is empty, skipping reorg work
-pkg/ddl	index.go	Warn	admin repair table : index's columns length equal to 0
-pkg/ddl	index.go	Warn	auto pause add-index DDL job because DXF task hit storage node disk full
-pkg/ddl	index.go	Warn	auto pause add-index DDL job because existing DXF task hit storage node disk full
 pkg/ddl	index.go	Warn	cannot get task manager
-pkg/ddl	index.go	Warn	check if table is empty failed
-pkg/ddl	index.go	Warn	check if temp index is empty failed
 pkg/ddl	index.go	Warn	current partition not found in the table definitions
-pkg/ddl	index.go	Warn	import index duplicate key, convert job to rollback
-pkg/ddl	index.go	Warn	job paused by user
-pkg/ddl	index.go	Warn	pause task error
-pkg/ddl	index.go	Warn	run add columnar index job failed, convert job to rollback
-pkg/ddl	index.go	Warn	run add index ingest job error
 pkg/ddl	index.go	Warn	run add index job failed, convert job to rollback, RemoveDDLReorgHandle failed
-pkg/ddl	index.go	Warn	run drop column index but syncing TiFlash schema failed
-pkg/ddl	index.go	Warn	run reorg job failed, convert job to rollback
 pkg/ddl	index_merge_tmp.go	Debug	merge temp index txn fetches handle info
-pkg/ddl	job_scheduler.go	Info	get global state and global state change
 pkg/ddl	job_scheduler.go	Info	no worker available now
 pkg/ddl	job_scheduler.go	Info	resume physical table ID from checkpoint
-pkg/ddl	job_scheduler.go	Info	scheduleLoop quit due to context canceled
-pkg/ddl	job_scheduler.go	Info	scheduleLoop quit due to context done
-pkg/ddl	job_scheduler.go	Info	the owner sets owner operator value
-pkg/ddl	job_scheduler.go	Warn	scheduleLoop failed, retrying
 pkg/ddl	job_scheduler.go	Warn	start worker watch channel closed
-pkg/ddl	job_worker.go	Debug	cancel DDL job
-pkg/ddl	job_worker.go	Debug	paused DDL job 
-pkg/ddl	job_worker.go	Debug	pausing DDL job 
-pkg/ddl	job_worker.go	Info	DDL job is cancelled normally
 pkg/ddl	job_worker.go	Info	DDL worker closed
-pkg/ddl	job_worker.go	Info	job is cancelled
-pkg/ddl	job_worker.go	Info	job is paused
-pkg/ddl	job_worker.go	Info	meet something wrong before update DDL job, shouldn't update raw args
-pkg/ddl	job_worker.go	Info	schema version doesn't change
-pkg/ddl	job_worker.go	Warn	DDL job error count exceed the limit, cancelling it now
-pkg/ddl	job_worker.go	Warn	run DDL job error
-pkg/ddl	materialized_view.go	Error	alter materialized view log purge: automatic purge schedule disabled because schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL
-pkg/ddl	materialized_view.go	Error	alter materialized view refresh: automatic refresh schedule disabled because schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL
-pkg/ddl	materialized_view.go	Warn	alter materialized view log purge: schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL
-pkg/ddl	materialized_view.go	Warn	alter materialized view refresh: failed to delete refresh alert after disabling schedule
-pkg/ddl	materialized_view.go	Warn	alter materialized view refresh: schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL
-pkg/ddl	modify_column.go	Error	the changing column has been removed
-pkg/ddl	modify_column.go	Info	precheck done, fallback to normal reorg
-pkg/ddl	modify_column.go	Info	run modify column job, find old column by name
 pkg/ddl	modify_column.go	Warn	run modify column job failed, RemoveDDLReorgHandle failed, can't convert job to rollback
-pkg/ddl	modify_column.go	Warn	run modify column job failed, convert job to rollback
-pkg/ddl	mview_schedule_expr.go	Error	create materialized view log: automatic purge schedule disabled because schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL
-pkg/ddl	mview_schedule_expr.go	Error	create materialized view: automatic refresh schedule disabled because schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL
-pkg/ddl	mview_schedule_expr.go	Warn	create materialized view log: purge schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL
-pkg/ddl	mview_schedule_expr.go	Warn	create materialized view: schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL
 pkg/ddl	mview_worker.go	Warn	load DDL error count limit failed
 pkg/ddl	owner_mgr.go	Error	close etcd client failed
 pkg/ddl	partition.go	Debug	txn fetches handle info
-pkg/ddl	partition.go	Error	Can't find INTERVAL definition in prepare stmt
-pkg/ddl	partition.go	Error	Exchange partition id changed, updating to actual id
 pkg/ddl	partition.go	Error	isPartExpr failed parsing expression!
 pkg/ddl	partition.go	Error	update tiflash sync progress cache failed
-pkg/ddl	partition.go	Info	Exchange partition id changed, updating to actual id
-pkg/ddl	partition.go	Info	Non touched partitions done
-pkg/ddl	partition.go	Info	update column and indexes
 pkg/ddl	partition.go	Warn	reorg partition job failed, RemoveDDLReorgHandle failed, can't convert job to rollback
-pkg/ddl	partition.go	Warn	reorg partition job failed, convert job to rollback
-pkg/ddl	reorg.go	Info	DDL is not the DDL owner
-pkg/ddl	reorg.go	Info	adjust range end key for old version ReorgMetas
-pkg/ddl	reorg.go	Info	get noop table range
-pkg/ddl	reorg.go	Info	job get table range
 pkg/ddl	reorg.go	Warn	owner ts mismatch, return timeout error and retry
-pkg/ddl	reorg_util.go	Info	initialize reorg meta
 pkg/ddl	reorg_util.go	Warn	store does not implement helper.Storage interface
-pkg/ddl	resource_group.go	Warn	convert to resource group failed
-pkg/ddl	resource_group.go	Warn	create resource group failed
-pkg/ddl	resource_group.go	Warn	update resource group failed
 pkg/ddl	rollingback.go	Info	run the cancelling DDL job
-pkg/ddl	rollingback.go	Info	the DDL job is cancelled normally
-pkg/ddl	rollingback.go	Warn	rollback DDL job error count exceed the limit, cancelled it now
 pkg/ddl	sanity_check.go	Error	decode job's delete range count failed
 pkg/ddl	sanity_check.go	Error	query delete range count failed
 pkg/ddl	schema.go	Warn	drop schema TTL external workload compensation failed
@@ -221,12 +94,7 @@ pkg/ddl	storage_class_transition.go	Warn	session pool is unavailable for storage
 pkg/ddl	storage_class_transition.go	Warn	storage class transition poll failed
 pkg/ddl	storage_class_transition.go	Warn	storage class transition status poll failed
 pkg/ddl	storage_class_transition.go	Warn	supersede orphaned storage class transition failed
-pkg/ddl	table.go	Error	ConfigureTiFlashPDForTable fails
 pkg/ddl	table.go	Error	DeleteTiFlashTableSyncProgress fails
-pkg/ddl	table.go	Info	Set TiFlash replica pd rule
-pkg/ddl	table.go	Info	Set TiFlash replica pd rule for partitioned table
-pkg/ddl	table.go	Info	TiFlash replica available
-pkg/ddl	table.go	Info	TiFlash replica become unavailable
 pkg/ddl	table.go	Warn	failed to delete retired table TiFlash sync progress after materialized view cutover
 pkg/ddl	table.go	Warn	truncate TTL external workload compensation failed
 pkg/ddl/ingest	disk_root.go	Info	local sort disk space check passed
@@ -286,8 +154,6 @@ pkg/domain/crossks	global_vars.go	Warn	global variable cache watch channel close
 pkg/domain/crossks	global_vars.go	Warn	reload global variable cache failed
 pkg/domain/infosync	info.go	Debug	CalculateColumnarIndexProgress
 pkg/domain/infosync	info.go	Debug	ReportMinStartTS
-pkg/domain/infosync	info.go	Debug	columnarProgress
-pkg/domain/infosync	info.go	Debug	tiflashProgress
 pkg/domain/infosync	info.go	Debug	updateTiFlashStores finished
 pkg/domain/infosync	info.go	Error	GetTiFlashProgressFromCache get info sync failed
 pkg/domain/infosync	info.go	Info	SetTiFlashPlacementRule

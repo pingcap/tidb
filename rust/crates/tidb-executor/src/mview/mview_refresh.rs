@@ -191,17 +191,14 @@ fn derive_runtime_materialized_schedule_next_unix_seconds(
     if !is_internal_sql {
         return Ok((None, false));
     }
-    let (next, should_update) = tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
+    tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
         "",
         &mview.refresh_next,
         mview.refresh_schedule_sql_mode,
         chrono::Utc::now(),
+        &|_, _, next| log_runtime_materialized_view_refresh_next_unix_seconds_update_null(schema, name, next),
     )
-    .map_err(DriverError::Mysql)?;
-    if next.is_none() && should_update {
-        log_runtime_materialized_view_refresh_next_unix_seconds_update_null(schema, name, &mview.refresh_next);
-    }
-    Ok((next, should_update))
+    .map_err(DriverError::Mysql)
 }
 
 /// Go master `logRuntimeMaterializedViewRefreshNextUnixSecondsUpdateNull`.

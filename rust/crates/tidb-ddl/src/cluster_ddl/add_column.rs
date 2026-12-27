@@ -359,6 +359,16 @@ pub(super) fn on_add_column(
             // Go appends the arguments' own pointer, so the re-encoded
             // arguments carry the column's id and state too.
             info.columns.push_handle_go(Some(added.clone()));
+            tidb_ddl_logutil::ddl_logger().info(
+                "run add column job",
+                &[
+                    tidb_log::Field::string("job", active.job.to_string()),
+                    tidb_log::Field::new(
+                        "columnInfo",
+                        tidb_log::Value::Reflect(serde_json::to_string(&*added.read()).unwrap_or_default()),
+                    ),
+                ],
+            );
             check_add_column_too_many_columns(info.columns.len())
                 .map_err(|error| cancel_ddl_job(active, error))?;
             check_unsupported_charset_for_tiflash(&info, &added.read())

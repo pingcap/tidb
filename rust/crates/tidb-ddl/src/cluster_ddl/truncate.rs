@@ -261,11 +261,16 @@ pub(super) fn on_truncate_table(
     if let Some((count, labels)) = tiflash_replica_spec(&info) {
         if let Some(partition) = info.get_partition_info() {
             let definitions = partition.read().definitions.snapshot();
-            configure_tiflash_pd_for_partitions(true, &definitions, count, &labels, info.id)
-                .map_err(|error| cancel_ddl_job(active, error))?;
+            configure_tiflash_pd_for_partitions(true, &definitions, count, &labels, info.id).map_err(|error| {
+                // Go's line names no error: it logs the wrong variable.
+                tidb_ddl_logutil::ddl_logger().error("ConfigureTiFlashPDForPartitions fails", &[]);
+                cancel_ddl_job(active, error)
+            })?;
         } else {
-            configure_tiflash_pd_for_table(new_table_id, count, &labels)
-                .map_err(|error| cancel_ddl_job(active, error))?;
+            configure_tiflash_pd_for_table(new_table_id, count, &labels).map_err(|error| {
+                tidb_ddl_logutil::ddl_logger().error("ConfigureTiFlashPDForTable fails", &[]);
+                cancel_ddl_job(active, error)
+            })?;
         }
     }
     if let Some(replica) = &info.tiflash_replica {

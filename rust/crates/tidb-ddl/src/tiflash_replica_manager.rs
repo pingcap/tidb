@@ -183,6 +183,16 @@ pub fn poll_available_table_progress(
         poll_max_count -= 1;
         let id = available_table_id.id;
         let Some(table) = replica_tables.iter().find(|table| table.id == id) else {
+            if schemas.physical_table_info_by_id(id).is_some() {
+                tidb_ddl_logutil::ddl_logger().info(
+                    "table has no TiFlash replica",
+                    &[
+                        Field::new("tableID or partitionID", Value::I64(id)),
+                        Field::new("IsPartition", Value::Bool(available_table_id.is_partition)),
+                    ],
+                );
+                continue;
+            }
             tidb_ddl_logutil::ddl_logger().info(
                 if available_table_id.is_partition {
                     "get table by partition failed, may be dropped or truncated"
@@ -224,6 +234,26 @@ pub fn poll_available_table_progress(
         }
         tidb_domain_infosync::tiflash_manager::update_tiflash_progress_cache(id, tiflash_progress.min(columnar_progress));
     }
+}
+
+/// Go `updateTiFlashWriteStores`: the TiFlash read nodes are ignored, every
+/// other store is a TiKV one.
+fn update_tiflash_write_stores(poll_tiflash_context: &mut TiFlashManagementContext) -> Result<(), String> {
+    let stats = tidb_domain_infosync::tiflash_manager::get_tiflash_stores_stat()?;
+    let is_tiflash = tidb_util_engine::is_tiflash_http_resp;
+    (poll_tiflash_context.tiflash_stores, poll_tiflash_context.tikv_stores) = stats
+        .stores
+        .into_iter()
+        .filter(|store| !is_tiflash(&store.store) || tidb_util_engine::is_tiflash_write_http_resp(&store.store))
+        .partition(|store| is_tiflash(&store.store));
+    tidb_ddl_logutil::ddl_logger().debug(
+        "updateTiFlashWriteStores finished",
+        &[
+            Field::new("TiFlash store count", Value::I64(poll_tiflash_context.tiflash_stores.len() as i64)),
+            Field::new("TiKV store count", Value::I64(poll_tiflash_context.tikv_stores.len() as i64)),
+        ],
+    );
+    Ok(())
 }
 
 /// Go `TiFlashTick`: a backoff threshold.
@@ -585,24 +615,9 @@ impl TiFlashReplicaManager {
         let catalog = self.catalog.get_latest();
         let mut state = self.state.lock().expect("TiFlash poll state");
         if state.ctx.poll_counter % 5 == 0 {
-            // Go `updateTiFlashWriteStores`: `infosync.GetTiFlashStoresStat`.
-            match tidb_domain_infosync::tiflash_manager::get_tiflash_stores_stat() {
-                // Go `updateTiFlashWriteStores`: the TiFlash read nodes are
-                // ignored, every other store is a TiKV one.
-                Ok(tikv_stats) => {
-                    let is_tiflash = tidb_util_engine::is_tiflash_http_resp;
-                    let (tiflash_stores, tikv_stores): (Vec<_>, Vec<_>) = tikv_stats
-                        .stores
-                        .into_iter()
-                        .filter(|store| !is_tiflash(&store.store) || tidb_util_engine::is_tiflash_write_http_resp(&store.store))
-                        .partition(|store| is_tiflash(&store.store));
-                    state.ctx.tiflash_stores = tiflash_stores;
-                    state.ctx.tikv_stores = tikv_stores;
-                }
-                Err(error) => {
-                    state.ctx.poll_counter = 0;
-                    return Err(error);
-                }
+            if let Err(error) = update_tiflash_write_stores(&mut state.ctx) {
+                state.ctx.poll_counter = 0;
+                return Err(error);
             }
         }
         // Go `refreshTiFlashTicker`: a test marks one TiFlash store down.
@@ -672,6 +687,13 @@ impl TiFlashReplicaManager {
                     Ok((avail_progress, progress)) => {
                         tiflash_avail_progress = avail_progress;
                         tiflash_progress = progress;
+                        tidb_ddl_logutil::ddl_logger().debug(
+                            "tiflashProgress",
+                            &[
+                                Field::new("progress", Value::F64(progress)),
+                                Field::new("availProgress", Value::F64(avail_progress)),
+                            ],
+                        );
                     }
                     Err(error) => {
                         tidb_ddl_logutil::ddl_logger().error(
@@ -687,7 +709,11 @@ impl TiFlashReplicaManager {
             }
             if check_columnar {
                 match tidb_domain_infosync::tiflash_manager::calculate_columnar_progress(table_id, &tikv_stores) {
-                    Ok(progress) => columnar_progress = progress,
+                    Ok(progress) => {
+                        columnar_progress = progress;
+                        tidb_ddl_logutil::ddl_logger()
+                            .debug("columnarProgress", &[Field::new("progress", Value::F64(progress))]);
+                    }
                     Err(error) => {
                         tidb_ddl_logutil::ddl_logger().error(
                             "calculate columnar progress failed",

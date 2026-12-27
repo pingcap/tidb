@@ -321,7 +321,7 @@ pub(super) fn on_modify_schema_charset_and_collate(
 /// Go `ModifySchemaSetTiFlashReplica`'s checks before its job loop, over the
 /// latest schema: the database exists (1049), is not a memory or system
 /// schema (8200), and holds a table (Go `ErrEmptyDatabase`). Answers the
-/// database's name as stored and its tables (Go `SchemaTableInfos`).
+/// database as stored and its tables (Go `SchemaTableInfos`).
 ///
 /// # Errors
 ///
@@ -329,7 +329,7 @@ pub(super) fn on_modify_schema_charset_and_collate(
 pub fn schema_tiflash_replica_tables<'catalog>(
     catalog: &'catalog SessionExtendedInfoSchema,
     name: &str,
-) -> Result<(String, Vec<GoShared<TableInfo>>), DdlPlanError> {
+) -> Result<(GoShared<DBInfo>, Vec<GoShared<TableInfo>>), DdlPlanError> {
     let Some(database) = catalog.schema_by_name(name) else {
         return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
@@ -352,8 +352,7 @@ pub fn schema_tiflash_replica_tables<'catalog>(
                 .gen_with_stack(format!("Empty database '{name}'")),
         )));
     }
-    let name = database.read().name.original().to_owned();
-    Ok((name, tables))
+    Ok((database.clone(), tables))
 }
 
 /// Go `getPendingTiFlashTableCount`'s count: tables outside the memory and

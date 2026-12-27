@@ -30,7 +30,7 @@
 use tidb_model::job_enums::modify_type;
 
 use super::add_index::{
-    action_step, do_reorg_work_for_create_index, partition_ids, update_version_and_table_info, AddIndexReorg,
+    action_step, do_reorg_work_for_create_index, partition_ids, reorg_step, update_version_and_table_info, AddIndexReorg,
     AddIndexSubmission, ColumnDataCheck, ColumnReorgSpec, CreateIndexReorg, ReorgOutcome,
     ReorgResult, ReorgStageRequest,
 };
@@ -142,15 +142,7 @@ pub(crate) fn modify_column_with_info<S: MetaSnapshot>(
         ),
     ])));
     // Go `initJobReorgMetaFromVariables`.
-    job.reorg_meta = Some(GoShared::new(add_index::init_job_reorg_meta_from_variables(
-        job_context,
-        schema,
-        &stored,
-        reorg_store,
-        true,
-        need_reorg,
-        false,
-    )?));
+    add_index::init_job_reorg_meta_from_variables(job_context, &mut job, schema, &stored, reorg_store, true, need_reorg, false)?;
     // Go `ModifyColumn` / `ChangeColumn`, right before `DoDDLJobWrapper`.
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob", &mut ());
     Ok(Some(AddIndexSubmission::Job(
@@ -210,15 +202,7 @@ pub(crate) fn rename_column<S: MetaSnapshot>(
         ),
     ])));
     // Go `initJobReorgMetaFromVariables`.
-    job.reorg_meta = Some(GoShared::new(add_index::init_job_reorg_meta_from_variables(
-        job_context,
-        schema,
-        &stored,
-        reorg_store,
-        true,
-        need_reorg,
-        false,
-    )?));
+    add_index::init_job_reorg_meta_from_variables(job_context, &mut job, schema, &stored, reorg_store, true, need_reorg, false)?;
     Ok(Some(AddIndexSubmission::Job(
         Box::new(tidb_ddl_jobsubmit::JobSpec {
             job,
@@ -1233,6 +1217,14 @@ fn get_modify_column_info(
         });
         if let Some(found) = &found {
             args.old_column_id = found.read().id;
+            tidb_ddl_logutil::ddl_logger().info(
+                "run modify column job, find old column by name",
+                &[
+                    tidb_log::Field::new("jobID", tidb_log::Value::I64(active.job.id)),
+                    tidb_log::Field::string("oldColumnName", args.old_column_name.lowercase()),
+                    tidb_log::Field::new("oldColumnID", tidb_log::Value::I64(args.old_column_id)),
+                ],
+            );
         }
         found
     };
@@ -1358,15 +1350,6 @@ fn with_args(
     step
 }
 
-fn reorg_request(job: &Job, reorg: AddIndexReorg) -> PersistedDdlActionStep {
-    PersistedDdlActionStep {
-        write: job_only_write(job.id, Vec::new()),
-        update_raw_args: false,
-        run_error: None,
-        reorg: Some(reorg),
-    }
-}
-
 /// A check request (Go `checkModifyColumnData`), run outside the job.
 fn check_request(
     active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
@@ -1374,7 +1357,7 @@ fn check_request(
     new: &tidb_model::ColumnInfo,
     check_value_range: bool,
 ) -> PersistedDdlActionStep {
-    reorg_request(
+    reorg_step(
         &active.job,
         AddIndexReorg {
             job_id: active.job.id,
@@ -2396,6 +2379,14 @@ fn precheck_for_varchar_to_char(
             check_table_info_or_cancel(active, &mut target.info)?;
             let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
             args.modify_column_type = modify_type::REORG;
+            tidb_ddl_logutil::ddl_logger().info(
+                "precheck done, fallback to normal reorg",
+                &[
+                    tidb_log::Field::string("query", active.job.query.to_string()),
+                    tidb_log::Field::string("oldColumnName", args.old_column_name.lowercase()),
+                    tidb_log::Field::new("oldColumnID", tidb_log::Value::I64(old.id)),
+                ],
+            );
             Ok(with_args(active, args, action_step(write)))
         }
     }
@@ -2524,6 +2515,7 @@ fn get_changing_col(
         let id = changing.read().id;
         return tidb_model::column::find_column_info_by_id(&target.info.columns, id).ok_or_else(
             || {
+                tidb_ddl_logutil::ddl_logger().error("the changing column has been removed", &[]);
                 let old = target.old.read();
                 column_not_exists(old.name.original(), target.info.name.original())
             },
@@ -3517,9 +3509,8 @@ fn do_reorg_work_for_modify_column(
             metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
         };
     Ok(match outcome.map(|outcome| &outcome.result) {
-        // Only an index reorganization answers an error.
-        Some(ReorgResult::Error(error) | ReorgResult::StepError(error)) => return Err(error.clone()),
-        None if active.job.snapshot_version == 0 => ColumnReorgVisit::Step(reorg_request(
+        Some(ReorgResult::StepError(error)) => return Err(error.clone()),
+        None if active.job.snapshot_version == 0 => ColumnReorgVisit::Step(reorg_step(
             &active.job,
             request(active, ReorgStageRequest::Init),
         )),
@@ -3532,7 +3523,7 @@ fn do_reorg_work_for_modify_column(
             // Go: a failpoint to pause here and verify other components
             // (`curl -X PUT -d "pause" .../mockDelayInModifyColumnTypeWithData`).
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockDelayInModifyColumnTypeWithData", |_| {});
-            ColumnReorgVisit::Step(reorg_request(
+            ColumnReorgVisit::Step(reorg_step(
                 &active.job,
                 request(active, ReorgStageRequest::Run(handle)),
             ))
@@ -3546,14 +3537,22 @@ fn do_reorg_work_for_modify_column(
             active.job.row_count = *rows;
             ColumnReorgVisit::Done
         }
-        Some(ReorgResult::Failed {
-            code,
-            message,
-            rows,
-            identity,
-        }) => {
+        Some(ReorgResult::Failed { error, rows }) => {
             active.job.row_count = *rows;
-            ColumnReorgVisit::Failed(crate::cluster_ddl::reorg_failure(*code, message, *identity))
+            if crate::real_tikv_ddl::is_txn_retryable_job_error(error)
+                || error.equal(&tidb_dbterror::ERR_NOT_OWNER)
+                || is_retryable_modify_column_reorg_job_error(error, active.job.error_count)
+            {
+                return Err(error.clone());
+            }
+            tidb_ddl_logutil::ddl_logger().warn(
+                "run modify column job failed, convert job to rollback",
+                &[
+                    tidb_log::Field::string("job", active.job.to_string()),
+                    tidb_logutil::zap_error(error),
+                ],
+            );
+            ColumnReorgVisit::Failed(error.clone())
         }
         Some(ReorgResult::Checked(_) | ReorgResult::AutoPaused { .. } | ReorgResult::Built(_)) => {
             return Err(DdlPlanError::Encode(
@@ -3561,6 +3560,13 @@ fn do_reorg_work_for_modify_column(
             ))
         }
     })
+}
+
+/// Go `isRetryableModifyColumnReorgJobError`: a column rewrite can return
+/// deterministic data conversion errors, so an unknown error is not retried.
+fn is_retryable_modify_column_reorg_job_error(error: &DdlPlanError, job_error_count: i64) -> bool {
+    job_error_count.wrapping_add(1) < tidb_vardef::ddl_error_count_limit()
+        && crate::index::is_retryable_error(error, false)
 }
 
 /// Go `reorgCtx.mergeWarnings` into `job.ReorgMeta.Warnings` /

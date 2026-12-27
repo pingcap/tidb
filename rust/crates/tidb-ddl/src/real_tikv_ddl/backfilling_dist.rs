@@ -198,6 +198,15 @@ impl<S: StoreClient> tidb_dxf_scheduler::Extension for BackfillScheduler<S> {
         let reorg = reorg_for_task(&meta, table);
         match next_step {
             BACKFILL_STEP_READ_INDEX => {
+                let quota = tidb_vardef::DDL_DISK_QUOTA.load(Ordering::SeqCst);
+                let available_disk = self
+                    .base
+                    .param
+                    .get_node_resource()
+                    .map_or(0, |node| node.get_task_disk_resource(&task.base, quota));
+                let size = tidb_config_configtypes::bytes_size(available_disk as f64);
+                tidb_ddl_logutil::ddl_logger()
+                    .info("available local disk space resource", &[tidb_log::Field::string("size", size)]);
                 generate_read_index_plan(ctx, &ddl, &meta, &reorg, node_cnt)
             }
             BACKFILL_STEP_MERGE_SORT => {
@@ -263,6 +272,14 @@ impl<S: StoreClient> tidb_dxf_scheduler::Extension for BackfillScheduler<S> {
                     reorg.read().set_batch_size(modify.to);
                 } else if modify.tp == MODIFY_MAX_WRITE_SPEED {
                     reorg.read().set_max_write_speed(modify.to);
+                } else {
+                    tidb_ddl_logutil::ddl_logger().warn(
+                        "invalid modify type",
+                        &[
+                            tidb_log::Field::new("taskId", tidb_log::Value::I64(self.get_task().base.id)),
+                            tidb_log::Field::string("modify", modify.to_string()),
+                        ],
+                    );
                 }
             }
         }
@@ -317,6 +334,16 @@ fn generate_read_index_plan<S: StoreClient>(
             let batch =
                 calculate_region_batch(ranges.len(), node_count, meta.cloud_storage_uri.is_empty());
             let count = ranges.len();
+            let int = |name, value: usize| tidb_log::Field::new(name, tidb_log::Value::I64(value as i64));
+            tidb_ddl_logutil::ddl_logger().info(
+                "calculate region batch",
+                &[
+                    int("totalRegionCnt", count),
+                    int("regionBatch", batch),
+                    int("instanceCnt", node_count),
+                    tidb_log::Field::new("useCloud", tidb_log::Value::Bool(!meta.cloud_storage_uri.is_empty())),
+                ],
+            );
             let mut subtasks = Vec::new();
             let mut retry = false;
             for (offset, range) in ranges.chunks(batch).enumerate() {
@@ -1279,6 +1306,8 @@ struct MergeTempIndexStepExecutor<S: StoreClient> {
     table: tidb_model::TableInfo,
     meta: RwLock<BackfillTaskMeta>,
     summary: Arc<SubtaskSummary>,
+    /// Go `totalRows`.
+    total_rows: AtomicI64,
 }
 impl<S: StoreClient> StepExecFrameworkInfo for MergeTempIndexStepExecutor<S> {
     fn framework_info_slot(&self) -> &FrameworkInfoSlot {
@@ -1292,6 +1321,7 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
     }
     /// Go `mergeTempIndexExecutor.RunSubtask`.
     fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> tidb_dxf_execute::Result<()> {
+        tidb_logutil::bg_logger().info("merge temp index executor run subtask", &[]);
         self.summary.reset();
         let meta = self.meta.read().unwrap().clone();
         let sm = decode_backfill_sub_task_meta(&subtask.meta, None)?;
@@ -1302,15 +1332,26 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
         let index_id = tidb_tablecodec::table_key::decode_index_id(&start)
             .map_err(|e| Box::new(std::io::Error::other(e.to_string())) as tidb_dxf_execute::Error)?
             & tidb_tablecodec::INDEX_ID_MASK;
-        let Some(index_name) = self
-            .table
-            .indices
-            .iter_deref()
-            .find(|index| index.read().id == index_id)
-            .map(|index| index.read().name.lowercase().to_owned())
-        else {
+        let Some(index) = self.table.indices.iter_deref().find(|index| index.read().id == index_id) else {
             return Err(Box::new(std::io::Error::other(format!("index (id={index_id}) not found"))));
         };
+        let index = index.read();
+        let id = |name, id| tidb_log::Field::new(name, tidb_log::Value::I64(id));
+        let flag = |name, set| tidb_log::Field::new(name, tidb_log::Value::Bool(set));
+        tidb_logutil::bg_logger().info(
+            "initialize merge temp index executor by meta",
+            &[
+                id("jobID", meta.job.id),
+                id("subtaskID", subtask.base.id),
+                tidb_log::Field::string("index", index.name.original()),
+                id("physicalID", physical_id),
+                id("taskPhysicalID", sm.physical_table_id),
+                flag("isPartition", self.table.get_partition_info().is_some()),
+                flag("isGlobal", index.global),
+            ],
+        );
+        let index_name = index.name.lowercase().to_owned();
+        drop(index);
         let mut reorg = reorg_for_task(&meta, self.table.clone_like_go());
         reorg.merging = true;
         let counters =
@@ -1347,6 +1388,7 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
         super::ingest::execute_and_close_pipeline(&wctx, &pipe, None, None, 0, &check, &stopped)
             .map_err(pipeline_error)?;
         let added = collector.add_count.load(Ordering::SeqCst);
+        self.total_rows.fetch_add(added, Ordering::SeqCst);
         counters.metric.inc_by(added as f64);
         self.summary.row_cnt.fetch_add(added, Ordering::SeqCst);
         tidb_logutil::bg_logger().info(
@@ -1365,6 +1407,9 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
         self.summary.reset();
     }
     fn cleanup(&self, _: &Context) -> tidb_dxf_execute::Result<()> {
+        let rows = tidb_log::Value::I64(self.total_rows.load(Ordering::SeqCst));
+        tidb_logutil::bg_logger()
+            .info("merge temp index executor clean up subtask env", &[tidb_log::Field::new("rows", rows)]);
         Ok(())
     }
     /// Go: "Will be added in the future PR".
@@ -1528,6 +1573,7 @@ impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S
                 table,
                 meta: RwLock::new(meta),
                 summary: Arc::new(SubtaskSummary::default()),
+                total_rows: AtomicI64::new(0),
             })),
             BACKFILL_STEP_MERGE_SORT => Ok(Arc::new(MergeSortStepExecutor {
                 info: FrameworkInfoSlot::default(),
@@ -1866,7 +1912,16 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
                         .unique
                 })
                 .collect::<Vec<_>>();
-            let engines = bc.register(&reorg.index_ids, &uniques, &self.table)?;
+            let engines = bc.register(&reorg.index_ids, &uniques, &self.table).inspect_err(|error| {
+                tidb_logutil::bg_logger().error(
+                    "cannot register new engine",
+                    &[
+                        tidb_logutil::zap_error(error),
+                        tidb_log::Field::new("job ID", tidb_log::Value::I64(meta.job.id)),
+                        tidb_ddl_ingest::backend::index_ids_field(&reorg.index_ids),
+                    ],
+                );
+            })?;
             let row_cnt_collector = Arc::new(DistTaskRowCntCollector::new(&self.summary, &reorg, sm.physical_table_id));
             // Go `workerpool.NewContext(ctx)` over the subtask's context.
             let wctx = Arc::new(operator::Context::with_parent(ctx.done()));
@@ -2240,9 +2295,17 @@ pub(super) fn execute_dist_task<S: StoreClient>(
     let task = match manager.get_task_by_key_with_history(&ctx, &key) {
         Ok(task) => {
             if crate::index::should_auto_pause_existing_kv_disk_full_task(job, &task) {
+                tidb_ddl_logutil::ddl_logger().warn(
+                    "auto pause add-index DDL job because existing DXF task hit storage node disk full",
+                    &auto_pause_fields(job, &task),
+                );
                 return Ok(auto_pause_result(&task));
             }
-            if task.base.state != TASK_STATE_SUCCEED {
+            if task.base.state == TASK_STATE_SUCCEED {
+                // The task can have succeeded while the DDL job was paused.
+                tidb_ddl_logutil::ddl_logger()
+                    .info("task succeed, start to resume the ddl job", &[tidb_log::Field::string("task-key", key.clone())]);
+            } else {
                 tidb_dxf_handle::resume_task(&ctx, &key)
                     .map_err(|e| ClusterDdlError::backfill(&e))?;
             }
@@ -2262,6 +2325,14 @@ pub(super) fn execute_dist_task<S: StoreClient>(
                 manager
                     .get_cpu_count_of_node(&ctx)
                     .map_err(|e| ClusterDdlError::backfill(&e))?,
+            );
+            tidb_ddl_logutil::ddl_logger().info(
+                "adjusted add-index task required slots",
+                &[
+                    tidb_log::Field::new("worker-cnt", tidb_log::Value::I64(reorg.concurrency as i64)),
+                    tidb_log::Field::new("required-slots", tidb_log::Value::I64(required_slots as i64)),
+                    tidb_log::Field::string("task-key", key.clone()),
+                ],
             );
             let meta = BackfillTaskMeta {
                 job: job.clone(),
@@ -2392,14 +2463,26 @@ fn wait_dist_task<S: StoreClient>(
         if !reorg_runnable(step_cancelled, check_owner)? {
             if let Some(job) = latest_job(sess_pool, reorg.job_id)? {
                 if job.state == JobState::PAUSING || job.state == JobState::PAUSED {
-                    if tidb_dxf_handle::pause_task(&ctx, &key).is_ok() {
-                        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/syncDDLTaskPause", &mut ());
+                    log_job_paused_by_user(reorg.job_id);
+                    match tidb_dxf_handle::pause_task(&ctx, &key) {
+                        Ok(()) => {
+                            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/syncDDLTaskPause", &mut ());
+                        }
+                        Err(error) => tidb_ddl_logutil::ddl_logger().warn(
+                            "pause task error",
+                            &[tidb_log::Field::string("task_key", key), tidb_logutil::zap_error(error)],
+                        ),
                     }
                 } else if matches!(job.state, JobState::CANCELLING | JobState::CANCELLED | JobState::ROLLINGBACK) {
                     // Go `checkRunnableOrHandlePauseOrCanceled` on
                     // `ErrCancelledDDLJob`, from the cancel checker or from a
                     // step of the job's rollback.
-                    let _ = tidb_dxf_handle::cancel_task(&ctx, &key);
+                    if let Err(error) = tidb_dxf_handle::cancel_task(&ctx, &key) {
+                        tidb_ddl_logutil::ddl_logger().warn(
+                            "cancel task error",
+                            &[tidb_log::Field::string("task_key", key), tidb_logutil::zap_error(error)],
+                        );
+                    }
                 }
             }
             return Ok(ReorgResult::Interrupted);
@@ -2409,6 +2492,10 @@ fn wait_dist_task<S: StoreClient>(
             .map_err(|e| ClusterDdlError::backfill(&e))?;
         let next = TaskWait::of(&current);
         if next == TaskWait::AutoPaused {
+            tidb_ddl_logutil::ddl_logger().warn(
+                "auto pause add-index DDL job because DXF task hit storage node disk full",
+                &auto_pause_fields(job, &current),
+            );
             return Ok(auto_pause_result(&current));
         }
         if next == TaskWait::Resume {
@@ -2427,6 +2514,7 @@ fn wait_dist_task<S: StoreClient>(
                         && latest_job(sess_pool, reorg.job_id)?
                             .is_some_and(|job| job.state == JobState::PAUSING || job.state == JobState::PAUSED)
                     {
+                        log_job_paused_by_user(reorg.job_id);
                         return Ok(ReorgResult::Interrupted);
                     }
                     // Go `addTableIndex`: after the read step (not under
@@ -2441,7 +2529,7 @@ fn wait_dist_task<S: StoreClient>(
                             }
                             if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
                                 let error = tidb_terror::MysqlError::from_terror(error);
-                                return Ok(ReorgResult::Failed { code: error.code, message: error.message, rows, identity: error.identity });
+                                return Ok(sql_failure(&error.into(), rows));
                             }
                             return Err(ClusterDdlError::backfill(error.as_ref()));
                         }
@@ -2455,20 +2543,10 @@ fn wait_dist_task<S: StoreClient>(
                     }
                     if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
                         let error = tidb_terror::MysqlError::from_terror(error);
-                        return Ok(ReorgResult::Failed {
-                            code: error.code,
-                            message: error.message,
-                            rows,
-                            identity: error.identity,
-                        });
+                        return Ok(sql_failure(&error.into(), rows));
                     }
                     if let Some(error) = cause.downcast_ref::<tidb_terror::MysqlError>() {
-                        return Ok(ReorgResult::Failed {
-                            code: error.code,
-                            message: error.message.clone(),
-                            rows,
-                            identity: error.identity,
-                        });
+                        return Ok(sql_failure(&error.clone().into(), rows));
                     }
                     return Err(ClusterDdlError::backfill(&error));
                 }
@@ -2478,6 +2556,23 @@ fn wait_dist_task<S: StoreClient>(
         ctx.sleep(Duration::from_millis(300));
     }
 }
+
+/// Go `executeDistTask`'s line about a job paused during its task.
+fn log_job_paused_by_user(job_id: i64) {
+    let error = tidb_dbterror::ERR_PAUSED_DDL_JOB.gen_with_stack_by_args(&[job_id.into()]);
+    tidb_ddl_logutil::ddl_logger().warn("job paused by user", &[tidb_logutil::zap_error(error)]);
+}
+
+/// The fields of Go's lines about a task that paused itself on a full disk.
+fn auto_pause_fields(job: &Job, task: &Task) -> Vec<tidb_log::Field> {
+    let mut fields = vec![
+        tidb_log::Field::new("job-id", tidb_log::Value::I64(job.id)),
+        tidb_log::Field::new("task-id", tidb_log::Value::I64(task.base.id)),
+    ];
+    fields.extend(task.error.as_ref().map(tidb_logutil::zap_error));
+    fields
+}
+
 fn auto_pause_result(task: &Task) -> ReorgResult {
     ReorgResult::AutoPaused {
         task_id: task.base.id,

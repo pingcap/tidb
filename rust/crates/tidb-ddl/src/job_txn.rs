@@ -207,6 +207,18 @@ pub struct StepSession {
     /// Go `worker.seqAllocator`: the owner's job scheduler's counter of
     /// finished jobs (`job.SeqNum`).
     pub seq_allocator: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Go `w.ctx`, which ends with the ownership or the DDL.
+    pub check_owner: std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+}
+
+/// What ended [`StepSession::wait`].
+pub(crate) enum StepWait<T> {
+    /// The wait's own event.
+    Ready(T),
+    /// Go `<-w.ctx.Done()`, with its error.
+    Stopped(String),
+    /// The interval.
+    Timeout,
 }
 
 /// Go `jobContext`'s per-step state, shared by a step's worker and every
@@ -229,6 +241,29 @@ pub type JobStepContextRef = std::sync::Arc<JobStepContext>;
 pub type StepSqlSlot = std::sync::Arc<tidb_goruntime::sync::Mutex<Option<tidb_ddl_session::DdlSession>>>;
 
 impl StepSession {
+    /// Go's `select` over an event, `<-w.ctx.Done()` and
+    /// `<-time.After(interval)`: `event` waits up to the time it is given.
+    pub(crate) fn wait<T>(
+        &self,
+        interval: std::time::Duration,
+        mut event: impl FnMut(std::time::Duration) -> Option<T>,
+    ) -> StepWait<T> {
+        const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        loop {
+            let left = interval.saturating_sub(started.elapsed());
+            if let Some(value) = event(left.min(CHECK_INTERVAL)) {
+                return StepWait::Ready(value);
+            }
+            if let Err(error) = (self.check_owner)() {
+                return StepWait::Stopped(error);
+            }
+            if left.is_zero() {
+                return StepWait::Timeout;
+            }
+        }
+    }
+
     /// Go `w.sess`: the step's one session, opened at its first statement.
     ///
     /// # Errors
@@ -412,5 +447,38 @@ pub(crate) fn unused_step_session(start_mode: crate::StartMode) -> StepSession {
         step_ctx: Default::default(),
         schema_ver: std::sync::Arc::new(crate::SchemaVersionManager::new(std::sync::Arc::new(UnusedStore))),
         seq_allocator: Default::default(),
+        check_owner: std::sync::Arc::new(|| Ok(())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Go's `select` over an event, `<-w.ctx.Done()` and `<-time.After`: a
+    /// step that waits ends at the event, soon after its worker stops, or
+    /// after the interval.
+    #[test]
+    fn a_waiting_step_ends_when_its_worker_stops() {
+        let stopped = std::sync::Arc::new(AtomicBool::new(false));
+        let mut session = unused_step_session(crate::StartMode::Normal);
+        session.check_owner = {
+            let stopped = std::sync::Arc::clone(&stopped);
+            std::sync::Arc::new(move || {
+                if stopped.load(Ordering::SeqCst) { Err("DDL worker stopped".to_owned()) } else { Ok(()) }
+            })
+        };
+        let pause = |left: Duration| {
+            std::thread::sleep(left);
+            None::<()>
+        };
+        assert!(matches!(session.wait(Duration::from_secs(10), |_| Some(1)), StepWait::Ready(1)));
+        assert!(matches!(session.wait(Duration::from_millis(5), pause), StepWait::Timeout));
+        stopped.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        assert!(matches!(session.wait(Duration::from_secs(30), pause), StepWait::Stopped(error) if error == "DDL worker stopped"));
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     }
 }

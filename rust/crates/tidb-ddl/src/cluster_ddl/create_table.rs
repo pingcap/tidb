@@ -41,6 +41,13 @@ pub fn create_table_job<S: MetaSnapshot>(
     if let Some((original, _)) = build.context.ddl_query_rewrite() {
         let query = job_context.ddl_query();
         if !query.is_empty() && !query.contains(original.as_str()) {
+            tidb_ddl_logutil::ddl_logger().error(
+                "Can't find INTERVAL definition in prepare stmt",
+                &[
+                    tidb_log::Field::string("INTERVAL definition", original.as_str()),
+                    tidb_log::Field::string("prepare stmt", query),
+                ],
+            );
             return Err(DdlPlanError::Admission(DdlAdmissionError::plain(
                 "Can't find INTERVAL definition in PREPARE STMT",
             )));
@@ -175,11 +182,19 @@ pub(super) fn create_table(
                 let partition = partition.read();
                 (partition.definitions.snapshot(), partition.adding_definitions.snapshot())
             };
+            tidb_ddl_logutil::ddl_logger().info(
+                "Set TiFlash replica pd rule for partitioned table when creating",
+                &[tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id))],
+            );
             configure_tiflash_pd_for_partitions(false, &definitions, count, &labels, info.id)
                 .map_err(|error| cancel_ddl_job(active, error))?;
             configure_tiflash_pd_for_partitions(true, &adding, count, &labels, info.id)
                 .map_err(|error| cancel_ddl_job(active, error))?;
         } else {
+            tidb_ddl_logutil::ddl_logger().info(
+                "Set TiFlash replica pd rule when creating",
+                &[tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id))],
+            );
             configure_tiflash_pd_for_table(info.id, count, &labels).map_err(|error| cancel_ddl_job(active, error))?;
         }
     }

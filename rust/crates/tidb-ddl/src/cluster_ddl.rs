@@ -2692,6 +2692,7 @@ fn step_session(worker: &DdlStepWorker) -> crate::job_txn::StepSession {
         step_ctx: std::sync::Arc::clone(&worker.step_ctx),
         schema_ver: std::sync::Arc::clone(&worker.schema_ver),
         seq_allocator: std::sync::Arc::clone(&worker.seq_allocator),
+        check_owner: std::sync::Arc::clone(&worker.check_owner),
     }
 }
 
@@ -2917,7 +2918,7 @@ fn dispatch_persisted_action(
             plan_persisted_drop_table_job_step(txn, catalog, active)
         }
         ActionType::ACTION_ADD_COLUMNAR_INDEX => {
-            add_index::on_create_columnar_index(txn, active, start_ts)
+            add_index::on_create_columnar_index(txn, active, sessions, start_ts)
         }
         ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY => {
             add_index::plan_persisted_add_index_job_step(
@@ -3063,12 +3064,16 @@ fn recover_schema_before_step<S: MetaSnapshot>(
     Ok((mdl_info, None))
 }
 
+/// Go `jobCtx.logger`: `DDLLogger().With(zap.Int64("jobID", jobID))`.
+pub(crate) fn job_logger(job_id: i64) -> tidb_log::Logger {
+    tidb_ddl_logutil::ddl_logger()
+        .with_fields(&[tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id))])
+}
+
 /// Go `runOneJobStep`'s log line.
 fn log_run_one_job_step(job: &Job) {
     if job.type_ != ActionType::ACTION_MULTI_SCHEMA_CHANGE {
-        tidb_ddl_logutil::ddl_logger()
-            .with_fields(&[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id))])
-            .info("run one job step", &[tidb_log::Field::string("job", job.to_string())]);
+        job_logger(job.id).info("run one job step", &[tidb_log::Field::string("job", job.to_string())]);
     }
 }
 
@@ -3178,6 +3183,8 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
     // signal is control flow, not an action error: keep the prior error and
     // undecoded raw args, and never publish a schema or move to history.
     if active.job.is_paused() {
+        job_logger(active.job.id)
+            .debug("paused DDL job ", &[tidb_log::Field::string("job", active.job.to_string())]);
         return Ok(PersistedDdlJobPlan::Paused);
     }
 
@@ -3185,6 +3192,8 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         active.job.real_start_ts = start_ts;
     }
     if active.job.is_pausing() {
+        job_logger(active.job.id)
+            .debug("pausing DDL job ", &[tidb_log::Field::string("job", active.job.to_string())]);
         active.job.state = JobState::PAUSED;
         let mutations = Vec::new();
         update_ddl_job_2_table(&session, start_ts, &mut active.job, false)?;
@@ -3224,6 +3233,8 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", &mut ());
         }
         if cancelling {
+            job_logger(active.job.id)
+                .debug("cancel DDL job", &[tidb_log::Field::string("job", active.job.to_string())]);
             run_in_job_txn(snapshot, start_ts, &schema_state.worker, |txn| {
                 plan_cancel_persisted_ddl_job(txn, &catalog, &mut active, start_ts)
             })
@@ -3469,7 +3480,7 @@ pub type AfterGetSchemaAndTableByIdent = dyn Fn(&dyn DdlSessionContext) + Send +
 /// Go `failpoint.InjectCall("analyzeTableDone", job)`'s function.
 pub type AnalyzeTableDone = dyn Fn(&Job) + Send + Sync;
 
-/// Go `updateDDLJob2Table(ctx, w.sess, job, updateRawArgs)` on the step's
+/// Go `worker.updateDDLJob`: `updateDDLJob2Table` on the step's
 /// session, opened at the step's start timestamp.
 fn update_ddl_job_2_table(
     session: &crate::job_txn::StepSession,
@@ -3477,6 +3488,12 @@ fn update_ddl_job_2_table(
     job: &mut Job,
     update_raw_args: bool,
 ) -> Result<(), DdlPlanError> {
+    if !update_raw_args {
+        job_logger(job.id).info(
+            "meet something wrong before update DDL job, shouldn't update raw args",
+            &[tidb_log::Field::string("job", job.to_string())],
+        );
+    }
     let se = session.sess(start_ts).map_err(DdlPlanError::from_mysql_error)?;
     crate::ddl_job_scheduler::update_ddl_job_2_table(&se, job, update_raw_args)
         .map_err(DdlPlanError::from_mysql_error)
@@ -5155,6 +5172,7 @@ fn checked_job_table(
     Ok(shared)
 }
 
+/// Go `convertJob2RollbackJob` on the cancelling step's error.
 fn record_ddl_cancellation_error(
     job: &mut Job,
     error: &DdlPlanError,
@@ -5180,6 +5198,10 @@ fn record_ddl_cancellation_error(
         // Once the read-only flag was published, recovery must finish before
         // the job can enter a terminal state, even after repeated failures.
         if job.error_count > limit && !rollingback::needs_schema_read_only_rollback(job) {
+            job_logger(job.id).warn(
+                "rollback DDL job error count exceed the limit, cancelled it now",
+                &[tidb_log::Field::new("errorCountLimit", tidb_log::Value::I64(limit))],
+            );
             let message =
                 format!("rollback DDL job error count exceed the limit {limit}, cancelled it now");
             // Replacing the diagnostic must not count the same failure twice.
@@ -5187,15 +5209,31 @@ fn record_ddl_cancellation_error(
             job.state = JobState::CANCELLED;
         }
     }
+    let logger = job_logger(job.id);
+    let fields = [tidb_log::Field::string("job", job.to_string()), tidb_logutil::zap_error(error)];
+    if matches!(job.state, JobState::ROLLINGBACK | JobState::CANCELLED) {
+        logger.info("the DDL job is cancelled normally", &fields);
+    } else {
+        logger.error("run DDL job failed", &fields);
+    }
 }
 
+/// Go `worker.countForError`.
 fn count_ddl_action_error(job: &mut Job, error: &DdlPlanError, load_limit: &dyn Fn() -> i64) {
     if !record_ddl_action_error(job, error) {
         return;
     }
-    if !job.is_cancelled() {
+    let logger = job_logger(job.id);
+    if job.is_cancelled() {
+        logger.info("DDL job is cancelled normally", &[tidb_logutil::zap_error(error)]);
+    } else {
+        logger.warn("run DDL job error", &[tidb_logutil::zap_error(error)]);
         let limit = load_limit();
         if job.error_count > limit && job.is_running() && job.is_rollbackable() {
+            logger.warn(
+                "DDL job error count exceed the limit, cancelling it now",
+                &[tidb_log::Field::new("errorCountLimit", tidb_log::Value::I64(limit))],
+            );
             job.state = JobState::CANCELLING;
         }
     }
@@ -5314,8 +5352,14 @@ impl ResourceGroupUpdate {
     pub fn apply(&self) -> Result<(), String> {
         match self {
             Self::Add(group) => {
-                match tidb_domain_infosync::resource_manager_client::add_resource_group((**group).clone()) {
-                    Ok(()) => Ok(()),
+                let added = tidb_domain_infosync::resource_manager_client::add_resource_group((**group).clone());
+                if let Err(error) = &added {
+                    tidb_ddl_logutil::ddl_logger().warn(
+                        "create resource group failed",
+                        &[tidb_log::Field::string("group-name", group.name.as_str()), tidb_logutil::zap_error(error)],
+                    );
+                }
+                match added {
                     // Go: TiDB adds the default group when it bootstraps, so a
                     // keyspace-mode TiDB skips that one's "already exists".
                     Err(error)
@@ -5324,12 +5368,14 @@ impl ResourceGroupUpdate {
                     {
                         Ok(())
                     }
-                    Err(error) => Err(error),
+                    added => added,
                 }
             }
-            Self::Modify(group) => {
-                tidb_domain_infosync::resource_manager_client::modify_resource_group((**group).clone())
-            }
+            Self::Modify(group) => tidb_domain_infosync::resource_manager_client::modify_resource_group((**group).clone())
+                .inspect_err(|error| {
+                    tidb_ddl_logutil::ddl_logger()
+                        .warn("update resource group failed", &[tidb_logutil::zap_error(error)]);
+                }),
             Self::Delete(name) => tidb_domain_infosync::resource_manager_client::delete_resource_group(name),
         }
     }

@@ -273,7 +273,7 @@ pub(super) fn alter_materialized_view_log<S: StoreClient>(
     let mut warnings = Vec::new();
     for step in steps {
         let report = match step {
-            super::executor_mview::AlterMaterializedViewLogStep::Purge { job, start_with, next, sql_mode, mlog_id } => {
+            super::executor_mview::AlterMaterializedViewLogStep::Purge { job, start_with, next, sql_mode, mlog_id, names } => {
                 let report = do_ddl_job_wrapper(executor, context.as_ref(), job)?;
                 // Go keeps the metadata change and the schedule row
                 // decoupled: an error below does not undo the finished job.
@@ -283,6 +283,19 @@ pub(super) fn alter_materialized_view_log<S: StoreClient>(
                         &next,
                         sql_mode,
                         chrono::Utc::now(),
+                        &|clause, start, next| {
+                            crate::cluster_ddl::materialized_view::log_next_unix_seconds_update_null(
+                                (
+                                    "alter materialized view log purge: automatic purge schedule disabled because schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL",
+                                    "alter materialized view log purge: schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL",
+                                ),
+                                ("purgeStartWith", "purgeNext"),
+                                (&names.0, &names.1),
+                                clause,
+                                start,
+                                next,
+                            );
+                        },
                     )
                     .map_err(mysql_query_error)?;
                 if should_update {
@@ -512,7 +525,7 @@ pub(super) fn alter_materialized_view<S: StoreClient>(
             super::executor_mview::AlterMaterializedViewStep::Attributes(job) => {
                 do_ddl_job_wrapper(executor, context.as_ref(), job)?
             }
-            super::executor_mview::AlterMaterializedViewStep::Refresh { job, start_with, next, sql_mode, mview_id } => {
+            super::executor_mview::AlterMaterializedViewStep::Refresh { job, start_with, next, sql_mode, mview_id, names } => {
                 let report = do_ddl_job_wrapper(executor, context.as_ref(), job)?;
                 let (next_unix_seconds, should_update) =
                     tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
@@ -520,6 +533,19 @@ pub(super) fn alter_materialized_view<S: StoreClient>(
                         &next,
                         sql_mode,
                         chrono::Utc::now(),
+                        &|clause, start, next| {
+                            crate::cluster_ddl::materialized_view::log_next_unix_seconds_update_null(
+                                (
+                                    "alter materialized view refresh: automatic refresh schedule disabled because schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL",
+                                    "alter materialized view refresh: schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL",
+                                ),
+                                ("refreshStartWith", "refreshNext"),
+                                (&names.0, &names.1),
+                                clause,
+                                start,
+                                next,
+                            );
+                        },
                     )
                     .map_err(mysql_query_error)?;
                 if should_update {
@@ -532,11 +558,21 @@ pub(super) fn alter_materialized_view<S: StoreClient>(
                     )
                     .map_err(mysql_query_error)?;
                     if updated && next_unix_seconds.is_none() {
-                        // Go logs a failure here and goes on.
-                        let _ = super::executor_mview::delete_materialized_view_refresh_alert(
+                        // A failure is only logged.
+                        if let Err(error) = super::executor_mview::delete_materialized_view_refresh_alert(
                             executor.scheduler.session_pool.as_ref(),
                             mview_id,
-                        );
+                        ) {
+                            tidb_ddl_logutil::ddl_logger().warn(
+                                "alter materialized view refresh: failed to delete refresh alert after disabling schedule",
+                                &[
+                                    tidb_log::Field::string("schemaName", names.0.as_str()),
+                                    tidb_log::Field::string("tableName", names.1.as_str()),
+                                    tidb_log::Field::new("mviewID", tidb_log::Value::I64(mview_id)),
+                                    tidb_logutil::zap_error(error.to_string()),
+                                ],
+                            );
+                        }
                     }
                 }
                 report

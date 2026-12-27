@@ -2378,6 +2378,10 @@ pub(super) fn plan_persisted_alter_table_job_step(
                         partition.adding_definitions.snapshot(),
                     )
                 };
+                tidb_ddl_logutil::ddl_logger().info(
+                    "Set TiFlash replica pd rule for partitioned table",
+                    &[tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id))],
+                );
                 configure_tiflash_pd_for_partitions(
                     false,
                     &definitions,
@@ -2389,6 +2393,10 @@ pub(super) fn plan_persisted_alter_table_job_step(
                 configure_tiflash_pd_for_partitions(true, &adding, spec.count, &labels, info.id)
                     .map_err(|error| cancel_ddl_job(active, error))?;
             } else {
+                tidb_ddl_logutil::ddl_logger().info(
+                    "Set TiFlash replica pd rule",
+                    &[tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id))],
+                );
                 configure_tiflash_pd_for_table(info.id, spec.count, &labels)
                     .map_err(|error| cancel_ddl_job(active, error))?;
             }
@@ -2459,6 +2467,13 @@ pub(super) fn plan_persisted_alter_table_job_step(
                 } else if let Some(position) = ids.iter().position(|id| *id == physical_id) {
                     ids.remove(position);
                     replica.available = false;
+                    tidb_ddl_logutil::ddl_logger().info(
+                        "TiFlash replica become unavailable",
+                        &[
+                            tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id)),
+                            tidb_log::Field::new("partitionID", tidb_log::Value::I64(physical_id)),
+                        ],
+                    );
                 }
                 replica.available_partition_ids = ids.into();
             } else {
@@ -2469,6 +2484,12 @@ pub(super) fn plan_persisted_alter_table_job_step(
                         info.name.original()
                     )),
                 ));
+            }
+            if replica.read().available {
+                tidb_ddl_logutil::ddl_logger().info(
+                    "TiFlash replica available",
+                    &[tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id))],
+                );
             }
         }
         // Go `onAlterCacheTable` / `onAlterNoCacheTable`: through

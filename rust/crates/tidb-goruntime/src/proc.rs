@@ -4904,12 +4904,15 @@ mod tests {
     fn a_busy_worker_polls_the_network_every_slice() {
         use std::io::{Read, Write};
         use std::os::fd::AsRawFd;
-        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
         // Every goroutine here stays on this worker. (Process-wide: nextest
         // runs it alone.)
         STEAL_AFTER.store(u64::MAX, Ordering::Relaxed);
         const POLL: Duration = Duration::from_millis(1);
-        let delays = spawn(STACK, || {
+        // The delay is counted in the busy goroutines' polls: a worker that
+        // the machine does not run for a while makes none.
+        let polls = Arc::new(AtomicU64::new(0));
+        let delays = spawn(STACK, move || {
             // Readers first: a goroutine `go` starts runs once its worker
             // has nothing else, so they park on their sockets before the
             // busy ones start.
@@ -4917,11 +4920,12 @@ mod tests {
                 .map(|_| {
                     let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
                     reader.set_nonblocking(true).unwrap();
+                    let polls = Arc::clone(&polls);
                     let woken = go(STACK, move || {
                         let fd = Fd::new(reader.as_raw_fd());
                         let mut byte = [0u8; 1];
                         fd.wait_io(Interest::Read, None, None, || (&reader).read(&mut byte)).unwrap();
-                        Instant::now()
+                        polls.load(Ordering::Relaxed)
                     })
                     .unwrap();
                     (woken, writer)
@@ -4933,13 +4937,14 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let busy: Vec<_> = (0..2)
                 .map(|_| {
-                    let stop = Arc::clone(&stop);
+                    let (stop, polls) = (Arc::clone(&stop), Arc::clone(&polls));
                     go(STACK, move || {
                         while !stop.load(Ordering::Relaxed) {
                             let until = Instant::now() + POLL;
                             while Instant::now() < until {
                                 std::hint::spin_loop();
                             }
+                            polls.fetch_add(1, Ordering::Relaxed);
                             yield_now();
                         }
                     })
@@ -4949,14 +4954,15 @@ mod tests {
             sleep(Duration::from_millis(10));
             let mut delays = Vec::new();
             for (woken, writer) in readers.into_iter().zip(writers) {
+                let polls = Arc::clone(&polls);
                 let written = std::thread::spawn(move || {
                     (&writer).write_all(b"x").unwrap();
-                    (Instant::now(), writer)
+                    (polls.load(Ordering::Relaxed), writer)
                 })
                 .join()
                 .unwrap()
                 .0;
-                delays.push(woken.join().unwrap().saturating_duration_since(written));
+                delays.push(woken.join().unwrap().saturating_sub(written));
             }
             stop.store(true, Ordering::Relaxed);
             for handle in busy {
@@ -4970,8 +4976,8 @@ mod tests {
         let mut sorted = delays.clone();
         sorted.sort();
         // A slice, the poll in progress and the two queued ahead.
-        let bound = Duration::from_nanos(RUN_SLICE_NS) + Duration::from_millis(8);
-        assert!(sorted[sorted.len() / 2] < bound, "readable socket noticed after {delays:?}");
+        let bound = Duration::from_nanos(RUN_SLICE_NS).as_millis() as u64 + 8;
+        assert!(sorted[sorted.len() / 2] < bound, "readable socket noticed after {delays:?} polls");
     }
 
     /// Goroutines in the same runtime switch on one worker without leaving

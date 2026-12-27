@@ -227,7 +227,7 @@ pub(crate) fn drop_materialized_view_log_target(
 pub(crate) enum AlterMaterializedViewLogStep {
     /// `alterMaterializedViewLogPurge`: the job, and the schedule the
     /// executor stores after it.
-    Purge { job: crate::JobWrapper, start_with: String, next: String, sql_mode: i64, mlog_id: i64 },
+    Purge { job: crate::JobWrapper, start_with: String, next: String, sql_mode: i64, mlog_id: i64, names: (String, String) },
     /// `addMaterializedViewLogColumns`: the base columns, added to the log
     /// `schema`.`mlog` after `after` (or first).
     AddColumns { schema: String, mlog: String, base_columns: Vec<tidb_model::ColumnInfo>, after: Option<String> },
@@ -373,6 +373,7 @@ pub(crate) fn alter_materialized_view_log_steps(
             next: purge_next,
             sql_mode,
             mlog_id: mlog.id,
+            names: (schema_name.clone(), mlog.name.original().to_owned()),
         });
     }
     Ok(steps)
@@ -1624,7 +1625,7 @@ pub(crate) enum AlterMaterializedViewStep {
     /// COMMENT: the view's own ALTER TABLE (`alterTable(..., true)`).
     Comment(tidb_ast::AlterTableStmt),
     /// `alterMaterializedViewRefresh`: the job, then the schedule row.
-    Refresh { job: crate::JobWrapper, start_with: String, next: String, sql_mode: i64, mview_id: i64 },
+    Refresh { job: crate::JobWrapper, start_with: String, next: String, sql_mode: i64, mview_id: i64, names: (String, String) },
     /// `alterMaterializedViewAttributes`.
     Attributes(crate::JobWrapper),
 }
@@ -1734,6 +1735,7 @@ pub(crate) fn alter_materialized_view_steps(
                     next: refresh_next,
                     sql_mode,
                     mview_id: table.id,
+                    names: (schema_name.clone(), view.clone()),
                 });
             }
             tidb_ast::AlterMaterializedViewAction::Attributes(attributes) => {

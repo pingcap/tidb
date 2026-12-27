@@ -144,17 +144,16 @@ pub(super) fn build_multi_schema_job(
     info.involving_schema_info = GoSharedSlice::from_vec(sub_involving);
     job.multi_schema_info = Some(GoShared::new(info));
     // Go `initJobReorgMetaFromVariables` and `AddSystemVars`.
-    job.reorg_meta = Some(GoShared::new(
-        add_index::init_job_reorg_meta_from_variables(
-            job_context,
-            schema,
-            &stored,
-            reorg_store,
-            set_reorg_param,
-            set_dist_task_param,
-            validate_dist_task_at_submit,
-        )?,
-    ));
+    add_index::init_job_reorg_meta_from_variables(
+        job_context,
+        &mut job,
+        schema,
+        &stored,
+        reorg_store,
+        set_reorg_param,
+        set_dist_task_param,
+        validate_dist_task_at_submit,
+    )?;
     let vars = job_context.ddl_reorg_vars();
     job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([
         (

@@ -94,6 +94,7 @@ pub(super) fn expected_ingest_worker_cnt(
         concurrency.max(1),
     )
 }
+
 /// Go `ddlCtx.addIndexWithLocalIngest`: non-transactional SST import for one
 /// physical table. The caller retains Go's temporary-index merge afterwards.
 #[allow(clippy::too_many_arguments)]
@@ -192,7 +193,16 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
     // Go `NewLocalWorkerCtx`.
     let wctx = Arc::new(Context::new());
     let result = (|| {
-        let engines = bc.register(&reorg.index_ids, &uniques, &reorg.table)?;
+        let engines = bc.register(&reorg.index_ids, &uniques, &reorg.table).inspect_err(|error| {
+            tidb_ddl_logutil::ddl_ingest_logger().error(
+                "cannot register new engine",
+                &[
+                    tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
+                    tidb_logutil::zap_error(error),
+                    tidb_ddl_ingest::backend::index_ids_field(&reorg.index_ids),
+                ],
+            );
+        })?;
         let scan = ScanContext::of_reorg(backfiller.shared(), Arc::new(reorg.clone()), handle.physical_id)?;
         let pipe = new_add_index_ingest_pipeline(
             &wctx,

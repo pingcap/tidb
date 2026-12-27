@@ -21,6 +21,7 @@ tidb-traceevent = { path = "../tidb-traceevent" }
 tidb-tracing = { path = "../tidb-tracing" }
 foldhash.workspace = true
 tidb-dxf-operator = { path = "../tidb-dxf-operator" }
+tidb-go-semver = { path = "../tidb-go-semver" }
 tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-ddl-ingest = { path = "../tidb-ddl-ingest" }
 tidb-ddl-copr = { path = "../tidb-ddl-copr" }

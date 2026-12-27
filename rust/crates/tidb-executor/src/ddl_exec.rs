@@ -13,6 +13,7 @@ use tidb_sessionctx::StmtContext;
 
 use tidb_ast::{DdlStmt, Stmt};
 use tidb_infoschema::SessionExtendedInfoSchema;
+use tidb_log::{Field, Value};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 use crate::{DriverError, StmtOutput};
@@ -526,9 +527,13 @@ pub trait DdlExec {
     ) -> Result<(), SqlQueryError> {
         const CHECK_PENDING_TABLES_LIMIT: usize = 100;
         let catalog = self.published_catalog();
-        let (schema, tables) =
+        let (database, tables) =
             tidb_ddl::cluster_ddl::alter_schema::schema_tiflash_replica_tables(&catalog, name)
                 .map_err(|error| map_error(ddl_error(&error)))?;
+        let (database_id, schema) = {
+            let database = database.read();
+            (database.id, database.name.original().to_owned())
+        };
         tidb_ddl::cluster_ddl::alter_table::check_tiflash_replica_count(count, &|| {
             self.tiflash_store_count()
         })
@@ -545,10 +550,31 @@ pub trait DdlExec {
         let killer = self.sql_killer();
         let mut columnar_gate_checked = false;
         let (mut origin_version, mut pending_count, mut force_check) = (0_i64, 0_u32, false);
+        let logger = tidb_ddl_logutil::ddl_logger();
+        let schema_id = Field::new("schemaID", Value::I64(database_id));
+        logger.info(
+            "start batch add TiFlash replicas",
+            &[Field::new("total", Value::I64(total as i64)), schema_id.clone()],
+        );
+        let abort = |killed: u32| {
+            logger.info(
+                "abort batch add TiFlash replica",
+                &[schema_id.clone(), Field::new("isKilled", Value::U64(killed.into()))],
+            );
+        };
         for table in tables {
             let table = table.read();
+            let table_fields = || {
+                vec![
+                    Field::new("tableID", Value::I64(table.id)),
+                    schema_id.clone(),
+                    Field::string("tableName", table.name.original()),
+                    Field::string("schemaName", schema.as_str()),
+                ]
+            };
             let (done, killed) = tidb_ddl_build::ddl_executor::is_session_done(&killer);
             if done {
+                abort(killed);
                 return convert_kill_flag(killed);
             }
             let current = table
@@ -560,12 +586,16 @@ pub trait DdlExec {
                 count,
                 labels,
             ) {
+                logger.info("skip repeated processing table", &table_fields());
                 skipped += 1;
                 continue;
             }
             if let Err(error) =
                 tidb_ddl_build::ddl_executor::is_table_tiflash_supported(&schema, &table)
             {
+                let mut fields = table_fields();
+                fields.push(tidb_logutil::zap_error(&error));
+                logger.info("skip processing table", &fields);
                 self.append_warning(tidb_context::WarningLevel::Note, error.code, error.message);
                 skipped += 1;
                 continue;
@@ -583,11 +613,13 @@ pub trait DdlExec {
                 (finished, origin_version, pending_count, force_check, killed) = self
                     .wait_pending_tiflash_table_threshold(
                         &killer,
+                        (database_id, table.id),
                         origin_version,
                         pending_count,
                         threshold,
                     );
                 if finished {
+                    abort(killed);
                     return convert_kill_flag(killed);
                 }
             }
@@ -601,6 +633,9 @@ pub trait DdlExec {
             ) {
                 Ok(_) => succeeded += 1,
                 Err(error) => {
+                    let mut fields = table_fields();
+                    fields.push(tidb_logutil::zap_error(error.error_string()));
+                    logger.info("processing schema table error", &fields);
                     // KILL cancelled this job; return the error and do not
                     // process remaining tables.
                     let code = error.clone().to_mysql_error().code;
@@ -622,6 +657,7 @@ pub trait DdlExec {
         self.set_statement_message(format!(
             "In total {total} tables: {succeeded} succeed, {failed} failed{fail_stmt}, {skipped} skipped"
         ));
+        logger.info("finish batch add TiFlash replica", &[schema_id.clone()]);
         Ok(())
     }
 
@@ -634,6 +670,7 @@ pub trait DdlExec {
     fn wait_pending_tiflash_table_threshold(
         &self,
         killer: &tidb_sqlkiller::SqlKiller,
+        (schema_id, table_id): (i64, i64),
         mut origin_version: i64,
         mut pending_count: u32,
         threshold: u32,
@@ -645,9 +682,16 @@ pub trait DdlExec {
             retry = value.int() as usize;
             wait = std::time::Duration::from_millis(200);
         });
+        let logger = tidb_ddl_logutil::ddl_logger();
+        let schema_id = Field::new("schemaID", Value::I64(schema_id));
+        let table_id = Field::new("tableID", Value::I64(table_id));
         for _ in 0..retry {
             let (done, killed) = tidb_ddl_build::ddl_executor::is_session_done(killer);
             if done {
+                logger.info(
+                    "abort batch add TiFlash replica",
+                    &[schema_id.clone(), Field::new("isKilled", Value::U64(killed.into()))],
+                );
                 return (true, origin_version, pending_count, false, killed);
             }
             let latest = self.published_catalog();
@@ -659,8 +703,19 @@ pub trait DdlExec {
             if pending_count < threshold {
                 return (false, origin_version, pending_count, false, 0);
             }
+            logger.info(
+                "too many unavailable tables, wait",
+                &[
+                    Field::new("threshold", Value::U64(threshold.into())),
+                    Field::new("currentPendingCount", Value::U64(pending_count.into())),
+                    schema_id.clone(),
+                    table_id.clone(),
+                    Field::duration("time", wait),
+                ],
+            );
             tidb_goruntime::proc::sleep(wait);
         }
+        logger.info("too many unavailable tables, timeout", &[schema_id, table_id]);
         (false, origin_version, pending_count, true, 0)
     }
 

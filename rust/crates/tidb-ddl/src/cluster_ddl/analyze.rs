@@ -29,7 +29,7 @@ use tidb_model::reorg::analyze_state;
 use tidb_model::schema_state::SchemaState;
 use tidb_model::table_info::TableInfo;
 
-use crate::job_txn::JobTxn;
+use crate::job_txn::{JobTxn, StepSession, StepWait};
 
 /// Go `DefaultAnalyzeCheckInterval`, in milliseconds.
 pub static DEFAULT_ANALYZE_CHECK_INTERVAL_MILLIS: AtomicU64 = AtomicU64::new(10_000);
@@ -166,7 +166,7 @@ fn analyze_table_inner(
             }
         };
 
-        let (done, failed, proceed) = analyze_status_decision(job, db_name, &tbl_name, status);
+        let (done, failed, proceed) = analyze_status_decision(&txn.session(), job, db_name, &tbl_name, status);
         if done || failed {
             return (done, failed);
         }
@@ -242,23 +242,34 @@ fn analyze_table_inner(
     }
     let done_ch = with_job_ctx(job.id, |ctx| ctx.analyze_done.take())
         .expect("the analyze done channel is set");
-    match done_ch.recv_timeout(default_analyze_check_interval()) {
-        Ok(error) => {
-            tidb_ddl_logutil::ddl_logger()
-                .info("analyze table after create index done", &[Field::new("jobID", Value::I64(job.id))]);
-            (true, error.is_some())
-        }
+    let wait = txn.session().wait(default_analyze_check_interval(), |timeout| match done_ch.recv_timeout(timeout) {
+        Ok(error) => Some(error.is_some()),
         // Go reads nil from the closed channel.
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
+        Err(mpsc::RecvTimeoutError::Disconnected) => Some(false),
+        Err(mpsc::RecvTimeoutError::Timeout) => None,
+    });
+    match wait {
+        StepWait::Ready(failed) => {
             tidb_ddl_logutil::ddl_logger()
                 .info("analyze table after create index done", &[Field::new("jobID", Value::I64(job.id))]);
+            (true, failed)
+        }
+        StepWait::Stopped(error) => {
+            log_analyze_context_done(job.id, error);
             (true, false)
         }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
+        StepWait::Timeout => {
             with_job_ctx(job.id, |ctx| ctx.analyze_done = Some(done_ch));
             (false, false)
         }
     }
+}
+
+fn log_analyze_context_done(job_id: i64, error: String) {
+    tidb_ddl_logutil::ddl_logger().info(
+        "analyze table after create index context done",
+        &[Field::new("jobID", Value::I64(job_id)), tidb_logutil::zap_error(error)],
+    );
 }
 
 /// Go `queryAnalyzeStatusSince` queries `analyze_jobs` for the specified table
@@ -319,6 +330,7 @@ fn query_analyze_status_since(
 
 /// Go `analyzeStatusDecision`: `(done, failed, proceed)`.
 fn analyze_status_decision(
+    session: &StepSession,
     job: &Job,
     db_name: &str,
     tbl_name: &str,
@@ -348,7 +360,14 @@ fn analyze_status_decision(
             // Wait with no time limit, as `analyze_table_inner` does. If the
             // TiDB instance that runs this ANALYZE is gone, the stats owner
             // marks its row failed after 10 minutes, which ends the wait.
-            tidb_goruntime::proc::sleep(default_analyze_check_interval());
+            let wait = session.wait(default_analyze_check_interval(), |timeout| {
+                tidb_goruntime::proc::sleep(timeout);
+                None::<()>
+            });
+            if let StepWait::Stopped(error) = wait {
+                log_analyze_context_done(job.id, error);
+                return (true, false, false);
+            }
             (false, false, false)
         }
         AnalyzeStatus::Unknown => {

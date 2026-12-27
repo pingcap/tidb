@@ -214,6 +214,14 @@ fn exchange_diff(
     diff.affected_options = vec![affected].into();
 }
 
+fn changed_partition_fields(job: &Job, def_id: i64, actual_id: i64) -> [tidb_log::Field; 3] {
+    [
+        tidb_log::Field::string("job", job.to_string()),
+        tidb_log::Field::new("defID", tidb_log::Value::I64(def_id)),
+        tidb_log::Field::new("partDef.ID", tidb_log::Value::I64(actual_id)),
+    ]
+}
+
 /// Go `updateVersionAndTableInfo` over the standalone table and, when
 /// given, the partitioned one (`multiInfos`).
 fn exchange_step(
@@ -324,6 +332,10 @@ pub(super) fn on_exchange_table_partition(
             .map_err(|error| cancel_ddl_job(active, error))?;
         let mut args = args;
         if args.partition_id != definition.id {
+            tidb_ddl_logutil::ddl_logger().info(
+                "Exchange partition id changed, updating to actual id",
+                &changed_partition_fields(&active.job, args.partition_id, definition.id),
+            );
             args.partition_id = definition.id;
             raw_args.read().partition_id.set(definition.id);
             active.job.fill_args(Some(raw_args));
@@ -373,6 +385,11 @@ pub(super) fn on_exchange_table_partition(
     }
     let mut args = args;
     if args.partition_id != definition.id {
+        // The earlier state updated it: should never happen.
+        tidb_ddl_logutil::ddl_logger().error(
+            "Exchange partition id changed, updating to actual id",
+            &changed_partition_fields(&active.job, args.partition_id, definition.id),
+        );
         args.partition_id = definition.id;
         raw_args.read().partition_id.set(definition.id);
         active.job.fill_args(Some(raw_args));

@@ -621,31 +621,17 @@ pub trait ClusterDdl: Send + Sync {
 pub(crate) use tidb_logutil::zap_error;
 
 /// Go `jobV2FirstVer`: every TiDB at or above it runs job version 2.
-const JOB_V2_FIRST_VER: (u64, u64, u64) = (8, 4, 0);
+const JOB_V2_FIRST_VER: &str = "8.4.0";
 /// Go `globalIdxV1FirstVer`: every TiDB at or above it reads the global
 /// index V1 key format (the partition ID in a non-unique global key).
-const GLOBAL_IDX_V1_FIRST_VER: (u64, u64, u64) = (8, 5, 6);
+const GLOBAL_IDX_V1_FIRST_VER: &str = "8.5.6";
 /// Go `modernECDSASessionTokenVer`: every TiDB at or above it verifies only
 /// digest-signed ECDSA session tokens.
-const MODERN_ECDSA_SESSION_TOKEN_VER: (u64, u64, u64) = (8, 5, 9);
+const MODERN_ECDSA_SESSION_TOKEN_VER: &str = "8.5.9";
 /// Go `detectClassicCompatibilityInterval`, a `var` its test shortens:
 /// nanoseconds.
 static DETECT_CLASSIC_COMPATIBILITY_INTERVAL: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(10_000_000_000);
-
-/// Go `semver.NewVersion` with the pre-release cleared, as
-/// `detectAndUpdateJobVersionOnce` compares it: `MAJOR.MINOR.PATCH`, an
-/// optional `-pre-release` and `+build`.
-fn parse_release_version(text: &str) -> Option<(u64, u64, u64)> {
-    let core = text.split('+').next()?.split('-').next()?;
-    let mut parts = core.split('.');
-    let version = (
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-    );
-    parts.next().is_none().then_some(version)
-}
 
 /// Whether Go's detection has nothing left to wait for.
 fn classic_compatibility_settled() -> bool {
@@ -685,26 +671,37 @@ fn detect_and_update_classic_compatibility_once(
             all_support_v2 = false;
             all_support_global_idx_v1 = false;
             all_support_modern_ecdsa = false;
+            // see https://github.com/pingcap/tidb/issues/31823
+            tidb_ddl_logutil::sample_logger().warn(
+                "unknown server version, might be changed directly in config",
+                &[tidb_log::Field::string("version", tidb_version.to_string())],
+            );
             break;
         };
         let release = tidb_version[index + tidb_mysql::consts::VersionSeparator.len()..]
             .trim_start_matches('v');
-        let Some(version) = parse_release_version(release) else {
-            all_support_v2 = false;
-            all_support_global_idx_v1 = false;
-            all_support_modern_ecdsa = false;
-            break;
+        let mut version = match tidb_go_semver::new_version(release) {
+            Ok(version) => version,
+            Err(error) => {
+                all_support_v2 = false;
+                all_support_global_idx_v1 = false;
+                all_support_modern_ecdsa = false;
+                tidb_ddl_logutil::sample_logger().warn(
+                    "parse server version failed",
+                    &[
+                        tidb_log::Field::string("version", tidb_version.to_string()),
+                        tidb_log::Field::string("err", error),
+                    ],
+                );
+                break;
+            }
         };
         // All compatibility checks ignore pre-release labels.
-        if version < JOB_V2_FIRST_VER {
-            all_support_v2 = false;
-        }
-        if version < GLOBAL_IDX_V1_FIRST_VER {
-            all_support_global_idx_v1 = false;
-        }
-        if version < MODERN_ECDSA_SESSION_TOKEN_VER {
-            all_support_modern_ecdsa = false;
-        }
+        version.pre_release.clear();
+        let older_than = |first: &str| version.less_than(&tidb_go_semver::new(first));
+        all_support_modern_ecdsa &= !older_than(MODERN_ECDSA_SESSION_TOKEN_VER);
+        all_support_v2 &= !older_than(JOB_V2_FIRST_VER);
+        all_support_global_idx_v1 &= !older_than(GLOBAL_IDX_V1_FIRST_VER);
         if !all_support_v2 && !all_support_global_idx_v1 {
             break;
         }
@@ -714,10 +711,26 @@ fn detect_and_update_classic_compatibility_once(
     } else {
         tidb_model::JobVersion::V1
     };
+    let logger = tidb_ddl_logutil::ddl_logger();
     if tidb_model::get_job_ver_in_use() != target {
+        logger.info(
+            "change job version in use",
+            &[
+                tidb_log::Field::string("old", tidb_model::get_job_ver_in_use().to_string()),
+                tidb_log::Field::string("new", target.to_string()),
+            ],
+        );
         tidb_model::set_job_ver_in_use(target);
     }
-    if tidb_model::index::get_global_index_v_1_supported() != all_support_global_idx_v1 {
+    let global_idx_v1_supported = tidb_model::index::get_global_index_v_1_supported();
+    if global_idx_v1_supported != all_support_global_idx_v1 {
+        logger.info(
+            "change global index V1 support",
+            &[
+                tidb_log::Field::new("old", tidb_log::Value::Bool(global_idx_v1_supported)),
+                tidb_log::Field::new("new", tidb_log::Value::Bool(all_support_global_idx_v1)),
+            ],
+        );
         tidb_model::index::set_global_index_v_1_supported(all_support_global_idx_v1);
     }
     if all_support_modern_ecdsa && !tidb_vardef::is_legacy_ecdsa_session_token_disabled() {
@@ -728,7 +741,7 @@ fn detect_and_update_classic_compatibility_once(
         // one-way security transition rather than a token-lifetime grace
         // period.
         tidb_vardef::set_legacy_ecdsa_session_token_disabled(true);
-        tidb_ddl_logutil::ddl_logger().info("disabled legacy ECDSA session tokens after cluster upgrade", &[]);
+        logger.info("disabled legacy ECDSA session tokens after cluster upgrade", &[]);
     }
     Ok(())
 }
@@ -847,6 +860,20 @@ fn detect_and_update_classic_compatibility(
     if classic_compatibility_settled() {
         return None;
     }
+    tidb_ddl_logutil::ddl_logger().info(
+        "cluster compatibility checks remain pending, start detecting",
+        &[
+            tidb_log::Field::string("current", tidb_model::get_job_ver_in_use().to_string()),
+            tidb_log::Field::new(
+                "globalIndexV1Supported",
+                tidb_log::Value::Bool(tidb_model::index::get_global_index_v_1_supported()),
+            ),
+            tidb_log::Field::new(
+                "legacyECDSASessionTokenDisabled",
+                tidb_log::Value::Bool(tidb_vardef::is_legacy_ecdsa_session_token_disabled()),
+            ),
+        ],
+    );
     let (stop, stopped) = unbounded::<()>();
     let server_info = Arc::clone(server_info);
     let worker = tidb_worker_stack::sql_worker_thread("ddl-detect-job-version")
@@ -1123,19 +1150,28 @@ fn check_and_update_cluster_state(
     if !event && !need_update {
         return Ok(false);
     }
+    let logger = tidb_ddl_logutil::ddl_logger();
+    let old_state = server_state.is_upgrading_state();
     let state = server_state.get_global_state(context).map_err(|error| {
-        tidb_ddl_logutil::ddl_logger().warn("get global state failed", &[zap_error(&error)]);
+        logger.warn("get global state failed", &[zap_error(&error)]);
         error.to_string()
     })?;
+    logger.info(
+        "get global state and global state change",
+        &[
+            tidb_log::Field::new("oldState", tidb_log::Value::Bool(old_state)),
+            tidb_log::Field::new("currState", tidb_log::Value::Bool(server_state.is_upgrading_state())),
+        ],
+    );
     let op = if state.state == tidb_ddl_serverstate::STATE_UPGRADING {
         tidb_owner::OpType::SYNC_UPGRADING_STATE
     } else {
         tidb_owner::OpType::NONE
     };
     owner.set_owner_op_value(&tidb_owner::Context::background(), op).inspect_err(|error| {
-        tidb_ddl_logutil::ddl_logger()
-            .warn("the owner sets global state to owner operator value failed", &[zap_error(error)]);
+        logger.warn("the owner sets global state to owner operator value failed", &[zap_error(error)]);
     })?;
+    logger.info("the owner sets owner operator value", &[tidb_log::Field::string("ownerOp", op.to_string())]);
     Ok(!watching)
 }
 
@@ -1287,8 +1323,13 @@ where
         let mut need_update_state = loop {
             match check_state(true) {
                 Ok(need_update) => break need_update,
-                Err(_) if stopped.recv_timeout(Duration::from_secs(3)) == Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {}
-                Err(_) => break true,
+                Err(error) => {
+                    tidb_ddl_logutil::ddl_logger().warn("scheduleLoop failed, retrying", &[zap_error(error)]);
+                    if stopped.recv_timeout(Duration::from_secs(3)) != Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) {
+                        tidb_ddl_logutil::ddl_logger().info("scheduleLoop quit due to context done", &[]);
+                        break true;
+                    }
+                }
             }
         };
         // Go `jobScheduler.runningJobs` and its worker pools: each job runs
@@ -1306,7 +1347,7 @@ where
         let mut se: Option<(Arc<tidb_ddl_session::DynPool>, Arc<dyn tidb_ddl_session::SessionContext>)> =
             None;
         let trace_ctx = tidb_traceevent::recorded_context(&tikv_client::trace::TraceContext::new());
-        let schedule = || while !stop.load(Ordering::Acquire) {
+        let mut schedule = || while !stop.load(Ordering::Acquire) {
             // The wake generation is read BEFORE the jobs are loaded: a job
             // submitted while this pass runs bumps it, and the wait below then
             // returns at once instead of sleeping a whole interval with the
@@ -1562,7 +1603,10 @@ where
         };
         // Go `s.wg.RunWithLog(s.scheduleLoop)`: a panic ends the loop alone;
         // the rest runs until `close`.
-        tidb_logutil::run_with_log(schedule);
+        tidb_logutil::run_with_log(|| {
+            schedule();
+            tidb_ddl_logutil::ddl_logger().info("scheduleLoop quit due to context canceled", &[]);
+        });
         if !stop.load(Ordering::Acquire) {
             let _ = stopped.recv();
         }
@@ -2097,6 +2141,7 @@ where
         let twice = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockParallelSameDDLJobTwice")
             .is_some_and(|val| val.bool())
             .then(|| spec.clone());
+        let query = spec.job.query.to_utf8_lossy_go().to_string();
         let mut submitted = self
             .submitter
             .delivery_job(spec)
@@ -2106,6 +2151,15 @@ where
         if let Some(spec) = twice {
             submitted = self.submitter.delivery_job(spec).map_err(cluster_ddl_error)?;
         }
+        let mut fields = match &submitted.job {
+            Some(job) => vec![tidb_log::Field::string("job", job.clone())],
+            None => vec![tidb_log::Field::new("job_id", tidb_log::Value::I64(submitted.job_id))],
+        };
+        fields.push(tidb_log::Field::string("query", query));
+        if submitted.job.is_none() {
+            fields.push(tidb_log::Field::string("merged", "true"));
+        }
+        tidb_ddl_logutil::ddl_logger().info("DDL job submitted", &fields);
         self.notify_new_job_submitted();
         let mut report =
             self.wait_persisted_job(job_context, submitted.job_id, submitted.action)?;
@@ -2153,15 +2207,15 @@ where
         };
         match cancel_job_by_system(&sess, ddl_job_id) {
             Ok(()) => false,
-            Err(error) => {
+            Err(JobCommandError::Sql(error)) => {
+                tidb_ddl_logutil::ddl_logger()
+                    .warn("Kill command could not cancel DDL job", &error_field(error.to_string()));
+                true
+            }
+            Err(JobCommandError::Terror(error)) => {
                 tidb_ddl_logutil::ddl_logger()
                     .warn("error canceling DDL job", &error_field(error.to_string()));
-                match &error {
-                    JobCommandError::Terror(error) => {
-                        tidb_ddl_build::ddl_executor::is_retryable_ddl_cancel_err(error)
-                    }
-                    JobCommandError::Sql(_) => true,
-                }
+                tidb_ddl_build::ddl_executor::is_retryable_ddl_cancel_err(&error)
             }
         }
     }
@@ -2285,16 +2339,24 @@ where
                             .map(|table| table.read().id)
                     })
                     .flatten();
+                    let warnings = synced_job_warnings(&job);
+                    tidb_ddl_logutil::ddl_logger().info(
+                        "DDL job is finished",
+                        &[tidb_log::Field::new("jobID", tidb_log::Value::I64(ddl_job_id))],
+                    );
                     return Ok(ClusterDdlReport::Applied {
                         schema_version: job.last_schema_version,
                         created_id,
-                        warnings: synced_job_warnings(&job),
+                        warnings,
                         seq_num: job.sequence_number,
                     });
                 }
                 if let Some(error) = job.error.as_ref() {
-                    let error = error.read();
-                    return Err(persisted_job_error(&error));
+                    tidb_ddl_logutil::ddl_logger().info(
+                        "DDL job is failed",
+                        &[tidb_log::Field::new("jobID", tidb_log::Value::I64(ddl_job_id))],
+                    );
+                    return Err(persisted_job_error(&error.read()));
                 }
                 return Err(SqlQueryError::unknown(format!(
                     "DDL job {ddl_job_id} reached terminal state {} without an error",
@@ -2322,7 +2384,10 @@ where
                             .gen_with_stack_by_args(&[ddl_job_id.into(), message.into()]),
                     ));
                 }
-                Ok(_) => {}
+                Ok(_) => tidb_ddl_logutil::ddl_logger().debug(
+                    "DDL job is not in history, maybe not run",
+                    &[tidb_log::Field::new("jobID", tidb_log::Value::I64(ddl_job_id))],
+                ),
                 Err(error) => tidb_ddl_logutil::ddl_logger().warn(
                     "get current DDL job failed, check again",
                     &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
@@ -3976,20 +4041,6 @@ mod schema_sync_tests {
         );
     }
 
-    /// Go `detectAndUpdateJobVersionOnce` reads `semver.NewVersion` with
-    /// the pre-release cleared.
-    #[test]
-    fn release_versions_parse_as_go_semver_compares_them() {
-        assert_eq!(parse_release_version("8.5.6"), Some((8, 5, 6)));
-        assert_eq!(
-            parse_release_version("8.4.0-this-is-a-placeholder"),
-            Some((8, 4, 0))
-        );
-        assert_eq!(parse_release_version("9.0.0-beta.1+build"), Some((9, 0, 0)));
-        assert_eq!(parse_release_version("8.5"), None);
-        assert!(parse_release_version("8.5.5").unwrap() < GLOBAL_IDX_V1_FIRST_VER);
-    }
-
     /// Go `flakyStateSyncer`: a watch channel and a state read the test sets.
     #[derive(Default)]
     struct FlakyStateSyncer {
@@ -4185,6 +4236,7 @@ where
     /// closes), the job scheduler stops and the delete-range emulator clears.
     /// A second call finds every worker already taken.
     fn stop(&self) {
+        let start_time = std::time::Instant::now();
         self.server_state_cancel.cancel();
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterDDLCloseCancel", &mut ());
         if let Some((stop, worker)) = take_slot(&self.min_job_id_worker) {
@@ -4211,6 +4263,10 @@ where
         if let Some(emulator) = self.scheduler.del_range.get() {
             emulator.clear();
         }
+        let id = tidb_log::Field::string("ID", self.owner.id());
+        tidb_ddl_logutil::ddl_logger()
+            .info("DDL closed", &[id.clone(), tidb_log::Field::duration("take time", start_time.elapsed())]);
+        tidb_ddl_logutil::ddl_logger().info("stop DDL", &[id]);
     }
 
     fn update_table_replica_info(
@@ -4717,6 +4773,12 @@ fn reorg_meta_warnings(job: &tidb_model::Job) -> Vec<tidb_context::SqlWarn> {
     };
     let (warnings, counts) = (warnings.read(), counts.read());
     if warnings.len() != counts.len() {
+        if warnings.len() != 0 {
+            tidb_ddl_logutil::ddl_logger().info(
+                "DDL warnings doesn't match the warnings count",
+                &[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id))],
+            );
+        }
         return Vec::new();
     }
     warnings
@@ -5034,8 +5096,12 @@ impl IndexBackfiller for KvTableIndexBackfiller {
 
     fn check_owner(&self) -> Result<(), String> {
         match &self.owner {
-            Some((owner, stop)) if stop.load(Ordering::Acquire) || !is_owner(owner.as_ref()) => {
-                Err("DDL worker stopped or ownership lost".to_owned())
+            Some((_, stop)) if stop.load(Ordering::Acquire) => Err("DDL worker stopped".to_owned()),
+            Some((owner, _)) if !is_owner(owner.as_ref()) => {
+                // If it's not the owner, we will try later, so here just returns an error.
+                tidb_ddl_logutil::ddl_logger()
+                    .info("DDL is not the DDL owner", &[tidb_log::Field::string("ID", owner.id())]);
+                Err("DDL ownership lost".to_owned())
             }
             _ => Ok(()),
         }

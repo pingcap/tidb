@@ -426,7 +426,7 @@ impl ResourceTracker for LitBackendCtx {
     }
 }
 /// Go `zap.Int64s("index IDs", indexIDs)`.
-fn index_ids_field(index_ids: &[i64]) -> Field {
+pub fn index_ids_field(index_ids: &[i64]) -> Field {
     Field::new("index IDs", Value::Array(index_ids.iter().map(|id| Value::I64(*id)).collect()))
 }
 struct BackendTracker(std::sync::Weak<LitBackendCtx>);

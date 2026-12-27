@@ -81,7 +81,11 @@ fn get_index_info_by_name_and_column(
 ) -> Option<GoShared<tidb_model::IndexInfo>> {
     old_table_info.indices.iter_deref().find(|old_one| {
         let old_one = old_one.read();
-        new_one.name.lowercase() == old_one.name.lowercase()
+        let same_name = new_one.name.lowercase() == old_one.name.lowercase();
+        if same_name && new_one.columns.is_empty() && old_one.columns.is_empty() {
+            tidb_ddl_logutil::ddl_logger().warn("admin repair table : index's columns length equal to 0", &[]);
+        }
+        same_name
             && new_one.columns.len() == old_one.columns.len()
             && new_one
                 .columns

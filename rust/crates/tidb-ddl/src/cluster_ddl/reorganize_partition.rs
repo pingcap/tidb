@@ -316,17 +316,16 @@ pub(crate) fn reorganize_partitions_job<S: MetaSnapshot>(
     )
     .into();
     // Go `initJobReorgMetaFromVariables` with `setReorgParam`.
-    job.reorg_meta = Some(GoShared::new(
-        super::add_index::init_job_reorg_meta_from_variables(
-            job_context,
-            &schema.go_to_lower(),
-            &stored,
-            reorg_store,
-            true,
-            false,
-            false,
-        )?,
-    ));
+    super::add_index::init_job_reorg_meta_from_variables(
+        job_context,
+        &mut job,
+        &schema.go_to_lower(),
+        &stored,
+        reorg_store,
+        true,
+        false,
+        false,
+    )?;
     let args = tidb_model::TablePartitionArgs {
         part_names: GoField::new(GoSharedSlice::from_vec(
             part_names.into_iter().map(Into::into).collect(),
@@ -1135,8 +1134,7 @@ fn do_partition_reorg_work(
         ));
     }
     match outcome.map(|outcome| (&outcome.result, outcome.partition_phase)) {
-        // Only an index reorganization answers an error.
-        Some((ReorgResult::Error(error) | ReorgResult::StepError(error), _)) => Err(error.clone()),
+        Some((ReorgResult::StepError(error), _)) => Err(error.clone()),
         // Go `getReorgInfoFromPartitions`: the first visit persists the
         // snapshot and the handle.
         None if active.job.snapshot_version == 0 => Ok(
@@ -1189,19 +1187,19 @@ fn do_partition_reorg_work(
                 None => PartitionReorgWork::Done,
             })
         }
-        Some((
-            ReorgResult::Failed {
-                code,
-                message,
-                rows,
-                identity,
-            },
-            _,
-        )) => {
+        Some((ReorgResult::Failed { error, rows }, _)) => {
             active.job.row_count = *rows;
-            Ok(PartitionReorgWork::Failed(crate::cluster_ddl::reorg_failure(
-                *code, message, *identity,
-            )))
+            if crate::real_tikv_ddl::is_txn_retryable_job_error(error) {
+                return Err(error.clone());
+            }
+            tidb_ddl_logutil::ddl_logger().warn(
+                "reorg partition job failed, convert job to rollback",
+                &[
+                    tidb_log::Field::string("job", active.job.to_string()),
+                    tidb_logutil::zap_error(error),
+                ],
+            );
+            Ok(PartitionReorgWork::Failed(error.clone()))
         }
         Some((ReorgResult::Checked(_) | ReorgResult::AutoPaused { .. } | ReorgResult::Built(_), _)) => Err(DdlPlanError::Encode(
             "a partition reorganization got a check's outcome".to_owned(),

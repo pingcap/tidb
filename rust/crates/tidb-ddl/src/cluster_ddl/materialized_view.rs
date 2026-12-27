@@ -1161,9 +1161,39 @@ fn execute_job_sql(txn: &JobTxn<'_>, sql: &str, label: &str) -> Result<(), tidb_
     txn.execute(sql, label, &[]).map(|_| ())
 }
 
+/// Go's `log…NextUnixSecondsUpdateNull` functions: a schedule that evaluated
+/// to NULL disables the automatic run (`disabled`), or, without a NEXT, only
+/// clears the stored time (`cleared`).
+pub(crate) fn log_next_unix_seconds_update_null(
+    (disabled, cleared): (&str, &str),
+    (start_field, next_field): (&str, &str),
+    (schema_name, table_name): (&str, &str),
+    null_expr_clause: &str,
+    start_expr: &str,
+    next_expr: &str,
+) {
+    let fields = [
+        tidb_log::Field::string("schemaName", schema_name),
+        tidb_log::Field::string("tableName", table_name),
+        tidb_log::Field::string("nullExprClause", null_expr_clause),
+        tidb_log::Field::string(start_field, start_expr),
+        tidb_log::Field::string(next_field, next_expr),
+    ];
+    let logger = tidb_ddl_logutil::ddl_logger();
+    if next_expr.is_empty() {
+        logger.warn(cleared, &fields);
+    } else {
+        logger.error(disabled, &fields);
+    }
+}
+
 /// Go `upsertCreateMaterializedViewLogPurgeInfo`: the log's purge schedule
 /// row, its next purge derived from the stored START WITH / NEXT.
-fn upsert_create_materialized_view_log_purge_info(txn: &JobTxn<'_>, mlog: &TableInfo) -> Result<(), DdlPlanError> {
+fn upsert_create_materialized_view_log_purge_info(
+    txn: &JobTxn<'_>,
+    schema_name: &str,
+    mlog: &TableInfo,
+) -> Result<(), DdlPlanError> {
     let Some(info) = &mlog.materialized_view_log else {
         return Err(DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[
             "create materialized view log: invalid materialized view log metadata".into(),
@@ -1175,6 +1205,19 @@ fn upsert_create_materialized_view_log_purge_info(txn: &JobTxn<'_>, mlog: &Table
         &info.purge_next,
         info.purge_schedule_sql_mode,
         chrono::Utc::now(),
+        &|clause, start, next| {
+            log_next_unix_seconds_update_null(
+                (
+                    "create materialized view log: automatic purge schedule disabled because schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL",
+                    "create materialized view log: purge schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL",
+                ),
+                ("purgeStartWith", "purgeNext"),
+                (schema_name, mlog.name.original()),
+                clause,
+                start,
+                next,
+            );
+        },
     )
     .map_err(DdlPlanError::from_mysql_error)?;
     let sql = create_materialized_view_log_purge_info_upsert_sql(mlog.id, next, should_update);
@@ -1330,7 +1373,7 @@ pub(super) fn on_create_materialized_view_log(
     let base_info = base.materialized_view_base.get_or_insert_with(Default::default);
     base_info.write().mlog_id = mlog.id;
     update_table(txn, schema_id, &mut base, start_ts)?;
-    if let Err(error) = upsert_create_materialized_view_log_purge_info(txn, &mlog) {
+    if let Err(error) = upsert_create_materialized_view_log_purge_info(txn, &schema_name, &mlog) {
         if error.equal(&tidb_dbterror::ERR_INVALID_DDL_JOB) {
             active.job.state = JobState::ROLLINGBACK;
         }
@@ -2791,6 +2834,7 @@ fn refresh_info_upsert_result<T>(result: Result<T, tidb_terror::MysqlError>) -> 
 /// the build's read TS, now as the last success, and the next refresh.
 fn upsert_create_materialized_view_refresh_info(
     txn: &JobTxn<'_>,
+    schema_name: &str,
     mview: &TableInfo,
     read_ts: u64,
 ) -> Result<(), DdlPlanError> {
@@ -2807,6 +2851,19 @@ fn upsert_create_materialized_view_refresh_info(
         &info.refresh_next,
         info.refresh_schedule_sql_mode,
         chrono::Utc::now(),
+        &|clause, start, next| {
+            log_next_unix_seconds_update_null(
+                (
+                    "create materialized view: automatic refresh schedule disabled because schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL",
+                    "create materialized view: schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL",
+                ),
+                ("refreshStartWith", "refreshNext"),
+                (schema_name, mview.name.original()),
+                clause,
+                start,
+                next,
+            );
+        },
     )
     .map_err(DdlPlanError::from_mysql_error)?;
     let last_success = chrono::Utc::now().timestamp();
@@ -3017,22 +3074,20 @@ pub(super) fn on_create_materialized_view(
                 // Go: the step of a paused job ends as it is, and the job's
                 // next one builds again; a cancelled job rolls back without
                 // an error of its own.
-                Some(super::add_index::ReorgResult::Failed { identity: Some(identity), .. })
-                    if *identity == tidb_dbterror::ERR_PAUSED_DDL_JOB.identity() =>
+                Some(super::add_index::ReorgResult::Failed { error, .. })
+                    if error.equal(&tidb_dbterror::ERR_PAUSED_DDL_JOB) =>
                 {
                     return Ok(super::add_index::action_step(job_only_write(active.job.id, Vec::new())));
                 }
-                Some(super::add_index::ReorgResult::Failed { identity: Some(identity), .. })
-                    if *identity == tidb_dbterror::ERR_CANCELLED_DDL_JOB.identity() =>
+                Some(super::add_index::ReorgResult::Failed { error, .. })
+                    if error.equal(&tidb_dbterror::ERR_CANCELLED_DDL_JOB) =>
                 {
                     active.job.state = JobState::ROLLINGBACK;
                     return Ok(super::add_index::action_step(job_only_write(active.job.id, Vec::new())));
                 }
-                Some(super::add_index::ReorgResult::Failed { code, message, identity, .. }) => {
+                Some(super::add_index::ReorgResult::Failed { error, .. }) => {
                     active.job.state = JobState::ROLLINGBACK;
-                    return Err(DdlPlanError::from_mysql_error(
-                        tidb_terror::MysqlError::sql_error(*code, message.clone()).with_identity_opt(*identity),
-                    ));
+                    return Err(error.clone());
                 }
                 _ => {
                     active.job.state = JobState::ROLLINGBACK;
@@ -3064,7 +3119,7 @@ pub(super) fn on_create_materialized_view(
                 source_mlogs.push(base.materialized_view_base.as_ref().map_or(0, |info| info.read().mlog_id));
                 finished.push(base);
             }
-            if let Err(error) = upsert_create_materialized_view_refresh_info(txn, &mview, read_ts) {
+            if let Err(error) = upsert_create_materialized_view_refresh_info(txn, &schema_name, &mview, read_ts) {
                 if !crate::real_tikv_ddl::is_retryable_job_error(&error, active.job.error_count, tidb_vardef::ddl_error_count_limit()) {
                     active.job.state = JobState::ROLLINGBACK;
                 }
@@ -3731,7 +3786,7 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
             &mut args.old_mlog_id.clone(),
         );
         delete_materialized_view_log_purge_info(txn, args.old_mlog_id)?;
-        upsert_create_materialized_view_log_purge_info(txn, replacement)?;
+        upsert_create_materialized_view_log_purge_info(txn, &active.job.schema_name.to_string(), replacement)?;
         {
             let meta = txn.meta();
             meta.drop_table_or_view(schema_id, args.old_mlog_id)
