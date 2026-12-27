@@ -375,7 +375,7 @@ fn invalid_partition_state(state: SchemaState) -> DdlPlanError {
     DdlPlanError::from(
         tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
             FormatArg::from("partition"),
-            FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+            schema_state_arg(state),
         ]),
     )
 }
@@ -754,7 +754,7 @@ pub(super) fn on_add_table_partition(
                 partition.definitions = definitions.into();
                 spanning.partition = Some(GoShared::new(partition));
             }
-            let mut label_rules = LabelRuleSteps::new();
+            let mut label_rules = LabelRuleSteps::new(txn.keyspace());
             label_rules
                 .partition(
                     &schema,
@@ -846,15 +846,15 @@ pub(super) fn on_add_table_partition(
                 partition.ddl_action = ActionType::ACTION_NONE;
             }
             let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
-            if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
-                append_schema_change_mutations(txn, active.job.id, &[(
-                        -1,
-                        SchemaChangeEvent::new_add_partition_event(
-                            info.clone_like_go(),
-                            event_partition_info(part_info.definitions.snapshot()),
-                        ),
-                    )])?;
-            }
+            async_notify_event(
+                txn,
+                SchemaChangeEvent::new_add_partition_event(
+                    info.clone_like_go(),
+                    event_partition_info(part_info.definitions.snapshot()),
+                ),
+                &active.job,
+                NO_SUB_JOB,
+            )?;
             Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
         }
         state => Err(invalid_partition_state(state)),
@@ -914,7 +914,7 @@ pub(super) fn rollback_like_drop_partition(
         partition.adding_definitions = Default::default();
         ids
     };
-    let mut label_rules = LabelRuleSteps::new();
+    let mut label_rules = LabelRuleSteps::new(txn.keyspace());
     label_rules
         .partition(
             &schema,
@@ -1056,7 +1056,7 @@ pub(super) fn on_drop_table_partition(
             let partition = job_partition(active, &info)?;
             let before = info.clone_like_go();
             update_dropping_partition_info(&partition, &names);
-            let mut label_rules = LabelRuleSteps::new();
+            let mut label_rules = LabelRuleSteps::new(txn.keyspace());
             label_rules
                 .partition(
                     &schema,
@@ -1125,15 +1125,15 @@ pub(super) fn on_drop_table_partition(
                 start_ts,
                 |diff| diff.affected_options = affects.into(),
             )?;
-            if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
-                append_schema_change_mutations(txn, active.job.id, &[(
-                        -1,
-                        SchemaChangeEvent::new_drop_partition_event(
-                            info.clone_like_go(),
-                            event_partition_info(dropped),
-                        ),
-                    )])?;
-            }
+            async_notify_event(
+                txn,
+                SchemaChangeEvent::new_drop_partition_event(
+                    info.clone_like_go(),
+                    event_partition_info(dropped),
+                ),
+                &active.job,
+                NO_SUB_JOB,
+            )?;
             active.job.finish_table_job(
                 JobState::DONE,
                 SchemaState::NONE,
@@ -1303,7 +1303,7 @@ pub(super) fn on_truncate_table_partition(
                 replaced
             };
             let mut bundles = Vec::new();
-            let mut label_rules = LabelRuleSteps::new();
+            let mut label_rules = LabelRuleSteps::new(txn.keyspace());
             if !new_definitions.is_empty() {
                 clear_truncate_partition_tiflash_status(
                     &info,
@@ -1422,16 +1422,16 @@ pub(super) fn on_truncate_table_partition(
                 start_ts,
                 |diff| diff.affected_options = affects.into(),
             )?;
-            if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
-                append_schema_change_mutations(txn, active.job.id, &[(
-                        -1,
-                        SchemaChangeEvent::new_truncate_partition_event(
-                            info.clone_like_go(),
-                            event_partition_info(new_definitions),
-                            event_partition_info(old_definitions),
-                        ),
-                    )])?;
-            }
+            async_notify_event(
+                txn,
+                SchemaChangeEvent::new_truncate_partition_event(
+                    info.clone_like_go(),
+                    event_partition_info(new_definitions),
+                    event_partition_info(old_definitions),
+                ),
+                &active.job,
+                NO_SUB_JOB,
+            )?;
             active.job.finish_table_job(
                 JobState::DONE,
                 SchemaState::NONE,

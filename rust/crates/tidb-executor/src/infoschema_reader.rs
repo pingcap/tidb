@@ -1310,10 +1310,12 @@ fn information_schema_tables_rows(
 pub fn set_data_for_attributes(
     catalog: &SessionExtendedInfoSchema,
     visibility: &SchemaVisibility,
+    codec: &dyn tidb_ddl_label::LabelCodec,
 ) -> Result<Vec<Vec<Datum>>, crate::DriverError> {
     use tidb_ddl_label as ddl_label;
-    // Go `infosync.GetAllLabelRules`: the node's label-rule manager.
-    let mut rules = tidb_domain_infosync::label_manager::label_rule_manager().get_all_label_rules(&ddl_label::CodecV1);
+    // Go `infosync.GetAllLabelRules`: the node's label-rule manager, the
+    // rules of the store's keyspace.
+    let mut rules = tidb_domain_infosync::label_manager::label_rule_manager().get_all_label_rules(codec);
     let mut skip_validate_table = false;
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockOutputOfAttributes").is_some() {
         let rule = |id: &str, start_key: &str, end_key: &str| ddl_label::Rule {

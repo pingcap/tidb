@@ -12,18 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! ALTER DATABASE as Go runs it: the executor's
-//! `ModifySchemaCharsetAndCollate` and `ModifySchemaDefaultPlacement` queue
-//! a job over the whole database, and the owner's
-//! `onModifySchemaCharsetAndCollate` / `onModifySchemaDefaultPlacement`
-//! update the database in one step, finishing without a new version when
-//! nothing changes.
+//! Go `ddl/schema.go`, the owner's steps for CREATE, ALTER and DROP DATABASE,
+//! with the executor methods that queue those jobs (`CreateSchemaWithInfo`,
+//! `AlterSchema`, `DropSchema`).
 
 use super::add_index::action_step;
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
 use super::table::job_args;
 use super::*;
 use crate::executor::ExecutorStore;
+use crate::OnExist;
+use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
+use tidb_infoschema::infoschema_errors::{
+    ERR_DATABASE_DROP_EXISTS, ERR_DATABASE_EXISTS, ERR_DATABASE_NOT_EXISTS,
+};
 
 /// Go `executor.AlterSchema`'s resolved local state, before any job runs.
 pub struct AlterSchemaOptions {
@@ -122,6 +124,110 @@ pub fn resolve_schema_options(
 }
 
 impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.CreateSchema`.
+    pub(crate) fn create_schema(
+        &mut self,
+        name: &str,
+        if_not_exists: bool,
+        options: &[tidb_ast::DatabaseOption],
+    ) -> ExecutorResult {
+        let (charset, collate) = database_charset_collation(options, self.context)?;
+        let policy = options.iter().rev().find_map(|option| match option {
+            tidb_ast::DatabaseOption::PlacementPolicy(policy) => policy_ref_named(policy),
+            _ => None,
+        });
+        self.create_schema_with_info(
+            DBInfo {
+                name: CiString::new(name),
+                charset,
+                collate,
+                placement_policy_ref: policy,
+                ..DBInfo::default()
+            },
+            OnExist::if_not_exists(if_not_exists),
+        )
+    }
+
+    /// Go `executor.CreateSchemaWithInfo`.
+    pub(crate) fn create_schema_with_info(&mut self, mut info: DBInfo, on_exist: OnExist) -> ExecutorResult {
+        if self.info_schema()?.schema_by_name(info.name.original()).is_some() {
+            // Go keeps the stack: the error may be seen as an error.
+            let error = ERR_DATABASE_EXISTS.gen_with_stack_by_args(&[info.name.original().into()]);
+            return match on_exist {
+                OnExist::Ignore => {
+                    self.context.append_sql_warn(crate::real_tikv_ddl::ddl_note(error));
+                    Ok(())
+                }
+                // Go: "can we implement MariaDB's CREATE OR REPLACE SCHEMA?"
+                OnExist::Error | OnExist::Replace => Err(error.into()),
+            };
+        }
+        // Go (bf712cf67f6, 8419665a010): a read-only database (BR restore
+        // carries the flag) needs every node to enforce it, checked after an
+        // existing schema has answered.
+        if info.read_only {
+            check_schema_read_only_compatibility()?;
+        }
+        // Go `checkTooLongSchema`.
+        tidb_ddl_build::check_too_long_identifier(info.name.lowercase())?;
+        tidb_ddl_build::table_info_build::check_charset_and_collation(&info.charset, &info.collate)?;
+        self.handle_database_placement(&mut info)?;
+        let mut job = session_job(self.context, ActionType::ACTION_CREATE_SCHEMA);
+        job.schema_name = info.name.lowercase().into();
+        job.involving_schema_info = involving_schema(info.name.lowercase(), info.placement_policy_ref.as_ref());
+        // `assignGIDsForJobs` draws the schema id.
+        let args = tidb_model::CreateSchemaArgs {
+            db_info: GoField::new(Some(GoShared::new(info))),
+        };
+        let submitted = self.do_ddl_job2(job, JobArgsValue::CreateSchema(Some(GoShared::new(args))));
+        self.ignore_job_error(submitted, on_exist == OnExist::Ignore, &ERR_DATABASE_EXISTS)
+    }
+
+    /// Go `executor.DropSchema`.
+    pub(crate) fn drop_schema(&mut self, name: &str, if_exists: bool) -> ExecutorResult {
+        let catalog = self.info_schema()?;
+        let not_exists = || {
+            if if_exists {
+                return Ok(());
+            }
+            Err(ERR_DATABASE_DROP_EXISTS.gen_with_stack_by_args(&[name.into()]).into())
+        };
+        let Some(schema) = catalog.schema_by_name(name) else {
+            return not_exists();
+        };
+        let fk_check = self.context.foreign_key_checks();
+        let job = {
+            let schema = schema.read();
+            let lower = schema.name.lowercase();
+            if tidb_ddl_build::ddl_executor::is_system_schema_in_next_gen(lower) {
+                return Err(tidb_dbterror::ERR_FORBIDDEN_DDL
+                    .fast_gen_by_args(&[format!("Drop '{lower}' database").into()])
+                    .into());
+            }
+            super::foreign_key::check_database_has_foreign_key_referred(&catalog, schema.name.original(), fk_check)?;
+            let mut job = session_job(self.context, ActionType::ACTION_DROP_SCHEMA);
+            job.schema_id = schema.id;
+            job.schema_name = lower.into();
+            job.schema_state = schema.state;
+            job.involving_schema_info = involving_schema(lower, None);
+            job
+        };
+        let args = tidb_model::DropSchemaArgs {
+            fk_check: GoField::new(fk_check),
+            ..tidb_model::DropSchemaArgs::default()
+        };
+        match self.do_ddl_job2(job, JobArgsValue::DropSchema(Some(GoShared::new(args)))) {
+            // The owner answers a database another job dropped with
+            // `ErrDatabaseDropExists` (`checkSchemaExistAndCancelNotExistJob`).
+            Err(ExecutorError::Job(error))
+                if error.equal(&ERR_DATABASE_NOT_EXISTS) || error.equal(&ERR_DATABASE_DROP_EXISTS) =>
+            {
+                not_exists()
+            }
+            result => result,
+        }
+    }
+
     /// Go `executor.AlterSchema`; the session runs the TiFlash replica loop
     /// (`ModifySchemaSetTiFlashReplica`).
     pub(crate) fn alter_schema(&mut self, name: &str, options: &[tidb_ast::DatabaseOption]) -> ExecutorResult {
@@ -219,6 +325,61 @@ impl<E: ExecutorStore> Executor<'_, E> {
             },
         )
     }
+}
+
+/// Go `onCreateSchema`: publishes the job's database in one step.
+pub(super) fn on_create_schema(
+    txn: &mut JobTxn<'_>,
+    catalog: &SessionExtendedInfoSchema,
+    active: &mut ActiveDdlJob,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let args = job_args(active, tidb_model::get_create_schema_args)?;
+    let db_info = args
+        .read()
+        .db_info
+        .get()
+        .ok_or_else(|| DdlPlanError::Encode("CREATE SCHEMA job has nil db_info".to_owned()))?;
+    {
+        let mut db_info = db_info.write();
+        db_info.id = active.job.schema_id;
+        db_info.state = SchemaState::NONE;
+    }
+    check_schema_not_exists(catalog, &db_info.read()).map_err(|error| cancel_ddl_job(active, error))?;
+    // Go (bf712cf67f6, 8419665a010): a read-only database needs every node to
+    // enforce the flag.
+    if db_info.read().read_only {
+        check_schema_read_only_compatibility().map_err(|error| cancel_ddl_job(active, error))?;
+    }
+    let (schema_version, diff) = update_database_version(txn, active)?;
+    // none -> public
+    db_info.write().state = SchemaState::PUBLIC;
+    let meta = txn.meta();
+    meta.create_database(&db_info.read()).map_err(|error| job_meta_error(&meta, error))?;
+    active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, schema_version, Some(db_info));
+    let mut write = versioned_write(active.job.id, Vec::new(), schema_version, diff);
+    write.created_id = Some(active.job.schema_id);
+    Ok(action_step(write))
+}
+
+/// Go `checkSchemaNotExists`: neither the name nor the ID is taken. See
+/// [`super::table::check_table_not_exists`] for why the info schema alone
+/// answers.
+fn check_schema_not_exists(catalog: &SessionExtendedInfoSchema, db_info: &DBInfo) -> Result<(), DdlPlanError> {
+    let name = db_info.name.original();
+    if catalog.schema_by_name(name).is_some() || catalog.schema_by_id(db_info.id).is_some() {
+        return Err(ERR_DATABASE_EXISTS.gen_with_stack_by_args(&[name.into()]).into());
+    }
+    Ok(())
+}
+
+/// Go `updateSchemaVersion` for a job on a whole database.
+fn update_database_version(txn: &mut JobTxn<'_>, active: &mut ActiveDdlJob) -> Result<(i64, SchemaDiff), DdlPlanError> {
+    let diff = SchemaDiff {
+        action_type: active.job.type_,
+        schema_id: active.job.schema_id,
+        ..SchemaDiff::default()
+    };
+    update_schema_version(&txn.meta(), active, diff)
 }
 
 /// Go `onModifySchemaCharsetAndCollate` / `onModifySchemaDefaultPlacement`.
@@ -677,3 +838,194 @@ pub(super) fn check_schema_read_only_before_job(
     }
     Ok(())
 }
+
+/// Go `labelRuleLookupBatchSize`: the number of label rule IDs sent to PD in
+/// one lookup request.
+const LABEL_RULE_LOOKUP_BATCH_SIZE: usize = 10000;
+/// Go `maxDropSchemaEventSize`: the size in bytes of the encoded tables and
+/// partitions above which a drop schema event is split, to keep the events
+/// small since each one is stored as a single row. An event with a single
+/// table can still be larger.
+const MAX_DROP_SCHEMA_EVENT_SIZE: usize = 2 * 1024 * 1024;
+
+/// Go `existingLabelRuleIDs` (aa35ae3bb3d): the IDs in `rule_ids` that have
+/// a label rule in PD. PD persists the deletion of every rule ID in a patch
+/// whether or not the rule exists, which takes seconds for a schema with
+/// many partitions, while label rules are rare. So look up the existing
+/// rules first, to only delete those.
+fn existing_label_rule_ids(
+    manager: &dyn tidb_domain_infosync::label_manager::LabelRuleManager,
+    rule_ids: &[String],
+) -> Result<Vec<String>, String> {
+    let mut existing = Vec::new();
+    for batch in rule_ids.chunks(LABEL_RULE_LOOKUP_BATCH_SIZE) {
+        let rules = manager.get_label_rules(batch)?;
+        // Go through the requested IDs instead of the returned rules, to
+        // keep the order of the IDs and to never delete a rule that was not
+        // asked for.
+        existing.extend(batch.iter().filter(|id| rules.contains_key(*id)).cloned());
+    }
+    Ok(existing)
+}
+
+/// Go `dropSchemaEventBatchEnd` (aa35ae3bb3d): the end (exclusive) of the
+/// batch of tables starting at `start` that goes into one drop schema
+/// event. A batch has at most `max_tables` tables and at most `max_size`
+/// bytes of encoded tables, but always at least one table.
+fn drop_schema_event_batch_end(
+    tables: &[tidb_ddl_notifier::MiniTableInfoForSchemaEvent],
+    start: usize,
+    max_tables: usize,
+    max_size: usize,
+) -> Result<usize, DdlPlanError> {
+    let (mut end, mut size) = (start, 0);
+    while end < tables.len() && end - start < max_tables {
+        // The size depends on the number of partitions and on the names,
+        // which can take several bytes per character, so measure the
+        // encoded table.
+        let data = tidb_model::serde_helpers::to_go_json(&tables[end])
+        .map_err(|error| DdlPlanError::Encode(error.to_string()))?;
+        size += data.len();
+        if end > start && size > max_size {
+            break;
+        }
+        end += 1;
+    }
+    Ok(end)
+}
+
+/// Go `worker.onDropSchema`: public, write only, delete only, gone, one
+/// version for each; the tables' rows are left to the delete range.
+pub(super) fn on_drop_schema(
+    txn: &mut JobTxn<'_>,
+    catalog: &SessionExtendedInfoSchema,
+    active: &mut ActiveDdlJob,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let mut db_info = check_schema_exist_and_cancel_not_exist_job(txn, active)?.read().clone();
+    if db_info.state == SchemaState::PUBLIC {
+        super::foreign_key::check_database_has_foreign_key_referred_in_owner(catalog, active)?;
+    }
+    let (schema_version, diff) = update_database_version(txn, active)?;
+    let mut write = versioned_write(active.job.id, Vec::new(), schema_version, diff);
+    match db_info.state {
+        SchemaState::PUBLIC => {
+            // public -> write only
+            let tables = job_schema_tables(txn, active.job.schema_id)?
+                .iter()
+                .map(LabelRuleTable::from_table_info)
+                .collect::<Vec<_>>();
+            let rule_ids = label_rules::label_rule_ids_of_tables(txn.keyspace(), &active.job.schema_name.to_string(), &tables);
+            let mut label_rules = LabelRuleSteps::new(txn.keyspace());
+            let mut rule_ids = existing_label_rule_ids(label_rules.manager(), &rule_ids)
+                .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
+            db_info.state = SchemaState::WRITE_ONLY;
+            update_database(txn, &db_info)?;
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/dropSchemaDeleteLabelRules", &mut rule_ids);
+            label_rules.push(label_rules::drop_schema_label_rules(rule_ids), None)?;
+            write.label_rules = label_rules.steps;
+        }
+        SchemaState::WRITE_ONLY => {
+            // write only -> delete only
+            db_info.state = SchemaState::DELETE_ONLY;
+            update_database(txn, &db_info)?;
+        }
+        SchemaState::DELETE_ONLY => {
+            db_info.state = SchemaState::NONE;
+            drop_database(txn, active, &db_info)?;
+            active.job.finish_db_job(
+                JobState::DONE,
+                SchemaState::NONE,
+                schema_version,
+                Some(GoShared::new(db_info.clone())),
+            );
+        }
+        // We can't enter here.
+        state => return Err(DdlPlanError::plain_refusal(format!("invalid db state {state}"))),
+    }
+    active.job.schema_state = db_info.state;
+    Ok(action_step(write))
+}
+
+/// Go `metaMut.UpdateDatabase(dbInfo)`.
+fn update_database(txn: &mut JobTxn<'_>, db_info: &DBInfo) -> Result<(), DdlPlanError> {
+    let meta = txn.meta();
+    meta.update_database(db_info).map_err(|error| job_meta_error(&meta, error))
+}
+
+/// `onDropSchema`'s last step: the database's metadata goes, with what else
+/// names its tables, and the job records their IDs for the delete range.
+fn drop_database(txn: &mut JobTxn<'_>, active: &mut ActiveDdlJob, db_info: &DBInfo) -> Result<(), DdlPlanError> {
+    let tables = job_schema_tables(txn, active.job.schema_id)?;
+    // Keep affinity groups until delete-range GC so flashback/recover can
+    // retain the dropped database's affinity groups. `doGCAffinityGroups`
+    // removes them later.
+    let has_affinity_tables = tables.iter().any(|table| table.affinity.is_some());
+    update_database(txn, db_info)?;
+    masking_policy::drop_masking_policies_by_db_name(txn, db_info.name.lowercase())
+        .map_err(DdlPlanError::from_mysql_error)?;
+    // The tables' own meta keys go with the database's hash.
+    {
+        let meta = txn.meta();
+        meta.drop_database(db_info.id).map_err(|error| job_meta_error(&meta, error))?;
+    }
+
+    // Refresh and purge records drive MView and MLog maintenance, so their
+    // cleanup must roll back DROP DATABASE on failure. Refresh alerts are
+    // advisory state, so retaining stale alerts is preferable to blocking DDL.
+    let mview_ids: Vec<i64> =
+        tables.iter().filter(|table| table.materialized_view.is_some()).map(|table| table.id).collect();
+    for id in &mview_ids {
+        materialized_view::delete_create_materialized_view_refresh_info(txn, *id)?;
+    }
+    let alerts = mview_ids
+        .iter()
+        .try_for_each(|id| materialized_view::delete_create_materialized_view_refresh_alert(txn, *id));
+    if let Err(error) = alerts {
+        tidb_ddl_logutil::ddl_logger().warn(
+            "drop schema: failed to delete materialized view refresh alerts",
+            &[
+                tidb_log::Field::new("schemaName", tidb_log::Value::Str(active.job.schema_name.to_string())),
+                tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+            ],
+        );
+    }
+    for table in tables.iter().filter(|table| table.materialized_view_log.is_some()) {
+        materialized_view::delete_materialized_view_log_purge_info(txn, table.id)?;
+    }
+
+    // Split tables into multiple jobs to avoid too big records in the
+    // notifier.
+    const TOO_MANY_TABLES_THRESHOLD: usize = 100_000;
+    let tables_per_job = if tables.len() > TOO_MANY_TABLES_THRESHOLD { 500 } else { 100 };
+    let mut max_event_size = MAX_DROP_SCHEMA_EVENT_SIZE;
+    // Zero means that the size of an entry is not limited.
+    let entry_size_limit = tidb_kv::txn_entry_size_limit();
+    if entry_size_limit > 0 {
+        max_event_size = max_event_size.min(usize::try_from(entry_size_limit / 2).unwrap_or(usize::MAX));
+    }
+    let mini_tables: Vec<_> = tables.iter().map(tidb_ddl_notifier::MiniTableInfoForSchemaEvent::new).collect();
+    let (mut start, mut sub_job_id) = (0, 0);
+    while start < mini_tables.len() {
+        let end = drop_schema_event_batch_end(&mini_tables, start, tables_per_job, max_event_size)?;
+        let event = SchemaChangeEvent::drop_schema(db_info, &mini_tables[start..end]);
+        async_notify_event(txn, event, &active.job, sub_job_id)?;
+        start = end;
+        sub_job_id += 1;
+    }
+
+    // Go `appendPhysicalTableIDs`: each table's ID, then its partitions'.
+    let dropped_ids: Vec<i64> = tables
+        .iter()
+        .flat_map(|table| std::iter::once(table.id).chain(add_index::partition_ids(table)))
+        .collect();
+    active.job.fill_finished_args(Some(GoShared::new(tidb_model::DropSchemaArgs {
+        all_dropped_table_ids: GoField::new(GoSharedSlice::from_vec(dropped_ids)),
+        has_affinity_tables: GoField::new(Some(has_affinity_tables)),
+        ..tidb_model::DropSchemaArgs::default()
+    })));
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "schema_internal_tests.rs"]
+mod schema_internal_tests;

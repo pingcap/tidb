@@ -321,26 +321,9 @@ pub(super) fn on_recover_table(
     let gc_enable = tidb_gcutil::check_gc_enable(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()))
         .map_err(|error| cancel_ddl_job(active, gc_error(error)))?;
 
-    // Go `checkTableNotExists` against the info cache, then
-    // `checkTableIDNotExists` against meta.
-    let name = table.read().name.clone();
-    let Some(database) = catalog.schema_by_id(schema_id) else {
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[
-                format!("(Schema ID {schema_id})").into(),
-            ])),
-        ));
-    };
-    let schema_name = database.read().name.original().to_owned();
-    if catalog.table_exists(&schema_name, name.original()) {
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS.gen_with_stack_by_args(&[
-                format!("{schema_name}.{}", name.original()).into(),
-            ])),
-        ));
-    }
+    super::table::check_table_not_exists(catalog, schema_id, table.read().name.lowercase())
+        .map_err(|error| cancel_ddl_job(active, error))?;
+    // Go `checkTableIDNotExists`.
     let table_id = table.read().id;
     let meta = txn.meta();
     let existing = meta
@@ -422,7 +405,7 @@ pub(super) fn on_recover_table(
             let removed = remove_recover_gc_delete_range(txn, recover_info.read().drop_job_id);
             cancel_on_recover_barrier_renew_err(removed, active, &renewer)?;
             let mut placement_bundles = Vec::new();
-            let mut label_rules = LabelRuleSteps::new();
+            let mut label_rules = LabelRuleSteps::new(txn.keyspace());
             let recovered = recover_table(
                 txn,
                 active,
@@ -478,7 +461,7 @@ pub(super) fn on_recover_table(
         state => Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("table"),
-                FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                schema_state_arg(state),
             ]),
         )),
     }
@@ -610,7 +593,7 @@ pub(super) fn on_recover_schema(
             cancel_on_recover_barrier_renew_err(removed, active, &renewer)?;
 
             let mut placement_bundles = Vec::new();
-            let mut label_rules = LabelRuleSteps::new();
+            let mut label_rules = LabelRuleSteps::new(txn.keyspace());
             for recover_info in &recover_tables {
                 cancel_on_recover_barrier_renew_err(Ok(()), active, &renewer)?;
                 // Force-disable the TTL job schedule of each recovered table.
@@ -938,6 +921,7 @@ fn recover_table(
     };
     let label_table = LabelRuleTable::from_table_info(&table.read());
     let old_rules = label_rules::get_old_label_rules(
+        &label_rules.codec,
         label_rules.manager(),
         &label_table,
         &old_schema_name,
@@ -965,6 +949,7 @@ fn recover_table(
     label_rules
         .push(
             label_rules::update_label_rules(
+                &label_rules.codec,
                 &active.job.schema_name.to_string(),
                 &label_table,
                 &old_rules,

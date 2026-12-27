@@ -290,7 +290,7 @@ pub(super) fn on_drop_index(
             return Err(DdlPlanError::from(
                 tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                     FormatArg::from("index"),
-                    FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                    schema_state_arg(state),
                 ]),
             ))
         }

@@ -37,6 +37,9 @@ Rules for performance work:
   the index is on `a` and its name is part of `_Idx$_`, or is spelled in another
   case than the stored one: `renameIndexes` replaces the first match in the whole
   name of the index that MODIFY COLUMN builds. Rust replaces the index's part.
+- A CREATE VIEW whose name another job takes first fails with "Table '%s' already
+  exists": `onCreateView` returns `ErrTableExists` without its argument. Rust names
+  the view.
 
 ## Not ported yet
 

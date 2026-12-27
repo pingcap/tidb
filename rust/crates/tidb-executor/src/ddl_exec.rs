@@ -375,7 +375,7 @@ pub trait DdlExec {
             if let DdlStmt::AlterDatabase { name, options } = &**ddl {
                 let context = self.ddl_statement_context();
                 let resolved =
-                    tidb_ddl::cluster_ddl::alter_schema::resolve_schema_options(options, &context)
+                    tidb_ddl::cluster_ddl::schema::resolve_schema_options(options, &context)
                         .map_err(|e| MysqlError::from(ddl_error(&e)))?;
                 self.begin_routed_statement_warnings();
                 // Each completed Go `ModifySchema*` job updates the session even if
@@ -488,7 +488,7 @@ pub trait DdlExec {
         const CHECK_PENDING_TABLES_LIMIT: usize = 100;
         let catalog = self.published_catalog();
         let (database, tables) =
-            tidb_ddl::cluster_ddl::alter_schema::schema_tiflash_replica_tables(&catalog, name)
+            tidb_ddl::cluster_ddl::schema::schema_tiflash_replica_tables(&catalog, name)
                 .map_err(|error| MysqlError::from(ddl_error(&error)))?;
         let (database_id, schema) = {
             let database = database.read();
@@ -658,7 +658,7 @@ pub trait DdlExec {
             if latest.schema_meta_version() != origin_version {
                 origin_version = latest.schema_meta_version();
                 pending_count =
-                    tidb_ddl::cluster_ddl::alter_schema::pending_tiflash_table_count(&latest);
+                    tidb_ddl::cluster_ddl::schema::pending_tiflash_table_count(&latest);
             }
             if pending_count < threshold {
                 return (false, origin_version, pending_count, false, 0);
@@ -921,7 +921,7 @@ pub trait TemporaryTableDdlExec:
             Some(source) => {
                 let (source_schema, source_table) =
                     tidb_infoschema::split_table_path_pub(source, &current_db)?;
-                let source = tidb_ddl::cluster_ddl::create_object::resolve_like_source(
+                let source = tidb_ddl::cluster_ddl::create_table::resolve_like_source(
                     &info_schema,
                     source_schema,
                     source_table,
@@ -952,7 +952,7 @@ pub trait TemporaryTableDdlExec:
             return Err(exists);
         }
         let ctx = self.ddl_statement_context();
-        let built = tidb_ddl::cluster_ddl::create_object::build_session_temporary_table_info(
+        let built = tidb_ddl::cluster_ddl::create_table::build_session_temporary_table_info(
             &database.read(),
             create,
             table,

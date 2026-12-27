@@ -2069,44 +2069,29 @@ fn finish_modify_column_without_reorg(
             return Err(DdlPlanError::from_mysql_error(error));
         }
     }
-    if let Err(error) = check_table_info_valid(&mut target.info) {
-        // Go: the NOT NULL change was already in the definition.
-        active.job.state = JobState::ROLLINGBACK;
-        return Err(error);
-    }
-    let mut write = match update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts) {
-        Ok(write) => write,
-        Err(error) => {
-            // "Modified the type definition of 'null' to 'not null' before
-            // this, so rollBack the job when an error occurs."
+    // Go `updateVersionAndTableInfoWithCheck(..., childTableInfos...)`:
+    // "Modified the type definition of 'null' to 'not null' before this, so
+    // rollBack the job when an error occurs."
+    let checked = std::iter::once(&mut target.info)
+        .chain(children.iter_mut().map(|(_, child)| child))
+        .try_for_each(check_table_info_valid);
+    let write = checked
+        .and_then(|()| {
+            super::table::update_version_and_table_infos(
+                txn,
+                active,
+                database_id,
+                &mut target.info,
+                &mut children,
+                true,
+                start_ts,
+                |_| {},
+            )
+        })
+        .map_err(|error| {
             active.job.state = JobState::ROLLINGBACK;
-            return Err(error);
-        }
-    };
-    // Go `updateVersionAndTableInfoWithCheck(..., childTableInfos...)`.
-    let meta = txn.meta();
-    let meta_error = |error| job_meta_error(&meta, error);
-    let mut affected: Vec<AffectedOption> = Vec::new();
-    for (schema_id, child) in &children {
-        let mut child = child.clone_like_go();
-        child.update_ts = start_ts;
-        meta.update_table(*schema_id, &mut child).map_err(meta_error)?;
-        affected.push(AffectedOption {
-            schema_id: *schema_id,
-            old_schema_id: *schema_id,
-            table_id: child.id,
-            old_table_id: child.id,
-            ..AffectedOption::default()
-        });
-    }
-    // Go's `updateSchemaVersion` lists the child tables in the diff, unless
-    // a multi-schema batch's sub-job skipped its version.
-    if !affected.is_empty() && write.schema_version != 0 {
-        write.diff.affected_options = GoSharedPointerSlice::from(affected);
-        meta.set_schema_diff(&write.diff).map_err(meta_error)?;
-    }
-    let infos: Vec<(i64, i64)> = children.iter().map(|(schema_id, child)| (*schema_id, child.id)).collect();
-    txn.record_multi_schema_infos(&infos);
+            error
+        })?;
     active.job.finish_table_job(
         JobState::DONE,
         SchemaState::PUBLIC,
@@ -3031,7 +3016,7 @@ fn do_modify_column_index_reorg(
         state => Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("column"),
-                FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                schema_state_arg(state),
             ]),
         )),
     }
@@ -3344,17 +3329,17 @@ fn do_modify_column_type_with_data(
             removed.extend(ingest_temp_index_ids(&active.job, &changing_indexes));
             let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
             // Go `asyncNotifyEvent(NewModifyColumnEvent(...))`.
-            if !tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string().go_to_lower()) {
-                let analyzed = analyze_state(&active.job) == tidb_model::reorg::analyze_state::DONE;
-                append_schema_change_mutations(txn, active.job.id, &[(
-                        notifier_sub_job_id(&active.job),
-                        SchemaChangeEvent::modify_columns(
-                            target.info.clone_like_go(),
-                            vec![changing.read().clone_like_go()],
-                            analyzed,
-                        ),
-                    )])?;
-            }
+            let analyzed = analyze_state(&active.job) == tidb_model::reorg::analyze_state::DONE;
+            async_notify_event(
+                txn,
+                SchemaChangeEvent::modify_columns(
+                    target.info.clone_like_go(),
+                    vec![changing.read().clone_like_go()],
+                    analyzed,
+                ),
+                &active.job,
+                NO_SUB_JOB,
+            )?;
             active.job.finish_table_job(
                 JobState::DONE,
                 SchemaState::PUBLIC,
@@ -3376,7 +3361,7 @@ fn do_modify_column_type_with_data(
         state => Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("column"),
-                FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                schema_state_arg(state),
             ]),
         )),
     }

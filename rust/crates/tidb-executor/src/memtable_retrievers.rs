@@ -1410,7 +1410,7 @@ impl crate::mem_table_retrieval::MemTableRetriever for CatalogTablesRetriever {
             return data_for_tikv_store_status(store.as_ref(), self.hides_cluster_metadata);
         }
         if table.go_lower_eq("ATTRIBUTES") {
-            return crate::infoschema_reader::set_data_for_attributes(catalog, &self.visibility);
+            return crate::infoschema_reader::set_data_for_attributes(catalog, &self.visibility, &store.keyspace());
         }
         if table.go_lower_eq("PLACEMENT_POLICIES") {
             return Ok(set_data_from_placement_policies(catalog));

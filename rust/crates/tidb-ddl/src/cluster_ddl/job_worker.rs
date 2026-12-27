@@ -187,7 +187,7 @@ fn run_recoverable_job_step(
         if active.job.check_schema_read_only {
             let job = active.job.clone();
             let checked = run_in_job_txn(snapshot, ctx, |txn| {
-                alter_schema::check_schema_read_only_before_job(txn, ctx.catalog, &job)?;
+                schema::check_schema_read_only_before_job(txn, ctx.catalog, &job)?;
                 Ok(job_control_step(&job))
             });
             if let Err(error) = checked {

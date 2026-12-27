@@ -105,9 +105,10 @@ Steps:
      `replace.rs`, `batch_checker.rs`;
   b. DDL: the submitter is `Executor` with one method per Go executor method.
      The owner's worker is `job_worker.rs`, with one `run_one_job_step` for jobs and
-     sub-jobs, and the ALTER TABLE steps are Go's functions. Left: the handlers still in
-     `cluster_ddl.rs` (check constraints, schemas, CREATE TABLES, DROP TABLE) into Go's
-     files, and `on_reorganize_partition` (524);
+     sub-jobs, and its table, column, index, constraint and schema steps are Go's functions in
+     Go's files. Left: the helpers still in `cluster_ddl.rs` (column checks, exchange
+     partition, history, placement policies, foreign keys) into Go's files, and
+     `on_reorganize_partition` (524);
   c. plan search: `attach2_task_in` (835), `exhaust_physical_plans` (773),
      `price_uncached` (699);
   d. the connection and SHOW: `serve_connection_inner` (563), `fetch_show`;

@@ -646,7 +646,7 @@ pub(super) fn on_reorganize_partition(
                 partition.definitions = definitions.into();
                 spanning.partition = Some(GoShared::new(partition));
             }
-            let mut label_rules = LabelRuleSteps::new();
+            let mut label_rules = LabelRuleSteps::new(txn.keyspace());
             label_rules
                 .partition(
                     &schema,
@@ -969,30 +969,28 @@ pub(super) fn on_reorganize_partition(
                     }
                 },
             )?;
-            if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
-                let event = match active.job.type_ {
-                    ActionType::ACTION_REORGANIZE_PARTITION => {
-                        SchemaChangeEvent::reorganize_partitions(
-                            info.clone_like_go(),
-                            event_partition_info(added),
-                            event_partition_info(dropped),
-                        )
-                    }
-                    ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
-                        SchemaChangeEvent::new_add_partitioning_event(
-                            old_table_id,
-                            info.clone_like_go(),
-                            event_partition_info(added),
-                        )
-                    }
-                    _ => SchemaChangeEvent::remove_partitioning(
+            let event = match active.job.type_ {
+                ActionType::ACTION_REORGANIZE_PARTITION => {
+                    SchemaChangeEvent::reorganize_partitions(
+                        info.clone_like_go(),
+                        event_partition_info(added),
+                        event_partition_info(dropped),
+                    )
+                }
+                ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
+                    SchemaChangeEvent::new_add_partitioning_event(
                         old_table_id,
                         info.clone_like_go(),
-                        event_partition_info(dropped),
-                    ),
-                };
-                append_schema_change_mutations(txn, active.job.id, &[(-1, event)])?;
-            }
+                        event_partition_info(added),
+                    )
+                }
+                _ => SchemaChangeEvent::remove_partitioning(
+                    old_table_id,
+                    info.clone_like_go(),
+                    event_partition_info(dropped),
+                ),
+            };
+            async_notify_event(txn, event, &active.job, NO_SUB_JOB)?;
             active.job.finish_table_job(
                 JobState::DONE,
                 SchemaState::NONE,
@@ -1014,7 +1012,7 @@ pub(super) fn on_reorganize_partition(
         state => Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("partition"),
-                FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                schema_state_arg(state),
             ]),
         )),
     }

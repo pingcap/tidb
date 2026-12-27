@@ -265,6 +265,8 @@ fn on_update_current_timestamp_uses_go_exact_function_and_fsp_rules() {
 pub(crate) struct MetaStore {
     pub(crate) pairs: BTreeMap<Vec<u8>, Vec<u8>>,
     last_range: Option<(Vec<u8>, Vec<u8>)>,
+    /// How many times a reader listed the tables of `u6`.
+    table_lists: usize,
     /// The node's row-ID allocators Go's internal INSERTs draw from; each
     /// reservation commits on its own, outside the planned write set.
     pub(crate) row_ids: std::sync::Arc<tidb_table::table_from_meta::LocalTableAutoIds>,
@@ -292,6 +294,8 @@ impl MetaSnapshot for MetaStore {
 
     fn scan_range(&mut self, start: &[u8], end: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
         self.last_range = Some((start.to_vec(), end.to_vec()));
+        let table = key::table_kv_key(112, 1);
+        self.table_lists += usize::from(start <= table.as_slice() && table.as_slice() < end);
         Ok(self
             .pairs
             .range(start.to_vec()..end.to_vec())
@@ -807,6 +811,139 @@ fn the_step_barrier_leaves_the_next_schema_version_to_the_syncer() {
             tidb_infoschema_issyncer::catalog_reload::ReloadedCatalog::Unchanged { .. } => "unchanged",
             _ => "full",
         }),
+    }
+}
+
+/// The owner looks a new object's name up in the cached schema, as Go's
+/// `checkTableNotExists` does: a database with many tables is not read again
+/// for each table that joins it. Only a table with
+/// check constraints lists the others, for their constraints' names.
+#[test]
+fn a_new_object_does_not_read_the_other_tables_of_its_database() {
+    let mut store = bootstrapped();
+    let create = plan(&mut store, "CREATE TABLE sibling (a INT)", 1_000);
+    apply(&mut store, &create);
+    let cache = std::sync::Arc::new(tidb_infoschema_issyncer::catalog_watch::InfoCache::new(
+        load_info_schema(&mut store).unwrap(),
+    ));
+    for (offset, (sql, lists)) in [
+        ("CREATE TABLE fresh (a INT)", 0),
+        ("CREATE SEQUENCE fresh", 0),
+        ("CREATE TABLE fresh (a INT, CHECK (a > 0))", 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let context = tidb_sessionctx::StmtContext::for_query().with_enable_check_constraint(true);
+        let mut store = store.clone();
+        let mut spec = submit_job(&mut store, &Ddl::new(sql, "u6", &context), 9_000, false).unwrap().unwrap();
+        let mut mutations = tidb_ddl_jobsubmit::plan_assign_global_ids(&mut store, std::slice::from_mut(&mut spec)).unwrap();
+        let session = recorded(&mut store);
+        session.insert_jobs(9_000, std::slice::from_mut(&mut spec)).unwrap();
+        session.append_mutations(&mut mutations).unwrap();
+        drop(session);
+        apply_mutations(&mut store, &mutations);
+        store.table_lists = 0;
+        let step = transit_one_job_step(
+            &mut store,
+            spec.job.id,
+            10_000 + offset as u64,
+            |state| state.info_cache = Some(std::sync::Arc::clone(&cache)),
+            &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT,
+        );
+        let Ok(PersistedDdlJobPlan::Step(step)) = step else { panic!("{sql}: a step") };
+        assert!(step.run_error.is_none(), "{sql}: {:?}", step.run_error);
+        assert_eq!(step.job.state, JobState::DONE, "{sql}");
+        assert_eq!(store.table_lists, lists, "{sql}");
+    }
+}
+
+/// A queued drop job over the stored `u6.<name>`.
+fn queue_drop_job(store: &mut MetaStore, action: ActionType, name: &str) -> Job {
+    let catalog = load_info_schema(store).unwrap();
+    let (db, table) = catalog.table_info_by_name("u6", name).unwrap();
+    let mut job = Job::default();
+    job.id = 990;
+    job.schema_id = db.read().id;
+    job.schema_name = "u6".into();
+    job.table_id = table.read().id;
+    job.table_name = name.into();
+    job.type_ = action;
+    job.state = JobState::QUEUEING;
+    job.schema_state = SchemaState::PUBLIC;
+    job.version = JobVersion::V2;
+    job.binlog_info = Some(GoShared::new(tidb_model::HistoryInfo::default()));
+    job.fill_args(Some(GoShared::new(tidb_model::DropTableArgs::default())));
+    let (schema_id, table_id) = (job.schema_id.to_string(), job.table_id.to_string());
+    insert_job_row(store, &mut job, false, &schema_id, &table_id, true);
+    job
+}
+
+/// Go `SetSchemaDiffForDropTable`: the diff of the step that removes the table
+/// names its partitions, from which every node drops their placement bundles.
+#[test]
+fn the_diff_of_a_dropped_table_names_its_partitions() {
+    let mut store = bootstrapped();
+    let create = plan(
+        &mut store,
+        "CREATE TABLE parted (a INT) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (1), PARTITION p1 VALUES LESS THAN (2))",
+        1_000,
+    );
+    apply(&mut store, &create);
+    let partitions: Vec<i64> = {
+        let catalog = load_info_schema(&mut store).unwrap();
+        let (_, table) = catalog.table_info_by_name("u6", "parted").unwrap();
+        let table = table.read();
+        let ids = table.partition.as_ref().unwrap().read().definitions.snapshot().iter().map(|p| p.id).collect();
+        ids
+    };
+    let job = queue_drop_job(&mut store, ActionType::ACTION_DROP_TABLE, "parted");
+    for (offset, affected) in [vec![], vec![], partitions.clone()].into_iter().enumerate() {
+        let step = plan_worker_step(&mut store, job.id, 10_000 + offset as u64).unwrap();
+        assert!(step.run_error.is_none(), "{:?}", step.run_error);
+        let diff = &step.write.diff;
+        assert_eq!((diff.table_id, diff.old_table_id), (job.table_id, 0));
+        let named: Vec<(i64, i64)> =
+            diff.affected_options.iter_deref().map(|a| (a.read().old_table_id, a.read().table_id)).collect();
+        assert_eq!(named, affected.iter().map(|id| (*id, *id)).collect::<Vec<_>>());
+        apply(&mut store, &step.write);
+        assert_eq!(step.job.state, if affected.is_empty() { JobState::RUNNING } else { JobState::DONE });
+    }
+}
+
+/// Go `onDropTableOrView`: a DROP MATERIALIZED VIEW SHADOW job never drops a
+/// table that is not a shadow, and a table in a state no drop passes through
+/// is an error, not a finished drop.
+#[test]
+fn a_drop_job_refuses_what_is_not_its_object() {
+    let mut store = bootstrapped();
+    let create = plan(&mut store, "CREATE TABLE plain (a INT)", 1_000);
+    apply(&mut store, &create);
+    let job = queue_drop_job(&mut store.clone(), ActionType::ACTION_DROP_TABLE, "plain");
+    for (action, state, code, message) in [
+        (
+            ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW,
+            SchemaState::PUBLIC,
+            tidb_errno::errcode::ErrWrongObject,
+            "[ddl:1347]'u6.plain' is not MATERIALIZED VIEW SHADOW TABLE",
+        ),
+        (
+            ActionType::ACTION_DROP_TABLE,
+            SchemaState::WRITE_REORGANIZATION,
+            tidb_errno::errcode::ErrInvalidDDLState,
+            "[ddl:8210]Invalid table state: write reorganization",
+        ),
+    ] {
+        let mut store = store.clone();
+        queue_drop_job(&mut store, action, "plain");
+        let mut table = committed_table(&store, job.table_id);
+        table.state = state;
+        store.put(key::table_kv_key(112, job.table_id), value::serialize_table_info(&table).unwrap());
+        let step = plan_worker_step(&mut store, job.id, 10_000).unwrap();
+        let error = step.job.error.as_ref().expect("the step fails").read().clone();
+        assert_eq!((error.code().value(), error.to_string()), (code as isize, message.to_owned()));
+        apply(&mut store, &step.write);
+        assert_eq!(committed_table(&store, job.table_id).state, state);
     }
 }
 
@@ -5847,4 +5984,47 @@ fn a_create_tables_job_creates_each_table_as_create_table_does() {
             .collect::<Vec<_>>(),
         [(0, 501), (1, 502), (2, 503)]
     );
+}
+
+/// Go `onCreateTables` puts every table's bundles (`createTable`'s
+/// `PutRuleBundlesWithDefaultRetry`), not the last table's alone.
+#[test]
+fn create_tables_places_every_table_of_the_batch() {
+    let mut store = bootstrapped();
+    let policy = tidb_model::PolicyInfo {
+        id: 40,
+        name: tidb_ast::CiString::new("p"),
+        placement_settings: GoShared::new(tidb_model::PlacementSettings { followers: 2, ..Default::default() }).into(),
+        state: SchemaState::PUBLIC,
+        ..Default::default()
+    };
+    store.put(key::policy_kv_key(40), value::serialize_policy_info(&policy).unwrap());
+    let table = |id, name: &str, placed: bool| tidb_model::CreateTableArgs {
+        table_info: tidb_model::GoField::new(Some(GoShared::new(tidb_model::table_info::TableInfo {
+            id,
+            name: tidb_ast::CiString::new(name),
+            placement_policy_ref: placed.then(|| {
+                GoShared::new(tidb_model::PolicyRefInfo { id: 40, name: tidb_ast::CiString::new("p") })
+            }),
+            ..Default::default()
+        }))),
+        ..Default::default()
+    };
+    let mut job = Job::default();
+    job.id = 900;
+    job.schema_id = 112;
+    job.schema_name = "u6".into();
+    job.type_ = ActionType::ACTION_CREATE_TABLES;
+    job.state = JobState::QUEUEING;
+    job.version = JobVersion::V2;
+    job.binlog_info = Some(GoShared::new(tidb_model::HistoryInfo::default()));
+    job.fill_args(Some(GoShared::new(tidb_model::BatchCreateTableArgs {
+        tables: tidb_model::GoField::new(
+            vec![table(501, "first", true), table(502, "second", true), table(503, "third", false)].into(),
+        ),
+    })));
+    insert_job_row(&mut store, &mut job, false, "112", "501,502,503", true);
+    let step = plan_worker_step(&mut store, job.id, 10_000).unwrap();
+    let placed: Vec<_> = step.write.placement_bundles.iter().map(|bundle| bundle.id.clone()).collect();
+    assert_eq!(placed, [tidb_placement::group_id(501), tidb_placement::group_id(502)]);
 }

@@ -201,9 +201,10 @@ pub(super) fn on_truncate_table(
     }
     // Go `getOldLabelRules` and `updateLabelRules`: the rules named for the
     // table and its partitions re-range over the new ids.
-    let mut label_rules = LabelRuleSteps::new();
+    let mut label_rules = LabelRuleSteps::new(txn.keyspace());
     let label_table = LabelRuleTable::from_table_info(&info);
     let old_rules = label_rules::get_old_label_rules(
+        &label_rules.codec,
         label_rules.manager(),
         &label_table,
         &schema.go_to_lower(),
@@ -215,6 +216,7 @@ pub(super) fn on_truncate_table(
     label_rules
         .push(
             label_rules::update_label_rules(
+                &label_rules.codec,
                 &schema.go_to_lower(),
                 &label_table,
                 &old_rules,
@@ -316,12 +318,12 @@ pub(super) fn on_truncate_table(
             ..SchemaDiff::default()
         },
     )?;
-    if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
-        append_schema_change_mutations(txn, active.job.id, &[(
-                -1,
-                SchemaChangeEvent::truncate_table(info.clone_like_go(), stored.clone_like_go()),
-            )])?;
-    }
+    async_notify_event(
+        txn,
+        SchemaChangeEvent::truncate_table(info.clone_like_go(), stored.clone_like_go()),
+        &active.job,
+        NO_SUB_JOB,
+    )?;
     active.job.finish_table_job(
         JobState::DONE,
         SchemaState::PUBLIC,

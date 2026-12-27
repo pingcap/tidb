@@ -345,6 +345,20 @@ pub(super) fn check_placement_policy_ref_valid_and_can_non_valid_job<S: MetaSnap
     check_placement_policy_exist_and_cancel_non_exist_job(snapshot, active, id).map(Some)
 }
 
+/// Go `checkAllTablePlacementPoliciesExistAndCancelNonExistJob`.
+pub(super) fn check_all_table_placement_policies_exist_and_cancel_non_exist_job<S: MetaSnapshot>(
+    snapshot: &mut S,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    info: &TableInfo,
+) -> Result<(), DdlPlanError> {
+    check_placement_policy_ref_valid_and_can_non_valid_job(snapshot, active, &info.placement_policy_ref)?;
+    let Some(partition) = &info.partition else { return Ok(()) };
+    for definition in partition.read().definitions.snapshot() {
+        check_placement_policy_ref_valid_and_can_non_valid_job(snapshot, active, &definition.placement_policy_ref)?;
+    }
+    Ok(())
+}
+
 /// One step publishing a change of a schema-level object, a policy or a
 /// resource group (`write`, through the step's mutator), under a new version
 /// (Go `updateSchemaVersion` with the job's `SchemaID`).
@@ -521,7 +535,7 @@ pub(super) fn on_drop_placement_policy(
             return Err(DdlPlanError::from(
                 tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                     FormatArg::from("policy"),
-                    FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                    schema_state_arg(state),
                 ]),
             ))
         }

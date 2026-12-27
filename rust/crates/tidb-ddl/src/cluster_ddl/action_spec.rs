@@ -30,10 +30,10 @@ pub(super) fn run_step(
     // each sub-job its own.
     let reorg_outcome = ctx.reorg_outcomes.last();
     match active.job.type_ {
-        ActionType::ACTION_ADD_CHECK_CONSTRAINT
-        | ActionType::ACTION_DROP_CHECK_CONSTRAINT
-        | ActionType::ACTION_ALTER_CHECK_CONSTRAINT => plan_persisted_check_constraint_job_step(txn, active, start_ts),
-        ActionType::ACTION_CREATE_SCHEMA => on_create_schema(txn, catalog, active),
+        ActionType::ACTION_ADD_CHECK_CONSTRAINT => constraint::on_add_check_constraint(txn, active, start_ts),
+        ActionType::ACTION_DROP_CHECK_CONSTRAINT => constraint::on_drop_check_constraint(txn, active, start_ts),
+        ActionType::ACTION_ALTER_CHECK_CONSTRAINT => constraint::on_alter_check_constraint(txn, active, start_ts),
+        ActionType::ACTION_CREATE_SCHEMA => schema::on_create_schema(txn, catalog, active),
         ActionType::ACTION_CREATE_TABLE => create_table::on_create_table(txn, catalog, active, start_ts),
         ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER => materialized_view::on_refresh_materialized_view_complete_out_of_place_cutover(txn, active, start_ts, sessions),
         ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW => materialized_view::on_create_materialized_view_shadow(txn, catalog, active, start_ts),
@@ -42,16 +42,16 @@ pub(super) fn run_step(
         ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH => materialized_view::on_alter_materialized_view_refresh(txn, active, start_ts),
         ActionType::ACTION_ALTER_MATERIALIZED_VIEW_ATTRIBUTES => materialized_view::on_alter_materialized_view_attributes(txn, active, start_ts),
         ActionType::ACTION_CREATE_MATERIALIZED_VIEW => materialized_view::on_create_materialized_view(txn, catalog, active, start_ts, reorg_outcome, sessions),
-        ActionType::ACTION_CREATE_TABLES => on_create_tables(txn, catalog, active, start_ts),
+        ActionType::ACTION_CREATE_TABLES => create_table::on_create_tables(txn, catalog, active, start_ts),
         ActionType::ACTION_RECOVER_TABLE => recover_table::on_recover_table(txn, catalog, active, start_ts, sessions),
         ActionType::ACTION_RECOVER_SCHEMA => recover_table::on_recover_schema(txn, active, start_ts, sessions),
         ActionType::ACTION_FLASHBACK_CLUSTER => flashback_cluster::on_flashback_cluster(txn, catalog, active, sessions),
-        ActionType::ACTION_CREATE_VIEW => create_object::on_create_view(txn, active, start_ts),
-        ActionType::ACTION_CREATE_SEQUENCE => create_object::on_create_sequence(txn, active, start_ts),
-        ActionType::ACTION_ALTER_SEQUENCE => create_object::on_alter_sequence(txn, active, start_ts),
+        ActionType::ACTION_CREATE_VIEW => create_table::on_create_view(txn, catalog, active, start_ts),
+        ActionType::ACTION_CREATE_SEQUENCE => sequence::on_create_sequence(txn, catalog, active, start_ts),
+        ActionType::ACTION_ALTER_SEQUENCE => sequence::on_alter_sequence(txn, active, start_ts),
         ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE
-        | ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT => alter_schema::on_modify_schema_charset_and_collate(txn, active),
-        ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY => alter_schema::on_modify_schema_read_only(txn, active, sessions),
+        | ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT => schema::on_modify_schema_charset_and_collate(txn, active),
+        ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY => schema::on_modify_schema_read_only(txn, active, sessions),
         ActionType::ACTION_CREATE_PLACEMENT_POLICY => placement_policy::on_create_placement_policy(txn, catalog, active),
         ActionType::ACTION_ALTER_PLACEMENT_POLICY => placement_policy::on_alter_placement_policy(txn, catalog, active),
         ActionType::ACTION_DROP_PLACEMENT_POLICY => placement_policy::on_drop_placement_policy(txn, catalog, active),
@@ -74,13 +74,13 @@ pub(super) fn run_step(
         ActionType::ACTION_ALTER_TABLE_MODE => table_mode::on_alter_table_mode(txn, active, start_ts),
         ActionType::ACTION_REFRESH_META => table_mode::on_refresh_meta(txn, active),
         ActionType::ACTION_REPAIR_TABLE => repair_table::on_repair_table(txn, active, start_ts),
-        ActionType::ACTION_DROP_SCHEMA => on_drop_schema(txn, catalog, active),
+        ActionType::ACTION_DROP_SCHEMA => schema::on_drop_schema(txn, catalog, active),
         ActionType::ACTION_DROP_TABLE
         | ActionType::ACTION_DROP_VIEW
         | ActionType::ACTION_DROP_SEQUENCE
         | ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG
         | ActionType::ACTION_DROP_MATERIALIZED_VIEW
-        | ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW => on_drop_table_or_view(txn, catalog, active),
+        | ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW => table::on_drop_table_or_view(txn, catalog, active, start_ts),
         ActionType::ACTION_ADD_COLUMNAR_INDEX => add_index::on_create_columnar_index(txn, active, sessions, start_ts),
         ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY => add_index::on_create_index(txn, active, sessions, start_ts, reorg_outcome),
         ActionType::ACTION_DROP_INDEX | ActionType::ACTION_DROP_PRIMARY_KEY => drop_index::on_drop_index(txn, catalog, active, start_ts),
@@ -157,9 +157,9 @@ pub(super) fn run_cancel_step(
         | ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW => rollingback::rollingback_drop_table_or_view(txn, active),
         ActionType::ACTION_TRUNCATE_TABLE => rollingback::rollingback_truncate_table(txn, active),
         ActionType::ACTION_RENAME_INDEX => rollingback::rollingback_rename_index(txn, active),
-        ActionType::ACTION_ADD_CHECK_CONSTRAINT
-        | ActionType::ACTION_DROP_CHECK_CONSTRAINT
-        | ActionType::ACTION_ALTER_CHECK_CONSTRAINT => plan_persisted_check_constraint_job_step(txn, active, start_ts),
+        ActionType::ACTION_ADD_CHECK_CONSTRAINT => rollingback::rolling_back_add_constraint(txn, active, start_ts),
+        ActionType::ACTION_DROP_CHECK_CONSTRAINT => rollingback::rolling_back_drop_constraint(txn, active),
+        ActionType::ACTION_ALTER_CHECK_CONSTRAINT => rollingback::rolling_back_alter_constraint(txn, active, start_ts),
         // Go `rollingbackAddColumanrIndex`: before the reorganization state
         // `convertNotReorgAddIdxJob2RollbackJob`, in it `onCreateColumnarIndex`'s
         // cancelling branch -- both `convertAddIdxJob2RollbackJob` with
@@ -188,7 +188,7 @@ pub(super) fn run_cancel_step(
             reorganize_partition::on_rollback_reorganize_partition(txn, active, start_ts)
         }
         ActionType::ACTION_CREATE_MATERIALIZED_VIEW => materialized_view::rollingback_create_materialized_view(active),
-        ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY => alter_schema::rollback_modify_schema_read_only(txn, active),
+        ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY => schema::rollback_modify_schema_read_only(txn, active),
         // Go `cancelDirectly`.
         _ => Err(cancelled_ddl_job(active)),
     }

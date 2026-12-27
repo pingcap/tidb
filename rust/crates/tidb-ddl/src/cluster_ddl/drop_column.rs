@@ -258,11 +258,7 @@ pub(super) fn on_drop_column(
             return Err(DdlPlanError::from(
                 tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[
                     FormatArg::from("table"),
-                    FormatArg::new(
-                        info.state.to_string(),
-                        info.state.0.to_string(),
-                        "model.SchemaState",
-                    ),
+                    schema_state_arg(info.state),
                 ]),
             ))
         }
@@ -324,7 +320,7 @@ pub(super) fn rollingback_drop_column(
                 return Err(DdlPlanError::from(
                     tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                         FormatArg::from("index"),
-                        FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                        schema_state_arg(state),
                     ]),
                 ))
             }

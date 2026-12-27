@@ -572,7 +572,7 @@ pub(super) fn on_exchange_table_partition(
     }
     // The standalone table's label rule moves to the partition and the
     // partition's to the table.
-    let mut label_rules = LabelRuleSteps::new();
+    let mut label_rules = LabelRuleSteps::new(txn.keyspace());
     let partitioned_schema = job_schema(txn, args.pt_schema_id)?
         .map(|database| database.read().name.lowercase().to_owned())
         .unwrap_or_default();
@@ -586,22 +586,22 @@ pub(super) fn on_exchange_table_partition(
         standalone_id: original_partition_id,
     };
     let label_write = swap
-        .label_write(label_rules.manager())
+        .label_write(&label_rules.codec, label_rules.manager())
         .map_err(|error| pd_step_error(Some("failed to get PD the label rules"), error))?;
     label_rules.push(label_write, Some(LABEL_RULES_NOTIFY_ERROR))?;
     active.job.schema_state = SchemaState::PUBLIC;
     check_table_info_or_cancel(active, &mut standalone)?;
     let mut write = exchange_step(txn, active, &args, &mut standalone, None)?;
-    if !tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string()) {
-        append_schema_change_mutations(txn, active.job.id, &[(
-                -1,
-                SchemaChangeEvent::exchange_partition(
-                    partitioned.clone_like_go(),
-                    event_partition_info(vec![definition]),
-                    original_standalone,
-                ),
-            )])?;
-    }
+    async_notify_event(
+        txn,
+        SchemaChangeEvent::exchange_partition(
+            partitioned.clone_like_go(),
+            event_partition_info(vec![definition]),
+            original_standalone,
+        ),
+        &active.job,
+        NO_SUB_JOB,
+    )?;
     active.job.finish_table_job(
         JobState::DONE,
         SchemaState::NONE,

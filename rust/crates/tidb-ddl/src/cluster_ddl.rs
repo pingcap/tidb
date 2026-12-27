@@ -1447,104 +1447,6 @@ struct PersistedDdlActionStep {
     reorg: Option<add_index::AddIndexReorg>,
 }
 
-impl<E: crate::executor::ExecutorStore> executor_alter::Executor<'_, E> {
-    /// Go `executor.CreateCheckConstraint`.
-    fn create_check_constraint(
-        &mut self,
-        ident: &tidb_model::Ident,
-        definition: &tidb_ast::CheckConstraintDefinition,
-    ) -> executor_alter::ExecutorResult {
-        let (schema, stored) = self.get_schema_and_table_by_ident(ident)?;
-        let (mut job, constraint) = {
-            let stored = stored.read();
-            let mut candidate = stored.clone_like_go();
-            let prior_len = candidate.constraints.len();
-            tidb_ddl_build::table_info_build::append_check_constraints(
-                &mut candidate,
-                &[tidb_ddl_build::check_constraint::CheckConstraintInput {
-                    definition: definition.clone(),
-                    in_column: None,
-                }],
-                tidb_ddl_build::check_constraint::CheckConstraintBuildMode::Alter,
-                &self.context.metabuild_context(),
-            )?;
-            let mut constraint = candidate
-                .constraints
-                .iter_deref()
-                .nth(prior_len)
-                .expect("one ADD CHECK input appends one constraint")
-                .read()
-                .clone();
-            // The table's own constraints; the owner's
-            // `checkConstraintNamesNotExists` lists the schema from meta.
-            if stored
-                .constraints
-                .iter_deref()
-                .any(|existing| existing.read().name.lowercase() == constraint.name.lowercase())
-            {
-                return Err(tidb_dbterror::ERR_CHECK_CONSTRAINT_DUP_NAME
-                    .gen_with_stack_by_args(&[constraint.name.original().into()])
-                    .into());
-            }
-            // Submitted with StateNone and ID zero: the first owner step
-            // allocates the durable constraint ID.
-            constraint.id = 0;
-            constraint.state = SchemaState::NONE;
-            (self.table_job(ActionType::ACTION_ADD_CHECK_CONSTRAINT, &schema, &stored), constraint)
-        };
-        job.priority = self.context.ddl_reorg_priority();
-        self.do_ddl_job2(
-            job,
-            JobArgsValue::AddCheckConstraint(Some(GoShared::new(AddCheckConstraintArgs {
-                constraint: GoField::new(Some(GoShared::new(constraint))),
-            }))),
-        )
-    }
-
-    /// Go `executor.DropCheckConstraint`.
-    fn drop_check_constraint(&mut self, ident: &tidb_model::Ident, name: &str) -> executor_alter::ExecutorResult {
-        self.change_check_constraint(ident, name, ActionType::ACTION_DROP_CHECK_CONSTRAINT, false)
-    }
-
-    /// Go `executor.AlterCheckConstraint`.
-    fn alter_check_constraint(
-        &mut self,
-        ident: &tidb_model::Ident,
-        name: &str,
-        enforced: bool,
-    ) -> executor_alter::ExecutorResult {
-        self.change_check_constraint(ident, name, ActionType::ACTION_ALTER_CHECK_CONSTRAINT, enforced)
-    }
-
-    /// The job of `action` on the table's check constraint `name`.
-    fn change_check_constraint(
-        &mut self,
-        ident: &tidb_model::Ident,
-        name: &str,
-        action: ActionType,
-        enforced: bool,
-    ) -> executor_alter::ExecutorResult {
-        let (schema, stored) = self.get_schema_and_table_by_ident(ident)?;
-        let (job, constraint_name) = {
-            let stored = stored.read();
-            let constraint = stored
-                .constraints
-                .iter_deref()
-                .find(|constraint| constraint.read().name.lowercase() == name.go_to_lower())
-                .ok_or_else(|| tidb_dbterror::ERR_CONSTRAINT_NOT_FOUND.gen_with_stack_by_args(&[name.into()]))?;
-            let constraint_name = constraint.read().name.clone();
-            (self.table_job(action, &schema, &stored), constraint_name)
-        };
-        self.do_ddl_job2(
-            job,
-            JobArgsValue::CheckConstraint(Some(GoShared::new(CheckConstraintArgs {
-                constraint_name: GoField::new(constraint_name),
-                enforced: GoField::new(enforced),
-            }))),
-        )
-    }
-}
-
 /// The note Go's placement handlers append under `tidb_placement_mode =
 /// 'IGNORE'` (`checkIgnorePlacementDDL`, `handleXxxPlacement`).
 pub(crate) const PLACEMENT_IGNORED: &str = "Placement is ignored when TIDB_PLACEMENT_MODE is 'IGNORE'";
@@ -1738,11 +1640,9 @@ mod action_spec;
 pub mod add_column;
 pub mod add_index;
 pub(crate) mod analyze;
-pub mod alter_schema;
 pub mod alter_table;
 mod column;
-pub mod create_object;
-pub mod create_schema;
+mod constraint;
 pub mod create_table;
 pub mod drop_column;
 pub mod drop_index;
@@ -1764,6 +1664,9 @@ pub(crate) mod step_savepoint;
 pub mod repair_table;
 pub mod reorganize_partition;
 pub mod resource_group;
+pub mod schema;
+mod schema_version;
+pub mod sequence;
 mod table;
 pub mod table_lock;
 pub mod table_mode;
@@ -1771,6 +1674,7 @@ pub mod truncate;
 mod ttl;
 mod rollingback;
 pub use job_worker::transit_one_job_step;
+use schema_version::{set_schema_diff_for_multi_infos, set_schema_version, update_schema_version};
 pub(crate) mod recover_table;
 pub use recover_table::{
     get_drop_or_truncate_table_info_from_jobs_by_store, get_gc_safe_point, get_recover_snapshot_ts, DdlStepWorker,
@@ -1886,1207 +1790,6 @@ pub type AfterGetSchemaAndTableByIdent = dyn Fn(&dyn DdlSessionContext) + Send +
 /// Go `failpoint.InjectCall("analyzeTableDone", job)`'s function.
 pub type AnalyzeTableDone = dyn Fn(&Job) + Send + Sync;
 
-/// Go `onAddCheckConstraint` / `onAlterCheckConstraint`'s
-/// `verifyRemainRecordsForCheckConstraint` before the version update: a
-/// stored row the constraint refuses rolls the job back.
-fn verify_check_constraint_or_roll_back(
-    txn: &JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    db_name: &str,
-    table_name: &str,
-    constraint: &tidb_model::table::ConstraintInfo,
-) -> Result<(), DdlPlanError> {
-    let verified = verify_remain_records_for_check_constraint(txn, db_name, table_name, constraint);
-    if let Err(error) = &verified {
-        if error.equal(&tidb_dbterror::ERR_CHECK_CONSTRAINT_IS_VIOLATED) {
-            active.job.state = JobState::ROLLINGBACK;
-        }
-    }
-    verified
-}
-
-/// Go `worker.verifyRemainRecordsForCheckConstraint`: one restricted query,
-/// on a session of the worker's pool, for a stored row the constraint's own
-/// expression refuses.
-fn verify_remain_records_for_check_constraint(
-    txn: &JobTxn<'_>,
-    db_name: &str,
-    table_name: &str,
-    constraint: &tidb_model::table::ConstraintInfo,
-) -> Result<(), DdlPlanError> {
-    // Inject a fail-point to skip the remaining records check.
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockVerifyRemainDataSuccess").is_some_and(|val| val.bool()) {
-        return Ok(());
-    }
-    let sql = format!(
-        "select 1 from `{db_name}`.`{table_name}` where not {} limit 1",
-        constraint.expr_string
-    );
-    let rows = txn
-        .session()
-        .pool
-        .exec_restricted_sql(&sql)
-        .map_err(|error| DdlPlanError::from(tidb_ddl_build::foreign_key::refusal(error)))?;
-    if !rows.is_empty() {
-        return Err(tidb_dbterror::ERR_CHECK_CONSTRAINT_IS_VIOLATED
-            .gen_with_stack_by_args(&[FormatArg::from(constraint.name.lowercase())])
-            .into());
-    }
-    Ok(())
-}
-
-/// Plans one CHECK worker step from `mysql.tidb_ddl_job` and current table
-/// metadata, matching pinned Go `runOneJobStep` plus the three CHECK action
-/// handlers.
-///
-/// The active row is the operation authority; no statement-local continuation
-/// is accepted. A process may therefore disappear after any committed phase
-/// and a later owner can call this function with the same job ID.
-fn plan_persisted_check_constraint_job_step(
-    txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
-) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let ddl_job_id = active.job.id;
-
-    let stored = checked_job_table(txn, active, true)?;
-    let stored = stored.read();
-    let database = job_schema_with_tables(txn, active.job.schema_id)?
-        .expect("checked_job_table checked the database");
-    let cancelling = active.job.is_cancelling();
-    let mut info = stored.clone_like_go();
-    let mut terminal = false;
-    let mut schema_changed = true;
-
-    match active.job.type_ {
-        ActionType::ACTION_ADD_CHECK_CONSTRAINT => {
-            let args = table::job_args(active, tidb_model::get_add_check_constraint_args)?;
-            let constraint_handle = args.read().constraint.get().ok_or_else(|| {
-                DdlPlanError::Encode("ADD CHECK job has nil constraint".to_owned())
-            })?;
-            let mut wanted = constraint_handle.read().name.lowercase().to_owned();
-            let mut position = info
-                .constraints
-                .iter_deref()
-                .position(|constraint| constraint.read().name.lowercase() == wanted);
-
-            if let Some(position) = position {
-                if info.constraints.get(position).unwrap().read().state == SchemaState::PUBLIC {
-                    return Err(cancel_ddl_job(
-                        active,
-                        DdlPlanError::from(
-                            tidb_dbterror::CLASS_SCHEMA
-                                .new_std(tidb_errno::errcode::ErrDupFieldName)
-                                .gen_with_stack_by_args(&[FormatArg::from(
-                                    constraint_handle.read().name.original(),
-                                )]),
-                        ),
-                    ));
-                }
-            }
-            // Go checkConstraintNamesNotExists skips the submitted pointer
-            // after its first WRITE_ONLY publication, not based on the current
-            // metadata state. This also governs cancellation conversion.
-            if constraint_handle.read().state != SchemaState::WRITE_ONLY
-                && database.read().deprecated_tables.iter_deref().any(|table| {
-                    let table = table.read();
-                    table
-                        .constraints
-                        .iter_deref()
-                        .any(|constraint| constraint.read().name.lowercase() == wanted)
-                })
-            {
-                return Err(cancel_ddl_job(
-                    active,
-                    DdlPlanError::from(
-                        tidb_dbterror::CLASS_SCHEMA
-                            .new_std(tidb_errno::errcode::ErrCheckConstraintDupName)
-                            .gen_with_stack_by_args(&[FormatArg::from(wanted.as_str())]),
-                    ),
-                ));
-            }
-            if cancelling || active.job.state == JobState::ROLLINGBACK {
-                if let Some(position) = position {
-                    info.constraints = info
-                        .constraints
-                        .iter_deref()
-                        .enumerate()
-                        .filter_map(|(offset, constraint)| {
-                            (offset != position).then(|| constraint.read().clone())
-                        })
-                        .collect::<Vec<_>>()
-                        .into();
-                    if !cancelling {
-                        active.job.state = JobState::ROLLBACK_DONE;
-                        terminal = true;
-                    }
-                } else {
-                    return Err(cancelled_ddl_job(active));
-                }
-            } else {
-                if position.is_none() {
-                    let mut constraint = constraint_handle.read().clone();
-                    info.max_constraint_id += 1;
-                    constraint.id = info.max_constraint_id;
-                    if constraint.name.original().is_empty() {
-                        let names = info
-                            .constraints
-                            .iter_deref()
-                            .map(|constraint| constraint.read().name.lowercase().to_owned())
-                            .collect::<std::collections::HashSet<_>>();
-                        let mut suffix = 1_i64;
-                        loop {
-                            let generated = format!("{}_chk_{suffix}", info.name.lowercase());
-                            if !names.contains(&generated) {
-                                constraint.name = CiString::new(generated);
-                                break;
-                            }
-                            suffix += 1;
-                        }
-                    }
-                    wanted = constraint.name.lowercase().to_owned();
-                    if database.read().deprecated_tables.iter_deref().any(|table| {
-                        let table = table.read();
-                        table
-                            .constraints
-                            .iter_deref()
-                            .any(|existing| existing.read().name.lowercase() == wanted)
-                    }) {
-                        return Err(DdlPlanError::from(
-                            tidb_dbterror::CLASS_SCHEMA
-                                .new_std(tidb_errno::errcode::ErrCheckConstraintDupName)
-                                .gen_with_stack_by_args(&[FormatArg::from(
-                                    constraint.name.lowercase(),
-                                )]),
-                        ));
-                    }
-                    for dependency in &constraint.constraint_cols {
-                        if !info.columns.iter_deref().any(|column| {
-                            let column = column.read();
-                            column.state == SchemaState::PUBLIC
-                                && column.name.lowercase() == dependency.lowercase()
-                        }) {
-                            return Err(DdlPlanError::from(
-                                tidb_dbterror::ERR_TABLE_CHECK_CONSTRAINT_REFER_UNKNOWN
-                                    .gen_with_stack_by_args(&[
-                                        FormatArg::from(constraint.name.original()),
-                                        FormatArg::from(dependency.original()),
-                                    ]),
-                            ));
-                        }
-                    }
-                    *constraint_handle.write() = constraint.clone();
-                    // Go puts the same ConstraintInfo pointer in job.Args and
-                    // TableInfo. Its initial WRITE_ONLY state must survive
-                    // argument encoding for subsequent validation/rollback.
-                    info.constraints
-                        .push_handle_go(Some(constraint_handle.clone()));
-                    position = Some(info.constraints.len() - 1);
-                }
-                let position = position.expect("ADD created or found its constraint");
-                let handle = info
-                    .constraints
-                    .get(position)
-                    .expect("ADD constraint position exists");
-                let mut constraint = handle.write();
-                if !constraint.enforced {
-                    constraint.state = SchemaState::PUBLIC;
-                    terminal = true;
-                } else {
-                    match constraint.state {
-                        SchemaState::NONE => {
-                            constraint.state = SchemaState::WRITE_ONLY;
-                            active.job.schema_state = SchemaState::WRITE_ONLY;
-                        }
-                        SchemaState::WRITE_ONLY => {
-                            constraint.state = SchemaState::WRITE_REORGANIZATION;
-                            active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
-                        }
-                        SchemaState::WRITE_REORGANIZATION => {
-                            verify_check_constraint_or_roll_back(
-                                txn,
-                                active,
-                                &database.read().name.lowercase(),
-                                &info.name.lowercase(),
-                                &constraint,
-                            )?;
-                            constraint.state = SchemaState::PUBLIC;
-                            terminal = true;
-                        }
-                        state => {
-                            return Err(DdlPlanError::from(
-                                tidb_dbterror::ERR_INVALID_DDL_STATE
-                                    .gen_with_stack_by_args(&[
-                                        FormatArg::from("constraint"),
-                                        FormatArg::new(
-                                            state.to_string(),
-                                            state.0.to_string(),
-                                            "model.SchemaState",
-                                        ),
-                                    ]),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        ActionType::ACTION_DROP_CHECK_CONSTRAINT => {
-            let args = table::job_args(active, tidb_model::get_check_constraint_args)?;
-            let wanted = args.read().constraint_name.get().lowercase().to_owned();
-            let position = info
-                .constraints
-                .iter_deref()
-                .position(|constraint| constraint.read().name.lowercase() == wanted)
-                .ok_or_else(|| {
-                    cancel_ddl_job(
-                        active,
-                        DdlPlanError::from(
-                            tidb_dbterror::ERR_CONSTRAINT_NOT_FOUND
-                                .gen_with_stack_by_args(&[FormatArg::from(
-                                    args.read().constraint_name.get().original(),
-                                )]),
-                        ),
-                    )
-                })?;
-            let state = info
-                .constraints
-                .get(position)
-                .expect("DROP constraint position exists")
-                .read()
-                .state;
-            if cancelling {
-                if state == SchemaState::PUBLIC {
-                    return Err(cancelled_ddl_job(active));
-                }
-                active.job.state = JobState::RUNNING;
-                return Ok(job_control_step(&active.job));
-            }
-            if active.job.state == JobState::ROLLINGBACK && state == SchemaState::PUBLIC {
-                active.job.state = JobState::CANCELLED;
-                terminal = true;
-                schema_changed = false;
-            } else {
-                active.job.state = JobState::RUNNING;
-                match state {
-                    SchemaState::PUBLIC => {
-                        info.constraints
-                            .get(position)
-                            .expect("DROP constraint position exists")
-                            .write()
-                            .state = SchemaState::WRITE_ONLY;
-                        active.job.schema_state = SchemaState::WRITE_ONLY;
-                    }
-                    SchemaState::WRITE_ONLY => {
-                        info.constraints = info
-                            .constraints
-                            .iter_deref()
-                            .enumerate()
-                            .filter_map(|(offset, constraint)| {
-                                (offset != position).then(|| constraint.read().clone())
-                            })
-                            .collect::<Vec<_>>()
-                            .into();
-                        terminal = true;
-                    }
-                    _ => {
-                        return Err(DdlPlanError::from(
-                            tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(
-                                &[
-                                    FormatArg::from("constraint"),
-                                    FormatArg::new(
-                                        info.state.to_string(),
-                                        info.state.0.to_string(),
-                                        "model.SchemaState",
-                                    ),
-                                ],
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
-        ActionType::ACTION_ALTER_CHECK_CONSTRAINT => {
-            let args = table::job_args(active, tidb_model::get_check_constraint_args)?;
-            let args = args.read();
-            let wanted = args.constraint_name.get().lowercase().to_owned();
-            let enforced = args.enforced.get();
-            let position = info
-                .constraints
-                .iter_deref()
-                .position(|constraint| constraint.read().name.lowercase() == wanted)
-                .ok_or_else(|| {
-                    cancel_ddl_job(
-                        active,
-                        DdlPlanError::from(
-                            tidb_dbterror::ERR_CONSTRAINT_NOT_FOUND
-                                .gen_with_stack_by_args(&[FormatArg::from(
-                                    args.constraint_name.get().original(),
-                                )]),
-                        ),
-                    )
-                })?;
-            let handle = info
-                .constraints
-                .get(position)
-                .expect("ALTER constraint position exists");
-            let mut constraint = handle.write();
-            if cancelling || active.job.state == JobState::ROLLINGBACK {
-                if constraint.state == SchemaState::PUBLIC {
-                    return Err(cancelled_ddl_job(active));
-                } else {
-                    constraint.enforced = !enforced;
-                    constraint.state = SchemaState::PUBLIC;
-                    if !cancelling {
-                        active.job.state = JobState::ROLLBACK_DONE;
-                        terminal = true;
-                    }
-                }
-            } else if constraint.state == SchemaState::PUBLIC && constraint.enforced == enforced {
-                terminal = true;
-                schema_changed = false;
-            } else if !enforced {
-                constraint.enforced = false;
-                terminal = true;
-            } else {
-                match constraint.state {
-                    SchemaState::PUBLIC => {
-                        constraint.state = SchemaState::WRITE_REORGANIZATION;
-                        constraint.enforced = true;
-                        active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
-                    }
-                    SchemaState::WRITE_REORGANIZATION => {
-                        constraint.state = SchemaState::WRITE_ONLY;
-                        active.job.schema_state = SchemaState::WRITE_ONLY;
-                    }
-                    SchemaState::WRITE_ONLY => {
-                        verify_check_constraint_or_roll_back(
-                            txn,
-                            active,
-                            &database.read().name.lowercase(),
-                            &info.name.lowercase(),
-                            &constraint,
-                        )?;
-                        constraint.state = SchemaState::PUBLIC;
-                        terminal = true;
-                    }
-                    _ => {
-                        // Go's enforcing switch has no default mutation/error.
-                        // Only checkpoint the unchanged job in this state.
-                        schema_changed = false;
-                    }
-                }
-            }
-        }
-        _ => unreachable!("the action was checked above"),
-    }
-
-    // Go `updateVersionAndTableInfo`; a step that changed nothing only
-    // checkpoints the job.
-    let (schema_version, diff) = if schema_changed {
-        let database_id = database.read().id;
-        let write = table::update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
-        (write.schema_version, write.diff)
-    } else {
-        (0, SchemaDiff::default())
-    };
-
-    if terminal {
-        if !matches!(
-            active.job.state,
-            JobState::ROLLBACK_DONE | JobState::CANCELLED
-        ) {
-            active.job.finish_table_job(
-                JobState::DONE,
-                if active.job.type_ == ActionType::ACTION_DROP_CHECK_CONSTRAINT {
-                    SchemaState::NONE
-                } else {
-                    SchemaState::PUBLIC
-                },
-                schema_version,
-                Some(GoShared::new(info.clone())),
-            );
-        }
-    }
-
-    Ok(PersistedDdlActionStep {
-        write: DdlWrite {
-            ddl_job_id,
-            // The step's meta writes are its transaction's.
-            mutations: Vec::new(),
-            schema_version,
-            diff,
-            created_id: None,
-            mdl_info_update: None,
-            label_rules: Vec::new(),
-            warnings: Vec::new(),
-            placement_bundles: Vec::new(),
-            resource_group_update: None,
-        },
-        // Go runOneJobStep re-encodes decoded arguments after any successful
-        // action, independently of whether the schema version changed.
-        update_raw_args: true,
-        run_error: None,
-        reorg: None,
-    })
-}
-
-/// Go `jobCtx.setSchemaVersion(jobCtx, job)`: the next schema version,
-/// generated under the DDL's schema version lock, which the job holds until
-/// its step commits.
-pub(super) fn set_schema_version(
-    session: &crate::job_txn::StepSession,
-    job_id: i64,
-) -> Result<i64, DdlPlanError> {
-    session
-        .schema_ver
-        .set_schema_version(job_id)
-        .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)))
-}
-
-/// Go `updateSchemaVersion`: the job's next schema version
-/// (`setSchemaVersion`), stamped on `diff` and stored (`SetSchemaDiff`).
-pub(super) fn update_schema_version(
-    meta: &JobMeta<'_, '_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    mut diff: SchemaDiff,
-) -> Result<(i64, SchemaDiff), DdlPlanError> {
-    // Go `failpoint.InjectCall("beforeUpdateSchemaVersion", job, &err)`:
-    // the callback reads the job and may set the error.
-    let mut call = (active.job.clone(), None::<String>);
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion", &mut call);
-    if let Some(error) = call.1 {
-        return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)));
-    }
-    let meta_error = |error| job_meta_error(meta, error);
-    let session = meta.inspect(|txn| txn.session()).map_err(meta_error)?;
-    let schema_version = set_schema_version(&session, active.job.id)?;
-    diff.version = schema_version;
-    meta.set_schema_diff(&diff).map_err(meta_error)?;
-    active.job.last_schema_version = schema_version;
-    Ok((schema_version, diff))
-}
-
-/// Go `onCreateSchema`: plans one execution step of a persisted
-/// `ACTION_CREATE_SCHEMA` job.
-///
-/// Pinned Go `onCreateSchema` (`pkg/ddl/schema.go`): the submitter already
-/// packed the full `DBInfo` (name, charset, collate, placement) into the
-/// job's raw args and allocated `job.SchemaID`; the owner re-stamps the ID,
-/// refuses the job when either the name or the ID is already taken (Go
-/// `checkSchemaNotExists` -- that path cancels the job), bumps the schema
-/// version with a `CREATE SCHEMA` diff, publishes the database `PUBLIC` in
-/// one meta write, and persists DONE for the shared synchronization lifecycle.
-/// CREATE DATABASE has no reorg states or backfill.
-fn on_create_schema(
-    txn: &mut JobTxn<'_>,
-    catalog: &SessionExtendedInfoSchema,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let ddl_job_id = active.job.id;
-
-    let args = table::job_args(active, tidb_model::get_create_schema_args)?;
-    let submitted = args
-        .read()
-        .db_info
-        .get()
-        .ok_or_else(|| DdlPlanError::Encode("CREATE SCHEMA job has nil db_info".to_owned()))?
-        .read()
-        .clone();
-    let mut db_info = submitted;
-    // Go `onCreateSchema`: the owner re-stamps the ID from the job.
-    db_info.id = active.job.schema_id;
-
-    let name_taken = catalog.schema_by_name(db_info.name.original()).is_some();
-    let id_taken = catalog
-        .schema_by_id(db_info.id).is_some();
-    if name_taken || id_taken {
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(
-                tidb_dbterror::CLASS_SCHEMA
-                    .new_std(tidb_errno::errcode::ErrDBCreateExists)
-                    .generate(format!(
-                        "Can't create database '{}'; database exists",
-                        db_info.name.original()
-                    )),
-            ),
-        ));
-    }
-    // Go `onCreateSchema` (bf712cf67f6, 8419665a010): a read-only database
-    // needs every node to enforce the flag, checked after the name.
-    if db_info.read_only {
-        if let Err(error) = alter_schema::check_schema_read_only_compatibility() {
-            return Err(cancel_ddl_job(active, error));
-        }
-    }
-
-    let meta = txn.meta();
-    let action_type = active.job.type_;
-    let (schema_version, diff) = update_schema_version(
-        &meta,
-        active,
-        SchemaDiff {
-            action_type,
-            schema_id: db_info.id,
-            ..SchemaDiff::default()
-        },
-    )?;
-    // none -> public
-    db_info.state = SchemaState::PUBLIC;
-    meta.create_database(&db_info)
-        .map_err(|error| job_meta_error(&meta, error))?;
-
-    active.job.finish_db_job(
-        JobState::DONE,
-        SchemaState::PUBLIC,
-        schema_version,
-        Some(GoShared::new(db_info.clone())),
-    );
-
-    Ok(PersistedDdlActionStep {
-        write: DdlWrite {
-            ddl_job_id,
-            // The step's meta writes are its transaction's.
-            mutations: Vec::new(),
-            schema_version,
-            diff,
-            created_id: Some(db_info.id),
-            mdl_info_update: None,
-            label_rules: Vec::new(),
-            warnings: Vec::new(),
-            placement_bundles: Vec::new(),
-            resource_group_update: None,
-        },
-        update_raw_args: true,
-        run_error: None,
-        reorg: None,
-    })
-}
-
-/// Plans one execution step of a persisted `ACTION_CREATE_TABLES` job (the
-/// batch form BR restore submits: one job carrying every restored table).
-///
-/// Pinned Go `onCreateTables` (`pkg/ddl/create_table.go`): the submitter
-/// allocated every `TableInfo.ID` up front and packed the per-table args
-/// (`tables: [{table_info, fk_check}, ...]`) into the job's raw args; the
-/// owner re-checks the target schema and each table's name/ID against the
-/// catalog (any conflict cancels the whole job, Go cancels on the first
-/// failing table), publishes every table `PUBLIC` in one meta write, bumps
-/// the schema version once with a `CREATE TABLES` diff, and persists DONE for
-/// the shared synchronization and history lifecycle.
-fn on_create_tables(
-    txn: &mut JobTxn<'_>,
-    catalog: &SessionExtendedInfoSchema,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
-) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let ddl_job_id = active.job.id;
-
-    // Pinned Go `GetBatchCreateTableArgs`: the v2 envelope is
-    // `{"tables": [{"table_info": <Go TableInfo JSON>, "fk_check": bool}]}`
-    // decoded through the same serde surface as the single-table args.
-    let args = table::job_args(active, tidb_model::get_batch_create_table_args)?;
-
-    let database = job_schema_with_tables(txn, active.job.schema_id)?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::from(
-                    tidb_dbterror::CLASS_SCHEMA
-                        .new_std(tidb_errno::errcode::ErrBadDB)
-                        .generate(format!(
-                            "Unknown database '(Schema ID {})'",
-                            active.job.schema_id
-                        )),
-                ),
-            )
-        })?;
-
-    let handles: Vec<Option<GoShared<tidb_model::CreateTableArgs>>> =
-        args.read().tables.get().handles();
-    let mut tables = Vec::new();
-    let mut cancel_reason: Option<String> = None;
-    for handle in handles {
-        let Some(table_args) = handle else {
-            cancel_reason = Some("CREATE TABLES job carries a nil table args entry".to_owned());
-            break;
-        };
-        let Some(info_handle) = table_args.read().table_info.get() else {
-            cancel_reason =
-                Some("CREATE TABLES job carries a table with nil table_info".to_owned());
-            break;
-        };
-        tables.push((info_handle, table_args.read().fk_check.get()));
-    }
-
-    if let Some(reason) = cancel_reason {
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(
-                tidb_dbterror::CLASS_SCHEMA
-                    .new_std(tidb_errno::errcode::ErrTableExists)
-                    .generate(reason),
-            ),
-        ));
-    }
-
-    let database_id = database.read().id;
-    let schema = database.read().name.original().to_owned();
-    let mut placement_bundles = Vec::new();
-    let mut table_infos = Vec::new();
-    // Go: a stub job per table runs `createSequenceWithCheck` or
-    // `createTable`; any failure cancels the batch.
-    for (handle, fk_check) in tables {
-        let mut info = handle.read().clone();
-        if info.sequence.is_some() {
-            create_object::create_sequence_with_check(txn, active, database_id, &mut info, start_ts)
-        } else {
-            create_table::create_table(
-                txn,
-                catalog,
-                &database,
-                active,
-                &mut info,
-                fk_check,
-                start_ts,
-                &mut placement_bundles,
-            )
-        }
-        .map_err(|error| cancel_ddl_job(active, error))?;
-        *handle.write() = info.clone();
-        table_infos.push(info);
-    }
-    let first_id = table_infos.first().map(|info| info.id).unwrap_or(0);
-    let meta = txn.meta();
-    // Go `SetSchemaDiffForCreateTables` (`pkg/ddl/schema_version.go:36`): one
-    // `AffectedOption` per created table, each naming its schema and table
-    // IDs on both sides -- Go's `applyCreateTables` applies the batch to
-    // every peer's infoschema strictly through these options.
-    let action_type = active.job.type_;
-    let (schema_version, diff) = update_schema_version(
-        &meta,
-        active,
-        SchemaDiff {
-            action_type,
-            schema_id: database_id,
-            table_id: first_id,
-            affected_options: GoSharedPointerSlice::from(
-                table_infos
-                    .iter()
-                    .map(|info| tidb_model::AffectedOption {
-                        schema_id: database_id,
-                        old_schema_id: database_id,
-                        table_id: info.id,
-                        old_table_id: info.id,
-                        ..tidb_model::AffectedOption::default()
-                    })
-                    .collect::<Vec<_>>(),
-            ),
-            ..SchemaDiff::default()
-        },
-    )?;
-    // Go `asyncNotifyEvent` per table, the table's position its sub-job id.
-    let mutations = Vec::new();
-    if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
-        let events: Vec<_> = table_infos
-            .iter()
-            .enumerate()
-            .map(|(position, info)| {
-                (position as i64, SchemaChangeEvent::create_table(info.clone_like_go()))
-            })
-            .collect();
-        append_schema_change_mutations(txn, ddl_job_id, &events)?;
-    }
-
-    active.job.state = JobState::DONE;
-    active.job.schema_state = SchemaState::PUBLIC;
-    // Go onCreateTables uses SetTableInfos, including an empty batch;
-    // selecting only the first table also leaves an empty batch RUNNING.
-    active
-        .job
-        .binlog_info
-        .as_ref()
-        .ok_or_else(|| DdlPlanError::Encode("CREATE TABLES job has nil BinlogInfo".to_owned()))?
-        .write()
-        .set_table_infos(schema_version, &GoSharedPointerSlice::from(table_infos));
-
-    Ok(PersistedDdlActionStep {
-        write: DdlWrite {
-            ddl_job_id,
-            mutations,
-            schema_version,
-            diff,
-            created_id: None,
-            mdl_info_update: None,
-            label_rules: Vec::new(),
-            warnings: Vec::new(),
-            placement_bundles,
-            resource_group_update: None,
-        },
-        update_raw_args: true,
-        run_error: None,
-        reorg: None,
-    })
-}
-
-/// Go `labelRuleLookupBatchSize`: the number of label rule IDs sent to PD in
-/// one lookup request.
-const LABEL_RULE_LOOKUP_BATCH_SIZE: usize = 10000;
-/// Go `maxDropSchemaEventSize`: the size in bytes of the encoded tables and
-/// partitions above which a drop schema event is split, to keep the events
-/// small since each one is stored as a single row. An event with a single
-/// table can still be larger.
-pub(crate) const MAX_DROP_SCHEMA_EVENT_SIZE: usize = 2 * 1024 * 1024;
-
-/// Go `existingLabelRuleIDs` (aa35ae3bb3d): the IDs in `rule_ids` that have
-/// a label rule in PD. PD persists the deletion of every rule ID in a patch
-/// whether or not the rule exists, which takes seconds for a schema with
-/// many partitions, while label rules are rare. So look up the existing
-/// rules first, to only delete those.
-fn existing_label_rule_ids(
-    manager: &dyn tidb_domain_infosync::label_manager::LabelRuleManager,
-    rule_ids: &[String],
-) -> Result<Vec<String>, String> {
-    let mut existing = Vec::new();
-    for batch in rule_ids.chunks(LABEL_RULE_LOOKUP_BATCH_SIZE) {
-        let rules = manager.get_label_rules(batch)?;
-        // Go through the requested IDs instead of the returned rules, to
-        // keep the order of the IDs and to never delete a rule that was not
-        // asked for.
-        existing.extend(batch.iter().filter(|id| rules.contains_key(*id)).cloned());
-    }
-    Ok(existing)
-}
-
-/// Go `dropSchemaEventBatchEnd` (aa35ae3bb3d): the end (exclusive) of the
-/// batch of tables starting at `start` that goes into one drop schema
-/// event. A batch has at most `max_tables` tables and at most `max_size`
-/// bytes of encoded tables, but always at least one table.
-pub(crate) fn drop_schema_event_batch_end(
-    tables: &[tidb_ddl_notifier::MiniTableInfoForSchemaEvent],
-    start: usize,
-    max_tables: usize,
-    max_size: usize,
-) -> Result<usize, DdlPlanError> {
-    let (mut end, mut size) = (start, 0);
-    while end < tables.len() && end - start < max_tables {
-        // The size depends on the number of partitions and on the names,
-        // which can take several bytes per character, so measure the
-        // encoded table.
-        let data = tidb_model::serde_helpers::to_go_json(&tables[end])
-        .map_err(|error| DdlPlanError::Encode(error.to_string()))?;
-        size += data.len();
-        if end > start && size > max_size {
-            break;
-        }
-        end += 1;
-    }
-    Ok(end)
-}
-
-/// Plans one execution step of a persisted `ACTION_DROP_SCHEMA` job.
-///
-/// Pinned Go `onDropSchema` (`pkg/ddl/schema.go:158`): the job walks the
-/// database state machine -- `Public` -> `WriteOnly` -> `DeleteOnly` -> `None`
-/// -- bumping the schema version at every transition, then deletes the
-/// database meta key (table KVs are left to the delete range) and finishes
-/// with `FinishDBJob`. A missing database cancels the job with the recorded
-/// error (Go `checkSchemaExistAndCancelNotExistJob`).
-fn on_drop_schema(
-    txn: &mut JobTxn<'_>,
-    catalog: &SessionExtendedInfoSchema,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let ddl_job_id = active.job.id;
-    let mutations = Vec::new();
-
-    let Some(database) = job_schema(txn, active.job.schema_id)?
-        .map(|database| database.read().clone())
-    else {
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(
-                tidb_dbterror::CLASS_SCHEMA
-                    .new_std(tidb_errno::errcode::ErrDBDropExists)
-                    .generate("Can't drop database ''; database doesn't exist"),
-            ),
-        ));
-    };
-
-    let mut db_info = database;
-    let mut label_rules = LabelRuleSteps::new();
-    if db_info.state == SchemaState::PUBLIC
-        && tidb_vardef::ENABLE_FOREIGN_KEY.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        // Go `checkDatabaseHasForeignKeyReferredInOwner`.
-        let fk_check = tidb_model::get_drop_schema_args(&mut active.job)
-            .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-            .is_some_and(|args| args.read().fk_check.get());
-        drop_object::check_database_has_foreign_key_referred(catalog, &db_info, fk_check)
-            .map_err(|error| cancel_ddl_job(active, error))?;
-    }
-    if db_info.state == SchemaState::PUBLIC {
-        // Go `onDropSchema`: as the schema leaves the public state, every
-        // table's and partition's label rule goes, under the job's schema
-        // name.
-        let tables = job_schema_tables(txn, db_info.id)?
-            .iter()
-            .map(LabelRuleTable::from_table_info)
-            .collect::<Vec<_>>();
-        let rule_ids =
-            label_rules::drop_schema_label_rule_ids(&active.job.schema_name.to_string(), &tables);
-        let mut rule_ids = existing_label_rule_ids(label_rules.manager(), &rule_ids)
-            .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
-        tidb_failpoint::inject_call(
-            "github.com/pingcap/tidb/pkg/ddl/dropSchemaDeleteLabelRules",
-            &mut rule_ids,
-        );
-        label_rules.push(label_rules::drop_schema_label_rules(rule_ids), None)?;
-    }
-    let meta = txn.meta();
-    let meta_error = |error| job_meta_error(&meta, error);
-    let action_type = active.job.type_;
-    let (schema_version, diff) = update_schema_version(
-        &meta,
-        active,
-        SchemaDiff {
-            action_type,
-            schema_id: db_info.id,
-            ..SchemaDiff::default()
-        },
-    )?;
-    match db_info.state {
-        SchemaState::PUBLIC => db_info.state = SchemaState::WRITE_ONLY,
-        SchemaState::WRITE_ONLY => db_info.state = SchemaState::DELETE_ONLY,
-        SchemaState::DELETE_ONLY => db_info.state = SchemaState::NONE,
-        _ => {}
-    }
-    meta.update_database(&db_info).map_err(meta_error)?;
-    if db_info.state == SchemaState::NONE {
-        // Go `Mutator.DropDatabase` is `HClear(DB:<id>)` then
-        // `HDel(DBs, DB:<id>)`: every field of the database's hash, its
-        // tables' metadata and allocators, goes; the tables' rows are left
-        // to the delete range.
-        // Go `metaMut.ListTables(job.SchemaID)`.
-        let tables = meta.tables(db_info.id).map_err(meta_error)?;
-        meta.drop_database(db_info.id).map_err(meta_error)?;
-        // Go master 6cc48a0c639: keep the affinity groups until delete-range
-        // GC so flashback/recover can retain the dropped database's groups
-        // (`doGCAffinityGroups` removes them later); the job records whether
-        // any table had affinity.
-        let has_affinity_tables = tables.iter().any(|table| table.affinity.is_some());
-        // Go master `onDropSchema`'s `dropMaskingPoliciesByDBName` (by the
-        // database's own name); a failure fails the step.
-        masking_policy::drop_masking_policies_by_db_name(txn, db_info.name.lowercase())
-            .map_err(DdlPlanError::from_mysql_error)?;
-        // Go master `onDropSchema`: "Refresh and purge records drive MView
-        // and MLog maintenance, so their cleanup must roll back DROP DATABASE
-        // on failure. Refresh alerts are advisory state, so retaining stale
-        // alerts is preferable to blocking DDL."
-        for table in tables.iter().filter(|table| table.materialized_view.is_some()) {
-            materialized_view::delete_create_materialized_view_refresh_info(txn, table.id)?;
-        }
-        for table in tables.iter().filter(|table| table.materialized_view.is_some()) {
-            if let Err(error) = materialized_view::delete_create_materialized_view_refresh_alert(txn, table.id) {
-                tidb_ddl_logutil::ddl_logger().warn(
-                    "drop schema: failed to delete materialized view refresh alerts",
-                    &[
-                        tidb_log::Field::new("schemaName", tidb_log::Value::Str(active.job.schema_name.to_string())),
-                        tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                    ],
-                );
-            }
-        }
-        for table in tables.iter().filter(|table| table.materialized_view_log.is_some()) {
-            materialized_view::delete_materialized_view_log_purge_info(txn, table.id)?;
-        }
-        // Go splits the drop-schema events, 100 tables each (500 past
-        // 100,000 tables) and at most `maxDropSchemaEventSize` bytes of
-        // encoded tables (aa35ae3bb3d), under sub-job ids 0, 1, ...
-        if !tidb_metadef::is_mem_or_sys_db(&db_info.name.lowercase().go_to_lower()) {
-            const TOO_MANY_TABLES_THRESHOLD: usize = 100_000;
-            let tables_per_job = if tables.len() > TOO_MANY_TABLES_THRESHOLD { 500 } else { 100 };
-            let mut max_event_size = MAX_DROP_SCHEMA_EVENT_SIZE;
-            // Zero means that the size of an entry is not limited.
-            let entry_size_limit = tidb_kv::txn_entry_size_limit();
-            if entry_size_limit > 0 {
-                max_event_size =
-                    max_event_size.min(usize::try_from(entry_size_limit / 2).unwrap_or(usize::MAX));
-            }
-            let mini_tables: Vec<_> = tables
-                .iter()
-                .map(tidb_ddl_notifier::MiniTableInfoForSchemaEvent::new)
-                .collect();
-            let mut events: Vec<(i64, SchemaChangeEvent)> = Vec::new();
-            let mut start = 0;
-            while start < mini_tables.len() {
-                let end = drop_schema_event_batch_end(&mini_tables, start, tables_per_job, max_event_size)?;
-                events.push((
-                    i64::try_from(events.len()).expect("drop-schema event count fits in i64"),
-                    SchemaChangeEvent::drop_schema(&db_info, &mini_tables[start..end]),
-                ));
-                start = end;
-            }
-            append_schema_change_mutations(txn, ddl_job_id, &events)?;
-        }
-        // Go `getIDs(tables)`: each table's id, then its partitions'.
-        let dropped_ids: Vec<i64> = tables
-            .iter()
-            .flat_map(|table| std::iter::once(table.id).chain(add_index::partition_ids(table)))
-            .collect();
-        active
-            .job
-            .fill_finished_args(Some(GoShared::new(tidb_model::DropSchemaArgs {
-                all_dropped_table_ids: GoField::new(GoSharedSlice::from_vec(dropped_ids)),
-                has_affinity_tables: GoField::new(Some(has_affinity_tables)),
-                ..tidb_model::DropSchemaArgs::default()
-            })));
-        active.job.finish_db_job(
-            JobState::DONE,
-            SchemaState::NONE,
-            schema_version,
-            Some(GoShared::new(db_info.clone())),
-        );
-    }
-    active.job.schema_state = db_info.state;
-
-    Ok(PersistedDdlActionStep {
-        write: DdlWrite {
-            ddl_job_id,
-            mutations,
-            schema_version,
-            diff,
-            created_id: None,
-            mdl_info_update: None,
-            label_rules: label_rules.steps,
-            warnings: Vec::new(),
-            placement_bundles: Vec::new(),
-            resource_group_update: None,
-        },
-        // Go `needUpdateRawArgs`: the finished arguments reach history.
-        update_raw_args: active.job.is_done(),
-        run_error: None,
-        reorg: None,
-    })
-}
-
-/// Plans one execution step of a persisted `ACTION_DROP_TABLE` job.
-///
-/// Pinned Go `onDropTableOrView` (`pkg/ddl/table.go:62`): the job walks the
-/// table state machine -- `Public` -> `WriteOnly` -> `DeleteOnly` -> `None` --
-/// bumping the schema version at every transition, then deletes the table meta
-/// key and finishes with `FinishTableJob`. A missing table cancels the job
-/// with the recorded error (Go `checkTableExistAndCancelNonExistJob`). Each
-/// call advances exactly one state; the runner loops until the job lands in
-/// history.
-fn on_drop_table_or_view(
-    txn: &mut JobTxn<'_>,
-    catalog: &SessionExtendedInfoSchema,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let ddl_job_id = active.job.id;
-    let mutations = Vec::new();
-
-    let mut table = checked_job_table(txn, active, false)?.read().clone();
-    let database = job_schema(txn, active.job.schema_id)?
-        .expect("checked_job_table checked the database");
-
-    // Go master: a DROP TABLE of a table with materialized view metadata is
-    // refused, as the executor refuses it.
-    if table.state == SchemaState::PUBLIC && active.job.type_ == ActionType::ACTION_DROP_TABLE {
-        if let Err(error) = materialized_view::check_table_materialized_view_constraints(&table, "DROP TABLE") {
-            return Err(cancel_ddl_job(active, DdlPlanError::from_mysql_error(error)));
-        }
-    }
-    // Go master: a log the view's own table got after the executor's check.
-    if table.state == SchemaState::PUBLIC && active.job.type_ == ActionType::ACTION_DROP_MATERIALIZED_VIEW {
-        if let Err(error) =
-            materialized_view::check_base_table_materialized_view_dependency_constraints(&table, "DROP MATERIALIZED VIEW")
-        {
-            return Err(cancel_ddl_job(active, DdlPlanError::from_mysql_error(error)));
-        }
-    }
-    if table.state == SchemaState::PUBLIC && active.job.type_ == ActionType::ACTION_DROP_TABLE {
-        // Go `checkDropTableHasForeignKeyReferredInOwner`.
-        let args = tidb_model::get_drop_table_args(&mut active.job)
-            .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-            .unwrap_or_else(|| GoShared::new(tidb_model::DropTableArgs::default()));
-        // DROP TABLE jobs commit independently. Only a self-reference is
-        // safe to ignore; another table named in the statement may survive a
-        // later job.
-        let fk_check = args.read().fk_check;
-        let schema_name = active.job.schema_name.to_string();
-        let table_name = active.job.table_name.to_string();
-        let ignored = [(schema_name.clone(), table_name.clone())];
-        if let Some(referred) = crate::foreign_key_build::check_table_has_foreign_key_referred(
-            catalog,
-            &schema_name,
-            &table_name,
-            &ignored,
-            fk_check && tidb_vardef::ENABLE_FOREIGN_KEY.load(std::sync::atomic::Ordering::Relaxed),
-        ) {
-            return Err(cancel_ddl_job(
-                active,
-                coded_refusal(
-                    &tidb_dbterror::ERR_TRUNCATE_ILLEGAL_FOREIGN_KEY,
-                    format!(
-                        "Cannot truncate a table referenced in a foreign key constraint (`{}`.`{}` CONSTRAINT `{}`)",
-                        referred.child_schema.original(),
-                        referred.child_table.original(),
-                        referred.child_fk_name.original()
-                    ),
-                ),
-            ));
-        }
-    }
-    if table.state == SchemaState::PUBLIC
-        && matches!(active.job.type_, ActionType::ACTION_DROP_TABLE | ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG)
-    {
-        materialized_view::check_drop_materialized_view_log_has_no_dependent_mvs(txn, active, &table)?;
-    }
-    match table.state {
-        SchemaState::PUBLIC => table.state = SchemaState::WRITE_ONLY,
-        SchemaState::WRITE_ONLY => table.state = SchemaState::DELETE_ONLY,
-        SchemaState::DELETE_ONLY => table.state = SchemaState::NONE,
-        _ => {}
-    }
-    // Go master `updateMaterializedViewBaseInfoOnDrop`: the base tables
-    // forget the dropped log, in the same version.
-    let extra_tables = if table.state != SchemaState::NONE {
-        Vec::new()
-    } else {
-        materialized_view::update_materialized_view_base_info_on_drop(txn, &active.job, &table)?
-    };
-    // Go `updateVersionAndTableInfo` on every state change, then, as the
-    // table reaches none, `DropTableOrView` with `GetAutoIDAccessors(...)
-    // .Del()` (`DropSequence` for a sequence, which also drops its value).
-    let database_id = database.read().id;
-    let action_type = active.job.type_;
-    let meta = txn.meta();
-    let meta_error = |error| job_meta_error(&meta, error);
-    let mut diff = SchemaDiff {
-        action_type,
-        schema_id: database_id,
-        table_id: table.id,
-        old_table_id: table.id,
-        ..SchemaDiff::default()
-    };
-    let infos: Vec<(i64, i64)> = extra_tables.iter().map(|(schema, extra)| (*schema, extra.id)).collect();
-    materialized_view::set_schema_diff_for_multi_infos(&mut diff, &infos);
-    let (schema_version, diff) = update_schema_version(&meta, active, diff)?;
-    meta.update_table(database_id, &mut table).map_err(meta_error)?;
-    for (extra_schema, mut extra) in extra_tables {
-        meta.update_table(extra_schema, &mut extra).map_err(meta_error)?;
-    }
-    if table.state == SchemaState::NONE {
-        if table.is_sequence() {
-            meta.drop_sequence(database_id, table.id).map_err(meta_error)?;
-        } else {
-            meta.drop_table_or_view(database_id, table.id).map_err(meta_error)?;
-            meta.auto_ids(database_id, table.id).delete().map_err(meta_error)?;
-        }
-        if table.tiflash_replica.is_some() {
-            // Go `infosync.DeleteTiFlashTableSyncProgress`.
-            tidb_domain_infosync::tiflash_manager::delete_tiflash_table_sync_progress(&table);
-        }
-        // Go `asyncNotifyEvent(NewDropTableEvent)` for a table.
-        if !table.is_sequence()
-            && !table.is_view()
-            && !tidb_metadef::is_mem_or_sys_db(&database.read().name.lowercase().go_to_lower())
-        {
-            append_schema_change_mutations(txn, ddl_job_id, &[(-1, SchemaChangeEvent::drop_table(table.clone_like_go()))])?;
-        }
-        // Go master 6cc48a0c639: keep the affinity groups until delete-range
-        // GC so flashback/recover can retain the dropped table's groups.
-        // Go master: a dropped log's purge schedule row goes with it.
-        if table.materialized_view_log.is_some() {
-            materialized_view::delete_materialized_view_log_purge_info(txn, table.id)?;
-        }
-        // Go master: a dropped view's refresh rows (and, best effort, its
-        // alert) go with it.
-        if table.materialized_view.is_some() {
-            materialized_view::delete_create_materialized_view_refresh_info(txn, table.id)?;
-            if let Err(error) = materialized_view::delete_create_materialized_view_refresh_alert(txn, table.id) {
-                tidb_ddl_logutil::ddl_logger().warn(
-                    "drop table/view: failed to delete materialized view refresh alert",
-                    &[
-                        tidb_log::Field::new("schemaName", tidb_log::Value::Str(active.job.schema_name.to_string())),
-                        tidb_log::Field::new("tableName", tidb_log::Value::Str(table.name.original().to_owned())),
-                        tidb_log::Field::new("mviewID", tidb_log::Value::I64(table.id)),
-                        tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                    ],
-                );
-            }
-        }
-        // Go `onDropTableOrView`'s `dropMaskingPoliciesOnTable`.
-        masking_policy::drop_masking_policies_on_table(txn, table.id)?;
-        let old_partition_ids = add_index::partition_ids(&table);
-        let codec = tidb_ddl_label::CodecV1;
-        let schema_name = active.job.schema_name.to_string();
-        let mut rule_ids: Vec<String> = table
-            .partition
-            .as_ref()
-            .map(|partition| {
-                partition
-                    .read()
-                    .definitions
-                    .snapshot()
-                    .iter()
-                    .map(|definition| {
-                        tidb_ddl_label::new_rule_id(
-                            &codec,
-                            &schema_name,
-                            table.name.lowercase(),
-                            definition.name.lowercase(),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        rule_ids.push(tidb_ddl_label::new_rule_id(
-            &codec,
-            &schema_name,
-            table.name.lowercase(),
-            "",
-        ));
-        active.job.finish_table_job(
-            JobState::DONE,
-            SchemaState::NONE,
-            schema_version,
-            Some(GoShared::new(table.clone())),
-        );
-        active
-            .job
-            .fill_finished_args(Some(GoShared::new(tidb_model::DropTableArgs {
-                start_key: tidb_model::GoByteSlice(GoSharedSlice::from_vec(
-                    tidb_tablecodec::table_key::gen_table_prefix(active.job.table_id),
-                )),
-                old_partition_ids,
-                old_rule_ids: rule_ids,
-                ..tidb_model::DropTableArgs::default()
-            })));
-    }
-    active.job.schema_state = table.state;
-
-    Ok(PersistedDdlActionStep {
-        write: DdlWrite {
-            ddl_job_id,
-            mutations,
-            schema_version,
-            diff,
-            created_id: None,
-            mdl_info_update: None,
-            label_rules: Vec::new(),
-            warnings: Vec::new(),
-            placement_bundles: Vec::new(),
-            resource_group_update: None,
-        },
-        // Go `needUpdateRawArgs`: the finished arguments reach history.
-        update_raw_args: active.job.is_done(),
-        run_error: None,
-        reorg: None,
-    })
-}
 // Action handlers select cancellation; the shared worker records this fresh
 // error, discards action writes, and finalizes the job in the same transaction.
 /// Go `resourcegroup.NewGroupFromOptions(groupInfo.Name.L, settings)`: the
@@ -3181,14 +1884,6 @@ fn skips_version(job: &Job) -> bool {
     job.multi_schema_info
         .as_ref()
         .is_some_and(|info| info.read().skip_version)
-}
-
-/// Go `asyncNotifyEvent`'s sub-job id: a multi-schema sub-job's sequence,
-/// else `noSubJob`.
-fn notifier_sub_job_id(job: &Job) -> i64 {
-    job.multi_schema_info
-        .as_ref()
-        .map_or(-1, |info| i64::from(info.read().seq))
 }
 
 fn cancel_ddl_job(
@@ -3532,13 +2227,16 @@ pub struct LabelRuleStep {
 /// the step's later reads see its earlier writes, as Go's step, which writes
 /// PD call by call, does.
 pub(crate) struct LabelRuleSteps {
+    /// Go `jobCtx.store.GetCodec()`.
+    codec: tikv_client::request::Keyspace,
     staged: tidb_domain_infosync::label_manager::StagedLabelRules,
     steps: Vec<LabelRuleStep>,
 }
 
 impl LabelRuleSteps {
-    fn new() -> Self {
+    fn new(codec: &tikv_client::request::Keyspace) -> Self {
         Self {
+            codec: codec.clone(),
             staged: tidb_domain_infosync::label_manager::StagedLabelRules::new(
                 tidb_domain_infosync::label_manager::label_rule_manager(),
             ),
@@ -3577,6 +2275,7 @@ impl LabelRuleSteps {
         job: label_rules::PartitionLabelJob,
     ) -> Result<(), DdlPlanError> {
         let writes = label_rules::partition_label_writes(
+            &self.codec,
             self.manager(),
             &schema.go_to_lower(),
             &LabelRuleTable::from_table_info(before),
@@ -3963,53 +2662,6 @@ fn add_meta_history_ddl_job(job: &Job, encoded: Vec<u8>, writes: &mut Vec<Buffer
     Ok(())
 }
 
-/// Go `createTable`'s publication once the ids are stamped: the placement
-/// bundles (`NewFullTableBundles`, sent before the schema version is
-/// published), the affinity groups, the table key at the job transaction's
-/// start timestamp and `handleAutoIncID`'s counter seeds.
-///
-/// As Go's, only the placement and affinity failures cancel the job; a
-/// failed meta write is the step's error, retried.
-fn apply_create_table(
-    txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    db_id: i64,
-    info: &mut TableInfo,
-    start_ts: u64,
-    placement_bundles: &mut Vec<tidb_placement::Bundle>,
-) -> Result<(), DdlPlanError> {
-    info.update_ts = start_ts;
-    // Go `createTableOrViewWithCheck`.
-    let meta = txn.meta();
-    meta.create_table_or_view(db_id, info)
-        .map_err(|error| job_meta_error(&meta, error))?;
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/checkOwnerCheckAllVersionsWaitTime").is_some_and(|val| val.bool()) {
-        return Err(DdlPlanError::plain_refusal("mock create table error"));
-    }
-    // Go `placement.NewFullTableBundles`: its failure cancels the job.
-    if info.placement_policy_ref.is_some()
-        || info.partition.as_ref().is_some_and(|partition| {
-            partition_has_placement(&partition.read())
-        })
-    {
-        let policies = load_policies(txn)?;
-        *placement_bundles = tidb_placement::new_full_table_bundles(&policies, info).map_err(|error| {
-            cancel_ddl_job(active, DdlPlanError::Admission(DdlAdmissionError::plain(error.to_string())))
-        })?;
-    }
-    // Go `createTable`'s `createTableAffinityGroupsInPD`, after the
-    // placement bundles and wrapped as Go wraps it; its failure cancels.
-    // A cancelled job's `deleteAffinityGroupsOfCancelledJob` deletes the
-    // groups, including groups PD created before it failed.
-    crate::ddl_affinity::create_table_affinity_groups_in_pd(txn.keyspace(), info, &[])
-        .map_err(|error| cancel_ddl_job(active, pd_step_error(Some(CREATE_TABLE_AFFINITY_ERROR), error)))?;
-    // Go: "Updating auto id meta kv is done in a separate txn"; here it is
-    // the job's, the ids being bound to a table no one reads before the
-    // version publishes.
-    let meta = txn.meta();
-    handle_auto_inc_id(&meta, db_id, info).map_err(|error| job_meta_error(&meta, error))
-}
-
 /// Go `handleAutoIncID`: each allocator `NewAllocatorsFromTblInfo` gives the
 /// table is rebased, without allocating, to the first id the table option
 /// asks for; a rebase only moves a counter forward.
@@ -4083,23 +2735,6 @@ fn job_schema_tables(
     let meta = txn.meta();
     meta.tables(schema_id)
         .map_err(|error| job_meta_error(&meta, error))
-}
-
-/// Go `meta.Mutator.GetDatabase` with `ListTables` over `jobCtx.metaMut`:
-/// the schema and the tables it stores, in whatever state, as
-/// `checkTableNotExistsFromStore` and `checkConstraintNamesNotExists` list
-/// them.
-fn job_schema_with_tables(
-    txn: &mut JobTxn<'_>,
-    schema_id: i64,
-) -> Result<Option<GoShared<DBInfo>>, DdlPlanError> {
-    let meta = txn.meta();
-    let meta_error = |error| job_meta_error(&meta, error);
-    let Some(mut database) = meta.database(schema_id).map_err(meta_error)? else {
-        return Ok(None);
-    };
-    database.deprecated_tables = meta.tables(schema_id).map_err(meta_error)?.into();
-    Ok(Some(GoShared::new(database)))
 }
 
 /// Go `meta.Mutator.GetDatabase` over `jobCtx.metaMut`.
@@ -4306,70 +2941,107 @@ fn find_index(table: &TableInfo, name: &str) -> Option<GoShared<IndexInfo>> {
         .find(|index| index.read().name.original().go_lower_eq(name))
 }
 
-/// Go `notifier.PubSchemeChangeToStore` for each of `events`: the step's
-/// session runs `tableStore.Insert`'s statement in the step's transaction.
-/// A run without a session (bootstrap, planner tests) still stages the rows
-/// itself, which Go never does.
-fn append_schema_change_mutations(
+/// A schema state as an error's argument.
+fn schema_state_arg(state: SchemaState) -> FormatArg {
+    FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState")
+}
+
+/// Go `noSubJob`: the event belongs to the job itself.
+const NO_SUB_JOB: i64 = -1;
+
+/// The payload of Go's failpoint `afterAsyncNotifyEvent`: the job, and the
+/// publication's error, which it may set.
+pub type AfterAsyncNotifyEvent = dyn Fn(&Job, &mut Option<DdlPlanError>) + Send + Sync;
+
+/// Go `asyncNotifyEvent`: publishes `event` in the step's transaction, under
+/// the sub-job's id, or a multi-schema sub-job's own sequence.
+fn async_notify_event(
     txn: &JobTxn<'_>,
-    ddl_job_id: i64,
-    events: &[(i64, SchemaChangeEvent)]) -> Result<(), DdlPlanError> {
-    if events.is_empty() {
+    event: SchemaChangeEvent,
+    job: &Job,
+    mut sub_job_id: i64,
+) -> Result<(), DdlPlanError> {
+    // Skip notify for system databases, system databases are expected to
+    // change at bootstrap and other nodes can also handle the changing in its
+    // bootstrap rather than be notified.
+    if tidb_metadef::is_mem_or_sys_db(&job.schema_name.to_string().go_to_lower()) {
         return Ok(());
     }
-    // Go `asyncNotifyEvent`: "In test environments, we use a channel-based
-    // approach to handle DDL events. This maintains compatibility with
-    // existing test cases that expect events to be delivered through
-    // channels. In production, DDL events are handled by the notifier system
-    // instead."
+    // In test environments, we use a channel-based approach to handle DDL
+    // events. This maintains compatibility with existing test cases that
+    // expect events to be delivered through channels. In production, DDL
+    // events are handled by the notifier system instead.
     if tidb_intest::in_test() {
         if let Some(ch) = txn.session().pool.ddl_event_ch() {
-            for (_, event) in events {
-                // Try sending the event to the channel with a backoff strategy
-                // to avoid blocking indefinitely. Since most unit tests don't
-                // consume events, we make a few attempts and then give up
-                // rather than blocking the DDL job forever on a full channel.
-                for _ in 0..3 {
-                    if ch.try_send(event.clone()).is_ok() {
-                        break;
-                    }
-                    tidb_goruntime::proc::sleep(std::time::Duration::from_micros(2));
+            // Try sending the event to the channel with a backoff strategy to
+            // avoid blocking indefinitely. Since most unit tests don't consume
+            // events, we make a few attempts and then give up rather than
+            // blocking the DDL job forever on a full channel.
+            for _ in 0..3 {
+                if ch.try_send(event.clone()).is_ok() {
+                    break;
                 }
-                // Go logs this after its loop whether or not the send
-                // succeeded.
-                tidb_ddl_logutil::ddl_logger().warn(
-                    "fail to notify DDL event",
-                    &[tidb_log::Field::new("event", tidb_log::Value::Str(event.to_string()))],
-                );
+                tidb_goruntime::proc::sleep(std::time::Duration::from_micros(2));
             }
+            // Go logs this after its loop whether or not the send succeeded.
+            tidb_ddl_logutil::ddl_logger().warn(
+                "fail to notify DDL event",
+                &[tidb_log::Field::new("event", tidb_log::Value::Str(event.to_string()))],
+            );
         }
     }
-    // Go `asyncNotifyEvent`'s failpoint, after its system-database skip
-    // (this function's callers skip those).
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/asyncNotifyEventError").is_some() {
         return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown("mock publish event error")));
     }
+    if sub_job_id == NO_SUB_JOB {
+        if let Some(info) = &job.multi_schema_info {
+            sub_job_id = i64::from(info.read().seq);
+        }
+    }
+    let mut err = pub_scheme_change_to_store(txn, job.id, sub_job_id, &event).err();
+    tidb_failpoint::inject_call_ref::<AfterAsyncNotifyEvent>(
+        "github.com/pingcap/tidb/pkg/ddl/afterAsyncNotifyEvent",
+        |f| f(job, &mut err),
+    );
+    let Some(error) = err else { return Ok(()) };
+    tidb_ddl_logutil::ddl_logger().error(
+        "Error publish schema change event",
+        &[
+            tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
+            tidb_log::Field::new("subJobID", tidb_log::Value::I64(sub_job_id)),
+            tidb_log::Field::string("event", event.to_string()),
+            tidb_logutil::zap_error(&error),
+        ],
+    );
+    Err(error)
+}
+
+/// Go `notifier.PubSchemeChangeToStore`: the step's session runs
+/// `tableStore.Insert`'s statement in the step's transaction. A run without a
+/// session (bootstrap, planner tests) still stages the row itself, which Go
+/// never does.
+fn pub_scheme_change_to_store(
+    txn: &JobTxn<'_>,
+    ddl_job_id: i64,
+    sub_job_id: i64,
+    event: &SchemaChangeEvent,
+) -> Result<(), DdlPlanError> {
+    let event = serde_json::to_vec(event).map_err(|error| DdlPlanError::Encode(error.to_string()))?;
     let sql = format!(
         "INSERT INTO mysql.{TIDB_DDL_NOTIFIER_TABLE_NAME} (ddl_job_id, sub_job_id, schema_change, processed_by_flag) \
          VALUES (%?, %?, %?, 0)"
     );
-    // Go master: the publication's internal SQL can flush earlier step
-    // writes, so any later error discards the whole step.
-    for (sub_job_id, event) in events {
-        let event =
-            serde_json::to_vec(event).map_err(|error| DdlPlanError::Encode(error.to_string()))?;
-        txn.execute(
-            &sql,
-            "ddl_notifier",
-            &[
-                tidb_sqlescape::SqlArg::Signed(ddl_job_id),
-                tidb_sqlescape::SqlArg::Signed(*sub_job_id),
-                tidb_sqlescape::SqlArg::Bytes(Some(&event)),
-            ],
-        )
-        .map_err(DdlPlanError::from_mysql_error)?;
-    }
-    Ok(())
+    txn.execute(
+        &sql,
+        "ddl_notifier",
+        &[
+            tidb_sqlescape::SqlArg::Signed(ddl_job_id),
+            tidb_sqlescape::SqlArg::Signed(sub_job_id),
+            tidb_sqlescape::SqlArg::Bytes(Some(&event)),
+        ],
+    )
+    .map(drop)
+    .map_err(DdlPlanError::from_mysql_error)
 }
 
 fn event_partition_info(definitions: Vec<PartitionDefinition>) -> PartitionInfo {
@@ -4468,7 +3140,3 @@ mod global_index_version_tests {
 
 mod executor_alter;
 pub(crate) use executor_alter::Executor;
-
-#[cfg(test)]
-#[path = "cluster_ddl/drop_schema_event_tests.rs"]
-mod drop_schema_event_tests;

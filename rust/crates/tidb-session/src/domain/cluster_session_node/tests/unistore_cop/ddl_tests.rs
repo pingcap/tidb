@@ -3262,6 +3262,12 @@ fn label_rule_ddl_writes_the_nodes_label_manager() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1018)).unwrap();
     session.node_conn().execute_write("USE test").unwrap();
+    // Go `label.NewRuleID`: a keyspace's rules carry its id.
+    let keyspace = stack.opener.store().store().keyspace().context_keyspace_id();
+    let rule = |object: &str| match keyspace.filter(|_| tidb_config_kerneltype::is_next_gen()) {
+        Some(id) => format!("keyspace/{id}/schema/{object}"),
+        None => format!("schema/{object}"),
+    };
     session
         .node_conn()
         .execute_write(
@@ -3286,8 +3292,8 @@ fn label_rule_ddl_writes_the_nodes_label_manager() {
     assert_eq!(
         attributes(&mut session),
         [
-            ["schema/test/t1", "key-range", "\"key=value\""],
-            ["schema/test/t1/p0", "key-range", "\"k2=v2\""],
+            [rule("test/t1"), "key-range".to_owned(), "\"key=value\"".to_owned()],
+            [rule("test/t1/p0"), "key-range".to_owned(), "\"k2=v2\"".to_owned()],
         ]
     );
     session
@@ -3301,8 +3307,8 @@ fn label_rule_ddl_writes_the_nodes_label_manager() {
     assert_eq!(
         attributes(&mut session),
         [
-            ["schema/test/t2", "key-range", "\"key=value\""],
-            ["schema/test/t2/p0", "key-range", "\"k2=v2\""],
+            [rule("test/t2"), "key-range".to_owned(), "\"key=value\"".to_owned()],
+            [rule("test/t2/p0"), "key-range".to_owned(), "\"k2=v2\"".to_owned()],
         ]
     );
     session
@@ -3311,7 +3317,7 @@ fn label_rule_ddl_writes_the_nodes_label_manager() {
         .unwrap();
     assert_eq!(
         attributes(&mut session),
-        [["schema/test/t2/p0", "key-range", "\"k2=v2\""]]
+        [[rule("test/t2/p0"), "key-range".to_owned(), "\"k2=v2\"".to_owned()]]
     );
     let error = session
         .node_conn()
@@ -3347,7 +3353,7 @@ fn label_rule_ddl_writes_the_nodes_label_manager() {
         .unwrap();
     assert_eq!(
         tidb_domain_infosync::label_manager::label_rule_manager()
-            .get_label_rules(&["schema/d2/x".to_owned()])
+            .get_label_rules(&[rule("d2/x")])
             .unwrap()
             .len(),
         0

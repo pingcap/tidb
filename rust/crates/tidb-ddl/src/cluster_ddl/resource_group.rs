@@ -196,11 +196,7 @@ pub(super) fn on_drop_resource_group(
         return Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("resource_group"),
-                FormatArg::new(
-                    group.state.to_string(),
-                    group.state.0.to_string(),
-                    "model.SchemaState",
-                ),
+                schema_state_arg(group.state),
             ]),
         ));
     }

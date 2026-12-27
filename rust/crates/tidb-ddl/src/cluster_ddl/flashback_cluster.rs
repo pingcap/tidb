@@ -708,7 +708,7 @@ pub(super) fn on_flashback_cluster(
             let mutations = Vec::new();
             // TODO: Support flashback in unistore.
             if in_flashback_test {
-                append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::flashback_cluster())])?;
+                async_notify_event(txn, SchemaChangeEvent::flashback_cluster(), &active.job, NO_SUB_JOB)?;
                 active.job.state = JobState::DONE;
                 active.job.schema_state = SchemaState::PUBLIC;
                 return Ok(action_step(job_only_write(active.job.id, mutations)));
@@ -736,7 +736,7 @@ pub(super) fn on_flashback_cluster(
                     )
                     .map_err(flashback_failed)?;
             }
-            append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::flashback_cluster())])?;
+            async_notify_event(txn, SchemaChangeEvent::flashback_cluster(), &active.job, NO_SUB_JOB)?;
             let step = flashback_schema_version_step(txn, active, mutations)?;
             active.job.state = JobState::DONE;
             active.job.schema_state = SchemaState::PUBLIC;

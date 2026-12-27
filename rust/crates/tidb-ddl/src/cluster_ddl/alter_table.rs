@@ -538,6 +538,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         let (job, rule) = {
             let table = table.read();
             let rule = label_rules::table_attributes_rule(
+                &self.store.store_keyspace(),
                 attributes,
                 schema.read().name.lowercase(),
                 &LabelRuleTable::from_table_info(&table),
@@ -565,6 +566,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             let table = table.read();
             let partition_id = find_partition_id(&table, partition)?;
             let rule = label_rules::partition_attributes_rule(
+                &self.store.store_keyspace(),
                 attributes,
                 schema.read().name.lowercase(),
                 table.name.lowercase(),

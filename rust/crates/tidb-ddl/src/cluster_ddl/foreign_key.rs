@@ -24,6 +24,7 @@ use super::add_index::{action_step, AddIndexReorg, ReorgOutcome, ReorgStageReque
 use super::table::{finish_table_job, job_args, job_table, update_version_and_table_info};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
+use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 use crate::executor::ExecutorStore;
 use tidb_model::Ident;
 
@@ -230,7 +231,7 @@ pub(super) fn on_create_foreign_key(
         state => Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("foreign key"),
-                FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                schema_state_arg(state),
             ]),
         )),
     }
@@ -367,4 +368,97 @@ fn drop_foreign_key(
     let write = update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
     let state = if active.job.is_rollingback() { JobState::ROLLBACK_DONE } else { JobState::DONE };
     Ok(finish_table_job(active, state, SchemaState::NONE, write, info))
+}
+
+/// Go `ErrForeignKeyCannotDropParent` (3730): `table` (as the statement or
+/// the schema names it) is cited by `referred`.
+pub(super) fn err_foreign_key_cannot_drop_parent(
+    table: &str,
+    referred: &tidb_model::table::ReferredFKInfo,
+) -> DdlPlanError {
+    coded_refusal(
+        &tidb_dbterror::ERR_FOREIGN_KEY_CANNOT_DROP_PARENT,
+        format!(
+            "Cannot drop table '{table}' referenced by a foreign key constraint '{}' on table '{}'.",
+            referred.child_fk_name.original(),
+            referred.child_table.original()
+        ),
+    )
+}
+
+/// Go `checkDatabaseHasForeignKeyReferred`: no table of `schema_name` is cited
+/// by a key from outside it. Off when `fk_check` is.
+pub(super) fn check_database_has_foreign_key_referred(
+    catalog: &SessionExtendedInfoSchema,
+    schema_name: &str,
+    fk_check: bool,
+) -> Result<(), DdlPlanError> {
+    if !fk_check {
+        return Ok(());
+    }
+    // Go `is.SchemaSimpleTableInfos`: names only, no table loads under V2.
+    let tables: Vec<(String, String)> = catalog
+        .schema_simple_table_infos(schema_name)
+        .into_iter()
+        .map(|table| (schema_name.to_owned(), table.table_name.original().to_owned()))
+        .collect();
+    for (_, table_name) in &tables {
+        if let Some(referred) = crate::foreign_key_build::check_table_has_foreign_key_referred(
+            catalog,
+            schema_name,
+            table_name,
+            &tables,
+            true,
+        ) {
+            return Err(err_foreign_key_cannot_drop_parent(table_name, &referred));
+        }
+    }
+    Ok(())
+}
+
+/// Go `checkDatabaseHasForeignKeyReferredInOwner`.
+pub(super) fn check_database_has_foreign_key_referred_in_owner(
+    catalog: &SessionExtendedInfoSchema,
+    active: &mut ActiveDdlJob,
+) -> Result<(), DdlPlanError> {
+    if !tidb_vardef::ENABLE_FOREIGN_KEY.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let args = job_args(active, tidb_model::get_drop_schema_args)?;
+    let fk_check = args.read().fk_check.get();
+    check_database_has_foreign_key_referred(catalog, &active.job.schema_name.to_string(), fk_check)
+        .map_err(|error| cancel_ddl_job(active, error))
+}
+
+/// Go `checkDropTableHasForeignKeyReferredInOwner`.
+pub(super) fn check_drop_table_has_foreign_key_referred_in_owner(
+    catalog: &SessionExtendedInfoSchema,
+    active: &mut ActiveDdlJob,
+    args: &tidb_model::DropTableArgs,
+) -> Result<(), DdlPlanError> {
+    if !tidb_vardef::ENABLE_FOREIGN_KEY.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    // DROP TABLE jobs commit independently. Only a self-reference is safe to
+    // ignore; another table named in the statement may survive a later job.
+    let (schema, table) = (active.job.schema_name.to_string(), active.job.table_name.to_string());
+    let ignored = [(schema.clone(), table.clone())];
+    let referred = crate::foreign_key_build::check_table_has_foreign_key_referred(
+        catalog,
+        &schema,
+        &table,
+        &ignored,
+        args.fk_check,
+    );
+    let Some(referred) = referred else {
+        return Ok(());
+    };
+    let message = format!(
+        "`{}`.`{}` CONSTRAINT `{}`",
+        referred.child_schema.original(),
+        referred.child_table.original(),
+        referred.child_fk_name.original()
+    );
+    let error = tidb_dbterror::ERR_TRUNCATE_ILLEGAL_FOREIGN_KEY.gen_with_stack_by_args(&[message.into()]);
+    Err(cancel_ddl_job(active, error))
 }

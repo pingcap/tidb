@@ -1109,30 +1109,6 @@ fn update_table(txn: &mut JobTxn<'_>, schema_id: i64, table: &mut TableInfo, sta
     meta.update_table(schema_id, table).map_err(|error| job_meta_error(&meta, error))
 }
 
-/// Go `SetSchemaDiffForMultiInfos`: each extra table not already in the diff
-/// becomes an affected option of its own schema.
-pub(crate) fn set_schema_diff_for_multi_infos(diff: &mut SchemaDiff, infos: &[(i64, i64)]) {
-    if infos.is_empty() {
-        return;
-    }
-    let mut affected: Vec<AffectedOption> = diff.affected_options.iter_deref().map(|a| a.read().clone()).collect();
-    let mut seen: Vec<i64> = std::iter::once(diff.table_id).chain(affected.iter().map(|a| a.table_id)).collect();
-    for &(schema_id, table_id) in infos {
-        if seen.contains(&table_id) {
-            continue;
-        }
-        seen.push(table_id);
-        affected.push(AffectedOption {
-            schema_id,
-            old_schema_id: schema_id,
-            table_id,
-            old_table_id: table_id,
-            ..AffectedOption::default()
-        });
-    }
-    diff.affected_options = GoSharedPointerSlice::from(affected);
-}
-
 /// Go `buildCreateMaterializedViewLogPurgeInfoUpsertSQL`.
 fn create_materialized_view_log_purge_info_upsert_sql(mlog_id: i64, next: Option<i64>, should_update: bool) -> String {
     let next = next.map_or_else(|| "NULL".to_owned(), |next| next.to_string());
@@ -1346,28 +1322,7 @@ pub(super) fn on_create_materialized_view_log(
 
     // Go `createTable(w, jobCtx, job, ..., &model.CreateTableArgs{TableInfo:
     // mlogTableInfo, FKCheck: false})`.
-    let database = job_schema_with_tables(txn, schema_id)?.ok_or_else(|| {
-        cancel_ddl_job(
-            active,
-            DdlPlanError::from(
-                tidb_dbterror::CLASS_SCHEMA
-                    .new_std(tidb_errno::errcode::ErrBadDB)
-                    .generate(format!("Unknown database '(Schema ID {schema_id})'")),
-            ),
-        )
-    })?;
-    let mut placement_bundles = Vec::new();
-    mlog.state = SchemaState::NONE;
-    create_table::create_table(
-        txn,
-        catalog,
-        &database,
-        active,
-        &mut mlog,
-        false,
-        start_ts,
-        &mut placement_bundles,
-    )?;
+    let placement_bundles = create_table::create_table(txn, catalog, active, &mut mlog, false, start_ts)?;
     let base_info = base.materialized_view_base.get_or_insert_with(Default::default);
     base_info.write().mlog_id = mlog.id;
     update_table(txn, schema_id, &mut base, start_ts)?;
@@ -1387,7 +1342,7 @@ pub(super) fn on_create_materialized_view_log(
     let (schema_version, diff) = update_schema_version(&txn.meta(), active, diff)?;
     *table_handle.write() = mlog.clone();
     let mutations = Vec::new();
-    append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::create_table(mlog.clone_like_go()))])?;
+    async_notify_event(txn, SchemaChangeEvent::create_table(mlog.clone_like_go()), &active.job, NO_SUB_JOB)?;
     active.job.finish_multiple_table_job(
         JobState::DONE,
         SchemaState::PUBLIC,
@@ -1463,7 +1418,7 @@ pub(super) fn on_create_materialized_view_shadow(
             active,
             DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("table"),
-                FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                schema_state_arg(state),
             ])),
         ));
     }
@@ -1471,27 +1426,7 @@ pub(super) fn on_create_materialized_view_shadow(
     if let Err(error) = super::rename_table::check_table_mode_is_normal(&source) {
         return Err(cancel_ddl_job(active, error));
     }
-    let database = job_schema_with_tables(txn, schema_id)?.ok_or_else(|| {
-        cancel_ddl_job(
-            active,
-            DdlPlanError::from(
-                tidb_dbterror::CLASS_SCHEMA
-                    .new_std(tidb_errno::errcode::ErrBadDB)
-                    .generate(format!("Unknown database '(Schema ID {schema_id})'")),
-            ),
-        )
-    })?;
-    let mut placement_bundles = Vec::new();
-    create_table::create_table(
-        txn,
-        catalog,
-        &database,
-        active,
-        &mut shadow,
-        fk_check,
-        start_ts,
-        &mut placement_bundles,
-    )?;
+    let placement_bundles = create_table::create_table(txn, catalog, active, &mut shadow, fk_check, start_ts)?;
     let (schema_version, diff) = update_schema_version(
         &txn.meta(),
         active,
@@ -2900,28 +2835,7 @@ pub(super) fn on_create_materialized_view(
                     return Err(error);
                 }
             }
-            let database = job_schema_with_tables(txn, schema_id)?.ok_or_else(|| {
-                cancel_ddl_job(
-                    active,
-                    DdlPlanError::from(
-                        tidb_dbterror::CLASS_SCHEMA
-                            .new_std(tidb_errno::errcode::ErrBadDB)
-                            .generate(format!("Unknown database '(Schema ID {schema_id})'")),
-                    ),
-                )
-            })?;
-            let mut placement_bundles = Vec::new();
-            mview.state = SchemaState::NONE;
-            create_table::create_table(
-                txn,
-                catalog,
-                &database,
-                active,
-                &mut mview,
-                false,
-                start_ts,
-                &mut placement_bundles,
-            )?;
+            let placement_bundles = create_table::create_table(txn, catalog, active, &mut mview, false, start_ts)?;
             active.job.table_id = mview.id;
             let extra = update_materialized_view_base_info_on_create(txn, &mut active.job, &mview, &mlog_ids, start_ts)?;
             let mut diff = SchemaDiff {
@@ -2935,7 +2849,7 @@ pub(super) fn on_create_materialized_view(
             let (schema_version, diff) = update_schema_version(&txn.meta(), active, diff)?;
             *table_handle.write() = mview.clone();
             let mutations = Vec::new();
-            append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::create_table(mview.clone_like_go()))])?;
+            async_notify_event(txn, SchemaChangeEvent::create_table(mview.clone_like_go()), &active.job, NO_SUB_JOB)?;
             if let Err(error) = prewrite_create_materialized_view_refresh_info(sessions, mview.id) {
                 active.job.state = JobState::ROLLINGBACK;
                 return Err(error);
@@ -3326,7 +3240,7 @@ fn on_alter_materialized_object(
     }
     let schema_id = active.job.schema_id;
     let write = super::table::update_version_and_table_info(txn, active, schema_id, &mut table, true, start_ts)?;
-    append_schema_change_mutations(txn, active.job.id, &[(-1, event(table.clone_like_go(), old_table))])?;
+    async_notify_event(txn, event(table.clone_like_go(), old_table), &active.job, NO_SUB_JOB)?;
     active.job.finish_table_job(JobState::DONE, SchemaState::PUBLIC, write.schema_version, Some(GoShared::new(table)));
     Ok(super::add_index::action_step(write))
 }
@@ -3846,15 +3760,17 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
     set_schema_diff_for_multi_infos(&mut diff, &info_ids);
     let (schema_version, diff) = update_schema_version(&txn.meta(), active, diff)?;
     let mutations = Vec::new();
-    append_schema_change_mutations(txn, active.job.id, &[(
-            -1,
-            SchemaChangeEvent::mview_refresh_out_of_place_cutover(
-                new_mview.clone_like_go(),
-                old.clone_like_go(),
-                new_mlog.as_ref().map(TableInfo::clone_like_go),
-                old_mlog.as_ref().map(TableInfo::clone_like_go),
-            ),
-        )])?;
+    async_notify_event(
+        txn,
+        SchemaChangeEvent::mview_refresh_out_of_place_cutover(
+            new_mview.clone_like_go(),
+            old.clone_like_go(),
+            new_mlog.as_ref().map(TableInfo::clone_like_go),
+            old_mlog.as_ref().map(TableInfo::clone_like_go),
+        ),
+        &active.job,
+        NO_SUB_JOB,
+    )?;
     // Go master 5b1bb528c61: recorded for the post-commit affinity cleanup.
     let mut args = args;
     args.old_mview_has_affinity = old.affinity.is_some();

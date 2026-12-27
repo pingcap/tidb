@@ -371,7 +371,7 @@ pub(super) fn on_add_column(
             return Err(DdlPlanError::from(
                 tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                     FormatArg::from("column"),
-                    FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                    schema_state_arg(state),
                 ]),
             ))
         }
@@ -399,15 +399,15 @@ pub(super) fn on_add_column(
         }
         return Ok(action_step(write));
     }
-    if !tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string().go_to_lower()) {
-        append_schema_change_mutations(txn, active.job.id, &[(
-                notifier_sub_job_id(&active.job),
-                SchemaChangeEvent::add_columns(
-                    info.clone_like_go(),
-                    vec![column.read().clone_like_go()],
-                ),
-            )])?;
-    }
+    async_notify_event(
+        txn,
+        SchemaChangeEvent::add_columns(
+            info.clone_like_go(),
+            vec![column.read().clone_like_go()],
+        ),
+        &active.job,
+        NO_SUB_JOB,
+    )?;
     Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
 }
 

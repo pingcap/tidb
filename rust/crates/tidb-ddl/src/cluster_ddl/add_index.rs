@@ -1381,7 +1381,7 @@ pub(super) fn on_create_index(
         state => Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("index"),
-                FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                schema_state_arg(state),
             ]),
         )),
     }
@@ -1502,7 +1502,7 @@ pub(super) fn on_create_columnar_index(
         state => Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("index"),
-                FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                schema_state_arg(state),
             ]),
         )),
     }
@@ -1818,19 +1818,19 @@ fn plan_write_reorganization(
     let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
     // Go `asyncNotifyEvent(NewAddIndexEvent(...))`, skipped for the memory
     // and system databases.
-    if !tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string().go_to_lower()) {
-        let analyzed = active.job.reorg_meta.as_ref().is_some_and(|meta| {
-            meta.read().analyze_state == tidb_model::reorg::analyze_state::DONE
-        });
-        let added = indexes
-            .iter()
-            .map(|index| index.read().clone_like_go())
-            .collect();
-        append_schema_change_mutations(txn, active.job.id, &[(
-                notifier_sub_job_id(&active.job),
-                SchemaChangeEvent::add_indexes(info.clone_like_go(), added, analyzed),
-            )])?;
-    }
+    let analyzed = active.job.reorg_meta.as_ref().is_some_and(|meta| {
+        meta.read().analyze_state == tidb_model::reorg::analyze_state::DONE
+    });
+    let added = indexes
+        .iter()
+        .map(|index| index.read().clone_like_go())
+        .collect();
+    async_notify_event(
+        txn,
+        SchemaChangeEvent::add_indexes(info.clone_like_go(), added, analyzed),
+        &active.job,
+        NO_SUB_JOB,
+    )?;
     let index_args = indexes
         .iter()
         .map(|index| {
@@ -2260,7 +2260,7 @@ fn plan_rollback_add_index(
         state => Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("index"),
-                FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                schema_state_arg(state),
             ]),
         )),
     }

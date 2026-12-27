@@ -1007,8 +1007,8 @@ pub(super) fn on_multi_schema_change(
                         sub_action_types: action_types.clone().into(),
                         ..SchemaDiff::default()
                     };
-                    super::materialized_view::set_schema_diff_for_multi_infos(&mut diff, &involving_infos);
-                    super::materialized_view::set_schema_diff_for_multi_infos(
+                    set_schema_diff_for_multi_infos(&mut diff, &involving_infos);
+                    set_schema_diff_for_multi_infos(
                         &mut diff,
                         &step_ctx.multi_schema_diff.lock().unwrap().clone().unwrap_or_default(),
                     );
@@ -1074,8 +1074,8 @@ pub(super) fn on_multi_schema_change(
                 sub_action_types: action_types.into(),
                 ..SchemaDiff::default()
             };
-            super::materialized_view::set_schema_diff_for_multi_infos(&mut diff, &involving_infos);
-            super::materialized_view::set_schema_diff_for_multi_infos(&mut diff, &collected_infos);
+            set_schema_diff_for_multi_infos(&mut diff, &involving_infos);
+            set_schema_diff_for_multi_infos(&mut diff, &collected_infos);
             // Go `InjectCall("beforeSetMultiSchemaDiff", job, &err)`.
             let mut call = (active.job.clone(), None::<DdlPlanError>);
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeSetMultiSchemaDiff", &mut call);

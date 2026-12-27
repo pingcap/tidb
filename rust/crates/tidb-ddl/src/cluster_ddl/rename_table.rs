@@ -392,11 +392,7 @@ fn rename_one(
             DdlPlanError::from(
                 tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                     FormatArg::from("table"),
-                    FormatArg::new(
-                        table.state.to_string(),
-                        table.state.0.to_string(),
-                        "model.SchemaState",
-                    ),
+                    schema_state_arg(table.state),
                 ]),
             ),
         ));
@@ -409,6 +405,7 @@ fn rename_one(
     }
     let old_table_name = table.name.clone();
     let old_rules = label_rules::get_old_label_rules(
+        &label_rules.codec,
         label_rules.manager(),
         &LabelRuleTable::from_table_info(&table),
         info.old_schema_name.lowercase(),
@@ -446,6 +443,7 @@ fn rename_one(
     label_rules
         .push(
             label_rules::update_label_rules(
+                &label_rules.codec,
                 new_database.read().name.lowercase(),
                 &LabelRuleTable::from_table_info(&table),
                 &old_rules,
@@ -644,7 +642,7 @@ pub(super) fn on_rename_table(
         ..SchemaDiff::default()
     };
     let mutations = Vec::new();
-    let mut label_rules = LabelRuleSteps::new();
+    let mut label_rules = LabelRuleSteps::new(txn.keyspace());
     if active.job.schema_state == SchemaState::PUBLIC {
         // Go `finishJobRenameTable(s)`: the old schema ids pinned to the new
         // ones, a second version, done.
@@ -699,36 +697,8 @@ pub(super) fn on_rename_table(
         });
     }
     if single {
-        // Go `checkTableNotExists(newSchemaID, tableName)`.
-        let info = &infos[0];
-        let Some(database) = catalog
-            .schema_by_id(info.new_schema_id)
-        else {
-            return Err(cancel_ddl_job(
-                active,
-                DdlPlanError::from(
-                    tidb_dbterror::CLASS_SCHEMA
-                        .new_std(tidb_errno::errcode::ErrBadDB)
-                        .generate(format!(
-                            "Unknown database '(Schema ID {})'",
-                            info.new_schema_id
-                        )),
-                ),
-            ));
-        };
-        if catalog.table_exists(database.read().name.original(), info.new_table_name.original()) {
-            return Err(cancel_ddl_job(
-                active,
-                DdlPlanError::from(
-                    tidb_dbterror::CLASS_SCHEMA
-                        .new_std(tidb_errno::errcode::ErrTableExists)
-                        .generate(format!(
-                            "Table '{}' already exists",
-                            info.new_table_name.original()
-                        )),
-                ),
-            ));
-        }
+        super::table::check_table_not_exists(catalog, infos[0].new_schema_id, infos[0].new_table_name.lowercase())
+            .map_err(|error| cancel_ddl_job(active, error))?;
     }
     let mut tables = EvolvingTables::new();
     let mut helper = ForeignKeyHelper::default();

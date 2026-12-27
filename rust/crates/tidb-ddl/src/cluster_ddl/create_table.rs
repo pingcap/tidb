@@ -18,14 +18,32 @@
 //! when it has foreign keys (`createTableWithForeignKeys`).
 
 use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
-use super::table::job_args;
+use super::add_index::action_step;
+use super::table::{
+    check_constraint_names_not_exists, check_table_not_exists, err_database_not_exists, err_table_exists,
+    finish_table_job, job_args, update_version_and_table_info,
+};
 use super::*;
 use tidb_terror::MysqlError;
 use crate::executor::ExecutorStore;
 use crate::{CreateTableConfig, OnExist};
+use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 use tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS;
 
 impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.CreateView`, whose caller built the view's `TableInfo`.
+    pub(crate) fn create_view(&mut self, schema: &str, or_replace: bool, info: &TableInfo) -> ExecutorResult {
+        self.create_table_with_info(
+            schema,
+            info.clone(),
+            &[],
+            CreateTableConfig {
+                on_exist: if or_replace { OnExist::Replace } else { OnExist::Error },
+                ..CreateTableConfig::default()
+            },
+        )
+    }
+
     /// Go `executor.CreateTable`.
     pub(crate) fn create_table(&mut self, statement: &CreateTableStmt) -> ExecutorResult {
         if statement.temporary == tidb_ast::CreateTableTemporary::Local {
@@ -38,7 +56,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         let like = match &statement.like_table {
             Some(source) => {
                 let (source_schema, source) = split_name(source, self.current_db, "table")?;
-                let table = create_object::resolve_like_source(&catalog, &source_schema, &source)?;
+                let table = resolve_like_source(&catalog, &source_schema, &source)?;
                 Some((source_schema, source, table))
             }
             None => None,
@@ -391,71 +409,113 @@ pub(super) fn get_shared_involving_schema_info(
     involving
 }
 
-/// Go `createTable`, which `onCreateTable` and `onCreateTables` share: the
-/// owner's checks, then the table public with its placement bundles,
-/// affinity groups and allocator rebases. It neither bumps the schema version
-/// nor finishes the job.
-#[allow(clippy::too_many_arguments)]
+/// Go `is.TableByName` of a `CREATE TABLE ... LIKE` source (its temporary
+/// checks, `checkCreateTableGrammar` and `checkReferInfoForTemporaryTable`,
+/// are the preprocess walk's).
+pub fn resolve_like_source<'catalog>(
+    catalog: &'catalog SessionExtendedInfoSchema,
+    source_schema: &str,
+    source_table: &str,
+) -> Result<GoShared<TableInfo>, DdlPlanError> {
+    // Go `is.TableByName`: a missing source database is reported as a
+    // missing table.
+    let (_, source) = catalog
+        .table_info_by_name(source_schema, source_table)
+        .ok_or_else(|| tidb_infoschema::err_table_not_exists(&source_schema, &source_table))?;
+    Ok(source)
+}
+
+/// Go `BuildSessionTemporaryTableInfo` (`create_table.go`): a LOCAL
+/// temporary table's `TableInfo` in `database` -- copied from `like`'s
+/// source (resolved by [`resolve_like_source`]), or built from the statement
+/// under the database's charset -- then, for either branch,
+/// `checkTableInfoValidWithStmt` and `checkTableInfoValidExtra`. The id is the
+/// caller's to draw (`newTemporaryTableFromTableInfo`).
+pub fn build_session_temporary_table_info(
+    database: &tidb_model::db::DBInfo,
+    create: &CreateTableStmt,
+    table: &str,
+    like: Option<(&str, &TableInfo)>,
+    context: &dyn DdlSessionContext,
+) -> Result<TableInfo, DdlPlanError> {
+    let mb_ctx = context.metabuild_context();
+    let mut info = match like {
+        Some((_, source)) => tidb_ddl_build::table_info_build::build_table_info_with_like(
+            database.name.original(),
+            table,
+            source,
+            create.temporary,
+            create.on_commit_delete,
+        )
+        .map_err(DdlPlanError::Admission)?,
+        None => tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+            create,
+            database.name.original(),
+            &database.charset,
+            &database.collate,
+            None,
+            &mb_ctx,
+            context.enable_check_constraint(),
+        )
+        .map_err(DdlPlanError::Admission)?,
+    };
+    tidb_ddl_build::table_info_build::check_table_info_valid_with_stmt(
+        &mb_ctx,
+        &info,
+        database.name.original(),
+        &create.columns,
+        false,
+    )
+    .map_err(DdlPlanError::Admission)?;
+    tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))
+        .map_err(|error| DdlPlanError::Admission(tidb_ddl_build::table_info_build::DdlAdmissionError::from_mysql_error(error)))?;
+    // Go hands `e.store` over; `isTableTiFlashSupported` refuses a temporary
+    // table before the store is read.
+    check_table_info_valid_extra(context, &|| Ok(0), database.name.original(), &mut info)?;
+    Ok(info)
+}
+
+/// Go `createTable`, which `onCreateTable`, `onCreateTables` and the
+/// materialized view jobs share. The
+/// owner's checks, then the table public with its allocator rebases. It
+/// neither bumps the schema version nor finishes the job, and returns the
+/// placement bundles to send before the version is published.
 pub(super) fn create_table(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
-    database: &GoShared<tidb_model::db::DBInfo>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    active: &mut ActiveDdlJob,
     info: &mut TableInfo,
     fk_check: bool,
     start_ts: u64,
-    placement_bundles: &mut Vec<tidb_placement::Bundle>,
-) -> Result<(), DdlPlanError> {
-    let database_id = database.read().id;
-    let schema = database.read().name.original().to_owned();
+) -> Result<Vec<tidb_placement::Bundle>, DdlPlanError> {
+    let schema_id = active.job.schema_id;
     // CREATE TABLE, CREATE TABLE LIKE and BR's batch are checked again here.
     let pool = txn.session().pool;
     super::alter_table::check_columnar_storage_enabled_for_new_table(info, &|name| pool.get_global_var(name))
         .map_err(|error| cancel_ddl_job(active, error))?;
-    // Go: `checkTableNotExists`, then `checkConstraintNamesNotExists`, then
-    // `checkTableForeignKeyValidInOwner` and `allocateFKIndexID`.
+
     info.state = SchemaState::NONE;
-    if database
-        .read().deprecated_tables
-        .iter_deref()
-        .any(|table| {
-            let table = table.read();
-            table.name.lowercase() == info.name.lowercase() || table.id == info.id
-        })
-    {
-        // Go `checkTableNotExists(..., tbInfo.Name.L)`: the name alone.
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS
-                    .gen_with_stack_by_args(&[info.name.lowercase().to_owned().into()]),
-            ),
-        ));
-    }
-    for constraint in info.constraints.iter_deref() {
-        let wanted = constraint.read().name.lowercase().to_owned();
-        if database.read().deprecated_tables.iter_deref().any(|table| {
-            let table = table.read();
-            table
-                .constraints
-                .iter_deref()
-                .any(|existing| existing.read().name.lowercase() == wanted)
-        }) {
-            return Err(cancel_ddl_job(
-                active,
-                DdlPlanError::from(
-                    tidb_dbterror::CLASS_SCHEMA
-                        .new_std(tidb_errno::errcode::ErrCheckConstraintDupName)
-                        .gen_with_stack_by_args(&[FormatArg::from(wanted.as_str())]),
-                ),
-            ));
-        }
-    }
+    check_table_not_exists(catalog, schema_id, info.name.lowercase())
+        .map_err(|error| cancel_ddl_job(active, error))?;
+    check_constraint_names_not_exists(txn, active, &info.constraints.iter_deref().collect::<Vec<_>>())?;
     crate::foreign_key_build::check_table_foreign_key_valid_in_owner(
-        catalog, &schema, info, fk_check,
+        catalog,
+        &active.job.schema_name.to_string(),
+        info,
+        fk_check,
     )
     .map_err(|error| cancel_ddl_job(active, DdlPlanError::Admission(error)))?;
-    // Go: the TiFlash replica's PD rules; a refusal cancels.
+
+    // none -> public
+    info.state = SchemaState::PUBLIC;
+    info.update_ts = start_ts;
+    create_table_or_view_with_check(txn, active, info)?;
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/checkOwnerCheckAllVersionsWaitTime").is_some_and(|val| val.bool()) {
+        return Err(DdlPlanError::plain_refusal("mock create table error"));
+    }
+
+    // Build table & partition bundles if any.
+    super::placement_policy::check_all_table_placement_policies_exist_and_cancel_non_exist_job(txn, active, info)?;
     if let Some((count, labels)) = tiflash_replica_spec(info) {
         if let Some(partition) = info.get_partition_info() {
             let (definitions, adding) = {
@@ -468,6 +528,8 @@ pub(super) fn create_table(
             );
             configure_tiflash_pd_for_partitions(false, &definitions, count, &labels, info.id)
                 .map_err(|error| cancel_ddl_job(active, error))?;
+            // Partitions in the adding state have high priorities, so their
+            // PD rules are set accordingly.
             configure_tiflash_pd_for_partitions(true, &adding, count, &labels, info.id)
                 .map_err(|error| cancel_ddl_job(active, error))?;
         } else {
@@ -478,125 +540,243 @@ pub(super) fn create_table(
             configure_tiflash_pd_for_table(info.id, count, &labels).map_err(|error| cancel_ddl_job(active, error))?;
         }
     }
-    info.state = SchemaState::PUBLIC;
-    apply_create_table(txn, active, database_id, info, start_ts, placement_bundles)
+    let bundles = if info.placement_policy_ref.is_some()
+        || info.partition.as_ref().is_some_and(|partition| partition_has_placement(&partition.read()))
+    {
+        tidb_placement::new_full_table_bundles(&load_policies(txn)?, info).map_err(|error| {
+            cancel_ddl_job(active, DdlPlanError::Admission(DdlAdmissionError::plain(error.to_string())))
+        })?
+    } else {
+        Vec::new()
+    };
+    // If the job is cancelled, `deleteAffinityGroupsOfCancelledJob` deletes
+    // the groups of the table, including groups PD created before it failed.
+    crate::ddl_affinity::create_table_affinity_groups_in_pd(txn.keyspace(), info, &[])
+        .map_err(|error| cancel_ddl_job(active, pd_step_error(Some(CREATE_TABLE_AFFINITY_ERROR), error)))?;
+    // Go: "Updating auto id meta kv is done in a separate txn"; here it is
+    // the job's, the ids being bound to a table no one reads before the
+    // version publishes.
+    let meta = txn.meta();
+    handle_auto_inc_id(&meta, schema_id, info).map_err(|error| job_meta_error(&meta, error))?;
+    Ok(bundles)
+}
+
+/// Go `createTableOrViewWithCheck`.
+fn create_table_or_view_with_check(
+    txn: &mut JobTxn<'_>,
+    active: &mut ActiveDdlJob,
+    info: &mut TableInfo,
+) -> Result<(), DdlPlanError> {
+    check_table_info_or_cancel(active, info)?;
+    let meta = txn.meta();
+    meta.create_table_or_view(active.job.schema_id, info).map_err(|error| job_meta_error(&meta, error))
+}
+
+/// The table a CREATE job's arguments carry on to its next step.
+pub(super) fn args_table(args: &tidb_model::CreateTableArgs) -> Result<GoShared<TableInfo>, DdlPlanError> {
+    args.table_info.get().ok_or_else(|| DdlPlanError::Encode("CREATE job has nil table_info".to_owned()))
+}
+
+/// How the job of a new object ends: Go's `updateSchemaVersion`, then
+/// `job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tbInfo)`.
+pub(super) fn publish_new_object(
+    txn: &mut JobTxn<'_>,
+    active: &mut ActiveDdlJob,
+    info: &TableInfo,
+    old_table_id: i64,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let diff = SchemaDiff {
+        action_type: active.job.type_,
+        schema_id: active.job.schema_id,
+        table_id: info.id,
+        old_table_id,
+        ..SchemaDiff::default()
+    };
+    let mut write = schema_version_write(txn, active, diff, Vec::new())?;
+    write.created_id = Some(info.id);
+    Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info.clone()))
 }
 
 /// Go `onCreateTable`.
 pub(super) fn on_create_table(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    active: &mut ActiveDdlJob,
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockExceedErrorLimit").is_some_and(|val| val.bool()) {
         return Err(DdlPlanError::plain_refusal("mock do job error"));
     }
     let args = job_args(active, tidb_model::get_create_table_args)?;
-    let (table_handle, fk_check) = {
+    let (handle, fk_check) = {
         let args = args.read();
-        (
-            args.table_info.get().ok_or_else(|| {
-                DdlPlanError::Encode("CREATE TABLE job has nil table_info".to_owned())
-            })?,
-            args.fk_check.get(),
-        )
+        (args_table(&args)?, args.fk_check.get())
     };
-    let mut info = table_handle.read().clone();
-    let database = job_schema_with_tables(txn, active.job.schema_id)?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::from(
-                    tidb_dbterror::CLASS_SCHEMA
-                        .new_std(tidb_errno::errcode::ErrBadDB)
-                        .generate(format!(
-                            "Unknown database '(Schema ID {})'",
-                            active.job.schema_id
-                        )),
-                ),
-            )
-        })?;
-    let database_id = database.read().id;
-    let schema = database.read().name.original().to_owned();
-    let has_foreign_keys = !info.foreign_keys.is_empty();
-    let mutations = Vec::new();
-    let mut placement_bundles = Vec::new();
-    let finished = match info.state {
+    let mut info = handle.read().clone();
+    if !info.foreign_keys.is_empty() {
+        return create_table_with_foreign_keys(txn, catalog, active, &handle, fk_check, start_ts);
+    }
+    let bundles = create_table(txn, catalog, active, &mut info, fk_check, start_ts)?;
+    let mut step = publish_new_object(txn, active, &info, 0)?;
+    step.write.placement_bundles = bundles;
+    async_notify_event(txn, SchemaChangeEvent::create_table(info.clone_like_go()), &active.job, NO_SUB_JOB)?;
+    *handle.write() = info;
+    Ok(step)
+}
+
+/// Go `worker.createTableWithForeignKeys`: in the delete-only state no SQL
+/// statement can use the table, but a cascading action still reaches it.
+fn create_table_with_foreign_keys(
+    txn: &mut JobTxn<'_>,
+    catalog: &SessionExtendedInfoSchema,
+    active: &mut ActiveDdlJob,
+    handle: &GoShared<TableInfo>,
+    fk_check: bool,
+    start_ts: u64,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let schema_id = active.job.schema_id;
+    let mut info = handle.read().clone();
+    let mut step = match info.state {
+        // When BR restores a table, its state is public.
         SchemaState::NONE | SchemaState::PUBLIC => {
-            create_table(
-                txn,
-                catalog,
-                &database,
-                active,
-                &mut info,
-                fk_check,
-                start_ts,
-                &mut placement_bundles,
-            )?;
-            // Go `createTableWithForeignKeys`: the table goes delete-only
-            // first (`updateVersionAndTableInfo`, whose version is the one
-            // below), so a cascading action reaches it before any statement
-            // can.
-            if has_foreign_keys {
-                info.state = SchemaState::DELETE_ONLY;
-                let meta = txn.meta();
-                meta.update_table(database_id, &mut info)
-                    .map_err(|error| job_meta_error(&meta, error))?;
-                active.job.schema_state = SchemaState::DELETE_ONLY;
-            }
-            !has_foreign_keys
+            let bundles = create_table(txn, catalog, active, &mut info, fk_check, start_ts)?;
+            info.state = SchemaState::DELETE_ONLY;
+            let mut write = update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
+            write.placement_bundles = bundles;
+            active.job.schema_state = SchemaState::DELETE_ONLY;
+            action_step(write)
         }
         // `WriteOnly` is the state older versions left mid-job.
         SchemaState::DELETE_ONLY | SchemaState::WRITE_ONLY => {
             info.state = SchemaState::PUBLIC;
-            info.update_ts = start_ts;
-            let meta = txn.meta();
-            meta.update_table(database_id, &mut info)
-                .map_err(|error| job_meta_error(&meta, error))?;
-            true
+            let write = update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
+            async_notify_event(txn, SchemaChangeEvent::create_table(info.clone_like_go()), &active.job, NO_SUB_JOB)?;
+            finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info.clone())
         }
         state => {
             return Err(DdlPlanError::from(
-                tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[
-                    FormatArg::from("table"),
-                    FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
-                ]),
+                tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&["table".into(), schema_state_arg(state)]),
             ))
         }
     };
-    let action_type = active.job.type_;
-    let (schema_version, diff) = update_schema_version(
-        &txn.meta(),
-        active,
-        SchemaDiff {
-            action_type,
-            schema_id: database_id,
-            table_id: info.id,
-            ..SchemaDiff::default()
-        },
-    )?;
-    // The args carry the table on to the next step (Go mutates the pointer
-    // the job re-encodes).
-    *table_handle.write() = info.clone();
-    if finished {
-        if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
-            append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::create_table(info.clone_like_go()))])?;
+    step.write.created_id = Some(info.id);
+    *handle.write() = info;
+    Ok(step)
+}
+
+/// Go `worker.onCreateTables`: every table of the batch public under one
+/// schema version. A stub job per table runs `createSequenceWithCheck` or
+/// `createTable`, and any failure cancels the batch.
+pub(super) fn on_create_tables(
+    txn: &mut JobTxn<'_>,
+    catalog: &SessionExtendedInfoSchema,
+    active: &mut ActiveDdlJob,
+    start_ts: u64,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let args = job_args(active, tidb_model::get_batch_create_table_args)?;
+    let schema_id = active.job.schema_id;
+    let batch: Vec<_> = args.read().tables.get().iter_deref().collect();
+    let mut placement_bundles = Vec::new();
+    let mut table_infos = Vec::with_capacity(batch.len());
+    for table_args in batch {
+        let (handle, fk_check) = {
+            let args = table_args.read();
+            (args_table(&args).map_err(|error| cancel_ddl_job(active, error))?, args.fk_check.get())
+        };
+        let mut info = handle.read().clone();
+        if info.sequence.is_some() {
+            super::sequence::create_sequence_with_check(txn, active, &mut info, start_ts)
+        } else {
+            create_table(txn, catalog, active, &mut info, fk_check, start_ts)
+                .map(|bundles| placement_bundles.extend(bundles))
         }
-        active.job.finish_table_job(
-            JobState::DONE,
-            SchemaState::PUBLIC,
-            schema_version,
-            Some(GoShared::new(info.clone())),
-        );
+        .map_err(|error| cancel_ddl_job(active, error))?;
+        *handle.write() = info.clone();
+        table_infos.push(info);
     }
-    let mut write = versioned_write(active.job.id, mutations, schema_version, diff);
-    write.created_id = Some(info.id);
+    // Go `SetSchemaDiffForCreateTables`: one `AffectedOption` per created
+    // table, through which every peer's infoschema applies the batch.
+    let affected_options: Vec<_> = table_infos
+        .iter()
+        .map(|info| AffectedOption {
+            schema_id,
+            old_schema_id: schema_id,
+            table_id: info.id,
+            old_table_id: info.id,
+            ..AffectedOption::default()
+        })
+        .collect();
+    let diff = SchemaDiff {
+        action_type: active.job.type_,
+        schema_id,
+        table_id: active.job.table_id,
+        affected_options: affected_options.into(),
+        ..SchemaDiff::default()
+    };
+    let mut write = schema_version_write(txn, active, diff, Vec::new())?;
     write.placement_bundles = placement_bundles;
-    Ok(PersistedDdlActionStep {
-        write,
-        update_raw_args: true,
-        run_error: None,
-        reorg: None,
-    })
+    for (position, info) in table_infos.iter().enumerate() {
+        async_notify_event(txn, SchemaChangeEvent::create_table(info.clone_like_go()), &active.job, position as i64)?;
+    }
+
+    active.job.state = JobState::DONE;
+    active.job.schema_state = SchemaState::PUBLIC;
+    active
+        .job
+        .binlog_info
+        .as_ref()
+        .ok_or_else(|| DdlPlanError::Encode("CREATE TABLES job has nil BinlogInfo".to_owned()))?
+        .write()
+        .set_table_infos(write.schema_version, &GoSharedPointerSlice::from(table_infos));
+    Ok(action_step(write))
+}
+
+/// Go `onCreateView`.
+pub(super) fn on_create_view(
+    txn: &mut JobTxn<'_>,
+    catalog: &SessionExtendedInfoSchema,
+    active: &mut ActiveDdlJob,
+    start_ts: u64,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let schema_id = active.job.schema_id;
+    let args = job_args(active, tidb_model::get_create_table_args)?;
+    let (handle, or_replace, old_view_id) = {
+        let args = args.read();
+        (args_table(&args)?, args.on_exist_replace.get(), args.old_view_table_id.get())
+    };
+    let mut info = handle.read().clone();
+    let old_table_id = find_table_id_by_name(catalog, schema_id, info.name.lowercase());
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onDDLCreateView", &mut active.job);
+    let old_table_id = old_table_id.map_err(|error| cancel_ddl_job(active, error))?;
+    if let Some(old_table_id) = old_table_id {
+        if !or_replace {
+            return Err(cancel_ddl_job(active, err_table_exists(info.name.original())));
+        }
+        let meta = txn.meta();
+        meta.drop_table_or_view(schema_id, old_table_id)
+            .and_then(|()| meta.auto_ids(schema_id, old_table_id).delete())
+            .map_err(|error| cancel_ddl_job(active, job_meta_error(&meta, error)))?;
+    }
+    info.state = SchemaState::PUBLIC;
+    info.update_ts = start_ts;
+    create_table_or_view_with_check(txn, active, &mut info).map_err(|error| cancel_ddl_job(active, error))?;
+    // Go `SetSchemaDiffForCreateView`.
+    let replaced = if or_replace && old_view_id > 0 { old_view_id } else { 0 };
+    let step = publish_new_object(txn, active, &info, replaced)?;
+    *handle.write() = info;
+    Ok(step)
+}
+
+/// Go `findTableIDByName`: the step's schema is always at the version its
+/// transaction reads, so the name is never looked up in the store.
+fn find_table_id_by_name(
+    catalog: &SessionExtendedInfoSchema,
+    schema_id: i64,
+    table_name: &str,
+) -> Result<Option<i64>, DdlPlanError> {
+    let schema = catalog.schema_by_id(schema_id).ok_or_else(err_database_not_exists)?;
+    let schema = schema.read();
+    Ok(catalog
+        .table_info_by_name(schema.name.original(), table_name)
+        .map(|(_, table)| table.read().id))
 }

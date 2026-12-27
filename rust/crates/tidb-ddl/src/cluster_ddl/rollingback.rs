@@ -15,11 +15,13 @@
 //! Go `pkg/ddl/rollingback.go`: cancelling the jobs that undo nothing, and the
 //! cleanup of the PD affinity groups a cancelled job may have created.
 
+use super::add_index::action_step;
 use super::*;
+use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 
 /// Cancels a job that may still be, and lets any other go on.
 fn cancel_or_go_on(
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    active: &mut ActiveDdlJob,
     cancel: bool,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     if cancel {
@@ -32,7 +34,7 @@ fn cancel_or_go_on(
 /// Go `cancelOnlyNotHandledJob`: only a job no step has handled can be
 /// cancelled.
 pub(super) fn cancel_only_not_handled_job(
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    active: &mut ActiveDdlJob,
     initial_state: SchemaState,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let cancel = active.job.schema_state == initial_state;
@@ -43,7 +45,7 @@ pub(super) fn cancel_only_not_handled_job(
 /// started cannot be cancelled.
 pub(super) fn rollingback_drop_schema(
     txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    active: &mut ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let database = check_schema_exist_and_cancel_not_exist_job(txn, active)?;
     let cancel = database.read().state == SchemaState::PUBLIC;
@@ -53,7 +55,7 @@ pub(super) fn rollingback_drop_schema(
 /// Go `rollingbackDropTableOrView`, for the same reason.
 pub(super) fn rollingback_drop_table_or_view(
     txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    active: &mut ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let table = checked_job_table(txn, active, false)?;
     let cancel = table.read().state == SchemaState::PUBLIC;
@@ -63,7 +65,7 @@ pub(super) fn rollingback_drop_table_or_view(
 /// Go `rollingbackTruncateTable`.
 pub(super) fn rollingback_truncate_table(
     txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    active: &mut ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     checked_job_table(txn, active, true)?;
     cancel_only_not_handled_job(active, SchemaState::NONE)
@@ -73,7 +75,7 @@ pub(super) fn rollingback_truncate_table(
 /// that has not finished can be cancelled.
 pub(super) fn rollingback_rename_index(
     txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    active: &mut ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let public = index::check_rename_index(txn, active)?.is_none_or(|(info, from, _)| {
         find_index(&info, from.original()).is_some_and(|index| index.read().state == SchemaState::PUBLIC)
@@ -309,4 +311,65 @@ pub(crate) fn update_cols_null_2_not_null(info: &tidb_model::TableInfo, index: &
         column.field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
         column.field_type.del_flag(tidb_datatype::FieldTypeFlags::PREVENT_NULL_INSERT);
     }
+}
+
+/// Go `rollingBackAddConstraint`.
+pub(super) fn rolling_back_add_constraint(
+    txn: &mut JobTxn<'_>,
+    active: &mut ActiveDdlJob,
+    start_ts: u64,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let (mut info, in_meta, _) = super::constraint::check_add_check_constraint(txn, active)?;
+    let Some(constraint) = in_meta else {
+        // The constraint isn't in meta yet, so the job is cancelled directly
+        // without further rollback action.
+        return Err(cancelled_ddl_job(active));
+    };
+    super::constraint::remove_constraint(&mut info, &constraint);
+    if active.job.is_rollingback() {
+        active.job.state = JobState::ROLLBACK_DONE;
+    }
+    let schema_id = active.job.schema_id;
+    super::table::update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts).map(action_step)
+}
+
+/// Go `rollingBackDropConstraint`.
+pub(super) fn rolling_back_drop_constraint(
+    txn: &mut JobTxn<'_>,
+    active: &mut ActiveDdlJob,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let (_, constraint) = super::constraint::check_drop_check_constraint(txn, active)?;
+    // StatePublic means when the job is not running yet.
+    if constraint.read().state == SchemaState::PUBLIC {
+        return Err(cancelled_ddl_job(active));
+    }
+    // Can not rollback like drop other element, so just continue to drop
+    // constraint.
+    active.job.state = JobState::RUNNING;
+    Ok(job_control_step(&active.job))
+}
+
+/// Go `rollingBackAlterConstraint`.
+pub(super) fn rolling_back_alter_constraint(
+    txn: &mut JobTxn<'_>,
+    active: &mut ActiveDdlJob,
+    start_ts: u64,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let (mut info, constraint, enforced) = super::constraint::check_alter_check_constraint(txn, active)?;
+    // StatePublic means when the job is not running yet.
+    if constraint.read().state == SchemaState::PUBLIC {
+        return Err(cancelled_ddl_job(active));
+    }
+    // Only alter check constraints ENFORCED can get here.
+    {
+        let mut constraint = constraint.write();
+        constraint.enforced = !enforced;
+        constraint.state = SchemaState::PUBLIC;
+    }
+    if active.job.is_rollingback() {
+        active.job.state = JobState::ROLLBACK_DONE;
+    }
+    let schema_id = active.job.schema_id;
+    super::table::update_version_and_table_info_with_check(txn, active, schema_id, &mut info, true, start_ts)
+        .map(action_step)
 }

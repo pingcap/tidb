@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! DROP TABLE / VIEW / SEQUENCE and DROP DATABASE as Go submits them
-//! (`executor.dropTableObject`, `executor.DropSchema`): one persisted job per
-//! object, which the owner steps through `onDropTableOrView` / `onDropSchema`
+//! DROP TABLE / VIEW / SEQUENCE as Go submits them
+//! (`executor.dropTableObject`): one persisted job per object, which the
+//! owner steps through `onDropTableOrView`
 //! -- write-only, delete-only, gone -- leaving the rows to the delete range.
 
 use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
@@ -22,7 +22,7 @@ use super::*;
 use crate::executor::{ident_of, ExecutorStore};
 use std::sync::Arc;
 use tidb_infoschema::infoschema_errors::{
-    ERR_DATABASE_DROP_EXISTS, ERR_DATABASE_NOT_EXISTS, ERR_SEQUENCE_DROP_EXISTS, ERR_TABLE_DROP_EXISTS,
+    ERR_DATABASE_NOT_EXISTS, ERR_SEQUENCE_DROP_EXISTS, ERR_TABLE_DROP_EXISTS,
     ERR_TABLE_NOT_EXISTS,
 };
 use tidb_terror::MysqlError;
@@ -74,7 +74,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                     if let Some(referred) = crate::foreign_key_build::check_table_has_foreign_key_referred(
                         &catalog, schema, name, &objects, fk_check,
                     ) {
-                        return Err(err_foreign_key_cannot_drop_parent(name, &referred).into());
+                        return Err(super::foreign_key::err_foreign_key_cannot_drop_parent(name, &referred).into());
                     }
                 }
                 if fk_check {
@@ -188,51 +188,6 @@ impl<E: ExecutorStore> Executor<'_, E> {
             context.append_sql_warn(crate::real_tikv_ddl::ddl_note(drop_exist_err.fast_gen_by_args(&[table.into()])));
         }
         Ok(())
-    }
-
-    /// Go `executor.DropSchema`.
-    pub(crate) fn drop_schema(&mut self, name: &str, if_exists: bool) -> ExecutorResult {
-        let catalog = self.info_schema()?;
-        let not_exists = || {
-            if if_exists {
-                return Ok(());
-            }
-            Err(ERR_DATABASE_DROP_EXISTS.gen_with_stack_by_args(&[name.into()]).into())
-        };
-        let Some(schema) = catalog.schema_by_name(name) else {
-            return not_exists();
-        };
-        let fk_check = self.context.foreign_key_checks();
-        let job = {
-            let schema = schema.read();
-            let lower = schema.name.lowercase();
-            if tidb_ddl_build::ddl_executor::is_system_schema_in_next_gen(lower) {
-                return Err(tidb_dbterror::ERR_FORBIDDEN_DDL
-                    .fast_gen_by_args(&[format!("Drop '{lower}' database").into()])
-                    .into());
-            }
-            check_database_has_foreign_key_referred(&catalog, &schema, fk_check)?;
-            let mut job = session_job(self.context, ActionType::ACTION_DROP_SCHEMA);
-            job.schema_id = schema.id;
-            job.schema_name = lower.into();
-            job.schema_state = schema.state;
-            job.involving_schema_info = involving_schema(lower, None);
-            job
-        };
-        let args = tidb_model::DropSchemaArgs {
-            fk_check: GoField::new(fk_check),
-            ..tidb_model::DropSchemaArgs::default()
-        };
-        match self.do_ddl_job2(job, JobArgsValue::DropSchema(Some(GoShared::new(args)))) {
-            // The owner answers a database another job dropped with
-            // `ErrDatabaseDropExists` (`checkSchemaExistAndCancelNotExistJob`).
-            Err(ExecutorError::Job(error))
-                if error.equal(&ERR_DATABASE_NOT_EXISTS) || error.equal(&ERR_DATABASE_DROP_EXISTS) =>
-            {
-                not_exists()
-            }
-            result => result,
-        }
     }
 }
 
@@ -407,51 +362,4 @@ pub(crate) fn build_drop_table_involving_schema_info(
         }
     }
     Ok(involving_schemas)
-}
-
-/// Go `ErrForeignKeyCannotDropParent` (3730): `table` (as the statement or
-/// the schema names it) is cited by `referred`.
-pub(super) fn err_foreign_key_cannot_drop_parent(
-    table: &str,
-    referred: &tidb_model::table::ReferredFKInfo,
-) -> DdlPlanError {
-    coded_refusal(
-        &tidb_dbterror::ERR_FOREIGN_KEY_CANNOT_DROP_PARENT,
-        format!(
-            "Cannot drop table '{table}' referenced by a foreign key constraint '{}' on table '{}'.",
-            referred.child_fk_name.original(),
-            referred.child_table.original()
-        ),
-    )
-}
-
-/// Go `checkDatabaseHasForeignKeyReferred`: no table of `database` is cited
-/// by a key from outside it. Off when `fk_check` is.
-pub(super) fn check_database_has_foreign_key_referred(
-    catalog: &SessionExtendedInfoSchema,
-    database: &tidb_model::DBInfo,
-    fk_check: bool,
-) -> Result<(), DdlPlanError> {
-    if !fk_check {
-        return Ok(());
-    }
-    let schema_name = database.name.original().to_owned();
-    // Go `is.SchemaSimpleTableInfos`: names only, no table loads under V2.
-    let tables: Vec<(String, String)> = catalog
-        .schema_simple_table_infos(&schema_name)
-        .into_iter()
-        .map(|table| (schema_name.clone(), table.table_name.original().to_owned()))
-        .collect();
-    for (_, table_name) in &tables {
-        if let Some(referred) = crate::foreign_key_build::check_table_has_foreign_key_referred(
-            catalog,
-            &schema_name,
-            table_name,
-            &tables,
-            true,
-        ) {
-            return Err(err_foreign_key_cannot_drop_parent(table_name, &referred));
-        }
-    }
-    Ok(())
 }

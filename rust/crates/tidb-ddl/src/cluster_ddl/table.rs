@@ -59,6 +59,21 @@ pub(super) fn table_step_with_diff(
     start_ts: u64,
     fill: impl FnOnce(&mut SchemaDiff),
 ) -> Result<DdlWrite, DdlPlanError> {
+    update_version_and_table_infos(txn, active, database_id, info, &mut [], should_update_version, start_ts, fill)
+}
+
+/// [`table_step_with_diff`] with Go's `multiInfos`: the other tables, each
+/// under its schema, that the same version changes.
+pub(super) fn update_version_and_table_infos(
+    txn: &mut JobTxn<'_>,
+    active: &mut ActiveDdlJob,
+    database_id: i64,
+    info: &mut TableInfo,
+    multi_infos: &mut [(i64, TableInfo)],
+    should_update_version: bool,
+    start_ts: u64,
+    fill: impl FnOnce(&mut SchemaDiff),
+) -> Result<DdlWrite, DdlPlanError> {
     if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr") {
         match value.int() {
             1 => {
@@ -78,6 +93,7 @@ pub(super) fn table_step_with_diff(
             _ => {}
         }
     }
+    let multi_ids: Vec<(i64, i64)> = multi_infos.iter().map(|(schema_id, info)| (*schema_id, info.id)).collect();
     let meta = txn.meta();
     // Go: one multi-schema step publishes one version, the sub-jobs after the
     // first skipping theirs.
@@ -90,6 +106,7 @@ pub(super) fn table_step_with_diff(
             ..SchemaDiff::default()
         };
         fill(&mut diff);
+        set_schema_diff_for_multi_infos(&mut diff, &multi_ids);
         update_schema_version(&meta, active, diff)?
     } else {
         (0, SchemaDiff::default())
@@ -107,11 +124,14 @@ pub(super) fn table_step_with_diff(
         );
     // Go `updateTable` stores the handler's table itself, whose new `UpdateTS`
     // and `Revision` the job's history then shows.
-    if need_update_ts {
-        info.update_ts = start_ts;
+    let others = multi_infos.iter_mut().map(|(schema_id, info)| (*schema_id, info));
+    for (schema_id, info) in std::iter::once((database_id, info)).chain(others) {
+        if need_update_ts {
+            info.update_ts = start_ts;
+        }
+        meta.update_table(schema_id, info).map_err(|error| job_meta_error(&meta, error))?;
     }
-    meta.update_table(database_id, info)
-        .map_err(|error| job_meta_error(&meta, error))?;
+    txn.record_multi_schema_infos(&multi_ids);
     // The step's meta writes are its transaction's.
     Ok(versioned_write(active.job.id, Vec::new(), schema_version, diff))
 }
@@ -903,4 +923,207 @@ pub(super) fn on_alter_table_set_region_split_policy(
     // when unset).
     crate::pre_split::pre_split_and_scatter_by_job(txn.region_store().as_ref(), &active.job, &info, None);
     Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
+}
+
+/// Go `infoschema.ErrDatabaseNotExists.GenWithStackByArgs("")`: the database
+/// of a job's schema id is gone.
+pub(super) fn err_database_not_exists() -> DdlPlanError {
+    tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&["".into()]).into()
+}
+
+/// Go `infoschema.ErrTableExists.GenWithStackByArgs(name)`.
+pub(super) fn err_table_exists(name: &str) -> DdlPlanError {
+    tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS.gen_with_stack_by_args(&[name.into()]).into()
+}
+
+/// Go `checkTableNotExists`: `catalog` is the infoschema cache's image at the
+/// step's version. Every caller cancels the job on either error.
+pub(super) fn check_table_not_exists(
+    catalog: &SessionExtendedInfoSchema,
+    schema_id: i64,
+    table_name: &str,
+) -> Result<(), DdlPlanError> {
+    let schema = catalog.schema_by_id(schema_id).ok_or_else(err_database_not_exists)?;
+    if catalog.table_exists(schema.read().name.original(), table_name) {
+        return Err(err_table_exists(table_name));
+    }
+    Ok(())
+}
+
+/// Go `checkConstraintNamesNotExists`: a name another table's constraint has
+/// cancels the job.
+pub(super) fn check_constraint_names_not_exists(
+    txn: &mut JobTxn<'_>,
+    active: &mut ActiveDdlJob,
+    constraints: &[GoShared<tidb_model::table::ConstraintInfo>],
+) -> Result<(), DdlPlanError> {
+    let names: Vec<_> = constraints
+        .iter()
+        .filter(|constraint| constraint.read().state != SchemaState::WRITE_ONLY)
+        .map(|constraint| constraint.read().name.lowercase().to_owned())
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut duplicate = None;
+    let meta = txn.meta();
+    meta.iter_tables(active.job.schema_id, |table| {
+        if duplicate.is_none() {
+            duplicate = names.iter().find(|name| table.find_constraint_info_by_name(name).is_some());
+        }
+        Ok(())
+    })
+    .map_err(|error| job_meta_error(&meta, error))?;
+    match duplicate {
+        Some(name) => Err(cancel_ddl_job(
+            active,
+            tidb_infoschema::infoschema_errors::ERR_CHECK_CONSTRAINT_DUP_NAME
+                .gen_with_stack_by_args(&[name.as_str().into()]),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Go `worker.onDropTableOrView`: public, write only, delete only, gone, one
+/// version for each; the rows are left to the delete range.
+pub(super) fn on_drop_table_or_view(
+    txn: &mut JobTxn<'_>,
+    catalog: &SessionExtendedInfoSchema,
+    active: &mut ActiveDdlJob,
+    start_ts: u64,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let args = job_args(active, tidb_model::get_drop_table_args)?;
+    let mut info = checked_job_table(txn, active, false)?.read().clone();
+    let action = active.job.type_;
+    if action == ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW && info.materialized_view_shadow.is_none() {
+        let error = tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
+            active.job.schema_name.to_string().into(),
+            active.job.table_name.to_string().into(),
+            "MATERIALIZED VIEW SHADOW TABLE".into(),
+        ]);
+        return Err(cancel_ddl_job(active, error));
+    }
+
+    let schema_id = active.job.schema_id;
+    let original_state = active.job.schema_state;
+    let write = match info.state {
+        SchemaState::PUBLIC => {
+            // public -> write only
+            if action == ActionType::ACTION_DROP_MATERIALIZED_VIEW {
+                // An owned MLog may have been created after the executor
+                // precheck.
+                materialized_view::check_base_table_materialized_view_dependency_constraints(
+                    &info,
+                    "DROP MATERIALIZED VIEW",
+                )
+                .map_err(|error| cancel_ddl_job(active, DdlPlanError::from_mysql_error(error)))?;
+            }
+            if action == ActionType::ACTION_DROP_TABLE {
+                materialized_view::check_table_materialized_view_constraints(&info, "DROP TABLE")
+                    .map_err(|error| cancel_ddl_job(active, DdlPlanError::from_mysql_error(error)))?;
+                super::foreign_key::check_drop_table_has_foreign_key_referred_in_owner(catalog, active, &args.read())?;
+            }
+            if matches!(action, ActionType::ACTION_DROP_TABLE | ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG) {
+                materialized_view::check_drop_materialized_view_log_has_no_dependent_mvs(txn, active, &info)?;
+            }
+            info.state = SchemaState::WRITE_ONLY;
+            update_version_and_table_info(txn, active, schema_id, &mut info, original_state != SchemaState::WRITE_ONLY, start_ts)?
+        }
+        SchemaState::WRITE_ONLY => {
+            // write only -> delete only
+            info.state = SchemaState::DELETE_ONLY;
+            update_version_and_table_info(txn, active, schema_id, &mut info, original_state != SchemaState::DELETE_ONLY, start_ts)?
+        }
+        SchemaState::DELETE_ONLY => {
+            info.state = SchemaState::NONE;
+            let old_partition_ids = add_index::partition_ids(&info);
+            let old_rule_ids = label_rules::label_rule_ids_of_tables(
+                txn.keyspace(),
+                &active.job.schema_name.to_string(),
+                &[LabelRuleTable::from_table_info(&info)],
+            );
+            let mut extra_infos = materialized_view::update_materialized_view_base_info_on_drop(txn, &active.job, &info)?;
+            let write = update_version_and_table_infos(
+                txn,
+                active,
+                schema_id,
+                &mut info,
+                &mut extra_infos,
+                original_state != SchemaState::NONE,
+                start_ts,
+                // Go `SetSchemaDiffForDropTable`: the affected options update
+                // the placement rule cache.
+                |diff| {
+                    diff.affected_options =
+                        super::partition::build_placement_affects(&old_partition_ids, &old_partition_ids).into();
+                },
+            )?;
+            drop_table_meta(txn, active, &info)?;
+            // Finish this job.
+            active.job.finish_table_job(
+                JobState::DONE,
+                SchemaState::NONE,
+                write.schema_version,
+                Some(GoShared::new(info.clone())),
+            );
+            active.job.fill_finished_args(Some(GoShared::new(tidb_model::DropTableArgs {
+                start_key: tidb_model::GoByteSlice(GoSharedSlice::from_vec(
+                    tidb_tablecodec::table_key::gen_table_prefix(active.job.table_id),
+                )),
+                old_partition_ids,
+                old_rule_ids,
+                ..tidb_model::DropTableArgs::default()
+            })));
+            write
+        }
+        state => {
+            return Err(tidb_dbterror::ERR_INVALID_DDL_STATE
+                .gen_with_stack_by_args(&["table".into(), schema_state_arg(state)])
+                .into())
+        }
+    };
+    active.job.schema_state = info.state;
+    Ok(action_step(write))
+}
+
+/// `onDropTableOrView`'s last step: the object's metadata goes, with what else
+/// names it. Its placement rules and affinity groups stay until delete-range
+/// GC, so flashback and recover can retain them.
+fn drop_table_meta(txn: &mut JobTxn<'_>, active: &ActiveDdlJob, info: &TableInfo) -> Result<(), DdlPlanError> {
+    let (schema_id, table_id) = (active.job.schema_id, active.job.table_id);
+    masking_policy::drop_masking_policies_on_table(txn, info.id)?;
+    {
+        let meta = txn.meta();
+        let meta_error = |error| job_meta_error(&meta, error);
+        if info.is_sequence() {
+            meta.drop_sequence(schema_id, table_id).map_err(meta_error)?;
+        } else {
+            meta.drop_table_or_view(schema_id, table_id).map_err(meta_error)?;
+            meta.auto_ids(schema_id, table_id).delete().map_err(meta_error)?;
+        }
+    }
+    if info.tiflash_replica.is_some() {
+        tidb_domain_infosync::tiflash_manager::delete_tiflash_table_sync_progress(info);
+    }
+    if info.materialized_view.is_some() {
+        materialized_view::delete_create_materialized_view_refresh_info(txn, table_id)?;
+        if let Err(error) = materialized_view::delete_create_materialized_view_refresh_alert(txn, table_id) {
+            tidb_ddl_logutil::ddl_logger().warn(
+                "drop table/view: failed to delete materialized view refresh alert",
+                &[
+                    tidb_log::Field::new("schemaName", tidb_log::Value::Str(active.job.schema_name.to_string())),
+                    tidb_log::Field::new("tableName", tidb_log::Value::Str(info.name.original().to_owned())),
+                    tidb_log::Field::new("mviewID", tidb_log::Value::I64(table_id)),
+                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                ],
+            );
+        }
+    }
+    if info.materialized_view_log.is_some() {
+        materialized_view::delete_materialized_view_log_purge_info(txn, table_id)?;
+    }
+    if !info.is_sequence() && !info.is_view() {
+        async_notify_event(txn, SchemaChangeEvent::drop_table(info.clone_like_go()), &active.job, NO_SUB_JOB)?;
+    }
+    Ok(())
 }
