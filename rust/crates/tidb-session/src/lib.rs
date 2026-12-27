@@ -2089,7 +2089,8 @@ impl Session {
     /// Binds the node's latest published schema, which a transaction reads a
     /// table changed since it began from (see [`LatestInfoSchema`]).
     pub fn set_latest_info_schema(&mut self, source: std::sync::Arc<dyn LatestInfoSchema>) {
-        self.statement_handles.related_table_for_read_only.set_latest(Arc::clone(&source));
+        self.statement_handles.related_table_for_read_only =
+            Arc::new(lazy_transaction::RelatedTableForReadOnly::new(Arc::clone(&source)));
         self.latest_info_schema = Some(source);
     }
 

@@ -129,7 +129,7 @@ long	tidb-planner::try_point_get	167
 long	tidb-privilege::load_tables	215
 long	tidb-server::cluster_session_stack	267
 long	tidb-server::handle_com_query	337
-long	tidb-server::handle_other_command	353
+long	tidb-server::handle_other_command	352
 long	tidb-server::handle_stmt_execute	324
 long	tidb-server::new_cluster_domain	370
 long	tidb-server::route_response_with_context	189

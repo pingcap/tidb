@@ -629,7 +629,13 @@ impl GlobalSysvars {
     fn cached_global(&self, def: &'static SysVarDef) -> String {
         let value = self.cache
             .get_global_var(&SysVarCacheRebuild(self), def.name)
-            .unwrap_or_else(|_| self.registry_value(def));
+            .unwrap_or_else(|_| {
+                tidb_logutil::bg_logger().info(
+                    "sysvar not in cache yet. sysvar cache may be stale",
+                    &[tidb_log::Field::string("name", def.name)],
+                );
+                self.registry_value(def)
+            });
         // Go session.GetGlobalSysVar: the cache retains the stored value;
         // the accessor does type validation for values written by older
         // versions, without rerunning the variable's Validation hook.

@@ -1180,7 +1180,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             start_ts: self.start_ts,
             read_ts,
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
-            for_update_ts_source: Mutex::new(for_update_ts_source),
+            for_update_ts_source: for_update_ts_source.map(|source| Mutex::new(Some(source))),
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(locking),
         }
@@ -1446,8 +1446,9 @@ struct SessionSnapshot<S: StoreClient> {
     /// read; zero until then (see
     /// [`SessionTransaction::deferred_statement_snapshot`]).
     deferred_read_ts: std::sync::atomic::AtomicU64,
-    /// Go's provider `getForUpdateTs`, asked once at the first read.
-    for_update_ts_source: Mutex<Option<ForUpdateTsSource>>,
+    /// Go's provider `getForUpdateTs`, asked once at the first read; `None`
+    /// when the statement reads at a timestamp the transaction already has.
+    for_update_ts_source: Option<Mutex<Option<ForUpdateTsSource>>>,
     /// Whether this statement may use rows returned with pessimistic locks.
     locking: std::sync::atomic::AtomicBool,
     /// The statement's snapshot settings (Go `SetOption` on the snapshot,
@@ -1573,12 +1574,16 @@ impl<S: StoreClient> SessionSnapshot<S> {
         if let Some(read_ts) = self.read_ts {
             return Ok(read_ts);
         }
+        let Some(source) = &self.for_update_ts_source else {
+            return Ok(self.start_ts);
+        };
+        match self.deferred_read_ts.load(Ordering::Acquire) {
+            0 => {}
+            advanced => return Ok(advanced),
+        }
         // Held across the ask, so a concurrent first read waits for the
         // statement's timestamp instead of reading at the start one.
-        let mut pending = self
-            .for_update_ts_source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending = source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(source) = pending.take() {
             let fetched = source().map_err(StorageError::Backend)?;
             let mut state = self
@@ -2021,7 +2026,7 @@ mod tests {
             start_ts: 10,
             read_ts: None,
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
-            for_update_ts_source: Mutex::new(None),
+            for_update_ts_source: None,
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(false),
         };
@@ -2136,7 +2141,7 @@ mod tests {
             start_ts: 100,
             read_ts: None,
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
-            for_update_ts_source: Mutex::new(None),
+            for_update_ts_source: None,
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(false),
         };
@@ -2152,7 +2157,7 @@ mod tests {
             start_ts: 100,
             read_ts: Some(200),
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
-            for_update_ts_source: Mutex::new(None),
+            for_update_ts_source: None,
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(false),
         };

@@ -4139,9 +4139,8 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         write_query_error(output, &plain_mysql_error(&error), protocol_41)?;
                         return Ok(None);
                     };
-                    let _process_statement = engine.migration_session().and_then(|session| {
-                        session.retain_process_statement_with_digest(statement.sql(), statement.digest())
-                    });
+                    let _process_statement =
+                        engine.migration_session().and_then(|session| session.enter_fetched_statement(&statement));
                     // Go sends up to fetch_size binary rows and an EOF; when the
                     // iterator is exhausted the EOF drops the cursor bit, sets
                     // ServerStatusLastRowSend, and the statement resets.

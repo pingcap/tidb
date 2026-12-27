@@ -1637,21 +1637,22 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         // Go `planCachePreprocess`: "A privilege revocation or SET ROLE does
         // not change the schema version. Recheck the resolved targets on
         // every execution, including cache misses."
-        if plan.schema_read_only_target
-            && self.plan_cache_catalog().is_ok_and(|catalog| plan.may_write_read_only_schema(&catalog))
-        {
-            if let Err(error) = self.check_schema_read_only(statement) {
-                return Err(crate::plan_cache::GenerateNewPlanError {
-                    error: planner_error_to_driver(error),
-                    warnings: Vec::new(),
-                });
-            }
-        }
         let lookup_start = tidb_goruntime::time::Instant::now();
         {
-            let Ok(catalog) = self.plan_cache_catalog() else {
+            let Ok(mut catalog) = self.plan_cache_catalog() else {
                 return Ok(None);
             };
+            if plan.may_write_read_only_schema(&catalog) {
+                drop(catalog);
+                self.check_schema_read_only(statement).map_err(|error| crate::plan_cache::GenerateNewPlanError {
+                    error: planner_error_to_driver(error),
+                    warnings: Vec::new(),
+                })?;
+                let Ok(reopened) = self.plan_cache_catalog() else {
+                    return Ok(None);
+                };
+                catalog = reopened;
+            }
             let hooks = self.planning_hooks(&catalog);
             if let Some(cached) = plan.bind_cached_for_statement(
                 &*hooks,

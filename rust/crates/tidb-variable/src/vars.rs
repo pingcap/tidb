@@ -3422,6 +3422,12 @@ impl SessionVars {
 
     /// Go `tidb_enable_shared_lock_promotion`'s `SetSession`.
     pub(crate) fn set_session_tidb_enable_shared_lock_promotion(&mut self, value: &str) -> Result<(), VarError> {
+        if value == "ON" && self.noop_funcs_mode(false) != crate::set_hooks::NoopFuncsMode::Off {
+            tidb_logutil::bg_logger().warn(
+                "tidb_enable_shared_lock_promotion set to on would override tidb_enable_noop_functions on",
+                &[],
+            );
+        }
         self.shared_lock_promotion = value == "ON";
         Ok(())
     }

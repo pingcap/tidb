@@ -15,7 +15,7 @@
 //! Go `pkg/sessiontxn/isolation/readcommitted.go`.
 
 use super::txn_start_ts;
-use crate::{no_idea, retry_ready, StmtErrorAction, StmtErrorHandlePoint, TxnContext, TxnContextProvider};
+use crate::{error_action, no_idea, retry_ready, StmtErrorAction, StmtErrorHandlePoint, TxnContext, TxnContextProvider};
 use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
@@ -250,9 +250,8 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
     }
 
     /// Go `handleAfterPessimisticLockError`: a write conflict within the
-    /// statement's lock wait timeout or a retryable single-statement deadlock retries the statement; the lock
-    /// step reports every other lock error to the statement directly, as the
-    /// `ErrorAction` Go answers for it.
+    /// statement's lock wait timeout or a retryable single-statement deadlock
+    /// retries the statement; any other error is its failure.
     fn on_stmt_error_for_next_action(
         &mut self,
         cx: &mut dyn TxnContext,
@@ -261,6 +260,11 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
     ) -> Result<StmtErrorAction, SqlQueryError> {
         match point {
             StmtErrorHandlePoint::AfterPessimisticLock => {
+                let retryable = super::repeatable_read::deadlock_of(&error)
+                    .map_or(error.code == ERR_WRITE_CONFLICT, |deadlock| deadlock.is_retryable);
+                if !retryable {
+                    return error_action(error);
+                }
                 super::repeatable_read::prepare_lock_error_retry(&*self.txn, cx, &error)?;
                 if error.code == ERR_WRITE_CONFLICT && self.check_ts_in_write_stmt.load(Ordering::Relaxed) {
                     RC_CHECK_TS_CONFLICT_TOTAL.with_label_values(&["write_check"]).inc();

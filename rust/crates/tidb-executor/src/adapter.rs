@@ -345,8 +345,8 @@ pub fn check_no_delay_snapshot_writes(
 pub enum PessimisticStep {
     /// The statement stands; its keys are locked.
     Done,
-    /// Re-execute the statement reading at this advanced `for_update_ts`.
-    Retry {
+    /// A lock failed.
+    Failed {
         /// Go's `lockErr`, for the provider's decision.
         lock_error: tidb_store_driver_error::sql_query_error::SqlQueryError,
     },
@@ -563,23 +563,16 @@ pub trait PessimisticDmlSession {
             LockKeysOutcome::Locked { .. } => Ok(PessimisticStep::Done),
             LockKeysOutcome::RetryStatement { lock_error, .. } => {
                 self.record_lock_error(tidb_errno::errcode::ErrWriteConflict);
-                Ok(PessimisticStep::Retry { lock_error })
+                Ok(PessimisticStep::Failed { lock_error })
             }
-            LockKeysOutcome::StatementError(error) => {
+            // The statement's writes go. After Go's 1205/1213 family the
+            // transaction stays open; one no longer usable reports that
+            // state to later statements and `ROLLBACK` on its own.
+            LockKeysOutcome::StatementError(error) | LockKeysOutcome::TransactionError(error) => {
                 observe_deadlock_detect_duration(&error, start_locking.elapsed());
                 self.record_lock_error(error.code);
-                // Statement-scoped, Go's 1205/1213 family: this statement's
-                // writes go, the transaction stays open.
                 self.statement_buffer().restore(*savepoint);
-                Err(error)
-            }
-            LockKeysOutcome::TransactionError(error) => {
-                observe_deadlock_detect_duration(&error, start_locking.elapsed());
-                self.record_lock_error(error.code);
-                // The transaction is no longer usable; later statements and
-                // `ROLLBACK` report that state on their own.
-                self.statement_buffer().restore(*savepoint);
-                Err(error)
+                Ok(PessimisticStep::Failed { lock_error: error })
             }
         }
     }
@@ -746,8 +739,9 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
         savepoint: tidb_store_driver_txn::cluster_storage::BufferCheckpoint,
     );
 
-    /// Go `ExecStmt.handlePessimisticLockError` for a lock that asks the
-    /// statement to retry: the provider decides, the retry budget counts,
+    /// Go `ExecStmt.handlePessimisticLockError`, for every error of a
+    /// pessimistic statement: the provider decides (a lock that failed for
+    /// good still moves its for-update timestamp), the retry budget counts,
     /// the statement's writes go back (its locks stay, and the replay reads at
     /// the timestamp that sees the version that beat it) and the provider's
     /// `OnStmtRetry` runs.
@@ -872,7 +866,7 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
                                 break Err(error);
                             }
                         }
-                        Ok(PessimisticStep::Retry { lock_error }) => {
+                        Ok(PessimisticStep::Failed { lock_error }) => {
                             match self.handle_pessimistic_lock_error(lock_error, &mut retries, savepoint, is_dml) {
                                 Ok(()) => continue,
                                 Err(error) => break Err(error),
@@ -909,24 +903,25 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
                         // outcome.
                         self.retract_statement_failure(error.code, &error.message);
                     }
-                    match failure {
-                        None => break Err(error),
+                    let error = match failure {
+                        None if shape == crate::access_path::StatementReadShape::Unknown => break Err(error),
+                        None => error,
                         Some(StatementLockFailure::Retry { lock_error }) => {
                             self.record_lock_error(tidb_errno::errcode::ErrWriteConflict);
-                            match self.handle_pessimistic_lock_error(lock_error, &mut retries, savepoint, is_dml) {
-                                Ok(()) => continue,
-                                Err(error) => break Err(error),
-                            }
+                            lock_error
                         }
                         Some(StatementLockFailure::Statement(error) | StatementLockFailure::Transaction(error)) => {
                             if shape == crate::access_path::StatementReadShape::Write {
                                 observe_deadlock_detect_duration(&error, start_time.elapsed());
                             }
                             self.record_lock_error(error.code);
-                            let error = error;
                             self.rerecord_last_query_error(&error.error_string());
-                            break Err(error);
+                            error
                         }
+                    };
+                    match self.handle_pessimistic_lock_error(error, &mut retries, savepoint, is_dml) {
+                        Ok(()) => continue,
+                        Err(error) => break Err(error),
                     }
                 }
             }

@@ -1444,6 +1444,9 @@ pub struct PlanCacheStmt {
     /// catalog image they were resolved in (Go re-resolves them only when the
     /// schema version moves).
     pub resolved_tables: Mutex<Option<(tidb_infoschema::CatalogImage, Arc<ResolvedTables>)>>,
+    /// The schema version at which none of the tables' databases was
+    /// read-only.
+    writable_schema_version: std::sync::atomic::AtomicU64,
 }
 
 /// What planning a statement for the plan cache warned of, for the statement
@@ -1502,6 +1505,7 @@ impl PlanCacheStmt {
             statement: stmt.clone(),
             last_limit_values: tidb_goruntime::sync::Mutex::default(),
             resolved_tables: tidb_goruntime::sync::Mutex::default(),
+            writable_schema_version: std::sync::atomic::AtomicU64::new(u64::MAX),
             cache_key: statement_key(current_database, &stmt.restore()).into(),
             table_names,
             contains_sequence_functions: crate::plan_cache_utils::statement_contains_sequence_functions(stmt),
@@ -1537,7 +1541,16 @@ impl PlanCacheStmt {
     /// read-only database.
     #[must_use]
     pub fn may_write_read_only_schema(&self, catalog: &SessionExtendedInfoSchema) -> bool {
-        self.schema_read_only_target && self.resolve_tables(catalog).read_only_schema
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.schema_read_only_target || self.writable_schema_version.load(Relaxed) == catalog.schema_version() {
+            return false;
+        }
+        let read_only = self.resolve_tables(catalog).read_only_schema;
+        // A LOCAL temporary table hides the stored one of its name.
+        if !read_only && catalog.name_resolution_image().is_some() {
+            self.writable_schema_version.store(catalog.schema_version(), Relaxed);
+        }
+        read_only
     }
 
     /// Go `planCachePreprocess`'s `stmt.snapshotVersion` (40c5806c3f6): a

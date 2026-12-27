@@ -30,10 +30,12 @@ use tidb_datatype::Datum;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_store_driver_txn::cluster_storage::BufferCheckpoint;
 use tidb_driver_error::DriverError;
+use tidb_executor::exec_stmt_observation::ExecStmtObservation as _;
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
 use tidb_infoschema::SessionExtendedInfoSchema;
 
 use crate::txn_mode_for_begin;
+use tidb_log::{Field, Value};
 use tidb_metrics::ttl::TTL_INSERT_ROWS_COUNT;
 use crate::{Session, SessionTxnMode};
 
@@ -986,12 +988,24 @@ impl Session {
         txn: &mut dyn TxnManagerOps,
     ) -> Result<(), DriverError> {
         if self.in_transaction() {
+            let (start_ts, _) = self.txn_start_and_for_update_ts();
             self.leave_txn_ctx_for_commit();
-            if let Err(error) = txn.commit_txn(self) {
+            let committed = txn.commit_txn(self);
+            if let Err(error) = committed {
                 // A commit that fails has ended the transaction (Go rolls it
                 // back); its staged writes go with it.
                 let _ = txn.rollback_txn(self);
                 return Err(error);
+            }
+            if start_ts != 0 {
+                self.logger().info(
+                    "Try to create a new txn inside a transaction auto commit",
+                    &[
+                        Field::new("schemaVersion", Value::I64(self.info_schema_version().unwrap_or(0))),
+                        Field::new("txnStartTS", Value::U64(start_ts)),
+                        Field::string("txnScope", tidb_kv::GLOBAL_TXN_SCOPE),
+                    ],
+                );
             }
         }
         txn.rollback_txn(self)

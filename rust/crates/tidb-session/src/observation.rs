@@ -489,12 +489,28 @@ impl Session {
             return;
         };
         observation.phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sql_registered = true;
+        self.register_top_sql(&observation.source);
+    }
+
+    fn register_top_sql(&self, source: &tidb_sessionctx::StatementSource) {
         tidb_topsql::attach_and_register_sql_info(
             tidb_cpuprofile::labels::goroutine_labels(),
-            &observation.source.normalized,
-            Some(&observation.source.digest),
+            &source.normalized,
+            Some(&source.digest),
             self.vars.restricted_sql,
         );
+    }
+
+    /// Go `handleStmtFetch`, for the statement whose rows it sends: Top SQL's
+    /// labels and the process list's entry.
+    pub fn enter_fetched_statement(
+        &self,
+        statement: &crate::domain::session_api::PreparedGeneral,
+    ) -> Option<crate::process::ProcessStatementGuard> {
+        if tidb_topsql_state::top_profiling_enabled() {
+            self.register_top_sql(statement.source());
+        }
+        self.retain_process_statement_with_digest(statement.sql(), statement.digest())
     }
 
     /// Publishes the running statement's ctx values to the transactions,

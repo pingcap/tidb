@@ -1370,6 +1370,7 @@ tiny	tidb-planner-core-operator-logicalop::new tidb-planner-core-operator-physic
 tiny	tidb-planner-core-operator-logicalop::set_child tidb-planner-core-operator-physicalop::set_child	18
 tiny	tidb-planner-core-operator-logicalop::set_stats tidb-planner-core-operator-physicalop::set_stats	15
 tiny	tidb-planner-core-operator-logicalop::with_id tidb-planner-core-operator-physicalop::with_id	21
+tiny	tidb-planner-util::index_path tidb-session::new	17	two one-field constructors over Default
 tiny	tidb-resourcemanager-pool-workerpool::last_tuner_ts tidb-resourcemanager-pool::last_tuner_ts	15
 tiny	tidb-resourcemanager-util::new tidb-stats-asyncload::new	20
 tiny	tidb-schemaver::lock tidb-topsql-stmtstats::lock	21

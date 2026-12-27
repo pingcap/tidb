@@ -865,8 +865,6 @@ pkg/session	diagnostic.go	Info	initialize diagnostic session without bootstrap o
 pkg/session	mock_bootstrap.go	Info	mock upgrade exec
 pkg/session	mock_bootstrap.go	Info	mock upgrade to ver latest
 pkg/session	nontransactional.go	Error	Non-transactional DML, failed to restore the DML statement
-pkg/session	nontransactional.go	Warn	Non-transactional DML worker exit because context canceled. Errors found
-pkg/session	nontransactional.go	Warn	Non-transactional DML worker exit because context canceled. No errors
 pkg/session	session.go	Debug	GetStartTSFromSession getting startTS of internal session
 pkg/session	session.go	Error	GetStartTSFromSession failed, can't transform to session struct
 pkg/session	session.go	Error	close EXPLAIN ANALYZE DML record set after commit error failed
@@ -879,7 +877,6 @@ pkg/session	session.go	Fatal	bootstrap version of user keyspace must be smaller 
 pkg/session	session.go	Fatal	createSession error
 pkg/session	session.go	Fatal	start domain error
 pkg/session	session.go	Info	sysvar does not exist. sysvar cache may be stale
-pkg/session	session.go	Info	sysvar not in cache yet. sysvar cache may be stale
 pkg/session	session.go	Info	use snapshot schema
 pkg/session	session.go	Info	waiting for the SYSTEM keyspace bootstrap to complete
 pkg/session	session.go	Warn	clean cached plan failed
@@ -894,23 +891,9 @@ pkg/session	txn.go	Error	unexpected error when retrying fair locking
 pkg/session	txn.go	Error	unexpected error when starting fair locking
 pkg/session	upgrade_def.go	Warn	failed to close record set
 pkg/session	upgrade_run.go	Fatal	invalid metadata lock initialization policy
-pkg/session/syssession	pool.go	Error	OwnerResetState failed when put back, close it instead to avoid undetermined state
-pkg/session/syssession	pool.go	Error	TransferOwner failed when put back a session
-pkg/session/syssession	pool.go	Error	pending txn found when put back, close it instead to avoid undetermined state
-pkg/session/syssession	pool.go	Info	session pool closed, close the session directly
-pkg/session/syssession	pool.go	Info	the Session is marked as avoid-reusing when put back, close it instead
-pkg/session/syssession	session.go	Error	EnterOperation error: panic occurs, avoid to use session again
 pkg/session/txninfo	txn_info.go	Warn	Failed to marshal sql digests list as json
-pkg/sessionctx/variable	sysvar.go	Info	change resource control strict mode
-pkg/sessionctx/variable	sysvar.go	Warn	invalid concurrency value in pipelined DML resource policy
-pkg/sessionctx/variable	sysvar.go	Warn	invalid resolve_concurrency value in pipelined DML resource policy
-pkg/sessionctx/variable	sysvar.go	Warn	invalid write_throttle_ratio value in pipelined DML resource policy
-pkg/sessionctx/variable	sysvar.go	Warn	tidb_enable_shared_lock_promotion set to on would override tidb_enable_noop_functions on
-pkg/sessiontxn/internal	txn.go	Info	Try to create a new txn inside a transaction auto commit
-pkg/sessiontxn/isolation	base.go	Error	check session lastCommitTS failed
 pkg/sessiontxn/isolation	optimistic.go	Debug	init txnStartTS with MaxUint64
 pkg/sessiontxn/isolation	optimistic.go	Error	failed init txnStartTS with MaxUint64
-pkg/sessiontxn/isolation	repeatable_read.go	Warn	UpdateForUpdateTS failed
 pkg/standby	standby.go	Error	failed to shutdown standby http server
 pkg/standby	standby.go	Error	failed to write response
 pkg/standby	standby.go	Warn	failed to start tidb-server as standby

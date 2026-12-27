@@ -290,3 +290,60 @@ fn a_cursor_fetch_leaves_no_state_of_the_statement_before() {
     tk.reset_context_to_fetch();
     assert_eq!(answer(&mut tk, state), "0|0|0");
 }
+
+/// Go `handleStmtFetch`: the CPU time of sending a cursor's rows is the
+/// statement's.
+#[test]
+fn a_fetch_is_labelled_with_its_statement() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 1);
+    let sql = "select a from (select 1 a union all select 2) t where a > ?";
+    let statement = tk.node_conn().prepare_general(sql).unwrap();
+    let digest = tidb_parser::normalize_digest(sql).1;
+    for enabled in [false, true] {
+        tidb_cpuprofile::labels::set_goroutine_labels(None);
+        if enabled {
+            tidb_topsql_state::enable_top_sql();
+        }
+        drop(tk.enter_fetched_statement(&statement));
+        let labels = tidb_cpuprofile::labels::goroutine_labels();
+        tidb_topsql_state::disable_top_sql();
+        let labelled = labels.is_some_and(|labels| format!("{labels:?}").contains(&format!("{:?}", digest.as_str())));
+        assert_eq!(labelled, enabled);
+    }
+}
+
+/// Go `PessimisticRRTxnContextProvider.handleAfterPessimisticLockError`: a lock that failed for good is
+/// rolled back in the background at its for-update timestamp, so the transaction's next lock is asked for at
+/// a newer one, which that rollback cannot remove.
+#[test]
+fn a_lock_after_a_failed_one_has_a_newer_for_update_ts() {
+    use tikv_client::proto::kvrpcpb::PessimisticLockRequest;
+    let (stack, _users) = cop_backed_stack();
+    let (mut holder, mut waiter) = (session(&stack, 1), session(&stack, 2));
+    exec_all(&mut holder, &["create table test.fl (id int primary key, v int)", "insert into test.fl values (1, 1)"]);
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&asked);
+    stack.rpc.set_send_hook(Some(Arc::new(move |request| {
+        if let Some(request) = request.as_any().downcast_ref::<PessimisticLockRequest>() {
+            sink.lock().unwrap().push((request.start_version, request.for_update_ts));
+        }
+    })));
+    let locks = || std::mem::take(&mut *asked.lock().unwrap());
+    // A point get locks while it runs, a scan after it.
+    for predicate in ["id = 1", "v = 1"] {
+        exec_all(&mut holder, &["begin pessimistic", "select * from test.fl where id = 1 for update"]);
+        exec_all(&mut waiter, &["begin pessimistic"]);
+        locks();
+        let failure = error(&mut waiter, &format!("select * from test.fl where {predicate} for update nowait"));
+        assert_eq!(failure.code, 3572, "{predicate}");
+        exec_all(&mut holder, &["rollback"]);
+        let failed = *locks().last().expect("the refused lock");
+        exec_all(&mut waiter, &["select * from test.fl where id = 1 for update nowait"]);
+        let taken = *locks().last().expect("the granted lock");
+        exec_all(&mut waiter, &["rollback"]);
+        assert_eq!(taken.0, failed.0, "one transaction");
+        assert!(taken.1 > failed.1, "{predicate}: {taken:?} after {failed:?}");
+    }
+    stack.rpc.set_send_hook(None);
+}

@@ -33,6 +33,8 @@
 //! activation opens the transaction at its first read.
 
 use std::fmt;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::Instant;
@@ -101,90 +103,91 @@ enum Opener {
 /// `TIDB_TRX` lists, where one still to activate is missing, so the
 /// activation checks whether the state changed since.
 ///
-/// One per session, reused by each of its transactions.
+/// One per session, reused by each of its transactions. Only the session's
+/// statements write it, so what every transaction reads and writes is atomic;
+/// the databases are locked where a table is bound and where the schema has
+/// moved on since.
 #[derive(Default)]
-pub struct RelatedTableForReadOnly(Mutex<RelatedDatabases>);
-
-#[derive(Default)]
-struct RelatedDatabases {
+pub struct RelatedTableForReadOnly {
+    /// Go `GetLatestISWithoutSessExt` for the check.
     latest: Option<Arc<dyn crate::LatestInfoSchema>>,
-    connection_id: u64,
+    connection_id: AtomicU64,
     /// A transaction is entered and not active yet: an active one is waited
     /// for, so what it binds then needs no check.
-    pending: bool,
+    pending: AtomicBool,
+    /// How many of `databases` are this transaction's; the rest keep their
+    /// buffers.
+    used: AtomicUsize,
     /// The latest schema version at which each database was seen in the state
     /// it has in the transaction's schema.
-    version: i64,
-    /// The databases' names and read-only states in the transaction's schema;
-    /// the first `used` are this transaction's, the rest keep their buffers.
-    databases: Vec<(String, bool)>,
-    used: usize,
+    version: AtomicI64,
+    /// The databases' names and read-only states in the transaction's schema.
+    databases: Mutex<Vec<(String, bool)>>,
 }
 
 impl RelatedTableForReadOnly {
-    fn state(&self) -> MutexGuard<'_, RelatedDatabases> {
-        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    fn databases(&self) -> MutexGuard<'_, Vec<(String, bool)>> {
+        self.databases.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Go `GetLatestISWithoutSessExt` for the check.
-    pub(crate) fn set_latest(&self, latest: Arc<dyn crate::LatestInfoSchema>) {
-        self.state().latest = Some(latest);
+    pub(crate) fn new(latest: Arc<dyn crate::LatestInfoSchema>) -> Self {
+        Self { latest: Some(latest), ..Self::default() }
     }
 
     /// A transaction with no table bound yet is entered.
     pub(crate) fn enter(&self, connection_id: u64) {
-        let mut state = self.state();
-        state.connection_id = connection_id;
-        state.pending = true;
-        state.used = 0;
+        self.connection_id.store(connection_id, Relaxed);
+        self.used.store(0, Relaxed);
+        self.pending.store(true, Release);
     }
 
     /// A table of `db`, whose state in the transaction's schema is
     /// `read_only()`, is bound; the latest schema at `version` agreed.
     pub(crate) fn store(&self, db: &str, version: i64, read_only: impl FnOnce() -> Option<bool>) {
-        let mut state = self.state();
-        let RelatedDatabases { pending: true, version: seen, databases, used, .. } = &mut *state else {
+        if !self.pending.load(Acquire) {
             return;
-        };
-        if databases[..*used].iter().any(|(name, _)| name == db) {
+        }
+        let mut databases = self.databases();
+        let used = self.used.load(Relaxed);
+        if databases[..used].iter().any(|(name, _)| name == db) {
             return;
         }
         // Go: a database missing from the transaction's schema is not checked.
         let Some(read_only) = read_only() else {
             return;
         };
-        *seen = if *used == 0 { version } else { (*seen).min(version) };
-        if let Some((name, state)) = databases.get_mut(*used) {
+        let seen = if used == 0 { version } else { self.version.load(Relaxed).min(version) };
+        self.version.store(seen, Relaxed);
+        if let Some((name, state)) = databases.get_mut(used) {
             db.clone_into(name);
             *state = read_only;
         } else {
             databases.push((db.to_owned(), read_only));
         }
-        *used += 1;
+        self.used.store(used + 1, Release);
     }
 
     /// Go `InjectCall("beforeActivateTxnForSchemaReadOnly", p.sctx)`; the
     /// session is named by its connection.
     pub(crate) fn before_activate(&self) {
-        let mut connection_id = self.state().connection_id;
         tidb_failpoint::inject_call(
             "github.com/pingcap/tidb/pkg/sessiontxn/isolation/beforeActivateTxnForSchemaReadOnly",
-            &mut connection_id,
+            &mut self.connection_id.load(Relaxed),
         );
     }
 
     /// Go `ActivateTxn`: "Once it becomes visible, recheck the published flag
     /// so a transition cannot miss both its scan and this transaction."
     pub(crate) fn check_activated(&self) -> Result<(), StorageError> {
-        let mut state = self.state();
-        state.pending = false;
-        let Some(latest) = state.latest.as_ref().filter(|latest| {
-            state.used > 0 && latest.schema_meta_version() != state.version
+        self.pending.store(false, Release);
+        let used = self.used.load(Acquire);
+        let Some(latest) = self.latest.as_ref().filter(|latest| {
+            used > 0 && latest.schema_meta_version() != self.version.load(Relaxed)
         }) else {
             return Ok(());
         };
         let latest = latest.latest();
-        for (db, read_only) in &state.databases[..state.used] {
+        for (db, read_only) in &self.databases()[..used] {
             check_read_only_state(db, Some(*read_only), &latest).map_err(StorageError::Sql)?;
         }
         Ok(())

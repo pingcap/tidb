@@ -1636,6 +1636,13 @@ fn oracle_opener(
 fn check_start_ts(start_ts: u64, last_commit_ts: &std::sync::atomic::AtomicU64) -> Result<(), String> {
     let last = last_commit_ts.load(std::sync::atomic::Ordering::Acquire);
     if last > 0 && last > start_ts {
+        tidb_logutil::bg_logger().error(
+            "check session lastCommitTS failed",
+            &[
+                tidb_log::Field::new("lastCommitTS", tidb_log::Value::U64(last)),
+                tidb_log::Field::new("startTS", tidb_log::Value::U64(start_ts)),
+            ],
+        );
         return Err(format!("txn start_ts:{start_ts} is before session last_commit_ts:{last}"));
     }
     Ok(())

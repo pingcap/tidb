@@ -119,7 +119,7 @@ func	pkg/server/internal/resultset	2
 func	pkg/server/internal/testserverclient	9
 func	pkg/server/internal/util	3
 func	pkg/session	34
-func	pkg/session/syssession	8
+func	pkg/session/syssession	4
 func	pkg/session/txninfo	4
 func	pkg/sessionctx/slowlogrule	1
 func	pkg/sessionctx/stmtctx	10
