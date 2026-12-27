@@ -5969,6 +5969,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-ddl-label",
  "tidb-dev-unify",
