@@ -11,7 +11,7 @@ pub(super) fn first_deadline(now: Instant, age: Duration) -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::monotonic::nanotime;
+    use gostd::time::nanotime;
 
     #[test]
     fn first_inspection_preserves_jitter_on_a_fresh_clock() {
