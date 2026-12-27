@@ -286,6 +286,35 @@ pub trait PrepareExec: super::CompilerSession {
         Some((prepared.ast.sql().to_owned(), prepared.ast.statement().clone()))
     }
 
+    /// The parse of Go `PrepareExec.Next`, for both protocols: exactly one
+    /// statement of `text`.
+    fn parse_statement_to_prepare(
+        &mut self,
+        text: &str,
+        config: tidb_parser::ParserConfig,
+    ) -> Result<Stmt, DriverError> {
+        let mut statements = tidb_parser::parse_multi_with_sql_mode_and_config(
+            text,
+            self.scanner_sql_mode(),
+            config,
+        )
+        .map_err(|e| {
+            // go's PREPARE appends the inner parse failure's RAW error
+            // (the positional text, under the generic 1105) at the parse
+            // site; the classified 1064 lands afterwards from the
+            // statement error return -- SHOW WARNINGS carries both rows.
+            let raw = e.compatibility_message(text);
+            self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Error, 1105, raw));
+            crate::stmt_ctx_build::syntax_error(e, text)
+        })?;
+        if statements.len() != 1 {
+            return Err(DriverError::from(
+                tidb_exeerrors::ERR_PREPARE_MULTI.gen_with_stack_by_args(&[]),
+            ));
+        }
+        Ok(statements.remove(0))
+    }
+
     /// Go `PrepareExec.Next`: parses the statement text and stores it under
     /// `name`, replacing whatever that name held before.
     ///
@@ -309,32 +338,12 @@ pub trait PrepareExec: super::CompilerSession {
         // only `CharsetConnection`/`CollationConnection`: the text is a string
         // value, already converted, so the client encoding is the scanner's
         // default.
-        let mut statements = tidb_parser::parse_multi_with_sql_mode_and_config(
-            &text,
-            self.scanner_sql_mode(),
-            tidb_parser::ParserConfig {
-                charset_client: tidb_parser::ParserConfig::default().charset_client,
-                ..self.session_vars().build_parser_config()
-            },
-        )
-        .map_err(|e| {
-            let raw = e.compatibility_message(&text);
-            // go's PREPARE appends the inner parse failure's RAW error
-            // (the positional text, under the generic 1105) at the parse
-            // site; the classified 1064 lands afterwards from the
-            // statement error return -- SHOW WARNINGS carries both rows.
-            self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Error, 1105, raw.clone()));
-            match e.terror {
-                Some(proto) => DriverError::from(proto.gen_with_stack(e.message)),
-                None => DriverError::from(tidb_util::misc::syntax_error(raw)),
-            }
-        })?;
-        if statements.len() != 1 {
-            return Err(DriverError::from(
-                tidb_exeerrors::ERR_PREPARE_MULTI.gen_with_stack_by_args(&[]),
-            ));
-        }
-        let ast = self.generate_plan_cache_stmt_with_ast(&text, statements.remove(0), false)?;
+        let config = tidb_parser::ParserConfig {
+            charset_client: tidb_parser::ParserConfig::default().charset_client,
+            ..self.session_vars().build_parser_config()
+        };
+        let statement = self.parse_statement_to_prepare(&text, config)?;
+        let ast = self.generate_plan_cache_stmt_with_ast(&text, statement, false)?;
         let id = self.allocate_prepared_statement_id();
         // Go `PrepareExec`'s `vars.AddPreparedStmt`.
         self.session_vars_mut().add_prepared_stmt().map_err(DriverError::from)?;

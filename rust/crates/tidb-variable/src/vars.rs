@@ -1411,6 +1411,12 @@ impl SessionVars {
         Ok(())
     }
 
+    /// Go `len(SessionVars.PreparedStmts)`.
+    #[must_use]
+    pub fn prepared_stmt_entries(&self) -> i64 {
+        self.prepared_stmt_entries
+    }
+
     /// Go `SessionVars.RemovePreparedStmt` for a statement this session held.
     pub fn remove_prepared_stmt(&mut self) {
         if self.prepared_stmt_entries > 0 {

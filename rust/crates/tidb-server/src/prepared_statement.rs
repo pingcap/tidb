@@ -204,15 +204,30 @@ impl std::fmt::Display for PreparedStatementError {
 
 impl std::error::Error for PreparedStatementError {}
 
-impl PreparedStatementError {
-    /// Returns the dedicated TiDB errno carried by this error, when present.
-    /// Plain malformed-packet and protocol errors use the caller's generic
-    /// boundary, just as Go's `writeError` does for non-`terror` errors.
-    #[must_use]
-    pub const fn mysql_error_code(&self) -> Option<u16> {
-        match self {
-            Self::BinaryParameter(error) => error.mysql_error_code(),
-            _ => None,
+/// The error as Go's handlers return it to `clientConn.writeError`.
+impl From<&PreparedStatementError> for tidb_store_driver_error::sql_query_error::SqlQueryError {
+    fn from(error: &PreparedStatementError) -> Self {
+        use crate::binary_params::BinaryParamError;
+        match error {
+            PreparedStatementError::BinaryParameter(BinaryParamError::UnknownFieldType { .. }) => {
+                let raised = crate::server_errors::ERR_UNKNOWN_FIELD_TYPE.gen_with_stack(error.to_string());
+                Self::from(raised.to_sql_error()).with_identity(Some(raised.identity()))
+            }
+            PreparedStatementError::UnsupportedCursorFlag(flag) => {
+                let format = if flag & CURSOR_TYPE_FOR_UPDATE != 0 {
+                    "unsupported flag: CursorTypeForUpdate"
+                } else {
+                    "unsupported flag: CursorTypeScrollable"
+                };
+                crate::connection_writers::plain_mysql_error(&tidb_mysql::errors::SqlError::new_f(
+                    tidb_errno::errcode::ErrUnknown,
+                    format,
+                    &[],
+                    &[],
+                ))
+            }
+            PreparedStatementError::Truncated { .. } => Self::unknown(tidb_mysql::errors::ERR_MALFORM_PACKET),
+            error => Self::unknown(error.to_string()),
         }
     }
 }

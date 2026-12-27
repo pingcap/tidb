@@ -40,6 +40,9 @@ use tidb_mysql::to_lowercase as go_simple_lowercase;
 /// list, or `rows * cols` in one `INSERT`, refuses caching to save memory.
 pub const MAX_NUM_PARAM: usize = 200;
 
+/// Why a statement of any other kind has no cached plan.
+pub const NOT_CACHEABLE_STATEMENT: &str = "not a SELECT/UPDATE/INSERT/DELETE/SET statement";
+
 /// Go `expression.UnCacheableFunctions`: names whose value depends on session
 /// state the cache key does not carry.
 const UNCACHEABLE_FUNCTIONS: &[&str] = &[
@@ -97,7 +100,7 @@ pub fn stmt_cacheable(
         _ => false,
     };
     if !kind_ok {
-        return Err("not a SELECT/UPDATE/INSERT/DELETE/SET statement".to_owned());
+        return Err(NOT_CACHEABLE_STATEMENT.to_owned());
     }
     let mut checker = CacheableChecker {
         context,

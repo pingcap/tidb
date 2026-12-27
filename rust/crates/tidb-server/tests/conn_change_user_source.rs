@@ -533,7 +533,7 @@ fn a_short_statement_packet_is_malformed() {
             if length < needed {
                 assert_eq!(answer, "malform packet error", "command {command:#x} of {length} bytes");
             } else {
-                assert!(answer.starts_with("Unknown prepared statement handler (0) given to "), "{answer}");
+                assert!(answer.starts_with("ERROR 1243 (HY000): Unknown prepared statement handler 0 given to "), "{answer}");
             }
         }
     }

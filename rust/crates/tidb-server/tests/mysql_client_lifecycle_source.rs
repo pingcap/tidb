@@ -314,6 +314,12 @@ fn assert_mysql_error(packet: &[u8], code: u16, state: &[u8; 5]) {
     assert_eq!(&packet[4..9], state);
 }
 
+/// Go answers its plain MySQL errors as unknown ones with their whole text.
+fn assert_cursor_is_not_open(packet: &[u8]) {
+    assert_mysql_error(packet, 1105, b"HY000");
+    assert_eq!(&packet[9..], b"ERROR 1326 (24000): Cursor is not open");
+}
+
 struct LocalInfileSession {
     received: Arc<Mutex<Vec<u8>>>,
     /// The client path the last LOAD STATS parked.
@@ -822,7 +828,7 @@ fn cursor_fetch_encoding_error_resets_cursor_atomically() {
 
     write_packet(&mut client, 0, &fetch);
     reader.set_sequence(1);
-    assert_mysql_error(&reader.read_packet().unwrap(), 1326, b"24000");
+    assert_cursor_is_not_open(&reader.read_packet().unwrap());
     assert_eq!(lifecycle.lock().unwrap().finished, 1);
     assert_eq!(lifecycle.lock().unwrap().closed, 1);
 
@@ -1062,7 +1068,7 @@ fn cursor_reader_error_is_reported_by_fetch_and_closes_cursor() {
 
     write_packet(&mut client, 0, &fetch);
     reader.set_sequence(1);
-    assert_mysql_error(&reader.read_packet().unwrap(), 1326, b"24000");
+    assert_cursor_is_not_open(&reader.read_packet().unwrap());
     assert_eq!(storage.global_tracker().bytes_consumed(), 0);
     assert_eq!(
         fs::read_dir(&spill_path)
@@ -1584,7 +1590,7 @@ fn assert_prepared_point_read_cursor_protocol(deprecate_eof: bool) {
 
     write_packet(&mut client, 0, &fetch);
     reader.set_sequence(1);
-    assert_mysql_error(&reader.read_packet().unwrap(), 1326, b"24000");
+    assert_cursor_is_not_open(&reader.read_packet().unwrap());
 
     assert_eq!(
         open_prepared_point_cursor(&mut client, &mut reader, statement_id, false, 9),
@@ -3057,6 +3063,66 @@ impl QuerySessionFactory for EndingFactory {
     fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
         self.refusal.clone().map_or(Ok(EndingSession), Err)
     }
+}
+
+/// Go `clientConn.handleDispatchError`: the error any command returns is
+/// answered by `writeError`, which knows only `*terror.Error`s, counted and
+/// logged. The answers are a Go server's.
+#[test]
+fn a_refused_command_is_answered_counted_and_logged_as_in_go() {
+    let sink = Arc::new(tidb_log::MemorySink::default());
+    let config = tidb_log::Config { level: "info".into(), disable_timestamp: true, ..Default::default() };
+    let (logger, _) = tidb_log::init_test_logger(sink.clone(), &config).unwrap();
+    let _restore = tidb_log::replace_globals(logger);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (stream, peer_addr) = listener.accept().unwrap();
+        serve_mysql_connection(
+            stream,
+            peer_addr,
+            ConnectionCancellation::default(),
+            &EndingFactory { refusal: None },
+            &users(),
+            &Arc::new(ConnectionTracker::default()),
+            DEFAULT_MAX_ALLOWED_PACKET,
+        )
+        .unwrap();
+    });
+    let mut client = TcpStream::connect(address).unwrap();
+    let mut reader = PacketReader::new(client.try_clone().unwrap());
+    authenticate(&mut client, &mut reader, "alice", b"secret");
+    reader.set_sequence(2);
+    assert_eq!(reader.read_packet().unwrap()[0], 0);
+
+    let counted = || tidb_metrics::server::EXECUTE_ERROR_TOTAL.with_label_values(&["unknown", "", "default"]).get();
+    let unknown = |command| format!("ERROR 1243 (HY000): Unknown prepared statement handler 999 given to {command}");
+    let handle = 999_u32.to_le_bytes();
+    for (command, answer) in [
+        ([&[0x17][..], &handle, &[0, 1, 0, 0, 0]].concat(), unknown("stmt_execute")),
+        ([&[0x18][..], &handle, &[0, 0, 1]].concat(), unknown("stmt_send_longdata")),
+        ([&[0x1a][..], &handle].concat(), unknown("stmt_reset")),
+        ([&[0x1c][..], &handle, &[1, 0, 0, 0]].concat(), unknown("stmt_fetch")),
+        (vec![29], "ERROR 1105 (HY000): command 29 not supported now".to_owned()),
+    ] {
+        let (before, start) = (counted(), sink.string().len());
+        write_packet(&mut client, 0, &command);
+        reader.set_sequence(1);
+        let packet = reader.read_packet().unwrap();
+        assert_mysql_error(&packet, 1105, b"HY000");
+        assert_eq!(String::from_utf8_lossy(&packet[9..]), answer);
+        // The connection answers PING once the command's end is done.
+        write_packet(&mut client, 0, &[0x0e]);
+        reader.set_sequence(1);
+        assert_eq!(reader.read_packet().unwrap()[0], 0);
+        assert_eq!(counted() - before, 1, "{answer}");
+        let log = sink.string()[start..].to_owned();
+        let line = log.lines().find(|line| line.contains("command dispatched failed")).unwrap_or_else(|| panic!("{answer}: {log}"));
+        assert!(line.contains("[\"command dispatched failed\"] [conn="), "{line}");
+        assert!(line.contains(&answer), "{line}");
+    }
+    write_packet(&mut client, 0, &[COM_QUIT]);
+    worker.join().unwrap();
 }
 
 /// Go `Server.onConn`'s `handleHandshakeError` and `clientConn.Run`'s

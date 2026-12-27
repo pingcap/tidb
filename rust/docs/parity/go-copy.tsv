@@ -1641,7 +1641,6 @@ words	tidb-executor::histogram_from_proto tidb-stats-handle-storage::histogram_f
 words	tidb-executor::index_writable tidb-table::is_index_writable	3
 words	tidb-executor::is_isolation tidb-session::is_isolation	7
 words	tidb-executor::next@index_lookup.rs tidb-executor::next@range_group_merge.rs	8
-words	tidb-executor::parse_with_config tidb-session::parse_statements	10
 words	tidb-executor::placement_table_name tidb-executor::split_table_path	6
 words	tidb-executor::read_domain_latest_index_schema tidb-session::read_domain_latest_index_schema	6
 words	tidb-executor::redact_exec_error tidb-session::redact_query_error	15

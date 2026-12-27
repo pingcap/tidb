@@ -74,47 +74,34 @@ mod ast_enum_serde {
 
 /// Serde adapter for `auth.UserIdentity`, which has no `json` tags in Go and
 /// so marshals under its Go field names, and no serde impls in `tidb-parser`.
-mod user_identity_serde {
+pub mod user_identity_serde {
     use super::UserIdentity;
 
     #[derive(serde::Serialize)]
-    struct Wire {
-        #[serde(rename = "Username", default)]
-        username: String,
-        #[serde(rename = "Hostname", default)]
-        hostname: String,
-        #[serde(rename = "CurrentUser", default)]
+    #[serde(rename_all = "PascalCase")]
+    struct Wire<'a> {
+        username: &'a str,
+        hostname: &'a str,
         current_user: bool,
-        #[serde(rename = "AuthUsername", default)]
-        auth_username: String,
-        #[serde(rename = "AuthHostname", default)]
-        auth_hostname: String,
-        #[serde(rename = "AuthPlugin", default)]
-        auth_plugin: String,
-    }
-
-    impl From<&UserIdentity> for Wire {
-        fn from(user: &UserIdentity) -> Self {
-            Wire {
-                username: user.username.clone(),
-                hostname: user.hostname.clone(),
-                current_user: user.current_user,
-                auth_username: user.auth_username.clone(),
-                auth_hostname: user.auth_hostname.clone(),
-                auth_plugin: user.auth_plugin.clone(),
-            }
-        }
+        auth_username: &'a str,
+        auth_hostname: &'a str,
+        auth_plugin: &'a str,
     }
 
     /// A Go nil `*auth.UserIdentity` marshals as `null`.
-    pub fn serialize<S: serde::Serializer>(
-        value: &Option<Box<UserIdentity>>,
+    pub fn serialize<U: std::ops::Deref<Target = UserIdentity>, S: serde::Serializer>(
+        value: &Option<U>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        match value {
-            Some(user) => serde::Serialize::serialize(&Wire::from(&**user), serializer),
-            None => serializer.serialize_none(),
-        }
+        let wire = value.as_deref().map(|user| Wire {
+            username: &user.username,
+            hostname: &user.hostname,
+            current_user: user.current_user,
+            auth_username: &user.auth_username,
+            auth_hostname: &user.auth_hostname,
+            auth_plugin: &user.auth_plugin,
+        });
+        serde::Serialize::serialize(&wire, serializer)
     }
 }
 

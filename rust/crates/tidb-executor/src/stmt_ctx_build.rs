@@ -374,6 +374,17 @@ pub fn statement_priority(stmt: &tidb_ast::Stmt) -> tidb_ast::StatementPriority 
     }
 }
 
+/// Go `util.SyntaxError` over the parser's error of `sql`: an error the parser
+/// gave a code keeps it, any other is a syntax error whose text is the
+/// parser's own `line L column C near "..."`.
+#[must_use]
+pub fn syntax_error(error: tidb_parser::ParseError, sql: &str) -> DriverError {
+    match error.terror {
+        Some(proto) => DriverError::from(proto.gen_with_stack(error.message)),
+        None => DriverError::from(tidb_util::misc::syntax_error(error.compatibility_message(sql))),
+    }
+}
+
 /// Go `ResetContextOfStmt` (`executor/select.go`) and the statement-context builders over the session.
 pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// Installs the transaction owner's selected-row collector while it runs
@@ -854,13 +865,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     ) -> Result<tidb_ast::Stmt, DriverError> {
         let parsed =
             tidb_parser::parse_with_sql_mode_and_config(sql, self.scanner_sql_mode(), config);
-        parsed.map_err(|e| match e.terror {
-            Some(proto) => DriverError::from((proto).gen_with_stack(e.message)),
-            // Go's session layer wraps a positional parser error through
-            // `util.SyntaxError`, whose message body is the parser's own
-            // `line L column C near "..."` text — not a Debug dump.
-            None => DriverError::from(tidb_util::misc::syntax_error(e.compatibility_message(sql))),
-        })
+        parsed.map_err(|error| syntax_error(error, sql))
     }
 
     /// The statement context a session-aware DDL front end must carry through

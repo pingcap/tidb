@@ -188,3 +188,105 @@ fn a_batch_statement_and_a_resource_group_hint_log_as_in_go() {
     rows(&mut tk, "select /*+ resource_group(nogroup) */ 1");
     assert_eq!(logged.take(&mut seen, 7117, &all), [GROUP]);
 }
+
+/// Go `PrepareExec.Next` of the binary protocol opens the prepared
+/// statement's context: the next statement reads its warnings, plan origin
+/// and row count, not those of the statement before. A text that does not
+/// parse leaves its own error alone, and one that is not a single statement
+/// leaves everything. The answers are a Go server's.
+#[test]
+fn a_binary_prepare_opens_a_statement_context_as_in_go() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 1);
+    exec_all(&mut tk, &["create table cf (a int primary key, b int)", "insert into cf values (1,1),(2,2),(3,3)"]);
+    let skipped = "Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement";
+    let truncated = "Warning|1292|Truncated incorrect INTEGER value: 'x'";
+    let multiple = Some((8115, "Can not prepare multiple statements"));
+    for (prepared, refused, rows, counts, warnings, from_cache) in [
+        ("select a from cf where b>?", None, "-1", "0|0", "", "0"),
+        ("select a from cf limit ?", None, "-1", "0|0", "", "0"),
+        ("select * from nope", Some((1146, "Table 'test.nope' doesn't exist")), "-1", "0|0", "", "0"),
+        ("update cf set b=1 where a=9", None, "0", "0|0", "", "0"),
+        ("begin", None, "0", "1|0", skipped, "0"),
+        ("create table zz(a int)", None, "0", "1|0", skipped, "0"),
+        (
+            "selec 1",
+            Some((1064, "")),
+            "3",
+            "1|1",
+            "Error|1105|line 1 column 5 near \"selec 1\" ",
+            "1",
+        ),
+        ("select 1;select 2", multiple, "3", "2|0", truncated, "1"),
+        ("", multiple, "3", "2|0", truncated, "1"),
+    ] {
+        let mut read_after = |before: &str, read: &str| {
+            answer(&mut tk, before);
+            let answered = tk.node_conn().prepare_general(prepared).map(drop);
+            match (answered, refused) {
+                (Ok(()), None) => {}
+                (Err(error), Some((code, message))) => {
+                    assert_eq!(error.code, code, "{prepared}");
+                    assert!(message.is_empty() || error.message == message, "{prepared}: {}", error.message);
+                }
+                (answered, refused) => panic!("{prepared}: {answered:?}, want {refused:?}"),
+            }
+            answer(&mut tk, read)
+        };
+        assert_eq!(read_after("update cf set b=b+1", "select row_count()"), rows, "{prepared}");
+        let two = "select cast('x' as signed), cast('y' as signed)";
+        assert_eq!(read_after(two, "select @@warning_count, @@error_count"), counts, "{prepared}");
+        assert_eq!(read_after("select cast('x' as signed)", "show warnings"), warnings, "{prepared}");
+        exec_all(&mut tk, &["prepare p from 'select b from cf where a=1 and b>0'", "execute p"]);
+        let mut read_after = |before: &str, read: &str| {
+            answer(&mut tk, before);
+            drop(tk.node_conn().prepare_general(prepared));
+            answer(&mut tk, read)
+        };
+        assert_eq!(read_after("execute p", "select @@last_plan_from_cache"), from_cache, "{prepared}");
+    }
+}
+
+/// Go `session.String`, which the line of a failed statement carries: the
+/// statement's transaction and the prepared statements of both protocols.
+#[test]
+fn a_failed_statements_line_describes_its_session_as_in_go() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 7117);
+    exec_all(&mut tk, &["create table sj (a int primary key auto_increment, b int)", "prepare s1 from 'select 1'"]);
+    let logged = Logged::new();
+    let failed = |tk: &mut _| {
+        let start = logged.0.string().len();
+        error(tk, "insert into sj values (9, 99999999999)");
+        let log = logged.0.string()[start..].to_owned();
+        let line = log.lines().find(|line| line.contains("run statement failed")).unwrap_or_else(|| panic!("{log}"));
+        let session = line.split_once("[session=\"").unwrap().1.split_once("}\"]").unwrap().0;
+        session.replace("\\n", "").replace("\\\"", "\"").split_whitespace().collect::<String>()
+    };
+    exec_all(&mut tk, &["insert into sj (b) values (5)", "begin"]);
+    let start_ts = answer(&mut tk, "select @@tidb_current_ts");
+    let described = failed(&mut tk);
+    let expected = format!(
+        r#"{{"currDBName":"test","id":7117,"preparedStmtCount":1,"status":3,"strictMode":true,"txn":"{start_ts}","user":"#
+    );
+    assert!(described.starts_with(&expected), "{described}");
+    exec_all(&mut tk, &["rollback"]);
+    let described = failed(&mut tk);
+    let expected = r#"{"currDBName":"test","id":7117,"preparedStmtCount":1,"status":2,"strictMode":true,"user":"#;
+    assert!(described.starts_with(expected), "{described}");
+}
+
+/// Go `handleStmtFetch` clears the warnings, their counts and the chunk
+/// allocator's flag of the statement before; the answers are a Go server's.
+#[test]
+fn a_cursor_fetch_leaves_no_state_of_the_statement_before() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 1);
+    let state = "select @@warning_count, @@error_count, @@last_sql_use_alloc";
+    let warned = "select cast('x' as signed)";
+    answer(&mut tk, warned);
+    assert!(answer(&mut tk, state).starts_with("1|0|"));
+    answer(&mut tk, warned);
+    tk.reset_context_to_fetch();
+    assert_eq!(answer(&mut tk, state), "0|0|0");
+}

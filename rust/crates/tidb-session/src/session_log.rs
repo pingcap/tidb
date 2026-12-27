@@ -85,36 +85,43 @@ impl Session {
         Field::new("label", Value::Str(self.get_sql_label().to_owned()))
     }
 
-    /// Go `session.String`.
+    /// Go `session.String`: the map's keys in order, the user's fields as
+    /// `UserIdentity` declares them.
     pub(crate) fn string(&self) -> String {
+        #[derive(serde::Serialize)]
+        struct Data<'a> {
+            #[serde(rename = "currDBName")]
+            current_db: &'a str,
+            id: u64,
+            #[serde(rename = "lastInsertID", skip_serializing_if = "Option::is_none")]
+            last_insert_id: Option<u64>,
+            #[serde(rename = "preparedStmtCount", skip_serializing_if = "Option::is_none")]
+            prepared_stmt_count: Option<i64>,
+            #[serde(rename = "snapshotTS", skip_serializing_if = "Option::is_none")]
+            snapshot_ts: Option<u64>,
+            status: u32,
+            #[serde(rename = "strictMode")]
+            strict_mode: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            txn: Option<String>,
+            #[serde(serialize_with = "tidb_model::table::user_identity_serde::serialize")]
+            user: Option<&'a tidb_parser::auth::UserIdentity>,
+        }
         let vars = self.vars();
-        let user = self.extension_user().map(|user| {
-            serde_json::json!({
-                "Username": user.username,
-                "Hostname": user.hostname,
-                "CurrentUser": user.current_user,
-                "AuthUsername": user.auth_username,
-                "AuthHostname": user.auth_hostname,
-                "AuthPlugin": user.auth_plugin,
-            })
-        });
-        let mut data = serde_json::json!({
-            "id": self.connection_id(),
-            "user": user,
-            "currDBName": vars.current_db,
-            "status": u32::from(self.server_status_in_trans()) | (u32::from(self.is_autocommit()) << 1),
-            "strictMode": vars.sql_mode().has_strict_mode(),
-        });
-        if vars.snapshot_ts() != 0 {
-            data["snapshotTS"] = vars.snapshot_ts().into();
-        }
-        if self.last_insert_id() > 0 {
-            data["lastInsertID"] = self.last_insert_id().into();
-        }
-        if !self.prepared_statements.is_empty() {
-            data["preparedStmtCount"] = self.prepared_statements.len().into();
-        }
-        serde_json::to_string_pretty(&data).unwrap_or_default()
+        let non_zero = |value: u64| (value != 0).then_some(value);
+        let start_ts = u64::try_from(vars.current_tso.value()).unwrap_or(0);
+        serde_json::to_string_pretty(&Data {
+            current_db: &vars.current_db,
+            id: self.connection_id(),
+            last_insert_id: self.published_last_insert_id.read().and_then(non_zero),
+            prepared_stmt_count: Some(vars.prepared_stmt_entries()).filter(|count| *count > 0),
+            snapshot_ts: non_zero(vars.snapshot_ts()),
+            status: u32::from(self.server_status_in_trans()) | (u32::from(self.is_autocommit()) << 1),
+            strict_mode: vars.sql_mode().has_strict_mode(),
+            txn: non_zero(start_ts).map(|start_ts| start_ts.to_string()),
+            user: vars.user.as_deref(),
+        })
+        .unwrap_or_default()
     }
 
     /// Go `sqlForLog` of the running statement.

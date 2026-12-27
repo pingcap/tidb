@@ -2303,9 +2303,11 @@ impl<'s> ClusterServerSession<'s> {
         self.session
             .load_common_global_variables_if_needed()
             .map_err(map_error)?;
-        let parsed = (*self.session).parse_statement(sql).map_err(map_error)?;
-        self.session.restore_statement_variables();
+        let parsed = self.session.parse_and_reset_context_to_prepare(sql).map_err(map_error)?;
         if classify_transaction_control_stmt(&parsed).is_some() {
+            if self.session.vars().enable_prepared_plan_cache() {
+                self.session.warn_skip_prepared_plan_cache(tidb_planner::plan_cacheable_checker::NOT_CACHEABLE_STATEMENT);
+            }
             return Ok(PreparedGeneral::with_transaction_control(sql, parsed));
         }
         // Go `PrepareExec` plans against the transaction's infoschema

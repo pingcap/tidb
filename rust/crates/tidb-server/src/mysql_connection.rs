@@ -43,9 +43,9 @@ use crate::auth_exchange::AuthSwitchRequest;
 use crate::configured_user_store::{AuthenticatedIdentity, AuthenticationFailure, ConfiguredUserStore};
 use crate::connection_writers::{
     access_denied_message, account_locked_message, prepared_parameter_column,
-    write_affected_rows_ok_with_info, write_malformed_packet,
+    plain_mysql_error, write_affected_rows_ok_with_info, write_malformed_packet,
     write_eof_or_ok, write_error, write_ok, write_packet_to, write_payload, write_query_error,
-    write_query_error_at, write_unknown_statement, ConnectionPacketOutput, TcpResultSetSink,
+    write_query_error_at, write_sql_error, write_unknown_statement, ConnectionPacketOutput, TcpResultSetSink,
     WireFraming,
 };
 use crate::cursor_state::{CursorFetchError, CursorResultSet, CursorState, LazyCursorState};
@@ -220,15 +220,18 @@ const ER_USER_ACCESS_DENIED_BLOCKED_BY_PASSWORD_LOCK: u16 = 3955;
 /// an EXPIRED password gets when the server refuses expired logins.
 const ER_MUST_CHANGE_PASSWORD_LOGIN: u16 = 1862;
 pub(crate) const ER_UNKNOWN_ERROR: u16 = 1105;
-const ER_WRONG_ARGUMENTS: u16 = 1210;
-pub(crate) const ER_UNKNOWN_STMT_HANDLER: u16 = 1243;
 
 /// Go `clientConn.dispatch`'s default arm (`pkg/server/conn.go:1592-1593`)
 /// for a command byte with no owner. This is deliberately distinct from
 /// `ER_UNKNOWN_COM_ERROR` (1047), which is Go's errno for a *known* command
 /// such as `COM_FIELD_LIST` that this node has not implemented.
 fn unknown_command_error(code: u8) -> SqlQueryError {
-    SqlQueryError::unknown(format!("command {code} not supported now"))
+    plain_mysql_error(&tidb_mysql::errors::SqlError::new_f(
+        ER_UNKNOWN_ERROR,
+        "command %d not supported now",
+        &[],
+        &[code.into()],
+    ))
 }
 
 /// The SQL type Go `handleQuery` counts its one statement under: EXECUTE
@@ -818,7 +821,7 @@ fn record_client_warnings<O: ConnectionPacketOutput + ?Sized, S: QuerySession>(
     }
 }
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
     /// Whether this command's response already counted its warnings. Go
     /// counts them in `clientConn.flush`, which ends every response; a
     /// response path that does not count them itself is counted once when
@@ -1336,15 +1339,13 @@ fn gateway_tls_state(attr_value: &str) -> Option<tidb_variable::vars::TlsConnect
     })
 }
 
-/// Go's `Error()` of a refused login. The unknown errors, such as `Unknown auth
+/// The error of a refused login. The unknown errors, such as `Unknown auth
 /// plugin` and `malform packet error`, are plain ones without a class.
-fn refusal_text(code: u16, message: &[u8]) -> String {
-    let message = String::from_utf8_lossy(message);
-    if code == ER_UNKNOWN_ERROR {
-        message.into_owned()
-    } else {
-        format!("[server:{code}]{message}")
-    }
+fn login_error(code: u16, state: [u8; 5], message: impl Into<String>) -> SqlQueryError {
+    let identity = (code != ER_UNKNOWN_ERROR).then(|| {
+        tidb_terror::TerrorIdentity::new(tidb_terror::TerrorClass::Server, tidb_terror::TerrorCode::new(code as isize))
+    });
+    SqlQueryError::new(code, state, message).with_identity(identity)
 }
 
 /// Go `TiDBDriver.OpenCtx` runs `session.SetCollation`
@@ -1383,31 +1384,22 @@ fn refuse_connection<O: ConnectionPacketOutput + ?Sized>(
     exit: ConnectionExit,
 ) -> Result<ConnectionReport, MysqlConnectionError> {
     events.refuse(error);
-    write_query_error_at(output, sequence, error, protocol_41)?;
+    write_sql_error(output, sequence, error, protocol_41)?;
     Ok(ConnectionReport { connection_id, queries: 0, commands, exit })
 }
 
-/// An authentication refusal: the error packet, then the connection's end.
-#[allow(clippy::too_many_arguments)]
+/// A refused login: the error packet, then the connection's end.
 fn rejected_login<O: ConnectionPacketOutput + ?Sized>(
     events: &mut ConnectionExtensions,
     output: &mut O,
     sequence: u8,
-    code: u16,
-    state: [u8; 5],
-    message: impl AsRef<[u8]>,
+    error: &SqlQueryError,
     protocol_41: bool,
     connection_id: u64,
     commands: ConnectionCommandCounts,
 ) -> Result<ConnectionReport, MysqlConnectionError> {
-    events.info.error = Some(refusal_text(code, message.as_ref()));
-    write_error(output, sequence, code, state, message, protocol_41)?;
-    Ok(ConnectionReport {
-        connection_id,
-        queries: 0,
-        commands,
-        exit: ConnectionExit::AuthenticationRejected,
-    })
+    let exit = ConnectionExit::AuthenticationRejected;
+    refuse_connection(events, output, sequence, error, protocol_41, connection_id, commands, exit)
 }
 
 pub(crate) fn serve_mysql_connection_with_runtime<F: QuerySessionFactory>(
@@ -1627,9 +1619,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
                 events,
                 &mut output,
                 2,
-                tidb_mysql::errors::errcode::ErrNotSupportedAuthMode,
-                *b"08004",
-                tidb_mysql::errors::errname::ErrNotSupportedAuthMode.raw,
+                &login_error(tidb_mysql::errors::errcode::ErrNotSupportedAuthMode, *b"08004", tidb_mysql::errors::errname::ErrNotSupportedAuthMode.raw),
                 false,
                 connection_id,
                 *commands,
@@ -1670,9 +1660,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
                 events,
                 &mut output,
                 reply_sequence,
-                ER_UNKNOWN_ERROR,
-                *b"HY000",
-                message.as_bytes(),
+                &login_error(ER_UNKNOWN_ERROR, *b"HY000", message.into_owned()),
                 true,
                 connection_id,
                 *commands,
@@ -1712,9 +1700,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
                 events,
                 &mut output,
                 reply_sequence,
-                ER_SECURE_TRANSPORT_REQUIRED,
-                *b"HY000",
-                SECURE_TRANSPORT_REQUIRED_MESSAGE,
+                &login_error(ER_SECURE_TRANSPORT_REQUIRED, *b"HY000", SECURE_TRANSPORT_REQUIRED_MESSAGE),
                 response.capability & CLIENT_PROTOCOL_41 != 0,
                 connection_id,
                 *commands,
@@ -1728,9 +1714,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
                 events,
                 &mut output,
                 reply_sequence,
-                ER_ACCESS_DENIED_ERROR,
-                *b"28000",
-                access_denied_message(&response_user, &peer_addr.host(), &response.auth),
+                &login_error(ER_ACCESS_DENIED_ERROR, *b"28000", access_denied_message(&response_user, &peer_addr.host(), &response.auth)),
                 response.capability & CLIENT_PROTOCOL_41 != 0,
                 connection_id,
                 *commands,
@@ -1743,9 +1727,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
             events,
             &mut output,
             reply_sequence,
-            ER_ACCESS_DENIED_ERROR,
-            *b"28000",
-            access_denied_message(&response_user, &peer_addr.host(), &response.auth),
+            &login_error(ER_ACCESS_DENIED_ERROR, *b"28000", access_denied_message(&response_user, &peer_addr.host(), &response.auth)),
             protocol_41,
             connection_id,
             *commands,
@@ -1808,22 +1790,15 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     let cc_auth_plugin = std::cell::RefCell::new(auth_plugin);
     let identity = match authenticated {
         Ok(identity) => identity,
-        Err(AuthRefusal::Login { code, state, message }) => {
+        Err(AuthRefusal::Login(error)) => {
             return rejected_login(
                 events,
                 &mut output,
                 response_sequence,
-                code,
-                state,
-                message,
+                &error,
                 protocol_41,
                 connection_id,
                 *commands,
-            )
-        }
-        Err(AuthRefusal::Query(error)) => {
-            return refuse_connection(
-                events, &mut output, response_sequence, &error, protocol_41, connection_id, *commands, ConnectionExit::AuthenticationRejected,
             );
         }
         Err(AuthRefusal::Io(error)) => return Err(error),
@@ -2031,7 +2006,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         use tidb_server_internal_util::parse_null_term_string;
         let mut sequence = 1_u8;
         let malformed = |output: &mut PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>| {
-            write_error(output, 1, ER_UNKNOWN_ERROR, *b"HY000", tidb_mysql::errors::ERR_MALFORM_PACKET, protocol_41)
+            write_malformed_packet(output, protocol_41)
         };
         let (user, data) = parse_null_term_string(data);
         let mut new_user = String::from_utf8_lossy(user).into_owned();
@@ -2095,13 +2070,10 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         );
         let identity = match authenticated {
             Ok(identity) => identity,
-            Err(AuthRefusal::Login { code, state, message }) => {
-                return write_error(output, sequence, code, state, message, protocol_41).map(|()| None);
-            }
-            Err(AuthRefusal::Query(error) | AuthRefusal::Storage(error)) => {
+            Err(AuthRefusal::Io(error)) => return Err(error),
+            Err(AuthRefusal::Login(error) | AuthRefusal::Storage(error)) => {
                 return write_query_error_at(output, sequence, &error, protocol_41).map(|()| None);
             }
-            Err(AuthRefusal::Io(error)) => return Err(error),
         };
         let mut context = session_context.clone();
         context.identity = identity.clone();
@@ -2433,10 +2405,15 @@ fn log_dispatch_failure<S: QuerySession>(
     prepared: &PreparedStatementRegistry,
     error: &SqlQueryError,
 ) {
+    // Go `logutil.Logger(ctx)`.
+    let logger = tidb_logutil::with_session_alias(
+        &tidb_logutil::with_conn_id(&tidb_logutil::bg_logger(), connection_id),
+        engine.session_alias(),
+    );
     if error.identity
         == Some(tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.identity())
     {
-        tidb_log::debug(
+        logger.debug(
             "Expected error for FOR UPDATE NOWAIT",
             &[crate::zap_error(error.error_string())],
         );
@@ -2485,7 +2462,7 @@ fn log_dispatch_failure<S: QuerySession>(
         _ => command_name.map_or_else(|| String::from_utf8_lossy(data).into_owned(), str::to_owned),
     };
     if sql == "select $$" {
-        tidb_log::debug(
+        logger.debug(
             "command dispatched failed for `select $$`, this is expected",
             &[],
         );
@@ -2534,7 +2511,7 @@ fn log_dispatch_failure<S: QuerySession>(
             )),
         ),
     ];
-    tidb_log::warn("command dispatched failed", &fields);
+    logger.warn("command dispatched failed", &fields);
 }
 
 impl<S: QuerySession> CommandConnection<S> {
@@ -2964,14 +2941,8 @@ fn run_connection_commands<S: QuerySession>(
             let command = match decode_command(&payload) {
                 Ok(command) => command,
                 Err(error) => {
-                    write_error(
-                        output,
-                        1,
-                        ER_UNKNOWN_COM_ERROR,
-                        ER_UNKNOWN_COM_ERROR_STATE,
-                        error.to_string(),
-                        protocol_41,
-                    )?;
+                    let error = SqlQueryError::new(ER_UNKNOWN_COM_ERROR, ER_UNKNOWN_COM_ERROR_STATE, error.to_string());
+                    write_query_error(output, &error, protocol_41)?;
                     return Ok(None);
                 }
             };
@@ -3035,6 +3006,17 @@ fn run_connection_commands<S: QuerySession>(
             record_client_warnings(&*output, &*engine);
         }
         if let Some(error) = crate::connection_writers::take_query_failure() {
+            // Go `conn.go:1302`: by the error's identity (a `*terror.Error`'s
+            // RFC code, else "unknown") and each database of the statement.
+            let label = tidb_metrics::server::execute_error_to_label(error.identity);
+            let resource_group = crate::query_metrics::current_connection_resource_group();
+            engine.with_statement_metrics(&mut |dbs, _| {
+                for db in dbs {
+                    tidb_metrics::server::EXECUTE_ERROR_TOTAL
+                        .with_label_values(&[&*label, &*db, &*resource_group])
+                        .inc();
+                }
+            });
             log_dispatch_failure(
                 engine,
                 connection_id,
@@ -3457,14 +3439,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                     StmtRetry::Answer(error) => error,
                                 };
                                 end_stmt_retry(engine, &mut was_retrying);
-                                write_error(
-                                    output,
-                                    sequence,
-                                    error.code,
-                                    error.state,
-                                        error.message.clone(),
-                                    protocol_41,
-                                )?;
+                                write_query_error_at(output, sequence, &error, protocol_41)?;
                                     *pending_extension = None;
                                     engine.on_extension_stmt_end(
                                         true,
@@ -3542,14 +3517,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     ) {
                         Ok(packet) => packet,
                         Err(error) => {
-                            write_error(
-                                output,
-                                1,
-                                error.mysql_error_code().unwrap_or(ER_UNKNOWN_ERROR),
-                                *b"HY000",
-                                error.to_string(),
-                                protocol_41,
-                            )?;
+                            write_query_error(output, &SqlQueryError::from(&error), protocol_41)?;
                             return Ok(None);
                         }
                     };
@@ -3601,13 +3569,13 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     {
                         Ok(execute) => execute,
                         Err(error) => {
-                            let code = error.mysql_error_code().unwrap_or(ER_UNKNOWN_ERROR);
+                            let answer = SqlQueryError::from(&error);
                             // Go `ExecBinaryParam` runs inside the statement,
                             // whose error a later OK packet still counts.
                             if error == crate::prepared_statement::PreparedStatementError::MalformPacket {
-                                engine.record_parse_failure(&SqlQueryError::unknown(error.to_string()));
+                                engine.record_parse_failure(&answer);
                             }
-                            write_error(output, 1, code, *b"HY000", error.to_string(), protocol_41)?;
+                            write_query_error(output, &answer, protocol_41)?;
                             return Ok(None);
                         }
                     };
@@ -3655,11 +3623,10 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     let mut extension_error = None;
                     'attempt: loop {
                     // The attempt's error, answered once the transaction
-                    // has classified it: whether the execute raised it
-                    // (rather than the first row's write), and whether a
-                    // re-run may answer instead (Go `stmtRetrySafe`; a
-                    // cursor or a written row makes the attempt unsafe).
-                    let mut unanswered: Option<(SqlQueryError, bool, bool)> = None;
+                    // has classified it, and whether a re-run may answer
+                    // instead (Go `stmtRetrySafe`; a cursor or a written row
+                    // makes the attempt unsafe).
+                    let mut unanswered: Option<(SqlQueryError, bool)> = None;
                     let mut answer_sequence = 1;
                     // Go's read-only cursor: the execute materializes the
                     // rows, holds them on the statement, and answers with
@@ -3729,7 +3696,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                         }
                                         Err(PreparedCursorOpenError::Query(error)) => {
                                             drop(result);
-                                            unanswered = Some((error, true, false));
+                                            unanswered = Some((error, false));
                                         }
                                         Err(PreparedCursorOpenError::Transport(error)) => {
                                             return Err(error);
@@ -3748,7 +3715,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                             }
                             // Go: an execute error is `stmtRetrySafe`
                             // even under a cursor.
-                            Err(error) => unanswered = Some((error, true, true)),
+                            Err(error) => unanswered = Some((error, true)),
                         }
                         match detached {
                             Some(Ok((source, sizes))) => match open_lazy_cursor(
@@ -3766,14 +3733,14 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                     commands.stmt_execute_successes += 1;
                                 }
                                 Err(PreparedCursorOpenError::Query(error)) => {
-                                    unanswered = Some((error, true, false));
+                                    unanswered = Some((error, false));
                                 }
                                 Err(PreparedCursorOpenError::Transport(error)) => {
                                     return Err(error);
                                 }
                             },
                                 Some(Err(error)) => {
-                                    unanswered = Some((error, true, false));
+                                    unanswered = Some((error, false));
                                 }
                             None => {}
                         }
@@ -3826,7 +3793,6 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                     answer_sequence = next_sequence;
                                     unanswered = Some((
                                         SqlQueryError::from(error.cause),
-                                        false,
                                         error.retryable,
                                     ));
                                 }
@@ -3838,7 +3804,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         Ok(GeneralExecuteOutcome::Write(outcome)) => {
                             write_outcome = Some(outcome);
                         }
-                        Err(error) => unanswered = Some((error, true, true)),
+                        Err(error) => unanswered = Some((error, true)),
                     }
                     if let Some(outcome) = write_outcome {
                         let info = engine.statement_info();
@@ -3856,7 +3822,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         commands.stmt_execute_successes += 1;
                     }
                     }
-                    if let Some((error, executed, safe)) = unanswered {
+                    if let Some((error, safe)) = unanswered {
                         let error = match stmt_retry_after_error(engine, error, safe, retried) {
                             StmtRetry::Retry => {
                                 retried = true;
@@ -3871,19 +3837,8 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                             }
                             StmtRetry::Answer(error) => error,
                         };
-                            extension_error = Some(error.error_string());
-                        if executed {
-                            write_query_error(output, &error, protocol_41)?;
-                        } else {
-                            write_error(
-                                output,
-                                answer_sequence,
-                                error.code,
-                                error.state,
-                                error.message,
-                                protocol_41,
-                            )?;
-                        }
+                        extension_error = Some(error.error_string());
+                        write_query_error_at(output, answer_sequence, &error, protocol_41)?;
                     }
                     break 'attempt;
                     }
@@ -3966,14 +3921,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     // as well.  Keep both packets: clients expect the second
                     // response and consume it before sending their next command.
                     let Some(subcommand) = data.first().copied() else {
-                        write_error(
-                            output,
-                            1,
-                            ER_UNKNOWN_ERROR,
-                            *b"HY000",
-                            "malform packet error",
-                            protocol_41,
-                        )?;
+                        write_malformed_packet(output, protocol_41)?;
                         return Ok(None);
                     };
                     let mut next_sequence = 1;
@@ -4059,14 +4007,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     let statement_id = match prepared.insert(statement) {
                         Ok(statement_id) => statement_id,
                         Err(message) => {
-                            write_error(
-                                output,
-                                1,
-                                ER_UNKNOWN_ERROR,
-                                *b"HY000",
-                                message,
-                                protocol_41,
-                            )?;
+                            write_query_error(output, &SqlQueryError::unknown(message), protocol_41)?;
                             return Ok(None);
                         }
                     };
@@ -4088,14 +4029,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         Ok(packets) => packets,
                         Err(error) => {
                             drop(prepared.remove(statement_id, engine));
-                            write_error(
-                                output,
-                                1,
-                                ER_UNKNOWN_ERROR,
-                                *b"HY000",
-                                error.to_string(),
-                                protocol_41,
-                            )?;
+                            write_query_error(output, &SqlQueryError::from(&error), protocol_41)?;
                             return Ok(None);
                         }
                     };
@@ -4140,14 +4074,13 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                 }
                                 // Go `AppendParam`'s own
                                 // `ErrWrongArguments("stmt_send_longdata")`.
-                                Err(AppendParamError::ParameterOutOfRange) => write_error(
-                                    output,
-                                    1,
-                                    ER_WRONG_ARGUMENTS,
-                                    *b"HY000",
-                                    "Incorrect arguments to stmt_send_longdata",
-                                    protocol_41,
-                                )?,
+                                Err(AppendParamError::ParameterOutOfRange) => {
+                                    let error = tidb_mysql::errors::SqlError::new(
+                                        tidb_errno::errcode::ErrWrongArguments,
+                                        &["stmt_send_longdata".into()],
+                                    );
+                                    write_query_error(output, &plain_mysql_error(&error), protocol_41)?;
+                                }
                             }
                         }
                         Err(_) => write_malformed_packet(output, protocol_41)?,
@@ -4183,36 +4116,28 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                 }
                 Command::StmtFetch(bytes) => {
                     commands.stmt_fetch_commands += 1;
+                    if let Some(session) = engine.migration_session() {
+                        session.reset_context_to_fetch();
+                    }
                     let (statement_id, fetch_size) = match decode_prepared_statement_fetch(&bytes) {
                         Ok(decoded) => decoded,
                         Err(_error) => {
-                            write_error(
-                                output,
-                                1,
-                                ER_UNKNOWN_ERROR,
-                                *b"HY000",
-                                tidb_mysql::errors::ERR_MALFORM_PACKET,
-                                protocol_41,
-                            )?;
+                            write_malformed_packet(output, protocol_41)?;
                             return Ok(None);
                         }
                     };
-                    if prepared.get(statement_id).is_none() {
+                    let Some(statement) = prepared.get(statement_id).map(|entry| Arc::clone(&entry.statement)) else {
                         write_unknown_statement(output, statement_id, "stmt_fetch", protocol_41)?;
                         return Ok(None);
-                    }
+                    };
                     let Some(mut cursor) = prepared.take_cursor(statement_id) else {
-                        // Go `ErrSpCursorNotOpen` (1326).
-                        write_error(
-                            output,
-                            1,
-                            1326,
-                            *b"24000",
-                            "Cursor is not open",
-                            protocol_41,
-                        )?;
+                        let error = tidb_mysql::errors::SqlError::new(tidb_errno::errcode::ErrSpCursorNotOpen, &[]);
+                        write_query_error(output, &plain_mysql_error(&error), protocol_41)?;
                         return Ok(None);
                     };
+                    let _process_statement = engine.migration_session().and_then(|session| {
+                        session.retain_process_statement_with_digest(statement.sql(), statement.digest())
+                    });
                     // Go sends up to fetch_size binary rows and an EOF; when the
                     // iterator is exhausted the EOF drops the cursor bit, sets
                     // ServerStatusLastRowSend, and the statement resets.
@@ -4242,14 +4167,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                             commands.stmt_fetch_successes += 1;
                         }
                         Err(CursorFetchError::Execution { error, sequence }) => {
-                            write_error(
-                                output,
-                                sequence,
-                                error.code,
-                                error.state,
-                                error.message,
-                                protocol_41,
-                            )?;
+                            write_query_error_at(output, sequence, &SqlQueryError::from(error), protocol_41)?;
                         }
                         Err(CursorFetchError::Transport(error)) => return Err(error),
                     }
@@ -4516,7 +4434,7 @@ mod unknown_command_tests {
         let error = unknown_command_error(0xfa);
         assert_eq!(error.code, 1105);
         assert_eq!(error.state, *b"HY000");
-        assert_eq!(error.message, "command 250 not supported now");
+        assert_eq!(error.message, "ERROR 1105 (HY000): command 250 not supported now");
     }
 }
 
@@ -5164,13 +5082,7 @@ struct AuthFacts<'a> {
 /// The error Go's authentication answers a refused login with.
 enum AuthRefusal {
     /// A server error.
-    Login {
-        code: u16,
-        state: [u8; 5],
-        message: Vec<u8>,
-    },
-    /// Go `checkConnectionCount` / `checkUserConnectionCount`.
-    Query(SqlQueryError),
+    Login(SqlQueryError),
     /// The account store's own failure; an undetermined result writes nothing.
     Storage(SqlQueryError),
     /// The connection failed mid-exchange: nothing more is written.
@@ -5178,21 +5090,14 @@ enum AuthRefusal {
 }
 
 impl AuthRefusal {
-    fn login(code: u16, state: [u8; 5], message: impl AsRef<[u8]>) -> Self {
-        Self::Login {
-            code,
-            state,
-            message: message.as_ref().to_vec(),
-        }
+    fn login(code: u16, state: [u8; 5], message: impl Into<String>) -> Self {
+        Self::Login(login_error(code, state, message))
     }
 
     /// Go's `zap.Error(err)` of the refusal.
     fn log_field(&self) -> tidb_log::Field {
         match self {
-            Self::Login { code, message, .. } => {
-                crate::zap_error(refusal_text(*code, message))
-            }
-            Self::Query(error) | Self::Storage(error) => crate::zap_error(error.error_string()),
+            Self::Login(error) | Self::Storage(error) => crate::zap_error(error.error_string()),
             Self::Io(error) => crate::zap_error(error),
         }
     }
@@ -5220,7 +5125,7 @@ fn authenticate<R: AuthPacketReader, O: ConnectionPacketOutput + ?Sized>(
     let mut auth_response = auth.to_vec();
     if tidb_config_deploymode::is_starter() && client_plugin != tidb_mysql::consts::AuthTiDBSessionToken {
         match_identity_with_variants(facts.users, &tidb_keyspace::get_username_policy(), user, &facts.peer_addr.host())
-            .map_err(AuthRefusal::Query)?;
+            .map_err(AuthRefusal::Login)?;
     }
     let user = user.as_str();
     let new_auth = answer_of_auth_plugin(exchange, facts, user, auth, &mut client_plugin, plugin_auth, auth_plugin, auth_method)
@@ -5401,12 +5306,12 @@ fn open_session_and_do_auth<R: AuthPacketReader, O: ConnectionPacketOutput + ?Si
     // `openSession`'s `checkConnectionCount` (a change of user opened its
     // session before the plugin check), then `checkUserConnectionCount`.
     if handshake {
-        facts.clients.check_connection_count().map_err(AuthRefusal::Query)?;
+        facts.clients.check_connection_count().map_err(AuthRefusal::Login)?;
     }
     facts
         .user_resource
         .check_user_connection_count(facts.users, user, &host)
-        .map_err(AuthRefusal::Query)?;
+        .map_err(AuthRefusal::Login)?;
     // `auth_socket` is refused off a Unix socket.
     if !facts.peer_addr.is_unix_socket() && client_plugin == tidb_mysql::consts::AuthSocket {
         let error = tidb_server_err::ERR_ACCESS_DENIED_NO_PASSWORD.gen_with_stack_by_args(&[
