@@ -5560,6 +5560,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "regex",
+ "serde",
  "serde_json",
  "tidb-ast",
  "tidb-autoid",

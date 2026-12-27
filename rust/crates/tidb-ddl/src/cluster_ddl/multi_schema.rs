@@ -21,7 +21,8 @@
 //! version; then finishes them one by one. A sub-job that fails before that
 //! point rolls every sub-job back in reverse order.
 
-use super::add_index::{action_step, update_version_and_table_info, ReorgOutcome};
+use super::add_index::{action_step, ReorgOutcome};
+use super::table::update_version_and_table_info;
 use super::*;
 use tidb_model::{GoAny, JobArgs, MultiSchemaInfo, SubJob};
 

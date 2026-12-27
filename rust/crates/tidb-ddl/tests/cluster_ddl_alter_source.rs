@@ -304,7 +304,7 @@ fn set_and_drop_column_default_rewrite_the_stored_column() {
     )
     .expect_err("a missing column is refused");
     assert!(
-        error.equal(&tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS)
+        error.equal(&tidb_dbterror::ERR_BAD_FIELD)
             && error.to_string().contains("Unknown column 'nope'"),
         "{error:?}"
     );
@@ -368,7 +368,7 @@ fn rename_index_rewrites_the_name_and_rejects_a_collision() {
     )
     .expect_err("a collision is refused");
     assert!(
-        error.equal(&tidb_dbterror::ERR_DUP_KEY_NAME)
+        error.equal(&tidb_infoschema::infoschema_errors::ERR_KEY_NAME_DUPLICATE)
             && error.to_string().contains("Duplicate key name 'ib'"),
         "{error:?}"
     );

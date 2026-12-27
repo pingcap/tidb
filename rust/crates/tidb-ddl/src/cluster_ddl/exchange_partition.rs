@@ -22,6 +22,7 @@
 use super::add_index::{action_step, AddIndexReorg, ReorgOutcome};
 use super::add_index::{ReorgResult, ReorgStageRequest};
 use super::executor_alter::{Executor, ExecutorResult};
+use super::table::job_args;
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_model::Ident;
@@ -127,14 +128,7 @@ fn exchange_args(
     ),
     DdlPlanError,
 > {
-    let args = tidb_model::get_exchange_table_partition_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("EXCHANGE PARTITION has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_exchange_table_partition_args)?;
     let read = {
         let args = args.read();
         ExchangeArgs {

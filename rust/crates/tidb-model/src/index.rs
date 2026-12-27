@@ -811,6 +811,21 @@ impl IndexInfo {
         }
     }
 
+    /// The name of this temporary index of a MODIFY COLUMN once the index
+    /// `from` it stands for is called `to`; `None` when it stands for another.
+    pub fn renamed_temp_index(&self, from: &CiString, to: &CiString) -> Option<CiString> {
+        let (prefix, origin) = if self.is_changing() {
+            (CHANGING_INDEX_PREFIX, self.get_changing_origin_name())
+        } else if self.is_removing() {
+            (REMOVING_OBJ_PREFIX, self.get_removing_origin_name())
+        } else {
+            return None;
+        };
+        let suffix = &self.name.original()[prefix.len() + origin.len()..];
+        tidb_mysql::equal_fold(&origin, from.original())
+            .then(|| CiString::new(format!("{prefix}{}{suffix}", to.original())))
+    }
+
     /// Go `HasPrefixIndex`: whether any column uses a prefix length.
     pub fn has_prefix_index(&self) -> bool {
         // Go compares against types.UnspecifiedLength (-1).

@@ -24,6 +24,7 @@
 //! `reorgCtx.doneCh` -- from the job's in-memory schema state.
 
 use super::executor_alter::{Executor, ExecutorResult};
+use super::table::{job_args, update_version_and_table_info};
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_model::Ident;
@@ -1003,97 +1004,6 @@ pub(super) fn job_reorg_type(job: &Job) -> tidb_model::ReorgType {
     job.reorg_meta.as_ref().map_or(tidb_model::ReorgType::NONE, |meta| meta.read().reorg_type)
 }
 
-/// Go `updateVersionAndTableInfo`: when the state moved, the version bump
-/// with its diff (`updateSchemaVersion`), then the table write
-/// (`updateTable` -> `Mutator.UpdateTable`), both through the step's
-/// transaction.
-pub(super) fn update_version_and_table_info(
-    txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    database_id: i64,
-    info: &mut TableInfo,
-    should_update_version: bool,
-    start_ts: u64,
-) -> Result<DdlWrite, DdlPlanError> {
-    table_step_with_diff(
-        txn,
-        active,
-        database_id,
-        info,
-        should_update_version,
-        start_ts,
-        |_| {},
-    )
-}
-
-/// [`update_version_and_table_info`] whose diff `fill` completes, as Go's `updateSchemaVersion`
-/// does per action (the affected physical tables of a partition job).
-pub(super) fn table_step_with_diff(
-    txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    database_id: i64,
-    info: &mut TableInfo,
-    should_update_version: bool,
-    start_ts: u64,
-    fill: impl FnOnce(&mut SchemaDiff),
-) -> Result<DdlWrite, DdlPlanError> {
-    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr") {
-        match value.int() {
-            1 => {
-                return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
-                    "mock update version and tableInfo error",
-                )))
-            }
-            2 => {
-                // "We change it cancelled directly here, because we want to
-                // get the original error with the job id appended."
-                active.job.state = JobState::CANCELLED;
-                return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(format!(
-                    "mock update version and tableInfo error, jobID={}",
-                    active.job.id
-                ))));
-            }
-            _ => {}
-        }
-    }
-    let meta = txn.meta();
-    // Go: one multi-schema step publishes one version, the sub-jobs after the
-    // first skipping theirs.
-    let should_update_version = should_update_version && !skips_version(&active.job);
-    let (schema_version, diff) = if should_update_version {
-        let mut diff = SchemaDiff {
-            action_type: active.job.type_,
-            schema_id: database_id,
-            table_id: info.id,
-            ..SchemaDiff::default()
-        };
-        fill(&mut diff);
-        update_schema_version(&meta, active, diff)?
-    } else {
-        (0, SchemaDiff::default())
-    };
-    // Go `updateTable`'s `needUpdateTs`: a public table's `UpdateTS` moves,
-    // except under the jobs that keep the table's identity in place.
-    let need_update_ts = info.state == SchemaState::PUBLIC
-        && !matches!(
-            active.job.type_,
-            ActionType::ACTION_TRUNCATE_TABLE
-                | ActionType::ACTION_TRUNCATE_TABLE_PARTITION
-                | ActionType::ACTION_RENAME_TABLE
-                | ActionType::ACTION_RENAME_TABLES
-                | ActionType::ACTION_EXCHANGE_TABLE_PARTITION
-        );
-    // Go `updateTable` stores the handler's table itself, whose new `UpdateTS`
-    // and `Revision` the job's history then shows.
-    if need_update_ts {
-        info.update_ts = start_ts;
-    }
-    meta.update_table(database_id, info)
-        .map_err(|error| job_meta_error(&meta, error))?;
-    // The step's meta writes are its transaction's.
-    Ok(versioned_write(active.job.id, Vec::new(), schema_version, diff))
-}
-
 pub(super) fn action_step(write: DdlWrite) -> PersistedDdlActionStep {
     PersistedDdlActionStep {
         write,
@@ -1338,9 +1248,7 @@ pub(super) fn plan_persisted_add_index_job_step(
             ),
         ));
     }
-    let args = tidb_model::get_modify_index_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| DdlPlanError::Encode("ADD INDEX job has nil args".to_owned()))?;
+    let args = job_args(active, tidb_model::get_modify_index_args)?;
     let index_args: Vec<tidb_model::IndexArg> = args
         .read()
         .index_args
@@ -1497,9 +1405,7 @@ pub(super) fn on_create_columnar_index(
     let stored = stored.read();
     let database_id = active.job.schema_id;
     tidb_ddl_build::table_info_build::check_table_type_for_columnar_index(&stored)?;
-    let args = tidb_model::get_modify_index_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| DdlPlanError::Encode("ADD COLUMNAR INDEX job has nil args".to_owned()))?;
+    let args = job_args(active, tidb_model::get_modify_index_args)?;
     let arg = args
         .read()
         .index_args

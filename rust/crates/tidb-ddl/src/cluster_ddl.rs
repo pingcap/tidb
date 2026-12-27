@@ -74,12 +74,6 @@ use tidb_ddl_build::column_types::resolve_charset_collation;
 
 use tidb_ddl_build::table_info_build::DdlAdmissionError;
 
-/// The catalog charset every object this node creates carries.
-///
-/// Go `charset.GetDefaultCharsetAndCollate`.
-const CATALOG_CHARSET: &str = "utf8mb4";
-/// The catalog collation paired with [`CATALOG_CHARSET`].
-const CATALOG_COLLATION: &str = "utf8mb4_bin";
 
 
 /// One column sub-action of a multi-action `ALTER TABLE`.
@@ -849,439 +843,6 @@ fn check_modify_generated_column(
     Ok(())
 }
 
-/// One sub-action's answer inside an evolving ALTER.
-enum AlterColumnOutcome {
-    Applied,
-    /// Nothing to change: the no-op Go returns early from.
-    AlreadySatisfied,
-}
-
-/// Go `ValidateRenameIndex` and `renameIndexes` over an EVOLVING `TableInfo`.
-fn apply_rename_index(
-    info: &mut TableInfo,
-    from: &str,
-    to: &str,
-) -> Result<AlterColumnOutcome, DdlPlanError> {
-    materialized_view::check_materialized_view_group_key_index_constraints(info, from, "RENAME INDEX")
-        .map_err(DdlPlanError::from_mysql_error)?;
-    if find_index(info, from).is_none() {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_KEY_NOT_EXISTS.gen_with_stack_by_args(&[
-                (from.to_owned()).into(),
-                info.name.original().into(),
-            ]),
-        ));
-    }
-    // Case-SENSITIVE equality is the no-op test: `inDex` -> `IndEX` is a real
-    // rename that only changes the stored spelling.
-    if from == to {
-        return Ok(AlterColumnOutcome::AlreadySatisfied);
-    }
-    let from_lower = from.go_to_lower();
-    let to_lower = to.go_to_lower();
-    if from_lower != to_lower {
-        if let Some(existing) = find_index(info, to) {
-            return Err(DdlPlanError::from(
-                tidb_dbterror::ERR_DUP_KEY_NAME.gen_with_stack_by_args(&[(existing
-                    .read()
-                    .name
-                    .original()
-                    .to_owned())
-                .into()]),
-            ));
-        }
-    }
-    // Go `renameIndexes` walks every index and renames each one whose name
-    // matches, rather than stopping at the first, then renames the expression
-    // index's key parts and hidden columns (`renameExpressionIndexColumnRefs`
-    // and `onRenameIndex`'s `renameHiddenColumns`, Issue 51431): a hidden
-    // column left under the old name would collide with the next index of
-    // that name.
-    for candidate in info.indices.iter_deref() {
-        let mut candidate = candidate.write();
-        if candidate.name.lowercase() == from_lower {
-            candidate.name = CiString::new(to.to_owned());
-        }
-    }
-    rename_expression_index_column_refs(info, from, to);
-    rename_hidden_columns(info, from, to);
-    Ok(AlterColumnOutcome::Applied)
-}
-
-/// Go `getExpressionIndexOriginName`: `_V$_<index>_<n>` -> `<index>`.
-fn get_expression_index_origin_name(name: &str) -> &str {
-    let column_name = name.strip_prefix("_V$_").unwrap_or(name);
-    match column_name.rfind('_') {
-        Some(position) => &column_name[..position],
-        None => column_name,
-    }
-}
-
-/// Go `strings.Replace(s, from, to, 1)`.
-fn replace_first(text: &str, from: &str, to: &str) -> String {
-    text.replacen(from, to, 1)
-}
-
-/// Go `strings.Replace` on a `CIStr`'s original spelling (its lower-case
-/// form follows).
-fn rename_ci_first(name: &CiString, from: &str, to: &str) -> CiString {
-    CiString::new(replace_first(name.original(), from, to))
-}
-
-/// Go `renameExpressionIndexColumnRefs`.
-fn rename_expression_index_column_refs(info: &TableInfo, from: &str, to: &str) {
-    for index in info.indices.iter_deref() {
-        for part in index.read().columns.iter_deref() {
-            let mut part = part.write();
-            let hidden = info
-                .columns
-                .get(part.offset as usize)
-                .is_some_and(|column| column.read().hidden);
-            if hidden && get_expression_index_origin_name(part.name.original()) == from {
-                part.name = rename_ci_first(&part.name, from, to);
-            }
-        }
-    }
-}
-
-/// Go `renameHiddenColumns`.
-fn rename_hidden_columns(info: &TableInfo, from: &str, to: &str) {
-    for column in info.columns.iter_deref() {
-        let mut column = column.write();
-        if column.hidden && get_expression_index_origin_name(column.name.original()) == from {
-            column.name = rename_ci_first(&column.name, from, to);
-        }
-    }
-}
-
-/// Go `validateAlterIndexVisibility` and `setIndexVisibility` over an
-/// EVOLVING `TableInfo`.
-fn apply_index_visibility(
-    info: &mut TableInfo,
-    index: &str,
-    invisible: bool,
-) -> Result<AlterColumnOutcome, DdlPlanError> {
-    if invisible {
-        materialized_view::check_materialized_view_group_key_index_constraints(info, index, "ALTER INDEX INVISIBLE")
-            .map_err(DdlPlanError::from_mysql_error)?;
-    }
-    // The index must exist AND be public, else `ErrKeyNotExists`.
-    let found = find_index(info, index)
-        .filter(|candidate| candidate.read().state == tidb_model::SchemaState::PUBLIC);
-    let Some(found) = found else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_KEY_NOT_EXISTS.gen_with_stack_by_args(&[
-                (index.to_owned()).into(),
-                info.name.original().into(),
-            ]),
-        ));
-    };
-    // Go's early return: a visibility that already matches finishes the job
-    // without touching the table.
-    if found.read().invisible == invisible {
-        return Ok(AlterColumnOutcome::AlreadySatisfied);
-    }
-    if invisible && found.read().is_columnar_index() {
-        return Err(coded_refusal(
-            &tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE,
-            format!(
-                "INVISIBLE can not be used in {} INDEX",
-                found.read().tp.sql()
-            ),
-        ));
-    }
-    set_index_visibility(info, index, invisible);
-    Ok(AlterColumnOutcome::Applied)
-}
-
-/// Go `setIndexVisibility`: every index of that name, and the temporary
-/// index a MODIFY COLUMN builds to replace it (a changing index over a
-/// changing column, whose origin name matches case-insensitively; an
-/// ordinary index whose name merely has a suffix is not one).
-fn set_index_visibility(info: &TableInfo, name: &str, invisible: bool) {
-    let wanted = name.go_to_lower();
-    for candidate in info.indices.iter_deref() {
-        let matches = {
-            let read = candidate.read();
-            read.name.lowercase() == wanted
-                || (read.is_changing()
-                    && modify_column::is_temp_index(&read, info)
-                    && tidb_mysql::equal_fold(&read.get_changing_origin_name(), name))
-        };
-        if matches {
-            candidate.write().invisible = invisible;
-        }
-    }
-}
-
-/// Go `onSetDefaultValue` over an EVOLVING `TableInfo`.
-fn apply_set_column_default(
-    info: &mut TableInfo,
-    table: &str,
-    column: &str,
-    default_value: Option<&tidb_ast::Expr>,
-    context: &dyn DdlSessionContext,
-) -> Result<(), DdlPlanError> {
-    // Go resolves the target column before it looks at the new default at
-    // all, and a non-public one reads as absent.
-    let wanted = column.go_to_lower();
-    let Some(target) = info.columns.iter_deref().find(|candidate| {
-        let candidate = candidate.read();
-        candidate.name.lowercase() == wanted && candidate.state == tidb_model::SchemaState::PUBLIC
-    }) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS.gen_with_stack_by_args(&[
-                (column.to_owned()).into(),
-                (table.to_owned()).into(),
-            ]),
-        ));
-    };
-    // Go `ErrInvalidAutoRandom`: the shard bits own the column's values, so a
-    // default could never be written.
-    if default_value.is_some()
-        && info.auto_random_bits > 0
-        && target.read().field_type.has_flag(FieldTypeFlags::PRI_KEY)
-    {
-        return Err(DdlPlanError::from(
-            tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
-                ("auto_random is incompatible with default".to_owned()).into(),
-            ]),
-        ));
-    }
-    let mut target = target.write();
-    tidb_ddl_build::table_info_build::alter_column(column, &mut target, default_value, &context.metabuild_context())
-        .map_err(DdlPlanError::Admission)
-}
-
-/// Go refuses an ALTER TABLE charset change that names neither a charset nor
-/// a collation before it resolves anything.
-fn check_table_charset_named(charset: &str, collate: &str) -> Result<(), DdlPlanError> {
-    if charset.is_empty() && collate.is_empty() {
-        return Err(DdlPlanError::Admission(
-            tidb_ddl_build::table_info_build::DdlAdmissionError::from_terror(
-                &tidb_dbterror::ERR_UNKNOWN_CHARACTER_SET
-                    .gen_with_stack_by_args(&["".into()]),
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// Go `checkAlterTableCharset` and `onModifyTableCharsetAndCollate` over an
-/// EVOLVING `TableInfo`.
-#[allow(clippy::too_many_arguments)]
-/// Go `checkIndexLengthWithNewCharset`: every index's key length, summed over
-/// its parts with each column converted to the new charset, must still fit
-/// `MaxIndexLength` -- `CONVERT TO CHARACTER SET utf8mb4` quadruples a
-/// `varchar(1000) utf8` key part from 3000 to 4000 bytes.
-fn check_index_length_with_new_charset(
-    info: &TableInfo,
-    to_charset: &str,
-    to_collate: &str,
-) -> Result<(), DdlPlanError> {
-    // Copy all columns and replace the charset and collate.
-    let columns: Vec<tidb_model::ColumnInfo> = info
-        .columns
-        .iter_deref()
-        .map(|column| {
-            let mut column = column.read().clone_like_go();
-            if column.field_type.has_charset() {
-                column.field_type.set_charset_name(to_charset);
-                column.field_type.set_collation_name(to_collate);
-            } else {
-                column.field_type.set_charset_name("binary");
-                column.field_type.set_collation_name("binary");
-            }
-            column
-        })
-        .collect();
-    for index in info.indices.iter_deref() {
-        let index = index.read();
-        let parts = index
-            .columns
-            .iter_deref()
-            .map(|part| part.read().clone())
-            .collect::<Vec<_>>();
-        tidb_ddl_build::index::check_index_prefix_length(
-            &columns,
-            &parts,
-            index.get_columnar_index_type(),
-        )
-        .map_err(|error| {
-            DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error))
-        })?;
-    }
-    Ok(())
-}
-
-fn apply_table_charset_and_collate(
-    catalog: &SessionExtendedInfoSchema,
-    schema: &str,
-    info: &mut TableInfo,
-    charset: &str,
-    collate: &str,
-    overwrite_columns: bool,
-) -> Result<AlterColumnOutcome, DdlPlanError> {
-    let database = catalog.schema_by_name(schema)
-        .expect("locate_table resolved the database")
-        .clone();
-    // Go: an omitted charset keeps the table's own, and an omitted collation
-    // becomes that charset's default.
-    let to_charset = if charset.is_empty() {
-        info.charset.clone()
-    } else {
-        charset.to_owned()
-    };
-    let (to_charset, to_collate) = resolve_charset_collation(
-        &[
-            (to_charset.as_str(), collate),
-            (CATALOG_CHARSET, CATALOG_COLLATION),
-        ],
-        "",
-    )
-    .map_err(DdlPlanError::from_mysql_error)?;
-
-    // Go `checkAlterTableCharset`'s early return: the table already matches
-    // AND, when the columns are in scope, every non-binary column matches too.
-    if info.charset == to_charset && info.collate == to_collate {
-        let columns_settled = !overwrite_columns
-            || info.columns.iter_deref().all(|column| {
-                let column = column.read();
-                let column_charset = column.field_type.charset_name();
-                column_charset == "binary"
-                    || (column_charset == to_charset
-                        && column.field_type.collation().name() == to_collate)
-            });
-        if columns_settled {
-            return Ok(AlterColumnOutcome::AlreadySatisfied);
-        }
-    }
-
-    // Go resolves the table's ORIGINAL pair against its database before
-    // comparing, so a table that never named one is judged by what it
-    // actually inherited.
-    let database_info = database.read();
-    let (from_charset, from_collate) = resolve_charset_collation(
-        &[
-            (
-                if info.charset.is_empty() {
-                    database_info.charset.as_str()
-                } else {
-                    info.charset.as_str()
-                },
-                if info.collate.is_empty() {
-                    database_info.collate.as_str()
-                } else {
-                    info.collate.as_str()
-                },
-            ),
-            (CATALOG_CHARSET, CATALOG_COLLATION),
-        ],
-        "",
-    )
-    .map_err(DdlPlanError::from_mysql_error)?;
-    check_modify_charset_and_collation(
-        &to_charset,
-        &to_collate,
-        &from_charset,
-        &from_collate,
-        false,
-        "",
-    )?;
-
-    if overwrite_columns {
-        check_index_length_with_new_charset(info, &to_charset, &to_collate)?;
-        // Go checks every column BEFORE it rewrites any of them, so a refusal
-        // leaves the table exactly as it was.
-        for column in info.columns.iter_deref() {
-            let column = column.read();
-            let name = column.name.original().to_owned();
-            if column.field_type.code() == tidb_datatype::FieldTypeCode::Varchar {
-                tidb_ddl_build::column_field_type::is_varchar_too_big_field_length(
-                    column.field_type.flen(),
-                    &name,
-                    &to_charset,
-                )
-                .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_terror(&error)))?;
-            }
-            let column_charset = column.field_type.charset_name().to_owned();
-            if column_charset == "binary" || column_charset.is_empty() {
-                continue;
-            }
-            check_modify_charset_and_collation(
-                &to_charset,
-                &to_collate,
-                &column_charset,
-                column.field_type.collation().name(),
-                is_column_with_index(&name, info),
-                &name,
-            )?;
-        }
-    }
-    info.charset = to_charset.clone();
-    info.collate = to_collate.clone();
-    if overwrite_columns {
-        let collation = tidb_charset::Collation::from_name(&to_collate)
-            .unwrap_or(tidb_charset::Collation::Binary);
-        for column in info.columns.iter_deref() {
-            let mut column = column.write();
-            // Go `field_types.HasCharset`: a type that holds text takes the
-            // new pair, everything else is marked binary.
-            if column.field_type.has_charset() {
-                column.field_type.set_charset_name(to_charset.clone());
-                column.field_type.set_collation(collation);
-            } else {
-                column.field_type.set_charset_name("binary");
-                column
-                    .field_type
-                    .set_collation(tidb_charset::Collation::Binary);
-            }
-        }
-    }
-    Ok(AlterColumnOutcome::Applied)
-}
-
-/// Go `verifyNoOverflowShardBits`: the row-id allocator's next global id
-/// must leave the new shard bits clear (`tables.OverflowShardBits` with the
-/// sign bit reserved).
-fn verify_no_overflow_shard_bits<S: MetaSnapshot>(
-    snapshot: &mut S,
-    db_id: i64,
-    info: &TableInfo,
-    shard_row_id_bits: u64,
-) -> Result<(), DdlPlanError> {
-    if shard_row_id_bits == 0 {
-        return Ok(());
-    }
-    let schema_id = if info.auto_id_schema_id == 0 {
-        db_id
-    } else {
-        info.auto_id_schema_id
-    };
-    // The row-id counter holds the id last handed out; `NextGlobalAutoID` is
-    // one past it, and an absent key reads as 0.
-    let counter = match snapshot.get(&key::auto_table_id_kv_key(schema_id, info.id))? {
-        Some(value) => value::parse_int_value(&value)
-            .map_err(|error| DdlPlanError::Encode(error.to_string()))?,
-        None => 0,
-    };
-    let next_global = counter.wrapping_add(1);
-    if tidb_table::tables::overflow_shard_bits(
-        next_global,
-        shard_row_id_bits,
-        tidb_autoid::shard_id_format::ROW_ID_BIT_LENGTH,
-        true,
-    ) {
-        return Err(coded_refusal(
-            &tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED,
-            format!(
-                "shard_row_id_bits {shard_row_id_bits} will cause next global auto ID {next_global} overflow"
-            ),
-        ));
-    }
-    Ok(())
-}
-
 /// Go `checkAndCreateNewColumn` and `CheckAfterPositionExists`. `None` when
 /// the column exists and `if_not_exists` notes so.
 #[allow(clippy::too_many_arguments)]
@@ -1822,26 +1383,6 @@ fn foreign_key_not_exists(name: &str) -> DdlPlanError {
     )
 }
 
-/// Go `dropForeignKey` (`foreign_key.go`) over an evolving `TableInfo`.
-fn drop_foreign_key(info: &mut TableInfo, name: &str) -> Result<(), DdlPlanError> {
-    let Some(position) = info
-        .foreign_keys
-        .iter_deref()
-        .position(|fk| fk.read().name.lowercase() == name.go_to_lower())
-    else {
-        return Err(foreign_key_not_exists(name));
-    };
-    let kept = info
-        .foreign_keys
-        .iter_deref()
-        .enumerate()
-        .filter(|(offset, _)| *offset != position)
-        .map(|(_, fk)| fk.read().clone())
-        .collect::<Vec<_>>();
-    info.foreign_keys = kept.into();
-    Ok(())
-}
-
 /// A statement's `[schema.]name` as `(schema, name)`, the schema defaulting
 /// to `default_schema` (Go `preprocess`'s `handleTableName`).
 pub fn split_name(
@@ -2198,14 +1739,17 @@ pub mod add_index;
 pub(crate) mod analyze;
 pub mod alter_schema;
 pub mod alter_table;
+mod column;
 pub mod create_object;
 pub mod create_schema;
 pub mod create_table;
 pub mod drop_column;
 pub mod drop_index;
 pub mod drop_object;
+mod engine_attribute;
 pub mod exchange_partition;
 pub mod foreign_key;
+mod index;
 pub mod modify_column;
 pub mod multi_schema;
 pub mod partition;
@@ -2218,9 +1762,11 @@ pub(crate) mod step_savepoint;
 pub mod repair_table;
 pub mod reorganize_partition;
 pub mod resource_group;
+mod table;
 pub mod table_lock;
 pub mod table_mode;
 pub mod truncate;
+mod ttl;
 mod rollingback;
 pub(crate) mod recover_table;
 pub use recover_table::{
@@ -2564,8 +2110,31 @@ fn dispatch_persisted_action(
             start_ts,
             reorg_outcome,
         ),
-        action if alter_table::ALTER_TABLE_ACTIONS.contains(&action) => {
-            alter_table::plan_persisted_alter_table_job_step(txn, catalog, active, start_ts)
+        ActionType::ACTION_REBASE_AUTO_ID => table::on_rebase_auto_increment_id_type(txn, active, start_ts),
+        ActionType::ACTION_REBASE_AUTO_RANDOM_BASE => table::on_rebase_auto_random_type(txn, active, start_ts),
+        ActionType::ACTION_SHARD_ROW_ID => table::on_shard_row_id(txn, active, start_ts),
+        ActionType::ACTION_MODIFY_TABLE_COMMENT => table::on_modify_table_comment(txn, active, start_ts),
+        ActionType::ACTION_MODIFY_TABLE_AUTO_IDCACHE => table::on_modify_table_auto_id_cache(txn, active, start_ts),
+        ActionType::ACTION_MODIFY_TABLE_CHARSET_AND_COLLATE => table::on_modify_table_charset_and_collate(txn, active, start_ts),
+        ActionType::ACTION_SET_DEFAULT_VALUE => column::on_set_default_value(txn, active, start_ts),
+        ActionType::ACTION_DROP_FOREIGN_KEY => foreign_key::on_drop_foreign_key(txn, active, start_ts),
+        ActionType::ACTION_RENAME_INDEX => index::on_rename_index(txn, active, start_ts),
+        ActionType::ACTION_ALTER_INDEX_VISIBILITY => index::on_alter_index_visibility(txn, catalog, active, start_ts),
+        ActionType::ACTION_SET_TI_FLASH_REPLICA => table::on_set_table_flash_replica(txn, active, start_ts),
+        ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS => table::on_update_ti_flash_replica_status(txn, active, start_ts),
+        ActionType::ACTION_ALTER_TABLE_ATTRIBUTES => table::on_alter_table_attributes(txn, active, start_ts),
+        ActionType::ACTION_ALTER_TABLE_PARTITION_ATTRIBUTES => table::on_alter_table_partition_attributes(txn, active, start_ts),
+        ActionType::ACTION_ALTER_TABLE_PARTITION_PLACEMENT => table::on_alter_table_partition_placement(txn, active, start_ts),
+        ActionType::ACTION_ALTER_TABLE_PLACEMENT => table::on_alter_table_placement(txn, active, start_ts),
+        ActionType::ACTION_ALTER_TABLE_AFFINITY => table::on_alter_table_affinity(txn, active, start_ts),
+        ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY => table::on_alter_table_affinity_policy(txn, active, start_ts),
+        ActionType::ACTION_ALTER_TABLE_SET_REGION_SPLIT_POLICY => table::on_alter_table_set_region_split_policy(txn, active, start_ts),
+        ActionType::ACTION_ALTER_CACHE_TABLE => table::on_alter_cache_table(txn, active, start_ts),
+        ActionType::ACTION_ALTER_NO_CACHE_TABLE => table::on_alter_no_cache_table(txn, active, start_ts),
+        ActionType::ACTION_ALTER_TTLINFO => ttl::on_ttl_info_change(txn, active, start_ts),
+        ActionType::ACTION_ALTER_TTLREMOVE => ttl::on_ttl_info_remove(txn, active, start_ts),
+        ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE | ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL => {
+            engine_attribute::on_modify_table_engine_attribute(txn, active, start_ts)
         }
         // Invalid job, cancel it.
         action => Err(cancel_ddl_job(
@@ -3256,9 +2825,7 @@ fn plan_persisted_check_constraint_job_step(
 
     match active.job.type_ {
         ActionType::ACTION_ADD_CHECK_CONSTRAINT => {
-            let args = tidb_model::get_add_check_constraint_args(&mut active.job)
-                .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-                .ok_or_else(|| DdlPlanError::Encode("ADD CHECK job has nil args".to_owned()))?;
+            let args = table::job_args(active, tidb_model::get_add_check_constraint_args)?;
             let constraint_handle = args.read().constraint.get().ok_or_else(|| {
                 DdlPlanError::Encode("ADD CHECK job has nil constraint".to_owned())
             })?;
@@ -3429,9 +2996,7 @@ fn plan_persisted_check_constraint_job_step(
             }
         }
         ActionType::ACTION_DROP_CHECK_CONSTRAINT => {
-            let args = tidb_model::get_check_constraint_args(&mut active.job)
-                .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-                .ok_or_else(|| DdlPlanError::Encode("DROP CHECK job has nil args".to_owned()))?;
+            let args = table::job_args(active, tidb_model::get_check_constraint_args)?;
             let wanted = args.read().constraint_name.get().lowercase().to_owned();
             let position = info
                 .constraints
@@ -3506,9 +3071,7 @@ fn plan_persisted_check_constraint_job_step(
             }
         }
         ActionType::ACTION_ALTER_CHECK_CONSTRAINT => {
-            let args = tidb_model::get_check_constraint_args(&mut active.job)
-                .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-                .ok_or_else(|| DdlPlanError::Encode("ALTER CHECK job has nil args".to_owned()))?;
+            let args = table::job_args(active, tidb_model::get_check_constraint_args)?;
             let args = args.read();
             let wanted = args.constraint_name.get().lowercase().to_owned();
             let enforced = args.enforced.get();
@@ -3586,7 +3149,7 @@ fn plan_persisted_check_constraint_job_step(
     // checkpoints the job.
     let (schema_version, diff) = if schema_changed {
         let database_id = database.read().id;
-        let write = add_index::update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+        let write = table::update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
         (write.schema_version, write.diff)
     } else {
         (0, SchemaDiff::default())
@@ -3686,9 +3249,7 @@ fn plan_persisted_create_schema_job_step(
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let ddl_job_id = active.job.id;
 
-    let args = tidb_model::get_create_schema_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| DdlPlanError::Encode("CREATE SCHEMA job has nil args".to_owned()))?;
+    let args = table::job_args(active, tidb_model::get_create_schema_args)?;
     let submitted = args
         .read()
         .db_info
@@ -3789,9 +3350,7 @@ fn plan_persisted_create_tables_job_step(
     // Pinned Go `GetBatchCreateTableArgs`: the v2 envelope is
     // `{"tables": [{"table_info": <Go TableInfo JSON>, "fk_check": bool}]}`
     // decoded through the same serde surface as the single-table args.
-    let args = tidb_model::get_batch_create_table_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| DdlPlanError::Encode("CREATE TABLES job has nil args".to_owned()))?;
+    let args = table::job_args(active, tidb_model::get_batch_create_table_args)?;
 
     let database = job_schema_with_tables(txn, active.job.schema_id)?
         .ok_or_else(|| {
@@ -4594,12 +4153,14 @@ fn plan_cancel_persisted_ddl_job(
         ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE
         | ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT
         | ActionType::ACTION_REPAIR_TABLE
-        | ActionType::ACTION_RECOVER_SCHEMA => {
-            active.job.schema_state == SchemaState::NONE
-        }
-        ActionType::ACTION_RENAME_TABLE | ActionType::ACTION_RENAME_TABLES => {
-            active.job.schema_state == SchemaState::NONE
-        }
+        | ActionType::ACTION_RECOVER_SCHEMA
+        | ActionType::ACTION_RENAME_TABLE
+        | ActionType::ACTION_RENAME_TABLES
+        | ActionType::ACTION_REBASE_AUTO_ID
+        | ActionType::ACTION_SHARD_ROW_ID
+        | ActionType::ACTION_MODIFY_TABLE_CHARSET_AND_COLLATE
+        | ActionType::ACTION_MODIFY_TABLE_AUTO_IDCACHE
+        | ActionType::ACTION_ALTER_INDEX_VISIBILITY => active.job.schema_state == SchemaState::NONE,
         ActionType::ACTION_DROP_SCHEMA => {
             let database = check_schema_exist_and_cancel_not_exist_job(txn, active)?;
             let state = database.read().state;
@@ -4663,9 +4224,11 @@ fn plan_cancel_persisted_ddl_job(
                 txn, active, start_ts,
             );
         }
-        action if alter_table::ALTER_TABLE_ACTIONS.contains(&action) => {
-            return alter_table::convert_job_2_rollback_job(txn, active);
+        ActionType::ACTION_RENAME_INDEX => {
+            return rollingback::rollingback_rename_index(txn, active);
         }
+        // `cancelOnlyNotHandledJob(job, model.StatePublic)`.
+        ActionType::ACTION_DROP_FOREIGN_KEY => active.job.schema_state == SchemaState::PUBLIC,
         ActionType::ACTION_CREATE_MATERIALIZED_VIEW => {
             return materialized_view::rollingback_create_materialized_view(active);
         }
@@ -5605,46 +5168,6 @@ pub(crate) fn handle_auto_inc_id<T: tidb_meta::transaction::MetaTransaction>(
     }
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/handleAutoIncID", &mut ());
     Ok(())
-}
-
-/// [`tidb_ddl_build::modify_column_type::check_modify_charset_and_collation`]
-/// as Go `AlterTableCharsetAndCollate` calls it, which rewords the indexed-collation refusal for the column.
-fn check_modify_charset_and_collation(
-    to_charset: &str,
-    to_collate: &str,
-    from_charset: &str,
-    from_collate: &str,
-    need_rewrite_collation_data: bool,
-    column_name: &str,
-) -> Result<(), DdlPlanError> {
-    tidb_ddl_build::modify_column_type::check_modify_charset_and_collation(
-        to_charset,
-        to_collate,
-        from_charset,
-        from_collate,
-        need_rewrite_collation_data,
-    )
-    .map_err(|refusal| {
-        DdlPlanError::from_mysql_error(refusal.into_error(|| {
-            format!(
-                "Unsupported converting collation of column '{}' from '{from_collate}' to '{to_collate}' when index is defined on it.",
-                column_name.go_to_lower()
-            )
-        }))
-    })
-}
-
-/// Go `isColumnWithIndex`: whether any index names this column, which is what
-/// makes a collation change require rewriting the stored entries.
-fn is_column_with_index(name: &str, table: &TableInfo) -> bool {
-    let wanted = name.go_to_lower();
-    table.indices.iter_deref().any(|index| {
-        index
-            .read()
-            .columns
-            .iter_deref()
-            .any(|column| column.read().name.lowercase() == wanted)
-    })
 }
 
 /// A lock job's refusal as the planner reports it.

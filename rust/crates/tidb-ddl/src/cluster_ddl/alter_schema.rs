@@ -21,6 +21,7 @@
 
 use super::add_index::action_step;
 use super::executor_alter::{Executor, ExecutorResult};
+use super::table::job_args;
 use super::*;
 use crate::executor::ExecutorStore;
 
@@ -225,14 +226,7 @@ pub(super) fn on_modify_schema_charset_and_collate(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = tidb_model::get_modify_schema_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("ALTER DATABASE job has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_modify_schema_args)?;
     let database = check_schema_exist_and_cancel_not_exist_job(txn, active)?;
     let mut info = database.read().clone();
     let unchanged = if active.job.type_ == ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE {
@@ -468,14 +462,7 @@ pub(super) fn on_modify_schema_read_only(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     sessions: &DdlStepWorker,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = tidb_model::get_modify_schema_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("ALTER DATABASE READ ONLY job has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_modify_schema_args)?;
     let (read_only, ddl_start_ts) = {
         let args = args.read();
         (args.read_only.get(), args.ddl_start_ts.get())

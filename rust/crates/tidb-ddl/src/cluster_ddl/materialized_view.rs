@@ -15,6 +15,7 @@
 //! Go master `pkg/ddl/mview_worker.go`: the owner's materialized view log
 //! job steps.
 
+use super::table::job_args;
 use super::*;
 use tidb_ast::AlterTableAction;
 use tidb_sqlescape::SqlArg;
@@ -3324,7 +3325,7 @@ fn on_alter_materialized_object(
         return Ok(super::add_index::action_step(job_only_write(active.job.id, Vec::new())));
     }
     let schema_id = active.job.schema_id;
-    let write = super::add_index::update_version_and_table_info(txn, active, schema_id, &mut table, true, start_ts)?;
+    let write = super::table::update_version_and_table_info(txn, active, schema_id, &mut table, true, start_ts)?;
     append_schema_change_mutations(txn, active.job.id, &[(-1, event(table.clone_like_go(), old_table))])?;
     active.job.finish_table_job(JobState::DONE, SchemaState::PUBLIC, write.schema_version, Some(GoShared::new(table)));
     Ok(super::add_index::action_step(write))
@@ -3544,9 +3545,7 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
     start_ts: u64,
     worker: &DdlStepWorker,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| cancel_ddl_job(active, DdlPlanError::Encode("cutover job has nil args".to_owned())))?;
+    let args = job_args(active, tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args)?;
     let args = args.read().clone();
     let invalid = |active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob, message: String| {
         cancel_ddl_job(active, DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack(message)))

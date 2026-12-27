@@ -434,17 +434,6 @@ pub fn partition_attributes_rule(
     Ok(rule)
 }
 
-/// Go `onAlterTableAttributes` / `onAlterTablePartitionAttributes`: a rule
-/// with no labels (`ATTRIBUTES=DEFAULT`, or an empty list) deletes the rule
-/// ID; any other replaces the stored rule.
-#[must_use]
-pub fn on_alter_table_attributes(rule: Rule) -> LabelRuleWrite {
-    if rule.labels.with_visible(<[_]>::is_empty) {
-        return LabelRuleWrite::Patch(ddl_label::new_rule_patch(Vec::new(), vec![rule.id]));
-    }
-    LabelRuleWrite::Put(rule)
-}
-
 /// The names and post-exchange physical IDs Go uses to swap the standalone
 /// table and partition label rules.
 #[derive(Clone, Debug)]

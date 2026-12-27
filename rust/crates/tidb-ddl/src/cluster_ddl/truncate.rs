@@ -18,6 +18,7 @@
 //! leaving the old rows to the delete range.
 
 use super::executor_alter::{Executor, ExecutorResult};
+use super::table::job_args;
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_model::Ident;
@@ -94,14 +95,7 @@ pub(super) fn on_truncate_table(
     catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = tidb_model::get_truncate_table_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("TRUNCATE TABLE has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_truncate_table_args)?;
     let mut info = checked_job_table(txn, active, false)?.read().clone();
     let schema = active.job.schema_name.to_string();
     if info.view.is_some() || info.is_sequence() {

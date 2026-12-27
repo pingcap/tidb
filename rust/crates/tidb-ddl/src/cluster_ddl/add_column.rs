@@ -18,7 +18,8 @@
 //! moving it to its position and publishing it. Cancelled, it rolls back
 //! through `onDropColumn` (`rollingbackAddColumn`).
 
-use super::add_index::{action_step, update_version_and_table_info};
+use super::add_index::action_step;
+use super::table::{finish_table_job, job_args, update_version_and_table_info};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
@@ -115,14 +116,7 @@ fn check_add_column(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<Result<AddColumnTarget, (bool, DdlPlanError)>, DdlPlanError> {
     let info = checked_job_table(txn, active, true)?.read().clone();
-    let args = tidb_model::get_table_column_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("ADD COLUMN job has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_table_column_args)?;
     let (name, if_not_exists, position) = {
         let args = args.read();
         (
@@ -414,13 +408,7 @@ pub(super) fn on_add_column(
                 ),
             )])?;
     }
-    active.job.finish_table_job(
-        JobState::DONE,
-        SchemaState::PUBLIC,
-        write.schema_version,
-        Some(GoShared::new(info.clone())),
-    );
-    Ok(action_step(write))
+    Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
 }
 
 /// Go `rollingbackAddColumn`: before the column exists the job is

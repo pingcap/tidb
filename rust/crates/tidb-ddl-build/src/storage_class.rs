@@ -25,7 +25,7 @@ use tidb_model::engine_attribute::{
     STORAGE_CLASS_TIER_DEFAULT, STORAGE_CLASS_TIER_IA, STORAGE_CLASS_TIER_STANDARD,
 };
 use tidb_model::serde_helpers::{go_json_field_matches, RawObjectMembers};
-use tidb_model::{StorageClassDef, StorageClassTransitRule};
+use tidb_model::{StorageClassDef, StorageClassTransitRule, TableInfo};
 
 use tidb_model::partition::PartitionDefinition;
 use tidb_table::partition_routing::PartitionKind;
@@ -448,13 +448,42 @@ pub fn get_simple_table_storage_class_for_show_create(
     normalize_storage_class_tier(&def.tier).map(Some)
 }
 
+/// Go `*model.StorageClassSettings` as the log lines carry it.
+#[must_use]
+pub fn settings_field(defs: &[StorageClassDef]) -> tidb_log::Field {
+    #[derive(serde::Serialize)]
+    struct StorageClassSettings<'a> {
+        defs: &'a [StorageClassDef],
+    }
+    json_field("settings", &StorageClassSettings { defs })
+}
+
+/// `zap.Any` of a value that `encoding/json` writes.
+fn json_field(key: &str, value: &impl serde::Serialize) -> tidb_log::Field {
+    tidb_log::Field::new(key, tidb_log::Value::Reflect(serde_json::to_string(value).unwrap_or_default()))
+}
+
+/// Go `setStorageClassForTable`.
+fn set_storage_class_for_table(info: &mut TableInfo, tier: &str, transitions: &[StorageClassTransitRule]) {
+    info.storage_class_tier = tier.to_owned();
+    info.storage_class_transitions = transitions.to_vec().into();
+    tidb_logutil::bg_logger().info(
+        "storage class: set table storage class",
+        &[
+            tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id)),
+            tidb_log::Field::string("tier", tier),
+            json_field("transitions", &(!transitions.is_empty()).then_some(transitions)),
+        ],
+    );
+}
+
 /// Go `BuildStorageClassForTable`: the first definition without a scope,
 /// else the default tier.
-pub fn build_storage_class_for_table(defs: &[StorageClassDef]) -> StorageClass {
-    defs.iter().find(|def| def.has_no_scope_def()).map_or_else(
-        || (STORAGE_CLASS_TIER_DEFAULT.to_owned(), Vec::new()),
-        |def| (def.tier.clone(), def.transitions.clone()),
-    )
+pub fn build_storage_class_for_table(info: &mut TableInfo, defs: &[StorageClassDef]) {
+    match defs.iter().find(|def| def.has_no_scope_def()) {
+        Some(def) => set_storage_class_for_table(info, &def.tier, &def.transitions),
+        None => set_storage_class_for_table(info, STORAGE_CLASS_TIER_DEFAULT, &[]),
+    }
 }
 
 /// Go `rebuildStorageClassForPartitions` over every definition in

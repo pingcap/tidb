@@ -18,6 +18,7 @@
 //! when it has foreign keys (`createTableWithForeignKeys`).
 
 use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
+use super::table::job_args;
 use super::*;
 use tidb_terror::MysqlError;
 use crate::executor::ExecutorStore;
@@ -491,14 +492,7 @@ pub(super) fn on_create_table(
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockExceedErrorLimit").is_some_and(|val| val.bool()) {
         return Err(DdlPlanError::plain_refusal("mock do job error"));
     }
-    let args = tidb_model::get_create_table_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("CREATE TABLE job has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_create_table_args)?;
     let (table_handle, fk_check) = {
         let args = args.read();
         (

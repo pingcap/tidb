@@ -19,6 +19,7 @@
 
 use super::add_index::action_step;
 use super::executor_alter::{Executor, ExecutorResult};
+use super::table::job_args;
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_domainutil::REPAIR_INFO;
@@ -252,21 +253,7 @@ pub(super) fn on_repair_table(
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let schema_id = active.job.schema_id;
     // Invalid arguments, cancel this job.
-    let args = match tidb_model::get_repair_table_args(&mut active.job) {
-        Ok(Some(args)) => args,
-        Ok(None) => {
-            return Err(cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("repair table job has nil args".to_owned()),
-            ))
-        }
-        Err(error) => {
-            return Err(cancel_ddl_job(
-                active,
-                DdlPlanError::Encode(error.to_string()),
-            ))
-        }
-    };
+    let args = job_args(active, tidb_model::get_repair_table_args)?;
     let Some(table) = args.read().table_info.get() else {
         return Err(cancel_ddl_job(
             active,

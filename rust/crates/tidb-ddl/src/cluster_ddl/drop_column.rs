@@ -18,7 +18,8 @@
 //! indexes that go with it to the delete range. A rolling-back ADD COLUMN
 //! runs the same steps from delete-only.
 
-use super::add_index::{action_step, partition_ids, update_version_and_table_info};
+use super::add_index::{action_step, partition_ids};
+use super::table::{job_args, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
@@ -109,14 +110,7 @@ fn check_drop_column_in_owner(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<Result<DropColumnTarget, (bool, DdlPlanError)>, DdlPlanError> {
     let stored = checked_job_table(txn, active, true)?.read().clone();
-    let args = tidb_model::get_table_column_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("DROP COLUMN job has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_table_column_args)?;
     let (name, if_exists) = {
         let args = args.read();
         (args.col_name(), args.ignore_existence_err)
@@ -210,8 +204,7 @@ pub(super) fn on_drop_column(
     if !active.job.is_rollingback() && active.job.is_revertible_sub_job() {
         active.job.mark_non_revertible();
         active.job.schema_state = original_state;
-        check_table_info_or_cancel(active, &mut info)?;
-        let write = update_version_and_table_info(txn, active, database_id, &mut info, false, start_ts)?;
+        let write = update_version_and_table_info_with_check(txn, active, database_id, &mut info, false, start_ts)?;
         return Ok(action_step(write));
     }
     let move_to_back = |info: &mut TableInfo| {

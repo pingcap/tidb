@@ -20,7 +20,8 @@
 //! through `onCreateTable`. `ALTER SEQUENCE` queues `ActionAlterSequence`,
 //! applied by `onAlterSequence`.
 
-use super::add_index::{action_step, update_version_and_table_info};
+use super::add_index::action_step;
+use super::table::{finish_table_job, job_args, update_version_and_table_info};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
 use crate::executor::ident_of;
@@ -167,14 +168,7 @@ pub fn build_session_temporary_table_info(
 fn create_table_args(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<(GoShared<TableInfo>, bool, i64), DdlPlanError> {
-    let args = tidb_model::get_create_table_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("CREATE job has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_create_table_args)?;
     let args = args.read();
     let info = args
         .table_info
@@ -365,14 +359,7 @@ pub(super) fn on_alter_sequence(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = tidb_model::get_alter_sequence_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("ALTER SEQUENCE job has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_alter_sequence_args)?;
     let (ident, options) = {
         let args = args.read();
         let options: Vec<tidb_ast::SequenceOption> = args
@@ -422,11 +409,5 @@ pub(super) fn on_alter_sequence(
     }
     let mut write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
     write.mutations.extend(restart_write);
-    active.job.finish_table_job(
-        JobState::DONE,
-        SchemaState::PUBLIC,
-        write.schema_version,
-        Some(GoShared::new(info.clone())),
-    );
-    Ok(action_step(write))
+    Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
 }

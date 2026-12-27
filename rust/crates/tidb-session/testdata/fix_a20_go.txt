@@ -1,0 +1,206 @@
+## a_rename_index_reaches_the_index_a_modify_column_builds
+create table t (a int, b int, index i(a), index k(b))
+insert into t values (1, 10), (2, 20)
+alter table t modify column a char(10), rename index i to j
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` char(10) DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  KEY `j` (`a`),\n  KEY `k` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+select * from t use index (j) where a = '2'
+=> RS 2|20
+admin check table t
+alter table t rename index k to K, modify column b varchar(5)
+=> ERR 8200 Unsupported operate same index 'k'
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` char(10) DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  KEY `j` (`a`),\n  KEY `k` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t modify column b bigint, rename index k to z
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` char(10) DEFAULT NULL,\n  `b` bigint DEFAULT NULL,\n  KEY `j` (`a`),\n  KEY `z` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table te (a int, b int, index e((a + 1)), index f(b))
+insert into te values (1, 2)
+alter table te modify column b char(4), rename index e to g, rename index f to h
+show create table te
+=> RS te|CREATE TABLE `te` (\n  `a` int DEFAULT NULL,\n  `b` char(4) DEFAULT NULL,\n  KEY `g` ((`a` + 1)),\n  KEY `h` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+select column_name, key_name from (select column_name, index_name key_name from information_schema.statistics where table_name = 'te' and table_schema = 'test') x order by key_name
+=> RS NULL|g;b|h
+## a_table_charset_change_looks_at_every_column
+create table t (a varchar(10) charset latin1, b varchar(10)) charset utf8mb4
+alter table t default charset utf8mb4
+select job_type, state from information_schema.ddl_jobs where table_name = 't' and db_name = 'test' order by job_id desc limit 1
+=> RS modify table charset and collate|synced
+alter table t default charset utf8mb4 collate utf8mb4_general_ci
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` varchar(10) CHARACTER SET latin1 COLLATE latin1_bin DEFAULT NULL,\n  `b` varchar(10) COLLATE utf8mb4_bin DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+alter table t convert to charset utf8mb4
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` varchar(10) DEFAULT NULL,\n  `b` varchar(10) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t convert to charset utf8mb4
+set default_collation_for_utf8mb4 = 'utf8mb4_general_ci'
+alter table t convert to charset utf8mb4
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` varchar(10) COLLATE utf8mb4_general_ci DEFAULT NULL,\n  `b` varchar(10) COLLATE utf8mb4_general_ci DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+alter table t default charset utf8mb4
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` varchar(10) COLLATE utf8mb4_general_ci DEFAULT NULL,\n  `b` varchar(10) COLLATE utf8mb4_general_ci DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+create table t2 (a varchar(10))
+alter table t2 charset utf8mb4
+show create table t2
+=> RS t2|CREATE TABLE `t2` (\n  `a` varchar(10) COLLATE utf8mb4_bin DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+alter table t2 collate utf8mb4_bin
+show create table t2
+=> RS t2|CREATE TABLE `t2` (\n  `a` varchar(10) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table t3 (a varchar(10), index i(a))
+alter table t3 convert to charset utf8mb4 collate utf8mb4_general_ci
+=> ERR 8200 Unsupported converting collation of column 'a' from 'utf8mb4_bin' to 'utf8mb4_general_ci' when index is defined on it.
+create table t4 (a varchar(10), index i(a)) charset utf8mb4 collate utf8mb4_bin
+alter table t4 convert to charset utf8mb4 collate utf8mb4_general_ci
+=> ERR 8200 Unsupported converting collation of column 'a' from 'utf8mb4_bin' to 'utf8mb4_general_ci' when index is defined on it.
+create table t5 (a varchar(20000) charset latin1, b varbinary(10))
+alter table t5 convert to charset utf8mb4
+=> ERR 1074 Column length too big for column 'a' (max = 16383); use BLOB or TEXT instead
+alter table t5 convert to charset nosuch
+=> ERR 1115 Unknown character set: 'nosuch'
+alter table t5 convert to charset latin1 collate utf8mb4_bin
+=> ERR 1253 COLLATION 'utf8mb4_bin' is not valid for CHARACTER SET 'latin1'
+## shard_row_id_bits_are_checked_before_the_job
+create table t (a int)
+alter table t auto_increment = 4611686018427387903
+alter table t shard_row_id_bits = 5
+=> ERR 1467 shard_row_id_bits 5 will cause next global auto ID 4611686018427387903 overflow
+select job_type, state from information_schema.ddl_jobs where table_name = 't' and db_name = 'test' order by job_id desc limit 1
+=> RS rebase auto_increment ID|synced
+create table t1 (a int)
+insert into t1 values (1)
+alter table t1 auto_id_cache 100
+alter table t1 shard_row_id_bits = 5
+show create table t1
+=> RS t1|CREATE TABLE `t1` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin /*T![auto_id_cache] AUTO_ID_CACHE=100 */ /*T! SHARD_ROW_ID_BITS=5 */
+alter table t1 shard_row_id_bits = 0
+show create table t1
+=> RS t1|CREATE TABLE `t1` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin /*T![auto_id_cache] AUTO_ID_CACHE=100 */
+create temporary table tt (a int)
+alter table tt shard_row_id_bits = 5
+=> ERR 8200 TiDB doesn't support ALTER TABLE for local temporary table
+create table t2 (a int primary key clustered)
+alter table t2 shard_row_id_bits = 5
+=> ERR 8200 Unsupported shard_row_id_bits for table with primary key as row id
+## an_engine_attribute_is_checked
+create table t (a int)
+alter table t engine_attribute = 'x'
+=> ERR 8270 Invalid engine attribute format: 'invalid character 'x' looking for beginning of value'
+alter table t engine_attribute = '{"storage_class": 1}'
+=> ERR 8271 Invalid storage class: invalid storage class def: '1'
+alter table t engine_attribute = '{"storage_class": {"tier": "NO"}}'
+=> ERR 8271 Invalid storage class: invalid storage class tier: NO
+alter table t engine_attribute = '{"storage_class": "IA"}'
+=> ERR 8200 Storage class is disabled; set enable-storage-class = true in the TiDB configuration
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t engine_attribute = '{}'
+=> ERR 3981 Storage engine does not support ENGINE_ATTRIBUTE.
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t engine_attribute = '{"other": 1}'
+=> ERR 3981 Storage engine does not support ENGINE_ATTRIBUTE.
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## alter_column_default_and_index_visibility
+create table t (a int, b bit(4), c json, d datetime, e varchar(5) not null, i int auto_increment, primary key (i), index x(a))
+alter table t alter column nosuch set default 1
+=> ERR 1054 Unknown column 'nosuch' in 't'
+alter table t alter column b set default b'11111'
+=> ERR 1067 Invalid default value for 'b'
+alter table t alter column b set default b'101'
+alter table t alter column c set default '{}'
+=> ERR 1101 BLOB/TEXT/JSON column 'c' can't have a default value
+alter table t alter column d set default '2020-13-01'
+=> ERR 1067 Invalid default value for 'd'
+alter table t alter column e set default null
+=> ERR 1067 Invalid default value for 'e'
+alter table t alter column e drop default
+alter table t alter column i set default 3
+alter table t alter column e set default 'abcdefg'
+=> ERR 1067 Invalid default value for 'e'
+alter table t alter column e set default 'abc', alter column a set default 7
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int DEFAULT '7',\n  `b` bit(4) DEFAULT b'101',\n  `c` json DEFAULT NULL,\n  `d` datetime DEFAULT NULL,\n  `e` varchar(5) NOT NULL DEFAULT 'abc',\n  `i` int NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`i`) /*T![clustered_index] CLUSTERED */,\n  KEY `x` (`a`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table nosuch alter column a set default 1
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+alter table nodb.t alter column a set default 1
+=> ERR 1146 Table 'nodb.t' doesn't exist
+alter table t alter index nosuch invisible
+=> ERR 1176 Key 'nosuch' doesn't exist in table 't'
+alter table t alter index x visible
+alter table t alter index x invisible, alter column a drop default
+alter table t alter index x visible, alter index x invisible
+=> ERR 8200 Unsupported operate same index 'x'
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int,\n  `b` bit(4) DEFAULT b'101',\n  `c` json DEFAULT NULL,\n  `d` datetime DEFAULT NULL,\n  `e` varchar(5) NOT NULL DEFAULT 'abc',\n  `i` int NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`i`) /*T![clustered_index] CLUSTERED */,\n  KEY `x` (`a`) /*!80000 INVISIBLE */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t alter index `primary` invisible
+=> ERR 1176 Key 'primary' doesn't exist in table 't'
+alter table t rename index nosuch to y
+=> ERR 1176 Key 'nosuch' doesn't exist in table 't'
+alter table t rename index x to X
+alter table t rename index X to `primary`
+alter table t drop foreign key nosuch
+=> ERR 1091 Can't DROP 'nosuch'; check that column/key exists
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int,\n  `b` bit(4) DEFAULT b'101',\n  `c` json DEFAULT NULL,\n  `d` datetime DEFAULT NULL,\n  `e` varchar(5) NOT NULL DEFAULT 'abc',\n  `i` int NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`i`) /*T![clustered_index] CLUSTERED */,\n  KEY `primary` (`a`) /*!80000 INVISIBLE */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t cache
+alter table t rename index x to y
+=> ERR 8242 'Alter Table' is unsupported on cache tables.
+alter table t alter index x visible
+=> ERR 8242 'Alter Table' is unsupported on cache tables.
+alter table t nocache
+alter table t nocache
+alter table t remove ttl
+alter table t ttl_enable = 'ON'
+=> ERR 8150 Cannot set TTL_ENABLE on a table without TTL config
+alter table t ttl_job_interval = '1h'
+=> ERR 8150 Cannot set TTL_JOB_INTERVAL on a table without TTL config
+## a_renamed_index_keeps_its_rows_and_its_hidden_column
+create table t (a int, b int, index d(a), index x(b))
+insert into t values (1, 10), (2, 20)
+alter table t modify column a char(10), rename index d to j
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` char(10) DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  KEY `j` (`a`),\n  KEY `x` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+select * from t use index (j) where a = '2'
+=> RS 2|20
+admin check table t
+create table t2 (a int, b int, index i(a), index x(b))
+insert into t2 values (1, 10), (2, 20)
+alter table t2 modify column b char(10), rename index x to y
+show create table t2
+=> RS t2|CREATE TABLE `t2` (\n  `a` int DEFAULT NULL,\n  `b` char(10) DEFAULT NULL,\n  KEY `i` (`a`),\n  KEY `y` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t2 modify column a char(10), rename index i to j
+show create table t2
+=> RS t2|CREATE TABLE `t2` (\n  `a` char(10) DEFAULT NULL,\n  `b` char(10) DEFAULT NULL,\n  KEY `j` (`a`),\n  KEY `y` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+select * from t2 use index (j) where a = '2'
+=> RS 2|20
+create table t3 (a int, index v((a + 1)), index `V$`((a + 2)))
+alter table t3 rename index v to w
+alter table t3 rename index `V$` to w2
+show create table t3
+=> RS t3|CREATE TABLE `t3` (\n  `a` int DEFAULT NULL,\n  KEY `w` ((`a` + 1)),\n  KEY `w2` ((`a` + 2))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+select a from t3 use index (w) where a + 1 = 3
+=> RS 
+alter table t3 drop index w
+alter table t3 drop index w2
+show create table t3
+=> RS t3|CREATE TABLE `t3` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## a_rename_index_before_the_modify_column
+create table t (a int, b int, index i(a), index x(b))
+insert into t values (1, 10), (2, 20)
+alter table t rename index i to j, modify column a char(10)
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` char(10) DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  KEY `j` (`a`),\n  KEY `x` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+select * from t use index (j) where a = '2'
+=> RS 2|20
+admin check table t
+## an_index_visibility_beside_a_modify_column
+create table t (a int, b int, index i(a))
+insert into t values (1, 10), (2, 20)
+alter table t alter index i invisible, modify column a char(10)
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` char(10) DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  KEY `i` (`a`) /*!80000 INVISIBLE */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t alter index i visible, modify column a int
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  KEY `i` (`a`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin

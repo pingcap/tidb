@@ -19,6 +19,7 @@
 //! and tell the resource manager in the same step.
 
 use super::add_index::action_step;
+use super::table::job_args;
 use super::*;
 
 /// Go `executor.AddResourceGroup`: the job before `doDDLJob2`.
@@ -97,14 +98,7 @@ fn resource_group_job(
 fn group_args(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<tidb_model::ResourceGroupInfo, DdlPlanError> {
-    let args = tidb_model::get_resource_group_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("resource group job has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_resource_group_args)?;
     let info = args.read().resource_group_info.get();
     info.map(|info| info.read().clone()).ok_or_else(|| {
         cancel_ddl_job(

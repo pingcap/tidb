@@ -19,7 +19,8 @@
 //! release the session's earlier locks one table per step, then take each
 //! new lock through `none -> pre-lock -> public`, a schema version each step.
 
-use super::add_index::{action_step, update_version_and_table_info};
+use super::add_index::action_step;
+use super::table::{job_args, update_version_and_table_info};
 use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
@@ -271,14 +272,7 @@ fn table_lock_job(
 fn lock_tables_args(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<tidb_model::LockTablesArgs, DdlPlanError> {
-    let args = tidb_model::get_lock_tables_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("lock tables job has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_lock_tables_args)?;
     let args = args.read().clone();
     Ok(args)
 }

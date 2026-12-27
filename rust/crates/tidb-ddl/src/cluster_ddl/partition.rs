@@ -24,7 +24,8 @@
 //! An ADD on a HASH or KEY table is a reorganization in Go
 //! (`hashPartitionManagement`); it is not queued here.
 
-use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, update_version_and_table_info, table_step_with_diff, AddIndexReorg, ReorgOutcome, ReorgResult, ReorgStageRequest};
+use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, AddIndexReorg, ReorgOutcome, ReorgResult, ReorgStageRequest};
+use super::table::{finish_table_job, job_args, table_step_with_diff, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
@@ -351,19 +352,6 @@ fn truncated_partition_ids(
         }
     }
     Ok(ids)
-}
-
-fn table_partition_args(
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-) -> Result<GoShared<tidb_model::TablePartitionArgs>, DdlPlanError> {
-    tidb_model::get_table_partition_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("partition job has nil args".to_owned()),
-            )
-        })
 }
 
 /// The table's partitioning, which a partition job's table must have.
@@ -700,7 +688,7 @@ pub(super) fn on_add_table_partition(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = table_partition_args(active)?;
+    let args = job_args(active, tidb_model::get_table_partition_args)?;
     if active.job.is_rollingback() {
         return rollback_like_drop_partition(txn, active, start_ts);
     }
@@ -742,8 +730,7 @@ pub(super) fn on_add_table_partition(
                 partition.ddl_action = active.job.type_;
             }
             // `updateVersionAndTableInfoWithCheck`.
-            check_table_info_or_cancel(active, &mut info)?;
-            let mut write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+            let mut write = update_version_and_table_info_with_check(txn, active, database_id, &mut info, true, start_ts)?;
             for definition in &adding {
                 placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(
                     txn,
@@ -868,13 +855,7 @@ pub(super) fn on_add_table_partition(
                         ),
                     )])?;
             }
-            active.job.finish_table_job(
-                JobState::DONE,
-                SchemaState::PUBLIC,
-                write.schema_version,
-                Some(GoShared::new(info)),
-            );
-            Ok(action_step(write))
+            Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
         }
         state => Err(invalid_partition_state(state)),
     }
@@ -888,7 +869,7 @@ pub(super) fn rollback_like_drop_partition(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = table_partition_args(active)?;
+    let args = job_args(active, tidb_model::get_table_partition_args)?;
     let mut info = checked_job_table(txn, active, true)?.read().clone();
     let database_id = active.job.schema_id;
     // Like DROP INDEX, index copies stop taking writes for one schema version
@@ -1040,7 +1021,7 @@ pub(super) fn on_drop_table_partition(
     start_ts: u64,
     reorg_outcome: Option<&ReorgOutcome>,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = table_partition_args(active)?;
+    let args = job_args(active, tidb_model::get_table_partition_args)?;
     let names = args
         .read()
         .part_names

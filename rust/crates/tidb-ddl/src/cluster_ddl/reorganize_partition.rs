@@ -21,7 +21,8 @@
 //! into the new partitions and their indexes built) -> delete-reorganization
 //! -> public -> none, DML double writing both partition sets meanwhile.
 
-use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, table_step_with_diff, AddIndexReorg, PartitionReorgPhase, ReorgOutcome, ReorgResult, ReorgStageRequest, COLUMN_ELEMENT_KEY};
+use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, AddIndexReorg, PartitionReorgPhase, ReorgOutcome, ReorgResult, ReorgStageRequest, COLUMN_ELEMENT_KEY};
+use super::table::{job_args, table_step_with_diff};
 use super::executor_alter::{Executor, ExecutorResult};
 use crate::executor::ExecutorStore;
 use tidb_ddl_build::partition_ddl::{
@@ -475,14 +476,7 @@ pub(super) fn on_reorganize_partition(
     start_ts: u64,
     reorg_outcome: Option<&ReorgOutcome>,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = tidb_model::get_table_partition_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("partition reorganization has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_table_partition_args)?;
     if active.job.is_rollingback() {
         return super::partition::rollback_like_drop_partition(txn, active, start_ts);
     }
@@ -1354,14 +1348,7 @@ pub(super) fn on_rollback_reorganize_partition(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = tidb_model::get_table_partition_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("partition reorganization has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_table_partition_args)?;
     if active.job.schema_state == SchemaState::PUBLIC {
         active.job.state = JobState::RUNNING;
         return Ok(job_control_step(&active.job));

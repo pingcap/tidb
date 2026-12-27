@@ -17,6 +17,7 @@
 
 use super::add_index::action_step;
 use super::recover_table::{gc_error, WorkerGcContext};
+use super::table::job_args;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
@@ -615,16 +616,7 @@ pub(super) fn on_flashback_cluster(
         ));
     }
 
-    let args = match tidb_model::get_flashback_cluster_args(&mut active.job) {
-        Ok(Some(args)) => args,
-        Ok(None) => {
-            return Err(cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("FLASHBACK CLUSTER job has nil args".to_owned()),
-            ))
-        }
-        Err(error) => return Err(cancel_ddl_job(active, DdlPlanError::Encode(error.to_string()))),
-    };
+    let args = job_args(active, tidb_model::get_flashback_cluster_args)?;
     let pool = sessions.sess_pool.as_ref();
 
     match active.job.schema_state {

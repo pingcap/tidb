@@ -676,10 +676,14 @@ fn build_table_info_with_column_types(
             crate::storage_class::get_storage_class_settings_from_table_info(&engine_attribute)
                 .map_err(default_admission_error)?
         {
-            let (tier, transitions) =
-                crate::storage_class::build_storage_class_for_table(&settings);
-            table.storage_class_tier = tier;
-            table.storage_class_transitions = transitions.into();
+            tidb_logutil::bg_logger().info(
+                "storage class: create table with settings",
+                &[
+                    tidb_log::Field::new("tableID", tidb_log::Value::I64(table.id)),
+                    crate::storage_class::settings_field(&settings),
+                ],
+            );
+            crate::storage_class::build_storage_class_for_table(&mut table, &settings);
         }
         table.engine_attribute = engine_attribute;
     }
@@ -3508,71 +3512,74 @@ pub fn alter_column(
     persist_column_default(name, info, staged, context)
 }
 
-/// Go `updateColumnDefaultValue`'s owner-side recheck: the installed default
-/// runs `checkColumnDefaultValue` and then `checkDefaultValue` again under
-/// `newReorgExprCtx()`, which is ModeNone plus the default statement flags,
-/// not the session's SQL mode. That is why `SET DEFAULT '2999-00-00'` is 1067
-/// under STRICT_TRANS_TABLES even though MODIFY COLUMN accepts the same
-/// spelling.
-pub fn recheck_column_default_in_reorg_context(info: &ColumnInfo) -> Refusal<()> {
-    // A clock marker has no literal to convert; Go's `getColDefaultValue`
-    // evaluates it (`GetTimeValue` takes CURRENT_TIMESTAMP and CURRENT_DATE on
-    // a time column), which cannot fail here once the session pass admitted it.
-    if !info.default_is_expr && tidb_table::table_from_meta::stored_clock_marker(info).is_some() {
-        return Ok(());
+/// A stored default as the check functions read it; `None` for a value that
+/// is no string, which no column stores.
+fn default_datum(default_value: &GoAny, field_type: &FieldType) -> Option<tidb_datatype::Datum> {
+    if default_value.is_nil() {
+        return Some(tidb_datatype::Datum::Null);
     }
-    // The job's arguments are JSON, and the check reads `DefaultValue` from
-    // them, where each byte of a BIT default that is not UTF-8 is U+FFFD.
-    let Some(text) = info.default_value.builtin_string().map(|text| {
-        tidb_goruntime::decode_go_utf8_lossy(text.as_bytes())
-    }) else {
-        return Ok(());
-    };
-    if info.field_type.code().is_type_time() && !info.default_is_expr
-        && text.eq_ignore_ascii_case("CURRENT_DATE")
-    {
-        return Ok(());
-    }
-    let name = info.name.original();
-    let collation = tidb_charset::Collation::from_name(info.field_type.collation_name())
+    let collation = tidb_charset::Collation::from_name(field_type.collation_name())
         .unwrap_or(tidb_charset::Collation::Binary);
-    let value = tidb_datatype::Datum::String(tidb_datatype::StringDatum::new(
-        text.as_bytes().to_vec(),
-        collation,
-    ));
-    let zone = tidb_datatype::SessionTimeZone::utc();
-    let (has_default, _) = crate::column_defaults::check_column_default_value(
-        value.clone(),
-        &info.field_type,
-        name,
+    default_value.builtin_string().map(|text| {
+        tidb_datatype::Datum::String(tidb_datatype::StringDatum::new(text.as_bytes().to_vec(), collation))
+    })
+}
+
+/// Go `checkColumnDefaultValue(newReorgExprCtx(), column, defaultValue)`, the
+/// owner's check of the default an ALTER COLUMN job carries; `false` when the
+/// column keeps no default. The context is ModeNone plus the default statement
+/// flags, not the session's SQL mode.
+///
+/// # Errors
+///
+/// The refusal of the default.
+pub fn check_column_default_value_in_reorg_context(column: &ColumnInfo, default_value: &GoAny) -> Refusal<bool> {
+    let Some(value) = default_datum(default_value, &column.field_type) else { return Ok(true) };
+    crate::column_defaults::check_column_default_value(
+        value,
+        &column.field_type,
+        column.name.original(),
         &tidb_metabuild::Context::new_non_strict_context(),
-        &zone,
+        &tidb_datatype::SessionTimeZone::utc(),
     )
-    .map_err(default_admission_error)?;
-    if !has_default {
-        return Err(default_admission_error(
-            tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_INVALID_DEFAULT_VALUE
-                    .gen_with_stack_by_args(&[name.to_owned().into()]),
-            ),
-        ));
+    .map(|(has_default_value, _)| has_default_value)
+    .map_err(default_admission_error)
+}
+
+/// Go `checkDefaultValue(newReorgExprCtx(), column, true)`. That is why `SET
+/// DEFAULT '2999-00-00'` is 1067 under STRICT_TRANS_TABLES even though MODIFY
+/// COLUMN accepts the same spelling.
+///
+/// # Errors
+///
+/// The refusal of the column's default.
+pub fn check_default_value_in_reorg_context(column: &ColumnInfo) -> Refusal<()> {
+    let default_value = column.get_default_value();
+    if !default_value.is_nil() {
+        // An expression is not evaluated. A clock marker has no literal to
+        // convert: `getColDefaultValue` takes CURRENT_TIMESTAMP and
+        // CURRENT_DATE of a time column, which the session's pass admitted.
+        let clock = tidb_table::table_from_meta::stored_clock_marker(column).is_some()
+            || (column.field_type.code().is_type_time()
+                && default_value
+                    .builtin_string()
+                    .is_some_and(|text| text.as_bytes().eq_ignore_ascii_case(b"CURRENT_DATE")));
+        if column.default_is_expr || clock {
+            return Ok(());
+        }
     }
-    // `checkDefaultValue` runs only when the column keeps a default, and does
-    // not evaluate an expression.
-    if info.field_type.has_flag(FieldTypeFlags::NO_DEFAULT_VALUE) || info.default_is_expr {
-        return Ok(());
-    }
+    let Some(value) = default_datum(&default_value, &column.field_type) else { return Ok(()) };
     crate::column_defaults::check_default_value(
         &value,
-        &info.field_type,
-        name,
-        info.version,
+        &column.field_type,
+        column.name.original(),
+        column.version,
         tidb_datatype::DEFAULT_STATEMENT_FLAGS,
-        &zone,
+        &tidb_datatype::SessionTimeZone::utc(),
         None,
     )
-    .map_err(default_admission_error)?;
-    Ok(())
+    .map(|_| ())
+    .map_err(default_admission_error)
 }
 
 /// Go `removeOnUpdateNowFlag`.

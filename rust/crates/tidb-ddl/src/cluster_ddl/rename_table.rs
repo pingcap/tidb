@@ -20,6 +20,7 @@
 //! requires.
 
 use super::executor_alter::{Executor, ExecutorResult};
+use super::table::job_args;
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_model::Ident;
@@ -623,17 +624,13 @@ pub(super) fn on_rename_table(
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let single = active.job.type_ == ActionType::ACTION_RENAME_TABLE;
     let infos: Vec<tidb_model::RenameTableArgs> = if single {
-        let args = tidb_model::get_rename_table_args(&mut active.job)
-            .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-            .ok_or_else(|| DdlPlanError::Encode("RENAME TABLE job has nil args".to_owned()))?;
+        let args = job_args(active, tidb_model::get_rename_table_args)?;
         let mut info = args.read().clone();
         info.new_schema_id = active.job.schema_id;
         info.table_id = active.job.table_id;
         vec![info]
     } else {
-        let args = tidb_model::get_rename_tables_args(&mut active.job)
-            .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-            .ok_or_else(|| DdlPlanError::Encode("RENAME TABLES job has nil args".to_owned()))?;
+        let args = job_args(active, tidb_model::get_rename_tables_args)?;
         let infos = args.read().rename_table_infos.get();
         infos.iter_deref().map(|info| info.read().clone()).collect()
     };

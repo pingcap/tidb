@@ -33,6 +33,10 @@ Rules for performance work:
 - `DROP DATABASE IF EXISTS` fails with 1008 and an empty name when another job
   drops the database first: `DropSchema` looks for `ErrDatabaseNotExists`, the
   owner answers `ErrDatabaseDropExists`. Rust accepts both.
+- `ALTER TABLE t RENAME INDEX d TO j, MODIFY COLUMN a CHAR(10)` never ends when
+  the index is on `a` and its name is part of `_Idx$_`, or is spelled in another
+  case than the stored one: `renameIndexes` replaces the first match in the whole
+  name of the index that MODIFY COLUMN builds. Rust replaces the index's part.
 
 ## Not ported yet
 

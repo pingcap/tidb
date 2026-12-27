@@ -17,6 +17,7 @@
 //! `finishRecoverTable` / `finishRecoverSchema`: RECOVER / FLASHBACK TABLE
 //! and FLASHBACK DATABASE.
 
+use super::table::job_args;
 use super::*;
 use std::sync::Arc;
 
@@ -296,17 +297,7 @@ pub(super) fn on_recover_table(
     start_ts: u64,
     sessions: &DdlStepWorker,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = match tidb_model::get_recover_args(&mut active.job) {
-        Ok(Some(args)) => args,
-        // Invalid arguments: cancel the job.
-        Ok(None) => {
-            return Err(cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("RECOVER TABLE job has nil args".to_owned()),
-            ))
-        }
-        Err(error) => return Err(cancel_ddl_job(active, DdlPlanError::Encode(error.to_string()))),
-    };
+    let args = job_args(active, tidb_model::get_recover_args)?;
     let recover_info = args
         .read()
         .recover_table_infos()
@@ -452,7 +443,7 @@ pub(super) fn on_recover_table(
                 tids = vec![table_info.id];
             }
             args.write().affected_physical_ids = tids.clone();
-            let mut write = add_index::table_step_with_diff(
+            let mut write = table::table_step_with_diff(
                 txn,
                 active,
                 schema_id,
@@ -501,17 +492,7 @@ pub(super) fn on_recover_schema(
     start_ts: u64,
     sessions: &DdlStepWorker,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = match tidb_model::get_recover_args(&mut active.job) {
-        Ok(Some(args)) => args,
-        // Invalid arguments: cancel the job.
-        Ok(None) => {
-            return Err(cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("RECOVER SCHEMA job has nil args".to_owned()),
-            ))
-        }
-        Err(error) => return Err(cancel_ddl_job(active, DdlPlanError::Encode(error.to_string()))),
-    };
+    let args = job_args(active, tidb_model::get_recover_args)?;
     let recover_schema_info = args
         .read()
         .recover_info

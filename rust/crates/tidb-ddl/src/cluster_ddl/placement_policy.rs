@@ -22,6 +22,7 @@
 
 use super::add_index::action_step;
 use super::executor_alter::{Executor, ExecutorResult};
+use super::table::job_args;
 use super::*;
 use crate::executor::ExecutorStore;
 use crate::OnExist;
@@ -308,19 +309,6 @@ pub fn gen_placement_policy_id(spec: &tidb_ddl_jobsubmit::JobSpec, id: i64) {
     }
 }
 
-fn policy_args(
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-) -> Result<GoShared<tidb_model::PlacementPolicyArgs>, DdlPlanError> {
-    tidb_model::get_placement_policy_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("placement policy job has nil args".to_owned()),
-            )
-        })
-}
-
 /// Go `checkPlacementPolicyExistAndCancelNonExistJob`.
 pub(super) fn check_placement_policy_exist_and_cancel_non_exist_job<S: MetaSnapshot>(
     snapshot: &mut S,
@@ -412,7 +400,7 @@ pub(super) fn on_create_placement_policy(
     catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = policy_args(active)?;
+    let args = job_args(active, tidb_model::get_placement_policy_args)?;
     let (policy, or_replace) = {
         let args = args.read();
         let policy = args
@@ -472,7 +460,7 @@ pub(super) fn on_alter_placement_policy(
     catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = policy_args(active)?;
+    let args = job_args(active, tidb_model::get_placement_policy_args)?;
     let (policy_id, settings) = {
         let args = args.read();
         let settings = args
@@ -506,7 +494,7 @@ pub(super) fn on_drop_placement_policy(
     catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let policy_id = policy_args(active)?.read().policy_id;
+    let policy_id = job_args(active, tidb_model::get_placement_policy_args)?.read().policy_id;
     let mut policy = check_placement_policy_exist_and_cancel_non_exist_job(txn, active, policy_id)?;
     // Go `checkPlacementPolicyNotInUse`: the schema, then the ranges.
     check_placement_policy_not_in_use_from_info_schema(catalog, &policy)

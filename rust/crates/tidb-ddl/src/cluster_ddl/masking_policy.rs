@@ -26,6 +26,7 @@ use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 
 use super::add_index::action_step;
+use super::table::job_args;
 use super::*;
 
 /// The job of Go `executor.createMaskingPolicyWithInfo`.
@@ -763,14 +764,7 @@ pub fn masking_policy_from_sys_table_row(row: &[Datum]) -> Result<MaskingPolicyI
 fn masking_policy_args(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<tidb_model::MaskingPolicyArgs, DdlPlanError> {
-    let args = tidb_model::get_masking_policy_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("masking policy job has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_masking_policy_args)?;
     let args = args.read().clone();
     Ok(args)
 }

@@ -12,10 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/ddl/rollingback.go`'s cleanup of the PD affinity groups a
-//! cancelled job may have created.
+//! Go `pkg/ddl/rollingback.go`: cancelling a RENAME INDEX, and the cleanup of
+//! the PD affinity groups a cancelled job may have created.
 
 use super::*;
+
+/// Go `rollingbackRenameIndex`: the rename runs in one transaction, so a job
+/// that has not finished can be cancelled.
+pub(super) fn rollingback_rename_index(
+    txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let public = index::check_rename_index(txn, active)?.is_none_or(|(info, from, _)| {
+        find_index(&info, from.original()).is_some_and(|index| index.read().state == SchemaState::PUBLIC)
+    });
+    if public {
+        return Err(cancelled_ddl_job(active));
+    }
+    active.job.state = JobState::RUNNING;
+    Ok(job_control_step(&active.job))
+}
 
 /// Go `deleteAffinityGroupsOfCancelledJob`: deletes the affinity groups a
 /// cancelled job may have created in PD. Rolling back the DDL transaction

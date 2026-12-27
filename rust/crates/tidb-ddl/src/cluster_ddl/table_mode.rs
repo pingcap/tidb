@@ -19,7 +19,8 @@
 //! queues `ActionRefreshMeta`, whose `onRefreshMeta` only publishes a schema
 //! version so every node reloads the table from the store.
 
-use super::add_index::{action_step, update_version_and_table_info};
+use super::add_index::action_step;
+use super::table::{finish_table_job, update_version_and_table_info};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
@@ -115,6 +116,7 @@ pub(super) fn on_alter_table_mode(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    // Go leaves the job running when its arguments do not decode.
     let args = tidb_model::get_alter_table_mode_args(&mut active.job)
         .map_err(|error| DdlPlanError::Encode(error.to_string()))?
         .ok_or_else(|| DdlPlanError::Encode("alter table mode job has nil args".to_owned()))?;
@@ -139,13 +141,7 @@ pub(super) fn on_alter_table_mode(
             info.mode = target;
             let write =
                 update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
-            active.job.finish_table_job(
-                JobState::DONE,
-                SchemaState::PUBLIC,
-                write.schema_version,
-                Some(GoShared::new(info.clone())),
-            );
-            Ok(action_step(write))
+            Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
         }
         mode => Err(cancel_ddl_job(
             active,

@@ -17,9 +17,8 @@
 //! `onDropIndex` -- write-only, delete-only, delete-reorganization, gone --
 //! leaving the entries to the delete range the finished job records.
 
-use super::add_index::{
-    action_step, modify_index_args, partition_ids, remove_index_and_hidden_columns, update_version_and_table_info,
-};
+use super::add_index::{action_step, modify_index_args, partition_ids, remove_index_and_hidden_columns};
+use super::table::{job_args, update_version_and_table_info};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
@@ -143,14 +142,7 @@ fn check_drop_index(
     DdlPlanError,
 > {
     let stored = checked_job_table(txn, active, false)?.read().clone();
-    let args = tidb_model::get_drop_index_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("DROP INDEX has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_drop_index_args)?;
     let schema = active.job.schema_name.to_string();
     let mut indexes = Vec::new();
     for arg in args.read().index_args.iter_deref() {

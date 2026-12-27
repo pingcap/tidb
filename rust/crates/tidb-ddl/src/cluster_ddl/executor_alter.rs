@@ -362,18 +362,13 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                     let Some(charset) = charset else {
                         return Err(MysqlError::unknown("Unknown charset ").into());
                     };
-                    // The grammar takes any identifier, a collation name say.
-                    if tidb_charset::get_charset_info(charset).is_err() {
-                        return Err(tidb_dbterror::ERR_UNKNOWN_CHARACTER_SET
-                            .gen_with_stack_by_args(&[charset.into()])
-                            .into());
-                    }
-                    self.alter_table_charset_and_collate(
-                        &ident,
-                        charset,
-                        collation.as_deref().unwrap_or_default(),
-                        true,
+                    let options = [Some(TableOption::CharacterSet(charset.clone())), collation.clone().map(TableOption::Collate)];
+                    let (charset, collate) = tidb_ddl_build::column_types::get_charset_and_collate_in_table_option(
+                        0,
+                        &options.into_iter().flatten().collect::<Vec<_>>(),
+                        self.context.default_collation_for_utf8mb4(),
                     )?;
+                    self.alter_table_charset_and_collate(&ident, &charset, &collate, true)?;
                 }
                 AlterTableAction::SetTiFlashReplica { hypo, count, labels } => {
                     self.alter_table_set_ti_flash_replica(&ident, *count, labels, *hypo, false)?;
