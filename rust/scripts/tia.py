@@ -219,7 +219,8 @@ class Selection:
         self.hit = 0
         self.everything = None
         self.crates, self.why = set(), []
-        self.spans, self.text, self.seen = {}, {}, set()
+        self.spans, self.text, self.counts = {}, {}, {}
+        self.names, self.seen, self.done = [], set(), set()
 
     def spans_of(self, path):
         if path not in self.spans:
@@ -248,13 +249,14 @@ class Selection:
 
     @staticmethod
     def item_at(lines, index):
-        """(kind, name, implementing type) of the item holding a line."""
+        """((kind, name), implementing type, whether other crates can name it)
+        of the item holding a line."""
         while index < len(lines) and re.match(r"^\s*(#\[|//|$|\)\]|\)\])", lines[index]):
             index += 1  # an attribute belongs to the item below it
         if index >= len(lines):
             return None
         indent = len(lines[index]) - len(lines[index].lstrip())
-        item, first = None, True
+        item, first, public = None, True, False
         for i in range(index, -1, -1):
             line = lines[i]
             if not line.strip():
@@ -265,6 +267,7 @@ class Selection:
             m = ITEM.match(line)
             if m and item is None:
                 item, indent, first = (m[2], m[3]), here, False
+                public = bool(re.match(r"\s*(pub\s|macro_rules!)", line))
                 if here == 0:
                     break
                 continue
@@ -273,73 +276,115 @@ class Selection:
                 head = m[2].split(" where ")[0].split("{")[0]
                 head = head.split(" for ")[-1] if " for " in head else re.sub(r"^\s*<.*?>\s+", " ", head)
                 owner = re.findall(r"\b([A-Z]\w*)\b", head)
-                return (item or ("impl", owner[0] if owner else ""), owner[0] if owner else None)
+                return (item or ("impl", owner[0] if owner else ""), owner[0] if owner else None, public or " for " in m[2])
             if here < indent:
                 indent = here
             first = False
             if here == 0 and item:
                 break
-        return (item, None) if item else None
+        return (item, None, public) if item else None
 
     def follow(self, name, only=None):
-        """Affects the functions mentioning a name, and the items that do."""
-        work = [(name, only)]
-        while work and self.everything is None:
-            name, only = work.pop()
-            if not name or (name, only) in self.seen:
-                continue
+        """Has the functions mentioning a name (under one path, if given), and
+        the constants, aliases and macros that do, affected."""
+        if name and (name, only) not in self.seen:
             self.seen.add((name, only))
-            where = [only] if only else [p.rstrip("/") for p in SOURCES]
-            found = git("grep", "-n", "-w", "-F", "-e", name, self.commit, "--", *where, ok=(0, 1))
-            mentions = []
+            self.names.append((name, only))
+
+    def resolve(self):
+        """Follows the collected names, one search for all of a level."""
+        while self.names and self.everything is None:
+            level, self.names = collections.defaultdict(set), []
+            for name, only in self.seen - self.done:
+                level[name].add(only)
+            self.done |= self.seen
+            patterns = [x for name in sorted(level) for x in ("-e", name)]
+            found = git("grep", "-I", "-n", "-w", "-F", *patterns, self.commit, "--", *(p.rstrip("/") for p in SOURCES), ok=(0, 1))
+            mentions = collections.Counter()
             for line in found.splitlines():
                 _, path, number, text = line.split(":", 3)
-                if path.endswith(".rs") and not SILENT.match(text) and not text.lstrip().startswith("use "):
-                    mentions.append((path, int(number), text))
-            for path, number, text in mentions:
-                if self.hit_line(path, number):
+                if not path.endswith(".rs") or SILENT.match(text) or text.lstrip().startswith("use "):
                     continue
-                lines = self.lines(self.commit, path)
-                m = IMPL.match(text)
-                if m:  # every function of the type's implementations
-                    end = next((i for i in range(number, len(lines)) if lines[i].startswith(m[1] + "}")), number)
-                    for lo, hi, tests in self.spans_of(path):
-                        if number <= lo and hi <= end + 1:
-                            self.hit |= int.from_bytes(zlib.decompress(tests), "little")
+                for name in {w for w in re.findall(r"\w+", text) if w in level}:
+                    if any(only is None or path.startswith(only) for only in level[name]):
+                        mentions[name] += 1
+                        self.mention(path, int(number), text)
+            self.why += [f"{name}: {mentions[name]} mentions" for name in sorted(level)]
+
+    def mention(self, path, number, text):
+        if self.hit_line(path, number):
+            return
+        lines = self.lines(self.commit, path)
+        m = IMPL.match(text)
+        if m:  # every function of the type's implementations
+            end = next((i for i in range(number, len(lines)) if lines[i].startswith(m[1] + "}")), number)
+            for lo, hi, tests in self.spans_of(path):
+                if number <= lo and hi <= end + 1:
+                    self.hit |= int.from_bytes(zlib.decompress(tests), "little")
+            return
+        item = self.item_at(lines, number - 1)
+        # A type that contains a changed one behaves as before; what a
+        # constant, an alias or a macro mentions is what it is.
+        if item and item[0][0] in ("const", "static", "type", "macro_rules!"):
+            self.follow(item[0][1], None if item[2] else self.crate(path))
+
+    @staticmethod
+    def crate(path):
+        return "/".join(path.split("/")[:2]) + "/"
+
+    @staticmethod
+    def imports(lines):
+        """{(full path, whether public)} of a file's `use` items."""
+        found = set()
+        for public, tree in re.findall(r"^\s*(pub(?:\([^)]*\))?\s+)?use\s+([^;]+);", "\n".join(lines), re.M):
+            work = [("", re.sub(r"//.*", "", tree))]
+            while work:
+                prefix, tree = work.pop()
+                tree = tree.strip()
+                if tree == "self":
+                    prefix, tree = prefix.strip().removesuffix("::"), ""
+                elif not tree:
+                    continue  # after a last comma
+                if "{" not in tree:
+                    found.add((prefix + re.sub(r"\s+", " ", tree), bool(public)))
                     continue
-                item = self.item_at(lines, number - 1)
-                if item and item[0][0] not in ("mod", "impl", "fn"):
-                    work.append((item[0][1], None))
-            self.why.append(f"{name}: {len(mentions)} mentions")
+                head, inner = tree.split("{", 1)
+                depth, part = 0, ""
+                for c in inner[:inner.rindex("}")]:
+                    depth += (c == "{") - (c == "}")
+                    if c == "," and depth == 0:
+                        work.append((prefix + head, part))
+                        part = ""
+                    else:
+                        part += c
+                work.append((prefix + head, part))
+        return found
 
     def item(self, path, lines, index):
         """Follows the item that holds a changed line outside any function."""
-        text = lines[index]
-        if re.match(r"\s*(pub(\([^)]*\))?\s+)?use\b", text) or re.match(r"^\s+[\w:{}, *]+[,}];?$", text) and self.in_use(lines, index):
-            for name in re.findall(r"\w+", text):
-                if name not in ("use", "pub", "crate", "self", "super", "as", "std", "core", "alloc"):
-                    self.follow(name, path)
-            return
+        if self.in_use(lines, index):
+            return  # `change` compares the files' imports
         item = self.item_at(lines, index)
         if item is None:
-            self.follow_file(path)
+            if not re.match(r"^[\s})\];,]*$", lines[index]):
+                self.follow_file(path)
             return
-        (kind, name), owner = item
+        (kind, name), owner, public = item
         if kind == "mod":
             return  # the new module's own lines say what changed
         if kind == "fn" and self.is_test(lines, index):
             return  # a new test is unknown to the map and runs
         if kind == "fn" and self.count(name) > COMMON:
             name = owner or name
-        self.follow(name)
+        self.follow(name, None if public else self.crate(path))
 
     @staticmethod
     def in_use(lines, index):
         for i in range(index, max(-1, index - 60), -1):
+            if i != index and re.search(r";\s*(//.*)?$|^\s*$|}\s*$", lines[i]):
+                return False  # an item ended above the line
             if re.match(r"\s*(pub(\([^)]*\))?\s+)?use\b", lines[i]):
                 return True
-            if lines[i].rstrip().endswith(";") and i != index:
-                return False
         return False
 
     @staticmethod
@@ -347,8 +392,10 @@ class Selection:
         return any("#[test]" in line for line in lines[max(0, index - 6):index + 1])
 
     def count(self, name):
-        found = git("grep", "-c", "-w", "-F", "-e", name, self.commit, "--", "crates", ok=(0, 1))
-        return sum(int(line.rsplit(":", 1)[1]) for line in found.splitlines())
+        if name not in self.counts:
+            found = git("grep", "-I", "-c", "-w", "-F", "-e", name, self.commit, "--", "crates", ok=(0, 1))
+            self.counts[name] = sum(int(line.rsplit(":", 1)[1]) for line in found.splitlines())
+        return self.counts[name]
 
     def follow_file(self, path):
         for _, _, tests in self.spans_of(path):
@@ -381,6 +428,9 @@ class Selection:
                 self.crates.add(path.split("/")[1])
             return
         old, new = self.lines(base, path), self.lines(None, path)
+        # An import counts when it names another thing than before.
+        for tree, public in self.imports(old) ^ self.imports(new):
+            self.follow(re.findall(r"\w+|\*", tree)[-1].strip("*"), None if public else path)
         carry = self.back(base, path)
         for a, b, c, d in HUNK.findall(git("diff", "-U0", base, "--", path)):
             a, b, c, d = int(a), int(b or 1), int(c), int(d or 1)
@@ -424,6 +474,7 @@ def select(args):
         s.change(args.base, path)
         if s.everything:
             break
+    s.resolve()
     chosen = s.selected()
     notes = [f"map @ {s.commit[:12]}, {len(changed)} files changed since {args.base[:12]}"]
     notes += [f"everything: {s.everything}"] if s.everything else s.why
