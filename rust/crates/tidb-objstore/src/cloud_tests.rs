@@ -132,6 +132,9 @@ fn s3_request_is_sent_again_after_503() {
     storage.write_file(&ctx, "f", b"data").unwrap();
     let lines = || seen.lock().unwrap().iter().map(|s| s.line.clone()).collect::<Vec<_>>();
     assert_eq!(lines(), ["PUT /b/p/f", "PUT /b/p/f"]);
+    // The second is signed anew, a second or more later.
+    let date = |n: usize| seen.lock().unwrap()[n].header("x-amz-date").unwrap().to_owned();
+    assert!(date(0) < date(1), "{} {}", date(0), date(1));
     assert_eq!(storage.read_file(&ctx, "f").unwrap(), b"data");
     assert_eq!((stats.requests.get.load(SeqCst), stats.requests.put.load(SeqCst)), (1, 2));
 }

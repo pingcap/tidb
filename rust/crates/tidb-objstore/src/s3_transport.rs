@@ -65,6 +65,10 @@ impl Signer {
                 sign_v2(&method, &url, req.headers_mut(), &self.bucket, self.path_style, &cred, now)
                     .map_err(|()| SIGNING_FAILED)?;
             } else {
+                // `opendal` signed the request before: the signer would keep
+                // that date, and sign with the time of now.
+                req.headers_mut().remove("x-amz-date");
+                req.headers_mut().remove("x-amz-security-token");
                 req = sign_v4(&self.ctx, &self.region, req, &cred).await.map_err(|()| SIGNING_FAILED)?;
             }
         }
@@ -313,6 +317,48 @@ pub(crate) fn sign_v2(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request that was signed before, at another time and with another
+    /// session, is signed as a new one: `opendal` signs each request first,
+    /// and a retry comes a second or more after that.
+    #[test]
+    fn a_signed_request_is_signed_anew() {
+        let keys = reqsign_aws_v4::StaticCredentialProvider::new("ak", "sk");
+        let signer = Signer {
+            ctx: tidb_aws_sdk::signing_context(crate::s3client::http_client().unwrap()),
+            credentials: Some(std::sync::Arc::new(keys)),
+            region: "us-east-1".into(),
+            bucket: "b".into(),
+            path_style: true,
+            ks3: false,
+            access_rec: None,
+        };
+        let sign = |old: &[(&str, &str)]| {
+            let mut req = Request::get("http://127.0.0.1:1/b/f");
+            for (name, value) in old {
+                req = req.header(*name, *value);
+            }
+            let req = req.body(()).unwrap();
+            crate::cloud::RUNTIME.block_on(signer.sign(req)).unwrap().into_parts().0.headers
+        };
+        let old = [
+            ("authorization", "old"),
+            ("x-amz-date", "20200101T000000Z"),
+            ("x-amz-security-token", "old"),
+            ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+        ];
+        // Two in a row are in the same second, but for a rare one.
+        for _ in 0..10 {
+            let (again, new) = (sign(&old), sign(&[]));
+            assert_ne!(again["x-amz-date"], "20200101T000000Z");
+            if again["x-amz-date"] == new["x-amz-date"] {
+                assert_eq!(again, new);
+                return;
+            }
+        }
+        panic!("never signed with the date of now");
+    }
+
     /// Go `zzprobe/o15_extstore.TestKS3V2Signature`.
     #[test]
     fn test_ks3_v2_signature() {
