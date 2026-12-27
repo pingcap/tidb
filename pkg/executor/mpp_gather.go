@@ -127,7 +127,7 @@ func (e *MPPGather) Open(ctx context.Context) (err error) {
 	// The key ranges of the scans are built with the MPP tasks, so the bounds
 	// have to be known before.
 	for _, p := range e.pkRangeProbers {
-		if err := p.prober.run(e.Ctx().GetRangerCtx(), e.Ctx().GetDistSQLCtx(), e.ID()); err != nil {
+		if err := p.prober.run(ctx, e.Ctx().GetRangerCtx(), e.Ctx().GetDistSQLCtx(), e.ID()); err != nil {
 			return err
 		}
 		p.scan.PKRangeBound = p.prober.bound()

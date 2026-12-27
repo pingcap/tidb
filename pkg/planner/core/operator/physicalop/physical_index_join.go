@@ -133,6 +133,7 @@ func (p *PhysicalIndexJoin) Clone(newCtx base.PlanContext) (base.PhysicalPlan, e
 	cloned.OuterHashKeys = util.CloneCols(p.OuterHashKeys)
 	cloned.InnerHashKeys = util.CloneCols(p.InnerHashKeys)
 	cloned.FromDecorrelatedApply = p.FromDecorrelatedApply
+	cloned.KeyProbes = cloneJoinKeyProbesForPlanCache(p.KeyProbes)
 	return cloned, nil
 }
 

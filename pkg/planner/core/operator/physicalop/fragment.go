@@ -616,7 +616,7 @@ func (e *mppTaskGenerator) constructMPPTasksImpl(ctx context.Context, ts *Physic
 			if len(req.KeyRanges) == 0 {
 				// No row can match. Keep the scan in the plan and let it read a
 				// range that holds no record: a record key is longer than the prefix.
-				prefix := kv.Key(tablecodec.GenTableRecordPrefix(ts.Table.ID))
+				prefix := tablecodec.GenTableRecordPrefix(ts.Table.ID)
 				req.KeyRanges = []kv.KeyRange{{StartKey: prefix, EndKey: prefix.Next()}}
 			}
 		}

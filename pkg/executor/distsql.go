@@ -680,7 +680,7 @@ func (e *IndexLookUpExecutor) Open(ctx context.Context) error {
 	}
 
 	if e.pkRangeProber != nil {
-		if err = e.pkRangeProber.run(e.rctx, e.dctx, e.ID()); err != nil {
+		if err = e.pkRangeProber.run(ctx, e.rctx, e.dctx, e.ID()); err != nil {
 			return err
 		}
 	}

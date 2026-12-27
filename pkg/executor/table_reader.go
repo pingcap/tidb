@@ -296,7 +296,7 @@ func (e *TableReaderExecutor) Open(ctx context.Context) error {
 	}
 
 	if e.pkRangeProber != nil && !e.dummy {
-		if err := e.pkRangeProber.run(e.rctx, e.dctx, e.ID()); err != nil {
+		if err := e.pkRangeProber.run(ctx, e.rctx, e.dctx, e.ID()); err != nil {
 			return err
 		}
 		if e.pkRangeProber.empty {

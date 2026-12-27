@@ -1091,7 +1091,11 @@ func (ds *DataSource) CheckPartialIndexes() {
 	var columnNames types.NameSlice
 	// For the PK range probes, which may read an index no access path is left for.
 	ds.PKProbePartialIndexes = nil
+	pkProbesEnabled := len(ds.PkFilterHints) > 0 || ds.SCtx().GetSessionVars().AllowGeneratePKFilter
 	for _, idx := range ds.TableInfo.Indices {
+		if !pkProbesEnabled {
+			break
+		}
 		if idx.State != model.StatePublic || !idx.HasCondition() {
 			continue
 		}

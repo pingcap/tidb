@@ -16,6 +16,7 @@ package join
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -38,7 +39,7 @@ type OuterKeyBound struct {
 	IsInt, Unsigned bool
 	// Probe returns the bounds. empty is set when no inner row can match, ok
 	// is false when the bounds can't be told.
-	Probe func() (lo, hi types.Datum, empty, ok bool, err error)
+	Probe func(ctx context.Context) (lo, hi types.Datum, empty, ok bool, err error)
 
 	evaluated bool
 	narrowed  bool
@@ -48,14 +49,14 @@ type OuterKeyBound struct {
 	skipped   atomic.Int64
 }
 
-func (b *OuterKeyBound) evaluate() error {
+func (b *OuterKeyBound) evaluate(ctx context.Context) error {
 	if b.evaluated {
 		return nil
 	}
 	b.evaluated = true
 	start := time.Now()
 	defer func() { b.probeTime = time.Since(start) }()
-	lo, hi, empty, ok, err := b.Probe()
+	lo, hi, empty, ok, err := b.Probe(ctx)
 	if err != nil || !ok {
 		return err
 	}
@@ -103,14 +104,14 @@ func (b *OuterKeyBound) outside(row chunk.Row) bool {
 
 // applyOuterKeyBounds clears outerMatch for the outer rows of the task that
 // the bounds exclude.
-func (ow *outerWorker) applyOuterKeyBounds(task *lookUpJoinTask) error {
+func (ow *outerWorker) applyOuterKeyBounds(ctx context.Context, task *lookUpJoinTask) error {
 	bounds := ow.lookup.OuterKeyBounds
 	if len(bounds) == 0 {
 		return nil
 	}
 	active := false
 	for _, b := range bounds {
-		if err := b.evaluate(); err != nil {
+		if err := b.evaluate(ctx); err != nil {
 			return err
 		}
 		active = active || b.empty || b.narrowed

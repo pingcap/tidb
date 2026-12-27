@@ -16,6 +16,7 @@ package executor
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"slices"
 	"sync/atomic"
@@ -38,8 +39,11 @@ import (
 
 // pkRangeProber bounds the key ranges of a table scan with the handles that
 // secondary indexes hold for the scan's equality conditions. See
-// physicalop.PKRangeProbe. It reads the indexes at the snapshot the scan
-// reads, so the bounds cover every row the scan can return.
+// physicalop.PKRangeProbe. It reads the indexes at the timestamp the scan
+// reads, so the bounds cover every row the scan can return. The snapshot is
+// the prober's own: it reads two entries per index, so it fetches them in
+// batches of two, and it binds the statement's context to the iterators.
+// The other readers of a shared snapshot must not see either option.
 type pkRangeProber struct {
 	probes   []*physicalop.PKRangeProbe
 	snapshot kv.Snapshot
@@ -57,15 +61,19 @@ type pkRangeProber struct {
 }
 
 func newPKRangeProber(b *executorBuilder, probes []*physicalop.PKRangeProbe, tbl *model.TableInfo) (*pkRangeProber, error) {
-	// The prober reads the snapshot the reader reads, without the
-	// transaction's own writes, so it's skipped for a dirty table.
+	// The prober reads a snapshot, without the transaction's own writes, so
+	// it's skipped for a dirty table.
 	if len(probes) == 0 || tbl.GetPartitionInfo() != nil || b.sctx.GetPlanCtx().HasDirtyContent(tbl.ID) {
 		return nil, nil
 	}
-	snapshot, err := b.getSnapshot()
+	ts, err := b.getSnapshotTS()
 	if err != nil {
 		return nil, err
 	}
+	snapshot := b.sctx.GetStore().GetSnapshot(kv.Version{Ver: ts})
+	snapshot.SetOption(kv.ReplicaRead, b.sctx.GetSessionVars().GetReplicaRead())
+	InitSnapshotWithSessCtx(snapshot, b.sctx, &b.readReplicaScope)
+	snapshot.SetOption(kv.ScanBatchSize, 2)
 	return &pkRangeProber{probes: probes, snapshot: snapshot, tableID: tbl.ID}, nil
 }
 
@@ -91,11 +99,13 @@ func (p *pkRangeProber) outside(h kv.Handle) bool {
 
 // evaluate probes the indexes once; later calls, such as re-opens under an
 // Apply, reuse the result.
-func (p *pkRangeProber) evaluate(rctx *rangerctx.RangerContext, dctx *distsqlctx.DistSQLContext) error {
+func (p *pkRangeProber) evaluate(ctx context.Context, rctx *rangerctx.RangerContext, dctx *distsqlctx.DistSQLContext) error {
 	if p.evaluated {
 		return nil
 	}
 	p.evaluated = true
+	// Cancelling the statement interrupts the index reads.
+	p.snapshot.SetOption(kv.ScanContext, ctx)
 	start := time.Now()
 	defer func() { p.stats.probeTime = time.Since(start) }()
 	prefix := tablecodec.GenTableRecordPrefix(p.tableID)
@@ -262,7 +272,8 @@ func newOuterKeyBounds(b *executorBuilder, v *physicalop.PhysicalIndexJoin) ([]*
 			ColIdx:   outerKey.Index,
 			IsInt:    mysql.IsIntegerType(outerKey.RetType.GetType()),
 			Unsigned: mysql.HasUnsignedFlag(outerKey.RetType.GetFlag()),
-			Probe: func() (lo, hi types.Datum, empty, ok bool, err error) {
+			Probe: func(ctx context.Context) (lo, hi types.Datum, empty, ok bool, err error) {
+				prober.snapshot.SetOption(kv.ScanContext, ctx)
 				return prober.probeIndexColumn(sctx.GetRangerCtx(), sctx.GetDistSQLCtx(), prober.probes[0])
 			},
 		}
@@ -276,9 +287,9 @@ func newOuterKeyBounds(b *executorBuilder, v *physicalop.PhysicalIndexJoin) ([]*
 
 // run probes the indexes on the first call and registers the result for
 // EXPLAIN ANALYZE under the plan ID id.
-func (p *pkRangeProber) run(rctx *rangerctx.RangerContext, dctx *distsqlctx.DistSQLContext, id int) error {
+func (p *pkRangeProber) run(ctx context.Context, rctx *rangerctx.RangerContext, dctx *distsqlctx.DistSQLContext, id int) error {
 	alreadyEvaluated := p.evaluated
-	if err := p.evaluate(rctx, dctx); err != nil {
+	if err := p.evaluate(ctx, rctx, dctx); err != nil {
 		return err
 	}
 	if !alreadyEvaluated && dctx.RuntimeStatsColl != nil {

@@ -1010,7 +1010,7 @@ func newList(e exec.Executor) *chunk.List {
 func (ow *outerWorker) buildTask(ctx context.Context) (*lookUpJoinTask, error) {
 	if ow.lookup.OuterKeyBoundEmptyEndsJoin {
 		for _, b := range ow.lookup.OuterKeyBounds {
-			if err := b.evaluate(); err != nil {
+			if err := b.evaluate(ctx); err != nil {
 				return &lookUpJoinTask{doneCh: make(chan error, 1)}, err
 			}
 			if b.empty {
@@ -1122,7 +1122,7 @@ func (ow *outerWorker) buildTask(ctx context.Context) (*lookUpJoinTask, error) {
 			}
 		}
 	}
-	if err := ow.applyOuterKeyBounds(task); err != nil {
+	if err := ow.applyOuterKeyBounds(ctx, task); err != nil {
 		return task, err
 	}
 	task.encodedLookUpKeys = make([]*chunk.Chunk, task.outerResult.NumChunks())

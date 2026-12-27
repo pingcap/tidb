@@ -177,6 +177,7 @@ func (p *PhysicalIndexLookUpReader) Clone(newCtx base.PlanContext) (base.Physica
 			cloned.CommonHandleCols = append(cloned.CommonHandleCols, col.Clone().(*expression.Column))
 		}
 	}
+	cloned.PKRangeProbes = clonePKRangeProbesForPlanCache(p.PKRangeProbes)
 	return cloned, nil
 }
 
