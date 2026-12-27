@@ -920,3 +920,30 @@ func TestResourceGroupBurstLimit(t *testing.T) {
 	re.Equal(uint64(1000), g.RURate)
 	re.Equal(int64(-1), g.GetBurstLimitAdjusted())
 }
+
+func TestResourceGroupsWithMissingSettings(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	bucket := func(settings *rmpb.TokenLimitSettings) *rmpb.GroupRequestUnitSettings {
+		return &rmpb.GroupRequestUnitSettings{RU: &rmpb.TokenBucket{Settings: settings}}
+	}
+	healthy := bucket(&rmpb.TokenLimitSettings{FillRate: 123, BurstLimit: -1})
+	// PD can return groups like these, so bypass DDL and write them to the resource manager directly.
+	for _, group := range []*rmpb.ResourceGroup{
+		{Name: "healthy", Mode: rmpb.GroupMode_RUMode, Priority: 8, RUSettings: healthy},
+		{Name: "no_ru", Mode: rmpb.GroupMode_RUMode, Priority: 8, RUSettings: &rmpb.GroupRequestUnitSettings{}},
+		{Name: "no_ru_settings", Mode: rmpb.GroupMode_RUMode, Priority: 8},
+		{Name: "no_token_settings", Mode: rmpb.GroupMode_RUMode, Priority: 16, RUSettings: bucket(nil),
+			BackgroundSettings: &rmpb.BackgroundSettings{JobTypes: []string{"br"}}},
+	} {
+		require.NoError(t, infosync.AddResourceGroup(context.Background(), group))
+	}
+
+	tk.MustQuery("select * from information_schema.resource_groups where name != 'default' order by name").Check(testkit.Rows(
+		"healthy 123 MEDIUM UNLIMITED <nil> <nil>",
+		"no_ru <nil> MEDIUM <nil> <nil> <nil>",
+		"no_ru_settings <nil> MEDIUM <nil> <nil> <nil>",
+		"no_token_settings <nil> HIGH <nil> <nil> TASK_TYPES='br'",
+	))
+}

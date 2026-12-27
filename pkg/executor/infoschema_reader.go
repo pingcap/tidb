@@ -4089,13 +4089,23 @@ func (e *memtableRetriever) setDataFromResourceGroups() error {
 	rows := make([][]types.Datum, 0, len(resourceGroups))
 	for _, group := range resourceGroups {
 		// mode := ""
-		burstable := burstdisableStr
 		priority := ast.PriorityValueToName(uint64(group.Priority))
-		fillrate := unlimitedFillRate
-		// RU_PER_SEC = unlimited like the default group settings.
-		isDefaultInReservedSetting := group.RUSettings.RU.Settings.FillRate == math.MaxInt32
-		if !isDefaultInReservedSetting {
-			fillrate = strconv.FormatUint(group.RUSettings.RU.Settings.FillRate, 10)
+		// PD may return a group without RU settings. RU_PER_SEC and BURSTABLE stay NULL then.
+		var fillrate, burstable any
+		ruSettings := group.GetRUSettings().GetRU().GetSettings()
+		if ruSettings != nil {
+			fillrate, burstable = unlimitedFillRate, burstdisableStr
+			// RU_PER_SEC = unlimited like the default group settings.
+			if ruSettings.FillRate != math.MaxInt32 {
+				fillrate = strconv.FormatUint(ruSettings.FillRate, 10)
+			}
+			// When the burst limit is less than 0, it means burstable or unlimited.
+			switch ruSettings.BurstLimit {
+			case -1:
+				burstable = burstableUnlimitedStr
+			case -2:
+				burstable = burstableModeratedStr
+			}
 		}
 		// convert runaway settings
 		limitBuilder := new(strings.Builder)
@@ -4161,13 +4171,6 @@ func (e *memtableRetriever) setDataFromResourceGroups() error {
 
 		switch group.Mode {
 		case rmpb.GroupMode_RUMode:
-			// When the burst limit is less than 0, it means burstable or unlimited.
-			switch group.RUSettings.RU.Settings.BurstLimit {
-			case -1:
-				burstable = burstableUnlimitedStr
-			case -2:
-				burstable = burstableModeratedStr
-			}
 			row := types.MakeDatums(
 				group.Name,
 				fillrate,
