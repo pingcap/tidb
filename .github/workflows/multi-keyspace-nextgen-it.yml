@@ -310,21 +310,25 @@ jobs:
                    -e "s/^s3-secret-key = .*/s3-secret-key = \"$secret\"/" "$cfg"
           done
           mkdir "$RUNNER_TEMP/objects"
+          # Its log is uploaded, so the identity and signatures are cut out as it is written.
           RUSTFS_ACCESS_KEY="$id" RUSTFS_SECRET_KEY="$secret" RUSTFS_CONSOLE_ENABLE=false \
-            "$RUNNER_TEMP/rustfs" server --address 127.0.0.1:9000 "$RUNNER_TEMP/objects" > "$RUNNER_TEMP/rustfs.log" 2>&1 &
+            "$RUNNER_TEMP/rustfs" server --address 127.0.0.1:9000 "$RUNNER_TEMP/objects" \
+            > >(sed -u -E "s/$id/-/g; s/$secret/-/g; s/(Signature=)[0-9a-f]+/\1-/g" > "$RUNNER_TEMP/rustfs.log") 2>&1 &
           store_pid=$!
           trap 'kill "$store_pid" 2>/dev/null || true' EXIT
           curl -fsS --retry 12 --retry-delay 1 --retry-connrefused --max-time 5 \
             --aws-sigv4 aws:amz:us-east-1:s3 --user "$id:$secret" -X PUT http://127.0.0.1:9000/next-gen-test
           kill -0 "$store_pid"
           # What a server that stopped answers for: every thread's stack, and the
-          # connections with their queues (whose side holds unread bytes).
+          # connections with their queues (whose side holds unread bytes). No
+          # arguments or locals: they may hold credentials.
           cat > "$RUNNER_TEMP/dump-hang.sh" <<'SH'
           #!/bin/bash
           command -v gdb > /dev/null || { sudo apt-get update; sudo apt-get install -y gdb; } > /dev/null 2>&1
           sudo ss -tnpo > "$RUNNER_TEMP/hang-connections.out" 2>&1
           for name in tidb-server rustfs; do
             sudo timeout 120 gdb -p "$(pgrep -o -x "$name")" -batch -ex "set pagination off" \
+              -ex "set print frame-arguments none" -ex "set print entry-values no" \
               -ex "thread apply all bt 60" > "$RUNNER_TEMP/hang-$name.out" 2>&1
           done
           SH
@@ -347,7 +351,7 @@ jobs:
             done ) &
           ln -sfn "$GITHUB_WORKSPACE/bin" bin
           set -o pipefail
-          IT_S3_ID="$id" IT_S3_SECRET="$secret" timeout --signal=INT 65m \
+          IT_S3_ID="$id" IT_S3_SECRET="$secret" timeout --signal=INT --kill-after=2m 65m \
             "$rt/scripts/next-gen/bootstrap-test-with-cluster.sh" "$RUNNER_TEMP/run-it.sh" 2>&1 | tee "$RUNNER_TEMP/cluster.out"
       - name: Results
         if: always()
