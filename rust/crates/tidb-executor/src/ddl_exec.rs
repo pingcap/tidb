@@ -78,7 +78,7 @@ pub trait DdlExec {
         table: &str,
         count: u64,
         labels: &[String],
-    ) -> Result<Option<i64>, DriverError>;
+    ) -> Result<(), DriverError>;
 
     /// Go `DDLExec.executeCreateView` calling the owning DDL method.
     fn run_create_view(
@@ -89,7 +89,7 @@ pub trait DdlExec {
         name: &str,
         or_replace: bool,
         info: &tidb_model::TableInfo,
-    ) -> Result<Option<i64>, DriverError>;
+    ) -> Result<(), DriverError>;
 
     /// Go `executor.DoDDLJobWrapper` for the job built by the owning method.
     fn run_ddl_job_wrapper(
@@ -97,7 +97,7 @@ pub trait DdlExec {
         sql: &str,
         parsed: &Stmt,
         job: tidb_ddl::JobWrapper,
-    ) -> Result<Option<i64>, DriverError>;
+    ) -> Result<(), DriverError>;
 
     /// Go `DDLExec.Next`'s statement checks before `NewTxnInStmt`.
     fn begin_ddl_statement(&mut self, parsed: &Stmt) -> Result<(), DriverError>;
@@ -188,11 +188,9 @@ pub trait DdlExec {
         &mut self,
         sql: &str,
         parsed: &Stmt,
-    ) -> Result<Option<i64>, DriverError>;
+    ) -> Result<(), DriverError>;
     /// The cluster's TiFlash stores, for a replica count's check.
     fn tiflash_store_count(&self) -> Result<u64, String>;
-    /// Go `preSplitAndScatterTable` for the tables a DDL created.
-    fn pre_split_created_tables(&mut self, created: &[i64]);
 
     /// Go `DDLExec.Next` after its `NewTxnInStmt` (`executor/ddl.go:151`):
     /// the DDL executor's checks against this node's catalog and the
@@ -229,13 +227,7 @@ pub trait DdlExec {
         if matches!(stmt, Stmt::Ddl(ddl) if matches!(&**ddl, DdlStmt::RecoverTable(..) | DdlStmt::FlashbackTable(..) | DdlStmt::FlashbackDatabase(..) | DdlStmt::CreateIndex(..) | DdlStmt::DropIndex(..) | DdlStmt::CreatePlacementPolicy(..) | DdlStmt::AlterPlacementPolicy(..) | DdlStmt::DropPlacementPolicy(..) | DdlStmt::CreateDatabase { .. } | DdlStmt::DropDatabase { .. } | DdlStmt::DropView { .. } | DdlStmt::DropTable(..) | DdlStmt::DropSequence(..) | DdlStmt::RenameTable(..) | DdlStmt::CreateTable(..) | DdlStmt::CreateSequence(..) | DdlStmt::AlterSequence(..) | DdlStmt::RepairTable(..) | DdlStmt::TruncateTable(..)))
         {
             self.begin_routed_statement_warnings();
-            let created = self.run_executor_statement(sql, stmt).map_err(MysqlError::from)?;
-            // Go `createTableWithInfoPost`; a TRUNCATE's new table is split
-            // by the owner's `onTruncateTable` step.
-            if matches!(stmt, Stmt::Ddl(ddl) if matches!(&**ddl, DdlStmt::CreateTable(_))) {
-                self.pre_split_created_tables(created.as_slice());
-            }
-            return Ok(());
+            return self.run_executor_statement(sql, stmt).map_err(MysqlError::from);
         }
 
         // Go `DDLExec.Next`'s `*ast.FlashBackToTimestampStmt` arm.
@@ -960,22 +952,17 @@ pub trait TemporaryTableDdlExec:
             return Err(exists);
         }
         let ctx = self.ddl_statement_context();
-        let mut warnings = Vec::new();
         let built = tidb_ddl::cluster_ddl::create_object::build_session_temporary_table_info(
             &database.read(),
             create,
             table,
             like.as_ref().map(|(source_schema, source)| (*source_schema, &**source)),
             &ctx,
-            &mut warnings,
         );
         // What the build warned about (a discarded CHECK, a LINEAR
         // partitioning, a truncated key part), in the order it filed them.
         self.drain_eval_warnings(&ctx);
         let info = built.map_err(|error| temporary_table_ddl_error(&error))?;
-        for warning in warnings {
-            self.append_sql_warning(warning);
-        }
         let database = database.read().clone();
         tidb_temptable::get_temporary_table_ddl(self).create_local_temporary_table(&database, info)
     }
@@ -1201,7 +1188,7 @@ pub trait DdlExecSession {
         sql: &str,
         parsed: &tidb_ast::Stmt,
         service: &dyn DdlService,
-    ) -> Result<Option<i64>, DriverError> {
+    ) -> Result<(), DriverError> {
         let current_db = self.current_database().to_owned();
         self.run_executor_call(sql, parsed, service, |service, context| {
             service.execute_ddl(parsed, &current_db, context)
@@ -1218,7 +1205,7 @@ pub trait DdlExecSession {
         count: u64,
         labels: &[String],
         service: &dyn DdlService,
-    ) -> Result<Option<i64>, DriverError> {
+    ) -> Result<(), DriverError> {
         self.run_executor_call(sql, parsed, service, |service, context| {
             service.set_tiflash_replica(schema, table, count, labels, context)
         })
@@ -1234,7 +1221,7 @@ pub trait DdlExecSession {
         or_replace: bool,
         info: &tidb_model::TableInfo,
         service: &dyn DdlService,
-    ) -> Result<Option<i64>, DriverError> {
+    ) -> Result<(), DriverError> {
         self.run_executor_call(sql, parsed, service, |service, context| {
             service.create_view(schema, name, or_replace, info, context)
         })
@@ -1247,7 +1234,7 @@ pub trait DdlExecSession {
         parsed: &tidb_ast::Stmt,
         job: tidb_ddl::JobWrapper,
         service: &dyn DdlService,
-    ) -> Result<Option<i64>, DriverError> {
+    ) -> Result<(), DriverError> {
         self.run_executor_call(sql, parsed, service, |service, context| {
             service.do_ddl_job_wrapper(context, job)
         })
@@ -1260,7 +1247,7 @@ pub trait DdlExecSession {
         parsed: &tidb_ast::Stmt,
         service: &dyn DdlService,
         execute: impl FnOnce(&dyn DdlService, &StmtContext) -> Result<ClusterDdlReport, DriverError>,
-    ) -> Result<Option<i64>, DriverError> {
+    ) -> Result<(), DriverError> {
         let drop_database = match parsed {
             tidb_ast::Stmt::Ddl(ddl) => match &**ddl {
                 tidb_ast::DdlStmt::DropDatabase { name, .. } => Some(name.as_str()),
@@ -1301,7 +1288,7 @@ pub trait DdlExecSession {
             self.set_system_var("character_set_database", tidb_mysql::DefaultCharset.to_owned())?;
             self.set_system_var("collation_database", tidb_mysql::DefaultCollationName.to_owned())?;
         }
-        Ok(created_id)
+        Ok(())
     }
 
     /// Go `executor` changes the issuing statement's context while building its job.

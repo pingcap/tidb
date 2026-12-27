@@ -402,9 +402,8 @@ pub(crate) fn statement(sql: &str) -> Ddl {
 }
 
 fn stored_default_bytes(sql: &str) -> Vec<u8> {
-    let build = create_table_build(&statement(sql));
+    let build = table_info_of(&statement(sql));
     let column = build
-        .template()
         .columns
         .get(0)
         .expect("the fixture declares one non-null column");
@@ -2968,8 +2967,8 @@ fn table_build_uses_the_loaded_database_defaults() {
 #[test]
 fn a_table_constraint_primary_key_is_the_same_clustered_handle_as_an_inline_one() {
     let template = |sql: &str| {
-        let build = create_table_build(&statement(sql));
-        build.template().clone()
+        let build = table_info_of(&statement(sql));
+        build.clone()
     };
     let inline = template("CREATE TABLE u6.t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)");
     let constraint =
@@ -3541,9 +3540,8 @@ fn defaults_are_validated_and_persisted_against_the_final_column_type() {
         stored_default_bytes("CREATE TABLE u6.t (a BINARY(4) DEFAULT 0x61)"),
         b"a\0\0\0".as_slice()
     );
-    let build = create_table_build(&statement("CREATE TABLE u6.t (a BIT(9) DEFAULT b'1')"));
+    let build = table_info_of(&statement("CREATE TABLE u6.t (a BIT(9) DEFAULT b'1')"));
     let column = build
-        .template()
         .columns
         .get(0)
         .expect("the fixture declares a BIT column");
@@ -3575,8 +3573,8 @@ fn cluster_create_persists_a_literal_timestamp_in_utc_from_the_session_zone() {
         });
     let sql = "CREATE TABLE u6.t (a TIMESTAMP DEFAULT '2020-01-02 08:00:00')";
     let parsed = tidb_parser::parse_with_sql_mode(sql, context.sql_mode()).expect("parses");
-    let build = create_table_build(&Ddl::of(&parsed, "u6", &context));
-    let column_handle = build.template().columns.get(0).expect("one column");
+    let build = table_info_of(&Ddl::of(&parsed, "u6", &context));
+    let column_handle = build.columns.get(0).expect("one column");
     let column = column_handle.read();
     assert_eq!(
         column
@@ -3968,10 +3966,9 @@ fn create_table_with_auto_increment_is_admitted_now_the_counter_has_a_home() {
          PRIMARY KEY (id))",
     )
     .expect("the fixture SQL parses");
-    let build = create_table_build(&Ddl::of(&parsed, "sbtest", &default_ddl_statement_context()));
+    let build = table_info_of(&Ddl::of(&parsed, "sbtest", &default_ddl_statement_context()));
     assert!(
         build
-            .template()
             .columns
             .get(0)
             .expect("the fixture declares id")
@@ -3985,10 +3982,10 @@ fn create_table_with_auto_increment_is_admitted_now_the_counter_has_a_home() {
     // on this cluster reads. Picking `IID:` because the name matches would
     // give the two nodes separate counters for one column, with nothing to
     // detect it.
-    assert!(!build.template().sep_auto_inc());
+    assert!(!build.sep_auto_inc());
     assert_eq!(
-        tidb_autoid::cluster_auto_id::auto_id_key_for(7, build.template()),
-        tidb_meta::key::auto_table_id_kv_key(7, build.template().id),
+        tidb_autoid::cluster_auto_id::auto_id_key_for(7, &build),
+        tidb_meta::key::auto_table_id_kv_key(7, build.id),
     );
 }
 
@@ -3999,14 +3996,14 @@ fn create_table_with_auto_random_persists_its_allocator_format() {
          AUTO_RANDOM_BASE=100",
     )
     .expect("the fixture SQL parses");
-    let build = create_table_build(&Ddl::of(&parsed, "test", &default_ddl_statement_context()));
-    assert_eq!(build.template().auto_random_bits, 5);
-    assert_eq!(build.template().auto_random_range_bits, 32);
-    assert_eq!(build.template().auto_rand_id, 100);
-    assert!(build.template().is_auto_random_bit_col_unsigned());
+    let build = table_info_of(&Ddl::of(&parsed, "test", &default_ddl_statement_context()));
+    assert_eq!(build.auto_random_bits, 5);
+    assert_eq!(build.auto_random_range_bits, 32);
+    assert_eq!(build.auto_rand_id, 100);
+    assert!(build.is_auto_random_bit_col_unsigned());
     assert_eq!(
-        tidb_autoid::cluster_auto_id::auto_random_id_key_for(7, build.template()),
-        tidb_meta::key::auto_random_table_id_kv_key(7, build.template().id),
+        tidb_autoid::cluster_auto_id::auto_random_id_key_for(7, &build),
+        tidb_meta::key::auto_random_table_id_kv_key(7, build.id),
     );
 
     let mut store = bootstrapped();
@@ -4791,9 +4788,9 @@ fn a_check_constraint_is_ignored_with_gos_warning() {
         tidb_parser::parse("CREATE TABLE ck (v INT CHECK (v > 0), CONSTRAINT big CHECK (v < 100))")
             .expect("parses");
     let statement = Ddl::of(&parsed, "u6", &context);
-    let build = create_table_build(&statement);
+    let build = table_info_of(&statement);
     assert!(
-        build.template().view.is_none() && build.template().columns.len() == 1,
+        build.view.is_none() && build.columns.len() == 1,
         "one plain column, no constraint metadata"
     );
     assert_eq!(
@@ -4811,9 +4808,8 @@ fn enabled_create_check_constraints_persist_gos_metadata_and_errors() {
     )
     .expect("parses");
     let statement = Ddl::of(&parsed, "u6", &context);
-    let build = create_table_build(&statement);
+    let build = table_info_of(&statement);
     let constraints = build
-        .template()
         .constraints
         .iter_deref()
         .collect::<Vec<_>>();
@@ -5302,8 +5298,8 @@ fn alter_index_visibility_toggles_and_refuses_a_missing_index() {
 /// `GetPartitionInfo` return it at all.
 #[test]
 fn cluster_create_persists_a_partition_clause() {
-    let build = create_table_build(&statement("CREATE TABLE u6.t (id BIGINT PRIMARY KEY) PARTITION BY HASH (id) PARTITIONS 2"));
-    let table = build.template();
+    let build = table_info_of(&statement("CREATE TABLE u6.t (id BIGINT PRIMARY KEY) PARTITION BY HASH (id) PARTITIONS 2"));
+    let table = &build;
     let partition = table
         .partition
         .as_ref()
@@ -5334,11 +5330,11 @@ fn cluster_create_persists_a_partition_clause() {
 /// kept as that literal word rather than folded into a number.
 #[test]
 fn cluster_create_persists_range_bounds_as_go_spells_them() {
-    let build = create_table_build(&statement(
+    let build = table_info_of(&statement(
         "CREATE TABLE u6.t (id BIGINT PRIMARY KEY) PARTITION BY RANGE (id) \
          (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (MAXVALUE))",
     ));
-    let table = build.template();
+    let table = &build;
     let partition = table
         .partition
         .as_ref()
@@ -5364,12 +5360,12 @@ fn cluster_create_persists_a_partition_comment() {
     // length-checked at CREATE and then dropped before it reached the stored
     // table, so a cluster round trip lost it -- invisible to the in-process
     // `SHOW CREATE TABLE`, which reads the routing spec rather than this.
-    let build = create_table_build(&statement(
+    let build = table_info_of(&statement(
         "CREATE TABLE u6.t (id BIGINT PRIMARY KEY) PARTITION BY RANGE (id) \
          (PARTITION p0 VALUES LESS THAN (10) COMMENT 'first', \
           PARTITION p1 VALUES LESS THAN (MAXVALUE))",
     ));
-    let table = build.template();
+    let table = &build;
     let partition = table
         .partition
         .as_ref()
@@ -5395,12 +5391,11 @@ fn cluster_create_table_resolves_a_placement_policy_by_id() {
     // The resolution happens at PLANNING time, not lowering, because the
     // lookup needs the same snapshot the rest of the statement plans
     // against.
-    let build = create_table_build(&statement("CREATE TABLE u6.t (a INT) PLACEMENT POLICY = pol"));
-    // Lowering must NOT refuse it -- the option reaches the planner intact.
-    assert!(
-        build.template().placement_policy_ref.is_none(),
-        "the reference is stamped by the planner, not the lowering step"
-    );
+    let build = table_info_of(&statement("CREATE TABLE u6.t (a INT) PLACEMENT POLICY = pol"));
+    // The build must NOT refuse it: it names the policy, and
+    // `handleTablePlacement` resolves the id.
+    let policy = build.placement_policy_ref.as_ref().expect("the written policy").read();
+    assert_eq!((policy.name.original(), policy.id), ("pol", 0));
 }
 
 #[test]
@@ -5491,8 +5486,8 @@ fn json_result_batch_cluster_hidden_columns_use_the_shared_type_owner() {
         assert_eq!(refusal_with_code(&sql).0, code, "{expression}");
     }
     let build =
-        create_table_build(&statement("CREATE TABLE t (v VARCHAR(10), INDEX i ((JSON_UNQUOTE(v))))"));
-    let column = build.template().columns.get(1).unwrap();
+        table_info_of(&statement("CREATE TABLE t (v VARCHAR(10), INDEX i ((JSON_UNQUOTE(v))))"));
+    let column = build.columns.get(1).unwrap();
     let column = column.read();
     assert!(column.hidden);
     assert_eq!(
@@ -5719,17 +5714,25 @@ fn default_ddl_statement_context() -> tidb_sessionctx::StmtContext {
         .with_time_zone(tidb_datatype::SessionTimeZone::utc())
 }
 
-/// Go `BuildTableInfoWithStmt`'s build of the CREATE TABLE `ddl`, as
-/// `executor.CreateTable` makes it.
-pub(crate) fn create_table_build(ddl: &Ddl) -> tidb_ddl::cluster_ddl::CreateTableBuild {
+/// Go `BuildTableInfoWithStmt` for the CREATE TABLE `ddl`, in a utf8mb4
+/// database.
+pub(crate) fn table_info_of(ddl: &Ddl) -> tidb_model::TableInfo {
     let tidb_ast::Stmt::Ddl(stmt) = &ddl.stmt else { panic!("the fixture is not CREATE TABLE") };
     let tidb_ast::DdlStmt::CreateTable(create) = &**stmt else {
         panic!("the fixture is not CREATE TABLE")
     };
     let (schema, _) = tidb_ddl::cluster_ddl::split_name(&create.name, &ddl.current_db, "table")
         .expect("the fixture names a table");
-    tidb_ddl::cluster_ddl::CreateTableBuild::new(create, &schema, &ddl.context)
-        .unwrap_or_else(|error| panic!("the fixture CREATE TABLE is admitted: {error:?}"))
+    tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+        create,
+        &schema,
+        "utf8mb4",
+        "utf8mb4_bin",
+        None,
+        &ddl.context.metabuild_context(),
+        ddl.context.enable_check_constraint(),
+    )
+    .unwrap_or_else(|error| panic!("the fixture CREATE TABLE is admitted: {error:?}"))
 }
 
 /// The job Go's executor builds for `ddl`, unsubmitted: `None` when the
@@ -5786,8 +5789,8 @@ fn create_table_seeds_only_the_allocators_the_table_has() {
 fn a_create_tables_job_creates_each_table_as_create_table_does() {
     let mut store = bootstrapped();
     let template = |sql: &str, id: i64| {
-        let build = create_table_build(&statement(sql));
-        let mut info = build.template().clone_like_go();
+        let build = table_info_of(&statement(sql));
+        let mut info = build.clone_like_go();
         info.id = id;
         info
     };

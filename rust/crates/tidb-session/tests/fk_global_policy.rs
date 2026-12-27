@@ -236,8 +236,7 @@ fn foreign_key_global_policy_batch() {
         "CREATE TABLE test.persisted(id INT, FOREIGN KEY fk(id) REFERENCES absent(id))",
     )
     .unwrap();
-    let build = create_table_build(&parsed);
-    let mut table = build.template().clone_like_go();
+    let mut table = build_table_info(&parsed);
     assert_eq!(table.foreign_keys.get(0).unwrap().read().version, 0);
     assert!(table.indices.is_empty());
     let catalog = tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos(
@@ -257,15 +256,21 @@ fn foreign_key_global_policy_batch() {
     assert_eq!(table.foreign_keys.get(0).unwrap().read().version, 0);
 }
 
-/// Go `BuildTableInfoWithStmt`'s build of the CREATE TABLE `statement`
-/// in schema `test` under TiDB's default DDL session, as
-/// `executor.CreateTable` makes it.
-fn create_table_build(statement: &tidb_ast::Stmt) -> tidb_ddl::cluster_ddl::CreateTableBuild {
+/// Go `BuildTableInfoWithStmt` for the CREATE TABLE `statement` in schema
+/// `test` under TiDB's default DDL session.
+fn build_table_info(statement: &tidb_ast::Stmt) -> tidb_model::TableInfo {
     let tidb_ast::Stmt::Ddl(ddl) = statement else { panic!("create") };
     let tidb_ast::DdlStmt::CreateTable(create) = &**ddl else { panic!("create") };
-    let context: tidb_ddl::cluster_ddl::DdlContext =
-        std::sync::Arc::new(tidb_ddl_build::table_info_build::default_ddl_statement_context());
-    let (schema, _) = tidb_ddl::cluster_ddl::split_name(&create.name, "test", "table").unwrap();
-    tidb_ddl::cluster_ddl::CreateTableBuild::new(create, &schema, &context).unwrap()
+    let context = tidb_ddl_build::table_info_build::default_ddl_statement_context();
+    tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+        create,
+        "test",
+        "utf8mb4",
+        "utf8mb4_bin",
+        None,
+        &tidb_ddl_build::session_context::DdlSessionContext::metabuild_context(&context),
+        false,
+    )
+    .unwrap()
 }
 

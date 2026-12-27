@@ -19,8 +19,10 @@
 //! update the database in one step, finishing without a new version when
 //! nothing changes.
 
-use super::add_index::{action_step, AddIndexSubmission};
+use super::add_index::action_step;
+use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
+use crate::executor::ExecutorStore;
 
 /// Go `executor.AlterSchema`'s resolved local state, before any job runs.
 pub struct AlterSchemaOptions {
@@ -118,129 +120,104 @@ pub fn resolve_schema_options(
     })
 }
 
-/// Go `executor.ModifySchemaCharsetAndCollate`.
-pub fn modify_schema_charset_and_collate<S: MetaSnapshot>(
-    snapshot: &mut S,
-    name: &String,
-    charset: &String,
-    collate: &String,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let (name, action, args, policy) = {
-        let Some(database) = catalog.schema_by_name(name) else {
-            return Err(DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[(name.clone()).into()]),
-            ));
-        };
-        if database.read().charset == *charset && database.read().collate == *collate {
-            return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                detail: format!("database `{name}` is already {charset}/{collate}"),
-                warnings: Vec::new(),
-            }));
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.AlterSchema`; the session runs the TiFlash replica loop
+    /// (`ModifySchemaSetTiFlashReplica`).
+    pub(crate) fn alter_schema(&mut self, name: &str, options: &[tidb_ast::DatabaseOption]) -> ExecutorResult {
+        let options = resolve_schema_options(options, self.context)?;
+        if let Some((charset, collate)) = &options.charset_collate {
+            self.modify_schema_charset_and_collate(name, charset, collate)?;
         }
-        (
-            name,
-            ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE,
-            tidb_model::ModifySchemaArgs {
-                to_charset: GoField::new(charset.clone().into()),
-                to_collate: GoField::new(collate.clone().into()),
-                ..tidb_model::ModifySchemaArgs::default()
-            },
-            None::<String>,
-        )
-    };
-    let database = catalog.schema_by_name(name).expect("checked above");
-    let mut job = session_job(job_context, action);
-    job.schema_id = database.read().id;
-    job.schema_name = database.read().name.lowercase().to_owned().into();
-    let mut involving = vec![tidb_model::InvolvingSchemaInfo {
-        database: job.schema_name.clone(),
-        table: tidb_model::job::INVOLVING_ALL.into(),
-        ..tidb_model::InvolvingSchemaInfo::default()
-    }];
-    if let Some(policy) = policy {
-        involving.push(tidb_model::InvolvingSchemaInfo {
-            policy: policy.into(),
-            mode: tidb_model::InvolvingSchemaInfoMode::SHARED,
-            ..tidb_model::InvolvingSchemaInfo::default()
-        });
+        if let Some(policy) = &options.placement_policy {
+            self.modify_schema_default_placement(name, policy)?;
+        }
+        if let Some(read_only) = options.read_only {
+            self.modify_schema_read_only_state(name, read_only)?;
+        }
+        Ok(())
     }
-    job.involving_schema_info = GoSharedSlice::from_vec(involving);
-    let built = AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::ModifySchema(Some(GoShared::new(args))),
-            id_allocated: true,
-        }),
-        Vec::new(),
-    );
-    submit_built_job(snapshot, Some(built), start_ts, upgrading)
-}
 
-/// Go `executor.ModifySchemaDefaultPlacement`.
-pub fn modify_schema_default_placement<S: MetaSnapshot>(
-    snapshot: &mut S,
-    name: &String,
-    placement_policy: &String,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let (name, action, args, policy) = {
-        if catalog.schema_by_name(name).is_none() {
-            return Err(DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[(name.clone()).into()]),
-            ));
+    /// The `action` job on the whole database `schema`, which refers to
+    /// `args`' placement policy.
+    fn modify_schema(
+        &mut self,
+        action: ActionType,
+        schema: &GoShared<DBInfo>,
+        args: tidb_model::ModifySchemaArgs,
+    ) -> ExecutorResult {
+        let mut job = session_job(self.context, action);
+        {
+            let schema = schema.read();
+            job.schema_id = schema.id;
+            job.schema_name = schema.name.lowercase().into();
+            job.involving_schema_info =
+                involving_schema(schema.name.lowercase(), args.policy_ref.get().as_ref());
         }
-        if let Some(ignored) = check_ignore_placement_ddl(job_context) {
-            return Ok(Some(ignored));
+        self.do_ddl_job2(job, JobArgsValue::ModifySchema(Some(GoShared::new(args))))
+    }
+
+    /// Go `executor.ModifySchemaCharsetAndCollate`.
+    fn modify_schema_charset_and_collate(&mut self, name: &str, charset: &str, collate: &str) -> ExecutorResult {
+        let schema = self.schema_by_name(name)?;
+        if schema.read().charset == charset && schema.read().collate == collate {
+            return Ok(());
         }
-        let reference = check_and_normalize_placement_policy(snapshot, policy_ref_named(placement_policy))?;
-        let policy = reference
-            .as_ref()
-            .map(|reference| reference.read().name.lowercase().to_owned());
-        (
-            name,
-            ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT,
+        self.modify_schema(
+            ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE,
+            &schema,
             tidb_model::ModifySchemaArgs {
-                policy_ref: GoField::new(reference),
+                to_charset: GoField::new(charset.into()),
+                to_collate: GoField::new(collate.into()),
                 ..tidb_model::ModifySchemaArgs::default()
             },
-            policy,
         )
-    };
-    let database = catalog.schema_by_name(name).expect("checked above");
-    let mut job = session_job(job_context, action);
-    job.schema_id = database.read().id;
-    job.schema_name = database.read().name.lowercase().to_owned().into();
-    let mut involving = vec![tidb_model::InvolvingSchemaInfo {
-        database: job.schema_name.clone(),
-        table: tidb_model::job::INVOLVING_ALL.into(),
-        ..tidb_model::InvolvingSchemaInfo::default()
-    }];
-    if let Some(policy) = policy {
-        involving.push(tidb_model::InvolvingSchemaInfo {
-            policy: policy.into(),
-            mode: tidb_model::InvolvingSchemaInfoMode::SHARED,
-            ..tidb_model::InvolvingSchemaInfo::default()
-        });
     }
-    job.involving_schema_info = GoSharedSlice::from_vec(involving);
-    let built = AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::ModifySchema(Some(GoShared::new(args))),
-            id_allocated: true,
-        }),
-        Vec::new(),
-    );
-    submit_built_job(snapshot, Some(built), start_ts, upgrading)
+
+    /// Go `executor.ModifySchemaDefaultPlacement`.
+    fn modify_schema_default_placement(&mut self, name: &str, placement_policy: &str) -> ExecutorResult {
+        let schema = self.schema_by_name(name)?;
+        if self.check_ignore_placement_ddl() {
+            return Ok(());
+        }
+        let policy_ref = check_and_normalize_placement_policy(self.snapshot()?, policy_ref_named(placement_policy))?;
+        self.modify_schema(
+            ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT,
+            &schema,
+            tidb_model::ModifySchemaArgs {
+                policy_ref: GoField::new(policy_ref),
+                ..tidb_model::ModifySchemaArgs::default()
+            },
+        )
+    }
+
+    /// Go `executor.modifySchemaReadOnlyState` (bf712cf67f6): a job over the
+    /// whole database, submitted even when the flag already matches, since a
+    /// pending transition publishes its flag before existing transactions
+    /// drain.
+    fn modify_schema_read_only_state(&mut self, name: &str, read_only: bool) -> ExecutorResult {
+        let lower = name.go_to_lower();
+        if tidb_metadef::is_mem_or_sys_db(&lower) {
+            return Err(tidb_dbterror::ERR_ACCESS_SYSTEM_DB_REJECTED
+                .gen_with_stack_by_args(&[lower.into()])
+                .into());
+        }
+        if read_only {
+            check_schema_read_only_compatibility()?;
+        }
+        let schema = self.schema_by_name(name)?;
+        self.modify_schema(
+            ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY,
+            &schema,
+            tidb_model::ModifySchemaArgs {
+                read_only: GoField::new(read_only),
+                // Go `TxnCtx.StartTS`: a DDL statement here runs outside a
+                // session transaction, so no transaction of its own is
+                // excluded from the drain.
+                ddl_start_ts: GoField::new(0),
+                ..tidb_model::ModifySchemaArgs::default()
+            },
+        )
+    }
 }
 
 /// Go `onModifySchemaCharsetAndCollate` / `onModifySchemaDefaultPlacement`.
@@ -390,58 +367,6 @@ pub(crate) fn check_schema_read_only_compatibility() -> Result<(), DdlPlanError>
         )));
     }
     Ok(())
-}
-
-/// Go `executor.modifySchemaReadOnlyState` (bf712cf67f6): a job over the
-/// whole database, submitted even when the flag already matches, since a
-/// pending transition publishes its flag before existing transactions drain.
-pub fn modify_schema_read_only_state<S: MetaSnapshot>(
-    snapshot: &mut S,
-    name: &String,
-    read_only: bool,
-    ddl_start_ts: u64,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let lower = name.go_to_lower();
-    if tidb_metadef::is_mem_or_sys_db(&lower) {
-        return Err(DdlPlanError::from(
-            tidb_dbterror::ERR_ACCESS_SYSTEM_DB_REJECTED.gen_with_stack_by_args(&[lower.into()]),
-        ));
-    }
-    if read_only {
-        check_schema_read_only_compatibility()?;
-    }
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let Some(database) = catalog.schema_by_name(name) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(name.clone()).into()]),
-        ));
-    };
-    let mut job = session_job(job_context, ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY);
-    job.schema_id = database.read().id;
-    job.schema_name = database.read().name.lowercase().to_owned().into();
-    job.involving_schema_info = GoSharedSlice::from_vec(vec![tidb_model::InvolvingSchemaInfo {
-        database: job.schema_name.clone(),
-        table: tidb_model::job::INVOLVING_ALL.into(),
-        ..tidb_model::InvolvingSchemaInfo::default()
-    }]);
-    let args = tidb_model::ModifySchemaArgs {
-        read_only: GoField::new(read_only),
-        ddl_start_ts: GoField::new(ddl_start_ts),
-        ..tidb_model::ModifySchemaArgs::default()
-    };
-    let built = AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::ModifySchema(Some(GoShared::new(args))),
-            id_allocated: true,
-        }),
-        Vec::new(),
-    );
-    submit_built_job(snapshot, Some(built), start_ts, upgrading)
 }
 
 /// Go `executeReadOnlyTxnQuery` requires a complete cluster transaction scan:

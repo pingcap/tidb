@@ -131,7 +131,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         };
         let mut job = self.table_job(ActionType::ACTION_ADD_TABLE_PARTITION, &schema, &stored.read());
         job.query = self.rewritten_query(interval_query_rewrite(action, change.query_rewrite).as_ref());
-        add_scatter_region(&mut job, self.context.as_ref());
+        add_scatter_region(&mut job, self.context);
         let result = self.do_ddl_job2(
             job,
             JobArgsValue::TablePartition(Some(GoShared::new(tidb_model::TablePartitionArgs {
@@ -222,7 +222,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             (self.table_job(ActionType::ACTION_TRUNCATE_TABLE_PARTITION, &schema, &stored), ids)
         };
         job.schema_state = SchemaState::PUBLIC;
-        add_scatter_region(&mut job, self.context.as_ref());
+        add_scatter_region(&mut job, self.context);
         self.do_ddl_job2(
             job,
             JobArgsValue::TruncateTable(Some(GoShared::new(tidb_model::TruncateTableArgs {
@@ -260,7 +260,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         definitions: &mut [tidb_model::partition::PartitionDefinition],
     ) -> ExecutorResult {
         let context = self.context;
-        let mut host = super::reorganize_partition::AdmissionReorgHost::new(self.snapshot()?, context.as_ref())?;
+        let mut host = super::reorganize_partition::AdmissionReorgHost::new(self.snapshot()?, context)?;
         tidb_ddl_build::partition_ddl::ReorgHost::handle_partition_placement(&mut host, definitions)?;
         if let Some(note) = host.placement_note() {
             context.append_sql_warn(note);
@@ -273,6 +273,49 @@ impl<E: ExecutorStore> Executor<'_, E> {
     pub(super) fn rewritten_query(&self, rewrite: Option<&(String, String)>) -> tidb_goruntime::GoString {
         tidb_ddl_build::partition_interval::rewritten_query(self.context.ddl_query(), rewrite).into()
     }
+}
+
+/// Go `rewritePartitionQueryString`: the job of a table written with
+/// INTERVAL sugar records, as its query, the partitions the sugar generated.
+pub(super) fn rewrite_partition_query_string(
+    context: &dyn DdlSessionContext,
+    partitioning: Option<&tidb_ast::TablePartitioning>,
+    info: &TableInfo,
+) -> Result<(), DdlAdmissionError> {
+    let (Some(interval), Some(partition)) =
+        (partitioning.and_then(|partitioning| partitioning.method.interval.as_ref()), info.partition.as_ref())
+    else {
+        return Ok(());
+    };
+    let query = context.ddl_query();
+    if query.is_empty() {
+        return Ok(());
+    }
+    let sugar = String::from_utf8_lossy(interval.original_text()).into_owned();
+    if !query.contains(sugar.as_str()) {
+        tidb_ddl_logutil::ddl_logger().error(
+            "Can't find INTERVAL definition in prepare stmt",
+            &[
+                tidb_log::Field::string("INTERVAL definition", sugar.as_str()),
+                tidb_log::Field::string("prepare stmt", query),
+            ],
+        );
+        return Err(DdlAdmissionError::plain("Can't find INTERVAL definition in PREPARE STMT"));
+    }
+    let (mut columns, hidden): (Vec<_>, Vec<_>) = info
+        .cols()
+        .iter_deref()
+        .partition(|column| !column.read().hidden);
+    columns.extend(hidden);
+    let spec = tidb_table::table_from_meta::partition_spec_for(info.name.original(), &columns, &partition.read())
+        .map_err(DdlAdmissionError::from_mysql_error)?;
+    let definitions = tidb_ddl_build::table_partition::append_partition_defs(
+        &partition.read().definitions.snapshot(),
+        &spec.kind,
+        context.sql_mode().ansi_quotes,
+    );
+    context.rewrite_ddl_job_query(sugar, definitions.trim_start_matches('\n').to_owned());
+    Ok(())
 }
 
 /// Go `dbterror.ErrPartitionMgmtOnNonpartitioned`.

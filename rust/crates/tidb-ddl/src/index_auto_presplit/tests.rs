@@ -134,6 +134,7 @@ fn table_info(create_sql: &str) -> TableInfo {
         "test",
         "utf8mb4",
         "utf8mb4_bin",
+        None,
         &tidb_metabuild::Context::default(),
         false,
     )

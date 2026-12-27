@@ -366,6 +366,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         view_schema: &str,
         create: &mut CreateViewStmt,
     ) -> Result<LogicalPlan, PlanError> {
+        // Go runs a DDL statement with truncation ignored, so the build of the
+        // body warns of nothing.
+        let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
         if check_for_user_variables(&create.query) {
             return Err(PlanError::from(
                 tidb_dbterror::ERR_VIEW_SELECT_VARIABLE.gen_with_stack_by_args(&[]),

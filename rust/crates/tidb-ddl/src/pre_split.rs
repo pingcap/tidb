@@ -708,6 +708,7 @@ mod tests {
             "test",
             "utf8mb4",
             "utf8mb4_bin",
+            None,
             &tidb_metabuild::Context::default(),
             false,
         )

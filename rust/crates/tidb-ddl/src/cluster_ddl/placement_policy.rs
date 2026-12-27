@@ -20,21 +20,17 @@
 //! and resends the bundles of every object that names it, and
 //! `onDropPlacementPolicy` takes it through write-only and delete-only.
 
-use super::add_index::{action_step, AddIndexSubmission};
+use super::add_index::action_step;
+use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
-use tidb_hack::GoCaseCompare;
-
-/// Go `ErrPlacementPolicyNotExists`.
-fn policy_not_exists(name: &str) -> DdlPlanError {
-    coded_refusal(
-        &tidb_infoschema::infoschema_errors::ERR_PLACEMENT_POLICY_NOT_EXISTS,
-        format!("Unknown placement policy '{name}'"),
-    )
-}
+use crate::executor::ExecutorStore;
+use crate::OnExist;
+use tidb_infoschema::infoschema_errors::{ERR_PLACEMENT_POLICY_EXISTS, ERR_PLACEMENT_POLICY_NOT_EXISTS};
 
 /// Go `checkPolicyValidation`: the settings must build a bundle.
-fn check_policy_validation(settings: &tidb_model::PlacementSettings) -> Result<(), DdlPlanError> {
-    tidb_placement::new_bundle_from_options(Some(settings))
+fn check_policy_validation(policy: &tidb_model::PolicyInfo) -> Result<(), DdlPlanError> {
+    let settings = policy.placement_settings.as_ref().map(|settings| settings.read());
+    tidb_placement::new_bundle_from_options(settings.as_deref())
         .map(|_| ())
         .map_err(|error| DdlPlanError::plain_refusal(error.to_string()))
 }
@@ -117,201 +113,189 @@ fn check_placement_policy_not_used_by_table(
     Ok(())
 }
 
-/// Go `executor.CreatePlacementPolicy`: the statement's policy
-/// (`buildPolicyInfo`) and its `OnExist`, then `CreatePlacementPolicyWithInfo`.
-pub fn create_placement_policy<S: MetaSnapshot>(
-    snapshot: &mut S,
-    name: &str,
-    settings: &tidb_model::PlacementSettings,
-    if_not_exists: bool,
-    or_replace: bool,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let policy = tidb_model::PolicyInfo {
-        placement_settings: Some(GoShared::new(settings.clone())),
+/// Go `buildPolicyInfo`.
+fn build_policy_info(
+    name: CiString,
+    options: &[tidb_ast::PlacementOption],
+) -> Result<tidb_model::PolicyInfo, DdlAdmissionError> {
+    Ok(tidb_model::PolicyInfo {
+        placement_settings: Some(GoShared::new(placement_settings_from_options(options)?)),
         id: 0,
-        name: CiString::new(name.to_owned()),
+        name,
         state: SchemaState::NONE,
-    };
-    let on_exist = if if_not_exists {
-        crate::OnExist::Ignore
-    } else if or_replace {
-        crate::OnExist::Replace
-    } else {
-        crate::OnExist::Error
-    };
-    create_placement_policy_with_info(snapshot, policy, on_exist, job_context, start_ts, upgrading)
+    })
 }
 
-/// Go `executor.CreatePlacementPolicyWithInfo` up to `doDDLJob2` (the
-/// caller has applied `checkIgnorePlacementDDL`).
-pub fn create_placement_policy_with_info<S: MetaSnapshot>(
-    snapshot: &mut S,
-    mut policy: tidb_model::PolicyInfo,
-    on_exist: crate::OnExist,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let name = policy.name.original().to_owned();
-    if name.go_lower_eq("default") {
-        return Err(coded_refusal(
-            &tidb_infoschema::infoschema_errors::ERR_RESERVED_SYNTAX,
-            format!("The '{name}' syntax is reserved for purposes internal to the MySQL server"),
-        ));
-    }
-    // Check policy existence.
-    if find_policy(snapshot, &name)?.is_some() {
-        match on_exist {
-            crate::OnExist::Ignore => {
-                return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                    detail: format!("placement policy `{name}` already exists"),
-                    warnings: vec![crate::real_tikv_ddl::ddl_note(
-                        tidb_infoschema::infoschema_errors::ERR_PLACEMENT_POLICY_EXISTS
-                            .gen_with_stack_by_args(&[name.as_str().into()]),
-                    )],
-                }));
-            }
-            crate::OnExist::Error => {
-                return Err(coded_refusal(
-                    &tidb_infoschema::infoschema_errors::ERR_PLACEMENT_POLICY_EXISTS,
-                    format!("Placement policy '{name}' already exists"),
-                ));
-            }
-            crate::OnExist::Replace => {}
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `checkIgnorePlacementDDL`: under `tidb_placement_mode = 'IGNORE'` a
+    /// placement statement changes nothing and notes so.
+    pub(super) fn check_ignore_placement_ddl(&self) -> bool {
+        let ignored = self.context.placement_mode_ignore();
+        if ignored {
+            self.context.append_sql_warn(placement_ignored_note());
         }
+        ignored
     }
-    let settings = policy.placement_settings.as_ref().map(|settings| settings.read().clone()).unwrap_or_default();
-    check_policy_validation(&settings)?;
-    // The id comes from the policies' own sequence at submission
-    // (Go `genPlacementPolicyID`).
-    policy.id = 0;
-    let policy_name = policy.name.clone();
-    let mut job = session_job(job_context, ActionType::ACTION_CREATE_PLACEMENT_POLICY);
-    job.schema_id = 0;
-    job.schema_name = policy_name.lowercase().to_owned().into();
-    job.involving_schema_info = GoSharedSlice::from_vec(vec![tidb_model::InvolvingSchemaInfo {
-        policy: policy_name.lowercase().to_owned().into(),
-        ..tidb_model::InvolvingSchemaInfo::default()
-    }]);
-    let args = tidb_model::PlacementPolicyArgs {
-        policy: Some(GoShared::new(policy)),
-        replace_on_exist: on_exist == crate::OnExist::Replace,
-        ..tidb_model::PlacementPolicyArgs::default()
-    };
-    let built = AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::PlacementPolicy(Some(GoShared::new(args))),
-            id_allocated: true,
-        }),
-        Vec::new(),
-    );
-    submit_built_job(snapshot, Some(built), start_ts, upgrading)
-}
 
-/// Go `executor.AlterPlacementPolicy`: validate and build its job.
-pub fn alter_placement_policy<S: MetaSnapshot>(
-    snapshot: &mut S,
-    name: &str,
-    settings: &tidb_model::PlacementSettings,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let (action, policy_name, schema_id, args) = {
-        let Some(found) = find_policy(snapshot, name)? else {
-            return Err(policy_not_exists(name));
+    /// Go `handleTablePlacement`: the table's and its partitions' references
+    /// resolved, or, under `tidb_placement_mode = 'IGNORE'`, removed with a
+    /// note.
+    pub(super) fn handle_table_placement(&mut self, info: &mut TableInfo) -> ExecutorResult {
+        if self.context.placement_mode_ignore() {
+            if remove_table_placement(info) {
+                self.context.append_sql_warn(placement_ignored_note());
+            }
+            return Ok(());
+        }
+        let snapshot = self.snapshot()?;
+        info.placement_policy_ref = check_and_normalize_placement_policy(snapshot, info.placement_policy_ref.take())?;
+        if let Some(partition) = info.partition.as_ref() {
+            let definitions = partition.read().definitions.snapshot();
+            for (index, definition) in definitions.iter().enumerate() {
+                let resolved =
+                    check_and_normalize_placement_policy(snapshot, definition.placement_policy_ref.clone())?;
+                partition.read().definitions.update(index, |definition| {
+                    definition.placement_policy_ref = resolved;
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Go `handleDatabasePlacement`: under `tidb_placement_mode = 'IGNORE'`
+    /// the reference is dropped with a note; otherwise it is resolved.
+    pub(super) fn handle_database_placement(&mut self, info: &mut DBInfo) -> ExecutorResult {
+        if info.placement_policy_ref.is_some() && self.check_ignore_placement_ddl() {
+            info.placement_policy_ref = None;
+        }
+        info.placement_policy_ref =
+            check_and_normalize_placement_policy(self.snapshot()?, info.placement_policy_ref.take())?;
+        Ok(())
+    }
+
+    /// The `action` job on the placement policy `name`.
+    fn placement_policy_job(
+        &mut self,
+        action: ActionType,
+        name: &CiString,
+        args: tidb_model::PlacementPolicyArgs,
+    ) -> ExecutorResult {
+        let mut job = session_job(self.context, action);
+        job.schema_id = args.policy_id;
+        job.schema_name = name.lowercase().into();
+        job.involving_schema_info = GoSharedSlice::from_vec(vec![tidb_model::InvolvingSchemaInfo {
+            policy: name.lowercase().into(),
+            ..tidb_model::InvolvingSchemaInfo::default()
+        }]);
+        self.do_ddl_job2(job, JobArgsValue::PlacementPolicy(Some(GoShared::new(args))))
+    }
+
+    /// Go `executor.CreatePlacementPolicy`.
+    pub(crate) fn create_placement_policy(&mut self, stmt: &tidb_ast::CreatePlacementPolicyStmt) -> ExecutorResult {
+        if self.check_ignore_placement_ddl() {
+            return Ok(());
+        }
+        if stmt.or_replace && stmt.if_not_exists {
+            return Err(tidb_dbterror::ERR_WRONG_USAGE
+                .gen_with_stack_by_args(&["OR REPLACE".into(), "IF NOT EXISTS".into()])
+                .into());
+        }
+        let policy = build_policy_info(CiString::new(stmt.name.as_str()), &stmt.options)?;
+        let on_exist = if stmt.or_replace {
+            OnExist::Replace
+        } else {
+            OnExist::if_not_exists(stmt.if_not_exists)
         };
-        check_policy_validation(settings)?;
-        let policy = tidb_model::PolicyInfo {
-            placement_settings: Some(GoShared::new(settings.clone())),
-            id: 0,
-            name: found.name.to_owned(),
-            state: SchemaState::NONE,
-        };
-        (
+        self.create_placement_policy_with_info(policy, on_exist)
+    }
+
+    /// Go `executor.CreatePlacementPolicyWithInfo`.
+    pub(crate) fn create_placement_policy_with_info(
+        &mut self,
+        mut policy: tidb_model::PolicyInfo,
+        on_exist: OnExist,
+    ) -> ExecutorResult {
+        if self.check_ignore_placement_ddl() {
+            return Ok(());
+        }
+        let name = policy.name.clone();
+        if name.lowercase() == "default" {
+            return Err(tidb_infoschema::infoschema_errors::ERR_RESERVED_SYNTAX
+                .gen_with_stack_by_args(&[name.original().into()])
+                .into());
+        }
+        // Check policy existence.
+        if on_exist != OnExist::Replace && find_policy(self.snapshot()?, name.original())?.is_some() {
+            let error = ERR_PLACEMENT_POLICY_EXISTS.gen_with_stack_by_args(&[name.original().into()]);
+            if on_exist == OnExist::Error {
+                return Err(error.into());
+            }
+            self.context.append_sql_warn(crate::real_tikv_ddl::ddl_note(error));
+            return Ok(());
+        }
+        check_policy_validation(&policy)?;
+        // The id comes from the policies' own sequence at submission
+        // (Go `genPlacementPolicyID`).
+        policy.id = 0;
+        self.placement_policy_job(
+            ActionType::ACTION_CREATE_PLACEMENT_POLICY,
+            &name,
+            tidb_model::PlacementPolicyArgs {
+                policy: Some(GoShared::new(policy)),
+                replace_on_exist: on_exist == OnExist::Replace,
+                ..tidb_model::PlacementPolicyArgs::default()
+            },
+        )
+    }
+
+    /// Go `executor.AlterPlacementPolicy`.
+    pub(crate) fn alter_placement_policy(&mut self, stmt: &tidb_ast::AlterPlacementPolicyStmt) -> ExecutorResult {
+        if self.check_ignore_placement_ddl() {
+            return Ok(());
+        }
+        // Check policy existence.
+        let found = find_policy(self.snapshot()?, &stmt.name)?
+            .ok_or_else(|| ERR_PLACEMENT_POLICY_NOT_EXISTS.gen_with_stack_by_args(&[stmt.name.as_str().into()]))?;
+        let policy = build_policy_info(found.name, &stmt.options)?;
+        check_policy_validation(&policy)?;
+        let name = policy.name.clone();
+        self.placement_policy_job(
             ActionType::ACTION_ALTER_PLACEMENT_POLICY,
-            found.name.to_owned(),
-            found.id,
+            &name,
             tidb_model::PlacementPolicyArgs {
                 policy: Some(GoShared::new(policy)),
                 policy_id: found.id,
                 ..tidb_model::PlacementPolicyArgs::default()
             },
         )
-    };
-    let mut job = session_job(job_context, action);
-    job.schema_id = schema_id;
-    job.schema_name = policy_name.lowercase().to_owned().into();
-    job.involving_schema_info = GoSharedSlice::from_vec(vec![tidb_model::InvolvingSchemaInfo {
-        policy: policy_name.lowercase().to_owned().into(),
-        ..tidb_model::InvolvingSchemaInfo::default()
-    }]);
-    let built = AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::PlacementPolicy(Some(GoShared::new(args))),
-            id_allocated: true,
-        }),
-        Vec::new(),
-    );
-    submit_built_job(snapshot, Some(built), start_ts, upgrading)
-}
+    }
 
-/// Go `executor.DropPlacementPolicy`: validate and build its job.
-pub fn drop_placement_policy<S: MetaSnapshot>(
-    snapshot: &mut S,
-    name: &str,
-    if_exists: bool,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let (action, policy_name, schema_id, args) = {
-        let Some(found) = find_policy(snapshot, name)? else {
-            if if_exists {
-                return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                    detail: format!("placement policy `{name}` does not exist"),
-                    warnings: vec![crate::real_tikv_ddl::ddl_note(
-                        tidb_infoschema::infoschema_errors::ERR_PLACEMENT_POLICY_NOT_EXISTS
-                            .gen_with_stack_by_args(&[name.into()]),
-                    )],
-                }));
+    /// Go `executor.DropPlacementPolicy`.
+    pub(crate) fn drop_placement_policy(&mut self, stmt: &tidb_ast::DropPlacementPolicyStmt) -> ExecutorResult {
+        if self.check_ignore_placement_ddl() {
+            return Ok(());
+        }
+        // Check policy existence.
+        let Some(found) = find_policy(self.snapshot()?, &stmt.name)? else {
+            let error = ERR_PLACEMENT_POLICY_NOT_EXISTS.gen_with_stack_by_args(&[stmt.name.as_str().into()]);
+            if !stmt.if_exists {
+                return Err(error.into());
             }
-            return Err(policy_not_exists(name));
+            self.context.append_sql_warn(crate::real_tikv_ddl::ddl_note(error));
+            return Ok(());
         };
-        check_placement_policy_not_in_use_from_info_schema(&catalog, &found)?;
-        (
+        check_placement_policy_not_in_use_from_info_schema(&*self.info_schema()?, &found)?;
+        let name = CiString::new(stmt.name.as_str());
+        self.placement_policy_job(
             ActionType::ACTION_DROP_PLACEMENT_POLICY,
-            CiString::new(name.to_owned()),
-            found.id,
+            &name,
             tidb_model::PlacementPolicyArgs {
-                policy_name: CiString::new(name.to_owned()),
+                policy_name: name.clone(),
                 policy_id: found.id,
                 ..tidb_model::PlacementPolicyArgs::default()
             },
         )
-    };
-    let mut job = session_job(job_context, action);
-    job.schema_id = schema_id;
-    job.schema_name = policy_name.lowercase().to_owned().into();
-    job.involving_schema_info = GoSharedSlice::from_vec(vec![tidb_model::InvolvingSchemaInfo {
-        policy: policy_name.lowercase().to_owned().into(),
-        ..tidb_model::InvolvingSchemaInfo::default()
-    }]);
-    let built = AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::PlacementPolicy(Some(GoShared::new(args))),
-            id_allocated: true,
-        }),
-        Vec::new(),
-    );
-    submit_built_job(snapshot, Some(built), start_ts, upgrading)
+    }
 }
 
 /// Go `genPlacementPolicyID`, set on a CREATE PLACEMENT POLICY job before
@@ -439,12 +423,7 @@ pub(super) fn on_create_placement_policy(
             .clone();
         (policy, args.replace_on_exist)
     };
-    let settings = policy
-        .placement_settings
-        .as_ref()
-        .map(|settings| settings.read().clone())
-        .unwrap_or_default();
-    check_policy_validation(&settings).map_err(|error| cancel_ddl_job(active, error))?;
+    check_policy_validation(&policy).map_err(|error| cancel_ddl_job(active, error))?;
     let existing = find_policy(txn, policy.name.original())?;
     if let Some(existing) = existing {
         if !or_replace {
@@ -460,7 +439,7 @@ pub(super) fn on_create_placement_policy(
             ));
         }
         let mut replacement = existing.clone();
-        replacement.placement_settings = Some(GoShared::new(settings));
+        replacement.placement_settings = policy.placement_settings;
         let bundles = update_exist_placement_policy(catalog, &replacement)
             .map_err(|error| cancel_ddl_job(active, error))?;
         active.job.schema_id = replacement.id;
@@ -505,9 +484,9 @@ pub(super) fn on_alter_placement_policy(
         (args.policy_id, settings)
     };
     let mut policy = check_placement_policy_exist_and_cancel_non_exist_job(txn, active, policy_id)?;
-    // Go returns the validation error without cancelling: it is retried.
-    check_policy_validation(&settings)?;
     policy.placement_settings = Some(GoShared::new(settings));
+    // Go returns the validation error without cancelling: it is retried.
+    check_policy_validation(&policy)?;
     let bundles = update_exist_placement_policy(catalog, &policy)
         .map_err(|error| cancel_ddl_job(active, error))?;
     let mut write = versioned_object_write(txn, active, |meta| meta.update_policy(&policy))?;

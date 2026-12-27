@@ -283,7 +283,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         ) -> Result<PartitionReorgPlan, tidb_terror::MysqlError>,
     ) -> ExecutorResult<PartitionReorgPlan> {
         let context = self.context;
-        let mut host = AdmissionReorgHost::new(self.snapshot()?, context.as_ref())?;
+        let mut host = AdmissionReorgHost::new(self.snapshot()?, context)?;
         let planned = plan(
             &PartitionedTable::new(&stored.read())?,
             &context.metabuild_context(),

@@ -12,14 +12,10 @@ code	tidb-ddl-build::convert tidb-table::convert_column_value	42
 code	tidb-ddl-build::from_kv tidb-executor::new	44
 code	tidb-ddl-build::new tidb-ddl::stored_partition_spec	43
 code	tidb-ddl::alter_materialized_view_steps tidb-ddl::drop_materialized_view_target	101
-code	tidb-ddl::alter_placement_policy tidb-ddl::create_placement_policy_with_info	101
-code	tidb-ddl::alter_placement_policy tidb-ddl::drop_placement_policy	113
 code	tidb-ddl::check_and_build_index_info tidb-planner::update_assignment_targets_table	41
-code	tidb-ddl::create_placement_policy_with_info tidb-ddl::drop_placement_policy	101
 code	tidb-ddl::do_modify_column_index_reorg tidb-ddl::do_modify_column_type_with_data	635
 code	tidb-ddl::get_modifiable_column_job tidb-planner::update_assignment_targets_table	42
 code	tidb-ddl::index_contains_other_reorg tidb-planner::rebuild_table_scan	43
-code	tidb-ddl::modify_schema_charset_and_collate tidb-ddl::modify_schema_default_placement	183
 code	tidb-ddl::on_create_materialized_view tidb-ddl::on_create_materialized_view_log	155	Go writes onCreateMaterializedView and onCreateMaterializedViewLog out as two steps with different checks
 code	tidb-ddl::on_recover_schema tidb-ddl::on_recover_table	281
 code	tidb-ddl::on_reorganize_partition tidb-ddl::rollback_like_drop_partition	101
@@ -609,7 +605,6 @@ name	symmetric_op	2
 name	table_ids	2
 name	table_partition_args	2
 name	table_size	2
-name	throw_err_if_in_mem_or_sys_db	2
 name	tidb_opt_int	2
 name	time_datum	3
 name	time_unit	2
@@ -659,7 +654,6 @@ near	tidb-config::store_global_config tidb-config::update_global	63
 near	tidb-datatype::encode_sorted_object_views tidb-datatype::encode_view_array	107
 near	tidb-datatype::fmt tidb-datatype::to_number	109
 near	tidb-ddl-ingest::create_ingestor tidb-ddl-ingest::create_local_backend	127	Go CreateIngestor and CreateLocalBackend, written apart in Go too
-near	tidb-ddl::alter_placement_policy tidb-ddl::create_placement_policy	72
 near	tidb-ddl::best_effort_update_materialized_schedule_info_next_unix_seconds tidb-ddl::delete_materialized_view_refresh_alert	61
 near	tidb-ddl::check_index_operation_materialized_view_constraints tidb-ddl::check_table_materialized_view_constraints	51
 near	tidb-ddl::delete_create_materialized_view_refresh_info tidb-ddl::delete_materialized_view_log_purge_info	80
@@ -754,7 +748,6 @@ near	tidb-parser::parse_identifier tidb-parser::parse_identifier_name	45
 near	tidb-parser::parse_substring_func tidb-parser::parse_translate	94
 near	tidb-parser::parse_with_config_and_connection tidb-parser::parse_with_sql_mode_config_and_connection	62
 near	tidb-parser::reduce_in_list_with_single_literal tidb-parser::reduce_in_row_list_with_single_literal	80
-near	tidb-placement::parse_flow_mapping tidb-placement::parse_flow_sequence	105
 near	tidb-planner-core-joinorder::has_remaining_edges tidb-planner-core-joinorder::has_remaining_edges_in_subset	55
 near	tidb-planner-core-operator-physicalop::find_best_task_4_logical_show tidb-planner-core-operator-physicalop::find_best_task_4_logical_show_ddl_jobs	77
 near	tidb-planner-core-operator-physicalop::to_pb tidb-planner-core-operator-physicalop::to_pb_v2	74

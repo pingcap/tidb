@@ -17,71 +17,350 @@
 //! `onCreateTable` publishes it (`createTable`), through delete-only first
 //! when it has foreign keys (`createTableWithForeignKeys`).
 
-use super::add_index::AddIndexSubmission;
+use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
 use super::*;
+use tidb_terror::MysqlError;
+use crate::executor::ExecutorStore;
+use crate::{CreateTableConfig, OnExist};
+use tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS;
 
-/// Go `executor.CreateTable`: typed arguments through `doDDLJob2`.
-#[allow(clippy::too_many_arguments)]
-pub fn create_table_job<S: MetaSnapshot>(
-    snapshot: &mut S,
-    schema: &str,
-    table: &str,
-    if_not_exists: bool,
-    build: &CreateTableBuild,
-    job_context: &dyn DdlSessionContext,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let mut warnings = Vec::new();
-    let info = build_create_table_info(&catalog, schema, table, build)?;
-    // Go's partition sugar rewrites `QueryString` before the job copies it;
-    // a text without the sugar is `rewritePartitionQueryString`'s error.
-    if let Some((original, _)) = build.context.ddl_query_rewrite() {
-        let query = job_context.ddl_query();
-        if !query.is_empty() && !query.contains(original.as_str()) {
-            tidb_ddl_logutil::ddl_logger().error(
-                "Can't find INTERVAL definition in prepare stmt",
-                &[
-                    tidb_log::Field::string("INTERVAL definition", original.as_str()),
-                    tidb_log::Field::string("prepare stmt", query),
-                ],
-            );
-            return Err(DdlPlanError::Admission(DdlAdmissionError::plain(
-                "Can't find INTERVAL definition in PREPARE STMT",
-            )));
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.CreateTable`.
+    pub(crate) fn create_table(&mut self, statement: &CreateTableStmt) -> ExecutorResult {
+        if statement.temporary == tidb_ast::CreateTableTemporary::Local {
+            return Err(MysqlError::unknown("LOCAL temporary-table DDL belongs to the session catalog").into());
+        }
+        let (schema_name, name) = split_name(&statement.name, self.current_db, "table")?;
+        let catalog = self.info_schema()?;
+        // Go's preprocessor finds the LIKE source before the executor looks
+        // for the database.
+        let like = match &statement.like_table {
+            Some(source) => {
+                let (source_schema, source) = split_name(source, self.current_db, "table")?;
+                let table = create_object::resolve_like_source(&catalog, &source_schema, &source)?;
+                Some((source_schema, source, table))
+            }
+            None => None,
+        };
+        let schema = self.schema_by_name(&schema_name)?;
+        let context = self.context;
+        let mb_ctx = context.metabuild_context();
+        let mut info = {
+            let schema = schema.read();
+            match &like {
+                Some((_, _, source)) => {
+                    let mut info = tidb_ddl_build::table_info_build::build_table_info_with_like(
+                        &schema_name,
+                        &name,
+                        &source.read(),
+                        statement.temporary,
+                        statement.on_commit_delete,
+                    )?;
+                    // `assignGIDsForJobs` draws the table's and its
+                    // partitions' ids.
+                    info.id = 0;
+                    info.state = SchemaState::NONE;
+                    info
+                }
+                None => tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+                    statement,
+                    &schema_name,
+                    &schema.charset,
+                    &schema.collate,
+                    schema.placement_policy_ref.as_ref(),
+                    &mb_ctx,
+                    context.enable_check_constraint(),
+                )?,
+            }
+        };
+        partition::rewrite_partition_query_string(context, statement.partitioning.as_ref(), &info)?;
+        let referred = info.ttl_info.is_some()
+            && !catalog.get_table_referred_foreign_keys(&schema_name, &name).is_empty();
+        tidb_ddl_build::table_info_build::check_table_info_valid_with_stmt(
+            &mb_ctx,
+            &info,
+            &schema_name,
+            &statement.columns,
+            referred,
+        )?;
+        tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))?;
+        if like.is_none() {
+            // Go master (74567244061): CREATE TABLE ... LIKE copies a rule
+            // that was validated when it was set; this is the statement form.
+            tidb_ddl_build::storage_class_interval::check_storage_class_less_than_partition_key(
+                &info.engine_attribute,
+                &info,
+            )?;
+            tidb_ddl_build::storage_class_interval::check_storage_class_interval_compatibility(&info.engine_attribute)?;
+        }
+        tidb_ddl_build::table_info_build::set_create_table_split_policies(
+            statement,
+            &mut info,
+            &tidb_exprctx::Columns::time_zone(mb_ctx.get_expr_ctx().get_eval_ctx()),
+        )?;
+        crate::foreign_key_build::check_table_foreign_keys_valid(
+            &catalog,
+            &schema_name,
+            &info,
+            context.foreign_key_checks(),
+        )?;
+        // Go: the LIKE source is involved, shared.
+        let involving_ref: Vec<_> = like
+            .iter()
+            .map(|(source_schema, source, _)| tidb_model::InvolvingSchemaInfo {
+                database: source_schema.go_to_lower().into(),
+                table: source.go_to_lower().into(),
+                mode: tidb_model::InvolvingSchemaInfoMode::SHARED,
+                ..tidb_model::InvolvingSchemaInfo::default()
+            })
+            .collect();
+        self.create_table_with_info(
+            &schema_name,
+            info,
+            &involving_ref,
+            CreateTableConfig {
+                on_exist: OnExist::if_not_exists(statement.if_not_exists),
+                ..CreateTableConfig::default()
+            },
+        )
+    }
+
+    /// Go `executor.createTableWithInfoJob`: the job that creates `info`, or
+    /// `None` when the table exists and `on_exist` ignores it.
+    fn create_table_with_info_job(
+        &mut self,
+        db_name: &str,
+        mut info: TableInfo,
+        involving_ref: &[tidb_model::InvolvingSchemaInfo],
+        config: CreateTableConfig,
+    ) -> ExecutorResult<Option<tidb_ddl_jobsubmit::JobSpec>> {
+        let on_exist = config.on_exist;
+        let schema = self.schema_by_name(db_name)?;
+        self.handle_table_placement(&mut info)?;
+        let (schema_id, schema_name) = {
+            let schema = schema.read();
+            (schema.id, schema.name.clone())
+        };
+        let mut old_view_id = 0;
+        if let Some((_, existing)) = self.info_schema()?.table_info_by_name(db_name, info.name.original()) {
+            let existing = existing.read();
+            let exists = ERR_TABLE_EXISTS
+                .gen_with_stack_by_args(&[format!("{}.{}", schema_name.original(), info.name.original()).into()]);
+            match on_exist {
+                OnExist::Ignore => {
+                    self.context.append_sql_warn(crate::real_tikv_ddl::ddl_note(exists));
+                    // A restoring table must find the existing one restoring
+                    // as well.
+                    if info.mode == tidb_model::TableMode::RESTORE && existing.mode != tidb_model::TableMode::RESTORE {
+                        return Err(tidb_infoschema::infoschema_errors::ERR_INVALID_TABLE_MODE_SET
+                            .gen_with_stack_by_args(&[
+                                existing.mode.to_string().into(),
+                                info.mode.to_string().into(),
+                                info.name.original().into(),
+                            ])
+                            .into());
+                    }
+                    return Ok(None);
+                }
+                // Only CREATE OR REPLACE VIEW replaces, and only a view.
+                OnExist::Replace if info.view.is_some() => {
+                    if existing.view.is_none() {
+                        return Err(coded_refusal(
+                            &tidb_dbterror::ERR_WRONG_OBJECT,
+                            format!("'{db_name}.{}' is not VIEW", info.name.original()),
+                        )
+                        .into());
+                    }
+                    old_view_id = existing.id;
+                }
+                _ => return Err(exists.into()),
+            }
+        }
+        check_table_info_valid_extra(self.context, &|| self.store.tiflash_store_count(), db_name, &mut info)?;
+        alter_table::check_columnar_storage_enabled_for_new_table(&info, &|name| self.context.get_global_var(name))?;
+        let mut job = session_job(
+            self.context,
+            if info.view.is_some() {
+                ActionType::ACTION_CREATE_VIEW
+            } else if info.sequence.is_some() {
+                ActionType::ACTION_CREATE_SEQUENCE
+            } else {
+                ActionType::ACTION_CREATE_TABLE
+            },
+        );
+        job.schema_id = schema_id;
+        job.schema_name = schema_name.lowercase().into();
+        job.table_name = info.name.lowercase().into();
+        let shared = get_shared_involving_schema_info(&info);
+        if !involving_ref.is_empty() || !shared.is_empty() {
+            let mut involving = vec![tidb_model::InvolvingSchemaInfo {
+                database: job.schema_name.clone(),
+                table: job.table_name.clone(),
+                ..tidb_model::InvolvingSchemaInfo::default()
+            }];
+            involving.extend_from_slice(involving_ref);
+            involving.extend(shared);
+            job.involving_schema_info = GoSharedSlice::from_vec(involving);
+        }
+        add_scatter_region(&mut job, self.context);
+        Ok(Some(tidb_ddl_jobsubmit::JobSpec {
+            job,
+            args: JobArgsValue::CreateTable(Some(GoShared::new(tidb_model::CreateTableArgs {
+                table_info: GoField::new(Some(GoShared::new(info))),
+                on_exist_replace: GoField::new(on_exist == OnExist::Replace),
+                old_view_table_id: GoField::new(old_view_id),
+                fk_check: GoField::new(self.context.foreign_key_checks()),
+            }))),
+            // Unless BR allocated them, `assignGIDsForJobs` draws the
+            // object's (and partitions') ids.
+            id_allocated: config.id_allocated,
+        }))
+    }
+
+    /// Go `executor.createTableWithInfoPost` of each created table; the
+    /// submission wrote the drawn ids into them.
+    fn create_table_with_info_post(&self, schema_id: i64, created: &[GoShared<TableInfo>]) -> ExecutorResult {
+        let scatter_scope = &self.context.ddl_reorg_vars().scatter_region;
+        for table in created {
+            let table = table.read().clone();
+            self.store
+                .create_table_with_info_post(self.context, &table, schema_id, scatter_scope)
+                .map_err(ExecutorError::Job)?;
+        }
+        Ok(())
+    }
+
+    /// Go master's `DoDDLJobWrapper` then `createTableWithInfoPost` of a job
+    /// that creates one table: a materialized view, its log or its shadow.
+    pub(crate) fn submit_create_table(&mut self, job: tidb_ddl_jobsubmit::JobSpec) -> ExecutorResult {
+        let created = created_table(&job.args);
+        self.submit_create_tables(job, &[created], OnExist::Error)
+    }
+
+    /// Go master's IF NOT EXISTS for CREATE MATERIALIZED VIEW [LOG]: an
+    /// existing table, found by the precheck or by the job ("A concurrent
+    /// creator may have won after the existence precheck"), is a note.
+    pub(crate) fn note_table_exists(&self, if_not_exists: bool, result: ExecutorResult) -> ExecutorResult {
+        let error = match &result {
+            Err(ExecutorError::Refused(error)) if if_not_exists => MysqlError::from(error.to_sql_error()),
+            Err(ExecutorError::Job(error)) if if_not_exists => error.clone(),
+            _ => return result,
+        };
+        if !error.equal(&ERR_TABLE_EXISTS) {
+            return result;
+        }
+        self.context
+            .append_sql_warn(crate::real_tikv_ddl::ddl_note(ERR_TABLE_EXISTS.generate(error.message)));
+        Ok(())
+    }
+
+    /// Submits a job creating `created`, then Go's `else` branch: table
+    /// exists, but the if-not-exists flag is true, so the error is ignored.
+    fn submit_create_tables(
+        &mut self,
+        job: tidb_ddl_jobsubmit::JobSpec,
+        created: &[GoShared<TableInfo>],
+        on_exist: OnExist,
+    ) -> ExecutorResult {
+        let schema_id = job.job.schema_id;
+        match self.do_ddl_job_wrapper(job) {
+            Ok(()) => self.create_table_with_info_post(schema_id, created),
+            failed => self.ignore_job_error(failed, on_exist == OnExist::Ignore, &ERR_TABLE_EXISTS),
         }
     }
-    let on_exist = if if_not_exists {
-        crate::OnExist::Ignore
-    } else {
-        crate::OnExist::Error
-    };
-    // Go `e.CreateTableWithInfo(ctx, schema.Name, tbInfo, involvingRef,
-    // WithOnExist(onExist))`.
-    let mut built = super::create_object::create_table_with_info_job(
-        snapshot,
-        &catalog,
-        schema,
-        info,
-        &[],
-        crate::CreateTableConfig {
-            on_exist,
-            ..crate::CreateTableConfig::default()
-        },
-        job_context,
-        tiflash_stores,
-        &mut warnings,
-    )?;
-    if let Some(AddIndexSubmission::Job(spec, _)) = built.as_mut() {
-        spec.job.query = tidb_ddl_build::partition_interval::rewritten_query(
-            job_context.ddl_query(),
-            build.context.ddl_query_rewrite().as_ref(),
-        )
-        .into();
+
+    /// Go `executor.CreateTableWithInfo`.
+    pub(crate) fn create_table_with_info(
+        &mut self,
+        db_name: &str,
+        info: TableInfo,
+        involving_ref: &[tidb_model::InvolvingSchemaInfo],
+        config: CreateTableConfig,
+    ) -> ExecutorResult {
+        let Some(job) = self.create_table_with_info_job(db_name, info, involving_ref, config)? else {
+            return Ok(());
+        };
+        let created = created_table(&job.args);
+        self.submit_create_tables(job, &[created], config.on_exist)
     }
-    super::create_object::submit_create_object(snapshot, built, warnings, start_ts, upgrading)
+
+    /// Go `executor.BatchCreateTableWithInfo`: one `ActionCreateTables` job
+    /// over every table that does not exist yet.
+    pub(crate) fn batch_create_table_with_info(
+        &mut self,
+        db_name: &str,
+        infos: Vec<TableInfo>,
+        config: CreateTableConfig,
+    ) -> ExecutorResult {
+        let mut entry_too_large = false;
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/ddl/RestoreBatchCreateTableEntryTooLarge",
+            |value| entry_too_large = infos.len() as i64 > value.int(),
+        );
+        if entry_too_large {
+            return Err(tidb_kv::kv_errors::ERR_ENTRY_TOO_LARGE.fast_gen_by_args(&[]).into());
+        }
+        let mut job = session_job(self.context, ActionType::ACTION_CREATE_TABLES);
+        add_scatter_region(&mut job, self.context);
+        // Check if there are any duplicated table names.
+        let mut duplication = std::collections::HashSet::new();
+        for info in &infos {
+            if !duplication.insert(info.name.lowercase().to_owned()) {
+                let error =
+                    ERR_TABLE_EXISTS.fast_gen_by_args(&["can not batch create tables with same name".into()]);
+                if config.on_exist != OnExist::Ignore {
+                    return Err(error.into());
+                }
+                self.context.append_sql_warn(crate::real_tikv_ddl::ddl_note(error));
+            }
+        }
+        let mut tables = Vec::with_capacity(infos.len());
+        let mut created = Vec::with_capacity(infos.len());
+        let mut involving = Vec::new();
+        for info in infos {
+            let Some(item) = self.create_table_with_info_job(db_name, info, &[], config)? else {
+                continue;
+            };
+            job.schema_id = item.job.schema_id;
+            job.schema_name = item.job.schema_name;
+            let table = created_table(&item.args);
+            involving.push(tidb_model::InvolvingSchemaInfo {
+                database: db_name.go_to_lower().into(),
+                table: item.job.table_name,
+                ..tidb_model::InvolvingSchemaInfo::default()
+            });
+            involving.extend(get_shared_involving_schema_info(&table.read()));
+            created.push(table);
+            let JobArgsValue::CreateTable(Some(args)) = item.args else {
+                unreachable!("createTableWithInfoJob builds CreateTableArgs");
+            };
+            tables.push(args.read().clone());
+        }
+        if tables.is_empty() {
+            return Ok(());
+        }
+        job.involving_schema_info = GoSharedSlice::from_vec(involving);
+        let job = tidb_ddl_jobsubmit::JobSpec {
+            job,
+            args: JobArgsValue::BatchCreateTable(Some(GoShared::new(tidb_model::BatchCreateTableArgs {
+                tables: GoField::new(tables.into()),
+            }))),
+            id_allocated: config.id_allocated,
+        };
+        self.submit_create_tables(job, &created, config.on_exist)
+    }
+}
+
+/// The table a CREATE job's arguments share with the submitter, which draws
+/// its ids.
+fn created_table(args: &JobArgsValue) -> GoShared<TableInfo> {
+    match args {
+        JobArgsValue::CreateTable(Some(args)) => args.read().table_info.get(),
+        JobArgsValue::CreateMaterializedView(Some(args)) => args.read().table_info.clone(),
+        JobArgsValue::CreateMaterializedViewLog(Some(args)) => args.read().table_info.clone(),
+        _ => None,
+    }
+    .expect("a CREATE job carries its table")
 }
 
 /// Go `getSharedInvolvingSchemaInfo`.

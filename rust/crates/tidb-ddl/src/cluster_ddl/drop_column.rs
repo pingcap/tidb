@@ -30,7 +30,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
         tidb_failpoint::inject_call_ref::<AfterGetSchemaAndTableByIdent>(
             "github.com/pingcap/tidb/pkg/ddl/afterGetSchemaAndTableByIdent",
-            |f| f(self.context.as_ref()),
+            |f| f(self.context),
         );
         let mut job = {
             let stored = table.read();
@@ -40,7 +40,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 &stored,
                 column,
                 if_exists,
-                self.context.as_ref(),
+                self.context,
             )? {
                 return Ok(());
             }

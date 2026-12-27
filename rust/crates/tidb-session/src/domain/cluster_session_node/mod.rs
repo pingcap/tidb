@@ -1679,35 +1679,6 @@ impl<'s> ClusterServerSession<'s> {
     fn runs_in_own_transaction(&self) -> bool {
         self.node.txn.explicit().is_none() && !self.session.in_transaction() && self.session.is_autocommit()
     }
-
-    /// Go `preSplitAndScatterTable` after CREATE TABLE, on a node whose
-    /// `split-table` is on (Go `EnableSplitTableRegion`).
-    fn pre_split_created_tables(&mut self, created: &[i64]) {
-        if created.is_empty() {
-            return;
-        }
-        let regions = self.session.region_store();
-        let scatter_scope = self
-            .session
-            .vars()
-            .scatter_region().to_owned();
-        let session_zone = self.session.vars().session_time_zone();
-        let timeout = self.session.vars().split_region_timeout();
-        let loaded = self.node.catalog.get_latest();
-        for id in created {
-            let found = loaded.table_info_by_id(*id);
-            if let Some(table) = found {
-                tidb_ddl::pre_split::pre_split_and_scatter_table(
-                    &regions,
-                    &table.read(),
-                    &scatter_scope,
-                    &session_zone,
-                    timeout,
-                );
-            }
-        }
-    }
-
 }
 
 /// Go `session.Session`'s reads of the last statement a server connection
@@ -1785,7 +1756,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         table: &str,
         count: u64,
         labels: &[String],
-    ) -> Result<Option<i64>, tidb_driver_error::DriverError> {
+    ) -> Result<(), tidb_driver_error::DriverError> {
         let service = Arc::clone(&self.domain_services().ddl);
         tidb_executor::ddl_exec::DdlExecSession::run_set_tiflash_replica(&mut *self.session, 
             sql,
@@ -1806,7 +1777,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         name: &str,
         or_replace: bool,
         info: &tidb_model::TableInfo,
-    ) -> Result<Option<i64>, tidb_driver_error::DriverError> {
+    ) -> Result<(), tidb_driver_error::DriverError> {
         let service = Arc::clone(&self.domain_services().ddl);
         tidb_executor::ddl_exec::DdlExecSession::run_create_view(&mut *self.session, 
             sql,
@@ -1824,7 +1795,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         sql: &str,
         parsed: &Stmt,
         job: tidb_ddl::JobWrapper,
-    ) -> Result<Option<i64>, tidb_driver_error::DriverError> {
+    ) -> Result<(), tidb_driver_error::DriverError> {
         let service = Arc::clone(&self.domain_services().ddl);
         tidb_executor::ddl_exec::DdlExecSession::run_ddl_job_wrapper(&mut *self.session, sql, parsed, job, service.as_ref())
     }
@@ -2032,17 +2003,13 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         &mut self,
         sql: &str,
         parsed: &Stmt,
-    ) -> Result<Option<i64>, tidb_driver_error::DriverError> {
+    ) -> Result<(), tidb_driver_error::DriverError> {
         let service = Arc::clone(&self.domain_services().ddl);
         tidb_executor::ddl_exec::DdlExecSession::run_executor_statement(&mut *self.session, sql, parsed, service.as_ref())
     }
 
     fn tiflash_store_count(&self) -> Result<u64, String> {
         self.domain_services().ddl.tiflash_store_count()
-    }
-
-    fn pre_split_created_tables(&mut self, created: &[i64]) {
-        ClusterServerSession::pre_split_created_tables(self, created);
     }
 }
 

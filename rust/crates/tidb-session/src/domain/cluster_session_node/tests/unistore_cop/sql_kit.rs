@@ -178,7 +178,7 @@ pub(super) fn field_names(tk: &mut Session, sql: &str) -> Vec<String> {
 /// (columns joined by `|`, rows by `;`), or `ERR code message`. It runs as a
 /// connection's does, so SHOW WARNINGS then has the error's row.
 pub(super) fn answer(tk: &mut Session, sql: &str) -> String {
-    let failed = |code: u16, message: String| format!("ERR {code} {message}");
+    let failed = |code: u16, message: String| format!("ERR {code} {message}").replace('\n', "\\n");
     crate::testkit::commits_land_before_analyze(tk, sql);
     let stmt = match tk.parse_at_statement_boundary(sql) {
         Ok(stmt) => stmt,

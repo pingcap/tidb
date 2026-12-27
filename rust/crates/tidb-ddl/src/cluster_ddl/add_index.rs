@@ -248,23 +248,6 @@ pub enum ReorgResult {
     Built(u64),
 }
 
-/// The ADD INDEX submission's answer.
-pub enum AddIndexSubmission {
-    /// The job to queue, and the warnings Go's executor appended to the
-    /// statement before submitting it.
-    Job(
-        Box<tidb_ddl_jobsubmit::JobSpec>,
-        Vec<tidb_context::SqlWarn>,
-    ),
-    /// `IF NOT EXISTS` over an existing index: a Note, no job.
-    AlreadySatisfied {
-        /// What was already true.
-        detail: String,
-        /// The Note.
-        warnings: Vec<tidb_context::SqlWarn>,
-    },
-}
-
 /// The index options of Go `ast.IndexOption` a columnar index is written with.
 fn columnar_index_option(options: &tidb_ast::IndexOptions, tp: tidb_ast::IndexType) -> tidb_ast::IndexOption {
     tidb_ast::IndexOption {
@@ -298,7 +281,7 @@ fn check_index_name(
     stored: &TableInfo,
     statement: &CreateIndexStmt,
     columnar_index_type: tidb_model::ColumnarIndexType,
-    context: &DdlContext,
+    context: &dyn DdlSessionContext,
 ) -> Result<Option<CiString>, DdlPlanError> {
     let mut index_name = statement.name.clone();
     // Deal with anonymous index.
@@ -591,7 +574,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 &expressions,
                 statement.options.condition.as_ref(),
                 name.original(),
-                self.context.as_ref(),
+                self.context,
             )?;
             let hypo = index.tp == tidb_ast::IndexType::HYPO;
             // Go `checkMaterializedViewIndexWritableColumnConstraints`: an index that
@@ -623,7 +606,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             let mut arg =
                 add_index_args(&stored, &candidate, &index, &added, statement.options.pre_split_regions.as_ref())?;
             let mut job = self.build_add_index_job(ActionType::ACTION_ADD_INDEX, &schema, &stored);
-            add_ddl_analyze_vars(&mut job, self.context.as_ref());
+            add_ddl_analyze_vars(&mut job, self.context);
             self.init_job_reorg_meta_from_variables(&mut job, &stored)?;
             // A partial index needs a fast reorganization.
             if !added.condition_expr_string.is_empty()
@@ -632,7 +615,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 return Err(unsupported_partial_index().into());
             }
             arg.condition_string = added.condition_expr_string;
-            check_and_warn_missing_region_split_policy(&stored, &name, self.context.as_ref());
+            check_and_warn_missing_region_split_policy(&stored, &name, self.context);
             (job, arg)
         };
         let result = self.do_ddl_job2(job, modify_index_args(arg, tidb_model::IndexOp::ADD_INDEX));
@@ -774,7 +757,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 &expressions,
                 None,
                 name,
-                self.context.as_ref(),
+                self.context,
             )?;
             let mut arg =
                 add_index_args(&stored, &candidate, &index, &added, statement.options.pre_split_regions.as_ref())?;

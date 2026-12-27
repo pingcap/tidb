@@ -53,7 +53,7 @@ impl From<MysqlError> for ExecutorError {
 /// Go `executor` while it runs one statement.
 pub(crate) struct Executor<'a, E: ExecutorStore> {
     pub(super) store: &'a E,
-    pub(super) context: &'a DdlContext,
+    pub(super) context: &'a dyn DdlSessionContext,
     pub(super) current_db: &'a str,
     /// The metadata the methods read, opened by the first read and given up
     /// by a submission, after which the next method reads the schema anew.
@@ -70,7 +70,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
     pub(crate) fn run(
         store: &'a E,
         current_db: &'a str,
-        context: &'a DdlContext,
+        context: &'a dyn DdlSessionContext,
         statement: impl FnOnce(&mut Self) -> ExecutorResult,
     ) -> Result<ClusterDdlReport, MysqlError> {
         let mut executor = Self {
@@ -107,13 +107,20 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
     }
 
     /// The metadata snapshot of the schema the methods read.
-    pub(super) fn snapshot(&mut self) -> ExecutorResult<&mut E::Snapshot> {
+    pub(crate) fn snapshot(&mut self) -> ExecutorResult<&mut E::Snapshot> {
         Ok(&mut self.meta()?.0.snapshot)
     }
 
     /// Go `e.infoCache.GetLatest()`.
-    pub(super) fn info_schema(&mut self) -> ExecutorResult<Arc<SessionExtendedInfoSchema>> {
+    pub(crate) fn info_schema(&mut self) -> ExecutorResult<Arc<SessionExtendedInfoSchema>> {
         Ok(Arc::clone(&self.meta()?.1))
+    }
+
+    /// Go's `is.SchemaByName(name)`, else `infoschema.ErrDatabaseNotExists`.
+    pub(super) fn schema_by_name(&mut self, name: &str) -> ExecutorResult<GoShared<DBInfo>> {
+        Ok(self.info_schema()?.schema_by_name(name).ok_or_else(|| {
+            tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[name.into()])
+        })?)
     }
 
     /// Go `executor.getSchemaAndTableByIdent`.
@@ -136,7 +143,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
         table: &TableInfo,
     ) -> Job {
         let schema = schema.read();
-        table_job(self.context.as_ref(), action, schema.id, schema.name.original(), table)
+        table_job(self.context, action, schema.id, schema.name.original(), table)
     }
 
     /// Go `executor.doDDLJob2`.
@@ -150,7 +157,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
 
     /// Go `executor.DoDDLJobWrapper`: a job of a multi-schema change is
     /// collected (`appendToSubJobs`), any other is submitted and waited for.
-    pub(super) fn do_ddl_job_wrapper(&mut self, job: JobSpec) -> ExecutorResult {
+    pub(crate) fn do_ddl_job_wrapper(&mut self, job: JobSpec) -> ExecutorResult {
         if let Some(info) = &mut self.multi_schema_info {
             return Ok(multi_schema::append_to_sub_jobs(info, job)?);
         }
@@ -163,7 +170,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
         let [job] = jobs;
         let mut report = self
             .store
-            .submit_job(self.context.as_ref(), job)
+            .submit_job(self.context, job)
             .map_err(ExecutorError::Job)?;
         let (ClusterDdlReport::Applied { warnings, .. }
         | ClusterDdlReport::AlreadySatisfied { warnings, .. }) = &mut report;
@@ -177,13 +184,13 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
     /// Go `initJobReorgMetaFromVariables`.
     pub(super) fn init_job_reorg_meta_from_variables(&self, job: &mut Job, table: &TableInfo) -> ExecutorResult {
         Ok(crate::executor::with_reorg_store(self.store, |reorg_store| {
-            crate::reorg_util::init_job_reorg_meta_from_variables(self.context.as_ref(), job, table, reorg_store)
+            crate::reorg_util::init_job_reorg_meta_from_variables(self.context, job, table, reorg_store)
         })?)
     }
 
     /// Go's `if errXxx.Equal(err) && ifExists { AppendNote(err); return nil }`
     /// around `DoDDLJobWrapper`: another job made the change since the check.
-    pub(super) fn ignore_job_error(
+    pub(crate) fn ignore_job_error(
         &self,
         result: ExecutorResult,
         ignore: bool,
@@ -319,7 +326,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                         &alter,
                         action,
                         self.current_db,
-                        self.context.as_ref(),
+                        self.context,
                     )?;
                     if let Some(job) = job {
                         self.do_ddl_job_wrapper(job)?;
@@ -579,26 +586,14 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
             let job = if read_only { ActionType::ACTION_LOCK_TABLE } else { ActionType::ACTION_UNLOCK_TABLE };
             return Err(go_unsupported_multi_schema_change(&job.to_string()).into());
         }
-        let report = if read_only {
-            crate::executor::lock_tables(
-                self.store,
-                &[tidb_ast::TableLock {
-                    table: alter.name.clone(),
-                    lock_type: tidb_ast::TableLockType::READ_ONLY,
-                }],
-                self.current_db,
-                self.context.as_ref(),
-            )
+        if read_only {
+            self.lock_tables(&[tidb_ast::TableLock {
+                table: alter.name.clone(),
+                lock_type: tidb_ast::TableLockType::READ_ONLY,
+            }])
         } else {
-            crate::executor::cleanup_table_lock(
-                self.store,
-                std::slice::from_ref(&alter.name),
-                self.current_db,
-                self.context.as_ref(),
-            )
-        };
-        self.report = Some(report.map_err(ExecutorError::Job)?);
-        Ok(())
+            self.cleanup_table_lock(std::slice::from_ref(&alter.name))
+        }
     }
 
     /// Go `errCheckConstraintIsOff`.

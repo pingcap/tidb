@@ -19,8 +19,10 @@
 //! queues `ActionRefreshMeta`, whose `onRefreshMeta` only publishes a schema
 //! version so every node reloads the table from the store.
 
-use super::add_index::{action_step, update_version_and_table_info, AddIndexSubmission};
+use super::add_index::{action_step, update_version_and_table_info};
+use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
+use crate::executor::ExecutorStore;
 
 fn invalid_table_mode_set(
     current: tidb_model::TableMode,
@@ -36,115 +38,75 @@ fn invalid_table_mode_set(
     )
 }
 
-/// Go `executor.AlterTableMode` with its typed internal arguments.
-pub fn alter_table_mode_by_id<S: MetaSnapshot>(
-    snapshot: &mut S,
-    table_mode: tidb_model::TableMode,
-    schema_id: i64,
-    table_id: i64,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let session = |action| {
-        let mut job = session_job(job_context, action);
-        job.query = "skip".into();
-        job
-    };
-    let (job, args) = {
-        let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-        let Some(schema) = catalog.schema_by_id(schema_id) else {
-            return Err(DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[format!("SchemaID: {schema_id}").into()]),
-            ));
-        };
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.AlterTableMode`.
+    pub(crate) fn alter_table_mode(
+        &mut self,
+        table_mode: tidb_model::TableMode,
+        schema_id: i64,
+        table_id: i64,
+    ) -> ExecutorResult {
+        let catalog = self.info_schema()?;
+        let schema = catalog.schema_by_id(schema_id).ok_or_else(|| {
+            tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
+                .gen_with_stack_by_args(&[format!("SchemaID: {schema_id}").into()])
+        })?;
         let schema_name = schema.read().name.clone();
-        // Go `is.TableByID`: the table by its ID alone.
-        let Some(stored) = catalog.table_info_by_id(table_id) else {
-            return Err(DdlPlanError::from(
-                tidb_infoschema::err_table_not_exists(schema_name.original(), &format!("TableID: {table_id}")),
-            ));
+        let table = catalog.table_info_by_id(table_id).ok_or_else(|| {
+            tidb_infoschema::err_table_not_exists(schema_name.original(), &format!("TableID: {table_id}"))
+        })?;
+        let (table_name, current_mode) = {
+            let table = table.read();
+            (table.name.clone(), table.mode)
         };
-        let stored = stored.read();
         let built = tidb_ddl_jobsubmit::build_alter_table_mode_job(
-            job_context.ddl_cdc_write_source(),
-            job_context.ddl_sql_mode(),
+            self.context.ddl_cdc_write_source(),
+            self.context.ddl_sql_mode(),
             &tidb_model::AlterTableModeTarget {
-                schema_id: schema_id,
+                schema_id,
                 schema_name,
-                table_id: table_id,
-                table_name: stored.name.clone(),
-                current_mode: stored.mode,
+                table_id,
+                table_name,
+                current_mode,
                 target_mode: table_mode,
             },
-        )?;
+        )
+        .map_err(DdlPlanError::from)?;
         let Some((mut job, args)) = built else {
-            return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                detail: "the table is already in the requested mode".to_owned(),
-                warnings: Vec::new(),
-            }));
+            return Ok(());
         };
         // Go `DoDDLJobWrapper` adds the session's trace info.
-        job.trace_info = session(ActionType::ACTION_ALTER_TABLE_MODE).trace_info;
-        (job, JobArgsValue::AlterTableMode(Some(args)))
-    };
-    let built = AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args,
-            id_allocated: true,
-        }),
-        Vec::new(),
-    );
-    submit_built_job(snapshot, Some(built), start_ts, upgrading)
-}
+        job.trace_info = session_job(self.context, ActionType::ACTION_ALTER_TABLE_MODE).trace_info;
+        self.do_ddl_job2(job, JobArgsValue::AlterTableMode(Some(args)))
+    }
 
-/// Go `executor.RefreshMeta` with its typed internal arguments.
-pub fn refresh_meta<S: MetaSnapshot>(
-    snapshot: &mut S,
-    schema_id: i64,
-    table_id: i64,
-    involved_db: &str,
-    involved_table: &str,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let session = |action| {
-        let mut job = session_job(job_context, action);
+    /// Go `executor.RefreshMeta`.
+    pub(crate) fn refresh_meta(
+        &mut self,
+        schema_id: i64,
+        table_id: i64,
+        involved_db: &str,
+        involved_table: &str,
+    ) -> ExecutorResult {
+        let mut job = session_job(self.context, ActionType::ACTION_REFRESH_META);
         job.query = "skip".into();
-        job
-    };
-    let (job, args) = {
-        let mut job = session(ActionType::ACTION_REFRESH_META);
         job.version = tidb_model::JobVersion::V2;
         job.schema_id = schema_id;
         job.table_id = table_id;
-        job.schema_name = involved_db.to_owned().into();
-        job.involving_schema_info =
-            GoSharedSlice::from_vec(vec![tidb_model::InvolvingSchemaInfo {
-                database: involved_db.to_owned().into(),
-                table: involved_table.to_owned().into(),
-                ..tidb_model::InvolvingSchemaInfo::default()
-            }]);
+        job.schema_name = involved_db.into();
+        job.involving_schema_info = GoSharedSlice::from_vec(vec![tidb_model::InvolvingSchemaInfo {
+            database: involved_db.into(),
+            table: involved_table.into(),
+            ..tidb_model::InvolvingSchemaInfo::default()
+        }]);
         let args = tidb_model::RefreshMetaArgs {
-            schema_id: tidb_model::GoField::new(schema_id),
-            table_id: tidb_model::GoField::new(table_id),
-            involved_database: tidb_model::GoField::new(involved_db.to_owned().into()),
-            involved_table: tidb_model::GoField::new(involved_table.to_owned().into()),
+            schema_id: GoField::new(schema_id),
+            table_id: GoField::new(table_id),
+            involved_database: GoField::new(involved_db.into()),
+            involved_table: GoField::new(involved_table.into()),
         };
-        (job, JobArgsValue::RefreshMeta(Some(GoShared::new(args))))
-    };
-    let built = AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args,
-            id_allocated: true,
-        }),
-        Vec::new(),
-    );
-    submit_built_job(snapshot, Some(built), start_ts, upgrading)
+        self.do_ddl_job2(job, JobArgsValue::RefreshMeta(Some(GoShared::new(args))))
+    }
 }
 
 /// Go `onAlterTableMode`.

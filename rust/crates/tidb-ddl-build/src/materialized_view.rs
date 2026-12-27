@@ -464,10 +464,10 @@ pub fn build_materialized_view_log_table_info(
         schema_name,
         schema_charset,
         schema_collate,
+        placement_policy_ref,
         context,
         enable_check_constraint,
     )?;
-    crate::table_info_build::inherit_database_placement(&mut info, placement_policy_ref);
 
     let log_accumulation_alert_rows = build_mlog_accumulation_alert_rows(stmt.accumulation_alert.as_ref())
         .map_err(DdlAdmissionError::from_mysql_error)?;

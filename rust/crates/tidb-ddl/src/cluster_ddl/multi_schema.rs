@@ -51,7 +51,7 @@ pub(super) fn build_multi_schema_job<E: crate::executor::ExecutorStore>(
     ident: &tidb_model::Ident,
     specs: Vec<tidb_ddl_jobsubmit::JobSpec>,
 ) -> super::executor_alter::ExecutorResult<tidb_ddl_jobsubmit::JobSpec> {
-    let job_context = executor.context.as_ref();
+    let job_context = executor.context;
     let schema = ident.schema.original();
     let (schema_id, stored) = locate_table(catalog, schema, ident.name.original())?;
     let stored = stored.read();

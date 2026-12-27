@@ -649,8 +649,6 @@ pub fn build_create_view(
         registry: &registry,
         session_ctx: None,
     };
-    // Go reports no warning the build of the body raises.
-    let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
     let body = (*create.query).clone();
     parts.build(Some(&body), None, |builder| {
         let plan = builder.build_create_view(view_schema, create)?;

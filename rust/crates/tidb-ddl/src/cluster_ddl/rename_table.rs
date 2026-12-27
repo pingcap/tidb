@@ -143,7 +143,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 old.name.lowercase(),
             )?;
         }
-        let mut job = session_job(self.context.as_ref(), ActionType::ACTION_RENAME_TABLE);
+        let mut job = session_job(self.context, ActionType::ACTION_RENAME_TABLE);
         job.schema_id = new_schema_id;
         job.table_id = table_id;
         job.schema_name = new_schema_name.lowercase().to_owned().into();
@@ -194,7 +194,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             });
             last_schema = (new_schema_id, new_schema_name);
         }
-        let mut job = session_job(self.context.as_ref(), ActionType::ACTION_RENAME_TABLES);
+        let mut job = session_job(self.context, ActionType::ACTION_RENAME_TABLES);
         job.schema_id = last_schema.0;
         job.table_id = infos[0].table_id;
         job.schema_name = last_schema.1.lowercase().to_owned().into();

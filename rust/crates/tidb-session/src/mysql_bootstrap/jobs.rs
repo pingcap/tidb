@@ -45,7 +45,6 @@ use super::{
     SYSTEM_DB_CHARSET, SYSTEM_DB_COLLATION, SYS_DB,
 };
 use tidb_infoschema::cluster_catalog::{load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot};
-use tidb_ddl::cluster_ddl::add_index::AddIndexSubmission;
 use tidb_ddl::cluster_ddl::{
     plan_persisted_ddl_job_step, PersistedDdlJobPlan, ResourceGroupUpdate,
 };
@@ -219,38 +218,27 @@ fn run_ddl_job<S: MetaSnapshot>(
         statement: sql.lines().next().unwrap_or(sql).trim().to_owned(),
         detail,
     };
-    let context: tidb_ddl::cluster_ddl::DdlContext = std::sync::Arc::new(bootstrap_context(sql));
+    let context = bootstrap_context(sql);
     let tidb_ast::Stmt::Ddl(statement) = parse_statement(sql)? else { return Err(job_error("bootstrap statement is not DDL".to_owned())); };
     let start_ts = clock.tick();
-    // Go `doDDLWorks`: the same typed executor builders as ordinary SQL.
-    let submission = match &*statement {
+    // Go `doDDLWorks`: the same executor methods as ordinary SQL.
+    let executor = tidb_ddl::executor::JobCapture::new(overlay, start_ts);
+    match &*statement {
         tidb_ast::DdlStmt::CreateDatabase { name, if_not_exists, options } => {
-            let (charset, collate) = tidb_ddl::cluster_ddl::database_charset_collation(&options, context.as_ref())
-                .map_err(|error| job_error(error.to_string()))?;
-            tidb_ddl::cluster_ddl::create_schema::create_schema_with_info(
-                overlay,
-                tidb_ddl::cluster_ddl::create_schema::build_db_info(&name, &charset, &collate, None),
-                if *if_not_exists { tidb_ddl::OnExist::Ignore } else { tidb_ddl::OnExist::Error },
-                context.as_ref(), start_ts, false)
+            tidb_ddl::executor::create_schema(&executor, name, *if_not_exists, options, &context)
         }
         tidb_ast::DdlStmt::CreateTable(create) => {
-            let (schema, name) = tidb_ddl::cluster_ddl::split_name(&create.name, SYSTEM_DB, "table")
-                .map_err(|error| job_error(error.to_string()))?;
-            let build = tidb_ddl::cluster_ddl::CreateTableBuild::new(&create, &schema, &context)
-                .map_err(|error| job_error(error.to_string()))?;
-            tidb_ddl::cluster_ddl::create_table::create_table_job(
-                overlay, &schema, &name, create.if_not_exists, &build, context.as_ref(), &|| Ok(0), start_ts, false)
+            tidb_ddl::executor::create_table(&executor, create, SYSTEM_DB, &context)
         }
         tidb_ast::DdlStmt::CreateView(create) => {
             let (schema, name) = tidb_ddl::cluster_ddl::split_name(&create.name, SYSTEM_DB, "view")
                 .map_err(|error| job_error(error.to_string()))?;
-            tidb_ddl::cluster_ddl::create_object::create_view(
-                overlay, &schema, &name, create.or_replace, view.expect("bootstrap view metadata"),
-                context.as_ref(), &|| Ok(0), start_ts, false)
+            let info = view.expect("bootstrap view metadata");
+            tidb_ddl::executor::create_view(&executor, &schema, &name, create.or_replace, info, &context)
         }
         _ => return Err(job_error("unexpected bootstrap DDL".to_owned())),
     }.map_err(|error| job_error(error.to_string()))?;
-    let Some(AddIndexSubmission::Job(mut spec, _)) = submission else {
+    let Some(mut spec) = executor.into_job() else {
         return Err(job_error("the statement queued no DDL job".to_owned()));
     };
     spec.job.version = JobVersion::V2;

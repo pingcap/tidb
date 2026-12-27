@@ -54,8 +54,6 @@ pkg/ddl	executor.go	Error	Can't find related PARTITION definition in prepare stm
 pkg/ddl	executor.go	Info	system variable tidb_analyze_version not found, use default value
 pkg/ddl	executor.go	Info	system variable tidb_scatter_region not found, use default value
 pkg/ddl	executor.go	Info	system variable tidb_stats_update_during_ddl not found, use default value
-pkg/ddl	executor.go	Warn	admin check table before drop
-pkg/ddl	executor.go	Warn	discard internal session because tidb_enable_fast_table_check change failed
 pkg/ddl	executor.go	Warn	failed to read tidb_columnar_storage_enabled for columnar storage check: domain is unavailable
 pkg/ddl	index.go	Debug	txn fetches handle info
 pkg/ddl	index.go	Error	Element type for addIndexTxnWorker incorrect

@@ -113,7 +113,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 position,
                 // Go master: the spec's `op` for the materialized view checks.
                 if rename_from.is_some() { "CHANGE COLUMN" } else { "MODIFY COLUMN" },
-                &DdlStatementContext(self.context.clone()),
+                self.context,
                 &mut |schema, table, column_id| self.store.has_null_value(schema, table, column_id),
             ) {
                 Err(error)
@@ -154,7 +154,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             original_col_name,
             column,
         )?;
-        add_ddl_analyze_vars(&mut job, self.context.as_ref());
+        add_ddl_analyze_vars(&mut job, self.context);
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob", &mut ());
         let result = self.do_ddl_job2(job, JobArgsValue::ModifyColumn(Some(GoShared::new(args))));
         self.ignore_job_error(
@@ -218,7 +218,7 @@ fn get_modifiable_column_job(
     column: &tidb_ast::ColumnDef,
     position: &tidb_ast::ColumnPosition,
     op: &str,
-    context: &DdlStatementContext,
+    context: &dyn DdlSessionContext,
     has_null: &mut dyn FnMut(&str, &TableInfo, i64) -> Result<bool, DdlPlanError>,
 ) -> Result<ModifiableColumn, DdlPlanError> {
     let original_l = original_col_name.go_to_lower();
@@ -265,7 +265,7 @@ fn get_modifiable_column_job(
 
     // Go `checkColumnAttributes`, `table.ToColumn` keeping the old column's
     // identity, then `ProcessColumnCharsetAndCollation`.
-    let metabuild = context.0.metabuild_context();
+    let metabuild = context.metabuild_context();
     let mut new_col = tidb_ddl_build::table_info_build::new_modified_column(
         column,
         &stored.charset,
@@ -355,7 +355,7 @@ fn get_modifiable_column_job(
             ]),
         )));
     }
-    if !context.0.allow_remove_auto_inc() && was_auto_increment && !is_auto_increment {
+    if !context.allow_remove_auto_inc() && was_auto_increment && !is_auto_increment {
         return Err(unsupported_modify_column(
             "can't remove auto_increment without @@tidb_allow_remove_auto_inc enabled",
         ));

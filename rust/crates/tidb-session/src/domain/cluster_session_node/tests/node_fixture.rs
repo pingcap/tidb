@@ -332,6 +332,7 @@ pub(super) fn created_table(schema: &str, sql: &str, id: i64) -> TableInfo {
         schema,
         "utf8mb4",
         "utf8mb4_bin",
+        None,
         &tidb_metabuild::Context::default(),
         false,
     )

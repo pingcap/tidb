@@ -47,7 +47,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             &stored.read(),
             definition.name.as_deref().unwrap_or_default(),
             definition,
-            &DdlStatementContext(self.context.clone()),
+            self.context,
         )?;
         let fk = created.fk;
         if created.needs_index {

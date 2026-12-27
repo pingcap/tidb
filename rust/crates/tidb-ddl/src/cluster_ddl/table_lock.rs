@@ -20,26 +20,189 @@
 //! new lock through `none -> pre-lock -> public`, a schema version each step.
 
 use super::add_index::{action_step, update_version_and_table_info};
+use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
 use super::*;
+use crate::executor::ExecutorStore;
 
-/// Go `executor.LockTables` after the session validates the table identities.
-pub fn lock_tables_job(
+/// The table a lock statement names; a view or a sequence takes no lock.
+fn lockable_table(
     catalog: &SessionExtendedInfoSchema,
-    args: tidb_model::LockTablesArgs,
-    job_context: &dyn DdlSessionContext,
-) -> Result<tidb_ddl_jobsubmit::JobSpec, DdlPlanError> {
-    table_lock_job(catalog, args, job_context, true)
+    context: &dyn DdlSessionContext,
+    (db, name): (&str, &str),
+) -> ExecutorResult<(i64, GoShared<TableInfo>)> {
+    tidb_ddl_build::table_lock::throw_err_if_in_mem_or_sys_db(
+        context
+            .session_user()
+            .map(|user| (user.username.as_str(), user.hostname.as_str())),
+        db,
+    )?;
+    let (database, table) = crate::executor::get_schema_and_table_by_ident(catalog, db, name)?;
+    if table.read().is_view() || table.read().is_sequence() {
+        return Err(tidb_table::table_errors::ERR_UNSUPPORTED_OP
+            .gen_with_stack_by_args(&[])
+            .into());
+    }
+    let schema_id = database.read().id;
+    Ok((schema_id, table))
 }
 
-/// Go `executor.UnlockTables` and `executor.CleanupTableLock`.
-pub fn unlock_tables_job(
-    catalog: &SessionExtendedInfoSchema,
-    args: tidb_model::LockTablesArgs,
-    job_context: &dyn DdlSessionContext,
-) -> Result<tidb_ddl_jobsubmit::JobSpec, DdlPlanError> {
-    table_lock_job(catalog, args, job_context, false)
+/// Go `infoschema.ErrNonuniqTable`: a statement names one table twice.
+fn err_nonuniq_table(table: &TableInfo) -> ExecutorError {
+    tidb_infoschema::infoschema_errors::ERR_NONUNIQ_TABLE
+        .gen_with_stack_by_args(&[table.name.original().into()])
+        .into()
 }
 
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go's `SessionInfo{ServerID: e.uuid, SessionID: ConnectionID}`; the
+    /// DDL's uuid is its owner manager's id.
+    fn table_lock_session_info(&self) -> tidb_model::SessionInfo {
+        tidb_model::SessionInfo {
+            server_id: self.store.uuid().to_owned(),
+            session_id: self.context.ddl_connection_id(),
+        }
+    }
+
+    /// Go `executor.LockTables`.
+    pub(crate) fn lock_tables(&mut self, locks: &[tidb_ast::TableLock]) -> ExecutorResult {
+        let catalog = self.info_schema()?;
+        let context = self.context;
+        let session_info = self.table_lock_session_info();
+        let mut lock_tables = Vec::with_capacity(locks.len());
+        let mut unique_table_id = std::collections::HashSet::new();
+        for lock in locks {
+            let (db, name) = split_name(&lock.table, self.current_db, "table")?;
+            let (schema_id, table) = lockable_table(&catalog, context, (&db, &name))?;
+            let table = table.read();
+            let held = table.lock.as_ref().map(|lock| lock.read().clone());
+            tidb_ddl_build::table_lock::check_table_locked(
+                table.name.lowercase(),
+                held.as_ref(),
+                lock.lock_type,
+                &session_info,
+            )?;
+            if !unique_table_id.insert(table.id) {
+                return Err(err_nonuniq_table(&table));
+            }
+            lock_tables.push(tidb_model::TableLockTpInfo {
+                schema_id,
+                table_id: table.id,
+                tp: lock.lock_type,
+            });
+        }
+        let session_locks = context.table_lock_context();
+        let unlock_tables = session_locks
+            .as_ref()
+            .map(|locks| locks.get_all_table_locks())
+            .unwrap_or_default();
+        let job = table_lock_job(
+            &catalog,
+            tidb_model::LockTablesArgs {
+                lock_tables: lock_tables.clone(),
+                unlock_tables: unlock_tables.clone(),
+                session_info,
+                ..Default::default()
+            },
+            context,
+            true,
+        )?;
+        // Go: check admission before recording provisional session locks.
+        crate::executor::check_user_ddl_job_allowed(context, ActionType::ACTION_LOCK_TABLE)?;
+        // Go: added before the job, so a session killed once the job has run
+        // still holds what it locked.
+        if let Some(locks) = &session_locks {
+            locks.add_table_lock(&lock_tables);
+        }
+        let result = self.do_ddl_job_wrapper(job);
+        if let Some(locks) = &session_locks {
+            match &result {
+                Ok(()) => {
+                    locks.release_table_locks(&unlock_tables);
+                    locks.add_table_lock(&lock_tables);
+                }
+                // The owner refuses a read-only schema before it changes any
+                // persisted lock: the session holds what it held.
+                Err(ExecutorError::Job(error)) if error.equal(&tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE) => {
+                    locks.release_table_locks(&lock_tables);
+                    locks.add_table_lock(&unlock_tables);
+                }
+                // Any other error may follow a partial run, so the
+                // provisional locks stay for the session's cleanup.
+                Err(_) => {}
+            }
+        }
+        result
+    }
+
+    /// Go `executor.UnlockTables`: none to unlock submits no job.
+    pub(crate) fn unlock_tables(&mut self, unlock_tables: Vec<tidb_model::TableLockTpInfo>) -> ExecutorResult {
+        if unlock_tables.is_empty() {
+            return Ok(());
+        }
+        let catalog = self.info_schema()?;
+        let job = table_lock_job(
+            &catalog,
+            tidb_model::LockTablesArgs {
+                unlock_tables,
+                session_info: self.table_lock_session_info(),
+                ..Default::default()
+            },
+            self.context,
+            false,
+        )?;
+        self.do_ddl_job_wrapper(job)?;
+        if let Some(locks) = self.context.table_lock_context() {
+            locks.release_all_table_locks();
+        }
+        Ok(())
+    }
+
+    /// Go `executor.CleanupTableLock`: no job when every named table is
+    /// unlocked.
+    pub(crate) fn cleanup_table_lock(&mut self, tables: &[tidb_ast::NamePath]) -> ExecutorResult {
+        let catalog = self.info_schema()?;
+        let mut unique_table_id = std::collections::HashSet::new();
+        let mut cleanup_tables = Vec::with_capacity(tables.len());
+        let mut unlocked = 0;
+        for path in tables {
+            let (db, name) = split_name(path, self.current_db, "table")?;
+            let (schema_id, table) = lockable_table(&catalog, self.context, (&db, &name))?;
+            let table = table.read();
+            if !table.is_locked() {
+                unlocked += 1;
+            }
+            if !unique_table_id.insert(table.id) {
+                return Err(err_nonuniq_table(&table));
+            }
+            cleanup_tables.push(tidb_model::TableLockTpInfo {
+                schema_id,
+                table_id: table.id,
+                ..Default::default()
+            });
+        }
+        if cleanup_tables.len() == unlocked {
+            return Ok(());
+        }
+        let job = table_lock_job(
+            &catalog,
+            tidb_model::LockTablesArgs {
+                unlock_tables: cleanup_tables.clone(),
+                is_cleanup: true,
+                ..Default::default()
+            },
+            self.context,
+            false,
+        )?;
+        self.do_ddl_job_wrapper(job)?;
+        if let Some(locks) = self.context.table_lock_context() {
+            locks.release_table_locks(&cleanup_tables);
+        }
+        Ok(())
+    }
+}
+
+/// The job of a LOCK TABLES, or of an UNLOCK TABLES or ADMIN CLEANUP TABLE
+/// LOCK.
 fn table_lock_job(
     catalog: &SessionExtendedInfoSchema,
     mut args: tidb_model::LockTablesArgs,

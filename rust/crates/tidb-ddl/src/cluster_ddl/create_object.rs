@@ -20,527 +20,81 @@
 //! through `onCreateTable`. `ALTER SEQUENCE` queues `ActionAlterSequence`,
 //! applied by `onAlterSequence`.
 
-use super::add_index::{action_step, update_version_and_table_info, AddIndexSubmission};
+use super::add_index::{action_step, update_version_and_table_info};
+use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
+use crate::executor::ident_of;
 
+use crate::executor::ExecutorStore;
 use crate::{CreateTableConfig, OnExist};
 
-/// Go `executor.CreateView` through `doDDLJob2`.
-#[allow(clippy::too_many_arguments)]
-pub fn create_view<S: MetaSnapshot>(
-    snapshot: &mut S,
-    schema: &str,
-    name: &str,
-    or_replace: bool,
-    info: &TableInfo,
-    job_context: &dyn DdlSessionContext,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let mut warnings = Vec::new();
-    let built = {
-        let Some(database) = catalog.schema_by_name(schema) else {
-            return Err(DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[(schema.to_owned()).into()]),
-            ));
-        };
-        tidb_ddl_build::table_lifecycle::check_view_target(
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.CreateView`, whose caller built the view's `TableInfo`.
+    pub(crate) fn create_view(&mut self, schema: &str, or_replace: bool, info: &TableInfo) -> ExecutorResult {
+        self.create_table_with_info(
             schema,
-            name,
-            or_replace,
-            find_table(&catalog, &database.read(), name).map(|table| table.read().view.is_some()),
+            info.clone(),
+            &[],
+            CreateTableConfig {
+                on_exist: if or_replace { OnExist::Replace } else { OnExist::Error },
+                ..CreateTableConfig::default()
+            },
         )
-        .map_err(|error| match error.code {
-            tidb_mysql::errors::errcode::ErrTableExists => DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS.gen_with_stack_by_args(&[
-                    format!("{}.{}", (schema.to_owned()), (name.to_owned())).into(),
-                ]),
-            ),
-            _ => DdlPlanError::from_mysql_error(error),
-        })?;
-        let on_exist = if or_replace {
-            OnExist::Replace
-        } else {
-            OnExist::Error
-        };
-        create_table_with_info_job(
-            snapshot,
-            &catalog,
-            schema,
-            info.clone(),
+    }
+
+    /// Go `executor.CreateSequence`.
+    pub(crate) fn create_sequence(&mut self, statement: &tidb_ast::CreateSequenceStmt) -> ExecutorResult {
+        let (schema, name) = split_name(&statement.name, self.current_db, "sequence")?;
+        let (sequence, comment) = tidb_ddl_build::sequence::build_create_sequence(statement, &schema, &name)?;
+        self.create_table_with_info(
+            &schema,
+            build_sequence_table_info(&name, sequence, comment),
             &[],
             CreateTableConfig {
-                on_exist,
+                on_exist: OnExist::if_not_exists(statement.if_not_exists),
                 ..CreateTableConfig::default()
             },
-            job_context,
-            tiflash_stores,
-            &mut warnings,
-        )?
-    };
-    submit_create_object(snapshot, built, warnings, start_ts, upgrading)
-}
+        )
+    }
 
-/// Go `executor.CreateSequence` through `doDDLJob2`.
-#[allow(clippy::too_many_arguments)]
-pub fn create_sequence<S: MetaSnapshot>(
-    snapshot: &mut S,
-    schema: &str,
-    if_not_exists: bool,
-    info: &TableInfo,
-    job_context: &dyn DdlSessionContext,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let mut warnings = Vec::new();
-    let built = {
-        let on_exist = if if_not_exists {
-            OnExist::Ignore
-        } else {
-            OnExist::Error
+    /// Go `executor.AlterSequence`.
+    pub(crate) fn alter_sequence(&mut self, statement: &tidb_ast::AlterSequenceStmt) -> ExecutorResult {
+        let (schema, name) = split_name(&statement.name, self.current_db, "sequence")?;
+        // Go's preprocessor resolves the name before the executor runs, so a
+        // missing sequence or database is 1146, IF EXISTS or not.
+        let (database, stored) = self
+            .info_schema()?
+            .table_info_by_name(&schema, &name)
+            .ok_or_else(|| tidb_infoschema::err_table_not_exists(&schema, &name))?;
+        let job = {
+            let stored = stored.read();
+            let Some(old) = stored.sequence.as_ref().map(|sequence| sequence.read().clone()) else {
+                return Err(coded_refusal(
+                    &tidb_dbterror::ERR_WRONG_OBJECT,
+                    format!("'{schema}.{name}' is not SEQUENCE"),
+                )
+                .into());
+            };
+            // Validate the new sequence option value in old sequenceInfo.
+            tidb_ddl_build::sequence::alter_sequence_options(old, &statement.options, &schema, &name)?;
+            let mut job = session_job(self.context, ActionType::ACTION_ALTER_SEQUENCE);
+            job.table_id = stored.id;
+            job.table_name = stored.name.lowercase().into();
+            let database = database.read();
+            job.schema_id = database.id;
+            job.schema_name = database.name.lowercase().into();
+            job
         };
-        create_table_with_info_job(
-            snapshot,
-            &catalog,
-            schema,
-            info.clone(),
-            &[],
-            CreateTableConfig {
-                on_exist,
-                ..CreateTableConfig::default()
-            },
-            job_context,
-            tiflash_stores,
-            &mut warnings,
-        )?
-    };
-    submit_create_object(snapshot, built, warnings, start_ts, upgrading)
-}
-
-/// Go `executor.CreateTable` with `BuildTableInfoWithLike`, through `doDDLJob2`.
-#[allow(clippy::too_many_arguments)]
-pub fn create_table_like<S: MetaSnapshot>(
-    snapshot: &mut S,
-    schema: &str,
-    table: &str,
-    source_schema: &str,
-    source_table: &str,
-    temporary: tidb_ast::CreateTableTemporary,
-    on_commit_delete: bool,
-    if_not_exists: bool,
-    job_context: &dyn DdlSessionContext,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let mut warnings = Vec::new();
-    let built = {
-        match build_create_table_like_info(
-            &catalog,
-            schema,
-            table,
-            source_schema,
-            source_table,
-            temporary,
-            on_commit_delete,
-            if_not_exists,
-            job_context,
-        )? {
-            Ok(info) => {
-                let on_exist = if if_not_exists {
-                    OnExist::Ignore
-                } else {
-                    OnExist::Error
-                };
-                // Go `CreateTable`: the LIKE source is involved, shared.
-                let involving_ref = [tidb_model::InvolvingSchemaInfo {
-                    database: source_schema.go_to_lower().into(),
-                    table: source_table.go_to_lower().into(),
-                    mode: tidb_model::InvolvingSchemaInfoMode::SHARED,
-                    ..tidb_model::InvolvingSchemaInfo::default()
-                }];
-                create_table_with_info_job(
-                    snapshot,
-                    &catalog,
-                    schema,
-                    info,
-                    &involving_ref,
-                    CreateTableConfig {
-                        on_exist,
-                        ..CreateTableConfig::default()
-                    },
-                    job_context,
-                    tiflash_stores,
-                    &mut warnings,
-                )?
-            }
-            Err(satisfied) => Some(satisfied),
-        }
-    };
-    submit_create_object(snapshot, built, warnings, start_ts, upgrading)
-}
-
-/// Go `executor.AlterSequence` through `doDDLJob2`.
-#[allow(clippy::too_many_arguments)]
-pub fn alter_sequence<S: MetaSnapshot>(
-    snapshot: &mut S,
-    schema: &str,
-    name: &str,
-    options: &[tidb_ast::SequenceOption],
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let built = build_alter_sequence_job(&catalog, schema, name, options, job_context)?;
-    submit_create_object(snapshot, built, Vec::new(), start_ts, upgrading)
-}
-
-/// Go `createTableWithInfoJob` followed by `doDDLJob2`.
-pub(crate) fn submit_create_object<S: MetaSnapshot>(
-    snapshot: &mut S,
-    built: Option<AddIndexSubmission>,
-    mut warnings: Vec<tidb_context::SqlWarn>,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let built = match built {
-        Some(AddIndexSubmission::Job(spec, executor_warnings)) => {
-            warnings.extend(executor_warnings);
-            Some(AddIndexSubmission::Job(spec, warnings))
-        }
-        Some(AddIndexSubmission::AlreadySatisfied {
-            detail,
-            warnings: notes,
-        }) => {
-            warnings.extend(notes);
-            Some(AddIndexSubmission::AlreadySatisfied { detail, warnings })
-        }
-        None => None,
-    };
-    submit_built_job(snapshot, built, start_ts, upgrading)
-}
-
-/// Go `executor.createTableWithInfoJob`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn create_table_with_info_job<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &str,
-    mut info: TableInfo,
-    involving_ref: &[tidb_model::InvolvingSchemaInfo],
-    config: CreateTableConfig,
-    job_context: &dyn DdlSessionContext,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-    warnings: &mut Vec<tidb_context::SqlWarn>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let on_exist = config.on_exist;
-    let Some(database) = catalog.schema_by_name(schema) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(schema.to_owned()).into()]),
-        ));
-    };
-    handle_table_placement(snapshot, job_context, &mut info, warnings)?;
-    let mut old_view_id = 0;
-    if let Some(existing) = find_table(&catalog, &database.read(), info.name.original()) {
-        let existing = existing.read();
-        // Go `ast.Ident{Schema: schema.Name, Name: tbInfo.Name}`: the stored
-        // schema's name.
-        let ident = format!("{}.{}", database.read().name.original(), info.name.original());
-        let exists = || {
-            DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS
-                    .gen_with_stack_by_args(&[ident.clone().into()]),
-            )
+        let args = tidb_model::AlterSequenceArgs {
+            ident: ident_of(&schema, &name),
+            seq_options: statement
+                .options
+                .iter()
+                .map(tidb_ast::JobSequenceOption::from_option)
+                .collect(),
         };
-        match on_exist {
-            OnExist::Ignore => {
-                // A restoring table (Go `TableModeRestore`) must find the
-                // existing one restoring as well.
-                if info.mode == tidb_model::TableMode::RESTORE
-                    && existing.mode != tidb_model::TableMode::RESTORE
-                {
-                    return Err(DdlPlanError::from(
-                        tidb_infoschema::infoschema_errors::ERR_INVALID_TABLE_MODE_SET
-                            .gen_with_stack_by_args(&[
-                                existing.mode.to_string().into(),
-                                info.mode.to_string().into(),
-                                info.name.original().to_owned().into(),
-                            ]),
-                    ));
-                }
-                return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                    detail: format!("`{schema}`.`{}` already exists", info.name.original()),
-                    warnings: vec![crate::real_tikv_ddl::ddl_note(
-                        tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS
-                            .gen_with_stack_by_args(&[ident.clone().into()]),
-                    )],
-                }));
-            }
-            // Only CREATE OR REPLACE VIEW replaces, and only a view.
-            OnExist::Replace if info.view.is_some() => {
-                if existing.view.is_none() {
-                    return Err(coded_refusal(
-                        &tidb_dbterror::ERR_WRONG_OBJECT,
-                        format!("'{schema}.{}' is not VIEW", info.name.original()),
-                    ));
-                }
-                old_view_id = existing.id;
-            }
-            _ => return Err(exists()),
-        }
+        self.do_ddl_job2(job, JobArgsValue::AlterSequence(Some(GoShared::new(args))))
     }
-    check_table_info_valid_extra(tiflash_stores, schema, &mut info, warnings)?;
-    super::alter_table::check_columnar_storage_enabled_for_new_table(&info, &|name| job_context.get_global_var(name))?;
-    let action = if info.view.is_some() {
-        ActionType::ACTION_CREATE_VIEW
-    } else if info.sequence.is_some() {
-        ActionType::ACTION_CREATE_SEQUENCE
-    } else {
-        ActionType::ACTION_CREATE_TABLE
-    };
-    let mut job = session_job(job_context, action);
-    job.schema_id = database.read().id;
-    job.schema_name = database.read().name.lowercase().to_owned().into();
-    job.table_name = info.name.lowercase().to_owned().into();
-    let shared = create_table::get_shared_involving_schema_info(&info);
-    if !involving_ref.is_empty() || !shared.is_empty() {
-        let mut involving = vec![tidb_model::InvolvingSchemaInfo {
-            database: job.schema_name.clone(),
-            table: job.table_name.clone(),
-            ..tidb_model::InvolvingSchemaInfo::default()
-        }];
-        involving.extend_from_slice(involving_ref);
-        involving.extend(shared);
-        job.involving_schema_info = GoSharedSlice::from_vec(involving);
-    }
-    add_scatter_region(&mut job, job_context);
-    let args = GoShared::new(tidb_model::CreateTableArgs {
-        table_info: GoField::new(Some(GoShared::new(info))),
-        on_exist_replace: GoField::new(on_exist == OnExist::Replace),
-        old_view_table_id: GoField::new(old_view_id),
-        fk_check: GoField::new(job_context.foreign_key_checks()),
-    });
-    Ok(Some(AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::CreateTable(Some(args)),
-            // Unless BR allocated them, `assignGIDsForJobs` draws the
-            // object's (and partitions') ids.
-            id_allocated: config.id_allocated,
-        }),
-        Vec::new(),
-    )))
-}
-
-/// Go `executor.CreateTableWithInfo` up to `DoDDLJobWrapper`.
-#[allow(clippy::too_many_arguments)]
-pub fn create_table_with_info<S: MetaSnapshot>(
-    snapshot: &mut S,
-    db_name: &str,
-    info: TableInfo,
-    involving_ref: &[tidb_model::InvolvingSchemaInfo],
-    config: CreateTableConfig,
-    job_context: &dyn DdlSessionContext,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let mut warnings = Vec::new();
-    let built = create_table_with_info_job(
-        snapshot,
-        &catalog,
-        db_name,
-        info,
-        involving_ref,
-        config,
-        job_context,
-        tiflash_stores,
-        &mut warnings,
-    )?;
-    submit_create_object(snapshot, built, warnings, start_ts, upgrading)
-}
-
-/// Go `executor.BatchCreateTableWithInfo` up to `DoDDLJobWrapper`: one
-/// `ActionCreateTables` job over every table not already satisfied.
-#[allow(clippy::too_many_arguments)]
-pub fn batch_create_table_with_info<S: MetaSnapshot>(
-    snapshot: &mut S,
-    db_name: &str,
-    infos: Vec<TableInfo>,
-    config: CreateTableConfig,
-    job_context: &dyn DdlSessionContext,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut entry_too_large = false;
-    tidb_failpoint::inject(
-        "github.com/pingcap/tidb/pkg/ddl/RestoreBatchCreateTableEntryTooLarge",
-        |value| entry_too_large = infos.len() as i64 > value.int(),
-    );
-    if entry_too_large {
-        return Err(DdlPlanError::from(tidb_kv::kv_errors::ERR_ENTRY_TOO_LARGE.fast_gen_by_args(&[])));
-    }
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let mut warnings = Vec::new();
-    let mut job = session_job(job_context, ActionType::ACTION_NONE);
-    add_scatter_region(&mut job, job_context);
-    // Check if there are any duplicated table names.
-    let mut duplication = std::collections::HashSet::new();
-    for info in &infos {
-        if !duplication.insert(info.name.lowercase().to_owned()) {
-            let error = tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS
-                .fast_gen_by_args(&["can not batch create tables with same name".into()]);
-            if config.on_exist != OnExist::Ignore {
-                return Err(DdlPlanError::from(error));
-            }
-            warnings.push(crate::real_tikv_ddl::ddl_note(error));
-        }
-    }
-    let mut tables = Vec::with_capacity(infos.len());
-    let mut involving = Vec::new();
-    for info in infos {
-        let name = info.name.lowercase().to_owned();
-        let shared = create_table::get_shared_involving_schema_info(&info);
-        match create_table_with_info_job(
-            snapshot,
-            &catalog,
-            db_name,
-            info,
-            &[],
-            config,
-            job_context,
-            tiflash_stores,
-            &mut warnings,
-        )? {
-            Some(AddIndexSubmission::Job(item, item_warnings)) => {
-                warnings.extend(item_warnings);
-                if job.type_ != ActionType::ACTION_CREATE_TABLES {
-                    job.type_ = ActionType::ACTION_CREATE_TABLES;
-                    job.schema_id = item.job.schema_id;
-                    job.schema_name = item.job.schema_name.clone();
-                }
-                let JobArgsValue::CreateTable(Some(args)) = item.args else {
-                    unreachable!("createTableWithInfoJob builds CreateTableArgs");
-                };
-                tables.push(args.read().clone());
-                involving.push(tidb_model::InvolvingSchemaInfo {
-                    database: db_name.go_to_lower().into(),
-                    table: name.into(),
-                    ..tidb_model::InvolvingSchemaInfo::default()
-                });
-                involving.extend(shared);
-            }
-            // Go: a nil job (the table exists under OnExistIgnore) is skipped.
-            Some(AddIndexSubmission::AlreadySatisfied { warnings: notes, .. }) => {
-                warnings.extend(notes);
-            }
-            None => {}
-        }
-    }
-    if tables.is_empty() {
-        return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-            detail: "no table to create".to_owned(),
-            warnings,
-        }));
-    }
-    job.involving_schema_info = GoSharedSlice::from_vec(involving);
-    let built = AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::BatchCreateTable(Some(GoShared::new(
-                tidb_model::BatchCreateTableArgs {
-                    tables: GoField::new(tables.into()),
-                },
-            ))),
-            id_allocated: config.id_allocated,
-        }),
-        warnings,
-    );
-    submit_built_job(snapshot, Some(built), start_ts, upgrading)
-}
-
-/// Go `BuildTableInfoWithLike` after the preprocessor's and the executor's
-/// checks: the source's public definition under the new name, with Go's
-/// reset list applied. `Err` is an IF NOT EXISTS over an existing table.
-fn build_create_table_like_info(
-    catalog: &SessionExtendedInfoSchema,
-    schema: &str,
-    table: &str,
-    source_schema: &str,
-    source_table: &str,
-    temporary: tidb_ast::CreateTableTemporary,
-    on_commit_delete: bool,
-    if_not_exists: bool,
-    context: &dyn DdlSessionContext,
-) -> Result<Result<TableInfo, AddIndexSubmission>, DdlPlanError> {
-    // Go's preprocessor resolves and validates the LIKE source before the
-    // DDL executor checks the target database. A missing source database is
-    // consequently reported as a missing table.
-    let source = resolve_like_source(catalog, source_schema, source_table)?;
-    let source = source.read();
-    let Some(database) = catalog.schema_by_name(schema) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(schema.to_owned()).into()]),
-        ));
-    };
-    // Go `BuildTableInfoWithLike` runs after the executor has found the
-    // target database, but before target-name collision handling.
-    let mut info = tidb_ddl_build::table_info_build::build_table_info_with_like(
-        schema,
-        table,
-        &source,
-        temporary,
-        on_commit_delete,
-    )
-    .map_err(DdlPlanError::Admission)?;
-    // Go `CreateTable` runs `checkTableInfoValidWithStmt` on the copy too,
-    // before `createTableWithInfoJob` looks for the name.
-    tidb_ddl_build::table_info_build::check_table_info_valid_with_stmt(
-        &context.metabuild_context(),
-        &info,
-        schema,
-        &[],
-    )
-    .map_err(DdlPlanError::Admission)?;
-    // Go `checkStorageClassAdmission` on the built metadata covers LIKE.
-    tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))
-        .map_err(|error| DdlPlanError::Admission(tidb_ddl_build::table_info_build::DdlAdmissionError::from_mysql_error(error)))?;
-    if let Some(existing) = find_table(&catalog, &database.read(), table) {
-        let existing = existing.read();
-        if if_not_exists {
-            return Ok(Err(AddIndexSubmission::AlreadySatisfied {
-                detail: format!(
-                    "table `{schema}`.`{}` already exists",
-                    existing.name.original()
-                ),
-                warnings: vec![crate::real_tikv_ddl::ddl_note(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS.gen_with_stack_by_args(&[
-                        format!("{}.{}", schema, existing.name.original()).into(),
-                    ]),
-                )],
-            }));
-        }
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS.gen_with_stack_by_args(&[
-                format!("{}.{}", (schema.to_owned()), (table.to_owned())).into(),
-            ]),
-        ));
-    }
-    // `assignGIDsForJobs` draws the table's and its partitions' ids.
-    info.id = 0;
-    info.state = SchemaState::NONE;
-    Ok(Ok(info))
 }
 
 /// Go `is.TableByName` of a `CREATE TABLE ... LIKE` source (its temporary
@@ -571,7 +125,6 @@ pub fn build_session_temporary_table_info(
     table: &str,
     like: Option<(&str, &TableInfo)>,
     context: &dyn DdlSessionContext,
-    warnings: &mut Vec<tidb_context::SqlWarn>,
 ) -> Result<TableInfo, DdlPlanError> {
     let mb_ctx = context.metabuild_context();
     let mut info = match like {
@@ -588,6 +141,7 @@ pub fn build_session_temporary_table_info(
             database.name.original(),
             &database.charset,
             &database.collate,
+            None,
             &mb_ctx,
             context.enable_check_constraint(),
         )
@@ -598,13 +152,14 @@ pub fn build_session_temporary_table_info(
         &info,
         database.name.original(),
         &create.columns,
+        false,
     )
     .map_err(DdlPlanError::Admission)?;
     tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))
         .map_err(|error| DdlPlanError::Admission(tidb_ddl_build::table_info_build::DdlAdmissionError::from_mysql_error(error)))?;
     // Go hands `e.store` over; `isTableTiFlashSupported` refuses a temporary
     // table before the store is read.
-    check_table_info_valid_extra(&|| Ok(0), database.name.original(), &mut info, warnings)?;
+    check_table_info_valid_extra(context, &|| Ok(0), database.name.original(), &mut info)?;
     Ok(info)
 }
 
@@ -802,65 +357,6 @@ pub(super) fn on_create_sequence(
         ..SchemaDiff::default()
     };
     object_step(txn, active, diff, &info)
-}
-
-/// Go `executor.AlterSequence` up to `doDDLJob2`.
-fn build_alter_sequence_job(
-    catalog: &SessionExtendedInfoSchema,
-    schema: &str,
-    name: &str,
-    options: &[tidb_ast::SequenceOption],
-    job_context: &dyn DdlSessionContext,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    // Go's preprocessor resolves the name before the executor runs, so a
-    // missing sequence or database is 1146, IF EXISTS or not.
-    let found = catalog.schema_by_name(schema).and_then(|database| {
-        let stored = find_table(catalog, &database.read(), name)?;
-        Some((database, stored))
-    });
-    let Some((database, stored)) = found else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::err_table_not_exists(schema, name),
-        ));
-    };
-    let stored = stored.read();
-    let Some(old) = stored.sequence.as_ref().map(|shared| shared.read().clone()) else {
-        return Err(coded_refusal(
-            &tidb_dbterror::ERR_WRONG_OBJECT,
-            format!("'{schema}.{name}' is not SEQUENCE"),
-        ));
-    };
-    // Validate the options over a copy of the stored ones.
-    tidb_ddl_build::sequence::alter_sequence_options(
-        tidb_model::table::SequenceInfo::clone(&old),
-        options,
-        schema,
-        name,
-    )
-    .map_err(DdlPlanError::from_mysql_error)?;
-    let mut job = session_job(job_context, ActionType::ACTION_ALTER_SEQUENCE);
-    job.schema_id = database.read().id;
-    job.table_id = stored.id;
-    job.schema_name = database.read().name.lowercase().to_owned().into();
-    job.table_name = stored.name.lowercase().to_owned().into();
-    let args = tidb_model::AlterSequenceArgs {
-        ident: tidb_model::Ident {
-            schema: CiString::new(schema.to_owned()),
-            name: CiString::new(name.to_owned()),
-        },
-        seq_options: options
-            .iter()
-            .map(tidb_ast::JobSequenceOption::from_option)
-            .collect(),
-    };
-    Ok(Some(AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::AlterSequence(Some(GoShared::new(args))),
-            id_allocated: true,
-        }),
-        Vec::new(),
-    )))
 }
 
 /// Go `onAlterSequence`.

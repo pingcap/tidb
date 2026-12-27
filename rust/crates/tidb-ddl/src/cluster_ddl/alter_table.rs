@@ -19,7 +19,7 @@
 //! `onDropForeignKey`, `onModifyTableCharsetAndCollate`, `onSetDefaultValue`,
 //! `onShardRowID` and `onModifyTableAutoIDCache`.
 
-use super::add_index::{action_step, update_version_and_table_info, AddIndexSubmission};
+use super::add_index::{action_step, update_version_and_table_info};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
@@ -154,7 +154,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             )?;
             if invisible && self.multi_schema_info.is_none() {
                 super::materialized_view::check_base_table_dependent_mview_min_max_index_constraints(
-                    self.context.as_ref(),
+                    self.context,
                     &catalog,
                     ident.schema.original(),
                     &table,
@@ -696,7 +696,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             )
             .map_err(driver_refusal)?;
             let mut job = self.table_job(ActionType::ACTION_ALTER_TABLE_SET_REGION_SPLIT_POLICY, &schema, &table);
-            add_scatter_region(&mut job, self.context.as_ref());
+            add_scatter_region(&mut job, self.context);
             (job, index_name, policy)
         };
         self.do_ddl_job2(
@@ -813,14 +813,36 @@ impl<E: ExecutorStore> Executor<'_, E> {
         Ok(())
     }
 
-    /// Go `checkIgnorePlacementDDL`: under `tidb_placement_mode = 'IGNORE'` a
-    /// placement statement changes nothing and notes so.
-    fn check_ignore_placement_ddl(&self) -> bool {
-        let ignored = self.context.placement_mode_ignore();
-        if ignored {
-            self.context.append_sql_warn(placement_ignored_note());
-        }
-        ignored
+    /// Go `executor.UpdateTableReplicaInfo`.
+    pub(crate) fn update_table_replica_info(&mut self, physical_id: i64, available: bool) -> ExecutorResult {
+        let catalog = self.info_schema()?;
+        // Go `is.TableByID`, else `FindTableByPartitionID`.
+        let found = catalog.physical_table_info_by_id(physical_id).and_then(|table| {
+            let schema = catalog.schema_name_by_table_id(table.read().id)?;
+            Some((catalog.schema_by_name(&schema)?, table))
+        });
+        let (schema, table) = found.ok_or_else(|| {
+            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                .gen_with_stack(format!("Table which ID = {physical_id} does not exist."))
+        })?;
+        let job = {
+            let table = table.read();
+            let unchanged = table.tiflash_replica.as_ref().is_none_or(|replica| {
+                let replica = replica.read();
+                let current = if table.id == physical_id {
+                    replica.available
+                } else {
+                    replica.is_partition_available(physical_id)
+                };
+                current == available
+            });
+            if unchanged {
+                return Ok(());
+            }
+            self.table_job(ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS, &schema, &table)
+        };
+        let args = tidb_model::UpdateTiFlashReplicaStatusArgs { available, physical_id };
+        self.do_ddl_job2(job, JobArgsValue::UpdateTiFlashReplicaStatus(Some(GoShared::new(args))))
     }
 }
 
@@ -846,63 +868,6 @@ fn is_column_affected_by_charset_conversion(
 const TABLE_AFFINITY_POLICY_NOT_BALANCED: &str =
     "PD does not balance the affinity group of a table with AFFINITY='table'; \
      AFFINITY_POLICY only decides whether PD may change the leader of the group target while the group is degraded";
-
-/// Go `executor.UpdateTableReplicaInfo` before `doDDLJob2`.
-pub(crate) fn update_table_replica_info(
-    catalog: &SessionExtendedInfoSchema,
-    table_id: i64,
-    available: bool,
-    job_context: &dyn DdlSessionContext,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    // Go `is.TableByID`, else `FindTableByPartitionID`.
-    let Some((database, stored)) = catalog.physical_table_info_by_id(table_id).and_then(|stored| {
-        let database = catalog
-            .schema_name_by_table_id(stored.read().id)
-            .and_then(|name| catalog.schema_by_name(&name))?;
-        Some((database, stored))
-    }) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack(format!("Table which ID = {table_id} does not exist.")),
-        ));
-    };
-    let stored = stored.read();
-    let unchanged = stored.tiflash_replica.as_ref().is_none_or(|replica| {
-        let replica = replica.read();
-        if stored.id == table_id {
-            replica.available == available
-        } else {
-            replica.is_partition_available(table_id) == available
-        }
-    });
-    if unchanged {
-        return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-            detail: "TiFlash replica status already matches".to_owned(),
-            warnings: Vec::new(),
-        }));
-    }
-    let mut job = session_job(
-        job_context,
-        ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS,
-    );
-    job.schema_id = database.read().id;
-    job.table_id = stored.id;
-    job.schema_name = database.read().name.lowercase().to_owned().into();
-    job.table_name = stored.name.lowercase().to_owned().into();
-    Ok(Some(AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::UpdateTiFlashReplicaStatus(Some(GoShared::new(
-                tidb_model::UpdateTiFlashReplicaStatusArgs {
-                    available: available,
-                    physical_id: table_id,
-                },
-            ))),
-            id_allocated: true,
-        }),
-        Vec::new(),
-    )))
-}
 
 fn driver_refusal(error: impl Into<tidb_terror::MysqlError>) -> DdlPlanError {
     DdlPlanError::from_mysql_error(error.into())

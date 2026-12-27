@@ -51,7 +51,7 @@ long	tidb-executor::build_reader_node	159
 long	tidb-executor::build_with_state	478
 long	tidb-executor::check_password_reuse_policy	173
 long	tidb-executor::copy_statement_vars	504
-long	tidb-executor::execute_ddl	186
+long	tidb-executor::execute_ddl	182
 long	tidb-executor::optimizer_cost_env	222
 long	tidb-executor::point_prune_partitions	173
 long	tidb-executor::refresh_complete_in_place_locked	307
@@ -153,7 +153,6 @@ long	tidb-unistore::serve	218
 long	tidb-variable::default	219
 merged	tidb-ddl-build::backfill_index_batch	4
 merged	tidb-ddl-build::build_column	5
-merged	tidb-ddl-build::build_table_info_with_column_types	4
 merged	tidb-ddl::alter_table_masking_policy	4
 merged	tidb-ddl::check_modify_generated_column	5
 merged	tidb-ddl::do_reorg_work_for_create_index	4
@@ -169,7 +168,7 @@ merged	tidb-executor::build_no_range_with_pruning	4
 merged	tidb-executor::build_partial_index_worker	4
 merged	tidb-executor::build_reader_node	4
 merged	tidb-executor::check_password_reuse_policy	9
-merged	tidb-executor::execute_ddl	5
+merged	tidb-executor::execute_ddl	4
 merged	tidb-executor::execute_table_task	4
 merged	tidb-executor::fetch_show	12
 merged	tidb-executor::refresh_complete_in_place_locked	8

@@ -16,93 +16,69 @@
 //! job whose schema id `assignGIDsForJobs` draws, and the owner's
 //! `onCreateSchema` publishes the database in one step.
 
-use super::add_index::AddIndexSubmission;
+use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
+use crate::executor::ExecutorStore;
+use crate::OnExist;
+use tidb_infoschema::infoschema_errors::ERR_DATABASE_EXISTS;
 
-/// Go `executor.CreateSchema`'s `dbInfo`: the name, the resolved charset and
-/// collation, and the written placement policy by name.
-pub fn build_db_info(
-    name: &str,
-    charset: &str,
-    collate: &str,
-    placement_policy: Option<&str>,
-) -> DBInfo {
-    DBInfo {
-        name: CiString::new(name),
-        charset: charset.to_owned(),
-        collate: collate.to_owned(),
-        placement_policy_ref: placement_policy.map(|policy| {
-            GoShared::new(tidb_model::PolicyRefInfo {
-                id: 0,
-                name: CiString::new(policy),
-            })
-        }),
-        ..DBInfo::default()
-    }
-}
-
-/// Go `executor.CreateSchemaWithInfo`: admission and job construction.
-pub fn create_schema_with_info<S: MetaSnapshot>(
-    snapshot: &mut S,
-    mut info: DBInfo,
-    on_exist: crate::OnExist,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    if catalog.schema_by_name(info.name.original()).is_some() {
-        // Go keeps the stack: the error may be seen as an error.
-        let error = tidb_infoschema::infoschema_errors::ERR_DATABASE_EXISTS
-            .gen_with_stack_by_args(&[info.name.original().into()]);
-        return match on_exist {
-            crate::OnExist::Ignore => Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                detail: format!("database `{}` already exists", info.name.original()),
-                warnings: vec![crate::real_tikv_ddl::ddl_note(error)],
-            })),
-            // Go: "can we implement MariaDB's CREATE OR REPLACE SCHEMA?"
-            crate::OnExist::Error | crate::OnExist::Replace => Err(DdlPlanError::from(error)),
-        };
-    }
-    // Go (bf712cf67f6, 8419665a010): a read-only database (BR restore
-    // carries the flag) needs every node to enforce it, checked after an
-    // existing schema has answered.
-    if info.read_only {
-        crate::cluster_ddl::alter_schema::check_schema_read_only_compatibility()?;
-    }
-    // Go `checkTooLongSchema`.
-    tidb_ddl_build::check_too_long_identifier(info.name.lowercase())
-        .map_err(DdlPlanError::from_mysql_error)?;
-    tidb_ddl_build::table_info_build::check_charset_and_collation(&info.charset, &info.collate)
-        .map_err(DdlPlanError::Admission)?;
-    let mut warnings = Vec::new();
-    handle_database_placement(snapshot, job_context, &mut info, &mut warnings)?;
-    let placement_policy_ref = info.placement_policy_ref.clone();
-    let mut job = session_job(job_context, ActionType::ACTION_CREATE_SCHEMA);
-    job.schema_name = info.name.lowercase().to_owned().into();
-    let mut involving = vec![tidb_model::InvolvingSchemaInfo {
-        database: info.name.lowercase().to_owned().into(),
-        table: tidb_model::job::INVOLVING_ALL.into(),
-        ..tidb_model::InvolvingSchemaInfo::default()
-    }];
-    if let Some(policy) = &placement_policy_ref {
-        involving.push(tidb_model::InvolvingSchemaInfo {
-            policy: policy.read().name.lowercase().to_owned().into(),
-            mode: tidb_model::InvolvingSchemaInfoMode::SHARED,
-            ..tidb_model::InvolvingSchemaInfo::default()
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.CreateSchema`.
+    pub(crate) fn create_schema(
+        &mut self,
+        name: &str,
+        if_not_exists: bool,
+        options: &[tidb_ast::DatabaseOption],
+    ) -> ExecutorResult {
+        let (charset, collate) = database_charset_collation(options, self.context)?;
+        let policy = options.iter().rev().find_map(|option| match option {
+            tidb_ast::DatabaseOption::PlacementPolicy(policy) => policy_ref_named(policy),
+            _ => None,
         });
+        self.create_schema_with_info(
+            DBInfo {
+                name: CiString::new(name),
+                charset,
+                collate,
+                placement_policy_ref: policy,
+                ..DBInfo::default()
+            },
+            OnExist::if_not_exists(if_not_exists),
+        )
     }
-    job.involving_schema_info = GoSharedSlice::from_vec(involving);
-    let args = GoShared::new(tidb_model::CreateSchemaArgs {
-        db_info: GoField::new(Some(GoShared::new(info))),
-    });
-    let mut specs = [tidb_ddl_jobsubmit::JobSpec {
-        job,
-        args: JobArgsValue::CreateSchema(Some(args)),
+
+    /// Go `executor.CreateSchemaWithInfo`.
+    pub(crate) fn create_schema_with_info(&mut self, mut info: DBInfo, on_exist: OnExist) -> ExecutorResult {
+        if self.info_schema()?.schema_by_name(info.name.original()).is_some() {
+            // Go keeps the stack: the error may be seen as an error.
+            let error = ERR_DATABASE_EXISTS.gen_with_stack_by_args(&[info.name.original().into()]);
+            return match on_exist {
+                OnExist::Ignore => {
+                    self.context.append_sql_warn(crate::real_tikv_ddl::ddl_note(error));
+                    Ok(())
+                }
+                // Go: "can we implement MariaDB's CREATE OR REPLACE SCHEMA?"
+                OnExist::Error | OnExist::Replace => Err(error.into()),
+            };
+        }
+        // Go (bf712cf67f6, 8419665a010): a read-only database (BR restore
+        // carries the flag) needs every node to enforce it, checked after an
+        // existing schema has answered.
+        if info.read_only {
+            alter_schema::check_schema_read_only_compatibility()?;
+        }
+        // Go `checkTooLongSchema`.
+        tidb_ddl_build::check_too_long_identifier(info.name.lowercase())?;
+        tidb_ddl_build::table_info_build::check_charset_and_collation(&info.charset, &info.collate)?;
+        self.handle_database_placement(&mut info)?;
+        let mut job = session_job(self.context, ActionType::ACTION_CREATE_SCHEMA);
+        job.schema_name = info.name.lowercase().into();
+        job.involving_schema_info = involving_schema(info.name.lowercase(), info.placement_policy_ref.as_ref());
         // `assignGIDsForJobs` draws the schema id.
-        id_allocated: false,
-    }];
-    tidb_ddl_jobsubmit::prepare_submit_batch(snapshot, &mut specs, start_ts, upgrading)?;
-    let [spec] = specs;
-    Ok(Some(AddIndexSubmission::Job(Box::new(spec), warnings)))
+        let args = tidb_model::CreateSchemaArgs {
+            db_info: GoField::new(Some(GoShared::new(info))),
+        };
+        let submitted = self.do_ddl_job2(job, JobArgsValue::CreateSchema(Some(GoShared::new(args))));
+        self.ignore_job_error(submitted, on_exist == OnExist::Ignore, &ERR_DATABASE_EXISTS)
+    }
 }

@@ -30,6 +30,9 @@ Rules for performance work:
   as `Storage_from_kv: false` when its plan is reused. Rust logs what happened.
 - Statement summary: Go names no table for a fast batch point get (an `IN` list
   over the primary or a unique key), and has no row for `SHOW TABLE STATUS`.
+- `DROP DATABASE IF EXISTS` fails with 1008 and an empty name when another job
+  drops the database first: `DropSchema` looks for `ErrDatabaseNotExists`, the
+  owner answers `ErrDatabaseDropExists`. Rust accepts both.
 
 ## Not ported yet
 

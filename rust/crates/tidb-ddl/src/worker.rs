@@ -90,7 +90,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &tidb_ast::AlterTableStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.RecoverSchema`.
@@ -99,7 +99,7 @@ pub trait ClusterDdl: Send + Sync {
         name: &str,
         new_name: &str,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.RecoverTable`.
@@ -110,7 +110,7 @@ pub trait ClusterDdl: Send + Sync {
         new_name: &str,
         flashback: bool,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.DropIndex`.
@@ -118,7 +118,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &tidb_ast::DropIndexStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.CreateIndex`.
@@ -126,7 +126,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &tidb_ast::CreateIndexStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.AlterTableSetTiFlashReplica`.
@@ -138,7 +138,7 @@ pub trait ClusterDdl: Send + Sync {
         labels: &[String],
         reset_available: bool,
         hypo: bool,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.AlterSchema`.
@@ -146,28 +146,28 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         name: &str,
         options: &[tidb_ast::DatabaseOption],
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.DropPlacementPolicy`.
     fn drop_placement_policy(
         &self,
         statement: &tidb_ast::DropPlacementPolicyStmt,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.AlterPlacementPolicy`.
     fn alter_placement_policy(
         &self,
         statement: &tidb_ast::AlterPlacementPolicyStmt,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.CreatePlacementPolicy`.
     fn create_placement_policy(
         &self,
         statement: &tidb_ast::CreatePlacementPolicyStmt,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.RefreshMeta`.
@@ -295,7 +295,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &tidb_ast::CreateTableStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.CreateSequence`.
@@ -303,7 +303,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &tidb_ast::CreateSequenceStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.AlterSequence`.
@@ -311,7 +311,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &tidb_ast::AlterSequenceStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.RepairTable`.
@@ -319,7 +319,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &tidb_ast::RepairTableStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.TruncateTable`.
@@ -327,7 +327,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &[tidb_ast::Name],
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.DropTable`.
@@ -335,7 +335,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &tidb_ast::DropTableStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go master `executor.DropMaterializedViewLog`.
@@ -343,7 +343,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &tidb_ast::DropMaterializedViewLogStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go master `executor.AlterMaterializedView`.
@@ -351,7 +351,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &tidb_ast::AlterMaterializedViewStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go master `executor.DropMaterializedView`.
@@ -359,7 +359,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &tidb_ast::DropMaterializedViewStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go master `executor.CreateMaterializedViewShadowTable`.
@@ -400,7 +400,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &tidb_ast::CreateMaterializedViewStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go master `executor.AlterMaterializedViewLog`.
@@ -408,7 +408,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &tidb_ast::AlterMaterializedViewLogStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.DropSequence`.
@@ -416,7 +416,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &tidb_ast::DropSequenceStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.RenameTable`.
@@ -424,7 +424,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &tidb_ast::RenameTableStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.DropView`.
@@ -433,7 +433,7 @@ pub trait ClusterDdl: Send + Sync {
         names: &[tidb_ast::NamePath],
         if_exists: bool,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.DropSchema`.
@@ -441,7 +441,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         name: &str,
         if_exists: bool,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `DDLExec.Next`: dispatch the AST to the owning executor method.
@@ -449,7 +449,7 @@ pub trait ClusterDdl: Send + Sync {
         &self,
         statement: &tidb_ast::Stmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         if let tidb_ast::Stmt::Ddl(ddl) = statement {
             return match &**ddl {
@@ -460,23 +460,23 @@ pub trait ClusterDdl: Send + Sync {
                 // `executeCleanupTableLock`: the executor changes the
                 // session's locks through `context.table_lock_context()`.
                 tidb_ast::DdlStmt::LockTables(locks) => {
-                    self.lock_tables(locks, current_db, context.as_ref())
+                    self.lock_tables(locks, current_db, context)
                 }
                 tidb_ast::DdlStmt::UnlockTables => self.unlock_tables(
                     context
                         .table_lock_context()
                         .map(|locks| locks.get_all_table_locks())
                         .unwrap_or_default(),
-                    context.as_ref(),
+                    context,
                 ),
                 tidb_ast::DdlStmt::CleanupTableLock(statement) => {
-                    self.cleanup_table_lock(&statement.tables, current_db, context.as_ref())
+                    self.cleanup_table_lock(&statement.tables, current_db, context)
                 }
                 tidb_ast::DdlStmt::CreateMaskingPolicy(statement) => {
-                    self.create_masking_policy(statement, current_db, context.as_ref())
+                    self.create_masking_policy(statement, current_db, context)
                 }
                 tidb_ast::DdlStmt::CreateMaterializedViewLog(statement) => {
-                    self.create_materialized_view_log(statement, current_db, context.as_ref())
+                    self.create_materialized_view_log(statement, current_db, context)
                 }
                 tidb_ast::DdlStmt::DropMaterializedViewLog(statement) => {
                     self.drop_materialized_view_log(statement, current_db, context)
@@ -538,7 +538,7 @@ pub trait ClusterDdl: Send + Sync {
                     name,
                     if_not_exists,
                     options,
-                } => self.create_schema(name, *if_not_exists, options, context.as_ref()),
+                } => self.create_schema(name, *if_not_exists, options, context),
                 tidb_ast::DdlStmt::CreateTable(statement) => {
                     self.create_table(statement, current_db, context)
                 }
@@ -4282,7 +4282,7 @@ where
         &self,
         statement: &tidb_ast::AlterTableStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::alter_table(self, statement, current_db, context)
     }
@@ -4292,7 +4292,7 @@ where
         name: &str,
         new_name: &str,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::recover_schema(self, name, new_name, current_db, context)
     }
@@ -4304,7 +4304,7 @@ where
         new_name: &str,
         flashback: bool,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::recover_table(
             self, table, job_id, new_name, flashback, current_db, context,
@@ -4315,7 +4315,7 @@ where
         &self,
         statement: &tidb_ast::DropIndexStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_index(self, statement, current_db, context)
     }
@@ -4324,7 +4324,7 @@ where
         &self,
         statement: &tidb_ast::CreateIndexStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_index(self, statement, current_db, context)
     }
@@ -4337,7 +4337,7 @@ where
         labels: &[String],
         reset_available: bool,
         hypo: bool,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::alter_table_set_tiflash_replica(
             self,
@@ -4355,7 +4355,7 @@ where
         &self,
         name: &str,
         options: &[tidb_ast::DatabaseOption],
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::alter_schema(self, name, options, context)
     }
@@ -4363,7 +4363,7 @@ where
     fn drop_placement_policy(
         &self,
         statement: &tidb_ast::DropPlacementPolicyStmt,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_placement_policy(self, statement, context)
     }
@@ -4371,7 +4371,7 @@ where
     fn alter_placement_policy(
         &self,
         statement: &tidb_ast::AlterPlacementPolicyStmt,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::alter_placement_policy(self, statement, context)
     }
@@ -4379,7 +4379,7 @@ where
     fn create_placement_policy(
         &self,
         statement: &tidb_ast::CreatePlacementPolicyStmt,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_placement_policy(self, statement, context)
     }
@@ -4518,7 +4518,7 @@ where
         &self,
         statement: &tidb_ast::DropTableStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_table(self, statement, current_db, context)
     }
@@ -4527,7 +4527,7 @@ where
         &self,
         statement: &tidb_ast::DropMaterializedViewLogStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_materialized_view_log(self, statement, current_db, context)
     }
@@ -4536,7 +4536,7 @@ where
         &self,
         statement: &tidb_ast::AlterMaterializedViewLogStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::alter_materialized_view_log(self, statement, current_db, context)
     }
@@ -4545,7 +4545,7 @@ where
         &self,
         statement: &tidb_ast::CreateMaterializedViewStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_materialized_view(self, statement, current_db, context)
     }
@@ -4554,7 +4554,7 @@ where
         &self,
         statement: &tidb_ast::DropMaterializedViewStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_materialized_view(self, statement, current_db, context)
     }
@@ -4595,7 +4595,7 @@ where
         &self,
         statement: &tidb_ast::AlterMaterializedViewStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::alter_materialized_view(self, statement, current_db, context)
     }
@@ -4604,7 +4604,7 @@ where
         &self,
         statement: &tidb_ast::DropSequenceStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_sequence(self, statement, current_db, context)
     }
@@ -4613,7 +4613,7 @@ where
         &self,
         statement: &tidb_ast::RenameTableStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::rename_table(self, statement, current_db, context)
     }
@@ -4623,7 +4623,7 @@ where
         names: &[tidb_ast::NamePath],
         if_exists: bool,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_view(self, names, if_exists, current_db, context)
     }
@@ -4632,7 +4632,7 @@ where
         &self,
         name: &str,
         if_exists: bool,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_schema(self, name, if_exists, context)
     }
@@ -4641,7 +4641,7 @@ where
         &self,
         statement: &tidb_ast::CreateTableStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_table(self, statement, current_db, context)
     }
@@ -4650,7 +4650,7 @@ where
         &self,
         statement: &tidb_ast::CreateSequenceStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_sequence(self, statement, current_db, context)
     }
@@ -4659,7 +4659,7 @@ where
         &self,
         statement: &tidb_ast::AlterSequenceStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::alter_sequence(self, statement, current_db, context)
     }
@@ -4668,7 +4668,7 @@ where
         &self,
         statement: &tidb_ast::RepairTableStmt,
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::repair_table(self, statement, current_db, context)
     }
@@ -4677,7 +4677,7 @@ where
         &self,
         statement: &[tidb_ast::Name],
         current_db: &str,
-        context: &crate::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::truncate_table(self, statement, current_db, context)
     }
@@ -4843,7 +4843,7 @@ where
             &labels,
             true,
             false,
-            &Arc::from(self.scheduler.session_pool.system_session()),
+            &*self.scheduler.session_pool.system_session(),
         )
         .map(|_| ())
         .map_err(|error| (error.code, error.message))

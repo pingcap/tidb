@@ -11899,6 +11899,8 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-go-strconv",
+ "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",

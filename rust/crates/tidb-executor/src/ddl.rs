@@ -124,6 +124,7 @@ pub fn create_table_in_catalog(
             &database,
             charset.charset.name(),
             charset.collation.name(),
+            None,
             &mb_ctx,
             ctx.enable_check_constraint(),
         )
@@ -136,6 +137,7 @@ pub fn create_table_in_catalog(
         &info,
         &database,
         &create.columns,
+        false,
     )
     .map_err(refused)?;
     tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))

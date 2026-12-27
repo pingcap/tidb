@@ -101,6 +101,18 @@ pub enum OnExist {
     Replace,
 }
 
+impl OnExist {
+    /// What a statement's IF NOT EXISTS asks for.
+    #[must_use]
+    pub fn if_not_exists(if_not_exists: bool) -> Self {
+        if if_not_exists {
+            Self::Ignore
+        } else {
+            Self::Error
+        }
+    }
+}
+
 /// Go `CreateTableConfig`: the configuration of `CreateTableWithInfo`
 /// (Go's `WithOnExist` / `WithIDAllocated` options set its fields).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

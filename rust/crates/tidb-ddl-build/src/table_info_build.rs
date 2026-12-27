@@ -250,13 +250,14 @@ pub fn build_table_info_from_ast(
         &schema,
         db_charset,
         db_collate,
+        None,
         context,
         enable_check_constraint,
     )?;
     // checkTableInfoValidWithStmt will do the constant fold the partition
     // expression first, then checkTableInfoValidExtra will pass the
     // tableInfo check successfully.
-    check_table_info_valid_with_stmt(context, &tb_info, &schema, &create.columns)?;
+    check_table_info_valid_with_stmt(context, &tb_info, &schema, &create.columns, false)?;
     check_table_info_valid_extra(
         &mut |warning| context.append_warning(warning),
         None,
@@ -264,17 +265,6 @@ pub fn build_table_info_from_ast(
         &mut tb_info,
     )?;
     Ok(tb_info)
-}
-
-/// Go `BuildTableInfoWithStmt`'s last step: a non-temporary table without its
-/// own placement takes the database's (`placementPolicyRef`).
-pub fn inherit_database_placement(
-    info: &mut TableInfo,
-    placement_policy_ref: Option<&tidb_model::GoShared<tidb_model::PolicyRefInfo>>,
-) {
-    if info.temp_table_type == tidb_model::TempTableType::NONE && info.placement_policy_ref.is_none() {
-        info.placement_policy_ref = placement_policy_ref.cloned();
-    }
 }
 
 /// Go `BuildTableInfoWithStmt` (`create_table.go:793`): the statement's
@@ -293,15 +283,19 @@ pub fn inherit_database_placement(
 /// which `buildTableInfo` and `columnDefToCol` read. This port keeps that
 /// process-wide value per node (`GlobalSysvars::enable_check_constraint`,
 /// which a statement context carries), so the caller supplies it.
+///
+/// `placement_policy_ref` is the database's: a non-temporary table that names
+/// no policy takes it.
 pub fn build_table_info_with_stmt(
     create: &CreateTableStmt,
     schema: &str,
     db_charset: &str,
     db_collate: &str,
+    placement_policy_ref: Option<&GoShared<tidb_model::PolicyRefInfo>>,
     context: &tidb_metabuild::Context,
     enable_check_constraint: bool,
 ) -> Refusal<TableInfo> {
-    build_table_info_with_column_types(create, None, schema, db_charset, db_collate, context, enable_check_constraint)
+    build_table_info_with_column_types(create, None, schema, db_charset, db_collate, placement_policy_ref, context, enable_check_constraint)
 }
 
 /// Go `BuildTableInfoWithStmt` over a statement whose columns carry their
@@ -318,11 +312,12 @@ pub fn build_table_info_with_field_types(
     schema: &str,
     db_charset: &str,
     db_collate: &str,
+    placement_policy_ref: Option<&GoShared<tidb_model::PolicyRefInfo>>,
     context: &tidb_metabuild::Context,
     enable_check_constraint: bool,
 ) -> Refusal<TableInfo> {
     assert_eq!(field_types.len(), create.columns.len(), "one field type per column");
-    build_table_info_with_column_types(create, Some(field_types), schema, db_charset, db_collate, context, enable_check_constraint)
+    build_table_info_with_column_types(create, Some(field_types), schema, db_charset, db_collate, placement_policy_ref, context, enable_check_constraint)
 }
 
 fn build_table_info_with_column_types(
@@ -331,6 +326,7 @@ fn build_table_info_with_column_types(
     schema: &str,
     db_charset: &str,
     db_collate: &str,
+    placement_policy_ref: Option<&GoShared<tidb_model::PolicyRefInfo>>,
     context: &tidb_metabuild::Context,
     enable_check_constraint: bool,
 ) -> Refusal<TableInfo> {
@@ -423,11 +419,7 @@ fn build_table_info_with_column_types(
             // storage engine is always InnoDB in name only, and the statistics
             // options are MySQL compatibility no-ops.
             TableOption::Engine(_) | TableOption::StatsPersistent | TableOption::PackKeys => {}
-            // The policy REFERENCE is stamped by the planner, which holds the
-            // snapshot the name resolves against (`plan_ddl`'s CreateTable
-            // arm). This builder only has the statement, so it records
-            // nothing here rather than refusing an option the statement can
-            // in fact honour.
+            // Recorded once the table is built.
             TableOption::PlacementPolicy(_) => {}
             // Validated above and applied once the table is built
             // (`handleEngineAttributeForCreateTable`).
@@ -782,6 +774,16 @@ fn build_table_info_with_column_types(
     table.ttl_info = crate::create_table_ttl_info(&create.table_options)
         .map_err(default_admission_error)?
         .map(GoShared::new);
+    // Go `handleTableOptions` records the written policy by name; "Set the
+    // defaults from Schema. Note: they are mutual exclusive!"
+    table.placement_policy_ref = match crate::table_partition::written_placement_policy(&create.table_options) {
+        Some(name) => Some(GoShared::new(tidb_model::PolicyRefInfo {
+            id: 0,
+            name: tidb_ast::CiString::new(name),
+        })),
+        None if temporary == tidb_model::TempTableType::NONE => placement_policy_ref.cloned(),
+        None => None,
+    };
     Ok(table)
 }
 
@@ -943,12 +945,15 @@ pub fn set_create_table_split_policies(
 /// # Errors
 ///
 /// A generated expression is invalid, a required primary key is absent, or
-/// the TTL definition is invalid.
+/// the TTL definition is invalid. `referred_by_foreign_key` is what Go's
+/// `checkTTLInfoValid` reads off `ctx.GetInfoSchema()`: whether another
+/// table's foreign key names this one.
 pub fn check_table_info_valid_with_stmt(
     ctx: &tidb_metabuild::Context,
     tb_info: &TableInfo,
     schema: &str,
     definitions: &[ColumnDef],
+    referred_by_foreign_key: bool,
 ) -> Refusal<()> {
     check_generated_columns(definitions, schema, tb_info, ctx)?;
     // Check if table has a primary key if required.
@@ -959,9 +964,7 @@ pub fn check_table_info_valid_with_stmt(
         ));
     }
     if tb_info.ttl_info.is_some() {
-        // Whether another table's foreign key refers to this one is the
-        // infoschema's to say; a table being created has no such referrer.
-        check_ttl_info_valid(tb_info, false).map_err(default_admission_error)?;
+        check_ttl_info_valid(tb_info, referred_by_foreign_key).map_err(default_admission_error)?;
     }
     Ok(())
 }
@@ -4171,7 +4174,7 @@ mod tests {
                 panic!("expected CREATE TABLE");
             };
             let info =
-                build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", &ctx, false)
+                build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", None, &ctx, false)
                     .unwrap();
             for column in info.columns.iter_deref() {
                 let column = column.read();
@@ -4198,7 +4201,7 @@ mod tests {
                 panic!("expected CREATE TABLE");
             };
             let ctx = tidb_metabuild::Context::new_non_strict_context();
-            let t = build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", &ctx, false)
+            let t = build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", None, &ctx, false)
                 .unwrap();
             let column = t.columns.get(2).unwrap();
             let column = column.read();
@@ -4219,7 +4222,7 @@ mod tests {
         };
         let context = tidb_metabuild::Context::new_non_strict_context();
         let t =
-            build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", &context, false).unwrap();
+            build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", None, &context, false).unwrap();
         let flags: Vec<_> = t
             .columns
             .iter_deref()
@@ -4246,7 +4249,7 @@ mod tests {
         };
         let context = tidb_metabuild::Context::new_non_strict_context();
         let built =
-            build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", &context, false).unwrap();
+            build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", None, &context, false).unwrap();
         let index = built.indices.get(0).unwrap();
         let vector = index.read().vector_info.clone().expect("a vector index");
         let vector = vector.read();
@@ -4269,7 +4272,7 @@ mod tests {
         };
         let context = tidb_metabuild::Context::new_non_strict_context();
         let built =
-            build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", &context, false)
+            build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", None, &context, false)
                 .unwrap();
         let names: Vec<_> = built
             .columns

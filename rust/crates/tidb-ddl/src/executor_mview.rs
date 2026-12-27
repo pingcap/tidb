@@ -1313,11 +1313,11 @@ pub(crate) fn create_materialized_view_job(
         plan.schema.name.original(),
         &plan.schema.charset,
         &plan.schema.collate,
+        plan.schema.placement_policy_ref.as_ref(),
         &context.metabuild_context(),
         context.enable_check_constraint(),
     )
     .map_err(|error| error.to_mysql_error())?;
-    tidb_ddl_build::table_info_build::inherit_database_placement(&mut info, plan.schema.placement_policy_ref.as_ref());
     info.comment = plan.comment.clone();
     let build_ctx = context.metabuild_context();
     let expr_ctx = tidb_expr::column_resolver::ContextResolver(build_ctx.get_expr_ctx().get_eval_ctx());

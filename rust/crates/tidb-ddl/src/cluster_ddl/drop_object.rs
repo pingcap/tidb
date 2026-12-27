@@ -17,123 +17,274 @@
 //! object, which the owner steps through `onDropTableOrView` / `onDropSchema`
 //! -- write-only, delete-only, gone -- leaving the rows to the delete range.
 
-use super::add_index::AddIndexSubmission;
+use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
 use super::*;
+use crate::executor::{ident_of, ExecutorStore};
+use std::sync::Arc;
+use tidb_infoschema::infoschema_errors::{
+    ERR_DATABASE_DROP_EXISTS, ERR_DATABASE_NOT_EXISTS, ERR_SEQUENCE_DROP_EXISTS, ERR_TABLE_DROP_EXISTS,
+    ERR_TABLE_NOT_EXISTS,
+};
+use tidb_terror::MysqlError;
 
-fn job_for(
-    job_context: &dyn DdlSessionContext,
-    action: ActionType,
-    schema_id: i64,
-    schema_name: &str,
-) -> Job {
-    let mut job = session_job(job_context, action);
-    job.schema_id = schema_id;
-    job.schema_name = schema_name.go_to_lower().into();
-    job
+/// Go `objectType`: what [`Executor::drop_table_object`] drops.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObjectType {
+    /// Go `tableObject`.
+    Table,
+    /// Go `viewObject`.
+    View,
+    /// Go `sequenceObject`.
+    Sequence,
+    /// Go `materializedViewObject`.
+    MaterializedView,
+    /// Go `materializedViewLogObject`.
+    MaterializedViewLog,
+    /// Go `materializedViewShadowObject`.
+    MaterializedViewShadow,
 }
 
-fn submission<S: MetaSnapshot>(
-    snapshot: &mut S,
-    job: Job,
-    args: JobArgsValue,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut specs = [tidb_ddl_jobsubmit::JobSpec {
-        job,
-        args,
-        id_allocated: true,
-    }];
-    tidb_ddl_jobsubmit::prepare_submit_batch(
-        snapshot, &mut specs, start_ts, upgrading,
-    )?;
-    let [spec] = specs;
-    Ok(Some(AddIndexSubmission::Job(Box::new(spec), Vec::new())))
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// The names a DROP statement writes, each under its schema or the
+    /// current one.
+    pub(crate) fn drop_targets(&self, paths: &[tidb_ast::NamePath]) -> ExecutorResult<Vec<(String, String)>> {
+        paths
+            .iter()
+            .map(|path| Ok(split_name(path, self.current_db, "table")?))
+            .collect()
+    }
+
+    /// Go `executor.dropTableObject`: one job per existing object, every
+    /// object checked against the schema the statement started with, then the
+    /// names that did not exist. The session releases a dropped table's lock.
+    pub(crate) fn drop_table_object(
+        &mut self,
+        mut objects: Vec<(String, String)>,
+        if_exists: bool,
+        object_type: ObjectType,
+    ) -> ExecutorResult {
+        let catalog = self.info_schema()?;
+        let context = self.context;
+        let mut fk_check = false;
+        let mut drop_exist_err = &ERR_TABLE_DROP_EXISTS;
+        let job_type = match object_type {
+            ObjectType::Table => {
+                fk_check = context.foreign_key_checks();
+                for (schema, name) in &objects {
+                    if let Some(referred) = crate::foreign_key_build::check_table_has_foreign_key_referred(
+                        &catalog, schema, name, &objects, fk_check,
+                    ) {
+                        return Err(err_foreign_key_cannot_drop_parent(name, &referred).into());
+                    }
+                }
+                if fk_check {
+                    objects = order_drop_table_objects_by_foreign_key(&catalog, &objects);
+                }
+                ActionType::ACTION_DROP_TABLE
+            }
+            ObjectType::MaterializedView => ActionType::ACTION_DROP_MATERIALIZED_VIEW,
+            ObjectType::MaterializedViewLog => ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG,
+            ObjectType::MaterializedViewShadow => ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW,
+            ObjectType::View => ActionType::ACTION_DROP_VIEW,
+            ObjectType::Sequence => {
+                drop_exist_err = &ERR_SEQUENCE_DROP_EXISTS;
+                ActionType::ACTION_DROP_SEQUENCE
+            }
+        };
+        let mut not_exist_tables = Vec::new();
+        for (schema_name, name) in &objects {
+            let Some((schema, table)) = catalog.table_info_by_name(schema_name, name) else {
+                not_exist_tables.push(format!("{schema_name}.{name}"));
+                continue;
+            };
+            let wrong_object = |kind: &str| {
+                tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
+                    schema_name.as_str().into(),
+                    name.as_str().into(),
+                    kind.into(),
+                ])
+            };
+            let (job, lower_name) = {
+                let table = table.read();
+                rename_table::check_table_mode_is_normal(&table)?;
+                // Protect important system tables from being dropped by a
+                // mistake.
+                tidb_ddl_build::table_lifecycle::check_undroppable_table(schema_name, name)?;
+                match object_type {
+                    ObjectType::View if !table.is_view() => return Err(wrong_object("VIEW").into()),
+                    ObjectType::Sequence if !table.is_sequence() => {
+                        let error = wrong_object("SEQUENCE");
+                        if !if_exists {
+                            return Err(error.into());
+                        }
+                        context.append_sql_warn(crate::real_tikv_ddl::ddl_note(error));
+                        continue;
+                    }
+                    ObjectType::View | ObjectType::Sequence => {}
+                    _ if !table.is_base_table() => {
+                        not_exist_tables.push(format!("{schema_name}.{name}"));
+                        continue;
+                    }
+                    _ => {
+                        if object_type == ObjectType::MaterializedViewShadow && table.materialized_view_shadow.is_none()
+                        {
+                            return Err(wrong_object("MATERIALIZED VIEW SHADOW TABLE").into());
+                        }
+                        if object_type == ObjectType::Table {
+                            materialized_view::check_table_materialized_view_constraints(&table, "DROP TABLE")?;
+                            tidb_failpoint::inject_call(
+                                "github.com/pingcap/tidb/pkg/ddl/afterCheckDropTableMaterializedViewConstraints",
+                                &mut table.id.clone(),
+                            );
+                        }
+                        if tidb_config::config_tree::config::check_table_before_drop()
+                            && table.temp_table_type == tidb_model::TempTableType::NONE
+                        {
+                            admin_check_table_before_drop(self.store.sess_pool(), schema_name, name)?;
+                        }
+                        check_not_cached(&table, "Drop Table")?;
+                    }
+                }
+                let schema = schema.read();
+                let mut job = session_job(context, job_type);
+                job.schema_id = schema.id;
+                job.table_id = table.id;
+                job.schema_name = schema.name.lowercase().into();
+                job.schema_state = schema.state;
+                job.table_name = table.name.lowercase().into();
+                job.involving_schema_info = GoSharedSlice::from_vec(build_drop_table_involving_schema_info(
+                    &catalog,
+                    schema.name.lowercase(),
+                    &table,
+                )?);
+                (job, table.name.lowercase().to_owned())
+            };
+            let args = tidb_model::DropTableArgs {
+                // The owner may ignore a self-reference, but it must not
+                // assume that later objects in this statement have already
+                // been dropped.
+                identifiers: vec![ident_of(schema_name, name)].into(),
+                fk_check,
+                ..tidb_model::DropTableArgs::default()
+            };
+            match self.do_ddl_job2(job, JobArgsValue::DropTable(Some(GoShared::new(args)))) {
+                Err(ExecutorError::Job(error))
+                    if error.equal(&ERR_DATABASE_NOT_EXISTS) || error.equal(&ERR_TABLE_NOT_EXISTS) =>
+                {
+                    not_exist_tables.push(format!("{schema_name}.{name}"));
+                    continue;
+                }
+                result => result?,
+            }
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/afterDropTableObject",
+                &mut lower_name.clone(),
+            );
+        }
+        if !not_exist_tables.is_empty() && !if_exists {
+            return Err(drop_exist_err.fast_gen_by_args(&[not_exist_tables.join(",").into()]).into());
+        }
+        for table in not_exist_tables {
+            context.append_sql_warn(crate::real_tikv_ddl::ddl_note(drop_exist_err.fast_gen_by_args(&[table.into()])));
+        }
+        Ok(())
+    }
+
+    /// Go `executor.DropSchema`.
+    pub(crate) fn drop_schema(&mut self, name: &str, if_exists: bool) -> ExecutorResult {
+        let catalog = self.info_schema()?;
+        let not_exists = || {
+            if if_exists {
+                return Ok(());
+            }
+            Err(ERR_DATABASE_DROP_EXISTS.gen_with_stack_by_args(&[name.into()]).into())
+        };
+        let Some(schema) = catalog.schema_by_name(name) else {
+            return not_exists();
+        };
+        let fk_check = self.context.foreign_key_checks();
+        let job = {
+            let schema = schema.read();
+            let lower = schema.name.lowercase();
+            if tidb_ddl_build::ddl_executor::is_system_schema_in_next_gen(lower) {
+                return Err(tidb_dbterror::ERR_FORBIDDEN_DDL
+                    .fast_gen_by_args(&[format!("Drop '{lower}' database").into()])
+                    .into());
+            }
+            check_database_has_foreign_key_referred(&catalog, &schema, fk_check)?;
+            let mut job = session_job(self.context, ActionType::ACTION_DROP_SCHEMA);
+            job.schema_id = schema.id;
+            job.schema_name = lower.into();
+            job.schema_state = schema.state;
+            job.involving_schema_info = involving_schema(lower, None);
+            job
+        };
+        let args = tidb_model::DropSchemaArgs {
+            fk_check: GoField::new(fk_check),
+            ..tidb_model::DropSchemaArgs::default()
+        };
+        match self.do_ddl_job2(job, JobArgsValue::DropSchema(Some(GoShared::new(args)))) {
+            // The owner answers a database another job dropped with
+            // `ErrDatabaseDropExists` (`checkSchemaExistAndCancelNotExistJob`).
+            Err(ExecutorError::Job(error))
+                if error.equal(&ERR_DATABASE_NOT_EXISTS) || error.equal(&ERR_DATABASE_DROP_EXISTS) =>
+            {
+                not_exists()
+            }
+            result => result,
+        }
+    }
 }
 
-/// Go `executor.dropTableObject` for DropTable.
-#[allow(clippy::too_many_arguments)]
-pub fn drop_table<S: MetaSnapshot>(
-    snapshot: &mut S,
+/// Go `adminCheckTableBeforeDrop`: a build that sets `CheckTableBeforeDrop`
+/// checks each table it drops.
+fn admin_check_table_before_drop(
+    sess_pool: Option<Arc<tidb_ddl_session::DynPool>>,
     schema: &str,
     table: &str,
-    if_exists: bool,
-    job_context: &dyn DdlSessionContext,
-    targets: &[(String, String)],
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-
-    let identifiers: Vec<(String, String)> = if targets.is_empty() {
-        vec![(schema.to_owned(), table.to_owned())]
-    } else {
-        targets.to_vec()
+) -> Result<(), MysqlError> {
+    tidb_ddl_logutil::ddl_logger().warn(
+        "admin check table before drop",
+        &[tidb_log::Field::string("database", schema), tidb_log::Field::string("table", table)],
+    );
+    let unknown = |error: tidb_ddl_session::Error| MysqlError::unknown(error.to_string());
+    let pool = sess_pool.ok_or_else(|| MysqlError::unknown("the DDL session pool has no sessions"))?;
+    let session = pool.get().map_err(unknown)?;
+    // Some features (e.g. partial index) don't support admin check with
+    // `tidb_enable_fast_table_check = OFF`, so it is temporarily enabled in
+    // the internal DDL session and restored afterward.
+    let set_fast_table_check = |value: &str| {
+        let mut previous = Ok(String::new());
+        session.with_session_vars(&mut |vars| {
+            previous = vars
+                .set_system_var_with_old_state_as_ret(tidb_vardef::tidb_vars::TIDB_FAST_CHECK_TABLE, value.to_owned());
+        });
+        previous
     };
-    // Go `dropTableObject`: before any table goes, no table the
-    // statement names may be cited by a key from a table it does not
-    // name.
-    for (target_schema, target_table) in &identifiers {
-        if let Some(referred) = crate::foreign_key_build::check_table_has_foreign_key_referred(
-            &catalog,
-            target_schema,
-            target_table,
-            &identifiers,
-            job_context.foreign_key_checks(),
-        ) {
-            return Err(err_foreign_key_cannot_drop_parent(target_table, &referred));
-        }
-    }
-    let missing = || -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-        if if_exists {
-            return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                detail: format!("table `{schema}`.`{table}` does not exist"),
-                warnings: vec![missing_table_note(schema, table)],
-            }));
-        }
-        Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_DROP_EXISTS
-                .gen_with_stack_by_args(&[format!("{schema}.{table}").into()]),
-        ))
-    };
-    let Some(database) = catalog.schema_by_name(schema) else {
-        return missing();
-    };
-    let Some(stored) = find_table(&catalog, &database.read(), table) else {
-        return missing();
-    };
-    let stored = stored.read();
-    // Go `dropTableObject` asks the mode of every object it finds,
-    // before it tells a table from a view or a sequence.
-    super::rename_table::check_table_mode_is_normal(&stored)?;
-    // Go master `checkTableMaterializedViewConstraints`, for a base table
-    // before its cache status.
-    if stored.is_base_table() {
-        super::materialized_view::check_table_materialized_view_constraints(&stored, "DROP TABLE")
-            .map_err(DdlPlanError::from_mysql_error)?;
-        tidb_failpoint::inject_call(
-            "github.com/pingcap/tidb/pkg/ddl/afterCheckDropTableMaterializedViewConstraints",
-            &mut stored.id.clone(),
+    let checked = set_fast_table_check("ON").and_then(|previous| {
+        let checked = tidb_ddl_session::Session::new(Arc::clone(&session)).execute(
+            &tidb_gocontext::Context::background(),
+            "admin check table %n.%n",
+            "admin_check_table_before_drop",
+            &[schema.into(), table.into()],
         );
+        set_fast_table_check(&previous)?;
+        Ok(checked)
+    });
+    match checked {
+        Ok(checked) => {
+            pool.put(session);
+            checked.map(|_| ()).map_err(|error| MysqlError::of_cause(error.as_ref()))
+        }
+        Err(error) => {
+            tidb_ddl_logutil::ddl_logger().warn(
+                "discard internal session because tidb_enable_fast_table_check change failed",
+                &[tidb_logutil::zap_error(error.to_string())],
+            );
+            pool.destroy(session);
+            Err(MysqlError::from(error))
+        }
     }
-    if !check_cluster_drop_object(schema, table, &stored, false)? {
-        return missing();
-    }
-    let db_id = database.read().id;
-    // The owner may ignore a self-reference, but it must not assume that
-    // later objects in this statement have already been dropped.
-    let fullti = [(database.read().name.original().to_owned(), stored.name.original().to_owned())];
-    drop_table_like(
-        snapshot,
-        &catalog,
-        job_context,
-        ActionType::ACTION_DROP_TABLE,
-        db_id,
-        schema,
-        &stored,
-        &fullti,
-        (start_ts, upgrading),
-    )
 }
 
 /// Go `orderDropTableObjectsByForeignKey`: orders children before their
@@ -201,249 +352,6 @@ pub(crate) fn order_drop_table_objects_by_foreign_key(
         }
     }
     ordered
-}
-
-
-/// Go master `executor.dropTableObject` for a materialized view log
-/// (`materializedViewLogObject`, `action` DROP MATERIALIZED VIEW LOG) or a
-/// materialized view (`materializedViewObject`, DROP MATERIALIZED VIEW): its
-/// job.
-#[allow(clippy::too_many_arguments)]
-pub fn drop_materialized_view_object<S: MetaSnapshot>(
-    snapshot: &mut S,
-    action: ActionType,
-    schema: &str,
-    mlog: &str,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let missing = || {
-        Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_DROP_EXISTS
-                .gen_with_stack_by_args(&[format!("{schema}.{mlog}").into()]),
-        ))
-    };
-    let Some(database) = catalog.schema_by_name(schema) else {
-        return missing();
-    };
-    let Some(stored) = find_table(&catalog, &database.read(), mlog) else {
-        return missing();
-    };
-    let stored = stored.read();
-    super::rename_table::check_table_mode_is_normal(&stored)?;
-    if !check_cluster_drop_object(schema, mlog, &stored, false)? {
-        return missing();
-    }
-    if action == ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW && stored.materialized_view_shadow.is_none() {
-        return Err(DdlPlanError::from(tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
-            schema.to_owned().into(),
-            mlog.to_owned().into(),
-            "MATERIALIZED VIEW SHADOW TABLE".into(),
-        ])));
-    }
-    let db_id = database.read().id;
-    drop_table_like(
-        snapshot,
-        &catalog,
-        job_context,
-        action,
-        db_id,
-        schema,
-        &stored,
-        &[(schema.to_owned(), mlog.to_owned())],
-        (start_ts, upgrading),
-    )
-}
-
-/// Go `executor.dropTableObject` for DropView.
-#[allow(clippy::too_many_arguments)]
-pub fn drop_view<S: MetaSnapshot>(
-    snapshot: &mut S,
-    schema: &str,
-    name: &str,
-    if_exists: bool,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let stored = catalog.schema_by_name(schema)
-        .and_then(|db| find_table(&catalog, &db.read(), name).map(|table| (db.read().id, table)));
-    let Some((db_id, table)) = stored else {
-        if if_exists {
-            return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                detail: format!("view `{schema}`.`{name}` does not exist"),
-                warnings: vec![missing_table_note(schema, name)],
-            }));
-        }
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_DROP_EXISTS
-                .gen_with_stack_by_args(&[format!("{schema}.{name}").into()]),
-        ));
-    };
-    let table = table.read();
-    check_cluster_drop_object(schema, name, &table, true)?;
-    drop_table_like(
-        snapshot,
-        &catalog,
-        job_context,
-        ActionType::ACTION_DROP_VIEW,
-        db_id,
-        schema,
-        &table,
-        &[(schema.to_owned(), name.to_owned())],
-        (start_ts, upgrading),
-    )
-}
-
-/// Go `executor.dropTableObject` for DropSequence.
-#[allow(clippy::too_many_arguments)]
-pub fn drop_sequence<S: MetaSnapshot>(
-    snapshot: &mut S,
-    schema: &str,
-    name: &str,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-
-    let found = catalog.schema_by_name(schema).and_then(|database| {
-        find_table(&catalog, &database.read(), name).map(|table| (database.read().id, table))
-    });
-    let Some((db_id, stored)) = found else {
-        return Err(coded_refusal(
-            &tidb_dbterror::ERR_UNKNOWN_SEQUENCE,
-            format!("Unknown SEQUENCE: '{schema}.{name}'"),
-        ));
-    };
-    let stored = stored.read();
-    if !stored.is_sequence() {
-        return Err(coded_refusal(
-            &tidb_dbterror::ERR_WRONG_OBJECT,
-            format!("'{schema}.{name}' is not SEQUENCE"),
-        ));
-    }
-    drop_table_like(
-        snapshot,
-        &catalog,
-        job_context,
-        ActionType::ACTION_DROP_SEQUENCE,
-        db_id,
-        schema,
-        &stored,
-        &[(schema.to_owned(), name.to_owned())],
-        (start_ts, upgrading),
-    )
-}
-
-/// Go `executor.DropSchema` for DropDatabase.
-#[allow(clippy::too_many_arguments)]
-pub fn drop_schema<S: MetaSnapshot>(
-    snapshot: &mut S,
-    name: &str,
-    if_exists: bool,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-
-    let Some(database) = catalog.schema_by_name(name) else {
-        if if_exists {
-            return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                detail: format!("database `{name}` does not exist"),
-                warnings: Vec::new(),
-            }));
-        }
-        // Go `executor.DropSchema`: `ErrDatabaseDropExists` (1008).
-        return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_DATABASE_DROP_EXISTS
-                .gen_with_stack_by_args(&[name.into()]),
-        )));
-    };
-    let lower_name = database.read().name.lowercase().to_owned();
-    if tidb_ddl_build::ddl_executor::is_system_schema_in_next_gen(&lower_name) {
-        return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
-            &tidb_dbterror::ERR_FORBIDDEN_DDL
-                .fast_gen_by_args(&[format!("Drop '{lower_name}' database").into()]),
-        )));
-    }
-    // Go `DropSchema`: `checkDatabaseHasForeignKeyReferred`.
-    check_database_has_foreign_key_referred(
-        &catalog,
-        &database.read(),
-        job_context.foreign_key_checks(),
-    )?;
-    let mut job = job_for(
-        job_context,
-        ActionType::ACTION_DROP_SCHEMA,
-        database.read().id,
-        database.read().name.original(),
-    );
-    job.schema_state = database.read().state;
-    job.involving_schema_info = GoSharedSlice::from_vec(vec![tidb_model::InvolvingSchemaInfo {
-        database: database.read().name.lowercase().to_owned().into(),
-        table: tidb_model::job::INVOLVING_ALL.into(),
-        ..tidb_model::InvolvingSchemaInfo::default()
-    }]);
-    let args = GoShared::new(tidb_model::DropSchemaArgs {
-        fk_check: GoField::new(job_context.foreign_key_checks()),
-        ..tidb_model::DropSchemaArgs::default()
-    });
-    submission(
-        snapshot,
-        job,
-        JobArgsValue::DropSchema(Some(args)),
-        start_ts,
-        upgrading,
-    )
-}
-
-/// The job of one `dropTableObject` target.
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-fn drop_table_like<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    job_context: &dyn DdlSessionContext,
-    action: ActionType,
-    schema_id: i64,
-    schema: &str,
-    table: &TableInfo,
-    identifiers: &[(String, String)],
-    (start_ts, upgrading): (u64, bool),
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    // Go `dropTableObject`: only a table object reads `ForeignKeyChecks`; a
-    // view, sequence, materialized view, log or shadow table drops with
-    // `FKCheck` false.
-    let fk_check = action == ActionType::ACTION_DROP_TABLE && job_context.foreign_key_checks();
-    let mut job = job_for(job_context, action, schema_id, schema);
-    job.table_id = table.id;
-    job.table_name = table.name.lowercase().to_owned().into();
-    job.schema_state = table.state;
-    job.involving_schema_info =
-        GoSharedSlice::from_vec(build_drop_table_involving_schema_info(catalog, &tidb_hack::go_to_lower(schema), table)?);
-    let args = GoShared::new(tidb_model::DropTableArgs {
-        identifiers: identifiers
-            .iter()
-            .map(|(schema, name)| tidb_model::Ident {
-                schema: CiString::new(schema.clone()),
-                name: CiString::new(name.clone()),
-            })
-            .collect(),
-        fk_check,
-        ..tidb_model::DropTableArgs::default()
-    });
-    submission(
-        snapshot,
-        job,
-        JobArgsValue::DropTable(Some(args)),
-        start_ts,
-        upgrading,
-    )
 }
 
 /// Go master `buildDropTableInvolvingSchemaInfo`: the dropped object, the

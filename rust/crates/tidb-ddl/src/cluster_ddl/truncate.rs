@@ -60,7 +60,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 return Err(truncate_referenced(&referred).into());
             }
             let mut job = self.table_job(ActionType::ACTION_TRUNCATE_TABLE, &schema, &stored);
-            add_scatter_region(&mut job, self.context.as_ref());
+            add_scatter_region(&mut job, self.context);
             (job, add_index::partition_ids(&stored))
         };
         // `assignGIDsForJobs` draws the new table and partition ids.

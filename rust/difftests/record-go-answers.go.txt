@@ -19,9 +19,9 @@ func answer(tk *testkit.TestKit, sql string) string {
 	fail := func(err error) string {
 		if te, ok := errors.Cause(err).(*terror.Error); ok {
 			e := terror.ToSQLError(te)
-			return fmt.Sprintf("=> ERR %d %s", e.Code, e.Message)
+			return strings.ReplaceAll(fmt.Sprintf("=> ERR %d %s", e.Code, e.Message), "\n", "\\n")
 		}
-		return "=> ERR 1105 " + err.Error()
+		return strings.ReplaceAll("=> ERR 1105 "+err.Error(), "\n", "\\n")
 	}
 	rs, err := tk.Exec(sql)
 	if err != nil {

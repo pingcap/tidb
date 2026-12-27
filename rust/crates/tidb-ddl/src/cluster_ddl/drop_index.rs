@@ -96,7 +96,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             let catalog = self.info_schema()?;
             if self.multi_schema_info.is_none() {
                 super::materialized_view::check_base_table_dependent_mview_min_max_index_constraints(
-                    self.context.as_ref(),
+                    self.context,
                     &catalog,
                     ident.schema.original(),
                     &stored,

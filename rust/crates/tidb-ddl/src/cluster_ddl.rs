@@ -82,157 +82,6 @@ const CATALOG_CHARSET: &str = "utf8mb4";
 const CATALOG_COLLATION: &str = "utf8mb4_bin";
 
 
-/// A validated `CREATE TABLE` recipe whose final metadata waits for `DBInfo`.
-#[derive(Clone)]
-pub struct CreateTableBuild {
-    create: CreateTableStmt,
-    schema: String,
-    context: DdlContext,
-    template: TableInfo,
-}
-
-impl std::fmt::Debug for CreateTableBuild {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CreateTableBuild")
-            .field("create", &self.create)
-            .field("template", &self.template)
-            .finish_non_exhaustive()
-    }
-}
-
-impl CreateTableBuild {
-    /// Go `executor.CreateTable`: build metadata under the statement context.
-    pub fn new(
-        create: &CreateTableStmt,
-        schema: &str,
-        context: &DdlContext,
-    ) -> Result<Self, DdlAdmissionError> {
-        let mb_ctx = context.metabuild_context();
-        let mut template = tidb_ddl_build::table_info_build::build_table_info_with_stmt(
-            create,
-            schema,
-            CATALOG_CHARSET,
-            CATALOG_COLLATION,
-            &mb_ctx,
-            context.enable_check_constraint(),
-        )?;
-        rewrite_partition_query_string(context, create, &template)?;
-        Self::check_and_split(&mb_ctx, schema, create, &mut template)?;
-        Ok(Self {
-            create: create.clone(),
-            schema: schema.to_owned(),
-            context: context.clone(),
-            template,
-        })
-    }
-
-    /// The validated server-default build used by admission tests and mocks.
-    #[must_use]
-    pub const fn template(&self) -> &TableInfo {
-        &self.template
-    }
-
-    /// Builds the final metadata after the owning `DBInfo` has been loaded.
-    ///
-    /// The template's build already reported the statement's warnings when
-    /// the DDL was routed; Go builds the table once, so a rebuild under the
-    /// database's charset must not report them a second time.
-    pub fn for_database(
-        &self,
-        charset: &str,
-        collate: &str,
-    ) -> Result<TableInfo, DdlAdmissionError> {
-        if charset.eq_ignore_ascii_case(CATALOG_CHARSET)
-            && collate.eq_ignore_ascii_case(CATALOG_COLLATION)
-        {
-            return Ok(self.template.clone());
-        }
-        let mb_ctx = self.context.with_isolated_warnings().metabuild_context();
-        let mut info = tidb_ddl_build::table_info_build::build_table_info_with_stmt(
-            &self.create,
-            &self.schema,
-            charset,
-            collate,
-            &mb_ctx,
-            self.context.enable_check_constraint(),
-        )?;
-        Self::check_and_split(&mb_ctx, &self.schema, &self.create, &mut info)?;
-        Ok(info)
-    }
-
-    /// Go `CreateTable` after `BuildTableInfoWithStmt` and
-    /// `rewritePartitionQueryString`: `checkTableInfoValidWithStmt`, then the
-    /// region split policies.
-    fn check_and_split(
-        mb_ctx: &tidb_metabuild::Context,
-        schema: &str,
-        create: &CreateTableStmt,
-        info: &mut TableInfo,
-    ) -> Result<(), DdlAdmissionError> {
-        tidb_ddl_build::table_info_build::check_table_info_valid_with_stmt(
-            mb_ctx,
-            info,
-            schema,
-            &create.columns,
-        )?;
-        tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(info))
-            .map_err(DdlAdmissionError::from_mysql_error)?;
-        // Go master (74567244061): CREATE TABLE ... LIKE copies a rule that
-        // was validated when it was set; this is the statement form.
-        tidb_ddl_build::storage_class_interval::check_storage_class_less_than_partition_key(
-            &info.engine_attribute,
-            info,
-        )
-        .map_err(DdlAdmissionError::from_mysql_error)?;
-        tidb_ddl_build::storage_class_interval::check_storage_class_interval_compatibility(&info.engine_attribute)
-            .map_err(DdlAdmissionError::from_mysql_error)?;
-        tidb_ddl_build::table_info_build::set_create_table_split_policies(
-            create,
-            info,
-            &tidb_exprctx::Columns::time_zone(mb_ctx.get_expr_ctx().get_eval_ctx()),
-        )
-    }
-}
-
-/// Go `rewritePartitionQueryString` (`partition.go:732`): the job of a
-/// table written with INTERVAL sugar records, as its query, the partitions
-/// the sugar generated.
-fn rewrite_partition_query_string(
-    context: &dyn DdlSessionContext,
-    create: &CreateTableStmt,
-    info: &TableInfo,
-) -> Result<(), DdlAdmissionError> {
-    let Some(interval) = create
-        .partitioning
-        .as_ref()
-        .and_then(|partitioning| partitioning.method.interval.as_ref())
-    else {
-        return Ok(());
-    };
-    let Some(partition) = info.partition.as_ref() else {
-        return Ok(());
-    };
-    // The statement text is spliced when the job copies it
-    // (`create_table::prepare_create_table_job_submission`), which also
-    // refuses a text that does not contain the sugar.
-    let sugar = String::from_utf8_lossy(interval.original_text()).into_owned();
-    let (mut columns, hidden): (Vec<_>, Vec<_>) = info
-        .cols()
-        .iter_deref()
-        .partition(|column| !column.read().hidden);
-    columns.extend(hidden);
-    let spec = tidb_table::table_from_meta::partition_spec_for(info.name.original(), &columns, &partition.read())
-        .map_err(DdlAdmissionError::from_mysql_error)?;
-    let definitions = tidb_ddl_build::table_partition::append_partition_defs(
-        &partition.read().definitions.snapshot(),
-        &spec.kind,
-        context.sql_mode().ansi_quotes,
-    );
-    context.rewrite_ddl_job_query(sugar, definitions.trim_start_matches('\n').to_owned());
-    Ok(())
-}
-
 /// One column sub-action of a multi-action `ALTER TABLE`.
 /// A vector, inverted (columnar) or full-text index as Go
 /// `createColumnarIndex` receives it: the statement's name, key parts and
@@ -247,19 +96,9 @@ pub struct ColumnarIndexSpec {
     pub option: tidb_ast::IndexOption,
 }
 
-/// A `StmtContext` wrapper with a `Debug`, for the job builders' derived ones.
-#[derive(Clone)]
-pub struct DdlStatementContext(pub DdlContext);
-
 /// The session a DDL statement runs in (Go's `sessionctx.Context` as
 /// `pkg/ddl` reads it), shared by the jobs the statement builds.
 pub type DdlContext = std::sync::Arc<dyn DdlSessionContext>;
-
-impl std::fmt::Debug for DdlStatementContext {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("DdlStatementContext")
-    }
-}
 
 /// Go `executor.CreateSchema`: the pair the options name, the last one of a
 /// kind winning, over `@@character_set_server` and `@@collation_server`. When
@@ -471,56 +310,6 @@ fn policy_ref_named(name: &str) -> Option<tidb_model::GoShared<tidb_model::Polic
     }))
 }
 
-/// Go `handleTablePlacement`: the table's and its partitions' references
-/// resolved, or, under `tidb_placement_mode = 'IGNORE'`, removed with a note.
-pub(super) fn handle_table_placement<S: MetaSnapshot>(
-    snapshot: &mut S,
-    context: &dyn DdlSessionContext,
-    info: &mut TableInfo,
-    warnings: &mut Vec<tidb_context::SqlWarn>,
-) -> Result<(), DdlPlanError> {
-    if context.placement_mode_ignore() {
-        if remove_table_placement(info) {
-            warnings.push(placement_ignored_note());
-        }
-        return Ok(());
-    }
-    info.placement_policy_ref =
-        check_and_normalize_placement_policy(snapshot, info.placement_policy_ref.take())?;
-    if let Some(partition) = info.partition.as_ref() {
-        let definitions = partition.read().definitions.snapshot();
-        for (index, definition) in definitions.iter().enumerate() {
-            let resolved =
-                check_and_normalize_placement_policy(snapshot, definition.placement_policy_ref.clone())?;
-            partition.read().definitions.update(index, |definition| {
-                definition.placement_policy_ref = resolved;
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Go `handleDatabasePlacement`: under `tidb_placement_mode = IGNORE` the
-/// reference is dropped with a note; otherwise it is normalized by name.
-pub(super) fn handle_database_placement<S: MetaSnapshot>(
-    snapshot: &mut S,
-    context: &dyn DdlSessionContext,
-    info: &mut tidb_model::DBInfo,
-    warnings: &mut Vec<tidb_context::SqlWarn>,
-) -> Result<(), DdlPlanError> {
-    if info.placement_policy_ref.is_none() {
-        return Ok(());
-    }
-    if context.placement_mode_ignore() {
-        info.placement_policy_ref = None;
-        warnings.push(placement_ignored_note());
-        return Ok(());
-    }
-    info.placement_policy_ref =
-        check_and_normalize_placement_policy(snapshot, info.placement_policy_ref.take())?;
-    Ok(())
-}
-
 /// Go `removeTablePlacement`: whether there was any.
 fn remove_table_placement(info: &mut TableInfo) -> bool {
     let mut removed = info.placement_policy_ref.take().is_some();
@@ -627,7 +416,7 @@ fn go_unsupported_multi_schema_change(job: &str) -> DdlAdmissionError {
 /// spec before any of them runs.
 pub fn resolve_alter_table_spec(
     alter: &AlterTableStmt,
-    context: &DdlContext,
+    context: &dyn DdlSessionContext,
 ) -> Result<AlterTableStmt, DdlAdmissionError> {
     use tidb_ast::{AlterTableAction, AlterTableAlgorithm};
     let mut algorithm = AlterTableAlgorithm::Default;
@@ -676,7 +465,7 @@ pub fn resolve_alter_table_spec(
 fn resolve_alter_algorithm(
     spec: &tidb_ast::AlterTableAction,
     specify: tidb_ast::AlterTableAlgorithm,
-    context: &DdlContext,
+    context: &dyn DdlSessionContext,
 ) -> Result<(), DdlAdmissionError> {
     use tidb_ast::{AlterTableAction, AlterTableAlgorithm};
     fn name(algorithm: AlterTableAlgorithm) -> &'static str {
@@ -878,7 +667,7 @@ fn check_modify_generated_column(
     new: &tidb_model::ColumnInfo,
     new_def: &tidb_ast::ColumnDef,
     requested_position: &tidb_ast::ColumnPosition,
-    context: &DdlStatementContext,
+    context: &dyn DdlSessionContext,
 ) -> Result<(), DdlPlanError> {
     let unsupported_on_generated = |what: &str| {
         coded_refusal(
@@ -1000,7 +789,7 @@ fn check_modify_generated_column(
             new_def,
         )
         .map_err(admission)?;
-        if !context.0.auto_increment_in_generated() {
+        if !context.auto_increment_in_generated() {
             if let Some(auto_increment) = columns
                 .iter()
                 .find(|column| column.field_type.has_flag(FieldTypeFlags::AUTO_INCREMENT))
@@ -1051,8 +840,8 @@ fn check_modify_generated_column(
             tidb_ddl_build::generated_column::check_generated_column_exprs(
                 stored,
                 &[expression],
-                &context.0.session_zone(),
-                context.0.like_default_escape(),
+                &context.session_zone(),
+                context.like_default_escape(),
             )
             .map_err(|error| DdlPlanError::Admission(tidb_ddl_build::table_info_build::generated_column_admission_error(error)))?;
         }
@@ -1912,16 +1701,16 @@ fn table_column_count_limit() -> usize {
     tidb_config::config_tree::config::get_global_config().table_column_count_limit as usize
 }
 
-/// Go `checkTableInfoValidExtra`, its `ec` warnings recorded with the job's.
+/// Go `checkTableInfoValidExtra`, its `ec` warnings the statement's.
 fn check_table_info_valid_extra(
+    context: &dyn DdlSessionContext,
     tiflash_stores: &dyn Fn() -> Result<u64, String>,
     db_name: &str,
     info: &mut TableInfo,
-    warnings: &mut Vec<tidb_context::SqlWarn>,
 ) -> Result<(), DdlPlanError> {
     tidb_ddl_build::table_info_build::check_table_info_valid_extra(
         &mut |warning| {
-            warnings.push(tidb_context::SqlWarn::new(WarningLevel::Warning, warning));
+            context.append_sql_warn(tidb_context::SqlWarn::new(WarningLevel::Warning, warning));
         },
         Some(tiflash_stores),
         db_name,
@@ -2227,19 +2016,6 @@ pub(crate) fn placement_ignored_note() -> tidb_context::SqlWarn {
     )
 }
 
-/// Go `checkIgnorePlacementDDL`: under `tidb_placement_mode = 'IGNORE'` a
-/// placement statement changes nothing and notes so.
-pub(crate) fn check_ignore_placement_ddl(
-    context: &dyn DdlSessionContext,
-) -> Option<add_index::AddIndexSubmission> {
-    context
-        .placement_mode_ignore()
-        .then(|| add_index::AddIndexSubmission::AlreadySatisfied {
-            detail: "placement is ignored".to_owned(),
-            warnings: vec![placement_ignored_note()],
-        })
-}
-
 /// The job fields Go's executor sets on every statement's job literal
 /// (`Version`, `Type`, `BinlogInfo`, `CDCWriteSource`, `SQLMode`) and those
 /// `DoDDLJobWrapper` adds: `TraceInfo` and `setDDLJobQuery`'s query.
@@ -2248,7 +2024,11 @@ pub(crate) fn session_job(context: &dyn DdlSessionContext, action: ActionType) -
     job.version = get_job_ver_in_use();
     job.type_ = action;
     job.binlog_info = Some(GoShared::new(HistoryInfo::default()));
-    job.query = context.ddl_query().into();
+    job.query = tidb_ddl_build::partition_interval::rewritten_query(
+        context.ddl_query(),
+        context.ddl_query_rewrite().as_ref(),
+    )
+    .into();
     job.sql_mode = context.ddl_sql_mode();
     job.cdc_write_source = context.ddl_cdc_write_source();
     job.trace_info = Some(GoShared::new(TraceInfo {
@@ -2258,6 +2038,25 @@ pub(crate) fn session_job(context: &dyn DdlSessionContext, action: ActionType) -
     }));
     job.session_vars = Some(GoShared::default());
     job
+}
+
+/// The whole database `schema`, and the placement policy it refers to, as a
+/// job's `InvolvingSchemaInfo`.
+fn involving_schema(
+    schema: &str,
+    policy: Option<&GoShared<tidb_model::PolicyRefInfo>>,
+) -> GoSharedSlice<tidb_model::InvolvingSchemaInfo> {
+    let mut involving = vec![tidb_model::InvolvingSchemaInfo {
+        database: schema.into(),
+        table: tidb_model::job::INVOLVING_ALL.into(),
+        ..tidb_model::InvolvingSchemaInfo::default()
+    }];
+    involving.extend(policy.map(|policy| tidb_model::InvolvingSchemaInfo {
+        policy: policy.read().name.lowercase().into(),
+        mode: tidb_model::InvolvingSchemaInfoMode::SHARED,
+        ..tidb_model::InvolvingSchemaInfo::default()
+    }));
+    GoSharedSlice::from_vec(involving)
 }
 
 /// Go's `len(t.Cols())`.
@@ -4675,28 +4474,6 @@ pub(crate) fn tiflash_replica_spec(info: &TableInfo) -> Option<(u64, Vec<String>
     })
 }
 
-/// Go `doDDLJob2` outside a multi-schema change: a built job goes through
-/// `GenGIDAndInsertJobsWithRetry`'s admission.
-pub(crate) fn submit_built_job<S: MetaSnapshot>(
-    snapshot: &mut S,
-    built: Option<add_index::AddIndexSubmission>,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<add_index::AddIndexSubmission>, DdlPlanError> {
-    match built {
-        Some(add_index::AddIndexSubmission::Job(spec, warnings)) => {
-            let mut specs = [*spec];
-            tidb_ddl_jobsubmit::prepare_submit_batch(snapshot, &mut specs, start_ts, upgrading)?;
-            let [spec] = specs;
-            Ok(Some(add_index::AddIndexSubmission::Job(
-                Box::new(spec),
-                warnings,
-            )))
-        }
-        other => Ok(other),
-    }
-}
-
 /// Go `checkAndMarkNonRevertible`.
 fn check_and_mark_non_revertible(job: &mut Job) {
     if job.is_revertible_sub_job() {
@@ -5738,77 +5515,6 @@ fn add_meta_history_ddl_job(job: &Job, encoded: Vec<u8>, writes: &mut Vec<Buffer
     Ok(())
 }
 
-
-
-/// The job Go's worker files when a direct change finishes (`finishDDLJob`):
-/// the submitter's identity for it (`Job.SchemaName` / `TableName` /
-/// `SchemaID` / `TableID`, the statement text, SQL mode and CDC source), the
-/// done state Go's `Finish*Job` leaves, and the finished table or schema in
-/// `BinlogInfo`. A multi-schema change carries its sub-jobs.
-#[allow(clippy::too_many_arguments)]
-/// Go `executor.CreateTable` up to the job: the table built from the
-/// statement (`BuildTableInfoWithStmt`, with the schema's default placement
-/// and every written policy resolved by id), `checkTableForeignKeysValid`,
-/// the existence check (a Note under IF NOT EXISTS, answered as `Err(plan)`)
-/// and `checkTableInfoValidExtra`. Ids are not assigned yet.
-fn build_create_table_info(
-    catalog: &SessionExtendedInfoSchema,
-    schema: &str,
-    table: &str,
-    build: &CreateTableBuild,
-) -> Result<TableInfo, DdlPlanError> {
-    let Some(database) = catalog.schema_by_name(schema) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(schema.to_owned()).into()]),
-        ));
-    };
-    // Go's create-table path publishes the TableInfo the builder produced;
-    // it does not call `TableInfo.Clone` on the way to
-    // `Mutator.CreateTableOrView`. `clone_like_go()` would allocate an empty
-    // `Indices` slice even when the builder left it nil, turning Go's
-    // persisted `"index_info":null` into `[]`.
-    let mut info = build
-        .for_database(&database.read().charset, &database.read().collate)
-        .map_err(DdlPlanError::Admission)?;
-    // Go `checkTTLInfoValid`'s foreign-key half, which reads the infoschema
-    // the builder does not see.
-    if info.ttl_info.is_some()
-        && !catalog.get_table_referred_foreign_keys(schema, table)
-            .is_empty()
-    {
-        let error = tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_UNSUPPORTED_TTL_REFERENCED_BY_FK
-                .gen_with_stack_by_args(&[]),
-        );
-        return Err(DdlPlanError::from_mysql_error(error));
-    }
-    // Go `CreateTable`: the built table's `checkTableForeignKeysValid`
-    // (executor.go:1106) comes before `createTableWithInfoJob`'s existence
-    // check, which is followed by `checkTableInfoValidExtra`.
-    let fk_check = build.context.foreign_key_checks();
-    crate::foreign_key_build::check_table_foreign_keys_valid(catalog, schema, &info, fk_check)
-        .map_err(DdlPlanError::Admission)?;
-    // Go `BuildTableInfoWithStmt`: the written `PLACEMENT POLICY`, or else,
-    // for a non-temporary table, the schema's default. A written `default`
-    // is a reference there (cleared only by `handleTablePlacement`), so it
-    // takes no default.
-    let written_policy =
-        tidb_ddl_build::table_partition::written_placement_policy(&build.create.table_options);
-    if let Some(name) = written_policy {
-        info.placement_policy_ref = Some(tidb_model::GoShared::new(tidb_model::PolicyRefInfo {
-            id: 0,
-            name: CiString::new(name),
-        }));
-    } else if info.temp_table_type == tidb_model::TempTableType::NONE {
-        tidb_ddl_build::table_info_build::inherit_database_placement(
-            &mut info,
-            database.read().placement_policy_ref.as_ref(),
-        );
-    }
-    Ok(info)
-}
-
 /// Go `createTable`'s publication once the ids are stamped: the placement
 /// bundles (`NewFullTableBundles`, sent before the schema version is
 /// published), the affinity groups, the table key at the job transaction's
@@ -6012,14 +5718,6 @@ fn check_schema_exist_and_cancel_not_exist_job(
     })
 }
 
-/// go's note for one missing table: `Note | 1051 | Unknown table 'd.t'`.
-fn missing_table_note(schema: &str, table: &str) -> tidb_context::SqlWarn {
-    crate::real_tikv_ddl::ddl_note(
-        tidb_infoschema::infoschema_errors::ERR_TABLE_DROP_EXISTS
-            .gen_with_stack_by_args(&[format!("{}.{}", schema, table).into()]),
-    )
-}
-
 fn refuse_non_base_table(
     stored: &TableInfo,
     schema: &str,
@@ -6061,7 +5759,7 @@ fn create_foreign_key(
     stored: &TableInfo,
     name: &str,
     definition: &tidb_ast::ForeignKeyConstraintDefinition,
-    context: &DdlStatementContext,
+    context: &dyn DdlSessionContext,
 ) -> Result<CreatedForeignKey, DdlPlanError> {
     let admission = DdlPlanError::Admission;
     // A temporary table takes no foreign key.
@@ -6100,7 +5798,7 @@ fn create_foreign_key(
         schema,
         stored,
         &fk,
-        context.0.foreign_key_checks(),
+        context.foreign_key_checks(),
         false,
     )
     .map_err(admission)?;
@@ -6273,18 +5971,6 @@ fn event_partition_info(definitions: Vec<PartitionDefinition>) -> PartitionInfo 
     }
 }
 
-/// Go `is.TableByName` within an already resolved schema: under V2 the
-/// table loads through the bounded cache, never from `DBInfo`'s table list.
-fn find_table(
-    catalog: &SessionExtendedInfoSchema,
-    database: &DBInfo,
-    name: &str,
-) -> Option<GoShared<TableInfo>> {
-    catalog
-        .table_info_by_name(database.name.original(), name)
-        .map(|(_, table)| table)
-}
-
 #[cfg(test)]
 mod global_index_version_tests {
     use super::*;
@@ -6370,35 +6056,6 @@ mod global_index_version_tests {
         );
         tidb_model::index::set_global_index_v_1_supported(previous);
     }
-}
-
-/// Both SQL catalog tiers use the same classic DROP object contract.
-fn check_cluster_drop_object(
-    schema: &str,
-    name: &str,
-    table: &TableInfo,
-    view: bool,
-) -> Result<bool, DdlPlanError> {
-    use tidb_ddl_build::table_lifecycle::{check_drop_object, DropObjectKind};
-    let actual = if table.is_base_table() {
-        DropObjectKind::Table
-    } else if table.view.is_some() {
-        DropObjectKind::View
-    } else {
-        DropObjectKind::Other
-    };
-    check_drop_object(
-        schema,
-        name,
-        if view {
-            DropObjectKind::View
-        } else {
-            DropObjectKind::Table
-        },
-        actual,
-        table.table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE,
-    )
-    .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))
 }
 
 mod executor_alter;

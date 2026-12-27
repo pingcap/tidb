@@ -61,17 +61,6 @@ pub fn resolve_view_definition(
     // Go `buildDDL` builds the body and reads its schema; the body never runs
     // (a view over a large table must not scan it at CREATE time).
     crate::driver::build_create_view(&mut create, &database, catalog, current_db, ctx)?;
-    // Go plans the body first, then CreateTableWithInfo checks the durable
-    // target. A local table is neither a duplicate nor a replaceable view.
-    tidb_ddl_build::table_lifecycle::check_view_target(
-        &database,
-        &name,
-        create.or_replace,
-        catalog
-            .persistent_table_in(&database, &name)
-            .map(crate::TableEntry::is_view),
-    )?;
-
     // Go `buildDDL`: `CURRENT_USER` becomes the session's user.
     let definer = match ctx.session_user() {
         Some(user) if create.definer.current_user => user.clone(),
