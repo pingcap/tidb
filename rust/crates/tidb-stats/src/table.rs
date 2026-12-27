@@ -20,7 +20,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::{
-    CmsSketch, ColAndIdxExistenceMap, Column, ColumnMemUsage, FmSketch, Histogram, Index,
+    CacheItemMemoryUsage, CmsSketch, ColAndIdxExistenceMap, Column, ColumnMemUsage, FmSketch, Histogram, Index,
     IndexMemUsage, StatsLoadedStatus, TopN,
 };
 
@@ -358,15 +358,17 @@ impl HistColl {
         }
     }
 
+    /// Go `HistColl.StableOrderColSlice`.
     #[must_use]
-    pub fn stable_columns(&self) -> Vec<SharedColumn> {
+    pub fn stable_order_col_slice(&self) -> Vec<SharedColumn> {
         let mut columns: Vec<_> = read(&self.columns).values().cloned().collect();
         columns.sort_by_key(|column| column.histogram.id);
         columns
     }
 
+    /// Go `HistColl.StableOrderIdxSlice`.
     #[must_use]
-    pub fn stable_indices(&self) -> Vec<SharedIndex> {
+    pub fn stable_order_idx_slice(&self) -> Vec<SharedIndex> {
         let mut indices: Vec<_> = read(&self.indices).values().cloned().collect();
         indices.sort_by_key(|index| index.histogram.id);
         indices
@@ -416,13 +418,13 @@ impl HistColl {
 
     /// Stable column-first, index-second source order.
     pub fn analyze_row_count(&self) -> f64 {
-        for column in self.stable_columns() {
+        for column in self.stable_order_col_slice() {
             let column: &Column = &column;
             if column.is_full_load() {
                 return column.total_row_count();
             }
         }
-        for index in self.stable_indices() {
+        for index in self.stable_order_idx_slice() {
             let index: &Index = &index;
             if index.info.as_ref().is_some_and(|info| info.read().mv_index) {
                 continue;
@@ -864,12 +866,12 @@ impl Table {
 
     pub fn is_initialized(&self) -> bool {
         self.hist_coll
-            .stable_columns()
+            .stable_order_col_slice()
             .iter()
             .any(|column| column.is_stats_initialized())
             || self
                 .hist_coll
-                .stable_indices()
+                .stable_order_idx_slice()
                 .iter()
                 .any(|index| index.stats_loaded_status.stats_initialized())
     }

@@ -31,8 +31,7 @@ use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_sessionctx::StmtContext;
 
 use crate::plan_cache_utils::{
-    PreparedPlanCacheEnvironment, collect_prepared_table_names, prepared_dml_kind,
-    prepared_dml_table_names,
+    PlanCacheStmtProcessor, PreparedPlanCacheEnvironment,
 };
 
 use crate::plan_cache_rebuild::RebuildPlanForCache as _;
@@ -1119,39 +1118,9 @@ impl SessionPlanCache {
         result
     }
 
-    /// Go `lookupPlanCache`: the entry for `key` whose parameter types fit.
+    /// Go `lookupPlanCache`: the entry for `key` whose parameter types fit,
+    /// without an allocation for the session's own cache.
     pub fn get(
-        &self,
-        key: &PhysicalPlanCacheKey,
-        parameter_types: &Arc<[PreparedParameterType]>,
-    ) -> Option<CachedPhysicalPlan> {
-        if self.has_instance.load(std::sync::atomic::Ordering::Acquire) {
-            if let Some(instance) = self
-                .instance
-                .lock()
-                .expect("instance cache selection poisoned")
-                .clone()
-            {
-                let value = instance.get(&self.instance_key(key), parameter_types)?;
-                let begin = std::time::Instant::now();
-                let plan = Arc::new(Mutex::new(
-                    value
-                        .plan
-                        .lock()
-                        .expect("cached plan poisoned")
-                        .clone_for_execution(),
-                ));
-                tidb_planner_core_metrics::get_plan_cache_clone_duration()
-                    .observe(begin.elapsed().as_secs_f64());
-                return Some(plan);
-            }
-        }
-        self.mutate(|plans| plans.get(key, parameter_types).map(|entry| entry.plan))
-    }
-
-    /// Allocation-free variant of [`Self::get`] over a borrowed lookup key and
-    /// parameter-type slice.
-    pub fn get_borrowed(
         &self,
         key: &crate::plan_cache_utils::PhysicalPlanCacheKeyRef<'_>,
         parameter_types: &[PreparedParameterType],
@@ -1482,26 +1451,37 @@ pub struct PlanFromCache {
 }
 
 impl PlanCacheStmt {
-    /// The `PlanCacheStmt` of Go `GeneratePlanCacheStmtWithAST` over a
-    /// statement whose names `handleTableName` pinned to `current_database`,
-    /// reading `table_names`.
-    fn new(
-        stmt: &Stmt,
-        parameter_count: usize,
-        current_database: &str,
-        table_names: Vec<(tidb_ast::Name, tidb_ast::Name)>,
-    ) -> Self {
+    /// The `PlanCacheStmt` of Go `GeneratePlanCacheStmtWithAST` over a query,
+    /// INSERT, UPDATE or DELETE whose names `handleTableName` pinned to
+    /// `current_database`; `None` for any other statement and for one that
+    /// has not `parameter_count` markers. The session's cacheability checker
+    /// owns the admission before this.
+    #[must_use]
+    pub fn new(stmt: &Stmt, parameter_count: usize, current_database: &str) -> Option<Self> {
+        let cached_kind = match stmt {
+            Stmt::Query(_) => true,
+            Stmt::Dml(dml) => matches!(
+                dml.as_ref(),
+                tidb_ast::DmlStmt::Insert(_) | tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)
+            ),
+            _ => false,
+        };
+        if !cached_kind || parsed_parameter_count(stmt) != parameter_count {
+            return None;
+        }
+        let PlanCacheStmtProcessor { info, limit_parameter_orders, table_names, .. } =
+            PlanCacheStmtProcessor::of(stmt, current_database);
         let table_keys: Vec<tidb_infoschema::CatalogTableKey> = table_names
             .iter()
             .map(|(database, table)| tidb_infoschema::CatalogTableKey::new(database, table))
             .collect();
-        Self {
+        Some(Self {
             current_database: current_database.to_owned(),
             stats_table_keys: table_keys.clone(),
             table_keys,
             parameter_count,
-            limit_parameter_orders: crate::plan_cache_utils::prepared_limit_parameter_orders(stmt),
-            stmt_info: crate::plan_cache_utils::PlanCacheStmtInfo::of(stmt),
+            limit_parameter_orders,
+            stmt_info: info,
             statement: stmt.clone(),
             last_limit_values: tidb_goruntime::sync::Mutex::default(),
             resolved_tables: tidb_goruntime::sync::Mutex::default(),
@@ -1512,7 +1492,7 @@ impl PlanCacheStmt {
             read_only: stmt.is_read_only(true),
             schema_read_only_target: crate::preprocess::stmt_may_have_schema_read_only_target(stmt),
             exact_decimal_param_offsets: Vec::new(),
-        }
+        })
     }
 
     /// Retains Go's original or parameterized SQL identity.
@@ -1689,7 +1669,7 @@ impl PlanCacheStmt {
         let refusal = environment.refusal(self.stmt_info).or(limit_refusal);
         let admitted = refusal.is_none() && !ctx.is_some_and(StmtContext::ignore_calc_found_rows);
         let cached = admitted
-            .then(|| cache.get_borrowed(&cache_key_ref, &parameter_types))
+            .then(|| cache.get(&cache_key_ref, &parameter_types))
             .flatten();
         // Go `GetPlanFromPlanCache` refuses with `SetSkipPlanCache`, which
         // warns why.
@@ -1979,15 +1959,7 @@ impl PlanCacheStmt {
     /// statistics.
     #[must_use]
     pub fn with_non_prepared_stats_tables(mut self) -> Self {
-        let names = match &self.statement {
-            Stmt::Query(query) => {
-                let mut names = Vec::new();
-                collect_prepared_table_names(query, "", &mut names);
-                names
-            }
-            Stmt::Dml(_) => prepared_dml_table_names(&self.statement, ""),
-            _ => Vec::new(),
-        };
+        let names = PlanCacheStmtProcessor::of(&self.statement, "").table_names;
         self.stats_table_keys = names
             .iter()
             .map(|(database, table)| tidb_infoschema::CatalogTableKey::new(database, table))
@@ -2232,59 +2204,6 @@ impl PlanCacheExecution {
         let mut cached = self.cached_plan.lock().ok()?;
         Some(callback(cached.execution_mut(self.generation)?))
     }
-}
-
-/// Go `GeneratePlanCacheStmtWithAST` for a prepared query.
-#[must_use]
-pub fn build_prepared_select_plan(
-    stmt: &Stmt,
-    parameter_count: usize,
-    _catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    _ctx: &StmtContext,
-) -> Option<PlanCacheStmt> {
-    let Stmt::Query(query) = stmt else {
-        return None;
-    };
-    if parsed_parameter_count(stmt) != parameter_count {
-        return None;
-    }
-    let mut table_names = Vec::new();
-    collect_prepared_table_names(query, current_database, &mut table_names);
-    Some(PlanCacheStmt::new(
-        stmt,
-        parameter_count,
-        current_database,
-        table_names,
-    ))
-}
-
-/// Go `GeneratePlanCacheStmtWithAST` for a prepared INSERT, UPDATE or
-/// DELETE: the session cacheability checker owns admission before this.
-///
-/// # Errors
-///
-/// None today; kept for the statement builders that may refuse.
-pub fn build_prepared_dml_plan(
-    statement: &Stmt,
-    parameter_count: usize,
-    _catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-) -> Result<Option<PlanCacheStmt>, DriverError> {
-    if parsed_parameter_count(statement) != parameter_count
-        || !matches!(statement, Stmt::Dml(dml) if prepared_dml_kind(dml))
-    {
-        return Ok(None);
-    }
-    let table_names = prepared_dml_table_names(statement, current_db);
-    Ok(Some(
-        PlanCacheStmt::new(
-            statement,
-            parameter_count,
-            current_db,
-            table_names,
-        ),
-    ))
 }
 
 /// A plan-cache miss whose plan the optimizer refused: Go `generateNewPlan`'s

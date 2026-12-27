@@ -317,9 +317,7 @@ pub(super) fn on_create_table(
             Some(GoShared::new(info.clone())),
         );
     }
-    let mut write = job_only_write(active.job.id, mutations);
-    write.schema_version = schema_version;
-    write.diff = diff;
+    let mut write = versioned_write(active.job.id, mutations, schema_version, diff);
     write.created_id = Some(info.id);
     write.placement_bundles = placement_bundles;
     Ok(PersistedDdlActionStep {

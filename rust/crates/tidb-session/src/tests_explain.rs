@@ -11380,7 +11380,7 @@ fn test_union_string_cast_length() {
         assert!(error.is_none(), "{sql}: {error:?}");
         let field_type = &result.fields()[0].field_type;
         let flen = field_type.flen.map_or_else(
-            || tidb_mysql::util::default_field_length_and_decimal(field_type.code.mysql_type()).0,
+            || tidb_mysql::util::get_default_field_length_and_decimal(field_type.code.mysql_type()).0,
             i64::from,
         );
         assert!(flen >= 1592, "{sql}: flen {flen}");

@@ -75,38 +75,72 @@ pub struct PlanCacheStmtInfo {
     pub has_subquery: bool,
 }
 
-impl PlanCacheStmtInfo {
-    /// What Go's `GeneratePlanCacheStmtWithAST` visitor records about `stmt`.
-    pub fn of(stmt: &tidb_ast::Stmt) -> Self {
-        struct Processor(PlanCacheStmtInfo);
+/// Go `planCacheStmtProcessor`: "records all query features which may affect
+/// plan selection".
+#[derive(Default)]
+pub struct PlanCacheStmtProcessor<'a> {
+    current_database: &'a str,
+    /// Whether the statement has a LIMIT and a subquery.
+    pub info: PlanCacheStmtInfo,
+    /// The parameters its LIMITs read, in order.
+    pub limit_parameter_orders: Vec<usize>,
+    /// Its tables (Go `PlanCacheStmt.tables`), an INSERT's target last. An
+    /// unqualified name belongs to the current database; without one it names
+    /// no table.
+    pub table_names: Vec<(tidb_ast::Name, tidb_ast::Name)>,
+}
 
-        impl tidb_ast::VisitorRef for Processor {
-            fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-                if node.is::<tidb_ast::Limit>() {
-                    self.0.has_limit = true;
-                } else if let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() {
-                    if matches!(
-                        expr,
-                        tidb_ast::Expr::Subquery(_)
-                            | tidb_ast::Expr::Exists { .. }
-                            | tidb_ast::Expr::InSubquery { .. }
-                            | tidb_ast::Expr::CompareSubquery { .. }
-                    ) {
-                        self.0.has_subquery = true;
-                    }
-                }
-                false
-            }
-
-            fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
-                true
+impl<'a> PlanCacheStmtProcessor<'a> {
+    /// What the visitor records of `stmt` under `current_database`.
+    #[must_use]
+    pub fn of(stmt: &tidb_ast::Stmt, current_database: &'a str) -> Self {
+        let mut processor = Self { current_database, ..Self::default() };
+        tidb_ast::Visitable::accept_ref(stmt, &mut processor);
+        if let tidb_ast::Stmt::Dml(dml) = stmt {
+            if let tidb_ast::DmlStmt::Insert(insert) = dml.as_ref() {
+                processor.record_table(&insert.table);
             }
         }
+        processor.limit_parameter_orders.sort_unstable();
+        processor.limit_parameter_orders.dedup();
+        processor
+    }
 
-        
-        let mut processor = Processor(Self::default());
-        tidb_ast::Visitable::accept_ref(stmt, &mut processor);
-        processor.0
+    fn record_table(&mut self, path: &[tidb_ast::Name]) {
+        if let Ok((database, table)) = tidb_infoschema::split_table_path(path, self.current_database) {
+            let name = (database.into(), table.into());
+            if !self.table_names.contains(&name) {
+                self.table_names.push(name);
+            }
+        }
+    }
+}
+
+impl tidb_ast::VisitorRef for PlanCacheStmtProcessor<'_> {
+    fn enter(&mut self, node: &dyn std::any::Any) -> bool {
+        if let Some(limit) = node.downcast_ref::<tidb_ast::Limit>() {
+            self.info.has_limit = true;
+            for expression in std::iter::once(&limit.count).chain(limit.offset.as_ref()) {
+                if let tidb_ast::Expr::ParamMarker { order, .. } = expression {
+                    self.limit_parameter_orders.push(*order);
+                }
+            }
+        } else if let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() {
+            self.info.has_subquery |= matches!(
+                expr,
+                tidb_ast::Expr::Subquery(_)
+                    | tidb_ast::Expr::Exists { .. }
+                    | tidb_ast::Expr::InSubquery { .. }
+                    | tidb_ast::Expr::CompareSubquery { .. }
+            );
+        } else if let Some(table) = node.downcast_ref::<tidb_ast::TableRef>() {
+            self.record_table(&table.name);
+        }
+        false
+    }
+
+    fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
+        true
     }
 }
 
@@ -1032,148 +1066,6 @@ fn a_sequence_function_is_seen_beside_other_functions() {
         let stmt = tidb_parser::parse(sql).unwrap();
         assert_eq!(statement_contains_sequence_functions(&stmt), contains, "{sql}");
     }
-}
-
-/// The parameters a `LIMIT` reads (Go `PlanCacheStmt.limits`), in order.
-#[must_use]
-pub fn prepared_limit_parameter_orders(stmt: &tidb_ast::Stmt) -> Vec<usize> {
-    struct LimitMarkerCollector {
-        orders: Vec<usize>,
-    }
-
-    impl tidb_ast::VisitorRef for LimitMarkerCollector {
-        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-            let Some(limit) = node.downcast_ref::<tidb_ast::Limit>() else {
-                return false;
-            };
-            for expression in std::iter::once(&limit.count).chain(limit.offset.as_ref()) {
-                if let tidb_ast::Expr::ParamMarker { order, .. } = expression {
-                    self.orders.push(*order);
-                }
-            }
-            false
-        }
-
-        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
-            true
-        }
-    }
-
-    
-    let mut collector = LimitMarkerCollector { orders: Vec::new() };
-    tidb_ast::Visitable::accept_ref(stmt, &mut collector);
-    collector.orders.sort_unstable();
-    collector.orders.dedup();
-    collector.orders
-}
-
-/// Go `planCacheStmtProcessor`'s table names of a query, pinned to
-/// `current_database`. Walks the entire AST via `tidb_ast::Visitor` so tables
-/// referenced inside `WHERE`/`SELECT`/`HAVING`/`ON`/`ORDER BY` subqueries and
-/// `WITH` CTEs are included alongside top-level `FROM` tables.
-pub fn collect_prepared_table_names(
-    query: &tidb_ast::QueryStmt,
-    current_database: &str,
-    names: &mut Vec<(tidb_ast::Name, tidb_ast::Name)>,
-) {
-    struct Collector<'a> {
-        current_database: &'a str,
-        names: &'a mut Vec<(tidb_ast::Name, tidb_ast::Name)>,
-    }
-
-    impl tidb_ast::Visitor for Collector<'_> {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            let Some(table_ref) = node.downcast_ref::<tidb_ast::TableRef>() else {
-                return false;
-            };
-            if let Ok((database, table)) =
-                tidb_infoschema::split_table_path(&table_ref.name, self.current_database)
-            {
-                let item = (database.into(), table.into());
-                if !self.names.contains(&item) {
-                    self.names.push(item);
-                }
-            }
-            false
-        }
-
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
-            true
-        }
-    }
-
-    let mut query = query.clone();
-    let mut collector = Collector {
-        current_database,
-        names,
-    };
-    use tidb_ast::Visitable as _;
-    query.accept(&mut collector);
-}
-
-/// Whether a DML statement is one the plan cache serves (INSERT, UPDATE,
-/// DELETE).
-#[must_use]
-pub fn prepared_dml_kind(dml: &tidb_ast::DmlStmt) -> bool {
-    matches!(
-        dml,
-        tidb_ast::DmlStmt::Insert(_) | tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)
-    )
-}
-
-/// Go `planCacheStmtProcessor`'s table names of a DML statement, its
-/// INSERT target included.
-#[must_use]
-pub fn prepared_dml_table_names(
-    statement: &tidb_ast::Stmt,
-    current_database: &str,
-) -> Vec<(tidb_ast::Name, tidb_ast::Name)> {
-    struct Collector<'a> {
-        current_database: &'a str,
-        names: Vec<(tidb_ast::Name, tidb_ast::Name)>,
-    }
-
-    impl tidb_ast::Visitor for Collector<'_> {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            let Some(table_ref) = node.downcast_ref::<tidb_ast::TableRef>() else {
-                return false;
-            };
-            if let Ok((database, table)) =
-                tidb_infoschema::split_table_path(&table_ref.name, self.current_database)
-            {
-                let name = (database.into(), table.into());
-                if !self.names.contains(&name) {
-                    self.names.push(name);
-                }
-            }
-            false
-        }
-
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
-            true
-        }
-    }
-
-    let mut statement = statement.clone();
-    let mut collector = Collector {
-        current_database,
-        names: Vec::new(),
-    };
-    use tidb_ast::Visitable as _;
-    statement.accept(&mut collector);
-    if let tidb_ast::Stmt::Dml(dml) = statement {
-        if let tidb_ast::DmlStmt::Insert(insert) = dml.as_ref() {
-            if let Ok((database, table)) =
-                tidb_infoschema::split_table_path(&insert.table, current_database)
-            {
-                let target = (database.into(), table.into());
-                if !collector.names.contains(&target) {
-                    collector.names.push(target);
-                }
-            }
-        }
-    }
-    collector.names
 }
 
 /// The memo of a session's last [`PreparedPlanCacheEnvironment`], keyed by

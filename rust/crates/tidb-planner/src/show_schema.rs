@@ -401,8 +401,8 @@ pub fn convert2_output_schemas_and_names(
         };
         let mut field_type = FieldType::new(tp);
         let (flen, decimal) = tp.get_default_field_length_and_decimal();
-        field_type.set_flen(i64::from(flen));
-        field_type.set_decimal(i64::from(decimal));
+        field_type.set_flen(flen);
+        field_type.set_decimal(decimal);
         field_type.set_collation(default_collation_for_type(tp));
         if let Some(flag) = flags.get(index) {
             field_type.set_flag(*flag);

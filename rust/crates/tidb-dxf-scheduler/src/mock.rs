@@ -29,10 +29,47 @@ use tidb_dxf_storage::{Result, SessionContext, SessionExecutor, SubtaskError};
 use crate::scheduler::ServerInfoSource;
 use crate::TaskManager;
 
+/// A gomock controller's queued expectations, by method.
+#[derive(Default)]
+struct Expected(Mutex<HashMap<String, VecDeque<Box<dyn Any + Send>>>>);
+
+impl Expected {
+    fn expect<T: Send + 'static>(&self, method: String, answer: T) {
+        self.0.lock().unwrap().entry(method).or_default().push_back(Box::new(answer));
+    }
+
+    fn has_answer(&self, method: &str) -> bool {
+        self.0.lock().unwrap().get(method).is_some_and(|answers| !answers.is_empty())
+    }
+
+    /// The next answer of `method`: a value, or what `call` gets from the
+    /// queued closure `A` (gomock `DoAndReturn`).
+    fn answer_with<T: 'static, A: 'static>(&self, method: &str, call: impl FnOnce(A) -> T) -> T {
+        let answer = self
+            .0
+            .lock()
+            .unwrap()
+            .get_mut(method)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or_else(|| panic!("unexpected call of {method}"));
+        match answer.downcast::<A>() {
+            Ok(answer) => call(*answer),
+            Err(answer) => *answer.downcast::<T>().unwrap_or_else(|_| panic!("{method} answered with the wrong type")),
+        }
+    }
+
+    /// Go `ctrl.Satisfied()`.
+    fn assert_satisfied(&self) {
+        for (method, answers) in self.0.lock().unwrap().iter() {
+            assert!(answers.is_empty(), "{} expected call(s) of {method} missing", answers.len());
+        }
+    }
+}
+
 /// Go `mock.MockTaskManager`.
 #[derive(Default)]
 pub struct MockTaskManager {
-    expected: Mutex<HashMap<String, VecDeque<Box<dyn Any + Send>>>>,
+    expected: Expected,
     /// Go's `WithNewSession` answered with `fn(session)`, any times.
     session: Mutex<Option<std::sync::Arc<dyn SessionContext>>>,
     /// The calls that carry an error or a task, as "Method(args)", for
@@ -52,28 +89,17 @@ impl MockTaskManager {
     /// Queues `answer` for the next call of `method` (`Method:id` for one
     /// task).
     pub fn expect<T: Send + 'static>(&self, method: impl Into<String>, answer: T) {
-        self.expected.lock().unwrap().entry(method.into()).or_default().push_back(Box::new(answer));
+        self.expected.expect(method.into(), answer);
     }
 
     fn answer<T: 'static>(&self, method: &str) -> T {
-        let answer = self
-            .expected
-            .lock()
-            .unwrap()
-            .get_mut(method)
-            .and_then(VecDeque::pop_front)
-            .unwrap_or_else(|| panic!("unexpected call of {method}"));
-        match answer.downcast::<Box<dyn FnOnce() -> T + Send>>() {
-            Ok(answer) => answer(),
-            Err(answer) => *answer.downcast::<T>().unwrap_or_else(|_| panic!("{method} answered with the wrong type")),
-        }
+        self.expected.answer_with(method, |answer: Box<dyn FnOnce() -> T + Send>| answer())
     }
 
     /// The answer queued for the task (`Method:id`), else for the method.
     fn answer_for<T: 'static>(&self, method: &str, task_id: i64) -> T {
         let keyed = format!("{method}:{task_id}");
-        let has_keyed = self.expected.lock().unwrap().get(&keyed).is_some_and(|answers| !answers.is_empty());
-        if has_keyed {
+        if self.expected.has_answer(&keyed) {
             return self.answer(&keyed);
         }
         self.answer(method)
@@ -105,9 +131,7 @@ impl MockTaskManager {
 
     /// Go `ctrl.Satisfied()`.
     pub fn assert_satisfied(&self) {
-        for (method, answers) in self.expected.lock().unwrap().iter() {
-            assert!(answers.is_empty(), "{} expected call(s) of {method} missing", answers.len());
-        }
+        self.expected.assert_satisfied();
     }
 
     pub(crate) fn expect_get_used_slots_on_nodes(&self, answer: Result<HashMap<String, isize>>) {
@@ -126,17 +150,7 @@ impl MockTaskManager {
 impl MockTaskManager {
     /// An answer queued as a value, or as a closure of the call's task.
     fn answer_with_task<T: 'static>(&self, method: &'static str, task: &Task) -> T {
-        let answer = self
-            .expected
-            .lock()
-            .unwrap()
-            .get_mut(method)
-            .and_then(VecDeque::pop_front)
-            .unwrap_or_else(|| panic!("unexpected call of {method}"));
-        match answer.downcast::<TaskAnswer<T>>() {
-            Ok(answer) => answer(task),
-            Err(answer) => *answer.downcast::<T>().unwrap_or_else(|_| panic!("{method} answered with the wrong type")),
-        }
+        self.expected.answer_with(method, |answer: TaskAnswer<T>| answer(task))
     }
 }
 
@@ -184,17 +198,7 @@ impl TaskManager for MockTaskManager {
         self.answer("GetAllSubtasks")
     }
     fn get_cleanup_tasks(&self, _ctx: &tidb_gocontext::Context) -> Result<Vec<Task>> {
-        let answer = self
-            .expected
-            .lock()
-            .unwrap()
-            .get_mut("GetCleanupTasks")
-            .and_then(VecDeque::pop_front)
-            .unwrap_or_else(|| panic!("unexpected call of GetCleanupTasks"));
-        match answer.downcast::<Box<dyn FnOnce() -> Result<Vec<Task>> + Send>>() {
-            Ok(answer) => answer(),
-            Err(answer) => *answer.downcast::<Result<Vec<Task>>>().expect("GetCleanupTasks answered with the wrong type"),
-        }
+        self.answer("GetCleanupTasks")
     }
     fn get_task_by_id(&self, _ctx: &tidb_gocontext::Context, task_id: i64) -> Result<Task> {
         self.answer_for("GetTaskByID", task_id)
@@ -341,7 +345,7 @@ impl ServerInfoSource for MockServerInfo {
 /// Go `schmock.MockExtension`.
 #[derive(Default)]
 pub(crate) struct MockExtension {
-    expected: Mutex<HashMap<&'static str, VecDeque<Box<dyn Any + Send>>>>,
+    expected: Expected,
     /// gomock's `AnyTimes` answers of `GetNextStep`.
     next_step: Mutex<Option<Box<dyn Fn(&TaskBase) -> Step + Send>>>,
     /// gomock's `AnyTimes` answer of `GetEligibleInstances`.
@@ -365,31 +369,19 @@ impl MockExtension {
     }
 
     pub(crate) fn has_answer(&self, method: &'static str) -> bool {
-        self.expected.lock().unwrap().get(method).is_some_and(|answers| !answers.is_empty())
+        self.expected.has_answer(method)
     }
 
     pub(crate) fn expect<T: Send + 'static>(&self, method: &'static str, answer: T) {
-        self.expected.lock().unwrap().entry(method).or_default().push_back(Box::new(answer));
-    }
-
-    fn take(&self, method: &'static str) -> Box<dyn Any + Send> {
-        self.expected
-            .lock()
-            .unwrap()
-            .get_mut(method)
-            .and_then(VecDeque::pop_front)
-            .unwrap_or_else(|| panic!("unexpected call of {method}"))
+        self.expected.expect(method.to_owned(), answer);
     }
 
     fn answer<T: 'static>(&self, method: &'static str) -> T {
-        *self.take(method).downcast::<T>().unwrap_or_else(|_| panic!("{method} answered with the wrong type"))
+        self.expected.answer_with(method, |answer: T| answer)
     }
 
     fn answer_with_task<T: 'static>(&self, method: &'static str, task: &mut Task) -> T {
-        match self.take(method).downcast::<TaskMutAnswer<T>>() {
-            Ok(answer) => answer(task),
-            Err(answer) => *answer.downcast::<T>().unwrap_or_else(|_| panic!("{method} answered with the wrong type")),
-        }
+        self.expected.answer_with(method, |answer: TaskMutAnswer<T>| answer(task))
     }
 
     pub(crate) fn set_next_step(&self, f: impl Fn(&TaskBase) -> Step + Send + 'static) {
@@ -406,9 +398,7 @@ impl MockExtension {
 
     /// Go `ctrl.Satisfied()`.
     pub fn assert_satisfied(&self) {
-        for (method, answers) in self.expected.lock().unwrap().iter() {
-            assert!(answers.is_empty(), "{} expected call(s) of {method} missing", answers.len());
-        }
+        self.expected.assert_satisfied();
     }
 }
 

@@ -7390,7 +7390,7 @@ impl StmtContext {
         self.straight_join_order
     }
 
-    /// Go `SessionVars.IsDynamicPartitionPruneEnabled()`, inverted:
+    /// The inverse of `SessionVars::is_dynamic_partition_prune_enabled`:
     /// `@@tidb_partition_prune_mode = 'static'`.
     ///
     /// The mode does not change WHICH rows a partitioned read returns -- both

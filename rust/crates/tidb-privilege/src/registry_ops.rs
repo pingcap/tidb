@@ -818,6 +818,17 @@ impl PrivilegeRegistry {
         }
     }
 
+    fn apply_login_policy(&self, action: LoginPolicyAction, user: &str, host: &str) -> Result<(), AccountLockout> {
+        let mut guard = self.lock();
+        let Some(locking) = guard
+            .get_mut(&(user, host) as &dyn AccountRef)
+            .and_then(|record| record.password_locking.as_mut())
+        else {
+            return Ok(());
+        };
+        action.apply(locking, user, host, self.clock.now_unix())
+    }
+
     /// Go's `pkg/session.verifyAccountAutoLock`, run BEFORE the password is
     /// compared: an account still inside its `PASSWORD_LOCK_TIME` window
     /// reports 3955 no matter which password arrived, and an account whose
@@ -829,17 +840,7 @@ impl PrivilegeRegistry {
     /// has not elapsed.
     pub fn verify_account_auto_lock(&self, user: &str, host: &str) -> Result<(), AccountLockout> {
         let _view = self.read_view();
-        let mut guard = self.lock();
-        let Some(locking) = guard
-            .get_mut(&(user, host) as &dyn AccountRef)
-            .and_then(|record| record.password_locking.as_mut())
-        else {
-            return Ok(());
-        };
-        if !locking.tracking_enabled() {
-            return Ok(());
-        }
-        LoginPolicyAction::Verify.apply(locking, user, host, self.clock.now_unix())
+        self.apply_login_policy(LoginPolicyAction::Verify, user, host)
     }
 
     /// Go's `pkg/session.authFailedTracking` -> `userAutoAccountLocked` ->
@@ -853,14 +854,7 @@ impl PrivilegeRegistry {
     /// [`AccountLockout`] when this attempt locked the account (or found it
     /// already locked behind a stale cache).
     pub fn record_failed_login(&self, user: &str, host: &str) -> Result<(), AccountLockout> {
-        let mut guard = self.lock();
-        let Some(locking) = guard
-            .get_mut(&(user, host) as &dyn AccountRef)
-            .and_then(|record| record.password_locking.as_mut())
-        else {
-            return Ok(());
-        };
-        LoginPolicyAction::Failure.apply(locking, user, host, self.clock.now_unix())
+        self.apply_login_policy(LoginPolicyAction::Failure, user, host)
     }
 
     /// Go's `pkg/session.authSuccessClearCount`: the password was right, so
@@ -872,14 +866,7 @@ impl PrivilegeRegistry {
     /// # Errors
     /// [`AccountLockout`] when the account is auto-locked.
     pub fn clear_failed_login_count(&self, user: &str, host: &str) -> Result<(), AccountLockout> {
-        let mut guard = self.lock();
-        let Some(locking) = guard
-            .get_mut(&(user, host) as &dyn AccountRef)
-            .and_then(|record| record.password_locking.as_mut())
-        else {
-            return Ok(());
-        };
-        LoginPolicyAction::Success.apply(locking, user, host, self.clock.now_unix())
+        self.apply_login_policy(LoginPolicyAction::Success, user, host)
     }
 
     /// Go's `UserPrivileges.CheckPasswordExpired`, run after the password

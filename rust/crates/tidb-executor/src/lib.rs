@@ -224,11 +224,10 @@ pub use driver::plan_cache::{PlanCacheInvalidation, SessionPlanCache};
 pub use driver::planner_bridge::driver_hooks;
 pub use driver::{
     access::{
-        build_prepared_select_plan, PreparedPlanCacheEnvironment, PlanCacheExecution,
-        PlanCacheStmt,
+        PreparedPlanCacheEnvironment, PlanCacheExecution, PlanCacheStmt,
     },
     bind_statement, bound_parameter_values, check_bind,
-    build_prepared_dml_plan, parameter_count, parsed_parameter_count,
+    parameter_count, parsed_parameter_count,
     plan_query_meta_stmt_with_subqueries, prepared_query_columns, PlannedResultColumns,
     run_delete_in, run_delete_on, run_delete_stmt, run_delete_stmt_with_physical, run_insert_in,
     run_insert_on, run_insert_reporting, run_insert_stmt, run_insert_stmt_with_physical,

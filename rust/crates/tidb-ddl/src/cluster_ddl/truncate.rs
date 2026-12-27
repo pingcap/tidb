@@ -363,9 +363,7 @@ pub(super) fn on_truncate_table(
             .set(GoSharedSlice::from_vec(new_partition_ids));
     }
     active.job.fill_finished_args(Some(args));
-    let mut write = job_only_write(active.job.id, Vec::new());
-    write.schema_version = schema_version;
-    write.diff = diff;
+    let mut write = versioned_write(active.job.id, Vec::new(), schema_version, diff);
     write.created_id = Some(new_table_id);
     write.placement_bundles = placement_bundles;
     write.label_rules = label_rules.steps;

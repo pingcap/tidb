@@ -194,13 +194,7 @@ impl AuthPluginVerification {
                 column,
                 static_priv: privilege,
                 conn_state: self.conn_state.as_ref(),
-                active_roles: &roles
-                    .iter()
-                    .map(|(user, host)| tidb_parser::auth::RoleIdentity {
-                        username: user.clone(),
-                        hostname: host.clone(),
-                    })
-                    .collect::<Vec<_>>(),
+                active_roles: &role_identities(roles),
             })
         })
     }
@@ -223,14 +217,18 @@ impl AuthPluginVerification {
                     dynamic_priv: name,
                     with_grant: grantable,
                     conn_state: self.conn_state.as_ref(),
-                    active_roles: &roles
-                        .iter()
-                        .map(|(user, host)| tidb_parser::auth::RoleIdentity {
-                            username: user.clone(),
-                            hostname: host.clone(),
-                        })
-                        .collect::<Vec<_>>(),
+                    active_roles: &role_identities(roles),
                 })
             })
     }
+}
+
+fn role_identities(roles: &[Account]) -> Vec<tidb_parser::auth::RoleIdentity> {
+    roles
+        .iter()
+        .map(|(user, host)| tidb_parser::auth::RoleIdentity {
+            username: user.clone(),
+            hostname: host.clone(),
+        })
+        .collect()
 }

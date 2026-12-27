@@ -132,25 +132,10 @@ fn group_step(
     update: ResourceGroupUpdate,
     finished_state: SchemaState,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let meta = txn.meta();
-    write(&meta).map_err(|error| job_meta_error(&meta, error))?;
-    let action_type = active.job.type_;
-    let schema_id = active.job.schema_id;
-    let (schema_version, diff) = update_schema_version(
-        &meta,
-        active,
-        SchemaDiff {
-            action_type,
-            schema_id,
-            ..SchemaDiff::default()
-        },
-    )?;
+    let mut write = super::placement_policy::versioned_object_write(txn, active, write)?;
     active
         .job
-        .finish_db_job(JobState::DONE, finished_state, schema_version, None);
-    let mut write = job_only_write(active.job.id, Vec::new());
-    write.schema_version = schema_version;
-    write.diff = diff;
+        .finish_db_job(JobState::DONE, finished_state, write.schema_version, None);
     write.resource_group_update = Some(update);
     Ok(action_step(write))
 }

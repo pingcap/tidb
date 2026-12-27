@@ -373,10 +373,7 @@ pub trait PrepareExec: super::CompilerSession {
             Some(prepared) => {
                 // Go `DeallocateExec`'s `vars.RemovePreparedStmt`.
                 self.session_vars_mut().remove_prepared_stmt();
-                self.release_prepared_plans(
-                    prepared.ast.select_plan_ref().map(std::sync::Arc::as_ref),
-                    prepared.ast.dml_plan_ref().map(std::sync::Arc::as_ref),
-                );
+                self.release_prepared_plan(prepared.ast.plan_cache_stmt().map(std::sync::Arc::as_ref));
                 Ok(())
             }
             None => Err(DriverError::from(

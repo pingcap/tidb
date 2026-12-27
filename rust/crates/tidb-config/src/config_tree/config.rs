@@ -1023,7 +1023,7 @@ impl Config {
             ));
         }
         // Log level parse (Go's final check).
-        crate::config_tree::parse_log_level(&self.log.level)?;
+        tidb_log::Level::parse(&self.log.level)?;
         Ok(())
     }
 }

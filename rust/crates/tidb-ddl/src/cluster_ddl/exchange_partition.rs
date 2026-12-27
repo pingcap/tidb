@@ -231,24 +231,21 @@ fn exchange_step(
     standalone: &mut TableInfo,
     partitioned: Option<&mut TableInfo>,
 ) -> Result<DdlWrite, DdlPlanError> {
-    let meta = txn.meta();
-    let meta_error = |error| job_meta_error(&meta, error);
     let mut diff = SchemaDiff {
         action_type: active.job.type_,
         schema_id: active.job.schema_id,
         ..SchemaDiff::default()
     };
     exchange_diff(active, args, partitioned.is_some(), &mut diff);
-    let (schema_version, diff) = update_schema_version(&meta, active, diff)?;
+    let write = schema_version_write(txn, active, diff, Vec::new())?;
+    let meta = txn.meta();
+    let meta_error = |error| job_meta_error(&meta, error);
     // Go `updateTable` leaves `UpdateTS` alone under EXCHANGE PARTITION
     // (`needUpdateTs`).
     meta.update_table(active.job.schema_id, standalone).map_err(meta_error)?;
     if let Some(partitioned) = partitioned {
         meta.update_table(args.pt_schema_id, partitioned).map_err(meta_error)?;
     }
-    let mut write = job_only_write(active.job.id, Vec::new());
-    write.schema_version = schema_version;
-    write.diff = diff;
     Ok(write)
 }
 

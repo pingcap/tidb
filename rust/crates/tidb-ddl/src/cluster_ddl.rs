@@ -4948,6 +4948,28 @@ pub fn job_only_write(ddl_job_id: i64, mutations: Vec<BufferMutation>) -> DdlWri
     }
 }
 
+/// The write of a step that published `diff` under `schema_version` (the
+/// answer of `update_schema_version`).
+fn versioned_write(ddl_job_id: i64, mutations: Vec<BufferMutation>, schema_version: i64, diff: SchemaDiff) -> DdlWrite {
+    DdlWrite {
+        schema_version,
+        diff,
+        ..job_only_write(ddl_job_id, mutations)
+    }
+}
+
+/// Go `updateSchemaVersion` as a step's whole write: `diff` under a new
+/// version, beside `mutations`.
+fn schema_version_write(
+    txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    diff: SchemaDiff,
+    mutations: Vec<BufferMutation>,
+) -> Result<DdlWrite, DdlPlanError> {
+    let (schema_version, diff) = update_schema_version(&txn.meta(), active, diff)?;
+    Ok(versioned_write(active.job.id, mutations, schema_version, diff))
+}
+
 fn job_control_step(job: &Job) -> PersistedDdlActionStep {
     PersistedDdlActionStep {
         write: job_only_write(job.id, Vec::new()),

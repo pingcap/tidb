@@ -1258,9 +1258,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let join_reorder_through_proj = self.session_vars().tidb_opt_join_reorder_through_proj();
         let join_reorder_through_sel = self.session_vars().tidb_opt_join_reorder_through_sel();
         let outer_join_reorder = self.session_vars().enable_outer_join_reorder();
-        let static_partition_prune = self
-                .session_vars()
-                .partition_prune_mode().eq_ignore_ascii_case("static");
+        let static_partition_prune = !self.session_vars().is_dynamic_partition_prune_enabled();
         let new_only_full_group_by_check = self.session_vars().optimizer_enable_new_only_full_group_by_check();
         let auto_increment_in_generated = self.session_vars().enable_auto_increment_in_generated();
         let tmp_table_max_size = self.session_vars().tmp_table_size();

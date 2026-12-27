@@ -1241,10 +1241,7 @@ pub(super) fn table_step_with_diff(
     meta.update_table(database_id, info)
         .map_err(|error| job_meta_error(&meta, error))?;
     // The step's meta writes are its transaction's.
-    let mut write = job_only_write(active.job.id, Vec::new());
-    write.schema_version = schema_version;
-    write.diff = diff;
-    Ok(write)
+    Ok(versioned_write(active.job.id, Vec::new(), schema_version, diff))
 }
 
 pub(super) fn action_step(write: DdlWrite) -> PersistedDdlActionStep {
@@ -1258,10 +1255,8 @@ pub(super) fn action_step(write: DdlWrite) -> PersistedDdlActionStep {
 
 pub(super) fn reorg_step(job: &Job, reorg: AddIndexReorg) -> PersistedDdlActionStep {
     PersistedDdlActionStep {
-        write: job_only_write(job.id, Vec::new()),
-        update_raw_args: false,
-        run_error: None,
         reorg: Some(reorg),
+        ..super::job_control_step(job)
     }
 }
 

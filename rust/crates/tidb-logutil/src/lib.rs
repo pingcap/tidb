@@ -53,7 +53,6 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, FixedOffset};
 use tidb_log::{Entry, Field, Level, LoggerOptions, WriteSyncer};
 
-use tidb_hack::go_to_lower;
 use file_sink::{SharedSink, Sink};
 
 /// Default size of log files in MB (Go `DefaultLogMaxSize`).
@@ -140,20 +139,6 @@ pub fn format_slow_log_time(t: &DateTime<FixedOffset>) -> String {
         formatted.push_str(&t.format("%:z").to_string());
     }
     formatted
-}
-
-/// Parses a zap level string, case-insensitively.
-pub fn parse_level(s: &str) -> Result<Level, String> {
-    match go_to_lower(s).as_str() {
-        "debug" => Ok(Level::Debug),
-        "info" | "" => Ok(Level::Info),
-        "warn" => Ok(Level::Warn),
-        "error" => Ok(Level::Error),
-        "dpanic" => Ok(Level::DPanic),
-        "panic" => Ok(Level::Panic),
-        "fatal" => Ok(Level::Fatal),
-        _ => Err(format!("unrecognized level: {s:?}")),
-    }
 }
 
 /// The logger type (Go `*zap.Logger`): `pingcap/log`'s, so the background
@@ -284,7 +269,7 @@ pub fn err_verbose_logger() -> Logger {
 
 /// Sets the global log level (Go `SetLevel`: `log.SetLevel`).
 pub fn set_level(level: &str) -> Result<(), String> {
-    tidb_log::set_level(parse_level(level)?);
+    tidb_log::set_level(Level::parse(level)?);
     tracing_bridge::level_changed();
     log_bridge::level_changed();
     Ok(())

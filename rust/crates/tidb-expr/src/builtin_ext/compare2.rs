@@ -451,20 +451,9 @@ fn value_derived_signature(vals: &[Datum]) -> GlSignature {
 /// chooses a winner, so a vector-text mix returns a vector cell rather than
 /// the original text that happened to win the comparison.
 fn extremum_vector(vals: &[Datum], want: Ordering) -> Result<Datum, EvalError> {
-    let target = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VectorFloat32);
-    let mut values = vals.iter().map(|value| {
-        match value
-            .convert_to_in_context(&target, &tidb_datatype::ConversionContext::strict(), tidb_datatype::SessionTimeZone::utc_ref())
-            .map_err(|error| EvalError::Vector(error.to_string()))
-            .and_then(|converted| match converted.error {
-                None => Ok(converted.value),
-                Some(error) => Err(EvalError::Vector(error.message().to_owned())),
-            })?
-        {
-            Datum::VectorFloat32(value) => Ok(value),
-            _ => unreachable!("a VectorFloat32 conversion returns a vector datum"),
-        }
-    });
+    let mut values = vals
+        .iter()
+        .map(|value| Ok(super::vec::vector(value)?.expect("GREATEST/LEAST answers a NULL argument first")));
     let mut best = values
         .next()
         .expect("GREATEST/LEAST is rejected at arity zero")?;

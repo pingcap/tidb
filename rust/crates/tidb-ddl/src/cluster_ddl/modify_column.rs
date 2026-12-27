@@ -887,7 +887,7 @@ fn is_partition_column_type_changed(
 fn is_integer_type_widening(old: &tidb_datatype::FieldType, new: &tidb_datatype::FieldType) -> bool {
     old.code().is_integer_type()
         && new.code().is_integer_type()
-        && new.code().default_length_and_decimal().0 > old.code().default_length_and_decimal().0
+        && new.code().get_default_field_length_and_decimal().0 > old.code().get_default_field_length_and_decimal().0
 }
 
 /// Go `isStringLengthExtension`.

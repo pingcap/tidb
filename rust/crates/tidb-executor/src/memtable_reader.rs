@@ -454,7 +454,7 @@ impl MemTableRetriever for InstanceStateRetriever {
             ));
         }
         if table.go_lower_eq("ANALYZE_STATUS") {
-            return crate::show::stats::data_for_analyze_status_helper(
+            return crate::infoschema_reader::data_for_analyze_status_helper(
                 self.viewer.analyze_status.as_deref(),
                 &ctx.statement_memory().execution_context(),
                 &self.viewer.visibility,

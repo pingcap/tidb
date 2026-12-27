@@ -1408,20 +1408,14 @@ use tidb_driver_error::DriverError;
 use tidb_kvcache::SimpleLruCache;
 use tidb_planner_core_metrics::get_non_prep_plan_cache_unsupported_counter;
 
-/// Go SessionVars.nonPreparedPlanCacheStmts: syntax metadata only, with one
-/// definition LRU shared by SELECT and DML. Physical entries live in the
-/// session owner independently of metadata eviction.
+/// An entry of Go `SessionVars.nonPreparedPlanCacheStmts`: syntax metadata
+/// only. Physical entries live in the session owner independently of
+/// metadata eviction.
 ///
 /// Each entry keeps the privilege requests of its statement, Go's
 /// `PlanCacheStmt.VisitInfos` (`GeneratePlanCacheStmtWithAST`), which every
 /// use checks (`checkPreparedPriv`) before it binds a plan.
-#[derive(Clone)]
-pub enum NonPreparedPlan {
-    /// A parameterized query.
-    Select(std::sync::Arc<PlanCacheStmt>, NonPreparedPrivileges),
-    /// A parameterized INSERT, UPDATE or DELETE.
-    Dml(std::sync::Arc<PlanCacheStmt>, NonPreparedPrivileges),
-}
+pub type NonPreparedPlan = (std::sync::Arc<PlanCacheStmt>, NonPreparedPrivileges);
 
 /// Go `PlanCacheStmt.VisitInfos` of a non-prepared plan-cache entry.
 pub type NonPreparedPrivileges = std::sync::Arc<[crate::privilege_check::TablePrivilegeRequest]>;
@@ -1848,13 +1842,14 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
             .map(std::sync::Arc::from)
     }
 
-    /// Generates or recursively rebuilds the retained DML root for one
-    /// parameterized non-prepared statement, through the same plan object
-    /// SQL and binary PREPARE use. Answers the entry's privilege requests,
-    /// already checked (Go `GetPlanFromPlanCache`'s `checkPreparedPriv`),
-    /// with the execution.
-    #[inline(never)] // seldom run: kept out of its hot caller
-    fn bind_non_prepared_dml(
+    /// Go `getPlanFromNonPreparedPlanCache` over the parameterized statement:
+    /// the plan its entry has for these values, rebuilt or new, through the
+    /// same plan object SQL and binary PREPARE use. Answers the entry's
+    /// privilege requests with it, already checked (Go
+    /// `GetPlanFromPlanCache`'s `checkPreparedPriv`). `always_warn` is Go's
+    /// `SetAlwaysWarnSkipCache`, which EXPLAIN FORMAT = 'plan_cache' sets.
+    #[inline(never)] // seldom run: kept out of its hot callers
+    fn get_plan_from_non_prepared_plan_cache(
         &mut self,
         parameterized: &ParameterizedSelect,
         effective_statement: &Stmt,
@@ -1865,6 +1860,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         if !self.non_prepared_plan_cache_allowed(effective_statement) {
             return Ok(None);
         }
+        let lookup_start = tidb_goruntime::time::Instant::now();
         let Some(environment) =
             crate::plan_cache_utils::prepared_plan_cache_environment_for_binding(
                 self,
@@ -1873,76 +1869,42 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         else {
             return Ok(None);
         };
-        let lookup_start = tidb_goruntime::time::Instant::now();
         let (plan, requests) = match self.non_prepared_plan_cache_mut().get(&parameterized.key) {
-            Some(NonPreparedPlan::Dml(plan, requests)) => (plan, requests),
-            Some(_) => return Ok(None),
+            Some(entry) => entry,
             None => {
-                let plan = {
-                    let Ok(catalog) = self.plan_cache_catalog() else {
-                        return Ok(None);
-                    };
-                    let Ok(Some(plan)) = crate::plan_cache::build_prepared_dml_plan(
-                        &parameterized.statement,
-                        parameterized.values.len(),
-                        &catalog,
-                        self.get_session_vars().current_db.as_str(),
-                    ) else {
-                        return Ok(None);
-                    };
-                    plan
+                let Some(plan) = PlanCacheStmt::new(
+                    &parameterized.statement,
+                    parameterized.values.len(),
+                    self.get_session_vars().current_db.as_str(),
+                ) else {
+                    return Ok(None);
                 };
                 let Some(requests) = self.non_prepared_privilege_requests(&parameterized.statement)
                 else {
                     return Ok(None);
                 };
-                let plan = std::sync::Arc::new(
-                    plan.with_sql(&parameterized.key)
-                        .with_non_prepared_stats_tables()
-                        .with_exact_decimal_param_offsets(&parameterized.exact_decimal_param_offsets),
+                let entry = (
+                    std::sync::Arc::new(
+                        plan.with_sql(&parameterized.key)
+                            .with_non_prepared_stats_tables()
+                            .with_exact_decimal_param_offsets(&parameterized.exact_decimal_param_offsets),
+                    ),
+                    requests,
                 );
                 let capacity = self.session_plan_cache_capacity();
-                self.non_prepared_plan_cache_mut().put(
-                    parameterized.key.clone(),
-                    NonPreparedPlan::Dml(
-                        std::sync::Arc::clone(&plan),
-                        std::sync::Arc::clone(&requests),
-                    ),
-                    capacity,
-                );
-                (plan, requests)
+                self.non_prepared_plan_cache_mut()
+                    .put(parameterized.key.clone(), entry.clone(), capacity);
+                entry
             }
         };
         self.check_table_privilege_requests(&requests)?;
-        Ok(self
-            .bind_non_prepared_dml_plan(
-                &plan,
-                parameterized,
-                effective_statement,
-                binding,
-                &environment,
-                lookup_start,
-                always_warn,
-            )
-            .map(|execution| (execution, requests)))
-    }
-
-    /// [`Self::bind_non_prepared_dml`]'s lookup or replan of the entry.
-    fn bind_non_prepared_dml_plan(
-        &mut self,
-        plan: &std::sync::Arc<PlanCacheStmt>,
-        parameterized: &ParameterizedSelect,
-        effective_statement: &Stmt,
-        binding: Option<&SqlBinding>,
-        environment: &std::sync::Arc<crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
-        lookup_start: tidb_goruntime::time::Instant,
-        always_warn: bool,
-    ) -> Option<crate::plan_cache::PlanCacheExecution> {
         self.configure_session_plan_cache();
-        {
-            let catalog = self.plan_cache_catalog().ok()?;
+        let cached = {
+            let Ok(catalog) = self.plan_cache_catalog() else {
+                return Ok(None);
+            };
             let hooks = self.planning_hooks(&catalog);
-            if let Some(execution) = plan.bind_cached_for_statement(
+            plan.bind_cached_for_statement(
                 &*hooks,
                 self.plan_cache_rebuild(),
                 &parameterized.values,
@@ -1951,7 +1913,10 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
                 &crate::plan_cache_utils::plan_cache_dirty_tables(self),
                 &environment,
                 effective_statement,
-            ) {
+            )
+        };
+        let execution = match cached {
+            Some(execution) => {
                 // Go `GetPlanFromPlanCache`'s hit arm; `lookupPlanCache`'s
                 // defer observes the lookup duration on hits only.
                 tidb_planner_core_metrics::inc_plan_cache_hit(true);
@@ -1959,157 +1924,26 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
                     self.plan_cache_rebuild().uses_instance(),
                 )
                 .observe(lookup_start.elapsed().as_secs_f64());
-                return Some(execution);
+                Some(execution)
             }
-        }
-        // Go's miss arm re-plans; its miss counter records the replan.
-        tidb_planner_core_metrics::plan_cache_miss_counter(true).inc();
-        // A statement the cache cannot plan reports why on the ordinary path.
-        self.generate_new_plan(plan, &parameterized.values, environment, effective_statement, binding, Some(always_warn))
-            .ok()
-            .flatten()
-    }
-
-    /// Generates or recursively rebuilds the physical plan owned by one
-    /// parameterized non-prepared statement. This is Go's
-    /// `GetPlanFromPlanCache(..., isNonPrepared=true)` over the same Rust plan
-    /// object SQL and binary PREPARE use.
-    fn bind_non_prepared_select(
-        &mut self,
-        parameterized: &ParameterizedSelect,
-        effective_statement: &Stmt,
-        binding: Option<&SqlBinding>,
-    ) -> Result<Option<crate::plan_cache::PlanCacheExecution>, DriverError> {
-        self.bind_non_prepared_select_warning(
-            parameterized,
-            effective_statement,
-            binding,
-            false,
-        )
-    }
-
-    /// [`Self::bind_non_prepared_select`]; `always_warn` is Go's
-    /// `SetAlwaysWarnSkipCache`, which EXPLAIN FORMAT = 'plan_cache' sets.
-    /// The entry's privilege requests are checked first (Go
-    /// `GetPlanFromPlanCache`'s `checkPreparedPriv`).
-    fn bind_non_prepared_select_warning(
-        &mut self,
-        parameterized: &ParameterizedSelect,
-        effective_statement: &Stmt,
-        binding: Option<&SqlBinding>,
-        always_warn: bool,
-    ) -> Result<Option<crate::plan_cache::PlanCacheExecution>, DriverError> {
-        if !self.non_prepared_plan_cache_allowed(effective_statement) {
-            return Ok(None);
-        }
-        let lookup_start = tidb_goruntime::time::Instant::now();
-        let Some(environment) =
-            crate::plan_cache_utils::prepared_plan_cache_environment_for_binding(
-                self,
-                binding.map(|binding| binding.bind_sql.as_str()),
-            )
-        else {
-            return Ok(None);
-        };
-        let (plan, requests) = match self.non_prepared_plan_cache_mut().get(&parameterized.key) {
-            Some(NonPreparedPlan::Select(plan, requests)) => (plan, requests),
-            Some(_) => return Ok(None),
             None => {
-                let ctx = self.non_prepared_statement_context();
-                let plan = {
-                    let Ok(catalog) = self.plan_cache_catalog() else {
-                        return Ok(None);
-                    };
-                    let Some(plan) = crate::plan_cache::build_prepared_select_plan(
-                        &parameterized.statement,
-                        parameterized.values.len(),
-                        &catalog,
-                        self.get_session_vars().current_db.as_str(),
-                        &ctx,
-                    ) else {
-                        return Ok(None);
-                    };
-                    plan
-                };
-                let Some(requests) = self.non_prepared_privilege_requests(&parameterized.statement)
-                else {
-                    return Ok(None);
-                };
-                let plan = std::sync::Arc::new(
-                    plan.with_sql(&parameterized.key)
-                        .with_non_prepared_stats_tables()
-                        .with_exact_decimal_param_offsets(&parameterized.exact_decimal_param_offsets),
-                );
-                let capacity = self.session_plan_cache_capacity();
-                self.non_prepared_plan_cache_mut().put(
-                    parameterized.key.clone(),
-                    NonPreparedPlan::Select(
-                        std::sync::Arc::clone(&plan),
-                        std::sync::Arc::clone(&requests),
-                    ),
-                    capacity,
-                );
-                (plan, requests)
+                // Go's miss arm re-plans; its miss counter records the replan.
+                tidb_planner_core_metrics::plan_cache_miss_counter(true).inc();
+                // A statement the cache cannot plan reports why on the
+                // ordinary path.
+                self.generate_new_plan(
+                    &plan,
+                    &parameterized.values,
+                    &environment,
+                    effective_statement,
+                    binding,
+                    Some(always_warn),
+                )
+                .ok()
+                .flatten()
             }
         };
-        self.check_table_privilege_requests(&requests)?;
-        Ok(self.bind_non_prepared_select_plan(
-            &plan,
-            parameterized,
-            effective_statement,
-            binding,
-            &environment,
-            lookup_start,
-            always_warn,
-        ))
-    }
-
-    /// [`Self::bind_non_prepared_select_warning`]'s lookup or replan of the
-    /// entry.
-    fn bind_non_prepared_select_plan(
-        &mut self,
-        plan: &std::sync::Arc<PlanCacheStmt>,
-        parameterized: &ParameterizedSelect,
-        effective_statement: &Stmt,
-        binding: Option<&SqlBinding>,
-        environment: &std::sync::Arc<crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
-        lookup_start: tidb_goruntime::time::Instant,
-        always_warn: bool,
-    ) -> Option<crate::plan_cache::PlanCacheExecution> {
-        self.configure_session_plan_cache();
-        let observe = |start: tidb_goruntime::time::Instant| {
-            tidb_planner_core_metrics::get_plan_cache_lookup_duration(
-                self.plan_cache_rebuild().uses_instance(),
-            )
-            .observe(start.elapsed().as_secs_f64());
-        };
-        {
-            let catalog = self.plan_cache_catalog().ok()?;
-            let hooks = self.planning_hooks(&catalog);
-            if let Some(execution) = plan.bind_cached_for_statement(
-                &*hooks,
-                self.plan_cache_rebuild(),
-                &parameterized.values,
-                &catalog,
-                self.get_session_vars().current_db.as_str(),
-                &crate::plan_cache_utils::plan_cache_dirty_tables(self),
-                &environment,
-                effective_statement,
-            ) {
-                // Go `GetPlanFromPlanCache`'s hit arm. Go's `lookupPlanCache`
-                // defer observes the lookup duration ONLY when it hit; a
-                // miss/re-plan records the miss counter and nothing else.
-                tidb_planner_core_metrics::inc_plan_cache_hit(true);
-                observe(lookup_start);
-                return Some(execution);
-            }
-        }
-        // Go's miss arm re-plans; its miss counter records the replan.
-        tidb_planner_core_metrics::plan_cache_miss_counter(true).inc();
-        // A statement the cache cannot plan reports why on the ordinary path.
-        self.generate_new_plan(plan, &parameterized.values, environment, effective_statement, binding, Some(always_warn))
-            .ok()
-            .flatten()
+        Ok(execution.map(|execution| (execution, requests)))
     }
 
     /// Whether `@@last_plan_from_cache` should report a hit, which is the

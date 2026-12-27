@@ -24,6 +24,7 @@ regex = { workspace = true }
 rustix = { workspace = true }
 tidb-hack = { path = "../tidb-hack" }
 tidb-naming = { path = "../tidb-naming" }
+tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-resourcegroup-ruv2 = { path = "../tidb-resourcegroup-ruv2" }

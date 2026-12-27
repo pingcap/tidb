@@ -733,9 +733,7 @@ pub(super) fn on_rename_table(
                 &GoSharedPointerSlice::from(finished),
             );
         }
-        let mut write = job_only_write(active.job.id, mutations);
-        write.schema_version = schema_version;
-        write.diff = diff;
+        let write = versioned_write(active.job.id, mutations, schema_version, diff);
         return Ok(PersistedDdlActionStep {
             write,
             update_raw_args: true,
@@ -869,9 +867,7 @@ pub(super) fn on_rename_table(
     push_version(txn, &diff)?;
     active.job.last_schema_version = schema_version;
     active.job.schema_state = SchemaState::PUBLIC;
-    let mut write = job_only_write(active.job.id, mutations);
-    write.schema_version = schema_version;
-    write.diff = diff;
+    let mut write = versioned_write(active.job.id, mutations, schema_version, diff);
     write.label_rules = label_rules.steps;
     Ok(PersistedDdlActionStep {
         write,

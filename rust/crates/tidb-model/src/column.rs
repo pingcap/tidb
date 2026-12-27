@@ -960,7 +960,7 @@ impl ColumnInfo {
             change_state_info: None,
             version: 0,
         };
-        let (flen, decimal) = FieldTypeCode::LongLong.default_length_and_decimal();
+        let (flen, decimal) = FieldTypeCode::LongLong.get_default_field_length_and_decimal();
         c.set_flen(flen);
         c.set_decimal(decimal);
         c.set_charset(CHARSET_BIN);

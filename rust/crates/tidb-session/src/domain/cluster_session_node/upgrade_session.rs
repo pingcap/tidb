@@ -35,18 +35,16 @@ struct BootstrapSession<'a> {
 
 impl UpgradeSession for BootstrapSession<'_> {
     fn execute_internal(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>, MysqlError> {
-        let mut result = None;
         cluster_stats_session(&*self.context)
             .with_session(|session| {
                 // Go `runInBootstrapSession` / `upgradeStarterBootstrapWithFile`:
                 // the bootstrap session carries `sessionctx.Initing`.
                 tidb_context::ValueStoreContext::set_value(&mut *session.session, tidb_sessionctx::INITING, Box::new(true));
-                result = Some(session.execute_internal(sql));
+                let result = session.execute_internal(sql);
                 tidb_context::ValueStoreContext::clear_value(&mut *session.session, tidb_sessionctx::INITING);
-                Ok(())
+                Ok(result)
             })
-            .map_err(|error| MysqlError::unknown(error.to_string()))?;
-        result.expect("the session ran the statement")
+            .map_err(|error| MysqlError::unknown(error.to_string()))?
     }
 
     fn set_global_sys_var(&mut self, name: &str, value: &str) -> Result<(), String> {
@@ -71,14 +69,9 @@ impl UpgradeSession for BootstrapSession<'_> {
     }
 
     fn parse(&mut self, sql: &str) -> Result<Vec<tidb_ast::Stmt>, MysqlError> {
-        let mut result = None;
         cluster_stats_session(&*self.context)
-            .with_session(|session| {
-                result = Some(session.session.parse_statements(sql).map_err(MysqlError::from));
-                Ok(())
-            })
-            .map_err(|error| MysqlError::unknown(error.to_string()))?;
-        result.expect("the session parsed the statement")
+            .with_session(|session| Ok(session.session.parse_statements(sql).map_err(MysqlError::from)))
+            .map_err(|error| MysqlError::unknown(error.to_string()))?
     }
 
     fn affected_rows(&mut self) -> Result<u64, MysqlError> {
@@ -157,14 +150,9 @@ pub fn load_global_vars_from_system_db(domain: &Arc<Domain>) -> Result<(String, 
         )
         .map_err(|error| error.to_string())?
         .into_owned();
-        let mut result = None;
-        cluster_stats_session(&*context)
-            .with_session(|session| {
-                result = Some(session.execute_internal(&sql));
-                Ok(())
-            })
-            .map_err(|error| error.to_string())?;
-        let rows = result.expect("the session ran the statement").map_err(|error| error.error_string())?;
+        let rows = cluster_stats_session(&*context)
+            .with_session(|session| Ok(session.execute_internal(&sql)))
+            .map_err(|error| error.to_string())?.map_err(|error| error.error_string())?;
         let Some(row) = rows.first() else {
             return Err(crate::session_errors::ERR_RESULT_IS_EMPTY.to_string());
         };
@@ -321,15 +309,9 @@ fn provision_accounts_on_worker(
     let desired = &accounts.users;
     let context = super::open_pool_session(domain, 0)?;
     let run = |sql: &str| -> Result<Vec<Vec<Datum>>, String> {
-        let mut result = None;
         cluster_stats_session(&*context)
-            .with_session(|session| {
-                result = Some(session.execute_internal(sql));
-                Ok(())
-            })
-            .map_err(|error| error.to_string())?;
-        result
-            .expect("the session ran the statement")
+            .with_session(|session| Ok(session.execute_internal(sql)))
+            .map_err(|error| error.to_string())?
             .map_err(|error| error.message)
     };
     let text = |datum: &Datum| match datum {
@@ -375,7 +357,7 @@ fn provision_accounts_on_worker(
 
 /// Go `LoadPrivilegeLoop`'s first act on its own session (`ses[3]` of
 /// `bootstrapSessionImpl`, not one of the system pool's):
-/// `ExecuteInternal(ctx, "set @@autocommit = 1")`. Being that session's
+/// `ExecuteInternal(ctx, "set autocommit = 1")`. Being that session's
 /// first statement, it also loads the session's copy of the global tier,
 /// which builds the sysvar cache before `LoadSysVarCacheLoop` starts.
 pub fn init_privilege_loop_session(domain: &Arc<Domain>) -> Result<(), String> {
@@ -383,15 +365,9 @@ pub fn init_privilege_loop_session(domain: &Arc<Domain>) -> Result<(), String> {
         scope
             .spawn_with(std::thread::Builder::new().name("tidb-privilege-loop".into()).stack_size(tidb_worker_stack::SQL_WORKER_STACK_BYTES), || {
                 let context = super::open_pool_session(domain, 0)?;
-                let mut result = None;
                 cluster_stats_session(&*context)
-                    .with_session(|session| {
-                        result = Some(session.execute_internal("set @@autocommit = 1"));
-                        Ok(())
-                    })
-                    .map_err(|error| error.to_string())?;
-                result
-                    .expect("the session ran the statement")
+                    .with_session(|session| Ok(session.execute_internal("set autocommit = 1")))
+                    .map_err(|error| error.to_string())?
                     .map(drop)
                     .map_err(|error| error.message)
             })

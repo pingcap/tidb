@@ -1281,7 +1281,7 @@ pub fn cacheable_context<'a, S: crate::plan_cache_utils::PlanCacheSessionContext
             tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY,
             tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY,
         ),
-        dynamic_partition_prune: vars.partition_prune_mode().eq_ignore_ascii_case("dynamic"),
+        dynamic_partition_prune: vars.is_dynamic_partition_prune_enabled(),
         disable_partition_cache: fix_control.get_bool_with_default(tidb_fixcontrol::FIX_33031, false),
         enable_generated_columns: fix_control.get_bool_with_default(tidb_fixcontrol::FIX_45798, true),
         // Go `getMaxParamLimit`: zero is no limit.

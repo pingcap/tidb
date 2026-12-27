@@ -1136,14 +1136,15 @@ mod tests {
 
         let details = tidb_execdetails::exec_details::SyncExecDetails::default();
         details.merge_cop_exec_details(
-            Some(&tidb_execdetails::exec_details::CopExecDetails {
-                callee_address: "store1".to_owned(),
-                time_detail: tidb_execdetails::exec_details::TimeDetail {
-                    process_time: Duration::from_millis(30),
-                    ..Default::default()
-                },
+            None,
+            &tidb_execdetails::exec_details::TimeDetail {
+                process_time: Duration::from_millis(30),
                 ..Default::default()
-            }),
+            },
+            "store1",
+            Duration::ZERO,
+            &[],
+            &[],
             Duration::from_millis(40),
         );
         info.stmt_exec_details = Some(Arc::new(details));

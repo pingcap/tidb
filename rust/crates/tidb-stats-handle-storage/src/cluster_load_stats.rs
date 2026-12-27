@@ -229,7 +229,7 @@ fn loaded_table(
 fn loaded_columns(table: &Table) -> Vec<ClusterStatsItem> {
     table
         .hist_coll
-        .stable_columns()
+        .stable_order_col_slice()
         .into_iter()
         .map(|column| {
             ClusterStatsItem {
@@ -250,7 +250,7 @@ fn loaded_columns(table: &Table) -> Vec<ClusterStatsItem> {
 fn loaded_indexes(table: &Table) -> Vec<ClusterStatsItem> {
     table
         .hist_coll
-        .stable_indices()
+        .stable_order_idx_slice()
         .into_iter()
         .map(|index| {
             ClusterStatsItem {

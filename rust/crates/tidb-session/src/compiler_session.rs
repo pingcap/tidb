@@ -113,8 +113,8 @@ impl tidb_executor::compiler::CompilerSession for Session {
         Session::retrieving_memory_tables(self, ctx, run)
     }
 
-    fn release_prepared_plans(&self, select: Option<&tidb_executor::PlanCacheStmt>, dml: Option<&tidb_executor::PlanCacheStmt>) {
-        Session::release_prepared_plans(self, select, dml)
+    fn release_prepared_plan(&self, plan: Option<&tidb_executor::PlanCacheStmt>) {
+        Session::release_prepared_plan(self, plan)
     }
 
     fn bind_variables(&mut self, stmt: &mut Stmt) -> Result<(), DriverError> {

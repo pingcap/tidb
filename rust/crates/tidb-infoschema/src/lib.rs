@@ -800,15 +800,21 @@ impl SessionExtendedInfoSchema {
         if self.v2_origin.is_some() { self.v2_steps.push((version, self.stored_schemas())); }
     }
 
-    /// Go `SessionExtendedInfoSchema.TableByName`: fallible owned lookup.
-    pub fn try_table_handle_by_key(&self, key: &CatalogTableKey) -> Result<Option<Arc<TableEntry>>, cluster_catalog::ClusterCatalogError> {
+    /// Go `SessionExtendedInfoSchema.TableByName`: a local temporary table
+    /// hides the stored one, which a V2 schema may have to load.
+    fn try_table_by_key(&self, key: &CatalogTableKey) -> Result<Option<&Arc<TableEntry>>, cluster_catalog::ClusterCatalogError> {
         if let Some(entry) = self.local_temporary_entry(key).or_else(|| self.schema.databases.get(&key.database).and_then(|db| db.tables.get(&key.table))) {
-            return Ok(Some(entry.clone()));
+            return Ok(Some(entry));
         }
         match self.v2() {
-            Some(v2) => self.v2_pins.get(v2, key).map(|t| t.map(|t| t.table.clone())),
+            Some(v2) => self.v2_pins.get(v2, key).map(|t| t.map(|t| &t.table)),
             None => Ok(None),
         }
+    }
+
+    /// Go `SessionExtendedInfoSchema.TableByName`: fallible owned lookup.
+    pub fn try_table_handle_by_key(&self, key: &CatalogTableKey) -> Result<Option<Arc<TableEntry>>, cluster_catalog::ClusterCatalogError> {
+        self.try_table_by_key(key).map(|entry| entry.cloned())
     }
 
     /// Go `InfoSchema.TableInfoByID` (storage failures return not found).
@@ -866,14 +872,9 @@ impl SessionExtendedInfoSchema {
 
     /// Go `TableByName`: preserve storage errors at fallible SQL entrypoints.
     pub fn try_get_in(&self, database: &str, name: &str) -> Result<Option<&TableEntry>, DriverError> {
-        let key = CatalogTableKey::new(database, name);
-        if let Some(entry) = self.local_temporary_entry(&key).or_else(|| self.schema.databases.get(&key.database).and_then(|db| db.tables.get(&key.table))) {
-            return Ok(Some(entry.as_ref()));
-        }
-        match self.v2() {
-            Some(v2) => self.v2_pins.get(v2, &key).map(|t| t.map(|t| t.table.as_ref())).map_err(|e| DriverError::from(e.to_mysql_error())),
-            None => Ok(None),
-        }
+        self.try_table_by_key(&CatalogTableKey::new(database, name))
+            .map(|entry| entry.map(Arc::as_ref))
+            .map_err(|e| DriverError::from(e.to_mysql_error()))
     }
 
     /// Go IsV2.
@@ -1728,16 +1729,8 @@ impl SessionExtendedInfoSchema {
             self.resource_groups().cloned().collect(),
             self.schema_meta_version(),
         );
-        copied.schema_mut().schema_ts = self.schema.schema_ts;
-        copied.schema_mut().uses_infoschema_v2 = self.schema.uses_infoschema_v2;
+        copied.inherit_loader_state(self);
         copied.schema_mut().masking_policies = Arc::new(self.schema.masking_policies.clone_for_builder());
-        copied.v2_origin = self.v2_origin.clone();
-        copied.v2_steps = self.v2_steps.clone();
-        copied.set_schema_commit_ts(self.schema_commit_ts());
-        copied.schema_mut().empty_schema_versions = self.schema.empty_schema_versions.clone();
-        copied.schema_mut().foreign_keys_present = self.schema.foreign_keys_present;
-        copied.schema_mut().table_locks_present = self.schema.table_locks_present;
-        copied.schema_mut().table_modes_present = self.schema.table_modes_present;
         copied
     }
 

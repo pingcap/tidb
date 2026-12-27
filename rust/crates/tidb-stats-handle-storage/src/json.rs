@@ -233,7 +233,7 @@ pub fn gen_json_table_from_stats(
     predicate_columns: Option<Vec<Option<JsonPredicateColumn>>>,
 ) -> Result<JsonTable, LoadStatsError> {
     let mut columns = BTreeMap::new();
-    for column in table.hist_coll.stable_columns() {
+    for column in table.hist_coll.stable_order_col_slice() {
         let name = column
             .info
             .as_ref()
@@ -255,7 +255,7 @@ pub fn gen_json_table_from_stats(
         );
     }
     let mut indices = BTreeMap::new();
-    for index in table.hist_coll.stable_indices() {
+    for index in table.hist_coll.stable_order_idx_slice() {
         let name = index
             .info
             .as_ref()

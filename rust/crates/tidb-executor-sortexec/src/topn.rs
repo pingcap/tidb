@@ -770,13 +770,8 @@ where
         self.account()?;
 
         // Phase 2: heapify, trim to `totalLimit`, then stream the rest of the
-        // child through the heap. The cop-layer shape builds by pushes
-        // instead (its tie layout is what go's coprocessor returns).
-        if self.cop_heap {
-            self.heap.build_by_pushes();
-        } else {
-            self.heap.heap_init();
-        }
+        // child through the heap.
+        self.heap.heap_init();
         self.heap.trim_to_total_limit();
         self.heap.take_cmp_err()?;
         if self.need_spill.load(SeqCst) {
@@ -840,31 +835,10 @@ where
         }
     }
 
-    /// Go `spillHeap`: sort the heap's retained rows ASCENDING, write them out
-    /// as one run, and clear the heap (Go `chkHeap.clear`).
+    /// Go `topNSpillHelper.spillHeap` of a heap that still has to be sorted.
     fn spill_heap(&mut self) -> Result<(), ExecError> {
         self.sort_survivors_ascending()?;
-        if !self.heap.is_empty() {
-            let field_types = self.child.ret_field_types().to_vec();
-            // The heap's store and its sorted pointers ARE the run: they are
-            // read straight out rather than copied into a second store.
-            let run = SpilledRun::write(
-                &field_types,
-                self.heap.chunks(),
-                self.heap.row_ptrs(),
-                self.heap.idx(),
-                self.spill_chunk_size,
-                &self.disk_tracker,
-                self.memory.spill_storage(),
-                &self.memory,
-            )?;
-            self.runs.push(run);
-            self.spilled_runs += 1;
-        }
-        self.heap.clear();
-        self.tracker.replace_bytes_used(0)?;
-        self.need_spill.store(false, SeqCst);
-        Ok(())
+        self.spill_sorted_heap(0)
     }
 
     /// Go `generateTopNResultsWhenNoSpillTriggered` -> `spillHeap` when an
@@ -872,15 +846,22 @@ where
     /// pointer order is already ascending; only the suffix at `idx` remains
     /// to be written, because rows before it have reached the caller.
     fn spill_remaining_heap(&mut self) -> Result<(), ExecError> {
-        let start = self.heap.idx().min(self.heap.len());
-        let remaining = self.heap.row_ptrs()[start..].to_vec();
-        if !remaining.is_empty() {
+        self.spill_sorted_heap(self.heap.idx())
+    }
+
+    /// Writes the sorted heap's rows from `start` on out as one run and clears
+    /// the heap (Go `chkHeap.clear`). The heap's store and its sorted pointers
+    /// ARE the run: they are read straight out rather than copied into a
+    /// second store.
+    fn spill_sorted_heap(&mut self, start: usize) -> Result<(), ExecError> {
+        let rows = &self.heap.row_ptrs()[start.min(self.heap.len())..];
+        if !rows.is_empty() {
             let field_types = self.child.ret_field_types().to_vec();
             let run = SpilledRun::write(
                 &field_types,
                 self.heap.chunks(),
-                &remaining,
-                start,
+                rows,
+                self.heap.idx(),
                 self.spill_chunk_size,
                 &self.disk_tracker,
                 self.memory.spill_storage(),

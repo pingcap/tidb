@@ -2590,17 +2590,15 @@ impl<'s> ClusterServerSession<'s> {
         // -- an uncorrelated subquery evaluated during optimization included
         // -- reads the statement's snapshot. The candidate is bound inside
         // the statement lifecycle below.
-        let select_candidate = if !cache_allowed {
-            None
-        } else {
-            statement.select_plan_ref()
-        };
+        let candidate = cache_allowed.then(|| statement.plan_cache_stmt()).flatten();
+        let is_query = |plan: &&std::sync::Arc<tidb_executor::PlanCacheStmt>| matches!(plan.statement(), Stmt::Query(_));
+        let select_candidate = candidate.filter(is_query);
         let fast_select = select_candidate.is_some();
         // A cacheable prepared DML is looked up inside the statement
         // lifecycle below, as a SELECT is: a miss's `Optimize` evaluates an
         // uncorrelated subquery against the statement's snapshot (Go reads
         // it through the provider `ExecuteStmt` started before `Compile`).
-        let dml_candidate = cache_allowed.then(|| statement.dml_plan_ref()).flatten();
+        let dml_candidate = candidate.filter(|plan| !is_query(plan));
         let direct_dml = dml_candidate.is_some();
         let direct = fast_select || direct_dml;
         // A retained SELECT a cached plan may serve only needs its values
@@ -4217,20 +4215,8 @@ impl tidb_executor::trace::TraceExecSession for ClusterServerSession<'_> {
 
 /// Go `StatementContext.RedactExecError` of a statement that redacts its
 /// diagnostics, over the error the session reports.
-fn redact_query_error(mut error: MysqlError) -> MysqlError {
-    use tidb_stmtctx::masking_diagnostics::{redact_masking_diagnostic, Redacted, MASKING_DIAGNOSTIC_HIDDEN};
-    let code = error
-        .identity
-        .and_then(|identity| u16::try_from(identity.code().value()).ok())
-        .or((error.code != 1105).then_some(error.code));
-    match redact_masking_diagnostic(code, &error.message, true) {
-        Redacted::Keep => error,
-        Redacted::Message(message) => {
-            error.message = message;
-            error
-        }
-        Redacted::Hidden => MysqlError::unknown(MASKING_DIAGNOSTIC_HIDDEN),
-    }
+fn redact_query_error(error: MysqlError) -> MysqlError {
+    tidb_executor::adapter::redact_mysql_error(error.clone()).unwrap_or(error)
 }
 
 #[cfg(test)]

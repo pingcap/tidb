@@ -1804,6 +1804,12 @@ impl SessionVars {
         &self.partition_prune_mode
     }
 
+    /// Go `SessionVars.IsDynamicPartitionPruneEnabled`.
+    #[must_use]
+    pub fn is_dynamic_partition_prune_enabled(&self) -> bool {
+        self.partition_prune_mode() == "dynamic"
+    }
+
     /// Go `SessionVars.EnableINLJoinInnerMultiPattern`.
     #[must_use]
     pub const fn enable_inl_join_inner_multi_pattern(&self) -> bool {

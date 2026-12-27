@@ -464,7 +464,7 @@ impl DistSqlStats {
     /// Go `r.ctx.ExecDetails.MergeCopExecDetails(&copStats.CopExecDetails, duration)`.
     pub(crate) fn merge_cop_exec_details(&self, cop_stats: &ResponseRuntimeStats, duration: StdDuration) {
         if let Some(exec_details) = &self.exec_details {
-            exec_details.merge_cop_exec_details_borrowed(
+            exec_details.merge_cop_exec_details(
                 cop_stats.scan_detail.as_ref(),
                 &cop_stats.time_detail,
                 &cop_stats.callee_address,

@@ -171,12 +171,12 @@ pub fn matches_output_type(output: &FieldType, input: &FieldType) -> bool {
     if !tidb_charset::get_charset_info(input.charset_name()).is_ok_and(|charset| charset.maxlen > 1) {
         return false;
     }
-    if input.flen() != i64::from(FieldTypeCode::Blob.get_default_field_length_and_decimal().0) {
+    if input.flen() != FieldTypeCode::Blob.get_default_field_length_and_decimal().0 {
         return false;
     }
     let mut promoted = input.clone();
     promoted.set_code(FieldTypeCode::MediumBlob);
-    promoted.set_flen(i64::from(FieldTypeCode::MediumBlob.get_default_field_length_and_decimal().0));
+    promoted.set_flen(FieldTypeCode::MediumBlob.get_default_field_length_and_decimal().0);
     output.equal(&promoted)
 }
 

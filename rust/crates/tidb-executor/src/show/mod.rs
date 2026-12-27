@@ -28,7 +28,6 @@ pub mod create_placement_policy;
 pub mod exec;
 pub mod index;
 pub mod placement;
-pub mod stats;
 
 /// The `ShowBaseExtractor` of a planned SHOW, as Go's fetchers read it.
 pub type Extractor<'a> = Option<&'a tidb_planner::show_predicate_extractor::ShowBaseExtractor>;

@@ -265,7 +265,7 @@ impl WaitGroup {
 
 /// Go `sleep(ctx, d)`.
 pub fn sleep(ctx: &Context, nanoseconds: i64) {
-    ctx.wait_done(Duration::from_nanos(nanoseconds.max(0) as u64));
+    ctx.sleep(Duration::from_nanos(nanoseconds.max(0) as u64));
 }
 
 /// Go `withRecoverUntil`, whose `util.WithRecovery` recovers a panic and reruns

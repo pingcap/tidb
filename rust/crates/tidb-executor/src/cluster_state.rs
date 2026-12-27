@@ -29,7 +29,7 @@ use crate::DriverError;
 
 use crate::memtable_reader::ViewerState;
 use std::sync::Arc;
-use crate::infoschema_reader::datetime_datum;
+use crate::infoschema_reader::unix_time_datum;
 use crate::memtable_reader::go_uptime_string;
 
 
@@ -308,7 +308,7 @@ impl ViewerState {
                     if redact {
                         Datum::Null
                     } else {
-                        datetime_datum(start)
+                        unix_time_datum(start)
                     },
                     if redact { Datum::Null } else { text(&uptime) },
                     Datum::UInt(info.server_id),

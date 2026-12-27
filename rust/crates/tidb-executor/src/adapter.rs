@@ -952,24 +952,30 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
 /// replaced.
 #[must_use]
 pub fn redact_exec_error(ctx: &crate::StmtContext, error: tidb_driver_error::DriverError) -> tidb_driver_error::DriverError {
-    use tidb_stmtctx::masking_diagnostics::{Redacted, MASKING_DIAGNOSTIC_HIDDEN};
     if !ctx.redact_diagnostics() {
         return error;
     }
-    let reported = error.clone().to_mysql_error();
+    redact_mysql_error(error.clone().to_mysql_error())
+        .map_or(error, tidb_driver_error::DriverError::Mysql)
+}
+
+/// [`redact_exec_error`] of a statement known to redact its diagnostics:
+/// `None` where the error may be reported as it is.
+#[must_use]
+pub fn redact_mysql_error(mut reported: crate::MysqlError) -> Option<crate::MysqlError> {
+    use tidb_stmtctx::masking_diagnostics::{redact_masking_diagnostic, Redacted, MASKING_DIAGNOSTIC_HIDDEN};
     // The terror's own code; Rust keeps a classless coded error where Go
     // keeps the terror.
     let code = reported
         .identity
         .and_then(|identity| u16::try_from(identity.code().value()).ok())
         .or((reported.code != tidb_errno::errcode::ErrUnknown).then_some(reported.code));
-    match ctx.redact_exec_error(code, &reported.message) {
-        Redacted::Keep => error,
+    match redact_masking_diagnostic(code, &reported.message, true) {
+        Redacted::Keep => None,
         Redacted::Message(message) => {
-            let mut redacted = reported;
-            redacted.message = message;
-            tidb_driver_error::DriverError::Mysql(redacted)
+            reported.message = message;
+            Some(reported)
         }
-        Redacted::Hidden => tidb_driver_error::DriverError::Mysql(crate::MysqlError::unknown(MASKING_DIAGNOSTIC_HIDDEN)),
+        Redacted::Hidden => Some(crate::MysqlError::unknown(MASKING_DIAGNOSTIC_HIDDEN)),
     }
 }

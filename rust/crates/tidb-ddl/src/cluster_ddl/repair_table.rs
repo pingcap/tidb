@@ -321,8 +321,5 @@ pub(super) fn on_repair_table(
         schema_version,
         Some(table),
     );
-    let mut write = job_only_write(active.job.id, Vec::new());
-    write.schema_version = schema_version;
-    write.diff = diff;
-    Ok(action_step(write))
+    Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)))
 }

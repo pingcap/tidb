@@ -129,7 +129,7 @@ impl Session {
             && ast.snapshot_ts_evaluator().is_none()
             && self.prepared_plan_cache_allowed_for_statement(&effective_statement)
         {
-            let cached = match ast.select_plan_ref() {
+            let cached = match ast.plan_cache_stmt() {
                 Some(plan) => self.get_plan_from_plan_cache(
                     plan,
                     &values,
@@ -145,41 +145,16 @@ impl Session {
                 }
             };
             if let Some(cached) = cached {
-                let result = self.prepare_cached_select_execution(
-                    &cached,
-                    ast.sql(),
-                    ast.privilege_requests(),
-                );
+                let result = if matches!(ast.statement(), Stmt::Query(_)) {
+                    self.prepare_cached_select_execution(&cached, ast.sql(), ast.privilege_requests())
+                } else {
+                    self.execute_cached_prepared_dml(&cached, ast.sql(), ast.privilege_requests())
+                        .map(PendingExecution::Complete)
+                };
                 if let Some(binding) = &binding {
                     self.note_prepared_binding(binding);
                 }
                 return result;
-            }
-            let cached = match ast.dml_plan_ref() {
-                Some(plan) => self.get_plan_from_plan_cache(
-                    plan,
-                    &values,
-                    &effective_statement,
-                    binding.as_ref(),
-                ),
-                None => Ok(None),
-            };
-            let cached = match cached {
-                Ok(cached) => cached,
-                Err(failure) => {
-                    return Err(self.fail_generate_new_plan(&effective_statement, &values, failure))
-                }
-            };
-            if let Some(cached) = cached {
-                let result = self.execute_cached_prepared_dml(
-                    &cached,
-                    ast.sql(),
-                    ast.privilege_requests(),
-                );
-                if let Some(binding) = &binding {
-                    self.note_prepared_binding(binding);
-                }
-                return result.map(PendingExecution::Complete);
             }
         }
         let bound = tidb_executor::bind_statement(effective_statement, &values)?;

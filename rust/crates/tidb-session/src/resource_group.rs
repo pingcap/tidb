@@ -376,23 +376,35 @@ impl Session {
         Ok(Some(group))
     }
 
+    /// The group a statement names; a missing one is a note under IF EXISTS.
+    fn existing_resource_group(
+        &mut self,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<Option<ResourceGroupInfo>, DriverError> {
+        let existing = self.lock_catalog()?.resource_group(name).cloned();
+        if existing.is_some() {
+            return Ok(existing);
+        }
+        let error = DriverError::Mysql(MysqlError::from_terror(
+            &tidb_infoschema::infoschema_errors::ERR_RESOURCE_GROUP_NOT_EXISTS
+                .gen_with_stack_by_args(&[name.into()]),
+        ));
+        if !if_exists {
+            return Err(error);
+        }
+        self.append_suppressed(error);
+        Ok(None)
+    }
+
     /// Go `executor.AlterResourceGroup` up to its job.
     fn admit_alter_resource_group(
         &mut self,
         stmt: &AlterResourceGroupStmt,
     ) -> Result<Option<ResourceGroupInfo>, DriverError> {
         check_resource_control_enabled()?;
-        let existing = self.lock_catalog()?.resource_group(&stmt.name).cloned();
-        let Some(existing) = existing else {
-            let error = DriverError::Mysql(MysqlError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_RESOURCE_GROUP_NOT_EXISTS
-                    .gen_with_stack_by_args(&[(&stmt.name).into()]),
-            ));
-            if stmt.if_exists {
-                self.append_suppressed(error);
-                return Ok(None);
-            }
-            return Err(error);
+        let Some(existing) = self.existing_resource_group(&stmt.name, stmt.if_exists)? else {
+            return Ok(None);
         };
         let group = build_resource_group(&existing, &stmt.options)?;
         check_resource_group_validation(&group)?;
@@ -408,17 +420,8 @@ impl Session {
         if stmt.name.go_to_lower() == DEFAULT_RESOURCE_GROUP_NAME {
             return Err(plain_error("can't drop reserved resource group"));
         }
-        let existing = self.lock_catalog()?.resource_group(&stmt.name).cloned();
-        let Some(existing) = existing else {
-            let error = DriverError::Mysql(MysqlError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_RESOURCE_GROUP_NOT_EXISTS
-                    .gen_with_stack_by_args(&[(&stmt.name).into()]),
-            ));
-            if stmt.if_exists {
-                self.append_suppressed(error);
-                return Ok(None);
-            }
-            return Err(error);
+        let Some(existing) = self.existing_resource_group(&stmt.name, stmt.if_exists)? else {
+            return Ok(None);
         };
         // Go `MatchUserResourceGroupName`: an account bound to the group
         // keeps it.

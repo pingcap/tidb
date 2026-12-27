@@ -139,7 +139,7 @@ impl FunctionClass for AbsFunctionClass {
         }
         if arg_tp == EvalType::Real {
             let (flen, decimal) =
-                tidb_mysql::util::default_field_length_and_decimal(tidb_mysql::types::TypeDouble);
+                tidb_mysql::util::get_default_field_length_and_decimal(tidb_mysql::types::TypeDouble);
             bf.tp.set_flen(flen);
             bf.tp.set_decimal(i64::from(decimal));
         } else {

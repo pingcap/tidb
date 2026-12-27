@@ -562,32 +562,44 @@ impl PlannerSchemaView {
         }
     }
 
+    /// The object `db`.`table` names when it is of one kind: `held` reads
+    /// that kind off the image and `loaded` off an object loaded on demand.
+    fn try_find_in<'a, T>(
+        &'a self,
+        image: &'a PlannerSchemaImage,
+        db: &str,
+        table: &str,
+        held: impl FnOnce(&'a PlannerSchemaImage, &str, &str) -> Option<&'a T>,
+        loaded: impl FnOnce(&'a LazySource) -> Option<&'a T>,
+    ) -> Result<Option<&'a T>, tidb_terror::MysqlError> {
+        let db_l = Self::lower_cow(db);
+        let tbl_l = Self::lower_cow(table);
+        if !image.is_empty() {
+            if let Some(object) = held(image, &db_l, &tbl_l) {
+                return Ok(Some(object));
+            }
+            let key = &(db_l.as_ref(), tbl_l.as_ref()) as &dyn crate::CatalogTableKeyRef;
+            if image.views.contains_key(key) || image.sequences.contains_key(key) || image.table_by(&db_l, &tbl_l).is_some() {
+                return Ok(None);
+            }
+        }
+        let Some(lazy) = &self.lazy else {
+            return Ok(None);
+        };
+        let source = lazy.get_by_strs(&db_l, &tbl_l).map_err(|e| e.to_mysql_error())?;
+        Ok(source.and_then(loaded))
+    }
+
     fn try_find_table_in<'a>(
         &'a self,
         image: &'a PlannerSchemaImage,
         db: &str,
         table: &str,
     ) -> Result<Option<&'a crate::table_source::SourceTable>, tidb_terror::MysqlError> {
-        let db_l = Self::lower_cow(db);
-        let tbl_l = Self::lower_cow(table);
-        if !image.is_empty() {
-            let key = &(db_l.as_ref(), tbl_l.as_ref()) as &dyn crate::CatalogTableKeyRef;
-            if let Some(t) = image.table_by(&db_l, &tbl_l) {
-                return Ok(Some(t));
-            }
-            if image.views.contains_key(key) || image.sequences.contains_key(key) {
-                return Ok(None);
-            }
-        }
-        if let Some(lazy) = &self.lazy {
-            if let Some(LazySource::Table(t)) = lazy
-                .get_by_strs(&db_l, &tbl_l)
-                .map_err(|e| e.to_mysql_error())?
-            {
-                return Ok(Some(t));
-            }
-        }
-        Ok(None)
+        self.try_find_in(image, db, table, PlannerSchemaImage::table_by, |source| match source {
+            LazySource::Table(table) => Some(table),
+            _ => None,
+        })
     }
 
     fn try_find_view_in<'a>(
@@ -596,26 +608,16 @@ impl PlannerSchemaView {
         db: &str,
         table: &str,
     ) -> Result<Option<&'a SourceView>, tidb_terror::MysqlError> {
-        let db_l = Self::lower_cow(db);
-        let tbl_l = Self::lower_cow(table);
-        if !image.is_empty() {
-            let key = &(db_l.as_ref(), tbl_l.as_ref()) as &dyn crate::CatalogTableKeyRef;
-            if let Some(v) = image.views.get(key) {
-                return Ok(Some(v));
-            }
-            if image.table_by(&db_l, &tbl_l).is_some() || image.sequences.contains_key(key) {
-                return Ok(None);
-            }
-        }
-        if let Some(lazy) = &self.lazy {
-            if let Some(LazySource::View(v)) = lazy
-                .get_by_strs(&db_l, &tbl_l)
-                .map_err(|e| e.to_mysql_error())?
-            {
-                return Ok(Some(v));
-            }
-        }
-        Ok(None)
+        self.try_find_in(
+            image,
+            db,
+            table,
+            |image, db, table| image.views.get(&(db, table) as &dyn crate::CatalogTableKeyRef),
+            |source| match source {
+                LazySource::View(view) => Some(view),
+                _ => None,
+            },
+        )
     }
 
     fn find_table<'a>(&'a self, image: &'a PlannerSchemaImage, key: &CatalogTableKey) -> Option<&'a crate::table_source::SourceTable> {

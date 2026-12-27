@@ -178,7 +178,6 @@ pub(crate) fn generate_any_exec_info() -> StmtExecInfo<'static> {
                     wait_time: Duration::from_nanos(50),
                     ..TimeDetail::default()
                 },
-                callee_address: "129".to_owned(),
                 ..CopExecDetails::default()
             },
             ..ExecDetails::default()
@@ -556,7 +555,6 @@ fn test_add_statement() {
                     wait_time: Duration::from_nanos(150),
                     ..TimeDetail::default()
                 },
-                callee_address: "202".to_owned(),
                 ..CopExecDetails::default()
             },
             ..ExecDetails::default()
@@ -740,7 +738,6 @@ fn test_add_statement() {
                     wait_time: Duration::from_nanos(15),
                     ..TimeDetail::default()
                 },
-                callee_address: "302".to_owned(),
                 ..CopExecDetails::default()
             },
             ..ExecDetails::default()

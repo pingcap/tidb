@@ -312,10 +312,7 @@ pub(super) fn on_modify_schema_charset_and_collate(
         schema_version,
         Some(GoShared::new(info)),
     );
-    let mut write = job_only_write(active.job.id, Vec::new());
-    write.schema_version = schema_version;
-    write.diff = diff;
-    Ok(action_step(write))
+    Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)))
 }
 
 /// Go `ModifySchemaSetTiFlashReplica`'s checks before its job loop, over the
@@ -601,10 +598,7 @@ pub(super) fn on_modify_schema_read_only(
         });
         injected?;
         active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, schema_version, Some(GoShared::new(info)));
-        let mut write = job_only_write(active.job.id, Vec::new());
-        write.schema_version = schema_version;
-        write.diff = diff;
-        return Ok(action_step(write));
+        return Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)));
     }
     let mut trx_table_name = "CLUSTER_TIDB_TRX";
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", |_| {
@@ -633,10 +627,7 @@ pub(super) fn on_modify_schema_read_only(
                 )));
             });
             injected?;
-            let mut write = job_only_write(active.job.id, Vec::new());
-            write.schema_version = schema_version;
-            write.diff = diff;
-            Ok(action_step(write))
+            Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)))
         }
         SchemaState::PENDING_READ_ONLY => {
             let pool = sessions.sess_pool.as_ref();
@@ -688,10 +679,7 @@ pub(super) fn on_modify_schema_read_only(
             })?;
             let (schema_version, diff) = publish(txn, active, &info)?;
             active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, schema_version, Some(GoShared::new(info)));
-            let mut write = job_only_write(active.job.id, Vec::new());
-            write.schema_version = schema_version;
-            write.diff = diff;
-            Ok(action_step(write))
+            Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)))
         }
         _ => Ok(action_step(job_only_write(active.job.id, Vec::new()))),
     }
@@ -736,10 +724,7 @@ pub(super) fn rollback_modify_schema_read_only(
             tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
         ));
     }
-    let mut write = job_only_write(active.job.id, Vec::new());
-    write.schema_version = schema_version;
-    write.diff = diff;
-    Ok(action_step(write))
+    Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)))
 }
 
 /// Go `checkSchemaReadOnlyBeforeJob` (bf712cf67f6): closes the gap between

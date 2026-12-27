@@ -728,47 +728,12 @@ impl GlobalSysvars {
 
     /// Reads a node-wide value; oracle-backed variables bypass the cached image.
     pub fn get(&self, name: &str) -> Result<String, VarError> {
-        if let Some(value) = self.run_get_global_hook(name) {
-            return Ok(value);
+        match tidb_variable::sysvar::sys_var_index_lookup(name) {
+            Some(index) => self.get_by_registry_index(index),
+            None => self
+                .run_get_global_hook(name)
+                .ok_or_else(|| tidb_variable::error::unknown_system_var(name)),
         }
-        let Some(index) = tidb_variable::sysvar::sys_var_index_lookup(name) else {
-            return Err(tidb_variable::error::unknown_system_var(name));
-        };
-        let def = tidb_variable::sysvar::sys_var_at(index);
-        // Go's retired partition-statistics concurrency variable has fixed
-        // getters so upgraded persisted values cannot leak a stale setting.
-        if let Some(value) = self.instance_plan_cache_limit_getter(def) {
-            return Ok(value);
-        }
-        if def.name == tidb_vardef::tidb_vars::TIDB_MERGE_PARTITION_STATS_CONCURRENCY {
-            return Ok("1".to_owned());
-        }
-        if self.publishes_runtime_settings {
-            if let Some(value) = runtime_instance_value(self, def) {
-                return Ok(value);
-            }
-            // Go `SysVar.GetGlobal`: the variable's process-wide value is the
-            // live table's answer (a scratch table answers what it stores).
-            if let Some(value) = def.get_global_from_hook() {
-                return value;
-            }
-        }
-        let snapshot = Arc::clone(
-            &*self
-                .resolved
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        if let Some(value) = snapshot.values.get(index).and_then(|slot| slot.as_ref()) {
-            return Ok(value.to_string());
-        }
-        if snapshot.values.len() == tidb_variable::sysvar::sys_var_count() {
-            // The image is current (a mutation republishes it before releasing
-            // its writer), so an empty slot means "at its registry default".
-            return Ok(tidb_variable::sysvar::effective_default(def));
-        }
-        // A pre-image from `Default`: the cache has not been built yet.
-        Ok(self.unimaged_value(def))
     }
 
     /// A node-wide value before the read image exists (a fresh `Default`
@@ -989,8 +954,7 @@ impl GlobalSysvars {
 
     /// Reads one variable by its registry position, skipping the name probe
     /// callers already paid (`SessionVars::get_system` resolves the index
-    /// once for both tiers). Same image-then-authoritative fallback as
-    /// [`Self::get`].
+    /// once for both tiers).
     pub fn get_by_registry_index(&self, index: usize) -> Result<String, VarError> {
         let def = tidb_variable::sysvar::sys_var_at(index);
         if let Some(value) = self.run_get_global_hook_at(index, def.name) {
@@ -999,18 +963,17 @@ impl GlobalSysvars {
         if let Some(value) = self.instance_plan_cache_limit_getter(def) {
             return Ok(value);
         }
+        // Go's retired partition-statistics concurrency variable has fixed
+        // getters so upgraded persisted values cannot leak a stale setting.
         if def.name == tidb_vardef::tidb_vars::TIDB_MERGE_PARTITION_STATS_CONCURRENCY {
             return Ok("1".to_owned());
-        }
-        if self.publishes_runtime_settings
-            && def.name == tidb_vardef::tidb_vars::REQUIRE_SECURE_TRANSPORT
-        {
-            return self.get(def.name);
         }
         if self.publishes_runtime_settings {
             if let Some(value) = runtime_instance_value(self, def) {
                 return Ok(value);
             }
+            // Go `SysVar.GetGlobal`: the variable's process-wide value is the
+            // live table's answer (a scratch table answers what it stores).
             if let Some(value) = def.get_global_from_hook() {
                 return value;
             }
@@ -1025,8 +988,11 @@ impl GlobalSysvars {
             return Ok(value.to_string());
         }
         if snapshot.values.len() == tidb_variable::sysvar::sys_var_count() {
+            // The image is current (a mutation republishes it before releasing
+            // its writer), so an empty slot means "at its registry default".
             return Ok(tidb_variable::sysvar::effective_default(def));
         }
+        // A pre-image from `Default`: the cache has not been built yet.
         Ok(self.unimaged_value(def))
     }
 

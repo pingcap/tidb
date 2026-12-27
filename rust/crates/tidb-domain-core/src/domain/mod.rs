@@ -942,43 +942,38 @@ impl Domain {
         self
     }
 
-    /// Returns Go Domain's single advanced internal-session pool, whose
-    /// sessions [`Self::sys_session_opener`] opens.
+    /// Opens the internal sessions of the domain's pools through
+    /// [`Self::sys_session_opener`], until the domain is gone.
+    fn sys_session_factory(
+        self: &Arc<Self>,
+    ) -> impl Fn() -> Result<Arc<dyn crate::sys_session::DomainSysSession>, tidb_syssession::SysSessionError> + Send + Sync {
+        let domain = Arc::downgrade(self);
+        let open = self.sys_session_opener;
+        let next_connection_id = Arc::clone(&self.sys_session_connection_ids);
+        move || {
+            let domain = domain.upgrade().ok_or_else(|| {
+                tidb_syssession::SysSessionError::new("cluster session factory is stopped")
+            })?;
+            let connection_id = next_connection_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            open(&domain, connection_id).map_err(tidb_syssession::SysSessionError::new)
+        }
+    }
+
+    /// Returns Go Domain's single advanced internal-session pool.
     pub fn advanced_sys_session_pool(
         self: &Arc<Self>,
     ) -> Arc<crate::sys_session::DomainSysSessionPool> {
         Arc::clone(self.advanced_sys_session_pool.get_or_init(|| {
-            let domain = Arc::downgrade(self);
-            let open = self.sys_session_opener;
-            let next_connection_id = Arc::clone(&self.sys_session_connection_ids);
-            Arc::new(tidb_syssession::AdvancedSessionPool::new(200, move || {
-                let domain = domain.upgrade().ok_or_else(|| {
-                    tidb_syssession::SysSessionError::new("cluster session factory is stopped")
-                })?;
-                let connection_id =
-                    next_connection_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                open(&domain, connection_id).map_err(tidb_syssession::SysSessionError::new)
-            }))
+            Arc::new(tidb_syssession::AdvancedSessionPool::new(200, self.sys_session_factory()))
         }))
     }
 
-    /// Returns Go Domain's `dxfSessionPool` (Go `dxfSessionPoolSize`, 100),
-    /// whose sessions [`Self::sys_session_opener`] opens like the advanced
-    /// pool's.
+    /// Returns Go Domain's `dxfSessionPool` (Go `dxfSessionPoolSize`, 100).
     pub fn dxf_session_pool(self: &Arc<Self>) -> Arc<crate::sys_session::DxfSessionPool> {
         Arc::clone(self.dxf_session_pool.get_or_init(|| {
-            let domain = Arc::downgrade(self);
-            let open = self.sys_session_opener;
-            let next_connection_id = Arc::clone(&self.sys_session_connection_ids);
+            let open = self.sys_session_factory();
             Arc::new(tidb_syssession::AdvancedSessionPool::new(100, move || {
-                let domain = domain.upgrade().ok_or_else(|| {
-                    tidb_syssession::SysSessionError::new("cluster session factory is stopped")
-                })?;
-                let connection_id =
-                    next_connection_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                open(&domain, connection_id)
-                    .map(crate::sys_session::DomainSysSession::into_dxf_session)
-                    .map_err(tidb_syssession::SysSessionError::new)
+                open().map(crate::sys_session::DomainSysSession::into_dxf_session)
             }))
         }))
     }

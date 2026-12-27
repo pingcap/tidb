@@ -541,7 +541,7 @@ impl MvccStore {
                 continue;
             }
             let lock = build_prewrite_lock(mutation, item.as_ref(), req)?;
-            batch.commit(&mutation.key, &lock);
+            batch.commit(&mutation.key, lock);
         }
         self.write(batch)?;
         Ok(Some(min_commit_ts))
@@ -803,7 +803,7 @@ impl MvccStore {
         }
         for Pending { key, lock } in pending {
             is_pessimistic_txn = lock.hdr.for_update_ts > 0;
-            batch.commit_owned(key, lock);
+            batch.commit(key, lock);
         }
         let written = self.write(batch);
         self.lock_waiter_manager
@@ -2169,7 +2169,7 @@ impl MvccStore {
                 continue;
             }
             if commit_ts > 0 {
-                batch.commit(key, &lock);
+                batch.commit(key, lock);
             } else {
                 batch.rollback(key, true);
             }

@@ -442,7 +442,7 @@ impl BaseFuncDesc {
                 let mut ret = FieldType::new(FieldTypeCode::NewDecimal);
                 ret.set_decimal_under_limit(div_prec_incre);
                 let (flen, _) =
-                    tidb_mysql::util::default_field_length_and_decimal(arg.code().mysql_type());
+                    tidb_mysql::util::get_default_field_length_and_decimal(arg.code().mysql_type());
                 ret.set_flen_under_limit(flen + div_prec_incre);
                 ret
             }

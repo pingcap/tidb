@@ -2413,16 +2413,21 @@ impl IoQueue {
     }
 }
 
+/// The worker a transport task made here belongs to: the calling one, or for
+/// a dial initiated outside the scheduler the next in turn.
+fn home_worker() -> Arc<Shared> {
+    WORKER.with(|w| w.get().map(|local| Arc::clone(&local.shared))).unwrap_or_else(|| {
+        let pool = workers();
+        let index = pool.next_io.fetch_add(1, Ordering::Relaxed) % pool.shared.len();
+        Arc::clone(&pool.shared[index])
+    })
+}
+
 /// Prefer the creating worker on every wake so related transport tasks
 /// run beside their caller. Unlike a goroutine, a Send future can still
 /// move when its worker is busy, including after its first poll.
 pub fn spawn_io(future: impl Future<Output = ()> + Send + 'static) {
-    let home = WORKER.with(|w| w.get().map(|local| Arc::clone(&local.shared))).unwrap_or_else(|| {
-        // A dial initiated outside the scheduler has no calling worker.
-        let pool = workers();
-        let index = pool.next_io.fetch_add(1, Ordering::Relaxed) % pool.shared.len();
-        Arc::clone(&pool.shared[index])
-    });
+    let home = home_worker();
     let (runnable, task) = async_task::Builder::new().propagate_panic(true).spawn(
         move |()| future,
         move |runnable| {
@@ -2446,11 +2451,7 @@ pub fn spawn_io(future: impl Future<Output = ()> + Send + 'static) {
 /// that created it, which suits a connection made for that worker alone.
 /// A wake from a thread that is no worker goes to the creating worker.
 pub fn spawn_io_shared(future: impl Future<Output = ()> + Send + 'static) {
-    let home = WORKER.with(|w| w.get().map(|local| Arc::clone(&local.shared))).unwrap_or_else(|| {
-        let pool = workers();
-        let index = pool.next_io.fetch_add(1, Ordering::Relaxed) % pool.shared.len();
-        Arc::clone(&pool.shared[index])
-    });
+    let home = home_worker();
     let (runnable, task) = async_task::Builder::new().propagate_panic(true).spawn(
         move |()| future,
         move |runnable| {

@@ -63,6 +63,24 @@ impl Datum {
         self.compare_in(other, comparer, true, false, &DEFAULT_COMPARISON_ZONE)
     }
 
+    /// The ordering Go keeps beside a comparison's error.
+    fn ordering_and_error(
+        &self,
+        other: &Self,
+        result: Result<Ordering, DatumValueError>,
+    ) -> (Ordering, Option<DatumValueError>) {
+        match result {
+            Ok(ordering) => (
+                ordering,
+                string_comparison_event(self, other).map(DatumValueError::Comparison),
+            ),
+            Err(error) => (
+                temporal_zero_ordering(self, other).unwrap_or(Ordering::Equal),
+                Some(error),
+            ),
+        }
+    }
+
     /// Source `Datum.Compare` with statement conversion flags and location.
     ///
     /// Go's comparison API receives a `types.Context`; temporal string
@@ -79,22 +97,14 @@ impl Datum {
         timezone: &SessionTimeZone,
     ) -> (Ordering, Option<DatumValueError>) {
         let flags = context.flags();
-        match self.compare_in(
+        let result = self.compare_in(
             other,
             comparer,
             flags.ignore_zero_in_date_err(),
             flags.ignore_invalid_date_err(),
             timezone,
-        ) {
-            Ok(ordering) => (
-                ordering,
-                string_comparison_event(self, other).map(DatumValueError::Comparison),
-            ),
-            Err(error) => match temporal_zero_ordering(self, other) {
-                Some(ordering) => (ordering, Some(error)),
-                None => (Ordering::Equal, Some(error)),
-            },
-        }
+        );
+        self.ordering_and_error(other, result)
     }
 
     fn compare_in(
@@ -174,16 +184,8 @@ impl Datum {
         other: &Self,
         comparer: Collation,
     ) -> (Ordering, Option<DatumValueError>) {
-        match self.compare_in(other, comparer, true, false, &DEFAULT_COMPARISON_ZONE) {
-            Ok(ordering) => (
-                ordering,
-                string_comparison_event(self, other).map(DatumValueError::Comparison),
-            ),
-            Err(error) => match temporal_zero_ordering(self, other) {
-                Some(ordering) => (ordering, Some(error)),
-                None => (Ordering::Equal, Some(error)),
-            },
-        }
+        let result = self.compare_in(other, comparer, true, false, &DEFAULT_COMPARISON_ZONE);
+        self.ordering_and_error(other, result)
     }
 
     fn compare_i64(&self, value: i64) -> Result<Ordering, DatumValueError> {

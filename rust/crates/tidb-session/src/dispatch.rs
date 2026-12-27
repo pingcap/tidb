@@ -2301,7 +2301,7 @@ impl Session {
             tidb_bindinfo::binding::bind_hints(&mut effective_parameterized, &binding_hints);
         }
         let Some((execution, requests)) = self
-            .bind_non_prepared_dml(parameterized, &effective_parameterized, binding, false)
+            .get_plan_from_non_prepared_plan_cache(parameterized, &effective_parameterized, binding, false)
             .inspect_err(|_| settle_binding(binding))?
         else {
             return Ok(None);
@@ -3050,8 +3050,8 @@ impl Session {
                     &binding_hints,
                 );
             }
-            if let Some(execution) = self
-                .bind_non_prepared_select(parameterized, &effective_parameterized, binding)
+            if let Some((execution, _)) = self
+                .get_plan_from_non_prepared_plan_cache(parameterized, &effective_parameterized, binding, false)
                 .inspect_err(|_| settle_binding(binding))?
             {
                 let cache_hit = execution.cache_hit();
@@ -3331,6 +3331,10 @@ impl Session {
         // outlives its first execution, so a pessimistic retry executes it
         // again ([`Self::exec_compiled_dml_retry`]) without compiling.
         if dml_plan.is_none() && compiles_to_dml_plan(&stmt) {
+            // Go parameterizes a non-prepared DML statement too (the
+            // `tidb_enable_non_prepared_plan_cache_for_dml` switch, true by
+            // default) and sends the retained marker-bearing statement
+            // through the same plan cache as PREPARE.
             if let Some(cached) =
                 self.execute_non_prepared_cached_dml(&stmt, non_prepared, binding, sql)?
             {
@@ -3361,61 +3365,50 @@ impl Session {
         // where Go's does.
         let output = match &stmt {
             Stmt::Query(query) => return self.open_query_stmt(&stmt, query, binding, select_plan, non_prepared),
-            Stmt::Dml(dml) => {
-                // Go parameterizes a non-prepared DML statement too (the
-                // `tidb_enable_non_prepared_plan_cache_for_dml` switch, true
-                // by default) and sends the retained marker-bearing statement
-                // through the same plan cache as PREPARE.
-                if let Some(cached) =
-                    self.execute_non_prepared_cached_dml(&stmt, non_prepared, binding, sql)?
-                {
-                    return Ok(cached);
+            Stmt::Dml(dml) => match &**dml {
+                DmlStmt::Insert(insert) => self.exec_cached_insert(insert, &stmt, dml_plan),
+                DmlStmt::Update(update) => self.exec_cached_update(update, &stmt, dml_plan),
+                DmlStmt::Delete(delete) => self.exec_cached_delete(delete, &stmt, dml_plan),
+                DmlStmt::ImportInto(import) => {
+                    // Go `PlanBuilder.buildImportInto` checks assignments
+                    // before `ImportIntoExec.Next` builds the import plan.
+                    tidb_planner::import_into::check_import_into_input_vars(import).map_err(
+                        |error| {
+                            DriverError::Mysql(tidb_terror::MysqlError::unknown(
+                                error.message(),
+                            ))
+                        },
+                    )?;
+                    self.check_table_mode(&stmt)?;
+                    // Physical ingest and the import task owner are still
+                    // absent; successful validation must not write rows.
+                    tidb_executor_importer::import_into_options::validate_import_into_options(
+                        import,
+                        &self.cloud_storage_allowed_endpoints().unwrap_or_default(),
+                    )
+                        .and_then(|()| {
+                            Err(DriverError::unsupported("IMPORT INTO is not supported yet"))
+                        })
                 }
-                match &**dml {
-                    DmlStmt::Insert(insert) => self.exec_cached_insert(insert, &stmt, dml_plan),
-                    DmlStmt::Update(update) => self.exec_cached_update(update, &stmt, dml_plan),
-                    DmlStmt::Delete(delete) => self.exec_cached_delete(delete, &stmt, dml_plan),
-                    DmlStmt::ImportInto(import) => {
-                        // Go `PlanBuilder.buildImportInto` checks assignments
-                        // before `ImportIntoExec.Next` builds the import plan.
-                        tidb_planner::import_into::check_import_into_input_vars(import).map_err(
-                            |error| {
-                                DriverError::Mysql(tidb_terror::MysqlError::unknown(
-                                    error.message(),
-                                ))
-                            },
-                        )?;
-                        self.check_table_mode(&stmt)?;
-                        // Physical ingest and the import task owner are still
-                        // absent; successful validation must not write rows.
-                        tidb_executor_importer::import_into_options::validate_import_into_options(
-                            import,
-                            &self.cloud_storage_allowed_endpoints().unwrap_or_default(),
-                        )
-                            .and_then(|()| {
-                                Err(DriverError::unsupported("IMPORT INTO is not supported yet"))
-                            })
-                    }
-                    DmlStmt::Call(_) => {
-                        // go's unsupported-statement wall names the AST node:
-                        // `executor/executor.go`'s `Unsupported type
-                        // *ast.CallStmt` (8108), not a generic 1105.
-                        Err(DriverError::from(
-                            (&tidb_plannererrors::ERR_UNSUPPORTED_TYPE)
-                                .gen_with_stack("Unsupported type *ast.CallStmt".to_owned()),
-                        ))
-                    }
-                    DmlStmt::LoadData(load) => {
-                        self.in_no_delay_executor = true;
-                        self.run_load_data_stmt(load, &stmt)
-                    }
-                    DmlStmt::Batch(batch) => self.handle_non_transactional_dml(batch),
-                    other => Err(DriverError::unsupported(format!(
-                        "this DML statement kind ({}) is not supported yet",
-                        variant_name(other)
-                    ))),
+                DmlStmt::Call(_) => {
+                    // go's unsupported-statement wall names the AST node:
+                    // `executor/executor.go`'s `Unsupported type
+                    // *ast.CallStmt` (8108), not a generic 1105.
+                    Err(DriverError::from(
+                        (&tidb_plannererrors::ERR_UNSUPPORTED_TYPE)
+                            .gen_with_stack("Unsupported type *ast.CallStmt".to_owned()),
+                    ))
                 }
-            }
+                DmlStmt::LoadData(load) => {
+                    self.in_no_delay_executor = true;
+                    self.run_load_data_stmt(load, &stmt)
+                }
+                DmlStmt::Batch(batch) => self.handle_non_transactional_dml(batch),
+                other => Err(DriverError::unsupported(format!(
+                    "this DML statement kind ({}) is not supported yet",
+                    variant_name(other)
+                ))),
+            },
             // Every other DDL is a job the session's node runs (Go's
             // `DDLExec` over the domain's DDL); only a local temporary
             // table and a hypothetical index belong to the session.

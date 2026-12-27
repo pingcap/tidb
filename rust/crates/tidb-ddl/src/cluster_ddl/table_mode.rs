@@ -199,18 +199,14 @@ pub(super) fn on_refresh_meta(
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     tidb_model::get_refresh_meta_args(&mut active.job)
         .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?;
-    let meta = txn.meta();
     let diff = SchemaDiff {
         action_type: active.job.type_,
         schema_id: active.job.schema_id,
         table_id: active.job.table_id,
         ..SchemaDiff::default()
     };
-    let (schema_version, diff) = update_schema_version(&meta, active, diff)?;
+    let write = schema_version_write(txn, active, diff, Vec::new())?;
     active.job.state = JobState::DONE;
     active.job.schema_state = SchemaState::PUBLIC;
-    let mut write = job_only_write(active.job.id, Vec::new());
-    write.schema_version = schema_version;
-    write.diff = diff;
     Ok(action_step(write))
 }

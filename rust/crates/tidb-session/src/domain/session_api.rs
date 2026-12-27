@@ -462,30 +462,10 @@ impl PreparedGeneral {
         }
     }
 
-    /// The immutable prepared SELECT cache descriptor.
+    /// The definition a cacheable statement's plans are kept under.
     #[must_use]
-    pub fn select_plan(&self) -> Option<std::sync::Arc<tidb_executor::PlanCacheStmt>> {
-        self.prepared_ast()
-            .and_then(crate::PreparedAst::select_plan)
-    }
-
-    /// [`Self::select_plan`], borrowed: an execution reads it in place.
-    #[must_use]
-    pub fn select_plan_ref(&self) -> Option<&std::sync::Arc<tidb_executor::PlanCacheStmt>> {
-        self.prepared_ast()?.select_plan_ref()
-    }
-
-    /// [`Self::dml_plan`], borrowed: an execution reads it in place.
-    #[must_use]
-    pub fn dml_plan_ref(&self) -> Option<&std::sync::Arc<tidb_executor::PlanCacheStmt>> {
-        self.prepared_ast()?.dml_plan_ref()
-    }
-
-    /// The immutable prepared DML plan.
-    #[must_use]
-    pub fn dml_plan(&self) -> Option<std::sync::Arc<tidb_executor::PlanCacheStmt>> {
-        self.prepared_ast()
-            .and_then(crate::PreparedAst::dml_plan)
+    pub fn plan_cache_stmt(&self) -> Option<&std::sync::Arc<tidb_executor::PlanCacheStmt>> {
+        self.prepared_ast()?.plan_cache_stmt()
     }
 }
 

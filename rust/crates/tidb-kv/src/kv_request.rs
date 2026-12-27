@@ -414,23 +414,7 @@ impl TransportRequest {
 
     /// Attaches an opaque transport owner without mutating this snapshot.
     pub fn bind(&self, binding: TransportBinding) -> Result<Self, TransportRequestError> {
-        if self.binding.is_some() {
-            return Err(TransportRequestError::AlreadyBound);
-        }
-        Ok(Self {
-            metadata: Arc::clone(&self.metadata),
-            rpc_interceptor: self.rpc_interceptor.clone(),
-            kv_context: self.kv_context.clone(),
-            variables: self.variables.clone(),
-            cop_lite_worker: self.cop_lite_worker.clone(),
-            session_mem_tracker: self.session_mem_tracker.clone(),
-            enabled_rate_limit_action: self.enabled_rate_limit_action,
-            append_warning: self.append_warning.clone(),
-            execution_cancellation: Arc::clone(&self.execution_cancellation),
-            request_cancellation: Some(self.execution_cancellation.request_child()),
-            bound_at: Some(Instant::now()),
-            binding: Some(binding),
-        })
+        self.bind_metadata(binding, || Arc::clone(&self.metadata))
     }
 
     /// Binds a transport and atomically applies the source request-source
@@ -444,13 +428,23 @@ impl TransportRequest {
         binding: TransportBinding,
         request_source: RequestSource,
     ) -> Result<Self, TransportRequestError> {
+        self.bind_metadata(binding, || {
+            let mut metadata = self.metadata.as_ref().clone();
+            metadata.request_source = request_source;
+            Arc::new(metadata)
+        })
+    }
+
+    fn bind_metadata(
+        &self,
+        binding: TransportBinding,
+        metadata: impl FnOnce() -> Arc<KvRequestMetadata>,
+    ) -> Result<Self, TransportRequestError> {
         if self.binding.is_some() {
             return Err(TransportRequestError::AlreadyBound);
         }
-        let mut metadata = self.metadata.as_ref().clone();
-        metadata.request_source = request_source;
         Ok(Self {
-            metadata: Arc::new(metadata),
+            metadata: metadata(),
             rpc_interceptor: self.rpc_interceptor.clone(),
             kv_context: self.kv_context.clone(),
             variables: self.variables.clone(),

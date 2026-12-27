@@ -42,10 +42,10 @@ pub struct PreparedAst {
     /// demands, derived once at PREPARE against the database current then
     /// and checked by every EXECUTE (`checkPreparedPriv`).
     privilege_requests: Arc<[crate::table_privilege::TablePrivilegeRequest]>,
-    dml_plan: Option<Arc<PlanCacheStmt>>,
-    select_plan: Option<Arc<PlanCacheStmt>>,
+    /// The definition its cached plans are kept under.
+    plan_cache_stmt: Option<Arc<PlanCacheStmt>>,
     /// Go `PlanCacheStmt.StmtCacheable`: whether PREPARE found the statement
-    /// cacheable; the cached plans above exist only while it holds.
+    /// cacheable; [`Self::plan_cache_stmt`] exists only while it holds.
     stmt_cacheable: bool,
     /// Go `PlanCacheStmt.UncacheableReason`.
     uncacheable_reason: Option<Arc<str>>,
@@ -189,8 +189,7 @@ impl PreparedAst {
     pub fn set_stmt_cacheable(&mut self, cacheable: bool) {
         self.stmt_cacheable = cacheable;
         if !cacheable {
-            self.dml_plan = None;
-            self.select_plan = None;
+            self.plan_cache_stmt = None;
         }
     }
 
@@ -245,29 +244,12 @@ impl PreparedAst {
     }
 
 
-    /// The immutable DML plan compiled while the statement was prepared.
+    /// The definition of a cacheable query, INSERT, UPDATE or DELETE, whose
+    /// physical plan is generated on the first EXECUTE and rebuilt on later
+    /// cache hits. An execution reads it in place.
     #[must_use]
-    pub fn dml_plan(&self) -> Option<Arc<PlanCacheStmt>> {
-        self.dml_plan.clone()
-    }
-
-    /// The prepared SELECT descriptor whose full physical tree is generated
-    /// on the first EXECUTE and rebuilt on later cache hits.
-    #[must_use]
-    pub fn select_plan(&self) -> Option<Arc<PlanCacheStmt>> {
-        self.select_plan.clone()
-    }
-
-    /// [`Self::select_plan`], borrowed: an execution reads it in place.
-    #[must_use]
-    pub fn select_plan_ref(&self) -> Option<&Arc<PlanCacheStmt>> {
-        self.select_plan.as_ref()
-    }
-
-    /// [`Self::dml_plan`], borrowed: an execution reads it in place.
-    #[must_use]
-    pub fn dml_plan_ref(&self) -> Option<&Arc<PlanCacheStmt>> {
-        self.dml_plan.as_ref()
+    pub fn plan_cache_stmt(&self) -> Option<&Arc<PlanCacheStmt>> {
+        self.plan_cache_stmt.as_ref()
     }
 
     /// Clones the retained tree and installs this execution's values on its
@@ -386,22 +368,16 @@ pub trait PreparedAstCompile: super::CompilerSession {
                 Some((database.into(), table.read_meta().name.original().into()))
             })
             .collect();
-        let retain = |plan: PlanCacheStmt| {
-            let tables = related_tables
-                .iter()
-                .map(|(database, name)| tidb_infoschema::CatalogTableKey::new(database, name));
-            Arc::new(plan.with_related_tables(tables).with_sql(sql))
-        };
-        let (select_plan, dml_plan) = if cacheable.is_ok() {
-            let current_db = self.session_vars().current_db.as_str();
-            (
-                crate::build_prepared_select_plan(&statement, parameter_count, &catalog, current_db, &planner_context)
-                    .map(retain),
-                crate::build_prepared_dml_plan(&statement, parameter_count, &catalog, current_db)?.map(retain),
-            )
-        } else {
-            (None, None)
-        };
+        let plan_cache_stmt = cacheable
+            .is_ok()
+            .then(|| PlanCacheStmt::new(&statement, parameter_count, self.session_vars().current_db.as_str()))
+            .flatten()
+            .map(|plan| {
+                let tables = related_tables
+                    .iter()
+                    .map(|(database, name)| tidb_infoschema::CatalogTableKey::new(database, name));
+                Arc::new(plan.with_related_tables(tables).with_sql(sql))
+            });
         // The build reads each variable as its value now, and its visit infos
         // are what `checkPreparedPriv` checks: PREPARE itself is refused
         // without the statement's privileges.
@@ -424,8 +400,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
             statement: Arc::new(statement),
             parameter_count,
             privilege_requests: privilege_requests.into(),
-            dml_plan,
-            select_plan,
+            plan_cache_stmt,
             stmt_cacheable: cacheable.is_ok(),
             uncacheable_reason: cacheable.err().map(Arc::from),
             snapshot_ts_evaluator,

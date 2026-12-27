@@ -551,13 +551,9 @@ pub trait ExplainCompile: super::CompilerSession {
             skip(self, "ignore_plan_cache hint used in SQL query");
             return Ok(None);
         }
-        let execution = if matches!(target, Stmt::Dml(_)) {
-            self.bind_non_prepared_dml(&parameterized, &parameterized.statement, None, true)?
-                .map(|(execution, _)| execution)
-        } else {
-            self.bind_non_prepared_select_warning(&parameterized, &parameterized.statement, None, true)?
-        };
-        let Some(execution) = execution else {
+        let Some((execution, _)) =
+            self.get_plan_from_non_prepared_plan_cache(&parameterized, &parameterized.statement, None, true)?
+        else {
             return Ok(None);
         };
         for warning in execution.take_planning_warnings().warnings {

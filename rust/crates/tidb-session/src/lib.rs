@@ -4149,7 +4149,7 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
             analyze_version: system(tidb_vars::TIDB_ANALYZE_VERSION)
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(2),
-            dynamic_prune: !vars.partition_prune_mode().eq_ignore_ascii_case("static"),
+            dynamic_prune: vars.is_dynamic_partition_prune_enabled(),
             enable_ddl_analyze_exec_opt: vars.enable_ddl_analyze_exec_opt,
             analyze_skip_column_types: system(tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES)
                 .map(|value| tidb_variable::varsutil::parse_analyze_skip_column_types(&value))

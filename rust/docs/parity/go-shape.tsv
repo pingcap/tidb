@@ -22,7 +22,7 @@ long	tidb-ddl::build_alter_table_spec	871
 long	tidb-ddl::check_modify_generated_column	176
 long	tidb-ddl::commit_cluster_ddl_phase	202
 long	tidb-ddl::dispatch_persisted_action	245
-long	tidb-ddl::on_rename_table	213
+long	tidb-ddl::on_rename_table	209
 long	tidb-ddl::on_reorganize_partition	522
 long	tidb-ddl::plan_persisted_add_index_job_step	158
 long	tidb-ddl::plan_persisted_alter_table_job_step	795
@@ -52,7 +52,7 @@ long	tidb-executor::build_no_range_with_pruning	223
 long	tidb-executor::build_reader_node	159
 long	tidb-executor::build_with_state	478
 long	tidb-executor::check_password_reuse_policy	173
-long	tidb-executor::copy_statement_vars	505
+long	tidb-executor::copy_statement_vars	504
 long	tidb-executor::execute_ddl	207
 long	tidb-executor::optimizer_cost_env	222
 long	tidb-executor::point_prune_partitions	173
@@ -218,7 +218,6 @@ twice	dumpplanreplayerinfo	2
 twice	establishmppconns	2
 twice	execbinaryparam	2
 twice	fetchchunksparallel	2
-twice	fetchshowstatsmeta	2
 twice	finishstatementru	2
 twice	flattenscalarsubqrecursively	2
 twice	getplanfromplancache	2
@@ -239,5 +238,4 @@ twice	resolvetype4extremum	2
 twice	runinnewtxn	4
 twice	scheduletaskloop	2
 twice	settelemetryinfo	2
-twice	spillheap	2
 twice	updateservicegcsafepoint	2

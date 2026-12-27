@@ -58,21 +58,9 @@ fn apply_login_policy(
         .advanced_sys_session_pool()
         .with_session(|lease| {
             lease.with_session_context(|context| {
-                let mut slot = cluster_stats_session(context)
-                    .state
-                    .session
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let session = slot.as_mut().ok_or_else(|| {
-                    tidb_syssession::SysSessionError::new("login session is closed")
-                })?;
-                let result = apply_login_policy_in_session(
-                    domain,
-                    &mut session.node_conn(),
-                    user,
-                    host,
-                    action,
-                );
+                let result = cluster_stats_session(context)
+                    .with_session(|session| Ok(apply_login_policy_in_session(domain, session, user, host, action)))
+                    .map_err(|error| tidb_syssession::SysSessionError::new(error.to_string()))?;
                 if matches!(result, Err(AuthenticationFailure::Storage(_))) {
                     lease.avoid_reuse();
                 }

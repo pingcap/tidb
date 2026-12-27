@@ -201,15 +201,6 @@ pub fn data_for_tikv_store_status(
     tikv_store_status_rows_from(&stores_stat, sem_redacts).map_err(|error| plain_error(&error))
 }
 
-/// A `DATETIME` cell for a PD time: Go `types.NewTime(types.FromGoTime(t),
-/// mysql.TypeDatetime, types.DefaultFsp)`, in the wall clock of the offset
-/// PD wrote.
-fn pd_time_datum(time: &pd_http::Time) -> Datum {
-    let core = tidb_datatype::from_go_time(time.0);
-    tidb_datatype::Time::new(core, tidb_datatype::TimeType::DateTime, 0)
-        .map_or(Datum::Null, Datum::Time)
-}
-
 /// The rows Go `dataForTiKVStoreStatus` builds from PD's `GetStores`
 /// answer. `sem_redacts` is Go's SEM check without `RESTRICTED_TABLES_ADMIN`:
 /// the address, capacity, available, start time and uptime read NULL.
@@ -246,8 +237,8 @@ pub fn tikv_store_status_rows_from(
             Datum::Real(status.region_weight),
             Datum::Real(status.region_score),
             Datum::Int(status.region_size),
-            pd_time_datum(&status.start_ts),
-            pd_time_datum(&status.last_heartbeat_ts),
+            crate::infoschema_reader::datetime_datum(status.start_ts.0),
+            crate::infoschema_reader::datetime_datum(status.last_heartbeat_ts.0),
             text(&status.uptime),
         ];
         if sem_redacts {

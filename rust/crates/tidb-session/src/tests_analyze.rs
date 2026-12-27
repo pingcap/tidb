@@ -120,7 +120,7 @@ fn first_analyze_without_cached_statistics_collects_small_table_distribution() {
             let stats = catalog
                 .table_statistics_in(&stats_handle, table.table_id())
                 .unwrap();
-            let column = stats.hist_coll.stable_columns().remove(0);
+            let column = stats.hist_coll.stable_order_col_slice().remove(0);
             assert_eq!(column.total_row_count(), 3.0);
             assert_eq!(column.histogram.ndv, 2);
             Ok(())
@@ -1395,7 +1395,7 @@ fn physical_statistics_loads_become_shared_at_the_next_statement_boundary() {
                         if table_name == "customer" {
                             let id = statistics
                                 .hist_coll
-                                .stable_columns()
+                                .stable_order_col_slice()
                                 .iter()
                                 .find(|column| column.histogram.ndv == 5)
                                 .expect("customer.c_mktsegment histogram")

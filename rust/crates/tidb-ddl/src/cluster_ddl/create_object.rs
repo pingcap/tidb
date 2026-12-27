@@ -681,9 +681,7 @@ fn object_step(
         schema_version,
         Some(GoShared::new(info.clone())),
     );
-    let mut write = job_only_write(active.job.id, Vec::new());
-    write.schema_version = schema_version;
-    write.diff = diff;
+    let mut write = versioned_write(active.job.id, Vec::new(), schema_version, diff);
     write.created_id = Some(info.id);
     Ok(action_step(write))
 }

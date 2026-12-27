@@ -4,6 +4,7 @@
 //! the active IMPORT INTO jobs of user keyspaces, registered for the SYSTEM
 //! keyspace of the next-gen kernel only.
 
+use tidb_goruntime::go_json::value_kind;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -131,7 +132,7 @@ fn decode_input(body: &str) -> Result<ActiveJobsInput, String> {
     let object = match value {
         serde_json::Value::Null => return Ok(input),
         serde_json::Value::Object(object) => object,
-        other => return Err(format!("json: cannot unmarshal {} into Go value of type struct", json_kind(&other))),
+        other => return Err(format!("json: cannot unmarshal {} into Go value of type struct", value_kind(&other))),
     };
     for (key, value) in object {
         if key.eq_ignore_ascii_case("keyspaces") {
@@ -144,14 +145,14 @@ fn decode_input(body: &str) -> Result<ActiveJobsInput, String> {
                         serde_json::Value::Null => Ok(String::new()),
                         other => Err(format!(
                             "json: cannot unmarshal {} into Go struct field .keyspaces of type string",
-                            json_kind(&other)
+                            value_kind(&other)
                         )),
                     })
                     .collect::<Result<_, _>>()?,
                 other => {
                     return Err(format!(
                         "json: cannot unmarshal {} into Go struct field .keyspaces of type []string",
-                        json_kind(&other)
+                        value_kind(&other)
                     ))
                 }
             };
@@ -164,25 +165,13 @@ fn decode_input(body: &str) -> Result<ActiveJobsInput, String> {
                 other => {
                     return Err(format!(
                         "json: cannot unmarshal {} into Go struct field .concurrency of type int",
-                        json_kind(other)
+                        value_kind(other)
                     ))
                 }
             };
         }
     }
     Ok(input)
-}
-
-/// Go `json.UnmarshalTypeError.Value` of a value.
-pub(crate) fn json_kind(value: &serde_json::Value) -> &'static str {
-    match value {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "bool",
-        serde_json::Value::Number(_) => "number",
-        serde_json::Value::String(_) => "string",
-        serde_json::Value::Array(_) => "array",
-        serde_json::Value::Object(_) => "object",
-    }
 }
 
 /// Clears admission when dropped unless already cleared: "Keep admission

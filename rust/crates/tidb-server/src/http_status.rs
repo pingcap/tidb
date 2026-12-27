@@ -2321,7 +2321,7 @@ pub(crate) fn decode_body<T: serde::de::DeserializeOwned + Default>(body: &str) 
 /// Go's decoding of the posted labels into a `map[string]string`.
 fn decode_labels(body: &str) -> Result<std::collections::HashMap<String, String>, String> {
     use serde_json::Value;
-    let kind = crate::keyspace_jobs::json_kind;
+    let kind = tidb_goruntime::go_json::value_kind;
     let members = match decode_body::<Value>(body).map_err(BodyError::text)? {
         Value::Null => return Ok(Default::default()),
         Value::Object(members) => members,

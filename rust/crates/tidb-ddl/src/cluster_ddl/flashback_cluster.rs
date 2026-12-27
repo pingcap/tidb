@@ -15,6 +15,7 @@
 //! Go `pkg/ddl/cluster.go`: FLASHBACK CLUSTER's job (`onFlashbackCluster`,
 //! `finishFlashbackCluster`) and the checks and key ranges it runs over.
 
+use super::add_index::action_step;
 use super::recover_table::{gc_error, WorkerGcContext};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -580,7 +581,6 @@ fn flashback_schema_version_step(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     mutations: Vec<BufferMutation>,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let meta = txn.meta();
     let diff = SchemaDiff {
         action_type: active.job.type_,
         schema_id: active.job.schema_id,
@@ -589,20 +589,7 @@ fn flashback_schema_version_step(
         regenerate_schema_map: active.job.schema_state == SchemaState::WRITE_REORGANIZATION,
         ..SchemaDiff::default()
     };
-    let (schema_version, diff) = update_schema_version(&meta, active, diff)?;
-    let mut write = job_only_write(active.job.id, mutations);
-    write.schema_version = schema_version;
-    write.diff = diff;
-    Ok(args_step(write))
-}
-
-fn args_step(write: DdlWrite) -> PersistedDdlActionStep {
-    PersistedDdlActionStep {
-        write,
-        update_raw_args: true,
-        run_error: None,
-        reorg: None,
-    }
+    schema_version_write(txn, active, diff, mutations).map(action_step)
 }
 
 /// Go `onFlashbackCluster`.
@@ -659,7 +646,7 @@ pub(super) fn on_flashback_cluster(
             *args.write() = saved;
             active.job.fill_args(Some(args.clone()));
             active.job.schema_state = SchemaState::DELETE_ONLY;
-            Ok(args_step(job_only_write(active.job.id, Vec::new())))
+            Ok(action_step(job_only_write(active.job.id, Vec::new())))
         }
         // Stage 2, check flashbackTS, close GC and PD schedule, get flashback key ranges.
         SchemaState::DELETE_ONLY => {
@@ -722,7 +709,7 @@ pub(super) fn on_flashback_cluster(
             }
             active.job.fill_args(Some(args.clone()));
             active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
-            Ok(args_step(job_only_write(active.job.id, Vec::new())))
+            Ok(action_step(job_only_write(active.job.id, Vec::new())))
         }
         // Stage 4, get key ranges and send flashback RPC.
         SchemaState::WRITE_REORGANIZATION => {
@@ -732,7 +719,7 @@ pub(super) fn on_flashback_cluster(
                 append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::flashback_cluster())])?;
                 active.job.state = JobState::DONE;
                 active.job.schema_state = SchemaState::PUBLIC;
-                return Ok(args_step(job_only_write(active.job.id, mutations)));
+                return Ok(action_step(job_only_write(active.job.id, mutations)));
             }
             let (flashback_ts, start_ts, key_ranges) = flashback_rpc_args(&args.read());
             let (commit_ts, locked_regions) = {
@@ -763,7 +750,7 @@ pub(super) fn on_flashback_cluster(
             active.job.schema_state = SchemaState::PUBLIC;
             Ok(step)
         }
-        _ => Ok(args_step(job_only_write(active.job.id, Vec::new()))),
+        _ => Ok(action_step(job_only_write(active.job.id, Vec::new()))),
     }
 }
 

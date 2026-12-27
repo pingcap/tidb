@@ -693,9 +693,7 @@ pub(super) fn on_recover_schema(
                 schema_version,
                 Some(GoShared::new(schema_info.read().clone())),
             );
-            let mut write = job_only_write(active.job.id, Vec::new());
-            write.schema_version = schema_version;
-            write.diff = diff;
+            let mut write = versioned_write(active.job.id, Vec::new(), schema_version, diff);
             write.created_id = Some(schema_id);
             write.placement_bundles = placement_bundles;
             write.label_rules = label_rules.steps;
