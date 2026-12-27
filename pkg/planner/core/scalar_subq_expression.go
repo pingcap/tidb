@@ -120,94 +120,38 @@ func (s *ScalarSubQueryExpr) Eval(_ expression.EvalContext, _ chunk.Row) (types.
 }
 
 // EvalInt returns the int64 representation of expression.
-func (s *ScalarSubQueryExpr) EvalInt(ctx expression.EvalContext, row chunk.Row) (val int64, isNull bool, err error) {
-	if s.evalErr != nil {
-		return 0, false, s.evalErr
-	}
-	if !s.evaled {
-		if err := s.selfEvaluate(); err != nil {
-			return 0, false, err
-		}
-	}
-	return s.Constant.EvalInt(ctx, row)
+func (*ScalarSubQueryExpr) EvalInt(_ expression.EvalContext, _ chunk.Row) (val int64, isNull bool, err error) {
+	return 0, false, errors.Errorf("Evaluation methods is not implemented for ScalarSubQueryExpr")
 }
 
 // EvalReal returns the float64 representation of expression.
-func (s *ScalarSubQueryExpr) EvalReal(ctx expression.EvalContext, row chunk.Row) (val float64, isNull bool, err error) {
-	if s.evalErr != nil {
-		return 0, false, s.evalErr
-	}
-	if !s.evaled {
-		if err := s.selfEvaluate(); err != nil {
-			return 0, false, err
-		}
-	}
-	return s.Constant.EvalReal(ctx, row)
+func (*ScalarSubQueryExpr) EvalReal(_ expression.EvalContext, _ chunk.Row) (val float64, isNull bool, err error) {
+	return 0, false, errors.Errorf("Evaluation methods is not implemented for ScalarSubQueryExpr")
 }
 
 // EvalString returns the string representation of expression.
-func (s *ScalarSubQueryExpr) EvalString(ctx expression.EvalContext, row chunk.Row) (val string, isNull bool, err error) {
-	if s.evalErr != nil {
-		return "", false, s.evalErr
-	}
-	if !s.evaled {
-		if err := s.selfEvaluate(); err != nil {
-			return "", false, err
-		}
-	}
-	return s.Constant.EvalString(ctx, row)
+func (*ScalarSubQueryExpr) EvalString(_ expression.EvalContext, _ chunk.Row) (val string, isNull bool, err error) {
+	return "", false, errors.Errorf("Evaluation methods is not implemented for ScalarSubQueryExpr")
 }
 
 // EvalDecimal returns the decimal representation of expression.
-func (s *ScalarSubQueryExpr) EvalDecimal(ctx expression.EvalContext, row chunk.Row) (val *types.MyDecimal, isNull bool, err error) {
-	if s.evalErr != nil {
-		return nil, false, s.evalErr
-	}
-	if !s.evaled {
-		if err := s.selfEvaluate(); err != nil {
-			return nil, false, err
-		}
-	}
-	return s.Constant.EvalDecimal(ctx, row)
+func (*ScalarSubQueryExpr) EvalDecimal(_ expression.EvalContext, _ chunk.Row) (val *types.MyDecimal, isNull bool, err error) {
+	return nil, false, errors.Errorf("Evaluation methods is not implemented for ScalarSubQueryExpr")
 }
 
 // EvalTime returns the DATE/DATETIME/TIMESTAMP representation of expression.
-func (s *ScalarSubQueryExpr) EvalTime(ctx expression.EvalContext, row chunk.Row) (val types.Time, isNull bool, err error) {
-	if s.evalErr != nil {
-		return types.ZeroTime, false, s.evalErr
-	}
-	if !s.evaled {
-		if err := s.selfEvaluate(); err != nil {
-			return types.ZeroTime, false, err
-		}
-	}
-	return s.Constant.EvalTime(ctx, row)
+func (*ScalarSubQueryExpr) EvalTime(_ expression.EvalContext, _ chunk.Row) (val types.Time, isNull bool, err error) {
+	return types.ZeroTime, false, errors.Errorf("Evaluation methods is not implemented for ScalarSubQueryExpr")
 }
 
 // EvalDuration returns the duration representation of expression.
-func (s *ScalarSubQueryExpr) EvalDuration(ctx expression.EvalContext, row chunk.Row) (val types.Duration, isNull bool, err error) {
-	if s.evalErr != nil {
-		return types.ZeroDuration, false, s.evalErr
-	}
-	if !s.evaled {
-		if err := s.selfEvaluate(); err != nil {
-			return types.ZeroDuration, false, err
-		}
-	}
-	return s.Constant.EvalDuration(ctx, row)
+func (*ScalarSubQueryExpr) EvalDuration(_ expression.EvalContext, _ chunk.Row) (val types.Duration, isNull bool, err error) {
+	return types.ZeroDuration, false, errors.Errorf("Evaluation methods is not implemented for ScalarSubQueryExpr")
 }
 
 // EvalJSON returns the JSON representation of expression.
-func (s *ScalarSubQueryExpr) EvalJSON(ctx expression.EvalContext, row chunk.Row) (val types.BinaryJSON, isNull bool, err error) {
-	if s.evalErr != nil {
-		return types.BinaryJSON{}, false, s.evalErr
-	}
-	if !s.evaled {
-		if err := s.selfEvaluate(); err != nil {
-			return types.BinaryJSON{}, false, err
-		}
-	}
-	return s.Constant.EvalJSON(ctx, row)
+func (*ScalarSubQueryExpr) EvalJSON(_ expression.EvalContext, _ chunk.Row) (val types.BinaryJSON, isNull bool, err error) {
+	return types.BinaryJSON{}, false, errors.Errorf("Evaluation methods is not implemented for ScalarSubQueryExpr")
 }
 
 // GetType implements the Expression interface.
@@ -328,94 +272,38 @@ func (s *ScalarSubQueryExpr) String() string {
 }
 
 // VecEvalInt evaluates this expression in a vectorized manner.
-func (s *ScalarSubQueryExpr) VecEvalInt(ctx expression.EvalContext, input *chunk.Chunk, result *chunk.Column) error {
-	if s.evalErr != nil {
-		return s.evalErr
-	}
-	if !s.evaled {
-		if err := s.selfEvaluate(); err != nil {
-			return err
-		}
-	}
-	return s.Constant.VecEvalInt(ctx, input, result)
+func (*ScalarSubQueryExpr) VecEvalInt(_ expression.EvalContext, _ *chunk.Chunk, _ *chunk.Column) error {
+	return errors.Errorf("ScalarSubQueryExpr doesn't implement the vec eval yet")
 }
 
 // VecEvalReal evaluates this expression in a vectorized manner.
-func (s *ScalarSubQueryExpr) VecEvalReal(ctx expression.EvalContext, input *chunk.Chunk, result *chunk.Column) error {
-	if s.evalErr != nil {
-		return s.evalErr
-	}
-	if !s.evaled {
-		if err := s.selfEvaluate(); err != nil {
-			return err
-		}
-	}
-	return s.Constant.VecEvalReal(ctx, input, result)
+func (*ScalarSubQueryExpr) VecEvalReal(_ expression.EvalContext, _ *chunk.Chunk, _ *chunk.Column) error {
+	return errors.Errorf("ScalarSubQueryExpr doesn't implement the vec eval yet")
 }
 
 // VecEvalString evaluates this expression in a vectorized manner.
-func (s *ScalarSubQueryExpr) VecEvalString(ctx expression.EvalContext, input *chunk.Chunk, result *chunk.Column) error {
-	if s.evalErr != nil {
-		return s.evalErr
-	}
-	if !s.evaled {
-		if err := s.selfEvaluate(); err != nil {
-			return err
-		}
-	}
-	return s.Constant.VecEvalString(ctx, input, result)
+func (*ScalarSubQueryExpr) VecEvalString(_ expression.EvalContext, _ *chunk.Chunk, _ *chunk.Column) error {
+	return errors.Errorf("ScalarSubQueryExpr doesn't implement the vec eval yet")
 }
 
 // VecEvalDecimal evaluates this expression in a vectorized manner.
-func (s *ScalarSubQueryExpr) VecEvalDecimal(ctx expression.EvalContext, input *chunk.Chunk, result *chunk.Column) error {
-	if s.evalErr != nil {
-		return s.evalErr
-	}
-	if !s.evaled {
-		if err := s.selfEvaluate(); err != nil {
-			return err
-		}
-	}
-	return s.Constant.VecEvalDecimal(ctx, input, result)
+func (*ScalarSubQueryExpr) VecEvalDecimal(_ expression.EvalContext, _ *chunk.Chunk, _ *chunk.Column) error {
+	return errors.Errorf("ScalarSubQueryExpr doesn't implement the vec eval yet")
 }
 
 // VecEvalTime evaluates this expression in a vectorized manner.
-func (s *ScalarSubQueryExpr) VecEvalTime(ctx expression.EvalContext, input *chunk.Chunk, result *chunk.Column) error {
-	if s.evalErr != nil {
-		return s.evalErr
-	}
-	if !s.evaled {
-		if err := s.selfEvaluate(); err != nil {
-			return err
-		}
-	}
-	return s.Constant.VecEvalTime(ctx, input, result)
+func (*ScalarSubQueryExpr) VecEvalTime(_ expression.EvalContext, _ *chunk.Chunk, _ *chunk.Column) error {
+	return errors.Errorf("ScalarSubQueryExpr doesn't implement the vec eval yet")
 }
 
 // VecEvalDuration evaluates this expression in a vectorized manner.
-func (s *ScalarSubQueryExpr) VecEvalDuration(ctx expression.EvalContext, input *chunk.Chunk, result *chunk.Column) error {
-	if s.evalErr != nil {
-		return s.evalErr
-	}
-	if !s.evaled {
-		if err := s.selfEvaluate(); err != nil {
-			return err
-		}
-	}
-	return s.Constant.VecEvalDuration(ctx, input, result)
+func (*ScalarSubQueryExpr) VecEvalDuration(_ expression.EvalContext, _ *chunk.Chunk, _ *chunk.Column) error {
+	return errors.Errorf("ScalarSubQueryExpr doesn't implement the vec eval yet")
 }
 
 // VecEvalJSON evaluates this expression in a vectorized manner.
-func (s *ScalarSubQueryExpr) VecEvalJSON(ctx expression.EvalContext, input *chunk.Chunk, result *chunk.Column) error {
-	if s.evalErr != nil {
-		return s.evalErr
-	}
-	if !s.evaled {
-		if err := s.selfEvaluate(); err != nil {
-			return err
-		}
-	}
-	return s.Constant.VecEvalJSON(ctx, input, result)
+func (*ScalarSubQueryExpr) VecEvalJSON(_ expression.EvalContext, _ *chunk.Chunk, _ *chunk.Column) error {
+	return errors.Errorf("ScalarSubQueryExpr doesn't implement the vec eval yet")
 }
 
 // Vectorized returns whether the expression can be vectorized.

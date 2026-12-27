@@ -1091,3 +1091,15 @@ func TestMoveInfoSchemaToFront(t *testing.T) {
 		}
 	}
 }
+
+// The readers of the workers of a parallel Apply share a plan ID, so their probe statistics are merged.
+func TestPKRangeProbeRuntimeStatsMerge(t *testing.T) {
+	total := &pkRangeProbeRuntimeStats{result: "narrowed", probeTime: time.Millisecond}
+	cloned := total.Clone().(*pkRangeProbeRuntimeStats)
+	for range 3 {
+		total.Merge(&pkRangeProbeRuntimeStats{result: "narrowed", probeTime: 2 * time.Millisecond})
+	}
+	require.Equal(t, 7*time.Millisecond, total.probeTime)
+	require.Equal(t, time.Millisecond, cloned.probeTime)
+	require.Equal(t, "pk_range_probe:{result:narrowed, time:7ms}", total.String())
+}

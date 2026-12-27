@@ -349,3 +349,31 @@ func TestPKRangeProbeParallelApply(t *testing.T) {
 		require.True(t, probed, parallel)
 	}
 }
+
+// With tidb_rc_read_check_ts, a read reuses an earlier timestamp and relies on the scan to report the rows
+// committed since. The probes would read the index at the earlier timestamp and keep the scan away from them.
+func TestPKRangeProbeRCCheckTS(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk2 := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk2.MustExec("use test")
+	tk.MustExec("create table t(a int primary key, b int, key idx_b(b))")
+	fillPKRangeProbeTable(tk, "t", 100)
+	tk.MustExec("set @@tidb_rc_read_check_ts = 1")
+	defer tk.MustExec("set @@tidb_rc_read_check_ts = 0")
+	tk.MustExec("set tx_isolation = 'READ-COMMITTED'")
+	query := "select /*+ pk_filter(t, idx_b), use_index(t, primary) */ a from t where b = ?"
+	tk.MustExec("prepare stmt from '" + query + "'")
+	tk.MustExec("set @b = 4, @new = 999")
+
+	tk.MustExec("begin pessimistic")
+	tk.MustQuery("execute stmt using @b").Sort().Check(testkit.Rows("40", "41", "42", "43", "44", "45", "46", "47", "48", "49"))
+	// No row has b = 999 at the timestamp the next read reuses. The scan must
+	// report the newer commit, which makes the server retry the statement at a
+	// new timestamp; the test kit returns the conflict. With the probes, the
+	// scan would be skipped and the statement would return no row.
+	tk2.MustExec("insert into t values (1000, 999)")
+	require.ErrorContains(t, tk.QueryToErr("execute stmt using @new"), "write conflict")
+	tk.MustExec("rollback")
+}

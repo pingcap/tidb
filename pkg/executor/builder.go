@@ -4555,9 +4555,14 @@ func (b *executorBuilder) buildTableReader(v *physicalop.PhysicalTableReader) ex
 	ret.groupByColIdxs = ts.GroupByColIdxs
 	sctx.TableIDs = append(sctx.TableIDs, ts.Table.ID)
 
-	// The prober reads the snapshot the reader reads, without the
-	// transaction's own writes, so it's skipped for a dirty table.
-	if len(v.PKRangeProbes) > 0 && ts.Table.GetPartitionInfo() == nil && !b.sctx.GetPlanCtx().HasDirtyContent(ts.Table.ID) {
+	// The prober reads a snapshot, without the transaction's own writes, so
+	// it's skipped for a dirty table. It's also skipped for a read that
+	// reuses an earlier timestamp and relies on the scan to report newer
+	// commits (tidb_rc_read_check_ts): a bounded scan can't report the ones
+	// outside its bounds. This is checked here, not in the planner, so that
+	// it also holds for a cached plan.
+	if len(v.PKRangeProbes) > 0 && ts.Table.GetPartitionInfo() == nil && !b.sctx.GetPlanCtx().HasDirtyContent(ts.Table.ID) &&
+		!b.sctx.GetSessionVars().StmtCtx.RCCheckTS {
 		snapshot, err := b.newPKRangeProbeSnapshot()
 		if err != nil {
 			b.err = err

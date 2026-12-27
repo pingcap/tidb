@@ -190,8 +190,14 @@ func (s *pkRangeProbeRuntimeStats) String() string {
 }
 
 // Merge implements the execdetails.RuntimeStats interface. The probes run
-// once per executor, so there is nothing to add up.
-func (*pkRangeProbeRuntimeStats) Merge(execdetails.RuntimeStats) {}
+// once per executor, but several executors can share a plan ID, e.g. the
+// readers of the workers of a parallel Apply. Their probe times add up;
+// their results are the same, as the probed values are constants.
+func (s *pkRangeProbeRuntimeStats) Merge(other execdetails.RuntimeStats) {
+	if o, ok := other.(*pkRangeProbeRuntimeStats); ok {
+		s.probeTime += o.probeTime
+	}
+}
 
 // Clone implements the execdetails.RuntimeStats interface.
 func (s *pkRangeProbeRuntimeStats) Clone() execdetails.RuntimeStats {
