@@ -15,7 +15,7 @@
 //! Statements about the protocol and the status server whose answers differed from Go's
 //! (`testdata/fix_a16_go.txt`, each section run on Go master).
 
-use super::sql_kit::{answer, error, exec_all, session};
+use super::sql_kit::{answer, error, exec_all, session, Logged};
 use super::*;
 use crate::domain::cluster_session_node::do_bootstrap_sql_file;
 use tidb_config::config_tree::config::{get_global_config, store_global_config, update_global};
@@ -83,31 +83,6 @@ DROP USER root;
         .len(),
         1
     );
-}
-
-/// A logger that keeps what the process logs while it lives.
-struct Logged(Arc<tidb_log::MemorySink>, #[allow(dead_code, reason = "restores the logger")] Box<dyn std::any::Any>);
-
-impl Logged {
-    fn new() -> Self {
-        let sink = Arc::new(tidb_log::MemorySink::default());
-        let config = tidb_log::Config { level: "info".into(), disable_timestamp: true, ..Default::default() };
-        let (logger, _) = tidb_log::init_test_logger(sink.clone(), &config).unwrap();
-        Self(sink, Box::new(tidb_log::replace_globals(logger)))
-    }
-
-    /// The messages connection `conn` logged since the last call, those of
-    /// `wanted` only.
-    fn take(&self, seen: &mut usize, conn: u64, wanted: &[&str]) -> Vec<String> {
-        let text = self.0.string();
-        let new = text[*seen..].to_owned();
-        *seen = text.len();
-        new.lines()
-            .filter(|line| line.contains(&format!("[conn={conn}]")))
-            .filter_map(|line| wanted.iter().find(|message| line.contains(**message)))
-            .map(|message| (*message).to_owned())
-            .collect()
-    }
 }
 
 /// Go `ExecuteStmt` logs a statement that does not compile as "compile SQL
@@ -318,6 +293,7 @@ fn a_fetch_is_labelled_with_its_statement() {
 /// a newer one, which that rollback cannot remove.
 #[test]
 fn a_lock_after_a_failed_one_has_a_newer_for_update_ts() {
+    use tidb_executor::exec_stmt_observation::ExecStmtObservation as _;
     use tikv_client::proto::kvrpcpb::PessimisticLockRequest;
     let (stack, _users) = cop_backed_stack();
     let (mut holder, mut waiter) = (session(&stack, 1), session(&stack, 2));
@@ -345,5 +321,13 @@ fn a_lock_after_a_failed_one_has_a_newer_for_update_ts() {
         assert_eq!(taken.0, failed.0, "one transaction");
         assert!(taken.1 > failed.1, "{predicate}: {taken:?} after {failed:?}");
     }
+    // A statement that does not compile asked for no lock: Go returns its error before there is one to handle.
+    exec_all(&mut waiter, &["begin pessimistic", "select * from test.fl where id = 1 for update"]);
+    let before = waiter.txn_start_and_for_update_ts();
+    for refused in ["select nope from test.fl for update", "update test.fl set nope = 1"] {
+        assert_eq!(error(&mut waiter, refused).code, 1054);
+        assert_eq!(waiter.txn_start_and_for_update_ts(), before, "{refused}");
+    }
+    exec_all(&mut waiter, &["rollback"]);
     stack.rpc.set_send_hook(None);
 }

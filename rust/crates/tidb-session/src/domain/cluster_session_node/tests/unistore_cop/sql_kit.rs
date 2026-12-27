@@ -50,6 +50,38 @@ fn set_pessimistic_auto_commit(on: bool) {
     });
 }
 
+/// A logger that keeps what the process logs while it lives.
+pub(super) struct Logged(pub Arc<tidb_log::MemorySink>, #[allow(dead_code, reason = "restores the logger")] Box<dyn std::any::Any>);
+
+impl Logged {
+    pub fn new() -> Self {
+        let sink = Arc::new(tidb_log::MemorySink::default());
+        let config = tidb_log::Config { level: "info".into(), disable_timestamp: true, ..Default::default() };
+        let (logger, _) = tidb_log::init_test_logger(sink.clone(), &config).unwrap();
+        Self(sink, Box::new(tidb_log::replace_globals(logger)))
+    }
+
+    /// The messages connection `conn` logged since the last call, those of
+    /// `wanted` only.
+    pub fn take(&self, seen: &mut usize, conn: u64, wanted: &[&str]) -> Vec<String> {
+        let text = self.0.string();
+        let new = text[*seen..].to_owned();
+        *seen = text.len();
+        new.lines()
+            .filter(|line| line.contains(&format!("[conn={conn}]")))
+            .filter_map(|line| wanted.iter().find(|message| line.contains(**message)))
+            .map(|message| (*message).to_owned())
+            .collect()
+    }
+
+    /// The lines of `message` logged so far.
+    pub fn lines(&self, message: &str) -> Vec<String> {
+        // Text without a space is logged without quotes.
+        let logged = if message.contains(' ') { format!("[\"{message}\"]") } else { format!("[{message}]") };
+        self.0.string().lines().filter(|line| line.contains(&logged)).map(str::to_owned).collect()
+    }
+}
+
 pub(super) fn q(tk: &mut Session, sql: &str) -> Vec<Vec<String>> {
     displayed(rows(tk, sql))
 }

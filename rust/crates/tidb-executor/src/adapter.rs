@@ -702,6 +702,10 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
         &mut self,
         lock_error: tidb_store_driver_error::sql_query_error::SqlQueryError,
     ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    /// Whether the failed run got as far as Go's `handlePessimisticDML` /
+    /// `handlePessimisticSelectForUpdate`: the statement compiled, and its
+    /// transaction is active (`txn.Valid()`).
+    fn statement_was_executing(&self) -> bool;
     /// Go `a.Plan.(*plannercore.LoadData)` with `FileLocRef ==
     /// ast.FileLocClient`: the statement is a LOAD DATA LOCAL INFILE.
     fn is_load_data_local(&self) -> bool;
@@ -904,7 +908,9 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
                         self.retract_statement_failure(error.code, &error.message);
                     }
                     let error = match failure {
-                        None if shape == crate::access_path::StatementReadShape::Unknown => break Err(error),
+                        None if shape == crate::access_path::StatementReadShape::Unknown || !self.statement_was_executing() => {
+                            break Err(error);
+                        }
                         None => error,
                         Some(StatementLockFailure::Retry { lock_error }) => {
                             self.record_lock_error(tidb_errno::errcode::ErrWriteConflict);

@@ -1236,6 +1236,10 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         StatementLifecycle::provider_retries_lock_error(self, lock_error)
     }
 
+    fn statement_was_executing(&self) -> bool {
+        !self.session.compile_failed() && self.txn.current().and_then(|txn| txn.start_ts_if_active()).is_some()
+    }
+
     fn is_load_data_local(&self) -> bool {
         // The connection accepted a LOCAL load for this statement
         // (`preprocess_load_data_local`) and clears it once it finished.
