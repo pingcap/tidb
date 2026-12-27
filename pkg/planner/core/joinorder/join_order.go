@@ -330,7 +330,13 @@ func optimizeForJoinGroup(ctx base.PlanContext, group *joinGroup) (p base.Logica
 		}
 	} else {
 		joinOrderDP := newJoinOrderDP(ctx, group)
-		if p, err = joinOrderDP.optimize(); err != nil {
+		p, err = joinOrderDP.optimize()
+		if errors.ErrorEqual(err, errDPSearchTooLarge) {
+			ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf(
+				"the DP join reorder search of %d tables is too large, the greedy algorithm is used instead", len(group.vertexes)))
+			p, err = newJoinOrderGreedy(ctx, group).optimize()
+		}
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -346,6 +352,18 @@ func optimizeForJoinGroup(ctx base.PlanContext, group *joinGroup) (p base.Logica
 	}
 	return p, nil
 }
+
+// dpKillCheckMask makes the DP search look for a kill signal once every 1024
+// candidate pairs.
+const dpKillCheckMask = 1<<10 - 1
+
+// dpMaxCandidateJoins is the number of candidate joins the DP search may build
+// for one join group. Each one costs about 10 microseconds, and a star join of
+// 18 tables has about 300 thousand of them, so beyond this the group is ordered
+// by the greedy algorithm instead.
+const dpMaxCandidateJoins = 10000
+
+var errDPSearchTooLarge = errors.New("the DP join reorder search is too large")
 
 type joinOrderDP struct {
 	JoinOrder
@@ -412,6 +430,7 @@ func (j *joinOrderDP) optimizeWithDetector(detector *ConflictDetector, nodes []*
 
 	cartesianFactor := j.ctx.GetSessionVars().CartesianJoinOrderThreshold
 	fullMask := (uint64(1) << uint(nodeCount)) - 1
+	var candidates, built uint64
 	for subset := uint64(1); subset <= fullMask; subset++ {
 		if bits.OnesCount64(subset) == 1 {
 			continue
@@ -432,12 +451,42 @@ func (j *joinOrderDP) optimizeWithDetector(detector *ConflictDetector, nodes []*
 				continue
 			}
 
-			checkResult, newNode, err := checkConnectionAndMakeJoin(detector, leftPlan, rightPlan, j.group.vertexHints, true)
+			if candidates++; candidates&dpKillCheckMask == 0 {
+				// The search is exponential in the number of nodes, so it has to
+				// stop when the statement is killed or runs out of time.
+				if err := j.ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
+					return nil, false, err
+				}
+			}
+			var checkResult *CheckConnectionResult
+			var newNode *Node
+			var err error
+			if cartesianFactor > 0 {
+				checkResult, newNode, err = checkConnectionAndMakeJoin(detector, leftPlan, rightPlan, j.group.vertexHints, true)
+			} else {
+				// A join without an EQ edge costs +Inf here, and so does every plan
+				// built on it. Such plans never win and buildBushyTreeFromDP()
+				// ignores them, so do not build the join at all: building one for
+				// each pair of unconnected subsets makes the search take minutes
+				// from about 14 nodes.
+				checkResult, err = detector.CheckConnection(leftPlan, rightPlan)
+				if err == nil && checkResult.Connected() && !checkResult.NoEQEdge() {
+					// The cost of a join is its row count plus the cost of its inputs, so
+					// inputs that already cost as much as the best plan cannot beat it.
+					if best := bestPlan[subset]; best != nil && leftPlan.cumCost+rightPlan.cumCost >= best.cumCost {
+						continue
+					}
+					newNode, err = detector.MakeJoin(checkResult, j.group.vertexHints)
+				}
+			}
 			if err != nil {
 				return nil, false, err
 			}
 			if newNode == nil {
 				continue
+			}
+			if built++; built > dpMaxCandidateJoins {
+				return nil, false, errDPSearchTooLarge
 			}
 			if checkResult.NoEQEdge() {
 				newNode.cumCost, err = applyCartesianFactor(newNode.cumCost, cartesianFactor)
