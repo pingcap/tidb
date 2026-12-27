@@ -67,13 +67,13 @@ type PacketIO struct {
 	compressedWriter *compressedWriter
 	compressedReader *compressedReader
 	readTimeout      time.Duration
-	readHeader       [4]byte
 	// maxAllowedPacket is the maximum size of one packet in ReadPacket.
 	maxAllowedPacket uint64
 	// accumulatedLength count the length of totally received 'payload' in ReadPacket.
 	accumulatedLength    uint64
 	compressionAlgorithm int
 	zstdLevel            zstd.EncoderLevel
+	readHeader           [4]byte
 	sequence             uint8
 	compressedSequence   uint8
 }

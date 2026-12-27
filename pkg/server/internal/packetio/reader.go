@@ -38,11 +38,11 @@ const idlePrefetchDelay = 25 * time.Millisecond
 // The background reader only peeks at the transport while SQL executes.
 // mu grants exclusive access to the buffer, including during blocking reads.
 type packetReadLoop struct {
-	mu      sync.Mutex
 	idleAt  time.Time
+	resume  chan struct{}
+	mu      sync.Mutex
 	parked  bool
 	stopped bool
-	resume  chan struct{}
 }
 
 // StartReadLoop starts bounded read-ahead after TLS and compression
