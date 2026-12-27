@@ -1322,7 +1322,8 @@ fn serve_connection_work<F: QuerySessionFactory>(
         .tls
         .as_ref()
         .and_then(|manager| manager.current());
-    if let Err(error) = serve_mysql_connection_with_runtime(
+    // The connection logs and counts its own end.
+    let _ = serve_mysql_connection_with_runtime(
         stream,
         peer_addr,
         cancellation,
@@ -1339,41 +1340,7 @@ fn serve_connection_work<F: QuerySessionFactory>(
                 .filter(|_| peer_addr.is_unix_socket() == connection.proxy_unix),
             client_registration: Some(registration),
         },
-    ) {
-        log_connection_error(&error, peer_addr);
-    }
-}
-
-/// Go's log line for a connection that ended in `error`: `onConn`'s
-/// handshake and lost-PD rejections, or `clientConn.Run`'s close reasons.
-/// A clean end of stream and a recovered panic (already logged where it was
-/// caught) log nothing more, like Go.
-fn log_connection_error(error: &MysqlConnectionError, peer_addr: PeerAddress) {
-    use tidb_protocol::PacketError;
-    let logger = tidb_logutil::bg_logger();
-    match error {
-        MysqlConnectionError::Handshake(_) => logger.warn(
-            "Server.onConn handshake",
-            &[
-                crate::zap_error(error),
-                tidb_log::Field::new("remote addr", tidb_log::Value::Str(peer_addr.remote_addr())),
-            ],
-        ),
-        MysqlConnectionError::ResultUndetermined(message) => logger.warn(
-            "result undetermined, close this connection",
-            &[crate::zap_error(message)],
-        ),
-        MysqlConnectionError::Io(io) if io.kind() == std::io::ErrorKind::ConnectionAborted => {
-            logger.warn("reject connection due to lost connection to PD", &[]);
-        }
-        MysqlConnectionError::Packet(PacketError::EndOfStream)
-        | MysqlConnectionError::Panicked(_)
-        | MysqlConnectionError::PartialResult(_) => {}
-        MysqlConnectionError::Io(_) | MysqlConnectionError::Packet(_) => logger.warn(
-            "read packet failed, close this connection",
-            &[crate::zap_error(error)],
-        ),
-    }
+    );
 }
 
 /// Builds the job for the goroutine that serves exactly ONE accepted socket,

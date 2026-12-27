@@ -243,6 +243,7 @@ def mark_kernel(path):
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
 ITEM = re.compile(r"^(\s*)(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|async\s+|const\s+(?=fn|unsafe|extern)|unsafe\s+|extern\s+\"[^\"]*\"\s+)*"
                   r"(fn|struct|enum|trait|type|const|static|union|macro_rules!|mod)\s+(?:mut\s+)?(\w+)")
+CLOSES = re.compile(r"^[\s})\];,]*$")
 IMPL = re.compile(r"^(\s*)(?:unsafe\s+)?impl\b(.*)")
 SILENT = re.compile(r"^\s*(//.*)?$")
 # Names too common to follow; the type they belong to is followed instead.
@@ -346,8 +347,9 @@ class Selection:
             for name, only in self.seen - self.done:
                 level[name].add(only)
             self.done |= self.seen
-            patterns = [x for name in sorted(level) for x in ("-e", name)]
-            found = git("grep", "-I", "-n", "-w", "-F", *patterns, self.commit, "--", *(p.rstrip("/") for p in SOURCES), ok=(0, 1))
+            # Not `-w -F`: git takes seconds to minutes for that on a long list.
+            words = rf"\b(?:{'|'.join(sorted(level))})\b"
+            found = git("grep", "-I", "-n", "-P", words, self.commit, "--", *(p.rstrip("/") for p in SOURCES), ok=(0, 1))
             mentions = collections.Counter()
             for line in found.splitlines():
                 _, path, number, text = line.split(":", 3)
@@ -372,8 +374,9 @@ class Selection:
             return
         item = self.item_at(lines, number - 1)
         # A type that contains a changed one behaves as before; what a
-        # constant, an alias or a macro mentions is what it is.
-        if item and item[0][0] in ("const", "static", "type", "macro_rules!"):
+        # constant, an alias or a macro mentions is what it is. A trait's
+        # associated type (no `=`) only bounds what is chosen elsewhere.
+        if item and item[0][0] in ("const", "static", "type", "macro_rules!") and not (item[0][0] == "type" and "=" not in text):
             self.follow(item[0][1], None if item[2] else self.crate(path))
 
     @staticmethod
@@ -410,12 +413,13 @@ class Selection:
 
     def item(self, path, lines, index):
         """Follows the item that holds a changed line outside any function."""
+        if CLOSES.match(lines[index]):
+            return  # the end of an item whose other lines say what changed
         if self.in_use(lines, index):
             return  # `change` compares the files' imports
         item = self.item_at(lines, index)
         if item is None:
-            if not re.match(r"^[\s})\];,]*$", lines[index]):
-                self.follow_file(path)
+            self.follow_file(path)
             return
         (kind, name), owner, public = item
         if kind == "mod":
@@ -441,7 +445,7 @@ class Selection:
 
     def count(self, name):
         if name not in self.counts:
-            found = git("grep", "-I", "-c", "-w", "-F", "-e", name, self.commit, "--", "crates", ok=(0, 1))
+            found = git("grep", "-I", "-c", "-P", rf"\b{name}\b", self.commit, "--", "crates", ok=(0, 1))
             self.counts[name] = sum(int(line.rsplit(":", 1)[1]) for line in found.splitlines())
         return self.counts[name]
 

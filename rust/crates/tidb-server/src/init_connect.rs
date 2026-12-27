@@ -31,8 +31,9 @@ pub(crate) fn init_connect<S: QuerySession>(
     user: &str,
     peer_host: &str,
 ) -> Result<(), SqlQueryError> {
-    run_init_connect(engine).map_err(|error| {
-        tidb_logutil::with_conn_id(&tidb_logutil::bg_logger(), connection_id).warn(
+    let logger = tidb_logutil::with_conn_id(&tidb_logutil::bg_logger(), connection_id);
+    run_init_connect(engine, &logger).map_err(|error| {
+        logger.warn(
             "init_connect failed",
             &[tidb_log::Field::new(
                 "error",
@@ -52,7 +53,7 @@ pub(crate) fn init_connect<S: QuerySession>(
     })
 }
 
-fn run_init_connect<S: QuerySession>(engine: &mut S) -> Result<(), SqlQueryError> {
+fn run_init_connect<S: QuerySession>(engine: &mut S, logger: &tidb_log::Logger) -> Result<(), SqlQueryError> {
     let Some(session) = engine.migration_session() else {
         return Ok(());
     };
@@ -64,6 +65,7 @@ fn run_init_connect<S: QuerySession>(engine: &mut S) -> Result<(), SqlQueryError
     if statements.is_empty() || session.has_dynamic_privilege("CONNECTION_ADMIN", false) {
         return Ok(());
     }
+    logger.debug("init_connect starting", &[]);
     for sql in engine.split_statements(&statements, true)? {
         let stmt = engine.parse_statement(&sql)?;
         // The results are of no interest, but lazy ones run as they are read.
@@ -73,6 +75,7 @@ fn run_init_connect<S: QuerySession>(engine: &mut S) -> Result<(), SqlQueryError
             source.close()?;
         }
     }
+    logger.debug("init_connect complete", &[]);
     Ok(())
 }
 

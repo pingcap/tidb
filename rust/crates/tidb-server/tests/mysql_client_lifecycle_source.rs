@@ -3025,3 +3025,138 @@ fn multi_statement_result_set_error_preserves_packet_sequence() {
     drop(client);
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
 }
+
+struct EndingSession;
+
+impl QuerySession for EndingSession {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+        Ok(tidb_parser::parse(sql).expect("a statement"))
+    }
+
+    fn execute_stmt<'a>(
+        &'a mut self,
+        _sql: &str,
+        _stmt: &tidb_ast::Stmt,
+    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+        Ok(None)
+    }
+
+    fn wait_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(1)
+    }
+}
+
+/// Refuses its sessions with `refusal`, if there is one.
+struct EndingFactory {
+    refusal: Option<SqlQueryError>,
+}
+
+impl QuerySessionFactory for EndingFactory {
+    type Session = EndingSession;
+
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+        self.refusal.clone().map_or(Ok(EndingSession), Err)
+    }
+}
+
+/// Go `Server.onConn`'s `handleHandshakeError` and `clientConn.Run`'s
+/// `handleReadCommandError`: what a connection's end logs, with the
+/// connection's ID, and which counter it moves. The refused logins' lines and
+/// the idle one are a Go server's.
+#[test]
+fn a_connections_end_is_logged_and_counted_as_in_go() {
+    let sink = Arc::new(tidb_log::MemorySink::default());
+    let config = tidb_log::Config { level: "info".into(), disable_timestamp: true, ..Default::default() };
+    let (logger, _) = tidb_log::init_test_logger(sink.clone(), &config).unwrap();
+    let _restore = tidb_log::replace_globals(logger);
+    let counters = || {
+        let ended = |kind| tidb_metrics::server::DISCONNECTION_TOTAL.with_label_values(&[kind]).get();
+        [tidb_metrics::server::HANDSHAKE_ERROR_TOTAL.get(), ended("ok"), ended("error"), ended("undetermined")]
+    };
+    let unknown_database = || {
+        SqlQueryError::new(1049, *b"42000", "Unknown database 'no_such_db'")
+            .with_identity(Some(tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.identity()))
+    };
+    let denied = "[server:1045]Access denied for user 'alice'@'127.0.0.1' (using password: YES)";
+    // The client's last act, the refusal of its session, and Go's lines and
+    // counts: handshake errors, then `ok`, `error` and `undetermined` ends.
+    for (act, refusal, lines, counted) in [
+        (
+            "a wrong password",
+            None,
+            vec![
+                format!("[WARN] [\"open new session or authentication failure\"] [conn=ID] [error=\"{denied}\"]"),
+                format!("[WARN] [\"Server.onConn handshake\"] [conn=ID] [error=\"{denied}\"] [\"remote addr\"=ADDR]"),
+            ],
+            [1, 0, 0, 0],
+        ),
+        (
+            "a session that does not open",
+            Some(unknown_database()),
+            vec![
+                "[WARN] [\"failed to check the user authplugin\"] [conn=ID] [error=\"[schema:1049]Unknown database 'no_such_db'\"]".to_owned(),
+                "[WARN] [\"Server.onConn handshake\"] [conn=ID] [error=\"[schema:1049]Unknown database 'no_such_db'\"] [\"remote addr\"=ADDR]".to_owned(),
+            ],
+            [1, 0, 0, 0],
+        ),
+        (
+            "idle",
+            None,
+            vec!["[INFO] [\"read packet timeout, close this connection\"] [conn=ID] [idle=TIME] [waitTimeout=1] [error=".to_owned()],
+            [0, 0, 1, 0],
+        ),
+        ("a quit", None, vec![], [0, 1, 0, 0]),
+        ("a hang-up", None, vec![], [0, 0, 1, 0]),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let start = sink.string().len();
+        let before = counters();
+        let refused = refusal.is_some();
+        let worker = std::thread::spawn(move || {
+            let (stream, peer_addr) = listener.accept().unwrap();
+            let report = serve_mysql_connection(
+                stream,
+                peer_addr,
+                ConnectionCancellation::default(),
+                &EndingFactory { refusal },
+                &users(),
+                &Arc::new(ConnectionTracker::default()),
+                DEFAULT_MAX_ALLOWED_PACKET,
+            );
+            drop(report);
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let client_addr = client.local_addr().unwrap().to_string();
+        let mut reader = PacketReader::new(client.try_clone().unwrap());
+        let password: &[u8] = if act == "a wrong password" { b"wrong" } else { b"secret" };
+        authenticate(&mut client, &mut reader, "alice", password);
+        reader.set_sequence(2);
+        let answer = reader.read_packet().unwrap();
+        assert_eq!(answer[0] == 0, act != "a wrong password" && !refused, "{act}: {answer:?}");
+        match act {
+            "a quit" => write_packet(&mut client, 0, &[COM_QUIT]),
+            "a hang-up" => {
+                drop(reader);
+                drop(client);
+            }
+            _ => {}
+        }
+        worker.join().unwrap();
+
+        let after = counters();
+        let moved: Vec<_> = after.iter().zip(before).map(|(after, before)| *after as i64 - before as i64).collect();
+        assert_eq!(moved, counted, "{act}: handshake errors, ends ok, error, undetermined");
+        let log = sink.string()[start..].to_owned();
+        let logged: Vec<_> = log.lines().filter(|line| ["connection\"]", "onConn", "open new session", "user authplugin"].iter().any(|part| line.contains(part))).collect();
+        assert_eq!(logged.len(), lines.len(), "{act}: {log}");
+        for (line, want) in logged.iter().zip(&lines) {
+            // A line is `[LEVEL] [file:line] ["message"] [field=value]…`.
+            for part in want.split("] [").map(|part| part.trim_matches(['[', ']'])) {
+                let part = part.replace("ADDR", &client_addr);
+                let part = part.trim_end_matches("ID").trim_end_matches("TIME");
+                assert!(line.contains(part), "{act}: {part} in {line}");
+            }
+        }
+    }
+}
