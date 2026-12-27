@@ -132,7 +132,7 @@ pub fn build_table_partitioning(
         .partitioning
         .as_ref()
         .map(|partitioning| {
-            let (spec, info) = build_table_partition_info(
+            let (spec, info) = build_partition_info_of_clause(
                 partitioning,
                 create.name.last().map(|part| part.as_str()),
                 None,
@@ -159,7 +159,7 @@ pub fn build_table_partitioning(
 /// expression (`create_table.go`), where a column qualified by another table
 /// is unknown; `None` where Go hands it `PartitionInfo.Expr`, the text
 /// restored without table names (`partition.go`, ALTER TABLE).
-pub fn build_table_partition_info(
+pub fn build_partition_info_of_clause(
     partitioning: &tidb_ast::TablePartitioning,
     source_table: Option<&str>,
     stored_names: Option<(&str, &str)>,
@@ -287,7 +287,7 @@ fn build_table_partitioning_inner(
     check_unique_keys_include_partition_columns(table, &indexes, &part_cols)?;
 
     let columns = if method.expr.is_some() { &[][..] } else { dependencies.as_slice() };
-    let (definitions, kind) = partitions.check_constraints(columns)?;
+    let (definitions, kind) = partitions.check_constraints(table, columns)?;
 
     if let Some(expr) = &method.expr {
         if let Some(table) = source_table {
@@ -299,14 +299,10 @@ fn build_table_partitioning_inner(
                 ctx.get_expr_ctx().get_eval_ctx().like_default_escape(),
             )
             .with_source_table(table);
-            let rebuilt = tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver);
-            if let (Err(_), Some(missing)) = (rebuilt, resolver.missing_name()) {
-                return Err(MysqlError::from_terror(
-                    &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                        go_to_lower(&missing).into(),
-                        "expression".to_owned().into(),
-                    ]),
-                ));
+            if let Err(error @ tidb_exprctx::EvalError::UnknownColumnInClause(..)) =
+                tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver)
+            {
+                return Err(tidb_expr::EvalErrorSql::to_mysql_error(&error));
             }
         }
         check_partition_expression_type(expr, &built, stored_names)?;
@@ -469,15 +465,23 @@ pub(crate) fn build_partition_definitions_info(
 impl BuiltPartitions {
     /// Go `checkPartitionDefinitionConstraints`: the definitions checked as
     /// one list, in Go's order -- a repeated name (1517), too many of them
-    /// (1499), a repeated COLUMNS column (1652), and then the values.
+    /// (1499), a temporary table (1562), a repeated COLUMNS column (1652),
+    /// and then the values.
     pub(crate) fn check_constraints(
         self,
+        tb_info: &TableInfo,
         columns: &[String],
     ) -> Result<(Vec<StoredDefinition>, PartitionKind), MysqlError> {
         check_partition_name_unique(&self.definitions)?;
         if self.definitions.len() as u64 > MAX_PARTITIONS {
             return Err(MysqlError::from_terror(
                 &tidb_dbterror::ERR_TOO_MANY_PARTITIONS.gen_with_stack_by_args(&[]),
+            ));
+        }
+        // Go `checkAddPartitionOnTemporaryMode`.
+        if tb_info.temp_table_type != tidb_model::TempTableType::NONE {
+            return Err(MysqlError::from_terror(
+                &tidb_dbterror::ERR_PARTITION_NO_TEMPORARY.gen_with_stack_by_args(&[]),
             ));
         }
         check_partition_columns_unique(columns)?;
@@ -1208,7 +1212,7 @@ fn collect_args_type(
             // that was written in mixed case.
             return Err(tidb_terror::MysqlError::from_terror(
                 &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                    tidb_hack::go_to_lower(go_to_lower(column)).into(),
+                    go_to_lower(column).into(),
                     ("partition function".to_owned()).to_string().into(),
                 ]),
             ));
@@ -1714,34 +1718,48 @@ fn check_unique_keys_include_partition_columns(
     Ok(())
 }
 
-/// Builds the STORED partition metadata for a `CREATE TABLE`, alongside the
-/// routing spec the same clause produces.
-///
-/// Both come from one walk on purpose. Go derives them from one another --
-/// the stored `LessThan` text under RANGE COLUMNS is the FOLDED datum
-/// rendered back out (`generatePartValuesWithTp`), not the source text -- so
-/// splitting the walk would let the persisted bounds and the bounds this node
-/// routes by drift apart while both looked right in isolation.
-///
-/// `allocate_id` fills the routing spec's physical ids; the stored form
-/// leaves them zero, because the two are filled by different tiers.
+/// Go `buildTablePartitionInfo` of a CREATE TABLE, called last because its
+/// unique-key rule (8264/1503) reads the table's finished indexes. The
+/// physical ids stay zero: `assignIDsForTable` allocates them when the job is
+/// submitted.
 ///
 /// # Errors
 ///
 /// Whatever [`build_table_partitioning`] raises for the clause.
-pub fn build_partition_metadata(
-    create: &CreateTableStmt,
-    table: &TableInfo,
-    allocate_id: &mut dyn FnMut() -> i64,
+pub(crate) fn build_table_partition_info(
     ctx: &tidb_metabuild::Context,
-) -> Result<Option<(PartitionInfo, PartitionExpr)>, MysqlError> {
-    Ok(build_table_partitioning(
-        create,
-        table,
-        allocate_id,
+    create: &CreateTableStmt,
+    tb_info: &mut TableInfo,
+) -> Result<(), MysqlError> {
+    let Some(partitioning) = &create.partitioning else {
+        return Ok(());
+    };
+    // Go `checkPartitionType` ignores LINEAR and builds the plain table.
+    if let Some(message) = linear_partitioning_warning(create) {
+        ctx.append_warning(tidb_context::WarnErr::Terror(tidb_dbterror::ERR_UNSUPPORTED_CREATE_PARTITION.generate(message)));
+    }
+    let Some((spec, mut info)) = build_table_partitioning(create, tb_info, &mut || 0, ctx)? else {
+        return Ok(());
+    };
+    let mut definitions = info.definitions.snapshot();
+    crate::storage_class::rebuild_storage_class_for_partitions(
+        &tb_info.engine_attribute,
+        &spec.kind,
+        &info.expr,
+        &mut definitions,
         ctx,
-    )?
-    .map(|(spec, info)| (info, spec)))
+    )?;
+    info.definitions = definitions.into();
+    if !partitioning.update_indexes.is_empty() {
+        let updated = apply_update_indexes(partitioning, tb_info)?;
+        for (index, updated) in tb_info.indices.iter_deref().zip(updated) {
+            let mut index = index.write();
+            index.global = updated.global;
+            crate::index::set_global_index_version(tb_info, &mut index);
+        }
+    }
+    tb_info.partition = Some(tidb_model::GoShared::new(info));
+    Ok(())
 }
 
 /// Go `buildTablePartitionInfo`'s `PartitionInfo` for a written clause, over

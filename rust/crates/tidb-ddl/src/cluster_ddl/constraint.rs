@@ -24,6 +24,11 @@ use super::table::{
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
+use tidb_ddl_build::check_constraint::{
+    build_constraint_info, contains_auto_increment_col, find_dependent_cols_in_expr, has_foreign_key_ref_action,
+    if_check_constraint_expr_bool_type, is_supported_expr,
+};
+use tidb_ddl_build::create_table::set_empty_check_constraint_name;
 use tidb_model::table::ConstraintInfo;
 
 type Constraint = GoShared<ConstraintInfo>;
@@ -38,39 +43,58 @@ impl<E: ExecutorStore> Executor<'_, E> {
         let (schema, stored) = self.get_schema_and_table_by_ident(ident)?;
         let (mut job, constraint) = {
             let stored = stored.read();
-            let mut candidate = stored.clone_like_go();
-            let prior_len = candidate.constraints.len();
-            tidb_ddl_build::table_info_build::append_check_constraints(
-                &mut candidate,
-                &[tidb_ddl_build::check_constraint::CheckConstraintInput {
-                    definition: definition.clone(),
-                    in_column: None,
-                }],
-                tidb_ddl_build::check_constraint::CheckConstraintBuildMode::Alter,
-                &self.context.metabuild_context(),
-            )?;
-            let mut constraint = candidate
+            if let Some(name) = &definition.name {
+                if stored.find_constraint_info_by_name(&name.go_to_lower()).is_some() {
+                    return Err(tidb_dbterror::ERR_CHECK_CONSTRAINT_DUP_NAME
+                        .gen_with_stack_by_args(&[name.go_to_lower().into()])
+                        .into());
+                }
+            }
+            // Allocate the temporary constraint name for
+            // dependency-check-error-output below.
+            let mut constr_names = stored
                 .constraints
                 .iter_deref()
-                .nth(prior_len)
-                .expect("one ADD CHECK input appends one constraint")
-                .read()
-                .clone();
-            // The table's own constraints; the owner's
-            // `checkConstraintNamesNotExists` lists the schema from meta.
-            if stored
-                .constraints
-                .iter_deref()
-                .any(|existing| existing.read().name.lowercase() == constraint.name.lowercase())
-            {
-                return Err(tidb_dbterror::ERR_CHECK_CONSTRAINT_DUP_NAME
-                    .gen_with_stack_by_args(&[constraint.name.original().into()])
+                .map(|existing| existing.read().name.lowercase().to_owned())
+                .collect();
+            let mut name = std::borrow::Cow::Borrowed(definition.name.as_deref().unwrap_or_default());
+            set_empty_check_constraint_name(stored.name.lowercase(), &mut constr_names, std::iter::once(&mut name));
+            // Check expression if supported.
+            let expr = &definition.expression;
+            is_supported_expr(&name, expr)?;
+            let depended_cols = find_dependent_cols_in_expr(expr);
+            for col in &depended_cols {
+                if stored.find_public_column_by_name(col).is_none() {
+                    // The table constraint depended on a non-existed column.
+                    return Err(tidb_dbterror::ERR_BAD_FIELD
+                        .gen_with_stack_by_args(&[
+                            col.as_str().into(),
+                            format!("check constraint {name} expression").into(),
+                        ])
+                        .into());
+                }
+            }
+            // Check auto-increment column.
+            if contains_auto_increment_col(&depended_cols, &stored) {
+                return Err(tidb_dbterror::ERR_CHECK_CONSTRAINT_REFERS_AUTO_INCREMENT_COLUMN
+                    .gen_with_stack_by_args(&[name.as_ref().into()])
                     .into());
             }
-            // Submitted with StateNone and ID zero: the first owner step
-            // allocates the durable constraint ID.
-            constraint.id = 0;
-            constraint.state = SchemaState::NONE;
+            // Check foreign key.
+            has_foreign_key_ref_action(&stored.foreign_keys, &[], &name, &depended_cols)?;
+            let context = self.context.metabuild_context();
+            let constraint = build_constraint_info(
+                &context,
+                &stored,
+                &depended_cols,
+                &name,
+                expr,
+                definition.enforced,
+                false,
+                SchemaState::NONE,
+            )?;
+            // Check if the expression is bool type.
+            if_check_constraint_expr_bool_type(&context, &constraint, expr, &stored)?;
             (self.table_job(ActionType::ACTION_ADD_CHECK_CONSTRAINT, &schema, &stored), constraint)
         };
         job.priority = self.context.ddl_reorg_priority();

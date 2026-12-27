@@ -913,46 +913,6 @@ fn is_clustered_pk_column(column: &tidb_model::ColumnInfo, table: &TableInfo) ->
     false
 }
 
-/// Go `extractAutoRandomBitsFromColDef` with `AutoRandomShardBitsNormalize`
-/// and `AutoRandomRangeBitsNormalize`: (0, 0) without AUTO_RANDOM.
-fn extract_auto_random_bits_from_col_def(
-    column: &tidb_ast::ColumnDef,
-) -> Result<(u64, u64), DdlPlanError> {
-    let Some(option) = column.options.iter().find_map(|option| match option {
-        tidb_ast::ColumnOption::AutoRandom(option) => Some(option),
-        _ => None,
-    }) else {
-        return Ok((0, 0));
-    };
-    let shard_bits = option.shard_bits.unwrap_or(5);
-    if shard_bits == 0 {
-        return Err(DdlPlanError::from(
-            tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
-                ("the value of auto_random should be positive".to_owned()).into(),
-            ]),
-        ));
-    }
-    if shard_bits > 15 {
-        return Err(DdlPlanError::from(
-            tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[(format!(
-                "max allowed auto_random shard bits is 15, but got {shard_bits} on column `{}`",
-                column.name
-            ))
-            .into()]),
-        ));
-    }
-    let range_bits = option.range_bits.unwrap_or(64);
-    if !(32..=64).contains(&range_bits) {
-        return Err(DdlPlanError::from(
-            tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[(format!(
-                "auto_random range bits must be between 32 and 64, but got {range_bits}"
-            ))
-            .into()]),
-        ));
-    }
-    Ok((shard_bits, range_bits))
-}
-
 /// Go `checkAutoRandom`: the shard bits a MODIFY gives an AUTO_RANDOM
 /// column (0 when it is not one), which may only grow, and from AUTO_INCREMENT
 /// on a clustered primary key only.
@@ -967,7 +927,8 @@ fn check_auto_random(
     } else {
         (0, 0)
     };
-    let (new_shard_bits, new_range_bits) = extract_auto_random_bits_from_col_def(column)?;
+    let (new_shard_bits, new_range_bits) =
+        tidb_ddl_build::auto_random::extract_auto_random_bits_from_col_def(column).map_err(DdlPlanError::from_mysql_error)?;
     let invalid = |reason: String| {
         DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_AUTO_RANDOM

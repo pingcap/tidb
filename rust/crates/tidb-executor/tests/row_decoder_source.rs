@@ -88,13 +88,14 @@ fn generated_column(
         .iter()
         .map(|column| column.read().field_type.clone())
         .collect::<Vec<_>>();
-    tidb_ddl_build::generated_column::build_added_generated_column(
-        "generated",
+    tidb_table::generated_column::resolve_generated_expr(
         &parse_generated_expr(text),
         stored,
         &names,
         &types,
         zone,
+        b'\\',
+        None,
     )
     .unwrap()
 }

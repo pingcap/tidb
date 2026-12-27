@@ -32,78 +32,44 @@ use tidb_terror::MysqlError;
 
 use tidb_model::column::ColumnInfo;
 use tidb_model::index::{ColumnarIndexType, IndexColumn, IndexInfo};
+use tidb_model::schema_state::SchemaState;
 use tidb_model::table_info::TableInfo;
+use tidb_model::{GoShared, GoSharedPointerSlice};
+use tidb_ast::{CiString, IndexOption, IndexPart, IndexType};
+use crate::table_info_build::{DdlAdmissionError, Refusal};
 use tidb_hack::GoCaseCompare;
 use tidb_context::WarnErr;
 use tidb_hack::GoToLower;
 
 
-/// Go `CheckAndBuildIndexConditionString` (`pkg/ddl/index.go`): the checked
-/// condition restored as `IndexInfo.ConditionExprString`, empty without one.
-/// `partitioned` is whether the table already has partitions; CREATE TABLE
-/// refuses a partitioned partial index later, in `buildTablePartitionInfo`.
+/// Go `CheckAndBuildIndexConditionString`: the checked condition restored as
+/// `IndexInfo.ConditionExprString`, empty without one. The condition's plain
+/// string literals carry the connection charset of `ctx`, where Go's parser
+/// typed them with it; without one they carry the server's default.
 pub fn check_and_build_index_condition_string(
-    partitioned: bool,
-    column: &dyn Fn(&str) -> Option<IndexConditionColumn>,
+    ctx: Option<&tidb_metabuild::Context>,
+    tbl_info: &TableInfo,
     condition: Option<&tidb_ast::Expr>,
-    connection: (&str, &str),
 ) -> Result<String, MysqlError> {
     let Some(condition) = condition else {
         return Ok(String::new());
     };
-    if partitioned {
+    if tbl_info.partition.is_some() {
         return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX.gen_with_stack_by_args(&[
                 "partial index on partitioned table is not supported".into(),
             ]),
         ));
     }
-    check_index_condition(column, condition, connection)?;
-    // The condition's plain string literals carry the connection charset Go's
-    // parser typed them with.
+    let connection = ctx.map_or(
+        (tidb_mysql::charset::DefaultCharset, tidb_mysql::charset::DefaultCollationName),
+        |ctx| ctx.get_expr_ctx().get_charset_info(),
+    );
+    check_index_condition(tbl_info, condition, connection)?;
     Ok(condition.restore_with_flags_and_string_charset(
         tidb_table::generated_column::generated_restore_flags(),
         connection.0,
     ))
-}
-
-/// Go `checkExpressionIndexAutoIncrement` (3754): an expression index may not
-/// read the AUTO_INCREMENT column unless
-/// `tidb_enable_auto_increment_in_generated` allows it.
-///
-/// # Errors
-///
-/// 3754 naming the index.
-pub fn check_expression_index_auto_increment(
-    index_name: &str,
-    hidden: &[(usize, crate::expression_index::HiddenIndexColumn)],
-    auto_increment_column: Option<&str>,
-    ctx: &tidb_metabuild::Context,
-) -> Result<(), MysqlError> {
-    let Some(auto) = auto_increment_column.filter(|_| !ctx.enable_auto_increment_in_generated()) else {
-        return Ok(());
-    };
-    if hidden.iter().any(|(_, column)| {
-        column
-            .generated
-            .dependencies
-            .iter()
-            .any(|dependency| dependency.go_lower_eq(auto))
-    }) {
-        return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_EXPRESSION_INDEX_CAN_NOT_REFER
-                .gen_with_stack_by_args(&[index_name.to_owned().into()]),
-        ));
-    }
-    Ok(())
-}
-
-/// What Go's `checkIndexCondition` reads of the column a condition names.
-pub struct IndexConditionColumn {
-    /// The column's type.
-    pub field_type: tidb_datatype::FieldType,
-    /// Whether the column is generated.
-    pub generated: bool,
 }
 
 /// The type Go's parser driver gives an `ast.ValueExpr` literal
@@ -186,10 +152,10 @@ pub fn index_condition_literal_type(
 /// Go `checkIndexCondition` (`pkg/ddl/index.go`): a partial index's
 /// condition is `column IS [NOT] NULL`, or `column <op> literal` with `op`
 /// one of `= != > < >= <=`, over a column that is not generated and a
-/// literal whose type fits the column's. `column` finds a table column by its
-/// lowercase name; `connection` is the charset and collation a literal takes.
-pub fn check_index_condition(
-    column: &dyn Fn(&str) -> Option<IndexConditionColumn>,
+/// literal whose type fits the column's. `connection` is the charset and
+/// collation a literal takes.
+fn check_index_condition(
+    tbl_info: &TableInfo,
     condition: &tidb_ast::Expr,
     connection: (&str, &str),
 ) -> Result<(), MysqlError> {
@@ -198,6 +164,7 @@ pub fn check_index_condition(
         tidb_ast::Expr::Column(path) => path.last().map(|name| tidb_hack::go_to_lower(name)),
         _ => None,
     };
+    let column = |name: &str| tidb_model::column::find_column_info(&tbl_info.columns, name);
     let generated = |name: &str| {
         MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX.gen_with_stack_by_args(&[
@@ -227,7 +194,7 @@ pub fn check_index_condition(
                         .into()]),
                 ));
             };
-            if info.generated {
+            if info.read().is_generated() {
                 return Err(generated(&name));
             }
             Ok(())
@@ -269,7 +236,7 @@ pub fn check_index_condition(
                 )).into()]),
     ));
             };
-            if info.generated {
+            if info.read().is_generated() {
                 return Err(generated(&name));
             }
             let Some(literal) = index_condition_literal_type(another_side, connection) else {
@@ -283,11 +250,11 @@ pub fn check_index_condition(
         &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX
             .gen_with_stack_by_args(&[(format!(
                     "the type {} of the column `{name}` in partial index condition is not compatible with the literal value type {literal}",
-                    info.field_type
+                    info.read().field_type
                 )).into()]),
     )
             };
-            let column_tp = info.field_type.code();
+            let column_tp = info.read().field_type.code();
             match literal.code() {
                 Tp::Tiny | Tp::Short | Tp::Long | Tp::LongLong | Tp::Int24 | Tp::Bit | Tp::Year => {
                     if !matches!(
@@ -331,12 +298,12 @@ pub fn check_index_condition(
                             | Tp::Blob
                             | Tp::Unspecified
                     ) {
-                        if info.field_type.charset_name() != literal.charset_name() {
+                        if info.read().field_type.charset_name() != literal.charset_name() {
                             return Err(MysqlError::from_terror(
         &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX
             .gen_with_stack_by_args(&[(format!(
                                 "the charset {} of the column `{name}` in partial index condition is not compatible with the literal value charset {}",
-                                info.field_type.charset_name(),
+                                info.read().field_type.charset_name(),
                                 literal.charset_name()
                             )).into()]),
     ));
@@ -499,6 +466,18 @@ fn max_index_length() -> i64 {
     tidb_config::config_tree::config::get_global_config().max_index_length
 }
 
+impl<'a> From<&'a tidb_ast::IndexPart> for IndexPartSpecification<'a> {
+    fn from(part: &'a tidb_ast::IndexPart) -> Self {
+        let tidb_ast::IndexPart::Column { name, prefix_len, .. } = part else {
+            unreachable!("BuildHiddenColumnInfo names an expression part's column")
+        };
+        Self {
+            column: name,
+            length: prefix_len.unwrap_or(UNSPECIFIED_LENGTH),
+        }
+    }
+}
+
 /// Go `ast.IndexPartSpecification` as `buildIndexColumns` reads it: the
 /// column the part names -- an expression part already rewritten to its
 /// hidden column by `BuildHiddenColumnInfo` -- and its declared length
@@ -534,20 +513,9 @@ fn find_column_info<'a>(columns: &'a [ColumnInfo], name: &str) -> Option<&'a Col
 /// 3761, 1071, 1235, 8200).
 pub fn build_index_columns(
     ctx: Option<&tidb_metabuild::Context>,
-    columns: &[ColumnInfo],
+    columns: &GoSharedPointerSlice<ColumnInfo>,
     index_part_specifications: &[IndexPartSpecification<'_>],
     columnar_index_type: ColumnarIndexType,
-) -> Result<(Vec<IndexColumn>, bool), MysqlError> {
-    build_index_columns_with(ctx, index_part_specifications, columnar_index_type, |name| {
-        find_column_info(columns, name)
-    })
-}
-
-pub(crate) fn build_index_columns_with<C: std::ops::Deref<Target = ColumnInfo>>(
-    ctx: Option<&tidb_metabuild::Context>,
-    index_part_specifications: &[IndexPartSpecification<'_>],
-    columnar_index_type: ColumnarIndexType,
-    find: impl Fn(&str) -> Option<C>,
 ) -> Result<(Vec<IndexColumn>, bool), MysqlError> {
     let mut idx_parts = Vec::with_capacity(index_part_specifications.len());
     let mut mv_index = false;
@@ -555,13 +523,13 @@ pub(crate) fn build_index_columns_with<C: std::ops::Deref<Target = ColumnInfo>>(
     // The sum of length of all index columns.
     let mut sum_length = 0;
     for ip in index_part_specifications {
-        let Some(column) = find(ip.column) else {
+        let Some(column) = tidb_model::column::find_column_info(columns, ip.column) else {
             return Err(MysqlError::from_terror(
                 &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS
                     .gen_with_stack(format!("column does not exist: {}", ip.column)),
             ));
         };
-        let col = &*column;
+        let col = &*column.read();
         let code = col.field_type.code();
         if columnar_index_type == ColumnarIndexType::VECTOR && code != FieldTypeCode::VectorFloat32
         {
@@ -1022,10 +990,7 @@ mod index_column_tests {
         let mut text = tidb_datatype::FieldType::new(FieldTypeCode::Blob);
         text.set_flen(10);
         text.set_charset_name("utf8mb4");
-        let columns = [
-            column("a", char_type(FieldTypeCode::Varchar, 10, "utf8mb4")),
-            column("t", text),
-        ];
+        let columns = vec![column("a", char_type(FieldTypeCode::Varchar, 10, "utf8mb4")), column("t", text)].into();
         let lengths = |part: IndexPartSpecification<'_>| {
             build_index_columns(None, &columns, &[part], ColumnarIndexType::NA)
                 .map(|(parts, _)| parts[0].length)
@@ -1125,35 +1090,6 @@ pub fn get_name_for_anonymous_index(
     name
 }
 
-/// Go `IndexInfo.Invisible`, read off the statement that declares the index.
-///
-/// The visibility a statement writes and the `visible` flag the planner reads
-/// are the same fact in two places, so it is resolved here, at the single
-/// point where an `IndexOptions` becomes a `Index` -- a `CREATE INDEX`, an
-/// `ALTER TABLE ... ADD INDEX` and a `CREATE TABLE` key all pass through it.
-/// A key with no visibility clause is visible, which is Go's default.
-pub fn is_visible(options: &tidb_ast::IndexOptions) -> bool {
-    options.visibility != Some(tidb_ast::IndexVisibility::Invisible)
-}
-
-/// Go planner `checkDuplicateColumnName`: a named column may occur only once
-/// in one index. Expression parts are independent hidden columns and do not
-/// participate in this name set.
-pub fn reject_duplicate_index_columns(
-    parts: &[tidb_ast::IndexPart],
-) -> Result<(), MysqlError> {
-    let mut seen = std::collections::HashSet::with_capacity(parts.len());
-    for part in parts {
-        if let tidb_ast::IndexPart::Column { name, .. } = part {
-            if !seen.insert(name.go_to_lower()) {
-                return Err(tidb_terror::MysqlError::from_terror(&tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS.gen_with_stack_by_args(&[(name.clone()).to_string().into()])));
-            }
-        }
-    }
-    Ok(())
-}
-
-
 /// Go `checkCreateGlobalIndex`: GLOBAL needs a partitioned table; a unique
 /// index on one must have every column of the partitioning unless it is
 /// GLOBAL; and a global index over a prefix or virtual part warns that auto
@@ -1241,300 +1177,133 @@ mod anonymous_index_tests {
     }
 }
 
-use crate::table_info_build::DdlAdmissionError;
-
-/// Go `BuildIndexInfo` for a statement's new index over `info`, after
-/// `checkIndexNameAndColumns` built the hidden columns of its expression
-/// parts into `info`: the key parts resolved, `checkCreateGlobalIndex`, the
-/// comment's length and the partial-index condition.
-pub fn build_index_info(
-    info: &mut TableInfo,
-    index: &IndexInfo,
-    expressions: &[Option<tidb_ast::Expr>],
-    condition: Option<&tidb_ast::Expr>,
-    name: &str,
-    context: &dyn crate::session_context::DdlSessionContext,
-) -> Result<IndexInfo, DdlAdmissionError> {
-    fn admission(error: impl Into<tidb_terror::MysqlError>) -> DdlAdmissionError {
-        DdlAdmissionError::from_mysql_error(error.into())
-    }
-    crate::check_too_long_identifier(name).map_err(admission)?;
-    // Go `onCreateIndex`'s `checkTooManyIndexes`, counting the new index.
-    crate::table_info_build::check_too_many_indexes(info.indices.len() + 1).map_err(admission)?;
-    let mut added = index.clone_like_go();
-    added.name = tidb_ast::CiString::from(name);
-    // Go `checkIndexNameAndColumns` counts `t.Cols()`, the public columns,
-    // plus the hidden columns the index adds.
-    let public_columns = info
-        .columns
-        .iter_deref()
-        .filter(|column| column.read().state == tidb_model::SchemaState::PUBLIC)
-        .count();
-    let mut hidden_columns = 0;
-    if expressions.iter().any(Option::is_some) {
-        let parts = added
-            .columns
-            .iter_deref()
-            .zip(expressions)
-            .map(|(column, expression)| match expression {
-                Some(expr) => tidb_ast::IndexPart::Expr {
-                    expr: expr.clone(),
-                    desc: false,
-                },
-                None => {
-                    let column = column.read();
-                    tidb_ast::IndexPart::Column {
-                        qualifier: Default::default(),
-                        name: column.name.original().to_owned(),
-                        prefix_len: (column.length != -1).then_some(column.length),
-                        desc: false,
-                        parsers: Vec::new(),
-                    }
-                }
-            })
-            .collect::<Vec<_>>();
-        // Built against the VISIBLE columns, as in process: an expression can
-        // never name an earlier index's hidden column.
-        let visible = info
-            .columns
-            .iter_deref()
-            .filter(|column| !column.read().hidden)
-            .map(|column| column.read().name_and_type())
-            .collect::<Vec<_>>();
-        let (names, types): (Vec<_>, Vec<_>) = visible.into_iter().unzip();
-        let hidden =
-            crate::expression_index::build_hidden_column_info(
-                info.name.original(),
-                name,
-                &parts,
-                &names,
-                &types,
-                &context.session_zone(),
-                context.like_default_escape(),
-                context.connection_charset_info().0,
-                context.default_week_format(),
-            )
-            .map_err(admission)?;
-        let auto_increment = info.columns.iter_deref().find_map(|column| {
-            let column = column.read();
-            column
-                .field_type
-                .has_flag(tidb_datatype::FieldTypeFlags::AUTO_INCREMENT)
-                .then(|| column.name.original().to_owned())
-        });
-        crate::index::check_expression_index_auto_increment(
-            name,
-            &hidden,
-            auto_increment.as_deref(),
-            &context.metabuild_context(),
-        )
-        .map_err(admission)?;
-        for (position, hidden) in hidden {
-            let mut column =
-                crate::table_info_build::hidden_index_column_info(hidden, info.columns.len());
-            info.max_column_id += 1;
-            column.id = info.max_column_id;
-            let part = added
-                .columns
-                .get(position)
-                .expect("a hidden column belongs to a key part");
-            {
-                let mut part = part.write();
-                part.name = column.name.clone();
-                part.length = -1;
-            }
-            info.columns.push_go(column);
-            hidden_columns += 1;
-        }
-    }
-    // Go `checkAddColumnTooManyColumns(len(t.Cols()) + len(hiddenCols))`
-    // (`pkg/ddl/executor.go:4910`), before the key parts are built.
-    crate::table_info_build::check_too_many_columns(public_columns + hidden_columns)?;
-    resolve_index_columns(info, &mut added, Some(&context.metabuild_context()))?;
-    if added.primary {
-        check_pk_columns(info, &added)?;
-    }
-    // An expression part's hidden column has no offset in the table yet when
-    // Go checks the index, so Go judges the table's first column for it.
-    let judged = tidb_model::GoSharedPointerSlice::from_handles(
-        added
-            .columns
-            .iter_deref()
-            .zip(expressions)
-            .map(|(part, expression)| {
-                let mut part = part.read().clone();
-                if expression.is_some() {
-                    part.offset = 0;
-                }
-                Some(tidb_model::GoShared::new(part))
-            })
-            .collect(),
-    );
-    let warnings = context.metabuild_context();
-    check_create_global_index(
-        &mut |warning| warnings.append_warning(warning),
-        info,
-        name,
-        &judged,
-        added.unique,
-        added.global,
-    )
-    .map_err(admission)?;
-    added.comment = crate::validate_comment_length(
-        &added.comment,
-        name,
-        crate::CommentOwner::Index,
-        &context.metabuild_context(),
-    )
-    .map_err(admission)?;
-    crate::table_info_build::build_index_condition(info, &mut added, condition, &context.metabuild_context())?;
-    Ok(added)
-}
-
-/// Go `CheckPKOnGeneratedColumn` over the key parts of `index`.
+/// Go `BuildIndexInfo`. `ctx` is `None` where Go passes nil: the owner's step,
+/// which reads the job rather than a session. `condition` is Go's
+/// `indexOption.Condition`.
 ///
 /// # Errors
 ///
-/// A part names no public column, or a VIRTUAL generated one.
-pub fn check_pk_columns(info: &TableInfo, index: &IndexInfo) -> Result<(), DdlAdmissionError> {
-    let parts: Vec<String> = index
-        .columns
-        .iter_deref()
-        .map(|part| part.read().name.original().to_owned())
-        .collect();
-    crate::table_info_build::check_pk_on_generated_column(info, parts.iter().map(String::as_str))
-}
-
-/// The call of `buildIndexColumns` in Go `BuildIndexInfo`, over the table's columns, the new
-/// hidden ones included: the index's key parts resolved to their columns and
-/// normalized lengths.
-pub fn resolve_index_columns(
-    info: &TableInfo,
-    added: &mut IndexInfo,
+/// What Go's `checkTooLongIndex`, `build*InfoWithCheck`, `buildIndexColumns`
+/// and `CheckAndBuildIndexConditionString` refuse.
+#[allow(clippy::too_many_arguments)]
+pub fn build_index_info(
     ctx: Option<&tidb_metabuild::Context>,
-) -> Result<(), DdlAdmissionError> {
-    // Go's `IndexColumn.Offset` is a position in `TableInfo.Columns`, and the
-    // loader reads it back that way, so it is resolved against the table
-    // rather than trusted from the statement.
-    let columns = info
-        .columns
-        .iter_deref()
-        .map(|column| column.read().clone_like_go())
-        .collect::<Vec<_>>();
-    let mut specs: Vec<(String, i64)> = Vec::with_capacity(added.columns.len());
-    for part in added.columns.iter_deref() {
-        let part = part.read();
-        if !columns.iter().any(|column| column.name.lowercase() == part.name.lowercase()) {
-            // Go `buildIndexColumns`' `GenWithStack("column does not exist: %s")`.
-            return Err(DdlAdmissionError::from_terror(
-                &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS.gen_with_stack(format!(
-                    "column does not exist: {}",
-                    part.name.original()
-                )),
-            ));
-        }
-        specs.push((part.name.original().to_owned(), part.length));
-    }
-    let specs = specs
-        .iter()
-        .map(|(column, length)| crate::index::IndexPartSpecification {
-            column,
-            length: *length,
-        })
-        .collect::<Vec<_>>();
-    // Go `idxInfo.Columns, idxInfo.MVIndex, err = buildIndexColumns(...)`
-    // over the table's columns, the new hidden ones included; the job worker
-    // has no context (Go's nil one).
-    let (index_columns, mv_index) = crate::index::build_index_columns(
-        ctx,
-        &columns,
-        &specs,
-        tidb_model::index::ColumnarIndexType::NA,
-    )
-    .map_err(|error| DdlAdmissionError::from_mysql_error(error))?;
-    added.mv_index = mv_index;
-    for (part, built) in added.columns.iter_deref().zip(&index_columns) {
-        let mut part = part.write();
-        part.name = built.name.clone();
-        part.offset = built.offset;
-        // The WRITE path cuts entries by this length, so it must be the
-        // normalized one `buildIndexColumns` settled.
-        part.length = built.length;
-    }
-    Ok(())
-}
-
-/// The index a `CREATE INDEX` names before `BuildIndexInfo` resolves it
-/// against the table: Go's `indexPartSpecifications` and `indexOption` as an
-/// `IndexInfo` template (no id, parts unresolved), with each part's
-/// expression for an expression part.
-pub fn index_template(
-    create: &tidb_ast::CreateIndexStmt,
-    primary: bool,
-) -> Result<(IndexInfo, Vec<Option<tidb_ast::Expr>>), DdlAdmissionError> {
-    // Go `createIndex`: a SPATIAL index is not supported (a columnar kind
-    // took `createColumnarIndex` before this).
-    if create.kind == tidb_ast::IndexKind::Spatial {
-        return Err(DdlAdmissionError::from_terror(
-            &tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE.gen_with_stack("SPATIAL index is not supported"),
-        ));
-    }
-    let unique = create.kind == tidb_ast::IndexKind::Unique;
-    let mut columns = Vec::with_capacity(create.parts.len());
-    let mut expressions = Vec::with_capacity(create.parts.len());
-    for part in &create.parts {
-        match part {
-            tidb_ast::IndexPart::Column {
-                name, prefix_len, ..
-            } => {
-                columns.push(IndexColumn {
-                    name: tidb_ast::CiString::from(name.as_str()),
-                    // Resolved against the stored table when the change is
-                    // planned; the declared prefix travels in `length` and is
-                    // validated (and normalized) there, where the column's
-                    // type is known.
-                    offset: 0,
-                    length: prefix_len.unwrap_or(-1),
-                    ..IndexColumn::default()
-                });
-                expressions.push(None);
-            }
-            // An expression part indexes a hidden generated column the plan
-            // builds once the index has its name (`_V$_<index>_<part>`).
-            tidb_ast::IndexPart::Expr { expr, .. } => {
-                columns.push(IndexColumn {
-                    offset: 0,
-                    length: -1,
-                    ..IndexColumn::default()
-                });
-                expressions.push(Some(expr.clone()));
-            }
-        }
-    }
-    if columns.is_empty() {
-        return Err(DdlAdmissionError::plain(
-            "CREATE INDEX names no column",
-        ));
-    }
-    let index = IndexInfo {
-        // The publishing transaction allocates it from the table's own
-        // space, which is `TableInfo.MaxIndexID` and not the global one.
-        id: 0,
-        name: tidb_ast::CiString::from(create.name.as_str()),
-        columns: columns.into(),
-        state: tidb_model::SchemaState::PUBLIC,
-        comment: create.options.comment.clone().unwrap_or_default(),
-        tp: create
-            .options
-            .index_type
-            .unwrap_or(tidb_ast::IndexType::BTREE),
-        unique,
-        primary,
-        invisible: create.options.visibility == Some(tidb_ast::IndexVisibility::Invisible),
-        global: create.options.global,
+    tbl_info: &TableInfo,
+    index_name: &CiString,
+    is_primary: bool,
+    is_unique: bool,
+    columnar_index_type: ColumnarIndexType,
+    index_part_specifications: &[IndexPart],
+    index_option: Option<&IndexOption>,
+    condition: Option<&tidb_ast::Expr>,
+    state: SchemaState,
+) -> Refusal<IndexInfo> {
+    crate::check_too_long_identifier(index_name.original())?;
+    let mut idx_info = IndexInfo {
+        name: index_name.clone(),
+        state,
+        primary: is_primary,
+        unique: is_unique,
+        // Use btree as default index type.
+        tp: IndexType::BTREE,
         ..IndexInfo::default()
     };
-    Ok((index, expressions))
+    let (columns, mv_index) = if columnar_index_type == ColumnarIndexType::NA {
+        let parts: Vec<_> = index_part_specifications.iter().map(IndexPartSpecification::from).collect();
+        build_index_columns(ctx, &tbl_info.columns, &parts, columnar_index_type)?
+    } else {
+        let info = crate::table_info_build::build_columnar_info_with_check(
+            columnar_index_type,
+            index_part_specifications,
+            index_option.and_then(IndexOption::normalized_full_text_parser).as_deref(),
+            tbl_info,
+        )?;
+        let part = IndexPartSpecification {
+            column: info.column.original(),
+            length: info.length,
+        };
+        let built = build_index_columns(ctx, &tbl_info.columns, &[part], columnar_index_type)?;
+        idx_info.vector_info = info.vector_info.map(GoShared::new);
+        idx_info.inverted_info = info.inverted_info.map(GoShared::new);
+        idx_info.full_text_info = info.full_text_info.map(GoShared::new);
+        built
+    };
+    idx_info.columns = columns.into();
+    idx_info.mv_index = mv_index;
+
+    if let Some(option) = index_option {
+        idx_info.comment.clone_from(&option.comment);
+        idx_info.invisible = option.visibility == IndexOption::INVISIBLE;
+        if option.tp != IndexType::INVALID.0 {
+            idx_info.tp = IndexType(option.tp);
+        }
+        idx_info.global = option.global;
+        set_global_index_version(tbl_info, &mut idx_info);
+        idx_info.condition_expr_string = check_and_build_index_condition_string(ctx, tbl_info, condition)?;
+        idx_info.affect_column = build_affect_column(&idx_info, tbl_info)?;
+    }
+    Ok(idx_info)
+}
+
+/// Go `buildAffectColumn`: the columns a partial index's condition reads.
+///
+/// # Errors
+///
+/// A stored condition this build cannot read.
+pub fn build_affect_column(
+    idx_info: &IndexInfo,
+    tbl_info: &TableInfo,
+) -> Refusal<GoSharedPointerSlice<IndexColumn>> {
+    if !idx_info.has_condition() {
+        return Ok(GoSharedPointerSlice::default());
+    }
+    let columns = tidb_table::tables::extract_columns_from_condition(idx_info, tbl_info, true)
+        .map_err(DdlAdmissionError::plain)?;
+    let columns = tidb_table::tables::dedup_index_columns(columns);
+    Ok(GoSharedPointerSlice::from_handles(columns.into_iter().map(Some).collect()))
+}
+
+/// The columnar index a `USING` type means, of the switches over
+/// `IndexOption.Tp` in Go `BuildTableInfo` and `createColumnarIndex`.
+///
+/// # Errors
+///
+/// `ErrUnsupportedIndexType` for any other type.
+pub fn columnar_index_type_of(tp: IndexType) -> Refusal<ColumnarIndexType> {
+    Ok(match tp {
+        IndexType::VECTOR => ColumnarIndexType::VECTOR,
+        IndexType::INVERTED => ColumnarIndexType::INVERTED,
+        IndexType::FULLTEXT => ColumnarIndexType::FULLTEXT,
+        _ => {
+            return Err(DdlAdmissionError::from_terror(
+                &tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE.gen_with_stack_by_args(&[tp.sql().into()]),
+            ))
+        }
+    })
+}
+
+/// Go `CheckPKOnGeneratedColumn`: every key part names a public column, and
+/// none is a VIRTUAL generated column -- a hidden one is an expression index
+/// (3756), any other is 3106.
+pub fn check_pk_on_generated_column(tbl_info: &TableInfo, index_part_specifications: &[IndexPart]) -> Refusal<()> {
+    for part in index_part_specifications {
+        let name = IndexPartSpecification::from(part).column;
+        let Some(column) = tbl_info.find_public_column_by_name(&name.go_to_lower()) else {
+            return Err(DdlAdmissionError::from_terror(
+                &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS.gen_with_stack_by_args(&[name.into()]),
+            ));
+        };
+        let column = column.read();
+        if column.is_virtual_generated() {
+            return Err(DdlAdmissionError::from_terror(&if column.hidden {
+                tidb_dbterror::ERR_FUNCTIONAL_INDEX_PRIMARY_KEY.gen_with_stack_by_args(&[])
+            } else {
+                tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN
+                    .gen_with_stack_by_args(&["Defining a virtual generated column as primary key".into()])
+            }));
+        }
+    }
+    Ok(())
 }
 
 /// Go `isFullTextStringColumnType` (dcce6845eaa): a string type, binary

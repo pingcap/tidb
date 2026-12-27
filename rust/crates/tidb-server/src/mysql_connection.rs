@@ -2756,7 +2756,7 @@ fn handle_read_packet_error(
         // connection ends.
         PacketError::PacketTooLarge { .. } => {
             let refused = tidb_terror::MysqlError::from_terror(
-                &tidb_server_err::servererr_errors::ERR_NET_PACKET_TOO_LARGE.gen_with_stack_by_args(&[]),
+                &tidb_server_err::ERR_NET_PACKET_TOO_LARGE.gen_with_stack_by_args(&[]),
             );
             output.set_sequence(reader.sequence());
             if let Some(sequence) = reader.compressed_sequence() {
@@ -3252,7 +3252,15 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         'attempt: loop {
                         sequence = attempt_sequence;
                         let mut result = {
-                            let executed = engine.execute_stmt(sql, &stmt);
+                            // Go `preprocessLoadDataLocal`, before the statement runs.
+                            let executed = if !execute_retry_safe && capabilities & CLIENT_LOCAL_FILES == 0 {
+                                Err(tidb_terror::MysqlError::from_terror(
+                                    &tidb_server_err::ERR_NOT_ALLOWED_COMMAND
+                                        .gen_with_stack_by_args(&[]),
+                                ))
+                            } else {
+                                engine.execute_stmt(sql, &stmt)
+                            };
                             match executed {
                                 Ok(Some(result)) => result,
                                 // Consumed here so no part of it still borrows the
@@ -3302,7 +3310,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                     if engine.take_local_infile_request().is_some() {
                                         if capabilities & CLIENT_LOCAL_FILES == 0 {
                                             let refused = engine.refuse_local_infile(tidb_terror::MysqlError::from_terror(
-                                                    &tidb_server_err::servererr_errors::ERR_NOT_ALLOWED_COMMAND
+                                                    &tidb_server_err::ERR_NOT_ALLOWED_COMMAND
                                                         .gen_with_stack_by_args(&[]),
                                                 ));
                                             let StmtRetry::Answer(error) =
@@ -3533,7 +3541,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         statement.bound_params.iter().flatten().any(|bound| bound.len() > limit)
                     } {
                         Some(tidb_terror::MysqlError::from_terror(
-                                &tidb_server_err::servererr_errors::ERR_NET_PACKET_TOO_LARGE
+                                &tidb_server_err::ERR_NET_PACKET_TOO_LARGE
                                     .gen_with_stack_by_args(&[]),
                             ))
                     } else {
@@ -3957,7 +3965,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                 Command::Ping => {
                     if self.client_registration.is_some_and(crate::sql_node::ActiveSocketRegistration::is_shutting_down) {
                         let error = tidb_terror::MysqlError::from_terror(
-                            &tidb_server_err::servererr_errors::ERR_SERVER_SHUTDOWN.gen_with_stack_by_args(&[]),
+                            &tidb_server_err::ERR_SERVER_SHUTDOWN.gen_with_stack_by_args(&[]),
                         );
                         write_query_error(output, &error, protocol_41)?;
                     } else {

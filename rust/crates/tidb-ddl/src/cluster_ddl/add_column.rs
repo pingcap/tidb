@@ -56,6 +56,8 @@ impl<E: ExecutorStore> Executor<'_, E> {
             else {
                 return Ok(());
             };
+            // Go `CheckAfterPositionExists`.
+            super::column::locate_offset_to_move(stored.columns.len(), position, &stored)?;
             let bdr_role = self
                 .snapshot()?
                 .get(&key::bdr_role_kv_key())
@@ -447,7 +449,7 @@ pub(super) fn rollingback_add_column(
     })
 }
 
-/// Go `checkAndCreateNewColumn` and `CheckAfterPositionExists`. `None` when
+/// Go `checkAndCreateNewColumn`. `None` when
 /// the column exists and `if_not_exists` notes so.
 #[allow(clippy::too_many_arguments)]
 fn check_and_create_new_column(
@@ -464,7 +466,9 @@ fn check_and_create_new_column(
     // Go `table.FindCol`: `strings.EqualFold(col.Name.O, name)`, so `s`
     // finds an existing `ſ` here although CREATE TABLE keys by `.L`.
     if info.columns.iter_deref().any(|candidate| {
-        tidb_hack::GoCaseCompare::go_equal_fold(candidate.read().name.original(), &column.name)
+        let candidate = candidate.read();
+        candidate.state == SchemaState::PUBLIC
+            && tidb_hack::GoCaseCompare::go_equal_fold(candidate.name.original(), &column.name)
     }) {
         let error = tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
             .gen_with_stack_by_args(&[column.name.clone().into()]);
@@ -474,50 +478,17 @@ fn check_and_create_new_column(
         }
         return Err(error.into());
     }
-    tidb_ddl_build::check_too_long_identifier(&column.name)
-        .map_err(DdlPlanError::from_mysql_error)?;
-    // An admission refusal already carries Go's own error number (8200 for
-    // `ErrUnsupportedDDLOperation`); wrapping it as an encode failure both
-    // flattened that to the generic 1105 and prefixed the client's message
-    // with "catalog encode failed", which names an internal step the
-    // statement never reached.
-    let appended = info.columns.len();
-    let destination = locate_offset_to_move(appended, position, info)?;
-    // Go `checkDependedColExist`: a generated column reads only visible
-    // columns.
-    let generated_namespace = info
-        .columns
-        .iter_deref()
-        .map(|column| column.read().clone_like_go())
-        .filter(|column| !column.hidden)
-        .collect::<Vec<_>>();
-    let added = tidb_ddl_build::table_info_build::build_added_column(
+    tidb_ddl_build::table_info_build::check_new_column_attributes(info, column, built_type)?;
+    tidb_ddl_build::check_too_long_identifier(&column.name)?;
+    let added = tidb_ddl_build::table_info_build::create_new_column(
+        &context.metabuild_context(),
         schema,
-        info.name.original(),
+        info,
         column,
         built_type,
-        &info.charset,
-        &info.collate,
-        &context.metabuild_context(),
+        position,
         context.enable_check_constraint(),
-        &generated_namespace,
-    )
-    .map_err(DdlPlanError::Admission)?;
-    // Go `verifyColumnGenerationSingle`: a generated column it reads must
-    // come before the new column's position.
-    if added.is_generated()
-        && info.columns.iter_deref().any(|existing| {
-            let existing = existing.read();
-            existing.is_generated()
-                && usize::try_from(existing.offset).is_ok_and(|offset| offset >= destination)
-                && added.dependences.contains(existing.name.lowercase())
-        })
-    {
-        return Err(coded_refusal(
-            &tidb_dbterror::ERR_GENERATED_COLUMN_NON_PRIOR,
-            "Generated column can refer only to generated columns defined prior to it.",
-        ));
-    }
+    )?;
     add_column::check_unsupported_charset_for_tiflash(info, &added)?;
     Ok(Some(added))
 }

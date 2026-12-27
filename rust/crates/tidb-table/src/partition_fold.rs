@@ -85,15 +85,7 @@ pub fn eval_column_value(
 ) -> Result<Datum, MysqlError> {
     let rewritten =
         tidb_expr::column_resolver::rewrite_expr_resolved(expr, &partition_value_resolver(ctx))
-            .map_err(|error| match error {
-                tidb_exprctx::EvalError::UnknownColumnInClause(column, clause) => {
-                    MysqlError::from_terror(&tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                        tidb_hack::go_to_lower(column).into(),
-                        clause.to_owned().into(),
-                    ]))
-                }
-                error => error.to_mysql_error(),
-            })?;
+            .map_err(|error| error.to_mysql_error())?;
     let mut dual = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
     dual.set_num_virtual_rows(1);
     rewritten

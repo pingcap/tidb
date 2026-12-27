@@ -111,13 +111,11 @@ pub(super) fn locate_offset_to_move(
                 }
             }
             let anchor = anchor.ok_or_else(|| {
-                // Go `ast.ColumnName.String`: the lower-cased path.
-                let name = name.iter().map(|name| name.go_to_lower()).collect::<Vec<_>>().join(".");
                 // Go `infoschema.ErrColumnNotExists` (1054).
                 DdlPlanError::from(
                     tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
                         .gen_with_stack_by_args(&[
-                            name.into(),
+                            tidb_ast::ColumnName::from_path(name).to_string().into(),
                             (info.name.original().to_owned()).into(),
                         ]),
                 )

@@ -106,8 +106,10 @@ Steps:
   b. DDL: the submitter is `Executor` with one method per Go executor method.
      The owner's worker is `job_worker.rs`, with one `run_one_job_step` for jobs and
      sub-jobs, and its table, column, index, constraint and schema steps are Go's functions in
-     Go's files, over one `update_schema_version`. Left: the builders
-     `build_table_info_with_column_types` (358) and `build_column` (287);
+     Go's files, over one `update_schema_version`. CREATE TABLE is built by
+     `create_table.rs`, with one `build_index_info` for every index. Left: a partition
+     clause is built and checked in one step (`build_table_partitioning_inner`), where Go
+     checks after the whole table is built (`checkTableInfoValidWithStmt`);
   c. plan search: `attach2_task_in` (835), `exhaust_physical_plans` (773),
      `price_uncached` (699);
   d. the connection and SHOW: `serve_connection_inner` (563), `fetch_show`;

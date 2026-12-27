@@ -1471,6 +1471,11 @@ pub(crate) mod tests {
     /// three states take at least 1.5s; `default_hook` removes it.
     #[test]
     fn ddl_hook_route_holds_column_type_changes_like_go() {
+        // NextGen's MODIFY COLUMN runs on the distributed task framework, which
+        // this stack does not start.
+        if tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
         let stack = stack();
         let factory = &stack.factory;
         let hook = |method: &str, body: &str| {

@@ -1781,6 +1781,23 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         self.clause_message
     }
 
+    /// Go `toColumn`: a hidden column is quoted by its name alone, as written
+    /// (`v.Name`); any other by `v.String()`.
+    fn unknown_column_name(&self, path: &[tidb_ast::Name]) -> String {
+        let written = tidb_ast::ColumnName::from_path(path);
+        let hidden = self.names.iter().any(|name| {
+            name.hidden
+                && name.names.column.lower == written.name.lowercase()
+                && (written.table.lowercase().is_empty() || name.names.table.lower == written.table.lowercase())
+                && (written.schema.lowercase().is_empty() || name.names.database.lower == written.schema.lowercase())
+        });
+        if hidden {
+            written.name.original().to_owned()
+        } else {
+            written.to_string()
+        }
+    }
+
     /// Go `toColumn`: over a UNION ALL a qualified name names a table of one
     /// of its SELECTs (1250); otherwise `ErrUnknownColumn`, a global ORDER
     /// clause reported as the ORDER clause.

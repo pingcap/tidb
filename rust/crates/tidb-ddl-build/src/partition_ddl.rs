@@ -567,7 +567,7 @@ pub fn add_table_partitions(
             &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&["ADD List partition, already contains DEFAULT partition. Please use REORGANIZE PARTITION instead".into()]),
         ));
     }
-    let (mut checked, kind) = match built.check_constraints(method.columns) {
+    let (mut checked, kind) = match built.check_constraints(table.meta, method.columns) {
         Ok(checked) => checked,
         Err(error) if if_not_exists && error.identity == Some(tidb_dbterror::ERR_SAME_NAME_PARTITION.identity()) => {
             note(ctx, &tidb_dbterror::ERR_SAME_NAME_PARTITION, error.message);
@@ -838,7 +838,7 @@ fn check_and_normalize_reorg_partition_definitions(
     let existing = tidb_table::partition_metadata::stored_definitions_as_ast(&table.definitions())?;
     let count = existing.len();
     let definitions = get_reorganized_definitions(existing, written.to_vec(), replaced);
-    let (mut checked, kind) = method.build(&definitions, ctx)?.check_constraints(method.columns)?;
+    let (mut checked, kind) = method.build(&definitions, ctx)?.check_constraints(table.meta, method.columns)?;
     table_partition::fill_stored_bounds(&definitions, &kind, &mut checked, ctx)?;
     crate::storage_class::rebuild_storage_class_for_partitions(
         &table.meta.engine_attribute,
@@ -1032,7 +1032,7 @@ fn rebuild_table_partitioning(
     columns.indices = Vec::new().into();
     columns.pk_is_handle = false;
     columns.is_common_handle = false;
-    let (spec, info) = table_partition::build_table_partition_info(
+    let (spec, info) = table_partition::build_partition_info_of_clause(
         &clause,
         None,
         Some((schema, meta.name.lowercase())),
@@ -1094,7 +1094,7 @@ pub fn plan_table_partitioning(
     let (spec, mut info, source_ids) = {
         refuse_affinity(table, "ALTER TABLE PARTITIONING")?;
         let table_name = table.meta.name.lowercase().to_owned();
-        let (spec, mut info) = table_partition::build_table_partition_info(
+        let (spec, mut info) = table_partition::build_partition_info_of_clause(
             partitioning,
             None,
             Some((schema, &table_name)),
@@ -1102,13 +1102,6 @@ pub fn plan_table_partitioning(
             &mut || 0,
             ctx,
         )?;
-        // Go `checkAddPartitionOnTemporaryMode`, inside
-        // `checkPartitionDefinitionConstraints`.
-        if table.meta.temp_table_type != tidb_model::TempTableType::NONE {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_PARTITION_NO_TEMPORARY.gen_with_stack_by_args(&[]),
-            ));
-        }
         let mut built = info.definitions.snapshot();
         crate::storage_class::rebuild_storage_class_for_partitions(
             &table.meta.engine_attribute,

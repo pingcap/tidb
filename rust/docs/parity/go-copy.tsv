@@ -5,9 +5,9 @@ code	tidb-autoid-service::alloc_auto_id tidb-autoid::alloc	44
 code	tidb-copr::build_exceeds_bound_diag_fields tidb-copr::handle_cop_other_error	125
 code	tidb-datatype::default_field_type_for_value tidb-datatype::parser_default_field_type_for_value	370
 code	tidb-ddl-build::add_index_column_flag tidb-ddl::drop_index_column_flag	41
-code	tidb-ddl-build::build_column tidb-ddl-build::process_modify_column_options	147
 code	tidb-ddl-build::build_list_columns_values tidb-table::load_list_columns_values	46
 code	tidb-ddl-build::build_table_info_with_like tidb-ddl::on_refresh_materialized_view_complete_out_of_place_cutover	46
+code	tidb-ddl-build::column_def_to_col tidb-ddl-build::process_modify_column_options	102	Go writes columnDefToCol and processModifyColumnOptions apart: the options they refuse and the flags they keep differ
 code	tidb-ddl-build::convert tidb-table::convert_column_value	42
 code	tidb-ddl-build::from_kv tidb-executor::new	44
 code	tidb-ddl-build::new tidb-ddl::stored_partition_spec	43
@@ -300,7 +300,6 @@ idle	tidb-session::continue_	7
 idle	tidb-session::exec_with_context	6
 idle	tidb-set::iterate_with	5
 idle	tidb-set::list_to_set	8
-idle	tidb-standby::prepare_for_activation	5
 idle	tidb-stats-handle-usage::merge_raw_data	16
 idle	tidb-stats-handle-usage::reset_session_stats_list	8
 idle	tidb-stats::append_top_n	11
@@ -374,7 +373,6 @@ name	bind_metrics_vars	2
 name	bootstrap_session	2
 name	build_create_view	2
 name	build_fk_triggers	2
-name	build_index_info	2
 name	build_value	2
 name	build_window	2
 name	byte_unit	2
@@ -988,7 +986,6 @@ text	auth plugin name cannot be empty for	2
 text	auto_random is incompatible with auto_increment	2
 text	auto_random is incompatible with default	2
 text	auto_random option must be defined on `bigint` column, but not on `	2
-text	auto_random range bits must be between 32 and 64, but got	2
 text	binary literal exceeds uint64	2
 text	campaign stats owner failed	2
 text	can not set nil value	3
@@ -1040,7 +1037,6 @@ text	join right child has no schema	2
 text	load data with empty field terminator	2
 text	lock type not match	2
 text	lost connection to PD	2	two Go messages, server.go:652 and domain.go:3007
-text	max allowed auto_random shard bits is 15, but got	2
 text	missing ']' in host	2
 text	must specify FIELDS [OPTIONALLY] ENCLOSED BY when use NULL DEFINED BY OPTIONALLY ENCLOSED	2
 text	net/url: invalid control character in URL	2
@@ -1080,7 +1076,6 @@ text	the domain is closed	3
 text	the node's domain is closed	3
 text	the store has no etcd endpoints	2	a Rust-only condition: Go's etcd client is nil there
 text	the table has no TTL info	2
-text	the value of auto_random should be positive	2
 text	this node has no statistics to dump	3
 text	this session has no store to read DDL jobs from	2
 text	tidb_constraint_check_in_place_pessimistic	2
@@ -1347,7 +1342,6 @@ words	tidb-ddl-build::exec_restricted_sql_with tidb-ddl::gc_delete_range_job_ids
 words	tidb-ddl-build::find_column_info tidb-model::find_column_info	3
 words	tidb-ddl-build::get_range_value tidb-table::convert_column_value	11
 words	tidb-ddl-build::range_columns_bound_increases tidb-ddl-build::range_columns_bounds_equal	12
-words	tidb-ddl-build::validate tidb-ddl::extract_auto_random_bits_from_col_def	22
 words	tidb-ddl-ingest::create_dir tidb-disk::create_dir_all_0750	6
 words	tidb-ddl-ingest::create_dir tidb-extsort::create_sort_directory	6
 words	tidb-ddl::check_request@foreign_key.rs tidb-ddl::check_request@modify_column.rs	15
@@ -1567,7 +1561,6 @@ words	tikv-client-rs::apply_store tikv-client-rs::set_single_region_store	35
 words	tikv-client-rs::batch_get_with_options@kv_snapshot.rs tikv-client-rs::batch_get_with_options@union_store.rs	8
 words	tikv-client-rs::current_timestamp tikv-client-rs::store_timestamp_blocking	7
 words	tikv-client-rs::end_bound tikv-client-rs::key_in_range	4
-words	tikv-client-rs::extract_key_error tikv-client-rs::from	19
 words	tikv-client-rs::fmt tikv-client-rs::protobuf_text	10
 words	tikv-client-rs::for_each_with_flags tikv-client-rs::get_flags	8
 words	tikv-client-rs::get_external_timestamp@client.rs tikv-client-rs::get_external_timestamp@retry.rs	4

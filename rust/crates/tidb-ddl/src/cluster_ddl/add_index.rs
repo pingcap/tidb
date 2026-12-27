@@ -24,10 +24,13 @@
 //! `reorgCtx.doneCh` -- from the job's in-memory schema state.
 
 use super::executor_alter::{Executor, ExecutorResult};
-use super::table::{job_args, update_version_and_table_info};
+use super::table::{job_args, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::*;
 use crate::executor::ExecutorStore;
-use tidb_model::Ident;
+use std::borrow::Cow;
+use tidb_ast::{IndexOption, IndexPart};
+use tidb_ddl_build::index::{build_index_columns, check_create_global_index, IndexPartSpecification};
+use tidb_model::{ColumnarIndexType, Ident};
 
 /// Go `meta.IndexElementKey`.
 pub const INDEX_ELEMENT_KEY: &[u8] = b"_idx_";
@@ -249,48 +252,24 @@ pub enum ReorgResult {
     Built(u64),
 }
 
-/// The index options of Go `ast.IndexOption` a columnar index is written with.
-fn columnar_index_option(options: &tidb_ast::IndexOptions, tp: tidb_ast::IndexType) -> tidb_ast::IndexOption {
-    tidb_ast::IndexOption {
-        key_block_size: options.key_block_size.unwrap_or(0),
-        tp: tp.0,
-        comment: options.comment.clone().unwrap_or_default(),
-        full_text_parser: options.full_text_parser.clone().map(Box::new),
-        parser_name: CiString::default(),
-        visibility: match options.visibility {
-            None => 0,
-            Some(tidb_ast::IndexVisibility::Visible) => 1,
-            Some(tidb_ast::IndexVisibility::Invisible) => 2,
-        },
-        primary_key_tp: match options.primary_key_storage {
-            None => 0,
-            Some(tidb_ast::PrimaryKeyStorage::Clustered) => 1,
-            Some(tidb_ast::PrimaryKeyStorage::NonClustered) => 2,
-            Some(tidb_ast::PrimaryKeyStorage::Unknown(value)) => value,
-        },
-        global: options.global,
-        secondary_engine_attr: options.secondary_engine_attribute.clone().unwrap_or_default(),
-        add_columnar_replica_on_demand: options.add_columnar_replica_on_demand,
-    }
-}
-
-/// Go `checkIndexNameAndColumns` before it builds the hidden columns
-/// ([`tidb_ddl_build::index::build_index_info`] does): the name the job adds,
-/// or `None` where IF NOT EXISTS notes an existing one. Go names every
-/// sub-job of an ALTER against the table as it was before the statement.
-fn check_index_name(
+/// Go `checkIndexNameAndColumns`: the name the job adds and the hidden columns
+/// of its expression parts, or `None` where IF NOT EXISTS notes an existing
+/// one. Go names every sub-job of an ALTER against the table as it was before
+/// the statement.
+fn check_index_name_and_columns(
+    ctx: &tidb_metabuild::Context,
     stored: &TableInfo,
     statement: &CreateIndexStmt,
-    columnar_index_type: tidb_model::ColumnarIndexType,
-    context: &dyn DdlSessionContext,
-) -> Result<Option<CiString>, DdlPlanError> {
+    parts: &mut Cow<'_, [IndexPart]>,
+    columnar_index_type: ColumnarIndexType,
+) -> Result<Option<(CiString, Vec<tidb_model::ColumnInfo>)>, DdlPlanError> {
     let mut index_name = statement.name.clone();
     // Deal with anonymous index.
     if index_name.is_empty() {
         // Go `getAnonymousIndexPrefix`.
         let prefix = match statement.parts.first() {
             Some(tidb_ast::IndexPart::Column { name, .. }) => name.as_str(),
-            _ if columnar_index_type == tidb_model::ColumnarIndexType::VECTOR => "vector_index",
+            _ if columnar_index_type == ColumnarIndexType::VECTOR => "vector_index",
             _ => "expression_index",
         };
         let existing = stored
@@ -313,10 +292,19 @@ fn check_index_name(
         if !statement.if_not_exists {
             return Err(error.into());
         }
-        context.append_sql_warn(crate::real_tikv_ddl::ddl_note(error));
+        ctx.append_note(tidb_context::WarnErr::Terror(error));
         return Ok(None);
     }
-    Ok(Some(CiString::new(index_name)))
+    tidb_ddl_build::check_too_long_identifier(&index_name)?;
+    let index_name = CiString::new(index_name);
+    // Build hidden columns if necessary.
+    let hidden_cols = if columnar_index_type == ColumnarIndexType::NA {
+        tidb_ddl_build::expression_index::build_hidden_column_info_with_check(ctx, parts, &index_name, stored)?
+    } else {
+        Vec::new()
+    };
+    check_add_column_too_many_columns(public_column_count(stored) + hidden_cols.len())?;
+    Ok(Some((index_name, hidden_cols)))
 }
 
 /// Go `ast.ColumnName` of a key part.
@@ -326,10 +314,10 @@ fn job_column_name(qualifier: &tidb_ast::NamePath, name: &str) -> Box<tidb_ast::
     Box::new(tidb_ast::ColumnName::from_path(&path))
 }
 
-/// The key parts a columnar index job carries: Go's
-/// `IndexPartSpecification`s with a vector index's `Expr` cleared, since
-/// `FuncExpr` carries it as text.
-fn columnar_job_parts(parts: &[tidb_ast::IndexPart]) -> Vec<tidb_ast::IndexPartSpecification> {
+/// Go's `IndexPartSpecification`s of an ADD INDEX job. A columnar index's
+/// `Expr` is cleared, since `FuncExpr` carries it as text; an ordinary one's
+/// names its hidden column by now.
+fn job_index_parts(parts: &[tidb_ast::IndexPart]) -> Vec<tidb_ast::IndexPartSpecification> {
     parts
         .iter()
         .map(|part| match part {
@@ -374,10 +362,10 @@ fn full_text_job_parts(parts: &[tidb_ast::IndexPart]) -> Vec<tidb_ast::FullTextI
         .collect()
 }
 
-/// The key parts `BuildIndexInfo` reads back from a columnar index job: a
+/// The key parts `BuildIndexInfo` reads back from an ADD INDEX job: a
 /// FULLTEXT index's columns with their parsers, and a vector index's part as
 /// `FuncExpr` parsed again (Go `onCreateColumnarIndex`).
-fn columnar_parts_of_job(arg: &tidb_model::IndexArg) -> Result<Vec<tidb_ast::IndexPart>, DdlPlanError> {
+fn index_parts_of_job(arg: &tidb_model::IndexArg) -> Result<Vec<tidb_ast::IndexPart>, DdlPlanError> {
     let column_part = |column: &tidb_ast::ColumnName, length: i64, desc, parsers| {
         let mut qualifier = column.to_path();
         qualifier.pop();
@@ -464,72 +452,17 @@ fn build_index_presplit_opt(
     }))
 }
 
-/// Go's `ModifyIndexArgs` of an ADD INDEX or ADD PRIMARY KEY: `added` is the
-/// index built over `candidate`, which is `stored` with the hidden columns of
-/// the expression parts appended, and `written` the index as written.
-fn add_index_args(
-    stored: &TableInfo,
-    candidate: &TableInfo,
-    written: &IndexInfo,
-    added: &IndexInfo,
-    pre_split_regions: Option<&tidb_ast::IndexPreSplitRegions>,
-) -> Result<tidb_model::IndexArg, DdlPlanError> {
-    // The hidden columns the job carries are the executor's: no id, no
-    // offset, state none (Go `buildHiddenColumnInfoWithCheck`); the owner's
-    // `checkAndBuildIndexInfo` adds them to the table.
-    let hidden_cols: Vec<tidb_model::ColumnInfo> = candidate
-        .columns
-        .iter_deref()
-        .skip(stored.columns.len())
-        .map(|column| {
-            let mut column = column.read().clone_like_go();
-            column.id = 0;
-            column.offset = 0;
-            column.state = SchemaState::NONE;
-            column
-        })
-        .collect();
-    // Go's key parts name the hidden column of an expression part.
-    let parts: Vec<tidb_ast::IndexPartSpecification> = added
-        .columns
-        .iter_deref()
-        .zip(written.columns.iter_deref())
-        .map(|(planned, written)| {
-            let written = written.read();
-            tidb_ast::IndexPartSpecification {
-                column: Some(Box::new(tidb_ast::ColumnName {
-                    schema: CiString::default(),
-                    table: CiString::default(),
-                    name: planned.read().name.clone(),
-                })),
-                length: if written.length > 0 {
-                    written.length
-                } else {
-                    -1
-                },
-                desc: false,
-                expr: None,
-            }
-        })
-        .collect();
-    let option = tidb_ast::IndexOption {
-        tp: written.tp.0,
-        // Go `validateCommentLength` truncated the option's comment in place.
-        comment: added.comment.clone(),
-        visibility: if written.invisible { 2 } else { 0 },
-        global: written.global,
-        ..tidb_ast::IndexOption::default()
-    };
-    Ok(tidb_model::IndexArg {
-        unique: written.unique,
-        index_name: added.name.clone(),
-        split_opt: build_index_presplit_opt(pre_split_regions)?.map(GoShared::new),
-        auto_pre_split: matches!(pre_split_regions, Some(tidb_ast::IndexPreSplitRegions::Auto)),
-        index_part_specifications: parts.into(),
-        index_option: Some(GoShared::new(option)),
-        hidden_cols: hidden_cols.into(),
-        ..tidb_model::IndexArg::default()
-    })
+/// Go `validateCommentLength(..., &indexOption.Comment, ErrTooLongIndexComment)`:
+/// the comment may be truncated when it is too long and `sql_mode` is not
+/// strict.
+fn validate_index_comment(
+    ctx: &tidb_metabuild::Context,
+    index_name: &CiString,
+    option: &mut IndexOption,
+    owner: tidb_ddl_build::CommentOwner,
+) -> Result<(), DdlPlanError> {
+    option.comment = tidb_ddl_build::validate_comment_length(&option.comment, index_name.original(), owner, ctx)?;
+    Ok(())
 }
 
 /// Go's `ModifyIndexArgs{IndexArgs: []*IndexArg{arg}, OpType: op}`.
@@ -551,72 +484,115 @@ impl<E: ExecutorStore> Executor<'_, E> {
             &statement.options,
             &statement.parts,
         )?;
+        // Not support Spatial index.
+        if statement.kind == tidb_ast::IndexKind::Spatial {
+            return Err(tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE
+                .gen_with_stack("SPATIAL index is not supported")
+                .into());
+        }
         let (schema, table) = split_name(&statement.table, self.current_db, "table")?;
         let ident = crate::executor::ident_of(&schema, &table);
         if is_columnar {
             return self.create_columnar_index(&ident, statement, tp);
         }
-        let (index, expressions) = tidb_ddl_build::index::index_template(statement, false)?;
+        let unique = statement.kind == tidb_ast::IndexKind::Unique;
         let (schema, table) = self.get_schema_and_table_by_ident(&ident)?;
         let (job, arg) = {
             let stored = table.read();
-            let op = if index.unique { "CREATE UNIQUE INDEX" } else { "CREATE INDEX" };
-            super::materialized_view::check_index_operation_materialized_view_constraints(&stored, op, index.unique)?;
+            let op = if unique { "CREATE UNIQUE INDEX" } else { "CREATE INDEX" };
+            super::materialized_view::check_index_operation_materialized_view_constraints(&stored, op, unique)?;
             check_not_cached(&stored, "Create Index")?;
-            let Some(name) =
-                check_index_name(&stored, statement, tidb_model::ColumnarIndexType::NA, self.context)?
+
+            let ctx = self.context.metabuild_context();
+            let mut parts = Cow::Borrowed(statement.parts.as_slice());
+            let Some((index_name, mut hidden_cols)) =
+                check_index_name_and_columns(&ctx, &stored, statement, &mut parts, ColumnarIndexType::NA)?
             else {
+                // It means that there is already an index exists with same name.
                 return Ok(());
             };
-            let mut candidate = stored.clone_like_go();
-            let added = tidb_ddl_build::index::build_index_info(
-                &mut candidate,
-                &index,
-                &expressions,
-                statement.options.condition.as_ref(),
-                name.original(),
-                self.context,
-            )?;
-            let hypo = index.tp == tidb_ast::IndexType::HYPO;
-            // Go `checkMaterializedViewIndexWritableColumnConstraints`: an index that
-            // adds hidden (expression) columns to a materialized view table.
-            if !hypo && stored.materialized_view.is_some() && candidate.columns.len() > stored.columns.len() {
-                return Err(tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
-                    .gen_with_stack_by_args(&[
-                        "ADD INDEX on materialized view table that changes writable columns".into(),
-                    ])
-                    .into());
+            let is_hypo = tp == tidb_ast::IndexType::HYPO;
+            if !is_hypo {
+                check_materialized_view_index_writable_column_constraints(&stored, &hidden_cols)?;
             }
-            // Go's hypo branch (c09f6278deb): `BuildIndexInfo` over the table
-            // with the expression parts' hidden columns appended, and
-            // `addHypoIndexIntoCtx` with those columns, no job.
-            if hypo {
-                let hidden_columns = candidate
-                    .columns
-                    .iter_deref()
-                    .skip(stored.columns.len())
-                    .map(|column| column.read().clone_like_go())
-                    .collect();
+
+            let final_columns = columns_with(&stored, &hidden_cols);
+            // Check before the job is put to the queue. This check is
+            // redundant, but useful: the fail path is particularly fast. For
+            // the same reason, decide whether the index is global here.
+            let specifications: Vec<_> = parts.iter().map(IndexPartSpecification::from).collect();
+            let (index_columns, _) =
+                build_index_columns(Some(&ctx), &final_columns, &specifications, ColumnarIndexType::NA)?;
+            let mut option = IndexOption {
+                tp: tp.0,
+                ..IndexOption::from(&statement.options)
+            };
+            check_create_global_index(
+                &mut |warning| ctx.append_warning(warning),
+                &stored,
+                index_name.original(),
+                &index_columns.into(),
+                unique,
+                option.global,
+            )?;
+            validate_index_comment(&ctx, &index_name, &mut option, tidb_ddl_build::CommentOwner::Index)?;
+
+            let condition = statement.options.condition.as_ref();
+            if is_hypo {
+                for (i, col) in hidden_cols.iter_mut().enumerate() {
+                    col.id = stored.max_column_id + i as i64 + 1;
+                    col.offset = (stored.columns.len() + i) as i64;
+                    col.state = SchemaState::PUBLIC;
+                }
+                let mut hypo_tbl_info = stored.clone_like_go();
+                hypo_tbl_info.columns = columns_with(&stored, &hidden_cols);
+                let index_info = tidb_ddl_build::index::build_index_info(
+                    Some(&ctx),
+                    &hypo_tbl_info,
+                    &index_name,
+                    false,
+                    unique,
+                    ColumnarIndexType::NA,
+                    &parts,
+                    Some(&option),
+                    condition,
+                    SchemaState::PUBLIC,
+                )?;
                 return Ok(self.context.add_hypo_index(
                     ident.schema.lowercase(),
                     stored.name.lowercase(),
-                    added,
-                    hidden_columns,
+                    index_info,
+                    hidden_cols,
                 )?);
             }
-            let mut arg =
-                add_index_args(&stored, &candidate, &index, &added, statement.options.pre_split_regions.as_ref())?;
+
+            let pre_split_regions = statement.options.pre_split_regions.as_ref();
+            let split_opt = build_index_presplit_opt(pre_split_regions)?;
             let mut job = self.build_add_index_job(ActionType::ACTION_ADD_INDEX, &schema, &stored);
             add_ddl_analyze_vars(&mut job, self.context);
             self.init_job_reorg_meta_from_variables(&mut job, &stored)?;
+
+            let condition_string =
+                tidb_ddl_build::index::check_and_build_index_condition_string(Some(&ctx), &stored, condition)?;
             // A partial index needs a fast reorganization.
-            if !added.condition_expr_string.is_empty()
+            if !condition_string.is_empty()
                 && !job.reorg_meta.as_ref().is_some_and(|meta| meta.read().is_fast_reorg)
             {
                 return Err(unsupported_partial_index().into());
             }
-            arg.condition_string = added.condition_expr_string;
-            check_and_warn_missing_region_split_policy(&stored, &name, self.context);
+            // Check if we should warn about missing region split policy.
+            check_and_warn_missing_region_split_policy(&stored, &index_name, self.context);
+            let arg = tidb_model::IndexArg {
+                unique,
+                index_name,
+                index_part_specifications: job_index_parts(&parts).into(),
+                index_option: Some(GoShared::new(option)),
+                hidden_cols: hidden_cols.into(),
+                auto_pre_split: matches!(pre_split_regions, Some(tidb_ast::IndexPreSplitRegions::Auto)),
+                split_opt: split_opt.map(GoShared::new),
+                condition_string,
+                ..tidb_model::IndexArg::default()
+            };
             (job, arg)
         };
         let result = self.do_ddl_job2(job, modify_index_args(arg, tidb_model::IndexOp::ADD_INDEX));
@@ -647,47 +623,35 @@ impl<E: ExecutorStore> Executor<'_, E> {
         let (job, arg) = {
             let stored = table.read();
             super::materialized_view::check_index_operation_materialized_view_constraints(&stored, "CREATE INDEX", false)?;
-            let columnar_index_type = if tp == tidb_ast::IndexType::INVERTED {
-                tidb_model::ColumnarIndexType::INVERTED
-            } else if tp == tidb_ast::IndexType::VECTOR {
-                tidb_model::ColumnarIndexType::VECTOR
-            } else if tp == tidb_ast::IndexType::FULLTEXT {
-                tidb_model::ColumnarIndexType::FULLTEXT
-            } else {
-                return Err(tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE
-                    .gen_with_stack_by_args(&[tp.sql().into()])
-                    .into());
-            };
+            let columnar_index_type = tidb_ddl_build::index::columnar_index_type_of(tp)?;
             tidb_ddl_build::table_info_build::check_table_type_for_columnar_index(&stored)?;
             super::alter_table::check_columnar_storage_enabled_for_index(&|name| self.context.get_global_var(name))?;
-            let Some(index_name) = check_index_name(&stored, statement, columnar_index_type, self.context)? else {
+            let ctx = self.context.metabuild_context();
+            let mut parts = Cow::Borrowed(statement.parts.as_slice());
+            let Some((index_name, _)) =
+                check_index_name_and_columns(&ctx, &stored, statement, &mut parts, columnar_index_type)?
+            else {
+                // IF NOT EXISTS found the index, so there is nothing to add.
                 return Ok(());
             };
-            tidb_ddl_build::check_too_long_identifier(index_name.original())?;
-            check_add_column_too_many_columns(public_column_count(&stored))?;
-            let mut option = columnar_index_option(&statement.options, tp);
-            let metabuild = self.context.metabuild_context();
-            // Go `build{Inverted,Vector,FullText}InfoWithCheck` and
-            // `buildIndexColumns`, whose results the executor drops but for the
-            // vector function's text.
-            let (_, columnar) = tidb_ddl_build::table_info_build::build_columnar_index_info(
-                Some(&metabuild),
-                &stored,
-                &index_name,
+            // Do some checks here to fast fail the DDL job.
+            let mut option = IndexOption {
+                tp: tp.0,
+                ..IndexOption::from(&statement.options)
+            };
+            let columnar = tidb_ddl_build::table_info_build::build_columnar_info_with_check(
                 columnar_index_type,
-                &statement.parts,
-                &option,
-                SchemaState::NONE,
+                &parts,
+                option.normalized_full_text_parser().as_deref(),
+                &stored,
             )?;
-            // May be truncate comment here, when index comment too long and
-            // sql_mode is't strict.
-            option.comment = tidb_ddl_build::validate_comment_length(
-                &option.comment,
-                index_name.original(),
-                tidb_ddl_build::CommentOwner::Table,
-                &metabuild,
-            )?;
-            let full_text_parts = if columnar_index_type == tidb_model::ColumnarIndexType::FULLTEXT {
+            let specification = IndexPartSpecification {
+                column: columnar.column.original(),
+                length: columnar.length,
+            };
+            build_index_columns(Some(&ctx), &stored.columns, &[specification], columnar_index_type)?;
+            validate_index_comment(&ctx, &index_name, &mut option, tidb_ddl_build::CommentOwner::Table)?;
+            let full_text_parts = if columnar_index_type == ColumnarIndexType::FULLTEXT {
                 option.fill_legacy_full_text_parser_name();
                 full_text_job_parts(&statement.parts)
             } else {
@@ -695,7 +659,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             };
             let arg = tidb_model::IndexArg {
                 index_name,
-                index_part_specifications: columnar_job_parts(&statement.parts).into(),
+                index_part_specifications: job_index_parts(&statement.parts).into(),
                 full_text_index_part_specifications: full_text_parts.into(),
                 index_option: Some(GoShared::new(option)),
                 func_expr: columnar.func_expr,
@@ -726,8 +690,11 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 )
                 .into());
         }
-        tidb_ddl_build::table_info_build::check_index_grammar(statement.kind, &statement.options, &statement.parts)?;
-        let (index, expressions) = tidb_ddl_build::index::index_template(statement, true)?;
+        let (_, tp) = tidb_ddl_build::table_info_build::check_index_grammar(
+            statement.kind,
+            &statement.options,
+            &statement.parts,
+        )?;
         let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
         let (job, arg) = {
             let stored = table.read();
@@ -738,32 +705,53 @@ impl<E: ExecutorStore> Executor<'_, E> {
             )?;
             // The written name is checked, then every lookup and the job use
             // `mysql.PrimaryKeyName`.
-            let name = tidb_mysql::consts::PrimaryKeyName;
+            let index_name = CiString::new(tidb_mysql::consts::PrimaryKeyName);
             tidb_ddl_build::check_too_long_identifier(&statement.name)
-                .map_err(|_| tidb_dbterror::ERR_TOO_LONG_IDENT.gen_with_stack_by_args(&[name.into()]))?;
-            if find_index(&stored, name).is_some() || stored.pk_is_handle {
+                .map_err(|_| tidb_dbterror::ERR_TOO_LONG_IDENT.gen_with_stack_by_args(&[index_name.original().into()]))?;
+            if find_index(&stored, index_name.original()).is_some() || stored.pk_is_handle {
                 return Err(tidb_infoschema::infoschema_errors::ERR_MULTIPLE_PRI_KEY
                     .gen_with_stack_by_args(&[])
                     .into());
             }
-            if expressions.iter().any(Option::is_some) {
+            // A primary key requires the generated column to be stored, but an
+            // expression part is implemented as a virtual one.
+            if statement.parts.iter().any(|part| matches!(part, IndexPart::Expr { .. })) {
                 return Err(tidb_dbterror::ERR_FUNCTIONAL_INDEX_PRIMARY_KEY
                     .gen_with_stack_by_args(&[])
                     .into());
             }
-            let mut candidate = stored.clone_like_go();
-            let added = tidb_ddl_build::index::build_index_info(
-                &mut candidate,
-                &index,
-                &expressions,
-                None,
-                name,
-                self.context,
+            // Check before the job is put to the queue, as `create_index` does.
+            let ctx = self.context.metabuild_context();
+            let specifications: Vec<_> = statement.parts.iter().map(IndexPartSpecification::from).collect();
+            let (index_columns, _) =
+                build_index_columns(Some(&ctx), &stored.columns, &specifications, ColumnarIndexType::NA)?;
+            tidb_ddl_build::index::check_pk_on_generated_column(&stored, &statement.parts)?;
+            let mut option = IndexOption {
+                tp: tp.0,
+                ..IndexOption::from(&statement.options)
+            };
+            check_create_global_index(
+                &mut |warning| ctx.append_warning(warning),
+                &stored,
+                index_name.original(),
+                &index_columns.into(),
+                true,
+                option.global,
             )?;
-            let mut arg =
-                add_index_args(&stored, &candidate, &index, &added, statement.options.pre_split_regions.as_ref())?;
-            arg.is_pk = true;
-            arg.sql_mode = self.context.ddl_sql_mode() as u64;
+            validate_index_comment(&ctx, &index_name, &mut option, tidb_ddl_build::CommentOwner::Index)?;
+            let pre_split_regions = statement.options.pre_split_regions.as_ref();
+            let split_opt = build_index_presplit_opt(pre_split_regions)?;
+            let arg = tidb_model::IndexArg {
+                unique: true,
+                index_name,
+                index_part_specifications: job_index_parts(&statement.parts).into(),
+                index_option: Some(GoShared::new(option)),
+                sql_mode: self.context.ddl_sql_mode() as u64,
+                is_pk: true,
+                auto_pre_split: matches!(pre_split_regions, Some(tidb_ast::IndexPreSplitRegions::Auto)),
+                split_opt: split_opt.map(GoShared::new),
+                ..tidb_model::IndexArg::default()
+            };
             let mut job = self.table_job(ActionType::ACTION_ADD_PRIMARY_KEY, &schema, &stored);
             job.priority = self.context.ddl_reorg_priority();
             self.init_job_reorg_meta_from_variables(&mut job, &stored)?;
@@ -771,6 +759,28 @@ impl<E: ExecutorStore> Executor<'_, E> {
         };
         self.do_ddl_job2(job, modify_index_args(arg, tidb_model::IndexOp::ADD_INDEX))
     }
+}
+
+/// Go's `finalColumns`: the table's columns with `hidden_cols` appended.
+fn columns_with(
+    tbl_info: &TableInfo,
+    hidden_cols: &[tidb_model::ColumnInfo],
+) -> tidb_model::GoSharedPointerSlice<tidb_model::ColumnInfo> {
+    let hidden = hidden_cols.iter().map(|column| GoShared::new(column.clone_like_go()));
+    tidb_model::GoSharedPointerSlice::from_handles(tbl_info.columns.iter_deref().chain(hidden).map(Some).collect())
+}
+
+/// Go `checkMaterializedViewIndexWritableColumnConstraints`.
+fn check_materialized_view_index_writable_column_constraints(
+    tbl_info: &TableInfo,
+    hidden_cols: &[tidb_model::ColumnInfo],
+) -> Result<(), DdlPlanError> {
+    if tbl_info.materialized_view.is_none() || hidden_cols.is_empty() {
+        return Ok(());
+    }
+    Err(tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
+        .gen_with_stack_by_args(&["ADD INDEX on materialized view table that changes writable columns".into()])
+        .into())
 }
 
 /// Go `checkPartialIndexOnTxnMerge` (455bee4611b): TIMESTAMP comparisons can
@@ -1048,14 +1058,11 @@ fn check_and_build_index_info(
     }
     for hidden in arg.hidden_cols.iter_deref() {
         let hidden = hidden.read();
-        if info.columns.iter_deref().any(|column| {
-            let column = column.read();
-            column.state == SchemaState::PUBLIC
-                && column.name.lowercase() == hidden.name.lowercase()
-        }) {
-            return Err(coded_refusal(
-                &tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS,
-                format!("Duplicate column name '{}'", hidden.name.original()),
+        if info.find_public_column_by_name(hidden.name.lowercase()).is_some() {
+            // We already have a column with the same column name.
+            return Err(DdlPlanError::from(
+                tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
+                    .gen_with_stack_by_args(&[hidden.name.original().into()]),
             ));
         }
     }
@@ -1065,102 +1072,40 @@ fn check_and_build_index_info(
         info.max_column_id += 1;
         column.id = info.max_column_id;
         column.offset = info.columns.len() as i64;
-        // Appended at the end in StateNone; `moveAndUpdateHiddenColumnsToPublic`
-        // below publishes and places them once the index names their offsets.
         column.state = SchemaState::NONE;
         info.columns.push_go(column);
     }
-    // Go `checkAddColumnTooManyColumns(len(tblInfo.Columns))`
-    // (`pkg/ddl/index.go:852`), the hidden columns included.
     check_add_column_too_many_columns(info.columns.len())?;
-    let mut added = if arg.columnar_index_type != tidb_model::ColumnarIndexType::NA {
-        // Go `BuildIndexInfo` of a columnar index, its checks run again
-        // against the table the job finds.
-        let option = arg
-            .index_option
-            .as_ref()
-            .map(|option| option.read().clone())
-            .unwrap_or_default();
-        let (added, _) = tidb_ddl_build::table_info_build::build_columnar_index_info(
-            None,
-            info,
-            &arg.index_name,
-            arg.columnar_index_type,
-            &columnar_parts_of_job(arg)?,
-            &option,
-            SchemaState::NONE,
-        )
-        .map_err(DdlPlanError::Admission)?;
-        added
-    } else {
-        // Go `BuildIndexInfo` from the key parts, every one naming a column.
-        let template = IndexInfo {
-            name: arg.index_name.clone(),
-            unique: arg.unique || is_pk,
-            primary: is_pk,
-            columns: arg
-                .index_part_specifications
-                .iter_deref()
-                .map(|part| {
-                    let part = part.read();
-                    IndexColumn {
-                        name: part
-                            .column
-                            .as_ref()
-                            .map(|column| column.name.clone())
-                            .unwrap_or_default(),
-                        offset: 0,
-                        length: if part.length > 0 { part.length } else { -1 },
-                        ..IndexColumn::default()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .into(),
-            comment: arg
-                .index_option
-                .as_ref()
-                .map(|option| option.read().comment.clone())
-                .unwrap_or_default(),
-            tp: tidb_ast::IndexType(
-                arg.index_option
-                    .as_ref()
-                    .map_or(0, |option| option.read().tp),
-            ),
-            invisible: arg
-                .index_option
-                .as_ref()
-                .is_some_and(|option| option.read().visibility == 2),
-            global: arg
-                .index_option
-                .as_ref()
-                .is_some_and(|option| option.read().global),
-            state: SchemaState::NONE,
-            ..IndexInfo::default()
-        };
-        let condition = if arg.condition_string.is_empty() {
-            None
-        } else {
-            Some(
-                tidb_model::generated_expr::parse_expression(&arg.condition_string)
-                    .map_err(|error| DdlPlanError::Encode(error.message))?,
-            )
-        };
-        build_index_info(info, &template, condition.as_ref(), arg.index_name.original())?
-    };
-    if is_pk {
-        tidb_ddl_build::index::check_pk_columns(info, &added).map_err(DdlPlanError::Admission)?;
+    let option = arg.index_option.as_ref().map(|option| option.read().clone());
+    let mut added = tidb_ddl_build::index::build_index_info(
+        None,
+        info,
+        &arg.index_name,
+        is_pk,
+        arg.unique,
+        arg.columnar_index_type,
+        &index_parts_of_job(arg)?,
+        option.as_ref(),
+        None,
+        SchemaState::NONE,
+    )?;
+    // The condition AST is not marshaled, so restore the predicate before
+    // checking whether this index is an implicit primary key.
+    if !arg.condition_string.is_empty() {
+        added.condition_expr_string.clone_from(&arg.condition_string);
+        added.affect_column = tidb_ddl_build::index::build_affect_column(&added, info)?;
     }
-    // Go `checkTooManyIndexes(tblInfo.Indices)` once the new index is
-    // appended, counted before the table is touched.
-    tidb_ddl_build::table_info_build::check_too_many_indexes(info.indices.len() + 1).map_err(|error| {
-        DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error))
-    })?;
-    added.state = SchemaState::NONE;
-    allocate_added_index(info, &mut added);
+    if is_pk {
+        tidb_ddl_build::index::check_pk_on_generated_column(info, &index_parts_of_job(arg)?)?;
+    }
+    added.id = allocate_index_id(info);
     let added = GoShared::new(added);
     info.indices.push_handle_go(Some(added.clone()));
-    move_and_update_hidden_columns_to_public(info, &added);
-    check_table_info_valid(info)?;
+    tidb_ddl_build::table_info_build::check_too_many_indexes(info.indices.len())?;
+    // Here we need do this check before set state to `DeleteOnly`, because if
+    // hidden columns has been set to `DeleteOnly`, the `DeleteOnly` columns
+    // are missing when we do this check.
+    tidb_ddl_build::table_info_build::check_invisible_index_on_pk(info)?;
     tidb_ddl_logutil::ddl_logger().info(
         "[ddl] run add index job",
         &[
@@ -1334,15 +1279,17 @@ pub(super) fn on_create_index(
                 }
                 return Err(error);
             }
-            for index in &indexes {
-                let mut index = index.write();
+            for handle in &indexes {
+                let mut index = handle.write();
                 if reorg_type.need_merge_process() {
                     index.backfill_state = tidb_model::BackfillState::RUNNING;
                 }
                 index.state = SchemaState::DELETE_ONLY;
+                drop(index);
+                move_and_update_hidden_columns_to_public(&mut info, handle);
             }
+            let write = update_version_and_table_info_with_check(txn, active, &mut info, &mut [], true)?;
             active.job.schema_state = SchemaState::DELETE_ONLY;
-            let write = update_version_and_table_info(txn, active, &mut info, true)?;
             Ok(action_step(write))
         }
         SchemaState::DELETE_ONLY | SchemaState::WRITE_ONLY => {

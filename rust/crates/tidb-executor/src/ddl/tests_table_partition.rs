@@ -93,7 +93,7 @@ fn routes_the_same_way(sql: &str) {
         .collect::<Vec<_>>();
     let ctx = crate::StmtContext::for_query();
     let mut next = 100;
-    let built = tidb_ddl_build::table_partition::build_partition_metadata(
+    let built = tidb_ddl_build::table_partition::build_table_partitioning(
         create,
         &table_info(&names, &types, &[], &[]),
         &mut || {
@@ -104,7 +104,7 @@ fn routes_the_same_way(sql: &str) {
     )
     .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
     .unwrap_or_else(|| panic!("{sql} declares partitioning"));
-    let (stored, direct) = built;
+    let (direct, stored) = built;
     let definitions = stored.definitions.snapshot();
     let columns = stored
         .columns

@@ -287,10 +287,12 @@ pub fn run_create_system_table_in(
     let tidb_ast::DdlStmt::CreateTable(create) = &**ddl else {
         return Err(tidb_driver_error::DriverError::unsupported("only CREATE TABLE is supported here"));
     };
-    let mut info = tidb_ddl_build::table_info_build::build_table_info(
+    let mut info = tidb_ddl_build::table_info_build::build_table_info_from_ast(
         create,
         tidb_mysql::charset::DefaultCharset,
         "",
+        &tidb_metabuild::Context::new_non_strict_context(),
+        false,
     )
     .map_err(|error| tidb_driver_error::DriverError::Mysql(error.to_mysql_error()))?;
     info.id = table_id;

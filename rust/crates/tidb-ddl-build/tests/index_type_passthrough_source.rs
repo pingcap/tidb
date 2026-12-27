@@ -37,7 +37,7 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-use tidb_ddl_build::table_info_build::build_table_info;
+use tidb_ddl_build::table_info_build::build_table_info_from_ast;
 use tidb_model::table_info::TableInfo;
 
 fn build(sql: &str) -> TableInfo {
@@ -48,7 +48,7 @@ fn build(sql: &str) -> TableInfo {
     let tidb_ast::DdlStmt::CreateTable(create) = ddl.as_ref() else {
         panic!("the fixture is a CREATE TABLE");
     };
-    build_table_info(create, "utf8mb4", "utf8mb4_bin")
+    build_table_info_from_ast(create, "utf8mb4", "utf8mb4_bin", &tidb_metabuild::Context::new_non_strict_context(), false)
         .expect("the fixture is a table this node can express")
 }
 

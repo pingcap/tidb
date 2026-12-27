@@ -327,13 +327,14 @@ pub(super) fn created_table(schema: &str, sql: &str, id: i64) -> TableInfo {
     let statement = tidb_parser::parse(sql).expect("fixture CREATE TABLE parses");
     let tidb_ast::Stmt::Ddl(ddl) = statement else { panic!("not DDL: {sql}") };
     let tidb_ast::DdlStmt::CreateTable(create) = &*ddl else { panic!("not CREATE TABLE: {sql}") };
-    let mut info = tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+    let mut info = tidb_ddl_build::create_table::build_table_info_with_stmt(
+        &tidb_metabuild::Context::default(),
         create,
+        None,
         schema,
         "utf8mb4",
         "utf8mb4_bin",
         None,
-        &tidb_metabuild::Context::default(),
         false,
     )
     .expect("fixture CREATE TABLE builds");

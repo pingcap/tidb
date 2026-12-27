@@ -258,196 +258,119 @@ pub(crate) fn visit_column_paths(
     }
 }
 
-/// Go `columnDefToCol`'s generated arm plus `verifyColumnGeneration`: turns
-/// the parsed column definitions into one `Option<GeneratedColumn>` per
-/// column, refusing exactly what Go refuses.
+/// Go `checkAutoIncrementRef`: a generated column reads no AUTO_INCREMENT
+/// column.
 ///
-/// `names` and `types` are the table's columns in definition order, so the
-/// built expressions index the row the write and read paths use directly.
-pub fn build_generated_columns(
-    defs: &[tidb_ast::ColumnDef],
-    names: &[String],
-    types: &[FieldType],
-    zone: &tidb_datatype::SessionTimeZone,
-) -> Result<Vec<Option<GeneratedColumn>>, GeneratedDdlError> {
-    build_generated_columns_with_like_default_escape(
-        defs,
-        names,
-        types,
-        zone,
-        b'\\',
-        false,
-        tidb_mysql::DefaultCharset,
+/// # Errors
+///
+/// 3109 naming `name`.
+pub fn check_auto_increment_ref(
+    name: &str,
+    dependencies: &[String],
+    tb_info: &tidb_model::TableInfo,
+) -> Result<(), MysqlError> {
+    match tb_info.get_auto_increment_col_info() {
+        Some(column) if dependencies.iter().any(|col| col == column.read().name.lowercase()) => {
+            Err(MysqlError::from_terror(
+                &tidb_dbterror::ERR_GENERATED_COLUMN_REF_AUTO_INC.gen_with_stack_by_args(&[name.into()]),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Go `checkDependedColExist` over the table's `Cols()`.
+fn check_depended_col_exist(depend_cols: &[String], tb_info: &tidb_model::TableInfo) -> Result<(), MysqlError> {
+    let visible = |name: &str| tb_info.find_public_column_by_name(name).is_some_and(|column| !column.read().hidden);
+    match depend_cols.iter().find(|name| !visible(name)) {
+        None => Ok(()),
+        Some(name) => Err(bad_generated_column_field(name)),
+    }
+}
+
+/// Go `ErrBadField.GenWithStackByArgs(name, "generated column function")`.
+fn bad_generated_column_field(name: &str) -> MysqlError {
+    MysqlError::from_terror(
+        &tidb_dbterror::ERR_BAD_FIELD.gen_with_stack_by_args(&[name.into(), "generated column function".into()]),
     )
 }
 
-/// Statement-aware generated-column builder. The implicit `LIKE` escape is
-/// captured with the DDL statement and retained by its expression cache;
-/// `connection_charset` is the DDL session's `character_set_connection`,
-/// which Go's parser gave every plain string literal of the expression and
-/// which its restored text therefore writes as the `_charset` introducer.
-pub fn build_generated_columns_with_like_default_escape(
-    defs: &[tidb_ast::ColumnDef],
-    names: &[String],
-    types: &[FieldType],
-    zone: &tidb_datatype::SessionTimeZone,
-    like_default_escape: u8,
-    auto_increment_in_generated: bool,
-    connection_charset: &str,
-) -> Result<Vec<Option<GeneratedColumn>>, GeneratedDdlError> {
-    // Which columns are generated has to be known before any expression is
-    // validated, because the 3107 check asks about the column it READS.
-    let generated_at: Vec<bool> = defs
-        .iter()
-        .map(|def| {
-            def.options
-                .iter()
-                .any(|option| matches!(option, tidb_ast::ColumnOption::Generated { .. }))
-        })
-        .collect();
+/// Go `verifyColumnGenerationSingle`, of a column to be added at `position`:
+/// it can refer only to generated columns defined prior to it.
+fn verify_column_generation_single(
+    depend_col_names: &[String],
+    tb_info: &tidb_model::TableInfo,
+    position: &tidb_ast::ColumnPosition,
+) -> Result<(), MysqlError> {
+    let pos = find_position_relative_column(tb_info, position)?;
+    for col in tb_info.columns.iter_deref() {
+        let col = col.read();
+        if col.state == tidb_model::SchemaState::PUBLIC
+            && col.is_generated()
+            && col.offset >= pos
+            && depend_col_names.iter().any(|name| name == col.name.lowercase())
+        {
+            return Err(MysqlError::from_terror(
+                &tidb_dbterror::ERR_GENERATED_COLUMN_NON_PRIOR.gen_with_stack_by_args(&[]),
+            ));
+        }
+    }
+    Ok(())
+}
 
-    let mut built = Vec::with_capacity(defs.len());
-    let mut dependencies_at = Vec::new();
-    for (position, def) in defs.iter().enumerate() {
-        let Some(tidb_ast::ColumnOption::Generated {
-            expression, stored, ..
-        }) = def
-            .options
-            .iter()
-            .find(|option| matches!(option, tidb_ast::ColumnOption::Generated { .. }))
-        else {
-            built.push(None);
-            continue;
-        };
-        crate::expression_index::check_illegal_fn_4_generated(
-            &tidb_hack::go_to_lower(&def.name),
-            crate::expression_index::GenType::Column,
-            expression,
+/// Go `findPositionRelativeColumn`.
+fn find_position_relative_column(
+    tb_info: &tidb_model::TableInfo,
+    pos: &tidb_ast::ColumnPosition,
+) -> Result<i64, MysqlError> {
+    match pos {
+        // The column's position is the columns' length, which means appending.
+        tidb_ast::ColumnPosition::Default => Ok(tb_info.columns.len() as i64),
+        tidb_ast::ColumnPosition::First => Ok(0),
+        tidb_ast::ColumnPosition::After(path) => {
+            let name = path.last().map(|name| tidb_hack::go_to_lower(name)).unwrap_or_default();
+            match tb_info.find_public_column_by_name(&name) {
+                // Inserted position is after the mentioned column.
+                Some(col) => Ok(col.read().offset + 1),
+                None => Err(bad_generated_column_field(&tidb_ast::ColumnName::from_path(path).to_string())),
+            }
+        }
+    }
+}
+
+/// Go `CreateNewColumn`'s validation of a generated column's expression.
+///
+/// # Errors
+///
+/// What Go's checks refuse, in their order.
+pub(crate) fn check_new_generated_column(
+    ctx: &tidb_metabuild::Context,
+    schema: &str,
+    tb_info: &tidb_model::TableInfo,
+    column: &tidb_ast::ColumnDef,
+    expr: &tidb_ast::Expr,
+    stored: bool,
+    position: &tidb_ast::ColumnPosition,
+) -> crate::table_info_build::Refusal<()> {
+    let name = tidb_hack::go_to_lower(&column.name);
+    crate::expression_index::check_illegal_fn_4_generated(&name, crate::expression_index::GenType::Column, expr)?;
+    if stored {
+        return Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN
+                .gen_with_stack_by_args(&["Adding generated stored column through ALTER TABLE".into()]),
         )
-        .map_err(GeneratedDdlError::IllegalFunction)?;
-        let resolver = TableColumnResolver::with_like_default_escape(
-            names,
-            types,
-            zone.clone(),
-            like_default_escape,
-        );
-        let expr = tidb_expr::column_resolver::rewrite_expr_resolved(expression, &resolver)
-            .map_err(|error| rewrite_error(error, resolver.missing_name()))?;
-        // A rewrite can succeed while an unrelated branch of the tree failed
-        // to resolve only if the resolver was never consulted, so the missing
-        // name is still the authority on 1054.
-        if let Some(name) = resolver.missing_name() {
-            return Err(GeneratedDdlError::UnknownDependency(name));
-        }
-        dependencies_at.push((position, resolver.dependencies()));
-        built.push(Some(GeneratedColumnDefinition {
-            expr_text: expression.restore_with_flags_and_string_charset(
-                generated_restore_flags(),
-                connection_charset,
-            ),
-            stored: *stored,
-            expr,
-            dependencies: resolver.dependency_names(),
-            source: expression.clone(),
-            build_zone: zone.clone(),
-            build_like_default_escape: like_default_escape,
-            zone_sensitive: resolver.zone_was_read(),
-            like_default_escape_sensitive: resolver.like_default_escape_was_read(),
-        }.into()));
+        .into());
     }
-    // Go `checkGeneratedColumn`: once every column is read, a generated
-    // column may not read the AUTO_INCREMENT column unless
-    // `tidb_enable_auto_increment_in_generated` allows it ...
-    let auto_increment = defs.iter().rposition(|def| {
-        def.options
-            .iter()
-            .any(|option| matches!(option, tidb_ast::ColumnOption::AutoIncrement))
-    });
-    if let Some(auto_increment) = auto_increment.filter(|_| !auto_increment_in_generated) {
-        if let Some((position, _)) = dependencies_at
-            .iter()
-            .find(|(_, dependencies)| dependencies.contains(&auto_increment))
-        {
-            return Err(GeneratedDdlError::RefAutoInc(tidb_hack::go_to_lower(
-                &defs[*position].name,
-            )));
-        }
+    let (_, depend_col_names) = find_depended_column_names(schema, tb_info.name.original(), column)?;
+    if !ctx.enable_auto_increment_in_generated() {
+        check_auto_increment_ref(&name, &depend_col_names, tb_info)?;
     }
-    // ... and `verifyColumnGeneration`: a generated column may refer only to
-    // generated columns occurring EARLIER. A later NON-generated column is
-    // fine -- captured from Go, `create table t (a int, b int as (c+1), c
-    // int)` is accepted.
-    for (position, dependencies) in &dependencies_at {
-        if dependencies
-            .iter()
-            .any(|dependency| generated_at[*dependency] && *position <= *dependency)
-        {
-            return Err(GeneratedDdlError::NonPrior);
-        }
-    }
-    Ok(built)
+    check_depended_col_exist(&depend_col_names, tb_info)?;
+    verify_column_generation_single(&depend_col_names, tb_info, position)?;
+    let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
+    check_generated_column_exprs(tb_info, &[expr], &eval_ctx.time_zone(), eval_ctx.like_default_escape())
+        .map_err(crate::table_info_build::generated_column_admission_error)
 }
-
-/// Builds ONE generated column for `ALTER TABLE ... ADD COLUMN <name> <type>
-/// AS (expr) VIRTUAL`, against the supplied existing-column namespace.
-///
-/// `names`/`types` are normally the table's complete current columns. The
-/// caller performs Go's position-sensitive `verifyColumnGenerationSingle`
-/// check after this build, because resolving against the full namespace is
-/// what preserves Go's 1054-before-3107 validation order. Unit callers that
-/// intentionally provide only preceding columns still get the same builder
-/// behavior and can rely on construction to make prior-order valid.
-///
-/// STORED is the caller's refusal, not this function's: Go answers 3106
-/// `'Adding generated stored column through ALTER TABLE' is not supported for
-/// generated columns.` before any expression is built (captured).
-pub fn build_added_generated_column(
-    name: &str,
-    expression: &tidb_ast::Expr,
-    stored: bool,
-    names: &[String],
-    types: &[FieldType],
-    zone: &tidb_datatype::SessionTimeZone,
-) -> Result<GeneratedColumn, GeneratedDdlError> {
-    build_added_generated_column_with_like_default_escape(
-        name,
-        expression,
-        stored,
-        names,
-        types,
-        zone,
-        b'\\',
-        tidb_mysql::DefaultCharset,
-    )
-}
-
-/// Statement-aware form of [`build_added_generated_column`];
-/// `connection_charset` as for
-/// [`build_generated_columns_with_like_default_escape`].
-#[allow(clippy::too_many_arguments)]
-pub fn build_added_generated_column_with_like_default_escape(
-    name: &str,
-    expression: &tidb_ast::Expr,
-    stored: bool,
-    names: &[String],
-    types: &[FieldType],
-    zone: &tidb_datatype::SessionTimeZone,
-    like_default_escape: u8,
-    connection_charset: &str,
-) -> Result<GeneratedColumn, GeneratedDdlError> {
-    crate::expression_index::check_illegal_fn_4_generated(
-        &tidb_hack::go_to_lower(name),
-        crate::expression_index::GenType::Column,
-        expression,
-    )
-    .map_err(GeneratedDdlError::IllegalFunction)?;
-    let mut generated =
-        resolve_generated_expr(expression, stored, names, types, zone, like_default_escape, None)?;
-    generated.expr_text = expression
-        .restore_with_flags_and_string_charset(generated_restore_flags(), connection_charset);
-    Ok(generated)
-}
-
 
 /// Go `normalizeGeneratedColumnWeekMode` (`generated_column.go`,
 /// 3189a0ef128): every one-argument `WEEK(...)` gets the DDL session's

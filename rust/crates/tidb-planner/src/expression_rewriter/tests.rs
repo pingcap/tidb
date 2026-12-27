@@ -843,7 +843,7 @@ fn an_unresolvable_name_names_its_clause() {
         panic!("{err:?}");
     };
     assert!(error.equal(&tidb_plannererrors::ERR_UNKNOWN_COLUMN));
-    assert_eq!(error.message, "Unknown column 'a' in 'where clause'");
+    assert_eq!(error.message, "Unknown column 't.a' in 'where clause'");
 }
 
 #[test]

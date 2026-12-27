@@ -482,6 +482,13 @@ fn load_stats_requires_client_local_files() {
     reader.set_sequence(1);
     let error = reader.read_packet().unwrap();
     assert_mysql_error(&error, 1148, b"42000");
+    // Go `preprocessLoadDataLocal` refuses LOAD DATA LOCAL before it runs.
+    let mut query = vec![COM_QUERY];
+    query.extend_from_slice(b"LOAD DATA LOCAL INFILE 'x' INTO TABLE missing");
+    write_packet(&mut client, 0, &query);
+    reader.set_sequence(1);
+    let error = reader.read_packet().unwrap();
+    assert_mysql_error(&error, 1148, b"42000");
     assert_eq!(
         &error[9..],
         b"The used command is not allowed with this MySQL version"

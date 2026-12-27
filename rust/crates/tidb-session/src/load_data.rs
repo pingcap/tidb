@@ -125,7 +125,7 @@ impl crate::Session {
         // accept before anything else runs.
         let not_allowed = || {
             DriverError::from(
-                (&tidb_server_err::servererr_errors::ERR_NOT_ALLOWED_COMMAND).gen_with_stack(
+                (&tidb_server_err::ERR_NOT_ALLOWED_COMMAND).gen_with_stack(
                     "The used command is not allowed with this MySQL version".to_owned(),
                 ),
             )

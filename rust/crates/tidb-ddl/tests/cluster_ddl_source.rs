@@ -36,7 +36,7 @@ use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_ddl::cluster_ddl::DdlJobSchemaState;
 use tidb_ddl_jobsubmit::finish_insert_attempt;
 use tidb_ddl_systable::{Manager, SystemTableManager, SystemTableManagerError};
-use tidb_ddl_build::table_info_build::{build_table_info, build_table_info_from_ast};
+use tidb_ddl_build::table_info_build::build_table_info_from_ast;
 use tidb_meta::{key, value};
 use tidb_model::{ActionType, DBInfo, GoAnyView, GoShared, Job, JobState, JobVersion, SchemaState};
 use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
@@ -254,7 +254,7 @@ fn on_update_current_timestamp_uses_go_exact_function_and_fsp_rules() {
             accepted,
             "source SQL: {sql}"
         );
-        let result = build_table_info(create, "utf8mb4", "utf8mb4_bin");
+        let result = build_table_info_from_ast(create, "utf8mb4", "utf8mb4_bin", &tidb_metabuild::Context::new_non_strict_context(), false);
         assert_eq!(result.is_ok(), accepted, "source SQL: {sql}");
     }
 }
@@ -5084,10 +5084,7 @@ fn grouped_add_columns_admits_check_against_original_schema_then_refuses_job() {
     // Go CreateCheckConstraint resolves the original table, then
     // fillMultiSchemaInfo refuses supported expressions as unsupported jobs.
     let error = plan_ddl(&mut store, &grouped, 1_301).unwrap_err();
-    let DdlPlanError::Admission(error) = error else {
-        panic!("{error:?}")
-    };
-    assert_eq!(error.code, 1054);
+    assert_eq!(error.to_sql_error().code, 1054);
     let grouped = lower(
         "ALTER TABLE ck_grouped ADD COLUMN (b INT, CONSTRAINT c_grouped CHECK(a > 0))",
         &context,
@@ -5648,10 +5645,7 @@ fn check_job_admission_uses_alter_column_errors_and_constraint_name_scope() {
     let missing = lower("ALTER TABLE check_admission ADD CONSTRAINT cb CHECK(b>0)");
     let error =
         submit_job(&mut store, &missing, 3_002, false).unwrap_err();
-    let DdlPlanError::Admission(error) = error else {
-        panic!("{error:?}")
-    };
-    assert_eq!(error.code, 1054);
+    assert_eq!(error.to_sql_error().code, 1054);
     let shares_index_name = lower("ALTER TABLE check_admission ADD CONSTRAINT ia CHECK(a>0)");
     assert!(submit_job(
         &mut store,
@@ -5858,13 +5852,14 @@ pub(crate) fn table_info_of(ddl: &Ddl) -> tidb_model::TableInfo {
     };
     let (schema, _) = tidb_ddl::cluster_ddl::split_name(&create.name, &ddl.current_db, "table")
         .expect("the fixture names a table");
-    tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+    tidb_ddl_build::create_table::build_table_info_with_stmt(
+        &ddl.context.metabuild_context(),
         create,
+        None,
         &schema,
         "utf8mb4",
         "utf8mb4_bin",
         None,
-        &ddl.context.metabuild_context(),
         ddl.context.enable_check_constraint(),
     )
     .unwrap_or_else(|error| panic!("the fixture CREATE TABLE is admitted: {error:?}"))

@@ -55,7 +55,7 @@ use tidb_hack::GoCaseCompare;
 use tidb_meta::{key, value};
 use tidb_model::action_type::ActionType;
 use tidb_model::db::DBInfo;
-use tidb_model::index::{IndexColumn, IndexInfo};
+use tidb_model::index::{IndexInfo};
 use tidb_model::partition::{PartitionDefinition, PartitionInfo};
 use tidb_model::schema_diff::{AffectedOption, SchemaDiff};
 use tidb_model::schema_state::SchemaState;
@@ -1000,9 +1000,9 @@ mod global_index_version_tests {
         let index = |unique| IndexInfo {
             global: true,
             unique,
-            columns: vec![IndexColumn {
+            columns: vec![tidb_model::IndexColumn {
                 offset: 0,
-                ..IndexColumn::default()
+                ..tidb_model::IndexColumn::default()
             }]
             .into(),
             ..IndexInfo::default()
@@ -1068,7 +1068,7 @@ use executor_alter::{
 pub use executor_alter::resolve_alter_table_spec;
 pub(crate) use executor_alter::{add_scatter_region, session_job, table_job};
 use generated_column::{check_modify_generated_column, is_generated_related_column};
-use index::{allocate_added_index, build_index_info, find_index};
+use index::{allocate_index_id, find_index};
 use modify_column::check_and_mark_non_revertible;
 use multi_schema::{go_unsupported_multi_schema_change, skips_version};
 use placement_policy::{

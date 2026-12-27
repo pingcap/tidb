@@ -103,7 +103,31 @@ pub struct IndexOption {
     pub add_columnar_replica_on_demand: i64,
 }
 
+impl From<&IndexOptions> for IndexOption {
+    fn from(options: &IndexOptions) -> Self {
+        Self {
+            key_block_size: options.key_block_size.unwrap_or(0),
+            tp: options.index_type.unwrap_or(crate::IndexType::INVALID).0,
+            comment: options.comment.clone().unwrap_or_default(),
+            full_text_parser: options.full_text_parser.clone().map(Box::new),
+            parser_name: CiString::default(),
+            visibility: match options.visibility {
+                None => 0,
+                Some(crate::IndexVisibility::Visible) => 1,
+                Some(crate::IndexVisibility::Invisible) => Self::INVISIBLE,
+            },
+            primary_key_tp: options.primary_key_storage.map_or(0, crate::PrimaryKeyStorage::tp),
+            global: options.global,
+            secondary_engine_attr: options.secondary_engine_attribute.clone().unwrap_or_default(),
+            add_columnar_replica_on_demand: options.add_columnar_replica_on_demand,
+        }
+    }
+}
+
 impl IndexOption {
+    /// Go `ast.IndexVisibilityInvisible`.
+    pub const INVISIBLE: i64 = 2;
+
     /// Go `IndexOption.FillLegacyFullTextParserName`: names the parser for an
     /// older owner of the job, which knows STANDARD and MULTILINGUAL only.
     pub fn fill_legacy_full_text_parser_name(&mut self) {
@@ -145,6 +169,19 @@ pub struct JobColumnPosition {
     pub tp: i64,
     /// The `AFTER` column.
     pub relative_column: Option<Box<ColumnName>>,
+}
+
+/// Go `ColumnName.String`: the lower-case path.
+impl std::fmt::Display for ColumnName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.schema.lowercase().is_empty() {
+            write!(f, "{}.", self.schema.lowercase())?;
+        }
+        if !self.table.lowercase().is_empty() {
+            write!(f, "{}.", self.table.lowercase())?;
+        }
+        f.write_str(self.name.lowercase())
+    }
 }
 
 impl ColumnName {
@@ -418,6 +455,18 @@ pub enum IndexPart {
 }
 
 impl IndexPart {
+    /// The key part that names a whole column.
+    #[must_use]
+    pub fn column(name: impl Into<String>) -> Self {
+        Self::Column {
+            qualifier: crate::NamePath::default(),
+            name: name.into(),
+            prefix_len: None,
+            desc: false,
+            parsers: Vec::new(),
+        }
+    }
+
     /// Restores this key part, matching Go's public
     /// `ast.IndexPartSpecification.Restore`.
     pub fn restore(&self) -> String {

@@ -119,13 +119,14 @@ pub fn create_table_in_catalog(
             )
             .map_err(refused)?
         }
-        None => tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+        None => tidb_ddl_build::create_table::build_table_info_with_stmt(
+            &mb_ctx,
             create,
+            None,
             &database,
             charset.charset.name(),
             charset.collation.name(),
             None,
-            &mb_ctx,
             ctx.enable_check_constraint(),
         )
         .map_err(refused)?,

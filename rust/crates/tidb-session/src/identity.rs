@@ -1993,6 +1993,20 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         ))
     }
 
+    fn sequence_by_name(&self, path: &[tidb_ast::Name], verb: &'static str) -> Result<(), tidb_planner_core_base::PlanError> {
+        use tidb_planner_core_base::PlanError;
+        use tidb_util::misc::SequenceSchema;
+        self.table_by_name(path, verb)?;
+        let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db)
+            .map_err(|_| PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
+        let shared = self.lock_catalog().map_err(|error| PlanError::internal(error.to_string()))?;
+        let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
+        tidb_infoschema::SequenceSnapshot::new(catalog, None)
+            .get_sequence_by_name(database, name)
+            .map(drop)
+            .map_err(PlanError::from)
+    }
+
     fn like_source_info(
         &self,
         path: &[tidb_ast::Name],

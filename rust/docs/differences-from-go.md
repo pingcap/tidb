@@ -40,6 +40,9 @@ Rules for performance work:
 - A CREATE VIEW whose name another job takes first fails with "Table '%s' already
   exists": `onCreateView` returns `ErrTableExists` without its argument. Rust names
   the view.
+- `ALTER TABLE t ADD FOREIGN KEY ((a + 1)) REFERENCES ...` fails with 1105 "runtime
+  error: invalid memory address or nil pointer dereference": `CreateForeignKey` reads
+  the column of a key part that has none. Rust answers 1072, as Go does in CREATE TABLE.
 
 ## Not ported yet
 

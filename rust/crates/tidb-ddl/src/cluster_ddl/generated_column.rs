@@ -183,23 +183,8 @@ pub(super) fn check_modify_generated_column(
         )
         .map_err(admission)?;
         if !context.auto_increment_in_generated() {
-            if let Some(auto_increment) = columns
-                .iter()
-                .find(|column| column.field_type.has_flag(FieldTypeFlags::AUTO_INCREMENT))
-            {
-                if dependences
-                    .iter()
-                    .any(|dependency| dependency == auto_increment.name.lowercase())
-                {
-                    return Err(coded_refusal(
-                        &tidb_dbterror::ERR_GENERATED_COLUMN_REF_AUTO_INC,
-                        format!(
-                            "Generated column '{}' cannot refer to auto-increment column.",
-                            new_def.name.go_to_lower()
-                        ),
-                    ));
-                }
-            }
+            tidb_ddl_build::generated_column::check_auto_increment_ref(new.name.lowercase(), &dependences, stored)
+                .map_err(admission)?;
         }
         // Rule 5: Go `checkIndexOrStored`.
         let indexed = stored.indices.iter_deref().any(|index| {

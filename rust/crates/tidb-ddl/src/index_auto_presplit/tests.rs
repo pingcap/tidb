@@ -129,13 +129,14 @@ fn table_info(create_sql: &str) -> TableInfo {
         panic!("not DDL: {create_sql}")
     };
     let tidb_ast::DdlStmt::CreateTable(ref create) = *ddl else { panic!("not CREATE TABLE: {create_sql}") };
-    let mut info = tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+    let mut info = tidb_ddl_build::create_table::build_table_info_with_stmt(
+        &tidb_metabuild::Context::default(),
         create,
+        None,
         "test",
         "utf8mb4",
         "utf8mb4_bin",
         None,
-        &tidb_metabuild::Context::default(),
         false,
     )
     .expect("CREATE TABLE builds");

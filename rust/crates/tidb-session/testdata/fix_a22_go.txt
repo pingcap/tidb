@@ -1,0 +1,416 @@
+## constraints_are_judged_in_the_order_they_are_written
+set global tidb_enable_check_constraint = 1
+create table b2 (a int, check (z > 0), key k(c))
+=> ERR 3820 Check constraint 'b2_chk_1' refers to non-existing column 'z'.
+create table b3 (a int, check (z > 0), key k(a) clustered)
+=> ERR 3820 Check constraint 'b3_chk_1' refers to non-existing column 'z'.
+create table b13 (a int, check (z > 0), foreign key fk(a) references p(a), foreign key fk2(q) references p(a))
+=> ERR 3820 Check constraint 'b13_chk_1' refers to non-existing column 'z'.
+create table b18 (a int, check (z > 0), key k((a+z)))
+=> ERR 3820 Check constraint 'b18_chk_1' refers to non-existing column 'z'.
+create table b21 (a int, key k(c), primary key((a+1)))
+=> ERR 1072 column does not exist: c
+create table b22 (a int, key k(c), primary key(a) invisible)
+=> ERR 1072 column does not exist: c
+create table b24 (a int, b int generated always as (a+1) virtual, key k(c), primary key(b))
+=> ERR 1072 column does not exist: c
+create table b64 (a int, primary key((rand())))
+=> ERR 3758 Expression of expression index 'expression_index' contains a disallowed function
+create table c6 (a int, constraint aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa check (z > 0))
+=> ERR 3820 Check constraint 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' refers to non-existing column 'z'.
+create table c14 (a int, foreign key f(a) references p(a,b), key k(z))
+=> ERR 1239 Incorrect foreign key definition for 'f': Key reference and table reference don't match
+create table c32 (a int, b int as (a+1) stored, foreign key f(a) references p(a) on update cascade, key k(z))
+=> ERR 1215 Cannot add foreign key constraint
+create table c33 (a int not null, foreign key f(a) references p(a) on delete set null, key k(z))
+=> ERR 1830 Column 'a' cannot be NOT NULL: needed in a foreign key constraint 'f' SET NULL
+create table c17 (a int, key k((a+1)), foreign key f(_V$_k_0) references p(a))
+=> ERR 1072 Key column '_V$_k_0' doesn't exist in table
+set global tidb_enable_check_constraint = 0
+## table_options_are_read_after_the_columns_and_the_constraints
+create table b5 (a int, b varchar(10) default 'x' auto_random) auto_id_cache 9223372036854775808
+=> ERR 8216 Invalid auto random: auto_random option must be defined on `bigint` column, but not on `varchar` column
+create table b6 (a int, key k(c)) auto_id_cache 9223372036854775808
+=> ERR 1072 column does not exist: c
+create table b7 (a int, key k(c)) engine_attribute='x'
+=> ERR 1072 column does not exist: c
+create table b26 (a bigint auto_random, key k(a)) auto_id_cache 9223372036854775808
+=> ERR 8216 Invalid auto random: auto_random is only supported on the tables with clustered primary key
+create table b29 (a bigint primary key) shard_row_id_bits=2 auto_id_cache 9223372036854775808
+=> ERR 8200 Unsupported shard_row_id_bits for table with primary key as row id
+create table b48 (a date default '2020-13-01', b int, key k(c)) auto_id_cache 9223372036854775808
+=> ERR 1067 Invalid default value for 'a'
+create table b50 (a int) ttl_enable='on' auto_id_cache 9223372036854775808
+=> ERR 8150 Cannot set TTL_ENABLE on a table without TTL config
+create table b80 (a bigint auto_random auto_increment primary key) auto_id_cache 9223372036854775808
+=> ERR 8216 Invalid auto random: auto_random is incompatible with auto_increment
+create global temporary table b9 (a int, key k(c)) on commit preserve rows
+=> ERR 1072 column does not exist: c
+create table c61 (a datetime) ttl_enable='off' affinity='zz'
+=> ERR 8150 Cannot set TTL_ENABLE on a table without TTL config
+create temporary table c76 (a int, key k(z)) auto_id_cache 9223372036854775808
+=> ERR 1072 column does not exist: z
+## a_columns_checks_run_in_order
+create table c1 (a int null, primary key((a+1)))
+=> ERR 1171 All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead
+create table c2 (a int, b int null, primary key((a+1)))
+=> ERR 1171 All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead
+create table c3 (a enum('x','x') null primary key)
+=> ERR 1171 All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead
+create table c4 (a enum('x','x') default 'y')
+=> ERR 1067 Invalid default value for 'a'
+## an_expression_never_reads_an_expression_indexs_hidden_column
+set global tidb_enable_check_constraint = 1
+create table c19 (a int, key k((a+1)), key k2((_V$_k_0+1)))
+=> ERR 1054 Unknown column '_V$_k_0' in 'expression'
+create table c20 (a int, key k((a+1)), check (_V$_k_0 > 1))
+=> ERR 3820 Check constraint 'c20_chk_1' refers to non-existing column '_v$_k_0'.
+create table h1 (a int, b int, key k((a+1)))
+alter table h1 add check (_V$_k_0 > 1)
+=> ERR 1054 Unknown column '_V$_k_0' in 'expression'
+alter table h1 add index k2((_V$_k_0+1))
+=> ERR 1054 Unknown column '_V$_k_0' in 'expression'
+alter table h1 add index k3((B2+1))
+=> ERR 1054 Unknown column 'B2' in 'expression'
+create table h2 (a int, key k((B+1)))
+=> ERR 1054 Unknown column 'B' in 'expression'
+create table h2 (a int, key k((h2.B+1)))
+=> ERR 1054 Unknown column 'B' in 'expression'
+create table h2 (a int, key k((X2.a+1)))
+=> ERR 1054 Unknown column 'x2.a' in 'expression'
+create table h2 (a int, primary key ((B+1)))
+=> ERR 1054 Unknown column 'B' in 'expression'
+create table h2 (a int, foreign key ((a+1)) references p(a))
+=> ERR 1072 Key column '_V$__0' doesn't exist in table
+create table h2 (a int, constraint ff foreign key ((a+1)) references p(a))
+=> ERR 1072 Key column '_V$_ff_0' doesn't exist in table
+create table h2 (a int, `_V$_k_0` int, key k((a+1)))
+=> ERR 1060 Duplicate column name '_V$_k_0'
+create table h2 (a int auto_increment primary key, key k((a+1)))
+=> ERR 3754 Expression index 'k' cannot refer to an auto-increment column
+alter table h1 add unique index k((a+1)), add column c int
+=> ERR 1061 Duplicate key name 'k'
+alter table h1 add index k4((a+1)), add index k5((a+2)), add column c int
+show create table h1
+=> RS h1|CREATE TABLE `h1` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  `c` int DEFAULT NULL,\n  KEY `k` ((`a` + 1)),\n  KEY `k4` ((`a` + 1)),\n  KEY `k5` ((`a` + 2))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+select table_name, column_name from information_schema.columns where table_name = 'h1' order by ordinal_position
+=> RS h1|a;h1|b;h1|c
+set global tidb_enable_check_constraint = 0
+## the_names_of_check_constraints
+set global tidb_enable_check_constraint = 1
+create table n1 (a int check (a > 0), b int, constraint n1_chk_1 check (b > 1), check (a > 2), check (b > 3))
+show create table n1
+=> RS n1|CREATE TABLE `n1` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  CONSTRAINT `n1_chk_1` CHECK ((`b` > 1)),\n  CONSTRAINT `n1_chk_2` CHECK ((`a` > 2)),\n  CONSTRAINT `n1_chk_3` CHECK ((`b` > 3)),\n  CONSTRAINT `n1_chk_4` CHECK ((`a` > 0))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table n1 add check (a > 4)
+alter table n1 add constraint n1_chk_9 check (a > 5)
+alter table n1 add check (a > 6)
+alter table n1 add constraint N1_CHK_1 check (a > 7)
+=> ERR 3822 Duplicate check constraint name 'n1_chk_1'.
+alter table n1 add constraint zz check (Q > 7)
+=> ERR 1054 Unknown column 'q' in 'check constraint zz expression'
+alter table n1 add constraint zz check (a + 1)
+=> ERR 3812 An expression of non-boolean type specified to a check constraint 'zz'.
+alter table n1 add constraint zz check (embed_text('a', 'b') = a)
+=> ERR 3814 An expression of a check constraint 'zz' contains disallowed function: embed_text.
+alter table n1 add constraint aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa check (a > 1)
+=> ERR 1059 Identifier name 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' is too long
+show create table n1
+=> RS n1|CREATE TABLE `n1` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  CONSTRAINT `n1_chk_1` CHECK ((`b` > 1)),\n  CONSTRAINT `n1_chk_2` CHECK ((`a` > 2)),\n  CONSTRAINT `n1_chk_3` CHECK ((`b` > 3)),\n  CONSTRAINT `n1_chk_4` CHECK ((`a` > 0)),\n  CONSTRAINT `n1_chk_5` CHECK ((`a` > 4)),\n  CONSTRAINT `n1_chk_9` CHECK ((`a` > 5)),\n  CONSTRAINT `n1_chk_6` CHECK ((`a` > 6))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+set global tidb_enable_check_constraint = 0
+## an_unknown_column_is_quoted_as_go_quotes_it
+drop table if exists uc1, uc2, uc3
+create table uc1 (a int, b int, key ie((a+1)))
+create table uc2 (a int, b int)
+select Xx from uc1
+=> ERR 1054 Unknown column 'xx' in 'field list'
+select Uc1.Xx from uc1
+=> ERR 1054 Unknown column 'uc1.xx' in 'field list'
+select Test.Uc1.Xx from uc1
+=> ERR 1054 Unknown column 'test.uc1.xx' in 'field list'
+select Yy.Xx from uc1
+=> ERR 1054 Unknown column 'yy.xx' in 'field list'
+select default(Xx) from uc1
+=> ERR 1054 Unknown column 'Xx' in 'field list'
+select default(Uc1.Xx) from uc1
+=> ERR 1054 Unknown column 'Uc1.Xx' in 'field list'
+select a from uc1 where Xx = 1
+=> ERR 1054 Unknown column 'xx' in 'where clause'
+select a from uc1 where Uc1.Xx = 1
+=> ERR 1054 Unknown column 'uc1.xx' in 'where clause'
+select a from uc1 group by Xx
+=> ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.uc1.a' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select a from uc1 group by Uc1.Xx
+=> ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.uc1.a' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select a from uc1 having Xx > 1
+=> ERR 1054 Unknown column 'Xx' in 'having clause'
+select a from uc1 having Uc1.Xx > 1
+=> ERR 1054 Unknown column 'Uc1.Xx' in 'having clause'
+select a from uc1 order by Xx
+=> ERR 1054 Unknown column 'Xx' in 'order clause'
+select a from uc1 order by Uc1.Xx
+=> ERR 1054 Unknown column 'Uc1.Xx' in 'order clause'
+select a from uc1 order by a + Xx
+=> ERR 1054 Unknown column 'Xx' in 'order clause'
+select distinct a from uc1 order by Uc1.Xx
+=> ERR 1054 Unknown column 'Uc1.Xx' in 'order clause'
+select a from uc1 union select a from uc2 order by Xx
+=> ERR 1054 Unknown column 'xx' in 'order clause'
+select a from uc1 join uc2 using (Xx)
+=> ERR 1054 Unknown column 'xx' in 'from clause'
+select uc1.a from uc1 join uc2 on uc1.Xx = uc2.a
+=> ERR 1054 Unknown column 'uc1.xx' in 'on clause'
+select uc1.a from uc1 join uc2 on Uc1.Xx = uc2.a
+=> ERR 1054 Unknown column 'uc1.xx' in 'on clause'
+select a, sum(Xx) from uc1
+=> ERR 8123 In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'a'; this is incompatible with sql_mode=only_full_group_by
+select a, sum(b) over (partition by Xx) from uc1
+=> ERR 1054 Unknown column 'Xx' in 'window partition by'
+select a, sum(b) over (order by Uc1.Xx) from uc1
+=> ERR 1054 Unknown column 'Uc1.Xx' in 'window order by'
+select (select Xx) from uc1
+=> ERR 1054 Unknown column 'xx' in 'field list'
+select (select Uc2.Xx from uc2 limit 1) from uc1
+=> ERR 1054 Unknown column 'uc2.xx' in 'field list'
+insert into uc1 (Xx) values (1)
+=> ERR 1054 Unknown column 'Xx' in 'field list'
+insert into uc1 set Xx = 1
+=> ERR 1054 Unknown column 'Xx' in 'field list'
+insert into uc1 (a) values (Xx)
+=> ERR 1054 Unknown column 'xx' in 'field list'
+insert into uc1 (a) values (Uc1.Xx)
+=> ERR 1054 Unknown column 'uc1.xx' in 'field list'
+insert into uc1 (a) values (default(Xx))
+=> ERR 1054 Unknown column 'Xx' in 'field list'
+insert into uc1 (a) values (1) on duplicate key update Xx = 1
+=> ERR 1054 Unknown column 'Xx' in 'field list'
+insert into uc1 (a) values (1) on duplicate key update a = Xx
+=> ERR 1054 Unknown column 'xx' in 'field list'
+insert into uc1 (a) values (1) on duplicate key update a = values(Xx)
+=> ERR 1054 Unknown column 'Xx' in 'field list'
+insert into uc1 (a) values (1) on duplicate key update Uc1.Xx = 1
+=> ERR 1054 Unknown column 'Uc1.Xx' in 'field list'
+insert into uc1 (a) select Xx from uc2
+=> ERR 1054 Unknown column 'xx' in 'field list'
+insert into uc1 (a) select a from uc2 on duplicate key update a = Xx
+=> ERR 1054 Unknown column 'xx' in 'field list'
+insert into uc1 (a) select a from uc2 on duplicate key update Uc1.Xx = 1
+=> ERR 1054 Unknown column 'Uc1.Xx' in 'field list'
+replace into uc1 (Xx) values (1)
+=> ERR 1054 Unknown column 'Xx' in 'field list'
+update uc1 set Xx = 1
+=> ERR 1054 Unknown column 'Xx' in 'field list'
+update uc1 set Uc1.Xx = 1
+=> ERR 1054 Unknown column 'Xx' in 'field list'
+update uc1 set a = Xx
+=> ERR 1054 Unknown column 'xx' in 'field list'
+update uc1 set a = 1 where Xx = 1
+=> ERR 1054 Unknown column 'xx' in 'where clause'
+update uc1 set a = 1 order by Xx limit 1
+=> ERR 1054 Unknown column 'xx' in 'order clause'
+update uc1, uc2 set Uc1.Xx = 1
+=> ERR 1054 Unknown column 'Xx' in 'field list'
+update uc1 set a = default(Xx)
+=> ERR 1054 Unknown column 'Xx' in 'field list'
+delete from uc1 where Xx = 1
+=> ERR 1054 Unknown column 'xx' in 'where clause'
+delete from uc1 where Uc1.Xx = 1
+=> ERR 1054 Unknown column 'uc1.xx' in 'where clause'
+delete from uc1 order by Xx
+=> ERR 1054 Unknown column 'xx' in 'order clause'
+select `_V$_ie_0` from uc1
+=> ERR 1054 Unknown column '_V$_ie_0' in 'field list'
+select a from uc1 where `_V$_ie_0` = 1
+=> ERR 1054 Unknown column '_V$_ie_0' in 'where clause'
+with C1 as (select a from uc1) select Xx from C1
+=> ERR 1054 Unknown column 'xx' in 'field list'
+with C1 as (select a from uc1) select C1.Xx from C1
+=> ERR 1054 Unknown column 'c1.xx' in 'field list'
+select a from uc1 where a in (select Xx from uc2)
+=> ERR 1054 Unknown column 'xx' in 'field list'
+select a from uc1 where exists (select 1 from uc2 where Uc1.Xx = 1)
+=> ERR 1054 Unknown column 'uc1.xx' in 'where clause'
+select a from uc1 where (a, Xx) = (1, 2)
+=> ERR 1054 Unknown column 'xx' in 'where clause'
+select a from uc1 where match (Xx) against ('a')
+=> ERR 1054 Unknown column 'xx' in 'where clause'
+create index i1 on uc1 (Xx)
+=> ERR 1072 column does not exist: Xx
+create index i1 on uc1 ((Xx + 1))
+=> ERR 1054 Unknown column 'Xx' in 'expression'
+alter table uc1 drop column Xx
+=> ERR 1091 Can't DROP 'Xx'; check that column/key exists
+alter table uc1 modify column Xx int
+=> ERR 1054 Unknown column 'Xx' in 'uc1'
+alter table uc1 change column Xx Yy int
+=> ERR 1054 Unknown column 'Xx' in 'uc1'
+alter table uc1 rename column Xx to Yy
+=> ERR 1054 Unknown column 'Xx' in 'uc1'
+alter table uc1 alter column Xx set default 1
+=> ERR 1054 Unknown column 'Xx' in 'uc1'
+alter table uc1 add column Cc int after Xx
+=> ERR 1054 Unknown column 'xx' in 'uc1'
+alter table uc1 add column Cc int as (Xx + 1)
+=> ERR 1054 Unknown column 'xx' in 'generated column function'
+alter table uc1 add column Cc int as (a + 1) after Xx
+=> ERR 1054 Unknown column 'xx' in 'generated column function'
+alter table uc1 add primary key (Xx)
+=> ERR 1072 column does not exist: Xx
+alter table uc1 add foreign key (Xx) references uc2 (a)
+=> ERR 1072 Key column 'Xx' doesn't exist in table
+create table uc3 (a int as (Xx + 1))
+=> ERR 1054 Unknown column 'xx' in 'generated column function'
+create table uc3 (a int, check (Xx > 1))
+create table uc3 (a int) partition by hash (Xx)
+=> ERR 1054 Unknown column 'xx' in 'partition function'
+create table uc3 (a int) partition by hash (Uc3.Xx + 1)
+=> ERR 1054 Unknown column 'xx' in 'partition function'
+create table uc3 (a int) partition by range columns (Xx) (partition p0 values less than (1))
+=> ERR 1488 Field in list of fields for partition function not found in table
+create table uc3 (a int) partition by range (a) (partition p0 values less than (Xx))
+=> ERR 1054 Unknown column 'xx' in 'expression'
+create table uc3 (a int) ttl = Xx + interval 1 day
+=> ERR 1054 Unknown column 'Xx' in 'TTL config'
+create table uc3 (a int, key (Xx))
+=> ERR 1072 column does not exist: Xx
+create table uc3 (a int, key ((Xx + 1)))
+=> ERR 1054 Unknown column 'Xx' in 'expression'
+select a from uc1 limit 1 offset Xx
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 35 near "Xx" 
+drop table uc1, uc2
+## a_new_column_is_checked_in_gos_order
+create table ac (a int auto_increment primary key, b int, c int as (b + 1), key ie ((b + 2)))
+create sequence sq
+alter table ac add column a int unique
+=> ERR 8200 unsupported add column 'a' constraint UNIQUE KEY when altering 'test.ac'
+alter table ac add column a int auto_increment
+=> ERR 8200 unsupported add column 'a' constraint AUTO_INCREMENT when altering 'test.ac'
+alter table ac add column A datetime(9)
+=> ERR 1060 Duplicate column name 'A'
+alter table ac add column if not exists A datetime(9)
+alter table ac add column nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn datetime(9)
+=> ERR 1426 Too-big precision 9 specified for 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn'. Maximum is 6.
+alter table ac add column nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn int
+=> ERR 1059 Identifier name 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn' is too long
+alter table ac add column nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn int as (zz)
+=> ERR 1059 Identifier name 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn' is too long
+alter table ac add column d geometry as (rand())
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+alter table ac add column d int as (rand()) stored
+=> ERR 3102 Expression of generated column 'd' contains a disallowed function.
+alter table ac add column d int as (a + 1) stored
+=> ERR 3106 'Adding generated stored column through ALTER TABLE' is not supported for generated columns.
+alter table ac add column d int as (a + zz)
+=> ERR 3109 Generated column 'd' cannot refer to auto-increment column.
+alter table ac add column d int as (X2.zz)
+=> ERR 1103 Incorrect table name 'X2'
+alter table ac add column d int as (dbx.ac.b)
+=> ERR 1102 Incorrect database name 'dbx'
+alter table ac add column d int as (zz) first
+=> ERR 1054 Unknown column 'zz' in 'generated column function'
+alter table ac add column d int as (zz) after nope
+=> ERR 1054 Unknown column 'zz' in 'generated column function'
+alter table ac add column d int as (c + 1) first
+=> ERR 3107 Generated column can refer only to generated columns defined prior to it.
+alter table ac add column d int as (c + 1) after b
+=> ERR 3107 Generated column can refer only to generated columns defined prior to it.
+alter table ac add column d int as (c + 1) after Nope
+=> ERR 1054 Unknown column 'nope' in 'generated column function'
+alter table ac add column d int as (c + 1) after ac.Nope
+=> ERR 1054 Unknown column 'ac.nope' in 'generated column function'
+alter table ac add column d int as (`_V$_ie_0`)
+=> ERR 1054 Unknown column '_v$_ie_0' in 'generated column function'
+alter table ac add column d int as (_v$_ie_0) after nope
+=> ERR 1054 Unknown column '_v$_ie_0' in 'generated column function'
+alter table ac add column d json as (json_extract(b, '$.a')) after nope
+=> ERR 1054 Unknown column 'nope' in 'generated column function'
+alter table ac add column d int as (b + 1) on update current_timestamp
+=> ERR 1221 Incorrect usage of ON UPDATE and generated column
+alter table ac add column d int as (d + 1)
+=> ERR 1054 Unknown column 'd' in 'generated column function'
+alter table ac add column d int default (nextval(sq))
+=> ERR 8230 Unsupported using sequence as default value in add column 'd'
+alter table ac add column d int default (nextval(sq)) comment 'x' after nope
+=> ERR 8230 Unsupported using sequence as default value in add column 'd'
+alter table ac add column d int default (nextval(nosq))
+=> ERR 1146 Table 'test.nosq' doesn't exist
+alter table ac add column d varchar(10) default (upper('a')) after nope
+=> ERR 1674 Statement is unsafe because it uses a system function that may return a different value on the slave
+alter table ac add column d int default (rand())
+=> ERR 1674 Statement is unsafe because it uses a system function that may return a different value on the slave
+alter table ac add column d int default 'x' after nope
+=> ERR 1067 Invalid default value for 'd'
+alter table ac add column d json default '1' after nope
+=> ERR 1101 BLOB/TEXT/JSON column 'd' can't have a default value
+alter table ac add column d int not null default null after nope
+=> ERR 1067 Invalid default value for 'd'
+alter table ac add column d int after nope
+=> ERR 1054 Unknown column 'nope' in 'ac'
+alter table ac add column d int default (rand()) as (zz)
+=> ERR 1221 Incorrect usage of DEFAULT and generated column
+alter table ac add column d varchar(10) charset nosuch as (zz)
+=> ERR 1115 Unknown character set: 'nosuch'
+alter table ac add column d varchar(10) charset nosuch after nope
+=> ERR 1115 Unknown character set: 'nosuch'
+alter table ac add column d int as (c + 1) after c
+alter table ac add column e int as (b * 2) first
+show create table ac
+=> RS ac|CREATE TABLE `ac` (\n  `e` int GENERATED ALWAYS AS (`b` * 2) VIRTUAL,\n  `a` int NOT NULL AUTO_INCREMENT,\n  `b` int DEFAULT NULL,\n  `c` int GENERATED ALWAYS AS (`b` + 1) VIRTUAL,\n  `d` int GENERATED ALWAYS AS (`c` + 1) VIRTUAL,\n  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */,\n  KEY `ie` ((`b` + 2))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+insert into ac (b) values (3)
+select * from ac
+=> RS 6|1|3|4|5
+## a_statement_resolves_the_sequences_it_names
+create table sq1 (a int, b int)
+create sequence sq
+create table sq2 (a int default (nextval(nosq)))
+create table sq2 (a int default (nextval(sq1)))
+=> ERR 1050 Table 'test.sq2' already exists
+create table sq2 (a int, key ((nextval(nosq))))
+=> ERR 8200 Unsupported creating expression index containing unsafe functions without allow-expression-index in config
+create index i on sq1 ((nextval(nosq)))
+=> ERR 1146 Table 'test.nosq' doesn't exist
+create index i on nosq1 ((nextval(nosq)))
+=> ERR 1146 Table 'test.nosq1' doesn't exist
+create index i on sq1 ((nextval(sq)))
+=> ERR 8200 Unsupported creating expression index containing unsafe functions without allow-expression-index in config
+alter table nosq1 add column c int default (nextval(nosq))
+=> ERR 1146 Table 'test.nosq1' doesn't exist
+alter table sq1 add column c int default (nextval(nosq))
+=> ERR 1146 Table 'test.nosq' doesn't exist
+alter table sq1 add column c int default (nextval(nodb.nosq))
+=> ERR 1146 Table 'nodb.nosq' doesn't exist
+alter table sq1 add column c int default (nextval(sq1))
+=> ERR 1347 'test.sq1' is not SEQUENCE
+alter table sq1 add column c int default (nextval(sq))
+=> ERR 8230 Unsupported using sequence as default value in add column 'c'
+alter table sq1 add column c int default (next value for nosq)
+=> ERR 1146 Table 'test.nosq' doesn't exist
+alter table sq1 add column c int as (nextval(nosq))
+=> ERR 1146 Table 'test.nosq' doesn't exist
+alter table sq1 add column c int as (nextval(sq))
+alter table sq1 add column a int default (nextval(nosq))
+=> ERR 1146 Table 'test.nosq' doesn't exist
+alter table sq1 modify column a int default (nextval(nosq))
+=> ERR 1146 Table 'test.nosq' doesn't exist
+alter table sq1 modify column a int default (nextval(sq1))
+=> ERR 1347 'test.sq1' is not SEQUENCE
+alter table sq1 modify column zz int default (nextval(nosq))
+=> ERR 1146 Table 'test.nosq' doesn't exist
+alter table sq1 change column a c int default (nextval(nosq))
+=> ERR 1146 Table 'test.nosq' doesn't exist
+alter table sq1 alter column a set default (nextval(nosq))
+=> ERR 1146 Table 'test.nosq' doesn't exist
+alter table sq1 alter column a set default (nextval(sq1))
+=> ERR 1347 'test.sq1' is not SEQUENCE
+alter table sq1 add index i ((lastval(sq1)))
+=> ERR 1347 'test.sq1' is not SEQUENCE
+alter table sq1 add check (nextval(nosq) > 1)
+=> ERR 1146 Table 'test.nosq' doesn't exist
+alter table sq1 partition by hash (nextval(nosq)) partitions 2
+=> ERR 1146 Table 'test.nosq' doesn't exist
+alter table sq1 drop column zz, add column c int default (nextval(nosq))
+=> ERR 1146 Table 'test.nosq' doesn't exist
+alter table sq1 add column c int default (nextval(nosq)), rename to nodb.x
+=> ERR 1060 Duplicate column name 'c'
+alter table sq1 modify column a int default (nextval(sq))
+show create table sq1
+=> RS sq1|CREATE TABLE `sq1` (\n  `a` int DEFAULT (nextval(`test`.`sq`)),\n  `b` int DEFAULT NULL,\n  `c` int GENERATED ALWAYS AS (nextval(`sq`)) VIRTUAL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin

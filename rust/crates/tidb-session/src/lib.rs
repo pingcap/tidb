@@ -2909,7 +2909,7 @@ impl Session {
         if !client_multi_statements {
             match self.vars().multi_statement_mode() {
                 0 => {
-                    return Err(DriverError::from((&tidb_server_err::servererr_errors::ERR_MULTI_STATEMENT_DISABLED).gen_with_stack(DISABLED.to_owned())))
+                    return Err(DriverError::from((&tidb_server_err::ERR_MULTI_STATEMENT_DISABLED).gen_with_stack(DISABLED.to_owned())))
                 }
                 1 => {}
                 _ => self.multi_statements.mode_warning = true,

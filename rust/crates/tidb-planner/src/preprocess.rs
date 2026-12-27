@@ -125,6 +125,13 @@ pub trait PreprocessContext {
     ///
     /// The lookup's refusal.
     fn table_by_name(&self, path: &[tidb_ast::Name], verb: &'static str) -> Result<(), PlanError>;
+    /// Go `handleTableName` under `inSequenceFunction`:
+    /// [`Self::table_by_name`], and 1347 for another kind of object.
+    ///
+    /// # Errors
+    ///
+    /// The lookup's refusal.
+    fn sequence_by_name(&self, path: &[tidb_ast::Name], verb: &'static str) -> Result<(), PlanError>;
     /// Go `checkCreateTableGrammar`'s `TableByName` of a LIKE source: its
     /// `TableInfo` (`None` for a view or sequence, which
     /// `CreateTableWithLike` refuses later).
@@ -516,13 +523,17 @@ impl Preprocessor<'_> {
                     AlterTableAction::Partition(tidb_ast::AlterPartitionAction::Exchange { table, .. }) => {
                         self.ctx.table_by_name(table, "ALTER")
                     }
-                    _ => Ok(()),
+                    // `skipMaskingPolicyExpr`: a policy may not call one, which
+                    // the policy's own check says.
+                    AlterTableAction::MaskingPolicy(_) => Ok(()),
+                    _ => self.sequence_names(action, "ALTER"),
                 })
             }
             // `stmtType()`: CREATE INDEX is TypeCreate; DROP INDEX and
             // TRUNCATE fall to its default, "SELECT".
             DdlStmt::CreateIndex(create) if !prepare_skips => {
-                self.ctx.table_by_name(&create.table, "CREATE")
+                self.ctx.table_by_name(&create.table, "CREATE")?;
+                self.sequence_names(create.as_ref(), "CREATE")
             }
             DdlStmt::DropIndex(drop) => self.ctx.table_by_name(&drop.table, "SELECT"),
             DdlStmt::TruncateTable(path) => self.ctx.table_by_name(path, "SELECT"),
@@ -538,6 +549,19 @@ impl Preprocessor<'_> {
             },
             _ => Ok(()),
         }
+    }
+
+    /// Go `handleTableName` under `inSequenceFunction`, over the sequences
+    /// that a part of a DDL statement names.
+    fn sequence_names(&self, node: &impl tidb_ast::Visitable, verb: &'static str) -> Result<(), PlanError> {
+        let mut refused = None;
+        tidb_ast::any_expr(node, |expr| {
+            if let Some(path) = expr.sequence_name() {
+                refused = self.ctx.sequence_by_name(path, verb).err();
+            }
+            refused.is_some()
+        });
+        refused.map_or(Ok(()), Err)
     }
 
     /// Go `checkSelectNoopFuncs` (and `checkGroupBy`'s ASC/DESC) over one
@@ -2875,6 +2899,9 @@ mod preprocessor_tests {
             false
         }
         fn table_by_name(&self, _path: &[tidb_ast::Name], _verb: &'static str) -> Result<(), PlanError> {
+            Ok(())
+        }
+        fn sequence_by_name(&self, _path: &[tidb_ast::Name], _verb: &'static str) -> Result<(), PlanError> {
             Ok(())
         }
         fn like_source_info(

@@ -204,37 +204,14 @@ pub fn validate_sequence_names(
     node: &impl tidb_ast::Visitable,
     ctx: &crate::StmtContext,
 ) -> Result<(), DriverError> {
-    struct SequenceNameValidator<'a> {
-        ctx: &'a crate::StmtContext,
-        error: Option<DriverError>,
-    }
-
-    impl tidb_ast::VisitorRef for SequenceNameValidator<'_> {
-        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-            let Some(expr) = node.downcast_ref::<tidb_ast::Expr>().filter(|expr| expr.is_sequence_function()) else {
-                return self.error.is_some();
-            };
-            let (tidb_ast::Expr::Func { args, .. } | tidb_ast::Expr::GenericFuncCall { args, .. }) = expr else {
-                return self.error.is_some();
-            };
-            let Some(tidb_ast::Expr::TableName(path)) = args.first() else {
-                return self.error.is_some();
-            };
-            if let Err(error) = self.ctx.validate_sequence_path(path) {
-                self.error = Some(DriverError::Exec(crate::ExecError::Eval(error)));
-                return true;
-            }
-            false
+    let mut refused = None;
+    tidb_ast::any_expr(node, |expr| {
+        if let Some(path) = expr.sequence_name() {
+            refused = ctx.validate_sequence_path(path).err();
         }
-
-        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
-            self.error.is_none()
-        }
-    }
-
-    let mut validator = SequenceNameValidator { ctx, error: None };
-    node.accept_ref(&mut validator);
-    validator.error.map_or(Ok(()), Err)
+        refused.is_some()
+    });
+    refused.map_or(Ok(()), |error| Err(DriverError::Exec(crate::ExecError::Eval(error))))
 }
 
 /// Runs a `QueryStmt` of either shape against the catalog: the same dispatch

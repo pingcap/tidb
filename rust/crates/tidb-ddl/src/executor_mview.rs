@@ -1284,7 +1284,7 @@ pub(crate) fn create_materialized_view_job(
         .analysis
         .group_by_infos
         .iter()
-        .map(|info| tidb_ast::IndexPart::Column { qualifier: Default::default(), name: stmt.cols[info.select_idx].clone(), prefix_len: None, desc: false, parsers: Vec::new() })
+        .map(|info| tidb_ast::IndexPart::column(stmt.cols[info.select_idx].clone()))
         .collect();
     let key = tidb_ast::IndexConstraintDefinition {
         kind: if all_not_null { tidb_ast::IndexConstraintKind::PrimaryKey } else { tidb_ast::IndexConstraintKind::Unique },
@@ -1307,14 +1307,14 @@ pub(crate) fn create_materialized_view_job(
         splits: Vec::new(),
         ctas: None,
     };
-    let mut info = tidb_ddl_build::table_info_build::build_table_info_with_field_types(
+    let mut info = tidb_ddl_build::create_table::build_table_info_with_stmt(
+        &context.metabuild_context(),
         &create,
-        &field_types,
+        Some(&field_types),
         plan.schema.name.original(),
         &plan.schema.charset,
         &plan.schema.collate,
         plan.schema.placement_policy_ref.as_ref(),
-        &context.metabuild_context(),
         context.enable_check_constraint(),
     )
     .map_err(|error| error.to_mysql_error())?;

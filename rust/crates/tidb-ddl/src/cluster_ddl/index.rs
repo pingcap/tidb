@@ -271,40 +271,10 @@ fn set_index_visibility(info: &TableInfo, name: &CiString, invisible: bool) {
     }
 }
 
-/// Go `BuildIndexInfo(nil, ...)` as the owner's `checkAndBuildIndexInfo`
-/// runs it: the job's index rebuilt against the table with no session, so
-/// the statement's checks (global index, comment length) are not repeated
-/// and the condition is restored under the default charset.
-pub(super) fn build_index_info(
-    info: &TableInfo,
-    template: &IndexInfo,
-    condition: Option<&tidb_ast::Expr>,
-    name: &str,
-) -> Result<IndexInfo, DdlPlanError> {
-    tidb_ddl_build::check_too_long_identifier(name)
-        .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))?;
-    let mut added = template.clone_like_go();
-    added.name = CiString::new(name.to_owned());
-    tidb_ddl_build::index::resolve_index_columns(info, &mut added, None)
-        .map_err(DdlPlanError::Admission)?;
-    tidb_ddl_build::table_info_build::build_index_condition(
-        info,
-        &mut added,
-        condition,
-        &tidb_metabuild::Context::new([]),
-    )
-    .map_err(DdlPlanError::Admission)?;
-    Ok(added)
-}
-
-/// Gives a planned index its id, as Go's `checkAndBuildIndexInfo`
-/// does (`AllocateIndexID`) with `setGlobalIndexVersion`. The key columns'
-/// flags wait for the public state (Go `AddIndexColumnFlag` and, for a
-/// primary key, `UpdateColsNull2NotNull`).
-pub(super) fn allocate_added_index(info: &mut TableInfo, added: &mut IndexInfo) {
+/// Go `AllocateIndexID`.
+pub(super) fn allocate_index_id(info: &mut TableInfo) -> i64 {
     info.max_index_id += 1;
-    added.id = info.max_index_id;
-    set_global_index_version(info, added);
+    info.max_index_id
 }
 
 /// The table's index of that name, matched the way MySQL matches one:

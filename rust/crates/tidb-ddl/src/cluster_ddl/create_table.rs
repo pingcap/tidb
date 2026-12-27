@@ -81,13 +81,14 @@ impl<E: ExecutorStore> Executor<'_, E> {
                     info.state = SchemaState::NONE;
                     info
                 }
-                None => tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+                None => tidb_ddl_build::create_table::build_table_info_with_stmt(
+                    &mb_ctx,
                     statement,
+                    None,
                     &schema_name,
                     &schema.charset,
                     &schema.collate,
                     schema.placement_policy_ref.as_ref(),
-                    &mb_ctx,
                     context.enable_check_constraint(),
                 )?,
             }
@@ -448,13 +449,14 @@ pub fn build_session_temporary_table_info(
             create.on_commit_delete,
         )
         .map_err(DdlPlanError::Admission)?,
-        None => tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+        None => tidb_ddl_build::create_table::build_table_info_with_stmt(
+            &mb_ctx,
             create,
+            None,
             database.name.original(),
             &database.charset,
             &database.collate,
             None,
-            &mb_ctx,
             context.enable_check_constraint(),
         )
         .map_err(DdlPlanError::Admission)?,

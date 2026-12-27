@@ -94,6 +94,7 @@ mod fix_a17;
 mod fix_a18;
 mod fix_a19;
 mod fix_a20;
+mod fix_a22;
 mod schema_diffs;
 mod ddl_reorg_errors;
 mod executor_logs;

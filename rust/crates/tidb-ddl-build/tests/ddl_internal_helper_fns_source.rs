@@ -161,13 +161,14 @@ fn inherited_placement_keeps_the_schema_policy_reference() {
     let build = |sql: &str| {
         let tidb_ast::Stmt::Ddl(ddl) = tidb_parser::parse(sql).unwrap() else { panic!("{sql}") };
         let tidb_ast::DdlStmt::CreateTable(create) = &*ddl else { panic!("{sql}") };
-        tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+        tidb_ddl_build::create_table::build_table_info_with_stmt(
+            &tidb_metabuild::Context::default(),
             create,
+            None,
             "test",
             "utf8mb4",
             "utf8mb4_bin",
             Some(&policy),
-            &tidb_metabuild::Context::default(),
             false,
         )
         .unwrap()

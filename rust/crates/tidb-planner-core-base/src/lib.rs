@@ -771,7 +771,7 @@ impl From<EvalError> for PlanError {
         match error {
             EvalError::UnknownColumnInClause(column, clause) => Self::from(
                 tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                    tidb_hack::go_to_lower(column).into(),
+                    column.into(),
                     clause.into(),
                 ]),
             ),

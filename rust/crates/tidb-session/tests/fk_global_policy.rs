@@ -262,13 +262,14 @@ fn build_table_info(statement: &tidb_ast::Stmt) -> tidb_model::TableInfo {
     let tidb_ast::Stmt::Ddl(ddl) = statement else { panic!("create") };
     let tidb_ast::DdlStmt::CreateTable(create) = &**ddl else { panic!("create") };
     let context = tidb_ddl_build::table_info_build::default_ddl_statement_context();
-    tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+    tidb_ddl_build::create_table::build_table_info_with_stmt(
+        &tidb_ddl_build::session_context::DdlSessionContext::metabuild_context(&context),
         create,
+        None,
         "test",
         "utf8mb4",
         "utf8mb4_bin",
         None,
-        &tidb_ddl_build::session_context::DdlSessionContext::metabuild_context(&context),
         false,
     )
     .unwrap()

@@ -22,7 +22,7 @@
 //! -> public -> none, DML double writing both partition sets meanwhile.
 
 use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, AddIndexReorg, PartitionReorgPhase, ReorgOutcome, ReorgResult, ReorgStageRequest, COLUMN_ELEMENT_KEY};
-use super::index::allocate_added_index;
+use super::index::allocate_index_id;
 use super::partition::{
     alter_table_partition_bundles, apply_add_partition_placement_and_label_rules,
     check_add_partition_too_many_partitions, configure_add_partition_tiflash_rules,
@@ -710,7 +710,8 @@ fn prepare_reorganize_partition_indexes(
         let mut new_index = index.clone_like_go();
         new_index.state = SchemaState::DELETE_ONLY;
         new_index.global = target_index_is_global;
-        allocate_added_index(info, &mut new_index);
+        new_index.id = allocate_index_id(info);
+        set_global_index_version(info, &mut new_index);
         let mut partition = reorganized_partition(info).write();
         let changed = partition.ddl_changed_index.get_or_insert_with(|| GoShared::new(BTreeMap::new()));
         changed.write().extend([(index.id, false), (new_index.id, true)]);

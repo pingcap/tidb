@@ -62,13 +62,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                     .cols
                     .snapshot()
                     .iter()
-                    .map(|column| tidb_ast::IndexPart::Column {
-                        qualifier: Default::default(),
-                        name: column.original().to_owned(),
-                        prefix_len: None,
-                        desc: false,
-                        parsers: Vec::new(),
-                    })
+                    .map(|column| tidb_ast::IndexPart::column(column.original()))
                     .collect(),
                 options: Default::default(),
                 online: Default::default(),
@@ -506,7 +500,7 @@ fn create_foreign_key(
         &definition.parts,
         &definition.reference,
         &ref_schema,
-        stored,
+        &stored.columns,
     )
     .map_err(admission)?;
     // Go `checkAddForeignKeyValid`.

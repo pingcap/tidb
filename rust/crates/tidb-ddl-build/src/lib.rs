@@ -29,7 +29,7 @@ pub mod column_field_type;
 pub mod foreign_key;
 pub mod index;
 pub mod check_constraint;
-pub mod constraint_names;
+pub mod create_table;
 pub mod split_region;
 pub mod storage_class;
 pub mod storage_class_interval;

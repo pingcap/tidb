@@ -11,9 +11,6 @@ long	tidb-chunk::decode_column_datums	249
 long	tidb-codec::serialize_impl	301
 long	tidb-datatype::convert_to_time_target	208
 long	tidb-datatype::default_field_type_for_value	153
-long	tidb-ddl-build::build_column	287
-long	tidb-ddl-build::build_constraint_infos	163
-long	tidb-ddl-build::build_table_info_with_column_types	358
 long	tidb-ddl-build::hash_partition_management	165
 long	tidb-ddl-build::merge_temp_index_batch	171
 long	tidb-ddl-build::update_column_batch	179
@@ -143,7 +140,6 @@ long	tidb-unistore-cophandler::execute	299
 long	tidb-unistore::serve	218
 long	tidb-variable::default	219
 merged	tidb-ddl-build::backfill_index_batch	4
-merged	tidb-ddl-build::build_column	5
 merged	tidb-ddl::alter_table_masking_policy	4
 merged	tidb-executor-join::build_table	4
 merged	tidb-executor::admin_next	7
@@ -179,7 +175,6 @@ twice	altertablesettiflashreplica	2
 twice	buildandoptimizelogicalplanround	2
 twice	buildapply	2
 twice	buildbatchcoptasks	2
-twice	buildindexinfo	2
 twice	buildmemindexreader	2
 twice	buildmemtablereader	2
 twice	checkbyschemaver	2

@@ -892,13 +892,14 @@ impl ColumnResolver for TableColumnResolver<'_> {
     }
 
     /// Go `toColumn`: a column missing from the source table is quoted by
-    /// its name alone, a reference to another table as written.
+    /// its name alone as written, a reference to another table by
+    /// `v.String()`.
     fn unknown_column_name(&self, path: &[tidb_ast::Name]) -> String {
         match path.last() {
             Some(name) if self.source_table.is_some() && self.names_source_table(path) => {
                 name.to_string()
             }
-            _ => path.join("."),
+            _ => tidb_ast::ColumnName::from_path(path).to_string(),
         }
     }
 
@@ -926,12 +927,7 @@ impl ColumnResolver for TableColumnResolver<'_> {
             None => {
                 let mut missing = self.missing.borrow_mut();
                 if missing.is_none() {
-                    // Go quotes the name as written; against a source
-                    // table that is `toColumn`'s spelling.
-                    *missing = Some(match self.source_table {
-                        Some(_) => self.unknown_column_name(path),
-                        None => name.to_string(),
-                    });
+                    *missing = Some(name.to_string());
                 }
                 None
             }

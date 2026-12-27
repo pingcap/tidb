@@ -3818,7 +3818,9 @@ fn a_plain_explain_and_a_show_write_through_pooled_chunks_like_go() {
     // handleNoDelayExecutor BEFORE the Explain record set takes its chunk.
     // One projection worker fixes the empty-output swap's allocation order.
     run_write(&mut client, &mut reader, "SET tidb_executor_concurrency=1");
-    assert_eq!(memory(&mut client, &mut reader, "UPDATE t SET b='changed' WHERE a=1", "Update_4"), "1.99 KB");
+    // NextGen's autocommit UPDATE is pessimistic, so its plan has a SelectLock.
+    let update = if tidb_config_kerneltype::is_next_gen() { "Update_5" } else { "Update_4" };
+    assert_eq!(memory(&mut client, &mut reader, "UPDATE t SET b='changed' WHERE a=1", update), "1.99 KB");
     let sql = "SELECT /*+ hash_agg() */ b, count(a) FROM t GROUP BY b";
     assert_eq!(memory(&mut client, &mut reader, sql, "HashAgg_9"), "1.76 KB");
     assert_eq!(memory(&mut client, &mut reader, "INSERT INTO t SELECT a+10,b FROM t", "Insert_1"), "2.21 KB");

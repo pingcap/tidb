@@ -43,15 +43,6 @@ fn scatter_config(scope: &str, table_id: i64) -> (bool, i64) {
     }
 }
 
-/// Go `shardingBits`.
-fn sharding_bits(table: &TableInfo) -> u64 {
-    if table.shard_row_id_bits > 0 {
-        table.shard_row_id_bits
-    } else {
-        table.auto_random_bits
-    }
-}
-
 /// Go's "pre split some table (index) regions failed" lines.
 fn log_pre_split_failure(msg: &str, table: &TableInfo, region_count: usize, error: &str) {
     tidb_ddl_logutil::ddl_logger().warn(
@@ -167,7 +158,7 @@ fn has_split_policies(table: &TableInfo) -> bool {
 
 /// Go `hasExplicitRegionSplitConfig`.
 fn has_explicit_region_split_config(table: &TableInfo) -> bool {
-    has_split_policies(table) || (sharding_bits(table) > 0 && table.pre_split_regions > 0)
+    has_split_policies(table) || (tidb_ddl_build::create_table::sharding_bits(table) > 0 && table.pre_split_regions > 0)
 }
 
 /// Go `GetSplitRegionTimeout` of a session that keeps the default
@@ -435,7 +426,7 @@ fn pre_split_physical_table_by_shard_row_id(
     let unsigned = table.get_pk_col_info().is_some_and(|column| {
         tidb_mysql::has_unsigned_flag(column.read().get_flag() as usize)
     });
-    let shard_bits = sharding_bits(table);
+    let shard_bits = tidb_ddl_build::create_table::sharding_bits(table);
     let format = tidb_autoid::shard_id_format::ShardIdFormat::new(unsigned, shard_bits, table.auto_random_range_bits);
     let step = 1_i64 << (shard_bits - table.pre_split_regions);
     let max = 1_i64 << shard_bits;
@@ -703,13 +694,14 @@ mod tests {
         let statement = tidb_parser::parse(create_sql).expect("CREATE TABLE parses");
         let tidb_ast::Stmt::Ddl(ddl) = statement else { panic!("not DDL: {create_sql}") };
         let tidb_ast::DdlStmt::CreateTable(ref create) = *ddl else { panic!("not CREATE TABLE: {create_sql}") };
-        let mut info = tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+        let mut info = tidb_ddl_build::create_table::build_table_info_with_stmt(
+            &tidb_metabuild::Context::default(),
             &create,
+            None,
             "test",
             "utf8mb4",
             "utf8mb4_bin",
             None,
-            &tidb_metabuild::Context::default(),
             false,
         )
         .expect("CREATE TABLE builds");

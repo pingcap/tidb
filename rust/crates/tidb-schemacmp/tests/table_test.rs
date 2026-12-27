@@ -16,13 +16,12 @@
 //!
 //! Go's `toTableInfo` runs `ddl.BuildTableInfoFromAST` under
 //! `metabuild.NewNonStrictContext()` (non-strict mode, clustered index
-//! default ON). The Rust counterpart is `tidb_exec`'s `build_table_info`,
-//! whose bootstrap context is likewise non-strict; generated columns are
+//! default ON), as this helper does; generated columns are
 //! outside that builder's admission set, so this helper stages them exactly
 //! the way Go's DDL does: strip the AST option, then stamp
 //! `generated_expr_string`/`generated_stored` on the built column.
 
-use tidb_ddl_build::table_info_build::build_table_info;
+use tidb_ddl_build::table_info_build::build_table_info_from_ast;
 use tidb_model::table_info::TableInfo;
 use tidb_schemacmp::{decode_column_field_types, encode, IncompatibleError, Table};
 
@@ -51,7 +50,7 @@ fn to_table_info(create_table_stmt: &str) -> TableInfo {
         });
     }
 
-    let table_info = build_table_info(&create, "utf8mb4", "utf8mb4_bin")
+    let table_info = build_table_info_from_ast(&create, "utf8mb4", "utf8mb4_bin", &tidb_metabuild::Context::new_non_strict_context(), false)
         .expect("the test SQL builds a table");
     for (name, expr, stored) in generated {
         let column = table_info

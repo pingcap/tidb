@@ -224,13 +224,14 @@ impl<E: ExecutorStore> Executor<'_, E> {
         old_table_info: &TableInfo,
     ) -> ExecutorResult<TableInfo> {
         let mb_ctx = self.context.metabuild_context();
-        let mut info = tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+        let mut info = tidb_ddl_build::create_table::build_table_info_with_stmt(
+            &mb_ctx,
             create,
+            None,
             schema,
             &old_table_info.charset,
             &old_table_info.collate,
             old_table_info.placement_policy_ref.as_ref(),
-            &mb_ctx,
             self.context.enable_check_constraint(),
         )?;
         tidb_ddl_build::table_info_build::check_table_info_valid_with_stmt(

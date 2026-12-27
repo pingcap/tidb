@@ -27,6 +27,7 @@ use tidb_server::{ActiveQueryCancellation, ConcurrentSqlNode, ConfiguredUserStor
 use tidb_terror::MysqlError;
 use tidb_globalconn::{parse_conn_id, Gcid};
 
+const CLIENT_LOCAL_FILES: u32 = 1 << 7;
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
 const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
 const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
@@ -191,6 +192,7 @@ fn authenticate(address: std::net::SocketAddr) -> (TcpStream, PacketReader<TcpSt
         | CLIENT_SECURE_CONNECTION
         | CLIENT_PLUGIN_AUTH
         | CLIENT_CONNECT_ATTRS
+        | CLIENT_LOCAL_FILES
         | CLIENT_DEPRECATE_EOF;
     let auth = native_response(b"secret", &salt);
     let mut response = Vec::new();
