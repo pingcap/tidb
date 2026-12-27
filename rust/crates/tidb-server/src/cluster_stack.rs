@@ -237,7 +237,6 @@ pub fn cluster_session_stack(
         schema_sync_ack,
         resource_groups_controller,
         ddl_session_pool,
-        sysvar_publication_fence,
         reloader,
         replica_read_checker,
         log_backup_advancer,
@@ -254,11 +253,10 @@ pub fn cluster_session_stack(
         tidb_session::domain::real_tikv_node::load_privilege_loop(config, &users, &factory)?;
     // Go `LoadSysVarCacheLoop`, started once the domain's sessions exist:
     // each rebuild reads `mysql.global_variables` through them.
-    let sysvar_reloader = tidb_domain_core::cluster_sysvar_seam::SysvarReloader::spawn(
+    let sysvar_reloader = tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop(
         users.global_vars(),
         factory.advanced_sys_session_pool(),
         tidb_session::domain::real_tikv_node::sysvar_reload_interval(config.schema_lease),
-        sysvar_publication_fence.clone(),
     )
     .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string())))?;
     let sysvar_watcher =
@@ -504,7 +502,6 @@ struct ClusterDomain {
     schema_sync_ack: Box<dyn std::any::Any>,
     resource_groups_controller: Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
     ddl_session_pool: Arc<tidb_session::ddl_session_pool::NodeDdlSessionPool>,
-    sysvar_publication_fence: SysvarPublicationFence,
     reloader: Box<dyn std::any::Any>,
     replica_read_checker: Box<dyn std::any::Any>,
     log_backup_advancer: Box<dyn std::any::Any>,
@@ -1349,7 +1346,6 @@ fn new_cluster_domain(
         schema_sync_ack: Box::new(schema_sync_ack),
         resource_groups_controller,
         ddl_session_pool,
-        sysvar_publication_fence,
         reloader: Box::new(reloader),
         replica_read_checker: Box::new(replica_read_checker),
         log_backup_advancer: Box::new(log_backup_advancer),

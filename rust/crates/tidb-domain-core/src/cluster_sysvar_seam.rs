@@ -40,10 +40,9 @@
 //! ran `SET GLOBAL` on the same variable at the same time -- leaves the live
 //! table exactly as it was.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tidb_goruntime::sync::{Condvar, Mutex};
-use tidb_goruntime::proc::JoinHandle;
+use tidb_goruntime::sync::Mutex;
+use tidb_infoschema_issyncer::reload_signal::{ReloadCounters, ReloadError, ReloadLoop, ReloadWake};
 use std::time::Duration;
 
 use tidb_pd_client::EtcdClient;
@@ -323,98 +322,6 @@ pub fn notify_sysvar_update(notifier: Option<&EtcdClient>, _changed: &[String]) 
     }
 }
 
-/// The background half of `mysql.global_variables` freshness: a thread that
-/// periodically re-reads the whole table and republishes it into the node's
-/// live [`GlobalSysvars`], plus an etcd-nudged wakeup.
-///
-/// Go source of truth: `pkg/domain/domain.go`'s `LoadSysVarCacheLoop`, which
-/// selects between its own 30-second ticker and a `/tidb/sysvars` etcd watch
-/// -- this is [`crate::cluster_privileges::PrivilegeReloader`]'s same
-/// tick-plus-nudge shape, aimed at Go's `rebuildSysVarCache` (the
-/// [`fetch_table_values`] statement) instead of the account registry. Without
-/// this, a `SET GLOBAL` a Go peer runs is durable in `mysql.global_variables`
-/// the instant it commits but invisible to THIS node until it restarts; with
-/// it, the node notices within one tick (or one round trip, if its own etcd
-/// watch fires).
-pub struct SysvarReloader {
-    signal: Arc<(Mutex<SysvarReloadSignal>, Condvar)>,
-    stats: Arc<SysvarReloadCounters>,
-    worker: Option<JoinHandle<()>>,
-}
-
-#[derive(Debug, Default)]
-struct SysvarReloadSignal {
-    shutdown: bool,
-    nudged: bool,
-}
-
-/// A handle the etcd sysvar watch uses to wake the reload thread before its
-/// tick.
-#[derive(Clone)]
-pub struct SysvarReloadWaker {
-    signal: Arc<(Mutex<SysvarReloadSignal>, Condvar)>,
-}
-
-impl SysvarReloadWaker {
-    /// Asks for one reload pass as soon as the thread can run it.
-    pub fn nudge(&self) {
-        let (lock, condvar) = &*self.signal;
-        {
-            let mut state = match lock.lock() {
-                Ok(state) => state,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            state.nudged = true;
-        }
-        condvar.notify_all();
-    }
-}
-
-#[derive(Debug, Default)]
-struct SysvarReloadCounters {
-    passes: AtomicU64,
-    reloads: AtomicU64,
-    failures: AtomicU64,
-}
-
-/// What the reload thread has done so far, for tests and for operators.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct SysvarReloadStats {
-    /// Passes that ran to a decision, successful or not.
-    pub passes: u64,
-    /// Passes that read the cluster and published its sysvars.
-    pub reloads: u64,
-    /// Passes whose read failed; the previously published table stays in
-    /// force.
-    pub failures: u64,
-}
-
-/// Why a sysvar reload thread could not be started or stopped.
-#[derive(Debug)]
-pub enum SysvarReloadError {
-    /// A zero tick would spin the reload thread against PD without pause.
-    ZeroInterval,
-    /// The reload thread could not be created.
-    Spawn(std::io::Error),
-    /// The reload thread panicked.
-    WorkerPanicked,
-    /// The first rebuild, before the loop starts, failed.
-    Load(String),
-}
-
-impl std::fmt::Display for SysvarReloadError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ZeroInterval => formatter.write_str("sysvar reload interval must be nonzero"),
-            Self::Spawn(error) => write!(formatter, "failed to spawn sysvar reloader: {error}"),
-            Self::WorkerPanicked => formatter.write_str("sysvar reloader panicked"),
-            Self::Load(error) => write!(formatter, "load sysvar cache failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for SysvarReloadError {}
-
 /// Go `Domain.fetchTableValues`: every `mysql.global_variables` row, read
 /// with a statement on a system session.
 ///
@@ -447,75 +354,72 @@ pub fn fetch_table_values(
 pub type SysvarReloadRead =
     Box<dyn FnMut() -> Result<Vec<(String, String)>, String> + Send + 'static>;
 
-impl SysvarReloader {
-    /// Starts the reload thread ticking every `interval`, republishing into
-    /// `live` (the node's LIVE table every session already holds a clone of).
-    pub fn spawn(
-        live: GlobalSysvars,
-        session_pool: Arc<crate::sys_session::DomainSysSessionPool>,
-        interval: Duration,
-        publication_fence: SysvarPublicationFence,
-    ) -> Result<Self, SysvarReloadError> {
-        // Go `LoadSysVarCacheLoop`: each rebuild reads the table through the
-        // domain's system sessions (`rebuildSysVarCache` -> `fetchTableValues`),
-        // the first one before the loop starts, its failure the caller's.
-        live.set_restricted_sql_executor(Arc::new(SysvarPoolExecutor(Arc::downgrade(&session_pool))));
-        live.rebuild_sys_var_cache().map_err(|error| SysvarReloadError::Load(error.to_string()))?;
-        // Go serializes the read and publication with sysVarCache.rebuildLock.
-        // No pre-read image is passed from the reload loop into rebuild.
-        let _ = publication_fence;
-        Self::spawn_with_reload(interval, Box::new(move || {
-            live.rebuild_sys_var_cache().map(|()| true).map_err(|error| error.to_string())
-        }))
-    }
+/// The background half of `mysql.global_variables` freshness: a thread that
+/// periodically re-reads the whole table and republishes it into the node's
+/// live [`GlobalSysvars`], plus an etcd-nudged wakeup.
+///
+/// Go source of truth: `pkg/domain/domain.go`'s `LoadSysVarCacheLoop`, which
+/// selects between its own 30-second ticker and a `/tidb/sysvars` etcd watch
+/// -- this is [`crate::cluster_privileges::load_privilege_in_loop`]'s same
+/// tick-plus-nudge shape, aimed at Go's `rebuildSysVarCache` (the
+/// [`fetch_table_values`] statement) instead of the account registry. Without
+/// this, a `SET GLOBAL` a Go peer runs is durable in `mysql.global_variables`
+/// the instant it commits but invisible to THIS node until it restarts; with
+/// it, the node notices within one tick (or one round trip, if its own etcd
+/// watch fires).
+///
+/// `live` is the node's LIVE table every session already holds a clone of.
+///
+/// # Errors
+/// The first rebuild's failure, a zero `interval`, or a goroutine that could
+/// not be created.
+pub fn load_sys_var_cache_loop(
+    live: GlobalSysvars,
+    session_pool: Arc<crate::sys_session::DomainSysSessionPool>,
+    interval: Duration,
+) -> Result<ReloadLoop, ReloadError> {
+    // Each rebuild reads the table through the domain's system sessions
+    // (`rebuildSysVarCache` -> `fetchTableValues`), the first one before the
+    // loop starts, its failure the caller's.
+    live.set_restricted_sql_executor(Arc::new(SysvarPoolExecutor(Arc::downgrade(&session_pool))));
+    live.rebuild_sys_var_cache()
+        .map_err(|error| ReloadError::Load("LoadSysVarCacheLoop", error.to_string()))?;
+    spawn_sys_var_cache_loop(
+        interval,
+        Box::new(move || live.rebuild_sys_var_cache().map(|()| true).map_err(|error| error.to_string())),
+    )
+}
 
-    /// Starts the reload thread with an injectable read step; production
-    /// code should use [`Self::spawn`], which supplies the real cluster read.
-    pub fn spawn_with_read(
-        live: GlobalSysvars,
-        interval: Duration,
-        publication_fence: SysvarPublicationFence,
-        mut read: SysvarReloadRead,
-    ) -> Result<Self, SysvarReloadError> {
-        Self::spawn_with_reload(interval, Box::new(move || {
+/// [`load_sys_var_cache_loop`] over an injected read of the table.
+///
+/// # Errors
+/// A zero `interval`, or a goroutine that could not be created.
+pub fn load_sys_var_cache_loop_with_read(
+    live: GlobalSysvars,
+    interval: Duration,
+    publication_fence: SysvarPublicationFence,
+    mut read: SysvarReloadRead,
+) -> Result<ReloadLoop, ReloadError> {
+    spawn_sys_var_cache_loop(
+        interval,
+        Box::new(move || {
             let observed_epoch = publication_fence.observed_epoch();
             let fresh = GlobalSysvars::from_cluster_rows(read()?);
             Ok(publication_fence.publish_reload_if_current(observed_epoch, &live, &fresh))
-        }))
-    }
+        }),
+    )
+}
 
-    /// Go `LoadSysVarCacheLoop`: each tick asks the cache to rebuild itself.
-    fn spawn_with_reload(
-        interval: Duration,
-        mut reload: Box<dyn FnMut() -> Result<bool, String> + Send>,
-    ) -> Result<Self, SysvarReloadError> {
-        if interval.is_zero() {
-            return Err(SysvarReloadError::ZeroInterval);
-        }
-        let signal = Arc::new((Mutex::new(SysvarReloadSignal::default()), Condvar::new()));
-        let stats = Arc::new(SysvarReloadCounters::default());
-        let worker_signal = Arc::clone(&signal);
-        let worker_stats = Arc::clone(&stats);
-        let worker = tidb_worker_stack::sql_worker_thread("sysvar-reloader")
-            .spawn(tidb_util::misc::recovered("domain", "LoadSysVarCacheLoop", tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "LoadSysVarCacheLoop exited.", move || {
-                let (lock, condvar) = &*worker_signal;
-                loop {
-                    let mut state = match lock.lock() {
-                        Ok(state) => state,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    if !state.shutdown && !state.nudged {
-                        state = match condvar.wait_timeout(state, interval) {
-                            Ok((state, _)) => state,
-                            Err(poisoned) => poisoned.into_inner().0,
-                        };
-                    }
-                    let stopping = state.shutdown;
-                    state.nudged = false;
-                    drop(state);
-                    if stopping {
-                        return;
-                    }
+fn spawn_sys_var_cache_loop(
+    interval: Duration,
+    mut reload: Box<dyn FnMut() -> Result<bool, String> + Send>,
+) -> Result<ReloadLoop, ReloadError> {
+    ReloadLoop::spawn("LoadSysVarCacheLoop", interval, move |signal, counters: Arc<ReloadCounters>| {
+        tidb_worker_stack::sql_worker_thread("sysvar-reloader").spawn(tidb_util::misc::recovered(
+            "domain",
+            "LoadSysVarCacheLoop",
+            tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "LoadSysVarCacheLoop exited.", move || {
+                while signal.wait(interval) != ReloadWake::Stop {
                     // Go: integration tests with several stores in one
                     // process skip the rebuild.
                     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/skipLoadSysVarCacheLoop")
@@ -523,82 +427,25 @@ impl SysvarReloader {
                     {
                         continue;
                     }
-                    worker_stats.passes.fetch_add(1, Ordering::AcqRel);
                     let reloaded = reload();
                     tidb_metrics::domain::LOAD_SYS_VAR_CACHE_COUNTER
                         .with_label_values(&[tidb_metrics::ret_label(&reloaded)])
                         .inc();
-                    match reloaded {
-                        Ok(published) => {
-                            if published {
-                                worker_stats.reloads.fetch_add(1, Ordering::AcqRel);
-                            }
-                        }
-                        Err(error) => {
-                            worker_stats.failures.fetch_add(1, Ordering::AcqRel);
-                            tidb_logutil::bg_logger()
-                                .warn("LoadSysVarCacheLoop failed", &[tidb_logutil::zap_error(error)]);
-                        }
+                    counters.record(&reloaded);
+                    if let Err(error) = reloaded {
+                        tidb_logutil::bg_logger()
+                            .warn("LoadSysVarCacheLoop failed", &[tidb_logutil::zap_error(error)]);
                     }
                 }
-            })))
-            .map_err(SysvarReloadError::Spawn)?;
-        Ok(Self {
-            signal,
-            stats,
-            worker: Some(worker),
-        })
-    }
-
-    /// A handle the etcd sysvar watch uses to wake this thread.
-    #[must_use]
-    pub fn waker(&self) -> SysvarReloadWaker {
-        SysvarReloadWaker {
-            signal: Arc::clone(&self.signal),
-        }
-    }
-
-    /// What the thread has done so far.
-    #[must_use]
-    pub fn stats(&self) -> SysvarReloadStats {
-        SysvarReloadStats {
-            passes: self.stats.passes.load(Ordering::Acquire),
-            reloads: self.stats.reloads.load(Ordering::Acquire),
-            failures: self.stats.failures.load(Ordering::Acquire),
-        }
-    }
-
-    /// Stops the thread and waits for it, reporting a panicking worker.
-    ///
-    /// Idempotent: [`Drop`] calls it, so an explicit call is only needed when
-    /// the caller wants to observe the failure.
-    pub fn shutdown(&mut self) -> Result<(), SysvarReloadError> {
-        let (lock, condvar) = &*self.signal;
-        {
-            let mut state = match lock.lock() {
-                Ok(state) => state,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            state.shutdown = true;
-        }
-        condvar.notify_all();
-        match self.worker.take() {
-            Some(worker) => worker.join().map_err(|_| SysvarReloadError::WorkerPanicked),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for SysvarReloader {
-    fn drop(&mut self) {
-        let _ = self.shutdown();
-    }
+            }),
+        ))
+    })
 }
 
 #[cfg(test)]
 mod reloader_tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration as StdDuration;
 
     #[test]
@@ -609,7 +456,7 @@ mod reloader_tests {
         let live = GlobalSysvars::new();
         let calls = Arc::new(AtomicUsize::new(0));
         let read_calls = Arc::clone(&calls);
-        let mut reloader = SysvarReloader::spawn_with_read(
+        let mut reloader = load_sys_var_cache_loop_with_read(
             live.clone(),
             StdDuration::from_millis(5),
             SysvarPublicationFence::default(),
@@ -643,7 +490,7 @@ mod reloader_tests {
         );
         let calls = Arc::new(AtomicUsize::new(0));
         let read_calls = Arc::clone(&calls);
-        let mut reloader = SysvarReloader::spawn_with_read(
+        let mut reloader = load_sys_var_cache_loop_with_read(
             GlobalSysvars::new(),
             StdDuration::from_millis(5),
             SysvarPublicationFence::default(),
@@ -667,7 +514,7 @@ mod reloader_tests {
         let live = GlobalSysvars::new();
         live.set("autocommit", "OFF".to_owned())
             .expect("a known GLOBAL-scoped variable sets cleanly");
-        let mut reloader = SysvarReloader::spawn_with_read(
+        let mut reloader = load_sys_var_cache_loop_with_read(
             live.clone(),
             StdDuration::from_millis(5),
             SysvarPublicationFence::default(),
@@ -686,13 +533,13 @@ mod reloader_tests {
     #[test]
     fn zero_interval_is_refused() {
         let live = GlobalSysvars::new();
-        match SysvarReloader::spawn_with_read(
+        match load_sys_var_cache_loop_with_read(
             live,
             Duration::ZERO,
             SysvarPublicationFence::default(),
             Box::new(|| Ok(Vec::new())),
         ) {
-            Err(SysvarReloadError::ZeroInterval) => {}
+            Err(ReloadError::ZeroInterval(_)) => {}
             Err(other) => panic!("wrong refusal reason: {other}"),
             Ok(_) => panic!("a zero interval must not spin the reload thread"),
         }
@@ -707,7 +554,7 @@ mod reloader_tests {
         let fence = SysvarPublicationFence::default();
         let (read_started_tx, read_started_rx) = tidb_goruntime::chan::bounded(0);
         let (release_read_tx, release_read_rx) = tidb_goruntime::chan::bounded(0);
-        let mut reloader = SysvarReloader::spawn_with_read(
+        let mut reloader = load_sys_var_cache_loop_with_read(
             live.clone(),
             StdDuration::from_secs(60),
             fence.clone(),

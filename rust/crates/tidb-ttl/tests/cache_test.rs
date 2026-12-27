@@ -2034,11 +2034,7 @@ fn test_find_ttl_index() {
 /// `types.NewTime(types.FromGoTime(t), tp, fsp)`: the wall clock of `t`.
 fn index_time_datum(wall: chrono::NaiveDateTime, ft: &FieldType) -> Datum {
     use chrono::{Datelike, Timelike};
-    let kind = match ft.code() {
-        FieldTypeCode::Date => TimeType::Date,
-        FieldTypeCode::Timestamp => TimeType::Timestamp,
-        _ => TimeType::DateTime,
-    };
+    let kind = TimeType::from(ft.code());
     let core = CoreTime::from_date(
         wall.year() as u16,
         wall.month() as u8,

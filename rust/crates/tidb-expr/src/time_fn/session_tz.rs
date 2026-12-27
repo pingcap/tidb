@@ -70,7 +70,7 @@ pub(crate) fn time_from_epoch(
         zone,
     )?;
     Time::new(
-        tidb_datatype::core_time_from_datetime(local.and_utc()),
+        tidb_datatype::from_go_time(local.and_utc()),
         TimeType::DateTime,
         fsp,
     )

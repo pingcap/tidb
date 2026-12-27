@@ -134,8 +134,8 @@ impl TableKVEncoder {
                     continue;
                 };
                 let info = col.read();
-                if is_type_time(&info.field_type) && info.field_type.flags() & FieldTypeFlags::NOT_NULL != 0 {
-                    row.push(Datum::Time(tidb_datatype::Time::current(time_type_of(&info.field_type))));
+                if info.field_type.code().is_type_time() && info.field_type.flags() & FieldTypeFlags::NOT_NULL != 0 {
+                    row.push(Datum::Time(tidb_datatype::Time::current(tidb_datatype::TimeType::from(info.field_type.code()))));
                     continue;
                 }
                 row.push(Datum::Null);
@@ -198,22 +198,6 @@ impl TableKVEncoder {
                 .map_err(|(column, e)| self.base.log_eval_gen_expr_failed(&column, e))?;
         }
         Ok((record, record_id))
-    }
-}
-
-/// Go `types.IsTypeTime`.
-fn is_type_time(ft: &tidb_datatype::FieldType) -> bool {
-    matches!(
-        ft.code(),
-        tidb_datatype::FieldTypeCode::Date | tidb_datatype::FieldTypeCode::Datetime | tidb_datatype::FieldTypeCode::Timestamp
-    )
-}
-
-fn time_type_of(ft: &tidb_datatype::FieldType) -> tidb_datatype::TimeType {
-    match ft.code() {
-        tidb_datatype::FieldTypeCode::Date => tidb_datatype::TimeType::Date,
-        tidb_datatype::FieldTypeCode::Timestamp => tidb_datatype::TimeType::Timestamp,
-        _ => tidb_datatype::TimeType::DateTime,
     }
 }
 

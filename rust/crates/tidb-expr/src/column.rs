@@ -634,7 +634,7 @@ mod tests {
     use chrono::TimeZone;
     use tidb_chunk::chunk::Chunk;
     use tidb_datatype::{
-        core_time_from_datetime, parse_bit_str, Decimal, FieldType, FieldTypeCode, MySqlDuration,
+        from_go_time, parse_bit_str, Decimal, FieldType, FieldTypeCode, MySqlDuration,
         MysqlEnum, MysqlSet, Time, TimeType,
     };
 
@@ -974,7 +974,7 @@ mod tests {
     #[test]
     fn correlated_column_eval_matches_source_datum_kinds() {
         let datetime = Time::new(
-            core_time_from_datetime(chrono::Utc.with_ymd_and_hms(2017, 1, 18, 1, 1, 1).unwrap()),
+            from_go_time(chrono::Utc.with_ymd_and_hms(2017, 1, 18, 1, 1, 1).unwrap()),
             TimeType::DateTime,
             0,
         )

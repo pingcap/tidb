@@ -168,13 +168,6 @@ pub fn index_state_analyzable(index: &IndexInfo, enable_ddl_analyze_exec_opt: bo
         || (index.state == SchemaState::WRITE_REORGANIZATION && enable_ddl_analyze_exec_opt)
 }
 
-/// Go `IndexInfo.IsColumnarIndex`: a vector, inverted or full-text index,
-/// which ANALYZE skips with a warning.
-#[must_use]
-pub fn is_columnar_index(index: &IndexInfo) -> bool {
-    index.vector_info.is_some() || index.inverted_info.is_some() || index.full_text_info.is_some()
-}
-
 /// Go `AnalyzeIndexExec` over one physical table's keys of `index`: the
 /// table itself for a special global index, each partition in turn for a
 /// multi-valued one. The keys are summarized by the store through
@@ -329,7 +322,7 @@ fn cluster_analyze_plan(
         // analyzed as an independent index task over its own keys (one per
         // physical table), and a columnar index is skipped with a warning;
         // neither belongs to the column-sampling task.
-        if index.mv_index || is_columnar_index(&index) {
+        if index.mv_index || index.is_columnar_index() {
             continue;
         }
         // Selected columns carry the virtual values evaluated after sample

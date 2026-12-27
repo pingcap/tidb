@@ -71,11 +71,7 @@ fn slice_int_column(arg: &Expression, row: Row<'_>) -> Option<usize> {
     let Expression::Column(column) = arg else {
         return None;
     };
-    if !matches!(
-        column.get_static_type()?.code(),
-        FieldTypeCode::Tiny | FieldTypeCode::Short | FieldTypeCode::Int24
-            | FieldTypeCode::Long | FieldTypeCode::LongLong | FieldTypeCode::Year
-    ) {
+    if !column.get_static_type()?.code().is_type_integer() {
         return None;
     }
     let index = usize::try_from(column.index).ok()?;

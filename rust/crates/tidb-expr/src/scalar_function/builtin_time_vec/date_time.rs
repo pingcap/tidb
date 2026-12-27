@@ -269,7 +269,7 @@ fn add_unit_to_time<TZ: TimeZone>(
             ))
         }
     };
-    Ok(sum.map(|sum| tidb_datatype::core_time_from_datetime(zone.from_utc_datetime(&sum))))
+    Ok(sum.map(|sum| tidb_datatype::from_go_time(zone.from_utc_datetime(&sum))))
 }
 
 /// Go `time.Date`: the UTC time a wall clock names in `zone`. One that a

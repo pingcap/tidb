@@ -368,7 +368,7 @@ impl ConfiguredUserStore {
     /// The live account table, to be shared with the session factory so that
     /// `CREATE USER`/`DROP USER` and the login path see one set of rows.
     ///
-    /// Also the handle a [`tidb_domain_core::cluster_privileges::PrivilegeReloader`]
+    /// Also the handle a [`tidb_domain_core::cluster_privileges::load_privilege_in_loop`]
     /// publishes into: because every clone shares the same underlying
     /// `Mutex`es, a reload thread given this clone keeps this store (and
     /// every other clone) current without either side holding the other.

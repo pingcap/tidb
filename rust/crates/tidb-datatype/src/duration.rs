@@ -23,7 +23,7 @@ use tidb_goruntime::go_unicode::{is_punct_byte, is_space_byte, trim_space};
 use crate::mysql_time::{push_time_clock, push_time_number};
 use crate::time_parse::adjust_year_with_event;
 use crate::{
-    check_fsp, core_time_from_datetime, parse_frac, Converted, Decimal, FspError, Time, TimeError,
+    check_fsp, from_go_time, parse_frac, Converted, Decimal, FspError, Time, TimeError,
     TimeType,
 };
 
@@ -271,7 +271,7 @@ impl MySqlDuration {
         let value = midnight
             .checked_add_signed(ChronoDuration::nanoseconds(self.nanoseconds))
             .ok_or(TimeError::OutOfRange("time"))?;
-        let datetime = Time::new(core_time_from_datetime(value), TimeType::DateTime, self.fsp)?;
+        let datetime = Time::new(from_go_time(value), TimeType::DateTime, self.fsp)?;
         datetime
             .convert_kind(kind, allow_zero_in_date, allow_invalid_date, &timezone)
             .map(|result| result.0)

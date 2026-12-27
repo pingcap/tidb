@@ -735,10 +735,7 @@ impl Session {
                                     ]),
                             )));
                         }
-                        return Err(var_error(tidb_terror::MysqlError::from_terror(
-                            &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                                .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-                        )));
+                        return Err(var_error(tidb_variable::error::unknown_system_var(name)));
                     }
                 };
                 if def.scope != sysvar::SCOPE_NONE {
@@ -768,10 +765,7 @@ impl Session {
                     if *scope == Some(tidb_ast::SysVarScope::Session)
                         && def.is_internal_session_variable()
                     {
-                        return Err(var_error(tidb_terror::MysqlError::from_terror(
-                            &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                                .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-                        )));
+                        return Err(var_error(tidb_variable::error::unknown_system_var(name)));
                     }
                 }
                 self.require_sem_visible_sysvar(def.name)?;

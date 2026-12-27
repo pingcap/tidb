@@ -1865,11 +1865,7 @@ mod tests {
             C::Date | C::Datetime | C::Timestamp => Datum::Time(
                 Time::new(
                     CoreTime::from_date(2000, 1, 1, 0, 0, u8::try_from(k).unwrap(), 0),
-                    match field_type.code() {
-                        C::Date => TimeType::Date,
-                        C::Timestamp => TimeType::Timestamp,
-                        _ => TimeType::DateTime,
-                    },
+                    TimeType::from(field_type.code()),
                     0,
                 )
                 .unwrap(),

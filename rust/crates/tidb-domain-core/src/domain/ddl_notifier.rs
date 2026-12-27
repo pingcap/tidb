@@ -24,7 +24,7 @@ use tidb_ddl_notifier::{
     Store, PRIORITY_QUEUE_HANDLER_ID, STATS_META_HANDLER_ID,
 };
 
-use super::{table_and_partition_ids, Domain};
+use super::Domain;
 use crate::sys_session::DomainSysSession;
 
 fn notifier_error(error: impl std::fmt::Display) -> NotifierError {
@@ -235,11 +235,11 @@ fn build_notifier_with(
             ActionType::ACTION_TRUNCATE_TABLE => {
                 let (_, dropped) = event.get_truncate_table_info();
                 PriorityQueueDdlEvent::TruncateTable {
-                    dropped_ids: table_and_partition_ids(dropped),
+                    dropped_ids: dropped.physical_table_ids(),
                 }
             }
             ActionType::ACTION_DROP_TABLE => PriorityQueueDdlEvent::DropTable {
-                dropped_ids: table_and_partition_ids(event.get_drop_table_info()),
+                dropped_ids: event.get_drop_table_info().physical_table_ids(),
             },
             ActionType::ACTION_TRUNCATE_TABLE_PARTITION => {
                 let (table, _, dropped) = event.get_truncate_partition_info();

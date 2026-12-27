@@ -994,6 +994,28 @@ pub fn get_sys_var(name: &str) -> Option<&'static SysVarDef> {
     sys_var_index_lookup(name).map(sys_var_at)
 }
 
+/// [`get_sys_var`], or the 1193 every reader answers for a name it does not
+/// know.
+///
+/// # Errors
+/// `ErrUnknownSystemVar`.
+pub fn find_sys_var(name: &str) -> Result<&'static SysVarDef, crate::VarError> {
+    get_sys_var(name).ok_or_else(|| crate::error::unknown_system_var(name))
+}
+
+/// [`find_sys_var`] for a `@@global.x` read: an INSTANCE or NONE variable
+/// answers its one value, only a SESSION-only one has no global copy.
+///
+/// # Errors
+/// `ErrUnknownSystemVar`, or `ErrIncorrectScope` (1238).
+pub fn find_sys_var_for_global_read(name: &str) -> Result<&'static SysVarDef, crate::VarError> {
+    let def = find_sys_var(name)?;
+    if !def.has_global_scope() && !def.has_instance_scope() && def.has_session_scope() {
+        return Err(crate::error::incorrect_scope(name, "SESSION"));
+    }
+    Ok(def)
+}
+
 fn set_sys_var_defaults() -> &'static RwLock<HashMap<String, String>> {
     static DEFAULTS: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
     DEFAULTS.get_or_init(|| RwLock::new(HashMap::new()))

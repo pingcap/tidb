@@ -151,11 +151,7 @@ fn pb_codec_literal(
             let (_, packed) = tidb_codec::decode_uint(val)
                 .map_err(|err| format!("invalid time literal: {err:?}"))?;
             let field_type = typed_or(expr, FieldTypeCode::Datetime);
-            let kind = match field_type.code() {
-                FieldTypeCode::Date => tidb_datatype::TimeType::Date,
-                FieldTypeCode::Timestamp => tidb_datatype::TimeType::Timestamp,
-                _ => tidb_datatype::TimeType::DateTime,
-            };
+            let kind = tidb_datatype::TimeType::from(field_type.code());
             let mut value =
                 tidb_datatype::Time::from_packed_uint(packed, kind, field_type.decimal())
                     .map_err(|err| format!("invalid time literal: {err:?}"))?;

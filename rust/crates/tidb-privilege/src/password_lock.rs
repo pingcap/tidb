@@ -266,7 +266,7 @@ pub(crate) fn password_change_timestamp(epoch: i64) -> tidb_datatype::Time {
         .single()
         .expect("account clock is representable");
     tidb_datatype::Time::new(
-        tidb_datatype::core_time_from_datetime(instant),
+        tidb_datatype::from_go_time(instant),
         tidb_datatype::TimeType::Timestamp,
         0,
     )

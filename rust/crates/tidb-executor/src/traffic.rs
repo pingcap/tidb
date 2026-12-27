@@ -353,14 +353,14 @@ fn get_form(args: &Args) -> String {
 /// Go `parseTime`: a job's time as written, or the zero time and an error.
 fn parse_time(logger: &Logger, text: &str, append_error: &mut dyn FnMut(String)) -> Time {
     let core = match tidb_go_time_layout::parse_rfc3339(text) {
-        Ok(time) => tidb_datatype::core_time_from_datetime(time),
+        Ok(time) => tidb_datatype::from_go_time(time),
         Err(error) => {
             logger.error(
                 "parse time failed",
                 &[Field::string("time", text), tidb_logutil::zap_error(&error)],
             );
             append_error(error);
-            tidb_datatype::core_time_from_datetime(
+            tidb_datatype::from_go_time(
                 chrono::NaiveDate::from_ymd_opt(1, 1, 1)
                     .and_then(|date| date.and_hms_opt(0, 0, 0))
                     .expect("Go's zero time is a date")

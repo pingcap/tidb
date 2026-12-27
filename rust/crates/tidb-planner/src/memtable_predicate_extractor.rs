@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, NaiveDate, Offset, TimeZone, Utc};
 use tidb_datatype::{
-    core_time_from_datetime, Datum, FieldName, FieldType, FieldTypeCode,
+    from_go_time, Datum, FieldName, FieldType, FieldTypeCode,
     SessionTimeZone, Time, TimeType,
 };
 use tidb_expr::constant::Constant;
@@ -794,7 +794,7 @@ fn format_metric_time(instant: DateTime<Utc>, tz: &SessionTimeZone) -> String {
 /// Go `types.NewTime(types.FromGoTime(t.In(tz)), mysql.TypeDatetime,
 /// types.MaxFsp).String()`.
 fn format_max_fsp_datetime(instant: DateTime<Utc>, tz: &SessionTimeZone) -> String {
-    let core = core_time_from_datetime(wall_clock(instant, tz));
+    let core = from_go_time(wall_clock(instant, tz));
     Time::new(core, TimeType::DateTime, 6).map_or_else(|_| String::new(), |time| time.to_string())
 }
 

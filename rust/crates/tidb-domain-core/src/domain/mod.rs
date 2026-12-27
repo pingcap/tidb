@@ -2930,21 +2930,6 @@ pub(crate) fn stats_delta_table(catalog: &SessionExtendedInfoSchema, physical_id
     Some((catalog.schema_name_by_table_id(table.id)?.to_lowercase(), (table.id != physical_id).then_some(table.id)))
 }
 
-pub(crate) fn table_and_partition_ids(table: &tidb_model::table_info::TableInfo) -> Vec<i64> {
-    let mut ids = vec![table.id];
-    if let Some(partition) = &table.partition {
-        ids.extend(
-            partition
-                .read()
-                .definitions
-                .snapshot()
-                .into_iter()
-                .map(|definition| definition.id),
-        );
-    }
-    ids
-}
-
 /// Go `TiDBDriver.OpenCtx`'s store-side steps: the session a server
 /// connection holds, and the process authorities the driver hands it.
 impl Domain {

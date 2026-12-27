@@ -205,7 +205,7 @@ pub fn data_for_tikv_store_status(
 /// mysql.TypeDatetime, types.DefaultFsp)`, in the wall clock of the offset
 /// PD wrote.
 fn pd_time_datum(time: &pd_http::Time) -> Datum {
-    let core = tidb_datatype::core_time_from_datetime(time.0);
+    let core = tidb_datatype::from_go_time(time.0);
     tidb_datatype::Time::new(core, tidb_datatype::TimeType::DateTime, 0)
         .map_or(Datum::Null, Datum::Time)
 }
@@ -739,7 +739,7 @@ pub fn get_hot_region_row_with_schema_info(
         .timestamp_millis_opt(his_hot_region.update_time)
         .single()
         .and_then(|update_timestamp| {
-            let core = tidb_datatype::core_time_from_datetime(update_timestamp);
+            let core = tidb_datatype::from_go_time(update_timestamp);
             tidb_datatype::Time::new(core, tidb_datatype::TimeType::Timestamp, 0).ok()
         })
         .map_or(Datum::Null, Datum::Time);

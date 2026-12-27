@@ -429,7 +429,7 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
                             if has_regions {
                                 tidb_logutil::bg_logger().warn(
                                     "mpp dispatch meet io error",
-                                    &mpp_error_fields(&error, meta),
+                                    &mpp_error_fields(meta, error.to_string()),
                                 );
                             }
                             if has_regions || !error.canceled() {
@@ -1000,9 +1000,10 @@ pub(crate) async fn mpp_backoff(
 }
 
 /// Go's fields for a failed call about the task `meta`.
-fn mpp_error_fields(error: &MppSetupError, meta: &TaskMeta) -> [tidb_log::Field; 4] {
+#[must_use]
+pub fn mpp_error_fields(meta: &TaskMeta, error: String) -> [tidb_log::Field; 4] {
     [
-        tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+        tidb_log::Field::new("error", tidb_log::Value::Str(error)),
         tidb_log::Field::new("timestamp", tidb_log::Value::U64(meta.start_ts)),
         tidb_log::Field::new("task", tidb_log::Value::I64(meta.task_id)),
         tidb_log::Field::new("mpp-version", tidb_log::Value::I64(meta.mpp_version)),
@@ -1294,7 +1295,7 @@ async fn establish_mpp_response<S: tikv_client::PdClient>(
             Err(error) => {
                 tidb_logutil::bg_logger().warn(
                     "establish mpp connection meet error",
-                    &mpp_error_fields(&error, meta),
+                    &mpp_error_fields(meta, error.to_string()),
                 );
                 target.invalidate_compute_cache();
                 if backoff_tiflash_rpc(&ctx, bo, &error).await {

@@ -943,21 +943,8 @@ impl PhysicalTable {
 
 /// `types.NewTime(types.FromGoTime(t), tp, fsp)` as a datum.
 fn time_datum(value: chrono::NaiveDateTime, code: tidb_datatype::FieldTypeCode, fsp: i64) -> Result<Datum> {
-    use chrono::{Datelike, Timelike};
-    let kind = match code {
-        tidb_datatype::FieldTypeCode::Date => tidb_datatype::TimeType::Date,
-        tidb_datatype::FieldTypeCode::Timestamp => tidb_datatype::TimeType::Timestamp,
-        _ => tidb_datatype::TimeType::DateTime,
-    };
-    let core = tidb_datatype::CoreTime::from_date(
-        u16::try_from(value.year()).map_err(|err| error(err.to_string()))?,
-        value.month() as u8,
-        value.day() as u8,
-        value.hour() as u8,
-        value.minute() as u8,
-        value.second() as u8,
-        value.nanosecond() / 1000,
-    );
+    let kind = tidb_datatype::TimeType::from(code);
+    let core = tidb_datatype::from_go_time(value.and_utc());
     let time = tidb_datatype::Time::new(core, kind, fsp).map_err(|err| error(err.to_string()))?;
     Ok(Datum::Time(time))
 }
@@ -982,7 +969,7 @@ fn time_datum_at_or_before_index_boundary<Tz: chrono::TimeZone + 'static>(
     if !(0..=6).contains(&fsp) {
         return Err(error(format!("invalid temporal FSP: {fsp}")));
     }
-    if !matches!(code, FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp) {
+    if !code.is_type_time() {
         return Err(error(format!("unsupported temporal type: {}", code.mysql_type())));
     }
     let utc = |y, mo, d, h, mi, s, micros: i64| {
@@ -1020,11 +1007,7 @@ fn time_datum_at_or_before_index_boundary<Tz: chrono::TimeZone + 'static>(
         Ok(key)
     };
 
-    let kind = match code {
-        FieldTypeCode::Date => tidb_datatype::TimeType::Date,
-        FieldTypeCode::Timestamp => tidb_datatype::TimeType::Timestamp,
-        _ => tidb_datatype::TimeType::DateTime,
-    };
+    let kind = tidb_datatype::TimeType::from(code);
     let zero = tidb_datatype::Time::new(tidb_datatype::CoreTime::default(), kind, fsp).map_err(|err| error(err.to_string()))?;
     if boundary <= encode_datum(Datum::Time(zero))?.as_slice() {
         return Ok((null_datum(), true));

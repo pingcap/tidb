@@ -25,7 +25,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use tidb_datatype::{core_time_from_datetime, Datum, Time, TimeType};
+use tidb_datatype::{from_go_time, Datum, Time, TimeType};
 use tidb_log::{Field, Value};
 
 use tidb_logutil::bg_logger;
@@ -388,7 +388,7 @@ impl MemoryOpsHistoryManager {
                 continue;
             };
             let kill_time = Time::new(
-                core_time_from_datetime(info.kill_time),
+                from_go_time(info.kill_time),
                 TimeType::DateTime,
                 0,
             )

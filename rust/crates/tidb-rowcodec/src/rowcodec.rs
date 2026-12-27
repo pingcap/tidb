@@ -29,7 +29,7 @@ use crc32fast::Hasher;
 use smallvec::SmallVec;
 use tidb_datatype::{
     deserialize_vector_float32, parse_enum_value, parse_set_value, peek_vector_float32, BinaryJSON,
-    BinaryLiteral, BinaryLiteralWidth, CoreTime, Datum, FieldType, FieldTypeCode, MySqlDuration,
+    BinaryLiteral, BinaryLiteralWidth, Datum, FieldType, FieldTypeCode, MySqlDuration,
     SessionTimeZone, StringDatum, Time, TimeType, TruncationPolicy, VectorFloat32,
 };
 use tidb_terror::MysqlError;
@@ -977,24 +977,9 @@ fn decode_column_datum(
             Datum::Decimal(value)
         }
         FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp => {
-            let kind = match code {
-                FieldTypeCode::Date => TimeType::Date,
-                FieldTypeCode::Timestamp => TimeType::Timestamp,
-                _ => TimeType::DateTime,
-            };
-            // Go `Time.FromPackedUint` only extracts bit fields. Calendar
-            // validity is checked later by the operation that needs it.
-            let parts = tidb_datatype::PackedTime::from_raw(decode_raw_uint(bytes)?).parts();
-            let mut value = Time::new(
-                CoreTime::from_date(
-                    parts.year,
-                    parts.month,
-                    parts.day,
-                    parts.hour,
-                    parts.minute,
-                    parts.second,
-                    parts.microsecond,
-                ),
+            let kind = TimeType::from(code);
+            let mut value = Time::from_packed_uint(
+                decode_raw_uint(bytes)?,
                 kind,
                 field_type.decimal(),
             )

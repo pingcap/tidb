@@ -345,21 +345,6 @@ pub struct DupTask {
     /// Go `indexInfo`; None denotes record rows.
     pub index_info: Option<tidb_model::GoShared<tidb_model::IndexInfo>>,
 }
-/// Go `physicalTableIDs`: include the logical ID as well as all partitions.
-pub fn physical_table_ids(table: &tidb_model::TableInfo) -> Vec<i64> {
-    let mut ids = vec![table.id];
-    if let Some(partition) = &table.partition {
-        ids.extend(
-            partition
-                .read()
-                .definitions
-                .snapshot()
-                .iter()
-                .map(|def| def.id),
-        );
-    }
-    ids
-}
 /// Go `dupeDetector`'s table/keyspace task planner.
 pub struct DupeDetector<'a> {
     /// Go `tbl.Meta()`.
@@ -374,7 +359,7 @@ impl DupeDetector<'_> {
     pub fn build_dup_tasks(&self) -> Result<Vec<DupTask>> {
         let mut tasks = Vec::new();
         let mut add = |index: Option<tidb_model::GoShared<tidb_model::IndexInfo>>| -> Result<()> {
-            for id in physical_table_ids(self.table) {
+            for id in self.table.physical_table_ids() {
                 let mut builder = tidb_distsql::RequestBuilder::new();
                 match &index {
                     Some(index) => {
@@ -567,7 +552,7 @@ fn new_err_found_index_conflict_records(
     };
     // Go `fmt.Sprintf("%s", []string)`.
     let value_str =
-        format!("[{}]", values.iter().map(|v| String::from_utf8_lossy(v)).collect::<Vec<_>>().join(" "));
+        tidb_goruntime::sprint_slice(values.iter().map(|v| String::from_utf8_lossy(v)));
     // Go `TableKVDecoder.DecodeHandleFromIndex`.
     let handle = match tidb_tablecodec::decode_index_handle(key, value, index.column_offsets.len()) {
         Ok(Some(handle)) => handle,

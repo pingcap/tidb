@@ -27,10 +27,9 @@
 //! a node that refuses to start because a Go TiDB granted `RESTRICTED_TABLES_ADMIN`
 //! is useless, and one that silently swallows it is dishonest.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tidb_goruntime::sync::{Condvar, Mutex};
-use tidb_goruntime::proc::JoinHandle;
+use tidb_infoschema_issyncer::reload_signal::{ReloadCounters, ReloadError, ReloadLoop, ReloadWake};
 use std::time::Duration;
 
 #[cfg(test)]
@@ -43,39 +42,6 @@ use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool;
 use tidb_syssession::mysql_system_tables::{SystemTableError, SystemTableView};
 
 use tidb_privilege::PrivilegeRegistry;
-
-/// Keeps a node's live [`PrivilegeRegistry`] following the cluster's own
-/// `mysql.*` on a cadence, so a `GRANT`/`CREATE USER`/`DROP USER` a Go node
-/// commits reaches this node without a restart.
-///
-/// Go source of truth: `pkg/domain/domain.go`'s `LoadPrivilegeLoop`, which
-/// re-reads `mysql.*` on a `/tidb/privilege` etcd event and on its own
-/// interval. Both halves are here: the tick is what makes the reload
-/// *correct* (it runs whether or not any watch is connected), and
-/// [`Self::waker`] -- driven by `crate::domain::real_tikv_node::spawn_privilege_watch`
-/// -- is what makes it *prompt*. Either way the pass re-scans and applies the
-/// cluster's table whole via [`PrivilegeRegistry::replace_from`], diffed
-/// against nothing, exactly as Go's reload rebuilds its handle.
-///
-/// The startup load is the same [`update_all`] and [`registry_from_cluster`]
-/// run once before the loop starts (Go `LoadPrivilegeLoop`'s first
-/// `UpdateAll`), against the SAME live registry.
-pub struct PrivilegeReloader {
-    signal: Arc<(Mutex<PrivilegeReloadSignal>, Condvar)>,
-    stats: Arc<PrivilegeReloadCounters>,
-    worker: Option<JoinHandle<()>>,
-}
-
-#[derive(Debug, Default)]
-struct PrivilegeReloadSignal {
-    shutdown: bool,
-    /// Set by a [`PrivilegeReloadWaker`] so the next wait returns at once and
-    /// runs a pass, instead of sitting out the rest of the interval.
-    nudged: bool,
-    /// The watch's events since the last pass, merged as Go's
-    /// `batchReadMoreData` merges them.
-    pending: PrivilegeEvent,
-}
 
 /// Go `domain.PrivilegeEvent`, the JSON value of `/tidb/privilege`: reload
 /// every user, or the users listed. `ServerID` names the TiDB that sent it.
@@ -208,79 +174,6 @@ impl tidb_privilege::PrivilegeLoader for SysSessionPrivilegeLoader {
     }
 }
 
-/// A handle the etcd privilege watch uses to wake the reload thread before its
-/// tick.
-///
-/// Go's `LoadPrivilegeLoop` selects between its `/tidb/privilege` watch channel
-/// and its own timer, and reloads on whichever fires; this is the same
-/// division, with the watch thread doing the nudging and the tick guaranteeing
-/// progress while the watch is disconnected.
-#[derive(Clone, Debug)]
-pub struct PrivilegeReloadWaker {
-    signal: Arc<(Mutex<PrivilegeReloadSignal>, Condvar)>,
-}
-
-impl PrivilegeReloadWaker {
-    /// Asks for one reload pass for `event` as soon as the thread can run
-    /// it, merged with the events not yet reloaded.
-    pub fn nudge(&self, event: PrivilegeEvent) {
-        let (lock, condvar) = &*self.signal;
-        {
-            let mut state = match lock.lock() {
-                Ok(state) => state,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            state.nudged = true;
-            state.pending.merge(event);
-        }
-        condvar.notify_all();
-    }
-}
-
-#[derive(Debug, Default)]
-struct PrivilegeReloadCounters {
-    passes: AtomicU64,
-    reloads: AtomicU64,
-    failures: AtomicU64,
-}
-
-/// What the reload thread has done so far, for tests and for operators.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct PrivilegeReloadStats {
-    /// Passes that ran to a decision, successful or not.
-    pub passes: u64,
-    /// Passes that read a bootstrapped cluster and published its accounts.
-    pub reloads: u64,
-    /// Passes whose read failed, or found an unbootstrapped cluster; the
-    /// previously published table stays in force.
-    pub failures: u64,
-}
-
-/// Why a privilege reload thread could not be started or stopped.
-#[derive(Debug)]
-pub enum PrivilegeReloadError {
-    /// A zero tick would spin the reload thread against PD without pause.
-    ZeroInterval,
-    /// The reload thread could not be created.
-    Spawn(std::io::Error),
-    /// The reload thread panicked.
-    WorkerPanicked,
-}
-
-impl std::fmt::Display for PrivilegeReloadError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ZeroInterval => formatter.write_str("privilege reload interval must be nonzero"),
-            Self::Spawn(error) => {
-                write!(formatter, "failed to spawn privilege reloader: {error}")
-            }
-            Self::WorkerPanicked => formatter.write_str("privilege reloader panicked"),
-        }
-    }
-}
-
-impl std::error::Error for PrivilegeReloadError {}
-
 /// One reload pass: Go `privReloadEvent` for the pass's event, or a reason
 /// it failed.
 ///
@@ -290,156 +183,58 @@ impl std::error::Error for PrivilegeReloadError {}
 pub type PrivilegeReloadPass =
     Box<dyn FnMut(&PrivilegeEvent) -> Result<(), String> + Send + 'static>;
 
-impl PrivilegeReloader {
-    /// Starts the reload thread ticking every `interval` against `registry`,
-    /// whose handle loads through the domain's system sessions (Go
-    /// `LoadPrivilegeLoop`'s `privReloadEvent(do.privHandle, &event)`).
-    ///
-    /// `registry` is the node's LIVE table -- the same one every session, the
-    /// login path, and `SHOW GRANTS` already hold a clone of; a reload
-    /// publishes into it, which every existing clone observes immediately.
-    pub fn spawn(
-        registry: PrivilegeRegistry,
-        interval: Duration,
-    ) -> Result<Self, PrivilegeReloadError> {
-        Self::spawn_with_reload(
-            interval,
-            Box::new(move |event| priv_reload_event(&registry, event)),
-        )
-    }
-
-    /// Starts the reload thread with an injectable pass; production code
-    /// should use [`Self::spawn`], which supplies Go's `privReloadEvent`.
-    pub fn spawn_with_reload(
-        interval: Duration,
-        mut reload: PrivilegeReloadPass,
-    ) -> Result<Self, PrivilegeReloadError> {
-        if interval.is_zero() {
-            return Err(PrivilegeReloadError::ZeroInterval);
-        }
-        let signal = Arc::new((Mutex::new(PrivilegeReloadSignal::default()), Condvar::new()));
-        let stats = Arc::new(PrivilegeReloadCounters::default());
-        let worker_signal = Arc::clone(&signal);
-        let worker_stats = Arc::clone(&stats);
-        let worker = tidb_worker_stack::sql_worker_thread("privilege-reloader")
-            .spawn(tidb_util::misc::recovered("domain", "loadPrivilegeInLoop", tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "loadPrivilegeInLoop exited.", move || {
-                let (lock, condvar) = &*worker_signal;
-                loop {
-                    // Waiting on the condvar rather than sleeping is what
-                    // makes shutdown prompt: a stop does not wait out the
-                    // interval.
-                    let mut state = match lock.lock() {
-                        Ok(state) => state,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    let mut timed_out = false;
-                    if !state.shutdown && !state.nudged {
-                        state = match condvar.wait_timeout(state, interval) {
-                            Ok((state, result)) => {
-                                timed_out = result.timed_out();
-                                state
-                            }
-                            Err(poisoned) => poisoned.into_inner().0,
-                        };
-                    }
-                    let stopping = state.shutdown;
-                    let mut event = std::mem::take(&mut state.pending);
+/// Keeps a node's live [`PrivilegeRegistry`] following the cluster's own
+/// `mysql.*` on a cadence, so a `GRANT`/`CREATE USER`/`DROP USER` a Go node
+/// commits reaches this node without a restart.
+///
+/// Go source of truth: `pkg/domain/domain.go`'s `LoadPrivilegeLoop`, which
+/// re-reads `mysql.*` on a `/tidb/privilege` etcd event and on its own
+/// interval. Both halves are here: the tick is what makes the reload
+/// *correct* (it runs whether or not any watch is connected), and
+/// [`ReloadLoop::waker`] -- driven by `crate::domain::real_tikv_node::spawn_privilege_watch`
+/// -- is what makes it *prompt*. Either way the pass re-scans and applies the
+/// cluster's table whole via [`PrivilegeRegistry::replace_from`], diffed
+/// against nothing, exactly as Go's reload rebuilds its handle.
+///
+/// The startup load is the same [`update_all`] and [`registry_from_cluster`]
+/// run once before the loop starts (Go `LoadPrivilegeLoop`'s first
+/// `UpdateAll`), against the SAME live registry.
+///
+/// `reload` is one pass: [`priv_reload_event`] on the node's LIVE registry,
+/// the one every session, the login path and `SHOW GRANTS` hold a clone of.
+///
+/// # Errors
+/// A zero `interval`, or a goroutine that could not be created.
+pub fn load_privilege_in_loop(
+    interval: Duration,
+    mut reload: PrivilegeReloadPass,
+) -> Result<ReloadLoop<PrivilegeEvent>, ReloadError> {
+    ReloadLoop::spawn("loadPrivilegeInLoop", interval, move |signal, counters: Arc<ReloadCounters>| {
+        tidb_worker_stack::sql_worker_thread("privilege-reloader").spawn(tidb_util::misc::recovered(
+            "domain",
+            "loadPrivilegeInLoop",
+            tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "loadPrivilegeInLoop exited.", move || loop {
+                let event = match signal.wait(interval) {
+                    ReloadWake::Stop => return,
+                    ReloadWake::Event(event) => event,
                     // Go: `case <-time.After(duration): event.All = true`.
-                    event.all |= timed_out;
-                    // Taking the flag here is what makes one nudge one pass:
-                    // a burst of events collapses into the single reload the
-                    // thread is about to run, exactly as Go's own loop batches
-                    // the watch responses it drains before reloading.
-                    state.nudged = false;
-                    drop(state);
-                    if stopping {
-                        return;
-                    }
-                    // Go: "All events are from this TiDB-Server, skip them".
-                    if !event.all && event.user_list.is_empty() {
-                        continue;
-                    }
-                    run_one_privilege_reload_pass(&event, reload.as_mut(), &worker_stats);
+                    ReloadWake::Tick => PrivilegeEvent { all: true, ..PrivilegeEvent::default() },
+                };
+                // Go: "All events are from this TiDB-Server, skip them".
+                if !event.all && event.user_list.is_empty() {
+                    continue;
                 }
-            })))
-            .map_err(PrivilegeReloadError::Spawn)?;
-        Ok(Self {
-            signal,
-            stats,
-            worker: Some(worker),
-        })
-    }
-
-    /// A handle the etcd privilege watch uses to wake this thread.
-    #[must_use]
-    pub fn waker(&self) -> PrivilegeReloadWaker {
-        PrivilegeReloadWaker {
-            signal: Arc::clone(&self.signal),
-        }
-    }
-
-    /// What the thread has done so far.
-    #[must_use]
-    pub fn stats(&self) -> PrivilegeReloadStats {
-        PrivilegeReloadStats {
-            passes: self.stats.passes.load(Ordering::Acquire),
-            reloads: self.stats.reloads.load(Ordering::Acquire),
-            failures: self.stats.failures.load(Ordering::Acquire),
-        }
-    }
-
-    /// Stops the thread and waits for it, reporting a panicking worker.
-    ///
-    /// Idempotent: [`Drop`] calls it, so an explicit call is only needed when
-    /// the caller wants to observe the failure.
-    pub fn shutdown(&mut self) -> Result<(), PrivilegeReloadError> {
-        let (lock, condvar) = &*self.signal;
-        {
-            let mut state = match lock.lock() {
-                Ok(state) => state,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            state.shutdown = true;
-        }
-        condvar.notify_all();
-        match self.worker.take() {
-            Some(worker) => worker
-                .join()
-                .map_err(|_| PrivilegeReloadError::WorkerPanicked),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for PrivilegeReloader {
-    fn drop(&mut self) {
-        let _ = self.shutdown();
-    }
-}
-
-/// Runs one pass: Go `privReloadEvent` -- or, on its failure, the currently
-/// published table stays, exactly as Go's reload loop logs and retries.
-fn run_one_privilege_reload_pass(
-    event: &PrivilegeEvent,
-    reload: &mut dyn FnMut(&PrivilegeEvent) -> Result<(), String>,
-    stats: &PrivilegeReloadCounters,
-) {
-    stats.passes.fetch_add(1, Ordering::AcqRel);
-    let reloaded = reload(event);
-    tidb_metrics::domain::LOAD_PRIVILEGE_COUNTER
-        .with_label_values(&[tidb_metrics::ret_label(&reloaded)])
-        .inc();
-    match reloaded {
-        Ok(()) => {
-            stats.reloads.fetch_add(1, Ordering::AcqRel);
-        }
-        Err(error) => {
-            stats.failures.fetch_add(1, Ordering::AcqRel);
-            // Go `LoadPrivilegeLoop`'s failed reload.
-            tidb_logutil::bg_logger()
-                .error("load privilege failed", &[tidb_logutil::zap_error(error)]);
-        }
-    }
+                let reloaded = reload(&event);
+                tidb_metrics::domain::LOAD_PRIVILEGE_COUNTER
+                    .with_label_values(&[tidb_metrics::ret_label(&reloaded)])
+                    .inc();
+                counters.record(&reloaded.as_ref().map(|()| true));
+                if let Err(error) = reloaded {
+                    tidb_logutil::bg_logger().error("load privilege failed", &[tidb_logutil::zap_error(error)]);
+                }
+            }),
+        ))
+    })
 }
 
 /// Go `addUserFilterCondition`: `sql` narrowed to the rows of `users`, unless
@@ -976,11 +771,11 @@ mod tests {
     #[test]
     fn a_zero_interval_is_refused_rather_than_spinning() {
         let registry = PrivilegeRegistry::bootstrapped_from(Vec::new());
-        let result = PrivilegeReloader::spawn_with_reload(
+        let result = load_privilege_in_loop(
             Duration::ZERO,
             publishing(registry, || Ok(snapshot_with_users(Vec::new()))),
         );
-        assert!(matches!(result, Err(PrivilegeReloadError::ZeroInterval)));
+        assert!(matches!(result, Err(ReloadError::ZeroInterval(_))));
     }
 
     #[test]
@@ -989,7 +784,7 @@ mod tests {
 
         let (sender, receiver) = mpsc::unbounded();
         let mut tick = 0u32;
-        let mut reloader = PrivilegeReloader::spawn_with_reload(
+        let mut reloader = load_privilege_in_loop(
             Duration::from_millis(5),
             publishing(registry.clone(), move || {
                 tick += 1;
@@ -1033,7 +828,7 @@ mod tests {
         // An interval far longer than this test's patience: only a nudge can
         // make the pass happen in time, so a waker that did nothing would
         // fail here rather than pass slowly.
-        let mut reloader = PrivilegeReloader::spawn_with_reload(
+        let mut reloader = load_privilege_in_loop(
             Duration::from_secs(600),
             publishing(registry.clone(), move || {
                 let snapshot =
@@ -1043,10 +838,10 @@ mod tests {
             }),
         )
         .unwrap();
-        reloader.waker().nudge(PrivilegeEvent {
+        reloader.waker().nudge_with(|pending| pending.merge(PrivilegeEvent {
             all: true,
             ..PrivilegeEvent::default()
-        });
+        }));
         receiver
             .recv_timeout(Duration::from_secs(10))
             .expect("the nudge must run a pass");
@@ -1058,7 +853,7 @@ mod tests {
     fn a_failed_load_is_counted_as_a_failure_and_keeps_the_previous_table() {
         let registry = registry_from_cluster(&snapshot_with_users(vec![user("kept", "%", "", false, vec![])])).registry;
 
-        let mut reloader = PrivilegeReloader::spawn_with_reload(
+        let mut reloader = load_privilege_in_loop(
             Duration::from_millis(5),
             publishing(registry.clone(), || Err("Load privilege table fail: mysql.user".to_owned())),
         )
@@ -1080,7 +875,7 @@ mod tests {
     fn dropping_the_reloader_stops_its_thread_promptly() {
         let registry = PrivilegeRegistry::bootstrapped_from(Vec::new());
         let (sender, receiver) = mpsc::unbounded();
-        let reloader = PrivilegeReloader::spawn_with_reload(
+        let reloader = load_privilege_in_loop(
             Duration::from_millis(5),
             publishing(registry, move || {
                 let _ = sender.send(());
@@ -1131,7 +926,7 @@ mod tests {
         ));
 
         let (sender, receiver) = mpsc::unbounded();
-        let mut reloader = PrivilegeReloader::spawn_with_reload(
+        let mut reloader = load_privilege_in_loop(
             Duration::from_millis(5),
             publishing(registry.clone(), move || {
                 let _ = sender.send(());

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
 use chrono::{DateTime, TimeZone};
-use tidb_datatype::{core_time_from_datetime, Datum, SessionTimeZone, Time, TimeType};
+use tidb_datatype::{from_go_time, Datum, SessionTimeZone, Time, TimeType};
 use tidb_hack::raw_bytes::str_to_bytes;
 use tidb_model::ColumnInfo;
 use tidb_parser::auth::UserIdentity;
@@ -747,7 +747,7 @@ fn bool_datum(value: bool) -> Datum {
 
 /// Go `types.NewTime(types.FromGoTime(t.In(reader.tz)), mysql.TypeTimestamp, 0)`.
 fn timestamp_datum<TZ: TimeZone>(instant: DateTime<TZ>) -> Datum {
-    let core = core_time_from_datetime(instant);
+    let core = from_go_time(instant);
     // Go's `NewTime` cannot fail; fsp 0 is always a valid fsp here.
     let time = Time::new(core, TimeType::Timestamp, 0).unwrap_or_else(|error| {
         unreachable!("fsp 0 is always valid for a timestamp: {error:?}");

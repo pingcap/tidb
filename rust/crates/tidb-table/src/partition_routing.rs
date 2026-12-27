@@ -45,7 +45,7 @@ pub type StorageClass = (String, Vec<tidb_model::StorageClassTransitRule>);
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use tidb_datatype::{CollationCollator, Datum, FieldType, FieldTypeCode};
+use tidb_datatype::{CollationCollator, Datum, FieldType};
 use tidb_expr::expression::Expression;
 use tidb_hack::GoCaseCompare;
 
@@ -311,15 +311,7 @@ impl PartitionExpr {
         };
         if column.index != 0
             || !column.ret_type.as_deref().is_some_and(|field_type| {
-                matches!(
-                    field_type.code(),
-                    FieldTypeCode::Tiny
-                        | FieldTypeCode::Short
-                        | FieldTypeCode::Int24
-                        | FieldTypeCode::Long
-                        | FieldTypeCode::LongLong
-                        | FieldTypeCode::Year
-                )
+                field_type.code().is_type_integer()
             })
         {
             return Ok(None);
@@ -849,7 +841,7 @@ mod tests {
 
     #[test]
     fn key_routing_hashes_current_columns_in_dependency_order() {
-        let field_type = FieldType::new(FieldTypeCode::VarString);
+        let field_type = FieldType::new(tidb_datatype::FieldTypeCode::VarString);
         let columns = [Slot("a", field_type.clone()), Slot("b", field_type.clone())];
         let spec = PartitionExpr {
             kind: PartitionKind::Key,

@@ -268,10 +268,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
             else {
                 continue;
             };
-            ids.push(table.table_id());
-            if let Some(pi) = table.read_meta().get_partition_info() {
-                ids.extend(pi.read().definitions.map_visible(|definition| definition.id));
-            }
+            ids.extend(table.read_meta().physical_table_ids());
         }
         ids
     }

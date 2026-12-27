@@ -1059,16 +1059,6 @@ fn trigger_fallback(need_trigger_fallback: bool, err: MppError) -> MppError {
     }
 }
 
-/// The fields Go's dispatch and establish warnings share.
-fn dispatch_log_fields(req_meta: &TaskMeta, err: String) -> [tidb_log::Field; 4] {
-    [
-        tidb_log::Field::new("error", tidb_log::Value::Str(err)),
-        tidb_log::Field::new("timestamp", tidb_log::Value::U64(req_meta.start_ts)),
-        tidb_log::Field::new("task", tidb_log::Value::I64(req_meta.task_id)),
-        tidb_log::Field::new("mpp-version", tidb_log::Value::I64(req_meta.mpp_version)),
-    ]
-}
-
 /// Go `handleDispatchReq`: dispatches the task; a root task's packets are
 /// then received (`receiveResults`).
 #[allow(clippy::too_many_arguments)]
@@ -1120,7 +1110,7 @@ fn handle_dispatch_req(
                 // TODO: If we want to retry, we might need to redo the plan fragment cutting and task scheduling. https://github.com/pingcap/tidb/issues/31015
                 tidb_logutil::bg_logger().warn(
                     "mpp dispatch meet error and retrying",
-                    &dispatch_log_fields(&req.meta, err.to_string()),
+                    &tidb_copr::mpp_client::mpp_error_fields(&req.meta, err.to_string()),
                 );
             }
             Err(MppRpcError { retry: false, err }) => break Err(err),
@@ -1132,7 +1122,7 @@ fn handle_dispatch_req(
         Err(err) => {
             tidb_logutil::bg_logger().warn(
                 "mpp dispatch meet error",
-                &dispatch_log_fields(&req.meta, err.to_string()),
+                &tidb_copr::mpp_client::mpp_error_fields(&req.meta, err.to_string()),
             );
             reports.dispatch_failed.store(true, Ordering::Release);
             // if NeedTriggerFallback is true, we return timeout to trigger tikv's fallback
@@ -1143,7 +1133,7 @@ fn handle_dispatch_req(
     if let Some(error) = rpc_resp.error {
         tidb_logutil::bg_logger().warn(
             "mpp dispatch response meet error",
-            &dispatch_log_fields(&req.meta, error.msg.clone()),
+            &tidb_copr::mpp_client::mpp_error_fields(&req.meta, error.msg.clone()),
         );
         reports.dispatch_failed.store(true, Ordering::Release);
         send_error(resp_tx, reports, client, &MppError::Other(error.msg));
@@ -1253,7 +1243,7 @@ fn receive_results(
             Err(MppRpcError { retry: true, err }) => {
                 tidb_logutil::bg_logger().warn(
                     "establish mpp connection meet error and retrying",
-                    &dispatch_log_fields(req_meta, err.to_string()),
+                    &tidb_copr::mpp_client::mpp_error_fields(&*req_meta, err.to_string()),
                 );
             }
             Err(MppRpcError { retry: false, err }) => break Err(err),

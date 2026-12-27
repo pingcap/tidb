@@ -133,10 +133,6 @@ pub(crate) fn handle_zero_datetime(
 /// The conversion's error-side value can have a different type (for example,
 /// unsigned overflow returns ZeroDate even for a DATETIME target).
 fn zero_of(code: FieldTypeCode) -> Time {
-    let kind = match code {
-        FieldTypeCode::Date => tidb_datatype::TimeType::Date,
-        FieldTypeCode::Timestamp => tidb_datatype::TimeType::Timestamp,
-        _ => tidb_datatype::TimeType::DateTime,
-    };
+    let kind = tidb_datatype::TimeType::from(code);
     Time::new(tidb_datatype::CoreTime::default(), kind, 0).expect("valid zero temporal type")
 }

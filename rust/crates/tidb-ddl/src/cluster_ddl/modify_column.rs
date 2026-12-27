@@ -646,7 +646,7 @@ fn check_partition_modifiable_column(
         ));
     }
     let (old, new) = (&col.field_type, &new_col.field_type);
-    if !is_col_type_allowed_as_partitioning_col(partition_type, new) {
+    if !tidb_ddl_build::table_partition::is_col_type_allowed_as_partitioning_col(partition_type, new) {
         return Err(coded_refusal(
             &tidb_dbterror::ERR_NOT_ALLOWED_TYPE_IN_PARTITION,
             format!(
@@ -663,38 +663,6 @@ fn check_partition_modifiable_column(
         return Err(partition_type_change_not_allowed_err());
     }
     check_partition_column_type_change_allowlist(partition_type, !columns.is_empty(), &expr, col, new_col)
-}
-
-/// Go `isValidKeyPartitionColType` and `isColTypeAllowedAsPartitioningCol`
-/// (`pkg/ddl/partition.go:798-827`).
-fn is_col_type_allowed_as_partitioning_col(
-    partition_type: tidb_ast::PartitionType,
-    field_type: &tidb_datatype::FieldType,
-) -> bool {
-    if partition_type == tidb_ast::PartitionType::KEY {
-        return !matches!(
-            field_type.code(),
-            FieldTypeCode::Blob
-                | FieldTypeCode::MediumBlob
-                | FieldTypeCode::LongBlob
-                | FieldTypeCode::Json
-                | FieldTypeCode::Geometry
-                | FieldTypeCode::VectorFloat32
-        );
-    }
-    matches!(
-        field_type.code(),
-        FieldTypeCode::Tiny
-            | FieldTypeCode::Short
-            | FieldTypeCode::Int24
-            | FieldTypeCode::Long
-            | FieldTypeCode::LongLong
-            | FieldTypeCode::Date
-            | FieldTypeCode::Datetime
-            | FieldTypeCode::Duration
-            | FieldTypeCode::Varchar
-            | FieldTypeCode::String
-    )
 }
 
 /// Go `isAllowedPartitionColumnFlagChange`: only `NoDefaultValueFlag`, and

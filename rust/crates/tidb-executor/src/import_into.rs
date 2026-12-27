@@ -64,7 +64,7 @@ fn zone_name(zone: &tidb_datatype::SessionTimeZone) -> String {
 fn to_mysql_time(t: chrono::DateTime<chrono::FixedOffset>, zone: &tidb_datatype::SessionTimeZone) -> Datum {
     use chrono::Timelike;
     let t = t.with_nanosecond(0).unwrap_or(t).with_timezone(zone);
-    tidb_datatype::Time::new(tidb_datatype::core_time_from_datetime(t), tidb_datatype::TimeType::DateTime, 0)
+    tidb_datatype::Time::new(tidb_datatype::from_go_time(t), tidb_datatype::TimeType::DateTime, 0)
         .map_or(Datum::Null, Datum::Time)
 }
 

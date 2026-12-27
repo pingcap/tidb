@@ -504,7 +504,7 @@ impl RecoverIndexExec {
                     let handle = tidb_tablecodec::decode_handle_in_index_value(value)
                         .map_err(|error| ExecError::Internal(format!("{error:?}").into()))?;
                     let in_table = &rows[row_idx[i]].handle;
-                    if handle.as_ref().map(crate::admin_check::table_handle_of).as_ref() != Some(in_table) {
+                    if handle.as_ref().map(tidb_table::tables::TableHandle::from).as_ref() != Some(in_table) {
                         tidb_logutil::bg_logger().warn(
                             "recover index: the constraint of unique index is broken, handle in index is not equal to handle in table",
                             &[tidb_log::Field::new("index", tidb_log::Value::Str(self.index.read().name.original().to_owned()))],

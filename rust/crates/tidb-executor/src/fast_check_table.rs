@@ -494,14 +494,14 @@ fn handle_task(
         let handle_encode = |handle: &tidb_kv::Handle| {
             Some(tidb_tablecodec::table_key::encode_row_key_with_handle(
                 tbl_meta.id,
-                &crate::admin_check::table_handle_of(handle).record_handle(),
+                &TableHandle::from(handle).record_handle(),
             ))
         };
         let index_encode = |idx_row: &tidb_logutil_consistency::RecordData| {
             let w_table = w_table.as_ref()?;
             let values = idx_row.values[..idx_info.columns.len().min(idx_row.values.len())].to_vec();
             w_table
-                .gen_index_key(idx_info.id, values, Some(&crate::admin_check::table_handle_of(&idx_row.handle)), tbl_meta.id, &exec.zone)
+                .gen_index_key(idx_info.id, values, Some(&TableHandle::from(&idx_row.handle)), tbl_meta.id, &exec.zone)
                 .ok()
                 .map(|(key, _)| key)
         };

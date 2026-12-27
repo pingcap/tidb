@@ -31,6 +31,20 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tidb_hack::MapValueLayout;
 
+/// Go `fmt.Sprint` of a slice: its elements in brackets, one space apart.
+pub fn sprint_slice(items: impl IntoIterator<Item = impl fmt::Display>) -> String {
+    use fmt::Write as _;
+    let mut out = String::from("[");
+    for (index, item) in items.into_iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        let _ = write!(out, "{item}");
+    }
+    out.push(']');
+    out
+}
+
 /// A Go string header retaining arbitrary bytes and immutable backing identity.
 #[derive(Clone, Default)]
 pub struct GoString(GoStringBacking);

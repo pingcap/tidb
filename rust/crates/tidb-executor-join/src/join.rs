@@ -5721,14 +5721,7 @@ fn merge_join_rows_cmp(
     // the canonical datum comparison under the key pair's derived collation
     // (Go `GetCmpFunction`).
     let signed_integer = |ft: &FieldType| {
-        matches!(
-            ft.code(),
-            tidb_datatype::FieldTypeCode::Tiny
-                | tidb_datatype::FieldTypeCode::Short
-                | tidb_datatype::FieldTypeCode::Int24
-                | tidb_datatype::FieldTypeCode::Long
-                | tidb_datatype::FieldTypeCode::LongLong
-        ) && !ft.is_unsigned()
+        ft.code().is_integer_type() && !ft.is_unsigned()
     };
     for (key, (&left_offset, &right_offset)) in left_keys.iter().zip(right_keys).enumerate() {
         let left_type = &left_types[left_offset];

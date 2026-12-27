@@ -244,7 +244,7 @@ fn time_datum(unix_milli: i64) -> Datum {
     match chrono::Local.timestamp_millis_opt(unix_milli) {
         chrono::LocalResult::Single(time) | chrono::LocalResult::Ambiguous(time, _) => {
             tidb_datatype::Time::new(
-                tidb_datatype::core_time_from_datetime(time),
+                tidb_datatype::from_go_time(time),
                 tidb_datatype::TimeType::DateTime,
                 6,
             )

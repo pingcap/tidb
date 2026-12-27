@@ -374,11 +374,7 @@ fn sample(field: &FieldType, i: usize) -> Datum {
                 0,
                 0,
                 // Go's vec test generators stamp the field's own time type.
-                match field.code() {
-                    FieldTypeCode::Date => TimeType::Date,
-                    FieldTypeCode::Timestamp => TimeType::Timestamp,
-                    _ => TimeType::DateTime,
-                },
+                TimeType::from(field.code()),
                 0,
             )
             .unwrap(),

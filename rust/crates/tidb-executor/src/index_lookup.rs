@@ -2153,7 +2153,7 @@ fn with_reporter(
     let handle_encode = |handle: &Handle| {
         Some(tidb_tablecodec::table_key::encode_row_key_with_handle(
             physical_table_id,
-            &crate::admin_check::table_handle_of(handle).record_handle(),
+            &tidb_table::tables::TableHandle::from(handle).record_handle(),
         ))
     };
     let table = check.and_then(|_| {
@@ -2167,7 +2167,7 @@ fn with_reporter(
             .gen_index_key(
                 shared.index.read().id,
                 values,
-                Some(&crate::admin_check::table_handle_of(&idx_row.handle)),
+                Some(&tidb_table::tables::TableHandle::from(&idx_row.handle)),
                 physical_table_id,
                 &zone,
             )

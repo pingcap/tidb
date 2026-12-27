@@ -637,7 +637,7 @@ pub fn exec_restricted_sql_with_options(
 pub fn memory_usage_table_rows() -> Vec<Vec<tidb_datatype::Datum>> {
     use std::sync::atomic::Ordering;
 
-    use tidb_datatype::{core_time_from_datetime, CoreTime, Datum, Time, TimeType};
+    use tidb_datatype::{from_go_time, CoreTime, Datum, Time, TimeType};
 
     let stats = tidb_memory::read_mem_stats();
     let current_ops = tidb_servermemorylimit::IS_KILLING
@@ -649,7 +649,7 @@ pub fn memory_usage_table_rows() -> Vec<Vec<tidb_datatype::Datum>> {
         .unwrap_or_else(|error| error.into_inner())
         .map(|value| {
             Datum::new_time(
-                Time::new(core_time_from_datetime(value), TimeType::DateTime, 0)
+                Time::new(from_go_time(value), TimeType::DateTime, 0)
                     .expect("fsp 0 is valid"),
             )
         })
@@ -818,7 +818,7 @@ pub fn set_data_for_client_errors_summary(
     login_username: Option<&str>,
 ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
     use chrono::{DateTime, Local};
-    use tidb_datatype::{core_time_from_datetime, CoreTime, Datum, Time, TimeType};
+    use tidb_datatype::{from_go_time, CoreTime, Datum, Time, TimeType};
     use tidb_errno::infoschema::{self, ErrorStats};
 
     fn text(value: &str) -> Datum {
@@ -833,7 +833,7 @@ pub fn set_data_for_client_errors_summary(
         let time = match value {
             Some(value) => {
                 let local: DateTime<Local> = value.into();
-                Time::new(core_time_from_datetime(local), TimeType::Timestamp, 0)
+                Time::new(from_go_time(local), TimeType::Timestamp, 0)
             }
             None => Time::new(CoreTime::from_raw(0), TimeType::Timestamp, 0),
         }

@@ -391,11 +391,8 @@ struct TimeOffset {
 impl TimeOperand {
     fn prepare(expression: &Expression) -> Option<Self> {
         let Expression::ScalarFunction(function) = expression else {
-            let temporal = |code| {
-                matches!(
-                    code,
-                    FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp
-                )
+            let temporal = |code: tidb_datatype::FieldTypeCode| {
+                code.is_type_time()
             };
             return Some(Self {
                 index: column_index(expression, temporal)?,

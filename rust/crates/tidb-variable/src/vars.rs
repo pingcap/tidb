@@ -1641,10 +1641,7 @@ impl SessionVars {
     #[inline(never)] // seldom run: kept out of its hot caller
     pub fn set_system_var_with_relaxed_validation(&mut self, name: &str, value: String) -> Result<(), VarError> {
         let Some(def) = get_sys_var(name) else {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(crate::error::unknown_system_var(name));
         };
         let value = def.validate_with_relaxed_validation(&value, SCOPE_SESSION);
         self.set_session_from_hook(def.name.to_owned(), value)
@@ -2213,10 +2210,7 @@ impl SessionVars {
     /// equivalent of Go copying a string header out of `SessionVars.systems`.
     pub fn system_value(&self, name: &str) -> Result<Cow<'_, str>, VarError> {
         let Some(index) = crate::sysvar::sys_var_index_lookup(name) else {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(crate::error::unknown_system_var(name));
         };
         self.system_value_at(index)
     }
@@ -2385,10 +2379,7 @@ impl SessionVars {
     /// untouched variable is omitted and the destination keeps its own).
     pub fn get_session_states_system_var(&self, name: &str) -> Result<(String, bool), VarError> {
         let Some(index) = crate::sysvar::sys_var_index_lookup(name) else {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(crate::error::unknown_system_var(name));
         };
         let definition = crate::sysvar::sys_var_at(index);
         // Call GetStateValue first if it exists. Otherwise, call GetSession.
@@ -2684,34 +2675,18 @@ impl SessionVars {
     /// The warnings of the check are dropped here; [`Self::set_system_var`]
     /// is the form that reports them to the statement.
     pub fn set_system(&mut self, name: &str, value: String) -> Result<(), VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        let def = crate::find_sys_var(name)?;
         if def.is_read_only() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_INCORRECT_SCOPE.gen_with_stack_by_args(&[
-                    (name.to_ascii_lowercase()).into(),
-                    "read only".into(),
-                ]),
-            ));
+            return Err(crate::error::incorrect_scope(name, "read only"));
         }
         // Go's `InternalSessionVariable` marker hides this name from explicit
         // `SET SESSION` while retaining its unqualified/internal read path.
         // Keep the SQL setter from bypassing that visibility rule.
         if def.is_internal_session_variable() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(crate::error::unknown_system_var(name));
         }
         if !def.has_session_scope() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_GLOBAL_VARIABLE
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(crate::error::global_variable(name));
         }
         // Go validates siblings through typed SessionVars fields. The textual
         // snapshot value can differ after SetExecutor rolls back a failed SET.
@@ -2740,10 +2715,7 @@ impl SessionVars {
         value: String,
     ) -> Result<(), VarError> {
         if get_sys_var(name).is_none() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(crate::error::unknown_system_var(name));
         }
         self.set_session_from_hook(name.to_ascii_lowercase(), value)
     }
@@ -2824,12 +2796,7 @@ impl SessionVars {
     /// (`globalSystemVariableInitialValue`). A variable without a global scope
     /// answers its compiled default.
     pub fn global_value_for_session_default(&self, name: &str) -> Result<String, VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        let def = crate::find_sys_var(name)?;
         let default = crate::sysvar::effective_default(def);
         if !def.has_global_scope() {
             return Ok(default);

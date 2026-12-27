@@ -206,7 +206,7 @@ pub fn build_and_validate_mview_schedule_expr(
         return Err(MysqlError::unknown(format!("failed to infer expression type for {clause}")));
     };
     let code = field_type.code();
-    if !matches!(code, FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp) {
+    if !code.is_type_time() {
         return Err(unsupported(format!(
             "{clause} expression must return DATE/DATETIME/TIMESTAMP, but got {}",
             tidb_datatype::type_str(code)

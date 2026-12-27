@@ -60,6 +60,25 @@ pub enum Error<E = Infallible> {
     },
 }
 
+impl<E: Into<tidb_terror::MysqlError>> From<Error<E>> for tidb_terror::MysqlError {
+    /// The statement's error: the cause's own code, 8055, or 1105.
+    fn from(error: Error<E>) -> Self {
+        match error {
+            Error::Context(error) => error.into(),
+            Error::Sql(error) => Self::of_cause(&*error),
+            Error::SnapshotTooOld { safe_point_time } => Self::from_terror(
+                &tidb_variable::variable_errors::ERR_SNAPSHOT_TOO_OLD
+                    .gen_with_stack_by_args(&[safe_point_time.into()]),
+            ),
+            other => Self::unknown(match other {
+                Error::MissingSafePoint => Error::<Infallible>::MissingSafePoint.to_string(),
+                Error::InvalidGcTime { value } => Error::<Infallible>::InvalidGcTime { value }.to_string(),
+                _ => unreachable!("handled above"),
+            }),
+        }
+    }
+}
+
 impl<E: fmt::Display> fmt::Display for Error<E> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

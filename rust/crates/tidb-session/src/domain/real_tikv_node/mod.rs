@@ -19,18 +19,19 @@ use std::time::Duration;
 
 use crate::GlobalSysvars;
 
-use tidb_infoschema_issyncer::catalog_watch::{CatalogReloadError, Syncer, InfoCache};
+use tidb_infoschema_issyncer::catalog_watch::{Syncer, InfoCache};
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema_issyncer::real_tikv_catalog::reload;
 use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_stats_handle::bootstrap::InitialStatsLoad;
 use tidb_stats_handle_syncload::stats_watch::{
-    AsyncStatsLoader, SharedStats, StatsReloadError, StatsReloadReadResult, StatsReloader,
+    AsyncStatsLoader, SharedStats, StatsReloadReadResult,
 };
 use tidb_pd_client::{EtcdClient, EtcdWatcher, PRIVILEGE_UPDATE_KEY, SYSVAR_UPDATE_KEY};
 use tidb_store_driver_txn::transaction::StoreClient;
 
-use tidb_domain_core::cluster_privileges::PrivilegeReloader;
+use tidb_domain_core::cluster_privileges::PrivilegeEvent;
+use tidb_infoschema_issyncer::reload_signal::{ReloadError, ReloadLoop};
 use crate::domain::configured_user_store::ConfiguredUserStore;
 use tidb_domain_core::node_config::NodeConfig;
 use tidb_terror::MysqlError;
@@ -109,7 +110,7 @@ pub fn new_privilege_handle(
 /// domain's system sessions ([`new_privilege_handle`]), then keeps it
 /// following the cluster.
 ///
-/// The returned [`PrivilegeReloader`], when present, must be kept alive for
+/// The returned [`ReloadLoop`], when present, must be kept alive for
 /// the node's whole run: dropping it stops the reload thread.
 ///
 /// # Errors
@@ -119,7 +120,7 @@ pub fn load_privilege_loop(
     config: &NodeConfig,
     users: &ConfiguredUserStore,
     domain: &Arc<tidb_domain_core::domain::Domain>,
-) -> Result<Option<PrivilegeReloader>, RunConfiguredNodeError> {
+) -> Result<Option<ReloadLoop<PrivilegeEvent>>, RunConfiguredNodeError> {
     if config.skip_grant_table {
         return Ok(None);
     }
@@ -131,9 +132,9 @@ pub fn load_privilege_loop(
     // Ticks at Go `LoadPrivilegeLoop`'s fallback cadence
     // (pkg/domain/domain.go:1394-1396): ten minutes when the etcd watch is up
     // (the watch makes a peer's GRANT prompt), five when it is not.
-    PrivilegeReloader::spawn(
-        accounts,
+    tidb_domain_core::cluster_privileges::load_privilege_in_loop(
         privilege_reload_interval(!config.pd_endpoints.is_empty()),
+        Box::new(move |event| tidb_domain_core::cluster_privileges::priv_reload_event(&accounts, event)),
     )
     .map(Some)
     .map_err(|error| engine(error.to_string()))
@@ -157,7 +158,7 @@ fn load_cluster_sysvars_with_read(
 /// in bootstrap mode; an upgrade runs `InitMDLVariableForUpgrade` itself),
 /// then `initGlobalVarFromSystemDB` the bootstrap-persisted system time zone.
 /// The sysvar cache itself is the domain's (`LoadSysVarCacheLoop`, started by
-/// [`tidb_domain_core::cluster_sysvar_seam::SysvarReloader::spawn`]).
+/// [`tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop`]).
 pub fn init_startup_variables_from_cluster<S>(
     opener: &TikvStorage<S>,
     start_mode: tidb_ddl::StartMode,
@@ -256,7 +257,7 @@ fn prepare_cluster_sysvar_runtime_with_reads(
     users: &ConfiguredUserStore,
     startup_read: impl FnOnce() -> Result<Vec<(String, String)>, String>,
     reload_read: tidb_domain_core::cluster_sysvar_seam::SysvarReloadRead,
-) -> Result<Option<tidb_domain_core::cluster_sysvar_seam::SysvarReloader>, RunConfiguredNodeError> {
+) -> Result<Option<ReloadLoop>, RunConfiguredNodeError> {
     load_cluster_sysvars_with_read(users, startup_read)?;
     spawn_cluster_sysvar_reloader_with_read(config, users, reload_read)
 }
@@ -266,8 +267,8 @@ fn spawn_cluster_sysvar_reloader_with_read(
     config: &NodeConfig,
     users: &ConfiguredUserStore,
     read: tidb_domain_core::cluster_sysvar_seam::SysvarReloadRead,
-) -> Result<Option<tidb_domain_core::cluster_sysvar_seam::SysvarReloader>, RunConfiguredNodeError> {
-    tidb_domain_core::cluster_sysvar_seam::SysvarReloader::spawn_with_read(
+) -> Result<Option<ReloadLoop>, RunConfiguredNodeError> {
+    tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop_with_read(
         users.global_vars(),
         sysvar_reload_interval(config.schema_lease),
         tidb_domain_core::cluster_sysvar_seam::SysvarPublicationFence::default(),

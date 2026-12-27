@@ -148,18 +148,9 @@ impl tidb_gcutil::Context for WorkerGcContext<'_> {
     }
 }
 
+/// The DDL error of a failed `gcutil` call.
 pub(super) fn gc_error(error: tidb_gcutil::Error<tidb_terror::MysqlError>) -> DdlPlanError {
-    match error {
-        tidb_gcutil::Error::Context(error) => DdlPlanError::from_mysql_error(error),
-        tidb_gcutil::Error::Sql(error) => DdlPlanError::from_mysql_error(
-            tidb_terror::MysqlError::of_cause(&*error),
-        ),
-        tidb_gcutil::Error::SnapshotTooOld { safe_point_time } => DdlPlanError::from(
-            tidb_variable::variable_errors::ERR_SNAPSHOT_TOO_OLD
-                .gen_with_stack_by_args(&[safe_point_time.into()]),
-        ),
-        other => DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(other.to_string())),
-    }
+    DdlPlanError::from_mysql_error(error.into())
 }
 
 /// Go `onRecoverTable`.

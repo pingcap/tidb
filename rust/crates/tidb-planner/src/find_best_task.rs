@@ -376,7 +376,7 @@ pub(crate) fn resolve_hash_join_hints(
         force_left = false;
         force_right = false;
     }
-    let join_type_name = tidb_planner_core_operator_logicalop::LogicalJoin::join_type_name(join.join_type);
+    let join_type_name = join.join_type.string();
     match join.join_type {
         LogicalJoinType::Semi | LogicalJoinType::AntiSemi
             if !semi_outer_build(join, use_hash_join_v2) && (force_left || force_right) =>

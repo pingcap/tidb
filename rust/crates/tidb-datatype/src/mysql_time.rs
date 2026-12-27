@@ -48,6 +48,18 @@ pub enum TimeType {
     Timestamp,
 }
 
+impl From<crate::FieldTypeCode> for TimeType {
+    /// The time type of a DATE, DATETIME or TIMESTAMP column, which Go keeps
+    /// as the column type byte itself (`Time.SetType`).
+    fn from(code: crate::FieldTypeCode) -> Self {
+        match code {
+            crate::FieldTypeCode::Date => Self::Date,
+            crate::FieldTypeCode::Timestamp => Self::Timestamp,
+            _ => Self::DateTime,
+        }
+    }
+}
+
 /// TiDB date/datetime/timestamp value.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Time {
@@ -134,8 +146,9 @@ impl From<TimeConversionError> for TimeError {
     }
 }
 
-/// Converts a timezone-aware value to TiDB's microsecond calendar storage.
-pub fn core_time_from_datetime<TZ: TimeZone>(value: DateTime<TZ>) -> CoreTime {
+/// Go `types.FromGoTime`: the wall clock of an instant in its own time zone,
+/// rounded to the microsecond.
+pub fn from_go_time<TZ: TimeZone>(value: DateTime<TZ>) -> CoreTime {
     let value = value + ChronoDuration::nanoseconds(500);
     CoreTime::from_date(
         value.year() as u16,
@@ -368,7 +381,7 @@ impl Time {
     /// Returns the current local wall-clock value with FSP zero.
     pub fn current(kind: TimeType) -> Self {
         Self {
-            core: core_time_from_datetime(Local::now()),
+            core: from_go_time(Local::now()),
             kind,
             fsp: 0,
         }
@@ -384,7 +397,7 @@ impl Time {
             return Ok(());
         }
         let source = self.core.to_datetime(from)?;
-        self.core = core_time_from_datetime(source.with_timezone(to));
+        self.core = from_go_time(source.with_timezone(to));
         Ok(())
     }
 
@@ -518,7 +531,7 @@ impl Time {
                 // PST offset yields 02:00:00 -- a wall clock that does not
                 // exist there. Re-resolving through the zone yields Go's
                 // 03:00:00 PDT.
-                core_time_from_datetime(timezone.from_utc_datetime(&shifted.naive_utc()))
+                from_go_time(timezone.from_utc_datetime(&shifted.naive_utc()))
             }
             Err(_) => {
                 let clock_micros = (i64::from(self.core.hour()) * 3_600
@@ -702,7 +715,7 @@ impl Time {
                 Err(error @ TimeConversionError::NonexistentLocalTime) => {
                     Err(match self.core.adjusted_datetime(timezone) {
                         Ok(instant) if in_range(instant.timestamp()) => {
-                            TimeError::TimestampInDSTTransition(core_time_from_datetime(instant))
+                            TimeError::TimestampInDSTTransition(from_go_time(instant))
                         }
                         _ => error.into(),
                     })
@@ -773,20 +786,23 @@ impl Time {
         Ok(((ymd << 17 | hms) << 24) | self.core.microsecond() as u64)
     }
 
-    /// Decodes TiDB's packed temporal storage representation.
+    /// Go `Time.FromPackedUint`: extracts the bit fields alone. Calendar
+    /// validity is checked by the operation that needs it.
+    ///
+    /// # Errors
+    /// An invalid `fsp`.
     pub fn from_packed_uint(packed: u64, kind: TimeType, fsp: i64) -> Result<Self, TimeError> {
         let parts = PackedTime::from_raw(packed).parts();
-        Self::from_date_checked(
-            i32::from(parts.year),
-            i32::from(parts.month),
-            i32::from(parts.day),
-            i32::from(parts.hour),
-            i32::from(parts.minute),
-            i32::from(parts.second),
-            parts.microsecond as i32,
-            kind,
-            fsp,
-        )
+        let core = CoreTime::from_date(
+            parts.year,
+            parts.month,
+            parts.day,
+            parts.hour,
+            parts.minute,
+            parts.second,
+            parts.microsecond,
+        );
+        Self::new(core, kind, fsp)
     }
 }
 
@@ -1509,7 +1525,7 @@ mod tests {
             ),
         ] {
             let value = DateTime::parse_from_rfc3339(input).unwrap();
-            assert_eq!(core_time_from_datetime(value), expected, "{input}");
+            assert_eq!(from_go_time(value), expected, "{input}");
         }
     }
 

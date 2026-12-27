@@ -1,8 +1,8 @@
 //! Go `type_converter.go`: Parquet values as TiDB datums, by physical and
 //! logical type.
 
-use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
-use tidb_datatype::{CoreTime, Datum, Decimal, MySqlDuration, SessionTimeZone, Time, TimeType};
+use chrono::{DateTime, TimeZone, Timelike, Utc};
+use tidb_datatype::{from_go_time, Datum, Decimal, MySqlDuration, SessionTimeZone, Time, TimeType};
 
 use crate::spark_rebase::{SparkRebaseMicrosLookup, JULIAN_DAY_OF_UNIX_EPOCH, MICROS_PER_DAY};
 
@@ -104,20 +104,9 @@ fn unsupported(logical_type: &LogicalType) -> String {
     format!("unsupported parquet logical type {}", logical_type.go_string())
 }
 
-/// Go `types.FromGoTime` then `types.NewTime(t, tp, fsp)`: the local wall
-/// clock of `t`, rounded to microseconds by adding 500ns.
+/// Go `types.NewTime(types.FromGoTime(t), tp, fsp)`.
 fn time_datum<TZ: TimeZone>(t: DateTime<TZ>, kind: TimeType, fsp: i64) -> Result<Datum, String> {
-    let t = t + chrono::Duration::nanoseconds(500);
-    let core = CoreTime::from_date(
-        t.year() as u16,
-        t.month() as u8,
-        t.day() as u8,
-        t.hour() as u8,
-        t.minute() as u8,
-        t.second() as u8,
-        t.nanosecond() % 1_000_000_000 / 1000,
-    );
-    Time::new(core, kind, fsp).map(Datum::Time).map_err(|e| format!("{e:?}"))
+    Time::new(from_go_time(t), kind, fsp).map(Datum::Time).map_err(|e| format!("{e:?}"))
 }
 
 fn unix_utc(seconds: i64, nanos: i64) -> Result<DateTime<Utc>, String> {

@@ -65,4 +65,4 @@ mod go_string;
 #[cfg(test)]
 mod bench_vs_go;
 
-pub use go_string::{append_go_json_string, decode_go_utf8_lossy, go_chars, go_json_literal, go_utf8_text, GoChars, GoString, GoStringSource};
+pub use go_string::{sprint_slice, append_go_json_string, decode_go_utf8_lossy, go_chars, go_json_literal, go_utf8_text, GoChars, GoString, GoStringSource};

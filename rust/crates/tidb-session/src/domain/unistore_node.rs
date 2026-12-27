@@ -285,11 +285,11 @@ pub struct UnistoreClusterStack {
     /// Go `Domain.loadSchemaInLoop`.
     pub _reloader: tidb_infoschema_issyncer::catalog_watch::Syncer,
     /// Go `LoadSysVarCacheLoop`.
-    pub _sysvar_reloader: tidb_domain_core::cluster_sysvar_seam::SysvarReloader,
+    pub _sysvar_reloader: tidb_infoschema_issyncer::reload_signal::ReloadLoop,
     /// Go `LoadPrivilegeLoop`'s loop (`None` under `skip-grant-table`).
-    pub _privilege_reloader: Option<tidb_domain_core::cluster_privileges::PrivilegeReloader>,
+    pub _privilege_reloader: Option<tidb_infoschema_issyncer::reload_signal::ReloadLoop<tidb_domain_core::cluster_privileges::PrivilegeEvent>>,
     /// Go `loadStatsWorker`.
-    pub _stats_reloader: tidb_stats_handle_syncload::stats_watch::StatsReloader,
+    pub _stats_reloader: tidb_infoschema_issyncer::reload_signal::ReloadLoop,
     /// Go `globalBindHandleWorkerLoop`.
     pub _binding_reloader: tidb_bindinfo::cluster_binding_seam::BindingReloader,
     /// Go `mdlCheckLoop` over the node's `MemSyncer`.
@@ -937,11 +937,10 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     // Go `LoadPrivilegeLoop`, before `LoadSysVarCacheLoop` (`bootstrapSessionImpl`).
     let privilege_reloader = crate::domain::real_tikv_node::load_privilege_loop(config, users, &factory)?;
     // Go `LoadSysVarCacheLoop`, started once the domain's sessions exist.
-    let sysvar_reloader = tidb_domain_core::cluster_sysvar_seam::SysvarReloader::spawn(
+    let sysvar_reloader = tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop(
         users.global_vars(),
         factory.advanced_sys_session_pool(),
         crate::domain::real_tikv_node::sysvar_reload_interval(config.schema_lease),
-        sysvar_publication_fence.clone(),
     )
     .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
     // Go `InitBindingHandle`, after the sysvar cache.

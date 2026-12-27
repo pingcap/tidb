@@ -962,11 +962,6 @@ fn map_min_max_to_count_expr_dependencies(
     Ok(min_max_to_count_idx)
 }
 
-/// Go's `%v` of an `[]int`.
-fn go_int_slice(values: &[usize]) -> String {
-    format!("[{}]", values.iter().map(usize::to_string).collect::<Vec<_>>().join(" "))
-}
-
 /// Go master `validateAggDependencies`: each aggregate's dependency layout,
 /// and every offset inside the merge-source schema.
 fn validate_agg_dependencies(
@@ -993,7 +988,7 @@ fn validate_agg_dependencies(
                         "{} at mv offset {} expects dependencies [self_delta], got {}",
                         ai.kind,
                         ai.mv_offset,
-                        go_int_slice(deps)
+                        tidb_goruntime::sprint_slice(deps)
                     ));
                 }
                 if deps[0] >= mv_column_offset_base {
@@ -1006,7 +1001,7 @@ fn validate_agg_dependencies(
                     return Err(format!(
                         "SUM at mv offset {} expects dependencies [self_delta] or [self_delta, matched_count_expr_mv], got {}",
                         ai.mv_offset,
-                        go_int_slice(deps)
+                        tidb_goruntime::sprint_slice(deps)
                     ));
                 }
                 if deps[0] >= mv_column_offset_base {
@@ -1026,7 +1021,7 @@ fn validate_agg_dependencies(
                         "{} at mv offset {} expects dependencies [added_val, added_cnt, removed_val, removed_cnt] or [added_val, added_cnt, removed_val, removed_cnt, matched_count_expr_mv], got {}",
                         ai.kind,
                         ai.mv_offset,
-                        go_int_slice(deps)
+                        tidb_goruntime::sprint_slice(deps)
                     ));
                 }
                 for (dep_pos, &dep) in deps.iter().take(4).enumerate() {

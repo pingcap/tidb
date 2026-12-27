@@ -299,18 +299,7 @@ fn fill_distribution_job_to_chunk(
         };
         // Go `time.Time.UnmarshalText` (RFC 3339), its wall clock kept.
         let parsed = tidb_go_time_layout::parse_rfc3339(value).map_err(unknown)?;
-        let local = parsed.naive_local();
-        use chrono::{Datelike, Timelike};
-        let core = tidb_datatype::CoreTime::from_date(
-            local.year() as u16,
-            local.month() as u8,
-            local.day() as u8,
-            local.hour() as u8,
-            local.minute() as u8,
-            local.second() as u8,
-            local.nanosecond() / 1000,
-        );
-        tidb_datatype::Time::new(core, tidb_datatype::TimeType::DateTime, 0)
+        tidb_datatype::Time::new(tidb_datatype::from_go_time(parsed), tidb_datatype::TimeType::DateTime, 0)
             .map(Datum::Time)
             .map_err(|error| unknown(error.to_string()))
     };

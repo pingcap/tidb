@@ -204,11 +204,7 @@ fn stored_text(bytes: &[u8]) -> Datum {
 /// for these types alone; any other column's `CURRENT_TIMESTAMP` default is
 /// that text, cast like every other literal.
 pub fn is_time_column(column: &ColumnInfo) -> bool {
-    is_time_type(column.get_type())
-}
-
-pub(crate) fn is_time_type(code: FieldTypeCode) -> bool {
-    matches!(code, FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp)
+    column.get_type().is_type_time()
 }
 
 /// The error for a default of `column` this path cannot materialise.

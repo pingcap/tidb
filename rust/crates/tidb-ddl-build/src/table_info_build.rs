@@ -3534,10 +3534,7 @@ pub fn recheck_column_default_in_reorg_context(info: &ColumnInfo) -> Refusal<()>
     }) else {
         return Ok(());
     };
-    if matches!(
-        info.field_type.code(),
-        FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp
-    ) && !info.default_is_expr
+    if info.field_type.code().is_type_time() && !info.default_is_expr
         && text.eq_ignore_ascii_case("CURRENT_DATE")
     {
         return Ok(());

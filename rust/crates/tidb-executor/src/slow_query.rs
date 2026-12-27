@@ -33,7 +33,7 @@ use std::time::Duration;
 use chrono::{DateTime, FixedOffset, Utc};
 use tidb_hack::raw_bytes::{bytes_to_str, str_to_bytes};
 use tidb_datatype::{
-    core_time_from_datetime, BinaryJSON, Datum, FieldType, SessionTimeZone, Time, TimeType,
+    from_go_time, BinaryJSON, Datum, FieldType, SessionTimeZone, Time, TimeType,
 };
 
 /// Go `variable.SlowLogStartPrefixStr`.
@@ -781,7 +781,7 @@ impl Parser<'_> {
                     }
                     let local = t.with_timezone(self.tz);
                     Datum::new_time(
-                        Time::new(core_time_from_datetime(local), TimeType::Timestamp, 6)
+                        Time::new(from_go_time(local), TimeType::Timestamp, 6)
                             .map_err(|error| error.to_string())?,
                     )
                 }

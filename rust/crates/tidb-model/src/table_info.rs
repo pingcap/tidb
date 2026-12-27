@@ -518,6 +518,17 @@ impl TableInfo {
             .cloned()
     }
 
+    /// Go `physicalTableIDs` (`ingestctrl/duplicate.go:208`): the table's own
+    /// ID, then the ID of each of its partitions.
+    #[must_use]
+    pub fn physical_table_ids(&self) -> Vec<i64> {
+        let mut ids = vec![self.id];
+        if let Some(partition) = &self.partition {
+            ids.extend(partition.read().definitions.map_visible(|definition| definition.id));
+        }
+        ids
+    }
+
     /// Compatibility spelling: the shared Go pointer returned by the source
     /// method already provides write-through mutation.
     pub fn get_partition_info_mut(&mut self) -> Option<GoShared<PartitionInfo>> {

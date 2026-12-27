@@ -560,6 +560,23 @@ pub enum LogicalJoinType {
     FullOuter,
 }
 
+impl LogicalJoinType {
+    /// Go `JoinType.String()` (`base/plan_base.go:353`).
+    #[must_use]
+    pub const fn string(self) -> &'static str {
+        match self {
+            Self::Inner => "inner join",
+            Self::LeftOuter => "left outer join",
+            Self::RightOuter => "right outer join",
+            Self::Semi => "semi join",
+            Self::AntiSemi => "anti semi join",
+            Self::LeftOuterSemi => "left outer semi join",
+            Self::AntiLeftOuterSemi => "anti left outer semi join",
+            Self::FullOuter => "full outer join",
+        }
+    }
+}
+
 /// Go `base.PossiblePropertiesInfo` (`plan_base.go:383`).
 ///
 /// `Orders` holds `*expression.Column`; the identity Go compares with is

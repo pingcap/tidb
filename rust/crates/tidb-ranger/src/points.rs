@@ -1378,14 +1378,7 @@ impl<'a> Builder<'a> {
                 if let Expression::Column(column) = &scalar.args[0] {
                     let is_unsigned_int_col = column.ret_type.as_deref().is_some_and(|ret| {
                         ret.flags() & tidb_datatype::FieldTypeFlags::UNSIGNED != 0
-                            && matches!(
-                                ret.code(),
-                                FieldTypeCode::Tiny
-                                    | FieldTypeCode::Short
-                                    | FieldTypeCode::Int24
-                                    | FieldTypeCode::Long
-                                    | FieldTypeCode::LongLong
-                            )
+                            && ret.code().is_integer_type()
                     });
                     if is_unsigned_int_col {
                         let mut non_negative_pos = 0;

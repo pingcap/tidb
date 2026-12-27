@@ -9185,14 +9185,7 @@ pub(crate) fn build_table_meta(table_name: &str, columns: &[&InfoColumn]) -> tid
     let mut built = Vec::with_capacity(columns.len());
     for (offset, column) in columns.iter().enumerate() {
         if table_name == "CLUSTER_SLOW_QUERY" && column.flag & PRI_KEY_FLAG != 0 {
-            if matches!(
-                column.tp,
-                FieldTypeCode::Long
-                    | FieldTypeCode::LongLong
-                    | FieldTypeCode::Tiny
-                    | FieldTypeCode::Short
-                    | FieldTypeCode::Int24
-            ) {
+            if column.tp.is_integer_type() {
                 info.pk_is_handle = true;
             } else {
                 info.is_common_handle = true;

@@ -44,7 +44,7 @@ pub fn connect_etcd_client(config: &NodeConfig, etcd_addrs: &[String]) -> Option
 /// unreachable simply loses the promptness.
 pub fn spawn_privilege_watch(
     etcd: Option<&EtcdClient>,
-    reloader: Option<&PrivilegeReloader>,
+    reloader: Option<&ReloadLoop<PrivilegeEvent>>,
     server_id: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
 ) -> Option<EtcdWatcher> {
     let waker = reloader?.waker();
@@ -57,10 +57,12 @@ pub fn spawn_privilege_watch(
             json_string(&String::from_utf8_lossy(&event.value))
         );
         // Go `decodePrivilegeEvent`, skipping this server's own events.
-        waker.nudge(tidb_domain_core::cluster_privileges::decode_privilege_event(
+        let later = tidb_domain_core::cluster_privileges::decode_privilege_event(
             [event.value.as_slice()],
             server_id(),
-        ));
+        );
+        // Go `batchReadMoreData`.
+        waker.nudge_with(|pending| pending.merge(later));
     }) {
         Ok(watcher) => Some(watcher),
         Err(error) => {
@@ -77,7 +79,7 @@ pub fn spawn_privilege_watch(
 /// Mirrors [`spawn_privilege_watch`] exactly, on the sysvar key.
 pub fn spawn_sysvar_watch(
     etcd: Option<&EtcdClient>,
-    reloader: Option<&tidb_domain_core::cluster_sysvar_seam::SysvarReloader>,
+    reloader: Option<&ReloadLoop>,
 ) -> Option<EtcdWatcher> {
     let waker = reloader?.waker();
     match etcd?.watch_key(SYSVAR_UPDATE_KEY, 0, move |_event| {
@@ -189,10 +191,10 @@ fn async_stats_load_interval(stats_lease: tidb_domain_core::node_config::StatsLe
 /// and a positive value is the exact tick for both ordinary and asynchronous
 /// loading. Stats have no schema-watch nudge; Go's own refresh is tick-only
 /// too.
-pub fn new_node_stats() -> Result<Arc<SharedStats>, StatsReloadError> {
+pub fn new_node_stats() -> Result<Arc<SharedStats>, ReloadError> {
     SharedStats::new(Default::default())
         .map(Arc::new)
-        .map_err(|error| StatsReloadError::Spawn(std::io::Error::other(error)))
+        .map_err(|error| ReloadError::Spawn("loadStatsWorker", std::io::Error::other(error)))
 }
 
 /// Go `UpdateTableStatsLoop` and its `asyncLoadHistogram`, started once the
@@ -203,9 +205,9 @@ pub fn spawn_node_stats(
     catalog: Arc<InfoCache>,
     stats_lease: tidb_domain_core::node_config::StatsLease,
     session_pool: Arc<tidb_domain_core::sys_session::DomainSysSessionPool>,
-) -> Result<(StatsReloader, AsyncStatsLoader), StatsReloadError> {
+) -> Result<(ReloadLoop, AsyncStatsLoader), ReloadError> {
     let Some(reload_interval) = stats_lease.reload_interval() else {
-        return Ok((StatsReloader::disabled(), AsyncStatsLoader::disabled()));
+        return Ok((ReloadLoop::disabled("loadStatsWorker"), AsyncStatsLoader::disabled()));
     };
     // The read closure needs its own handle to compare against what is
     // published; the caller keeps the original for queries.
@@ -260,7 +262,7 @@ pub fn spawn_node_stats(
     };
     let update_catalog = Arc::clone(&catalog);
     let update_pool = Arc::clone(&session_pool);
-    let reloader = StatsReloader::spawn_with_initial_pass_notify(
+    let reloader = tidb_stats_handle_syncload::stats_watch::load_stats_worker(
         Arc::clone(&shared),
         reload_interval,
         Box::new({
@@ -358,12 +360,12 @@ pub fn spawn_catalog_reloader<S>(
     transaction_opener: TikvStorage<S>,
     schema_lease: Duration,
     row_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds>,
-) -> Result<(Arc<InfoCache>, Syncer, Arc<SchemaValidator>), CatalogReloadError>
+) -> Result<(Arc<InfoCache>, Syncer, Arc<SchemaValidator>), ReloadError>
 where
     S: StoreClient,
 {
     if schema_lease.is_zero() {
-        return Err(CatalogReloadError::ZeroInterval);
+        return Err(ReloadError::ZeroInterval("SyncLoop"));
     }
     // Go `isvalidator.New(do.schemaLease)` (`domain.go:612`): one validator
     // per node, its lease the schema lease.

@@ -937,15 +937,7 @@ fn decode_chunk_value<'a, TZ: TimeZone>(
             Ok(remain)
         }
         [flag @ (INT_FLAG | UINT_FLAG | VARINT_FLAG | UVARINT_FLAG), payload @ ..]
-            if matches!(
-                field_type.code(),
-                FieldTypeCode::Tiny
-                    | FieldTypeCode::Short
-                    | FieldTypeCode::Int24
-                    | FieldTypeCode::Long
-                    | FieldTypeCode::LongLong
-                    | FieldTypeCode::Year
-            ) =>
+            if field_type.code().is_type_integer() =>
         {
             let (remain, bits) = match *flag {
                 INT_FLAG => decode_int(payload).map(|(rest, value)| (rest, value as u64))?,
@@ -1030,12 +1022,7 @@ pub fn decode_one_typed_in_timezone<'a, TZ: TimeZone>(
             FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp,
             Datum::UInt(value),
         ) => {
-            let kind = match field_type.code() {
-                FieldTypeCode::Date => TimeType::Date,
-                FieldTypeCode::Datetime => TimeType::DateTime,
-                FieldTypeCode::Timestamp => TimeType::Timestamp,
-                _ => unreachable!(),
-            };
+            let kind = TimeType::from(field_type.code());
             let mut value = Time::from_packed_uint(value, kind, field_type.decimal())
                 .map_err(|_| CodecError::InvalidEncoding("invalid packed MySQL time"))?;
             if kind == TimeType::Timestamp && !value.is_zero() {

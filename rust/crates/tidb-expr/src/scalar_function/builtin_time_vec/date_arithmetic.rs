@@ -480,7 +480,7 @@ fn shift_time(
     let Some(shifted) = base.checked_add_signed(chrono::Duration::nanoseconds(nanos)) else {
         return overflow(ctx);
     };
-    let core = tidb_datatype::core_time_from_datetime(shifted);
+    let core = tidb_datatype::from_go_time(shifted);
     let core = match core.add_date(
         parts.years.wrapping_mul(sign),
         parts.months.wrapping_mul(sign),

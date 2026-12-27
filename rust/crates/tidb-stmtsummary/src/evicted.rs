@@ -20,7 +20,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use tidb_datatype::{core_time_from_datetime, Datum, Time, TimeType};
+use tidb_datatype::{from_go_time, Datum, Time, TimeType};
 
 use crate::statement_summary::{
     EvictedSink, StmtDigestKey, StmtSummaryByDigest, StmtSummaryByDigestElement,
@@ -39,7 +39,7 @@ fn unix_seconds(seconds: i64) -> DateTime<Utc> {
 
 /// Go `types.NewTime(types.FromGoTime(time.Unix(seconds, 0)), mysql.TypeTimestamp, 0)`.
 fn timestamp_datum(seconds: i64) -> Datum {
-    let core = core_time_from_datetime(unix_seconds(seconds));
+    let core = from_go_time(unix_seconds(seconds));
     // Go's `NewTime` cannot fail; fsp 0 is always a valid fsp here.
     let time = Time::new(core, TimeType::Timestamp, 0).unwrap_or_else(|error| {
         unreachable!("fsp 0 is always valid for a timestamp: {error:?}");

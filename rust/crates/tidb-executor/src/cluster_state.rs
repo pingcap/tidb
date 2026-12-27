@@ -562,7 +562,7 @@ impl ViewerState {
         needs_text: bool,
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
         use chrono::{DateTime, Local};
-        use tidb_datatype::{core_time_from_datetime, Datum, MysqlEnum, Time, TimeType};
+        use tidb_datatype::{from_go_time, Datum, MysqlEnum, Time, TimeType};
 use tidb_charset::Collation;
 
         // Go (bf712cf67f6): an internal reader, which has no session manager
@@ -630,7 +630,7 @@ use tidb_charset::Collation;
                     .map(DateTime::<Local>::from)
                     .map(|value| {
                         Datum::new_time(
-                            Time::new(core_time_from_datetime(value), TimeType::Timestamp, 6)
+                            Time::new(from_go_time(value), TimeType::Timestamp, 6)
                                 .expect("fsp 6 is valid"),
                         )
                     })
@@ -640,7 +640,7 @@ use tidb_charset::Collation;
                     .map(DateTime::<Local>::from)
                     .map(|value| {
                         Datum::new_time(
-                            Time::new(core_time_from_datetime(value), TimeType::Timestamp, 6)
+                            Time::new(from_go_time(value), TimeType::Timestamp, 6)
                                 .expect("fsp 6 is valid"),
                         )
                     })

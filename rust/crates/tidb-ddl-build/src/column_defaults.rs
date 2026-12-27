@@ -72,10 +72,7 @@ pub fn check_column_default_value(
     if !value.is_null()
         && ctx.get_sql_mode().has_strict_mode()
         && ctx.get_sql_mode().has_no_zero_date_mode()
-        && matches!(
-            field_type.code(),
-            FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp
-        )
+        && field_type.code().is_type_time()
     {
         let converted = value
             .convert_to_in_context(
@@ -260,12 +257,7 @@ pub fn get_default_value(
     // round their persisted spelling and DECIMAL/TIME/YEAR never retain the
     // literal's raw control bytes.
     if let Datum::BinaryLiteral(literal) | Datum::Bit(literal) = &value {
-        if matches!(
-            field_type.code(),
-            tidb_datatype::FieldTypeCode::Date
-                | tidb_datatype::FieldTypeCode::Datetime
-                | tidb_datatype::FieldTypeCode::Timestamp
-        ) {
+        if field_type.code().is_type_time() {
             return Err(invalid());
         }
         let bytes = if matches!(

@@ -732,10 +732,7 @@ impl GlobalSysvars {
             return Ok(value);
         }
         let Some(index) = tidb_variable::sysvar::sys_var_index_lookup(name) else {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(tidb_variable::error::unknown_system_var(name));
         };
         let def = tidb_variable::sysvar::sys_var_at(index);
         // Go's retired partition-statistics concurrency variable has fixed
@@ -795,20 +792,7 @@ impl GlobalSysvars {
     /// accessors. INSTANCE and NONE scopes have one node value; only a
     /// SESSION-only variable has no global copy (Go error 1238).
     pub fn get_for_global_scope(&self, name: &str) -> Result<String, VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
-        if !def.has_global_scope() && !def.has_instance_scope() && def.has_session_scope() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_INCORRECT_SCOPE.gen_with_stack_by_args(&[
-                    (name.to_ascii_lowercase()).into(),
-                    "SESSION".into(),
-                ]),
-            ));
-        }
+        let def = tidb_variable::find_sys_var_for_global_read(name)?;
         self.get(name).and_then(|value| global_get_hook(def, value))
     }
 
@@ -1088,17 +1072,9 @@ impl GlobalSysvars {
     /// is `errLocalVariable` (1228), the same error a `SET GLOBAL` on a
     /// session-only variable gets.
     pub fn set_instance(&self, name: &str, value: String) -> Result<(), VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        let def = tidb_variable::find_sys_var(name)?;
         if !def.is_read_only() && !def.has_instance_scope() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_LOCAL_VARIABLE
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(tidb_variable::error::local_variable(name));
         }
         self.write(name, value, SCOPE_INSTANCE)
     }
@@ -1223,25 +1199,12 @@ impl GlobalSysvars {
     /// Go `session.SetGlobalSysVar` / `SetInstanceSysVar`: validate the value
     /// and apply its explicit setter hook before notifying the cache.
     fn write(&self, name: &str, value: String, scope: u8) -> Result<(), VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        let def = tidb_variable::find_sys_var(name)?;
         if def.is_read_only() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_INCORRECT_SCOPE.gen_with_stack_by_args(&[
-                    (name.to_ascii_lowercase()).into(),
-                    "read only".into(),
-                ]),
-            ));
+            return Err(tidb_variable::error::incorrect_scope(name, "read only"));
         }
         if !def.has_global_scope() && !def.has_instance_scope() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_LOCAL_VARIABLE
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(tidb_variable::error::local_variable(name));
         }
         let lookup = |sibling: &str| self.get(sibling).ok();
         let validated = def
@@ -1411,25 +1374,12 @@ impl GlobalSysvars {
     /// Restores the registry default (`SET GLOBAL x = DEFAULT` against a
     /// table whose row the default replaces).
     pub fn reset(&self, name: &str) -> Result<(), VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        let def = tidb_variable::find_sys_var(name)?;
         if def.is_read_only() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_INCORRECT_SCOPE.gen_with_stack_by_args(&[
-                    (name.to_ascii_lowercase()).into(),
-                    "read only".into(),
-                ]),
-            ));
+            return Err(tidb_variable::error::incorrect_scope(name, "read only"));
         }
         if !def.has_global_scope() && !def.has_instance_scope() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_LOCAL_VARIABLE
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(tidb_variable::error::local_variable(name));
         }
         if !def.has_global_scope() {
             return self.reset_instance(name);
@@ -1447,25 +1397,12 @@ impl GlobalSysvars {
     /// Restores an INSTANCE-scoped value to its registry default, after the
     /// same scope validation as [`Self::set_instance`].
     pub fn reset_instance(&self, name: &str) -> Result<(), VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        let def = tidb_variable::find_sys_var(name)?;
         if def.is_read_only() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_INCORRECT_SCOPE.gen_with_stack_by_args(&[
-                    (name.to_ascii_lowercase()).into(),
-                    "read only".into(),
-                ]),
-            ));
+            return Err(tidb_variable::error::incorrect_scope(name, "read only"));
         }
         if !def.has_instance_scope() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_LOCAL_VARIABLE
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(tidb_variable::error::local_variable(name));
         }
         if def.has_global_scope() {
             // A `ScopeGlobal|ScopeInstance` variable's one value is its row.

@@ -366,7 +366,7 @@ fn try_to_get_mpp_hash_join(
     if prop.task_tp != TaskType::Root && prop.task_tp != TaskType::Mpp {
         return Vec::new();
     }
-    let join_type_name = LogicalJoin::join_type_name(op.join_type);
+    let join_type_name = op.join_type.string();
     if !tidb_expr::infer_pushdown::is_push_down_enabled(
         &ctx.expr_pushdown_blacklist,
         join_type_name,

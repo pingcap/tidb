@@ -1184,12 +1184,7 @@ fn column_default_from_meta(
             .map_err(|error| format!("its column {name} has a default: {}", error.message))?,
         )
     } else if !column.default_is_expr
-        && matches!(
-            column.get_type(),
-            tidb_datatype::FieldTypeCode::Date
-                | tidb_datatype::FieldTypeCode::Datetime
-                | tidb_datatype::FieldTypeCode::Timestamp
-        )
+        && column.get_type().is_type_time()
         && matches!(
             column.default_value.view(),
             Some(GoAnyView::String(bytes))

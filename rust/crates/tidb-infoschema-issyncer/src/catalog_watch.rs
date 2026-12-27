@@ -88,7 +88,8 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
-use tidb_goruntime::proc::JoinHandle;
+
+use crate::reload_signal::{ReloadError, ReloadLoop, ReloadSignal, ReloadWake, ReloadWaker};
 use std::time::Duration;
 
 use tidb_infoschema::SessionExtendedInfoSchema;
@@ -823,31 +824,6 @@ impl InfoCache {
     }
 }
 
-/// Why a reload thread could not be started or stopped.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CatalogReloadError {
-    /// A zero tick would spin the reload thread against PD without pause.
-    ZeroInterval,
-    /// The reload thread could not be created.
-    Spawn(String),
-    /// The reload thread panicked.
-    WorkerPanicked,
-}
-
-impl std::fmt::Display for CatalogReloadError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ZeroInterval => formatter.write_str("catalog reload interval must be nonzero"),
-            Self::Spawn(message) => {
-                write!(formatter, "failed to spawn catalog reloader: {message}")
-            }
-            Self::WorkerPanicked => formatter.write_str("catalog reloader panicked"),
-        }
-    }
-}
-
-impl std::error::Error for CatalogReloadError {}
-
 /// Counts of what the reload thread has done, for tests and for operators.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CatalogReloadStats {
@@ -888,16 +864,6 @@ impl StatCounters {
     }
 }
 
-#[derive(Debug, Default)]
-struct ReloadSignal {
-    shutdown: bool,
-    /// Set by a watch event, cleared by the pass it caused. One flag rather
-    /// than a count on purpose: several events arriving during one pass are
-    /// satisfied by the one following reload, exactly as Go's single-slot
-    /// watch channel collapses them.
-    nudged: bool,
-}
-
 /// A borrow-free reader of a reloader's [`CatalogReloadStats`].
 pub type CatalogReloadStatsSource = Arc<dyn Fn() -> CatalogReloadStats + Send + Sync>;
 
@@ -930,7 +896,7 @@ pub enum CatalogReloadPass {
 /// reloader by a moment cannot panic or block.
 #[derive(Clone, Debug)]
 pub struct CatalogReloadWaker {
-    signal: Arc<(Mutex<ReloadSignal>, Condvar)>,
+    signal: ReloadWaker,
     /// Completed reload passes, announced to the MDL check loop.
     passes: Arc<(Mutex<u64>, Condvar)>,
 }
@@ -938,15 +904,7 @@ pub struct CatalogReloadWaker {
 impl CatalogReloadWaker {
     /// Asks for one reload pass as soon as the thread can run it.
     pub fn nudge(&self) {
-        let (lock, condvar) = &*self.signal;
-        {
-            let mut state = match lock.lock() {
-                Ok(state) => state,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            state.nudged = true;
-        }
-        condvar.notify_all();
+        self.signal.nudge();
     }
 
     /// Go `MDLCheckLoop`'s `<-s.mdlCheckCh` arm beside its ticker: waits until
@@ -987,10 +945,8 @@ impl CatalogReloadWaker {
 /// node cannot outlive its own reloader or leak it.
 #[derive(Debug)]
 pub struct Syncer {
-    signal: Arc<(Mutex<ReloadSignal>, Condvar)>,
+    sync_loop: ReloadLoop<(), StatCounters>,
     passes: Arc<(Mutex<u64>, Condvar)>,
-    stats: Arc<StatCounters>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl Syncer {
@@ -1002,45 +958,19 @@ impl Syncer {
         catalog: Arc<InfoCache>,
         interval: Duration,
         mut pass: ReloadPass,
-    ) -> Result<Self, CatalogReloadError> {
-        if interval.is_zero() {
-            return Err(CatalogReloadError::ZeroInterval);
-        }
-        let signal = Arc::new((Mutex::new(ReloadSignal::default()), Condvar::new()));
+    ) -> Result<Self, ReloadError> {
         let passes = Arc::new((Mutex::new(0_u64), Condvar::new()));
-        let stats = Arc::new(StatCounters::default());
-        let worker_signal = Arc::clone(&signal);
         let worker_passes = Arc::clone(&passes);
-        let worker_stats = Arc::clone(&stats);
-        let worker = tidb_goruntime::go::Builder::new()
-            .name("catalog-reloader".to_owned())
-            .spawn(tidb_util::misc::recovered_or_quit("domain", "SyncLoop", move || {
-                let (lock, condvar) = &*worker_signal;
+        let sync_loop = ReloadLoop::spawn("SyncLoop", interval, move |signal: ReloadSignal, stats: Arc<StatCounters>| {
+            tidb_goruntime::go::Builder::new().name("catalog-reloader".to_owned()).spawn(tidb_util::misc::recovered_or_quit("domain", "SyncLoop", move || {
                 loop {
-                    // Waiting on the condvar rather than sleeping is what makes
-                    // shutdown prompt: a stop does not wait out the interval.
-                    let mut state = match lock.lock() {
-                        Ok(state) => state,
-                        Err(poisoned) => poisoned.into_inner(),
+                    let nudged = match signal.wait(interval) {
+                        ReloadWake::Stop => return,
+                        ReloadWake::Event(()) => true,
+                        ReloadWake::Tick => false,
                     };
-                    if !state.shutdown && !state.nudged {
-                        state = match condvar.wait_timeout(state, interval) {
-                            Ok((state, _)) => state,
-                            Err(poisoned) => poisoned.into_inner().0,
-                        };
-                    }
-                    let stopping = state.shutdown;
-                    // Clearing before the pass, not after, is what makes an
-                    // event that lands *during* a pass produce another one:
-                    // that event may describe a version this pass's snapshot
-                    // was taken too early to see.
-                    let nudged = std::mem::take(&mut state.nudged);
-                    drop(state);
-                    if stopping {
-                        return;
-                    }
                     if nudged {
-                        worker_stats.nudged.fetch_add(1, Ordering::AcqRel);
+                        stats.nudged.fetch_add(1, Ordering::AcqRel);
                     }
                     // Go `SyncLoop`: `failpoint.Inject("disableOnTickReload",
                     // func() { failpoint.Continue() })` on the ticker arm.
@@ -1050,27 +980,22 @@ impl Syncer {
                     {
                         continue;
                     }
-                    run_one_pass(&catalog, &worker_stats, &mut pass, nudged);
+                    run_one_pass(&catalog, &stats, &mut pass, nudged);
                     // Go `SyncLoop`: `select { case s.mdlCheckCh <- struct{}{}: default: }`.
                     let (count, waiting) = &*worker_passes;
                     *count.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
                     waiting.notify_all();
                 }
             }))
-            .map_err(|error| CatalogReloadError::Spawn(error.to_string()))?;
-        Ok(Self {
-            signal,
-            passes,
-            stats,
-            worker: Some(worker),
-        })
+        })?;
+        Ok(Self { sync_loop, passes })
     }
 
     /// A handle the etcd watch uses to wake this thread before its tick.
     #[must_use]
     pub fn waker(&self) -> CatalogReloadWaker {
         CatalogReloadWaker {
-            signal: Arc::clone(&self.signal),
+            signal: self.sync_loop.waker(),
             passes: Arc::clone(&self.passes),
         }
     }
@@ -1078,7 +1003,7 @@ impl Syncer {
     /// What the thread has done so far.
     #[must_use]
     pub fn stats(&self) -> CatalogReloadStats {
-        self.stats.snapshot()
+        self.sync_loop.counters().snapshot()
     }
 
     /// A handle that answers [`Self::stats`] without borrowing the reloader,
@@ -1086,36 +1011,16 @@ impl Syncer {
     /// syncer's restart sequence).
     #[must_use]
     pub fn stats_source(&self) -> CatalogReloadStatsSource {
-        let stats = Arc::clone(&self.stats);
+        let stats = Arc::clone(self.sync_loop.counters());
         Arc::new(move || stats.snapshot())
     }
 
-    /// Stops the thread and waits for it, reporting a panicking worker.
+    /// Stops the thread and waits for it; see [`ReloadLoop::shutdown`].
     ///
-    /// Idempotent: [`Drop`] calls it, so an explicit call is only needed when
-    /// the caller wants to observe the failure.
-    pub fn shutdown(&mut self) -> Result<(), CatalogReloadError> {
-        let (lock, condvar) = &*self.signal;
-        {
-            let mut state = match lock.lock() {
-                Ok(state) => state,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            state.shutdown = true;
-        }
-        condvar.notify_all();
-        match self.worker.take() {
-            Some(worker) => worker
-                .join()
-                .map_err(|_| CatalogReloadError::WorkerPanicked),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for Syncer {
-    fn drop(&mut self) {
-        let _ = self.shutdown();
+    /// # Errors
+    /// A panicked worker.
+    pub fn shutdown(&mut self) -> Result<(), ReloadError> {
+        self.sync_loop.shutdown()
     }
 }
 
@@ -1627,7 +1532,7 @@ mod tests {
             Box::new(|_| Ok(CatalogReloadPass::Unchanged)),
         )
         .unwrap_err();
-        assert_eq!(error, CatalogReloadError::ZeroInterval);
+        assert!(matches!(error, ReloadError::ZeroInterval(_)));
     }
 
     #[test]

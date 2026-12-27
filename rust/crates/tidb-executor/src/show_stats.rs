@@ -84,7 +84,7 @@
 //! concurrent: every fetcher is a plain nested loop appending to
 //! `e.result`. There is nothing to narrow.
 
-use tidb_datatype::{core_time_from_datetime, Datum, FieldTypeCode, Time, TimeType};
+use tidb_datatype::{from_go_time, Datum, FieldTypeCode, Time, TimeType};
 use tidb_stats::memory_usage::{ColumnMemUsage, IndexMemUsage};
 use tidb_stats::{Histogram, TopN};
 
@@ -104,7 +104,7 @@ use tidb_stats::Table;
 pub fn version_to_time<TZ: chrono::TimeZone>(version: u64, zone: &TZ) -> Option<Time> {
     let physical_millis = tikv_client::oracle::extract_physical(version);
     let instant = chrono::DateTime::from_timestamp_millis(physical_millis)?;
-    let core = core_time_from_datetime(instant.with_timezone(zone));
+    let core = from_go_time(instant.with_timezone(zone));
     Time::new(core, TimeType::DateTime, 0).ok()
 }
 

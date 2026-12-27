@@ -369,22 +369,6 @@ impl LogicalJoin {
         }
     }
 
-    /// Go `base.JoinType.String()` (`base/plan_base.go:353`), which is the
-    /// first field of [`Self::explain_info`].
-    #[must_use]
-    pub const fn join_type_name(join_type: LogicalJoinType) -> &'static str {
-        match join_type {
-            LogicalJoinType::Inner => "inner join",
-            LogicalJoinType::LeftOuter => "left outer join",
-            LogicalJoinType::RightOuter => "right outer join",
-            LogicalJoinType::Semi => "semi join",
-            LogicalJoinType::AntiSemi => "anti semi join",
-            LogicalJoinType::LeftOuterSemi => "left outer semi join",
-            LogicalJoinType::AntiLeftOuterSemi => "anti left outer semi join",
-            LogicalJoinType::FullOuter => "full outer join",
-        }
-    }
-
     /// Go `LogicalJoin.IsNAAJ()` (`logical_join.go:784`): a null-aware
     /// anti/semi join, i.e. one with null-aware equal conditions.
     #[must_use]
@@ -413,7 +397,7 @@ impl LogicalJoin {
     /// missing a condition.
     #[must_use]
     pub fn explain_info(&self) -> String {
-        let mut buffer = String::from(Self::join_type_name(self.join_type));
+        let mut buffer = String::from(self.join_type.string());
         for (label, count) in [
             ("equal", self.equal_conditions.len()),
             ("left cond", self.left_conditions.len()),

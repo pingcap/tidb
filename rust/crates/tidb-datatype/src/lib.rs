@@ -204,7 +204,7 @@ pub use mydecimal::{
     format_float_g_shortest, DecimalError, MyDecimal, RoundMode, MYDECIMAL_STRUCT_SIZE,
 };
 pub use mysql_time::{
-    core_time_from_datetime, date_fsp, format_int_width, get_frac_index, get_fsp, get_timezone,
+    from_go_time, date_fsp, format_int_width, get_frac_index, get_fsp, get_timezone,
     round_datetime_fraction, truncate_datetime_fraction, Time, TimeError, TimeType, TimezoneSuffix,
 };
 pub use numeric_helper::{

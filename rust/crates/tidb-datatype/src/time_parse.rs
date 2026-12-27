@@ -23,7 +23,7 @@ use tidb_goruntime::go_unicode::trim_space;
 
 use crate::mysql_time::{get_timezone_parts, TimezoneParts};
 use crate::{
-    check_fsp, core_time_from_datetime, get_frac_index, parse_frac, Converted,
+    check_fsp, from_go_time, get_frac_index, parse_frac, Converted,
     CoreTime, FieldTypeCode, ScalarConversionError, ScalarConversionEvent, Time,
     TimeError, TimeType, TimestampInterval,
 };
@@ -953,7 +953,7 @@ impl DatetimeFields<'_> {
             // America/Los_Angeles. Field arithmetic silently produced the UTC
             // answer for every session.
             let carried = core.to_datetime(timezone)? + chrono::Duration::seconds(1);
-            core = core_time_from_datetime(timezone.from_utc_datetime(&carried.naive_utc()));
+            core = from_go_time(timezone.from_utc_datetime(&carried.naive_utc()));
         }
 
         if let Some(suffix) = &self.timezone_suffix {
@@ -983,7 +983,7 @@ impl DatetimeFields<'_> {
             }
             let fixed = FixedOffset::east_opt(offset).ok_or(TimeError::InvalidDate)?;
             let source = core.to_datetime(&fixed)?;
-            core = core_time_from_datetime(source.with_timezone(timezone));
+            core = from_go_time(source.with_timezone(timezone));
         }
         Ok(core)
     }

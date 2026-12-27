@@ -107,21 +107,3 @@ fn multiple_definition() -> MysqlError {
     )
 }
 
-/// Go `checkListColumnsTypeAndValuesMatch`'s type check: whether a LIST
-/// COLUMNS column may have `field_type`.
-pub fn list_columns_type_allowed(field_type: &FieldType) -> bool {
-    use tidb_datatype::FieldTypeCode;
-    matches!(
-        field_type.code(),
-        FieldTypeCode::Tiny
-            | FieldTypeCode::Short
-            | FieldTypeCode::Int24
-            | FieldTypeCode::Long
-            | FieldTypeCode::LongLong
-            | FieldTypeCode::Date
-            | FieldTypeCode::Datetime
-            | FieldTypeCode::Duration
-            | FieldTypeCode::Varchar
-            | FieldTypeCode::String
-    )
-}

@@ -1251,7 +1251,7 @@ WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL";
                 }
                 if let (Some(Datum::Time(snapshot)), false) = (row.get(4), state.last_success_time.is_zero()) {
                     state.persisted_alert_snapshot_matches = snapshot.core_time()
-                        == tidb_datatype::core_time_from_datetime(state.last_success_time.naive_local().and_utc());
+                        == tidb_datatype::from_go_time(state.last_success_time.naive_local().and_utc());
                 }
                 match resolve_mv_identity_by_id(sctx, mview_id) {
                     Ok(Some((schema_name, mview_name, warning, overdue))) => {

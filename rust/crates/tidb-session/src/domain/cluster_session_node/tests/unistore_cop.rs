@@ -6560,11 +6560,10 @@ fn the_sysvar_loop_builds_the_cache_before_it_starts_as_go() {
         "REPLACE INTO mysql.global_variables VALUES ('tidb_mem_quota_query', '536870913')",
     );
     let live = crate::GlobalSysvars::from_cluster_rows([]);
-    let _reloader = tidb_domain_core::cluster_sysvar_seam::SysvarReloader::spawn(
+    let _reloader = tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop(
         live.clone(),
         stack.factory.advanced_sys_session_pool(),
         Duration::from_secs(3600),
-        tidb_domain_core::cluster_sysvar_seam::SysvarPublicationFence::default(),
     )
     .expect("the first rebuild runs on the domain's sessions");
     assert_eq!(live.get("tidb_mem_quota_query").unwrap(), "536870913");
@@ -6593,11 +6592,10 @@ fn test_rebuild_secure_transport() {
     );
     let live = crate::GlobalSysvars::new();
     tidb_tls::REQUIRE_SECURE_TRANSPORT.store(false, Ordering::SeqCst);
-    let mut reloader = tidb_domain_core::cluster_sysvar_seam::SysvarReloader::spawn(
+    let mut reloader = tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop(
         live.clone(),
         stack.factory.advanced_sys_session_pool(),
         Duration::from_secs(3600),
-        tidb_domain_core::cluster_sysvar_seam::SysvarPublicationFence::default(),
     )
     .unwrap();
     assert!(

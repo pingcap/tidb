@@ -2439,10 +2439,7 @@ impl FinalTableReader {
             let handle = handle_cols
                 .build_handle(&zone, row)
                 .map_err(|error| ExecError::internal(format!("{error:?}")))?;
-            let handle = match handle {
-                tidb_kv::Handle::Int(handle) => TableHandle::Int(handle.value()),
-                handle => TableHandle::Common(handle.encoded().to_vec()),
-            };
+            let handle = TableHandle::from(&handle);
             let partition = match (phys_tbl_id_idx, &self.partition_ids) {
                 (Some(index), Some(_)) => Some(row.get_int64(*index)),
                 _ => None,
@@ -2571,10 +2568,7 @@ impl PartialIndexWorker {
                             Some(pid) if !self.physical_ids.is_empty() => self.partition_index(pid)?,
                             _ => 0,
                         };
-                        let handle = match handle {
-                            tidb_kv::Handle::Int(handle) => TableHandle::Int(handle.value()),
-                            handle => TableHandle::Common(handle.encoded().to_vec()),
-                        };
+                        let handle = TableHandle::from(&handle);
                         handles.push(HandleRef { handle, partition_index });
                         if let MergeSortKeys::Typed { chunk: keys, .. } = &mut sort_keys {
                             keys.append_row(row);
@@ -2809,10 +2803,7 @@ impl PartialTableWorker {
                             .position(|id| *id == pid)
                             .ok_or_else(|| ExecError::internal("index-merge partial read an unknown partition"))?
                     };
-                    let handle = match handle {
-                        tidb_kv::Handle::Int(handle) => TableHandle::Int(handle.value()),
-                        handle => TableHandle::Common(handle.encoded().to_vec()),
-                    };
+                    let handle = TableHandle::from(&handle);
                     handles.push(HandleRef { handle, partition_index });
                     if let MergeSortKeys::Typed { chunk: keys, .. } = sort_keys {
                         keys.append_row_by_col_idxs(row, Some(&self.sort_key_columns));

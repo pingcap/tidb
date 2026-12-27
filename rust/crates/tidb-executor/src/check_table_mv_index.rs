@@ -34,7 +34,6 @@ use tidb_proto::tipb;
 use tidb_table::tables::{Index, TableCommon};
 use tidb_terror::MysqlError;
 
-use crate::admin_check::table_handle_of;
 use crate::fast_check_table::FastCheckTableExec;
 use crate::range_group_merge::SelectResult as _;
 use crate::{DriverError, StmtContext};
@@ -304,7 +303,7 @@ impl MvIndexChecker<'_> {
         let handle_encode = |handle: &Handle| {
             Some(tidb_tablecodec::table_key::encode_row_key_with_handle(
                 handle_physical_id(handle, target.index_phy_id),
-                &table_handle_of(handle).record_handle(),
+                &tidb_table::tables::TableHandle::from(handle).record_handle(),
             ))
         };
         let index_encode = |idx_row: &RecordData| self.gen_index_key(target, idx_row.values.clone(), &idx_row.handle).ok();
@@ -346,7 +345,7 @@ impl MvIndexChecker<'_> {
             .gen_index_key(
                 self.idx.read().id,
                 values,
-                Some(&table_handle_of(handle)),
+                Some(&tidb_table::tables::TableHandle::from(handle)),
                 handle_physical_id(handle, target.index_phy_id),
                 &self.statement.time_zone,
             )

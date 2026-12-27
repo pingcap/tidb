@@ -237,7 +237,7 @@ pub fn set_data_from_index_usage(
     collector: &tidb_stats_handle_usage_indexusage::Collector,
 ) -> Vec<Vec<Datum>> {
     use chrono::{DateTime, Local};
-    use tidb_datatype::{core_time_from_datetime, Time, TimeType};
+    use tidb_datatype::{from_go_time, Time, TimeType};
 
     fn usage_row(
         schema: &str,
@@ -251,7 +251,7 @@ pub fn set_data_from_index_usage(
             Datum::Null
         } else {
             let local: DateTime<Local> = usage.last_used_at.with_timezone(&Local);
-            let core = core_time_from_datetime(local);
+            let core = from_go_time(local);
             Datum::new_time(
                 Time::new(core, TimeType::Timestamp, 0)
                     .expect("fsp 0 is valid for TIDB_INDEX_USAGE timestamps"),

@@ -392,14 +392,7 @@ impl BaseFuncDesc {
             return Err(AggDescError::SumIntArgCount);
         }
         let arg = self.arg0_type(names::SUM_INT)?;
-        if !matches!(
-            arg.code(),
-            FieldTypeCode::Tiny
-                | FieldTypeCode::Short
-                | FieldTypeCode::Int24
-                | FieldTypeCode::Long
-                | FieldTypeCode::LongLong
-        ) {
+        if !arg.code().is_integer_type() {
             return Err(AggDescError::SumIntNonInteger);
         }
         let mut ret = FieldType::new(FieldTypeCode::LongLong);

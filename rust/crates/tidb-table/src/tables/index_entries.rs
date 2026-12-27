@@ -146,7 +146,7 @@ impl UniquePointRead {
                     let handle = handle.ok_or_else(|| {
                         KvTableError::Decode("index value contains no handle".to_owned())
                     })?;
-                    return Ok(Some((convert_handle(&handle), global_partition_id(&handle))));
+                    return Ok(Some((convert_handle(&handle), handle.partition_id())));
                 }
                 Err(StorageError::NotFound) => {}
                 Err(error) => return Err(KvTableError::from(error)),
@@ -298,7 +298,7 @@ impl TableCommon {
                     tidb_tablecodec::decode_index_handle(&key, &value, index.column_offsets.len())
                         .map_err(|e| KvTableError::Decode(format!("{e:?}")))?
                         .as_ref()
-                        .and_then(global_partition_id)
+                        .and_then(tidb_kv::Handle::partition_id)
                         .unwrap_or(physical_id)
                 } else {
                     physical_id
@@ -1843,7 +1843,7 @@ impl TableCommon {
                             })?;
                         Ok((
                             convert_handle(&handle),
-                            route.or_else(|| global_partition_id(&handle)),
+                            route.or_else(|| handle.partition_id()),
                         ))
                     })
                     .transpose()
@@ -1883,13 +1883,6 @@ fn json_element_datum(element: &tidb_datatype::BinaryJSON) -> Result<Datum, KvTa
 ///
 /// A distinct entry keeps the handle in its value; a non-distinct entry keeps
 /// it appended to its key, which is the same split Go's index reader makes.
-/// The partition a global index entry's value records for its row.
-fn global_partition_id(handle: &tidb_kv::Handle) -> Option<i64> {
-    match handle {
-        tidb_kv::Handle::Partition(partition) => Some(partition.partition_id()),
-        _ => None,
-    }
-}
 
 /// A kv handle as a table handle.
 pub fn convert_handle(handle: &tidb_kv::Handle) -> TableHandle {

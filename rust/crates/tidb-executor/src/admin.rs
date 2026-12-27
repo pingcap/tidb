@@ -377,7 +377,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         &mut self,
         show: &tidb_ast::AdminShowSlowStmt,
     ) -> Result<StmtOutput, DriverError> {
-        use tidb_datatype::{core_time_from_datetime, Time, TimeType};
+        use tidb_datatype::{from_go_time, Time, TimeType};
         let records = tidb_domain::topn_slow_query::show_slow_query(&show.mode, show.count);
         let varchar = || FieldType::new(FieldTypeCode::Varchar);
         let rows = records
@@ -395,13 +395,13 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                     Datum::Bytes(tidb_hack::raw_bytes::string_into_bytes(record.sql)),
                     Datum::new_time(
                         Time::new(
-                            core_time_from_datetime(start),
+                            from_go_time(start),
                             TimeType::Timestamp,
                             6,
                         )
                         .unwrap_or_else(|_| {
                             Time::new(
-                                core_time_from_datetime(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH.with_timezone(&chrono::Local)),
+                                from_go_time(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH.with_timezone(&chrono::Local)),
                                 TimeType::Timestamp,
                                 0,
                             )
