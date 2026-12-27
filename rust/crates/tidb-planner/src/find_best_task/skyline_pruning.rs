@@ -12,6 +12,7 @@
 //! Which access paths of a data source are worth costing for a property:
 //! the candidate and skyline-pruning half of Go `find_best_task.go`.
 
+use tidb_model::TableInfoHolder;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_kv::store_type::StoreType;

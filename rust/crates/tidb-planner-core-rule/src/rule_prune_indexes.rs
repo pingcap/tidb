@@ -15,6 +15,7 @@
 //! Go `pkg/planner/core/rule/rule_prune_indexes.go` at the access-path stage
 //! used by `CollectPredicateColumnsPoint`.
 
+use tidb_model::TableInfoHolder;
 use std::cmp::Ordering;
 use hashbrown::HashSet;
 
@@ -444,6 +445,7 @@ pub fn prune_data_source_with_options(
 
 #[cfg(test)]
 mod tests {
+    use tidb_model::TableInfoHolder;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
 

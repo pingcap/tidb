@@ -25,6 +25,7 @@
 //!
 //! What each group proves is named on the group.
 
+use tidb_model::TableInfoHolder;
 use tidb_ast::{QueryStmt, Stmt};
 use tidb_datatype::{
     FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone, UNSPECIFIED_LENGTH,

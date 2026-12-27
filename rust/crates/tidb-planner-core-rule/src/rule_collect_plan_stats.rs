@@ -20,6 +20,7 @@
 //! `true` means the histogram payload is required; `false` means metadata such
 //! as NDV is sufficient.
 
+use tidb_model::TableInfoHolder;
 use tidb_planner_property::stats_info::HistCollExt as _;
 use hashbrown::{HashMap, HashSet};
 
@@ -841,6 +842,7 @@ fn collect_column_stats_usage_with_pruner(
 
 #[cfg(test)]
 mod tests {
+    use tidb_model::TableInfoHolder;
     use std::cell::{Cell, RefCell};
 
     use tidb_datatype::{FieldType, FieldTypeCode};

@@ -2,6 +2,7 @@
 //! an access path delivers a required order, and the range groups a merge sort
 //! over it reads.
 
+use tidb_model::TableInfoHolder;
 use tidb_datatype::{Datum, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH};
 use tidb_expr::column::Column;
 use tidb_planner_core_operator_logicalop::DataSource;

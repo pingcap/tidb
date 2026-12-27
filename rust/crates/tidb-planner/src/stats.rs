@@ -17,6 +17,7 @@
 //! `utilfuncp.DeriveStats4DataSource` ([`CoreDataSourceStats`]), and the
 //! `cardinality.Selectivity` wrappers it estimates with.
 
+use tidb_model::TableInfoHolder;
 pub mod init_stats;
 pub mod stats_table;
 #[cfg(test)]

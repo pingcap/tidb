@@ -14,6 +14,7 @@
 //! `convertToIndexMergeScan`): the partial scans, the table scan that reads
 //! the handles they find, and the filters between them.
 
+use tidb_model::TableInfoHolder;
 use tidb_hack::shared::Shared;
 use tidb_expr::expression::{Expression, SharedConditions};
 use tidb_expression_aggregation::ByItems;

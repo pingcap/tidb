@@ -48,6 +48,7 @@
 //! Joins refuse toward [`crate::find_best_task`]'s own specialized search,
 //! which owns candidate enumeration for them.
 
+use tidb_model::TableInfoHolder;
 use tidb_planner_property::stats_info::HistCollExt as _;
 use hashbrown::{HashMap, HashSet};
 

@@ -15,6 +15,7 @@
 //! Derivation consumes expression, range and statistics inputs only. Physical
 //! property convergence and task construction belong to `find_best_task`.
 
+use tidb_model::TableInfoHolder;
 use tidb_planner_util::path::{AccessPath, SharedAccessPath};
 use super::AccessPathDerivationContext;
 use tidb_planner_core_operator_logicalop::DataSource;

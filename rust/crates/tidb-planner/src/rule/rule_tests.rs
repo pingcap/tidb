@@ -22,6 +22,7 @@
 //! decisions directly on hand-built plans: which node ends up where, which
 //! predicate travels how far, which column survives.
 
+use tidb_model::TableInfoHolder;
 use tidb_planner_core_base::PlanCacheMarker;
 use std::cell::RefCell;
 
@@ -2052,6 +2053,7 @@ pub(crate) fn push_down_topn(
 /// Partition-scoped index hints run through core's access-path hint
 /// resolution (`CoreAccessPathResolver`).
 mod partition_index_hints {
+    use tidb_model::TableInfoHolder;
     use tidb_planner_util::path::AccessPath;
     use tidb_planner_core_operator_logicalop::data_source::{DataSource, DataSourceIndexHint};
 

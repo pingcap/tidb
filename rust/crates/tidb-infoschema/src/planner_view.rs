@@ -17,6 +17,7 @@
 //! that projection of a [`SessionExtendedInfoSchema`], and the privilege and hypothetical-index
 //! state a statement's planning adds to it.
 
+use tidb_model::TableInfoHolder;
 use crate::table_source::SourceView;
 use crate::*;
 

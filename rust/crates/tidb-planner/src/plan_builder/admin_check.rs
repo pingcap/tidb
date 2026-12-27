@@ -18,6 +18,7 @@
 //! checked index (and partition), whose table scan names the handle's
 //! offsets (`HandleIdx`) for the lookup's value comparison.
 
+use tidb_model::TableInfoHolder;
 use std::collections::BTreeMap;
 
 use tidb_datatype::{FieldName, FieldType, FieldTypeCode, FieldTypeFlags};

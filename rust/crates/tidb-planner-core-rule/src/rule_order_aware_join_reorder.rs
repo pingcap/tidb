@@ -323,6 +323,7 @@ fn rewrite_ordering_for_projection(
 
 #[cfg(test)]
 mod tests {
+    use tidb_model::TableInfoHolder;
     use super::*;
     use tidb_planner_core_base::LogicalJoinType;
     use tidb_planner_core_operator_logicalop::data_source::DataSource;

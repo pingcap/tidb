@@ -14,6 +14,7 @@
 //! `SET` expression rewritten over `mockTablePlan` (`buildValuesListOfInsert`,
 //! `getInsertColExpr`).
 
+use tidb_model::TableInfoHolder;
 use tidb_hack::collect::CollectResults;
 use std::collections::BTreeMap;
 

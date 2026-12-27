@@ -1547,6 +1547,7 @@ fn can_reuse_injected_join_expr(expression: &Expression) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use tidb_model::TableInfoHolder;
     use super::*;
     use tidb_planner_core_operator_logicalop::data_source::DataSource;
     use tidb_planner_core_base::PlanIdAllocator;

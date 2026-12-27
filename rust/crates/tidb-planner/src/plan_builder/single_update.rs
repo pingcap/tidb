@@ -15,6 +15,7 @@
 //! `tidb_opt_write_row_id`, and a generated column accepts only `DEFAULT`
 //! (`IsDefaultExprSameColumn`), which leaves it to its expression.
 
+use tidb_model::TableInfoHolder;
 use tidb_ast::{Expr, UpdateKind, UpdateStmt};
 use tidb_datatype::{FieldName, FieldNameMetadata, IdentifierMetadata};
 use tidb_exprctx::Columns;

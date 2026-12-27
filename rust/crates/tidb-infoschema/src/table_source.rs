@@ -63,6 +63,7 @@
 //! * Privilege checks (`visitInfo`). See
 //!   `crate::plan_builder`'s header — dropped tree-wide, not narrowed here.
 
+use tidb_model::TableInfoHolder;
 use std::collections::BTreeMap;
 use tidb_mysql::PrivilegeType;
 use tidb_model::{DBInfo, GoShared, GoSharedPointerSlice, SchemaState, TableInfo};
@@ -112,6 +113,16 @@ pub struct SourceTable {
     pub table: Option<std::sync::Arc<tidb_table::tables::TableCommon>>,
 }
 
+impl tidb_model::TableInfoHolder for SourceTable {
+    fn table_info_handle(&self) -> Option<&tidb_model::GoShared<tidb_model::TableInfo>> {
+        self.table_info.as_ref()
+    }
+
+    fn table_info_handle_mut(&mut self) -> &mut Option<tidb_model::GoShared<tidb_model::TableInfo>> {
+        &mut self.table_info
+    }
+}
+
 impl SourceTable {
     /// Go `tblInfo.MaterializedViewBase != nil && MLogID != 0`: the table's
     /// DML writes a materialized view log.
@@ -123,44 +134,12 @@ impl SourceTable {
             .is_some_and(|mlog_id| mlog_id != 0)
     }
 
-    /// Go `TableInfo.GetPartitionInfo().Definitions[i].ID`.
-    #[must_use]
-    pub fn partition_definition_ids(&self) -> Vec<i64> {
-        self.partition_definitions(|definition| definition.id)
-    }
-
-    /// Go `TableInfo.GetPartitionInfo().Definitions[i].Name.O`.
-    #[must_use]
-    pub fn partition_definition_names(&self) -> Vec<String> {
-        self.partition_definitions(|definition| definition.name.original().to_owned())
-    }
-
     /// Go `TableInfo.GetPartitionInfo() != nil`.
     #[must_use]
     pub fn is_partitioned(&self) -> bool {
         self.table_info
             .as_ref()
             .is_some_and(|info| info.read().get_partition_info().is_some())
-    }
-
-    fn partition_definitions<U>(&self, map: impl FnMut(&tidb_model::PartitionDefinition) -> U) -> Vec<U> {
-        self.table_info
-            .as_ref()
-            .and_then(|info| info.read().get_partition_info())
-            .map(|partition| partition.read().definitions.map_visible(map))
-            .unwrap_or_default()
-    }
-
-    /// Sets the partition definitions' ids on a copy of `TableInfo` (fixtures).
-    pub fn set_partition_definition_ids(&mut self, ids: Vec<i64>) {
-        self.update_partition_definitions(ids.len(), |definition, position| definition.id = ids[position]);
-    }
-
-    /// Sets the partition definitions' names on a copy of `TableInfo` (fixtures).
-    pub fn set_partition_definition_names(&mut self, names: Vec<String>) {
-        self.update_partition_definitions(names.len(), |definition, position| {
-            definition.name = tidb_ast::CiString::new(names[position].clone());
-        });
     }
 
     /// Gives a copy of `TableInfo` a `PartitionInfo`, or removes it (fixtures).
@@ -174,28 +153,6 @@ impl SourceTable {
                     ..tidb_model::PartitionInfo::default()
                 }));
             }
-        });
-    }
-
-    fn update_partition_definitions(
-        &mut self,
-        len: usize,
-        mut update: impl FnMut(&mut tidb_model::PartitionDefinition, usize),
-    ) {
-        self.update_table_info(|info| {
-            let mut partition = info
-                .partition
-                .as_ref()
-                .map(|partition| partition.read().clone())
-                .unwrap_or_default();
-            let mut definitions = partition.definitions.snapshot();
-            definitions.resize_with(len, Default::default);
-            for (position, definition) in definitions.iter_mut().enumerate() {
-                update(definition, position);
-            }
-            partition.definitions = definitions.into();
-            partition.enable = true;
-            info.partition = Some(tidb_model::GoShared::new(partition));
         });
     }
 
@@ -263,156 +220,12 @@ impl SourceTable {
             .unwrap_or_default()
     }
 
-    /// The source table's Go `TableInfo.ID`.
-    #[must_use]
-    pub fn table_id(&self) -> i64 {
-        self.table_info.as_ref().map_or(0, |info| info.read().id)
-    }
-
-    /// The source table's Go `TableInfo.Name.O`.
-    #[must_use]
-    pub fn table_name(&self) -> tidb_ast::Name {
-        // The model's shared name: no copy.
-        self.table_info
-            .as_ref()
-            .map_or_else(tidb_ast::Name::default, |info| info.read().name.original_name())
-    }
-
-    /// Sets `TableInfo.ID` on a copy.
-    pub fn set_table_id(&mut self, id: i64) {
-        self.update_table_info(|info| info.id = id);
-    }
-
-    /// Sets `TableInfo.Name` on a copy.
-    pub fn set_table_name(&mut self, name: impl Into<String>) {
-        let name = tidb_ast::CiString::new(name.into());
-        self.update_table_info(|info| info.name = name);
-    }
-
-    /// The source table's Go `TableInfo.PKIsHandle`.
-    #[must_use]
-    pub fn pk_is_handle(&self) -> bool {
-        self.table_info.as_ref().is_some_and(|info| info.read().pk_is_handle)
-    }
-
-    /// The source table's Go `TableInfo.IsCommonHandle`.
-    #[must_use]
-    pub fn is_common_handle(&self) -> bool {
-        self.table_info.as_ref().is_some_and(|info| info.read().is_common_handle)
-    }
-
-    /// The source table's Go `TableInfo.CommonHandleVersion`.
-    #[must_use]
-    pub fn common_handle_version(&self) -> u16 {
-        self.table_info.as_ref().map_or(0, |info| info.read().common_handle_version)
-    }
-
-    /// Go `TableInfo.TempTableType != model.TempTableNone`.
-    #[must_use]
-    pub fn is_temporary(&self) -> bool {
-        self.table_info
-            .as_ref()
-            .is_some_and(|info| info.read().temp_table_type != tidb_model::TempTableType::NONE)
-    }
-
-    /// Go `TableInfo.TempTableType == model.TempTableLocal`.
-    #[must_use]
-    pub fn is_local_temporary(&self) -> bool {
-        self.table_info
-            .as_ref()
-            .is_some_and(|info| info.read().temp_table_type == tidb_model::TempTableType::LOCAL)
-    }
-
     /// Go `TableInfo.TableCacheStatusType == model.TableCacheStatusEnable`.
     #[must_use]
     pub fn is_cache_enabled(&self) -> bool {
         self.table_info.as_ref().is_some_and(|info| {
             info.read().table_cache_status_type == tidb_model::TableCacheStatusType::ENABLE
         })
-    }
-
-    /// Go `TableInfo.TableCacheStatusType != model.TableCacheStatusDisable`.
-    #[must_use]
-    pub fn is_cached(&self) -> bool {
-        self.table_info.as_ref().is_some_and(|info| {
-            info.read().table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE
-        })
-    }
-
-    /// Whether Go `TableInfo.Affinity` is non-nil.
-    #[must_use]
-    pub fn has_affinity(&self) -> bool {
-        self.table_info.as_ref().is_some_and(|info| info.read().affinity.is_some())
-    }
-
-    /// Marks `TableInfo` temporary (GLOBAL unless already LOCAL), or not, on
-    /// a copy.
-    pub fn set_is_temporary(&mut self, value: bool) {
-        self.update_table_info(|info| {
-            if !value {
-                info.temp_table_type = tidb_model::TempTableType::NONE;
-            } else if info.temp_table_type == tidb_model::TempTableType::NONE {
-                info.temp_table_type = tidb_model::TempTableType::GLOBAL;
-            }
-        });
-    }
-
-    /// Marks `TableInfo` a LOCAL temporary table, or a GLOBAL one when it was
-    /// LOCAL, on a copy.
-    pub fn set_is_local_temporary(&mut self, value: bool) {
-        self.update_table_info(|info| {
-            if value {
-                info.temp_table_type = tidb_model::TempTableType::LOCAL;
-            } else if info.temp_table_type == tidb_model::TempTableType::LOCAL {
-                info.temp_table_type = tidb_model::TempTableType::GLOBAL;
-            }
-        });
-    }
-
-    /// Sets `TableInfo.TableCacheStatusType` enabled or disabled, on a copy.
-    pub fn set_is_cached(&mut self, value: bool) {
-        self.update_table_info(|info| {
-            info.table_cache_status_type = if value {
-                tidb_model::TableCacheStatusType::ENABLE
-            } else {
-                tidb_model::TableCacheStatusType::DISABLE
-            };
-        });
-    }
-
-    /// Gives `TableInfo` an `Affinity`, or clears it, on a copy.
-    pub fn set_has_affinity(&mut self, value: bool) {
-        self.update_table_info(|info| {
-            info.affinity = value.then(|| tidb_model::GoShared::new(tidb_model::TableAffinityInfo::default()));
-        });
-    }
-
-    /// Sets `TableInfo.PKIsHandle` on a copy (see [`Self::update_table_info`]).
-    pub fn set_pk_is_handle(&mut self, value: bool) {
-        self.update_table_info(|info| info.pk_is_handle = value);
-    }
-
-    /// Sets `TableInfo.IsCommonHandle` on a copy.
-    pub fn set_is_common_handle(&mut self, value: bool) {
-        self.update_table_info(|info| info.is_common_handle = value);
-    }
-
-    /// Sets `TableInfo.CommonHandleVersion` on a copy.
-    pub fn set_common_handle_version(&mut self, value: u16) {
-        self.update_table_info(|info| info.common_handle_version = value);
-    }
-
-    /// Points `TableInfo` at an updated copy, for a fixture or a synthesized
-    /// table: the shared `TableInfo` other occurrences hold is never written
-    /// through.
-    pub fn update_table_info(&mut self, update: impl FnOnce(&mut TableInfo)) {
-        let mut info = self
-            .table_info
-            .as_ref()
-            .map(|info| info.read().clone())
-            .unwrap_or_default();
-        update(&mut info);
-        self.table_info = Some(GoShared::new(info));
     }
 
     /// Go `TableInfo.Indices`, in declaration order.
@@ -422,18 +235,6 @@ impl SourceTable {
             .as_ref()
             .map(|info| info.read().indices.iter_deref().collect())
             .unwrap_or_default()
-    }
-
-    /// Points `TableInfo` at a copy whose `Indices` are `indexes`; the shared
-    /// `TableInfo` is never written through.
-    pub fn set_table_indices(&mut self, indexes: Vec<GoShared<tidb_model::IndexInfo>>) {
-        let mut info = self
-            .table_info
-            .as_ref()
-            .map(|info| info.read().clone())
-            .unwrap_or_default();
-        info.indices = GoSharedPointerSlice::from_handles(indexes.into_iter().map(Some).collect());
-        self.table_info = Some(GoShared::new(info));
     }
 
     /// Whether the table has an available TiFlash replica, the one Go
@@ -452,11 +253,6 @@ impl SourceTable {
         self.table_info
             .as_ref()
             .and_then(|info| info.read().tiflash_replica.as_ref().map(|replica| replica.read().clone()))
-    }
-
-    /// Sets `TableInfo.TiFlashReplica` on a copy.
-    pub fn set_tiflash_replica(&mut self, replica: Option<tidb_model::TiFlashReplicaInfo>) {
-        self.update_table_info(|info| info.tiflash_replica = replica.map(GoShared::new));
     }
 
     /// Attaches the metadata objects that Go's preprocessor records in
@@ -716,6 +512,7 @@ pub struct SourceView {
 
 #[cfg(test)]
 mod tests {
+    use tidb_model::TableInfoHolder;
     use super::{SourceColumn, SourceTable};
     use tidb_datatype::{FieldType, FieldTypeCode};
 

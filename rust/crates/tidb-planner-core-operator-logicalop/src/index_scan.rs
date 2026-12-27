@@ -36,6 +36,7 @@
 //!   this crate's [`PhysicalProperty`] does not carry; the dependency-closed
 //!   inner half is [`matches_indices_prop`].
 
+use tidb_model::TableInfoHolder;
 use tidb_datatype::UNSPECIFIED_LENGTH;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;

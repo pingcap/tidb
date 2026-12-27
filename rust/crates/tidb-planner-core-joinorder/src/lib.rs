@@ -2535,6 +2535,7 @@ fn is_deterministic_const_expression(expression: &Expression) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use tidb_model::TableInfoHolder;
     use super::*;
     use tidb_planner_core_operator_logicalop::data_source::DataSource;
     use tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual;

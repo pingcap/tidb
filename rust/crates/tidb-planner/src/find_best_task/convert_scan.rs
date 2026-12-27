@@ -13,6 +13,7 @@
 //! `find_best_task.go`'s `convertToTableScan`, `convertToIndexScan` and
 //! `convertToSampleTable`).
 
+use tidb_model::TableInfoHolder;
 use tidb_hack::shared::Shared;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;

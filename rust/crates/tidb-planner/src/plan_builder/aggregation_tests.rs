@@ -17,6 +17,7 @@
 //!
 //! What each group proves is named on the group.
 
+use tidb_model::TableInfoHolder;
 use std::collections::BTreeMap;
 
 use tidb_ast::{Expr, SelectStmt, Stmt};

@@ -20,6 +20,7 @@
 //! none of it reachable from this crate. Each expectation cites the Go rule
 //! it checks instead.
 
+use tidb_model::TableInfoHolder;
 use tidb_ast::CiString;
 use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_expr::column::Column;

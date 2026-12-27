@@ -14,6 +14,7 @@
 
 //! Bottom-up `ExtractFD` dispatch from pinned Go logical operators.
 
+use tidb_model::TableInfoHolder;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{column_refs, extract_cor_columns};
@@ -712,6 +713,7 @@ impl LogicalPlan {
 
 #[cfg(test)]
 mod tests {
+    use tidb_model::TableInfoHolder;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
     use tidb_expr::column::{Column, CorrelatedColumn};

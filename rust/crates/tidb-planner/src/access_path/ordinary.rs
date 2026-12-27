@@ -11,6 +11,7 @@
 
 //! Range/filter derivation shared by ordinary and index-merge alternatives.
 
+use tidb_model::TableInfoHolder;
 use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_planner_util::path::AccessPath;
 use super::AccessPathDerivationContext;

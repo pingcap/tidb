@@ -15,6 +15,7 @@
 //! source has none, by `schema.table`; only a source that is a base table may
 //! be deleted from.
 
+use tidb_model::TableInfoHolder;
 use std::collections::BTreeMap;
 
 use tidb_ast::{DeleteKind, DeleteStmt, Join, JoinNode, TableRef};

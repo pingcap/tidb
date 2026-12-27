@@ -20,6 +20,7 @@
 //! no session for. Each test therefore states the CONTRACT of one ported Go
 //! body directly: what it classifies, what it keeps, what it drops.
 
+use tidb_model::TableInfoHolder;
 use tidb_planner_property::ColumnSortItem;
 
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};

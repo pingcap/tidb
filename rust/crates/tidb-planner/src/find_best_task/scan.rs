@@ -14,6 +14,7 @@
 //! `convertToIndexScan`) and the index join's inner builders
 //! (`constructDS2TableScanTask`, `constructDS2IndexScanTask`).
 
+use tidb_model::TableInfoHolder;
 use tidb_hack::shared::Shared;
 use tidb_expr::expression::{Expression, SharedConditions};
 use tidb_expr::schema::Schema;

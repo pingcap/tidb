@@ -164,6 +164,7 @@
 //!   recursion flag are all there now. The two fields that stay narrowed
 //!   (`ConsumerCount` and `limitLP`) are named in [`cte`]'s own narrowings.
 
+use tidb_model::TableInfoHolder;
 pub mod aggregation;
 pub mod analyze;
 #[cfg(test)]

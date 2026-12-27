@@ -15,6 +15,7 @@
 //! columns of read-only sources, and the layout of each updated table in a
 //! row of the pruned read (`buildUpdateTblColPosInfos`).
 
+use tidb_model::TableInfoHolder;
 use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_ast::{Expr, SelectStmt, UpdateKind, UpdateStmt};

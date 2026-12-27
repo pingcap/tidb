@@ -1,5 +1,6 @@
 //! Go `pkg/planner/core/planbuilder.go`: `PlanBuilder.buildImportInto`.
 
+use tidb_model::TableInfoHolder;
 use super::{
     PlanBuilder,
     insert_values::InsertTarget,

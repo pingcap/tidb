@@ -21,6 +21,7 @@
 //! table's foreign key references -- the last is the caller's `has_fk` --
 //! and a table with an MV log.
 
+use tidb_model::TableInfoHolder;
 use std::collections::BTreeSet;
 
 use tidb_ast::SelectStmt;

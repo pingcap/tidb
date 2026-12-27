@@ -103,6 +103,7 @@
 //!   [`PlanBuilder::view_depth`]; recursion is refused by the name-keyed
 //!   stack, and the counter's only reader is the `ErrViewNoExplain` arm.
 
+use tidb_model::TableInfoHolder;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 

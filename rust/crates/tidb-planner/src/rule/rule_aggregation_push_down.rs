@@ -997,6 +997,7 @@ impl LogicalOptRule for AggregationPushDownSolver {
 
 #[cfg(test)]
 mod tests {
+    use tidb_model::TableInfoHolder;
     use super::*;
     use tidb_planner_core_operator_logicalop::data_source::DataSource;
     use crate::rule::rule_tests::test_context;

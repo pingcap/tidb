@@ -1,4 +1,5 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
+use tidb_model::TableInfoHolder;
 use super::*;
 use tidb_model::table::FKInfo;
 use tidb_model::SchemaState;

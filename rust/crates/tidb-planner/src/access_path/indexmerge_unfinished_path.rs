@@ -14,6 +14,7 @@
 //! IndexMerge path, with `generateNormalIndexPartialPath` and
 //! `accessPathsForConds` of `indexmerge_path.go`.
 
+use tidb_model::TableInfoHolder;
 use tidb_expr::expression::Expression;
 use tidb_expr::expr_util::normal_form::{flatten_dnf_conditions, split_cnf_items};
 use tidb_planner_core_base::PlanError;
