@@ -43,6 +43,12 @@ struct Nodes {
     /// to test network partition, we allow multiple owners
     owner_indices: HashMap<String, usize>,
     node_indices: HashMap<String, usize>,
+    /// The nodes that start: live already, as a server stores its server info
+    /// before it initializes its row of `dist_framework_meta` (Go
+    /// `Domain.Init`, then `InitDistTaskLoop`). Go's fixture does the two the
+    /// other way round, and a scheduler that looks in between deletes the row
+    /// as a dead node's, which only `recoverMetaLoop` puts back after 90 s.
+    starting: Vec<String>,
     nodes: Vec<TidbNode>,
 }
 
@@ -172,6 +178,8 @@ impl TestDxfContext {
     /// The node's executor manager cannot start.
     pub fn scale_out_by(&self, id: &str, owner: bool) {
         tidb_logutil::bg_logger().info(&format!("scale out node of id = {id}, owner = {owner}"), &[]);
+        self.mu.write().unwrap().starting.push(id.to_owned());
+        self.update_live_exec_ids();
         let exe_mgr = tidb_dxf_taskexecutor::Manager::new(
             &self.ctx,
             id,
@@ -185,6 +193,7 @@ impl TestDxfContext {
 
         {
             let mut mu = self.mu.write().unwrap();
+            mu.starting.retain(|starting| starting != id);
             mu.nodes.push(node);
             let idx = mu.nodes.len() - 1;
             mu.node_indices.insert(id.to_owned(), idx);
@@ -211,7 +220,7 @@ impl TestDxfContext {
 
     fn update_live_exec_ids(&self) {
         let mu = self.mu.read().unwrap();
-        let exec_ids = mu.nodes.iter().map(|node| node.id.clone()).collect();
+        let exec_ids = mu.nodes.iter().map(|node| &node.id).chain(&mu.starting).cloned().collect();
         tidb_dxf_scheduler::set_mock_server_info(exec_ids);
     }
 

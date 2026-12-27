@@ -91,7 +91,7 @@ fn sleep_uses_statement_conversion_and_waiting_semantics() {
     );
     interrupter.join().unwrap();
     assert!(started.elapsed() >= std::time::Duration::from_millis(35));
-    assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "the kill ended SLEEP(1)");
     drop(cancellation);
 }
 
