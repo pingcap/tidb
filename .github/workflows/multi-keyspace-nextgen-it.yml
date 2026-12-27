@@ -327,8 +327,10 @@ jobs:
           #!/bin/bash
           command -v gdb > /dev/null || { sudo apt-get update; sudo apt-get install -y gdb; } > /dev/null 2>&1
           sudo ss -tnpo > "$RUNNER_TEMP/hang-connections.out" 2>&1
-          # -iex: before gdb attaches, which itself prints a frame.
+          # -iex: before gdb attaches, which itself prints a frame. A service whose
+          # stacks were saved keeps them when the other is tried again.
           stacks() {
+            grep -qs "^#0" "$RUNNER_TEMP/hang-$1.out" && return
             sudo timeout 120 gdb -iex "set pagination off" -iex "set print frame-arguments none" \
               -iex "set print entry-values no" -p "$2" -batch -ex "thread apply all bt 60" > "$RUNNER_TEMP/hang-$1.out" 2>&1
           }
@@ -340,7 +342,8 @@ jobs:
           # ending for ten minutes (the longest takes under four) is a hang.
           ( while sleep 60; do
               last=$(stat -c %Y "$RUNNER_TEMP"/it-*.out 2>/dev/null | sort -n | tail -1 || true)
-              if [ -n "$last" ] && [ $(($(date +%s) - last)) -gt 600 ] && ! grep -qs "^#0" "$RUNNER_TEMP/hang-tidb-server.out"; then
+              if [ -n "$last" ] && [ $(($(date +%s) - last)) -gt 600 ] && \
+                ! { grep -qs "^#0" "$RUNNER_TEMP/hang-tidb-server.out" && grep -qs "^#0" "$RUNNER_TEMP/hang-rustfs.out"; }; then
                 echo "::warning::no case ended for ten minutes: stacks are in the logs artifact"
                 "$RUNNER_TEMP/dump-hang.sh" "$store_pid" || true
               fi
