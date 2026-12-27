@@ -1027,6 +1027,14 @@ impl TxnManager {
     fn record_commit_ts(session: &mut Session, commit_ts: u64) -> Result<(), SqlQueryError> {
         if commit_ts != 0 {
             if commit_ts < session.vars.last_commit_ts {
+                tidb_logutil::bg_logger().error(
+                    "check lastCommitTS failed",
+                    &[
+                        tidb_log::Field::new("sessionLastCommitTS", tidb_log::Value::U64(session.vars.last_commit_ts)),
+                        tidb_log::Field::new("txnLastCommitTS", tidb_log::Value::U64(commit_ts)),
+                        tidb_log::Field::new("sql", tidb_log::Value::Str(session.sql_for_log())),
+                    ],
+                );
                 return Err(SqlQueryError::unknown(format!(
                     "txn commit_ts:{commit_ts} is before session last_commit_ts:{}",
                     session.vars.last_commit_ts
@@ -1122,6 +1130,7 @@ impl TxnManager {
     /// failed.
     pub(crate) fn log_can_not_retry(&self, session: &Session, error: &SqlQueryError) {
         if let Some(ended) = self.failed_commit {
+            session.log_assertion_failure(error);
             log_can_not_retry_txn(session, error, ended.pessimistic);
         }
     }
@@ -1456,6 +1465,7 @@ impl TxnManager {
             Err(error) => {
                 self.buffer.reset();
                 session.clear_txn_writes();
+                session.log_assertion_failure(&error);
                 let error = hooks.rewrite_write_conflict(error);
                 log_can_not_retry_txn(session, &error, pessimistic);
                 log_commit_failed(session, &error);
@@ -1861,16 +1871,9 @@ impl TxnEvents {
     }
 }
 
-/// Go `errIsNoisy`: errors the client made, which are not logged.
-fn err_is_noisy(error: &SqlQueryError) -> bool {
-    [&tidb_kv::ERR_KEY_EXISTS, &tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET]
-        .iter()
-        .any(|noisy| error.identity == Some(noisy.identity()))
-}
-
 /// Go `doCommitWithRetry`'s log of a failed commit it does not retry.
 fn log_can_not_retry_txn(session: &Session, error: &SqlQueryError, pessimistic: bool) {
-    if err_is_noisy(error) {
+    if crate::session_log::err_is_noisy(error.identity) {
         return;
     }
     use tidb_log::{Field, Value};
@@ -1892,7 +1895,7 @@ fn log_can_not_retry_txn(session: &Session, error: &SqlQueryError, pessimistic: 
 /// Go `doCommitWithRetry`'s last log; the transaction is over, so its
 /// `GoString` is the invalid one.
 fn log_commit_failed(session: &Session, error: &SqlQueryError) {
-    if err_is_noisy(error) {
+    if crate::session_log::err_is_noisy(error.identity) {
         return;
     }
     session.logger().warn(

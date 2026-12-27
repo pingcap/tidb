@@ -71,7 +71,7 @@ use tidb_store_driver_txn::cluster_table_storage::{
     LockKeysOutcome, MaxTsSnapshot,
     PreparedStatementSnapshot, SessionTransaction, StatementSnapshot,
 };
-use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::ClusterSnapshot;
@@ -80,13 +80,6 @@ use tidb_kv::storage::StorageError;
 use tidb_kv::driver::transaction_error::{RedactArg, Redaction};
 use tidb_kv::transaction::SchemaLeaseChecker;
 
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
-
-/// Carries a commit's own client-visible triple onto the wire, so a 9007 stays
-/// a 9007 instead of collapsing into the generic 1105.
-pub fn sql_error(error: LockSqlError) -> SqlQueryError {
-    tidb_store_driver_error::sql_query_error::lock_sql_error(&error)
-}
 
 /// Go `session.tryReplaceWriteConflictError` (`pkg/session/session.go:913`):
 /// "adds more information about the table in the error message" of a
@@ -1215,7 +1208,7 @@ where
             Err(error) => Err(error),
         };
         committed.map(|_| ()).map_err(|error| {
-            sql_error(tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error))
+            tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error)
         })
     }
 
@@ -1319,7 +1312,7 @@ where
     }
 
     fn commit(self: Box<Self>, buffer: &MutationBuffer) -> Result<u64, SqlQueryError> {
-        SessionTransaction::commit(*self, buffer).map_err(sql_error)
+        SessionTransaction::commit(*self, buffer)
     }
 
     fn rollback(self: Box<Self>) -> Result<(), String> {

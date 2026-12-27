@@ -281,10 +281,10 @@ fn txn_write_throughput_sli_matches_source() {
 #[test]
 fn an_undetermined_cluster_commit_reaches_the_connection_fatal_identity() {
     // Go `ToTiDBErr`'s `ErrResultUndetermined` of a lost commit response.
-    let lock_error = commit_lock_error_of(tikv_client::Error::UndeterminedError(Box::new(
+    let lock_error = commit_error_of(tikv_client::Error::UndeterminedError(Box::new(
         tikv_client::Error::StringError("commit response lost".to_owned()),
     )));
-    let query_error = super::super::sql_error(lock_error);
+    let query_error = lock_error;
     assert_undetermined_closes_without_packet(&query_error);
 }
 

@@ -15,13 +15,49 @@
 //! What `pkg/session/session.go` puts into its logs: the connection's logger,
 //! the session's description and a statement's text.
 
+use tidb_driver_error::DriverError;
 use tidb_executor::exec_stmt_observation::ExecStmtObservation as _;
 use tidb_log::{Field, Value};
+use tidb_logutil::zap_error;
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::TerrorIdentity;
 
 use crate::Session;
 
 /// Go `sqlLogMaxLen`.
 const SQL_LOG_MAX_LEN: usize = 1024;
+
+/// The error a statement ended with, as its observation reports it.
+#[derive(Debug)]
+pub struct StatementFailure {
+    /// Go `err.Error()`.
+    pub text: String,
+    /// The Go `*terror.Error` the failure was raised as.
+    pub identity: Option<TerrorIdentity>,
+    /// `ExecuteStmt` had returned: reading the statement's record set, or the
+    /// client's file it asked for, failed.
+    pub after_execute_stmt: bool,
+}
+
+impl From<&SqlQueryError> for StatementFailure {
+    fn from(error: &SqlQueryError) -> Self {
+        Self { text: error.error_string(), identity: error.identity, after_execute_stmt: false }
+    }
+}
+
+impl From<&DriverError> for StatementFailure {
+    fn from(error: &DriverError) -> Self {
+        let error = error.clone().to_mysql_error();
+        Self { text: error.error_string(), identity: error.identity, after_execute_stmt: false }
+    }
+}
+
+/// Go `errIsNoisy`: errors the client made, which are not logged.
+pub(crate) fn err_is_noisy(identity: Option<TerrorIdentity>) -> bool {
+    [&tidb_kv::ERR_KEY_EXISTS, &tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET]
+        .iter()
+        .any(|noisy| identity == Some(noisy.identity()))
+}
 
 impl Session {
     /// Go `logutil.Logger(ctx)` of a statement: a connection's id and session
@@ -93,6 +129,99 @@ impl Session {
             sql.extend_from_slice(format!("(len:{len})").as_bytes());
         }
         tidb_variable::slow_log::query_replacer(&String::from_utf8_lossy(&sql))
+    }
+
+    /// Go `ExecuteStmt`'s log of a statement that failed to compile; an internal
+    /// one is not logged, nor an EXECUTE that names no prepared statement, which
+    /// `ResetContextOfStmt` refuses before compiling.
+    pub(crate) fn log_compile_failure(&self, sql: &str, failure: &StatementFailure) {
+        let unknown_system_var = tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR.identity();
+        let stmt_not_found = tidb_plannererrors::ERR_STMT_NOT_FOUND.identity();
+        if self.vars.restricted_sql || failure.identity.is_some_and(|id| id == unknown_system_var || id == stmt_not_found) {
+            return;
+        }
+        let sql = tidb_parser::normalize(sql, self.redact_mode());
+        let expected = sql == "select $$";
+        let fields = [zap_error(&failure.text), Field::new("SQL", Value::Str(sql))];
+        if expected {
+            self.logger().debug("compile SQL failed, expected for this query", &fields);
+        } else {
+            self.logger().warn("compile SQL failed", &fields);
+        }
+    }
+
+    /// Go `ExecuteStmt`'s log of a statement whose run failed. A failure after
+    /// `ExecuteStmt` is the connection's to log.
+    pub(crate) fn log_run_failure(&self, failure: &StatementFailure) {
+        if failure.after_execute_stmt || err_is_noisy(failure.identity) {
+            return;
+        }
+        self.logger().warn(
+            "run statement failed",
+            &[
+                Field::new("schemaVersion", Value::I64(self.info_schema_version().unwrap_or(0))),
+                zap_error(&failure.text),
+                Field::new("session", Value::Str(self.string())),
+            ],
+        );
+    }
+
+    /// Go `handleAssertionFailure`'s log: the key a commit found in a state its
+    /// statement had ruled out, with the key's history in the store.
+    pub(crate) fn log_assertion_failure(&self, error: &SqlQueryError) {
+        let Some(failed) = error.cause_of::<tikv_client::proto::kvrpcpb::AssertionFailed>() else {
+            return;
+        };
+        let mode = self.redact_log_mode();
+        if mode == "ON" {
+            return;
+        }
+        let key = failed.key.as_slice();
+        let is_record = tidb_tablecodec::is_record_key(key);
+        let table = if is_record || tidb_tablecodec::table_key::is_index_key(key) {
+            let id = tidb_tablecodec::table_key::decode_table_id(key);
+            let Some(table) = tidb_telemetry::Session::info_schema(self).physical_table_info_by_id(id) else {
+                let key = tidb_tablecodec::table_key::hex(key);
+                let fields = [Field::new("tableID", Value::I64(id)), Field::new("key", Value::Str(key))];
+                self.logger().warn("cannot find table by id", &fields);
+                return;
+            };
+            // Reading the store parks, which must not hold the table's lock.
+            let table = table.read().clone();
+            Some(table)
+        } else {
+            None
+        };
+        let index = match &table {
+            Some(table) if !is_record => {
+                let id = match tidb_tablecodec::table_key::decode_index_key(key) {
+                    Ok((_, id, _)) => id,
+                    Err(error) => {
+                        self.logger().error("assertion failed but cannot decode index key", &[zap_error(error)]);
+                        return;
+                    }
+                };
+                let Some(index) = table.indices.iter_deref().find(|index| index.read().id == id) else {
+                    return;
+                };
+                let index = index.read().clone();
+                Some(index)
+            }
+            _ => None,
+        };
+        let decode = match (&index, &table) {
+            (Some(index), _) => Some(tidb_logutil_consistency::decode_index_mvcc_data(index)),
+            (None, Some(table)) => Some(tidb_logutil_consistency::decode_row_mvcc_data(table)),
+            (None, None) => None,
+        };
+        let history = tidb_logutil_consistency::get_mvcc_by_key(&*self.region_store(), Some(key), decode.as_deref());
+        self.logger().error(
+            "assertion failed",
+            &[
+                Field::new("message", Value::Str(error.error_string())),
+                Field::new("mvcc history", Value::Str(tidb_redact::string_cow(&mode, history.as_str()).into_owned())),
+            ],
+        );
     }
 
     /// Go `s.retry`'s `TransactionRetry` sample: how many times the statement

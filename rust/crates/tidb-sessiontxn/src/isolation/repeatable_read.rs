@@ -20,7 +20,7 @@ use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_error::pessimistic_lock_error::{lock_error_to_sql_error, ERR_WRITE_CONFLICT};
-use tidb_store_driver_error::sql_query_error::{lock_sql_error, SqlQueryError};
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tidb_log::{Field, Level, Value};
@@ -213,7 +213,7 @@ pub(crate) fn prepare_lock_error_retry(
     if lock_err.code == ERR_WRITE_CONFLICT {
         let wait_time = cx.lock_wait_start_time().elapsed().unwrap_or_default();
         if wait_time.as_millis() >= u128::from(cx.lock_wait_timeout()) {
-            return Err(lock_sql_error(&lock_error_to_sql_error(&*tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT)));
+            return Err(lock_error_to_sql_error(&*tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT));
         }
         let logger = tidb_logutil::bg_logger();
         if logger.enabled(Level::Debug) {
@@ -470,7 +470,7 @@ mod tests {
                 assert!(matches!(action, Ok(crate::StmtErrorAction::RetryReady)));
                 std::mem::take(&mut *calls.lock().unwrap())
             };
-            assert_eq!(act(lock_sql_error(&lock_error_to_sql_error(&deadlock))), ["CancelFairLocking", "SetForUpdateTS(42)"]);
+            assert_eq!(act(lock_error_to_sql_error(&deadlock)), ["CancelFairLocking", "SetForUpdateTS(42)"]);
             let conflict = SqlQueryError { code: ERR_WRITE_CONFLICT, ..SqlQueryError::unknown("write conflict") };
             assert_eq!(act(conflict), ["SetForUpdateTS(42)"]);
         }

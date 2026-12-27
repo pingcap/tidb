@@ -72,7 +72,14 @@ impl PeerService {
         self
     }
 
+    #[cfg(test)]
     fn handle(&self, request: coprocessor::Request) -> coprocessor::Response {
+        self.handle_cop_request(request, "")
+    }
+
+    /// Go `rpcServer.handleCopRequest`; `source_addr` is the caller's IP, Go's
+    /// `SessionVars.SourceAddr`.
+    fn handle_cop_request(&self, request: coprocessor::Request, source_addr: &str) -> coprocessor::Response {
         // Go `copHandlerCtx`: the work done here names the statement the
         // request came from.
         let mut ctx = tikv_client::trace::TraceContext::new();
@@ -83,7 +90,7 @@ impl PeerService {
                 ..Default::default()
             });
         }
-        let execute = || tikv_client::trace::with_trace_context_blocking(ctx, || self.execute(request));
+        let execute = || tikv_client::trace::with_trace_context_blocking(ctx, || self.execute(request, source_addr));
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute)) {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => error_response(error),
@@ -108,7 +115,7 @@ impl PeerService {
 
     /// Go `CoprocessorDAGHandler.HandleRequest` (`buildDAGExecutor`, then
     /// the plan's executors and `buildUnaryResponse`).
-    fn execute(&self, request: coprocessor::Request) -> Result<coprocessor::Response, String> {
+    fn execute(&self, request: coprocessor::Request, source_addr: &str) -> Result<coprocessor::Response, String> {
         if request.tp != tidb_executor::coprocessor::REQ_TYPE_DAG {
             return Err(format!("unsupported request type {}", request.tp));
         }
@@ -148,13 +155,19 @@ impl PeerService {
             tidb_executor::coprocessor::PbPlanNode::Kill(kill) => {
                 let config = tidb_config::config_tree::config::get_global_config();
                 if config.enable_global_kill || config.compatible_kill_query {
+                    let (connection, query) = (kill.conn_id.unwrap_or(0), kill.query.unwrap_or(false));
                     // Go `executeKillStmt`'s `e.IsFromRemote` arm.
-                    tidb_executor::admin::kill_by_sql_stmt(
-                        &self.processes,
-                        kill.conn_id.unwrap_or(0),
-                        kill.query.unwrap_or(false),
-                        true,
-                    );
+                    if config.enable_global_kill {
+                        tidb_logutil::bg_logger().info(
+                            "Killing connection in current instance redirected from remote TiDB",
+                            &[
+                                tidb_log::Field::new("conn", tidb_log::Value::U64(connection)),
+                                tidb_log::Field::new("query", tidb_log::Value::Bool(query)),
+                                tidb_log::Field::new("sourceAddr", tidb_log::Value::Str(source_addr.to_owned())),
+                            ],
+                        );
+                    }
+                    tidb_executor::admin::kill_by_sql_stmt(&self.processes, connection, query, config.enable_global_kill);
                 }
                 tidb_executor::coprocessor::build_unary_response(&dag, &[], &[], &zone)?
             }
@@ -216,6 +229,16 @@ fn check_broadcast_query(query: &str) -> Result<(), String> {
     }
 }
 
+/// The IP of Go `peer.FromContext(ctx)`.
+fn source_addr<T>(request: &tonic::Request<T>) -> String {
+    request
+        .extensions()
+        .get::<crate::user_admin_handler::StatusPeer>()
+        .and_then(|peer| peer.remote_addr.parse::<std::net::SocketAddr>().ok())
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_default()
+}
+
 fn error_response(error: String) -> coprocessor::Response {
     coprocessor::Response {
         other_error: error,
@@ -241,13 +264,15 @@ impl PeerService {
     /// another runtime's context -- a `spawn_blocking` thread included.
     async fn handle_blocking(
         &self,
-        request: coprocessor::Request,
+        request: tonic::Request<coprocessor::Request>,
     ) -> Result<coprocessor::Response, tonic::Status> {
         let service = self.clone();
+        let source_addr = source_addr(&request);
+        let request = request.into_inner();
         let (respond, response) = tokio::sync::oneshot::channel();
         tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
             .name("peer-coprocessor".into()), move || {
-                let _ = respond.send(service.handle(request));
+                let _ = respond.send(service.handle_cop_request(request, &source_addr));
             })
             .map_err(|error| tonic::Status::internal(error.to_string()))?;
         response
@@ -262,14 +287,14 @@ impl tikvpb::tikv_server::Tikv for PeerService {
         &self,
         request: tonic::Request<coprocessor::Request>,
     ) -> Result<tonic::Response<coprocessor::Response>, tonic::Status> {
-        Ok(tonic::Response::new(self.handle_blocking(request.into_inner()).await?))
+        Ok(tonic::Response::new(self.handle_blocking(request).await?))
     }
 
     async fn coprocessor_stream(
         &self,
         request: tonic::Request<coprocessor::Request>,
     ) -> Result<tonic::Response<ReplyStream<coprocessor::Response>>, tonic::Status> {
-        let response = self.handle_blocking(request.into_inner()).await?;
+        let response = self.handle_blocking(request).await?;
         let responses = if response.other_error.is_empty() {
             let select = tipb::SelectResponse::decode(response.data)
                 .map_err(|e| tonic::Status::internal(e.to_string()))?;
@@ -311,6 +336,7 @@ impl tikvpb::tikv_server::Tikv for PeerService {
         request: tonic::Request<tonic::Streaming<tikvpb::BatchCommandsRequest>>,
     ) -> Result<tonic::Response<ReplyStream<tikvpb::BatchCommandsResponse>>, tonic::Status> {
         let service = self.clone();
+        let source_addr = source_addr(&request);
         let mut input = request.into_inner();
         Ok(tonic::Response::new(Box::pin(async_stream::try_stream! {
             while let Some(batch) = input.message().await? {
@@ -329,7 +355,7 @@ impl tikvpb::tikv_server::Tikv for PeerService {
                 let responses = commands.into_iter().map(|request| {
                     use tikvpb::batch_commands_response::response::Cmd;
                     let cmd = match request {
-                        Command::Cop(request) => Cmd::Coprocessor(service.handle(request).encode_to_vec().into()),
+                        Command::Cop(request) => Cmd::Coprocessor(service.handle_cop_request(request, &source_addr).encode_to_vec().into()),
                         Command::Empty(test_id) => Cmd::Empty(tikvpb::BatchCommandsEmptyResponse { test_id }.encode_to_vec().into()),
                     };
                     tikvpb::batch_commands_response::Response { cmd: Some(cmd) }
@@ -2338,10 +2364,20 @@ mod tests {
             String::new(),
             Some(target.clone()),
         );
+        let sink = Arc::new(tidb_log::MemorySink::default());
+        let config = tidb_log::Config { level: "info".into(), disable_timestamp: true, ..Default::default() };
+        let (logger, _) = tidb_log::init_test_logger(sink.clone(), &config).unwrap();
+        let _restore = tidb_log::replace_globals(logger);
         outbound
             .kill(&[info], global_id, true, &context, SessionTimeZone::utc_ref())
             .unwrap();
         assert_eq!(target.queries.load(Ordering::SeqCst), 2);
+        let logged = sink.string();
+        let line = format!(
+            "[\"Killing connection in current instance redirected from remote TiDB\"] [conn={}] [query=true] [sourceAddr=127.0.0.1]",
+            global_id.to_conn_id()
+        );
+        assert!(logged.contains(&line), "{logged}");
         drop(outbound);
         drop(server);
     }

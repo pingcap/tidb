@@ -18,6 +18,7 @@
 //! which its RPCs charge and its summary and Top RU read. Plan digest and
 //! RPC/network/CPU measurements are not connected yet; their empty values do
 //! not certify those execution-detail contracts.
+use crate::session_log::StatementFailure;
 use crate::*;
 use tidb_executor::exec_stmt_observation::{
     ExecStmtObservation as _, StatementObservation, StatementPhases,
@@ -211,6 +212,14 @@ impl Session {
             phases
                 .compile_started
                 .get_or_insert_with(tidb_goruntime::time::Instant::now);
+        }
+    }
+
+    /// The running statement compiled and its executor runs: a later error is
+    /// the run's.
+    pub(crate) fn end_compile(&self) {
+        if let Some(hooks) = self.statement_hooks() {
+            hooks.phase(tidb_sessionctx::StatementPhase::ExecutorReady);
         }
     }
 
@@ -813,6 +822,8 @@ impl Session {
             if observation.label.is_empty()
                 && stmt.label() != "Execute"
                 && !matches!(stmt, Stmt::Dml(_) | Stmt::Query(_))
+                // DO is planned, and begins, as the projection it is.
+                && !matches!(stmt, Stmt::Admin(admin) if matches!(&**admin, tidb_ast::AdminStmt::Do(_)))
             {
                 observe_control_statement_begin(
                     observation,
@@ -879,6 +890,7 @@ impl Session {
     pub(crate) fn finish_statement_observation(
         &mut self,
         result: &Result<StatementCompletion, DriverError>,
+        reading_rows: bool,
     ) {
         if self.routed_statement_observation_depth != 0 {
             return;
@@ -894,11 +906,11 @@ impl Session {
             }
             _ => self.result_rows_count(),
         };
-        let error = result
+        let failure = result
             .as_ref()
             .err()
-            .map(|error| error.error_string());
-        self.publish_statement_observation(result.is_ok(), affected_rows, result_rows, error);
+            .map(|error| StatementFailure { after_execute_stmt: reading_rows, ..error.into() });
+        self.publish_statement_observation(result.is_ok(), affected_rows, result_rows, failure);
     }
 
     /// Starts observation when durable completion belongs outside Session.
@@ -968,12 +980,12 @@ impl Session {
     }
 
     /// [`Self::finish_routed_statement_observation`] with the failed
-    /// statement's error text, which Go `recordLastQueryInfo` records.
+    /// statement's error, which Go logs and `recordLastQueryInfo` records.
     pub fn finish_routed_statement_observation_with_error(
         &mut self,
         succeeded: bool,
         affected_rows: u64,
-        error: Option<String>,
+        failure: Option<StatementFailure>,
     ) {
         if self.routed_statement_observation_depth == 0 {
             return;
@@ -992,9 +1004,9 @@ impl Session {
             // `FinishExecuteStmt`.
             let error_row = self.warnings.pop_if(|row| {
                 row.warning_level() == tidb_context::WarningLevel::Error
-                    && error.as_ref().is_some_and(|error| error.ends_with(row.message()))
+                    && failure.as_ref().is_some_and(|failure| failure.text.ends_with(row.message()))
             });
-            self.publish_statement_observation(succeeded, affected_rows, self.result_rows_count(), error);
+            self.publish_statement_observation(succeeded, affected_rows, self.result_rows_count(), failure);
             self.warnings.extend(error_row);
             self.mark_planless_statement(succeeded);
             self.refresh_process_status();
@@ -1007,12 +1019,12 @@ impl Session {
         succeeded: bool,
         affected_rows: u64,
         result_rows: i64,
-        error: Option<String>,
+        failure: Option<StatementFailure>,
     ) {
         // Go reads `StmtCtx.AffectedRows()`, where a failed statement keeps
         // the rows it counted before its error.
         let affected_rows = if succeeded { affected_rows } else { self.statement_affected_rows };
-        self.publish_statement_observation_inner(succeeded, affected_rows, result_rows, error);
+        self.publish_statement_observation_inner(succeeded, affected_rows, result_rows, failure);
         // Go `LazyInfo` renders the plan's encodings only while the
         // statement finishes (the summary, the slow log and the statement's
         // RU, just published), and the `ExecStmt` holding the plan goes with
@@ -1043,15 +1055,15 @@ impl Session {
         succeeded: bool,
         affected_rows: u64,
         result_rows: i64,
-        error: Option<String>,
+        failure: Option<StatementFailure>,
     ) {
         let detached = std::mem::take(&mut self.statement_detached);
         let Some(observation) = self.statement_observation.take() else {
             return;
         };
         let sql_digest = if observation.source.normalized.is_empty() { "" } else { observation.source.digest.as_str() };
-        self.trace_stmt_finish(sql_digest, &observation.label, succeeded, error.as_deref());
-        self.publish_observation_records(&observation, detached, succeeded, affected_rows, result_rows, error);
+        self.trace_stmt_finish(sql_digest, &observation.label, succeeded, failure.as_ref().map(|failure| failure.text.as_str()));
+        self.publish_observation_records(&observation, detached, succeeded, affected_rows, result_rows, failure);
         // The statement is over: its privilege check's slot lets go of its
         // phases, and the next statement resets them in place once nothing
         // else holds them (Go resets its cached `StmtCtx`).
@@ -1100,7 +1112,7 @@ impl Session {
         succeeded: bool,
         affected_rows: u64,
         result_rows: i64,
-        error: Option<String>,
+        failure: Option<StatementFailure>,
     ) {
         if self.session_extensions.has_stmt_event_listeners() {
             self.extension_statement = Some(crate::extension::StatementFacts::from_observation(
@@ -1168,6 +1180,10 @@ impl Session {
         {
             self.statement_handles.compile_failed = true;
             self.statement_stats.clear_ru_exec_context();
+            drop(phases);
+            if let Some(failure) = &failure {
+                self.log_compile_failure(&observation.source.text, failure);
+            }
             return;
         }
         self.count_resource_group_query();
@@ -1180,11 +1196,15 @@ impl Session {
             succeeded,
             affected_rows,
             result_rows,
-            error,
+            failure.as_ref().map(|failure| failure.text.clone()),
         );
+        drop(phases);
         // Go `runStmt`'s `logStmt`, which only a compiled statement reaches.
         if compiled {
             self.log_stmt(observation);
+        }
+        if let Some(failure) = &failure {
+            self.log_run_failure(failure);
         }
     }
 }

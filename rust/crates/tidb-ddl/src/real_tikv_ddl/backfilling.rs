@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use tidb_goruntime::chan::bounded;
 use tidb_kv::region_map::RegionStore;
 
-use super::{ClusterDdlError, LockSqlError};
+use super::{ClusterDdlError, SqlQueryError};
 
 /// Go `backfillTaskChanSize`.
 pub(super) const BACKFILL_TASK_CHAN_SIZE: usize = 128;
@@ -59,7 +59,7 @@ pub(super) enum BatchStep {
     /// The job is no longer runnable (Go `isReorgRunnable`).
     Interrupted,
     /// The reorganization's own SQL failure.
-    Failed(LockSqlError),
+    Failed(SqlQueryError),
 }
 
 /// How a physical table's backfill ended.
@@ -69,7 +69,7 @@ pub(super) enum TableRecordOutcome {
     /// The job was cancelled or paused.
     Interrupted,
     /// A batch failed.
-    Failed(LockSqlError),
+    Failed(SqlQueryError),
 }
 
 /// What [`write_physical_table_record`] runs its tasks with.
@@ -412,7 +412,7 @@ fn handle_backfill_task(
                 return result;
             }
             Err(error) => {
-                result.err = Some(TableRecordOutcome::Failed(LockSqlError::from(
+                result.err = Some(TableRecordOutcome::Failed(SqlQueryError::from(
                     tidb_terror::MysqlError::unknown(error.to_string()),
                 )));
                 return result;
@@ -488,7 +488,7 @@ pub(super) fn write_physical_table_record(
                             next_key: Vec::new(),
                             warnings: Vec::new(),
                             done: false,
-                            err: Some(TableRecordOutcome::Failed(LockSqlError::from(
+                            err: Some(TableRecordOutcome::Failed(SqlQueryError::from(
                                 tidb_terror::MysqlError::unknown("mock backfill error"),
                             ))),
                         };
@@ -520,7 +520,7 @@ pub(super) fn write_physical_table_record(
                             next_key: Vec::new(),
                             warnings: Vec::new(),
                             done: false,
-                            err: Some(TableRecordOutcome::Failed(LockSqlError::from(
+                            err: Some(TableRecordOutcome::Failed(SqlQueryError::from(
                                 tidb_terror::MysqlError::from_terror(
                                     &tidb_dbterror::ERR_REORG_PANIC.gen_with_stack_by_args(&[]),
                                 ),
@@ -781,7 +781,7 @@ mod tests {
             );
             tidb_goruntime::proc::sleep(Duration::from_millis(20));
             if start == b"f" && end == b"j" {
-                return Ok(BatchStep::Failed(LockSqlError::from(tidb_terror::MysqlError::unknown("dup"))));
+                return Ok(BatchStep::Failed(SqlQueryError::from(tidb_terror::MysqlError::unknown("dup"))));
             }
             Ok(BatchStep::Advanced { next_key: end.to_vec(), done: true, scanned: 1, added: 1, row_count: 1, batch_warnings: Vec::new() })
         };

@@ -66,9 +66,10 @@ use tidb_kv::transaction::{BufferMutation, SchemaLease, SchemaLeaseChecker};
 use crate::transaction::{TikvStorage, TikvTxn, StoreClient};
 use tidb_kv::Key;
 
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_store_driver_error::pessimistic_lock_error::{
     go_error_to_sql_error, lock_error_action, lock_error_to_sql_error,
-    write_conflict_sql_error, LockErrorAction, LockSqlError,
+    write_conflict_sql_error, LockErrorAction,
 };
 
 /// What one statement's lock acquisition came to -- the session layer's
@@ -90,13 +91,13 @@ pub enum LockKeysOutcome {
         /// as `generateWriteConflictForLockedWithConflict` renders it) or the
         /// retryable deadlock. The statement's provider decides whether the
         /// statement retries (`OnStmtErrorForNextAction`).
-        lock_error: LockSqlError,
+        lock_error: SqlQueryError,
     },
     /// The statement fails with this error and its locks are released; the
     /// transaction stays open (Go's statement-scoped 1205/1213 family).
-    StatementError(LockSqlError),
+    StatementError(SqlQueryError),
     /// The transaction itself is no longer usable.
-    TransactionError(LockSqlError),
+    TransactionError(SqlQueryError),
 }
 
 /// What a lock taken DURING execution (Go `PointGetExecutor.getAndLock`)
@@ -107,12 +108,12 @@ pub enum StatementLockFailure {
     /// Re-execute the statement reading at this advanced `for_update_ts`.
     Retry {
         /// Go's `lockErr` (see [`LockKeysOutcome::RetryStatement`]).
-        lock_error: LockSqlError,
+        lock_error: SqlQueryError,
     },
     /// The statement fails with this error; the transaction stays open.
-    Statement(LockSqlError),
+    Statement(SqlQueryError),
     /// The transaction itself is no longer usable.
-    Transaction(LockSqlError),
+    Transaction(SqlQueryError),
 }
 
 /// Where a statement's lock leaves its [`StatementLockFailure`] for the
@@ -1104,7 +1105,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             (Some(outcome), _) => Ok(outcome),
             (None, SessionTransactionState::Finished) => Err(invalid_txn()),
             (None, _) => {
-                let error = LockKeysOutcome::TransactionError(LockSqlError::from(
+                let error = LockKeysOutcome::TransactionError(SqlQueryError::from(
                     tidb_terror::MysqlError::unknown(
                         "a pessimistic lock requires a pessimistic transaction",
                     ),
@@ -1233,7 +1234,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// Returns the client-visible error of any 2PC that did not commit -- the
     /// 9007 of a lost race above all. The value is Go `CommitTS()`, 0 when
     /// nothing was written.
-    pub fn commit(self, buffer: &MutationBuffer) -> Result<u64, LockSqlError> {
+    pub fn commit(self, buffer: &MutationBuffer) -> Result<u64, SqlQueryError> {
         // The bound native transaction already owns the staged entries.
         // Commit consumes them directly without a second SQL mutation vector.
         self.commit_with(buffer, Vec::new())
@@ -1285,7 +1286,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         self,
         buffer: &MutationBuffer,
         extra: Vec<BufferMutation>,
-    ) -> Result<u64, LockSqlError> {
+    ) -> Result<u64, SqlQueryError> {
         // Go commits the same MemDB used by SQL. Transfer an unbound buffer
         // intact, including tombstone flags and assertions; an empty SQL handle
         // attaches to existing native lock metadata without replacing it.
@@ -1302,7 +1303,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         self,
         buffer: &MutationBuffer,
         extra: Vec<BufferMutation>,
-    ) -> Result<u64, LockSqlError> {
+    ) -> Result<u64, SqlQueryError> {
         // The staged keys' tables, read in the MemDB where they are: the
         // keys are not copied out for it.
         let schema_lease = self.schema_lease_checker.clone().map(|checker| {
@@ -1894,7 +1895,7 @@ pub fn physical_table_ids(mutations: &[BufferMutation]) -> Vec<i64> {
 /// Go session's commit error as the SQL error it reports:
 /// `handleAssertionFailure`, then `terror.ToSQLError`. A write conflict keeps
 /// its retry arguments.
-pub fn commit_sql_error(error: &(dyn std::error::Error + 'static)) -> LockSqlError {
+pub fn commit_sql_error(error: &(dyn std::error::Error + 'static)) -> SqlQueryError {
     if let Some(crate::txn_error::TransactionError::WriteConflict { conflict, redaction, .. }) = error.downcast_ref() {
         return write_conflict_sql_error(crate::txn_error::new_write_conflict_args(conflict, *redaction));
     }
@@ -1907,11 +1908,11 @@ fn invalid_txn() -> StorageError {
     StorageError::Sql(tidb_terror::MysqlError::from_terror(&tidb_kv::ERR_INVALID_TXN))
 }
 
-fn storage_sql_error(error: StorageError) -> LockSqlError {
+fn storage_sql_error(error: StorageError) -> SqlQueryError {
     match error {
-        StorageError::Sql(error) => LockSqlError::from(error),
+        StorageError::Sql(error) => SqlQueryError::from(error),
         // Go `ToSQLError` of an error with no TiDB identity: 1105, its text.
-        other => LockSqlError::from(tidb_terror::MysqlError::unknown(other.to_string())),
+        other => SqlQueryError::from(tidb_terror::MysqlError::unknown(other.to_string())),
     }
 }
 

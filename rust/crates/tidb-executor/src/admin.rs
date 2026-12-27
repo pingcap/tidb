@@ -173,6 +173,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             .system_value(tidb_vardef::tidb_vars::TIDB_WAIT_SPLIT_REGION_FINISH)
             .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1");
         let timeout = self.session_vars().split_region_timeout();
+        let mut resolved = false;
         let row = self.with_catalog_mut(|catalog| {
             let catalog = &*catalog;
             // Go splits whatever `TableInfo` the name has: a view or a
@@ -205,8 +206,13 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                     ))
                 }
             };
+            resolved = true;
             crate::split_region::split_region(split, table, catalog, &current_db, &ctx, wait_finish, timeout)
-        })?;
+        });
+        if !resolved {
+            self.set_compile_failed();
+        }
+        let row = row?;
         Ok(StmtOutput::Rows {
             columns: crate::split_region::build_split_regions_schema(),
             rows: vec![row],
@@ -263,7 +269,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 }
             }
             Ok(contexts)
-        })?;
+        });
+        let contexts = self.compile_step(contexts)?;
         // Go `getChecksumTableConcurrency`.
         let concurrency = self
             .session_vars()
@@ -541,7 +548,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         // Go `buildAdmin`: `LogicalShowDDLJobs` under the WHERE's selection.
         let ctx = self.statement_context(false);
         let current_db = self.session_vars().current_db.clone();
-        let mut physical = self.with_catalog_mut(|catalog| {
+        let planned = self.with_catalog_mut(|catalog| {
             crate::driver::plan_admin_show_ddl_jobs(
                 show.job_number,
                 show.where_clause.as_ref(),
@@ -549,7 +556,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 &current_db,
                 &ctx,
             )
-        })?;
+        });
+        let mut physical = self.compile_step(planned)?;
         if let Some(leaf) = crate::driver::physical_show_ddl_jobs_of(&physical) {
             let job_number = if leaf.job_number > 0 {
                 usize::try_from(leaf.job_number).unwrap_or(usize::MAX)
@@ -636,7 +644,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             }
             let table = admin_check_table_mut(catalog, database, name, "admin check index")?;
             Ok(table.read_meta().clone())
-        })?;
+        });
+        let table_info = self.compile_step(table_info)?;
         let lower = index_name.to_lowercase();
         let cols = table_info.cols();
         let mut columns = Vec::new();
@@ -661,7 +670,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             index_info = Some(idx_info.clone());
         }
         let Some(index_info) = index_info else {
-            return Err(DriverError::Mysql(crate::MysqlError::unknown(format!("index {lower} not found"))));
+            return self.compile_step(Err(DriverError::Mysql(crate::MysqlError::unknown(format!("index {lower} not found")))));
         };
         let ctx = self.statement_context(false);
         let store = ctx
@@ -824,7 +833,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             }
             let table = admin_check_table_mut(catalog, &database, &name, statement)?;
             Ok(Some(fast_check_plan(&table.read_meta(), only_index.as_deref())))
-        })?;
+        });
+        let plan = self.compile_step(plan)?;
         // Go `buildAdminCheckTable`: views and sequences have no secondary
         // indexes (`tbl.Indices()` is empty), so `ADMIN CHECK TABLE` is a no-op.
         let Some(plan) = plan else {
@@ -868,7 +878,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     ) -> Result<usize, DriverError> {
         let decode_context = crate::RowDecodeContext::for_query(ctx);
         let current_db = self.require_current_database().map(str::to_owned).unwrap_or_default();
-        let (plan, srcs) = self.with_catalog_mut(|catalog| {
+        let planned = self.with_catalog_mut(|catalog| {
             admin_check_table_mut(catalog, database, name, statement)?;
             let plan = crate::driver::planner_bridge::admin_check_table_plan(
                 catalog,
@@ -884,7 +894,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 ctx,
             )?;
             Ok((plan, srcs))
-        })?;
+        });
+        let (plan, srcs) = self.compile_step(planned)?;
         let checked = plan.index_infos.len();
         let table_name = plan.table_info.read().name.original().to_owned();
         let mut exec = crate::check_table_index::CheckTableExec::new(
@@ -1012,6 +1023,13 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             text(owner.id()),
             Datum::Bytes(queries.join(&b'\n')),
         ]])
+    }
+    /// The statement did not compile, so there is no statement to run, record
+    /// or count.
+    fn set_compile_failed(&mut self);
+    /// A step of an ADMIN statement that Go takes while it compiles.
+    fn compile_step<T>(&mut self, result: Result<T, DriverError>) -> Result<T, DriverError> {
+        result.inspect_err(|_| self.set_compile_failed())
     }
     /// Go `Compile` + `runStmt` over `buildShow`'s plan.
     fn run_planned_show(&mut self, show: &tidb_ast::ShowStmt) -> Result<StmtOutput, DriverError>;
@@ -1260,7 +1278,10 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 Ok(Some(self.admin_show_ddl_job_queries_stmt(show)?))
             }
             // go `SimpleExec.executeExplainFor` (`pkg/executor/simple.go`).
-            tidb_ast::AdminStmt::ExplainFor(explain_for) => self.explain_for_stmt(explain_for),
+            tidb_ast::AdminStmt::ExplainFor(explain_for) => {
+                let explained = self.explain_for_stmt(explain_for);
+                self.compile_step(explained)
+            }
             // Go `TraceExec`: runs the statement, then reports the spans.
             tidb_ast::AdminStmt::Trace(trace) => self.trace_stmt(trace),
             // Go `PlanReplayerExec`.
@@ -1370,9 +1391,13 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             tidb_ast::AdminStmt::Binlog(_) => Ok(Some(StmtOutput::Affected(0))),
             // Go `PlanBuilder.Build` has no case for these, so its default
             // names the AST node (`Unsupported type %T`, 8108).
-            tidb_ast::AdminStmt::CreateStatistics(_) => Err(unsupported_type("*ast.CreateStatisticsStmt")),
-            tidb_ast::AdminStmt::DropStatistics(_) => Err(unsupported_type("*ast.DropStatisticsStmt")),
-            tidb_ast::AdminStmt::GrantProxy(_) => Err(unsupported_type("*ast.GrantProxyStmt")),
+            tidb_ast::AdminStmt::CreateStatistics(_) => {
+                self.compile_step(Err(unsupported_type("*ast.CreateStatisticsStmt")))
+            }
+            tidb_ast::AdminStmt::DropStatistics(_) => {
+                self.compile_step(Err(unsupported_type("*ast.DropStatisticsStmt")))
+            }
+            tidb_ast::AdminStmt::GrantProxy(_) => self.compile_step(Err(unsupported_type("*ast.GrantProxyStmt"))),
             tidb_ast::AdminStmt::ServerControl(control) => match &**control {
                 tidb_ast::ServerControlStmt::Shutdown => {
                     execute_shutdown(self.session_vars().connection_id.unwrap_or(0));
@@ -1381,8 +1406,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 // Go's executor builder names the AST node of the statements
                 // it has no executor for (`Unsupported type *ast.HelpStmt`,
                 // 8108).
-                tidb_ast::ServerControlStmt::Restart => Err(unsupported_type("*ast.RestartStmt")),
-                tidb_ast::ServerControlStmt::Help(_) => Err(unsupported_type("*ast.HelpStmt")),
+                tidb_ast::ServerControlStmt::Restart => self.compile_step(Err(unsupported_type("*ast.RestartStmt"))),
+                tidb_ast::ServerControlStmt::Help(_) => self.compile_step(Err(unsupported_type("*ast.HelpStmt"))),
             },
             _ => Ok(None),
         }
@@ -1441,7 +1466,13 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 ));
             }
             Ok((_, true)) => {
-                self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105, "Kill failed: Received a 32bits truncated ConnectionID, expect 64bits. Please execute 'KILL [CONNECTION | QUERY] ConnectionID' to send a Kill without truncating ConnectionID.".to_owned()));
+                const TRUNCATED: &str = "Kill failed: Received a 32bits truncated ConnectionID, expect 64bits. Please execute 'KILL [CONNECTION | QUERY] ConnectionID' to send a Kill without truncating ConnectionID.";
+                tidb_logutil::bg_logger().warn(TRUNCATED, &[tidb_log::Field::new("conn", tidb_log::Value::U64(target))]);
+                self.append_sql_warning(tidb_context::SqlWarn::with_code(
+                    tidb_context::WarningLevel::Warning,
+                    1105,
+                    TRUNCATED.to_owned(),
+                ));
             }
             Ok((id, false)) => {
                 if id.server_id == self.server_id() {
@@ -1481,7 +1512,16 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             query,
             &self.statement_context(false),
             &self.session_time_zone(),
-        )
+        )?;
+        tidb_logutil::bg_logger().info(
+            "Killed remote connection",
+            &[
+                tidb_log::Field::new("serverID", tidb_log::Value::U64(id.server_id)),
+                tidb_log::Field::new("conn", tidb_log::Value::U64(id.to_conn_id())),
+                tidb_log::Field::new("query", tidb_log::Value::Bool(query)),
+            ],
+        );
+        Ok(())
     }
 
     /// go `SimpleExec.executeExplainFor` (`pkg/executor/simple.go`):

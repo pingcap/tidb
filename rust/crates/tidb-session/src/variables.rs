@@ -388,9 +388,12 @@ impl Session {
         self.statement_retargets_txn_resource_group = true;
         let hinted = stmt_hints.resource_group.go_to_lower();
         // Go `ExecuteStmt`: a hinted group that does not exist falls back
-        // to the session's own group (Go only logs it).
+        // to the session's own group.
         if self.resource_group_exists(&hinted) {
             self.active_resource_group = hinted;
+        } else {
+            self.logger()
+                .warn("Unknown resource group from hint", &[tidb_log::Field::new("name", tidb_log::Value::Str(hinted))]);
         }
     }
 

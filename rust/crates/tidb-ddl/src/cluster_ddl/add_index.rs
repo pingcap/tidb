@@ -190,7 +190,7 @@ impl ReorgOutcome {
     pub(super) fn checked(
         outcome: Option<&Self>,
         job_id: i64,
-    ) -> Option<Option<tidb_store_driver_error::pessimistic_lock_error::LockSqlError>> {
+    ) -> Option<Option<tidb_store_driver_error::sql_query_error::SqlQueryError>> {
         match outcome {
             Some(Self { job_id: checked, result: ReorgResult::Checked(found), .. }) if *checked == job_id => {
                 Some(found.clone())
@@ -239,7 +239,7 @@ pub enum ReorgResult {
     Interrupted,
     /// A column check ran: `None` when every row fits, else the error Go's
     /// `checkModifyColumnData` answers (`checked == true`).
-    Checked(Option<tidb_store_driver_error::pessimistic_lock_error::LockSqlError>),
+    Checked(Option<tidb_store_driver_error::sql_query_error::SqlQueryError>),
     /// An index reorganization (Go `addTableIndex`) returned this error,
     /// which the next step handles as Go's `runReorgJobAndHandleErr`.
     Error(DdlPlanError),

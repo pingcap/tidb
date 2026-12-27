@@ -217,7 +217,7 @@ impl MysqlError {
     }
 
     /// Keeps the Go identity a wire-level carrier (`SqlQueryError`,
-    /// `LockSqlError`) brought across a crate boundary.
+    /// `SqlQueryError`) brought across a crate boundary.
     #[must_use]
     pub fn with_identity_opt(mut self, identity: Option<TerrorIdentity>) -> Self {
         self.identity = identity;

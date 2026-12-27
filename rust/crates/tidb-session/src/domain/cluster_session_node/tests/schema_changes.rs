@@ -928,7 +928,7 @@ impl ClusterDdl for UndeterminedDdl {
 #[test]
 fn full_cluster_ddl_keeps_an_undetermined_verdict_connection_fatal() {
     // Go `ToTiDBErr`'s `ErrResultUndetermined` of a lost commit response.
-    let lock_error = commit_lock_error_of(tikv_client::Error::UndeterminedError(Box::new(
+    let lock_error = commit_error_of(tikv_client::Error::UndeterminedError(Box::new(
         tikv_client::Error::StringError("commit response lost".to_owned()),
     )));
     let ddl_error = classify_session_ddl_commit_error(61, lock_error);
@@ -945,7 +945,7 @@ fn full_cluster_ddl_keeps_an_undetermined_verdict_connection_fatal() {
 #[test]
 fn full_cluster_ddl_keeps_a_region_backoff_error_coded_on_the_wire() {
     // client-go's `BoRegionScheduling` sentinel once its budget runs out.
-    let lock_error = commit_lock_error_of(tikv_client::Error::Static(
+    let lock_error = commit_error_of(tikv_client::Error::Static(
         tikv_client::error::StaticError::RegionUnavailable,
     ));
     let query_error = cluster_ddl_error(classify_session_ddl_commit_error(61, lock_error));

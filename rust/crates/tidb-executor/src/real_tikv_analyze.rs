@@ -40,7 +40,6 @@ use tidb_stats_handle_storage::save::{AnalyzeResults as AnalyzeResults_, STATS_V
 use tidb_stats_handle_storage::stats_read_writer::{self, StatsSessionPool};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_sqlescape::SqlArg;
-use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
 pub use crate::analyze::sample_rate_reason;
 use tidb_pdhelper::ApproximateTableCountProvider;
 
@@ -655,7 +654,7 @@ pub enum ClusterAnalyzeError {
     /// The commit may have landed, so the server must not report failure.
     Undetermined(String),
     /// A determinate commit failure with its driver error code and SQLSTATE.
-    Commit(LockSqlError),
+    Commit(SqlQueryError),
     /// A statement kill retaining its MySQL error identity.
     Killed(SqlError),
     /// A determinate failure with its existing diagnostic.
@@ -1446,7 +1445,7 @@ pub fn cluster_analyze_error(error: ClusterAnalyzeError) -> tidb_store_driver_er
             tidb_store_driver_error::sql_query_error::SqlQueryError::from(error)
         }
         ClusterAnalyzeError::Undetermined(_) => tidb_store_driver_error::sql_query_error::SqlQueryError::result_undetermined(),
-        ClusterAnalyzeError::Commit(error) => tidb_store_driver_error::sql_query_error::lock_sql_error(&error),
+        ClusterAnalyzeError::Commit(error) => error,
         ClusterAnalyzeError::Killed(error) => {
             tidb_store_driver_error::sql_query_error::SqlQueryError::from(tidb_terror::MysqlError::from_sql_error(error))
         }

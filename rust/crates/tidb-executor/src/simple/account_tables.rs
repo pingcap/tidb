@@ -467,12 +467,20 @@ pub trait UserTableExec: AccountSession {
             ));
         }
         // Go `checkPasswordsMatch`: whether no stored hash matches.
-        let passwords_match = |rows: &[Vec<Datum>]| -> bool {
-            !rows.iter().any(|row| {
-                !row[0].is_null()
-                    && tidb_parser::auth::check_hashing_password(datum_text(&row[0]).as_bytes(), auth_string, auth_plugin)
-                        .unwrap_or(false)
-            })
+        let passwords_match = |rows: &[Vec<Datum>]| -> Result<bool, DriverError> {
+            for row in rows.iter().filter(|row| !row[0].is_null()) {
+                let hash = datum_text(&row[0]);
+                let same = tidb_parser::auth::check_hashing_password(hash.as_bytes(), auth_string, auth_plugin).map_err(|error| {
+                    let error = error.to_string();
+                    tidb_logutil::bg_logger()
+                        .error("Failed to check caching_sha2_password", &[tidb_logutil::zap_error(&error)]);
+                    DriverError::Mysql(crate::MysqlError::unknown(error))
+                })?;
+                if same {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         };
         let can_use = if password_history <= 0 && password_reuse_interval <= 0 {
             true
@@ -488,7 +496,7 @@ pub trait UserTableExec: AccountSession {
                     "SELECT Password FROM mysql.password_history WHERE User= {} AND Host= {} ;",
                     sql_str(user), sql_str(&lower_host)
                 ))?;
-                passwords_match(&rows)
+                passwords_match(&rows)?
             }
         } else {
             let mut can_use = true;
@@ -504,7 +512,7 @@ pub trait UserTableExec: AccountSession {
                         "SELECT Password FROM mysql.password_history WHERE User={} AND Host={} ORDER BY Password_timestamp DESC LIMIT {}",
                         sql_str(user), sql_str(&lower_host), password_history
                     ))?;
-                    passwords_match(&rows)
+                    passwords_match(&rows)?
                 };
             }
             if can_use && password_reuse_interval > 0 {
@@ -520,7 +528,7 @@ pub trait UserTableExec: AccountSession {
                         "SELECT Password FROM mysql.password_history WHERE User={} AND Host={} AND Password_timestamp >= {};",
                         sql_str(user), sql_str(&lower_host), sql_str(&before)
                     ))?;
-                    passwords_match(&rows)
+                    passwords_match(&rows)?
                 };
             }
             can_use
@@ -1065,6 +1073,13 @@ pub trait UserTableExec: AccountSession {
         }
     }
 
+    /// One write of GRANT ROLE or SET DEFAULT ROLE; Go logs the text that failed.
+    fn run_role_write(&mut self, sql: &str) -> Result<(), DriverError> {
+        self.run_user_table_write(sql).inspect_err(|_| {
+            tidb_logutil::bg_logger().error(&format!("Error occur when executing {sql}"), &[]);
+        })
+    }
+
     /// Go `executeGrantRole` (`INSERT IGNORE INTO mysql.role_edges`) and
     /// `executeRevokeRole` (the edge and the matching default role).
     fn mirror_role_edge(
@@ -1079,10 +1094,12 @@ pub trait UserTableExec: AccountSession {
         let (role_user, role_host) = (sql_str(role.0), sql_str(role.1));
         let (to_user, to_host) = (sql_str(user.0), sql_str(user.1));
         if grant {
-            return self.run_user_table_write(&format!(
-                "INSERT IGNORE INTO mysql.role_edges (FROM_HOST, FROM_USER, TO_HOST, TO_USER) \
-                 VALUES ({role_host},{role_user},{to_host},{to_user})"
-            ));
+            return self
+                .run_role_write(&format!(
+                    "INSERT IGNORE INTO mysql.role_edges (FROM_HOST, FROM_USER, TO_HOST, TO_USER) \
+                     VALUES ({role_host},{role_user},{to_host},{to_user})"
+                ))
+                .map_err(|_| super::account::cannot_user("GRANT ROLE", format!("{}@{}", user.0, user.1)));
         }
         self.run_user_table_write(&format!(
             "DELETE IGNORE FROM mysql.role_edges WHERE FROM_HOST={role_host} and \
@@ -1106,13 +1123,13 @@ pub trait UserTableExec: AccountSession {
             return Ok(());
         }
         let (user_lit, host_lit) = (sql_str(user), sql_str(host));
-        self.run_user_table_write(&format!(
+        self.run_role_write(&format!(
             "DELETE IGNORE FROM mysql.default_roles WHERE USER={user_lit} AND HOST={host_lit}"
         ))?;
         match roles {
             Some(roles) => {
                 for (role_user, role_host) in roles {
-                    self.run_user_table_write(&format!(
+                    self.run_role_write(&format!(
                         "INSERT IGNORE INTO mysql.default_roles values({host_lit}, {user_lit}, \
                          {}, {})",
                         sql_str(role_host),
@@ -1122,7 +1139,7 @@ pub trait UserTableExec: AccountSession {
                 Ok(())
             }
             // `SET DEFAULT ROLE ALL`: every role granted to the account.
-            None => self.run_user_table_write(&format!(
+            None => self.run_role_write(&format!(
                 "INSERT IGNORE INTO mysql.default_roles(HOST,USER,DEFAULT_ROLE_HOST,\
                  DEFAULT_ROLE_USER) SELECT TO_HOST,TO_USER,FROM_HOST,FROM_USER FROM \
                  mysql.role_edges WHERE TO_HOST={host_lit} AND TO_USER={user_lit}"

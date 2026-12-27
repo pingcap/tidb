@@ -295,8 +295,8 @@ fn create_user_failed_login_json(info: &PasswordOrLockOptionsInfo) -> String {
     String::new()
 }
 
-/// Go `exeerrors.ErrCannotUser` (1396): `operation` failed for `subject`.
-fn cannot_user(operation: &'static str, subject: String) -> DriverError {
+/// Error 1396: `operation` failed for `subject`.
+pub(super) fn cannot_user(operation: &'static str, subject: String) -> DriverError {
     DriverError::from(tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&[operation.into(), subject.into()]))
 }
 
@@ -835,7 +835,13 @@ pub trait AccountExec: super::account_tables::UserTableExec {
              Token_issuer, Password_expired, Password_lifetime, Max_user_connections, Password_reuse_time, \
              Password_reuse_history) VALUES {}",
             values.join(",")
-        ))?;
+        ))
+        .inspect_err(|_| {
+            // Go logs the statement, which holds the password hashes.
+            let accounts = users.iter().map(|(user, host)| format!("{user}@{host}")).collect::<Vec<_>>().join(",");
+            tidb_logutil::bg_logger()
+                .warn("Fail to create user", &[tidb_log::Field::new("users", tidb_log::Value::Str(accounts))]);
+        })?;
         if !history_values.is_empty() {
             self.run_user_table_write(&format!(
                 "INSERT INTO mysql.password_history (Host, User, Password) VALUES {}",

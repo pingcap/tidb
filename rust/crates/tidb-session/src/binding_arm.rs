@@ -185,6 +185,9 @@ impl Session {
         let use_plan_baselines = self.vars.use_plan_baselines();
         self.vars.set_use_plan_baselines(false);
         let published = self.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        // The EXPLAIN is a statement of its own in Go: that it does not
+        // compile fails the run of the CREATE BINDING.
+        let compile_failed = self.statement_handles.compile_failed;
         let explained = self.bind_variables(&mut hinted).and_then(|()| {
             let explain = tidb_ast::ExplainStmt {
                 analyze: false,
@@ -193,6 +196,7 @@ impl Session {
             };
             tidb_executor::compiler::ExplainCompile::explain_stmt(self, &explain)
         });
+        self.statement_handles.compile_failed = compile_failed;
         self.vars.set_use_plan_baselines(use_plan_baselines);
         self.truncate_warnings(warnings);
         *self.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = published;

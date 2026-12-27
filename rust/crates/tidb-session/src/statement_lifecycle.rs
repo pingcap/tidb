@@ -38,7 +38,6 @@ use tidb_store_driver_txn::cluster_storage::{BufferCheckpoint, SwappableSnapshot
 
 use tidb_domain_core::cluster_transactions as transactions;
 use crate::txn_manager::SessionTxnContext;
-use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
 use crate::txn_manager::TxnManager;
 use crate::Session;
 use tidb_executor::adapter::PessimisticDmlSession as _;
@@ -572,8 +571,7 @@ impl StatementLifecycle<'_> {
     /// when the provider is ready to retry the statement, else the error the
     /// statement fails with (`lockErr` itself unless the provider answers
     /// another).
-    fn provider_retries_lock_error(&mut self, lock_error: LockSqlError) -> Result<(), SqlQueryError> {
-        let error = transactions::sql_error(lock_error);
+    fn provider_retries_lock_error(&mut self, error: SqlQueryError) -> Result<(), SqlQueryError> {
         let in_txn = self.session.in_transaction();
         let Some((provider, transactions)) = self.txn.provider_and_transactions() else {
             return Err(error);
@@ -1213,7 +1211,7 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         }
     }
 
-    fn provider_retry_lock_error(&mut self, lock_error: LockSqlError) -> Result<(), SqlQueryError> {
+    fn provider_retry_lock_error(&mut self, lock_error: SqlQueryError) -> Result<(), SqlQueryError> {
         StatementLifecycle::provider_retries_lock_error(self, lock_error)
     }
 

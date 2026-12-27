@@ -232,7 +232,7 @@ fn analyze_commit_keeps_an_undetermined_verdict_connection_fatal() {
 #[test]
 fn analyze_commit_keeps_a_backoff_driver_error_coded_on_the_wire() {
     // client-go's `BoStaleCmd` sentinel once its budget runs out.
-    let lock_error = commit_lock_error_of(tikv_client::Error::Static(
+    let lock_error = commit_error_of(tikv_client::Error::Static(
         tikv_client::error::StaticError::TiKvStaleCommand,
     ));
     let query_error = tidb_executor::real_tikv_analyze::cluster_analyze_error(

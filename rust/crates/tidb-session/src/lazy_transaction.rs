@@ -242,7 +242,11 @@ impl Shared {
         use_open: impl FnOnce(&dyn OpenClusterTransaction) -> Result<T, String>,
     ) -> Result<T, String> {
         let mut state = self.state();
-        Self::activate_in(&mut state)?;
+        if let Err(error) = Self::activate_in(&mut state) {
+            drop(state);
+            tidb_logutil::bg_logger().warn("active transaction fail", &[tidb_logutil::zap_error(&error)]);
+            return Err(error);
+        }
         use_open(state.open.as_deref().expect("just activated"))
     }
 }

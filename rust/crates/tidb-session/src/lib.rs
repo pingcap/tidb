@@ -1478,9 +1478,7 @@ impl Session {
     /// must precede the fused Rust session runner to carry the locked value.
     #[doc(hidden)]
     pub fn notify_before_executor_first_run(&self) {
-        if let Some(hooks) = self.statement_hooks() {
-            hooks.phase(tidb_sessionctx::StatementPhase::ExecutorReady);
-        }
+        self.end_compile();
         if self
             .executor_first_run_breakpoint
             .swap(true, std::sync::atomic::Ordering::AcqRel)
@@ -3806,7 +3804,7 @@ impl Session {
         // (`ExecStmt.FinishExecuteStmt` -> `SummaryStmt`), before
         // `TiDBContext.ExecuteStmt` files the error with
         // `StmtCtx.AppendError`: its warning count excludes the error row.
-        self.finish_statement_observation(result);
+        self.finish_statement_observation(result, reading_rows);
         if let Some(reported) = error_row {
             self.append_sql_warning(SqlWarn::from_error(
                 WarningLevel::Error,
@@ -4552,6 +4550,8 @@ pub(crate) struct StatementHandles {
     /// The compile of the statement about to run is already in Go's
     /// `SessionExecuteCompileDuration`.
     compile_observed: bool,
+    /// Go `Preprocess` finished: a later error is the plan's or the run's.
+    preprocessed: bool,
     /// Go `SetOptionsOnTxnActive`'s values read off the session variables,
     /// kept for the variable-table generation (and restricted flag) they
     /// were read at.
@@ -4779,6 +4779,7 @@ impl Default for StatementHandles {
             resource_group_queries: std::cell::RefCell::new(None),
             compile_failed: false,
             compile_observed: false,
+            preprocessed: false,
             txn_options_from_vars: Default::default(),
             pipelined_dml_decision: Default::default(),
             kv_kill_signal: Default::default(),

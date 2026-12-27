@@ -1997,8 +1997,12 @@ impl Session {
         if !compile.nested && tidb_tracing::current_span().is_some() {
             tidb_tracing::begin_thread_region("executor.Compile", Some(sql.to_owned()));
         }
+        self.statement_handles.preprocessed = false;
         let result =
             self.prepare_parsed_statement_compile_phase(sql, stmt, prepared, select_plan, dml_plan);
+        if result.is_err() && !self.statement_handles.preprocessed {
+            self.set_compile_failed();
+        }
         if !compile.nested {
             tidb_executor::driver::end_held_optimize_region();
             if result.is_ok() {
@@ -2125,6 +2129,7 @@ impl Session {
         {
             // Go baseTxnContextProvider changes the statement's schema/read TS,
             // not the active transaction or its write buffer.
+            self.statement_handles.preprocessed = true;
             return self.run_snapshot_statement_in_transaction(self.vars.snapshot_ts(), stmt);
         }
         // A query, INSERT, UPDATE or DELETE is asked with its privileges.
@@ -2146,6 +2151,7 @@ impl Session {
                 None | Some(tidb_planner::plan_cache_utils::SnapshotTsEvaluator::AsOf) => {}
                 Some(evaluator) => {
                     let ts = self.executing_prepared_stale_read_ts(evaluator)?;
+                    self.statement_handles.preprocessed = true;
                     return self.run_statement_as_of(ts, stmt, true);
                 }
             }
@@ -2174,6 +2180,7 @@ impl Session {
             if let Some(ts) = self.configured_historical_read_ts()? {
                 // `tidb_snapshot` comes first and is no staleness read.
                 let is_staleness = self.vars.snapshot_ts() == 0;
+                self.statement_handles.preprocessed = true;
                 return self.run_statement_as_of(ts, stmt, is_staleness);
             }
         }
@@ -2192,6 +2199,7 @@ impl Session {
                 ]),
             ));
         }
+        self.statement_handles.preprocessed = true;
         if scan.has_as_of {
             if let Some(output) = self.execute_as_of_statement(&stmt)? {
                 return Ok(output);
@@ -2738,7 +2746,12 @@ impl Session {
         // Go `Compile` for every statement that is not a query or DML: the
         // preprocessor, then `PlanBuilder.Build`'s visit infos, checked while
         // the statement is still side-effect free.
-        let compiled = self.compile_stmt(stmt, prepared)?;
+        let compiled = self.compile_stmt(stmt, prepared).inspect_err(|_| self.set_compile_failed())?;
+        // An IMPORT INTO has its plan; another statement here plans nothing, or
+        // in its own executor.
+        if compiled.is_some() && matches!(stmt, Stmt::Dml(_)) {
+            self.end_compile();
+        }
         self.statement_preamble(stmt)?;
         self.in_no_delay_executor = matches!(compiled, Some(tidb_planner::common_plans::Plan::Simple(_)))
             || matches!(stmt, Stmt::Session(session) if matches!(

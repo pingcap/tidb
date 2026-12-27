@@ -413,7 +413,7 @@ fn temp_index_range(physical_id: i64, index_id: i64) -> (Vec<u8>, Vec<u8>) {
     (start, end)
 }
 
-fn sql_failure(error: &LockSqlError, rows: i64) -> ReorgResult {
+fn sql_failure(error: &SqlQueryError, rows: i64) -> ReorgResult {
     ReorgResult::Failed {
         code: error.code,
         message: error.message.clone(),
@@ -440,7 +440,7 @@ fn table_range(
     physical_id: i64,
     snapshot: Arc<dyn ClusterSnapshot>,
     buffer: &MutationBuffer,
-) -> Result<Result<Option<(Vec<u8>, Vec<u8>)>, LockSqlError>, ClusterDdlError> {
+) -> Result<Result<Option<(Vec<u8>, Vec<u8>)>, SqlQueryError>, ClusterDdlError> {
     Ok(
         match backfiller.reorg_add_index(
             reorg,

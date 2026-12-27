@@ -366,14 +366,12 @@ impl Session {
                 let value = &states.system_vars[&name];
                 // Go logs and continues when versions differ in variable availability or validation.
                 if let Err(error) = self.vars.set_system(&name, value.to_owned()) {
-                    tidb_logutil::bg_logger().warn(
-                        "restoring session variable failed",
+                    self.logger().warn(
+                        "set session variable during decoding session states error",
                         &[
-                            tidb_log::Field::new("variable", tidb_log::Value::Str(name.clone())),
-                            tidb_log::Field::new(
-                                "error",
-                                tidb_log::Value::Str(format!("{error:?}")),
-                            ),
+                            tidb_log::Field::new("name", tidb_log::Value::Str(name.clone())),
+                            tidb_log::Field::new("value", tidb_log::Value::Str(value.to_owned())),
+                            tidb_logutil::zap_error(tidb_terror::MysqlError::from(error).error_string()),
                         ],
                     );
                 }
@@ -395,6 +393,14 @@ impl Session {
                 || self.has_dynamic_privilege("RESOURCE_GROUP_USER", false)
             {
                 self.vars.resource_group = group.to_owned();
+            } else {
+                self.logger().warn(
+                    "set session states error, no privilege to set resource group, skip changing resource group",
+                    &[
+                        tidb_log::Field::new("source_resource_group", tidb_log::Value::Str(self.vars.resource_group.clone())),
+                        tidb_log::Field::new("target_resource_group", tidb_log::Value::Str(group.to_owned())),
+                    ],
+                );
             }
         }
         // Go `SessionVars.DecodeSessionStates`.

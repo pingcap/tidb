@@ -111,3 +111,14 @@ select found_rows()
 deallocate prepare st
 select @@last_sql_use_alloc
 => RS 1
+## a_password_hash_that_cannot_be_checked_fails_the_statement
+create user pwc identified with caching_sha2_password by 'aA1' password history 3
+insert into mysql.password_history (host, user, password) values ('%', 'pwc', 'broken')
+alter user pwc identified with caching_sha2_password by 'bB2'
+=> ERR 1105 failed to decode hash parts
+set password for pwc = 'bB2'
+=> ERR 1105 failed to decode hash parts
+update mysql.password_history set password = '$A$zz$broken' where user = 'pwc' and password = 'broken'
+alter user pwc identified with caching_sha2_password by 'bB2'
+=> ERR 1105 failed to decode iterations
+drop user pwc

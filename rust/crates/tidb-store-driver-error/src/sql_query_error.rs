@@ -21,8 +21,6 @@
 use tidb_terror::ERR_RESULT_UNDETERMINED;
 use tidb_kv::driver::transaction_error::WriteConflictArgs;
 
-use crate::pessimistic_lock_error::LockSqlError;
-
 /// A source-rendered error returned before a query result escapes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SqlQueryError {
@@ -40,7 +38,9 @@ pub struct SqlQueryError {
     /// prints it as `[class:code]message`; the wire carries only the message.
     pub identity: Option<tidb_terror::TerrorIdentity>,
     /// The typed error this was rendered from, when one was (Go keeps the
-    /// typed error under its wrapping, `errors.Cause`).
+    /// typed error under its wrapping, `errors.Cause`): a deadlock, which the
+    /// transaction's provider logs before it retries, or a failed assertion,
+    /// whose key's history the session logs.
     pub cause: Option<ErrorCause>,
     /// Go `errors.Annotate(err, message)`'s message, printed in front of
     /// `Error()`; the client still receives the cause.
@@ -133,6 +133,13 @@ impl SqlQueryError {
         }
     }
 
+    /// Keeps a write conflict's `newWriteConflictError` arguments beside it.
+    #[must_use]
+    pub fn with_write_conflict(mut self, args: Option<Box<WriteConflictArgs>>) -> Self {
+        self.write_conflict = args;
+        self
+    }
+
     /// Go `errors.Annotate(err, message)`.
     #[must_use]
     pub fn annotate(mut self, message: &str) -> Self {
@@ -218,17 +225,5 @@ impl SqlQueryError {
     #[must_use]
     pub fn is_result_undetermined(&self) -> bool {
         self.identity == Some(ERR_RESULT_UNDETERMINED.identity())
-    }
-}
-
-/// Preserves a transaction driver's client-visible error triple at the SQL
-/// boundary. Domain-specific commit errors delegate here instead of
-/// reclassifying an already typed failure from its display text.
-pub fn lock_sql_error(error: &LockSqlError) -> SqlQueryError {
-    SqlQueryError {
-        write_conflict: error.write_conflict.clone(),
-        identity: error.identity,
-        cause: error.deadlock.clone(),
-        ..SqlQueryError::new(error.code, error.state, error.message.clone())
     }
 }

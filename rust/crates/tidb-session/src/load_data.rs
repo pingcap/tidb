@@ -134,6 +134,7 @@ impl crate::Session {
             return Err(not_allowed());
         }
         let prepared = self.prepare_load_data(load)?;
+        self.end_compile();
         // Go `LoadDataExec.Next`'s `loadRemote`.
         let controller = if load.local {
             None

@@ -24,6 +24,7 @@ use super::*;
 go_answers! { "fix_a15_go.txt":
     account_statements_read_the_stored_accounts,
     a_statement_without_a_plan_resets_what_the_next_one_reads,
+    a_password_hash_that_cannot_be_checked_fails_the_statement,
 }
 
 /// Runs `first` in one session and, when it is about to lock or write its

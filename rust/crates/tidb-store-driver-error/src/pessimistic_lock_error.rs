@@ -30,7 +30,7 @@
 //! text; the client receives `terror.ToSQLError`'s message, which is
 //! `GetMsg()` -- the same text without the `[class:code]` prefix.
 
-use tidb_terror::ERR_RESULT_UNDETERMINED;
+use crate::sql_query_error::SqlQueryError;
 use tidb_kv::driver::transaction_error::WriteConflictArgs;
 use crate::driver_error::to_tidb_err;
 use crate::driver_error::ConvertedDriverError;
@@ -54,62 +54,6 @@ pub const ERR_SHARED_LOCK_LOST: u16 = 9015;
 /// one of `pkg/kv.IsTxnRetryableError`'s three retryable identities.
 pub const ERR_REGION_UNAVAILABLE: u16 = 9005;
 
-/// One client-visible SQL error: the wire triple, with nothing else attached.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LockSqlError {
-    /// MySQL error number.
-    pub code: u16,
-    /// Five-byte SQLSTATE.
-    pub state: [u8; 5],
-    /// The message Go sends the client (`terror.ToSQLError`): a registered
-    /// error's `GetMsg()`, without the `[class:code]` prefix its `Error()`
-    /// adds, while unregistered passthrough errors keep their raw source
-    /// text.
-    pub message: String,
-    /// A write conflict's `newWriteConflictError` arguments, kept so the
-    /// session's commit can name the tables in them (Go
-    /// `tryReplaceWriteConflictError`).
-    pub write_conflict: Option<Box<WriteConflictArgs>>,
-    /// The Go `*terror.Error` identity the failure is raised as (`[kv:9007]`,
-    /// `[tikv:1205]`, ...), `None` for a plain error. The wire drops it;
-    /// `err.Error()` -- `@@tidb_last_query_info`, logs -- prints it.
-    pub identity: Option<tidb_terror::TerrorIdentity>,
-    /// The `*tikverr.ErrDeadlock` under the error (Go `errors.Cause`), which
-    /// the transaction's provider logs before it retries.
-    pub deadlock: Option<crate::sql_query_error::ErrorCause>,
-}
-
-/// A Go error raised as the statement's failure: its code, SQLSTATE, message
-/// and identity, with no write-conflict arguments.
-impl From<tidb_terror::MysqlError> for LockSqlError {
-    fn from(error: tidb_terror::MysqlError) -> Self {
-        Self {
-            code: error.code,
-            state: error.state,
-            message: error.message,
-            write_conflict: None,
-            identity: error.identity,
-            deadlock: None,
-        }
-    }
-}
-
-impl LockSqlError {
-    /// Keeps a write conflict's `newWriteConflictError` arguments beside it.
-    #[must_use]
-    pub fn with_write_conflict(mut self, args: Option<Box<WriteConflictArgs>>) -> Self {
-        self.write_conflict = args;
-        self
-    }
-
-    /// Whether this error carries Go's result-undetermined identity.
-    #[must_use]
-    pub fn is_result_undetermined(&self) -> bool {
-        // Go `terror.ErrResultUndetermined.Equal(err)`.
-        self.identity == Some(ERR_RESULT_UNDETERMINED.identity())
-    }
-}
-
 /// Go `ExecStmt.retryCount` and `handlePessimisticLockError`'s retry gate.
 /// Each statement owns its counter; each retry reads the current process
 /// configuration, independently of the KV client's RPC backoff budget.
@@ -120,13 +64,13 @@ pub struct PessimisticStatementRetry {
 
 impl PessimisticStatementRetry {
     /// Charges one statement replay, or returns Go's unregistered limit error.
-    pub fn retry(&mut self) -> Result<(), LockSqlError> {
+    pub fn retry(&mut self) -> Result<(), SqlQueryError> {
         if self.count
             >= tidb_config::config_tree::config::get_global_config()
                 .pessimistic_txn
                 .max_retry_count
         {
-            return Err(LockSqlError::from(tidb_terror::MysqlError::unknown(
+            return Err(SqlQueryError::from(tidb_terror::MysqlError::unknown(
                 "pessimistic lock retry limit reached",
             )));
         }
@@ -176,11 +120,11 @@ pub fn lock_error_action(error: &(dyn std::error::Error + 'static)) -> LockError
 /// turns client-go's deadlock into `exeerrors.ErrDeadlock`; any other is
 /// the error itself through `ToSQLError`.
 #[must_use]
-pub fn lock_error_to_sql_error(error: &(dyn std::error::Error + 'static)) -> LockSqlError {
+pub fn lock_error_to_sql_error(error: &(dyn std::error::Error + 'static)) -> SqlQueryError {
     if let Some(deadlock) = lock_error_deadlock(error) {
-        return LockSqlError {
-            deadlock: Some(crate::sql_query_error::ErrorCause(std::sync::Arc::new(deadlock.clone()))),
-            ..LockSqlError::from(tidb_terror::MysqlError::from_terror(
+        return SqlQueryError {
+            cause: Some(crate::sql_query_error::ErrorCause(std::sync::Arc::new(deadlock.clone()))),
+            ..SqlQueryError::from(tidb_terror::MysqlError::from_terror(
                 &tidb_exeerrors::ERR_DEADLOCK.gen_with_stack_by_args(&[]),
             ))
         };
@@ -194,27 +138,27 @@ pub fn lock_error_to_sql_error(error: &(dyn std::error::Error + 'static)) -> Loc
 /// assertion failure is `ErrAssertionFailed`; anything else is 1105 with
 /// its own text.
 #[must_use]
-pub fn go_error_to_sql_error(error: &(dyn std::error::Error + 'static)) -> LockSqlError {
+pub fn go_error_to_sql_error(error: &(dyn std::error::Error + 'static)) -> SqlQueryError {
     if let Some(error) = tidb_terror::root_cause(error).downcast_ref::<tidb_terror::TerrorError>() {
-        return LockSqlError::from(tidb_terror::MysqlError::from_terror(error));
+        return SqlQueryError::from(tidb_terror::MysqlError::from_terror(error));
     }
     if let Some(schema) =
         tikv_client::error::chain(error).find_map(|e| e.downcast_ref::<tidb_kv::transaction::SchemaLeaseError>())
     {
-        return LockSqlError::from(tidb_terror::MysqlError::from_terror(&schema.error));
+        return SqlQueryError::from(tidb_terror::MysqlError::from_terror(&schema.error));
     }
     if let Some(failed) =
         tikv_client::error::chain(error).find_map(|e| e.downcast_ref::<tikv_client::error::AssertionFailedError>())
     {
         return assertion_failed_sql_error(&failed.assertion_failed);
     }
-    LockSqlError::from(tidb_terror::MysqlError::unknown(error.to_string()))
+    SqlQueryError::from(tidb_terror::MysqlError::unknown(error.to_string()))
 }
 
 /// Go `session.handleAssertionFailure`: `ErrAssertionFailed` with every wire
 /// field, whatever the assertion's direction.
 #[must_use]
-pub fn assertion_failed_sql_error(failed: &tikv_client::proto::kvrpcpb::AssertionFailed) -> LockSqlError {
+pub fn assertion_failed_sql_error(failed: &tikv_client::proto::kvrpcpb::AssertionFailed) -> SqlQueryError {
     let direction = tidb_proto::KvrpcAssertion::try_from(failed.assertion)
         .map_or_else(|_| failed.assertion.to_string(), |value| value.as_str_name().to_owned());
     let error = tidb_kv::ERR_ASSERTION_FAILED.gen_with_stack_by_args(&[
@@ -224,20 +168,23 @@ pub fn assertion_failed_sql_error(failed: &tikv_client::proto::kvrpcpb::Assertio
         failed.existing_start_ts.into(),
         failed.existing_commit_ts.into(),
     ]);
-    LockSqlError::from(tidb_terror::MysqlError::from_terror(&error))
+    SqlQueryError {
+        cause: Some(crate::sql_query_error::ErrorCause(std::sync::Arc::new(failed.clone()))),
+        ..SqlQueryError::from(tidb_terror::MysqlError::from_terror(&error))
+    }
 }
 
 /// Go `newWriteConflictError(conflict)` as the client sees it, its
 /// arguments kept for the session's `tryReplaceWriteConflictError`.
 #[must_use]
-pub fn write_conflict_sql_error(args: WriteConflictArgs) -> LockSqlError {
+pub fn write_conflict_sql_error(args: WriteConflictArgs) -> SqlQueryError {
     write_conflict_error(&args.detail()).with_write_conflict(Some(Box::new(args)))
 }
 
 /// Go `newWriteConflictError`'s error (`ErrWriteConflict`, 9007): `detail` is
 /// the conflict's `txnStartTS=..., key=...` description.
-fn write_conflict_error(detail: &str) -> LockSqlError {
-    LockSqlError::from(tidb_terror::MysqlError::from_terror(
+fn write_conflict_error(detail: &str) -> SqlQueryError {
+    SqlQueryError::from(tidb_terror::MysqlError::from_terror(
         &tidb_kv::kv_errors::ERR_WRITE_CONFLICT
             .gen_with_stack(format!("Write conflict, {detail} [try again later]")),
     ))
@@ -247,7 +194,7 @@ fn write_conflict_error(detail: &str) -> LockSqlError {
 /// `longestSleepCfg.err`, what `bo.Backoff` returns), through `ToTiDBErr`;
 /// one `ToTiDBErr` does not convert stands as it is.
 #[must_use]
-pub fn backoff_exhausted_to_sql_error(terminal: tikv_client::retry::RetryTerminal, detail: &str) -> LockSqlError {
+pub fn backoff_exhausted_to_sql_error(terminal: tikv_client::retry::RetryTerminal, detail: &str) -> SqlQueryError {
     use tikv_client::retry::RetryTerminal;
     let sentinel = match terminal {
         RetryTerminal::Static(error) => tikv_client::Error::Static(error),
@@ -257,10 +204,10 @@ pub fn backoff_exhausted_to_sql_error(terminal: tikv_client::retry::RetryTermina
     };
     match to_tidb_err(&sentinel) {
         ConvertedDriverError::Terror(converted) => {
-            LockSqlError::from(tidb_terror::MysqlError::from_terror(&converted))
+            SqlQueryError::from(tidb_terror::MysqlError::from_terror(&converted))
         }
         // Go returns the sentinel itself.
-        ConvertedDriverError::Passthrough => LockSqlError::from(tidb_terror::MysqlError::unknown(sentinel.to_string())),
+        ConvertedDriverError::Passthrough => SqlQueryError::from(tidb_terror::MysqlError::unknown(sentinel.to_string())),
     }
 }
 

@@ -344,7 +344,6 @@ idle	tidb-session::approx_compile_plan_token_cnt	37
 idle	tidb-session::approx_parse_sql_token_cnt	110
 idle	tidb-session::continue_	7
 idle	tidb-session::exec_with_context	6
-idle	tidb-session::info_schema_version	6
 idle	tidb-set::iterate_with	5
 idle	tidb-set::list_to_set	8
 idle	tidb-standby::prepare_for_activation	5
@@ -705,7 +704,6 @@ near	tidb-ast::format_double_quoted_string tidb-domain::toml_quoted	83
 near	tidb-ast::format_double_quoted_string tikv-client-rs::append_go_json_string	85
 near	tidb-ast::format_double_quoted_string tikv-client-rs::quote	69
 near	tidb-ast::restore tidb-planner::set_op_name	65
-near	tidb-ast::restore_into tidb-ast::restore_into_with_context	148
 near	tidb-ast::sem_command tidb-ast::sql	72
 near	tidb-ast::target_qb_name tidb-hint::set_hint_qb_name	97
 near	tidb-autoid-service::alloc_auto_id tidb-autoid-service::rebase	68
@@ -873,7 +871,7 @@ near	tidb-planner-core-rule::range_columns_max_cmp tidb-planner-core-rule::range
 near	tidb-planner-coretestsdk::mock_state_none_column_table tidb-planner-coretestsdk::mock_unsigned_table	104
 near	tidb-planner-costusage::div_cost_ver2 tidb-planner-costusage::mul_cost_ver2	69
 near	tidb-planner-util::build_handle_from_index_row tidb-planner-util::build_partition_handle_from_index_row	74
-near	tidb-planner::bind_non_prepared_dml_plan tidb-planner::bind_non_prepared_select_plan	207
+near	tidb-planner::bind_non_prepared_dml_plan tidb-planner::bind_non_prepared_select_plan	149
 near	tidb-planner::check_view_for_found_rows tidb-planner::revalidate_sql_calc_found_rows	88
 near	tidb-planner::collect_prepared_table_names tidb-planner::prepared_dml_table_names	153
 near	tidb-planner::delete_targets tidb-planner::single_update_assignments	68
@@ -909,7 +907,6 @@ near	tidb-session::broadcast_query_runner tidb-session::http_global_setter	194
 near	tidb-session::call_with_sctx tidb-session::execute	97
 near	tidb-session::close tidb-session::drop	101
 near	tidb-session::execute_internal tidb-session::parse	52
-near	tidb-session::for_bootstrap tidb-session::for_global_var_init	49
 near	tidb-session::get tidb-session::open_sql_session	53
 near	tidb-session::get_store tidb-session::store_keyspace	45
 near	tidb-session::implicit_statement_options tidb-session::statement_transaction_options	61
@@ -949,7 +946,6 @@ near	tidb-versioninfo::command_output tidb-versioninfo::main	64
 same	tidb-ast::accept@mview.rs tidb-ast::accept@mview.rs	58
 same	tidb-ast::accept_ref@mview.rs tidb-ast::accept_ref@mview.rs	56
 same	tidb-ast::eq@lib.rs tidb-ast::eq@lib.rs	45
-same	tidb-ast::restore_cleanup_into tidb-ast::restore_into	36
 same	tidb-ast::restore_into@analyze.rs tidb-ast::restore_into@incremental.rs	55
 same	tidb-ast::restore_into@check.rs tidb-ast::restore_into@check.rs	49
 same	tidb-ast::restore_roles tidb-ast::restore_users	41

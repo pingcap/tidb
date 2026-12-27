@@ -28,6 +28,8 @@ use tidb_ast::{Assignment, BatchDml, BatchDmlDryRun, BatchDmlStmt, BinaryOp, Del
 use tidb_parser_format::RestoreFlags;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_driver_error::DriverError;
+use tidb_executor::exec_stmt_observation::ExecStmtObservation as _;
+use tidb_log::{Field, Value};
 use tidb_infoschema::TableEntry;
 use tidb_hack::GoCaseCompare;
 
@@ -352,8 +354,20 @@ impl Session {
                         outcome = Err(plain_error("injected batch(non-transactional) DML error"));
                     }
                 });
-                if let Err(error) = outcome {
-                    run.jobs[index].err = Some(error);
+                let job = &mut run.jobs[index];
+                let sql = Field::new("dmlSQL", Value::Str(tidb_parser::normalize(&job.sql, self.redact_mode())));
+                let [id, size] = [("jobID", job.job_id), ("jobSize", job.job_size)]
+                    .map(|(name, value)| Field::new(name, Value::U64(value as u64)));
+                match outcome {
+                    Ok(_) => {
+                        self.logger().info("Non-transactional DML SQL finished successfully", &[id, size, sql]);
+                    }
+                    Err(error) => {
+                        let sql = Field { key: "job".to_owned(), ..sql };
+                        let fields = [sql, tidb_logutil::zap_error(error.error_string()), id, size];
+                        self.logger().info("Non-transactional DML SQL failed", &fields);
+                        job.err = Some(error);
+                    }
                 }
                 run.next += 1;
                 if let Some(error) = non_transactional_job_failure(&run, index) {
@@ -887,6 +901,7 @@ impl Session {
                 shard_column,
                 shard_column_type,
                 original_condition,
+                redact,
                 ..
             } = &mut *run;
             if dml.stmt.dry_run == BatchDmlDryRun::SplitDml {
@@ -909,6 +924,13 @@ impl Session {
             ) {
                 let job = &mut jobs[index];
                 job.sql = sql;
+                self.logger().info(
+                    "start a Non-transactional DML",
+                    &[
+                        Field::new("job", Value::Str(job.describe(redact))),
+                        Field::new("totalJobCount", Value::U64(total as u64)),
+                    ],
+                );
                 let text = format!("/* job {}/{total} */ {}", job.job_id, job.sql);
                 dml.phase = NonTransactionalPhase::Jobs(run);
                 return Ok(NonTransactionalStep::Job(text, dml_stmt(&dml.stmt.dml)));
@@ -963,6 +985,14 @@ impl Session {
                 error.error_string()
             ));
         }
+        // The answer has room for the first few only.
+        self.logger().error(
+            "Non-transactional DML failed",
+            &[
+                Field::new("num_failed_jobs", Value::U64(failed.len() as u64)),
+                Field::new("failed_jobs", Value::Str(errors.clone())),
+            ],
+        );
         // Go `errStr[:min(500, len(errStr)-1)]`.
         let shown = tidb_hack::raw_bytes::byte_prefix(&errors[..errors.len() - 1], 500).0;
         Err(plain_error(format!(

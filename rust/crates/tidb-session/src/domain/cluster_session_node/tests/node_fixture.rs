@@ -69,11 +69,6 @@ pub(super) fn assert_query_error_packet(
 /// The session's error for a commit that failed with client-go's `error`:
 /// `tikvTxn.Commit`'s `extractKeyErr`, then `ToSQLError`.
 pub(super) fn commit_error_of(error: tikv_client::Error) -> SqlQueryError {
-    tidb_store_driver_error::sql_query_error::lock_sql_error(&commit_lock_error_of(error))
-}
-
-/// [`commit_error_of`] before the wire conversion.
-pub(super) fn commit_lock_error_of(error: tikv_client::Error) -> tidb_store_driver_error::pessimistic_lock_error::LockSqlError {
     let error = tidb_store_driver_txn::txn_error::extract_key_err(Box::new(error));
     tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error)
 }

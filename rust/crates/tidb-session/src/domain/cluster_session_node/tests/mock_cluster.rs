@@ -44,7 +44,7 @@ fn on_committed(
 /// `extractKeyErr`, then `ToSQLError`.
 fn commit_error(error: Box<dyn std::error::Error + Send + Sync>) -> SqlQueryError {
     let error = tidb_store_driver_txn::txn_error::extract_key_err(error);
-    sql_error(tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error))
+    tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error)
 }
 use tidb_kv::cluster_storage::SnapshotPairs;
 use tidb_kv::storage::StorageError;

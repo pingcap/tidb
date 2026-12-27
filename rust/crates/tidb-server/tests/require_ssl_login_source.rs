@@ -50,6 +50,7 @@ const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
 const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
 const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 const CLIENT_SSL: u32 = 1 << 11;
+const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
 const NATIVE: &str = "mysql_native_password";
 
 /// A fixture session; `SELECT SLEEP(n)` stands for a statement that polls
@@ -171,9 +172,15 @@ fn base_capabilities(with_ssl: bool) -> u32 {
     }
 }
 
+/// `user` may name an initial database after a `/`.
 fn handshake_response(user: &str, auth: &[u8], with_ssl: bool) -> Vec<u8> {
+    let (user, database) = user.split_once('/').map_or((user, None), |(user, database)| (user, Some(database)));
+    let mut capabilities = base_capabilities(with_ssl);
+    if database.is_some() {
+        capabilities |= CLIENT_CONNECT_WITH_DB;
+    }
     let mut response = Vec::new();
-    response.extend_from_slice(&base_capabilities(with_ssl).to_le_bytes());
+    response.extend_from_slice(&capabilities.to_le_bytes());
     response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
     response.push(46);
     response.extend_from_slice(&[0; 23]);
@@ -181,6 +188,10 @@ fn handshake_response(user: &str, auth: &[u8], with_ssl: bool) -> Vec<u8> {
     response.push(0);
     response.push(u8::try_from(auth.len()).unwrap());
     response.extend_from_slice(auth);
+    if let Some(database) = database {
+        response.extend_from_slice(database.as_bytes());
+        response.push(0);
+    }
     response.extend_from_slice(NATIVE.as_bytes());
     response.push(0);
     response
@@ -436,6 +447,32 @@ fn a_require_ssl_account_is_refused_in_the_clear_and_admitted_over_tls() {
     assert_eq!(ok[0], 0, "TLS satisfies REQUIRE SSL: {ok:?}");
     assert_eq!(server.worker.join().unwrap().exit, ConnectionExit::Quit);
     std::fs::remove_dir_all(&server.directory).ok();
+}
+
+/// Go `clientConn.addConnMetrics` runs once the client is logged in, so a
+/// connection whose session is refused counts in neither TLS metric.
+#[test]
+fn only_a_logged_in_tls_connection_is_counted() {
+    let counted = || {
+        prometheus::gather()
+            .iter()
+            .filter(|family| family.name().starts_with("tidb_server_tls_"))
+            .map(|family| family.get_metric().iter().map(|metric| metric.get_counter().get_value()).sum::<f64>())
+            .collect::<Vec<_>>()
+    };
+    let server = serve("tls-refused", store(GlobalSysvars::default()));
+    let refused = login_over_tls(server.address, &server.cert_path, "open/no_such_db", b"pw");
+    assert_eq!(u16::from_le_bytes([refused[1], refused[2]]), 1049, "{refused:?}");
+    assert_eq!(server.worker.join().unwrap().exit, ConnectionExit::SessionRejected);
+    std::fs::remove_dir_all(&server.directory).ok();
+    assert!(counted().iter().all(|count| *count == 0.0), "{:?}", counted());
+
+    let server = serve("tls-counted", store(GlobalSysvars::default()));
+    let ok = login_over_tls(server.address, &server.cert_path, "open", b"pw");
+    assert_eq!(ok[0], 0, "{ok:?}");
+    assert_eq!(server.worker.join().unwrap().exit, ConnectionExit::Quit);
+    std::fs::remove_dir_all(&server.directory).ok();
+    assert_eq!(counted(), [1.0, 1.0]);
 }
 
 /// The control: an account WITHOUT `REQUIRE SSL` still logs in over

@@ -44,7 +44,7 @@ use crate::cluster_ddl::ExchangePartitionValidation;
 use tidb_ddl_build::plan_error::DdlPlanError;
 use crate::ddl_job_scheduler::{must_reload_schemas, SchemaLoader};
 use tidb_ddl_systable::MinJobIdRefresher;
-use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_tracing::TraceCategory;
 use tidb_infoschema_issyncer::real_tikv_catalog::reload;
 use crate::real_tikv_ddl::{
@@ -62,7 +62,6 @@ use tidb_table::tables::{RowDecodeContext, TableHandle};
 use tidb_pd_client::EtcdClient;
 
 use crate::real_tikv_ddl::cluster_ddl_error;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_table::table_from_meta::{cluster_table, AutoIdSource};
 
 /// This node's one route to the cluster's stored schema.
@@ -5061,7 +5060,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
         schema: &str,
         table: &tidb_model::TableInfo,
         column_id: i64,
-    ) -> Result<bool, LockSqlError> {
+    ) -> Result<bool, SqlQueryError> {
         let Some(column) = table
             .columns
             .iter_deref()
@@ -5076,14 +5075,14 @@ impl IndexBackfiller for KvTableIndexBackfiller {
             table.name.lowercase(),
             &[column.as_str()],
         )
-        .map_err(LockSqlError::from)
+        .map_err(SqlQueryError::from)
     }
 
     fn ingest_chunk_encoder(
         &self,
         reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
         cop_ctx: Arc<tidb_ddl_copr::CopContext>,
-    ) -> Result<Box<dyn crate::real_tikv_ddl::IngestChunkEncoder>, LockSqlError> {
+    ) -> Result<Box<dyn crate::real_tikv_ddl::IngestChunkEncoder>, SqlQueryError> {
         let context = reorg_table_mutate_context(&reorg.session_vars);
         let mut table = reorg_table(reorg)?;
         add_partial_index_conditions(&mut table, reorg, &context)?;
@@ -5113,7 +5112,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
         work: crate::real_tikv_ddl::AddIndexReorgWork<'_>,
         snapshot: Arc<dyn ClusterSnapshot>,
         buffer: &MutationBuffer,
-    ) -> Result<crate::real_tikv_ddl::AddIndexReorgAnswer, LockSqlError> {
+    ) -> Result<crate::real_tikv_ddl::AddIndexReorgAnswer, SqlQueryError> {
         use crate::real_tikv_ddl::{AddIndexReorgAnswer, AddIndexReorgWork};
         let storage = ClusterTableStorage::new(buffer.clone(), snapshot);
         let context = &reorg_table_mutate_context(&reorg.session_vars);
@@ -5135,7 +5134,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                     ids: &ids,
                 },
             )
-            .map_err(LockSqlError::from)?
+            .map_err(SqlQueryError::from)?
             .with_new_collation_mode(tidb_datatype::new_collation_enabled());
             return table
                 .reorg_partition_batch(
@@ -5171,8 +5170,8 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                 check.check_value_range,
             ) {
                 Ok(()) => Ok(AddIndexReorgAnswer::Checked(None)),
-                Err((true, error)) => Ok(AddIndexReorgAnswer::Checked(Some(LockSqlError::from(error)))),
-                Err((false, error)) => Err(LockSqlError::from(error)),
+                Err((true, error)) => Ok(AddIndexReorgAnswer::Checked(Some(SqlQueryError::from(error)))),
+                Err((false, error)) => Err(SqlQueryError::from(error)),
             };
         }
         let mut table = reorg_table(reorg)?;
@@ -5213,7 +5212,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                     .map(AddIndexReorgAnswer::Batch)
                     .map_err(|error| {
                         let error = tidb_ddl_build::column_changes::modify_column_error(error);
-                        LockSqlError::from(error)
+                        SqlQueryError::from(error)
                     })
             }
             AddIndexReorgWork::TableRange { physical_id } => table
@@ -5303,7 +5302,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
         plan: &ExchangePartitionValidation,
         snapshot: Arc<dyn ClusterSnapshot>,
         buffer: &MutationBuffer,
-    ) -> Result<(), LockSqlError> {
+    ) -> Result<(), SqlQueryError> {
         self.validate_exchange_partition(plan, snapshot, buffer)
     }
 
@@ -5314,19 +5313,19 @@ impl IndexBackfiller for KvTableIndexBackfiller {
         plan: &tidb_ddl_build::session_pool::ForeignKeyCheck,
         _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
-    ) -> Result<(), LockSqlError> {
+    ) -> Result<(), SqlQueryError> {
         crate::cluster_ddl::foreign_key::check_foreign_key_constrain(self.session_pool.as_ref(), plan)
-            .map_err(LockSqlError::from)
+            .map_err(SqlQueryError::from)
     }
     fn stage_cache_table_check(
         &self,
         table: &tidb_model::TableInfo,
         snapshot: Arc<dyn ClusterSnapshot>,
         buffer: &MutationBuffer,
-    ) -> Result<(), LockSqlError> {
+    ) -> Result<(), SqlQueryError> {
         let mut storage = ClusterTableStorage::new(buffer.clone(), snapshot);
         let mut probe = cluster_table(table, &AutoIdSource::Unavailable)
-            .map_err(LockSqlError::from)?;
+            .map_err(SqlQueryError::from)?;
         probe.enable_cache(&mut storage).map_err(|error| {
             let error = match error {
                 tidb_table::tables::KvTableError::Mysql(error) => error,
@@ -5334,7 +5333,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                     "cache table size check failed: {other:?}"
                 )),
             };
-            LockSqlError::from(error)
+            SqlQueryError::from(error)
         })
     }
 }
@@ -5347,12 +5346,12 @@ impl KvTableIndexBackfiller {
         plan: &ExchangePartitionValidation,
         _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
-    ) -> Result<(), LockSqlError> {
+    ) -> Result<(), SqlQueryError> {
         crate::cluster_ddl::exchange_partition::check_exchange_partition_record_validation(
             self.session_pool.as_ref(),
             plan,
         )
-        .map_err(LockSqlError::from)
+        .map_err(SqlQueryError::from)
     }
 }
 
@@ -5367,14 +5366,14 @@ fn check_constraint_violated(constraint_name: &str) -> DdlPlanError {
         .into()
 }
 
-fn exchange_validation_internal(message: String) -> LockSqlError {
-    LockSqlError::from(tidb_terror::MysqlError::unknown(message))
+fn exchange_validation_internal(message: String) -> SqlQueryError {
+    SqlQueryError::from(tidb_terror::MysqlError::unknown(message))
 }
 
 /// Preserve the shared table/expression error identity through DDL rollback.
-fn backfill_failure(error: tidb_table::tables::KvTableError) -> LockSqlError {
+fn backfill_failure(error: tidb_table::tables::KvTableError) -> SqlQueryError {
     let error = tidb_ddl_build::table_backfill::index_backfill_error(error);
-    LockSqlError::from(error)
+    SqlQueryError::from(error)
 }
 
 
@@ -5383,7 +5382,7 @@ fn backfill_failure(error: tidb_table::tables::KvTableError) -> LockSqlError {
 /// columns as ordinary ones.
 fn reorg_table(
     reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
-) -> Result<tidb_table::tables::TableCommon, LockSqlError> {
+) -> Result<tidb_table::tables::TableCommon, SqlQueryError> {
     let info = reorg.table.clone_like_go();
     for index in info.indices.iter_deref() {
         let mut index = index.write();
@@ -5406,7 +5405,7 @@ fn reorg_table(
         }
     }
     Ok(cluster_table(&info, &AutoIdSource::Unavailable)
-        .map_err(LockSqlError::from)?
+        .map_err(SqlQueryError::from)?
         .with_new_collation_mode(tidb_datatype::new_collation_enabled()))
 }
 
@@ -5416,7 +5415,7 @@ fn add_partial_index_conditions(
     table: &mut tidb_table::tables::TableCommon,
     reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
     context: &tidb_tblctx::StaticMutateContext,
-) -> Result<(), LockSqlError> {
+) -> Result<(), SqlQueryError> {
     for index in reorg.table.indices.iter_deref() {
         let index = index.read();
         if !reorg.index_ids.contains(&index.id) || !index.has_condition() {
@@ -5479,7 +5478,7 @@ impl crate::real_tikv_ddl::IngestChunkEncoder for KvTableIngestChunkEncoder {
         physical_id: i64,
         chunk: &tidb_chunk::chunk::Chunk,
         skip_conditions: bool,
-    ) -> Result<Vec<tidb_ddl_build::table_backfill::IndexKV>, LockSqlError> {
+    ) -> Result<Vec<tidb_ddl_build::table_backfill::IndexKV>, SqlQueryError> {
         let cop_ctx = Arc::clone(&self.cop_ctx);
         let field_types = &cop_ctx.base().field_types;
         let mut entries = Vec::new();

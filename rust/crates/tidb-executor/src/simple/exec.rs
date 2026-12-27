@@ -95,6 +95,10 @@ pub trait SimpleExec: crate::admin::AdminExec {
                     Ok(Some(StmtOutput::Affected(0)))
                 }
                 tidb_ast::AdminStmt::AlterInstance(alter) => {
+                    tidb_logutil::bg_logger().info(
+                        "execute reload tls",
+                        &[tidb_log::Field::new("NoRollbackOnError", tidb_log::Value::Bool(alter.no_rollback_on_error))],
+                    );
                     self.reload_tls(alter.no_rollback_on_error)?;
                     Ok(Some(StmtOutput::Affected(0)))
                 }

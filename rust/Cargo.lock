@@ -14296,6 +14296,7 @@ dependencies = [
  "tidb-lock",
  "tidb-log",
  "tidb-logutil",
+ "tidb-logutil-consistency",
  "tidb-mathutil",
  "tidb-memory",
  "tidb-memoryusagealarm",

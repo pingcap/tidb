@@ -15,6 +15,7 @@
 //! Statements about the protocol and the status server whose answers differed from Go's
 //! (`testdata/fix_a16_go.txt`, each section run on Go master).
 
+use super::sql_kit::{answer, error, exec_all, session};
 use super::*;
 use crate::domain::cluster_session_node::do_bootstrap_sql_file;
 use tidb_config::config_tree::config::{get_global_config, store_global_config, update_global};
@@ -82,4 +83,108 @@ DROP USER root;
         .len(),
         1
     );
+}
+
+/// A logger that keeps what the process logs while it lives.
+struct Logged(Arc<tidb_log::MemorySink>, #[allow(dead_code, reason = "restores the logger")] Box<dyn std::any::Any>);
+
+impl Logged {
+    fn new() -> Self {
+        let sink = Arc::new(tidb_log::MemorySink::default());
+        let config = tidb_log::Config { level: "info".into(), disable_timestamp: true, ..Default::default() };
+        let (logger, _) = tidb_log::init_test_logger(sink.clone(), &config).unwrap();
+        Self(sink, Box::new(tidb_log::replace_globals(logger)))
+    }
+
+    /// The messages connection `conn` logged since the last call, those of
+    /// `wanted` only.
+    fn take(&self, seen: &mut usize, conn: u64, wanted: &[&str]) -> Vec<String> {
+        let text = self.0.string();
+        let new = text[*seen..].to_owned();
+        *seen = text.len();
+        new.lines()
+            .filter(|line| line.contains(&format!("[conn={conn}]")))
+            .filter_map(|line| wanted.iter().find(|message| line.contains(**message)))
+            .map(|message| (*message).to_owned())
+            .collect()
+    }
+}
+
+/// Go `ExecuteStmt` logs a statement that does not compile as "compile SQL
+/// failed" and records nothing else about it; one whose run fails is "run
+/// statement failed" and enters the statement summary. Which is which, and
+/// which failures log nothing, is a Go master server's answer.
+#[test]
+fn a_failed_statement_is_logged_and_recorded_as_in_go() {
+    const COMPILE: &str = "compile SQL failed";
+    const RUN: &str = "run statement failed";
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 7116);
+    exec_all(&mut tk, &["create table fl (id int primary key, v int, key(v))", "insert into fl values (1,1),(2,2),(3,3)"]);
+    let logged = Logged::new();
+    let mut seen = logged.0.string().len();
+    for (sql, expected) in [
+        ("select * from missing", &[COMPILE][..]),
+        ("create table fl (id int)", &[RUN]),
+        ("create table fl2 like missing", &[COMPILE]),
+        ("create view fv as select nope from fl", &[COMPILE]),
+        ("drop table missing", &[RUN]),
+        ("show columns from missing", &[COMPILE]),
+        ("show create table missing", &[COMPILE]),
+        ("show variables where nope = 1", &[COMPILE]),
+        ("analyze table missing", &[COMPILE]),
+        ("admin check table missing", &[COMPILE]),
+        ("admin check index fl nope", &[COMPILE]),
+        ("admin checksum table missing", &[COMPILE]),
+        ("admin show ddl jobs 5 where nope = 1", &[COMPILE]),
+        ("explain select nope from fl", &[COMPILE]),
+        ("explain format='bogus' select 1", &[COMPILE]),
+        ("trace format='bogus' select 1", &[COMPILE]),
+        ("explain for connection 99999", &[COMPILE]),
+        ("do nope", &[COMPILE]),
+        ("split table missing between (0) and (10) regions 2", &[COMPILE]),
+        ("lock stats missing", &[COMPILE]),
+        ("create global binding for select * from missing using select * from missing", &[RUN]),
+        // Go refuses an unknown name before it compiles.
+        ("execute nos", &[]),
+        // A duplicate key is `ErrIsNoisy`.
+        ("insert into fl values (1,1)", &[]),
+        ("insert into fl values (9,'abc')", &[RUN]),
+        ("update fl set v = 'abc'", &[RUN]),
+    ] {
+        error(&mut tk, sql);
+        assert_eq!(logged.take(&mut seen, 7116, &[COMPILE, RUN]), expected, "{sql}");
+    }
+    // Only what ran is in the summary.
+    assert_eq!(
+        answer(
+            &mut tk,
+            "select count(*) from information_schema.statements_summary where digest_text like '%`missing`%' \
+             or digest_text like '%`nope`%' or digest_text like 'explain%'",
+        ),
+        "2",
+        "DROP TABLE and CREATE BINDING"
+    );
+}
+
+/// Go `doOneJob` and `runJobs` name each job of a BATCH statement; an unknown
+/// resource group in a hint is a warning and a log line.
+#[test]
+fn a_batch_statement_and_a_resource_group_hint_log_as_in_go() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 7117);
+    exec_all(&mut tk, &["create table bl (id int primary key, v int)", "insert into bl values (1,1),(2,2),(3,3)"]);
+    let logged = Logged::new();
+    let mut seen = logged.0.string().len();
+    const START: &str = "start a Non-transactional DML";
+    const DONE: &str = "Non-transactional DML SQL finished successfully";
+    const JOB: &str = "Non-transactional DML SQL failed";
+    const GROUP: &str = "Unknown resource group from hint";
+    let all = [START, DONE, JOB, GROUP];
+    rows(&mut tk, "batch on id limit 2 update bl set v = v + 1");
+    assert_eq!(logged.take(&mut seen, 7117, &all), [START, DONE, START, DONE]);
+    error(&mut tk, "batch on id limit 2 update bl set v = 'abc'");
+    assert_eq!(logged.take(&mut seen, 7117, &all), [START, JOB]);
+    rows(&mut tk, "select /*+ resource_group(nogroup) */ 1");
+    assert_eq!(logged.take(&mut seen, 7117, &all), [GROUP]);
 }

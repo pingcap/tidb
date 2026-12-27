@@ -420,14 +420,8 @@ pkg/executor	set.go	Warn	failed to load effective external workload GC life time
 pkg/executor	set.go	Warn	failed to parse effective external workload GC life time
 pkg/executor	set.go	Warn	failed to update external workload GC life time
 pkg/executor	show.go	Info	fillDistributionJobToChunk
-pkg/executor	simple.go	Debug	execute rollback statement
-pkg/executor	simple.go	Error	Failed to check caching_sha2_password
 pkg/executor	simple.go	Error	Failed to format flush stats delta statement
 pkg/executor	simple.go	Error	Failed to format refresh stats statement
-pkg/executor	simple.go	Info	Killed remote connection
-pkg/executor	simple.go	Info	Killing connection in current instance redirected from remote TiDB
-pkg/executor	simple.go	Info	execute reload tls
-pkg/executor	simple.go	Warn	Fail to create user
 pkg/executor	slow_query.go	Error	close slow log file failed.
 pkg/executor	slow_query.go	Error	decode plan in slow log failed
 pkg/executor	slow_query.go	Warn	slow query parse slow log error
@@ -762,7 +756,6 @@ pkg/privilege/privileges	cache.go	Warn	mysql.role_edges missing
 pkg/privilege/privileges	cache.go	Warn	mysql.tables_priv missing
 pkg/privilege/privileges	cache.go	Warn	unsupported privilege
 pkg/privilege/privileges	cache.go	Warn	update user list is long
-pkg/privilege/privileges	privileges.go	Error	Failed to check caching_sha2_password
 pkg/privilege/privileges	privileges.go	Error	ensure user data fail
 pkg/privilege/privileges	privileges.go	Error	execute sql error
 pkg/privilege/privileges	privileges.go	Error	find role failed
@@ -780,44 +773,24 @@ pkg/privilege/privileges	privileges.go	Warn	skip unsupported SAN type
 pkg/privilege/privileges	privileges.go	Warn	verify through extension auth plugin failed
 pkg/resourcegroup/runaway	checker.go	Debug	invalid switch resource group
 pkg/server	conn.go	Debug	Could not send handshake due to connection has be closed by client-side
-pkg/server	conn.go	Debug	Write init handshake to client fail
 pkg/server	conn.go	Debug	close new context failed
 pkg/server	conn.go	Debug	close old context failed
 pkg/server	conn.go	Debug	could not close connection
 pkg/server	conn.go	Debug	flush response to client failed
-pkg/server	conn.go	Debug	init_connect complete
-pkg/server	conn.go	Debug	init_connect starting
 pkg/server	conn.go	Debug	unexpected compression algorithm value
-pkg/server	conn.go	Debug	wait handshake response fail
-pkg/server	conn.go	Debug	wait handshake response fail due to connection has be closed by client-side
 pkg/server	conn.go	Debug	write response to client failed
 pkg/server	conn.go	Debug	writeError failed
 pkg/server	conn.go	Error	Failed to get ServerInfo for uptime status
 pkg/server	conn.go	Error	authSM3 packet flush failed
-pkg/server	conn.go	Error	authSM3 packet read failed
-pkg/server	conn.go	Error	authSM3 packet write failed
 pkg/server	conn.go	Error	close pipe failed in `load data`
 pkg/server	conn.go	Error	drain connection failed in load data
 pkg/server	conn.go	Error	write query result panic
 pkg/server	conn.go	Fatal	critical error, stop the server
-pkg/server	conn.go	Info	read packet timeout because of killed connection
-pkg/server	conn.go	Info	read packet timeout, close this connection
-pkg/server	conn.go	Warn	Client without Auth Plugin support; Please upgrade client
-pkg/server	conn.go	Warn	ClientProtocol41 flag is not set, please upgrade client
 pkg/server	conn.go	Warn	Failed to get authentication method for user
-pkg/server	conn.go	Warn	Unknown Auth Plugin
 pkg/server	conn.go	Warn	authSha packet flush failed
-pkg/server	conn.go	Warn	authSha packet read failed
-pkg/server	conn.go	Warn	authSha packet write failed
-pkg/server	conn.go	Warn	authSwitchRequest response fail
-pkg/server	conn.go	Warn	authSwitchRequest response fail due to connection has be closed by client-side
-pkg/server	conn.go	Warn	failed to check the user authplugin
 pkg/server	conn.go	Warn	get character_set_client system variable failed
 pkg/server	conn.go	Warn	get character_set_results system variable failed
 pkg/server	conn.go	Warn	get sysval wait_timeout failed, use default value
-pkg/server	conn.go	Warn	got malformed handshake response
-pkg/server	conn.go	Warn	open new session or authentication failure
-pkg/server	conn.go	Warn	read handshake response failure after upgrade to TLS
 pkg/server	conn.go	Warn	unexpected statement type for Delete plan
 pkg/server	conn.go	Warn	unexpected statement type for Update plan
 pkg/server	conn_stmt.go	Error	Fail to close cursor after execution error
@@ -880,7 +853,6 @@ pkg/server/handler/tikvhandler	tikv_handler.go	Error	failed to resign DDL owner
 pkg/server/handler/ttlhandler	ttl.go	Error	failed to get session domain
 pkg/server/internal/parse	parse.go	Error	handshake panic
 pkg/server/internal/parse	parse.go	Error	malformed connection attributes packet
-pkg/server/internal/parse	parse.go	Warn	got malformed handshake response
 pkg/server/internal/testserverclient	server_client.go	Error	fail to connect db
 pkg/server/internal/testserverclient	server_client.go	Fatal	Unexpected result value
 pkg/server/internal/testserverclient	server_client.go	Fatal	failed to connect DB in every 10 ms
@@ -892,18 +864,11 @@ pkg/session	bootstrap.go	Warn	build list column partition value map and sorted f
 pkg/session	diagnostic.go	Info	initialize diagnostic session without bootstrap or upgrade
 pkg/session	mock_bootstrap.go	Info	mock upgrade exec
 pkg/session	mock_bootstrap.go	Info	mock upgrade to ver latest
-pkg/session	nontransactional.go	Error	Non-transactional DML failed
 pkg/session	nontransactional.go	Error	Non-transactional DML, failed to restore the DML statement
-pkg/session	nontransactional.go	Info	Non-transactional DML SQL failed
-pkg/session	nontransactional.go	Info	Non-transactional DML SQL finished successfully
-pkg/session	nontransactional.go	Info	start a Non-transactional DML
 pkg/session	nontransactional.go	Warn	Non-transactional DML worker exit because context canceled. Errors found
 pkg/session	nontransactional.go	Warn	Non-transactional DML worker exit because context canceled. No errors
 pkg/session	session.go	Debug	GetStartTSFromSession getting startTS of internal session
-pkg/session	session.go	Debug	compile SQL failed, expected for this query
 pkg/session	session.go	Error	GetStartTSFromSession failed, can't transform to session struct
-pkg/session	session.go	Error	assertion failed but cannot decode index key
-pkg/session	session.go	Error	check lastCommitTS failed
 pkg/session	session.go	Error	close EXPLAIN ANALYZE DML record set after commit error failed
 pkg/session	session.go	Error	set system variable max_allowed_packet error
 pkg/session	session.go	Error	set tidbSnapshot error
@@ -917,14 +882,8 @@ pkg/session	session.go	Info	sysvar does not exist. sysvar cache may be stale
 pkg/session	session.go	Info	sysvar not in cache yet. sysvar cache may be stale
 pkg/session	session.go	Info	use snapshot schema
 pkg/session	session.go	Info	waiting for the SYSTEM keyspace bootstrap to complete
-pkg/session	session.go	Warn	Unknown resource group from hint
-pkg/session	session.go	Warn	cannot find table by id
 pkg/session	session.go	Warn	clean cached plan failed
-pkg/session	session.go	Warn	compile SQL failed
 pkg/session	session.go	Warn	prepare stmt dedup cache rebuild failed, fallback to full prepare
-pkg/session	session.go	Warn	run statement failed
-pkg/session	session.go	Warn	set session states error, no privilege to set resource group, skip changing resource group
-pkg/session	session.go	Warn	set session variable during decoding session states error
 pkg/session	tidb.go	Error	init domain failed
 pkg/session	tidb.go	Info	new domain
 pkg/session	txn.go	Error	txnManager failed to handle OnStmtCommit
@@ -933,7 +892,6 @@ pkg/session	txn.go	Error	unexpected error when cancelling fair locking
 pkg/session	txn.go	Error	unexpected error when finishing fair locking
 pkg/session	txn.go	Error	unexpected error when retrying fair locking
 pkg/session	txn.go	Error	unexpected error when starting fair locking
-pkg/session	txn.go	Warn	active transaction fail
 pkg/session	upgrade_def.go	Warn	failed to close record set
 pkg/session	upgrade_run.go	Fatal	invalid metadata lock initialization policy
 pkg/session/syssession	pool.go	Error	OwnerResetState failed when put back, close it instead to avoid undetermined state
@@ -1203,7 +1161,6 @@ pkg/util/importer	job.go	Fatal	commit transcation
 pkg/util/importer	job.go	Fatal	genRowDatas
 pkg/util/importer	parser.go	Fatal	parseRule
 pkg/util/keydecoder	keydecoder.go	Warn	Unexpected kv.Handle type
-pkg/util/keydecoder	keydecoder.go	Warn	cannot decode index key
 pkg/util/keydecoder	keydecoder.go	Warn	decode record key failed
 pkg/util/keydecoder	keydecoder.go	Warn	no schema associated with table found in infoschema
 pkg/util/keydecoder	keydecoder.go	Warn	no table found in infoschema

@@ -90,6 +90,7 @@ tidb-execdetails = { path = "../tidb-execdetails" }
 tidb-fastrand = { path = "../tidb-fastrand" }
 tidb-globalconn = { path = "../tidb-globalconn" }
 tidb-logutil = { path = "../tidb-logutil" }
+tidb-logutil-consistency = { path = "../tidb-logutil-consistency" }
 tidb-mathutil = { path = "../tidb-mathutil" }
 tidb-memory = { path = "../tidb-memory" }
 tidb-plancodec = { path = "../tidb-plancodec" }

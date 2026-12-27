@@ -348,7 +348,7 @@ pub enum PessimisticStep {
     /// Re-execute the statement reading at this advanced `for_update_ts`.
     Retry {
         /// Go's `lockErr`, for the provider's decision.
-        lock_error: tidb_store_driver_error::pessimistic_lock_error::LockSqlError,
+        lock_error: tidb_store_driver_error::sql_query_error::SqlQueryError,
     },
 }
 
@@ -571,7 +571,7 @@ pub trait PessimisticDmlSession {
                 // Statement-scoped, Go's 1205/1213 family: this statement's
                 // writes go, the transaction stays open.
                 self.statement_buffer().restore(*savepoint);
-                Err(tidb_store_driver_error::sql_query_error::lock_sql_error(&error))
+                Err(error)
             }
             LockKeysOutcome::TransactionError(error) => {
                 observe_deadlock_detect_duration(&error, start_locking.elapsed());
@@ -579,7 +579,7 @@ pub trait PessimisticDmlSession {
                 // The transaction is no longer usable; later statements and
                 // `ROLLBACK` report that state on their own.
                 self.statement_buffer().restore(*savepoint);
-                Err(tidb_store_driver_error::sql_query_error::lock_sql_error(&error))
+                Err(error)
             }
         }
     }
@@ -588,7 +588,7 @@ pub trait PessimisticDmlSession {
 /// Go `handlePessimisticDML`'s `StatementDeadlockDetectDuration` of a deadlock
 /// error, since `start`.
 fn observe_deadlock_detect_duration(
-    error: &tidb_store_driver_error::pessimistic_lock_error::LockSqlError,
+    error: &tidb_store_driver_error::sql_query_error::SqlQueryError,
     elapsed: std::time::Duration,
 ) {
     if error.code == tidb_errno::errcode::ErrLockDeadlock {
@@ -707,7 +707,7 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     /// The error the statement fails with.
     fn provider_retry_lock_error(
         &mut self,
-        lock_error: tidb_store_driver_error::pessimistic_lock_error::LockSqlError,
+        lock_error: tidb_store_driver_error::sql_query_error::SqlQueryError,
     ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
     /// Go `a.Plan.(*plannercore.LoadData)` with `FileLocRef ==
     /// ast.FileLocClient`: the statement is a LOAD DATA LOCAL INFILE.
@@ -757,7 +757,7 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     /// The statement's failure when it is not retried.
     fn handle_pessimistic_lock_error(
         &mut self,
-        lock_error: tidb_store_driver_error::pessimistic_lock_error::LockSqlError,
+        lock_error: tidb_store_driver_error::sql_query_error::SqlQueryError,
         retries: &mut tidb_store_driver_error::pessimistic_lock_error::PessimisticStatementRetry,
         savepoint: tidb_store_driver_txn::cluster_storage::BufferCheckpoint,
         is_dml: bool,
@@ -767,11 +767,11 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
         // client connection; re-running it would send another
         // LOCAL_INFILE_REQUEST in the same command. The lock error stands.
         if self.is_load_data_local() {
-            return Err(tidb_store_driver_error::sql_query_error::lock_sql_error(&lock_error));
+            return Err(lock_error);
         }
         retries
             .retry()
-            .map_err(|error| tidb_store_driver_error::sql_query_error::lock_sql_error(&error))?;
+            .map_err(|error| error)?;
         self.record_statement_retry();
         self.statement_buffer().restore(savepoint);
         self.provider_stmt_event(true)?;
@@ -923,7 +923,7 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
                                 observe_deadlock_detect_duration(&error, start_time.elapsed());
                             }
                             self.record_lock_error(error.code);
-                            let error = tidb_store_driver_error::sql_query_error::lock_sql_error(&error);
+                            let error = error;
                             self.rerecord_last_query_error(&error.error_string());
                             break Err(error);
                         }

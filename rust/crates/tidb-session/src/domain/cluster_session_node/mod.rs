@@ -238,8 +238,6 @@ mod test_session;
 use tidb_domain_core::cluster_transactions as transactions;
 
 pub use ddl::{ClusterDdl, RealClusterDdl};
-#[cfg(test)]
-use transactions::sql_error;
 pub use transactions::{ClusterTransactions, OpenClusterTransaction, RealClusterTransactions};
 
 /// Go `Compile`'s plan kind for one statement, as the node dispatches on
@@ -1245,6 +1243,12 @@ impl<'s> ClusterServerSession<'s> {
         // the session's transaction manager -- `BEGIN`'s implicit commit and
         // activation, `ROLLBACK`'s `RollbackTxn`, the savepoints' membuffer
         // checkpoints.
+        if matches!(stmt, Stmt::Session(control) if matches!(&**control, tidb_ast::SessionStmt::Rollback { .. })) {
+            tidb_logutil::bg_logger().debug(
+                "execute rollback statement",
+                &[tidb_log::Field::new("conn", tidb_log::Value::U64(self.session.connection_id()))],
+            );
+        }
         let state = match self.control_transaction_stmt(stmt) {
             Ok(state) => state,
             Err(error) => {
@@ -1333,6 +1337,18 @@ impl<'s> ClusterServerSession<'s> {
         stmt: &Stmt,
         execute: impl FnOnce(&mut Self) -> Result<WriteOutcome, SqlQueryError>,
     ) -> Result<WriteOutcome, SqlQueryError> {
+        self.observe_routed_statement(sql, stmt, false, execute)
+    }
+
+    /// [`Self::observe_routed_write`]; `file_transfer` is the part after Go
+    /// `ExecuteStmt` returned, which `handleFileTransInConn` runs.
+    fn observe_routed_statement(
+        &mut self,
+        sql: &str,
+        stmt: &Stmt,
+        file_transfer: bool,
+        execute: impl FnOnce(&mut Self) -> Result<WriteOutcome, SqlQueryError>,
+    ) -> Result<WriteOutcome, SqlQueryError> {
         self.session.begin_routed_statement_observation(sql, stmt);
         self.session.observe_precompiled_privilege_tables();
         let result = execute(self);
@@ -1340,10 +1356,14 @@ impl<'s> ClusterServerSession<'s> {
             // Go `handleNoDelayExecutor`'s `TryNewCacheChunk`.
             self.session.mark_result_write_alloc();
         }
+        let after_execute_stmt = file_transfer || self.session.stmt_ctx_shared.reading_rows();
         self.session.finish_routed_statement_observation_with_error(
             result.is_ok(),
             result.as_ref().map_or(0, |outcome| outcome.affected_rows),
-            result.as_ref().err().map(|error| error.error_string()),
+            result
+                .as_ref()
+                .err()
+                .map(|error| crate::session_log::StatementFailure { after_execute_stmt, ..error.into() }),
         );
         result
     }
@@ -1361,6 +1381,7 @@ impl<'s> ClusterServerSession<'s> {
         // Go `Compile`'s errors, which `TiDBContext.ExecuteStmt` files.
         if let Err(error) = tidb_executor::trace::check(trace, &*self.session) {
             let error = map_error(error);
+            self.session.log_compile_failure(sql, &(&error).into());
             self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
             return Err(error);
         }
@@ -1456,6 +1477,14 @@ impl<'s> ClusterServerSession<'s> {
             CompiledExecutor::LoadStats => Ok(StatementRoute::LoadStats),
             CompiledExecutor::Analyze(plan, build_ctx) => Ok(StatementRoute::Analyze(plan.clone(), build_ctx.clone())),
             CompiledExecutor::StatsLock => {
+                // Go's preprocessor resolves the named tables.
+                if let Stmt::Admin(admin) = stmt {
+                    if let tidb_ast::AdminStmt::LockStats(lock) | tidb_ast::AdminStmt::UnlockStats(lock) = &**admin {
+                        for table in &lock.tables {
+                            self.session.require_table_exists(&table.name).map_err(map_error)?;
+                        }
+                    }
+                }
                 match prepare_cluster_stats_lock_parsed(
                     stmt,
                     self.session.current_database(),
@@ -1569,7 +1598,7 @@ impl<'s> ClusterServerSession<'s> {
                 let path = prepare_cluster_load_stats_parsed(stmt)
                     .map(|statement| statement.path)
                     .unwrap_or_default();
-                self.observe_routed_write(sql, stmt, |node| {
+                self.observe_routed_statement(sql, stmt, true, |node| {
                     let data = node.session.read_client_local_file(&path).map_err(map_error)?;
                     node.run_load_stats(&data)
                 })
@@ -2250,7 +2279,7 @@ impl<'s> ClusterServerSession<'s> {
         let Some(parked) = self.node.parked_local_infile.take() else {
             return error;
         };
-        self.observe_routed_write(&parked.sql, &parked.stmt, |_| Err(error))
+        self.observe_routed_statement(&parked.sql, &parked.stmt, true, |_| Err(error))
             .expect_err("the transfer was refused")
     }
 
@@ -2815,7 +2844,7 @@ impl<'s> ClusterServerSession<'s> {
             self.session.finish_routed_statement_observation_with_error(
                 attempt.is_ok(),
                 affected_rows,
-                attempt.as_ref().err().map(|error| error.error_string()),
+                attempt.as_ref().err().map(Into::into),
             );
         }
         let output = attempt?;
@@ -2966,13 +2995,13 @@ impl<'s> ClusterServerSession<'s> {
         {
             // The load is an ordinary write over the client's file.
             self.session.set_load_data_reader_builder(std::sync::Arc::downgrade(file));
-            let outcome = self.observe_routed_write(sql, stmt, |node| {
+            let outcome = self.observe_routed_statement(sql, stmt, true, |node| {
                 node.execute_ordinary_write_parsed(sql, stmt)
             });
             self.session.clear_local_infile();
             return outcome;
         }
-        self.observe_routed_write(sql, stmt, |node| node.handle_file_trans_in_conn(stmt, path, file))
+        self.observe_routed_statement(sql, stmt, true, |node| node.handle_file_trans_in_conn(stmt, path, file))
     }
 
     /// Go `handleFileTransInConn`'s handlers of the statements that parse
@@ -3049,7 +3078,7 @@ impl<'s> ClusterServerSession<'s> {
             self.session.finish_routed_statement_observation_with_error(
                 result.is_ok(),
                 0,
-                result.as_ref().err().map(|error| error.error_string()),
+                result.as_ref().err().map(Into::into),
             );
         }
         result
@@ -3205,6 +3234,12 @@ impl<'s> ClusterServerSession<'s> {
             .session
             .validate_statement_read_only_in_staleness(stmt)
             .map_err(map_error)?;
+        self.compile_validated(sql, stmt)
+            .inspect_err(|error| self.session.log_compile_failure(sql, &error.into()))
+    }
+
+    /// Go `Compiler.Compile` and the executor its plan builds.
+    fn compile_validated(&mut self, sql: &str, stmt: &Stmt) -> Result<CompiledStatement, SqlQueryError> {
         self
             .session
             .validate_statement_read_only_mode(stmt)
