@@ -395,15 +395,14 @@ fn test_rotate_log_with_compress() {
         logger.info(&data, &[]);
         data.clear();
     }
-    // Waiting rotation finished, it's async.
+    // Waiting rotation finished, it's async. Before the backup is compressed
+    // there are two files too.
     let mut files: Vec<_> = Vec::new();
+    let is_gz = |file: &fs::DirEntry| file.path().extension().is_some_and(|ext| ext == "gz");
     wait_until(Duration::from_secs(30), || {
         files = fs::read_dir(&dir).unwrap().map(Result::unwrap).collect();
-        files.len() == 2
+        files.len() == 2 && files.iter().any(is_gz)
     });
-    assert!(files
-        .iter()
-        .any(|file| file.path().extension().is_some_and(|ext| ext == "gz")));
     assert!(files
         .iter()
         .all(|file| file.metadata().unwrap().len() < 512 * 1024));
