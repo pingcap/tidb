@@ -19,15 +19,18 @@
 //! finishes the job with a second (`finishJobRenameTable(s)`), as TiCDC
 //! requires.
 
-use super::add_index::AddIndexSubmission;
+use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
+use crate::executor::ExecutorStore;
+use tidb_model::Ident;
 
 /// Go `ExtractTblInfos` over the `tables` map that carries earlier pairs'
 /// moves: the old and new schema ids and the table, or `None` for an
 /// ALTER TABLE ... RENAME to its own name.
 fn extract_tbl_infos(
     catalog: &SessionExtendedInfoSchema,
-    pair: &RenameTablePair,
+    old: &Ident,
+    new: &Ident,
     is_alter: bool,
     tables: &mut BTreeMap<String, Option<i64>>,
 ) -> Result<Option<(i64, CiString, i64, CiString, i64)>, DdlPlanError> {
@@ -39,17 +42,17 @@ fn extract_tbl_infos(
         Some(id) => *id,
         None => catalog.table_info_by_name(schema, table).map(|(_, table)| table.read().id),
     };
-    let source_id = table_id(tables, &pair.from_schema, &pair.from_table);
-    let target_exists = table_id(tables, &pair.to_schema, &pair.to_table).is_some();
-    let old_database = catalog.schema_by_name(&pair.from_schema);
-    let new_database = catalog.schema_by_name(&pair.to_schema);
+    let source_id = table_id(tables, old.schema.original(), old.name.original());
+    let target_exists = table_id(tables, new.schema.original(), new.name.original()).is_some();
+    let old_database = catalog.schema_by_name(old.schema.original());
+    let new_database = catalog.schema_by_name(new.schema.original());
     let source_is_view = catalog
-        .table_info_by_name(&pair.from_schema, &pair.from_table)
+        .table_info_by_name(old.schema.original(), old.name.original())
         .is_some_and(|(_, table)| table.read().view.is_some());
     use tidb_ddl_build::table_lifecycle::{check_rename, RenameAdmission};
     let admitted = check_rename(RenameAdmission {
-        source: (&pair.from_schema, &pair.from_table),
-        target: (&pair.to_schema, &pair.to_table),
+        source: (old.schema.original(), old.name.original()),
+        target: (new.schema.original(), new.name.original()),
         source_exists: old_database.is_some() && source_id.is_some(),
         target_schema_exists: new_database.is_some(),
         target_exists,
@@ -58,11 +61,11 @@ fn extract_tbl_infos(
     })
     .map_err(|error| match error.code {
         tidb_mysql::errors::errcode::ErrNoSuchTable => DdlPlanError::from(
-            tidb_infoschema::err_table_not_exists(&pair.from_schema, &pair.from_table),
+            tidb_infoschema::err_table_not_exists(old.schema.original(), old.name.original()),
         ),
         tidb_mysql::errors::errcode::ErrTableExists => DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS.gen_with_stack_by_args(&[
-                format!("{}.{}", (pair.to_schema.clone()), (pair.to_table.clone())).into(),
+                format!("{}.{}", new.schema.original(), new.name.original()).into(),
             ]),
         ),
         _ => DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)),
@@ -75,8 +78,8 @@ fn extract_tbl_infos(
         new_database.expect("admitted target schema"),
     );
     let table_id = source_id.expect("admitted source table");
-    tables.insert(key(&pair.from_schema, &pair.from_table), None);
-    tables.insert(key(&pair.to_schema, &pair.to_table), Some(table_id));
+    tables.insert(key(old.schema.original(), old.name.original()), None);
+    tables.insert(key(new.schema.original(), new.name.original()), Some(table_id));
     let (old_id, old_name) = (old_database.read().id, old_database.read().name.clone());
     let (new_id, new_name) = (new_database.read().id, new_database.read().name.clone());
     Ok(Some((old_id, old_name, new_id, new_name, table_id)))
@@ -107,12 +110,9 @@ fn check_renamable(
 /// Go `renameTable` / `renameTables`: NextGen refuses to move a built-in
 /// `mysql` table.
 fn check_rename_system_table(schema: &str, table: &str, source: &str) -> Result<(), DdlPlanError> {
-    if tidb_ddl_build::ddl_executor::is_system_table_in_next_gen(schema, table) {
-        return Err(DdlPlanError::from(tidb_dbterror::ERR_FORBIDDEN_DDL.fast_gen_by_args(&[
-            format!("Rename system table '{schema}.{source}'").into(),
-        ])));
-    }
-    Ok(())
+    Ok(tidb_ddl_build::ddl_executor::check_system_table_in_next_gen(schema, table, || {
+        format!("Rename system table '{schema}.{source}'")
+    })?)
 }
 
 /// Go `dbutil.CheckTableModeIsNormal(tableInfo.Name, tableInfo.Mode)`.
@@ -121,131 +121,96 @@ pub(super) fn check_table_mode_is_normal(table: &TableInfo) -> Result<(), DdlPla
         .map_err(DdlPlanError::from)
 }
 
-/// Go `executor.renameTable` / `executor.renameTables` through `doDDLJob2`.
-pub fn rename_tables<S: MetaSnapshot>(
-    snapshot: &mut S,
-    pairs: &[RenameTablePair],
-    is_alter: bool,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let built = rename_tables_job(&catalog, pairs, is_alter, job_context)?;
-    submit_built_job(snapshot, built, start_ts, upgrading)
+/// One renamed table's row in a job's `InvolvingSchemaInfo`.
+fn involving_table(schema: &CiString, table: &CiString) -> tidb_model::InvolvingSchemaInfo {
+    tidb_model::InvolvingSchemaInfo {
+        database: schema.lowercase().to_owned().into(),
+        table: table.lowercase().to_owned().into(),
+        ..tidb_model::InvolvingSchemaInfo::default()
+    }
 }
 
-/// Go `executor.renameTable` / `renameTables` before `doDDLJob2`.
-pub(crate) fn rename_tables_job(
-    catalog: &SessionExtendedInfoSchema,
-    pairs: &[RenameTablePair],
-    is_alter: bool,
-    job_context: &dyn DdlSessionContext,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut tables = BTreeMap::new();
-    let (job, args) = if pairs.len() == 1 {
-        // Go `renameTable`.
-        let pair = &pairs[0];
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.renameTable`.
+    pub(crate) fn rename_table(&mut self, old: &Ident, new: &Ident, is_alter_table: bool) -> ExecutorResult {
+        let catalog = self.info_schema()?;
         let Some((old_schema_id, old_schema_name, new_schema_id, new_schema_name, table_id)) =
-            extract_tbl_infos(&catalog, pair, is_alter, &mut tables)?
+            extract_tbl_infos(&catalog, old, new, is_alter_table, &mut BTreeMap::new())?
         else {
-            return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                detail: format!(
-                    "table `{}`.`{}` already has its requested name",
-                    pair.from_schema, pair.from_table
-                ),
-                warnings: Vec::new(),
-            }));
+            return Ok(());
         };
         check_renamable(&catalog, table_id, "Rename Table")?;
-        // Go `renameTable` classifies the stored table's name.
+        // Go classifies the stored table's name.
         if let Some(table) = catalog.table_info_by_id(table_id) {
             check_rename_system_table(
                 old_schema_name.lowercase(),
                 table.read().name.lowercase(),
-                &pair.from_table.go_to_lower(),
+                old.name.lowercase(),
             )?;
         }
-        let mut job = session_job(job_context, ActionType::ACTION_RENAME_TABLE);
+        let mut job = session_job(self.context.as_ref(), ActionType::ACTION_RENAME_TABLE);
         job.schema_id = new_schema_id;
         job.table_id = table_id;
         job.schema_name = new_schema_name.lowercase().to_owned().into();
-        job.table_name = pair.from_table.go_to_lower().into();
+        job.table_name = old.name.lowercase().to_owned().into();
         job.involving_schema_info = GoSharedSlice::from_vec(vec![
-            tidb_model::InvolvingSchemaInfo {
-                database: old_schema_name.lowercase().to_owned().into(),
-                table: pair.from_table.go_to_lower().into(),
-                ..tidb_model::InvolvingSchemaInfo::default()
-            },
-            tidb_model::InvolvingSchemaInfo {
-                database: new_schema_name.lowercase().to_owned().into(),
-                table: pair.to_table.go_to_lower().into(),
-                ..tidb_model::InvolvingSchemaInfo::default()
-            },
+            involving_table(&old_schema_name, &old.name),
+            involving_table(&new_schema_name, &new.name),
         ]);
-        let args = JobArgsValue::RenameTable(Some(GoShared::new(tidb_model::RenameTableArgs {
-            old_schema_id,
-            old_schema_name,
-            new_table_name: CiString::new(pair.to_table.clone()),
-            ..tidb_model::RenameTableArgs::default()
-        })));
-        (job, args)
-    } else {
-        // Go `renameTables`.
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::RenameTable(Some(GoShared::new(tidb_model::RenameTableArgs {
+                old_schema_id,
+                old_schema_name,
+                new_table_name: new.name.clone(),
+                ..tidb_model::RenameTableArgs::default()
+            }))),
+        )
+    }
+
+    /// Go `executor.renameTables`.
+    pub(crate) fn rename_tables(&mut self, pairs: &[(Ident, Ident)]) -> ExecutorResult {
+        let catalog = self.info_schema()?;
+        let mut tables = BTreeMap::new();
         let mut infos = Vec::with_capacity(pairs.len());
         let mut involving = Vec::with_capacity(pairs.len() * 2);
         let mut last_schema = (0, CiString::default());
-        for pair in pairs {
+        for (old, new) in pairs {
             let (old_schema_id, old_schema_name, new_schema_id, new_schema_name, table_id) =
-                extract_tbl_infos(&catalog, pair, false, &mut tables)?
+                extract_tbl_infos(&catalog, old, new, false, &mut tables)?
                     .expect("RENAME TABLE never names its own source as the target");
             check_renamable(&catalog, table_id, "Rename Tables")?;
-            // Go `renameTables` classifies each pair by its source name:
-            // the catalog is the pre-statement snapshot, so an earlier pair
-            // can leave a different table under this pair's source name.
+            // Go classifies each pair by its source name: the catalog is the
+            // pre-statement snapshot, so an earlier pair can leave a different
+            // table under this pair's source name.
             if catalog.table_info_by_id(table_id).is_some() {
-                let source = pair.from_table.go_to_lower();
-                check_rename_system_table(old_schema_name.lowercase(), &source, &source)?;
+                check_rename_system_table(old_schema_name.lowercase(), old.name.lowercase(), old.name.lowercase())?;
             }
-            involving.push(tidb_model::InvolvingSchemaInfo {
-                database: old_schema_name.lowercase().to_owned().into(),
-                table: pair.from_table.go_to_lower().into(),
-                ..tidb_model::InvolvingSchemaInfo::default()
-            });
-            involving.push(tidb_model::InvolvingSchemaInfo {
-                database: new_schema_name.lowercase().to_owned().into(),
-                table: pair.to_table.go_to_lower().into(),
-                ..tidb_model::InvolvingSchemaInfo::default()
-            });
+            involving.push(involving_table(&old_schema_name, &old.name));
+            involving.push(involving_table(&new_schema_name, &new.name));
             infos.push(tidb_model::RenameTableArgs {
                 old_schema_id,
                 old_schema_name,
-                old_table_name: CiString::new(pair.from_table.clone()),
+                old_table_name: old.name.clone(),
                 new_schema_id,
-                new_table_name: CiString::new(pair.to_table.clone()),
+                new_table_name: new.name.clone(),
                 table_id,
                 ..tidb_model::RenameTableArgs::default()
             });
             last_schema = (new_schema_id, new_schema_name);
         }
-        let mut job = session_job(job_context, ActionType::ACTION_RENAME_TABLES);
+        let mut job = session_job(self.context.as_ref(), ActionType::ACTION_RENAME_TABLES);
         job.schema_id = last_schema.0;
         job.table_id = infos[0].table_id;
         job.schema_name = last_schema.1.lowercase().to_owned().into();
         job.involving_schema_info = GoSharedSlice::from_vec(involving);
-        let args = JobArgsValue::RenameTables(Some(GoShared::new(tidb_model::RenameTablesArgs {
-            rename_table_infos: GoField::new(GoSharedPointerSlice::from(infos)),
-        })));
-        (job, args)
-    };
-    Ok(Some(AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
+        self.do_ddl_job2(
             job,
-            args,
-            id_allocated: true,
-        }),
-        Vec::new(),
-    )))
+            JobArgsValue::RenameTables(Some(GoShared::new(tidb_model::RenameTablesArgs {
+                rename_table_infos: GoField::new(GoSharedPointerSlice::from(infos)),
+            }))),
+        )
+    }
 }
 
 /// The tables as the job's earlier moves left them, keyed by id, with Go's

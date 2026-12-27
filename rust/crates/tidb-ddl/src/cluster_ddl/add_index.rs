@@ -263,14 +263,14 @@ pub enum AddIndexSubmission {
 }
 
 /// Go `checkIndexNameAndColumns` for a columnar index: the name the job
-/// adds, and the note of an `IF NOT EXISTS` over an existing name -- after
-/// which Go goes on with the EMPTY name.
+/// adds, or the note of an `IF NOT EXISTS` over an existing name, which adds
+/// nothing.
 fn check_index_name_and_columns(
     stored: &TableInfo,
     spec: &ColumnarIndexSpec,
     columnar_index_type: tidb_model::ColumnarIndexType,
     if_not_exists: bool,
-) -> Result<(String, Vec<tidb_context::SqlWarn>), DdlPlanError> {
+) -> Result<Result<String, tidb_context::SqlWarn>, DdlPlanError> {
     let mut index_name = spec.index_name.clone();
     // Deal with anonymous index.
     if index_name.is_empty() {
@@ -288,7 +288,6 @@ fn check_index_name_and_columns(
         let existing = existing.iter().map(String::as_str).collect::<Vec<_>>();
         index_name = tidb_ddl_build::index::get_name_for_anonymous_index(&existing, prefix, "");
     }
-    let mut warnings = Vec::new();
     if let Some(existing) = find_index(stored, &index_name) {
         let error = if existing.read().state != SchemaState::PUBLIC {
             // NOTE: explicit error message. See issue #18363.
@@ -301,8 +300,7 @@ fn check_index_name_and_columns(
         if !if_not_exists {
             return Err(DdlPlanError::from(error));
         }
-        warnings.push(crate::real_tikv_ddl::ddl_note(error));
-        index_name = String::new();
+        return Ok(Err(crate::real_tikv_ddl::ddl_note(error)));
     }
     // Go `checkTooLongIndex`.
     tidb_ddl_build::check_too_long_identifier(&index_name)
@@ -314,7 +312,7 @@ fn check_index_name_and_columns(
         .filter(|column| column.read().state == SchemaState::PUBLIC)
         .count();
     check_add_column_too_many_columns(public_columns)?;
-    Ok((index_name, warnings))
+    Ok(Ok(index_name))
 }
 
 /// Go `ast.ColumnName` of a key part.
@@ -442,9 +440,16 @@ fn create_columnar_index(
     };
     check_table_type_for_columnar_index(stored)?;
     super::alter_table::check_columnar_storage_enabled_for_index(&|name| context.0.get_global_var(name))?;
-    let (index_name, warnings) =
-        check_index_name_and_columns(stored, spec, columnar_index_type, if_not_exists)?;
-    let index_name = CiString::new(index_name);
+    let index_name = match check_index_name_and_columns(stored, spec, columnar_index_type, if_not_exists)? {
+        Ok(index_name) => CiString::new(index_name),
+        // IF NOT EXISTS found the index, so there is nothing to add.
+        Err(note) => {
+            return Ok(AddIndexSubmission::AlreadySatisfied {
+                detail: "the index already exists".to_owned(),
+                warnings: vec![note],
+            })
+        }
+    };
     let metabuild = context.0.metabuild_context();
     // Go `build{Inverted,Vector,FullText}InfoWithCheck` and
     // `buildIndexColumns`, whose results the executor drops but for the
@@ -504,7 +509,7 @@ fn create_columnar_index(
             args: JobArgsValue::ModifyIndex(Some(args)),
             id_allocated: true,
         }),
-        warnings,
+        Vec::new(),
     ))
 }
 

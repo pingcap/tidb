@@ -1,0 +1,375 @@
+## each_option_of_alter_table_is_its_own_job
+create table o(a int primary key, b varchar(10)) auto_increment=5
+alter table o comment='one' auto_increment=500 engine=innodb collate=utf8mb4_general_ci charset=utf8mb4 comment='two'
+show warnings
+=> RS 
+show create table o
+=> RS o|CREATE TABLE `o` (\n  `a` int NOT NULL,\n  `b` varchar(10) COLLATE utf8mb4_bin DEFAULT NULL,\n  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='two'
+alter table o comment='three' stats_persistent=0
+=> ERR 8200 This type of ALTER TABLE is currently unsupported
+show create table o
+=> RS o|CREATE TABLE `o` (\n  `a` int NOT NULL,\n  `b` varchar(10) COLLATE utf8mb4_bin DEFAULT NULL,\n  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='three'
+alter table o compression='zlib' comment='four'
+=> ERR 8200 This type of ALTER TABLE is currently unsupported
+show create table o
+=> RS o|CREATE TABLE `o` (\n  `a` int NOT NULL,\n  `b` varchar(10) COLLATE utf8mb4_bin DEFAULT NULL,\n  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='three'
+alter table o shard_row_id_bits=2
+=> ERR 8200 Unsupported shard_row_id_bits for table with primary key as row id
+alter table o auto_id_cache=9223372036854775808
+=> ERR 1105 table option auto_id_cache overflows int64
+alter table o auto_random_base=10
+=> ERR 8216 Invalid auto random: alter auto_random_base of a non auto_random table
+alter table o pre_split_regions=2
+=> ERR 8200 This type of ALTER TABLE is currently unsupported
+alter table o comment='five', comment='six'
+show warnings
+=> RS 
+show create table o
+=> RS o|CREATE TABLE `o` (\n  `a` int NOT NULL,\n  `b` varchar(10) COLLATE utf8mb4_bin DEFAULT NULL,\n  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='six'
+alter table o convert to character set nosuch
+=> ERR 1115 Unknown character set: 'nosuch'
+alter table o convert to character set utf8mb4 collate latin1_bin
+=> ERR 1253 COLLATION 'latin1_bin' is not valid for CHARACTER SET 'utf8mb4'
+alter table o default charset=latin1
+=> ERR 8200 Unsupported modify charset from utf8mb4 to latin1
+## alter_table_names_an_anonymous_foreign_key
+create table p(id int primary key, x int, key(x))
+create table c(a int, b int, d int)
+alter table c add foreign key (a) references p(id)
+show warnings
+=> RS 
+alter table c add foreign key (b) references p(x), add foreign key (d) references p(x)
+show warnings
+=> RS 
+show create table c
+=> RS c|CREATE TABLE `c` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  `d` int DEFAULT NULL,\n  KEY `fk_1` (`a`),\n  KEY `fk_2` (`b`),\n  KEY `fk_3` (`d`),\n  CONSTRAINT `fk_1` FOREIGN KEY (`a`) REFERENCES `p` (`id`),\n  CONSTRAINT `fk_2` FOREIGN KEY (`b`) REFERENCES `p` (`x`),\n  CONSTRAINT `fk_3` FOREIGN KEY (`d`) REFERENCES `p` (`x`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table c add constraint fk_9 foreign key (a) references p(id) on delete cascade
+show warnings
+=> RS 
+alter table c add constraint fk_9 foreign key (b) references p(id)
+=> ERR 1826 Duplicate foreign key constraint name 'fk_9'
+alter table c add foreign key (nope) references p(id)
+=> ERR 1072 Key column 'nope' doesn't exist in table
+alter table c drop foreign key fk_1, drop foreign key fk_2
+show warnings
+=> RS 
+alter table c drop foreign key nope
+=> ERR 1091 Can't DROP 'nope'; check that column/key exists
+alter table nope add foreign key (a) references p(id)
+=> ERR 1146 Table 'test.nope' doesn't exist
+alter table nodb.c add foreign key (a) references p(id)
+=> ERR 1146 Table 'nodb.c' doesn't exist
+show create table c
+=> RS c|CREATE TABLE `c` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  `d` int DEFAULT NULL,\n  KEY `fk_1` (`a`),\n  KEY `fk_2` (`b`),\n  KEY `fk_3` (`d`),\n  CONSTRAINT `fk_3` FOREIGN KEY (`d`) REFERENCES `p` (`x`),\n  CONSTRAINT `fk_9` FOREIGN KEY (`a`) REFERENCES `p` (`id`) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create global temporary table gt(a int) on commit delete rows
+alter table gt add foreign key (a) references p(id)
+=> ERR 1215 Cannot add foreign key constraint
+## what_a_multi_schema_change_refuses
+create table m(a int, b int, c int, key ib(b))
+alter table m add column d int, rename to m2
+=> ERR 8200 Unsupported multi schema change for rename table
+alter table m add column d int, comment='x'
+show warnings
+=> RS 
+alter table m add column d int, auto_increment=10
+=> ERR 1060 Duplicate column name 'd'
+alter table m add column a int, drop column nope
+=> ERR 1060 Duplicate column name 'a'
+alter table m add column d int, drop column d
+=> ERR 1060 Duplicate column name 'd'
+alter table m add column d int, add column d int
+=> ERR 1060 Duplicate column name 'd'
+alter table m modify column a bigint, drop column a
+=> ERR 8200 Unsupported operate same column 'a'
+alter table m drop column b, drop index ib
+show warnings
+=> RS 
+alter table m add index ic(c), drop index ib, rename index ib to ix
+=> ERR 1091 index ib doesn't exist
+alter table m add column e int, add index ie(e)
+=> ERR 1072 column does not exist: e
+alter table m rename column c to cc, add column c int
+=> ERR 1060 Duplicate column name 'c'
+alter table m alter column a set default 5, add column g int after a
+show warnings
+=> RS 
+alter table m add primary key(a), drop primary key
+=> ERR 1091 Can't DROP 'PRIMARY'; check that column/key exists
+alter table m drop primary key
+=> ERR 1091 Can't DROP 'PRIMARY'; check that column/key exists
+alter table m add unique (a), add fulltext index (c)
+=> ERR 8200 Unsupported add columnar index: columnar replica must exist to create vector index, columnar index or fulltext index
+alter table m add column h int, cache
+=> ERR 8200 Unsupported multi schema change for alter table cache
+alter table m add column h int, shard_row_id_bits=2
+=> ERR 8200 Unsupported multi schema change for shard row ID
+show create table m
+=> RS m|CREATE TABLE `m` (\n  `a` int DEFAULT '5',\n  `g` int DEFAULT NULL,\n  `c` int DEFAULT NULL,\n  `d` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='x'
+## the_small_alter_table_methods_answer_like_go
+create table s(a int primary key, b int, c varchar(20) default 'x', key ib(b), unique key uc(c))
+alter table s order by b
+show warnings
+=> RS Warning|1105|ORDER BY ignored as there is a user-defined clustered index in the table 's'
+alter table s order by nope
+show warnings
+=> RS Warning|1105|ORDER BY ignored as there is a user-defined clustered index in the table 's'
+alter table s with validation
+show warnings
+=> RS Warning|8200|ALTER TABLE WITH VALIDATION is currently unsupported
+alter table s without validation
+show warnings
+=> RS Warning|8200|ALTER TABLE WITHOUT VALIDATION is currently unsupported
+alter table s force
+=> ERR 8200 Unsupported Unsupported/unknown ALTER TABLE specification
+alter table s disable keys
+show warnings
+=> RS 
+alter table s enable keys
+show warnings
+=> RS 
+alter table s lock=none
+show warnings
+=> RS 
+alter table s algorithm=copy, add column z int
+show warnings
+=> RS Error|1846|ALGORITHM=COPY is not supported. Reason: Cannot alter table by COPY. Try ALGORITHM=INSTANT.
+alter table s algorithm=instant, add index iz(z)
+=> ERR 1846 ALGORITHM=INSTANT is not supported. Reason: Cannot alter table by INSTANT. Try ALGORITHM=INPLACE.
+alter table s alter column c drop default
+show warnings
+=> RS 
+alter table s alter column c set default 'long long long long long'
+=> ERR 1067 Invalid default value for 'c'
+alter table s alter column nope set default 1
+=> ERR 1054 Unknown column 'nope' in 's'
+alter table s alter index ib invisible
+show warnings
+=> RS 
+alter table s alter index ib invisible
+show warnings
+=> RS 
+alter table s alter index nope invisible
+=> ERR 1176 Key 'nope' doesn't exist in table 's'
+alter table s alter index primary invisible
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 33 near "primary invisible" 
+alter table s rename index ib to ib2
+show warnings
+=> RS 
+alter table s rename index ib2 to ib2
+show warnings
+=> RS 
+alter table s rename index ib2 to uc
+=> ERR 1061 Duplicate key name 'uc'
+alter table s rename index nope to ib3
+=> ERR 1176 Key 'nope' doesn't exist in table 's'
+alter table s rename column b to b2
+show warnings
+=> RS 
+alter table s rename column b2 to b2
+show warnings
+=> RS 
+alter table s rename column nope to b3
+=> ERR 1054 Unknown column 'nope' in 's'
+alter table s rename column b2 to c
+=> ERR 1060 Duplicate column name 'c'
+alter table s add check (a > 0)
+show warnings
+=> RS Warning|1105|tidb_enable_check_constraint is off
+alter table s drop check nope
+=> ERR 3940 Constraint 'nope' does not exist.
+alter table s add columnar index ic((vec_cosine_distance(c))) using hnsw
+=> ERR 8200 'USING HNSW' is not supported for COLUMNAR INDEX
+alter table s add index if not exists uc(a)
+show warnings
+=> RS Note|1061|Duplicate key name 'uc'
+alter table s add unique index if not exists uc(a)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 33 near "if not exists uc(a)" 
+alter table s add column if not exists c int
+show warnings
+=> RS Note|1060|Duplicate column name 'c'
+alter table s drop column if exists nope
+show warnings
+=> RS Note|1091|Can't DROP 'nope'; check that column/key exists
+alter table s drop index if exists nope
+show warnings
+=> RS Note|1091|index nope doesn't exist
+alter table s modify column if exists nope int
+show warnings
+=> RS Note|1054|Unknown column 'nope' in 's'
+alter table s change column if exists nope nope2 int
+show warnings
+=> RS Note|1054|Unknown column 'nope' in 's'
+alter table s attributes='merge_option=deny'
+show warnings
+=> RS 
+alter table s attributes='bad'
+=> ERR 8237 Invalid attributes: attributes should be in format 'key=value': bad
+alter table s ttl = `a` + interval 1 day
+=> ERR 8148 Field 'a' is of a not supported type for TTL config, expect DATETIME, DATE or TIMESTAMP
+alter table s ttl_enable = 'ON'
+=> ERR 8150 Cannot set TTL_ENABLE on a table without TTL config
+alter table s remove ttl
+show warnings
+=> RS 
+alter table s placement policy = nope
+=> ERR 8239 Unknown placement policy 'nope'
+alter table s set tiflash replica 1
+=> ERR 1105 the tiflash replica count: 1 should be less than the total tiflash server count: 0
+alter table s cache
+show warnings
+=> RS 
+alter table s add column q int
+=> ERR 8242 'Alter Table' is unsupported on cache tables.
+alter table s cache, add column q int
+=> ERR 8242 'Alter Table' is unsupported on cache tables.
+alter table s nocache
+show warnings
+=> RS 
+alter table s rename to s
+show warnings
+=> RS 
+alter table s rename to s2
+show warnings
+=> RS 
+alter table s rename as s3
+=> ERR 1146 Table 'test.s' doesn't exist
+alter table nope rename to s3
+=> ERR 1146 Table 'test.nope' doesn't exist
+alter table s2 rename to nodb.s
+=> ERR 1025 Error on rename of 'test.s2' to 'nodb.s' (errno: 168 - Database `nodb` doesn't exist)
+show create table s2
+=> RS s2|CREATE TABLE `s2` (\n  `a` int NOT NULL,\n  `b2` int DEFAULT NULL,\n  `c` varchar(20),\n  `z` int DEFAULT NULL,\n  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */,\n  KEY `ib2` (`b2`) /*!80000 INVISIBLE */,\n  UNIQUE KEY `uc` (`c`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## the_partition_methods_answer_like_go
+create table t(a int, b int, unique key ua(a)) partition by range(a) (partition p0 values less than (10), partition p1 values less than (20))
+alter table t add partition (partition p1 values less than (30))
+=> ERR 1517 Duplicate partition name p1
+alter table t add partition if not exists (partition p1 values less than (30))
+show warnings
+=> RS Note|1517|Duplicate partition name p1
+alter table t add partition (partition p2 values less than (15))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+alter table t add partition (partition p2 values less than (30))
+show warnings
+=> RS 
+alter table t drop partition nope
+=> ERR 1507 Error in list of partitions to DROP
+alter table t drop partition if exists nope
+show warnings
+=> RS Note|1507|Error in list of partitions to DROP
+alter table t drop partition p0, p1, p2
+=> ERR 1508 Cannot remove all partitions, use DROP TABLE instead
+alter table t drop partition p2
+show warnings
+=> RS 
+alter table t truncate partition nope
+=> ERR 1735 Unknown partition 'nope' in table 't'
+alter table t truncate partition p0
+show warnings
+=> RS 
+alter table t truncate partition all
+show warnings
+=> RS 
+alter table t coalesce partition 1
+=> ERR 1509 COALESCE PARTITION can only be used on HASH/KEY partitions
+show warnings
+=> RS Error|1509|COALESCE PARTITION can only be used on HASH/KEY partitions
+alter table t add partition partitions 2
+=> ERR 1492 For RANGE partitions each partition must be defined
+show warnings
+=> RS Error|1492|For RANGE partitions each partition must be defined
+alter table t reorganize partition p0, p1 into (partition p01 values less than (20))
+show warnings
+=> RS Warning|1105|The statistics of related partitions will be outdated after reorganizing partitions. Please use 'ANALYZE TABLE' statement if you want to update it now
+alter table t reorganize partition p01 into (partition p01 values less than (5))
+show warnings
+=> RS Warning|1105|The statistics of related partitions will be outdated after reorganizing partitions. Please use 'ANALYZE TABLE' statement if you want to update it now
+alter table t reorganize partition
+=> ERR 8200 Unsupported REORGANIZE PARTITION of RANGE; not adjacent partitions
+alter table t check partition all
+=> ERR 8200 Unsupported check partition
+alter table t rebuild partition p01
+=> ERR 8200 Unsupported rebuild partition
+alter table t optimize partition p01
+=> ERR 8200 Unsupported optimize partition
+alter table t repair partition p01
+=> ERR 8200 Unsupported repair partition
+alter table t merge first partition less than (100)
+=> ERR 8200 Unsupported MERGE FIRST PARTITION
+alter table t split maxvalue partition less than (100)
+=> ERR 8200 Unsupported SPLIT LAST PARTITION
+alter table t partition by hash(a) partitions 3
+show warnings
+=> RS Warning|1105|The statistics of new partitions will be outdated after reorganizing partitions. Please use 'ANALYZE TABLE' statement if you want to update it now
+alter table t add partition partitions 2
+show warnings
+=> RS Warning|1105|The statistics of related partitions will be outdated after reorganizing partitions. Please use 'ANALYZE TABLE' statement if you want to update it now
+alter table t coalesce partition 1
+show warnings
+=> RS Warning|1105|The statistics of related partitions will be outdated after reorganizing partitions. Please use 'ANALYZE TABLE' statement if you want to update it now
+alter table t coalesce partition 9
+=> ERR 1508 Cannot remove all partitions, use DROP TABLE instead
+alter table t remove partitioning
+show warnings
+=> RS 
+alter table t remove partitioning
+=> ERR 1505 Partition management on a not partitioned table is not possible
+show warnings
+=> RS Error|1505|Partition management on a not partitioned table is not possible
+alter table t add partition (partition p1 values less than (30))
+=> ERR 1505 Partition management on a not partitioned table is not possible
+alter table t drop partition p1
+=> ERR 1505 Partition management on a not partitioned table is not possible
+alter table t truncate partition p1
+=> ERR 1505 Partition management on a not partitioned table is not possible
+alter table t partition by range(b) (partition p0 values less than (10))
+=> ERR 8264 Global Index is needed for index 'ua', since the unique index is not including all partitioning columns, and GLOBAL is not given as IndexOption
+alter table t import partition p0 tablespace
+=> ERR 8200 Unsupported Unsupported/unknown ALTER TABLE specification
+alter table t discard partition p0 tablespace
+=> ERR 8200 Unsupported Unsupported/unknown ALTER TABLE specification
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  UNIQUE KEY `ua` (`a`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table e(a int, b int, unique key ua(a))
+create table r(a int, b int, unique key ua(a)) partition by range(a) (partition p0 values less than (10), partition p1 values less than (20))
+insert into e values (15, 1)
+alter table r exchange partition p0 with table e
+=> ERR 1737 Found a row that does not match the partition
+alter table r exchange partition p1 with table e
+show warnings
+=> RS Warning|1105|after the exchange, please analyze related table of the exchange to update statistics
+alter table r exchange partition nope with table e
+=> ERR 1735 Unknown partition 'nope' in table 'r'
+alter table r exchange partition p1 with table nope
+=> ERR 1146 Table 'test.nope' doesn't exist
+alter table r exchange partition p1 with table e without validation
+show warnings
+=> RS Warning|1105|after the exchange, please analyze related table of the exchange to update statistics
+alter table r attributes='merge_option=allow'
+show warnings
+=> RS 
+alter table r partition p0 attributes='merge_option=allow'
+show warnings
+=> RS 
+alter table r partition nope attributes='merge_option=allow'
+=> ERR 1735 Unknown partition 'nope' in table 'r'
+alter table r partition p0 placement policy = nope
+=> ERR 8239 Unknown placement policy 'nope'
+select a from r
+=> RS 
+create view v as select 1
+alter table v comment='x'
+=> ERR 1347 'test.v' is not BASE TABLE
+create sequence sq
+alter table sq add column a int
+=> ERR 1347 'test.sq' is not BASE TABLE
+rename table e to e2, r to e
+show warnings
+=> RS 
+rename table e to e
+=> ERR 1050 Table 'test.e' already exists
+rename table e2 to nope.e2
+=> ERR 1025 Error on rename of 'test.e2' to 'nope.e2' (errno: 168 - Database `nope` doesn't exist)
+rename table e2 to e
+=> ERR 1050 Table 'test.e' already exists
+rename table nope to nope2
+=> ERR 1146 Table 'test.nope' doesn't exist

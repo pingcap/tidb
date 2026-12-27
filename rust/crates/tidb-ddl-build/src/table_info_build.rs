@@ -765,15 +765,6 @@ fn build_table_info_with_column_types(
                     index.global = updated.global;
                     crate::index::set_global_index_version(&table, &mut index);
                 }
-                metadata.ddl_update_indexes = partitioning
-                    .update_indexes
-                    .iter()
-                    .map(|update| tidb_model::partition::UpdateIndexInfo {
-                        index_name: update.name.clone(),
-                        global: update.global,
-                    })
-                    .collect::<Vec<_>>()
-                    .into();
             }
             table.partition = Some(GoShared::new(metadata.clone()));
         }

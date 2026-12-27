@@ -647,7 +647,7 @@ fn apply_schema_diff<S: MetaSnapshot>(
             "nil affected option in create-tables schema diff",
         ),
         ActionType::ACTION_EXCHANGE_TABLE_PARTITION => {
-            exchange_table_partition(snapshot, catalog, diff)
+            apply_exchange_table_partition(snapshot, catalog, diff)
         }
         // Go returns `[]int64{-1}` and changes nothing: a flashback whose
         // diff demands the whole map be rebuilt carries `RegenerateSchemaMap`
@@ -948,7 +948,7 @@ fn modify_schema<S: MetaSnapshot>(
 /// write every node performs, the DDL-running Go nodes included, and this
 /// catalog keeps no allocator state for it to feed. A full load would not
 /// make it either.
-fn exchange_table_partition<S: MetaSnapshot>(
+fn apply_exchange_table_partition<S: MetaSnapshot>(
     snapshot: &mut S,
     catalog: &mut SessionExtendedInfoSchema,
     diff: &SchemaDiff,

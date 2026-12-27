@@ -351,7 +351,7 @@ pub fn plan_partition_change(
             }
         }
         tidb_ast::AlterPartitionAction::FirstPartitionLessThan { expr, .. } => {
-            let (ordinals, rewrite) = drop_table_partition(table, expr, ctx)?;
+            let (ordinals, rewrite) = plan_first_partition_less_than(table, expr, ctx)?;
             drop_partitions(&mut definitions, &ordinals);
             query_rewrite = Some(rewrite);
         }
@@ -587,11 +587,11 @@ pub fn add_table_partitions(
     Ok(Some((added, kind)))
 }
 
-/// Go `DropTablePartition` for `FIRST PARTITION LESS THAN (expr)` over
+/// `FIRST PARTITION LESS THAN (expr)` of ALTER TABLE over
 /// `table`: the ordinals of the partitions the INTERVAL names below the new
 /// first one. Go's job-query rewrite (the clause becomes the names) is left
 /// on `ctx`.
-pub fn drop_table_partition(
+fn plan_first_partition_less_than(
     table: &PartitionedTable<'_>,
     bound: &tidb_ast::NodeBox<tidb_ast::Expr>,
     ctx: &tidb_metabuild::Context,
@@ -1080,10 +1080,11 @@ fn range_columns_bounds_equal(
     Ok(true)
 }
 
-/// Go `AlterTablePartitioning`, planned against `table`: the table is
+/// The checks and the new partitioning of `ALTER TABLE ... PARTITION BY`,
+/// planned against `table`: the table is
 /// repartitioned as `CREATE TABLE ... PARTITION BY` would partition it, and
 /// takes a new table id.
-pub fn alter_table_partitioning(
+pub fn plan_table_partitioning(
     table: &PartitionedTable<'_>,
     schema: &str,
     partitioning: &TablePartitioning,

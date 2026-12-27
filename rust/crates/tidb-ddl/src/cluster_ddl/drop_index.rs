@@ -23,12 +23,11 @@ use super::add_index::{
 use super::*;
 
 /// Go `executor.dropIndex`, shared with `DropPrimaryKey`.
-pub(crate) fn drop_index_by_name<S: MetaSnapshot>(
-    _snapshot: &mut S,
+pub(crate) fn drop_index_by_name(
     catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    index: &String,
+    schema: &str,
+    table: &str,
+    index: &str,
     if_exists: bool,
     hypo: bool,
     job_context: &dyn DdlSessionContext,
@@ -50,7 +49,7 @@ pub(crate) fn drop_index_by_name<S: MetaSnapshot>(
             warnings: Vec::new(),
         }));
     }
-    let index_name = index.clone();
+    let index_name = index.to_owned();
     let (schema_id, stored) = locate_table(&catalog, schema, table)?;
     let stored = stored.read();
     super::materialized_view::check_materialized_view_group_key_index_constraints(&stored, &index_name, "DROP INDEX")

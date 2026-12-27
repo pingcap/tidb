@@ -21,113 +21,83 @@
 //! `dropForeignKey`.
 
 use super::add_index::{
-    action_step, update_version_and_table_info, AddIndexReorg, AddIndexSubmission, ReorgOutcome,
+    action_step, update_version_and_table_info, AddIndexReorg, ReorgOutcome,
     ReorgStageRequest,
 };
+use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
+use crate::executor::ExecutorStore;
+use tidb_model::Ident;
 
-/// Go `AlterTable`: an anonymous key is named `fk_{MaxForeignKeyID+n}`, `n`
-/// counting the anonymous keys of the statement from one.
-pub(super) fn foreign_key_name(
-    definition: &tidb_ast::ForeignKeyConstraintDefinition,
-    stored: &TableInfo,
-    anonymous_before: i64,
-) -> String {
-    match definition.name.as_deref() {
-        Some(name) if !name.is_empty() => name.to_owned(),
-        _ => format!("fk_{}", stored.max_foreign_key_id + anonymous_before + 1),
-    }
-}
-
-/// The jobs of Go `executor.CreateForeignKey`: the `createIndex` job when no
-/// index covers the key's columns, then the key's own.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_add_foreign_key_jobs<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &str,
-    table: &str,
-    name: &str,
-    definition: &tidb_ast::ForeignKeyConstraintDefinition,
-    context: &DdlStatementContext,
-    job_context: &dyn DdlSessionContext,
-    reorg_store: crate::reorg_util::ReorgStore<'_>,
-) -> Result<Vec<tidb_ddl_jobsubmit::JobSpec>, DdlPlanError> {
-    let (schema_id, stored) = locate_table(catalog, schema, table)?;
-    let stored = stored.read();
-    let created = create_foreign_key(catalog, schema, &stored, name, definition, context)?;
-    let mut specs = Vec::new();
-    if created.needs_index {
-        // Go `createIndex(ctx, ti, IndexKeyTypeNone, fkInfo.Name, ...)`, one
-        // key part per key column without a prefix.
-        let statement = tidb_ast::CreateIndexStmt {
-            kind: tidb_ast::IndexKind::Ordinary,
-            if_not_exists: false,
-            name: created.fk.name.original().to_owned(),
-            table: tidb_ast::name_path([schema, table]),
-            parts: created
-                .fk
-                .cols
-                .snapshot()
-                .iter()
-                .map(|column| tidb_ast::IndexPart::Column {
-                    qualifier: Default::default(),
-                    name: column.original().to_owned(),
-                    prefix_len: None,
-                    desc: false,
-                    parsers: Vec::new(),
-                })
-                .collect(),
-            options: Default::default(),
-            online: Default::default(),
-        };
-        match crate::cluster_ddl::create_index_job(
-            snapshot,
-            catalog,
-            &statement,
-            schema,
-            false,
-            &context.0,
-            reorg_store,
-        )? {
-            Some(AddIndexSubmission::Job(spec, _)) => specs.push(*spec),
-            _ => {
-                return Err(DdlPlanError::from(
-                    tidb_dbterror::ERR_DUP_KEY_NAME.gen_with_stack_by_args(&[(created
-                        .fk
-                        .name
-                        .original()
-                        .to_owned())
-                    .into()]),
-                ))
-            }
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.CreateForeignKey`: the `createIndex` job when no index
+    /// covers the key's columns, which makes even a single specification a
+    /// multi-schema change, then the key's own.
+    pub(super) fn create_foreign_key(
+        &mut self,
+        ident: &Ident,
+        definition: &tidb_ast::ForeignKeyConstraintDefinition,
+    ) -> ExecutorResult {
+        let catalog = self.info_schema()?;
+        let (schema, stored) = self.get_schema_and_table_by_ident(ident)?;
+        let (schema_name, table_name) = (ident.schema.original(), ident.name.original());
+        let created = create_foreign_key(
+            &catalog,
+            schema_name,
+            &stored.read(),
+            definition.name.as_deref().unwrap_or_default(),
+            definition,
+            &DdlStatementContext(self.context.clone()),
+        )?;
+        let fk = created.fk;
+        if created.needs_index {
+            self.multi_schema_info.get_or_insert_with(Vec::new);
+            // Go `createIndex(ctx, ti, IndexKeyTypeNone, fkInfo.Name, ...)`, one
+            // key part per key column without a prefix.
+            self.create_index(&tidb_ast::CreateIndexStmt {
+                kind: tidb_ast::IndexKind::Ordinary,
+                if_not_exists: false,
+                name: fk.name.original().to_owned(),
+                table: tidb_ast::name_path([schema_name, table_name]),
+                parts: fk
+                    .cols
+                    .snapshot()
+                    .iter()
+                    .map(|column| tidb_ast::IndexPart::Column {
+                        qualifier: Default::default(),
+                        name: column.original().to_owned(),
+                        prefix_len: None,
+                        desc: false,
+                        parsers: Vec::new(),
+                    })
+                    .collect(),
+                options: Default::default(),
+                online: Default::default(),
+            })?;
         }
+        let mut job = self.table_job(ActionType::ACTION_ADD_FOREIGN_KEY, &schema, &stored.read());
+        job.involving_schema_info = GoSharedSlice::from_vec(vec![
+            tidb_model::InvolvingSchemaInfo {
+                database: job.schema_name.clone(),
+                table: job.table_name.clone(),
+                ..tidb_model::InvolvingSchemaInfo::default()
+            },
+            tidb_model::InvolvingSchemaInfo {
+                database: fk.ref_schema.lowercase().to_owned().into(),
+                table: fk.ref_table.lowercase().to_owned().into(),
+                mode: tidb_model::InvolvingSchemaInfoMode::SHARED,
+                ..tidb_model::InvolvingSchemaInfo::default()
+            },
+        ]);
+        let fk_check = self.context.foreign_key_checks();
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::AddForeignKey(Some(GoShared::new(tidb_model::AddForeignKeyArgs {
+                fk_info: Some(GoShared::new(fk)),
+                fk_check,
+            }))),
+        )
     }
-    let fk = created.fk;
-    let mut job = table_job(job_context, ActionType::ACTION_ADD_FOREIGN_KEY, schema_id, schema, &stored);
-    job.involving_schema_info = GoSharedSlice::from_vec(vec![
-        tidb_model::InvolvingSchemaInfo {
-            database: schema.go_to_lower().into(),
-            table: stored.name.lowercase().to_owned().into(),
-            ..tidb_model::InvolvingSchemaInfo::default()
-        },
-        tidb_model::InvolvingSchemaInfo {
-            database: fk.ref_schema.lowercase().to_owned().into(),
-            table: fk.ref_table.lowercase().to_owned().into(),
-            mode: tidb_model::InvolvingSchemaInfoMode::SHARED,
-            ..tidb_model::InvolvingSchemaInfo::default()
-        },
-    ]);
-    let args = tidb_model::AddForeignKeyArgs {
-        fk_info: Some(GoShared::new(fk)),
-        fk_check: context.0.foreign_key_checks(),
-    };
-    specs.push(tidb_ddl_jobsubmit::JobSpec {
-        job,
-        args: JobArgsValue::AddForeignKey(Some(GoShared::new(args))),
-        id_allocated: true,
-    });
-    Ok(specs)
 }
 
 /// Go `checkAddForeignKeyValidInOwner`.

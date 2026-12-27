@@ -429,27 +429,9 @@ pub trait DdlExec {
             }
         }
         if let Stmt::Ddl(ddl) = stmt {
-            if let DdlStmt::AlterTable(alter) = &**ddl {
-                let context = self.ddl_statement_context();
-                let ddl_context: tidb_ddl::cluster_ddl::DdlContext = Arc::new(context.clone());
-                let resolved = tidb_ddl::cluster_ddl::resolve_alter_table_spec(alter, &ddl_context);
+            if let DdlStmt::AlterTable(_) = &**ddl {
                 self.begin_routed_statement_warnings();
-                self.drain_context_warnings(&context);
-                let resolved = resolved.map_err(|e| e.to_mysql_error())?;
-                let parts = match tidb_ddl::cluster_ddl::split_table_option_alter(&resolved) {
-                    Some(parts) => {
-                        if let [tidb_ast::AlterTableAction::SetTableOptions { options }] = resolved.actions.as_slice() {
-                            tidb_ddl::cluster_ddl::check_alter_table_options(options)?;
-                        }
-                        parts
-                    }
-                    None => vec![resolved],
-                };
-                for part in parts {
-                    let part =
-                        Stmt::Ddl(tidb_ast::NodeBox::new(DdlStmt::AlterTable(Box::new(part))));
-                    self.run_executor_statement(sql, &part).map_err(MysqlError::from)?;
-                }
+                self.run_executor_statement(sql, stmt).map_err(MysqlError::from)?;
                 return Ok(());
             }
         }

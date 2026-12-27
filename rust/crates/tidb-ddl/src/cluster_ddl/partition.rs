@@ -24,9 +24,13 @@
 //! An ADD on a HASH or KEY table is a reorganization in Go
 //! (`hashPartitionManagement`); it is not queued here.
 
-use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, update_version_and_table_info, table_step_with_diff, AddIndexReorg, AddIndexSubmission, ReorgOutcome, ReorgResult, ReorgStageRequest};
-use tidb_ddl_build::session_pool::ReorgSessionVars;
+use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, update_version_and_table_info, table_step_with_diff, AddIndexReorg, ReorgOutcome, ReorgResult, ReorgStageRequest};
+use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
+use crate::executor::ExecutorStore;
+use tidb_ddl_build::partition_ddl::HashPartitionManagement;
+use tidb_ddl_build::session_pool::ReorgSessionVars;
+use tidb_model::Ident;
 
 /// Go `mysql.PartitionCountLimit`.
 const PARTITION_COUNT_LIMIT: usize = 8192;
@@ -34,27 +38,6 @@ const PARTITION_COUNT_LIMIT: usize = 8192;
 /// A refusal the shared partition implementation raised.
 fn admission(error: tidb_terror::MysqlError) -> DdlPlanError {
     DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error))
-}
-
-/// The notes the shared partition implementation left on `context`.
-fn partition_notes(context: &dyn DdlSessionContext) -> Vec<tidb_context::SqlWarn> {
-    context.take_warnings()
-}
-
-/// The job every partition statement starts from, its query rewritten as
-/// Go's FIRST / LAST PARTITION sugar rewrites `QueryString`.
-fn partition_job(
-    job_context: &dyn DdlSessionContext,
-    action: ActionType,
-    database_id: i64,
-    schema: &str,
-    stored: &TableInfo,
-    rewrite: Option<&(String, String)>,
-) -> Job {
-    let mut job = table_job(job_context, action, database_id, schema, &stored);
-    job.query =
-        tidb_ddl_build::partition_interval::rewritten_query(job_context.ddl_query(), rewrite).into();
-    job
 }
 
 /// Go's FIRST / LAST PARTITION sugar rewrite of `QueryString`: the clause
@@ -85,48 +68,48 @@ fn scatter_region_vars(job: &mut Job, job_context: &dyn DdlSessionContext) {
     )])));
 }
 
-/// Go `executor.AddTablePartitions` before `doDDLJob2`.
-pub(crate) fn add_table_partitions_job<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    action: &Box<tidb_ast::AlterPartitionAction>,
-    job_context: &dyn DdlSessionContext,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let built = {
-        let (database_id, stored) = locate_table(&catalog, schema, table)?;
-        let stored = stored.read();
-        let Some(partitioning) = stored.get_partition_info() else {
-            return Err(admission(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
-            )));
-        };
-        let partitioning = partitioning.read().clone_like_go();
-        // Go `AddTablePartitions` refuses a table with AFFINITY before
-        // it hands a HASH/KEY table to `hashPartitionManagement`, which
-        // takes only ADD PARTITION.
-        if stored.affinity.is_none()
-            && matches!(
-                partitioning.partition_type,
-                tidb_ast::PartitionType::HASH | tidb_ast::PartitionType::KEY
-            )
-        {
-            if matches!(**action, tidb_ast::AlterPartitionAction::LastPartitionLessThan { .. }) {
-                return Err(admission(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
-                        .gen_with_stack_by_args(&["LAST PARTITION of HASH/KEY partitioned table".into()]),
-                )));
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.AddTablePartitions`; LAST PARTITION LESS THAN adds the
+    /// definitions it generates.
+    pub(super) fn add_table_partitions(
+        &mut self,
+        ident: &Ident,
+        action: &tidb_ast::AlterPartitionAction,
+    ) -> ExecutorResult {
+        let (schema, stored) = self.get_schema_and_table_by_ident(ident)?;
+        let partitioning = {
+            let stored = stored.read();
+            let Some(partitioning) = stored.get_partition_info() else {
+                return Err(partition_mgmt_on_nonpartitioned());
+            };
+            let partitioning = partitioning.read().clone_like_go();
+            // A table with AFFINITY is refused before a HASH or KEY table
+            // goes to `hashPartitionManagement`.
+            if stored.affinity.is_none()
+                && matches!(
+                    partitioning.partition_type,
+                    tidb_ast::PartitionType::HASH | tidb_ast::PartitionType::KEY
+                )
+            {
+                drop(stored);
+                let tidb_ast::AlterPartitionAction::Add { spec, .. } = action else {
+                    return Err(tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
+                        .gen_with_stack_by_args(&["LAST PARTITION of HASH/KEY partitioned table".into()])
+                        .into());
+                };
+                let (count, definitions) = match spec {
+                    tidb_ast::AddPartitionSpec::Definitions(definitions) => (0, definitions.as_slice()),
+                    tidb_ast::AddPartitionSpec::Count(count) => (*count, &[][..]),
+                };
+                return self
+                    .hash_partition_management(ident, HashPartitionManagement::Add { count, definitions });
             }
-            return Ok(None);
-        }
+            partitioning
+        };
         // `BuildAddedPartitionInfo` and `CheckAndUpdateAddedPartitionDefinitions`
         // over the session's expression context (Go `ctx.GetExprCtx()`),
         // whose notes this statement reports.
-        let context = job_context.with_isolated_warnings();
-        let change = apply_partition_change(&stored, action, &*context)?;
-        let transformed = change.definitions;
-        let notes = partition_notes(&*context);
+        let change = self.apply_partition_change(&stored, action)?;
         let old_names = partitioning
             .definitions
             .snapshot()
@@ -134,27 +117,17 @@ pub(crate) fn add_table_partitions_job<S: MetaSnapshot>(
             .map(|definition| definition.name.lowercase().to_owned())
             .collect::<std::collections::HashSet<_>>();
         // `assignGIDsForJobs` draws the new partitions' ids.
-        let mut added = transformed
+        let mut added = change
+            .definitions
             .into_iter()
             .filter(|definition| !old_names.contains(definition.name.lowercase()))
-            .map(|definition| tidb_model::partition::PartitionDefinition {
-                id: 0,
-                ..definition
-            })
+            .map(|definition| tidb_model::partition::PartitionDefinition { id: 0, ..definition })
             .collect::<Vec<_>>();
         // `IF NOT EXISTS` over an existing name: Go's note, no job.
         if added.is_empty() {
-            return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                detail: format!("partitions of `{schema}`.`{table}` already exist"),
-                warnings: notes,
-            }));
+            return Ok(());
         }
-        // `handlePartitionPlacement`.
-        let mut host = super::reorganize_partition::AdmissionReorgHost::new(snapshot, job_context)?;
-        tidb_ddl_build::partition_ddl::ReorgHost::handle_partition_placement(&mut host, &mut added)
-            .map_err(DdlPlanError::from_mysql_error)?;
-        let mut notes = notes;
-        notes.extend(host.placement_note());
+        self.handle_partition_placement(&mut added)?;
         let part_info = tidb_model::partition::PartitionInfo {
             partition_type: partitioning.partition_type,
             expr: partitioning.expr.clone(),
@@ -164,54 +137,39 @@ pub(crate) fn add_table_partitions_job<S: MetaSnapshot>(
             definitions: added.into(),
             ..tidb_model::partition::PartitionInfo::default()
         };
-        let mut job = partition_job(
-            job_context,
-            ActionType::ACTION_ADD_TABLE_PARTITION,
-            database_id,
-            schema,
-            &stored,
-            interval_query_rewrite(action, change.query_rewrite).as_ref(),
+        let mut job = self.table_job(ActionType::ACTION_ADD_TABLE_PARTITION, &schema, &stored.read());
+        job.query = self.rewritten_query(interval_query_rewrite(action, change.query_rewrite).as_ref());
+        scatter_region_vars(&mut job, self.context.as_ref());
+        let result = self.do_ddl_job2(
+            job,
+            JobArgsValue::TablePartition(Some(GoShared::new(tidb_model::TablePartitionArgs {
+                part_info: GoField::new(Some(GoShared::new(part_info))),
+                ..tidb_model::TablePartitionArgs::default()
+            }))),
         );
-        scatter_region_vars(&mut job, job_context);
-        let args = tidb_model::TablePartitionArgs {
-            part_info: GoField::new(Some(GoShared::new(part_info))),
-            ..tidb_model::TablePartitionArgs::default()
-        };
-        AddIndexSubmission::Job(
-            Box::new(tidb_ddl_jobsubmit::JobSpec {
-                job,
-                args: JobArgsValue::TablePartition(Some(GoShared::new(args))),
-                // `assignGIDsForJobs` draws the new partitions' ids.
-                id_allocated: false,
-            }),
-            notes,
-        )
-    };
-    Ok(Some(built))
-}
+        let if_not_exists = matches!(
+            action,
+            tidb_ast::AlterPartitionAction::Add { if_not_exists: true, .. }
+        );
+        self.ignore_job_error(result, if_not_exists, &tidb_dbterror::ERR_SAME_NAME_PARTITION)
+    }
 
-/// Go `executor.DropTablePartition` before `doDDLJob2`.
-pub(crate) fn drop_table_partition_job(
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    action: &Box<tidb_ast::AlterPartitionAction>,
-    job_context: &dyn DdlSessionContext,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let built = {
-        let (database_id, stored) = locate_table(&catalog, schema, table)?;
-        let stored = stored.read();
-        // `CheckDropTablePartition`, and FIRST PARTITION's generated
-        // names.
-        let context = job_context.with_isolated_warnings();
-        let change = apply_partition_change(&stored, action, &*context)?;
-        let transformed = change.definitions;
-        let notes = partition_notes(&*context);
-        let remaining = transformed
+    /// Go `executor.DropTablePartition`; FIRST PARTITION LESS THAN drops the
+    /// partitions below its bound.
+    pub(super) fn drop_table_partition(
+        &mut self,
+        ident: &Ident,
+        action: &tidb_ast::AlterPartitionAction,
+    ) -> ExecutorResult {
+        let (schema, stored) = self.get_schema_and_table_by_ident(ident)?;
+        let change = self.apply_partition_change(&stored, action)?;
+        let remaining = change
+            .definitions
             .iter()
             .map(|definition| definition.name.lowercase().to_owned())
             .collect::<std::collections::HashSet<_>>();
         let dropped = stored
+            .read()
             .get_partition_info()
             .map(|partitioning| partitioning.read().definitions.snapshot())
             .unwrap_or_default()
@@ -221,121 +179,143 @@ pub(crate) fn drop_table_partition_job(
             .collect::<Vec<_>>();
         // `IF EXISTS` over a missing partition: Go's note, no job.
         if dropped.is_empty() {
-            return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                detail: format!("no partition of `{schema}`.`{table}` to drop"),
-                warnings: notes,
-            }));
+            return Ok(());
         }
         // Go's `PartNames`: the names as written, in statement order.
-        let part_names = match action.as_ref() {
+        let part_names = match action {
             tidb_ast::AlterPartitionAction::Drop { names, .. } => {
                 names.iter().map(|name| name.go_to_lower()).collect()
             }
             _ => dropped,
         };
-        let mut job = partition_job(
-            job_context,
-            ActionType::ACTION_DROP_TABLE_PARTITION,
-            database_id,
-            schema,
-            &stored,
-            interval_query_rewrite(action, change.query_rewrite).as_ref(),
-        );
+        let mut job = self.table_job(ActionType::ACTION_DROP_TABLE_PARTITION, &schema, &stored.read());
+        job.query = self.rewritten_query(interval_query_rewrite(action, change.query_rewrite).as_ref());
         job.schema_state = SchemaState::PUBLIC;
-        let args = tidb_model::TablePartitionArgs {
-            part_names: GoField::new(GoSharedSlice::from_vec(
-                part_names.into_iter().map(Into::into).collect(),
-            )),
-            ..tidb_model::TablePartitionArgs::default()
+        let result = self.do_ddl_job2(
+            job,
+            JobArgsValue::TablePartition(Some(GoShared::new(tidb_model::TablePartitionArgs {
+                part_names: GoField::new(GoSharedSlice::from_vec(
+                    part_names.into_iter().map(Into::into).collect(),
+                )),
+                ..tidb_model::TablePartitionArgs::default()
+            }))),
+        );
+        let if_exists = matches!(
+            action,
+            tidb_ast::AlterPartitionAction::Drop { if_exists: true, .. }
+                | tidb_ast::AlterPartitionAction::FirstPartitionLessThan { if_exists: true, .. }
+        );
+        self.ignore_job_error(result, if_exists, &tidb_dbterror::ERR_DROP_PARTITION_NON_EXISTENT)
+    }
+
+    /// Go `executor.TruncateTablePartition`.
+    pub(super) fn truncate_table_partition(
+        &mut self,
+        ident: &Ident,
+        all: bool,
+        names: &[String],
+    ) -> ExecutorResult {
+        let (schema, stored) = self.get_schema_and_table_by_ident(ident)?;
+        let (mut job, old_partition_ids) = {
+            let stored = stored.read();
+            let Some(partitioning) = stored.get_partition_info() else {
+                return Err(partition_mgmt_on_nonpartitioned());
+            };
+            let ids = truncated_partition_ids(
+                &partitioning.read().definitions.snapshot(),
+                all,
+                names,
+                ident.name.original(),
+            )?;
+            (self.table_job(ActionType::ACTION_TRUNCATE_TABLE_PARTITION, &schema, &stored), ids)
         };
-        AddIndexSubmission::Job(
-            Box::new(tidb_ddl_jobsubmit::JobSpec {
-                job,
-                args: JobArgsValue::TablePartition(Some(GoShared::new(args))),
-                id_allocated: true,
-            }),
-            notes,
+        job.schema_state = SchemaState::PUBLIC;
+        scatter_region_vars(&mut job, self.context.as_ref());
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::TruncateTable(Some(GoShared::new(tidb_model::TruncateTableArgs {
+                old_partition_ids: GoField::new(GoSharedSlice::from_vec(old_partition_ids)),
+                ..tidb_model::TruncateTableArgs::default()
+            }))),
         )
-    };
-    Ok(Some(built))
+    }
+
+    /// Go `AddTablePartitions` / `DropTablePartition`'s checks over the
+    /// stored table: the partitioning the change leaves and Go's query rewrite
+    /// (the FIRST / LAST PARTITION sugar). Its notes go to the statement once
+    /// it passed.
+    fn apply_partition_change(
+        &self,
+        stored: &GoShared<TableInfo>,
+        action: &tidb_ast::AlterPartitionAction,
+    ) -> ExecutorResult<tidb_ddl_build::partition_ddl::PartitionChange> {
+        let context = self.context.with_isolated_warnings();
+        let stored = stored.read();
+        let change = tidb_ddl_build::partition_ddl::plan_partition_change(
+            &tidb_ddl_build::partition_ddl::PartitionedTable::new(&stored)?,
+            action,
+            &context.metabuild_context(),
+        )?;
+        for note in context.take_warnings() {
+            self.context.append_sql_warn(note);
+        }
+        Ok(change)
+    }
+
+    /// Go `handlePartitionPlacement`.
+    pub(super) fn handle_partition_placement(
+        &mut self,
+        definitions: &mut [tidb_model::partition::PartitionDefinition],
+    ) -> ExecutorResult {
+        let context = self.context;
+        let mut host = super::reorganize_partition::AdmissionReorgHost::new(self.snapshot()?, context.as_ref())?;
+        tidb_ddl_build::partition_ddl::ReorgHost::handle_partition_placement(&mut host, definitions)?;
+        if let Some(note) = host.placement_note() {
+            context.append_sql_warn(note);
+        }
+        Ok(())
+    }
+
+    /// The job's query, rewritten as Go's INTERVAL partitioning sugar
+    /// rewrites `QueryString`.
+    pub(super) fn rewritten_query(&self, rewrite: Option<&(String, String)>) -> tidb_goruntime::GoString {
+        tidb_ddl_build::partition_interval::rewritten_query(self.context.ddl_query(), rewrite).into()
+    }
 }
 
-/// Go `executor.TruncateTablePartition` before `doDDLJob2`.
-pub(crate) fn truncate_table_partition_job(
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    action: &Box<tidb_ast::AlterPartitionAction>,
-    job_context: &dyn DdlSessionContext,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let built = {
-        let (database_id, stored) = locate_table(&catalog, schema, table)?;
-        let stored = stored.read();
-        let Some(partitioning) = stored.get_partition_info() else {
-            return Err(admission(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
-            )));
-        };
-        let definitions = partitioning.read().definitions.snapshot();
-        // Go's `getTruncatedParts`: ALL, or each name once in statement
-        // order (MySQL allows a name twice).
-        let old_partition_ids = match action.as_ref() {
-            tidb_ast::AlterPartitionAction::Truncate { all: true, .. } => definitions
-                .iter()
-                .map(|definition| definition.id)
-                .collect::<Vec<_>>(),
-            tidb_ast::AlterPartitionAction::Truncate { names, .. } => {
-                let mut positions = Vec::new();
-                for name in names {
-                    let lower = name.go_to_lower();
-                    let Some(position) = definitions
-                        .iter()
-                        .position(|definition| definition.name.lowercase() == lower)
-                    else {
-                        return Err(admission(tidb_terror::MysqlError::from_terror(
-                            &tidb_table::table_errors::ERR_UNKNOWN_PARTITION
-                                .gen_with_stack_by_args(&[
-                                    (lower).to_string().into(),
-                                    (table.clone()).to_string().into(),
-                                ]),
-                        )));
-                    };
-                    if !positions.contains(&position) {
-                        positions.push(position);
-                    }
-                }
-                positions
-                    .into_iter()
-                    .map(|position| definitions[position].id)
-                    .collect()
-            }
-            other => unreachable!("lowered only for TRUNCATE PARTITION, got {other:?}"),
-        };
-        let mut job = partition_job(
-            job_context,
-            ActionType::ACTION_TRUNCATE_TABLE_PARTITION,
-            database_id,
-            schema,
-            &stored,
-            None,
-        );
-        job.schema_state = SchemaState::PUBLIC;
-        scatter_region_vars(&mut job, job_context);
-        let args = tidb_model::TruncateTableArgs {
-            old_partition_ids: GoField::new(GoSharedSlice::from_vec(old_partition_ids)),
-            ..tidb_model::TruncateTableArgs::default()
-        };
-        AddIndexSubmission::Job(
-            Box::new(tidb_ddl_jobsubmit::JobSpec {
-                job,
-                args: JobArgsValue::TruncateTable(Some(GoShared::new(args))),
-                // `assignGIDsForJobs` draws the new partition ids.
-                id_allocated: false,
-            }),
-            Vec::new(),
-        )
-    };
-    Ok(Some(built))
+/// Go `dbterror.ErrPartitionMgmtOnNonpartitioned`.
+fn partition_mgmt_on_nonpartitioned() -> super::executor_alter::ExecutorError {
+    tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
+        .gen_with_stack_by_args(&[])
+        .into()
+}
+
+/// Go `TruncateTablePartition`'s ids: ALL, or each name once in statement
+/// order (MySQL allows a name twice).
+fn truncated_partition_ids(
+    definitions: &[tidb_model::partition::PartitionDefinition],
+    all: bool,
+    names: &[String],
+    table: &str,
+) -> Result<Vec<i64>, TerrorError> {
+    if all {
+        return Ok(definitions.iter().map(|definition| definition.id).collect());
+    }
+    let mut ids = Vec::with_capacity(names.len());
+    for name in names {
+        let lower = name.go_to_lower();
+        let definition = definitions
+            .iter()
+            .find(|definition| definition.name.lowercase() == lower)
+            .ok_or_else(|| {
+                tidb_table::table_errors::ERR_UNKNOWN_PARTITION
+                    .gen_with_stack_by_args(&[lower.into(), table.into()])
+            })?;
+        if !ids.contains(&definition.id) {
+            ids.push(definition.id);
+        }
+    }
+    Ok(ids)
 }
 
 fn table_partition_args(

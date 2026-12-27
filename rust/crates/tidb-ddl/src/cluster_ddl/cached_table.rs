@@ -19,11 +19,10 @@ use tidb_terror::MysqlError;
 
 use tidb_infoschema::SessionExtendedInfoSchema;
 
-/// Go `executor.AlterTable` (anything but one CACHE / NOCACHE spec),
-/// `createIndex`, `dropIndex`, `TruncateTable`, and `renameTable` /
+/// Go `createIndex`, `dropIndex`, `TruncateTable`, and `renameTable` /
 /// `renameTables` over `stmt`, against `catalog` (Go
 /// `e.infoCache.GetLatest()`). DROP TABLE answers its own
-/// (`check_cluster_drop_object`). A table that does not exist is left to the
+/// (`check_cluster_drop_object`), and so does ALTER TABLE. A table that does not exist is left to the
 /// statement, which reports it.
 pub fn check_cached_table_ddl(
     catalog: &SessionExtendedInfoSchema,
@@ -50,16 +49,6 @@ pub fn check_cached_table_ddl(
         ))
     };
     match ddl.as_ref() {
-        tidb_ast::DdlStmt::AlterTable(alter) => {
-            if cached(&alter.name)
-                && !matches!(
-                    alter.actions.as_slice(),
-                    [tidb_ast::AlterTableAction::Cache(_)]
-                )
-            {
-                return refused("Alter Table");
-            }
-        }
         // Go `createIndex` turns a spatial or columnar index away before it
         // looks at the table's cache state.
         tidb_ast::DdlStmt::CreateIndex(create)

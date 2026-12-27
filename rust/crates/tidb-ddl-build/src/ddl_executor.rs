@@ -42,6 +42,24 @@ pub fn is_system_table_in_next_gen(schema: &str, table: &str) -> bool {
     tidb_config_kerneltype::is_next_gen() && tidb_metadef::is_builtin_system_table(schema, table)
 }
 
+/// Go's `if isSystemTableInNextGen(schema, table) { return
+/// dbterror.ErrForbiddenDDL.FastGenByArgs(...) }`, `forbidden` naming what
+/// the statement would do.
+///
+/// # Errors
+///
+/// `ErrForbiddenDDL` for a system table.
+pub fn check_system_table_in_next_gen(
+    schema: &str,
+    table: &str,
+    forbidden: impl FnOnce() -> String,
+) -> Result<(), tidb_terror::TerrorError> {
+    if is_system_table_in_next_gen(schema, table) {
+        return Err(tidb_dbterror::ERR_FORBIDDEN_DDL.fast_gen_by_args(&[forbidden().into()]));
+    }
+    Ok(())
+}
+
 /// Reports whether a DDL statement's session has been interrupted, together
 /// with the Go-compatible kill flag.
 ///

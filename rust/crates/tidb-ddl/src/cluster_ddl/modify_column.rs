@@ -45,13 +45,13 @@ const MYSQL_TYPE_NULL: u8 = 6;
 pub(crate) fn modify_column_with_info<S: MetaSnapshot>(
     snapshot: &mut S,
     catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    column: &Box<tidb_ast::ColumnDef>,
+    schema: &str,
+    table: &str,
+    column: &tidb_ast::ColumnDef,
     position: &tidb_ast::ColumnPosition,
     context: &DdlStatementContext,
-    rename_from: &Option<String>,
-    if_exists: &bool,
+    rename_from: Option<&str>,
+    if_exists: bool,
     job_context: &dyn DdlSessionContext,
     reorg_store: crate::reorg_util::ReorgStore<'_>,
     has_null: &mut dyn FnMut(&str, &TableInfo, i64) -> Result<bool, DdlPlanError>,
@@ -62,7 +62,7 @@ pub(crate) fn modify_column_with_info<S: MetaSnapshot>(
             .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))?;
         let (schema_id, shared) = locate_table(&catalog, schema, table)?;
         let stored = shared.read();
-        let original_col_name = rename_from.as_deref().unwrap_or(column.name.as_str());
+        let original_col_name = rename_from.unwrap_or(column.name.as_str());
         let bdr_role = snapshot.get(&key::bdr_role_kv_key())?.unwrap_or_default();
         let built = match get_modifiable_column_job(
             catalog,
@@ -82,7 +82,7 @@ pub(crate) fn modify_column_with_info<S: MetaSnapshot>(
             // Go: `ErrColumnNotExists` under IF EXISTS becomes a note
             // and the statement succeeds.
             Err(error)
-                if *if_exists
+                if if_exists
                     && error.equal(&tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS) =>
             {
                 return Ok(Some(AddIndexSubmission::AlreadySatisfied {
@@ -143,8 +143,6 @@ pub(crate) fn modify_column_with_info<S: MetaSnapshot>(
     ])));
     // Go `initJobReorgMetaFromVariables`.
     add_index::init_job_reorg_meta_from_variables(job_context, &mut job, schema, &stored, reorg_store, true, need_reorg, false)?;
-    // Go `ModifyColumn` / `ChangeColumn`, right before `DoDDLJobWrapper`.
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob", &mut ());
     Ok(Some(AddIndexSubmission::Job(
         Box::new(tidb_ddl_jobsubmit::JobSpec {
             job,
@@ -157,16 +155,14 @@ pub(crate) fn modify_column_with_info<S: MetaSnapshot>(
 
 /// Go `executor.RenameColumn`: its typed column arguments and reorganization job.
 #[allow(unused_variables, clippy::too_many_arguments)]
-pub(crate) fn rename_column<S: MetaSnapshot>(
-    snapshot: &mut S,
+pub(crate) fn rename_column(
     catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    from: &String,
-    to: &String,
+    schema: &str,
+    table: &str,
+    from: &str,
+    to: &str,
     job_context: &dyn DdlSessionContext,
     reorg_store: crate::reorg_util::ReorgStore<'_>,
-    has_null: &mut dyn FnMut(&str, &TableInfo, i64) -> Result<bool, DdlPlanError>,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let (schema, stored, schema_id, args, need_reorg) = {
         let (schema_id, shared) = locate_table(&catalog, schema, table)?;
@@ -180,7 +176,7 @@ pub(crate) fn rename_column<S: MetaSnapshot>(
         };
         let args = tidb_model::ModifyColumnArgs {
             column: Some(GoShared::new(renamed)),
-            old_column_name: CiString::new(from.clone()),
+            old_column_name: CiString::new(from),
             ..tidb_model::ModifyColumnArgs::default()
         };
         // Go `RenameColumn` submits no reorganization.

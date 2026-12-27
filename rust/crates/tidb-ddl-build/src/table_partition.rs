@@ -1791,6 +1791,15 @@ fn partition_info_for(
         enable: true,
         is_empty_columns,
         num: method.count,
+        ddl_update_indexes: partitioning
+            .update_indexes
+            .iter()
+            .map(|update| tidb_model::partition::UpdateIndexInfo {
+                index_name: update.name.clone(),
+                global: update.global,
+            })
+            .collect::<Vec<_>>()
+            .into(),
         ..PartitionInfo::default()
     };
     if let Some(columns) = columns {

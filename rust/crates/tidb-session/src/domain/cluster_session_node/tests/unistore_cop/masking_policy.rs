@@ -176,14 +176,14 @@ fn masking_policy_statements_check_and_store_like_go() {
         refused(&mut session, "create masking policy pt on tt(c) as c"),
         "1146|Table 'test.tt' doesn't exist"
     );
-    // Go `checkMaskingPolicyOnModifyColumn`.
+    // Go `GetModifiableColumnJob` answers before `checkMaskingPolicyOnModifyColumn`.
     for sql in [
         "alter table t modify column c json",
         "alter table t change column c c2 json",
     ] {
         assert_eq!(
             refused(&mut session, sql),
-            "8200|Unsupported masking policy on unsupported column type",
+            "8200|Unsupported modify column: masked column type/length/precision/charset/collation change is forbidden",
             "{sql}"
         );
     }

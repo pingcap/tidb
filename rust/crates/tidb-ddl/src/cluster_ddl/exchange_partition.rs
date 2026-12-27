@@ -19,94 +19,95 @@
 //! its writes must fit the partition), then, after the optional row
 //! validation, swaps the partition's and the table's physical ids.
 
-use super::add_index::{action_step, AddIndexReorg, AddIndexSubmission, ReorgOutcome};
+use super::add_index::{action_step, AddIndexReorg, ReorgOutcome};
 use super::add_index::{ReorgResult, ReorgStageRequest};
+use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
+use crate::executor::ExecutorStore;
+use tidb_model::Ident;
 
-/// Go `executor.ExchangeTablePartition` before `doDDLJob2`.
-pub(crate) fn exchange_table_partition_job(
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    partition: &String,
-    standalone_schema: &String,
-    standalone_table: &String,
-    with_validation: &bool,
-    job_context: &dyn DdlSessionContext,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let (partitioned_db_id, partitioned) = locate_table(&catalog, schema, table)?;
-    let partitioned = partitioned.read();
-    let (standalone_db_id, standalone) =
-        locate_table(&catalog, standalone_schema, standalone_table)?;
-    let standalone = standalone.read();
-    // Go: Classic also uses reserved IDs for DDL system tables.
-    let standalone_schema_name = standalone_schema.go_to_lower();
-    if tidb_metadef::is_reserved_id(standalone.id)
-        || tidb_ddl_build::ddl_executor::is_system_table_in_next_gen(
-            &standalone_schema_name,
-            standalone.name.lowercase(),
-        )
-    {
-        return Err(DdlPlanError::from(tidb_dbterror::ERR_FORBIDDEN_DDL.fast_gen_by_args(&[
-            format!(
-                "Exchange partition on system table '{standalone_schema_name}.{}'",
-                standalone.name.lowercase()
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.ExchangeTablePartition`.
+    pub(super) fn exchange_table_partition(
+        &mut self,
+        ident: &Ident,
+        partition: &str,
+        standalone_ident: &Ident,
+        with_validation: bool,
+    ) -> ExecutorResult {
+        let (partitioned_schema, partitioned) = self.get_schema_and_table_by_ident(ident)?;
+        let (standalone_schema, standalone) = self.get_schema_and_table_by_ident(standalone_ident)?;
+        let partition_name = partition.go_to_lower();
+        let (mut job, args) = {
+            let (partitioned, standalone) = (partitioned.read(), standalone.read());
+            // Go: Classic also uses reserved IDs for DDL system tables.
+            let standalone_schema_name = standalone_ident.schema.lowercase();
+            if tidb_metadef::is_reserved_id(standalone.id)
+                || tidb_ddl_build::ddl_executor::is_system_table_in_next_gen(
+                    standalone_schema_name,
+                    standalone.name.lowercase(),
+                )
+            {
+                return Err(tidb_dbterror::ERR_FORBIDDEN_DDL
+                    .fast_gen_by_args(&[format!(
+                        "Exchange partition on system table '{standalone_schema_name}.{}'",
+                        standalone.name.lowercase()
+                    )
+                    .into()])
+                    .into());
+            }
+            check_exchange_partition(&partitioned, &standalone)?;
+            // Go `tables.FindPartitionByName`.
+            let partition_id = partitioned
+                .get_partition_info()
+                .and_then(|info| {
+                    info.read()
+                        .definitions
+                        .snapshot()
+                        .into_iter()
+                        .find(|definition| definition.name.lowercase() == partition_name)
+                        .map(|definition| definition.id)
+                })
+                .ok_or_else(|| {
+                    exchange_refusal(
+                        &tidb_table::table_errors::ERR_UNKNOWN_PARTITION,
+                        format!(
+                            "Unknown partition '{partition_name}' in table '{}'",
+                            partitioned.name.original()
+                        ),
+                    )
+                })?;
+            check_exchange_partition_table_def_compatible(&partitioned, &standalone)?;
+            (
+                self.table_job(ActionType::ACTION_EXCHANGE_TABLE_PARTITION, &standalone_schema, &standalone),
+                tidb_model::ExchangeTablePartitionArgs {
+                    partition_id: GoField::new(partition_id),
+                    partitioned_table_schema_id: GoField::new(partitioned_schema.read().id),
+                    partitioned_table_id: GoField::new(partitioned.id),
+                    partition_name: GoField::new(partition_name.into()),
+                    with_validation: GoField::new(with_validation),
+                },
             )
-            .into(),
-        ])));
+        };
+        job.involving_schema_info = GoSharedSlice::from_vec(vec![
+            tidb_model::InvolvingSchemaInfo {
+                database: ident.schema.lowercase().to_owned().into(),
+                table: partitioned.read().name.lowercase().to_owned().into(),
+                ..tidb_model::InvolvingSchemaInfo::default()
+            },
+            tidb_model::InvolvingSchemaInfo {
+                database: job.schema_name.clone(),
+                table: job.table_name.clone(),
+                ..tidb_model::InvolvingSchemaInfo::default()
+            },
+        ]);
+        self.do_ddl_job2(job, JobArgsValue::ExchangeTablePartition(Some(GoShared::new(args))))?;
+        self.context.append_warning_parts(
+            tidb_errno::errcode::ErrUnknown,
+            "after the exchange, please analyze related table of the exchange to update statistics",
+        );
+        Ok(())
     }
-    check_exchange_partition(&partitioned, &standalone)?;
-    let partition_name = partition.go_to_lower();
-    // Go `tables.FindPartitionByName`.
-    let partition_id = partitioned
-        .get_partition_info()
-        .and_then(|info| {
-            info.read()
-                .definitions
-                .snapshot()
-                .into_iter()
-                .find(|definition| definition.name.lowercase() == partition_name)
-                .map(|definition| definition.id)
-        })
-        .ok_or_else(|| {
-            exchange_refusal(
-                &tidb_table::table_errors::ERR_UNKNOWN_PARTITION,
-                format!(
-                    "Unknown partition '{partition_name}' in table '{}'",
-                    partitioned.name.original()
-                ),
-            )
-        })?;
-    check_exchange_partition_table_def_compatible(&partitioned, &standalone)?;
-    let mut job = table_job(job_context, ActionType::ACTION_EXCHANGE_TABLE_PARTITION, standalone_db_id, standalone_schema, &standalone);
-    job.involving_schema_info = GoSharedSlice::from_vec(vec![
-        tidb_model::InvolvingSchemaInfo {
-            database: schema.go_to_lower().into(),
-            table: partitioned.name.lowercase().to_owned().into(),
-            ..tidb_model::InvolvingSchemaInfo::default()
-        },
-        tidb_model::InvolvingSchemaInfo {
-            database: job.schema_name.clone(),
-            table: job.table_name.clone(),
-            ..tidb_model::InvolvingSchemaInfo::default()
-        },
-    ]);
-    let args = tidb_model::ExchangeTablePartitionArgs {
-        partition_id: GoField::new(partition_id),
-        partitioned_table_schema_id: GoField::new(partitioned_db_id),
-        partitioned_table_id: GoField::new(partitioned.id),
-        partition_name: GoField::new(partition_name.into()),
-        with_validation: GoField::new(*with_validation),
-    };
-    let built = AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::ExchangeTablePartition(Some(GoShared::new(args))),
-            id_allocated: true,
-        }),
-        Vec::new(),
-    );
-    Ok(Some(built))
 }
 
 struct ExchangeArgs {

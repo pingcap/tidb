@@ -5,7 +5,7 @@ func	pkg/ddl	264
 func	pkg/ddl/ingest	5
 func	pkg/ddl/jobsubmit	3
 func	pkg/ddl/notifier	1
-func	pkg/ddl/schematracker	17
+func	pkg/ddl/schematracker	18
 func	pkg/distsql	9
 func	pkg/domain	27
 func	pkg/domain/crossks	4

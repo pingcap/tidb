@@ -261,19 +261,6 @@ impl std::fmt::Debug for DdlStatementContext {
     }
 }
 
-/// One source/destination pair of a `RENAME TABLE`.
-#[derive(Clone, Debug)]
-pub struct RenameTablePair {
-    /// The schema which currently owns the table.
-    pub from_schema: String,
-    /// The current table name.
-    pub from_table: String,
-    /// The schema which will own the table.
-    pub to_schema: String,
-    /// The new table name.
-    pub to_table: String,
-}
-
 /// Go `executor.CreateSchema`: the pair the options name, the last one of a
 /// kind winning, over `@@character_set_server` and `@@collation_server`. When
 /// the collation is not of the charset, the one the statement did not name
@@ -631,66 +618,6 @@ fn go_unsupported_multi_schema_change(job: &str) -> DdlAdmissionError {
         &tidb_dbterror::ERR_RUN_MULTI_SCHEMA_CHANGES
             .gen_with_stack_by_args(&[job.into()]),
     )
-}
-
-/// Go `executor.AlterTable`'s spec walk (`pkg/ddl/executor.go:1763-1774`,
-/// `:1952`): the partition maintenance specs and the table options it has
-/// no arm for are refused with their own errors.
-fn check_alter_table_spec_refusals(alter: &AlterTableStmt) -> Result<(), DdlAdmissionError> {
-    use tidb_ast::{AlterPartitionAction, PartitionMaintenanceOp};
-    use tidb_dbterror as dbt;
-    for action in &alter.actions {
-        match action {
-            tidb_ast::AlterTableAction::Partition(partition) => {
-                let (proto, message): (&tidb_terror::TerrorError, &str) = match partition {
-                    AlterPartitionAction::MergeFirstPartitionLessThan { .. } => {
-                        (&dbt::ERR_GENERAL_UNSUPPORTED_DDL, "Unsupported MERGE FIRST PARTITION")
-                    }
-                    AlterPartitionAction::SplitMaxValuePartition { .. } => {
-                        (&dbt::ERR_GENERAL_UNSUPPORTED_DDL, "Unsupported SPLIT LAST PARTITION")
-                    }
-                    AlterPartitionAction::Check { .. } => {
-                        (&dbt::ERR_UNSUPPORTED_CHECK_PARTITION, "Unsupported check partition")
-                    }
-                    AlterPartitionAction::Maintain { operation, .. } => match operation {
-                        PartitionMaintenanceOp::Rebuild => (
-                            &dbt::ERR_UNSUPPORTED_REBUILD_PARTITION,
-                            "Unsupported rebuild partition",
-                        ),
-                        PartitionMaintenanceOp::Optimize => (
-                            &dbt::ERR_UNSUPPORTED_OPTIMIZE_PARTITION,
-                            "Unsupported optimize partition",
-                        ),
-                        PartitionMaintenanceOp::Repair => (
-                            &dbt::ERR_UNSUPPORTED_REPAIR_PARTITION,
-                            "Unsupported repair partition",
-                        ),
-                    },
-                    _ => continue,
-                };
-                return Err(DdlAdmissionError::from_terror(
-                    &proto.gen_with_stack(message),
-                ));
-            }
-            // `STATS_PERSISTENT` and `PRE_SPLIT_REGIONS` fall to the option
-            // switch's `default` arm: `ErrUnsupportedAlterTableOption`.
-            tidb_ast::AlterTableAction::SetTableOptions { options }
-                if options.iter().any(|option| {
-                    matches!(
-                        option,
-                        tidb_ast::TableOption::StatsPersistent
-                            | tidb_ast::TableOption::PreSplitRegions(_)
-                    )
-                }) =>
-            {
-                return Err(DdlAdmissionError::from_terror(
-                    &dbt::ERR_UNSUPPORTED_ALTER_TABLE_OPTION.gen_with_stack_by_args(&[]),
-                ));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 /// Go `ResolveAlterTableSpec`: drops the ignorable LOCK / ALGORITHM specs,
@@ -1136,15 +1063,13 @@ fn check_modify_generated_column(
 /// One sub-action's answer inside an evolving ALTER.
 enum AlterColumnOutcome {
     Applied,
-    /// The `IF [NOT] EXISTS` no-op, with the sentence `already` reports.
-    AlreadySatisfied(String),
+    /// Nothing to change: the no-op Go returns early from.
+    AlreadySatisfied,
 }
 
 /// Go `ValidateRenameIndex` and `renameIndexes` over an EVOLVING `TableInfo`.
 fn apply_rename_index(
     info: &mut TableInfo,
-    schema: &str,
-    table: &str,
     from: &str,
     to: &str,
 ) -> Result<AlterColumnOutcome, DdlPlanError> {
@@ -1161,9 +1086,7 @@ fn apply_rename_index(
     // Case-SENSITIVE equality is the no-op test: `inDex` -> `IndEX` is a real
     // rename that only changes the stored spelling.
     if from == to {
-        return Ok(AlterColumnOutcome::AlreadySatisfied(format!(
-            "index `{from}` on `{schema}`.`{table}` already has that name"
-        )));
+        return Ok(AlterColumnOutcome::AlreadySatisfied);
     }
     let from_lower = from.go_to_lower();
     let to_lower = to.go_to_lower();
@@ -1246,8 +1169,6 @@ fn rename_hidden_columns(info: &TableInfo, from: &str, to: &str) {
 /// EVOLVING `TableInfo`.
 fn apply_index_visibility(
     info: &mut TableInfo,
-    schema: &str,
-    table: &str,
     index: &str,
     invisible: bool,
 ) -> Result<AlterColumnOutcome, DdlPlanError> {
@@ -1269,10 +1190,7 @@ fn apply_index_visibility(
     // Go's early return: a visibility that already matches finishes the job
     // without touching the table.
     if found.read().invisible == invisible {
-        return Ok(AlterColumnOutcome::AlreadySatisfied(format!(
-            "index `{index}` on `{schema}`.`{table}` is already {}",
-            if invisible { "invisible" } else { "visible" }
-        )));
+        return Ok(AlterColumnOutcome::AlreadySatisfied);
     }
     if invisible && found.read().is_columnar_index() {
         return Err(coded_refusal(
@@ -1410,7 +1328,6 @@ fn check_index_length_with_new_charset(
 fn apply_table_charset_and_collate(
     catalog: &SessionExtendedInfoSchema,
     schema: &str,
-    table: &str,
     info: &mut TableInfo,
     charset: &str,
     collate: &str,
@@ -1447,9 +1364,7 @@ fn apply_table_charset_and_collate(
                         && column.field_type.collation().name() == to_collate)
             });
         if columns_settled {
-            return Ok(AlterColumnOutcome::AlreadySatisfied(format!(
-                "`{schema}`.`{table}` is already {to_charset}/{to_collate}"
-            )));
+            return Ok(AlterColumnOutcome::AlreadySatisfied);
         }
     }
 
@@ -2298,162 +2213,102 @@ struct PersistedDdlActionStep {
     reorg: Option<add_index::AddIndexReorg>,
 }
 
-/// Go `executor.CreateCheckConstraint` before `doDDLJob2`.
-pub(crate) fn create_check_constraint_job(
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    definition: &Box<tidb_ast::CheckConstraintDefinition>,
-    context: &DdlStatementContext,
-) -> Result<tidb_ddl_jobsubmit::JobSpec, DdlPlanError> {
-    let (job, args) = {
-        let (schema_id, stored) = locate_table(&catalog, schema, table)?;
-        let stored = stored.read();
-        let mut candidate = stored.clone_like_go();
-        let prior_len = candidate.constraints.len();
-        tidb_ddl_build::table_info_build::append_check_constraints(
-            &mut candidate,
-            &[tidb_ddl_build::check_constraint::CheckConstraintInput {
-                definition: (**definition).clone(),
-                in_column: None,
-            }],
-            tidb_ddl_build::check_constraint::CheckConstraintBuildMode::Alter,
-            &context.0.metabuild_context(),
+impl<E: crate::executor::ExecutorStore> executor_alter::Executor<'_, E> {
+    /// Go `executor.CreateCheckConstraint`.
+    fn create_check_constraint(
+        &mut self,
+        ident: &tidb_model::Ident,
+        definition: &tidb_ast::CheckConstraintDefinition,
+    ) -> executor_alter::ExecutorResult {
+        let (schema, stored) = self.get_schema_and_table_by_ident(ident)?;
+        let (mut job, constraint) = {
+            let stored = stored.read();
+            let mut candidate = stored.clone_like_go();
+            let prior_len = candidate.constraints.len();
+            tidb_ddl_build::table_info_build::append_check_constraints(
+                &mut candidate,
+                &[tidb_ddl_build::check_constraint::CheckConstraintInput {
+                    definition: definition.clone(),
+                    in_column: None,
+                }],
+                tidb_ddl_build::check_constraint::CheckConstraintBuildMode::Alter,
+                &self.context.metabuild_context(),
+            )?;
+            let mut constraint = candidate
+                .constraints
+                .iter_deref()
+                .nth(prior_len)
+                .expect("one ADD CHECK input appends one constraint")
+                .read()
+                .clone();
+            // The table's own constraints; the owner's
+            // `checkConstraintNamesNotExists` lists the schema from meta.
+            if stored
+                .constraints
+                .iter_deref()
+                .any(|existing| existing.read().name.lowercase() == constraint.name.lowercase())
+            {
+                return Err(tidb_dbterror::ERR_CHECK_CONSTRAINT_DUP_NAME
+                    .gen_with_stack_by_args(&[constraint.name.original().into()])
+                    .into());
+            }
+            // Submitted with StateNone and ID zero: the first owner step
+            // allocates the durable constraint ID.
+            constraint.id = 0;
+            constraint.state = SchemaState::NONE;
+            (self.table_job(ActionType::ACTION_ADD_CHECK_CONSTRAINT, &schema, &stored), constraint)
+        };
+        job.priority = self.context.ddl_reorg_priority();
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::AddCheckConstraint(Some(GoShared::new(AddCheckConstraintArgs {
+                constraint: GoField::new(Some(GoShared::new(constraint))),
+            }))),
         )
-        .map_err(DdlPlanError::Admission)?;
-        let mut constraint = candidate
-            .constraints
-            .iter_deref()
-            .nth(prior_len)
-            .expect("one ADD CHECK input appends one constraint")
-            .read()
-            .clone();
-        // Go `CreateCheckConstraint` checks the table's own constraints; the
-        // owner's `checkConstraintNamesNotExists` lists the schema from meta.
-        if stored.constraints.iter_deref().any(|existing| {
-            existing.read().name.lowercase() == constraint.name.lowercase()
-        }) {
-            return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
-                &tidb_dbterror::ERR_CHECK_CONSTRAINT_DUP_NAME
-                    .gen_with_stack_by_args(&[constraint.name.original().into()]),
-            )));
-        }
-        // Go's executor submits StateNone/ID zero. The first owner step
-        // allocates the durable constraint ID.
-        constraint.id = 0;
-        constraint.state = SchemaState::NONE;
-        let job = new_check_constraint_job(
-            schema_id,
-            schema,
-            &stored,
-            ActionType::ACTION_ADD_CHECK_CONSTRAINT,
-            &context.0,
-        );
-        let args = GoShared::new(AddCheckConstraintArgs {
-            constraint: GoField::new(Some(GoShared::new(constraint))),
-        });
-        (job, JobArgsValue::AddCheckConstraint(Some(args)))
-    };
-    Ok(tidb_ddl_jobsubmit::JobSpec {
-        job,
-        args,
-        id_allocated: true,
-    })
-}
-
-/// Go `executor.DropCheckConstraint` before `doDDLJob2`.
-pub(crate) fn drop_check_constraint_job(
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    name: &String,
-    context: &DdlStatementContext,
-) -> Result<tidb_ddl_jobsubmit::JobSpec, DdlPlanError> {
-    let (job, args) = {
-        let (schema_id, stored) = locate_table(&catalog, schema, table)?;
-        let stored = stored.read();
-        let constraint = stored
-            .constraints
-            .iter_deref()
-            .find(|constraint| constraint.read().name.lowercase() == name.go_to_lower())
-            .ok_or_else(|| {
-                DdlPlanError::Admission(DdlAdmissionError::from_terror(
-                    &tidb_dbterror::ERR_CONSTRAINT_NOT_FOUND.gen_with_stack_by_args(&[name.into()]),
-                ))
-            })?;
-        let job = new_check_constraint_job(
-            schema_id,
-            schema,
-            &stored,
-            ActionType::ACTION_DROP_CHECK_CONSTRAINT,
-            &context.0,
-        );
-        let args = GoShared::new(CheckConstraintArgs {
-            constraint_name: GoField::new(constraint.read().name.clone()),
-            enforced: GoField::new(false),
-        });
-        (job, JobArgsValue::CheckConstraint(Some(args)))
-    };
-    Ok(tidb_ddl_jobsubmit::JobSpec {
-        job,
-        args,
-        id_allocated: true,
-    })
-}
-
-/// Go `executor.AlterCheckConstraint` before `doDDLJob2`.
-pub(crate) fn alter_check_constraint_job(
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    name: &String,
-    enforced: &bool,
-    context: &DdlStatementContext,
-) -> Result<tidb_ddl_jobsubmit::JobSpec, DdlPlanError> {
-    let (job, args) = {
-        let (schema_id, stored) = locate_table(&catalog, schema, table)?;
-        let stored = stored.read();
-        let constraint = stored
-            .constraints
-            .iter_deref()
-            .find(|constraint| constraint.read().name.lowercase() == name.go_to_lower())
-            .ok_or_else(|| {
-                DdlPlanError::Admission(DdlAdmissionError::from_terror(
-                    &tidb_dbterror::ERR_CONSTRAINT_NOT_FOUND.gen_with_stack_by_args(&[name.into()]),
-                ))
-            })?;
-        let job = new_check_constraint_job(
-            schema_id,
-            schema,
-            &stored,
-            ActionType::ACTION_ALTER_CHECK_CONSTRAINT,
-            &context.0,
-        );
-        let args = GoShared::new(CheckConstraintArgs {
-            constraint_name: GoField::new(constraint.read().name.clone()),
-            enforced: GoField::new(*enforced),
-        });
-        (job, JobArgsValue::CheckConstraint(Some(args)))
-    };
-    Ok(tidb_ddl_jobsubmit::JobSpec {
-        job,
-        args,
-        id_allocated: true,
-    })
-}
-
-fn new_check_constraint_job(
-    schema_id: i64,
-    schema: &str,
-    table: &TableInfo,
-    action: ActionType,
-    context: &dyn DdlSessionContext,
-) -> Job {
-    let mut job = table_job(context, action, schema_id, schema, &table);
-    if action == ActionType::ACTION_ADD_CHECK_CONSTRAINT {
-        job.priority = context.ddl_reorg_priority();
     }
-    job
+
+    /// Go `executor.DropCheckConstraint`.
+    fn drop_check_constraint(&mut self, ident: &tidb_model::Ident, name: &str) -> executor_alter::ExecutorResult {
+        self.change_check_constraint(ident, name, ActionType::ACTION_DROP_CHECK_CONSTRAINT, false)
+    }
+
+    /// Go `executor.AlterCheckConstraint`.
+    fn alter_check_constraint(
+        &mut self,
+        ident: &tidb_model::Ident,
+        name: &str,
+        enforced: bool,
+    ) -> executor_alter::ExecutorResult {
+        self.change_check_constraint(ident, name, ActionType::ACTION_ALTER_CHECK_CONSTRAINT, enforced)
+    }
+
+    /// The job of `action` on the table's check constraint `name`.
+    fn change_check_constraint(
+        &mut self,
+        ident: &tidb_model::Ident,
+        name: &str,
+        action: ActionType,
+        enforced: bool,
+    ) -> executor_alter::ExecutorResult {
+        let (schema, stored) = self.get_schema_and_table_by_ident(ident)?;
+        let (job, constraint_name) = {
+            let stored = stored.read();
+            let constraint = stored
+                .constraints
+                .iter_deref()
+                .find(|constraint| constraint.read().name.lowercase() == name.go_to_lower())
+                .ok_or_else(|| tidb_dbterror::ERR_CONSTRAINT_NOT_FOUND.gen_with_stack_by_args(&[name.into()]))?;
+            let constraint_name = constraint.read().name.clone();
+            (self.table_job(action, &schema, &stored), constraint_name)
+        };
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::CheckConstraint(Some(GoShared::new(CheckConstraintArgs {
+                constraint_name: GoField::new(constraint_name),
+                enforced: GoField::new(enforced),
+            }))),
+        )
+    }
 }
 
 /// The note Go's placement handlers append under `tidb_placement_mode =
@@ -5575,119 +5430,6 @@ impl LabelRuleSteps {
 use tidb_ddl_build::session_pool::ForeignKeyCheck;
 
 
-/// Go `alterTable`'s checks over one specification's table options before any
-/// of them can submit a job: ENGINE_ATTRIBUTE / STORAGE_CLASS, and COMPRESSION,
-/// which is accepted only as NONE.
-///
-/// # Errors
-///
-/// The engine attribute's format error or admission refusal, or
-/// `ErrUnsupportedAlterTableOption`.
-pub fn check_alter_table_options(options: &[tidb_ast::TableOption]) -> Result<(), tidb_terror::MysqlError> {
-    if let Some(engine_attribute) =
-        tidb_ddl_build::storage_class::get_engine_attribute_from_storage_class_table_options(options)?
-    {
-        tidb_ddl_build::storage_class::check_storage_class_admission(&engine_attribute, None)?;
-    }
-    if options.iter().any(|option| {
-        matches!(option, tidb_ast::TableOption::Compression(value) if !value.eq_ignore_ascii_case("none"))
-    }) {
-        return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_UNSUPPORTED_ALTER_TABLE_OPTION.gen_with_stack_by_args(&[]),
-        ));
-    }
-    Ok(())
-}
-
-/// Whether a table option is one of Go's TTL family.
-/// Go `AlterTable`'s `ast.AlterTableOption` loop over one specification's
-/// options, as the single-option `ALTER TABLE` statements it runs, in order:
-/// each option is its own job; every CHARSET/COLLATE option is handled once,
-/// at the first, and likewise every TTL option; ENGINE and ROW_FORMAT do
-/// nothing; the ENGINE_ATTRIBUTE / STORAGE_CLASS options become one job after
-/// the loop, and the last PLACEMENT POLICY another after that. `None` when the
-/// statement is not one multi-option table-option specification.
-#[must_use]
-pub fn split_table_option_alter(
-    alter: &tidb_ast::AlterTableStmt,
-) -> Option<Vec<tidb_ast::AlterTableStmt>> {
-    use tidb_ast::TableOption;
-    let [tidb_ast::AlterTableAction::SetTableOptions { options }] = alter.actions.as_slice() else {
-        return None;
-    };
-    if options.len() < 2 {
-        return None;
-    }
-    let single = |options: Vec<TableOption>| tidb_ast::AlterTableStmt {
-        name: alter.name.clone(),
-        actions: vec![tidb_ast::AlterTableAction::SetTableOptions { options }],
-    };
-    let mut statements = Vec::new();
-    let (mut charset_done, mut ttl_done) = (false, false);
-    let mut storage_class = Vec::new();
-    let mut placement = None;
-    for option in options {
-        match option {
-            TableOption::CharacterSet(_) | TableOption::Collate(_) => {
-                if !charset_done {
-                    charset_done = true;
-                    statements.push(single(
-                        options
-                            .iter()
-                            .filter(|option| {
-                                matches!(
-                                    option,
-                                    TableOption::CharacterSet(_) | TableOption::Collate(_)
-                                )
-                            })
-                            .cloned()
-                            .collect(),
-                    ));
-                }
-            }
-            option if is_ttl_table_option(option) => {
-                if !ttl_done {
-                    ttl_done = true;
-                    statements.push(single(
-                        options
-                            .iter()
-                            .filter(|option| is_ttl_table_option(option))
-                            .cloned()
-                            .collect(),
-                    ));
-                }
-            }
-            TableOption::Engine(_) | TableOption::RowFormat(_) | TableOption::Compression(_) => {}
-            TableOption::EngineAttribute(_) | TableOption::StorageClass(_) => {
-                storage_class.push(option.clone());
-            }
-            TableOption::PlacementPolicy(_) => placement = Some(option.clone()),
-            other => statements.push(single(vec![other.clone()])),
-        }
-    }
-    if !storage_class.is_empty() {
-        statements.push(single(storage_class));
-    }
-    if let Some(placement) = placement {
-        statements.push(single(vec![placement]));
-    }
-    if statements.is_empty() {
-        // Only no-op options: one of them still resolves the table, as Go
-        // does before its loop.
-        statements.push(single(vec![options[0].clone()]));
-    }
-    Some(statements)
-}
-
-fn is_ttl_table_option(option: &tidb_ast::TableOption) -> bool {
-    matches!(
-        option,
-        tidb_ast::TableOption::Ttl { .. }
-            | tidb_ast::TableOption::TtlEnable(_)
-            | tidb_ast::TableOption::TtlJobInterval(_)
-    )
-}
-
 /// Go `CreateSequence`'s `BuildTableInfo(ctx, name, nil, nil, "", "")` with
 /// `Sequence` set: a column-less `TableInfo` of the current version.
 pub(crate) fn build_sequence_table_info(
@@ -5736,24 +5478,6 @@ fn stored_partition_spec(
     let columns = stored.columns.iter_deref().collect::<Vec<_>>();
     tidb_table::table_from_meta::partition_spec_for(stored.name.original(), &columns, &partition.read())
         .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))
-}
-
-/// Go `AddTablePartitions` / `DropTablePartition`'s checks over the stored
-/// table: the partitioning the change leaves and Go's query rewrite (the
-/// FIRST / LAST PARTITION sugar); its notes are left on `context`.
-fn apply_partition_change(
-    stored: &TableInfo,
-    action: &tidb_ast::AlterPartitionAction,
-    context: &dyn DdlSessionContext,
-) -> Result<tidb_ddl_build::partition_ddl::PartitionChange, DdlPlanError> {
-    let partitioned = tidb_ddl_build::partition_ddl::PartitionedTable::new(stored)
-        .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))?;
-    tidb_ddl_build::partition_ddl::plan_partition_change(
-        &partitioned,
-        action,
-        &context.metabuild_context(),
-    )
-    .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))
 }
 
 fn exchange_refusal(proto: &'static TerrorError, message: impl Into<String>) -> DdlPlanError {
@@ -6761,7 +6485,7 @@ fn check_cluster_drop_object(
 }
 
 mod executor_alter;
-pub(crate) use executor_alter::{add_materialized_view_log_columns, alter_table_job};
+pub(crate) use executor_alter::Executor;
 
 #[cfg(test)]
 #[path = "cluster_ddl/drop_schema_event_tests.rs"]

@@ -7,7 +7,6 @@ code	tidb-datatype::default_field_type_for_value tidb-datatype::parser_default_f
 code	tidb-ddl-build::add_index_column_flag tidb-ddl::drop_index_column_flag	41
 code	tidb-ddl-build::build_column tidb-ddl-build::process_modify_column_options	147
 code	tidb-ddl-build::build_list_columns_values tidb-table::load_list_columns_values	46
-code	tidb-ddl-build::build_table_info_with_column_types tidb-ddl::reorganize_partitions_job	52
 code	tidb-ddl-build::build_table_info_with_like tidb-ddl::on_refresh_materialized_view_complete_out_of_place_cutover	46
 code	tidb-ddl-build::convert tidb-table::convert_column_value	42
 code	tidb-ddl-build::from_kv tidb-executor::new	44
@@ -971,7 +970,6 @@ std	encoding/json null tidb-model	1	a receiver-mutating seed: the value goes int
 std	encoding/json scanner tidb-goruntime	1	the one copy; it replaced the ones of tidb-model and tidb-datatype
 text	/sys/kernel/mm/transparent_hugepage/enabled	2
 text	ALTER TABLE ... PARTITION BY	2
-text	AUTO_ID_CACHE needs an integer value	2
 text	Art: iterator is finished	2
 text	Auto Capture is not supported	2
 text	Auto analyze job execution failed	2	Go's worker logs it once; Rust's domain also runs one job without the worker
@@ -989,7 +987,6 @@ text	LockOnlyIfExists is set for LockKeys but ReturnValues is not set	2
 text	Optimizer hint syntax error at line	2
 text	PURGE MATERIALIZED VIEW LOG	2
 text	SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME=%?	2
-text	SHARD_ROW_ID_BITS needs an integer value	2
 text	TLS reload requires a running server	2
 text	TiFlash compute topology fetcher is not initialized	2
 text	Truncated incorrect DECIMAL value	3
@@ -1374,10 +1371,8 @@ words	tidb-ddl-build::validate_global_index_with_generated_columns tidb-ddl-buil
 words	tidb-ddl-ingest::create_dir tidb-disk::create_dir_all_0750	6
 words	tidb-ddl-ingest::create_dir tidb-extsort::create_sort_directory	6
 words	tidb-ddl::check_request@foreign_key.rs tidb-ddl::check_request@modify_column.rs	15
-words	tidb-ddl::drop_foreign_key@alter_table.rs tidb-ddl::drop_foreign_key@cluster_ddl.rs	10
 words	tidb-ddl::expr_contains_column_ref tidb-session::has_stale_read	9
 words	tidb-ddl::internal_ddl_context tidb-ddl::split_context	2
-words	tidb-ddl::is_ttl_table_option tidb-sem-v2::check_ttl_options	4
 words	tidb-ddl::masking_policy_type_from_expr tidb-model::new	9
 words	tidb-ddl::on_drop_index tidb-ddl::plan_rollback_add_index	47
 words	tidb-ddl::set_analyze_state@analyze.rs tidb-ddl::set_analyze_state@modify_column.rs	4

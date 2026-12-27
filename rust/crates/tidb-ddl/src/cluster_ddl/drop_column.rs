@@ -23,14 +23,13 @@ use super::*;
 
 /// Go `executor.DropColumn` with the prepared column/index definition.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn drop_column_by_name<S: MetaSnapshot>(
-    _snapshot: &mut S,
+pub(crate) fn drop_column_by_name(
     catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    if_exists: &bool,
-    column: &String,
-    allow_remove_auto_inc: &bool,
+    schema: &str,
+    table: &str,
+    if_exists: bool,
+    column: &str,
+    allow_remove_auto_inc: bool,
     job_context: &dyn DdlSessionContext,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let (schema_id, stored) = locate_table(&catalog, schema, table)?;
@@ -44,8 +43,8 @@ pub(crate) fn drop_column_by_name<S: MetaSnapshot>(
         schema,
         &stored,
         column,
-        *if_exists,
-        *allow_remove_auto_inc,
+        if_exists,
+        allow_remove_auto_inc,
     )? {
         // Go `checkIsDroppableColumn`: IF EXISTS appends the 1091 note.
         return Ok(Some(AddIndexSubmission::AlreadySatisfied {
@@ -60,10 +59,10 @@ pub(crate) fn drop_column_by_name<S: MetaSnapshot>(
     job.schema_state = SchemaState::PUBLIC;
     let args = GoShared::new(tidb_model::TableColumnArgs {
         col: Some(GoShared::new(tidb_model::ColumnInfo {
-            name: CiString::new(column.clone()),
+            name: CiString::new(column),
             ..tidb_model::ColumnInfo::default()
         })),
-        ignore_existence_err: *if_exists,
+        ignore_existence_err: if_exists,
         ..tidb_model::TableColumnArgs::default()
     });
     Ok(Some(AddIndexSubmission::Job(

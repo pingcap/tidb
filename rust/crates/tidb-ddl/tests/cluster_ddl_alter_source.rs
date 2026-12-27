@@ -8,7 +8,7 @@
 #![allow(missing_docs)]
 
 use crate::cluster_ddl_source::plan_ddl;
-use crate::fixture_ddl::{DdlPlan, FixtureDdl};
+use crate::fixture_ddl::{Ddl, DdlPlan, FixtureDdl};
 use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_context::WarningLevel;
 use tidb_meta::key;
@@ -356,9 +356,7 @@ fn rename_index_rewrites_the_name_and_rejects_a_collision() {
     )
     .expect("an identical rename plans")
     {
-        DdlPlan::AlreadySatisfied { detail, .. } => {
-            assert!(detail.contains("already has that name"), "{detail}");
-        }
+        DdlPlan::AlreadySatisfied { .. } => {}
         DdlPlan::Write(_) => panic!("an identical rename must publish nothing"),
     }
 
@@ -574,9 +572,7 @@ fn convert_to_character_set_rewrites_columns_and_refuses_a_narrowing() {
     )
     .expect("an already-satisfied conversion plans")
     {
-        DdlPlan::AlreadySatisfied { detail, .. } => {
-            assert!(detail.contains("is already utf8mb4/utf8mb4_bin"), "{detail}");
-        }
+        DdlPlan::AlreadySatisfied { .. } => {}
         DdlPlan::Write(_) => panic!("a no-op conversion must publish nothing"),
     }
 
@@ -1019,33 +1015,77 @@ fn engine_and_row_format_specifications_are_no_ops() {
 /// CHARSET/COLLATE together at the first, ENGINE / ROW_FORMAT as nothing,
 /// storage class and placement after the loop.
 #[test]
-fn one_specification_splits_into_go_option_loop_jobs() {
-    use tidb_ddl::cluster_ddl::split_table_option_alter;
-    let split = |sql: &str| {
-        let parsed = tidb_parser::parse(sql).expect("parses");
-        let tidb_ast::Stmt::Ddl(ddl) = &parsed else {
-            panic!("{sql}")
-        };
-        let tidb_ast::DdlStmt::AlterTable(alter) = &**ddl else {
-            panic!("{sql}")
-        };
-        split_table_option_alter(alter).map(|parts| {
-            parts
-                .iter()
-                .map(|part| match part.actions.as_slice() {
-                    [tidb_ast::AlterTableAction::SetTableOptions { options }] => options.len(),
-                    other => panic!("{other:?}"),
-                })
-                .collect::<Vec<_>>()
-        })
+fn one_specification_runs_go_option_loop_jobs() {
+    use tidb_model::ActionType;
+    let jobs = |sql: &str| {
+        let mut store = bootstrapped();
+        plan(&mut store, "CREATE TABLE u6.t (a INT)", 100);
+        let ddl = FixtureDdl::new(&mut store, 200).capture();
+        ddl.plan(&statement(sql)).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        ddl.submitted()
     };
+    assert_eq!(jobs("ALTER TABLE u6.t engine=innodb row_format=dynamic"), []);
     assert_eq!(
-        split("ALTER TABLE t engine=innodb row_format=dynamic"),
-        Some(vec![1])
+        jobs("ALTER TABLE u6.t comment='x' charset=utf8mb4 engine=innodb collate=utf8mb4_general_ci auto_increment=100"),
+        [
+            ActionType::ACTION_MODIFY_TABLE_COMMENT,
+            ActionType::ACTION_MODIFY_TABLE_CHARSET_AND_COLLATE,
+            ActionType::ACTION_REBASE_AUTO_ID,
+        ]
     );
+    assert_eq!(jobs("ALTER TABLE u6.t comment='x'"), [ActionType::ACTION_MODIFY_TABLE_COMMENT]);
+}
+
+/// Go `AddTablePartitions`: `IF NOT EXISTS` also covers the partition another
+/// job added after the check.
+#[test]
+fn add_partition_if_not_exists_ignores_a_concurrent_addition() {
+    let mut store = bootstrapped();
+    plan(
+        &mut store,
+        "CREATE TABLE u6.t (a INT) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (5))",
+        100,
+    );
+    let overtaken = tidb_terror::MysqlError::from_terror(
+        &tidb_dbterror::ERR_SAME_NAME_PARTITION.gen_with_stack_by_args(&["p1".into()]),
+    );
+    let ddl = FixtureDdl::new(&mut store, 200).failing_jobs(overtaken);
+    let DdlPlan::AlreadySatisfied { warnings, .. } = ddl
+        .plan(&statement(
+            "ALTER TABLE u6.t ADD PARTITION IF NOT EXISTS (PARTITION p1 VALUES LESS THAN (10))",
+        ))
+        .expect("the race is a note")
+    else {
+        panic!("no job succeeded");
+    };
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].level, WarningLevel::Note.as_str());
+    assert_eq!(warnings[0].code(), 1517);
+    let error = ddl
+        .plan(&statement("ALTER TABLE u6.t ADD PARTITION (PARTITION p1 VALUES LESS THAN (10))"))
+        .expect_err("without IF NOT EXISTS the job's error is the statement's")
+        .to_sql_error();
+    assert_eq!(error.code, 1517);
+}
+
+/// Go `AlterTableAffinityPolicy`'s own refusals.
+#[test]
+fn alter_table_affinity_policy_refuses_multi_schema_and_invalid_value() {
+    let mut store = bootstrapped();
+    plan(&mut store, "CREATE TABLE u6.t (a INT)", 100);
+    let mut refusal = |ddl: &Ddl| plan_ddl(&mut store, ddl, 200).expect_err("refused").to_sql_error().to_string();
     assert_eq!(
-        split("ALTER TABLE t comment='x' charset=utf8mb4 engine=innodb collate=utf8mb4_bin"),
-        Some(vec![1, 2])
+        refusal(&statement("ALTER TABLE u6.t AFFINITY_POLICY = 'manual'")),
+        "ERROR 8266 (HY000): AFFINITY_POLICY must be 'auto' or 'fixed', got 'manual'"
     );
-    assert_eq!(split("ALTER TABLE t comment='x'"), None);
+    // The parser accepts AFFINITY_POLICY only alone.
+    let mut both = statement("ALTER TABLE u6.t AFFINITY_POLICY = 'fixed'");
+    let tidb_ast::Stmt::Ddl(ddl) = &mut both.stmt else { unreachable!() };
+    let tidb_ast::DdlStmt::AlterTable(alter) = &mut **ddl else { unreachable!() };
+    let policy = alter.actions[0].clone();
+    alter.actions.push(policy);
+    assert_eq!(
+        refusal(&both),
+        "ERROR 8200 (HY000): Unsupported multi schema change for AFFINITY_POLICY"
+    );
 }

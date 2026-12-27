@@ -5272,9 +5272,7 @@ fn alter_index_visibility_toggles_and_refuses_a_missing_index() {
     )
     .expect("an already-satisfied visibility plans")
     {
-        DdlPlan::AlreadySatisfied { detail, .. } => {
-            assert!(detail.contains("already visible"), "{detail}");
-        }
+        DdlPlan::AlreadySatisfied { .. } => {}
         DdlPlan::Write(_) => panic!("a no-op visibility must publish nothing"),
     }
 

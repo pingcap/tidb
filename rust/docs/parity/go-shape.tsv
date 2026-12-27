@@ -14,11 +14,10 @@ long	tidb-datatype::default_field_type_for_value	153
 long	tidb-ddl-build::build_column	287
 long	tidb-ddl-build::build_constraint_infos	163
 long	tidb-ddl-build::build_index_info	158
-long	tidb-ddl-build::build_table_info_with_column_types	367
+long	tidb-ddl-build::build_table_info_with_column_types	358
 long	tidb-ddl-build::hash_partition_management	165
 long	tidb-ddl-build::merge_temp_index_batch	171
 long	tidb-ddl-build::update_column_batch	179
-long	tidb-ddl::build_alter_table_spec	871
 long	tidb-ddl::check_modify_generated_column	176
 long	tidb-ddl::commit_cluster_ddl_phase	202
 long	tidb-ddl::dispatch_persisted_action	245
@@ -31,7 +30,6 @@ long	tidb-ddl::plan_persisted_ddl_job_with	305
 long	tidb-ddl::poll_once	171
 long	tidb-ddl::recover_table_by_job_or_name	164
 long	tidb-ddl::reorg_add_index	181
-long	tidb-ddl::reorganize_partitions_job	214
 long	tidb-ddl::run_local_reorg	234
 long	tidb-ddl::transit_one_job_step_and_wait_sync	155
 long	tidb-domain-core::new	154
@@ -53,7 +51,7 @@ long	tidb-executor::build_reader_node	159
 long	tidb-executor::build_with_state	478
 long	tidb-executor::check_password_reuse_policy	173
 long	tidb-executor::copy_statement_vars	504
-long	tidb-executor::execute_ddl	207
+long	tidb-executor::execute_ddl	191
 long	tidb-executor::optimizer_cost_env	222
 long	tidb-executor::point_prune_partitions	173
 long	tidb-executor::refresh_complete_in_place_locked	307
@@ -193,7 +191,7 @@ merged	tidb-session::unistore_cluster_session_stack_from_for_keyspace	6
 merged	tidb-table::partition_spec_from_metadata	4
 twice	adaptivelimitsinglereadeligible	2
 twice	advancegcsafepoint	2
-twice	altertablesettiflashreplica	3
+twice	altertablesettiflashreplica	2
 twice	buildandoptimizelogicalplanround	2
 twice	buildapply	2
 twice	buildbatchcoptasks	2

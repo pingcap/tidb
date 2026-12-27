@@ -26,10 +26,10 @@ use super::*;
 pub(crate) fn add_column_with_info<S: MetaSnapshot>(
     snapshot: &mut S,
     catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    if_not_exists: &bool,
-    column: &Box<tidb_ast::ColumnDef>,
+    schema: &str,
+    table: &str,
+    if_not_exists: bool,
+    column: &tidb_ast::ColumnDef,
     built_type: Option<&tidb_datatype::FieldType>,
     position: &tidb_ast::ColumnPosition,
     context: &DdlStatementContext,
@@ -48,7 +48,7 @@ pub(crate) fn add_column_with_info<S: MetaSnapshot>(
         column,
         built_type,
         position,
-        *if_not_exists,
+        if_not_exists,
         &context.0,
     )? {
         Ok(built) => built,
@@ -86,7 +86,7 @@ pub(crate) fn add_column_with_info<S: MetaSnapshot>(
         pos: Some(GoShared::new(tidb_ast::JobColumnPosition::from_statement(
             position,
         ))),
-        ignore_existence_err: *if_not_exists,
+        ignore_existence_err: if_not_exists,
         ..tidb_model::TableColumnArgs::default()
     });
     Ok(Some(AddIndexSubmission::Job(

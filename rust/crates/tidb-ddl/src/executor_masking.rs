@@ -11,7 +11,7 @@ use crate::cluster_ddl::masking_policy::{
 };
 use crate::OnExist;
 use tidb_ast::{
-    AlterMaskingPolicyAction, AlterTableAction, AlterTableStmt, CiString, CreateMaskingPolicyStmt,
+    AlterMaskingPolicyAction, AlterTableStmt, CiString, CreateMaskingPolicyStmt,
     Expr, MaskingPolicyRestrictOps, MaskingPolicyState,
 };
 use tidb_ddl_build::session_context::DdlSessionContext;
@@ -547,65 +547,6 @@ impl MaskingExec<'_> {
         );
         Ok(Some(job))
     }
-
-    /// Go `checkMaskingPolicyOnModifyColumn`, which `ModifyColumn` and
-    /// `ChangeColumn` run once the job is built: a column that carries a
-    /// policy keeps a type the policy can mask.
-    ///
-    /// # Errors
-    ///
-    /// `ErrGeneralUnsupportedDDL` for a type no policy masks.
-    fn check_masking_policy_on_modify_column(
-        &self,
-        alter: &AlterTableStmt,
-    ) -> Result<(), MysqlError> {
-        for action in &alter.actions {
-            let (original, column) = match action {
-                AlterTableAction::ModifyColumn { column, .. } => (column.name.as_str(), column),
-                AlterTableAction::ChangeColumn {
-                    old_name, column, ..
-                } => match old_name.last() {
-                    Some(old_name) => (old_name.as_str(), column),
-                    None => continue,
-                },
-                _ => continue,
-            };
-            let Ok(code) = tidb_ddl_build::column_field_type::column_type_code(&column.ty) else {
-                continue;
-            };
-            // Go: a table or column that is not found is a later check's.
-            let Ok((_, table)) = self.masking_policy_schema_and_table(&alter.name) else {
-                continue;
-            };
-            let original = original.go_to_lower();
-            let Some(column_id) = table.columns.iter_deref().find_map(|column| {
-                let column = column.read();
-                (column.state == SchemaState::PUBLIC
-                    && !column.hidden
-                    && column.name.lowercase() == original)
-                    .then_some(column.id)
-            }) else {
-                continue;
-            };
-            if !is_masking_policy_supported_type(code)
-                && self
-                    .catalog
-                    .masking_policy_by_table_column(
-                        &tidb_gocontext::Context::background(),
-                        table.id,
-                        column_id,
-                    )?
-                    .is_some()
-            {
-                return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
-                        "masking policy on unsupported column type".into(),
-                    ]),
-                ));
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Go `executor.CreateMaskingPolicy`: its job, `None` for an `IF NOT EXISTS`
@@ -644,19 +585,41 @@ pub(crate) fn alter_table_masking_policy_job(
     .alter_table_masking_policy(alter, action, context)
 }
 
-/// Go `checkMaskingPolicyOnModifyColumn` for an `ALTER TABLE`'s
-/// `MODIFY COLUMN` / `CHANGE COLUMN` specs.
+/// Go `checkMaskingPolicyOnModifyColumn`: `ident`'s column `original` keeps a
+/// type its masking policy supports.
 pub(crate) fn check_masking_policy_on_modify_column(
     catalog: &SessionExtendedInfoSchema,
-    alter: &AlterTableStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
+    ident: &tidb_model::Ident,
+    original: &str,
+    column: &tidb_ast::ColumnDef,
 ) -> Result<(), MysqlError> {
-    MaskingExec {
-        catalog,
-        pool: None,
-        current_db,
-        context,
+    let Ok(code) = tidb_ddl_build::column_field_type::column_type_code(&column.ty) else {
+        return Ok(());
+    };
+    if is_masking_policy_supported_type(code) {
+        return Ok(());
     }
-    .check_masking_policy_on_modify_column(alter)
+    // Go: a table or column that is not found is a later check's.
+    let Some((_, table)) = catalog.table_info_by_name(ident.schema.original(), ident.name.original()) else {
+        return Ok(());
+    };
+    let table = table.read();
+    let original = original.go_to_lower();
+    let Some(column_id) = table.columns.iter_deref().find_map(|column| {
+        let column = column.read();
+        (column.state == SchemaState::PUBLIC && !column.hidden && column.name.lowercase() == original)
+            .then_some(column.id)
+    }) else {
+        return Ok(());
+    };
+    let masked = catalog
+        .masking_policy_by_table_column(&tidb_gocontext::Context::background(), table.id, column_id)?
+        .is_some();
+    if masked {
+        return Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
+                .gen_with_stack_by_args(&["masking policy on unsupported column type".into()]),
+        ));
+    }
+    Ok(())
 }
