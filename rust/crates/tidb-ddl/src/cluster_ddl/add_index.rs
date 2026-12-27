@@ -1225,7 +1225,7 @@ fn move_and_update_hidden_columns_to_public(info: &mut TableInfo, index: &GoShar
 /// Plans one step of a persisted ADD INDEX / ADD PRIMARY KEY job: Go
 /// `onCreateIndex`, and `onDropIndex` once it is rolling back. `outcome` is
 /// the reorganization the owner ran since the last step, if any.
-pub(super) fn plan_persisted_add_index_job_step(
+pub(super) fn on_create_index(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     sessions: &super::DdlStepWorker,

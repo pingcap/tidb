@@ -21,7 +21,8 @@
 //! version; then finishes them one by one. A sub-job that fails before that
 //! point rolls every sub-job back in reverse order.
 
-use super::add_index::{action_step, ReorgOutcome};
+use super::add_index::action_step;
+use super::job_worker::{run_one_job_step, JobContext, OneJobStep};
 use super::table::update_version_and_table_info;
 use super::*;
 use tidb_model::{GoAny, JobArgs, MultiSchemaInfo, SubJob};
@@ -532,7 +533,6 @@ struct SubJobStep {
     outcome: Option<super::step_savepoint::StepOutcome>,
 }
 
-/// Go `runOneJobStep` on a sub-job's proxy job.
 /// Go `updateParentJobFromProxy`: what a proxy job's step found that belongs
 /// to the parent rather than the sub-job. `ToProxyJob` gives each proxy a
 /// copy of the parent's `ReorgMeta`, and `FromProxyJob` does not copy
@@ -545,16 +545,14 @@ fn update_parent_job_from_proxy(parent: &tidb_model::Job, proxy: &tidb_model::Jo
     }
 }
 
+/// Go `runOneJobStep` on a sub-job's proxy job.
 fn run_sub_job_step(
     txn: &mut JobTxn<'_>,
-    catalog: &SessionExtendedInfoSchema,
     active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     sub: &GoShared<SubJob>,
     seq: usize,
     skip_version: bool,
-    start_ts: u64,
-    outcomes: &[ReorgOutcome],
-    worker: &DdlStepWorker,
+    ctx: &JobContext<'_>,
 ) -> SubJobStep {
     let proxy_job = sub.read().to_proxy_job(&active.job, seq as i64);
     if skip_version {
@@ -563,135 +561,31 @@ fn run_sub_job_step(
         }
     }
     let mut proxy = active.with_job(proxy_job);
-    let ddl_job_id = proxy.job.id;
-    // Go `runOneJobStep` on the proxy job, under its own recover: an inner
-    // step's panic is the step's result, not counted on the job.
-    // Go `runOneJobStep` (741a24acaf2): the step's outcome starts empty and
-    // is captured into its result; the parent's outcome is restored.
-    let prev_outcome =
-        txn.session().step_ctx.step_outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-    let started = std::time::Instant::now();
-    let planned = super::recover_ddl_action(|| {
-        run_sub_job_step_body(txn, catalog, &mut proxy, seq, start_ts, outcomes, worker)
-    });
-    if !matches!(&planned, Ok((step, _)) if step.reorg.is_some()) {
-        super::observe_run_one_job_step(&proxy.job, matches!(&planned, Ok((_, Some(_)))), started);
-    }
-    let outcome = std::mem::replace(
-        &mut *txn.session().step_ctx.step_outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-        prev_outcome,
-    );
-    match planned {
-        Ok((step, run_error)) => SubJobStep { proxy, step, run_error, panicked: false, outcome },
-        Err(()) => SubJobStep {
-            proxy,
-            step: job_control_step_for(ddl_job_id),
-            run_error: None,
-            panicked: true,
-            outcome,
-        },
-    }
-}
-
-/// `run_sub_job_step` inside Go `runOneJobStep`'s recover.
-#[allow(clippy::too_many_arguments)]
-fn run_sub_job_step_body(
-    txn: &mut JobTxn<'_>,
-    catalog: &SessionExtendedInfoSchema,
-    proxy: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    seq: usize,
-    start_ts: u64,
-    outcomes: &[ReorgOutcome],
-    worker: &DdlStepWorker,
-) -> (PersistedDdlActionStep, Option<DdlPlanError>) {
-    // Mock for run ddl job panic.
-    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob");
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", &mut ());
-    if proxy.job.type_ != ActionType::ACTION_MULTI_SCHEMA_CHANGE {
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", &mut ());
-    }
-    super::log_run_one_job_step(&proxy.job);
-    if proxy.job.real_start_ts == 0 {
-        proxy.job.real_start_ts = start_ts;
-    }
-    // The owner's reorganization outcomes belong to the sub-job that asked
-    // for them.
-    let outcome = outcomes
+    // The owner's reorganization outcomes belong to the sub-job that asked for
+    // them.
+    let reorg_outcomes = ctx
+        .reorg_outcomes
         .iter()
         .rev()
-        .find(|outcome| outcome.sub_job == Some(seq as i32));
-    if proxy.job.is_cancelling() {
-        // Go `convertJob2RollbackJob`: the error goes on the proxy, and a
-        // sub-job now rolling back or cancelled returns none.
-        let ddl_job_id = proxy.job.id;
-        let session = txn.session();
-        let region_store = txn.region_store();
-        let cancelled = run_in_job_txn_with(txn, start_ts, session, region_store, |txn| {
-            plan_cancel_persisted_ddl_job(txn, catalog, proxy, start_ts)
-        });
-        let (mut step, error) = match cancelled {
-            Ok(mut step) => {
-                let error = step.run_error.take();
-                (step, error)
-            }
-            Err(error) => (job_control_step_for(ddl_job_id), Some(error)),
-        };
-        let run_error = error.and_then(|error| {
-            record_ddl_cancellation_error(
-                &mut proxy.job,
-                &error,
-                &tidb_vardef::ddl_error_count_limit,
-            );
-            (!matches!(proxy.job.state, JobState::ROLLINGBACK | JobState::CANCELLED))
-                .then_some(error)
-        });
-        step.update_raw_args = proxy.job.is_rollingback();
-        return (step, run_error);
-    }
-    if !proxy.job.is_rollingback() {
-        proxy.job.state = JobState::RUNNING;
-    }
-    match plan_persisted_action(
+        .find(|outcome| outcome.sub_job == Some(seq as i32))
+        .map(std::slice::from_ref)
+        .unwrap_or_default();
+    let OneJobStep { write, reorg, res } = run_one_job_step(
         txn,
-        catalog,
+        &mut proxy,
+        &JobContext {
+            reorg_outcomes,
+            in_inner_run_one_job_step: true,
+            started: std::time::Instant::now(),
+            ..*ctx
+        },
+    );
+    SubJobStep {
         proxy,
-        start_ts,
-        outcome.map(std::slice::from_ref).unwrap_or_default(),
-        // Go: a sub-job runs on the parent's `w.sess`.
-        worker,
-    ) {
-        Ok(mut step) => {
-            // Go `countForError` on the proxy.
-            let run_error = step
-                .run_error
-                .take()
-                .and_then(|error| count_for_error_on_proxy(&mut proxy.job, error));
-            (step, run_error)
-        }
-        Err(error) => {
-            // Go `countForError` on the proxy.
-            let run_error = count_for_error_on_proxy(&mut proxy.job, error);
-            (job_control_step_for(proxy.job.id), run_error)
-        }
-    }
-}
-
-/// Go `countForError` on a proxy job: the error is recorded on it, and a
-/// proxy the action cancelled ("DDL job is cancelled normally") returns no
-/// error, so the parent goes on with the sub-job cancelled.
-fn count_for_error_on_proxy(job: &mut Job, error: DdlPlanError) -> Option<DdlPlanError> {
-    if !record_ddl_action_error(job, &error) {
-        return Some(error);
-    }
-    (job.state != JobState::CANCELLED).then_some(error)
-}
-
-fn job_control_step_for(ddl_job_id: i64) -> PersistedDdlActionStep {
-    PersistedDdlActionStep {
-        write: job_only_write(ddl_job_id, Vec::new()),
-        update_raw_args: false,
-        run_error: None,
-        reorg: None,
+        step: PersistedDdlActionStep { write, update_raw_args: res.update_raw_args, run_error: None, reorg },
+        run_error: res.err,
+        panicked: res.panicked,
+        outcome: res.outcome,
     }
 }
 
@@ -891,12 +785,10 @@ fn discard_revertible_sub_job_failure(
 /// Go `onMultiSchemaChange`.
 pub(super) fn on_multi_schema_change(
     txn: &mut JobTxn<'_>,
-    catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
-    outcomes: &[ReorgOutcome],
-    worker: &DdlStepWorker,
+    ctx: &JobContext<'_>,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let JobContext { catalog, start_ts, .. } = *ctx;
     let Some(info) = active.job.multi_schema_info.clone() else {
         return Err(cancel_ddl_job(
             active,
@@ -923,17 +815,7 @@ pub(super) fn on_multi_schema_change(
                     run_error,
                     panicked,
                     ..
-                } = run_sub_job_step(
-                    txn,
-                    catalog,
-                    active,
-                    sub,
-                    seq,
-                    false,
-                    start_ts,
-                    outcomes,
-                    worker,
-                );
+                } = run_sub_job_step(txn, active, sub, seq, false, ctx);
                 update_parent_job_from_proxy(&active.job, &proxy.job);
                 if panicked {
                     // Keep pending rollback/cancelling work intact even past
@@ -993,17 +875,7 @@ pub(super) fn on_multi_schema_change(
                 run_error,
                 panicked,
                 outcome: sub_outcome,
-            } = run_sub_job_step(
-                txn,
-                catalog,
-                active,
-                sub,
-                seq,
-                false,
-                start_ts,
-                outcomes,
-                worker,
-            );
+            } = run_sub_job_step(txn, active, sub, seq, false, ctx);
             let sub_kept_rollback = sub_outcome.as_ref().is_some_and(|outcome| !outcome.discard_writes);
             update_parent_job_from_proxy(&active.job, &proxy.job);
             if step.reorg.is_some() {
@@ -1092,17 +964,7 @@ pub(super) fn on_multi_schema_change(
                 run_error,
                 panicked,
                 ..
-            } = run_sub_job_step(
-                &mut subs,
-                catalog,
-                active,
-                sub,
-                seq,
-                version != 0,
-                start_ts,
-                outcomes,
-                worker,
-            );
+            } = run_sub_job_step(&mut subs, active, sub, seq, version != 0, ctx);
             // Go's `(job, &proxyJob)`, as a snapshot the callback reads.
             tidb_failpoint::inject_call(
                 "github.com/pingcap/tidb/pkg/ddl/beforeBatchedMultiSchemaParentJobUpdate",
@@ -1248,17 +1110,7 @@ pub(super) fn on_multi_schema_change(
             run_error,
             panicked,
             ..
-        } = run_sub_job_step(
-            txn,
-            catalog,
-            active,
-            sub,
-            seq,
-            false,
-            start_ts,
-            outcomes,
-            worker,
-        );
+        } = run_sub_job_step(txn, active, sub, seq, false, ctx);
         update_parent_job_from_proxy(&active.job, &proxy.job);
         if step.reorg.is_some() {
             return Ok(step);

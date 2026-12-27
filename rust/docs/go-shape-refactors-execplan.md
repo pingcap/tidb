@@ -104,8 +104,10 @@ Steps:
   a. (done) INSERT, REPLACE and LOAD DATA: `insert_common.rs`, `insert.rs`,
      `replace.rs`, `batch_checker.rs`;
   b. DDL: the submitter is `Executor` with one method per Go executor method.
-     Next the owner: `plan_persisted_alter_table_job_step` (795), `on_reorganize_partition`
-     (524);
+     The owner's worker is `job_worker.rs`, with one `run_one_job_step` for jobs and
+     sub-jobs, and the ALTER TABLE steps are Go's functions. Left: the handlers still in
+     `cluster_ddl.rs` (check constraints, schemas, CREATE TABLES, DROP TABLE) into Go's
+     files, and `on_reorganize_partition` (524);
   c. plan search: `attach2_task_in` (835), `exhaust_physical_plans` (773),
      `price_uncached` (699);
   d. the connection and SHOW: `serve_connection_inner` (563), `fetch_show`;

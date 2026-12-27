@@ -140,7 +140,7 @@ fn update_job_row(store: &mut MetaStore, job: &mut Job, update_raw_args: bool) {
 }
 
 /// Go `jobScheduler.deliveryJob`: refresh on pooled SQL before a fixture step.
-fn plan_persisted_ddl_job_step(
+fn transit_one_job_step(
     store: &mut MetaStore,
     job_id: i64,
     ts: u64,
@@ -156,11 +156,10 @@ fn plan_persisted_ddl_job_step(
     if let Some(sync) = tidb_ddl::cluster_ddl::schema_sync_before_step(
         store, &state, &state.delivered_job.job.as_ref().unwrap().read(),
     )? { return Ok(sync); }
-    let mut plan = tidb_ddl::cluster_ddl::plan_persisted_ddl_job_step(
+    let mut plan = tidb_ddl::cluster_ddl::transit_one_job_step(
         store,
-        job_id,
         ts,
-        state,
+        &state,
         error_limit,
     )?;
     if let PersistedDdlJobPlan::Step(step) = &mut plan {
@@ -175,7 +174,7 @@ fn plan_worker_step(
     job_id: i64,
     ts: u64,
 ) -> Result<PersistedDdlJobStep, DdlPlanError> {
-    match plan_persisted_ddl_job_step(
+    match transit_one_job_step(
         store,
         job_id,
         ts,
@@ -540,7 +539,7 @@ fn persisted_catalog_actions_share_sync_and_history_lifecycle() {
             let mut registration = Vec::new();
             sessions.append_mutations(&mut registration).unwrap();
             apply_mutations(store, &registration);
-            match plan_persisted_ddl_job_step(
+            match transit_one_job_step(
                 store,
                 job.id,
                 11_000,
@@ -730,7 +729,7 @@ fn a_worker_step_runs_under_the_jobs_sql_digest() {
     // (`txn.SetOption(kv.ResourceGroupTagger, ...)`).
     let step_kv_context = tidb_kv::StatementKvContextCell::default();
     let configure = |state: &mut DdlJobSchemaState| state.step_kv_context = Some(step_kv_context.clone());
-    plan_persisted_ddl_job_step(
+    transit_one_job_step(
         &mut store,
         job.id,
         10_000,
@@ -943,7 +942,7 @@ fn persisted_action_panic_preserves_checkpoint_and_discards_unfinished_metadata(
             .unwrap()
             .job
             .raw_args;
-        let PersistedDdlJobPlan::Step(step) = plan_persisted_ddl_job_step(
+        let PersistedDdlJobPlan::Step(step) = transit_one_job_step(
             &mut store,
             job.id,
             10_000,
@@ -1058,11 +1057,10 @@ fn persisted_panic_during_cancellation_or_rollback_keeps_go_budget_and_prior_err
             store.pairs.insert(key, corrupt);
             let sessions = sessions.unwrap();
             let state = sessions.schema_state(job.id, true).unwrap();
-            let mut plan = tidb_ddl::cluster_ddl::plan_persisted_ddl_job_step(
+            let mut plan = tidb_ddl::cluster_ddl::transit_one_job_step(
                 store,
-                job.id,
                 ts,
-                state,
+                &state,
                 &|| 3,
             ).unwrap();
             if let PersistedDdlJobPlan::Step(step) = &mut plan {
@@ -1337,7 +1335,7 @@ fn persisted_action_error_is_checkpointed_before_retry() {
         assert_eq!(error.class(), tidb_terror::TerrorClass::Ddl);
         assert_eq!(error.code(), tidb_terror::CODE_UNKNOWN);
     }
-    let PersistedDdlJobPlan::Step(step) = plan_persisted_ddl_job_step(
+    let PersistedDdlJobPlan::Step(step) = transit_one_job_step(
         &mut store,
         job.id,
         20_000,
@@ -1360,7 +1358,7 @@ fn persisted_action_error_is_checkpointed_before_retry() {
         .read()
         .message()
         .to_owned();
-    let PersistedDdlJobPlan::Step(step) = plan_persisted_ddl_job_step(
+    let PersistedDdlJobPlan::Step(step) = transit_one_job_step(
         &mut store,
         job.id,
         30_000,
@@ -1522,7 +1520,7 @@ fn persisted_check_cancellation_restores_metadata_before_history() {
                     JobState::RUNNING
                 );
                 if state == SchemaState::WRITE_REORGANIZATION {
-                    let PersistedDdlJobPlan::Step(retry) = plan_persisted_ddl_job_step(
+                    let PersistedDdlJobPlan::Step(retry) = transit_one_job_step(
                         &mut store,
                         job.id,
                         20_000,
@@ -1563,7 +1561,7 @@ fn persisted_check_cancellation_restores_metadata_before_history() {
                 let mdl = step.write.mdl_info_update.unwrap();
                 register_mdl(&mut store, &mdl, job.id, step.write.schema_version, "owner");
                 assert!(matches!(
-                    plan_persisted_ddl_job_step(
+                    transit_one_job_step(
                         &mut store,
                         job.id,
                         20_000,
@@ -1573,7 +1571,7 @@ fn persisted_check_cancellation_restores_metadata_before_history() {
                     .unwrap(),
                     PersistedDdlJobPlan::SchemaSync { .. }
                 ));
-                let PersistedDdlJobPlan::Step(done) = plan_persisted_ddl_job_step(
+                let PersistedDdlJobPlan::Step(done) = transit_one_job_step(
                     &mut store,
                     job.id,
                     30_000,
@@ -1869,13 +1867,13 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
         let before = store.pairs.clone();
         assert!(
             matches!(
-                plan_persisted_ddl_job_step(&mut store, job.id, 9_000, |_| {}, &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT).unwrap(),
+                transit_one_job_step(&mut store, job.id, 9_000, |_| {}, &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT).unwrap(),
                 PersistedDdlJobPlan::SchemaSync { version: actual, .. } if actual == version
             ),
             "{action}: acknowledge the previous publication before pausing"
         );
         assert_eq!(store.pairs, before);
-        let PersistedDdlJobPlan::Step(step) = plan_persisted_ddl_job_step(
+        let PersistedDdlJobPlan::Step(step) = transit_one_job_step(
             &mut store,
             job.id,
             10_000,
@@ -1943,7 +1941,7 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
         );
         let before = store.pairs.clone();
         assert!(matches!(
-            plan_persisted_ddl_job_step(
+            transit_one_job_step(
                 &mut store,
                 job.id,
                 20_000,
@@ -1959,7 +1957,7 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
         );
         assert!(
             matches!(
-                plan_persisted_ddl_job_step(&mut store, job.id, 30_000, |_| {}, &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT).unwrap(),
+                transit_one_job_step(&mut store, job.id, 30_000, |_| {}, &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT).unwrap(),
                 PersistedDdlJobPlan::SchemaSync { version: actual, .. } if actual == version
             ),
             "{action}: replacement owner must recover an uncleaned MDL row"
@@ -1967,7 +1965,7 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
         exec_sql(&mut store, &mdl.clean_sql(job.id, "owner"));
         let before = store.pairs.clone();
         assert!(matches!(
-            plan_persisted_ddl_job_step(
+            transit_one_job_step(
                 &mut store,
                 job.id,
                 40_000,
@@ -2741,7 +2739,7 @@ pub(crate) fn run_inserted_job(
     loop {
         ts += 1;
         let configure = |state: &mut DdlJobSchemaState| state.reorg = outcomes.clone();
-        let step = match plan_persisted_ddl_job_step(
+        let step = match transit_one_job_step(
             store,
             job_id,
             ts,

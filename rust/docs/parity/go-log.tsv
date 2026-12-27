@@ -47,8 +47,6 @@ pkg/ddl	ddl_tiflash_api.go	Error	update tiflash sync progress cache failed
 pkg/ddl	ddl_tiflash_api.go	Fatal	TiFlashManagement init failed
 pkg/ddl	ddl_tiflash_api.go	Warn	refreshTiFlashPlacementRules returns error
 pkg/ddl	ddl_workerpool.go	Info	closing workerPool
-pkg/ddl	engine_attribute.go	Info	storage class: alter table settings
-pkg/ddl	engine_attribute.go	Info	storage class: create table with settings
 pkg/ddl	engine_attribute.go	Info	storage class: get settings from table info
 pkg/ddl	executor.go	Error	Can't find related PARTITION definition in prepare stmt
 pkg/ddl	executor.go	Info	system variable tidb_analyze_version not found, use default value
@@ -82,7 +80,6 @@ pkg/ddl	schema.go	Warn	drop schema TTL external workload compensation failed
 pkg/ddl	schema_version.go	Warn	get current version failed
 pkg/ddl	schema_version.go	Warn	get global version failed
 pkg/ddl	storage_class.go	Info	storage class: set partition storage class
-pkg/ddl	storage_class.go	Info	storage class: set table storage class
 pkg/ddl	storage_class_interval_recalc.go	Warn	storage class interval recalculation skipped, information schema is unavailable
 pkg/ddl	storage_class_transition.go	Warn	complete storage class transition failed
 pkg/ddl	storage_class_transition.go	Warn	get session for storage class transition poll failed

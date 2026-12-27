@@ -1740,46 +1740,29 @@ fn convert_add_table_partition_job2_rollback_job(
     })
 }
 
-/// Go `rollingbackAddTablePartition` and `rollingbackDropTablePartition`.
+/// Go `rollingbackAddTablePartition`.
 pub(super) fn rollingback_add_table_partition(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    job_args(active, tidb_model::get_table_partition_args)?;
     let mut info = checked_job_table(txn, active, true)?.read().clone();
     let database_id = active.job.schema_id;
-    match active.job.type_ {
-        ActionType::ACTION_ADD_TABLE_PARTITION => {
-            let adding = info
-                .get_partition_info()
-                .map(|partition| partition.read().adding_definitions.snapshot())
-                .unwrap_or_default();
-            // Not yet replica-only: nothing to undo.
-            if adding.is_empty() {
-                return Err(cancelled_ddl_job(active));
-            }
-            convert_add_table_partition_job2_rollback_job(
-                txn,
-                active,
-                database_id,
-                &mut info,
-                start_ts,
-                DdlPlanError::from(
-                    tidb_dbterror::ERR_CANCELLED_DDL_JOB
-                        .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
-                ),
-            )
-        }
-        // `cancelOnlyNotHandledJob(job, model.StatePublic)`.
-        ActionType::ACTION_DROP_TABLE_PARTITION => {
-            if active.job.schema_state == SchemaState::PUBLIC {
-                return Err(cancelled_ddl_job(active));
-            }
-            active.job.state = JobState::RUNNING;
-            Ok(job_control_step(&active.job))
-        }
-        // Go `rollingbackTruncateTablePartition`; the job stays cancelling
-        // after a metadata undo and is cancelled at its next visit.
-        action => unreachable!("{action} is not an add or drop partition job"),
+    // Without definitions being added the job has not reached the replica-only
+    // state.
+    if info.get_partition_info().is_none_or(|partition| partition.read().adding_definitions.is_empty()) {
+        return Err(cancelled_ddl_job(active));
     }
+    let cancelled = tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw);
+    convert_add_table_partition_job2_rollback_job(txn, active, database_id, &mut info, start_ts, cancelled.into())
+}
+
+/// Go `rollingbackDropTablePartition`.
+pub(super) fn rollingback_drop_table_partition(
+    txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    checked_job_table(txn, active, true)?;
+    super::rollingback::cancel_only_not_handled_job(active, SchemaState::PUBLIC)
 }

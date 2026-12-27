@@ -16,7 +16,7 @@
 //! and `TestResolveStepOutcomeContracts`.
 
 use super::*;
-use super::super::count_for_panic;
+use super::super::job_worker::count_for_panic;
 use tidb_model::{ActionType, AdminCommandOperator, GoField, JobVersion, SchemaState};
 
 fn engine_attribute_args(value: &str) -> GoShared<tidb_model::ModifyTableEngineAttributeArgs> {

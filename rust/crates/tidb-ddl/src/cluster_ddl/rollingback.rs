@@ -12,10 +12,62 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/ddl/rollingback.go`: cancelling a RENAME INDEX, and the cleanup of
-//! the PD affinity groups a cancelled job may have created.
+//! Go `pkg/ddl/rollingback.go`: cancelling the jobs that undo nothing, and the
+//! cleanup of the PD affinity groups a cancelled job may have created.
 
 use super::*;
+
+/// Cancels a job that may still be, and lets any other go on.
+fn cancel_or_go_on(
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    cancel: bool,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    if cancel {
+        return Err(cancelled_ddl_job(active));
+    }
+    active.job.state = JobState::RUNNING;
+    Ok(job_control_step(&active.job))
+}
+
+/// Go `cancelOnlyNotHandledJob`: only a job no step has handled can be
+/// cancelled.
+pub(super) fn cancel_only_not_handled_job(
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    initial_state: SchemaState,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let cancel = active.job.schema_state == initial_state;
+    cancel_or_go_on(active, cancel)
+}
+
+/// Go `rollingbackDropSchema`: to simplify the rollback logic, a drop that
+/// started cannot be cancelled.
+pub(super) fn rollingback_drop_schema(
+    txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let database = check_schema_exist_and_cancel_not_exist_job(txn, active)?;
+    let cancel = database.read().state == SchemaState::PUBLIC;
+    cancel_or_go_on(active, cancel)
+}
+
+/// Go `rollingbackDropTableOrView`, for the same reason.
+pub(super) fn rollingback_drop_table_or_view(
+    txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let table = checked_job_table(txn, active, false)?;
+    let cancel = table.read().state == SchemaState::PUBLIC;
+    cancel_or_go_on(active, cancel)
+}
+
+/// Go `rollingbackTruncateTable`.
+pub(super) fn rollingback_truncate_table(
+    txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    checked_job_table(txn, active, true)?;
+    cancel_only_not_handled_job(active, SchemaState::NONE)
+}
 
 /// Go `rollingbackRenameIndex`: the rename runs in one transaction, so a job
 /// that has not finished can be cancelled.
@@ -26,11 +78,7 @@ pub(super) fn rollingback_rename_index(
     let public = index::check_rename_index(txn, active)?.is_none_or(|(info, from, _)| {
         find_index(&info, from.original()).is_some_and(|index| index.read().state == SchemaState::PUBLIC)
     });
-    if public {
-        return Err(cancelled_ddl_job(active));
-    }
-    active.job.state = JobState::RUNNING;
-    Ok(job_control_step(&active.job))
+    cancel_or_go_on(active, public)
 }
 
 /// Go `deleteAffinityGroupsOfCancelledJob`: deletes the affinity groups a

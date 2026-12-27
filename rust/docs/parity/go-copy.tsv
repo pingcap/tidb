@@ -17,9 +17,8 @@ code	tidb-ddl::do_modify_column_index_reorg tidb-ddl::do_modify_column_type_with
 code	tidb-ddl::get_modifiable_column_job tidb-planner::update_assignment_targets_table	42
 code	tidb-ddl::index_contains_other_reorg tidb-planner::rebuild_table_scan	43
 code	tidb-ddl::on_create_materialized_view tidb-ddl::on_create_materialized_view_log	155	Go writes onCreateMaterializedView and onCreateMaterializedViewLog out as two steps with different checks
-code	tidb-ddl::on_recover_schema tidb-ddl::on_recover_table	281
+code	tidb-ddl::on_recover_schema tidb-ddl::on_recover_table	240
 code	tidb-ddl::on_reorganize_partition tidb-ddl::rollback_like_drop_partition	101
-code	tidb-ddl::partition_of tidb-infoschema::physical_table_info_by_id	42
 code	tidb-ddl::plan_persisted_check_constraint_job_step tidb-planner::update_assignment_targets_table	41
 code	tidb-ddl::prepare_executor_job tidb-infoschema::table_info_by_id	42
 code	tidb-ddl::split_subtask_meta_for_one_kv_meta_group tidb-dxf-importinto::split_for_one_subtask	99
@@ -392,7 +391,6 @@ name	charset_names	2
 name	check_bootstrapped	2
 name	check_drop_table_partition	2
 name	check_hashing_password	2
-name	check_modify_charset_and_collation	2
 name	check_table_info_valid_extra	2
 name	check_valid	2
 name	child_schema	2
@@ -572,7 +570,7 @@ name	recover_panic	2
 name	redaction_mode	2
 name	refuses_null	2
 name	remove_dup_exprs	2
-name	replace_first	3
+name	replace_first	2
 name	replace_refresh_source_ids	2
 name	required_columns	2
 name	resolve_expression	2
@@ -603,7 +601,6 @@ name	std_err_msg	2
 name	step_session	2
 name	symmetric_op	2
 name	table_ids	2
-name	table_partition_args	2
 name	table_size	2
 name	tidb_opt_int	2
 name	time_datum	3
@@ -836,8 +833,6 @@ same	tidb-ddl::close@backfilling_operators.rs tidb-ddl::close@backfilling_operat
 same	tidb-ddl::get_batch_table_scan_task tidb-ddl::get_batch_temp_index_scan_task	96
 same	tidb-ddl::get_split_idx_physical_start_and_other_idx_keys tidb-util-regionsplit::get_split_idx_physical_start_and_other_idx_keys	65
 same	tidb-ddl::inject_mock_dml_execution tidb-ddl::inject_mock_dml_execution_merging	54
-same	tidb-ddl::lock_tables_args tidb-ddl::masking_policy_args	75
-same	tidb-ddl::policy_args tidb-ddl::table_partition_args	53
 same	tidb-ddl::read tidb-infoschema::read	34
 same	tidb-domain-core::drop@mod.rs tidb-domain-core::drop@mod.rs	55
 same	tidb-domain-core::drop@mod.rs tidb-domain-core::drop@ru_stats_writer.rs	55

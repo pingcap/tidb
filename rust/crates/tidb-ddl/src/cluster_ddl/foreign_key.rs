@@ -368,14 +368,3 @@ fn drop_foreign_key(
     let state = if active.job.is_rollingback() { JobState::ROLLBACK_DONE } else { JobState::DONE };
     Ok(finish_table_job(active, state, SchemaState::NONE, write, info))
 }
-
-/// Go `rollingbackAddForeignKey`: `cancelOnlyNotHandledJob` at `StateNone`.
-pub(super) fn rollingback_add_foreign_key(
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    if active.job.schema_state == SchemaState::NONE {
-        return Err(cancelled_ddl_job(active));
-    }
-    active.job.state = JobState::RUNNING;
-    Ok(job_control_step(&active.job))
-}

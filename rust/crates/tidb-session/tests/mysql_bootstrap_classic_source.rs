@@ -34,7 +34,7 @@ use tidb_datatype::{Time, TimeType};
 use tidb_infoschema::cluster_catalog::{
     load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot,
 };
-use tidb_ddl::cluster_ddl::{plan_persisted_ddl_job_step, PersistedDdlJobPlan};
+use tidb_ddl::cluster_ddl::{transit_one_job_step, PersistedDdlJobPlan};
 use tidb_session::mysql_bootstrap::{
     plan_mysql_bootstrap_with_layout, BootstrapEnvironment, BootstrapLayout, BootstrapWrite,
 };
@@ -326,11 +326,10 @@ fn the_first_user_table_is_128(bootstrapped: &(MetaStore, BootstrapWrite)) {
             &mut store, row_ids.clone(),
         ).unwrap();
         let state = sessions.schema_state(129, true).unwrap();
-        let plan = plan_persisted_ddl_job_step(
+        let plan = transit_one_job_step(
             &mut store,
-            129,
             467_996_279_696_262_000 + tick,
-            state,
+            &state,
             &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT,
         )
         .unwrap();

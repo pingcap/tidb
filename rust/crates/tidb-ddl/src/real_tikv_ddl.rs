@@ -41,7 +41,7 @@ use tidb_store_driver_txn::transaction::StoreClient;
 use tidb_store_driver_txn::transaction::TikvStorage;
 
 use tidb_infoschema::cluster_catalog::{load_info_schema, MetaSnapshot};
-use crate::cluster_ddl::{plan_persisted_ddl_job_step, DdlWrite, ExchangePartitionValidation, MdlInfoUpdate, PersistedDdlJobPlan};
+use crate::cluster_ddl::{transit_one_job_step, DdlWrite, ExchangePartitionValidation, MdlInfoUpdate, PersistedDdlJobPlan};
 use tidb_ddl_build::plan_error::DdlPlanError;
 
 use tidb_store_driver_txn::cluster_table_storage::{LockKeysOutcome, SessionTransaction};
@@ -1911,11 +1911,10 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
                 .map_err(|error| ClusterDdlError::backfill_storage(error))?,
         )
         .with_auto_ids_opt(schema_state.worker.auto_ids.as_ref());
-        match plan_persisted_ddl_job_step(
+        match transit_one_job_step(
             &mut snapshot,
-            phase.ddl_job_id,
             start_ts,
-            schema_state,
+            &schema_state,
             &|| refresh_ddl_error_count_limit(&*sess_pool, phase.ddl_job_id),
         ) {
             Ok(PersistedDdlJobPlan::Paused) => {

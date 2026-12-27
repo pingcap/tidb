@@ -701,3 +701,57 @@ fn test_rollback_panic_with_a_failed_job_update_paces_retries() {
     assert_eq!(history_job(&mut kit, job_id).state, JobState::ROLLBACK_DONE);
     assert!(durable_table(&stack, &mut kit, "rollback_update_err_probe").indices.is_empty());
 }
+
+/// A sub-job's error counts against `tidb_ddl_error_count_limit` as its own
+/// job's does: above the limit the sub-job cancels itself, and the statement
+/// answers the error it met. The steps are recorded from Go.
+#[test]
+fn a_sub_job_error_counts_against_the_error_count_limit() {
+    const ERROR: &str = "occur an error before decode args";
+    const ROLLBACK: &str = "DDL job rollback, error msg: occur an error before decode args";
+    let (stack, _users) = cop_backed_stack();
+    let tk = Arc::new(tidb_goruntime::sync::Mutex::new(testkit(&stack, 9404)));
+    tk.lock().unwrap().must_exec("use test");
+    let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let trace = |at: &'static str| {
+        let steps = Arc::clone(&steps);
+        move |arg: &mut dyn std::any::Any| {
+            let job = job_arg(arg);
+            if job.type_ == ActionType::ACTION_MULTI_SCHEMA_CHANGE {
+                let subs: Vec<String> = sub_states(job).iter().map(ToString::to_string).collect();
+                let error = job.error.as_ref().map(|error| error.read().message().to_owned()).unwrap_or_default();
+                steps.lock().unwrap().push(format!("{at} {} {} [{}] {error}", job.state, job.error_count, subs.join(" ")));
+            }
+        }
+    };
+    let _before = tidb_failpoint::enable_call_for_test(BEFORE_STEP, trace("before"));
+    let _finish = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterFinishDDLJob", trace("finish"));
+    let _error = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/errorBeforeDecodeArgs", "return(true)");
+    let cases = [
+        (0, ERROR, vec![
+            "before queueing 0 [queueing queueing] ".to_owned(),
+            format!("before rollingback 1 [cancelled cancelled] {ERROR}"),
+            format!("finish rollback done 1 [cancelled cancelled] {ERROR}"),
+        ]),
+        (1, ROLLBACK, vec![
+            "before queueing 0 [queueing queueing] ".to_owned(),
+            format!("before running 1 [queueing queueing] {ERROR}"),
+            format!("before cancelling 2 [queueing queueing] {ERROR}"),
+            format!("before rollingback 3 [cancelled cancelled] {ROLLBACK}"),
+            format!("finish rollback done 3 [cancelled cancelled] {ROLLBACK}"),
+        ]),
+    ];
+    for (limit, answer, want) in cases {
+        tk.lock().unwrap().must_exec(&format!("create table s{limit} (id int, c1 int)"));
+        let _limit = with_ddl_error_count_limit(&tk, limit);
+        steps.lock().unwrap().clear();
+        let error = tk
+            .lock()
+            .unwrap()
+            .exec_to_err(&format!("alter table s{limit} add column c2 int, add column c3 int"))
+            .expect("the statement fails");
+        assert_eq!(*steps.lock().unwrap(), want, "limit {limit}");
+        assert!(error.to_string().ends_with(answer), "limit {limit}: {error}");
+        assert_eq!(error.to_string().contains("rollback"), answer == ROLLBACK, "limit {limit}: {error}");
+    }
+}

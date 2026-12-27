@@ -3815,9 +3815,13 @@ mod schema_sync_tests {
         };
         let pause_then_panic = {
             let opener = Arc::clone(&opener);
+            // The hook runs first in every step, the pausing one included.
+            let panicked = AtomicBool::new(false);
             move |_: &mut dyn std::any::Any| {
-                set_job_row_state(&opener, timeout, 703, JobState::PAUSING);
-                panic!("DDL step panic");
+                if !panicked.swap(true, Ordering::SeqCst) {
+                    set_job_row_state(&opener, timeout, 703, JobState::PAUSING);
+                    panic!("DDL step panic");
+                }
             }
         };
         let pause_then_panic =

@@ -46,7 +46,7 @@ use super::{
 };
 use tidb_infoschema::cluster_catalog::{load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot};
 use tidb_ddl::cluster_ddl::{
-    plan_persisted_ddl_job_step, PersistedDdlJobPlan, ResourceGroupUpdate,
+    transit_one_job_step, PersistedDdlJobPlan, ResourceGroupUpdate,
 };
 use tidb_ddl_jobsubmit::plan_assign_global_ids;
 use tidb_metadef::system::SYSTEM_DATABASE_ID;
@@ -261,11 +261,10 @@ fn run_ddl_job<S: MetaSnapshot>(
         let mut schema_state = sessions.schema_state(job_id, true)
             .map_err(|error| job_error(error.to_string()))?;
         schema_state.worker.seq_allocator = clock.seq_allocator();
-        let plan = plan_persisted_ddl_job_step(
+        let plan = transit_one_job_step(
             overlay,
-            job_id,
             clock.tick(),
-            schema_state,
+            &schema_state,
             &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT,
         )
         .map_err(|error| job_error(error.to_string()))?;
