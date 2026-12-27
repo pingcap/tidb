@@ -11,6 +11,7 @@
 
 //! Range/filter derivation shared by ordinary and index-merge alternatives.
 
+use tidb_model::TableInfoHolder;
 use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_planner_util::path::AccessPath;
 use super::AccessPathDerivationContext;
@@ -155,27 +156,22 @@ pub(crate) fn fill_index_paths(
     Ok(())
 }
 
-/// Go `splitIndexFilterConditions` as `deriveIndexPathStats` applies it:
-/// the table filters the index covers move to `IndexFilters`.
+/// Go `splitIndexFilterConditions`: the conditions `index` covers, then the
+/// others.
 pub(crate) fn split_index_filter_conditions(
     source: &DataSource,
     index: &tidb_model::GoShared<tidb_model::IndexInfo>,
-    path: &mut AccessPath,
+    conditions: impl IntoIterator<Item = Expression>,
     prefix_single_scan: bool,
-) {
-    let (index_filters, table_filters): (Vec<_>, Vec<_>) =
-        std::mem::take(&mut path.table_filters)
-            .into_iter()
-            .partition(|condition| {
-                tidb_planner_core_operator_logicalop::data_source::index_covers_condition(
-                    source,
-                    index,
-                    condition,
-                    prefix_single_scan,
-                )
-            });
-    path.index_filters.extend(index_filters);
-    path.table_filters = table_filters.into();
+) -> (Vec<Expression>, Vec<Expression>) {
+    conditions.into_iter().partition(|condition| {
+        tidb_planner_core_operator_logicalop::data_source::index_covers_condition(
+            source,
+            index,
+            condition,
+            prefix_single_scan,
+        )
+    })
 }
 
 /// Go `deriveIndexPathStats` / `deriveCommonHandleTablePathStats`: when every
@@ -278,7 +274,10 @@ pub(crate) fn derive_index_path_stats(
         path.access_conds.extend(moved);
         path.table_filters = remained.into();
     }
-    split_index_filter_conditions(source, index, path, prefix_single_scan);
+    let (index_filters, table_filters) =
+        split_index_filter_conditions(source, index, std::mem::take(&mut path.table_filters), prefix_single_scan);
+    path.index_filters.extend(index_filters);
+    path.table_filters = table_filters.into();
     let idx_cols = &path.idx_cols;
     // Go `detachCondAndBuildRangeForPath`: the path's `CountAfterAccess`
     // and its bounds come from the index's statistics over the ranges

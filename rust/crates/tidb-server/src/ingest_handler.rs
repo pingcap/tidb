@@ -63,16 +63,10 @@ fn serve_http(
                 #[serde(default)]
                 value: Option<f64>,
             }
-            // Go Decode accepts an initial JSON value and ignores trailing data.
-            let mut decoder =
-                serde_json::Deserializer::from_str(body).into_iter::<Option<Payload>>();
-            match decoder
-                .next()
-                .unwrap_or_else(|| Err(<serde_json::Error as serde::de::Error>::custom("EOF")))
-            {
-                Err(error) => Err(error.to_string()),
+            match crate::http_status::decode_body::<Payload>(body) {
+                Err(error) => Err(error.text()),
                 Ok(payload) => {
-                    let value = payload.unwrap_or_default().value.unwrap_or_default();
+                    let value = payload.value.unwrap_or_default();
                     if value < 0.0 {
                         Err("value must be >= 0".to_owned())
                     } else {

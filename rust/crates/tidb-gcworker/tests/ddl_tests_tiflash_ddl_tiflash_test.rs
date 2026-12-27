@@ -17,14 +17,9 @@
 //! `tidb-session`'s `ddl_tests_tiflash_ddl_tiflash_test`; these live here
 //! because the GC worker sits above the session.
 
-#![recursion_limit = "256"]
 
-// Runs on jemalloc, as the server binary does.
-use tidb_jemalloc as _;
-tidb_planner_init::link!();
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use tidb_domain_infosync::tiflash_manager::make_new_rule;
 use tidb_infoschema::TableEntry;
@@ -35,10 +30,7 @@ const ROUND_TO_BE_AVAILABLE: u32 = 2;
 /// Go `RoundToBeAvailablePartitionTable`.
 const ROUND_TO_BE_AVAILABLE_PARTITION_TABLE: u32 = 3;
 
-/// Go `ddl.PollTiFlashInterval`.
-fn poll_tiflash_interval() -> Duration {
-    tidb_ddl::tiflash_replica_manager::poll_tiflash_interval()
-}
+use tidb_ddl::tiflash_replica_manager::wait_poll_rounds_for_test as wait_poll_rounds;
 
 /// Go `tb.Meta()` of `db.table` in the latest schema.
 fn table_meta(tk: &TestKit, db: &str, table: &str) -> tidb_model::TableInfo {
@@ -136,48 +128,48 @@ fn test_tiflash_no_redundant_pd_rules() {
 
     tk.must_exec("alter table ddltiflash set tiflash replica 1");
     total += 1;
-    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE);
+    wait_poll_rounds(ROUND_TO_BE_AVAILABLE);
     assert_eq!(tiflash.placement_rules_len(), total);
 
     tk.must_exec("alter table ddltiflashp set tiflash replica 1");
     total += 3;
-    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    wait_poll_rounds(ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     assert_eq!(tiflash.placement_rules_len(), total);
 
     let less_than = 40;
     tk.must_exec(&format!("ALTER TABLE ddltiflashp ADD PARTITION (PARTITION pn VALUES LESS THAN ({less_than}))"));
     total += 1;
-    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    wait_poll_rounds(ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     assert_eq!(tiflash.placement_rules_len(), total);
 
     tk.must_exec("alter table ddltiflashp truncate partition p1");
     total += 1;
-    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    wait_poll_rounds(ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     assert_eq!(tiflash.placement_rules_len(), total);
     // Now gc will trigger, and will remove dropped partition.
     gc_worker.delete_ranges(u64::MAX).unwrap();
     total -= 1;
-    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    wait_poll_rounds(ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     assert_eq!(tiflash.placement_rules_len(), total);
 
     tk.must_exec("alter table ddltiflashp drop partition p2");
     gc_worker.delete_ranges(u64::MAX).unwrap();
     total -= 1;
-    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    wait_poll_rounds(ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     assert_eq!(tiflash.placement_rules_len(), total);
 
     tk.must_exec("truncate table ddltiflash");
     total += 1;
-    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    wait_poll_rounds(ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     assert_eq!(tiflash.placement_rules_len(), total);
     gc_worker.delete_ranges(u64::MAX).unwrap();
     total -= 1;
-    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    wait_poll_rounds(ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     assert_eq!(tiflash.placement_rules_len(), total);
 
     tk.must_exec("drop table ddltiflash");
     total -= 1;
-    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    wait_poll_rounds(ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     gc_worker.delete_ranges(u64::MAX).unwrap();
     assert_eq!(tiflash.placement_rules_len(), total);
 }
@@ -194,7 +186,7 @@ fn test_set_placement_rule_with_gc_worker() {
     let _pd_loop = SetPdLoop::new(10000);
     let gc_worker = new_mock_gc_worker(&mut tk);
     // Make SetPdLoop take effects.
-    tidb_goruntime::proc::sleep(Duration::from_secs(1));
+    wait_poll_rounds(1);
 
     let _gc = TempDisableEmulatorGc::new();
 
@@ -213,7 +205,7 @@ fn test_set_placement_rule_with_gc_worker() {
     gc_worker.delete_ranges(u64::MAX).unwrap();
 
     // Wait GC
-    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE);
+    wait_poll_rounds(ROUND_TO_BE_AVAILABLE);
     assert!(!tiflash.check_placement_rule(&expect_rule));
 }
 
@@ -242,7 +234,7 @@ fn test_tiflash_reorg_partition() {
          (partition p0 values less than (1000000), partition p1 values less than (2000000))",
     );
     tk.must_exec("alter table ddltiflash set tiflash replica 1");
-    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
+    wait_poll_rounds(ROUND_TO_BE_AVAILABLE * 3);
     check_table_available(&tk, 1);
     let meta = table_meta(&tk, "test", "ddltiflash");
     let first_partition_id = meta.partition.as_ref().unwrap().read().definitions.snapshot()[0].id;
@@ -276,6 +268,9 @@ fn test_tiflash_reorg_partition() {
 
     done.store(false, Ordering::SeqCst);
     let regions = tk.session().mock_region_manager_for_test();
+    // Go `s.store.GetRegionCache().PDClient()`: it encodes the keys, with the
+    // keyspace's prefix under NextGen.
+    let pd_cli = tk.session().region_store();
     let hook = {
         let done = Arc::clone(&done);
         let regions = Arc::clone(&regions);
@@ -294,11 +289,7 @@ fn test_tiflash_reorg_partition() {
                     let stores = regions.get_all_stores();
                     for definition in definitions.iter() {
                         let (start_key, end_key) = tidb_tablecodec::table_key::get_table_handle_key_range(definition.id);
-                        // Go's PD client encodes the keys (client-go's codec PD client).
-                        let (mut start, mut end) = (Vec::new(), Vec::new());
-                        tidb_codec::encode_bytes(&mut start, &start_key);
-                        tidb_codec::encode_bytes(&mut end, &end_key);
-                        for (region, _) in regions.scan_regions(&start, &end, 0) {
+                        for region in pd_cli.pd_batch_scan_regions(&start_key, &end_key).unwrap() {
                             // similar as storeHasEngineTiFlashLabel
                             for store in &stores {
                                 if store.labels.iter().any(|label| {

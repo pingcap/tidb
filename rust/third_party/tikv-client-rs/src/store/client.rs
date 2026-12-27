@@ -2444,7 +2444,7 @@ impl KvRpcClient {
         request: &crate::proto::debugpb::GetRegionPropertiesRequest,
         timeout: Option<Duration>,
         store_metrics: &StoreMetrics,
-        started_at: crate::util::monotonic::Instant,
+        started_at: gostd::time::Instant,
     ) -> Result<Box<dyn Any>> {
         let index = self.next_client_index();
         self.observe_transient_failure_before_send(index, request);
@@ -2498,7 +2498,7 @@ impl KvRpcClient {
         timeout: Option<Duration>,
         forwarded_host: &str,
         store_metrics: &StoreMetrics,
-        started_at: crate::util::monotonic::Instant,
+        started_at: gostd::time::Instant,
     ) -> Result<Box<dyn Any>> {
         let index = self.next_client_index();
         let timeout = timeout.unwrap_or(self.timeout);
@@ -2550,7 +2550,7 @@ impl KvRpcClient {
             return Err(self.connection_pool_closed_error());
         }
         let store_metrics = self.store_metrics(request);
-        let started_at = crate::util::monotonic::Instant::now();
+        let started_at = gostd::time::Instant::now();
         if request.as_any().is::<crate::proto::debugpb::GetRegionPropertiesRequest>() {
             return Box::pin(self.send_debug_region_properties_request(
                 request,
@@ -2635,7 +2635,7 @@ impl KvRpcClient {
             return self.send_request_bridged(ctx, request, patch, timeout, forwarded_host);
         }
         let store_metrics = self.store_metrics(request);
-        let started_at = crate::util::monotonic::Instant::now();
+        let started_at = gostd::time::Instant::now();
         let Some(submit_result) = self.submit_batch(request, patch, forwarded_host, &store_metrics) else {
             return wait_for(
                 ctx,
@@ -2717,7 +2717,7 @@ impl KvRpcClient {
         request: &dyn Request,
         timeout: Option<Duration>,
         store_metrics: &StoreMetrics,
-        started_at: crate::util::monotonic::Instant,
+        started_at: gostd::time::Instant,
     ) -> Result<Box<dyn Any>> {
         let debug_req = request
             .as_any()
@@ -2753,11 +2753,11 @@ impl KvRpcClient {
     async fn submit_batch_when_room(
         &self,
         (entry, submission): BatchSubmitWaiting,
-        deadline: crate::util::monotonic::Instant,
+        deadline: gostd::time::Instant,
     ) -> Result<BatchCommandSubmission> {
         let worker = self.batch_worker.as_ref().expect("the entry came from this client's batch worker");
         let wait_until = tokio::time::Instant::now()
-            + deadline.saturating_duration_since(crate::util::monotonic::Instant::now());
+            + deadline.saturating_duration_since(gostd::time::Instant::now());
         worker.submit_entry_until(entry, submission, wait_until).await
     }
 
@@ -2767,7 +2767,7 @@ impl KvRpcClient {
         &self,
         request: &dyn Request,
         store_metrics: &StoreMetrics,
-        started_at: crate::util::monotonic::Instant,
+        started_at: gostd::time::Instant,
         error: crate::Error,
     ) -> crate::Error {
         store_metrics.rpc.observe(request, None, started_at.elapsed());
@@ -2784,7 +2784,7 @@ impl KvRpcClient {
         response: Option<std::result::Result<Result<super::command::BatchResponsePayload>, BatchReplyDropped>>,
         submission: &mut BatchCommandSubmission,
         store_metrics: &StoreMetrics,
-        started_at: crate::util::monotonic::Instant,
+        started_at: gostd::time::Instant,
         timeout: Duration,
     ) -> Result<Box<dyn Any>> {
         match response {
@@ -2806,14 +2806,14 @@ impl KvRpcClient {
         response: Option<std::result::Result<Result<super::command::BatchResponsePayload>, BatchReplyDropped>>,
         submission: &mut BatchCommandSubmission,
         store_metrics: &StoreMetrics,
-        started_at: crate::util::monotonic::Instant,
+        started_at: gostd::time::Instant,
         timeout: Duration,
     ) -> crate::Error {
         let error = match response {
             None => {
                 submission.cancellation.cancel();
                 let error = crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
-                    submission.timeout_reason(timeout, crate::util::monotonic::Instant::now()),
+                    submission.timeout_reason(timeout, gostd::time::Instant::now()),
                 ));
                 submission.complete_with_error(&error);
                 error
@@ -2843,7 +2843,7 @@ impl KvRpcClient {
         timeout: Option<Duration>,
         forwarded_host: &str,
         store_metrics: &StoreMetrics,
-        started_at: crate::util::monotonic::Instant,
+        started_at: gostd::time::Instant,
     ) -> Result<Box<dyn Any>> {
         let patched = patch.and_then(|patch| {
             let mut owned = request.clone_request()?;

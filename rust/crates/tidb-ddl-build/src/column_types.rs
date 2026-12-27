@@ -287,12 +287,5 @@ pub(crate) fn binary_flag_collation<'a>(
 /// row handle -- it is clustered as a common handle or not at all.
 #[must_use]
 pub fn is_int_column_type(code: FieldTypeCode) -> bool {
-    matches!(
-        code,
-        FieldTypeCode::Long
-            | FieldTypeCode::LongLong
-            | FieldTypeCode::Tiny
-            | FieldTypeCode::Short
-            | FieldTypeCode::Int24
-    )
+    code.is_integer_type()
 }

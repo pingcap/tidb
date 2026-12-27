@@ -150,6 +150,8 @@ use tidb_ast::{SelectStmt, Stmt, TableRef, Visitable as _, Visitor};
 use tidb_mysql::to_lowercase as go_simple_lowercase;
 use tidb_stats_handle_metrics::domain_metrics;
 
+use tidb_log::{Field, Value};
+use tidb_logutil::zap_error;
 use tidb_replayer::PlanReplayerTaskKey;
 use tidb_datatype::Datum;
 use tidb_sqlescape::SqlArg;
@@ -532,7 +534,7 @@ impl<S: RestrictedSqlExecutor> DumpFileGcChecker<S> {
 
     /// Go `gcDumpFilesByPath` (`plan_replayer.go:88`).
     ///
-    /// Per file: a name that will not parse is skipped (and logged in Go); a
+    /// Per file: a name that will not parse is skipped; a
     /// file at or before its cutoff is deleted; a delete failure skips the
     /// status cleanup for that file; a deleted *replayer* file removes its
     /// status row and clears the whole finished-task set.
@@ -551,12 +553,18 @@ impl<S: RestrictedSqlExecutor> DumpFileGcChecker<S> {
         let gc_target_time_default = now - gc_duration_default;
         let gc_target_time_for_capture = now - gc_duration_for_capture;
 
-        for file_name in storage.walk_dir(path)? {
+        let logger = tidb_logutil::with_category(&tidb_logutil::bg_logger(), "dumpFileGcChecker");
+        let file_names = storage.walk_dir(path).inspect_err(|error| {
+            logger.warn("walk dir failed", &[zap_error(error), Field::string("path", path)]);
+        })?;
+        for file_name in file_names {
             let base = base_name(&file_name);
-            let Ok(create_time) = parse_time(base) else {
-                // boundary: Go logs "parseTime failed" and returns nil from
-                // the walk callback, i.e. keeps walking.
-                continue;
+            let create_time = match parse_time(base) {
+                Ok(create_time) => create_time,
+                Err(error) => {
+                    logger.warn("parseTime failed", &[zap_error(error), Field::string("filename", file_name)]);
+                    continue;
+                }
             };
             let is_plan_replayer = base.contains(REPLAYER_MARKER);
             let is_plan_replayer_capture = base.contains(CAPTURE_MARKER);
@@ -569,11 +577,12 @@ impl<S: RestrictedSqlExecutor> DumpFileGcChecker<S> {
             if !can_gc {
                 continue;
             }
-            if storage.delete_file(&file_name).is_err() {
-                // boundary: Go logs "remove file failed" and skips the status
-                // cleanup for this file.
+            if let Err(error) = storage.delete_file(&file_name) {
+                logger.warn("remove file failed", &[zap_error(error), Field::string("filename", file_name)]);
                 continue;
             }
+            tidb_logutil::bg_logger()
+                .info("dumpFileGcChecker successful", &[Field::string("filename", file_name.as_str())]);
             if is_plan_replayer {
                 if let Some(hook) = self.status_hook.as_ref() {
                     // The token is the base name, not the full path.
@@ -588,13 +597,15 @@ impl<S: RestrictedSqlExecutor> DumpFileGcChecker<S> {
 
 /// Go `deletePlanReplayerStatus` (`plan_replayer.go:134`).
 ///
-/// Go logs a failure and returns nothing; the row survives and will be
-/// retried on no schedule at all. Reproduced: the result is dropped here for
-/// the same reason, and the drop is visible in this function's signature
-/// rather than buried.
+/// A failure is only logged; the row survives and will be retried on no
+/// schedule at all.
 pub fn delete_plan_replayer_status<E: RestrictedSqlExecutor + ?Sized>(exec: &E, token: &str) {
-    // boundary: Go logs "delete mysql.plan_replayer_status record failed".
-    let _ = exec_restricted_sql(exec, DELETE_STATUS_BY_TOKEN_SQL, &[token]);
+    if let Err(error) = exec_restricted_sql(exec, DELETE_STATUS_BY_TOKEN_SQL, &[token]) {
+        tidb_logutil::bg_logger().warn(
+            "delete mysql.plan_replayer_status record failed",
+            &[Field::string("token", token), zap_error(error)],
+        );
+    }
 }
 
 /// Go `insertPlanReplayerStatus` (`plan_replayer.go:144`): route each record
@@ -609,8 +620,10 @@ where
 {
     let instance = match info.get_server_info() {
         Ok(server_info) => tidb_go_net::join_host_port_number(&server_info.ip, server_info.port),
-        // boundary: Go logs "failed to get server info".
-        Err(_) => UNKNOWN_INSTANCE.to_owned(),
+        Err(error) => {
+            tidb_logutil::bg_logger().warn("failed to get server info", &[zap_error(error)]);
+            UNKNOWN_INSTANCE.to_owned()
+        }
     };
     for record in records {
         if record.failed_reason.is_empty() {
@@ -619,6 +632,18 @@ where
             insert_plan_replayer_error_status_record(exec, &instance, record);
         }
     }
+}
+
+/// The line of a status record that was not written; `text` is its fields
+/// between the digests and the instance.
+fn log_insert_failed(record: &PlanReplayerStatusRecord, text: &[Field], instance: &str, error: &PlanReplayerError) {
+    let mut fields = vec![
+        Field::string("sqlDigest", record.sql_digest.as_str()),
+        Field::string("planDigest", record.plan_digest.as_str()),
+    ];
+    fields.extend_from_slice(text);
+    fields.extend([Field::string("instance", instance), zap_error(error)]);
+    tidb_logutil::bg_logger().warn("insert mysql.plan_replayer_status record failed", &fields);
 }
 
 /// Go `insertPlanReplayerErrorStatusRecord` (`plan_replayer.go:163`).
@@ -630,8 +655,7 @@ pub fn insert_plan_replayer_error_status_record<E: RestrictedSqlExecutor + ?Size
     instance: &str,
     record: &PlanReplayerStatusRecord,
 ) {
-    // boundary: Go logs "insert mysql.plan_replayer_status record failed".
-    let _ = exec_restricted_sql(
+    let inserted = exec_restricted_sql(
         exec,
         INSERT_ERROR_STATUS_SQL,
         &[
@@ -642,6 +666,13 @@ pub fn insert_plan_replayer_error_status_record<E: RestrictedSqlExecutor + ?Size
             instance,
         ],
     );
+    if let Err(error) = inserted {
+        let text = [
+            Field::string("sql", record.origin_sql.as_str()),
+            Field::string("failReason", record.failed_reason.as_str()),
+        ];
+        log_insert_failed(record, &text, instance, &error);
+    }
 }
 
 /// Go `insertPlanReplayerSuccessStatusRecord` (`plan_replayer.go:181`).
@@ -666,10 +697,12 @@ pub fn insert_plan_replayer_success_status_record<E: RestrictedSqlExecutor + ?Si
             instance,
         ],
     );
-    if first.is_err() {
-        // boundary: Go logs the first failure, then "try insert record
-        // without original sql".
-        let _ = exec_restricted_sql(
+    if let Err(error) = first {
+        let token = Field::string("token", record.token.as_str());
+        let text = [Field::string("sql", record.origin_sql.as_str()), token.clone()];
+        log_insert_failed(record, &text, instance, &error);
+        // try insert record without original sql
+        let second = exec_restricted_sql(
             exec,
             INSERT_SUCCESS_STATUS_NO_SQL,
             &[
@@ -679,6 +712,9 @@ pub fn insert_plan_replayer_success_status_record<E: RestrictedSqlExecutor + ?Si
                 instance,
             ],
         );
+        if let Err(error) = second {
+            log_insert_failed(record, &[token], instance, &error);
+        }
     }
 }
 
@@ -881,10 +917,18 @@ impl<E: SqlExecutor> PlanReplayerTaskCollectorHandle<E> {
     pub fn collect_plan_replayer_task(&self) -> Result<(), PlanReplayerError> {
         let all_keys = self.collect_all_plan_replayer_task()?;
         let mut tasks = Vec::new();
+        let logger = tidb_logutil::with_category(&tidb_logutil::bg_logger(), "plan-replayer-task");
         for key in all_keys {
-            // boundary: Go logs "collect plan replayer task failed" and
-            // returns the error, dropping the keys gathered so far.
-            if check_un_handled_replayer_task(&self.sctx, &key)? {
+            let unhandled = check_un_handled_replayer_task(&self.sctx, &key)
+                .inspect_err(|error| logger.warn("collect plan replayer task failed", &[zap_error(error)]))?;
+            if unhandled {
+                logger.debug(
+                    "collect plan replayer task success",
+                    &[
+                        Field::string("sql-digest", key.sql_digest.as_str()),
+                        Field::string("plan-digest", key.plan_digest.as_str()),
+                    ],
+                );
                 tasks.push(key);
             }
         }
@@ -1018,16 +1062,28 @@ impl<E: SqlExecutor, D: PlanReplayerDumper> PlanReplayerTaskDumpWorker<E, D> {
         let mut occupy = true;
         let mut handle_task = true;
 
-        if task.is_continues_capture && self.status.check_task_key_finished_before(task) {
-            check = false;
-            return (check, occupy, handle_task);
-        }
-        occupy = self.status.occupy_running_task_key(task);
-        if !occupy {
-            return (check, occupy, handle_task);
-        }
-        handle_task = self.handle_task_inner(task);
-        self.status.release_running_task_key(task);
+        tidb_util::misc::with_recover("domain", "PlanReplayerTaskDumpWorker", || {
+            if task.is_continues_capture && self.status.check_task_key_finished_before(task) {
+                check = false;
+                return;
+            }
+            occupy = self.status.occupy_running_task_key(task);
+            if !occupy {
+                return;
+            }
+            handle_task = self.handle_task_inner(task);
+            self.status.release_running_task_key(task);
+        });
+        capture_logger().debug(
+            "handle task",
+            &[
+                Field::string("sql-digest", task.key.sql_digest.as_str()),
+                Field::string("plan-digest", task.key.plan_digest.as_str()),
+                Field::new("check", Value::Bool(check)),
+                Field::new("occupy", Value::Bool(occupy)),
+                Field::new("handle", Value::Bool(handle_task)),
+            ],
+        );
         (check, occupy, handle_task)
     }
 
@@ -1047,10 +1103,22 @@ impl<E: SqlExecutor, D: PlanReplayerDumper> PlanReplayerTaskDumpWorker<E, D> {
     }
 
     fn dump(&self, task: &PlanReplayerDumpTask) -> bool {
+        let warn = |message: &str, error: PlanReplayerError| {
+            capture_logger().warn(
+                message,
+                &[
+                    Field::string("sqlDigest", task.key.sql_digest.as_str()),
+                    Field::string("planDigest", task.key.plan_digest.as_str()),
+                    zap_error(error),
+                ],
+            );
+        };
         let unhandled = match check_un_handled_replayer_task(&self.sctx, &task.key) {
             Ok(unhandled) => unhandled,
-            // boundary: Go logs "check task failed".
-            Err(_) => return false,
+            Err(error) => {
+                warn("check task failed", error);
+                return false;
+            }
         };
         // the task is processed, thus we directly skip it.
         if !unhandled {
@@ -1060,14 +1128,23 @@ impl<E: SqlExecutor, D: PlanReplayerDumper> PlanReplayerTaskDumpWorker<E, D> {
         // fails the task when that fails; the storage is the dumper's here.
         let file_name = match self.dumper.generate_plan_replayer_file(task.is_capture, task.is_continues_capture) {
             Ok(name) => name,
-            // boundary: Go logs "generate task file failed".
-            Err(_) => return false,
+            Err(error) => {
+                warn("generate task file failed", error);
+                return false;
+            }
         };
         // Go assigns `task.Zf` and `task.FileName` before dumping.
         let mut dumped = task.clone();
         dumped.file_name = Some(file_name);
-        self.dumper.dump_plan_replayer_info(&dumped).is_ok()
+        self.dumper
+            .dump_plan_replayer_info(&dumped)
+            .map_err(|error| warn("dump task result failed", error))
+            .is_ok()
     }
+}
+
+fn capture_logger() -> tidb_log::Logger {
+    tidb_logutil::with_category(&tidb_logutil::bg_logger(), "plan-replayer-capture")
 }
 
 /// Go `planReplayerTaskDumpHandle` (`plan_replayer.go:494`): the task channel
@@ -1173,7 +1250,14 @@ impl<E: SqlExecutor> PlanReplayerHandle<E> {
             }
             Err(TrySendError::Full(_)) => {
                 domain_metrics::plan_replayer_capture_task_discard_counter().inc();
-                // Go also logs a "discard one plan replayer dump task" warning.
+                // directly discard the task if the task channel is full in order not to block the query process
+                tidb_logutil::bg_logger().warn(
+                    "discard one plan replayer dump task",
+                    &[
+                        Field::string("sql-digest", task.key.sql_digest.as_str()),
+                        Field::string("plan-digest", task.key.plan_digest.as_str()),
+                    ],
+                );
                 false
             }
             Err(TrySendError::Disconnected(_)) => {
@@ -1994,6 +2078,27 @@ mod tests {
         PlanReplayerTaskDumpWorker::new(exec, dumper, Arc::new(PlanReplayerDumpTaskStatus::new()))
     }
 
+    /// Go `handleTask`'s `defer util.Recover(metrics.LabelDomain,
+    /// "PlanReplayerTaskDumpWorker", nil, false)`: a dump that panics ends its
+    /// task, and the worker takes the next one.
+    #[test]
+    fn a_panicking_dump_leaves_the_worker_running() {
+        struct Panics;
+        impl PlanReplayerDumper for Panics {
+            fn generate_plan_replayer_file(&self, _: bool, _: bool) -> Result<String, PlanReplayerError> {
+                panic!("no plan to dump");
+            }
+            fn dump_plan_replayer_info(&self, _: &PlanReplayerDumpTask) -> Result<(), PlanReplayerError> {
+                unreachable!()
+            }
+        }
+        let w = PlanReplayerTaskDumpWorker::new(MockExec::default(), Panics, Arc::new(PlanReplayerDumpTaskStatus::new()));
+        for digest in ["s1", "s2"] {
+            let task = PlanReplayerDumpTask { key: task_key(digest, "p"), ..PlanReplayerDumpTask::default() };
+            assert_eq!(w.handle_task(&task), (true, true, true), "{digest}");
+        }
+    }
+
     /// WRITTEN. Module doc behavior 7: a continuous capture that already
     /// finished never even tries to occupy the key.
     #[test]
@@ -2358,9 +2463,9 @@ pub fn build_config_toml() -> Result<String, toml::ser::Error> {
     if tidb_keyspace::is_multi_keyspace_mode() {
         return Ok("# Withheld: this server serves other keyspaces too, and its configuration is its operator's.\n".to_owned());
     }
-    let config = toml::to_string(&*tidb_config::config_tree::config::get_global_config())?;
-    let formula = toml::to_string(&tidb_config::config_tree::sections::RuFormula::default())?;
-    Ok(format!("{config}\n[ru-v2.ru_formula]\n{formula}"))
+    let mut config = (*tidb_config::config_tree::config::get_global_config()).clone();
+    config.ru_v2.ru_formula = tidb_config::config_tree::sections::RuFormula::default();
+    tidb_config::config_tree::to_toml(&config)
 }
 
 /// Go `dumpMeta`'s file body: `printer.GetTiDBInfo()` verbatim.

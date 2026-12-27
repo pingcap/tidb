@@ -29,7 +29,7 @@ use crate::cluster_ddl::add_index::{
     AddIndexReorg, ReorgHandle, ReorgOutcome, ReorgResult, ReorgStageRequest, COLUMN_ELEMENT_KEY,
     INDEX_ELEMENT_KEY, TEMP_INDEX_PREFIX,
 };
-use super::backfilling::{write_physical_table_record, BackfillExecutor, BatchStep, TableRecordOutcome};
+use super::backfilling::{hex_field, write_physical_table_record, BackfillExecutor, BatchStep, TableRecordOutcome};
 
 #[path = "backfilling_ingest.rs"]
 pub(crate) mod ingest;
@@ -93,14 +93,7 @@ where
                     &mut warnings,
                 );
                 drop(stop_checking_job_cancelled);
-                // Go `runReorgJobAndHandleErr`: an index reorganization's
-                // error is the job's to handle, not a retry of this owner's.
-                match result {
-                    Err(error) if is_index_reorg(reorg) && check_owner().is_ok() => {
-                        Ok(ReorgResult::Error(reorg_fn_error(error)))
-                    }
-                    result => result,
-                }
+                result.or_else(|error| failed_reorg(error, reorg.row_count, &check_owner))
             })?
         }
         ReorgStageRequest::Check(check) => {
@@ -175,10 +168,8 @@ where
                 }) {
                 Ok(read_ts) => ReorgResult::Built(read_ts),
                 Err(error) => ReorgResult::Failed {
-                    code: error.code,
-                    message: error.message.clone(),
+                    error: DdlPlanError::from_mysql_error(error),
                     rows: reorg.row_count,
-                    identity: error.identity,
                 },
             }
         }
@@ -414,13 +405,26 @@ fn temp_index_range(physical_id: i64, index_id: i64) -> (Vec<u8>, Vec<u8>) {
     (start, end)
 }
 
-fn sql_failure(error: &LockSqlError, rows: i64) -> ReorgResult {
-    ReorgResult::Failed {
-        code: error.code,
-        message: error.message.clone(),
-        rows,
-        identity: error.identity,
+fn sql_failure(error: &MysqlError, rows: i64) -> ReorgResult {
+    ReorgResult::Failed { error: reorg_sql_error(error), rows }
+}
+
+/// A SQL failure as the job's error, with the Go identity it was raised with.
+pub(super) fn reorg_sql_error(error: &MysqlError) -> DdlPlanError {
+    crate::cluster_ddl::reorg_failure(error.code, &error.message, error.identity)
+}
+
+/// The error of Go's `runReorgJob` is the job's to handle; one that a lost
+/// ownership caused ends this owner's work.
+fn failed_reorg(
+    error: ClusterDdlError,
+    rows: i64,
+    check_owner: &dyn Fn() -> Result<(), String>,
+) -> Result<ReorgResult, ClusterDdlError> {
+    if check_owner().is_err() {
+        return Err(error);
     }
+    Ok(ReorgResult::Failed { error: reorg_fn_error(error), rows })
 }
 
 /// Go `ReorgWaitTimeout`: how long the owner waits on a reorganization
@@ -441,7 +445,7 @@ fn table_range(
     physical_id: i64,
     snapshot: Arc<dyn ClusterSnapshot>,
     buffer: &MutationBuffer,
-) -> Result<Result<Option<(Vec<u8>, Vec<u8>)>, LockSqlError>, ClusterDdlError> {
+) -> Result<Result<Option<(Vec<u8>, Vec<u8>)>, MysqlError>, ClusterDdlError> {
     Ok(
         match backfiller.reorg_add_index(
             reorg,
@@ -449,7 +453,21 @@ fn table_range(
             snapshot,
             buffer,
         ) {
-            Ok(AddIndexReorgAnswer::Range(range)) => Ok(range),
+            Ok(AddIndexReorgAnswer::Range(range)) => {
+                if range.is_none() {
+                    tidb_ddl_logutil::ddl_logger().info(
+                        "get noop table range",
+                        &[
+                            tidb_log::Field::string("table", reorg.table.name.original()),
+                            tidb_log::Field::new("table/partition ID", tidb_log::Value::I64(physical_id)),
+                            tidb_log::Field::string("start key", ""),
+                            tidb_log::Field::string("end key", ""),
+                            tidb_log::Field::new("is empty table", tidb_log::Value::Bool(true)),
+                        ],
+                    );
+                }
+                Ok(range)
+            }
             Ok(_) => {
                 return Err(ClusterDdlError::backfill_message(
                     "a table-range request answered something else".to_owned(),
@@ -494,9 +512,12 @@ where
                     for physical_id in &reorg.physical_ids {
                         for index_id in &reorg.index_ids {
                             let (start, end) = temp_index_range(*physical_id, *index_id);
-                            if !meta.scan_page(&start, &end, 1).map_err(DdlPlanError::from)?.is_empty() {
-                                empty = false;
-                            }
+                            // A failed probe only means the work is not skipped.
+                            empty &= meta.scan_page(&start, &end, 1).map(|found| found.is_empty()).unwrap_or_else(|error| {
+                                tidb_ddl_logutil::ddl_logger()
+                                    .info("check if temp index is empty failed", &[zap_error(&error)]);
+                                false
+                            });
                         }
                     }
                     empty
@@ -515,9 +536,15 @@ where
                 physical_id: first_physical,
             }
         } else {
+            // Go `checkIfTableReorgWorkCanSkip`, which only CREATE INDEX asks:
+            // the other reorganizations run over an empty table too.
+            let skippable = is_index_reorg(reorg);
             let mut first_range = None;
-            let mut empty = true;
+            let mut empty = skippable;
             for (offset, physical_id) in reorg.physical_ids.iter().enumerate() {
+                if offset > 0 && !empty {
+                    break;
+                }
                 let range = match table_range(
                     backfiller,
                     reorg,
@@ -526,7 +553,13 @@ where
                     buffer,
                 )? {
                     Ok(range) => range,
-                    Err(error) => return Ok((sql_failure(&error, reorg.row_count), Vec::new())),
+                    Err(error) => {
+                        if skippable {
+                            tidb_ddl_logutil::ddl_logger()
+                                .warn("check if table is empty failed", &[zap_error(&error.message)]);
+                        }
+                        return Err(ClusterDdlError::IndexBackfill(error));
+                    }
                 };
                 empty &= range.is_none();
                 if offset == 0 {
@@ -549,6 +582,7 @@ where
         Ok((ReorgResult::Initialized(start_ts), Vec::new()))
     })?;
     if let Some(handle) = initialized {
+        log_initialized_handle(reorg, &handle);
         // Go `getReorgInfo`, before `InitDDLReorgHandle`.
         if !reorg.merging
             && reorg.partition_phase.is_none()
@@ -565,23 +599,141 @@ where
     Ok(result)
 }
 
+/// The line Go logs for a reorganization's first handle: `getReorgInfo`,
+/// `getReorgInfoFromPartitions`, or a later phase of
+/// `reorgPartitionDataAndIndex`.
+fn log_initialized_handle(reorg: &AddIndexReorg, handle: &ReorgHandle) {
+    use crate::cluster_ddl::add_index::PartitionReorgPhase;
+    let logger = tidb_ddl_logutil::ddl_logger();
+    let id = |name, id| tidb_log::Field::new(name, tidb_log::Value::I64(id));
+    match reorg.partition_phase {
+        Some(phase @ (PartitionReorgPhase::AddingIndexes | PartitionReorgPhase::UntouchedGlobalIndexes)) => {
+            let mut fields = vec![
+                id("jobID", reorg.job_id),
+                tidb_log::Field::string("elementType", String::from_utf8_lossy(&handle.element_type)),
+                id("elementID", handle.element_id),
+            ];
+            if phase == PartitionReorgPhase::AddingIndexes {
+                fields.push(id("partitionTableId", handle.physical_id));
+            }
+            fields.push(hex_field("startHandle", &handle.start_key));
+            fields.push(hex_field("endHandle", &handle.end_key));
+            logger.info("update column and indexes", &fields);
+        }
+        Some(PartitionReorgPhase::CopyRows) | None if reorg.partition_phase.is_some() || reorg.clean_up_global_index => logger.info(
+            "job get table range",
+            &[
+                id("job ID", reorg.job_id),
+                id("physical table ID", handle.physical_id),
+                hex_field("start key", &handle.start_key),
+                hex_field("end key", &handle.end_key),
+            ],
+        ),
+        _ => logger.info(
+            "job get table range",
+            &[
+                id("jobID", reorg.job_id),
+                id("physicalTableID", handle.physical_id),
+                hex_field("startKey", &handle.start_key),
+                hex_field("endKey", &handle.end_key),
+            ],
+        ),
+    }
+}
+
+/// Go `backfillerType.String` of the workers `reorg` runs.
+fn backfiller_type(reorg: &AddIndexReorg) -> &'static str {
+    use crate::cluster_ddl::add_index::PartitionReorgPhase;
+    if reorg.merging {
+        "merge temporary index"
+    } else if reorg.clean_up_global_index {
+        "clean up index"
+    } else if reorg.column.is_some() {
+        "update column"
+    } else if reorg.partition_phase == Some(PartitionReorgPhase::CopyRows) {
+        "reorganize partition"
+    } else {
+        "add index"
+    }
+}
+
+/// Go `reorgInfo.String`.
+fn reorg_info_string(reorg: &AddIndexReorg, handle: &ReorgHandle) -> String {
+    let is_enabled =
+        tidb_ddl_ingest::env::LIT_INITIALIZED.load(Ordering::Acquire) && reorg.metric.is_fast_reorg;
+    format!(
+        "CurrElementType:{},CurrElementID:{},StartKey:{},EndKey:{},First:false,PhysicalTableID:{},Ingest mode:{is_enabled}",
+        String::from_utf8_lossy(&handle.element_type),
+        handle.element_id,
+        hex::encode(&handle.start_key),
+        hex::encode(&handle.end_key),
+        handle.physical_id,
+    )
+}
+
+/// The line Go logs before it writes a physical table's records
+/// (`addPhysicalTableIndex`, `cleanupPhysicalTableIndex`); a column rewrite
+/// logs one for the whole table (`updateColumn`), and
+/// `reorgPartitionDataAndIndex` none for the rows it copies.
+fn log_start_of_physical_table(reorg: &AddIndexReorg, handle: &ReorgHandle, first: bool) {
+    let logger = tidb_ddl_logutil::ddl_logger();
+    let fields = [
+        tidb_log::Field::string("job", reorg.metric.job.as_str()),
+        tidb_log::Field::string("reorgInfo", reorg_info_string(reorg, handle)),
+    ];
+    match backfiller_type(reorg) {
+        "merge temporary index" => logger.info("start to merge temp index", &fields),
+        "clean up index" => logger.info("start to clean up index", &fields),
+        "update column" if first => logger.info("start to update table row", &fields),
+        "add index" => logger.info("start to add table index", &fields),
+        _ => {}
+    }
+}
+
+/// The line Go's `updateReorgInfo` (or `updateReorgInfoForPartitions`, of a
+/// global index clean-up) logs once the next partition is stored.
+fn log_next_partition(reorg: &AddIndexReorg, next: &ReorgHandle, error: Option<tidb_terror::MysqlError>) {
+    let logger = tidb_ddl_logutil::ddl_logger();
+    let names = if reorg.clean_up_global_index {
+        ["partition table ID", "start key", "end key"]
+    } else {
+        ["partitionTableID", "startKey", "endKey"]
+    };
+    let element = format!("ID:{},TypeKey:{}", next.element_id, String::from_utf8_lossy(&next.element_type));
+    let mut fields = vec![
+        tidb_log::Field::new("jobID", tidb_log::Value::I64(reorg.job_id)),
+        tidb_log::Field::string("element", element),
+        tidb_log::Field::new(names[0], tidb_log::Value::I64(next.physical_id)),
+        hex_field(names[1], &next.start_key),
+        hex_field(names[2], &next.end_key),
+    ];
+    fields.extend(error.map(zap_error));
+    if reorg.clean_up_global_index {
+        logger.info("job update reorg info", &fields);
+    } else {
+        logger.info("job update reorgInfo", &fields);
+    }
+}
+
 /// An ADD INDEX reorganization (Go `addTableIndex`), not a column change,
 /// a partition reorganization or a global index cleanup.
 fn is_index_reorg(reorg: &AddIndexReorg) -> bool {
     reorg.column.is_none() && !reorg.clean_up_global_index && reorg.partition_phase.is_none()
 }
 
-/// The error `addTableIndex` returns, as the job records it.
-fn reorg_fn_error(error: ClusterDdlError) -> DdlPlanError {
+/// The error a reorganization returns, as the job records it.
+pub(super) fn reorg_fn_error(error: ClusterDdlError) -> DdlPlanError {
     match error {
         ClusterDdlError::Plan(error) => error,
         // The step's own error, as Go's `isRetryableError` reads its cause.
         ClusterDdlError::Backfill(error) => error,
-        // A SQL failure keeps the Go identity it was raised with.
-        ClusterDdlError::Commit(error) | ClusterDdlError::IndexBackfill(error) => {
-            crate::cluster_ddl::reorg_failure(error.code, &error.message, error.identity)
-        }
-        error => DdlPlanError::Encode(error.to_string()),
+        ClusterDdlError::Commit(error)
+        | ClusterDdlError::IndexBackfill(error)
+        | ClusterDdlError::ConcurrentSchemaChange { error, .. } => reorg_sql_error(&error),
+        ClusterDdlError::Undetermined(_) => DdlPlanError::Source(tidb_terror::ERR_RESULT_UNDETERMINED.clone()),
+        ClusterDdlError::SchemaSync(_) => DdlPlanError::Source(tidb_dbterror::ERR_NOT_OWNER.clone()),
+        ClusterDdlError::Transaction(error) => DdlPlanError::from_cause(error.as_ref()),
+        ClusterDdlError::NotCommitted(error) => DdlPlanError::Encode(error),
     }
 }
 
@@ -654,6 +806,7 @@ impl ReorgSlot {
         sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
         step_cancelled: &Arc<AtomicBool>,
         warnings: &mut Vec<(u16, String, i64)>,
+        check_owner: &dyn Fn() -> Result<(), String>,
         reorg_fn: impl FnOnce(Arc<AtomicI64>, Arc<Mutex<Vec<(u16, String, i64)>>>) -> Result<ReorgResult, ClusterDdlError>
             + Send
             + 'static,
@@ -688,10 +841,11 @@ impl ReorgSlot {
             Ok(result) => {
                 take_warnings(warnings);
                 self.lock().take();
+                let rows = rows.load(Ordering::SeqCst);
+                let result = result.or_else(|error| failed_reorg(error, rows, check_owner));
                 // Go returns a cancelled job's error before it looks at the
                 // partial counts.
                 if !matches!(result, Ok(ReorgResult::Interrupted)) {
-                    let rows = rows.load(Ordering::SeqCst);
                     log_reorg_job_done(reorg.job_id, rows, &result);
                     self.update_backfill_progress(sess_pool, reorg, rows);
                 }
@@ -699,8 +853,8 @@ impl ReorgSlot {
                 // is, and every caller answers `ErrWaitReorgTimeout` as its
                 // own wait timing out: the job keeps its state and re-runs.
                 result.map(|result| match result {
-                    ReorgResult::Failed { rows, identity: Some(identity), .. }
-                        if identity == tidb_dbterror::ERR_WAIT_REORG_TIMEOUT.identity() =>
+                    ReorgResult::Failed { rows, error }
+                        if error.equal(&tidb_dbterror::ERR_WAIT_REORG_TIMEOUT) =>
                     {
                         ReorgResult::Progress(rows)
                     }
@@ -774,7 +928,7 @@ impl ReorgSlot {
 fn log_reorg_job_done(job_id: i64, rows: i64, result: &Result<ReorgResult, ClusterDdlError>) {
     let error = match result {
         Err(error) => Some(error.to_string()),
-        Ok(ReorgResult::Failed { message, .. }) => Some(message.clone()),
+        Ok(ReorgResult::Failed { error, .. }) => Some(error.to_string()),
         Ok(ReorgResult::AutoPaused { error, .. }) => {
             Some(error.as_ref().map_or_else(|| "paused".to_owned(), ToString::to_string))
         }
@@ -855,11 +1009,17 @@ fn check_job_cancelled(
                 // checker holds only the job's id, so it passes the job it
                 // read.
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/checkJobCancelled", &mut job.clone());
+                let fields = [
+                    tidb_log::Field::new("job_id", tidb_log::Value::I64(job_id)),
+                    tidb_log::Field::string("state", job.state.to_string()),
+                ];
                 match job.state {
                     JobState::CANCELLING | JobState::CANCELLED => {
+                        tidb_ddl_logutil::ddl_logger().info("job is cancelled", &fields);
                         return Some(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_CANCELLED_DDL_JOB));
                     }
                     JobState::PAUSING | JobState::PAUSED => {
+                        tidb_ddl_logutil::ddl_logger().info("job is paused", &fields);
                         return Some(tidb_terror::MysqlError::from_terror(
                             &tidb_dbterror::ERR_PAUSED_DDL_JOB.gen_with_stack_by_args(&[job_id.into()]),
                         ));
@@ -971,7 +1131,7 @@ where
     let (opener, pool, reorg, step_cancelled) =
         (Arc::clone(opener), Arc::clone(sess_pool_arc), reorg.clone(), Arc::clone(step_cancelled_arc));
     if let Some(job) = ingest_job.clone().filter(|job| job.reorg_meta.as_ref().is_some_and(|m| m.read().is_dist_reorg)) {
-        return reorg_slot.run(request, sess_pool, step_cancelled_arc, warnings, move |total, _| {
+        return reorg_slot.run(request, sess_pool, step_cancelled_arc, warnings, &|| backfiller.check_owner(), move |total, _| {
             // Go `isReorgRunnable(stepCtx, true)`: a distributed
             // reorganization does not check the ownership.
             dist::execute_dist_task(&opener, pool.as_ref(), &reorg, &job, &|| Ok(()), &step_cancelled, &total)
@@ -981,7 +1141,8 @@ where
     // index merge) on the job's `reorgCtx`; `isReorgRunnable(ctx, false)`
     // checks the worker's ownership.
     let (backfiller, handle) = (backfiller.shared(), handle.clone());
-    reorg_slot.run(request, sess_pool, step_cancelled_arc, warnings, move |total, warnings| {
+    let owner = backfiller.shared();
+    reorg_slot.run(request, sess_pool, step_cancelled_arc, warnings, &|| owner.check_owner(), move |total, warnings| {
         let check_owner = || backfiller.check_owner();
         let reorg_fn = || {
             // Go `reorgPartitionDataAndIndex`: after the rows are copied,
@@ -1005,7 +1166,7 @@ where
                 let error = tidb_terror::MysqlError::from_terror(
                     &tidb_dbterror::ERR_CANCELLED_DDL_JOB.gen_with_stack_by_args(&[]),
                 );
-                return Ok(sql_failure(&error.into(), total.load(Ordering::SeqCst)));
+                return Ok(sql_failure(&error, total.load(Ordering::SeqCst)));
             }
             run_local_reorg(
                 &opener,
@@ -1028,7 +1189,7 @@ where
             let error = tidb_terror::MysqlError::from_terror(
                 &tidb_dbterror::ERR_CANCELLED_DDL_JOB.gen_with_stack(reorg_panic_message(&reorg)),
             );
-            Ok(sql_failure(&error.into(), total.load(Ordering::SeqCst)))
+            Ok(sql_failure(&error, total.load(Ordering::SeqCst)))
         })
     })
 }
@@ -1074,6 +1235,40 @@ pub static TEST_REORG_GOROUTINE_RUNNING: std::sync::LazyLock<(
     tidb_goruntime::chan::Sender<()>,
     tidb_goruntime::chan::Receiver<()>,
 )> = std::sync::LazyLock::new(|| tidb_goruntime::chan::bounded(0));
+
+/// Go `reorgInfo.UpdateConfigFromSysTbl`: the concurrency and batch size a
+/// running job has now.
+fn latest_reorg_config(
+    sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    reorg: &AddIndexReorg,
+    vardef: &tidb_vardef::VardefSnapshot,
+) -> Option<(usize, usize)> {
+    latest_job(sess_pool, reorg.job_id)
+    .map(|job| {
+        // Go `writePhysicalTableRecord`'s config tick.
+        if let Some(job) = &job {
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/checkReorgWorkerCnt", &mut job.clone());
+        }
+        job.filter(|job| job.state == JobState::RUNNING && job.is_alterable())
+            .map(|job| {
+                (
+                    crate::cluster_ddl::add_index::job_concurrency(&job, vardef),
+                    crate::cluster_ddl::add_index::job_batch_size(&job, vardef),
+                )
+            })
+    })
+    .inspect_err(|error| {
+        tidb_ddl_logutil::ddl_logger().warn(
+            "failed to get latest job from system table",
+            &[
+                tidb_log::Field::new("jobID", tidb_log::Value::I64(reorg.job_id)),
+                tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+            ],
+        );
+    })
+    .ok()
+    .flatten()
+}
 
 /// Go's local `reorgFn` from `handle` on: every physical table's backfill or
 /// temp-index merge, `total` and `warnings` counting as it goes.
@@ -1161,23 +1356,23 @@ where
                 Err(error) => return Ok(sql_failure(&error, total.load(Ordering::SeqCst))),
             }
         }
-        if !resuming {
-            // Go `updateReorgInfo` after the previous partition: the next
-            // partition (an empty one too) and its range, persisted, then
-            // `afterUpdatePartitionReorgInfo`.
-            let (start, end) = match (items.first(), items.last()) {
-                (Some(first), Some(last)) => (first.1.clone(), last.2.clone()),
-                _ => (Vec::new(), Vec::new()),
-            };
-            let next = ReorgHandle {
-                element_id: items.first().and_then(|item| item.0).unwrap_or(current.element_id),
+        if let (Some(first), Some(last)) = (items.first(), items.last()) {
+            let physical_table = ReorgHandle {
+                element_id: first.0.unwrap_or(current.element_id),
                 element_type: element_type.to_vec(),
-                start_key: start,
-                end_key: end,
+                start_key: first.1.clone(),
+                end_key: last.2.clone(),
                 physical_id: *physical_id,
             };
-            update_reorg_meta(sess_pool, reorg, &next);
-            after_update_partition_reorg_info(sess_pool, reorg)?;
+            if !resuming {
+                // Go `updateReorgInfo` after the previous partition: the next
+                // partition (an empty one too) and its range, persisted, then
+                // `afterUpdatePartitionReorgInfo`.
+                let updated = update_reorg_meta(sess_pool, reorg, &physical_table);
+                log_next_partition(reorg, &physical_table, updated.err());
+                after_update_partition_reorg_info(sess_pool, reorg)?;
+            }
+            log_start_of_physical_table(reorg, &physical_table, resuming);
         }
         for (index_id, start, end) in items {
             current = ReorgHandle {
@@ -1203,7 +1398,7 @@ where
             let handle = current.clone();
             if let Some(job)=&ingest_job {
                 let pool=backfiller.session_pool().ok_or_else(||ClusterDdlError::backfill_message("ingest requires the DDL session pool"))?;
-                update_reorg_meta(sess_pool,reorg,&handle);
+                let _ = update_reorg_meta(sess_pool, reorg, &handle);
                 let result = ingest::add_index_with_local_ingest(opener,backfiller,pool,reorg,job,&handle,check_owner,step_cancelled,total);
                 match result? {
                     ReorgResult::Done(_)=>continue,
@@ -1249,36 +1444,8 @@ where
                     step_cancelled,
                 ),
             };
-            // Go `reorgInfo.UpdateConfigFromSysTbl`. The reorganization's
-            // thread entered its keyspace's values (`ReorgSlot::run`).
             let vardef = tidb_vardef::snapshot::current();
-            let reload_config = || {
-                latest_job(sess_pool, reorg.job_id)
-                .map(|job| {
-                    // Go `writePhysicalTableRecord`'s config tick.
-                    if let Some(job) = &job {
-                        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/checkReorgWorkerCnt", &mut job.clone());
-                    }
-                    job.filter(|job| job.state == JobState::RUNNING && job.is_alterable())
-                        .map(|job| {
-                            (
-                                crate::cluster_ddl::add_index::job_concurrency(&job, &vardef),
-                                crate::cluster_ddl::add_index::job_batch_size(&job, &vardef),
-                            )
-                        })
-                })
-                .inspect_err(|error| {
-                    tidb_ddl_logutil::ddl_logger().warn(
-                        "failed to get latest job from system table",
-                        &[
-                            tidb_log::Field::new("jobID", tidb_log::Value::I64(reorg.job_id)),
-                            tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                        ],
-                    );
-                })
-                .ok()
-                .flatten()
-            };
+            let reload_config = || latest_reorg_config(sess_pool, reorg, &vardef);
             let range_end_key = |start: &[u8], end: &[u8]| {
                 run_in_new_txn(opener, &NewTxnOptions::of_job(reorg, opener.keyspace_id()), |_, snapshot, buffer, _| {
                     let answer = backfiller.reorg_add_index(
@@ -1295,11 +1462,7 @@ where
                     Ok(_) => Err(ClusterDdlError::backfill_message(
                         "a range-end request answered something else".to_owned(),
                     )),
-                    Err(error) => Err(ClusterDdlError::Backfill(crate::cluster_ddl::reorg_failure(
-                    error.code,
-                    &error.message,
-                    error.identity,
-                ))),
+                    Err(error) => Err(ClusterDdlError::IndexBackfill(error)),
                 })
             };
             let update_reorg_meta = |next_key: &[u8]| {
@@ -1307,13 +1470,14 @@ where
                     start_key: next_key.to_vec(),
                     ..handle.clone()
                 };
-                update_reorg_meta(sess_pool, reorg, &next);
+                let _ = update_reorg_meta(sess_pool, reorg, &next);
             };
             let region_store = backfiller.region_store();
             let job_query = reorg.query.to_utf8_lossy_go();
             let exec = BackfillExecutor {
                 job: crate::job_ctx::JobKey::new(opener.keyspace_id(), reorg.job_id),
                 job_query: &job_query,
+                worker_type: backfiller_type(reorg),
                 region_store: region_store.as_deref(),
                 physical_id: current.physical_id,
                 concurrency: reorg.concurrency,
@@ -1344,7 +1508,9 @@ where
             match outcome {
                 TableRecordOutcome::Done => {}
                 TableRecordOutcome::Interrupted => return Ok(ReorgResult::Interrupted),
-                TableRecordOutcome::Failed(error) => return Ok(sql_failure(&error, total.load(Ordering::SeqCst))),
+                TableRecordOutcome::Failed(error) => {
+                    return Ok(ReorgResult::Failed { error, rows: total.load(Ordering::SeqCst) })
+                }
             }
         }
     }
@@ -1352,6 +1518,12 @@ where
         // Go's last `updateReorgInfo` finds no next partition and still
         // reaches `afterUpdatePartitionReorgInfo`.
         after_update_partition_reorg_info(sess_pool, reorg)?;
+    }
+    if reorg.partition_phase == Some(crate::cluster_ddl::add_index::PartitionReorgPhase::UntouchedGlobalIndexes) {
+        tidb_ddl_logutil::ddl_logger().info(
+            "Non touched partitions done",
+            &[tidb_log::Field::new("jobID", tidb_log::Value::I64(reorg.job_id))],
+        );
     }
     Ok(ReorgResult::Done(total.load(Ordering::SeqCst)))
 }
@@ -1546,7 +1718,7 @@ where
             step_cancelled,
         );
         let detail = match step {
-            Err(ClusterDdlError::ConcurrentSchemaChange { detail, .. }) => detail,
+            Err(ClusterDdlError::ConcurrentSchemaChange { error, .. }) => error.message,
             Ok(step) => {
                 // Go `AddIndexMergeDataInTxn` /
                 // `mergeTempIndexExecutorHandleOneRange`, after the batch.
@@ -1584,10 +1756,10 @@ fn update_reorg_meta(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     reorg: &AddIndexReorg,
     next: &ReorgHandle,
-) {
+) -> Result<(), tidb_terror::MysqlError> {
     let updated = sess_pool.open_sql_session()
         .and_then(|se| crate::ddl_reorg_table::update_reorg_meta(&se, reorg.job_id, next));
-    if let Err(error) = updated {
+    if let Err(error) = &updated {
         tidb_ddl_logutil::ddl_logger().warn(
             "update reorg meta failed",
             &[
@@ -1596,6 +1768,7 @@ fn update_reorg_meta(
             ],
         );
     }
+    updated
 }
 
 #[cfg(test)]
@@ -1735,7 +1908,7 @@ mod tests {
         let progress = || {
             tidb_metrics::ddl::get_backfill_progress_by_table_id(8801, "add_index", "progress", "t", "i").get()
         };
-        let first = slot.run(&reorg, &FortyRows, &step_cancelled, &mut warnings, reorg_fn.clone()).unwrap();
+        let first = slot.run(&reorg, &FortyRows, &step_cancelled, &mut warnings, &|| Ok(()), reorg_fn.clone()).unwrap();
         assert_eq!(progress(), 42.5);
         assert!(matches!(first, ReorgResult::Progress(17)), "{first:?}");
         assert_eq!(warnings, [(1366, "bad value".to_owned(), 2)]);
@@ -1745,7 +1918,7 @@ mod tests {
             tidb_goruntime::proc::sleep(Duration::from_millis(10));
             let _ = finish_later.send(());
         });
-        let second = slot.run(&reorg, &FortyRows, &step_cancelled, &mut warnings, reorg_fn).unwrap();
+        let second = slot.run(&reorg, &FortyRows, &step_cancelled, &mut warnings, &|| Ok(()), reorg_fn).unwrap();
         assert!(matches!(second, ReorgResult::Done(20)), "{second:?}");
         assert_eq!(progress(), 50.0);
         assert_eq!(started.load(Ordering::SeqCst), 1);

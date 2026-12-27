@@ -19,7 +19,6 @@
 //! [`Datum`] values. Histogram storage, its precomputed scalar cache, and
 //! planner integration remain external.
 
-use std::borrow::Cow;
 
 use tidb_datatype::{CoreTime, Datum, Time, TimeType, calc_daynr};
 
@@ -186,40 +185,9 @@ fn timestamp_nanoseconds(core: CoreTime) -> i64 {
     nanos.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
-/// Numeric getters on Go Datum read its shared raw `i` payload without first
-/// checking the tag. A typed Rust datum has no stale payload after retagging,
-/// but every fresh source setter's representable raw payload is reproduced.
-fn datum_raw_i64(value: &Datum) -> i64 {
-    match value {
-        Datum::Int(value) => *value,
-        Datum::UInt(value) => *value as i64,
-        Datum::Real(value) | Datum::Float32(value) => value.to_bits() as i64,
-        Datum::Duration(value) => value.nanoseconds(),
-        Datum::Enum(value, _) => value.value() as i64,
-        Datum::Set(value, _) => value.value() as i64,
-        Datum::Json(value) => i64::from(value.type_code()),
-        // Fresh setters for every remaining kind leave `i` at zero.
-        _ => 0,
-    }
-}
-
-fn datum_raw_float64(value: &Datum) -> f64 {
-    f64::from_bits(datum_raw_i64(value) as u64)
-}
-
-fn datum_go_bytes(value: &Datum) -> Cow<'_, [u8]> {
-    match value {
-        // These two typed representations retain semantic data rather than
-        // Go's backing `b` slice, but reproduce the same bytes on demand.
-        Datum::Json(value) => Cow::Borrowed(value.value()),
-        Datum::VectorFloat32(value) => Cow::Owned(value.serialize()),
-        _ => Cow::Borrowed(value.go_bytes()),
-    }
-}
-
 pub(crate) fn datum_common_prefix_length(lower: &Datum, upper: &Datum) -> usize {
-    let lower = datum_go_bytes(lower);
-    let upper = datum_go_bytes(upper);
+    let lower = lower.get_bytes();
+    let upper = upper.get_bytes();
     common_prefix_length(&[&lower, &upper])
 }
 
@@ -237,29 +205,29 @@ pub(crate) fn bytes_to_scalar(bytes: &[u8], common_prefix_length: usize) -> f64 
 pub fn calc_fraction_from_datums(lower: &Datum, upper: &Datum, value: &Datum) -> f64 {
     match value {
         Datum::Float32(_) => calc_fraction(
-            f64::from(datum_raw_float64(lower) as f32),
-            f64::from(datum_raw_float64(upper) as f32),
-            f64::from(datum_raw_float64(value) as f32),
+            f64::from(lower.get_float32()),
+            f64::from(upper.get_float32()),
+            f64::from(value.get_float32()),
         ),
         Datum::Real(_) => calc_fraction(
-            datum_raw_float64(lower),
-            datum_raw_float64(upper),
-            datum_raw_float64(value),
+            lower.get_float64(),
+            upper.get_float64(),
+            value.get_float64(),
         ),
         Datum::Int(_) => calc_fraction(
-            datum_raw_i64(lower) as f64,
-            datum_raw_i64(upper) as f64,
-            datum_raw_i64(value) as f64,
+            lower.get_int64() as f64,
+            upper.get_int64() as f64,
+            value.get_int64() as f64,
         ),
         Datum::UInt(_) => calc_fraction(
-            datum_raw_i64(lower) as u64 as f64,
-            datum_raw_i64(upper) as u64 as f64,
-            datum_raw_i64(value) as u64 as f64,
+            lower.get_uint64() as f64,
+            upper.get_uint64() as f64,
+            value.get_uint64() as f64,
         ),
         Datum::Duration(_) => calc_fraction(
-            datum_raw_i64(lower) as f64,
-            datum_raw_i64(upper) as f64,
-            datum_raw_i64(value) as f64,
+            lower.get_int64() as f64,
+            upper.get_int64() as f64,
+            value.get_int64() as f64,
         ),
         Datum::Decimal(_) | Datum::Time(_) => calc_fraction(
             convert_datum_to_scalar(lower, 0),

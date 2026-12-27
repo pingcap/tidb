@@ -63,19 +63,22 @@ impl Level {
         }
     }
 
-    /// Parses zap's level spelling. zapcore's `UnmarshalText` accepts the
-    /// empty string as info and is case-insensitive.
+    /// zapcore `Level.UnmarshalText`: case-insensitive, the empty string is
+    /// info.
+    ///
+    /// # Errors
+    /// The text names no level.
     pub fn parse(value: &str) -> Result<Self, String> {
         match value.to_ascii_lowercase().as_str() {
             "" => Ok(Self::Info),
             "debug" => Ok(Self::Debug),
             "info" => Ok(Self::Info),
-            "warn" => Ok(Self::Warn),
+            "warn" | "warning" => Ok(Self::Warn),
             "error" => Ok(Self::Error),
             "dpanic" => Ok(Self::DPanic),
             "panic" => Ok(Self::Panic),
             "fatal" => Ok(Self::Fatal),
-            _ => Err(format!("unrecognized level: {value}")),
+            _ => Err(format!("unrecognized level: {}", tidb_go_strconv::quote_bytes(value.as_bytes()))),
         }
     }
 }
@@ -767,6 +770,22 @@ fn validate_json_value(value: &Value) -> Result<(), String> {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    /// zapcore `Level.UnmarshalText`.
+    #[test]
+    fn a_level_is_parsed_as_zap_does() {
+        for (text, level) in [
+            ("", Level::Info),
+            ("INFO", Level::Info),
+            ("warn", Level::Warn),
+            ("warning", Level::Warn),
+            ("Warning", Level::Warn),
+            ("dpanic", Level::DPanic),
+        ] {
+            assert_eq!(Level::parse(text), Ok(level), "{text}");
+        }
+        assert_eq!(Level::parse("a\tb"), Err(r#"unrecognized level: "a\tb""#.to_owned()));
+    }
 
     fn enc() -> TextEncoder {
         TextEncoder::default()

@@ -451,20 +451,9 @@ fn value_derived_signature(vals: &[Datum]) -> GlSignature {
 /// chooses a winner, so a vector-text mix returns a vector cell rather than
 /// the original text that happened to win the comparison.
 fn extremum_vector(vals: &[Datum], want: Ordering) -> Result<Datum, EvalError> {
-    let target = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VectorFloat32);
-    let mut values = vals.iter().map(|value| {
-        match value
-            .convert_to_in_context(&target, &tidb_datatype::ConversionContext::strict(), tidb_datatype::SessionTimeZone::utc_ref())
-            .map_err(|error| EvalError::Vector(error.to_string()))
-            .and_then(|converted| match converted.error {
-                None => Ok(converted.value),
-                Some(error) => Err(EvalError::Vector(error.message().to_owned())),
-            })?
-        {
-            Datum::VectorFloat32(value) => Ok(value),
-            _ => unreachable!("a VectorFloat32 conversion returns a vector datum"),
-        }
-    });
+    let mut values = vals
+        .iter()
+        .map(|value| Ok(super::vec::vector(value)?.expect("GREATEST/LEAST answers a NULL argument first")));
     let mut best = values
         .next()
         .expect("GREATEST/LEAST is rejected at arity zero")?;
@@ -1306,7 +1295,28 @@ mod tests {
     /// Every expectation is a verbatim capture from real TiDB.
     #[test]
     fn extremum_decimal_carries_the_aggregated_scale() {
-        let text = |value: Datum| value.sql_string().expect("a decimal renders");
+        // As the rewriter folds: every argument, then its function.
+        fn fold(expression: &mut crate::expression::Expression) {
+            if let crate::expression::Expression::ScalarFunction(function) = expression {
+                function.args.iter_mut().for_each(fold);
+            }
+            crate::fold_constant_in_mode(expression, &crate::NoColumns, crate::ConstantFoldMode::default());
+        }
+        // The folded constant is read as a decimal (Go
+        // `Constant.EvalDecimal`), which pads it to the type's scale. Over a
+        // column nothing pads: `LEAST(a, 2.5)` of 1 is `1` in Go too.
+        let label = |sql: &str| {
+            let statement = tidb_parser::parse(&format!("select {sql}")).expect("parse");
+            let tidb_ast::Stmt::Query(query) = statement else { panic!("not a query") };
+            let tidb_ast::QueryStmt::Select(select) = query.into_inner() else { panic!("not a select") };
+            let tidb_ast::SelectField::Expr { expr, .. } = &select.fields[0] else { panic!("no expression") };
+            let mut expression = crate::column_resolver::rewrite_expr(expr).expect("rewrite");
+            fold(&mut expression);
+            let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
+            chunk.set_num_virtual_rows(1);
+            let value = expression.eval(&crate::NoColumns, chunk.get_row(0)).expect("a value");
+            value.sql_string().expect("a number renders")
+        };
         for (sql, expected) in [
             // The winner is the INT and still carries the fraction.
             ("LEAST(1, 2.5)", "1.0"),
@@ -1329,7 +1339,13 @@ mod tests {
             ("LEAST(1, cast(2 as unsigned))", "1"),
             ("GREATEST(1, cast(2 as unsigned))", "2"),
         ] {
-            assert_eq!(text(crate::tests::v(sql)), expected, "{sql}");
+            assert_eq!(label(sql), expected, "{sql}");
+        }
+        // The datum itself (Go `Constant.Eval`) is the winner's own: go
+        // master stores '1' and '3' for `SET @a = LEAST(1, 2.5), @b =
+        // GREATEST(3, 2.5)` and for an INSERT into a VARCHAR column.
+        for (sql, expected) in [("LEAST(1, 2.5)", "1"), ("GREATEST(3, 2.5)", "3")] {
+            assert_eq!(crate::tests::v(sql).sql_string().expect("a decimal renders"), expected, "{sql}");
         }
     }
 

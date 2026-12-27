@@ -1471,6 +1471,53 @@ fn next_compare_timestamp(session: &mut Session) -> String {
     serde_json::from_str::<Vec<Vec<String>>>(now.strip_prefix("RS:").expect("now(6) answers rows")).unwrap()[0][0].clone()
 }
 
+/// Go `TestCompareMaterializedView/OutputReadOnlyTransition`: each batch of
+/// the OUTPUT table checks its database, whose write authorization is the
+/// comparing session's.
+#[test]
+fn test_compare_materialized_view_output_read_only_transition() {
+    for switch_at in [1, 2, 0] {
+        let (stack, _users, mut tk) = go_master_mview_stack();
+        must_exec_all(&mut tk, &[
+            "set tidb_mview_enable = on",
+            "use test",
+            "create database output_db",
+            "create table compare_source(a int not null)",
+            "insert into compare_source values (1), (2)",
+            "create materialized view log on compare_source(a)",
+            "create materialized view compare_mv(a,cnt) as select a,count(1) from compare_source group by a",
+        ]);
+        assert_eq!(exec_refresh_internal(&mut tk, "delete from compare_mv"), "OK");
+        let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return(true)");
+        if switch_at == 0 {
+            must_exec_all(&mut tk, &["alter database output_db read only = 1"]);
+            tk.vars.schema_read_only_bypass = vec!["output_db".to_owned()];
+        }
+        let _batch = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/compareOutputBatchSize", "return(1)");
+        let alter = std::sync::Mutex::new((0, stack.factory.open_session(session_context(1452)).unwrap()));
+        let _write = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/executor/beforeCompareOutputWriteTxn", move |_| {
+            let mut alter = alter.lock().unwrap();
+            alter.0 += 1;
+            if alter.0 == switch_at {
+                must_exec_all(&mut alter.1, &["alter database output_db read only = 1"]);
+            }
+        });
+        let sql = format!(
+            "compare materialized view compare_mv as of timestamp '{}' output into table output_db.diff",
+            next_compare_timestamp(&mut tk)
+        );
+        let written = if switch_at == 0 {
+            rows(&mut tk, &sql);
+            2
+        } else {
+            let (_, message) = query_error(&mut tk, &sql);
+            assert!(message.contains("read only mode"), "{switch_at}: {message}");
+            switch_at - 1
+        };
+        assert_eq!(displayed(rows(&mut tk, "select count(*) from output_db.diff")), [[written.to_string()]], "{switch_at}");
+    }
+}
+
 /// The single `compare result` row of a COMPARE.
 fn compare_summary(session: &mut Session, sql: &str) -> String {
     let answered = answer(session, sql);
@@ -3505,6 +3552,42 @@ fn test_flashback_cluster_with_materialized_views() {
     }
 }
 
+/// Go `Server.KillNonFlashbackClusterConn`, called by the reload that learns
+/// of a FLASHBACK CLUSTER: every connection but the flashback's own ends.
+#[test]
+fn a_flashback_cluster_ends_the_other_connections() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
+    let (stack, _users) = cop_backed_stack();
+    let open = |id: u64| {
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut context = session_context(id);
+        context.close = crate::domain::session_api::ConnectionClose::with_wake({
+            let ended = Arc::clone(&ended);
+            move |_| ended.store(true, std::sync::atomic::Ordering::SeqCst)
+        });
+        (stack.factory.open_session(context).unwrap(), ended)
+    };
+    let (mut tk, own_ended) = open(2141);
+    let (mut other, other_ended) = open(2142);
+    must_exec_all(&mut tk, &["create table test.fl (a int)", "insert into test.fl values (1)"]);
+    assert_eq!(answer(&mut other, "select * from test.fl"), r#"RS:[["1"]]"#);
+    mock_gc(&mut tk);
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
+    let ts = oracle_timestamp(&mut tk);
+    let _mock = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockFlashbackTest", "return(true)");
+    let safe_ts = u64::try_from((chrono::Utc::now() + chrono::Duration::seconds(10)).timestamp_millis()).unwrap() << 18;
+    let _safe = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/injectSafeTS", &format!("return({safe_ts})"));
+    let ended = || {
+        [&own_ended, &other_ended].map(|ended| ended.load(std::sync::atomic::Ordering::SeqCst))
+    };
+    assert_eq!(ended(), [false, false], "an ordinary DDL ends no connection");
+    assert_eq!(answer(&mut tk, &format!("flashback cluster to tso {ts}")), "OK");
+    assert_eq!(ended(), [false, true]);
+}
+
 /// Go master `TestFlashbackTableMaterializedViews` (`pkg/ddl/cluster_test.go`):
 /// FLASHBACK TABLE refuses a materialized view, its log and its shadow,
 /// current or dropped, and a newer ordinary table of the name still wins.
@@ -5357,8 +5440,7 @@ fn test_materialized_view_refresh_complete_out_of_place_cutover_keeps_tiflash_pr
     use tidb_domain_infosync::{info_syncer, tiflash_manager as tiflash};
     let _store_count = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount", "return(true)");
     let (stack, _users, mut tk) = go_master_mview_stack();
-    let mock = Arc::new(tiflash::MockTiFlash::new());
-    info_syncer::set_mock_tiflash(Arc::clone(&mock));
+    let mock = super::mpp_execution::mock_tiflash(&stack);
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
         "use test",
@@ -6045,12 +6127,10 @@ fn test_create_materialized_view_retry_uses_build_result() {
         );
         drop(guards);
         let job = job_id.load(Ordering::SeqCst);
-        assert_eq!(
-            answer(&mut session, &format!("select count(*) from mysql.tidb_ddl_reorg where job_id = {job}")),
-            r#"RS:[["0"]]"#,
-            "{}: the build result is cleaned up",
-            tc.name
-        );
+        // The job is in history before its reorg row is deleted.
+        crate::testkit::eventually(&format!("{}: the build result is cleaned up", tc.name), || {
+            answer(&mut session, &format!("select count(*) from mysql.tidb_ddl_reorg where job_id = {job}")) == r#"RS:[["0"]]"#
+        });
         assert_eq!(builds.load(Ordering::SeqCst), 1, "{}", tc.name);
         assert!(!changed_ts.load(Ordering::SeqCst), "{}: read TSO changed between result-write attempts", tc.name);
         if tc.cancel_retry || !tc.want_err.is_empty() {

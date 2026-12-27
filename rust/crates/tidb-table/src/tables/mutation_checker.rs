@@ -200,7 +200,7 @@ impl TableCommon {
             if value.is_empty() && self.index_needs_restored_data(index) {
                 continue;
             }
-            let row_col_infos = self.build_rowcodec_col_info_for_index_columns(index);
+            let row_col_infos = super::index_entries::build_rowcodec_col_info_for_index_columns(&index.read(), &self.read_meta());
             let decoded_index_values = decode_index_kv_refs(
                 use_new_collate,
                 &m.key,
@@ -271,31 +271,6 @@ impl TableCommon {
             }
         }
         Ok(())
-    }
-
-    /// Go `BuildRowcodecColInfoForIndexColumns`: each key part's column,
-    /// Go `tblInfo.Columns[idxCol.Offset]` (which reaches a column a DDL is
-    /// adding or changing), at Go's `GetIdxChangingFieldType`.
-    fn build_rowcodec_col_info_for_index_columns(&self, index: &Index) -> smallvec::SmallVec<[tidb_rowcodec::ColumnInfo; 4]> {
-        let pk_is_handle = self.read_meta().pk_is_handle;
-        let index_id = index.read().id;
-        index
-            .column_offsets
-            .iter()
-            .enumerate()
-            .map(|(position, offset)| {
-                let col = self.columns[*offset].read();
-                let ft = self
-                    .get_idx_changing_field_type(index_id, position, *offset)
-                    .unwrap_or_else(|| col.field_type.clone());
-                tidb_rowcodec::ColumnInfo {
-                    id: col.id,
-                    is_pk_handle: pk_is_handle && tidb_mysql::has_pri_key_flag(ft.flags() as usize),
-                    virtual_generated: false,
-                    field_type: ft,
-                }
-            })
-            .collect()
     }
 }
 

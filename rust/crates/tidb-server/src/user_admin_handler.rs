@@ -126,16 +126,12 @@ fn status_response(message: &str) -> String {
     format!(r#"{{"status":{},"message":{}}}"#, tidb_goruntime::go_json_literal("success"), tidb_goruntime::go_json_literal(message))
 }
 
-/// Go `json.NewDecoder(req.Body).Decode(&payload)`, `io.EOF` accepted: the
-/// first JSON value of the body, an empty body leaving the payload zero.
-fn decode_body<T: serde::de::DeserializeOwned + Default>(body: &str) -> Result<T, String> {
-    if body.trim().is_empty() {
-        return Ok(T::default());
-    }
-    match serde_json::Deserializer::from_str(body).into_iter::<T>().next() {
-        Some(Ok(value)) => Ok(value),
-        Some(Err(error)) => Err(format!("invalid request body: {error}")),
-        None => Ok(T::default()),
+/// The handlers' `json.NewDecoder(req.Body).Decode(&payload)`, `io.EOF`
+/// accepted: an empty body leaves the payload zero.
+fn decode_payload<T: serde::de::DeserializeOwned + Default>(body: &str) -> Result<T, String> {
+    match crate::http_status::decode_body(body) {
+        Err(crate::http_status::BodyError::Eof) => Ok(T::default()),
+        payload => payload.map_err(|error| format!("invalid request body: {}", error.text())),
     }
 }
 
@@ -154,26 +150,26 @@ struct AdminSession(tidb_session::Session);
 impl AdminSession {
     fn open(domain: Option<&std::sync::Arc<Domain>>) -> Result<Self, String> {
         let domain = domain.ok_or_else(|| "the status server has no domain".to_owned())?;
-        domain.open_system_session().map(Self).map_err(|error| MysqlError::from(error).error_string())
+        domain.open_system_session().map(Self).map_err(|error| error.error_string())
     }
 
     /// Go `ExecuteInternal(ctx, sql, args...)`: the statement's rows.
     fn execute(&mut self, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<tidb_datatype::Datum>>, MysqlError> {
         let sql = tidb_sqlescape::escape_sql_text(sql, args).map_err(|error| MysqlError::unknown(error.to_string()))?;
         let stmt = self.0.parse_at_statement_boundary(&sql).map_err(|error| MysqlError::unknown(error.to_string()))?;
-        let result = self.0.node_conn().execute_stmt(&sql, &stmt).map_err(MysqlError::from)?;
+        let result = self.0.node_conn().execute_stmt(&sql, &stmt)?;
         let mut rows = Vec::new();
         if let Some(mut result) = result {
             let source = result.source();
             loop {
-                let batch = source.next_batch(1024).map_err(MysqlError::from)?;
+                let batch = source.next_batch(1024)?;
                 if batch.is_empty() {
                     break;
                 }
                 rows.extend(batch);
             }
-            source.finish().map_err(MysqlError::from)?;
-            source.close().map_err(MysqlError::from)?;
+            source.finish()?;
+            source.close()?;
         }
         Ok(rows)
     }
@@ -235,7 +231,7 @@ fn reset_password(
     if username.is_empty() {
         return fail(StatusCode::BAD_REQUEST, "missing username".to_owned());
     }
-    let payload: ResetPasswordRequest = match decode_body(request.body) {
+    let payload: ResetPasswordRequest = match decode_payload(request.body) {
         Ok(payload) => payload,
         Err(error) => return fail(StatusCode::BAD_REQUEST, error),
     };
@@ -355,7 +351,7 @@ fn create_user(
     if let Err(error) = require_mtls(config) {
         return fail(&audit_stmt, StatusCode::FORBIDDEN, error);
     }
-    let payload: CreateUserRequest = match decode_body(request.body) {
+    let payload: CreateUserRequest = match decode_payload(request.body) {
         Ok(payload) => payload,
         Err(error) => return fail(&audit_stmt, StatusCode::BAD_REQUEST, error),
     };
@@ -437,7 +433,7 @@ fn grant_roles(
     if username.is_empty() {
         return fail(&audit_stmt, StatusCode::BAD_REQUEST, "missing username".to_owned());
     }
-    let mut payload: BindRolesRequest = match decode_body(request.body) {
+    let mut payload: BindRolesRequest = match decode_payload(request.body) {
         Ok(payload) => payload,
         Err(error) => return fail(&audit_stmt, StatusCode::BAD_REQUEST, error),
     };

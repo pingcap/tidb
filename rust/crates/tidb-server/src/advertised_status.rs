@@ -130,7 +130,7 @@ fn new_endpoint_http_client(
     security: &tidb_pd_client::ClusterSecurity,
 ) -> Result<tidb_go_http::Client, String> {
     let builder = tidb_go_http::ClientBuilder::new().timeout(ENDPOINT_CHECK_TIMEOUT).no_redirects();
-    tidb_store_driver_txn::cluster_http::with_cluster_tls_go(builder, security)?.build()
+    builder.cluster_tls(security.to_tls_config()?).build()
 }
 
 /// The `ddl_id` of the `/info` response (Go decodes `serverinfo.StaticInfo`,

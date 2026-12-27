@@ -23,7 +23,7 @@ use tidb_jemalloc as _;
 
 pub mod connection_info;
 pub mod domain_slots;
-mod error;
+pub mod error;
 pub mod cloud_storage;
 pub mod mem_quota;
 pub mod wire_status;
@@ -50,7 +50,7 @@ mod vars_typed;
 
 pub use error::VarError;
 pub use global_accessor::{GlobalVarAccessor, MockGlobalAccessor};
-pub use sysvar::StaticSysVarIndex;
+pub use sysvar::{find_sys_var, find_sys_var_for_global_read, StaticSysVarIndex};
 pub use vars::{MdlRelatedTableRecorder, SessionVars, TlsConnectionState};
 
 pub mod global_accessor;

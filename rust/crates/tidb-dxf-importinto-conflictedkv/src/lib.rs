@@ -60,16 +60,6 @@ pub(crate) fn other(message: impl Into<String>) -> Error {
 /// `Result` with this package's [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Go `kv.Handle` of a key, as the table layer names it. A partition handle
-/// gives its row handle, like Go's embedded `Handle`.
-pub(crate) fn table_handle(handle: &tidb_kv::Handle) -> tidb_table::tables::TableHandle {
-    match handle {
-        tidb_kv::Handle::Int(h) => tidb_table::tables::TableHandle::Int(h.value()),
-        tidb_kv::Handle::Common(h) => tidb_table::tables::TableHandle::Common(h.encoded().to_vec()),
-        tidb_kv::Handle::Partition(p) => table_handle(p.inner()),
-    }
-}
-
 #[cfg(test)]
 mod tests;
 

@@ -76,31 +76,16 @@ impl<S: tikv_client::PdClient> TikvRegionStore<S> {
         }
     }
 
-    /// Go `CodecPDClient` uses the store's transaction codec for PD keys.
-    fn codec(&self) -> Result<Option<tikv_client::request::ApiV2Codec>, String> {
-        match self.store.store().keyspace() {
-            tikv_client::request::Keyspace::Enable { keyspace_id } =>
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
-                    .map(Some).map_err(|error| error.to_string()),
-            _ => Ok(None),
-        }
-    }
-
-    /// Go `codecV2.EncodeKey` at the `CodecPDClient.GetRegion` boundary.
-    fn encode_key(&self, key: &[u8]) -> Result<Vec<u8>, String> {
-        Ok(self.codec()?.map_or_else(|| key.to_vec(), |codec| codec.encode_key(key)))
-    }
-
-    /// Go `codecV2.EncodeRange` at the PD and range-request boundary.
-    fn encode_range(&self, start: &[u8], end: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
-        Ok(self.codec()?.map_or_else(|| (start.to_vec(), end.to_vec()), |codec| codec.encode_range(start, end)))
+    /// The store's keyspace, whose codec Go's `CodecPDClient` applies to the
+    /// keys it exchanges with PD.
+    fn keyspace(&self) -> tikv_client::request::Keyspace {
+        self.store.store().keyspace()
     }
 
     /// Go `CodecPDClient.decodeRegionKeyInPlace`: clip to this keyspace and
     /// expose logical boundaries to TiDB while the native cache stays physical.
     fn decode_range(&self, start: &[u8], end: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
-        self.codec()?.map_or_else(|| Ok((start.to_vec(), end.to_vec())), |codec|
-            codec.decode_range(start, end).map_err(|error| error.to_string()))
+        self.keyspace().decode_range(start, end).map_err(|error| error.to_string())
     }
 
     /// Go `CodecPDClient.decodeRegionKeyInPlace` for a PD region response.
@@ -139,7 +124,7 @@ impl<S: tikv_client::PdClient> TikvRegionStore<S> {
 impl<S: tikv_client::PdClient> TikvRegionStore<S> {
     /// Go `ddl.flashbackToVersion`: a `flashback-to-version-runner` range
     /// task over `[start_key, end_key)` whose handler sends `rpc` region by
-    /// region and adds the regions it completed.
+    /// region and adds the regions it completed to `regions`.
     fn flashback_to_version_on_range(
         &self,
         rpc: FlashbackRpc,
@@ -148,14 +133,14 @@ impl<S: tikv_client::PdClient> TikvRegionStore<S> {
         start_key: &[u8],
         end_key: &[u8],
         concurrency: usize,
-    ) -> Result<u64, String> {
-        let total_regions = Arc::new(AtomicU64::new(0));
+        regions: &Arc<AtomicU64>,
+    ) -> Result<(), String> {
         let handler = FlashbackToVersionHandler {
             store: self.store.store().clone(),
             rpc,
             flashback_ts,
             start_ts,
-            total_regions: Arc::clone(&total_regions),
+            regions: Arc::clone(regions),
         };
         let runner = Runner::new(
             "flashback-to-version-runner",
@@ -163,10 +148,9 @@ impl<S: tikv_client::PdClient> TikvRegionStore<S> {
             concurrency,
             handler,
         );
-        let (start_key, end_key) = self.encode_range(start_key, end_key)?;
+        let (start_key, end_key) = self.keyspace().encode_range(start_key, end_key);
         self.block_on(runner.run_on_range(start_key, end_key))
-            .map_err(|error| error.to_string())?;
-        Ok(total_regions.load(Ordering::Acquire))
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -176,7 +160,7 @@ enum FlashbackRpc {
     /// Go `SendPrepareFlashbackToVersionRPC`.
     Prepare,
     /// Go `SendFlashbackToVersionRPC`.
-    Flashback { commit_ts: u64 },
+    Flashback { commit_ts: u64, total_regions: u64 },
 }
 
 /// The range-task handler of Go's `flashbackCluster` steps.
@@ -185,7 +169,7 @@ struct FlashbackToVersionHandler<S: tikv_client::PdClient> {
     rpc: FlashbackRpc,
     flashback_ts: u64,
     start_ts: u64,
-    total_regions: Arc<AtomicU64>,
+    regions: Arc<AtomicU64>,
 }
 
 impl<S: tikv_client::PdClient> Clone for FlashbackToVersionHandler<S> {
@@ -195,7 +179,7 @@ impl<S: tikv_client::PdClient> Clone for FlashbackToVersionHandler<S> {
             rpc: self.rpc,
             flashback_ts: self.flashback_ts,
             start_ts: self.start_ts,
-            total_regions: Arc::clone(&self.total_regions),
+            regions: Arc::clone(&self.regions),
         }
     }
 }
@@ -208,7 +192,7 @@ impl<S: tikv_client::PdClient> RangeTaskHandler for FlashbackToVersionHandler<S>
                 send_prepare_flashback_to_version_rpc(&cancellation, &self.store, self.flashback_ts, self.start_ts, range)
                     .await
             }
-            FlashbackRpc::Flashback { commit_ts } => {
+            FlashbackRpc::Flashback { commit_ts, .. } => {
                 send_flashback_to_version_rpc(
                     &cancellation,
                     &self.store,
@@ -220,8 +204,16 @@ impl<S: tikv_client::PdClient> RangeTaskHandler for FlashbackToVersionHandler<S>
                 .await
             }
         };
-        self.total_regions
-            .fetch_add(stats.completed_regions as u64, Ordering::AcqRel);
+        let done = stats.completed_regions as u64;
+        let regions = self.regions.fetch_add(done, Ordering::AcqRel) + done;
+        if let FlashbackRpc::Flashback { total_regions, .. } = self.rpc {
+            let mut fields = vec![
+                tidb_log::Field::new("complete regions", tidb_log::Value::U64(regions)),
+                tidb_log::Field::new("total regions", tidb_log::Value::U64(total_regions)),
+            ];
+            fields.extend(result.as_ref().err().map(|error| tidb_logutil::zap_error(error.to_string())));
+            tidb_ddl_logutil::ddl_logger().info("flashback cluster stats", &fields);
+        }
         (stats, result)
     }
 }
@@ -273,6 +265,14 @@ async fn send_prepare_flashback_to_version_rpc<S: tikv_client::PdClient>(
         if is_last {
             end_key.clone_from(&range_end_key);
         }
+        tidb_ddl_logutil::ddl_logger().info(
+            "send prepare flashback request",
+            &[
+                tidb_log::Field::new("region_id", tidb_log::Value::U64(loc.id())),
+                tidb_log::Field::string("start_key", tidb_goruntime::go_hex::encode_to_string(&start_key)),
+                tidb_log::Field::string("end_key", tidb_goruntime::go_hex::encode_to_string(&end_key)),
+            ],
+        );
         let request = kvrpcpb::PrepareFlashbackToVersionRequest {
             start_key: start_key.clone(),
             end_key: end_key.clone(),
@@ -350,6 +350,14 @@ async fn send_flashback_to_version_rpc<S: tikv_client::PdClient>(
         if is_last {
             end_key.clone_from(&range_end_key);
         }
+        tidb_ddl_logutil::ddl_logger().info(
+            "send flashback request",
+            &[
+                tidb_log::Field::new("region_id", tidb_log::Value::U64(loc.id())),
+                tidb_log::Field::string("start_key", tidb_goruntime::go_hex::encode_to_string(&start_key)),
+                tidb_log::Field::string("end_key", tidb_goruntime::go_hex::encode_to_string(&end_key)),
+            ],
+        );
         let request = kvrpcpb::FlashbackToVersionRequest {
             version: flashback_ts,
             start_key: start_key.clone(),
@@ -377,6 +385,13 @@ async fn send_flashback_to_version_rpc<S: tikv_client::PdClient>(
                 continue;
             }
             Err(error) => {
+                tidb_ddl_logutil::ddl_logger().warn(
+                    "send request meets error",
+                    &[
+                        tidb_log::Field::new("region_id", tidb_log::Value::U64(loc.id())),
+                        tidb_logutil::zap_error(error.to_string()),
+                    ],
+                );
                 if error.to_string() != format!("region {} is not prepared for the flashback", loc.id()) {
                     return (task_stat, Err(error));
                 }
@@ -471,7 +486,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             LOAD_REGIONS_BACKOFF_MS,
             tikv_client::kv::default_variables(),
         );
-        let (start, end) = self.encode_range(start, end)?;
+        let (start, end) = self.keyspace().encode_range(start, end);
         let (start, end) = (start.into(), end.into());
         let regions = self
             .block_on(async move {
@@ -514,7 +529,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             10_000,
             tikv_client::kv::default_variables(),
         );
-        let (start, end) = self.encode_range(start, end)?;
+        let (start, end) = self.keyspace().encode_range(start, end);
         let (start, end) = (start.into(), end.into());
         let regions = self
             .block_on(async move {
@@ -548,10 +563,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
     }
 
     fn pd_get_all_stores(&self) -> Result<Vec<crate::region_map::PdStoreMeta>, String> {
-        let pd = self.store.store().pd_client();
-        let stores = self
-            .block_on(async move { pd.get_all_stores().await })
-            .map_err(|error| error.to_string())?;
+        let stores = self.store.get_all_stores(false).map_err(|error| error.to_string())?;
         Ok(stores
             .into_iter()
             .map(|store| crate::region_map::PdStoreMeta {
@@ -571,7 +583,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         end: &[u8],
     ) -> Result<Vec<crate::region_map::PdRegion>, String> {
         let pd = self.store.store().pd_client();
-        let (start_key, end_key) = self.encode_range(start, end)?;
+        let (start_key, end_key) = self.keyspace().encode_range(start, end);
         let ranges = vec![tikv_client::proto::pdpb::KeyRange {
             start_key,
             end_key,
@@ -593,7 +605,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             LOAD_REGIONS_BACKOFF_MS,
             tikv_client::kv::default_variables(),
         );
-        let (start, end) = self.encode_range(start, end)?;
+        let (start, end) = self.keyspace().encode_range(start, end);
         let (start, end) = (start.into(), end.into());
         let regions = self
             .block_on(async move { pd.load_regions_in_key_range(start, end, &mut backoffer).await })
@@ -617,7 +629,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             tikv_client::kv::default_variables(),
         )));
         let pd = self.store.store().pd_client();
-        let (mut start_key, end_key) = self.encode_range(start_key, end_key)?;
+        let (mut start_key, end_key) = self.keyspace().encode_range(start_key, end_key);
         loop {
             let key = start_key.clone();
             let located = Arc::clone(&pd);
@@ -671,7 +683,8 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         start_key: &[u8],
         end_key: &[u8],
         concurrency: usize,
-    ) -> Result<u64, String> {
+        total_regions: &Arc<AtomicU64>,
+    ) -> Result<(), String> {
         self.flashback_to_version_on_range(
             FlashbackRpc::Prepare,
             flashback_ts,
@@ -679,6 +692,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             start_key,
             end_key,
             concurrency,
+            total_regions,
         )
     }
 
@@ -690,20 +704,23 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         start_key: &[u8],
         end_key: &[u8],
         concurrency: usize,
-    ) -> Result<u64, String> {
+        completed_regions: &Arc<AtomicU64>,
+        total_regions: u64,
+    ) -> Result<(), String> {
         self.flashback_to_version_on_range(
-            FlashbackRpc::Flashback { commit_ts },
+            FlashbackRpc::Flashback { commit_ts, total_regions },
             flashback_ts,
             start_ts,
             start_key,
             end_key,
             concurrency,
+            completed_regions,
         )
     }
 
     fn region_id_by_key(&self, key: &[u8]) -> Result<u64, String> {
         let pd = self.store.store().pd_client();
-        let key = self.encode_key(key)?;
+        let key = self.keyspace().encode_key(key);
         self.block_on(async move { pd.region_for_key(&key.into()).await })
             .map(|region| region.id())
             .map_err(|error| error.to_string())
@@ -719,7 +736,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             max_sleep,
             tikv_client::kv::default_variables(),
         );
-        let (start, end) = self.encode_range(start, end)?;
+        let (start, end) = self.keyspace().encode_range(start, end);
         let (start, end) = (start.into(), end.into());
         let regions = self
             .block_on(async move { pd.locate_key_range(start, end, &mut backoffer).await })
@@ -787,7 +804,7 @@ impl<S: tikv_client::PdClient + 'static> TikvRegionStore<S> {
         )));
         let pd = self.store.store().pd_client();
         // Go `CodecPDClient` / `codecV2.EncodeRequest`: the physical key.
-        let encoded_key = self.encode_key(encoded_key)?;
+        let encoded_key = self.keyspace().encode_key(encoded_key);
         let encoded_key = encoded_key.as_slice();
         loop {
             let key = encoded_key.to_vec();

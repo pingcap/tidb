@@ -287,10 +287,7 @@ fn func_call_default(
     // the name as written; only the dispatch is case-insensitive.
     let lower = name.to_ascii_lowercase();
     if lower == "current_date" {
-        if !matches!(
-            field_type.code(),
-            FieldTypeCode::Timestamp | FieldTypeCode::Datetime | FieldTypeCode::Date
-        ) {
+        if !field_type.code().is_type_time() {
             return Ok(None);
         }
         if matches!(
@@ -352,14 +349,7 @@ fn func_call_default(
     }
     match lower.as_str() {
         "nextval" => {
-            if !matches!(
-                field_type.code(),
-                FieldTypeCode::Tiny
-                    | FieldTypeCode::Short
-                    | FieldTypeCode::Int24
-                    | FieldTypeCode::Long
-                    | FieldTypeCode::LongLong
-            ) {
+            if !field_type.code().is_integer_type() {
                 return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_COLUMN_TYPE_UNSUPPORTED_NEXT_VALUE
                         .gen_with_stack_by_args(&[column.into()]),
@@ -737,10 +727,7 @@ pub fn build_with_current_database(
     // name is then refused. Any other column evaluates it first
     // (`EvalSimpleAst`: 1054 'expression').
     if matches!(expr, Expr::Column(_))
-        && matches!(
-            field_type.code(),
-            FieldTypeCode::Timestamp | FieldTypeCode::Datetime | FieldTypeCode::Date
-        )
+        && field_type.code().is_type_time()
     {
         return Err(MysqlError::unknown(
             "column name is not yet supported as a default value",
@@ -748,7 +735,7 @@ pub fn build_with_current_database(
     }
     // Go `GetTimeValue` reads a string, an INT64 or NULL literal.
     if matches!(expr, Expr::Decimal(_) | Expr::Float(_) | Expr::Hex(_) | Expr::Bit(_))
-        && crate::origin_default::is_time_type(field_type.code())
+        && field_type.code().is_type_time()
     {
         return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_INVALID_DEFAULT_VALUE.gen_with_stack_by_args(&[column.into()]),
@@ -995,7 +982,7 @@ pub fn get_col_default_value(
             row,
         )
         .map_err(|error| {
-            if crate::origin_default::is_time_type(field_type.code()) {
+            if field_type.code().is_type_time() {
                 ColumnError::Mysql(crate::origin_default::get_default_failed_named(name))
             } else {
                 ColumnError::Eval(error)

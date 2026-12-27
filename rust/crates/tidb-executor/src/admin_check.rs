@@ -77,15 +77,6 @@ pub enum AdminCheckError {
     },
 }
 
-/// Go `kv.Handle` as an inconsistency report names it.
-pub(crate) fn table_handle_of(handle: &tidb_kv::Handle) -> TableHandle {
-    match handle {
-        tidb_kv::Handle::Int(handle) => TableHandle::Int(handle.value()),
-        tidb_kv::Handle::Common(handle) => TableHandle::Common(handle.encoded().to_vec()),
-        tidb_kv::Handle::Partition(handle) => table_handle_of(handle.inner()),
-    }
-}
-
 /// Go `kv.Handle` of a row handle the table layer names; a clustered
 /// handle that does not decode is the corruption Go's `NewCommonHandle`
 /// refuses.
@@ -149,7 +140,7 @@ fn check_record_and_index_in(
     let idx_meta = index.read().clone();
     let index_id = idx_meta.id;
     let zone = context.zone().clone();
-    let decoder = crate::KvTableReader::row_decoder_recomputed(table, context).map_err(decode)?;
+    let decoder = table.row_decoder_recomputed(context).map_err(decode)?;
     let prefix = tidb_tablecodec::table_key::gen_table_record_prefix(physical_id);
     let upper = tidb_kv::Key::from_bytes(prefix.clone()).prefix_next();
     let mut iterator = store
@@ -175,7 +166,7 @@ fn check_record_and_index_in(
                 }
                 // NULL value is regarded as its default value.
                 row[offset] = column
-                    .origin_default_value(context.type_flags(), context.zone())
+                    .origin_default_value(context.type_flags(), context.zone(), context.expression())
                     .map_err(decode)?;
             }
             // A row outside a partial index's condition has no entry. Go checks
@@ -235,12 +226,12 @@ fn reporter(
     run: &dyn Fn(&tidb_logutil_consistency::Reporter<'_>) -> tidb_terror::TerrorError,
 ) -> tidb_terror::TerrorError {
     let handle_encode = |handle: &tidb_kv::Handle| {
-        Some(tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &table_handle_of(handle).record_handle()))
+        Some(tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &TableHandle::from(handle).record_handle()))
     };
     let index_encode = |idx_row: &tidb_logutil_consistency::RecordData| {
         let values = idx_row.values[..idx_meta.columns.len().min(idx_row.values.len())].to_vec();
         table
-            .gen_index_key(index_id, values, Some(&table_handle_of(&idx_row.handle)), physical_id, zone)
+            .gen_index_key(index_id, values, Some(&TableHandle::from(&idx_row.handle)), physical_id, zone)
             .ok()
             .map(|(key, _)| key)
     };

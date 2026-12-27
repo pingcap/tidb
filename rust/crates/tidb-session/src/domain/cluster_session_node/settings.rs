@@ -38,6 +38,35 @@ pub trait DomainSessionSettings {
     ) -> Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
 }
 
+/// Runs one statement on a session of the domain's pool, which does not take a
+/// session back whose statement failed.
+fn run_on_internal_session(domain: &Arc<Domain>, sql: &str, from_remote: bool) -> Result<(), String> {
+    domain
+        .advanced_sys_session_pool()
+        .with_session(|lease| {
+            lease.with_session_context(|context| {
+                let result = cluster_stats_session(context)
+                    .with_session(|session| {
+                        session.session.from_remote = from_remote;
+                        let result = (|| -> Result<(), String> {
+                            let mut result = session.reborrow().execute(sql).map_err(|e| e.message)?;
+                            let source = result.source();
+                            source.finish().map_err(|e| e.to_string())?;
+                            source.close().map_err(|e| e.to_string())
+                        })();
+                        session.session.from_remote = false;
+                        Ok(result)
+                    })
+                    .map_err(|error| tidb_syssession::SysSessionError::new(error.to_string()))?;
+                if result.is_err() {
+                    lease.avoid_reuse();
+                }
+                Ok(result)
+            })
+        })
+        .map_err(|e| e.to_string())?
+}
+
 impl DomainSessionSettings for Domain {
     fn peer_session_builder(
         self: &Arc<Self>,
@@ -56,49 +85,19 @@ impl DomainSessionSettings for Domain {
     fn broadcast_query_runner(
         self: &Arc<Self>,
     ) -> Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync> {
-        let broadcast = Arc::downgrade(self);
+        let domain = Arc::downgrade(self);
         Arc::new(move |query: &str| {
-            let factory = broadcast
-                .upgrade()
-                .ok_or("broadcast session factory is stopped")?;
-            factory
-                .advanced_sys_session_pool()
-                .with_session(|lease| {
-                    lease.with_session_context(|context| {
-                        let mut slot = cluster_stats_session(context)
-                            .state
-                            .session
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let session = slot.as_mut().ok_or_else(|| {
-                            tidb_syssession::SysSessionError::new("broadcast session is closed")
-                        })?;
-                        // Go `pbToBroadcastQuery` plans the statement with
-                        // `IsFromRemote`, so it runs here and is never
-                        // broadcast again.
-                        session.from_remote = true;
-                        let result = (|| -> Result<(), String> {
-                            let mut result = session.node_conn().execute(query).map_err(|e| e.message)?;
-                            let source = result.source();
-                            source.finish().map_err(|e| e.to_string())?;
-                            source.close().map_err(|e| e.to_string())?;
-                            Ok(())
-                        })();
-                        session.from_remote = false;
-                        if result.is_err() {
-                            lease.avoid_reuse();
-                        }
-                        Ok(result)
-                    })
-                })
-                .map_err(|e| e.to_string())?
+            let domain = domain.upgrade().ok_or("the node's domain is stopped")?;
+            // Go `pbToBroadcastQuery` plans the statement with `IsFromRemote`,
+            // so it runs here and is never broadcast again.
+            run_on_internal_session(&domain, query, true)
         })
     }
 
     fn http_global_setter(
         self: &Arc<Self>,
     ) -> Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync> {
-        let factory = Arc::downgrade(self);
+        let domain = Arc::downgrade(self);
         Arc::new(move |name: &str, value: &str| {
                 // Only the fixed handler names and validated ON/OFF values enter SQL.
                 if !matches!(
@@ -108,38 +107,8 @@ impl DomainSessionSettings for Domain {
                 {
                     return Err("invalid HTTP global setting".into());
                 }
-                let factory = factory
-                    .upgrade()
-                    .ok_or("settings session factory is stopped")?;
-                factory
-                    .advanced_sys_session_pool()
-                    .with_session(|lease| {
-                        lease.with_session_context(|context| {
-                            let mut slot = cluster_stats_session(context)
-                                .state
-                                .session
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let session = slot.as_mut().ok_or_else(|| {
-                                tidb_syssession::SysSessionError::new("settings session is closed")
-                            })?;
-                            let result = (|| -> Result<(), String> {
-                                let mut result = session
-                                    .node_conn()
-                                    .execute(&format!("SET GLOBAL {name} = '{value}'"))
-                                    .map_err(|e| e.message)?;
-                                let source = result.source();
-                                source.finish().map_err(|e| e.to_string())?;
-                                source.close().map_err(|e| e.to_string())?;
-                                Ok(())
-                            })();
-                            if result.is_err() {
-                                lease.avoid_reuse();
-                            }
-                            Ok(result)
-                        })
-                    })
-                    .map_err(|e| e.to_string())?
+                let domain = domain.upgrade().ok_or("the node's domain is stopped")?;
+                run_on_internal_session(&domain, &format!("SET GLOBAL {name} = '{value}'"), false)
             })
     }
 }

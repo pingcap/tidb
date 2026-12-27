@@ -58,7 +58,7 @@ impl KvTablePartitionReorg for TableCommon {
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<ReorgBatch, KvTableError> {
         let decode_context = RowDecodeContext::for_write(ctx);
-        let decoder = crate::table_backfill::reorg_row_decoder(self, &decode_context)?;
+        let decoder = self.row_decoder(None, &decode_context)?;
         // Go `fetchRowColVals`: the records with their raw values.
         let mut records: Vec<(Vec<u8>, TableHandle, Vec<Datum>, Vec<u8>)> = Vec::new();
         let mut task_done = false;

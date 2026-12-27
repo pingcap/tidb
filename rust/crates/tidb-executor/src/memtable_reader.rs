@@ -152,7 +152,7 @@ pub struct ViewerState {
     /// The lock-wait reader `DATA_LOCK_WAITS` queries.
     pub data_lock_waits: Option<Arc<dyn DataLockWaitsProvider>>,
     /// The store client the TiFlash system tables query TiFlash through.
-    pub tiflash_system_table: Option<Arc<dyn tidb_kv::tiflash_system_table::TiFlashSystemTableClient>>,
+    pub tiflash_client: Option<Arc<dyn tidb_kv::tiflash_client::TiFlashClient>>,
     /// The cluster's discovery and diagnostics clients; absent for a session
     /// no server front end owns, which reads these tables as empty.
     pub cluster_topology: Option<Arc<tidb_domain::cluster_topology::ClusterTopology>>,
@@ -462,7 +462,7 @@ impl MemTableRetriever for InstanceStateRetriever {
             ));
         }
         if table.go_lower_eq("ANALYZE_STATUS") {
-            return crate::show::stats::data_for_analyze_status_helper(
+            return crate::infoschema_reader::data_for_analyze_status_helper(
                 self.viewer.analyze_status.as_deref(),
                 &ctx.statement_memory().execution_context(),
                 &self.viewer.visibility,
@@ -495,7 +495,7 @@ impl MemTableRetriever for InstanceStateRetriever {
                 extractor,
                 &stores,
                 crate::tiflash_system_table_keyspace::viewer_keyspace_id(self.viewer.keyspace.as_deref())?,
-                self.viewer.tiflash_system_table.as_deref(),
+                self.viewer.tiflash_client.as_deref(),
                 catalog,
             );
         }
@@ -647,7 +647,7 @@ pub fn exec_restricted_sql_with_options(
 pub fn memory_usage_table_rows() -> Vec<Vec<tidb_datatype::Datum>> {
     use std::sync::atomic::Ordering;
 
-    use tidb_datatype::{core_time_from_datetime, CoreTime, Datum, Time, TimeType};
+    use tidb_datatype::{from_go_time, CoreTime, Datum, Time, TimeType};
 
     let stats = tidb_memory::read_mem_stats();
     let current_ops = tidb_servermemorylimit::IS_KILLING
@@ -659,7 +659,7 @@ pub fn memory_usage_table_rows() -> Vec<Vec<tidb_datatype::Datum>> {
         .unwrap_or_else(|error| error.into_inner())
         .map(|value| {
             Datum::new_time(
-                Time::new(core_time_from_datetime(value), TimeType::DateTime, 0)
+                Time::new(from_go_time(value), TimeType::DateTime, 0)
                     .expect("fsp 0 is valid"),
             )
         })
@@ -860,7 +860,7 @@ pub fn set_data_for_client_errors_summary(
     keyspace: &str,
 ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
     use chrono::{DateTime, Local};
-    use tidb_datatype::{core_time_from_datetime, CoreTime, Datum, Time, TimeType};
+    use tidb_datatype::{from_go_time, CoreTime, Datum, Time, TimeType};
     use tidb_errno::infoschema::{self, ErrorStats};
 
     fn text(value: &str) -> Datum {
@@ -875,7 +875,7 @@ pub fn set_data_for_client_errors_summary(
         let time = match value {
             Some(value) => {
                 let local: DateTime<Local> = value.into();
-                Time::new(core_time_from_datetime(local), TimeType::Timestamp, 0)
+                Time::new(from_go_time(local), TimeType::Timestamp, 0)
             }
             None => Time::new(CoreTime::from_raw(0), TimeType::Timestamp, 0),
         }
@@ -1054,7 +1054,7 @@ mod restricted_sql_tests {
 
     /// Answers the request source its context carries, or fails with the
     /// statement error it holds.
-    struct SourceEcho(Option<tidb_store_driver_error::sql_query_error::SqlQueryError>);
+    struct SourceEcho(Option<tidb_terror::MysqlError>);
 
     impl tidb_sqlexec::RestrictedSqlExecutor for SourceEcho {
         fn parse_with_params(
@@ -1125,7 +1125,7 @@ mod restricted_sql_tests {
             ]]
         );
 
-        let missing = tidb_store_driver_error::sql_query_error::SqlQueryError::new(
+        let missing = tidb_terror::MysqlError::new(
             1146,
             *b"42S02",
             "Table 'mysql.tidb' doesn't exist",

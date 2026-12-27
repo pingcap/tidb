@@ -18,7 +18,7 @@
 use tidb_ast::{
     Assignment, BatchDml, BatchDmlDryRun, BatchDmlStmt, ColumnOrUserVar, DeleteKind, DeleteStmt,
     DistributeTableStmt, Expr, ImportIntoStmt, ImportSource, InsertStmt,
-    StatementPriority, UnaryOp, UpdateKind, UpdateStmt,
+    StatementPriority, UpdateKind, UpdateStmt,
 };
 
 use crate::{prec, PResult, Parser};
@@ -162,45 +162,6 @@ impl<'sql> Parser<'sql> {
             source,
             options,
         })
-    }
-
-    /// Go's `SignedLiteral` production used only by IMPORT options:
-    /// literals, or `+`/`-` directly followed by a numeric literal. Parse at
-    /// unary precedence after checking the first token, so a general binary
-    /// expression cannot accidentally enter this literal-only grammar.
-    pub(crate) fn parse_import_signed_literal(&mut self) -> PResult<Expr> {
-        if self.is_op("+") || self.is_op("-") {
-            let operator = if self.is_op("+") {
-                UnaryOp::Plus
-            } else {
-                UnaryOp::Minus
-            };
-            self.advance();
-            if !matches!(
-                self.peek().kind,
-                TokenKind::IntLit | TokenKind::FloatLit | TokenKind::DecLit
-            ) {
-                return Err(self.err_here("expected numeric IMPORT option literal"));
-            }
-            return Ok(Expr::Unary(
-                operator,
-                Box::new(self.parse_expr(prec::UNARY)?),
-            ));
-        }
-        if !matches!(
-            self.peek().kind,
-            TokenKind::IntLit
-                | TokenKind::FloatLit
-                | TokenKind::DecLit
-                | TokenKind::Str
-                | TokenKind::CharsetIntroducer
-                | TokenKind::HexLit
-                | TokenKind::BitLit
-        ) && !(self.is_kw(kw::NULL) || self.is_kw(kw::TRUE) || self.is_kw(kw::FALSE))
-        {
-            return Err(self.err_here("expected IMPORT option literal"));
-        }
-        self.parse_expr(prec::UNARY)
     }
 
     /// Parses TiDB's non-transactional DML wrapper directly from

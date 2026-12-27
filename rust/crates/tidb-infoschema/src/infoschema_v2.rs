@@ -280,6 +280,19 @@ struct Indexes {
     specials: HashMap<String, (GoShared<DBInfo>, HashMap<String, Arc<CachedTable>>)>,
 }
 
+impl Indexes {
+    /// Go `Data.add`'s name and ID entries of a table.
+    fn add_table_item(&mut self, item: TableItem) {
+        let ver = item.schema_version;
+        self.by_name.set(
+            (item.db_name.lowercase().into(), item.table_name.lowercase().into()),
+            ver,
+            Some(item.clone()),
+        );
+        self.by_id.set(item.table_id, ver, Some(item));
+    }
+}
+
 /// Go `Data`: shared by current and historical InfoSchemaV2 images.
 #[derive(Debug)]
 pub struct Data {
@@ -367,16 +380,7 @@ impl Data {
     /// Go `Data.addTableItem` for ordinary names during a V2 full load.
     pub fn add_table_item(&self, item: TableItem) {
         let mut idx = self.indexes.write().unwrap();
-        idx.by_name.set(
-            (
-                item.db_name.lowercase().into(),
-                item.table_name.lowercase().into(),
-            ),
-            item.schema_version,
-            Some(item.clone()),
-        );
-        idx.by_id
-            .set(item.table_id, item.schema_version, Some(item));
+        idx.add_table_item(item);
     }
     /// Go `Data.add`, including partition and resident special-attribute indexes.
     pub fn add(&self, item: TableItem, table: CachedTable) {
@@ -395,15 +399,7 @@ impl Data {
     pub fn add_table_info(&self, item: TableItem, info: GoShared<TableInfo>) {
         let mut idx = self.indexes.write().unwrap();
         let ver = item.schema_version;
-        idx.by_name.set(
-            (
-                item.db_name.lowercase().into(),
-                item.table_name.lowercase().into(),
-            ),
-            ver,
-            Some(item.clone()),
-        );
-        idx.by_id.set(item.table_id, ver, Some(item.clone()));
+        idx.add_table_item(item.clone());
         let ti = info.read();
         if ti.temp_table_type == tidb_model::TempTableType::GLOBAL {
             idx.global_temporary_tables
@@ -1019,8 +1015,7 @@ impl InfoSchemaV2 {
 }
 fn not_exists(schema: &str, table: &str) -> ClusterCatalogError {
     ClusterCatalogError::Sql(tidb_terror::MysqlError::from_terror(
-        &crate::infoschema_errors::ERR_TABLE_NOT_EXISTS
-            .fast_gen_by_args(&[schema.to_owned().into(), table.to_owned().into()]),
+        &crate::err_table_not_exists(schema, table),
     ))
 }
 

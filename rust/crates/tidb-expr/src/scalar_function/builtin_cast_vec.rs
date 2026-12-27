@@ -29,7 +29,7 @@ pub(super) fn eval(
     let arg = &function.args[0];
     if source == EvalType::String
         && matches!(target, EvalType::Int | EvalType::Real | EvalType::Decimal)
-        && super::is_numeric_binary_literal(arg)
+        && crate::builtin::is_binary_literal(arg)
     {
         return vec_eval::eval_into(arg, target, ctx, input, result);
     }

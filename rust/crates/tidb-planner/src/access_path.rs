@@ -18,6 +18,7 @@
 //! before physical index conversion. Both are explicit at this boundary, so a
 //! generic Rust candidate cannot silently become an index scan.
 
+use tidb_model::TableInfoHolder;
 use tidb_planner_util::path::{IndexLookUpPushDownByType, AccessPath};
 use tidb_planner_core_operator_logicalop::data_source::PossibleAccessPath;
 use tidb_sessionctx::{IndexLookUpPushDownPolicy, IndexLookupPushDownSession};
@@ -930,6 +931,7 @@ pub fn index_is_available_by_hints(
 
 #[cfg(test)]
 mod enumeration_tests {
+    use tidb_model::TableInfoHolder;
     use std::collections::BTreeMap;
 
     use super::{get_possible_access_paths as enumerate_possible_access_paths};

@@ -1,5 +1,6 @@
 //! Go `schema.go` and the `UnmarshalJSON` of every keyword.
 
+use tidb_goruntime::go_json::value_kind;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -177,7 +178,7 @@ impl Schema {
             Some(id) => {
                 return Err(ParseError::Type(format!(
                     "json: cannot unmarshal {} into Go struct field _schema.$id of type string",
-                    kind_name(id)
+                    value_kind(id)
                 )))
             }
         };
@@ -289,7 +290,7 @@ impl Schema {
                     if !value.is_array() && !value.is_null() {
                         return Err(ParseError::Type(format!(
                             "json: cannot unmarshal {} into Go struct field {place} of type []string",
-                            kind_name(value)
+                            value_kind(value)
                         )));
                     }
                     required.insert(key.clone(), strings(value, "[]string", &place)?);
@@ -384,23 +385,12 @@ impl Keyword {
     }
 }
 
-fn kind_name(value: &Json) -> &'static str {
-    match value {
-        Json::Null => "null",
-        Json::Bool(_) => "bool",
-        Json::Number(_) => "number",
-        Json::String(_) => "string",
-        Json::Array(_) => "array",
-        Json::Object(_) => "object",
-    }
-}
-
 fn cannot_unmarshal(value: &str, ty: &str) -> ParseError {
     ParseError::Type(format!("json: cannot unmarshal {value} into Go value of type {ty}"))
 }
 
 fn type_error(value: &Json, ty: &str) -> ParseError {
-    cannot_unmarshal(kind_name(value), ty)
+    cannot_unmarshal(value_kind(value), ty)
 }
 
 // Go's decoder leaves a target at its zero value for a JSON `null`.
@@ -478,7 +468,7 @@ fn strings(value: &Json, ty: &str, place: &str) -> Result<Vec<String>, ParseErro
         Json::String(text) => Ok(text.clone()),
         _ => Err(ParseError::Type(format!(
             "json: cannot unmarshal {} into {place}.{index} of type string",
-            kind_name(item)
+            value_kind(item)
         ))),
     };
     array(value, ty)?.iter().enumerate().map(element).collect()

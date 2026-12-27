@@ -10,12 +10,7 @@ pkg/bindinfo	utils.go	Debug	unexpected statement type when generating bind SQL
 pkg/bindinfo	utils.go	Info	update binding usage info to storage
 pkg/config	config.go	Warn	skip invalid error message extension config
 pkg/ddl	add_column.go	Error	set default value failed
-pkg/ddl	add_column.go	Info	run add column job
 pkg/ddl	add_column.go	Warn	decode enum binary literal to utf-8 failed
-pkg/ddl	affinity.go	Warn	failed to delete retired affinity groups during rolling upgrade
-pkg/ddl	affinity.go	Warn	failed to inspect job args for post-commit affinity cleanup
-pkg/ddl	affinity.go	Warn	failed to resolve retired affinity groups during rolling upgrade
-pkg/ddl	affinity.go	Warn	unknown TiDB topology, keep retired affinity groups for GC after the safe point
 pkg/ddl	affinity_reconcile.go	Debug	skip affinity reconcile because PD does not support affinity API
 pkg/ddl	affinity_reconcile.go	Debug	skip affinity reconcile round because InfoCache has not synced snapshot schema version
 pkg/ddl	affinity_reconcile.go	Info	abort affinity reconcile 
@@ -33,185 +28,56 @@ pkg/ddl	affinity_reconcile.go	Warn	get session for affinity reconcile failed
 pkg/ddl	affinity_reconcile.go	Warn	reconcile failed to create missing affinity groups in PD
 pkg/ddl	affinity_reconcile.go	Warn	reconcile failed to delete orphan affinity groups from PD
 pkg/ddl	affinity_reconcile.go	Warn	session pool is unavailable for affinity reconcile
-pkg/ddl	backfilling.go	Debug	backfill worker got task
 pkg/ddl	backfilling.go	Error	adjust ddl job config failed
-pkg/ddl	backfilling.go	Error	cannot register new engine
-pkg/ddl	backfilling.go	Info	backfill worker exit
 pkg/ddl	backfilling.go	Info	backfill worker exit on context done
-pkg/ddl	backfilling.go	Info	backfill worker exit on error
-pkg/ddl	backfilling.go	Info	get backfill range task, change end key
-pkg/ddl	backfilling.go	Info	get backfill range task, get reverse key failed
 pkg/ddl	backfilling_clean_s3.go	Warn	failed to parse cloud storage uri
 pkg/ddl	backfilling_dist_scheduler.go	Error	meet empty kv group when getting subtask summary
-pkg/ddl	backfilling_dist_scheduler.go	Info	available local disk space resource
-pkg/ddl	backfilling_dist_scheduler.go	Info	calculate region batch
-pkg/ddl	backfilling_dist_scheduler.go	Warn	invalid modify type
-pkg/ddl	backfilling_merge_temp.go	Info	initialize merge temp index executor by meta
-pkg/ddl	backfilling_merge_temp.go	Info	merge temp index executor clean up subtask env
-pkg/ddl	backfilling_merge_temp.go	Info	merge temp index executor run subtask
-pkg/ddl	backfilling_operators.go	Info	temp index result sink context done
-pkg/ddl	backfilling_read_index.go	Error	cannot register new engine
 pkg/ddl	backfilling_read_index.go	Error	get table range error
-pkg/ddl	cluster.go	Info	flashback cluster stats
-pkg/ddl	cluster.go	Info	send flashback request
-pkg/ddl	cluster.go	Info	send prepare flashback request
-pkg/ddl	cluster.go	Warn	Get error when do flashback
 pkg/ddl	cluster.go	Warn	flashback miss resp body
 pkg/ddl	cluster.go	Warn	prepare flashback miss resp body
-pkg/ddl	cluster.go	Warn	send request meets error
 pkg/ddl	column.go	Debug	txn fetches handle info
 pkg/ddl	column.go	Error	Element type for updateColumnWorker incorrect
-pkg/ddl	column.go	Info	start to update table row
-pkg/ddl	create_table.go	Info	Set TiFlash replica pd rule for partitioned table when creating
-pkg/ddl	create_table.go	Info	Set TiFlash replica pd rule when creating
 pkg/ddl	create_table.go	Warn	failed to roll back TTL table registration in external workload controller
-pkg/ddl	ddl.go	Debug	Job ID from meta is not consistent with requested job id,
 pkg/ddl	ddl.go	Error	Error publish schema change event
-pkg/ddl	ddl.go	Info	DDL closed
-pkg/ddl	ddl.go	Info	change global index V1 support
-pkg/ddl	ddl.go	Info	change job version in use
-pkg/ddl	ddl.go	Info	cluster compatibility checks remain pending, start detecting
-pkg/ddl	ddl.go	Info	start DDL
-pkg/ddl	ddl.go	Info	start delRangeManager OK
-pkg/ddl	ddl.go	Info	stop DDL
-pkg/ddl	ddl.go	Warn	parse server version failed
-pkg/ddl	ddl.go	Warn	start DDL init state syncer failed
-pkg/ddl	ddl.go	Warn	unknown server version, might be changed directly in config
 pkg/ddl	ddl_history.go	Info	failpoint history-ddl-jobs-limit
-pkg/ddl	ddl_tiflash_api.go	Debug	columnarProgress
-pkg/ddl	ddl_tiflash_api.go	Debug	tiflashProgress
-pkg/ddl	ddl_tiflash_api.go	Debug	updateTiFlashWriteStores finished
 pkg/ddl	ddl_tiflash_api.go	Error	failed to get session for pollTiFlashReplicaStatus
 pkg/ddl	ddl_tiflash_api.go	Error	failed to get sessionPool for refreshTiFlashTicker
 pkg/ddl	ddl_tiflash_api.go	Error	get tiflash sync progress from cache failed
 pkg/ddl	ddl_tiflash_api.go	Error	update tiflash sync progress cache failed
 pkg/ddl	ddl_tiflash_api.go	Fatal	TiFlashManagement init failed
-pkg/ddl	ddl_tiflash_api.go	Info	table has no TiFlash replica
 pkg/ddl	ddl_tiflash_api.go	Warn	refreshTiFlashPlacementRules returns error
 pkg/ddl	ddl_workerpool.go	Info	closing workerPool
-pkg/ddl	delete_range.go	Info	insert into delete-range indices
-pkg/ddl	delete_range.go	Info	insert into delete-range table
-pkg/ddl	delete_range.go	Info	start delRange emulator
 pkg/ddl	engine_attribute.go	Info	storage class: alter table settings
 pkg/ddl	engine_attribute.go	Info	storage class: create table with settings
 pkg/ddl	engine_attribute.go	Info	storage class: get settings from table info
-pkg/ddl	executor.go	Debug	DDL job is not in history, maybe not run
 pkg/ddl	executor.go	Error	Can't find related PARTITION definition in prepare stmt
-pkg/ddl	executor.go	Info	DDL job is failed
-pkg/ddl	executor.go	Info	DDL job is finished
-pkg/ddl	executor.go	Info	DDL job submitted
-pkg/ddl	executor.go	Info	DDL warnings doesn't match the warnings count
-pkg/ddl	executor.go	Info	abort batch add TiFlash replica
-pkg/ddl	executor.go	Info	finish batch add TiFlash replica
-pkg/ddl	executor.go	Info	get flashback cluster job
-pkg/ddl	executor.go	Info	processing schema table error
-pkg/ddl	executor.go	Info	skip processing table
-pkg/ddl	executor.go	Info	skip repeated processing table
-pkg/ddl	executor.go	Info	start batch add TiFlash replicas
 pkg/ddl	executor.go	Info	system variable tidb_analyze_version not found, use default value
 pkg/ddl	executor.go	Info	system variable tidb_scatter_region not found, use default value
 pkg/ddl	executor.go	Info	system variable tidb_stats_update_during_ddl not found, use default value
-pkg/ddl	executor.go	Info	too many unavailable tables, timeout
-pkg/ddl	executor.go	Info	too many unavailable tables, wait
-pkg/ddl	executor.go	Warn	Kill command could not cancel DDL job
 pkg/ddl	executor.go	Warn	admin check table before drop
 pkg/ddl	executor.go	Warn	discard internal session because tidb_enable_fast_table_check change failed
 pkg/ddl	executor.go	Warn	failed to read tidb_columnar_storage_enabled for columnar storage check: domain is unavailable
 pkg/ddl	index.go	Debug	txn fetches handle info
 pkg/ddl	index.go	Error	Element type for addIndexTxnWorker incorrect
 pkg/ddl	index.go	Error	find next partition ID failed
-pkg/ddl	index.go	Info	DDL is not the DDL owner
-pkg/ddl	index.go	Info	[ddl] run add columnar index job done
-pkg/ddl	index.go	Info	[ddl] run add index job
-pkg/ddl	index.go	Info	adjusted add-index task required slots
-pkg/ddl	index.go	Info	analyze table after create index context done
-pkg/ddl	index.go	Info	check if temp index is empty failed
-pkg/ddl	index.go	Info	index backfill state ready to merge
-pkg/ddl	index.go	Info	index backfill state running
-pkg/ddl	index.go	Info	index backfill state running, check columnar index process
-pkg/ddl	index.go	Info	job update reorg info
-pkg/ddl	index.go	Info	job update reorgInfo
-pkg/ddl	index.go	Info	run add index job done
-pkg/ddl	index.go	Info	start to add table index
-pkg/ddl	index.go	Info	start to clean up index
-pkg/ddl	index.go	Info	start to merge temp index
-pkg/ddl	index.go	Info	table is empty, skipping reorg work
-pkg/ddl	index.go	Info	task succeed, start to resume the ddl job
-pkg/ddl	index.go	Info	temp index is empty, skipping reorg work
-pkg/ddl	index.go	Warn	admin repair table : index's columns length equal to 0
-pkg/ddl	index.go	Warn	auto pause add-index DDL job because DXF task hit storage node disk full
-pkg/ddl	index.go	Warn	auto pause add-index DDL job because existing DXF task hit storage node disk full
 pkg/ddl	index.go	Warn	cannot get task manager
-pkg/ddl	index.go	Warn	check if table is empty failed
-pkg/ddl	index.go	Warn	check if temp index is empty failed
 pkg/ddl	index.go	Warn	current partition not found in the table definitions
-pkg/ddl	index.go	Warn	import index duplicate key, convert job to rollback
-pkg/ddl	index.go	Warn	job paused by user
-pkg/ddl	index.go	Warn	pause task error
-pkg/ddl	index.go	Warn	run add columnar index job failed, convert job to rollback
-pkg/ddl	index.go	Warn	run add index ingest job error
 pkg/ddl	index.go	Warn	run add index job failed, convert job to rollback, RemoveDDLReorgHandle failed
-pkg/ddl	index.go	Warn	run drop column index but syncing TiFlash schema failed
-pkg/ddl	index.go	Warn	run reorg job failed, convert job to rollback
 pkg/ddl	index_merge_tmp.go	Debug	merge temp index txn fetches handle info
-pkg/ddl	job_scheduler.go	Info	get global state and global state change
 pkg/ddl	job_scheduler.go	Info	no worker available now
 pkg/ddl	job_scheduler.go	Info	resume physical table ID from checkpoint
-pkg/ddl	job_scheduler.go	Info	scheduleLoop quit due to context canceled
-pkg/ddl	job_scheduler.go	Info	scheduleLoop quit due to context done
-pkg/ddl	job_scheduler.go	Info	the owner sets owner operator value
-pkg/ddl	job_scheduler.go	Warn	scheduleLoop failed, retrying
 pkg/ddl	job_scheduler.go	Warn	start worker watch channel closed
-pkg/ddl	job_worker.go	Debug	cancel DDL job
-pkg/ddl	job_worker.go	Debug	paused DDL job 
-pkg/ddl	job_worker.go	Debug	pausing DDL job 
-pkg/ddl	job_worker.go	Info	DDL job is cancelled normally
 pkg/ddl	job_worker.go	Info	DDL worker closed
-pkg/ddl	job_worker.go	Info	job is cancelled
-pkg/ddl	job_worker.go	Info	job is paused
-pkg/ddl	job_worker.go	Info	meet something wrong before update DDL job, shouldn't update raw args
-pkg/ddl	job_worker.go	Info	schema version doesn't change
-pkg/ddl	job_worker.go	Warn	DDL job error count exceed the limit, cancelling it now
-pkg/ddl	job_worker.go	Warn	run DDL job error
-pkg/ddl	materialized_view.go	Error	alter materialized view log purge: automatic purge schedule disabled because schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL
-pkg/ddl	materialized_view.go	Error	alter materialized view refresh: automatic refresh schedule disabled because schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL
-pkg/ddl	materialized_view.go	Warn	alter materialized view log purge: schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL
-pkg/ddl	materialized_view.go	Warn	alter materialized view refresh: failed to delete refresh alert after disabling schedule
-pkg/ddl	materialized_view.go	Warn	alter materialized view refresh: schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL
-pkg/ddl	modify_column.go	Error	the changing column has been removed
-pkg/ddl	modify_column.go	Info	precheck done, fallback to normal reorg
-pkg/ddl	modify_column.go	Info	run modify column job, find old column by name
 pkg/ddl	modify_column.go	Warn	run modify column job failed, RemoveDDLReorgHandle failed, can't convert job to rollback
-pkg/ddl	modify_column.go	Warn	run modify column job failed, convert job to rollback
-pkg/ddl	mview_schedule_expr.go	Error	create materialized view log: automatic purge schedule disabled because schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL
-pkg/ddl	mview_schedule_expr.go	Error	create materialized view: automatic refresh schedule disabled because schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL
-pkg/ddl	mview_schedule_expr.go	Warn	create materialized view log: purge schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL
-pkg/ddl	mview_schedule_expr.go	Warn	create materialized view: schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL
 pkg/ddl	mview_worker.go	Warn	load DDL error count limit failed
 pkg/ddl	owner_mgr.go	Error	close etcd client failed
 pkg/ddl	partition.go	Debug	txn fetches handle info
-pkg/ddl	partition.go	Error	Can't find INTERVAL definition in prepare stmt
-pkg/ddl	partition.go	Error	Exchange partition id changed, updating to actual id
 pkg/ddl	partition.go	Error	isPartExpr failed parsing expression!
 pkg/ddl	partition.go	Error	update tiflash sync progress cache failed
-pkg/ddl	partition.go	Info	Exchange partition id changed, updating to actual id
-pkg/ddl	partition.go	Info	Non touched partitions done
-pkg/ddl	partition.go	Info	update column and indexes
 pkg/ddl	partition.go	Warn	reorg partition job failed, RemoveDDLReorgHandle failed, can't convert job to rollback
-pkg/ddl	partition.go	Warn	reorg partition job failed, convert job to rollback
-pkg/ddl	reorg.go	Info	DDL is not the DDL owner
-pkg/ddl	reorg.go	Info	adjust range end key for old version ReorgMetas
-pkg/ddl	reorg.go	Info	get noop table range
-pkg/ddl	reorg.go	Info	job get table range
 pkg/ddl	reorg.go	Warn	owner ts mismatch, return timeout error and retry
-pkg/ddl	reorg_util.go	Info	initialize reorg meta
 pkg/ddl	reorg_util.go	Warn	store does not implement helper.Storage interface
-pkg/ddl	resource_group.go	Warn	convert to resource group failed
-pkg/ddl	resource_group.go	Warn	create resource group failed
-pkg/ddl	resource_group.go	Warn	update resource group failed
 pkg/ddl	rollingback.go	Info	run the cancelling DDL job
-pkg/ddl	rollingback.go	Info	the DDL job is cancelled normally
-pkg/ddl	rollingback.go	Warn	rollback DDL job error count exceed the limit, cancelled it now
 pkg/ddl	sanity_check.go	Error	decode job's delete range count failed
 pkg/ddl	sanity_check.go	Error	query delete range count failed
 pkg/ddl	schema.go	Warn	drop schema TTL external workload compensation failed
@@ -228,12 +94,7 @@ pkg/ddl	storage_class_transition.go	Warn	session pool is unavailable for storage
 pkg/ddl	storage_class_transition.go	Warn	storage class transition poll failed
 pkg/ddl	storage_class_transition.go	Warn	storage class transition status poll failed
 pkg/ddl	storage_class_transition.go	Warn	supersede orphaned storage class transition failed
-pkg/ddl	table.go	Error	ConfigureTiFlashPDForTable fails
 pkg/ddl	table.go	Error	DeleteTiFlashTableSyncProgress fails
-pkg/ddl	table.go	Info	Set TiFlash replica pd rule
-pkg/ddl	table.go	Info	Set TiFlash replica pd rule for partitioned table
-pkg/ddl	table.go	Info	TiFlash replica available
-pkg/ddl	table.go	Info	TiFlash replica become unavailable
 pkg/ddl	table.go	Warn	failed to delete retired table TiFlash sync progress after materialized view cutover
 pkg/ddl	table.go	Warn	truncate TTL external workload compensation failed
 pkg/ddl/ingest	disk_root.go	Info	local sort disk space check passed
@@ -253,72 +114,27 @@ pkg/ddl/tests/adminpause	ddl_stmt_cases.go	Info	TestPauseCancelAndRerun: stateme
 pkg/ddl/tests/adminpause	ddl_stmt_cases.go	Info	TestPauseCancelAndRerun: statement simple rollback ...
 pkg/distsql	distsql.go	Info	setting TryCopLiteWorker for test
 pkg/domain	domain.go	Debug	No need to watch tiflash_compute store cache for non-tikv store
-pkg/domain	domain.go	Debug	closest replica read is not enabled, skip check!
 pkg/domain	domain.go	Debug	loadSigningCertLoop exited.
-pkg/domain	domain.go	Debug	server contains no 'zone' label, disable closest replica read
 pkg/domain	domain.go	Debug	tiflash_compute store cache invalied, will update next query
 pkg/domain	domain.go	Error	WatchTiFlashComputeNodeChange watch channel closed
 pkg/domain	domain.go	Error	retrieveServerIDSession.NewSession fail
-pkg/domain	domain.go	Info	LoadSysVarCacheLoop exited.
-pkg/domain	domain.go	Info	PlanReplayerTaskCollectHandle exited.
-pkg/domain	domain.go	Info	PlanReplayerTaskCollectHandle started
 pkg/domain	domain.go	Info	PlanReplayerTaskDumpHandle exited.
 pkg/domain	domain.go	Info	PlanReplayerTaskDumpHandle started
-pkg/domain	domain.go	Info	WatchTiFlashComputeNodeChange exit
-pkg/domain	domain.go	Info	analyzeJobsCleanupWorker exited.
-pkg/domain	domain.go	Info	asyncLoadStats exited.
-pkg/domain	domain.go	Info	autoAnalyzeWorker exited.
-pkg/domain	domain.go	Info	closestReplicaReadCheckLoop exited.
-pkg/domain	domain.go	Info	deltaUpdateTickerWorker started.
-pkg/domain	domain.go	Info	domain closed
 pkg/domain	domain.go	Info	don't run ttl job manager
-pkg/domain	domain.go	Info	dumpColStatsUsageWorker exited.
-pkg/domain	domain.go	Info	dumpColStatsUsageWorker started.
-pkg/domain	domain.go	Info	dumpFileGcChecker exited.
-pkg/domain	domain.go	Info	dumpFileGcChecker started
-pkg/domain	domain.go	Info	gcStatsWorker exit preprocessing finished
-pkg/domain	domain.go	Info	gcStatsWorker exited.
-pkg/domain	domain.go	Info	gcStatsWorker ready to release owner
-pkg/domain	domain.go	Info	gcStatsWorker started.
-pkg/domain	domain.go	Info	globalBindHandleWorkerLoop exited.
-pkg/domain	domain.go	Info	globalConfigSyncerKeeper exited.
 pkg/domain	domain.go	Info	global_kill_test is enabled
-pkg/domain	domain.go	Info	indexUsageWorker exited.
 pkg/domain	domain.go	Info	instance plan eviction
-pkg/domain	domain.go	Info	loadPrivilegeInLoop exited.
-pkg/domain	domain.go	Info	loadStatsWorker exited.
 pkg/domain	domain.go	Info	loading system keyspace info schema
 pkg/domain	domain.go	Info	planCacheEvictTrigger exited.
 pkg/domain	domain.go	Info	planCacheMetricsAndVars exited.
-pkg/domain	domain.go	Info	readTableCostWorker exited.
-pkg/domain	domain.go	Info	start load stats sub workers
-pkg/domain	domain.go	Info	tidb server adaptive closest replica read is changed
 pkg/domain	domain.go	Info	topNSlowQueryLoop exited.
 pkg/domain	domain.go	Recover	loadBindingLoop
 pkg/domain	domain.go	Recover	planCacheEvictTrigger
 pkg/domain	domain.go	Recover	planCacheMetricsAndVars
 pkg/domain	domain.go	Recover	topNSlowQueryLoop
 pkg/domain	domain.go	Warn	LoadSysVarCacheLoop loop watch channel closed
-pkg/domain	domain.go	Warn	campaign owner failed
-pkg/domain	domain.go	Warn	gcStatsWorker exit preprocessing timeout, force exiting
 pkg/domain	domain.go	Warn	load privilege loop watch channel closed
 pkg/domain	domain.go	Warn	non tikv store, stop begin Advancer.
 pkg/domain	domain.go	Warn	notify update privilege message too large
-pkg/domain	plan_replayer.go	Debug	collect plan replayer task success
-pkg/domain	plan_replayer.go	Info	dumpFileGcChecker successful
-pkg/domain	plan_replayer.go	Info	planReplayerTaskDumpWorker exited.
-pkg/domain	plan_replayer.go	Info	planReplayerTaskDumpWorker started.
-pkg/domain	plan_replayer.go	Warn	collect plan replayer task failed
-pkg/domain	plan_replayer.go	Warn	delete mysql.plan_replayer_status record failed
-pkg/domain	plan_replayer.go	Warn	discard one plan replayer dump task
-pkg/domain	plan_replayer.go	Warn	dump task result failed
-pkg/domain	plan_replayer.go	Warn	failed to get server info
-pkg/domain	plan_replayer.go	Warn	generate task file failed
-pkg/domain	plan_replayer.go	Warn	get global ext storage failed
-pkg/domain	plan_replayer.go	Warn	insert mysql.plan_replayer_status record failed
-pkg/domain	plan_replayer.go	Warn	parseTime failed
-pkg/domain	plan_replayer.go	Warn	remove file failed
-pkg/domain	plan_replayer.go	Warn	walk dir failed
 pkg/domain	plan_replayer_dump.go	Info	dump file failed
 pkg/domain	plan_replayer_dump.go	Info	start to dump plan replayer result
 pkg/domain	plan_replayer_dump.go	Warn	Closing zip file failed
@@ -338,8 +154,6 @@ pkg/domain/crossks	global_vars.go	Warn	global variable cache watch channel close
 pkg/domain/crossks	global_vars.go	Warn	reload global variable cache failed
 pkg/domain/infosync	info.go	Debug	CalculateColumnarIndexProgress
 pkg/domain/infosync	info.go	Debug	ReportMinStartTS
-pkg/domain/infosync	info.go	Debug	columnarProgress
-pkg/domain/infosync	info.go	Debug	tiflashProgress
 pkg/domain/infosync	info.go	Debug	updateTiFlashStores finished
 pkg/domain/infosync	info.go	Error	GetTiFlashProgressFromCache get info sync failed
 pkg/domain/infosync	info.go	Info	SetTiFlashPlacementRule
@@ -372,146 +186,50 @@ pkg/executor	adapter.go	Error	close recordSet error
 pkg/executor	adapter.go	Error	got error when reset cte storage, should check if the spill disk file deleted or not
 pkg/executor	adapter.go	Error	invalid executor type, not PointGetExecutor for point get path
 pkg/executor	adapter.go	Error	log audit log failure
-pkg/executor	adapter.go	Info	Transaction abort for the safety of lazy uniqueness check. 
 pkg/executor	adapter.go	Warn	execute sql panic
 pkg/executor	adapter.go	Warn	fail to find prepared ast for dumping plan replayer
 pkg/executor	adapter.go	Warn	fail to generate plan info
 pkg/executor	adapter.go	Warn	kill, this SQL might be stuck in the network stack while writing packets to the client.
-pkg/executor	admin.go	Info	clean up dangling index
-pkg/executor	analyze.go	Error	failed to get server info
-pkg/executor	analyze.go	Error	receive error when saving analyze results
-pkg/executor	analyze.go	Info	save analyze results concurrently
-pkg/executor	analyze.go	Info	save analyze results in single-thread
 pkg/executor	analyze.go	Warn	Unknown partition ID in analyze task
 pkg/executor	analyze.go	Warn	Unknown table ID in analyze task
-pkg/executor	analyze.go	Warn	analyze worker exits because the whole analyze task is aborted
 pkg/executor	analyze_col_sampling.go	Warn	analyze ndv for special index panicked
-pkg/executor	analyze_col_sampling.go	Warn	analyze subBuildWorker panicked
 pkg/executor	analyze_idx.go	Warn	nil CMS in response
 pkg/executor	analyze_utils.go	Warn	Information about TiKV store status can be gotten only when the storage is TiKV
 pkg/executor	batch_checker.go	Warn	get key string failed
-pkg/executor	brie.go	Info	BRIE job canceled.
 pkg/executor	check_table_index.go	Error	close record set failed
-pkg/executor	check_table_index.go	Info	check index handle failed
-pkg/executor	check_table_mv_index.go	Warn	compare mv-index checksum by bucket reaches time limit
-pkg/executor	checksum.go	Info	got one checksum result
-pkg/executor	compact_table.go	Info	Begin compacting table in a store
-pkg/executor	compact_table.go	Info	Compact physical table skipped
-pkg/executor	compact_table.go	Info	Compact table finished in a store
-pkg/executor	compact_table.go	Info	Compact table in progress
-pkg/executor	compact_table.go	Warn	Compact table failed
 pkg/executor	compiler.go	Error	compile SQL panic
 pkg/executor	coprocessor.go	Debug	handle coprocessor stream request
-pkg/executor	cte.go	Error	cte got error
 pkg/executor	delete.go	Error	schema columns and fields mismatch
-pkg/executor	distsql.go	Error	build table reader failed
-pkg/executor	distsql.go	Error	build table reader from handles failed
-pkg/executor	distsql.go	Error	close Select result failed
-pkg/executor	distsql.go	Warn	table reader fetch next chunk failed
-pkg/executor	grant.go	Error	rollback error occur at grant privilege
 pkg/executor	import_into.go	Error	close importer failed
 pkg/executor	import_into.go	Error	flush stats failed
 pkg/executor	import_into.go	Info	get job importer
 pkg/executor	index_merge_reader.go	Debug	intersectionProcessWorker build tasks
 pkg/executor	index_merge_reader.go	Debug	intersectionProcessWorker handle tasks
 pkg/executor	index_merge_reader.go	Debug	worker finish without panic
-pkg/executor	index_merge_reader.go	Error	IndexMergeReaderExecutor.syncErr
-pkg/executor	index_merge_reader.go	Error	build table reader failed
-pkg/executor	index_merge_reader.go	Error	build table reader from handles failed
-pkg/executor	index_merge_reader.go	Error	close Select result failed
-pkg/executor	index_merge_reader.go	Error	close Select result failed:
-pkg/executor	index_merge_reader.go	Error	open Select result failed:
-pkg/executor	index_merge_reader.go	Warn	table reader fetch next chunk failed
-pkg/executor	infoschema_reader.go	Warn	check table-rule failed
-pkg/executor	infoschema_reader.go	Warn	decode key failed
-pkg/executor	infoschema_reader.go	Warn	decode table ID from rule failed
-pkg/executor	infoschema_reader.go	Warn	failed to decode resource group tag
-pkg/executor	infoschema_reader.go	Warn	get remaining duration failed
 pkg/executor	infoschema_reader.go	Warn	marshal decoded key info to JSON failed
-pkg/executor	insert.go	Error	get old row failed when insert on dup
 pkg/executor	insert_common.go	Debug	time truncated error
 pkg/executor	insert_common.go	Debug	truncated/wrong value error
-pkg/executor	insert_common.go	Error	get old row failed when replace
 pkg/executor	load_data.go	Error	LOAD DATA get charset failed
 pkg/executor	load_data.go	Error	close local reader failed
-pkg/executor	load_data.go	Error	commit error CheckAndInsert
 pkg/executor	load_data.go	Error	commitWork panicked
 pkg/executor	load_data.go	Error	failed to get row
-pkg/executor	load_data.go	Error	load local data failed
 pkg/executor	load_data.go	Error	process routine panicked
-pkg/executor	load_data.go	Info	batch limit hit when inserting rows
-pkg/executor	load_data.go	Info	commit one task success
 pkg/executor	load_data.go	Info	load data query interrupted quit data processing
-pkg/executor	mlog_purge.go	Warn	mv maintenance: failed to restore TiFlash thread limit
-pkg/executor	mlog_purge.go	Warn	mv maintenance: failed to restore isolation read engines
-pkg/executor	mlog_purge.go	Warn	mv maintenance: failed to restore materialized view enablement
-pkg/executor	mlog_purge.go	Warn	mv maintenance: failed to restore memory quota
-pkg/executor	mlog_purge.go	Warn	purge materialized view log: failed to finalize purge history after retry
-pkg/executor	mlog_purge.go	Warn	purge materialized view log: failed to restore session variable
 pkg/executor	mv_refresh_observability.go	Warn	dry run refresh materialized view: failed to restore materialized view enablement
-pkg/executor	mview_refresh.go	Error	Materialized_view_refresh_failed
-pkg/executor	mview_refresh.go	Error	refresh materialized view advisory lock cleanup invariant violated
-pkg/executor	mview_refresh.go	Error	refresh materialized view: automatic refresh schedule disabled because NEXT expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL
-pkg/executor	mview_refresh.go	Info	refresh materialized view complete out-of-place is slow
-pkg/executor	mview_refresh.go	Info	refresh materialized view is slow
 pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to apply tidb_mv_maintain_isolation_read_engines to tidb_isolation_read_engines, fallback to current session value
 pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to apply tidb_mv_maintain_mem_quota to tidb_mem_quota_query, fallback to current session value
 pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to restore tidb_isolation_read_engines after maintenance
 pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to restore tidb_mem_quota_query after using tidb_mv_maintain_mem_quota
-pkg/executor	mview_refresh.go	Warn	refresh materialized view: failed to finalize refresh history after retry
-pkg/executor	mview_refresh.go	Warn	refresh materialized view: failed to mark refresh_failed alert
-pkg/executor	plan_replayer.go	Debug	plan replayer: skip error
-pkg/executor	plan_replayer.go	Debug	plan replayer: skip existing schema item
-pkg/executor	plan_replayer.go	Info	collect plan replayer task success
-pkg/executor	plan_replayer.go	Warn	collect task failed
-pkg/executor	plan_replayer.go	Warn	insert mysql.plan_replayer_status record failed
-pkg/executor	plan_replayer.go	Warn	remove mysql.plan_replayer_status record failed
 pkg/executor	prepared.go	Warn	rebuild plan in EXECUTE statement failed
-pkg/executor	revoke.go	Error	rollback error occur at grant privilege
-pkg/executor	select.go	Info	limit executor close takes a long time
-pkg/executor	select.go	Warn	Failed to restore the variable after SET_VAR hint
 pkg/executor	select.go	Warn	ResetContextOfStmt panicked
 pkg/executor	set.go	Info	load snapshot info schema
 pkg/executor	set.go	Warn	failed to load effective external workload GC life time
 pkg/executor	set.go	Warn	failed to parse effective external workload GC life time
 pkg/executor	set.go	Warn	failed to update external workload GC life time
-pkg/executor	show.go	Info	fillDistributionJobToChunk
-pkg/executor	simple.go	Debug	execute rollback statement
-pkg/executor	simple.go	Error	Failed to broadcast flush stats delta command
-pkg/executor	simple.go	Error	Failed to broadcast refresh stats command
-pkg/executor	simple.go	Error	Failed to check caching_sha2_password
-pkg/executor	simple.go	Error	Failed to dump stats delta to KV from remote
-pkg/executor	simple.go	Error	Failed to dump stats delta to KV on the current instance
 pkg/executor	simple.go	Error	Failed to format flush stats delta statement
 pkg/executor	simple.go	Error	Failed to format refresh stats statement
-pkg/executor	simple.go	Error	Failed to refresh stats from remote
-pkg/executor	simple.go	Error	Failed to refresh stats on the current instance
-pkg/executor	simple.go	Info	Killed remote connection
-pkg/executor	simple.go	Info	Killing connection in current instance redirected from remote TiDB
-pkg/executor	simple.go	Info	No table in the database when flushing stats delta
-pkg/executor	simple.go	Info	No table in the database when refreshing stats
-pkg/executor	simple.go	Info	No valid database or table to flush stats delta
-pkg/executor	simple.go	Info	No valid database or table to refresh stats
-pkg/executor	simple.go	Info	Successfully broadcast query
-pkg/executor	simple.go	Info	Successfully dumped stats delta to KV from remote
-pkg/executor	simple.go	Info	Successfully dumped stats delta to KV on the current instance
-pkg/executor	simple.go	Info	Successfully refreshed statistics from remote
-pkg/executor	simple.go	Info	Successfully refreshed statistics on the current instance
-pkg/executor	simple.go	Info	execute reload tls
-pkg/executor	simple.go	Warn	Fail to create user
-pkg/executor	simple.go	Warn	Failed to find database when flushing stats delta
-pkg/executor	simple.go	Warn	Failed to find database when refreshing stats
-pkg/executor	simple.go	Warn	Failed to find table when flushing stats delta
-pkg/executor	simple.go	Warn	Failed to find table when refreshing stats
 pkg/executor	slow_query.go	Error	close slow log file failed.
-pkg/executor	slow_query.go	Error	decode plan in slow log failed
-pkg/executor	slow_query.go	Warn	slow query parse slow log error
 pkg/executor	trace.go	Error	run trace close result with error
-pkg/executor	traffic.go	Error	parse time failed
-pkg/executor	traffic.go	Error	tiproxy instances number is less than input paths number
-pkg/executor	traffic.go	Error	unmarshal traffic job failed
-pkg/executor	traffic.go	Info	traffic request to tiproxy succeeds
-pkg/executor	traffic.go	Warn	tiproxy instances number is greater than input paths number, some instances won't replay
 pkg/executor/aggfuncs	builder.go	Error	Error happened when buildApproxPercentile
 pkg/executor/aggregate	agg_hash_executor.go	Warn	Memory tracker's counter is invalid
 pkg/executor/aggregate	agg_util.go	Warn	panic in Open(), close base executor and throw exception again
@@ -837,7 +555,6 @@ pkg/privilege/privileges	cache.go	Warn	mysql.role_edges missing
 pkg/privilege/privileges	cache.go	Warn	mysql.tables_priv missing
 pkg/privilege/privileges	cache.go	Warn	unsupported privilege
 pkg/privilege/privileges	cache.go	Warn	update user list is long
-pkg/privilege/privileges	privileges.go	Error	Failed to check caching_sha2_password
 pkg/privilege/privileges	privileges.go	Error	ensure user data fail
 pkg/privilege/privileges	privileges.go	Error	execute sql error
 pkg/privilege/privileges	privileges.go	Error	find role failed
@@ -855,44 +572,24 @@ pkg/privilege/privileges	privileges.go	Warn	skip unsupported SAN type
 pkg/privilege/privileges	privileges.go	Warn	verify through extension auth plugin failed
 pkg/resourcegroup/runaway	checker.go	Debug	invalid switch resource group
 pkg/server	conn.go	Debug	Could not send handshake due to connection has be closed by client-side
-pkg/server	conn.go	Debug	Write init handshake to client fail
 pkg/server	conn.go	Debug	close new context failed
 pkg/server	conn.go	Debug	close old context failed
 pkg/server	conn.go	Debug	could not close connection
 pkg/server	conn.go	Debug	flush response to client failed
-pkg/server	conn.go	Debug	init_connect complete
-pkg/server	conn.go	Debug	init_connect starting
 pkg/server	conn.go	Debug	unexpected compression algorithm value
-pkg/server	conn.go	Debug	wait handshake response fail
-pkg/server	conn.go	Debug	wait handshake response fail due to connection has be closed by client-side
 pkg/server	conn.go	Debug	write response to client failed
 pkg/server	conn.go	Debug	writeError failed
 pkg/server	conn.go	Error	Failed to get ServerInfo for uptime status
 pkg/server	conn.go	Error	authSM3 packet flush failed
-pkg/server	conn.go	Error	authSM3 packet read failed
-pkg/server	conn.go	Error	authSM3 packet write failed
 pkg/server	conn.go	Error	close pipe failed in `load data`
 pkg/server	conn.go	Error	drain connection failed in load data
 pkg/server	conn.go	Error	write query result panic
 pkg/server	conn.go	Fatal	critical error, stop the server
-pkg/server	conn.go	Info	read packet timeout because of killed connection
-pkg/server	conn.go	Info	read packet timeout, close this connection
-pkg/server	conn.go	Warn	Client without Auth Plugin support; Please upgrade client
-pkg/server	conn.go	Warn	ClientProtocol41 flag is not set, please upgrade client
 pkg/server	conn.go	Warn	Failed to get authentication method for user
-pkg/server	conn.go	Warn	Unknown Auth Plugin
 pkg/server	conn.go	Warn	authSha packet flush failed
-pkg/server	conn.go	Warn	authSha packet read failed
-pkg/server	conn.go	Warn	authSha packet write failed
-pkg/server	conn.go	Warn	authSwitchRequest response fail
-pkg/server	conn.go	Warn	authSwitchRequest response fail due to connection has be closed by client-side
-pkg/server	conn.go	Warn	failed to check the user authplugin
 pkg/server	conn.go	Warn	get character_set_client system variable failed
 pkg/server	conn.go	Warn	get character_set_results system variable failed
 pkg/server	conn.go	Warn	get sysval wait_timeout failed, use default value
-pkg/server	conn.go	Warn	got malformed handshake response
-pkg/server	conn.go	Warn	open new session or authentication failure
-pkg/server	conn.go	Warn	read handshake response failure after upgrade to TLS
 pkg/server	conn.go	Warn	unexpected statement type for Delete plan
 pkg/server	conn.go	Warn	unexpected statement type for Update plan
 pkg/server	conn_stmt.go	Error	Fail to close cursor after execution error
@@ -950,13 +647,11 @@ pkg/server/handler/tikvhandler	dxf.go	Warn	failed to set DXF schedule tune facto
 pkg/server/handler/tikvhandler	tikv_handler.go	Error	can not find the database of the table
 pkg/server/handler/tikvhandler	tikv_handler.go	Error	failed to close response body
 pkg/server/handler/tikvhandler	tikv_handler.go	Error	failed to get owner id
-pkg/server/handler/tikvhandler	tikv_handler.go	Error	failed to get server info
 pkg/server/handler/tikvhandler	tikv_handler.go	Error	failed to get session domain
 pkg/server/handler/tikvhandler	tikv_handler.go	Error	failed to resign DDL owner
 pkg/server/handler/ttlhandler	ttl.go	Error	failed to get session domain
 pkg/server/internal/parse	parse.go	Error	handshake panic
 pkg/server/internal/parse	parse.go	Error	malformed connection attributes packet
-pkg/server/internal/parse	parse.go	Warn	got malformed handshake response
 pkg/server/internal/testserverclient	server_client.go	Error	fail to connect db
 pkg/server/internal/testserverclient	server_client.go	Fatal	Unexpected result value
 pkg/server/internal/testserverclient	server_client.go	Fatal	failed to connect DB in every 10 ms
@@ -968,18 +663,9 @@ pkg/session	bootstrap.go	Warn	build list column partition value map and sorted f
 pkg/session	diagnostic.go	Info	initialize diagnostic session without bootstrap or upgrade
 pkg/session	mock_bootstrap.go	Info	mock upgrade exec
 pkg/session	mock_bootstrap.go	Info	mock upgrade to ver latest
-pkg/session	nontransactional.go	Error	Non-transactional DML failed
 pkg/session	nontransactional.go	Error	Non-transactional DML, failed to restore the DML statement
-pkg/session	nontransactional.go	Info	Non-transactional DML SQL failed
-pkg/session	nontransactional.go	Info	Non-transactional DML SQL finished successfully
-pkg/session	nontransactional.go	Info	start a Non-transactional DML
-pkg/session	nontransactional.go	Warn	Non-transactional DML worker exit because context canceled. Errors found
-pkg/session	nontransactional.go	Warn	Non-transactional DML worker exit because context canceled. No errors
 pkg/session	session.go	Debug	GetStartTSFromSession getting startTS of internal session
-pkg/session	session.go	Debug	compile SQL failed, expected for this query
 pkg/session	session.go	Error	GetStartTSFromSession failed, can't transform to session struct
-pkg/session	session.go	Error	assertion failed but cannot decode index key
-pkg/session	session.go	Error	check lastCommitTS failed
 pkg/session	session.go	Error	close EXPLAIN ANALYZE DML record set after commit error failed
 pkg/session	session.go	Error	set system variable max_allowed_packet error
 pkg/session	session.go	Error	set tidbSnapshot error
@@ -990,17 +676,10 @@ pkg/session	session.go	Fatal	bootstrap version of user keyspace must be smaller 
 pkg/session	session.go	Fatal	createSession error
 pkg/session	session.go	Fatal	start domain error
 pkg/session	session.go	Info	sysvar does not exist. sysvar cache may be stale
-pkg/session	session.go	Info	sysvar not in cache yet. sysvar cache may be stale
 pkg/session	session.go	Info	use snapshot schema
 pkg/session	session.go	Info	waiting for the SYSTEM keyspace bootstrap to complete
-pkg/session	session.go	Warn	Unknown resource group from hint
-pkg/session	session.go	Warn	cannot find table by id
 pkg/session	session.go	Warn	clean cached plan failed
-pkg/session	session.go	Warn	compile SQL failed
 pkg/session	session.go	Warn	prepare stmt dedup cache rebuild failed, fallback to full prepare
-pkg/session	session.go	Warn	run statement failed
-pkg/session	session.go	Warn	set session states error, no privilege to set resource group, skip changing resource group
-pkg/session	session.go	Warn	set session variable during decoding session states error
 pkg/session	tidb.go	Error	init domain failed
 pkg/session	tidb.go	Info	new domain
 pkg/session	txn.go	Error	txnManager failed to handle OnStmtCommit
@@ -1009,26 +688,11 @@ pkg/session	txn.go	Error	unexpected error when cancelling fair locking
 pkg/session	txn.go	Error	unexpected error when finishing fair locking
 pkg/session	txn.go	Error	unexpected error when retrying fair locking
 pkg/session	txn.go	Error	unexpected error when starting fair locking
-pkg/session	txn.go	Warn	active transaction fail
 pkg/session	upgrade_def.go	Warn	failed to close record set
 pkg/session	upgrade_run.go	Fatal	invalid metadata lock initialization policy
-pkg/session/syssession	pool.go	Error	OwnerResetState failed when put back, close it instead to avoid undetermined state
-pkg/session/syssession	pool.go	Error	TransferOwner failed when put back a session
-pkg/session/syssession	pool.go	Error	pending txn found when put back, close it instead to avoid undetermined state
-pkg/session/syssession	pool.go	Info	session pool closed, close the session directly
-pkg/session/syssession	pool.go	Info	the Session is marked as avoid-reusing when put back, close it instead
-pkg/session/syssession	session.go	Error	EnterOperation error: panic occurs, avoid to use session again
 pkg/session/txninfo	txn_info.go	Warn	Failed to marshal sql digests list as json
-pkg/sessionctx/variable	sysvar.go	Info	change resource control strict mode
-pkg/sessionctx/variable	sysvar.go	Warn	invalid concurrency value in pipelined DML resource policy
-pkg/sessionctx/variable	sysvar.go	Warn	invalid resolve_concurrency value in pipelined DML resource policy
-pkg/sessionctx/variable	sysvar.go	Warn	invalid write_throttle_ratio value in pipelined DML resource policy
-pkg/sessionctx/variable	sysvar.go	Warn	tidb_enable_shared_lock_promotion set to on would override tidb_enable_noop_functions on
-pkg/sessiontxn/internal	txn.go	Info	Try to create a new txn inside a transaction auto commit
-pkg/sessiontxn/isolation	base.go	Error	check session lastCommitTS failed
 pkg/sessiontxn/isolation	optimistic.go	Debug	init txnStartTS with MaxUint64
 pkg/sessiontxn/isolation	optimistic.go	Error	failed init txnStartTS with MaxUint64
-pkg/sessiontxn/isolation	repeatable_read.go	Warn	UpdateForUpdateTS failed
 pkg/standby	standby.go	Error	failed to shutdown standby http server
 pkg/standby	standby.go	Error	failed to write response
 pkg/standby	standby.go	Warn	failed to start tidb-server as standby
@@ -1262,7 +926,6 @@ pkg/util/dbutil	common.go	Info	create connection with snapshot
 pkg/util/dbutil	common.go	Warn	exe sql failed, will try again
 pkg/util/dbutil	common.go	Warn	get empty checksum
 pkg/util/dbutil	common.go	Warn	ignore execute sql error
-pkg/util/deadlockhistory	deadlock_history.go	Warn	decoding resource group tag encounters error
 pkg/util/disk	tempDir.go	Error	Failed to acquire exclusive lock on the temporary storage dir.
 pkg/util/disk	tempDir.go	Error	The current temporary storage dir has been occupied by another instance, 
 pkg/util/globalconn	globalconn.go	Info	global_kill_test is enabled
@@ -1279,7 +942,6 @@ pkg/util/importer	job.go	Fatal	commit transcation
 pkg/util/importer	job.go	Fatal	genRowDatas
 pkg/util/importer	parser.go	Fatal	parseRule
 pkg/util/keydecoder	keydecoder.go	Warn	Unexpected kv.Handle type
-pkg/util/keydecoder	keydecoder.go	Warn	cannot decode index key
 pkg/util/keydecoder	keydecoder.go	Warn	decode record key failed
 pkg/util/keydecoder	keydecoder.go	Warn	no schema associated with table found in infoschema
 pkg/util/keydecoder	keydecoder.go	Warn	no table found in infoschema

@@ -281,10 +281,10 @@ fn txn_write_throughput_sli_matches_source() {
 #[test]
 fn an_undetermined_cluster_commit_reaches_the_connection_fatal_identity() {
     // Go `ToTiDBErr`'s `ErrResultUndetermined` of a lost commit response.
-    let lock_error = commit_lock_error_of(tikv_client::Error::UndeterminedError(Box::new(
+    let lock_error = commit_error_of(tikv_client::Error::UndeterminedError(Box::new(
         tikv_client::Error::StringError("commit response lost".to_owned()),
     )));
-    let query_error = super::super::sql_error(lock_error);
+    let query_error = lock_error;
     assert_undetermined_closes_without_packet(&query_error);
 }
 
@@ -695,7 +695,7 @@ fn an_explicit_transaction_that_lost_the_race_fails_at_commit() {
 
 /// The `Error` row `SHOW WARNINGS` / `SHOW ERRORS` report after a failure,
 /// followed by the counts `@@warning_count` / `@@error_count` read back.
-fn assert_failure_filed(session: &mut Session, error: &SqlQueryError) {
+fn assert_failure_filed(session: &mut Session, error: &MysqlError) {
     // Go `buildShowWarningsSchema`: `Code` is an UNSIGNED column.
     let row = vec![
         Datum::new_string_datum("Error"),

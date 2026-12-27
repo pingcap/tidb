@@ -52,7 +52,7 @@ impl GlobalConfigKeeper {
         let running = Arc::clone(&syncer);
         let worker = tidb_goruntime::go::Builder::new()
             .name("global-config-syncer".into())
-            .spawn(move || {
+            .spawn(tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "globalConfigSyncerKeeper exited.", move || {
                 while let Some(item) = notifications.recv() {
                     if let Err(error) = running.store_global_config(item) {
                         // Go logs and continues. Retrying here could overwrite a
@@ -63,7 +63,7 @@ impl GlobalConfigKeeper {
                         );
                     }
                 }
-            })?;
+            }))?;
         Ok(Self {
             syncer,
             worker: Some(worker),

@@ -23,6 +23,7 @@ use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use tidb_goruntime::proc::JoinHandle;
+use tidb_goruntime::wait_group::WaitGroup;
 use std::time::{Duration, Instant};
 
 use tidb_globalconn::Allocator;
@@ -195,7 +196,7 @@ impl ServerClients {
     /// connection opens its session (`SET GLOBAL max_connections` applies).
     pub(crate) fn check_connection_count(
         &self,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         let max_connections = tidb_config::config_tree::config::get_global_config().instance.max_connections;
         // When the value of Instance.MaxConnections is 0, the number of
         // connections is unlimited.
@@ -211,7 +212,7 @@ impl ServerClients {
                     tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
                 ],
             );
-            return Err(tidb_terror::MysqlError::from_terror(&error).into());
+            return Err(tidb_terror::MysqlError::from_terror(&error));
         }
         Ok(())
     }
@@ -555,6 +556,8 @@ struct ActiveSocket {
     stream: ClientSocket,
     cancellation: ConnectionCancellation,
     idle: Arc<AtomicBool>,
+    /// Go `conn.getCtx().Session.GetCommitWaitGroup()`.
+    commits: Option<Arc<WaitGroup>>,
 }
 
 /// One connection in [`ActiveSockets`], held by the connection itself.
@@ -564,13 +567,23 @@ pub(crate) struct ActiveSocketRegistration {
     /// Go `connStatusReading` outside a transaction: the connection waits for
     /// a command and holds no work a drain must wait for.
     idle: Arc<AtomicBool>,
+    /// The address of the wait group the entry holds: a reset connection has
+    /// a new session, and so a new group.
+    commits: std::cell::Cell<usize>,
     shutdown: ShutdownHandle,
 }
 
 impl ActiveSocketRegistration {
     /// The connection is about to wait for a command (Go
-    /// `CompareAndSwapStatus(connStatusDispatching, connStatusReading)`).
-    pub(crate) fn begin_reading(&self, in_txn: bool) {
+    /// `CompareAndSwapStatus(connStatusDispatching, connStatusReading)`) in a
+    /// session whose background commits are `commits`.
+    pub(crate) fn begin_reading(&self, in_txn: bool, commits: Option<&Arc<WaitGroup>>) {
+        if let Some(commits) = commits {
+            let address = Arc::as_ptr(commits) as usize;
+            if self.commits.replace(address) != address {
+                self.sockets.set_commits(self.key, Arc::clone(commits));
+            }
+        }
         self.idle.store(!in_txn, Ordering::Release);
     }
 
@@ -619,8 +632,20 @@ impl ActiveSockets {
             stream,
             cancellation,
             idle: Arc::clone(&idle),
+            commits: None,
         });
-        ActiveSocketRegistration { key, sockets: Arc::clone(self), idle, shutdown }
+        ActiveSocketRegistration { key, sockets: Arc::clone(self), idle, commits: std::cell::Cell::new(0), shutdown }
+    }
+
+    fn set_commits(&self, key: u64, commits: Arc<WaitGroup>) {
+        if let Some(socket) = self.lock_streams().iter_mut().find(|socket| socket.key == key) {
+            socket.commits = Some(commits);
+        }
+    }
+
+    /// The background commits of every connection.
+    fn commits(&self) -> Vec<Arc<WaitGroup>> {
+        self.lock_streams().iter().filter_map(|socket| socket.commits.clone()).collect()
     }
 
     fn remove(&self, key: u64) {
@@ -1341,7 +1366,8 @@ fn serve_connection_work<F: QuerySessionFactory>(
         .tls
         .as_ref()
         .and_then(|manager| manager.current());
-    if let Err(error) = serve_mysql_connection_with_runtime(
+    // The connection logs and counts its own end.
+    let _ = serve_mysql_connection_with_runtime(
         stream,
         peer_addr,
         cancellation,
@@ -1359,41 +1385,7 @@ fn serve_connection_work<F: QuerySessionFactory>(
                 .filter(|_| peer_addr.is_unix_socket() == connection.proxy_unix),
             client_registration: Some(registration),
         },
-    ) {
-        log_connection_error(&error, peer_addr);
-    }
-}
-
-/// Go's log line for a connection that ended in `error`: `onConn`'s
-/// handshake and lost-PD rejections, or `clientConn.Run`'s close reasons.
-/// A clean end of stream and a recovered panic (already logged where it was
-/// caught) log nothing more, like Go.
-fn log_connection_error(error: &MysqlConnectionError, peer_addr: PeerAddress) {
-    use tidb_protocol::PacketError;
-    let logger = tidb_logutil::bg_logger();
-    match error {
-        MysqlConnectionError::Handshake(_) => logger.warn(
-            "Server.onConn handshake",
-            &[
-                crate::zap_error(error),
-                tidb_log::Field::new("remote addr", tidb_log::Value::Str(peer_addr.remote_addr())),
-            ],
-        ),
-        MysqlConnectionError::ResultUndetermined(message) => logger.warn(
-            "result undetermined, close this connection",
-            &[crate::zap_error(message)],
-        ),
-        MysqlConnectionError::Io(io) if io.kind() == std::io::ErrorKind::ConnectionAborted => {
-            logger.warn("reject connection due to lost connection to PD", &[]);
-        }
-        MysqlConnectionError::Packet(PacketError::EndOfStream)
-        | MysqlConnectionError::Panicked(_)
-        | MysqlConnectionError::PartialResult(_) => {}
-        MysqlConnectionError::Io(_) | MysqlConnectionError::Packet(_) => logger.warn(
-            "read packet failed, close this connection",
-            &[crate::zap_error(error)],
-        ),
-    }
+    );
 }
 
 /// Builds the job for the goroutine that serves exactly ONE accepted socket,
@@ -1456,8 +1448,8 @@ enum DrainClients {
 const CANCEL_CLIENT_WAIT: Duration = Duration::from_secs(1);
 
 /// Go `Server.DrainClients`: waits up to `grace` for the connections with
-/// work in progress, then kills every connection and gives them
-/// [`CANCEL_CLIENT_WAIT`] to quit.
+/// work in progress and for the background commits of all, then kills every
+/// connection and gives them [`CANCEL_CLIENT_WAIT`] to quit.
 fn drain_workers(
     mut workers: Vec<WorkerHandle>,
     active_sockets: &ActiveSockets,
@@ -1466,6 +1458,8 @@ fn drain_workers(
 ) -> Result<(), SqlNodeError> {
     let logger = tidb_logutil::bg_logger();
     logger.info("start drain clients", &[]);
+    let commits = active_sockets.commits();
+    let committed = || commits.iter().all(|commits| commits.is_done());
     let deadline = Instant::now() + grace;
     loop {
         let waiting = match clients {
@@ -1473,7 +1467,7 @@ fn drain_workers(
             DrainClients::All => active_sockets.len(),
         };
         match waiting {
-            0 => {
+            0 if committed() => {
                 logger.info("all sessions quit in drain wait time", &[]);
                 break;
             }
@@ -1496,13 +1490,13 @@ fn drain_workers(
         active_sockets.shutdown_all();
     }
     let deadline = Instant::now() + CANCEL_CLIENT_WAIT;
-    while workers.iter().any(|worker| !worker.join.is_finished()) && Instant::now() < deadline {
+    while (workers.iter().any(|worker| !worker.join.is_finished()) || !committed()) && Instant::now() < deadline {
         tidb_goruntime::proc::sleep(ACCEPT_POLL_INTERVAL);
     }
     // A statement that sees no kill does not hold up the exit.
     let running = workers.len();
     workers.retain(|worker| worker.join.is_finished());
-    if workers.len() != running {
+    if workers.len() != running || !committed() {
         logger.warn("some sessions do not quit in cancel wait time", &[]);
     }
     let failures = join_worker_failures(workers);
@@ -1626,7 +1620,7 @@ mod tests {
     use crate::node_config::MemoryArbitratorConfig;
     use std::io::Read;
     use std::net::{IpAddr, Ipv4Addr};
-    use tidb_store_driver_error::sql_query_error::SqlQueryError;
+    use tidb_terror::MysqlError;
 
     #[test]
     fn cluster_lifecycle_batch_disabled_global_kill_uses_simple_ids() {
@@ -1665,7 +1659,7 @@ mod tests {
         struct LostFactory(Arc<tidb_domain::server_id::ServerIdAuthority>);
         impl QuerySessionFactory for LostFactory {
             type Session = UnusedSession;
-            fn open_session(&self, _: SessionContext) -> Result<Self::Session, SqlQueryError> {
+            fn open_session(&self, _: SessionContext) -> Result<Self::Session, MysqlError> {
                 panic!("unclaimed identity must not authenticate a session")
             }
             fn server_identity(&self) -> Option<Arc<tidb_domain::server_id::ServerIdAuthority>> {
@@ -1706,7 +1700,7 @@ mod tests {
     struct UnusedSession;
 
     impl QuerySession for UnusedSession {
-        fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+        fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
             // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -1717,7 +1711,7 @@ mod tests {
             &'a mut self,
             _sql: &str,
             _stmt: &tidb_ast::Stmt,
-        ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+        ) -> Result<Option<QueryResult<'a>>, MysqlError> {
             panic!("the drain regression never completes authentication")
         }
     }
@@ -1727,7 +1721,7 @@ mod tests {
     impl QuerySessionFactory for UnusedFactory {
         type Session = UnusedSession;
 
-        fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+        fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
             panic!("the drain regression never completes authentication")
         }
     }
@@ -2027,6 +2021,34 @@ mod tests {
         );
         assert_eq!(sockets.len(), 0);
         assert!(worker.join().is_err());
+    }
+
+    /// Go `Server.DrainClients` waits for `Session.GetCommitWaitGroup()` of an
+    /// idle connection too: "it may run background commit goroutines at any
+    /// time".
+    #[test]
+    fn a_drain_waits_for_background_commits() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let sockets = Arc::new(ActiveSockets::default());
+        let registration =
+            sockets.register(3, server.into(), ConnectionCancellation::default(), ShutdownHandle::default());
+        let commits = Arc::new(WaitGroup::new());
+        registration.begin_reading(false, Some(&commits));
+        assert_eq!(sockets.busy(), 0);
+
+        commits.add(1);
+        let (drained, drains) = mpsc::unbounded();
+        let draining = Arc::clone(&sockets);
+        let drain = std::thread::spawn(move || {
+            drain_workers(Vec::new(), &draining, DrainClients::Busy, Duration::from_secs(60)).unwrap();
+            drained.send(()).unwrap();
+        });
+        assert!(drains.recv_timeout(Duration::from_millis(100)).is_err(), "a commit still runs");
+        commits.done();
+        drains.recv_timeout(Duration::from_secs(5)).expect("the drain ends with the commit");
+        drain.join().unwrap();
     }
 
     #[test]

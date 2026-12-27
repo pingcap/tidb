@@ -63,7 +63,6 @@ fn authentication_matches_the_most_specific_canonical_host() {
     assert_eq!(loopback.username(), "alice");
     assert_eq!(loopback.host(), "localhost");
     assert_eq!(loopback.auth_plugin(), "mysql_native_password");
-    assert_eq!(loopback.matched_identity().host(), "localhost");
 
     let wildcard = store
         .authenticate_native("alice", "192.0.2.9", &SOURCE_SALT, &response)

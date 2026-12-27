@@ -23,7 +23,7 @@ pub(crate) fn validate_snapshot(
     executor: &dyn RestrictedSqlExecutor,
     ts: u64,
 ) -> Result<(), DriverError> {
-    tidb_gcutil::validate_snapshot(&mut RestrictedGcContext(executor), ts).map_err(driver_error)
+    tidb_gcutil::validate_snapshot(&mut RestrictedGcContext(executor), ts).map_err(|error| tidb_terror::MysqlError::from(error).into())
 }
 
 /// `tidb_gcutil`'s session context over a restricted SQL executor.
@@ -46,17 +46,5 @@ impl tidb_gcutil::Context for RestrictedGcContext<'_> {
 
     fn get_restricted_sql_executor(&self) -> &dyn RestrictedSqlExecutor {
         self.0
-    }
-}
-
-pub(crate) fn driver_error(error: tidb_gcutil::Error<DriverError>) -> DriverError {
-    match error {
-        tidb_gcutil::Error::Context(error) => error,
-        tidb_gcutil::Error::Sql(error) => tidb_driver_error::sql_exec_driver_error(error),
-        tidb_gcutil::Error::SnapshotTooOld { safe_point_time } => DriverError::from(
-            tidb_variable::variable_errors::ERR_SNAPSHOT_TOO_OLD
-                .gen_with_stack_by_args(&[safe_point_time.into()]),
-        ),
-        other => DriverError::unsupported(other.to_string()),
     }
 }

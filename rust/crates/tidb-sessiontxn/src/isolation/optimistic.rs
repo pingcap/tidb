@@ -21,7 +21,7 @@ use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
 use tidb_planner::common_plans::is_point_get_with_pk_or_unique_key_by_auto_commit;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 /// Go `OptimisticTxnContextProvider`: every statement reads and writes at the
 /// transaction's start timestamp.
@@ -47,27 +47,27 @@ impl TxnContextProvider for OptimisticTxnContextProvider {
     }
 
     // Go `getStmtReadTSFunc = p.getTxnStartTS`.
-    fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, SqlQueryError> {
+    fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
         txn_start_ts(&*self.txn)
     }
 
     // Go `getStmtForUpdateTSFunc = p.getTxnStartTS`.
-    fn get_stmt_for_update_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, SqlQueryError> {
+    fn get_stmt_for_update_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
         txn_start_ts(&*self.txn)
     }
 
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError> {
-        self.txn.snapshot_for(cx.locking_read()).map_err(SqlQueryError::unknown)
+    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
+        self.txn.snapshot_for(cx.locking_read()).map_err(MysqlError::unknown)
     }
 
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError> {
-        self.txn.snapshot_for(cx.locking_read()).map_err(SqlQueryError::unknown)
+    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
+        self.txn.snapshot_for(cx.locking_read()).map_err(MysqlError::unknown)
     }
 
     fn plan_advisor(

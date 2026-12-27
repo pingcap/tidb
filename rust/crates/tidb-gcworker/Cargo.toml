@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Go pkg/store/gcworker: the GC leader that advances safe points, resolves locks and destroys delete ranges."
+autotests = false
 
 [lints]
 workspace = true
@@ -25,7 +26,6 @@ tidb-extworkload = { path = "../tidb-extworkload" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-domain-infosync = { path = "../tidb-domain-infosync" }
 tidb-keyspace = { path = "../tidb-keyspace" }
-tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tidb-intest = { path = "../tidb-intest" }
@@ -79,6 +79,7 @@ tidb-placement = { path = "../tidb-placement" }
 tidb-breakpoint = { path = "../tidb-breakpoint", features = ["failpoints"] }
 tidb-build-tags = { path = "../tidb-build-tags", features = ["failpoints", "intest", "testexport"] }
 tidb-cgroup = { path = "../tidb-cgroup", features = ["failpoints"] }
+tidb-config-kerneltype = { path = "../tidb-config-kerneltype", features = ["test-kernel"] }
 tidb-copr = { path = "../tidb-copr", features = ["test-util"] }
 tidb-cpu = { path = "../tidb-cpu", features = ["failpoints", "intest"] }
 tidb-ddl = { path = "../tidb-ddl", features = ["failpoints"] }
@@ -123,3 +124,7 @@ tidb-table = { path = "../tidb-table", features = ["test-util"] }
 tidb-traceevent = { path = "../tidb-traceevent", features = ["intest"] }
 tidb-tracing = { path = "../tidb-tracing", features = ["intest"] }
 # end dev-unify
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

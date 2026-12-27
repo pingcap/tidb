@@ -17,6 +17,7 @@ use tidb_goruntime::sync::RwLock;
 
 use tidb_datatype::Datum;
 use tidb_stats::{
+    CacheItemMemoryUsage,
     Bucket, ColAndIdxExistenceMap, Column, CopyIntent, HistColl, Histogram, Index,
     StatsLoadedStatus, Table, TopN, ALL_EVICTED, PSEUDO_ROW_COUNT, PSEUDO_VERSION,
     RATIO_OF_PSEUDO_ESTIMATE,
@@ -105,12 +106,12 @@ fn source_histcoll_stable_order_and_early_stop_match() {
         coll.set_index(id, index(id, id, false, StatsLoadedStatus::full_load()));
     }
     let column_ids: Vec<i64> = coll
-        .stable_columns()
+        .stable_order_col_slice()
         .iter()
         .map(|column| column.histogram.id)
         .collect();
     let index_ids: Vec<i64> = coll
-        .stable_indices()
+        .stable_order_idx_slice()
         .iter()
         .map(|index| index.histogram.id)
         .collect();

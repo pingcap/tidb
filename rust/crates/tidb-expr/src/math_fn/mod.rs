@@ -811,14 +811,14 @@ pub(crate) fn round_or_truncate_with_result_decimal(
             Datum::Decimal(crate::constant::round_decimal(dec, target_scale, round)?)
         }
         Datum::Real(f) => Datum::Real(if round {
-            go_round_float(*f, d)
+            tidb_datatype::round(*f, d)
         } else {
-            go_truncate_float(*f, d)
+            tidb_datatype::truncate(*f, d)
         }),
         Datum::Float32(f) => Datum::Float32(if round {
-            go_round_float(*f, d)
+            tidb_datatype::round(*f, d)
         } else {
-            go_truncate_float(*f, d)
+            tidb_datatype::truncate(*f, d)
         }),
         Datum::Null | Datum::MinNotNull | Datum::MaxValue => unreachable!("guarded above"),
         // Every remaining kind — string, enum, set, bit, temporal, json,
@@ -832,45 +832,12 @@ pub(crate) fn round_or_truncate_with_result_decimal(
         other => {
             let f = numeric_arg(other, ctx)?.expect("NULL guarded above");
             Datum::Real(if round {
-                go_round_float(f, d)
+                tidb_datatype::round(f, d)
             } else {
-                go_truncate_float(f, d)
+                tidb_datatype::truncate(f, d)
             })
         }
     })
-}
-
-/// Go's `math.Pow10(n)` (`src/math/pow10.go`) ported bit-for-bit: a
-/// table-lookup, NOT `10f64.powi(n)` — the two disagree by 1 ULP across most
-/// of the exponent range (confirmed by dumping both sides' bit patterns for
-/// every `n` in `-400..=400` and diffing, not assumed), since Go's table is
-/// a fast approximation rather than always the correctly-rounded result.
-/// `go_round_float`/`go_truncate_float` need this EXACT (occasionally
-/// imprecise) value, not a more accurate one, to reproduce the reference
-/// implementation's own rounding decisions bit-for-bit.
-fn go_pow10(n: i64) -> f64 {
-    const POW10_TAB: [f64; 32] = [
-        1e00, 1e01, 1e02, 1e03, 1e04, 1e05, 1e06, 1e07, 1e08, 1e09, 1e10, 1e11, 1e12, 1e13, 1e14,
-        1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29,
-        1e30, 1e31,
-    ];
-    const POW10_POSTAB32: [f64; 10] = [
-        1e00, 1e32, 1e64, 1e96, 1e128, 1e160, 1e192, 1e224, 1e256, 1e288,
-    ];
-    const POW10_NEGTAB32: [f64; 11] = [
-        1e-00, 1e-32, 1e-64, 1e-96, 1e-128, 1e-160, 1e-192, 1e-224, 1e-256, 1e-288, 1e-320,
-    ];
-    if (0..=308).contains(&n) {
-        let n = n as usize;
-        POW10_POSTAB32[n / 32] * POW10_TAB[n % 32]
-    } else if (-323..=0).contains(&n) {
-        let n = (-n) as usize;
-        POW10_NEGTAB32[n / 32] / POW10_TAB[n % 32]
-    } else if n > 0 {
-        f64::INFINITY
-    } else {
-        0.0
-    }
 }
 
 /// Go `uint64Pow10`: 10^i for every power of ten a `uint64` holds.
@@ -925,47 +892,6 @@ fn round_int_with_frac(val: i64, frac: i64, unsigned: bool) -> Result<i64, EvalE
         return Err(round_int_overflow_err(val, frac, unsigned));
     }
     Ok(if negative { (abs as i64).wrapping_neg() } else { abs as i64 })
-}
-
-/// Go's `types.Round(f, dec)` (`pkg/types/helper.go`) ported bit-for-bit:
-/// multiply by `10^dec` ([`go_pow10`]), round the intermediate to the
-/// nearest EVEN integer, divide back — deliberately simple and occasionally
-/// imprecise, matching the reference implementation exactly rather than a
-/// "more correct" decimal-aware approach. An infinite intermediate (e.g.
-/// huge `dec`) returns `f` unchanged; a `NaN` result (e.g. `f == 0.0` with
-/// `dec` large enough that `shift` is infinite, giving `0 * inf`) becomes
-/// `0.0` — both are Go's own explicit fallbacks, not invented here. Also
-/// used for `ROUND(int, d)`, which real TiDB implements as this same `f64`
-/// round-trip (`int64(types.Round(float64(val), d))`).
-pub(crate) fn go_round_float(f: f64, dec: i64) -> f64 {
-    let shift = go_pow10(dec);
-    let tmp = f * shift;
-    if tmp.is_infinite() {
-        return f;
-    }
-    let result = tmp.round_ties_even() / shift;
-    if result.is_nan() {
-        0.0
-    } else {
-        result
-    }
-}
-
-/// Go's `types.Truncate(f, dec)` (`pkg/types/helper.go`) ported bit-for-bit:
-/// same shape as [`go_round_float`] but truncates (`f64::trunc`) instead of
-/// rounding, with an extra guard for `shift == 0.0` (`dec` negative enough
-/// that `10^dec` underflows to `0.0`) — Go returns `f` unchanged for a `NaN`
-/// input and `0.0` for everything else in that case.
-fn go_truncate_float(f: f64, dec: i64) -> f64 {
-    let shift = go_pow10(dec);
-    let tmp = f * shift;
-    if tmp.is_infinite() || tmp.is_nan() {
-        return f;
-    }
-    if shift == 0.0 {
-        return if f.is_nan() { f } else { 0.0 };
-    }
-    tmp.trunc() / shift
 }
 
 /// `TRUNCATE(int, d)` ported from Go's `builtinTruncateIntSig`: a

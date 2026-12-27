@@ -597,15 +597,17 @@ fn proof_from_constant(constant: &Constant) -> NullRejectProof {
     }
 }
 
-/// Borrows an expression's own declared result type for context-free metadata
-/// propagation.
-fn ret_type_mut(expr: &mut Expression) -> Option<&mut FieldType> {
-    match expr {
-        Expression::Column(column) => column.ret_type.as_deref_mut(),
-        Expression::Constant(constant) => constant.ret_type.as_deref_mut(),
-        Expression::CorrelatedColumn(column) => column.column.ret_type.as_deref_mut(),
-        Expression::ScalarFunction(function) => function.ret_type.as_deref_mut(),
-        Expression::ScalarSubQuery(subquery) => subquery.constant.ret_type.as_deref_mut(),
+impl Expression {
+    /// The expression's own result type, for the places where Go changes it
+    /// in place (`expr.GetType(ctx).AddFlag(...)`).
+    pub fn ret_type_mut(&mut self) -> Option<&mut FieldType> {
+        match self {
+            Self::Column(column) => column.ret_type.as_deref_mut(),
+            Self::Constant(constant) => constant.ret_type.as_deref_mut(),
+            Self::CorrelatedColumn(column) => column.column.ret_type.as_deref_mut(),
+            Self::ScalarFunction(function) => function.ret_type.as_deref_mut(),
+            Self::ScalarSubQuery(subquery) => subquery.constant.ret_type.as_deref_mut(),
+        }
     }
 }
 
@@ -655,7 +657,7 @@ pub(crate) fn propagate_type(expr: &mut Expression, eval_type: EvalType) {
                 }
             }
         }
-        if let Some(target) = ret_type_mut(expr) {
+        if let Some(target) = expr.ret_type_mut() {
             target.set_flen_under_limit(new_flen);
             target.set_decimal_under_limit(new_decimal);
         }

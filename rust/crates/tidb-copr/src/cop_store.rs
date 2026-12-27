@@ -206,18 +206,6 @@ fn decode_region(
     Ok(())
 }
 
-/// The API v2 codec of `store`'s keyspace, if it has one.
-fn keyspace_codec<PdC: tikv_client::PdClient>(
-    store: &TikvStore<PdC>,
-) -> Result<Option<tikv_client::request::ApiV2Codec>, tikv_client::Error> {
-    match store.store().keyspace() {
-        tikv_client::request::Keyspace::Enable { keyspace_id } => Ok(Some(
-            tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)?,
-        )),
-        _ => Ok(None),
-    }
-}
-
 impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
     /// Go `KVStore.GetClusterID`: the id the store recorded when it
     /// connected, not a PD call.
@@ -256,10 +244,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         kv_context: &tidb_kv::StatementKvContext,
         options: SendReqOptions,
     ) -> SentRequest<CoprocessorResponse> {
-        let mut request = match request.to_proto_for_keyspace(self.store().keyspace()) {
-            Ok(request) => request,
-            Err(error) => return SentRequest { result: Err(error), store_addr: None, read_type: "" },
-        };
+        let mut request = request.to_proto_for_keyspace(self.store().keyspace());
         request.context = Some(context);
         let region = tikv_client::tikv::new_region_ver_id(region.0, region.1, region.2);
         let store = self.store();
@@ -370,13 +355,13 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
             .store()
             .pd_client()
             .cached_region(&tikv_client::tikv::new_region_ver_id(region.0, region.1, region.2))?;
-        decode_region(keyspace_codec(self).ok()?.as_ref(), &mut region).ok()?;
+        decode_region(self.store().keyspace().txn_codec().as_ref(), &mut region).ok()?;
         Some(region)
     }
 
     fn try_locate_key(&self, key: &[u8]) -> Option<RegionWithLeader> {
-        let codec = keyspace_codec(self).ok()?;
-        let key = codec.as_ref().map_or_else(|| key.to_vec(), |codec| codec.encode_key(key));
+        let codec = self.store().keyspace().txn_codec();
+        let key = self.store().keyspace().encode_key(key);
         let mut region = self.store().pd_client().cached_region_for_key(&key.into())?;
         decode_region(codec.as_ref(), &mut region).ok()?;
         Some(region)
@@ -390,7 +375,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         let pd = self.store().pd_client();
         let mut region =
             self.block_on_client(with_statement_kv_context(kv_context, pd.region_for_id_from_pd(region_id)))?;
-        decode_region(keyspace_codec(self)?.as_ref(), &mut region)?;
+        decode_region(self.store().keyspace().txn_codec().as_ref(), &mut region)?;
         Ok(region)
     }
 
@@ -488,7 +473,7 @@ fn locate_bounds<PdC: tikv_client::PdClient>(
     bounds: &[(&[u8], &[u8])],
     lookup: &mut dyn FnMut(&tikv_client::Key) -> Result<Option<RegionWithLeader>, tikv_client::Error>,
 ) -> Result<Option<Vec<RegionWithLeader>>, tikv_client::Error> {
-    let codec = keyspace_codec(store)?;
+    let codec = store.store().keyspace().txn_codec();
     let prefix = codec.as_ref().map(tikv_client::request::ApiV2Codec::prefix);
     let prefix = prefix.as_ref().map(|prefix| prefix.as_slice());
     let mut regions: Vec<RegionWithLeader> = Vec::new();

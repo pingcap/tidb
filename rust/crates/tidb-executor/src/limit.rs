@@ -330,8 +330,15 @@ impl Executor for LimitExec {
 
     /// Go `Close` (minus the slow-close logging/tracing, deferred).
     fn close(&mut self) -> Result<(), ExecError> {
+        let start = tidb_goruntime::time::Instant::now();
         self.stop_adaptive_limit();
-        self.child.close()
+        let closed = self.child.close();
+        let elapsed = start.elapsed();
+        if elapsed > std::time::Duration::from_millis(1) {
+            tidb_logutil::bg_logger()
+                .info("limit executor close takes a long time", &[tidb_log::Field::duration("elapsed", elapsed)]);
+        }
+        closed
     }
 
     fn schema(&self) -> &Schema {

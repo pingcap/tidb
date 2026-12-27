@@ -25,7 +25,7 @@ use super::ttl_sessions::read_system;
 
 /// A statement error as the service compares it: its MySQL code kept.
 fn mvs_error(error: tidb_sqlexec::SqlExecError) -> MvsError {
-    match error.downcast::<tidb_store_driver_error::sql_query_error::SqlQueryError>() {
+    match error.downcast::<tidb_terror::MysqlError>() {
         Ok(error) => MvsError::Sql { code: error.code, message: error.message.clone() },
         Err(error) => MvsError::Other(error.to_string()),
     }

@@ -295,15 +295,15 @@ pub enum AdminStmt {
 }
 
 impl AdminStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         match self {
             Self::Grant(grant) => grant.restore_into(out),
             Self::GrantProxy(grant) => grant.restore_into(out),
             Self::GrantRole(grant) => grant.restore_into(out),
             Self::Revoke(revoke) => revoke.restore_into(out),
             Self::RevokeRole(revoke) => revoke.restore_into(out),
-            Self::Show(show) => show.restore_into(out),
-            Self::Flush(flush) => flush.restore_into(out),
+            Self::Show(show) => show.restore_into(out, context),
+            Self::Flush(flush) => flush.restore_into(out, context),
             Self::FlushPlanCache(scope) => scope.restore_into(out),
             Self::Do(exprs) => {
                 out.push_str("DO ");
@@ -311,7 +311,7 @@ impl AdminStmt {
                     if index > 0 {
                         out.push_str(", ");
                     }
-                    expr.restore_into(out);
+                    expr.restore_into_with_context(out, context);
                 }
             }
             Self::Reload(kind) => {
@@ -333,15 +333,15 @@ impl AdminStmt {
             Self::ShowDdlJobQueries(show) => show.restore_into(out),
             Self::DdlJobControl(control) => control.restore_into(out),
             Self::AlterDdlJobs(alter) => alter.restore_into(out),
-            Self::ShowNextRowId(show) => show.restore_into(out),
-            Self::Brie(brie) => brie.restore_into(out),
-            Self::Trace(statement) => statement.restore_into(out),
+            Self::ShowNextRowId(show) => show.restore_into(out, context),
+            Self::Brie(brie) => brie.restore_into(out, context),
+            Self::Trace(statement) => statement.restore_into(out, context),
             Self::ExplainFor(statement) => statement.restore_into(out),
             Self::Binlog(statement) => statement.restore_into(out),
             Self::Kill(statement) => statement.restore_into(out),
             Self::SetConfig(statement) => statement.restore_into(out),
             Self::RecommendIndex(statement) => statement.restore_into(out),
-            Self::CreateStatistics(statement) => statement.restore_into(out),
+            Self::CreateStatistics(statement) => statement.restore_into(out, context),
             Self::DropStatistics(name) => {
                 out.push_str("DROP STATISTICS ");
                 out.push_str(&crate::util::back_quote(name));
@@ -358,22 +358,22 @@ impl AdminStmt {
                 out.push_str("CANCEL IMPORT JOB ");
                 out.push_str(&job_id.to_string());
             }
-            Self::CreateBinding(binding) => binding.restore_into(out),
-            Self::DropBinding(binding) => binding.restore_into(out),
-            Self::SetBinding(binding) => binding.restore_into(out),
-            Self::AnalyzeTable(analyze) => analyze.restore_into(out),
-            Self::AnalyzeIncremental(analyze) => analyze.restore_into(out),
+            Self::CreateBinding(binding) => binding.restore_into(out, context),
+            Self::DropBinding(binding) => binding.restore_into(out, context),
+            Self::SetBinding(binding) => binding.restore_into(out, context),
+            Self::AnalyzeTable(analyze) => analyze.restore_into(out, context),
+            Self::AnalyzeIncremental(analyze) => analyze.restore_into(out, context),
             Self::Traffic(traffic) => traffic.restore_into(out),
             Self::RefreshStats(refresh) => refresh.restore_into(out),
-            Self::PurgeMaterializedViewLog(statement) => statement.restore_into(out),
+            Self::PurgeMaterializedViewLog(statement) => statement.restore_into(out, context),
             Self::CancelMaterializedViewJob(statement) => statement.restore_into(out),
-            Self::RefreshMaterializedView(statement) => statement.restore_into(out),
-            Self::RefreshMaterializedViewImplement(statement) => statement.restore_into(out),
-            Self::CompareMaterializedView(statement) => statement.restore_into(out),
-            Self::AdminCheck(check) => check.restore_into(out),
-            Self::AdminChecksum(checksum) => checksum.restore_into(out),
-            Self::AdminRecoverIndex(recover) => recover.restore_into(out),
-            Self::AdminCleanupIndex(cleanup) => cleanup.restore_cleanup_into(out),
+            Self::RefreshMaterializedView(statement) => statement.restore_into(out, context),
+            Self::RefreshMaterializedViewImplement(statement) => statement.restore_into(out, context),
+            Self::CompareMaterializedView(statement) => statement.restore_into(out, context),
+            Self::AdminCheck(check) => check.restore_into(out, context),
+            Self::AdminChecksum(checksum) => checksum.restore_into(out, context),
+            Self::AdminRecoverIndex(recover) => recover.restore_into("RECOVER", out, context),
+            Self::AdminCleanupIndex(cleanup) => cleanup.restore_into("CLEANUP", out, context),
             Self::Plugins { enable, plugins } => {
                 out.push_str(if *enable {
                     "ADMIN PLUGINS ENABLE"
@@ -391,13 +391,13 @@ impl AdminStmt {
                 out.push_str(" BINDINGS");
             }
             Self::CreateWorkloadSnapshot => out.push_str("ADMIN CREATE WORKLOAD SNAPSHOT"),
-            Self::LockStats(lock) => lock.restore_into(out, true),
-            Self::UnlockStats(lock) => lock.restore_into(out, false),
-            Self::Explain(explain) => explain.restore_into(out),
-            Self::PlanReplayer(replayer) => replayer.restore_into(out),
+            Self::LockStats(lock) => lock.restore_into(out, context, true),
+            Self::UnlockStats(lock) => lock.restore_into(out, context, false),
+            Self::Explain(explain) => explain.restore_into(out, context),
+            Self::PlanReplayer(replayer) => replayer.restore_into(out, context),
             Self::LoadStats(load) => load.restore_into(out),
-            Self::DropStats(drop) => drop.restore_into(out),
-            Self::SplitRegion(split) => split.restore_into(out),
+            Self::DropStats(drop) => drop.restore_into(out, context),
+            Self::SplitRegion(split) => split.restore_into(out, context),
             Self::RenameUser { pairs } => {
                 out.push_str("RENAME USER ");
                 for (index, pair) in pairs.iter().enumerate() {
@@ -494,11 +494,11 @@ impl AdminStmt {
                     user.restore_into(out);
                 }
             }
-            Self::CreateProcedure(procedure) => procedure.restore_into(out),
+            Self::CreateProcedure(procedure) => procedure.restore_into(out, context),
             Self::DropProcedure(procedure) => procedure.restore_into(out),
             Self::AlterInstance(instance) => instance.restore_into(out),
             Self::AlterRange(range) => range.restore_into(out),
-            Self::CompactTable(compact) => compact.restore_into(out),
+            Self::CompactTable(compact) => compact.restore_into(out, context),
         }
     }
 }

@@ -2,10 +2,8 @@
 
 use std::sync::Arc;
 
-use tidb_jemalloc as _;
 use tidb_session::testkit::TestKit;
 
-tidb_planner_init::link!();
 
 /// Go `affinityPolicies`: the balance policies PD holds for `ids`.
 fn affinity_policies(ids: &[String]) -> Vec<String> {

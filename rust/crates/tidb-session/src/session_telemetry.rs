@@ -181,6 +181,13 @@ impl Session {
         }
     }
 
+    /// Go `ExecuteStmt`'s `DurationCompile` and `SessionExecuteCompileDuration`
+    /// of a statement that compiled.
+    pub(crate) fn observe_compile_duration(&mut self, compiled: std::time::Duration) {
+        self.statement_handles.duration_compile = compiled;
+        tidb_metrics::session::observe_compile_duration(compiled.as_secs_f64(), self.vars.restricted_sql);
+    }
+
     /// See the `successful_compiles` field.
     pub(crate) fn successful_compiles(&self) -> u64 {
         self.successful_compiles
@@ -191,6 +198,12 @@ impl Session {
     #[must_use]
     pub fn compile_failed(&self) -> bool {
         self.statement_handles.compile_failed
+    }
+
+    /// The running statement's compile failed: Go `ExecuteStmt` returns its
+    /// error before there is an `ExecStmt` to run, roll back or record.
+    pub(crate) fn set_compile_failed(&mut self) {
+        self.statement_handles.compile_failed = true;
     }
 
     /// [`Self::count_stmt_node`]'s labels, taken before the statement is

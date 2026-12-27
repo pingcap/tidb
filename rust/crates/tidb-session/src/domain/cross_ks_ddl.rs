@@ -45,11 +45,7 @@ impl<S: StoreClient> DdlClient<S> {
                 .to_string()
         })?;
         let table = table.ok_or_else(|| {
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[
-                    format!("(Schema ID {})", database.id).into(),
-                    format!("(Table ID {})", req.table_id).into(),
-                ])
+            tidb_infoschema::err_table_not_exists(&format!("(Schema ID {})", database.id), &format!("(Table ID {})", req.table_id))
                 .to_string()
         })?;
         if req.schema_name.lowercase() != database.name.lowercase() {

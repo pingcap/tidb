@@ -92,7 +92,13 @@ set_global! {
     set_tidb_enable_auto_analyze => |vd, s| vd.run_auto_analyze().store(on(s), SeqCst);
     set_tidb_enable_instance_plan_cache => |vd, s| tidb_vardef::ENABLE_INSTANCE_PLAN_CACHE.store(on(s), SeqCst);
     set_tidb_resource_control_strict_mode => |vd, s| {
-        vd.enable_resource_control_strict_mode().store(on(s), SeqCst)
+        let enable = on(s);
+        if vd.enable_resource_control_strict_mode().swap(enable, SeqCst) != enable {
+            tidb_logutil::bg_logger().info(
+                "change resource control strict mode",
+                &[tidb_log::Field::new("enable", tidb_log::Value::Bool(enable))],
+            );
+        }
     };
     set_tidb_enable_fast_create_table => |vd, s| vd.enable_fast_create_table().store(on(s), SeqCst);
     set_tidb_accelerate_user_creation_update => |vd, s| {

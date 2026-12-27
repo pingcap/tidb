@@ -31,7 +31,7 @@ pub fn create_cross_ks_session(
     current_keyspace: &str,
     target: Arc<CrossKsSessionResources>,
     connection_id: u64,
-) -> Result<Session, SqlQueryError> {
+) -> Result<Session, MysqlError> {
     let transactions = target.transactions.clone();
     create_cross_ks_session_over(
         current_keyspace,
@@ -50,9 +50,9 @@ pub(crate) fn create_cross_ks_session_over(
     connection_id: u64,
     transactions: Arc<dyn ClusterTransactions>,
     buffer: MutationBuffer,
-) -> Result<Session, SqlQueryError> {
+) -> Result<Session, MysqlError> {
     if current_keyspace == target.keyspace {
-        return Err(SqlQueryError::unknown(
+        return Err(MysqlError::unknown(
             "cannot create session for the same keyspace",
         ));
     }
@@ -102,6 +102,7 @@ pub(crate) fn create_cross_ks_session_over(
         connection_id,
         ok_packet: WriteOutcome::default(),
         parked_local_infile: None,
+        new_txn_in_stmt: None,
         store: None,
     });
     let mut session = Session::over_catalog(crate::SharedCatalog::new((*loaded).clone()), node);
@@ -114,13 +115,11 @@ pub(crate) fn create_cross_ks_session_over(
     session.set_restricted_sql(true);
     session.enable_privilege_bypass();
     session.set_connection_id(connection_id);
+    session.clear_connection_id();
     session.set_info_schema(loaded.clone());
     session.set_plan_cache_schema_version(loaded.schema_meta_version() as u64);
     session.set_global_vars_accessor(Arc::new(target.global_vars.clone()));
-    session.set_statement_txn_activator(Arc::new(move || {
-        slot
-            .start_ts();
-    }));
+    session.set_statement_txn_activator(Arc::new(move || slot.activate()));
     session.set_mdl_related_table_sink(Arc::new(schema_sync::ConnectionMdlSink::new(
         target.schema_pins.clone(),
         connection_id,

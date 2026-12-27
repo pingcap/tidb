@@ -72,6 +72,24 @@ pub trait KvRequest: Request + Sized + Clone + Sync + Send + 'static {
         )
     }
 
+    /// Whether the command's client-go caller answers a region error with
+    /// `MayBackoffForRegionError`: a store that sent the regions that took
+    /// over is asked again at once. The other callers always sleep.
+    fn follows_moved_region_at_once(&self) -> bool {
+        matches!(
+            self.label(),
+            "kv_get"
+                | "kv_batch_get"
+                | "kv_buffer_batch_get"
+                | "kv_scan"
+                | "kv_prewrite"
+                | "kv_commit"
+                | "kv_pessimistic_lock"
+                | "kv_txn_heart_beat"
+                | "kv_flush"
+        )
+    }
+
     /// client-go `tikvrpc.Request.IsInterruptible`: every command but
     /// `PessimisticRollback`, `BatchRollback` and `Commit` stops once the
     /// query is killed.
@@ -185,6 +203,19 @@ mod test {
     use crate::Error;
     use crate::Key;
     use crate::Result;
+
+    // client-go: `MayBackoffForRegionError` in prewrite.go, commit.go,
+    // pessimistic.go, 2pc.go, pipelined_flush.go, snapshot.go and scan.go;
+    // `Backoff(BoRegionMiss)` in cleanup.go, pessimistic.go and rawkv.go.
+    #[test]
+    fn only_go_s_callers_follow_a_moved_region_at_once() {
+        assert!(KvRequest::follows_moved_region_at_once(&kvrpcpb::GetRequest::default()));
+        assert!(KvRequest::follows_moved_region_at_once(&kvrpcpb::PrewriteRequest::default()));
+        assert!(KvRequest::follows_moved_region_at_once(&kvrpcpb::CommitRequest::default()));
+        assert!(!KvRequest::follows_moved_region_at_once(&kvrpcpb::BatchRollbackRequest::default()));
+        assert!(!KvRequest::follows_moved_region_at_once(&kvrpcpb::PessimisticRollbackRequest::default()));
+        assert!(!KvRequest::follows_moved_region_at_once(&kvrpcpb::RawGetRequest::default()));
+    }
 
     #[test]
     fn source_load_based_replica_routing_uses_only_read_commands() {

@@ -25,7 +25,7 @@ use tidb_ast::Stmt;
 use tidb_execdetails::exec_details::ExecDetails;
 use tidb_metrics::metricsutil::{get_db_names, DbNames};
 use tidb_session::domain::session_api::{ActiveQueryCancellation, GeneralExecuteOutcome, PreparedGeneral, QueryResult, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_variable::wire_status::WireStatus;
 use tidb_globalconn::Allocator;
 
@@ -101,7 +101,7 @@ pub trait QuerySession {
     /// Parses one COM_QUERY statement once: Go `handleQuery` runs
     /// `session.ParseSQL` and hands each node to `handleStmt`
     /// (`pkg/server/conn.go:1861`); no later step parses the text again.
-    fn parse_statement(&mut self, sql: &str) -> Result<Stmt, SqlQueryError>;
+    fn parse_statement(&mut self, sql: &str) -> Result<Stmt, MysqlError>;
 
     /// Go `QueryCtx.ExecuteStmt` (`pkg/server/driver_tidb.go:364`): runs one
     /// parsed statement, whatever its kind. `Some` is a result set the
@@ -116,7 +116,7 @@ pub trait QuerySession {
         &'a mut self,
         sql: &str,
         stmt: &Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError>;
+    ) -> Result<Option<QueryResult<'a>>, MysqlError>;
 
     /// Go `QueryCtx.AffectedRows` for the OK packet of the last statement
     /// that answered no result set.
@@ -141,10 +141,16 @@ pub trait QuerySession {
     fn finish_local_infile(
         &mut self,
         _file: std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
-    ) -> Result<(), SqlQueryError> {
-        Err(SqlQueryError::unknown(
+    ) -> Result<(), MysqlError> {
+        Err(MysqlError::unknown(
             "this session does not accept client-local files",
         ))
+    }
+
+    /// Go `handleFileTransInConn` for a client without `ClientLocalFiles`:
+    /// the parked statement ends with `error`, which is answered.
+    fn refuse_local_infile(&mut self, error: MysqlError) -> MysqlError {
+        error
     }
 
     /// Records a COM_QUERY parse failure on the session's warning buffer:
@@ -153,7 +159,7 @@ pub trait QuerySession {
     /// after a failed parse reports the error row and NOT the previous
     /// statement's leftovers. Default: nothing, for sessions without a
     /// warning buffer.
-    fn record_parse_failure(&mut self, _error: &SqlQueryError) {}
+    fn record_parse_failure(&mut self, _error: &MysqlError) {}
 
     /// Whether the statement failed to compile, so Go `StmtCtx.StmtType` is
     /// empty and its metrics are labeled `general`.
@@ -165,7 +171,7 @@ pub trait QuerySession {
     /// connection asks for every failed statement: `Ok(true)` for
     /// `StmtActionRetryReady`, or the classification's own error. Default:
     /// never retry.
-    fn retry_after_query_error(&mut self, _error: &SqlQueryError) -> Result<bool, SqlQueryError> {
+    fn retry_after_query_error(&mut self, _error: &MysqlError) -> Result<bool, MysqlError> {
         Ok(false)
     }
 
@@ -191,11 +197,11 @@ pub trait QuerySession {
     /// Go `handleStmt(ctx, stmt, warns, ...)` for a re-run: a fresh statement
     /// context that appends the parser's warnings, then `fallback_error` at
     /// the Error level, behind the statement's own once it has run.
-    fn reopen_statement_boundary(&mut self, _fallback_error: Option<&SqlQueryError>) {}
+    fn reopen_statement_boundary(&mut self, _fallback_error: Option<&MysqlError>) {}
 
     /// Go `StatementContext.AppendError(prevErr)` after the binary protocol's TiFlash
     /// fallback re-run.
-    fn append_statement_error(&mut self, _error: &SqlQueryError) {}
+    fn append_statement_error(&mut self, _error: &MysqlError) {}
 
     /// Go `clientConn.addQueryMetrics`' transaction-write SLI finalizer,
     /// called after the SQL command has written its response.
@@ -224,7 +230,7 @@ pub trait QuerySession {
         &mut self,
         sql: &str,
         _client_multi_statements: bool,
-    ) -> Result<Vec<String>, SqlQueryError> {
+    ) -> Result<Vec<String>, MysqlError> {
         Ok(vec![sql.to_owned()])
     }
 
@@ -236,7 +242,7 @@ pub trait QuerySession {
 
     /// Go `clientConn.prefetchPointPlanKeys` for a multi-statement query's
     /// statements, before the first runs.
-    fn prefetch_point_plan_keys(&mut self, _statements: &[String], _sql: &str) -> Result<(), SqlQueryError> {
+    fn prefetch_point_plan_keys(&mut self, _statements: &[String], _sql: &str) -> Result<(), MysqlError> {
         Ok(())
     }
 
@@ -253,7 +259,7 @@ pub trait QuerySession {
     /// Go `QueryCtx.FieldList`: the columns of a table of the current
     /// database, with their defaults. Default: none, for sessions without a
     /// catalog.
-    fn field_list(&mut self, _table: &str) -> Result<Vec<tidb_server_internal_column::ColumnInfo>, SqlQueryError> {
+    fn field_list(&mut self, _table: &str) -> Result<Vec<tidb_server_internal_column::ColumnInfo>, MysqlError> {
         Ok(Vec::new())
     }
 
@@ -279,6 +285,12 @@ pub trait QuerySession {
     /// Releases what the session's statements evicted, once their responses
     /// are flushed (Go's collector frees them off the request path).
     fn release_deferred_drops(&mut self) {}
+
+    /// Go `Session.GetCommitWaitGroup`: the session's background commits and
+    /// lock cleanups, which a draining server waits for.
+    fn commit_wait_group(&self) -> Option<&Arc<tidb_goruntime::wait_group::WaitGroup>> {
+        None
+    }
 
     /// Maximum idle time while waiting for the next command packet.
     ///
@@ -338,8 +350,8 @@ pub trait QuerySession {
     ///
     /// Sessions with their own specialized prepared paths keep them; this is
     /// the general one every other statement takes.
-    fn prepare_general(&mut self, _sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
-        Err(SqlQueryError::unknown(
+    fn prepare_general(&mut self, _sql: &str) -> Result<PreparedGeneral, MysqlError> {
+        Err(MysqlError::unknown(
             "this session does not support general prepared statements",
         ))
     }
@@ -355,8 +367,8 @@ pub trait QuerySession {
         &'a mut self,
         _statement: &PreparedGeneral,
         _values: &[tidb_param::PreparedValue],
-    ) -> Result<GeneralExecuteOutcome<'a>, SqlQueryError> {
-        Err(SqlQueryError::unknown(
+    ) -> Result<GeneralExecuteOutcome<'a>, MysqlError> {
+        Err(MysqlError::unknown(
             "this session does not support general prepared statements",
         ))
     }
@@ -435,13 +447,11 @@ pub trait QuerySession {
     /// have no schema concept fail closed rather than accept a name they will
     /// then ignore: a connection that reports success and silently resolves
     /// nothing is worse than one that refuses.
-    fn select_database(&mut self, name: &str) -> Result<(), SqlQueryError> {
-        Err(SqlQueryError::from(
-            tidb_terror::MysqlError::from_terror(
+    fn select_database(&mut self, name: &str) -> Result<(), MysqlError> {
+        Err(tidb_terror::MysqlError::from_terror(
                 &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                     .gen_with_stack_by_args(&[name.into()]),
-            ),
-        ))
+            ))
     }
 
     /// Selects NO schema, the state Go leaves a connection in whose handshake
@@ -461,7 +471,7 @@ pub trait QuerySession {
     /// connection with Go's `GetCharsetInfoByID` error.
     ///
     /// Sessions that keep no charset variables of their own do nothing.
-    fn set_collation(&mut self, _collation_id: u8) -> Result<(), SqlQueryError> {
+    fn set_collation(&mut self, _collation_id: u8) -> Result<(), MysqlError> {
         Ok(())
     }
 }
@@ -472,7 +482,7 @@ pub trait QuerySessionFactory: Send + Sync + 'static {
     type Session: QuerySession;
 
     /// Opens a session from already-running process authorities.
-    fn open_session(&self, context: SessionContext) -> Result<Self::Session, SqlQueryError>;
+    fn open_session(&self, context: SessionContext) -> Result<Self::Session, MysqlError>;
 
     /// Connect SQL and new connections to the same process TLS owner.
     fn install_tls_manager(

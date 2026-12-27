@@ -745,31 +745,31 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// `x'..'` hex string literal, otherwise an identifier starting with x/X.
+    /// Go `startWithXx`: `x'..'` hex string literal, otherwise an identifier
+    /// starting with x/X.
     fn scan_x(&mut self, start: usize) -> (TokenKind, usize, usize) {
-        self.r.inc(); // x
-        if self.r.peek() == b'\'' {
-            self.r.inc();
-            self.r.inc_as_long_as(is_hex_digit);
-            if self.r.peek() == b'\'' {
-                self.r.inc();
-                return (TokenKind::HexLit, start, self.r.offset());
-            }
-            return (TokenKind::Invalid, start, self.r.offset());
-        }
-        self.r.set_offset(start);
-        self.scan_identifier(start)
+        self.scan_prefixed_literal(start, is_hex_digit, TokenKind::HexLit)
     }
 
-    /// `b'..'` bit string literal, otherwise an identifier starting with b/B.
+    /// Go `startWithBb`: `b'..'` bit string literal, otherwise an identifier
+    /// starting with b/B.
     fn scan_b(&mut self, start: usize) -> (TokenKind, usize, usize) {
-        self.r.inc(); // b
+        self.scan_prefixed_literal(start, |c| c == b'0' || c == b'1', TokenKind::BitLit)
+    }
+
+    fn scan_prefixed_literal(
+        &mut self,
+        start: usize,
+        is_digit: impl Fn(u8) -> bool,
+        literal: TokenKind,
+    ) -> (TokenKind, usize, usize) {
+        self.r.inc(); // the prefix
         if self.r.peek() == b'\'' {
             self.r.inc();
-            self.r.inc_as_long_as(|c| c == b'0' || c == b'1');
+            self.r.inc_as_long_as(is_digit);
             if self.r.peek() == b'\'' {
                 self.r.inc();
-                return (TokenKind::BitLit, start, self.r.offset());
+                return (literal, start, self.r.offset());
             }
             return (TokenKind::Invalid, start, self.r.offset());
         }

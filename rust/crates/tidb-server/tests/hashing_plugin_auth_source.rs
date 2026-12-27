@@ -37,7 +37,7 @@ use tidb_server::command::COM_QUIT;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_parser::auth::hash_password_with_salt_bytes;
 use tidb_server::{serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
 use tidb_privilege::{encode_password_for_plugin, PluginCredential};
@@ -53,7 +53,7 @@ const NATIVE: &str = "mysql_native_password";
 struct Session;
 
 impl QuerySession for Session {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -64,7 +64,7 @@ impl QuerySession for Session {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         unreachable!("no statement is issued by these tests")
     }
 }
@@ -77,7 +77,7 @@ struct RecordingFactory {
 impl QuerySessionFactory for RecordingFactory {
     type Session = Session;
 
-    fn open_session(&self, context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, context: SessionContext) -> Result<Self::Session, MysqlError> {
         self.contexts.lock().unwrap().push(context);
         Ok(Session)
     }

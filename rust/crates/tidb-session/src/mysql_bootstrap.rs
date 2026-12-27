@@ -59,7 +59,6 @@ use tidb_kv::transaction::{BufferMutation, MutationSetError};
 
 use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaSnapshot};
 use tidb_ddl::pre_split::BootstrapSplits;
-use tidb_syssession::advisory_locks::SystemTableLookupError;
 use tidb_syssession::mysql_system_tables::SYSTEM_DB;
 use tidb_ddl_build::table_info_build::{build_table_info_from_ast, DdlAdmissionError};
 
@@ -152,15 +151,6 @@ impl From<ClusterCatalogError> for BootstrapError {
     }
 }
 
-impl From<SystemTableLookupError> for BootstrapError {
-    fn from(error: SystemTableLookupError) -> Self {
-        match error {
-            SystemTableLookupError::Snapshot(error) => Self::Snapshot(error),
-            SystemTableLookupError::Encode(detail) => Self::Encode(detail),
-        }
-    }
-}
-
 impl From<MutationSetError> for BootstrapError {
     fn from(error: MutationSetError) -> Self {
         Self::Mutations(error)
@@ -223,7 +213,7 @@ pub enum BootstrapLayout {
 impl BootstrapLayout {
     /// The layout of this binary's kernel type.
     #[must_use]
-    pub const fn of_kernel() -> Self {
+    pub fn of_kernel() -> Self {
         if tidb_config_kerneltype::is_next_gen() {
             Self::NextGen
         } else {
@@ -780,8 +770,8 @@ mod source_tests {
         fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
             Ok(self
                 .pairs
-                .iter()
-                .filter(|(key, _)| key.starts_with(prefix))
+                .range(prefix.to_vec()..)
+                .take_while(|(key, _)| key.starts_with(prefix))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect())
         }

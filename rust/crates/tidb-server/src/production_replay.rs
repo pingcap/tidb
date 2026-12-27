@@ -39,7 +39,6 @@ use crate::domain_test_support::{
     scramble, session_context_with_identity, ABC_HASH, SALT,
 };
 use tidb_session::domain::configured_user_store::ConfiguredUserStore;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 use crate::driver::QuerySession;
 use tidb_session::domain::unistore_node::{unistore_cluster_session_stack, UnistoreClusterStack};
@@ -56,13 +55,6 @@ struct UnistoreSession {
     /// session's query cancellation into for every command: the kill target
     /// the process list's `KILL`/`max_execution_time` reaches.
     cancellation: tidb_session::domain::session_api::ConnectionCancellation,
-}
-
-fn driver_error(error: SqlQueryError) -> DriverError {
-    DriverError::Mysql(
-        MysqlError::from_parts(error.code, error.state, error.message)
-            .with_identity_opt(error.identity),
-    )
 }
 
 impl ReplaySession for UnistoreSession {
@@ -89,7 +81,7 @@ impl ReplaySession for UnistoreSession {
             Ok(stmt) => stmt,
             Err(error) => {
                 QuerySession::record_parse_failure(&mut self.session, &error);
-                return Err(driver_error(error));
+                return Err(DriverError::from(error));
             }
         };
         // One `ExecuteStmt`, as the connection runs it. The rows a client
@@ -103,7 +95,7 @@ impl ReplaySession for UnistoreSession {
             QuerySession::result_charset(&self.session).as_ref(),
         );
         let response = match QuerySession::execute_stmt(&mut self.session, sql, &stmt)
-            .map_err(driver_error)?
+            .map_err(DriverError::from)?
         {
             Some(mut result) => {
                 let mut sink = crate::resultset_writer::FramedResultSetSink::new(1);
@@ -134,7 +126,7 @@ impl ReplaySession for UnistoreSession {
                             )))
                         })?;
                 QuerySession::finish_local_infile(&mut self.session, Arc::new(data))
-                    .map_err(driver_error)?;
+                    .map_err(DriverError::from)?;
             }
             return Ok(StmtOutput::Affected(QuerySession::affected_rows(
                 &self.session,

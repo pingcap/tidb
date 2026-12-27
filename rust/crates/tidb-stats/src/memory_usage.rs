@@ -18,6 +18,22 @@
 //! CMSketch, TopN, histogram, or FM-sketch allocations and do not own cache
 //! eviction or LFU accounting.
 
+/// Go `CacheItemMemoryUsage`: a cached column's or index's measured bytes.
+pub trait CacheItemMemoryUsage {
+    /// The column's or index's ID.
+    fn item_id(&self) -> i64;
+    /// All measured bytes.
+    fn total_memory_usage(&self) -> i64;
+    /// The bytes the cache's quota counts: histogram, CMSketch and TopN.
+    fn tracking_mem_usage(&self) -> i64;
+    /// The histogram's bytes.
+    fn hist_mem_usage(&self) -> i64;
+    /// The TopN's bytes.
+    fn topn_mem_usage(&self) -> i64;
+    /// The CMSketch's bytes.
+    fn cms_mem_usage(&self) -> i64;
+}
+
 /// Measured memory usage for a column's statistics components.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ColumnMemUsage {
@@ -35,36 +51,30 @@ pub struct ColumnMemUsage {
     pub total_mem_usage: i64,
 }
 
-impl ColumnMemUsage {
-    /// Returns the measured total.
-    pub const fn total_memory_usage(self) -> i64 {
+impl CacheItemMemoryUsage for ColumnMemUsage {
+    fn total_memory_usage(&self) -> i64 {
         self.total_mem_usage
     }
 
-    /// Returns the column ID.
-    pub const fn item_id(self) -> i64 {
+    fn item_id(&self) -> i64 {
         self.column_id
     }
 
-    /// Returns cache-tracked bytes (histogram + CMSketch + TopN).
-    pub const fn tracking_mem_usage(self) -> i64 {
+    fn tracking_mem_usage(&self) -> i64 {
         self.cmsketch_mem_usage
             .wrapping_add(self.topn_mem_usage)
             .wrapping_add(self.histogram_mem_usage)
     }
 
-    /// Returns measured histogram bytes.
-    pub const fn hist_mem_usage(self) -> i64 {
+    fn hist_mem_usage(&self) -> i64 {
         self.histogram_mem_usage
     }
 
-    /// Returns measured TopN bytes.
-    pub const fn topn_mem_usage(self) -> i64 {
+    fn topn_mem_usage(&self) -> i64 {
         self.topn_mem_usage
     }
 
-    /// Returns measured CMSketch bytes.
-    pub const fn cms_mem_usage(self) -> i64 {
+    fn cms_mem_usage(&self) -> i64 {
         self.cmsketch_mem_usage
     }
 }
@@ -84,36 +94,30 @@ pub struct IndexMemUsage {
     pub total_mem_usage: i64,
 }
 
-impl IndexMemUsage {
-    /// Returns the measured total.
-    pub const fn total_memory_usage(self) -> i64 {
+impl CacheItemMemoryUsage for IndexMemUsage {
+    fn total_memory_usage(&self) -> i64 {
         self.total_mem_usage
     }
 
-    /// Returns the index ID.
-    pub const fn item_id(self) -> i64 {
+    fn item_id(&self) -> i64 {
         self.index_id
     }
 
-    /// Returns cache-tracked bytes (histogram + CMSketch + TopN).
-    pub const fn tracking_mem_usage(self) -> i64 {
+    fn tracking_mem_usage(&self) -> i64 {
         self.cmsketch_mem_usage
             .wrapping_add(self.topn_mem_usage)
             .wrapping_add(self.histogram_mem_usage)
     }
 
-    /// Returns measured histogram bytes.
-    pub const fn hist_mem_usage(self) -> i64 {
+    fn hist_mem_usage(&self) -> i64 {
         self.histogram_mem_usage
     }
 
-    /// Returns measured TopN bytes.
-    pub const fn topn_mem_usage(self) -> i64 {
+    fn topn_mem_usage(&self) -> i64 {
         self.topn_mem_usage
     }
 
-    /// Returns measured CMSketch bytes.
-    pub const fn cms_mem_usage(self) -> i64 {
+    fn cms_mem_usage(&self) -> i64 {
         self.cmsketch_mem_usage
     }
 }

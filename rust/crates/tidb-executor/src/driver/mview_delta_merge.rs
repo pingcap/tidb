@@ -75,12 +75,9 @@ pub fn build_merge_source(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<BuildResult, DriverError> {
-    let Some((_, mv)) = catalog.table_info_by_name(&plan.database, &plan.name) else {
-        return Err(DriverError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(&plan.database).into(), (&plan.name).into()]),
-        ));
-    };
+    let (_, mv) = catalog
+        .table_info_by_name(&plan.database, &plan.name)
+        .ok_or_else(|| tidb_infoschema::err_table_not_exists(&plan.database, &plan.name))?;
     let mv = mv.read().clone_like_go();
     // Go master `parseSelectFromSQL`: a new parser (its own `ModeNone` SQL
     // mode) with the session's parser configuration and connection charset.

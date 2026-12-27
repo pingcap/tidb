@@ -25,7 +25,7 @@
 use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::Mutex;
 
-use tidb_datatype::{core_time_from_datetime, Datum, FieldType, FieldTypeCode, Time, TimeType};
+use tidb_datatype::{from_go_time, Datum, FieldType, FieldTypeCode, Time, TimeType};
 use tidb_tracing::{RawSpan, ThreadSpanGuard, Tracer, TRACE_EVENT_KEY};
 
 /// One recorded span of the tree.
@@ -403,7 +403,7 @@ pub fn generate_log_result(
     spans.sort_by_key(|span| span.finished);
     let timestamp = |offset: i64| {
         let local = clock(started, offset);
-        Time::new(core_time_from_datetime(local), TimeType::Timestamp, 6)
+        Time::new(from_go_time(local), TimeType::Timestamp, 6)
             .map_or(Datum::Null, Datum::new_time)
     };
     let text = |value: &str| Datum::Bytes(value.as_bytes().to_vec());

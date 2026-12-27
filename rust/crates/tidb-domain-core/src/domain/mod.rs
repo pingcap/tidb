@@ -35,7 +35,7 @@ pub mod stats_maintenance;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
-use tidb_datatype::DatumRow as _;
+use tidb_datatype::{wrap_str_in_single_quotes, DatumRow as _};
 use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool as _;
 use std::time::{Duration, Instant, SystemTime};
@@ -45,7 +45,7 @@ use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 use tidb_infoschema_isvalidator::SchemaValidator;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_table::table_from_meta::TableAutoIds;
 use tidb_ddl::worker::ClusterDdl;
 use tidb_domain::global_sysvars::GlobalSysvars;
@@ -64,22 +64,32 @@ use crate::cluster_sysvar_seam::ClusterSysvarWriter;
 use crate::cluster_transactions::ClusterTransactions;
 use crate::ddl_job_history_store;
 use crate::sys_session::{stats_session_error, system_process_trackers};
-use crate::util::{is_analyze_table_sql, sql_string_literal};
+use crate::util::is_analyze_table_sql;
 
 /// The node's lock-wait reader for `DATA_LOCK_WAITS`.
 pub struct ClusterDataLockWaits {
     transactions: Arc<dyn ClusterTransactions>,
 }
 
-/// The node's store client for the TiFlash system tables.
-pub struct ClusterTiFlashSystemTables {
+/// The node's client of the cluster's TiFlash stores.
+pub struct ClusterTiFlashClient {
     /// The node's transactions, which reach TiFlash.
     pub transactions: Arc<dyn ClusterTransactions>,
 }
 
-impl tidb_kv::tiflash_system_table::TiFlashSystemTableClient for ClusterTiFlashSystemTables {
+impl tidb_kv::tiflash_client::TiFlashClient for ClusterTiFlashClient {
     fn get_tiflash_system_table(&self, address: &str, sql: &str, timeout: Duration) -> Result<Vec<u8>, String> {
         self.transactions.get_tiflash_system_table(address, sql, timeout)
+    }
+
+    fn compact(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        address: &str,
+        request: tikv_client::proto::kvrpcpb::CompactRequest,
+        timeout: Duration,
+    ) -> Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
+        self.transactions.compact(ctx, address, request, timeout)
     }
 
     fn keyspace_id(&self) -> u32 {
@@ -897,6 +907,23 @@ fn batch_fail_analyze_jobs(
     Ok(())
 }
 
+/// Go `server.Server` as its domain's `InfoSchemaCoordinator`.
+struct ProcessCoordinator(ProcessRegistry);
+
+impl tidb_infoschema_issyncer::catalog_watch::InfoSchemaCoordinator for ProcessCoordinator {
+    fn kill_non_flashback_cluster_conn(&self) {
+        tidb_sessmgr::processinfo::SessionManager::kill_non_flashback_cluster_conn(&self.0);
+    }
+
+    fn connection_transaction(
+        &self,
+        connection_id: u64,
+    ) -> tidb_infoschema_issyncer::catalog_watch::ConnectionTransaction {
+        let (start_ts, internal, request_source) = self.0.connection_transaction(connection_id).unwrap_or_default();
+        tidb_infoschema_issyncer::catalog_watch::ConnectionTransaction { start_ts, internal, request_source }
+    }
+}
+
 impl Domain {
     /// Binds the session layer's services to this node, once. Internal
     /// sessions open from here on, so this is where the schemas start to be
@@ -908,6 +935,7 @@ impl Domain {
     ) -> Result<(), Arc<dyn std::any::Any + Send + Sync>> {
         self.session_services.set(services)?;
         self.catalog.install_publish_hook(Box::new(masking_policy::preload_masking_policies));
+        self.catalog.install_coordinator(Box::new(ProcessCoordinator(self.processes())));
         self.catalog.warm_latest();
         Ok(())
     }
@@ -950,43 +978,38 @@ impl Domain {
         self
     }
 
-    /// Returns Go Domain's single advanced internal-session pool, whose
-    /// sessions [`Self::sys_session_opener`] opens.
+    /// Opens the internal sessions of the domain's pools through
+    /// [`Self::sys_session_opener`], until the domain is gone.
+    fn sys_session_factory(
+        self: &Arc<Self>,
+    ) -> impl Fn() -> Result<Arc<dyn crate::sys_session::DomainSysSession>, tidb_syssession::SysSessionError> + Send + Sync {
+        let domain = Arc::downgrade(self);
+        let open = self.sys_session_opener;
+        let next_connection_id = Arc::clone(&self.sys_session_connection_ids);
+        move || {
+            let domain = domain.upgrade().ok_or_else(|| {
+                tidb_syssession::SysSessionError::new("cluster session factory is stopped")
+            })?;
+            let connection_id = next_connection_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            open(&domain, connection_id).map_err(tidb_syssession::SysSessionError::new)
+        }
+    }
+
+    /// Returns Go Domain's single advanced internal-session pool.
     pub fn advanced_sys_session_pool(
         self: &Arc<Self>,
     ) -> Arc<crate::sys_session::DomainSysSessionPool> {
         Arc::clone(self.advanced_sys_session_pool.get_or_init(|| {
-            let domain = Arc::downgrade(self);
-            let open = self.sys_session_opener;
-            let next_connection_id = Arc::clone(&self.sys_session_connection_ids);
-            Arc::new(tidb_syssession::AdvancedSessionPool::new(200, move || {
-                let domain = domain.upgrade().ok_or_else(|| {
-                    tidb_syssession::SysSessionError::new("cluster session factory is stopped")
-                })?;
-                let connection_id =
-                    next_connection_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                open(&domain, connection_id).map_err(tidb_syssession::SysSessionError::new)
-            }))
+            Arc::new(tidb_syssession::AdvancedSessionPool::new(200, self.sys_session_factory()))
         }))
     }
 
-    /// Returns Go Domain's `dxfSessionPool` (Go `dxfSessionPoolSize`, 100),
-    /// whose sessions [`Self::sys_session_opener`] opens like the advanced
-    /// pool's.
+    /// Returns Go Domain's `dxfSessionPool` (Go `dxfSessionPoolSize`, 100).
     pub fn dxf_session_pool(self: &Arc<Self>) -> Arc<crate::sys_session::DxfSessionPool> {
         Arc::clone(self.dxf_session_pool.get_or_init(|| {
-            let domain = Arc::downgrade(self);
-            let open = self.sys_session_opener;
-            let next_connection_id = Arc::clone(&self.sys_session_connection_ids);
+            let open = self.sys_session_factory();
             Arc::new(tidb_syssession::AdvancedSessionPool::new(100, move || {
-                let domain = domain.upgrade().ok_or_else(|| {
-                    tidb_syssession::SysSessionError::new("cluster session factory is stopped")
-                })?;
-                let connection_id =
-                    next_connection_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                open(&domain, connection_id)
-                    .map(crate::sys_session::DomainSysSession::into_dxf_session)
-                    .map_err(tidb_syssession::SysSessionError::new)
+                open().map(crate::sys_session::DomainSysSession::into_dxf_session)
             }))
         }))
     }
@@ -1171,10 +1194,9 @@ impl Domain {
             kv_client: None,
             server_info: None,
             server_identity: None,
-            connection_ids: crate::connection_ids::new_connection_id_allocator(
-                &tidb_config::config_tree::Config::default(),
-                None,
-            ),
+            // A node installs its own (`with_connection_ids`), whose pool of
+            // 32-bit IDs takes 8 MB.
+            connection_ids: Arc::new(tidb_globalconn::SimpleAllocator::new()),
             cluster_topology: None,
             session_services: std::sync::OnceLock::new(),
             global_vars,
@@ -2337,7 +2359,10 @@ impl Domain {
         self: &Arc<Self>,
         stats_lease: crate::node_config::StatsLease,
     ) -> Result<(), String> {
-        self.listen_to_stats_owner(stats_lease)?.campaign_owner(&[])
+        let owner = self.listen_to_stats_owner(stats_lease)?;
+        owner.campaign_owner(&[]).inspect_err(|error| {
+            tidb_logutil::bg_logger().warn("campaign owner failed", &[tidb_logutil::zap_error(error)]);
+        })
     }
 
     /// Go `do.statsOwner.SetListener(owner.NewListenersWrapper(do.ddlNotifier))`.
@@ -2423,7 +2448,7 @@ impl AutoAnalyzeWorker {
         let weak = Arc::downgrade(factory);
         let running = Arc::clone(&stop);
         let thread = tidb_worker_stack::sql_worker_thread("auto-analyze")
-            .spawn(tidb_util::misc::recovered("domain", "autoAnalyzeWorker", move || loop {
+            .spawn(tidb_util::misc::recovered("domain", "autoAnalyzeWorker", tidb_util::misc::logged_exit(tidb_stats_handle_logutil::stats_logger(), "autoAnalyzeWorker exited.", move || loop {
                 if running.wait(stats_lease) {
                     return;
                 }
@@ -2435,7 +2460,7 @@ impl AutoAnalyzeWorker {
                     factory.vardef().run_auto_analyze().load(std::sync::atomic::Ordering::SeqCst),
                     stats_lease,
                 );
-            }))
+            })))
             .expect("auto-analyze worker spawns");
         Self {
             stop,
@@ -2467,7 +2492,7 @@ impl AnalyzeJobsCleanupWorker {
         let weak = Arc::downgrade(factory);
         let running = Arc::clone(&stop);
         let thread = tidb_worker_stack::sql_worker_thread("analyze-jobs-cleanup")
-            .spawn(tidb_util::misc::recovered("domain", "analyzeJobsCleanupWorker", move || {
+            .spawn(tidb_util::misc::recovered("domain", "analyzeJobsCleanupWorker", tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "analyzeJobsCleanupWorker exited.", move || {
                 let gc_interval = Duration::from_secs(60 * 60);
                 let cleanup_interval = stats_lease.saturating_mul(100);
                 let mut next_gc = std::time::Instant::now() + gc_interval;
@@ -2527,7 +2552,7 @@ impl AnalyzeJobsCleanupWorker {
                         }
                     }
                 }
-            }))
+            })))
             .expect("analyze-jobs cleanup worker spawns");
         Self {
             stop,
@@ -2609,11 +2634,10 @@ impl StatsUsageWorkers {
         });
         let weak = Arc::downgrade(factory);
         let mut threads = vec![spawn_usage_worker(
-            "index-usage-gc",
+            INDEX_USAGE_WORKER,
             Weak::clone(&weak),
             Arc::clone(&stop),
             Duration::from_secs(30 * 60),
-            Domain::gc_index_usage,
         )];
         let mut flush_on_exit = false;
         if let crate::node_config::StatsLease::Positive(lease) = lease {
@@ -2624,11 +2648,10 @@ impl StatsUsageWorkers {
                 ))
             };
             threads.push(spawn_usage_worker(
-                "column-stats-usage-dump",
+                DUMP_COL_STATS_USAGE_WORKER,
                 Weak::clone(&weak),
                 Arc::clone(&stop),
                 lease.saturating_mul(100).saturating_add(jitter()),
-                |factory| factory.dump_col_stats_usage_to_kv(),
             ));
             // Go `deltaUpdateTickerWorker`.
             let mut update_duration = lease.saturating_mul(20).saturating_add(jitter());
@@ -2636,11 +2659,10 @@ impl StatsUsageWorkers {
                 update_duration = Duration::from_secs(20);
             });
             threads.push(spawn_usage_worker(
-                "stats-delta-dump",
+                DELTA_UPDATE_TICKER_WORKER,
                 Weak::clone(&weak),
                 Arc::clone(&stop),
                 update_duration,
-                |factory| factory.dump_stats_delta_to_kv(false, &[]),
             ));
         }
         Self {
@@ -2691,6 +2713,7 @@ impl Domain {
         if self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        let start_time = Instant::now();
         self.ddl.stop();
         drop(
             self.expensive_query_exit
@@ -2731,6 +2754,8 @@ impl Domain {
         if let Some(pool) = self.advanced_sys_session_pool.get() {
             pool.close();
         }
+        tidb_logutil::bg_logger()
+            .info("domain closed", &[tidb_log::Field::duration("take time", start_time.elapsed())]);
     }
 }
 
@@ -2744,26 +2769,38 @@ impl Domain {
         let Some(domain) = self.binding_session_factory.upgrade() else {
             return;
         };
-        let (done, finished) = tidb_goruntime::chan::bounded(1);
-        let logger = tidb_logutil::bg_logger();
-        let flush = tidb_worker_stack::sql_worker_thread("stats-delta-flush".to_owned()).spawn(move || {
-            tidb_logutil::bg_logger().info("deltaUpdateTicker is going to exit, start to flush stats", &[]);
-            // Go `Handle.FlushStats`.
-            if let Err(error) = domain.dump_stats_delta_to_kv(true, &[]) {
-                tidb_stats_handle_logutil::stats_logger()
-                    .warn("dump stats delta fail", &[tidb_logutil::zap_error(error)]);
-            }
-            drop(domain);
-            let _ = done.send(());
-        });
-        if let Err(error) = flush {
-            logger.warn("dump stats delta fail", &[tidb_logutil::zap_error(error)]);
-            return;
-        }
-        match finished.recv_timeout(Duration::from_secs(10)) {
-            Ok(()) => logger.info("deltaUpdateTicker exit preprocessing finished", &[]),
-            Err(_) => logger.warn("deltaUpdateTicker exit preprocessing timeout, force exiting", &[]),
-        }
+        exit_preprocessing(
+            "stats-delta-flush",
+            move || {
+                tidb_logutil::bg_logger().info("deltaUpdateTicker is going to exit, start to flush stats", &[]);
+                // Go `Handle.FlushStats`.
+                if let Err(error) = domain.dump_stats_delta_to_kv(true, &[]) {
+                    tidb_stats_handle_logutil::stats_logger()
+                        .warn("dump stats delta fail", &[tidb_logutil::zap_error(error)]);
+                }
+            },
+            "deltaUpdateTicker exit preprocessing finished",
+            "deltaUpdateTicker exit preprocessing timeout, force exiting",
+        );
+    }
+}
+
+/// What a statistics worker does before it exits, given up after ten seconds.
+fn exit_preprocessing(
+    thread_name: &str,
+    preprocess: impl FnOnce() + Send + 'static,
+    finished: &str,
+    timeout: &str,
+) {
+    let (done, ended) = tidb_goruntime::chan::bounded::<()>(1);
+    let logger = tidb_logutil::bg_logger();
+    let started = tidb_worker_stack::sql_worker_thread(thread_name.to_owned()).spawn(move || {
+        preprocess();
+        let _ = done.send(());
+    });
+    match started.map(|_| ended.recv_timeout(Duration::from_secs(10))) {
+        Ok(Ok(())) => logger.info(finished, &[]),
+        _ => logger.warn(timeout, &[]),
     }
 }
 
@@ -2921,50 +2958,71 @@ impl Drop for SigningCertLoop {
     }
 }
 
+/// One of Go's workers that persist a kind of usage at every tick.
+pub(crate) struct UsageWorker {
+    thread_name: &'static str,
+    func_info: &'static str,
+    started: Option<&'static str>,
+    exited: Option<&'static str>,
+    failed: fn(&[tidb_log::Field]),
+    action: fn(&Domain) -> Result<(), String>,
+}
+
+/// Go `Domain.indexUsageWorker`.
+const INDEX_USAGE_WORKER: UsageWorker = UsageWorker {
+    thread_name: "index-usage-gc",
+    func_info: "indexUsageWorker",
+    started: None,
+    exited: Some("indexUsageWorker exited."),
+    failed: |error| tidb_stats_handle_logutil::stats_logger().error("gc index usage failed", error),
+    action: Domain::gc_index_usage,
+};
+
+/// Go `Domain.dumpColStatsUsageWorker`.
+const DUMP_COL_STATS_USAGE_WORKER: UsageWorker = UsageWorker {
+    thread_name: "column-stats-usage-dump",
+    func_info: "dumpColStatsUsageWorker",
+    started: Some("dumpColStatsUsageWorker started."),
+    exited: Some("dumpColStatsUsageWorker exited."),
+    failed: |error| tidb_logutil::bg_logger().warn("dump column stats usage failed", error),
+    action: Domain::dump_col_stats_usage_to_kv,
+};
+
+/// Go `Domain.deltaUpdateTickerWorker`.
+const DELTA_UPDATE_TICKER_WORKER: UsageWorker = UsageWorker {
+    thread_name: "stats-delta-dump",
+    func_info: "deltaUpdateTickerWorker",
+    started: Some("deltaUpdateTickerWorker started."),
+    exited: None,
+    failed: |error| tidb_logutil::bg_logger().warn("dump stats delta failed", error),
+    action: |factory| factory.dump_stats_delta_to_kv(false, &[]),
+};
+
 pub(crate) fn spawn_usage_worker(
-    name: &str,
+    worker: UsageWorker,
     factory: Weak<Domain>,
     stop: Arc<UsageWorkerStop>,
     interval: Duration,
-    action: fn(&Domain) -> Result<(), String>,
 ) -> tidb_goruntime::proc::JoinHandle<()> {
-    let worker_name = name.to_owned();
-    let log_name = worker_name.clone();
-    let func_info = match name {
-        "index-usage-gc" => "indexUsageWorker",
-        "column-stats-usage-dump" => "dumpColStatsUsageWorker",
-        _ => "deltaUpdateTickerWorker",
-    };
-    tidb_worker_stack::sql_worker_thread(worker_name)
-        .spawn(tidb_util::misc::recovered("domain", func_info, move || {
+    tidb_worker_stack::sql_worker_thread(worker.thread_name)
+        .spawn(tidb_util::misc::recovered("domain", worker.func_info, move || {
+            let logger = tidb_logutil::bg_logger();
+            if let Some(started) = worker.started {
+                logger.info(started, &[]);
+            }
             while !stop.wait(interval) {
                 let Some(factory) = factory.upgrade() else {
-                    return;
+                    break;
                 };
-                if let Err(error) = action(&factory) {
-                    log_usage_worker_failure(&log_name, error);
+                if let Err(error) = (worker.action)(&factory) {
+                    (worker.failed)(&[tidb_logutil::zap_error(error)]);
                 }
+            }
+            if let Some(exited) = worker.exited {
+                logger.info(exited, &[]);
             }
         }))
         .expect("spawning statistics usage worker")
-}
-
-// Go `subscriber.handle`'s best-effort DROP SCHEMA line: one entry whichever
-// half of `delayedDeleteStats4PhysicalID` failed.
-
-// The failure line of the Go worker each usage worker ports:
-// `indexUsageWorker`, `dumpColStatsUsageWorker`, `deltaUpdateTickerWorker`.
-pub(crate) fn log_usage_worker_failure(name: &str, error: String) {
-    let error = [tidb_logutil::zap_error(error)];
-    match name {
-        "index-usage-gc" => {
-            tidb_stats_handle_logutil::stats_logger().error("gc index usage failed", &error);
-        }
-        "column-stats-usage-dump" => {
-            tidb_logutil::bg_logger().warn("dump column stats usage failed", &error);
-        }
-        _ => tidb_logutil::bg_logger().warn("dump stats delta failed", &error),
-    }
 }
 
 /// Runs a statistics dump under Go's `defer util.Recover(metrics.LabelStats,
@@ -3033,21 +3091,6 @@ pub(crate) fn stats_delta_table(catalog: &SessionExtendedInfoSchema, physical_id
     Some((catalog.schema_name_by_table_id(table.id)?.to_lowercase(), (table.id != physical_id).then_some(table.id)))
 }
 
-pub(crate) fn table_and_partition_ids(table: &tidb_model::table_info::TableInfo) -> Vec<i64> {
-    let mut ids = vec![table.id];
-    if let Some(partition) = &table.partition {
-        ids.extend(
-            partition
-                .read()
-                .definitions
-                .snapshot()
-                .into_iter()
-                .map(|definition| definition.id),
-        );
-    }
-    ids
-}
-
 /// Go `TiDBDriver.OpenCtx`'s store-side steps: the session a server
 /// connection holds, and the process authorities the driver hands it.
 impl Domain {
@@ -3096,21 +3139,32 @@ impl std::fmt::Debug for ClusterGlobalIds {
 
 impl GlobalIdGenerator for ClusterGlobalIds {
     fn gen_global_id(&self) -> Result<i64, tidb_driver_error::DriverError> {
-        let allocate_once = || -> Result<i64, SqlQueryError> {
+        // Go `allocateTableID`'s `kv.WithInternalSourceType(ctx,
+        // kv.InternalTxnCacheTable)`.
+        let source = tidb_kv::RequestSource {
+            internal: true,
+            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_CACHE_TABLE),
+            ..Default::default()
+        };
+        let allocate_once = || -> Result<i64, MysqlError> {
             let snapshot = self
                 .transactions
                 .open_snapshot("default")
-                .map_err(SqlQueryError::unknown)?;
+                .map_err(MysqlError::unknown)?;
+            snapshot.set_request_source(&source);
             let read_ts = snapshot.start_ts();
             let (id, mutation) = tidb_ddl_jobsubmit::reserve_global_id(
                 &mut SnapshotMetaSnapshot::new(snapshot),
             )
-            .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
+            .map_err(|error| MysqlError::unknown(error.to_string()))?;
             self.transactions.commit_optimistic_mutations(
                 vec![mutation],
                 read_ts,
                 "default",
-                crate::session_transaction::restricted_transaction_options(&self.global_vars),
+                tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions {
+                    request_source: Some(source.clone()),
+                    ..crate::session_transaction::restricted_transaction_options(&self.global_vars)
+                },
             )?;
             Ok(id)
         };
@@ -3122,16 +3176,7 @@ impl GlobalIdGenerator for ClusterGlobalIds {
                     attempt += 1;
                 }
                 result => {
-                    return result.map_err(|error| {
-                        tidb_driver_error::DriverError::Mysql(
-                            tidb_terror::MysqlError::from_parts(
-                                error.code,
-                                error.state,
-                                error.message,
-                            )
-                            .with_identity_opt(error.identity),
-                        )
-                    })
+                    return result.map_err(tidb_driver_error::DriverError::from)
                 }
             }
         }
@@ -3313,8 +3358,8 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         table: &str,
         partitions: &[String],
     ) -> Result<i64, String> {
-        let schema = sql_string_literal(schema);
-        let table = sql_string_literal(table);
+        let schema = wrap_str_in_single_quotes(schema);
+        let table = wrap_str_in_single_quotes(table);
         let sql = if partitions.is_empty() {
             format!(
                 "SELECT TIMESTAMPDIFF(SECOND, start_time, CURRENT_TIMESTAMP) FROM mysql.analyze_jobs WHERE table_schema = {schema} AND table_name = {table} AND state = 'failed' AND partition_name = '' ORDER BY id DESC LIMIT 1"
@@ -3322,7 +3367,7 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         } else {
             let partitions = partitions
                 .iter()
-                .map(|partition| sql_string_literal(partition))
+                .map(|partition| wrap_str_in_single_quotes(partition))
                 .collect::<Vec<_>>()
                 .join(",");
             format!(
@@ -3348,14 +3393,14 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         table: &str,
         partitions: &[String],
     ) -> Result<i64, String> {
-        let schema = sql_string_literal(schema);
-        let table = sql_string_literal(table);
+        let schema = wrap_str_in_single_quotes(schema);
+        let table = wrap_str_in_single_quotes(table);
         let predicate = if partitions.is_empty() {
             "partition_name = ''".to_owned()
         } else {
             let partitions = partitions
                 .iter()
-                .map(|partition| sql_string_literal(partition))
+                .map(|partition| wrap_str_in_single_quotes(partition))
                 .collect::<Vec<_>>()
                 .join(",");
             format!("partition_name IN ({partitions})")

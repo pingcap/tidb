@@ -164,6 +164,7 @@
 //!   recursion flag are all there now. The two fields that stay narrowed
 //!   (`ConsumerCount` and `limitLP`) are named in [`cte`]'s own narrowings.
 
+use tidb_model::TableInfoHolder;
 pub mod aggregation;
 pub mod analyze;
 #[cfg(test)]
@@ -3948,10 +3949,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // schema in lower case and the table as written (captured on the
             // oracle: `ACC2.NonExistent` answers `acc2.NonExistent`).
             return Err(PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.fast_gen_by_args(&[
-                    (tidb_hack::go_to_lower(&db_name)).into(),
-                    table_name.as_str().into(),
-                ]),
+                tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&db_name), &table_name),
             ));
         };
         // Go `buildDataSource` (c09f6278deb): under EXPLAIN the table is
@@ -5484,23 +5482,19 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         Ok((LogicalPlan::Projection(Box::new(projection)), exprs))
     }
 
-    /// Go `buildSelect`'s trailing projection (`logical_plan_builder.go:4640`):
-    /// "if oldLen != p.Schema().Len()", trim the hidden ORDER BY / HAVING
-    /// columns back off the output.
+    /// The trailing projection of Go `buildSelect` and `buildSetOpr`: "if
+    /// oldLen != p.Schema().Len()", trim the hidden ORDER BY / HAVING columns
+    /// back off the output.
     fn build_trim_projection(&mut self, plan: LogicalPlan, old_len: usize) -> LogicalPlan {
         let (schema, names) = snapshot_schema_and_names(&plan);
         let exprs: Vec<Expression> = schema
             .columns
             .iter()
             .take(old_len)
-            .enumerate()
-            .map(|(index, column)| {
-                let mut column = column.clone();
-                column.index = index as i64;
-                Expression::Column(column)
-            })
+            .cloned()
+            .map(Expression::Column)
             .collect();
-        // Go `:4614`: "for _, col := range schema.Columns { col.UniqueID =
+        // Go: "for _, col := range schema.Columns { col.UniqueID =
         // AllocPlanColumnID() }". The trimmed output columns are FRESH plan
         // columns carrying the kept names, which is what makes EXPLAIN print
         // `Column#14->Column#27` for an aggregate output that this projection

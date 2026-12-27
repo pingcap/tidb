@@ -168,6 +168,7 @@ pub fn init_stats(
 
 #[cfg(test)]
 mod tests {
+    use tidb_model::TableInfoHolder;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_charset::Collation;
     use tidb_expr::column::Column;

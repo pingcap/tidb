@@ -247,11 +247,8 @@ pub fn get_time_value(
     let time = match expr {
         // `GetTimeValue(ctx, string, ...)`: the two clock sentinels are
         // interpreted before ordinary text parsing.
-        Expr::RawString(text) if text.eq_ignore_ascii_case("CURRENT_TIMESTAMP") => {
-            current_time_value(cols, kind, fsp)?
-        }
-        Expr::RawString(text) if text.eq_ignore_ascii_case("CURRENT_DATE") => {
-            current_date_value(cols, kind, fsp)?
+        Expr::RawString(text) if is_clock_word(text.as_bytes()) => {
+            clock_word_value(text.as_bytes(), cols.now(), &cols.time_zone(), kind, fsp)?
         }
         Expr::RawString(text) if text == "0000-00-00 00:00:00" => {
             // Go logs (rather than returns) the zero-date parse error here;
@@ -303,52 +300,45 @@ pub fn get_time_value(
     Ok(Datum::new_time(time))
 }
 
-fn current_time_value(
-    cols: &dyn Columns,
+/// The two texts Go `GetTimeValue` reads from the statement's clock.
+#[must_use]
+pub fn is_clock_word(text: &[u8]) -> bool {
+    text.eq_ignore_ascii_case(b"CURRENT_TIMESTAMP") || text.eq_ignore_ascii_case(b"CURRENT_DATE")
+}
+
+/// Go `GetTimeValue` of a clock word: `clock`, the statement's
+/// `(seconds, nanoseconds, _)`, in `zone`; `CURRENT_DATE` is its day.
+///
+/// # Errors
+/// There is no clock, or `fsp` is not a fractional precision.
+pub fn clock_word_value(
+    word: &[u8],
+    clock: Option<(i64, u32, i32)>,
+    zone: &tidb_datatype::SessionTimeZone,
     kind: tidb_datatype::TimeType,
     fsp: i64,
 ) -> Result<tidb_datatype::Time, EvalError> {
     use chrono::{Datelike, Timelike};
 
-    let normalized_fsp = tidb_datatype::check_fsp(fsp)
-        .map_err(|error| EvalError::TruncatedWrongValue(error.to_string()))?;
-    let (seconds, nanos, _) = cols.now().ok_or(EvalError::Unsupported(
-        "no statement clock for GetTimeValue",
-    ))?;
+    let fsp = tidb_datatype::check_fsp(fsp).map_err(|error| EvalError::TruncatedWrongValue(error.to_string()))?;
+    let (seconds, nanos, _) = clock.ok_or(EvalError::Unsupported("no statement clock for GetTimeValue"))?;
     let instant = chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, nanos)
         .ok_or(EvalError::Unsupported("statement clock is out of range"))?
-        .with_timezone(&cols.time_zone());
-    let quantum = 10_u32.pow((9 - normalized_fsp) as u32);
-    let nanos = (instant.nanosecond() / quantum) * quantum;
+        .with_timezone(zone);
+    let (hour, minute, second, micro) = if word.eq_ignore_ascii_case(b"CURRENT_DATE") {
+        (0, 0, 0, 0)
+    } else {
+        let quantum = 10_u32.pow((9 - fsp) as u32);
+        (instant.hour(), instant.minute(), instant.second(), instant.nanosecond() / quantum * quantum / 1_000)
+    };
     tidb_datatype::Time::from_date_checked(
         instant.year(),
         instant.month() as i32,
         instant.day() as i32,
-        instant.hour() as i32,
-        instant.minute() as i32,
-        instant.second() as i32,
-        (nanos / 1_000) as i32,
-        kind,
-        normalized_fsp,
-    )
-    .map_err(|error| EvalError::TruncatedWrongValue(error.to_string()))
-}
-
-fn current_date_value(
-    cols: &dyn Columns,
-    kind: tidb_datatype::TimeType,
-    fsp: i64,
-) -> Result<tidb_datatype::Time, EvalError> {
-    let current = current_time_value(cols, kind, fsp)?;
-    let core = current.core_time();
-    tidb_datatype::Time::from_date_checked(
-        core.year(),
-        core.month() as i32,
-        core.day() as i32,
-        0,
-        0,
-        0,
-        0,
+        hour as i32,
+        minute as i32,
+        second as i32,
+        micro as i32,
         kind,
         fsp,
     )
@@ -367,7 +357,7 @@ pub fn eval_expression_once(
 ) -> Result<Datum, EvalError> {
     let mut dual = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
     dual.set_num_virtual_rows(1);
-    expression.eval(ctx, dual.get_row(0))
+    expression.eval_datum(ctx, dual.get_row(0))
 }
 
 /// Applies a binary operator to already-evaluated operands. Exposed so callers

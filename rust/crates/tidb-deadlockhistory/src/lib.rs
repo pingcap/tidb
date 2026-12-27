@@ -87,7 +87,10 @@ pub fn err_deadlock_to_deadlock_record(detail: &DeadlockError) -> DeadlockRecord
                 Ok(Some(digest)) => go_hex::encode_to_string(&digest),
                 Ok(None) => String::new(),
                 Err(error) => {
-                    tracing::warn!(%error, "failed to decode deadlock resource-group tag");
+                    tidb_logutil::bg_logger().warn(
+                        "decoding resource group tag encounters error",
+                        &[tidb_logutil::zap_error(error.to_string())],
+                    );
                     String::new()
                 }
             };

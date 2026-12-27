@@ -15,6 +15,7 @@
 //! columns of read-only sources, and the layout of each updated table in a
 //! row of the pruned read (`buildUpdateTblColPosInfos`).
 
+use tidb_model::TableInfoHolder;
 use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_ast::{Expr, SelectStmt, UpdateKind, UpdateStmt};
@@ -125,11 +126,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         .find_table(&assigned.target.database, &assigned.target.table)
                         .ok_or_else(|| {
                             PlanError::from(
-                                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                                    .fast_gen_by_args(&[
-                                        (&assigned.target.database).into(),
-                                        (&assigned.target.table).into(),
-                                    ]),
+                                tidb_infoschema::err_table_not_exists(&assigned.target.database, &assigned.target.table),
                             )
                         })?;
                     let id = frozen_schema.columns[assigned.position].id;

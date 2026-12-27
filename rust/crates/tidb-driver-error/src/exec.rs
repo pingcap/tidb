@@ -32,8 +32,6 @@ use tidb_expr::EvalErrorSql;
 pub(super) fn to_mysql_error(error: ExecError) -> MysqlError {
     match error {
         ExecError::Mysql(error) => error,
-        // `EvalError::to_mysql_error` owns the evaluation-origin flag and its
-        // `Unknown charset` build-failure exception.
         ExecError::Eval(eval) => eval.to_mysql_error(),
         // An internal invariant error carries the exact message Go returns
         // through its generic error path.
@@ -122,7 +120,7 @@ use tidb_exprctx::SequenceEvalError;
             EvalError::IllegalMixCollation("mixed".to_owned()),
             EvalError::IllegalMixCollationGeneric("mixed".to_owned()),
             EvalError::TruncatedWrongValue("truncated".to_owned()),
-            EvalError::GroupConcatCut("group concat cut".to_owned()),
+            EvalError::GroupConcatCut("t.a".to_owned()),
             EvalError::AllowedPacketOverflowed("overflowed".to_owned()),
             EvalError::WrongParameterCount("aes_encrypt"),
             EvalError::IncorrectArguments("bad AES initialization vector".to_owned()),
@@ -145,7 +143,6 @@ use tidb_exprctx::SequenceEvalError;
                 &tidb_table::table_errors::ERR_SEQUENCE_HAS_RUN_OUT
                     .gen_with_stack("Sequence 'test.s1' has run out")
             )
-            .from_evaluation()
         );
         assert_eq!(
             rendered(ExecError::Eval(EvalError::DivisionByZero)),
@@ -153,7 +150,6 @@ use tidb_exprctx::SequenceEvalError;
                 &tidb_expr::expression_errors::ERR_DIVISION_BY_ZERO
                     .gen_with_stack_by_args(&[])
             )
-            .from_evaluation()
         );
         assert_eq!(
             rendered(ExecError::Eval(EvalError::WrongParameterCount(
@@ -163,7 +159,6 @@ use tidb_exprctx::SequenceEvalError;
                 &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
                     .gen_with_stack_by_args(&["aes_encrypt".into()])
             )
-            .from_evaluation()
         );
         assert_eq!(
             rendered(ExecError::Eval(EvalError::IncorrectArguments(
@@ -174,7 +169,6 @@ use tidb_exprctx::SequenceEvalError;
                     "The initialization vector supplied to aes_encrypt is too short"
                 )
             )
-            .from_evaluation()
         );
         assert_eq!(
             rendered(ExecError::Eval(EvalError::DataOutOfRange {
@@ -185,7 +179,6 @@ use tidb_exprctx::SequenceEvalError;
                 &tidb_datatype::types_errors::ERR_OVERFLOW
                     .gen_with_stack("length value is out of range in 'random_bytes'")
             )
-            .from_evaluation()
         );
     }
 
@@ -237,7 +230,7 @@ use tidb_exprctx::SequenceEvalError;
     }
 
     /// The driver renders an evaluation failure exactly as
-    /// `EvalError::to_mysql_error` does, flag included.
+    /// `EvalError::to_mysql_error` does.
     #[test]
     fn an_evaluation_failure_renders_through_eval_error_to_mysql_error() {
         for error in [
@@ -249,8 +242,6 @@ use tidb_exprctx::SequenceEvalError;
         ] {
             assert_eq!(rendered(ExecError::Eval(error.clone())), error.to_mysql_error());
         }
-        assert!(!rendered(ExecError::Eval(EvalError::Unsupported("Unknown charset x")))
-            .is_from_evaluation());
         let pushed = coprocessor_evaluation_error(EvalError::DivisionByZero);
         let ExecError::Mysql(pushed) = pushed else { panic!("{pushed:?}") };
         assert_eq!(

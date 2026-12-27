@@ -52,13 +52,6 @@ fn inner_handle(handle: &Handle) -> &Handle {
     }
 }
 
-fn handle_partition_id(handle: &Handle) -> Option<i64> {
-    match handle {
-        Handle::Partition(partition) => Some(partition.partition_id()),
-        _ => None,
-    }
-}
-
 fn partition_handle(partition_id: i64, handle: Handle) -> Handle {
     PartitionHandle::new(partition_id, Some(handle)).into()
 }
@@ -942,7 +935,7 @@ pub fn encode_truncated_index_key_refs<'a>(
                     "clustered index is not supported in GlobalIndexVersionV1+",
                 ));
             }
-            let partition_id = handle_partition_id(handle).ok_or(TableIndexError::Metadata(
+            let partition_id = handle.partition_id().ok_or(TableIndexError::Metadata(
                 "handle is not a PartitionHandle in GlobalIndexVersionV1+",
             ))?;
             encode_partition_id(&mut key, partition_id);
@@ -1680,7 +1673,7 @@ impl<B: AsRef<[u8]>> TempIndexValueElem<B> {
                     output.push(b'p');
                     encode_int(
                         output,
-                        handle_partition_id(handle).ok_or(TableIndexError::Invalid(
+                        handle.partition_id().ok_or(TableIndexError::Invalid(
                             "global temp value requires partition handle",
                         ))?,
                     );
@@ -1863,7 +1856,7 @@ pub fn filter_overwritten_temp_index_values<B: AsRef<[u8]>>(
 
 fn handle_identity(handle: &Handle) -> Vec<u8> {
     let mut identity = Vec::new();
-    if let Some(partition_id) = handle_partition_id(handle) {
+    if let Some(partition_id) = handle.partition_id() {
         identity.extend_from_slice(&partition_id.to_be_bytes());
     }
     identity.extend_from_slice(&handle.encoded());

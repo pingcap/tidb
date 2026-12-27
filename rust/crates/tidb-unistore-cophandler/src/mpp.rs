@@ -84,16 +84,6 @@ fn build_mpp_table_scan_with_reader<'a>(
     ))
 }
 
-/// Go's `%v` rendering of a `[]byte`: space-separated decimals in brackets.
-fn go_byte_slice(bytes: &[u8]) -> String {
-    let rendered = bytes
-        .iter()
-        .map(u8::to_string)
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!("[{rendered}]")
-}
-
 /// Go `extractKVRanges` (`cop_handler.go`): every range must be ordered, and
 /// a descending scan walks them last to first.
 pub(crate) fn extract_kv_ranges(
@@ -105,8 +95,8 @@ pub(crate) fn extract_kv_ranges(
         if range.start >= range.end {
             return Err(format!(
                 "invalid range, start should be smaller than end: {} {}",
-                go_byte_slice(&range.start),
-                go_byte_slice(&range.end)
+                tidb_goruntime::sprint_slice(&range.start),
+                tidb_goruntime::sprint_slice(&range.end)
             ));
         }
         kv_ranges.push(range.clone());

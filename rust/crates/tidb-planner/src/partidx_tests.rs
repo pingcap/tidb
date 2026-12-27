@@ -14,6 +14,7 @@
 
 //! `partidx`'s tests over the planner's `DataSource`.
 
+use tidb_model::TableInfoHolder;
 use tidb_ranger::points::StatementRangerEvaluator;
 use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_expr::constant::Constant;

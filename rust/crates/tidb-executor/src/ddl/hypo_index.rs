@@ -33,12 +33,7 @@ pub fn set_advisor_hypo_index(
     columns: &[String],
     hypo_indexes: &mut HypoIndexes,
 ) -> Result<(), DriverError> {
-    let Some(crate::TableEntry::Kv(table)) = catalog.table_in(database, table_name) else {
-        return Err(DriverError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(&database).into(), (&table_name).into()]),
-        ));
-    };
+    let table = catalog.base_table_by_name(&database, &table_name)?;
     // Go: each column's offset in `tInfo.Cols()`, the public columns.
     let public = table.read_meta().cols();
     let mut parts = Vec::with_capacity(columns.len());

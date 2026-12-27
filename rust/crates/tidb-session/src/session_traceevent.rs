@@ -67,6 +67,13 @@ impl Session {
         self.txn_statement_count.set(before + 1);
     }
 
+    /// Leaves the running statement out of the count: `NewTxnInStmt` commits
+    /// the transaction the statement found open, and Go counts a statement
+    /// after its `Exec`, in the transaction that is open then.
+    pub(crate) fn uncount_running_statement(&self) {
+        self.txn_statement_count.set(self.txn_statement_count.get().saturating_sub(1));
+    }
+
     /// Go `TxnCtx.StatementCount`.
     pub(crate) fn txn_ctx_statement_count(&self) -> u64 {
         self.txn_statement_count.get()
@@ -288,7 +295,7 @@ impl CommitTrace {
     }
 
     /// `txn.commit.finish`.
-    pub(crate) fn finish(self, session: &Session, result: &Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>) {
+    pub(crate) fn finish(self, session: &Session, result: &Result<(), tidb_terror::MysqlError>) {
         let Self { ctx, mut fields, last_commit_ts } = self;
         let commit_ts = session.vars.last_commit_ts;
         if commit_ts != last_commit_ts {

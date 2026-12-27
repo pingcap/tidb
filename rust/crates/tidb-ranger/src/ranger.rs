@@ -943,10 +943,7 @@ fn restore_range_literal(value: &Datum) -> Result<String, String> {
 fn quote_range_bytes(bytes: &[u8]) -> Result<String, String> {
     let text = std::str::from_utf8(bytes)
         .map_err(|error| format!("invalid UTF-8 string literal: {error}"))?;
-    Ok(format!(
-        "'{}'",
-        text.replace('\\', "\\\\").replace('\'', "''")
-    ))
+    Ok(tidb_datatype::wrap_str_in_single_quotes(text))
 }
 
 #[cfg(test)]

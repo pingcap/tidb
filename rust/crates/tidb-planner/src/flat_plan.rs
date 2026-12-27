@@ -280,20 +280,6 @@ fn topn_info(
     text
 }
 
-fn join_type_text(join_type: tidb_planner_core_base::LogicalJoinType) -> &'static str {
-    use tidb_planner_core_base::LogicalJoinType;
-    match join_type {
-        LogicalJoinType::Inner => "inner join",
-        LogicalJoinType::LeftOuter => "left outer join",
-        LogicalJoinType::RightOuter => "right outer join",
-        LogicalJoinType::FullOuter => "full outer join",
-        LogicalJoinType::Semi => "semi join",
-        LogicalJoinType::AntiSemi => "anti semi join",
-        LogicalJoinType::LeftOuterSemi => "left outer semi join",
-        LogicalJoinType::AntiLeftOuterSemi => "anti left outer semi join",
-    }
-}
-
 /// Go `Plan.TP()` (normalized) / `Plan.ExplainID().String()` (row) for a
 /// physical child. The base plan's own `tp` is the logical operator name
 /// ("Join"), so the child's PHYSICAL name has to come from
@@ -350,7 +336,7 @@ fn join_info(
     right_conditions: &[tidb_expr::expression::Expression],
     other_conditions: &[tidb_expr::expression::Expression],
 ) -> String {
-    let mut parts = vec![join_type_text(join_type).to_owned()];
+    let mut parts = vec![join_type.string().to_owned()];
     if join_type != tidb_planner_core_base::LogicalJoinType::Inner {
         if let Some(child) = left_child {
             parts.push(format!(
@@ -1388,7 +1374,7 @@ fn physical_operator_own_info(
             &join.other_conditions,
         ),
         index_join_node @ (PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)) => { let Some(join) = index_join_node.index_join() else { unreachable!("an index join arm") };
-            let mut parts = vec![join_type_text(join.join_type).to_owned()];
+            let mut parts = vec![join.join_type.string().to_owned()];
             // Go `PhysicalIndexJoin.ExplainInfoInternal`
             // (`physical_index_join.go:159-165`): the `inner:` field comes
             // BEFORE `explainJoinLeftSide`'s `left side:` field. Go's
@@ -3021,7 +3007,7 @@ fn hash_join_normalized_info(
             "Null-aware "
         });
     }
-    text.push_str(join_type_text(join.join_type));
+    text.push_str(join.join_type.string());
     if let Some(side) = normalized_left_side(join.join_type, join.base.children().first()) {
         text.push_str(", ");
         text.push_str(&side);
@@ -3062,7 +3048,7 @@ fn merge_join_normalized_info(
     eval_ctx: &dyn tidb_exprctx::Columns,
     join: &tidb_planner_core_operator_physicalop::PhysicalMergeJoin,
 ) -> String {
-    let mut text = join_type_text(join.join_type).to_owned();
+    let mut text = join.join_type.string().to_owned();
     if let Some(side) = normalized_left_side(join.join_type, join.base.children().first()) {
         text.push_str(", ");
         text.push_str(&side);
@@ -3100,7 +3086,7 @@ fn index_join_normalized_info(
     eval_ctx: &dyn tidb_exprctx::Columns,
     join: &tidb_planner_core_operator_physicalop::PhysicalIndexJoin,
 ) -> String {
-    let mut parts = vec![join_type_text(join.join_type).to_owned()];
+    let mut parts = vec![join.join_type.string().to_owned()];
     if let Some(inner) = join.base.children().get(join.inner_child_idx) {
         parts.push(format!("inner:{}", plan_explain_id(inner, true)));
     }

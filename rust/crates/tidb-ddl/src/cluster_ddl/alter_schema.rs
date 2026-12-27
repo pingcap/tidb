@@ -130,7 +130,7 @@ pub fn modify_schema_charset_and_collate<S: MetaSnapshot>(
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
     let (name, action, args, policy) = {
-        let Some(database) = find_database(&catalog, name) else {
+        let Some(database) = catalog.schema_by_name(name) else {
             return Err(DdlPlanError::from(
                 tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                     .gen_with_stack_by_args(&[(name.clone()).into()]),
@@ -153,7 +153,7 @@ pub fn modify_schema_charset_and_collate<S: MetaSnapshot>(
             None::<String>,
         )
     };
-    let database = find_database(&catalog, name).expect("checked above");
+    let database = catalog.schema_by_name(name).expect("checked above");
     let mut job = session_job(job_context, action);
     job.schema_id = database.read().id;
     job.schema_name = database.read().name.lowercase().to_owned().into();
@@ -192,7 +192,7 @@ pub fn modify_schema_default_placement<S: MetaSnapshot>(
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
     let (name, action, args, policy) = {
-        if find_database(&catalog, name).is_none() {
+        if catalog.schema_by_name(name).is_none() {
             return Err(DdlPlanError::from(
                 tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                     .gen_with_stack_by_args(&[(name.clone()).into()]),
@@ -215,7 +215,7 @@ pub fn modify_schema_default_placement<S: MetaSnapshot>(
             policy,
         )
     };
-    let database = find_database(&catalog, name).expect("checked above");
+    let database = catalog.schema_by_name(name).expect("checked above");
     let mut job = session_job(job_context, action);
     job.schema_id = database.read().id;
     job.schema_name = database.read().name.lowercase().to_owned().into();
@@ -312,16 +312,13 @@ pub(super) fn on_modify_schema_charset_and_collate(
         schema_version,
         Some(GoShared::new(info)),
     );
-    let mut write = job_only_write(active.job.id, Vec::new());
-    write.schema_version = schema_version;
-    write.diff = diff;
-    Ok(action_step(write))
+    Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)))
 }
 
 /// Go `ModifySchemaSetTiFlashReplica`'s checks before its job loop, over the
 /// latest schema: the database exists (1049), is not a memory or system
 /// schema (8200), and holds a table (Go `ErrEmptyDatabase`). Answers the
-/// database's name as stored and its tables (Go `SchemaTableInfos`).
+/// database as stored and its tables (Go `SchemaTableInfos`).
 ///
 /// # Errors
 ///
@@ -329,7 +326,7 @@ pub(super) fn on_modify_schema_charset_and_collate(
 pub fn schema_tiflash_replica_tables<'catalog>(
     catalog: &'catalog SessionExtendedInfoSchema,
     name: &str,
-) -> Result<(String, Vec<GoShared<TableInfo>>), DdlPlanError> {
+) -> Result<(GoShared<DBInfo>, Vec<GoShared<TableInfo>>), DdlPlanError> {
     let Some(database) = catalog.schema_by_name(name) else {
         return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
@@ -352,8 +349,7 @@ pub fn schema_tiflash_replica_tables<'catalog>(
                 .gen_with_stack(format!("Empty database '{name}'")),
         )));
     }
-    let name = database.read().name.original().to_owned();
-    Ok((name, tables))
+    Ok((database.clone(), tables))
 }
 
 /// Go `getPendingTiFlashTableCount`'s count: tables outside the memory and
@@ -423,7 +419,7 @@ pub fn modify_schema_read_only_state<S: MetaSnapshot>(
         check_schema_read_only_compatibility()?;
     }
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let Some(database) = find_database(&catalog, name) else {
+    let Some(database) = catalog.schema_by_name(name) else {
         return Err(DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                 .gen_with_stack_by_args(&[(name.clone()).into()]),
@@ -465,7 +461,7 @@ fn execute_read_only_txn_query(
     let rows = session
         .execute(ctx, sql, label, &[])
         .map(Option::unwrap_or_default)
-        .map_err(|error| DdlPlanError::from_mysql_error(tidb_store_driver_error::sql_query_error::mysql_error_of(error)))?;
+        .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::of_cause(&*error)))?;
     let mut scan = ReadOnlyTxnScan { sql: sql.to_owned(), rows, warnings: session.session().statement_warnings() };
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterReadOnlyTxnQuery", &mut scan);
     match scan.warnings.first() {
@@ -607,10 +603,7 @@ pub(super) fn on_modify_schema_read_only(
         });
         injected?;
         active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, schema_version, Some(GoShared::new(info)));
-        let mut write = job_only_write(active.job.id, Vec::new());
-        write.schema_version = schema_version;
-        write.diff = diff;
-        return Ok(action_step(write));
+        return Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)));
     }
     let mut trx_table_name = "CLUSTER_TIDB_TRX";
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", |_| {
@@ -639,10 +632,7 @@ pub(super) fn on_modify_schema_read_only(
                 )));
             });
             injected?;
-            let mut write = job_only_write(active.job.id, Vec::new());
-            write.schema_version = schema_version;
-            write.diff = diff;
-            Ok(action_step(write))
+            Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)))
         }
         SchemaState::PENDING_READ_ONLY => {
             let pool = sessions.sess_pool.as_ref();
@@ -694,10 +684,7 @@ pub(super) fn on_modify_schema_read_only(
             })?;
             let (schema_version, diff) = publish(txn, active, &info)?;
             active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, schema_version, Some(GoShared::new(info)));
-            let mut write = job_only_write(active.job.id, Vec::new());
-            write.schema_version = schema_version;
-            write.diff = diff;
-            Ok(action_step(write))
+            Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)))
         }
         _ => Ok(action_step(job_only_write(active.job.id, Vec::new()))),
     }
@@ -742,10 +729,7 @@ pub(super) fn rollback_modify_schema_read_only(
             tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
         ));
     }
-    let mut write = job_only_write(active.job.id, Vec::new());
-    write.schema_version = schema_version;
-    write.diff = diff;
-    Ok(action_step(write))
+    Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)))
 }
 
 /// Go `checkSchemaReadOnlyBeforeJob` (bf712cf67f6): closes the gap between
@@ -765,7 +749,7 @@ pub(super) fn check_schema_read_only_before_job(
         {
             continue;
         }
-        let Some(latest) = find_database(catalog, &database) else {
+        let Some(latest) = catalog.schema_by_name(&database) else {
             continue;
         };
         let id = latest.read().id;

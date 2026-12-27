@@ -199,10 +199,7 @@ pub(crate) fn check_recover_table_foreign_keys(
         }
         if recover_info.old_table_name != name {
             let original = get_table(recover_info.schema_id, tb_info.id)?.ok_or_else(|| {
-                DdlPlanError::from(tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                    recover_info.old_schema_name.clone().into(),
-                    recover_info.old_table_name.clone().into(),
-                ]))
+                DdlPlanError::from(tidb_infoschema::err_table_not_exists(&recover_info.old_schema_name, &recover_info.old_table_name))
             })?;
             if original.name.lowercase() != recover_info.old_table_name {
                 return Err(unsupported("recover/flashback table with mismatched original table metadata"));

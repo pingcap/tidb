@@ -17,6 +17,7 @@ EntryMapShard.entries  Go entryMapShard embeds sync.RWMutex
 GcStatesManagerSimulator.keyspace_gc_states  Go gcStatesManagerSimulator.mu
 Latches.slots  Go latches.locks[256]
 Manager.waiting_queues  Go lockwaiter Manager.mu
+InsertValues.stats  Go *InsertRuntimeStat, shared by the statement's executor and its values: a RefCell borrow, no lock
 MemArbitrator.mu  Go mu struct{sync.Mutex; ...}
 MinMaxRecomputeSingleRowWorker.exec  Go Workers[workerIdx].Exec inside metadata the workers share: Go hands it to one goroutine at a time; safe Rust needs a Sync cell (uncontended); an unsafe cell needs the same atomic check to stay sound
 MockGlobalAccessor.vals  Go mock of the shared GlobalVarAccessor, safe only in single-goroutine tests; the Rust trait object is Sync

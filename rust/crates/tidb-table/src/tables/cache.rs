@@ -418,7 +418,7 @@ impl CachedTable {
         self.put_state_remote_handle(handle);
         match renewed {
             Err(error) => {
-                let error = tidb_store_driver_error::sql_query_error::mysql_error_of(error);
+                let error = tidb_terror::MysqlError::of_cause(&*error);
                 if !renew_is_retryable(&error) {
                     tracing::warn!(%error, "Renew read lease error");
                 }
@@ -590,10 +590,8 @@ mod tests {
     #[test]
     fn only_a_transactions_own_conflict_renews_quietly() {
         let retryable = |error: &tidb_terror::TerrorError| {
-            let error = tidb_store_driver_error::sql_query_error::SqlQueryError::from(
-                tidb_terror::MysqlError::from_terror(error),
-            );
-            renew_is_retryable(&tidb_store_driver_error::sql_query_error::mysql_error_of(Box::new(error)))
+            let error = tidb_terror::MysqlError::from_terror(error);
+            renew_is_retryable(&tidb_terror::MysqlError::of_cause(&error))
         };
         assert!(retryable(&tidb_kv::ERR_WRITE_CONFLICT));
         assert!(retryable(&tidb_kv::ERR_TXN_RETRYABLE));

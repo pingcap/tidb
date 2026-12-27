@@ -59,7 +59,6 @@ fn every_slot_follows_its_owner_across_a_stack_switch() {
     check!(ASYNC_FIRST_SEND, Arc::new(AtomicBool::new(true)));
     check!(RPC_SEND_ASYNC, true);
     check!(GRPC_OPEN_TRACING_ENABLED, true);
-    check!(CURRENT_EXEC_DETAILS, Arc::new(ExecDetails::default()));
     check!(RPC_CANCELLATION, Cancellation::default());
     check!(BACKGROUND_RPC_CANCELLATION, Cancellation::default());
 }

@@ -162,12 +162,7 @@ pub trait SqlBindExec:
                 let [schema, table] = path.as_slice() else {
                     continue;
                 };
-                if catalog.table_in(schema, table).is_none() {
-                    return Err(DriverError::from(
-                        tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                            .gen_with_stack_by_args(&[schema.to_string().into(), table.to_string().into()]),
-                    ));
-                }
+                catalog.table_by_name(schema, table)?;
             }
             Ok(())
         })

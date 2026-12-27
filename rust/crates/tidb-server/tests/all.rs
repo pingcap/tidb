@@ -21,7 +21,6 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 mod auth_exchange_source;
-mod auth_identity_source;
 mod auth_plugin_registry_source;
 mod auth_socket_login_source;
 mod binary_params_source;

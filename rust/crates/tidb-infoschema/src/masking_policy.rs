@@ -631,8 +631,7 @@ mod tests {
         let cache = cache_with(move || {
             count.fetch_add(1, Ordering::SeqCst);
             Err(MysqlError::from_terror(
-                &crate::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&["mysql".into(), "tidb_masking_policy".into()]),
+                &crate::err_table_not_exists("mysql", "tidb_masking_policy"),
             ))
         });
         cache.load_masking_policies_if_needed(&bg()).unwrap();

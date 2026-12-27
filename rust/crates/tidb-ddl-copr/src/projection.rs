@@ -24,7 +24,6 @@ use tidb_expr::expr_util::projection_benefits_from_pushed_down;
 use tidb_expr::expression::Expression;
 use tidb_expr::infer_pushdown::{can_exprs_push_down, ExprPushDownBlacklist};
 use tidb_expr::simple_expr::extract_columns;
-use tidb_exprctx::Columns;
 use tidb_kv::store_type::StoreType;
 use tidb_model::{ColumnInfo, GoShared, IndexColumn};
 use tidb_proto::tipb;

@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 use tidb_goruntime::sync::Mutex;
 
-use crate::sysvar::{get_sys_var, sys_var_index_lookup};
+use crate::sysvar::sys_var_index_lookup;
 use crate::VarError;
 
 /// Go `variable.GlobalVarAccessor`, with the typed reads this tier serves
@@ -208,12 +208,7 @@ impl MockGlobalAccessor {
         if name.eq_ignore_ascii_case(tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_URI) {
             return Ok(crate::cloud_storage::get_cloud_storage_uri());
         }
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        let def = crate::find_sys_var(name)?;
         Ok(self
             .vals
             .lock()
@@ -224,12 +219,7 @@ impl MockGlobalAccessor {
     }
 
     fn store(&self, name: &str, value: String) -> Result<(), VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        let def = crate::find_sys_var(name)?;
         if def.name == tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_URI {
             crate::cloud_storage::set_cloud_storage_uri(
                 &tidb_gocontext::Context::background(),
@@ -258,20 +248,7 @@ impl GlobalVarAccessor for MockGlobalAccessor {
     }
 
     fn get_for_global_scope(&self, name: &str) -> Result<String, VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
-        if !def.has_global_scope() && !def.has_instance_scope() && def.has_session_scope() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_INCORRECT_SCOPE.gen_with_stack_by_args(&[
-                    (name.to_ascii_lowercase()).into(),
-                    "SESSION".into(),
-                ]),
-            ));
-        }
+        crate::find_sys_var_for_global_read(name)?;
         self.value(name)
     }
 
@@ -285,12 +262,7 @@ impl GlobalVarAccessor for MockGlobalAccessor {
         value: String,
         _zone: &tidb_datatype::SessionTimeZone,
     ) -> Result<(), VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        let def = crate::find_sys_var(name)?;
         let value = def
             .validate_in_scope(&value, crate::sysvar::SCOPE_GLOBAL)
             .map_err(|error| crate::vars::validation_var_error(name, &value, error))?;
@@ -298,33 +270,18 @@ impl GlobalVarAccessor for MockGlobalAccessor {
     }
 
     fn set_instance(&self, name: &str, _value: String) -> Result<(), VarError> {
-        get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        crate::find_sys_var(name)?;
         Ok(())
     }
 
     fn reset(&self, name: &str) -> Result<(), VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        let def = crate::find_sys_var(name)?;
         self.store(name, crate::sysvar::effective_default(def))
             .map(|_| ())
     }
 
     fn reset_instance(&self, name: &str) -> Result<(), VarError> {
-        get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        crate::find_sys_var(name)?;
         Ok(())
     }
 

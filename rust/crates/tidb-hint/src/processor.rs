@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use hashbrown::HashSet;
 
 use tidb_ast::{
-    DmlStmt, Expr, Hint, HintKind, HintList, HintTable, IndexHint, IndexHintKind, IndexHintScope,
+    DmlStmt, Expr, Hint, HintKind, HintList, HintTable, IndexHint,
     LeadingElement, QueryStmt, SetOprTermBody, Stmt, TableRef, Visitable as _, Visitor,
 };
 
@@ -340,27 +340,8 @@ fn matches_unicode_suffix(written: &str, key: &str) -> bool {
 
 /// Go `RestoreIndexHint`.
 pub fn restore_index_hint(hint: &IndexHint) -> String {
-    let mut value = match hint.kind {
-        IndexHintKind::Use => "use index".to_owned(),
-        IndexHintKind::Force => "force index".to_owned(),
-        IndexHintKind::Ignore => "ignore index".to_owned(),
-    };
-    value.push_str(match hint.scope {
-        IndexHintScope::All => "",
-        IndexHintScope::Join => " for join",
-        IndexHintScope::OrderBy => " for order by",
-        IndexHintScope::GroupBy => " for group by",
-    });
-    value.push_str(" (");
-    value.push_str(
-        &hint
-            .indexes
-            .iter()
-            .map(|name| format!("`{}`", name.replace('`', "``")))
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
-    value.push(')');
+    let mut value = String::new();
+    hint.restore_into(&mut value);
     tidb_mysql::to_lowercase(&value)
 }
 

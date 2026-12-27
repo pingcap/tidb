@@ -1,5 +1,6 @@
 //! Go `pkg/planner/core/planbuilder.go`: `PlanBuilder.buildImportInto`.
 
+use tidb_model::TableInfoHolder;
 use super::{
     PlanBuilder,
     insert_values::InsertTarget,
@@ -56,8 +57,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .try_find_table(database, name)?
             .ok_or_else(|| {
                 PlanError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .fast_gen_by_args(&[database.into(), name.into()]),
+                    tidb_infoschema::err_table_not_exists(database, name),
                 )
             })?
             .clone();
@@ -121,8 +121,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 ));
             }
             return Err(PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .fast_gen_by_args(&[self.source.current_database().into(), name.into()]),
+                tidb_infoschema::err_table_not_exists(&self.source.current_database(), name),
             ));
         }
         let target = InsertTarget {

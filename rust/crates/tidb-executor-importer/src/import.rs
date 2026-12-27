@@ -32,6 +32,10 @@ pub struct Plan {
     pub fields_opt_enclosed: bool,
     /// Go `Parameters` (not persisted with the plan).
     pub parameters: Option<super::job::ImportParameters>,
+    /// Go `SchemaReadOnlyBypass` (not persisted with the plan): "carries the
+    /// submitting SQL session's authorization to" the internal session that
+    /// sets the table's import mode.
+    pub schema_read_only_bypass: bool,
     /// Go `DBName`.
     pub db_name: String,
     /// Go `DBID`.

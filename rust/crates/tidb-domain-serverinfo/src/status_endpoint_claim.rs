@@ -350,7 +350,7 @@ mod tests {
         fn put(&self, _: &str, _: &[u8]) -> Result<(), String> {
             Ok(())
         }
-        fn delete_prefix(&self, _: &str) -> Result<(), String> {
+        fn delete_prefix(&self, _: &str, _: std::time::Duration) -> Result<(), String> {
             Ok(())
         }
         fn status_claim_try_create(

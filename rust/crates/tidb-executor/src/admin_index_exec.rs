@@ -192,6 +192,8 @@ fn limit_pb(count: u64) -> tipb::Executor {
 /// and the storage new transactions begin on.
 pub struct AdminIndexContext {
     pub(crate) ctx: crate::StmtContext,
+    /// The table's database.
+    pub(crate) database: String,
     pub(crate) client: Arc<dyn tidb_kv::Client>,
     pub(crate) kv_storage: Arc<dyn KvStorage>,
     pub(crate) init_cap: usize,
@@ -199,6 +201,12 @@ pub struct AdminIndexContext {
 }
 
 impl AdminIndexContext {
+    /// Go `activateSchemaReadOnlyWrite(sctx, table)`. The executors ask once
+    /// for all partitions of the table, which share its ID.
+    fn activate_schema_read_only_write(&self, table: &TableCommon) -> Result<(), ExecError> {
+        self.ctx.activate_schema_read_only_write(table.read_meta().id, &self.database).map_err(ExecError::Mysql)
+    }
+
     /// One DAG request over `key_ranges` at `start_ts`, kept in order
     /// (`distsql.Select`).
     fn select(
@@ -209,22 +217,30 @@ impl AdminIndexContext {
         field_types: &[FieldType],
     ) -> Result<tidb_distsql::select_response::SelectResponseIter, ExecError> {
         let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
-        crate::cop_reader::open_table_read(
-            self.client.as_ref(),
-            &statement,
-            crate::cop_reader::TableRead {
-                keep_order: true,
-                ..crate::cop_reader::TableRead::new(
-                    &statement,
-                    dag,
-                    tidb_kv::PartitionedKeyRanges::new_non_partitioned(key_ranges),
-                    start_ts,
-                    field_types.to_vec(),
-                )
-            },
-        )
-        .map_err(|error| ExecError::Internal(error.into()))
+        admin_select(self.client.as_ref(), &statement, dag, key_ranges, start_ts, field_types, |read| read.keep_order = true)
     }
+}
+
+/// Go `distsql.Select` of an ADMIN statement: `dag` over `key_ranges` at
+/// `start_ts`, with what `adjust` sets on Go's `RequestBuilder`.
+pub(crate) fn admin_select(
+    client: &dyn tidb_kv::Client,
+    statement: &tidb_distsql::remote_scan::PushdownStatementContext,
+    dag: tipb::DagRequest,
+    key_ranges: Vec<tidb_kv::KeyRange>,
+    start_ts: u64,
+    field_types: &[FieldType],
+    adjust: impl FnOnce(&mut crate::cop_reader::TableRead),
+) -> Result<tidb_distsql::select_response::SelectResponseIter, ExecError> {
+    let mut read = crate::cop_reader::TableRead::new(
+        statement,
+        dag,
+        tidb_kv::PartitionedKeyRanges::new_non_partitioned(key_ranges),
+        start_ts,
+        field_types.to_vec(),
+    );
+    adjust(&mut read);
+    crate::cop_reader::open_table_read(client, statement, read).map_err(|error| ExecError::Internal(error.into()))
 }
 
 /// Go `backfillResult`.
@@ -270,7 +286,7 @@ impl RecoverIndexExec {
         let index = table
             .index_list_for_check()
             .into_iter()
-            .find(|index| index.read().name.lowercase() == idx_name && index_writable(index))?;
+            .find(|index| index.read().name.lowercase() == idx_name && index.read().state.is_writable())?;
         let tbl_info = table.read_meta().clone();
         let mut has_gened_col_or_partial_index = index
             .column_offsets
@@ -304,7 +320,7 @@ impl RecoverIndexExec {
         let mut tbl_scan = tidb_table::tables::scan_from_infos::build_table_scan_from_infos(&tbl_info, &self.columns, false);
         tbl_scan.table_id = Some(self.physical_id);
         tidb_table::tables::scan_from_infos::set_pb_columns_default_value(
-            &statement.time_zone,
+            &self.admin.ctx,
             &mut tbl_scan.columns,
             &self.columns,
             tbl_info.name.original(),
@@ -340,6 +356,7 @@ impl RecoverIndexExec {
             .get_partition_info()
             .map(|pi| pi.read().definitions.snapshot().iter().map(|def| def.id).collect())
             .unwrap_or_default();
+        self.admin.activate_schema_read_only_write(&self.table)?;
         if partitions.is_empty() {
             return self.backfill_index();
         }
@@ -402,7 +419,7 @@ impl RecoverIndexExec {
         let zone = tidb_exprctx::Columns::time_zone(&self.admin.ctx);
         let width = self.table.read_meta().columns.len();
         let decoder = if self.contains_gened_col_or_partial_index {
-            Some(crate::KvTableReader::row_decoder_recomputed(&self.table, &crate::RowDecodeContext::for_query(&self.admin.ctx)).map_err(kv_error)?)
+            Some(self.table.row_decoder_recomputed(&crate::RowDecodeContext::for_query(&self.admin.ctx)).map_err(kv_error)?)
         } else {
             None
         };
@@ -487,7 +504,7 @@ impl RecoverIndexExec {
                     let handle = tidb_tablecodec::decode_handle_in_index_value(value)
                         .map_err(|error| ExecError::Internal(format!("{error:?}").into()))?;
                     let in_table = &rows[row_idx[i]].handle;
-                    if handle.as_ref().map(crate::admin_check::table_handle_of).as_ref() != Some(in_table) {
+                    if handle.as_ref().map(tidb_table::tables::TableHandle::from).as_ref() != Some(in_table) {
                         tidb_logutil::bg_logger().warn(
                             "recover index: the constraint of unique index is broken, handle in index is not equal to handle in table",
                             &[tidb_log::Field::new("index", tidb_log::Value::Str(self.index.read().name.original().to_owned()))],
@@ -536,12 +553,6 @@ impl RecoverIndexExec {
     }
 }
 
-/// Go `IsIndexWritable`: not on its way in or out.
-fn index_writable(index: &Index) -> bool {
-    let state = index.read().state;
-    state != tidb_model::SchemaState::DELETE_ONLY && state != tidb_model::SchemaState::DELETE_REORGANIZATION
-}
-
 /// Go `CleanupIndexExec`.
 pub(crate) struct CleanupIndexExec {
     admin: AdminIndexContext,
@@ -553,6 +564,8 @@ pub(crate) struct CleanupIndexExec {
     handle_cols: HandleCols,
     /// Go `idxValues`: each handle's index values, in scan order.
     idx_values: Vec<(TableHandle, i64, Vec<Vec<Datum>>)>,
+    /// Where in `idx_values` each handle is.
+    idx_values_at: HashMap<(i64, TableHandle), usize>,
     batch_size: u64,
     last_idx_key: Vec<u8>,
     scan_row_cnt: u64,
@@ -581,6 +594,7 @@ impl CleanupIndexExec {
             columns,
             handle_cols,
             idx_values: Vec::new(),
+            idx_values_at: HashMap::new(),
             batch_size: 20000,
             last_idx_key: Vec::new(),
             scan_row_cnt: 0,
@@ -592,9 +606,14 @@ impl CleanupIndexExec {
         self.columns.iter().map(|c| c.read().field_type.array_type()).collect()
     }
 
+    fn clear_idx_values(&mut self) {
+        self.idx_values.clear();
+        self.idx_values_at.clear();
+    }
+
     /// Go `init`: the scan starts after the index's least key.
     fn init(&mut self) -> Result<(), ExecError> {
-        self.idx_values.clear();
+        self.clear_idx_values();
         self.last_idx_key = self
             .table
             .split_index_key(&self.index, vec![Datum::Null], self.physical_id, &tidb_exprctx::Columns::time_zone(&self.admin.ctx))
@@ -614,6 +633,7 @@ impl CleanupIndexExec {
             .get_partition_info()
             .map(|pi| pi.read().definitions.snapshot().iter().map(|def| def.id).collect())
             .unwrap_or_default();
+        self.admin.activate_schema_read_only_write(&self.table)?;
         if !partitions.is_empty() && !self.index.read().global {
             for id in partitions {
                 self.physical_id = id;
@@ -655,7 +675,7 @@ impl CleanupIndexExec {
                 break;
             }
             self.scan_row_cnt = 0;
-            self.idx_values.clear();
+            self.clear_idx_values();
         }
         Ok(())
     }
@@ -672,7 +692,7 @@ impl CleanupIndexExec {
             ..tipb::IndexScan::default()
         };
         tidb_table::tables::scan_from_infos::set_pb_columns_default_value(
-            &statement.time_zone,
+            &self.admin.ctx,
             &mut idx_scan.columns,
             &self.columns,
             tbl_info.name.original(),
@@ -734,10 +754,11 @@ impl CleanupIndexExec {
                 };
                 let handle = self.handle_cols.build_handle(&self.table, handle_row, &zone)?;
                 let idx_vals: Vec<Datum> = values[..idx_col_len].to_vec();
-                match self.idx_values.iter_mut().find(|(h, id, _)| *h == handle && *id == physical_id) {
-                    Some((_, _, group)) => group.push(idx_vals.clone()),
-                    None => self.idx_values.push((handle.clone(), physical_id, vec![idx_vals.clone()])),
-                }
+                let at = *self.idx_values_at.entry((physical_id, handle.clone())).or_insert_with(|| {
+                    self.idx_values.push((handle.clone(), physical_id, Vec::new()));
+                    self.idx_values.len() - 1
+                });
+                self.idx_values[at].2.push(idx_vals.clone());
                 let (idx_key, _) = self
                     .table
                     .gen_index_key(self.index.read().id, idx_vals, Some(&handle), physical_id, &zone)
@@ -781,6 +802,16 @@ impl CleanupIndexExec {
                     .map_err(kv_error)?;
                 store.delete(Key::from_bytes(idx_key)).map_err(storage_error)?;
                 self.remove_cnt += 1;
+                if self.remove_cnt % self.batch_size == 0 {
+                    tidb_logutil::bg_logger().info(
+                        "clean up dangling index",
+                        &[
+                            tidb_log::Field::string("table", self.table.read_meta().name.original()),
+                            tidb_log::Field::string("index", self.index.read().name.original()),
+                            tidb_log::Field::new("count", tidb_log::Value::U64(self.remove_cnt)),
+                        ],
+                    );
+                }
             }
         }
         Ok(())

@@ -377,7 +377,11 @@ impl CoreTime {
         );
     }
 
-    fn naive_datetime(self) -> Result<NaiveDateTime, TimeConversionError> {
+    /// The wall clock Go's `CoreTime.GoTime(loc)` places in a time zone.
+    ///
+    /// # Errors
+    /// A zero or invalid date.
+    pub fn naive_datetime(self) -> Result<NaiveDateTime, TimeConversionError> {
         let date =
             NaiveDate::from_ymd_opt(self.year(), u32::from(self.month()), u32::from(self.day()))
                 .ok_or(TimeConversionError::InvalidCalendar)?;

@@ -20,15 +20,13 @@ use tidb_datatype::FieldTypeFlags;
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::predicates::exprs_has_side_effects;
 use tidb_expr::expression::{Expression, ScalarFunction};
-use tidb_expr::schema::{merge_schema, Schema};
 
 use tidb_planner_core_operator_logicalop::base_arms;
-use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_base::PlanError;
 
 use tidb_planner_core_operator_logicalop::fold::{fold_owned, Descend, OwnedRewrite};
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
-use tidb_planner_core_operator_logicalop::LogicalPlan;
+use tidb_planner_core_operator_logicalop::{build_logical_join_schema, LogicalPlan};
 
 /// Go `replace map[string]*expression.Column`, keyed by `HashCode()`: the
 /// column's cached code, which a column keeps after its unique id changes,
@@ -202,78 +200,11 @@ fn replace_schema_columns(plan: &mut LogicalPlan, replace: &ColumnReplacements) 
     plan.base_mut().base.set_schema(Some(schema));
 }
 
-fn apply_schema(plan: &LogicalPlan, join_type: LogicalJoinType) -> Option<Schema> {
-    // Go `BuildLogicalJoinSchema` (`logical_join.go:2243-2261`) indexes
-    // `join.Children()[0]`/`[1]` directly and nil-derefs the left schema
-    // everywhere except the Inner merge, whose `MergeSchema` absorbs nil.
-    let left_schema = plan.children()[0].schema();
-    match join_type {
-        LogicalJoinType::Semi | LogicalJoinType::AntiSemi => Some(
-            left_schema
-                .cloned()
-                .expect("apply join schema nil-derefs the left child schema"),
-        ),
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi => {
-            let mut schema = left_schema
-                .cloned()
-                .expect("apply join schema nil-derefs the left child schema");
-            let own = plan
-                .schema()
-                .expect("apply join schema needs the apply's own schema");
-            schema.columns.push(
-                own.columns
-                    .last()
-                    .expect("apply join schema indexes its own trailing column")
-                    .clone(),
-            );
-            Some(schema)
-        }
-        LogicalJoinType::Inner
-        | LogicalJoinType::LeftOuter
-        | LogicalJoinType::RightOuter
-        | LogicalJoinType::FullOuter => {
-            let mut schema = merge_schema(left_schema, plan.children()[1].schema())?;
-            let total = schema.len();
-            match join_type {
-                LogicalJoinType::LeftOuter => {
-                    let left_len = left_schema
-                        .as_ref()
-                        .expect("apply join schema nil-derefs the left schema for outer joins")
-                        .len();
-                    tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, left_len, total);
-                }
-                LogicalJoinType::RightOuter => {
-                    let left_len = left_schema
-                        .as_ref()
-                        .expect("apply join schema nil-derefs the left schema for outer joins")
-                        .len();
-                    tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, 0, left_len);
-                }
-                LogicalJoinType::FullOuter => {
-                    tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, 0, total);
-                }
-                _ => {}
-            }
-            Some(schema)
-        }
-    }
-}
-
-fn expression_type_mut(expression: &mut Expression) -> Option<&mut tidb_datatype::FieldType> {
-    match expression {
-        Expression::Column(column) => column.ret_type.as_deref_mut(),
-        Expression::Constant(constant) => constant.ret_type.as_deref_mut(),
-        Expression::CorrelatedColumn(correlated) => correlated.column.ret_type.as_deref_mut(),
-        Expression::ScalarFunction(function) => function.ret_type.as_deref_mut(),
-        Expression::ScalarSubQuery(subquery) => subquery.constant.ret_type.as_deref_mut(),
-    }
-}
-
 fn preserve_not_null_flag(source: &Expression, target: &mut Expression) {
     let not_null = source
         .static_type()
         .is_some_and(|field_type| field_type.has_flag(FieldTypeFlags::NOT_NULL));
-    let Some(target_type) = expression_type_mut(target) else {
+    let Some(target_type) = target.ret_type_mut() else {
         return;
     };
     if not_null {
@@ -369,7 +300,7 @@ impl OwnedRewrite for ProjectionRewrite<'_> {
             .unwrap_or_else(|| unreachable!("every descended node records its flag"));
 
         if let LogicalPlan::Apply(apply) = &node {
-            if let Some(schema) = apply_schema(&node, apply.join.join_type) {
+            if let Some(schema) = build_logical_join_schema(apply.join.join_type, &node) {
                 node.base_mut().base.set_schema(Some(schema));
             }
         } else {
@@ -559,7 +490,7 @@ mod apply_schema_tests {
     use tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual;
     use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan};
 
-    use super::apply_schema;
+    use tidb_planner_core_operator_logicalop::build_logical_join_schema;
 
     fn childless_join(join_type: LogicalJoinType) -> LogicalPlan {
         LogicalPlan::Join(Box::new(LogicalJoin::new(
@@ -573,7 +504,7 @@ mod apply_schema_tests {
         let plan = childless_join(LogicalJoinType::LeftOuter);
         // Go `BuildLogicalJoinSchema` indexes `join.Children()[0]`.
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            apply_schema(&plan, LogicalJoinType::LeftOuter)
+            build_logical_join_schema(LogicalJoinType::LeftOuter, &plan)
         }))
         .is_err());
     }
@@ -593,6 +524,6 @@ mod apply_schema_tests {
         ]);
         let plan = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)));
         // Go indexes both children, then `MergeSchema(nil, nil)` returns nil.
-        assert!(apply_schema(&plan, LogicalJoinType::Inner).is_none());
+        assert!(build_logical_join_schema(LogicalJoinType::Inner, &plan).is_none());
     }
 }

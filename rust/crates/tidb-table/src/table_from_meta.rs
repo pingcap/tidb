@@ -1184,12 +1184,7 @@ fn column_default_from_meta(
             .map_err(|error| format!("its column {name} has a default: {}", error.message))?,
         )
     } else if !column.default_is_expr
-        && matches!(
-            column.get_type(),
-            tidb_datatype::FieldTypeCode::Date
-                | tidb_datatype::FieldTypeCode::Datetime
-                | tidb_datatype::FieldTypeCode::Timestamp
-        )
+        && column.get_type().is_type_time()
         && matches!(
             column.default_value.view(),
             Some(GoAnyView::String(bytes))
@@ -1335,7 +1330,7 @@ mod tests {
             };
             let table = table_from_meta(&meta, &AutoIdSource::Unavailable).unwrap();
             assert_eq!(table.pk_handle_offset(), Some(1));
-            assert_eq!(table.auto_increment_column_offset(), Some(1));
+            assert_eq!(table.auto_increment_offset(), Some(1));
             assert!(table.visible_offsets().iter().copied().eq(0..width));
             assert!(table.writable_columns().map(|(offset, _)| offset).eq(0..width));
             for (runtime, stored) in table.columns().iter().zip(meta.columns.iter_deref()) {

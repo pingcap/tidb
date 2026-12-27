@@ -221,9 +221,9 @@ impl ShowStmt {
     }
 
     /// Go `TableName.Restore` for `Table`: the name, then its partitions.
-    pub(crate) fn restore_table(&self, out: &mut String) {
+    pub(crate) fn restore_table(&self, out: &mut String, context: &crate::RestoreContext) {
         if let Some(table) = &self.table {
-            push_name_path(out, table);
+            crate::select::restore_table_name(table, out, context);
         }
         if !self.table_partitions.is_empty() {
             out.push_str(" PARTITION(");
@@ -237,13 +237,13 @@ impl ShowStmt {
         }
     }
 
-    fn restore_like_or_where(&self, out: &mut String) {
+    fn restore_like_or_where(&self, out: &mut String, context: &crate::RestoreContext) {
         if let Some(pattern) = &self.pattern {
             out.push_str(" LIKE ");
-            pattern.restore_into(out);
+            pattern.restore_into_with_context(out, context);
         } else if let Some(r#where) = &self.r#where {
             out.push_str(" WHERE ");
-            r#where.restore_into(out);
+            r#where.restore_into_with_context(out, context);
         }
     }
 
@@ -255,7 +255,7 @@ impl ShowStmt {
     }
 
     /// Go `ShowStmt.Restore`.
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         use ShowStmtType as T;
         let full = |out: &mut String| {
             if self.full {
@@ -270,7 +270,7 @@ impl ShowStmt {
             T::BinlogStatus => out.push_str("BINARY LOG STATUS"),
             T::CreateTable => {
                 out.push_str("CREATE TABLE ");
-                self.restore_table(out);
+                self.restore_table(out, context);
             }
             T::CreateProcedure => {
                 out.push_str("CREATE PROCEDURE ");
@@ -280,24 +280,24 @@ impl ShowStmt {
             }
             T::CreateView => {
                 out.push_str("CREATE VIEW ");
-                self.restore_table(out);
+                self.restore_table(out, context);
             }
             T::CreateMaterializedView => {
                 out.push_str("CREATE MATERIALIZED VIEW ");
-                self.restore_table(out);
+                self.restore_table(out, context);
             }
             T::CreateMaterializedViewLog => {
                 out.push_str("CREATE MATERIALIZED VIEW LOG ON ");
-                self.restore_table(out);
+                self.restore_table(out, context);
             }
             T::MaterializedViewRemainLogs => {
                 out.push_str("MATERIALIZED VIEW ");
-                self.restore_table(out);
+                self.restore_table(out, context);
                 out.push_str(" REMAIN_LOGS");
             }
             T::MaterializedViewLogWaitPurge => {
                 out.push_str("MATERIALIZED VIEW LOG ON ");
-                self.restore_table(out);
+                self.restore_table(out, context);
                 out.push_str(" WAIT_PURGE");
             }
             T::CreateDatabase => {
@@ -309,7 +309,7 @@ impl ShowStmt {
             }
             T::CreateSequence => {
                 out.push_str("CREATE SEQUENCE ");
-                self.restore_table(out);
+                self.restore_table(out, context);
             }
             T::CreatePlacementPolicy => {
                 out.push_str("CREATE PLACEMENT POLICY ");
@@ -327,7 +327,7 @@ impl ShowStmt {
             }
             T::MaskingPolicies => {
                 out.push_str("MASKING POLICIES FOR ");
-                self.restore_table(out);
+                self.restore_table(out, context);
                 if let Some(r#where) = &self.r#where {
                     out.push_str(" WHERE ");
                     r#where.restore_into(out);
@@ -374,7 +374,7 @@ impl ShowStmt {
                     T::HistogramsInFlight => "HISTOGRAMS_IN_FLIGHT",
                     _ => "COLUMN_STATS_USAGE",
                 });
-                self.restore_like_or_where(out);
+                self.restore_like_or_where(out, context);
             }
             T::Profiles => out.push_str("PROFILES"),
             T::Profile => {
@@ -402,11 +402,11 @@ impl ShowStmt {
             }
             T::PlacementForTable => {
                 out.push_str("PLACEMENT FOR TABLE ");
-                self.restore_table(out);
+                self.restore_table(out, context);
             }
             T::PlacementForPartition => {
                 out.push_str("PLACEMENT FOR TABLE ");
-                self.restore_table(out);
+                self.restore_table(out, context);
                 out.push_str(" PARTITION ");
                 out.push_str(&back_quote(&self.partition));
             }
@@ -419,13 +419,13 @@ impl ShowStmt {
                     out.push_str(&id.to_string());
                 } else {
                     out.push_str("IMPORT JOBS");
-                    self.restore_like_or_where(out);
+                    self.restore_like_or_where(out, context);
                 }
             }
             T::ImportGroups => {
                 if self.show_group_key.is_empty() {
                     out.push_str("IMPORT GROUPS");
-                    self.restore_like_or_where(out);
+                    self.restore_like_or_where(out, context);
                 } else {
                     // Go `ctx.WriteString`: a quoted, escaped literal.
                     out.push_str("IMPORT GROUP '");
@@ -439,7 +439,7 @@ impl ShowStmt {
                     out.push_str(&id.to_string());
                 } else {
                     out.push_str("DISTRIBUTION JOBS");
-                    self.restore_like_or_where(out);
+                    self.restore_like_or_where(out, context);
                 }
             }
             // Go's `ShowTargetFilterable` group.
@@ -472,7 +472,7 @@ impl ShowStmt {
                     }
                     T::Index => {
                         out.push_str("INDEX IN ");
-                        self.restore_table(out);
+                        self.restore_table(out, context);
                     }
                     T::Columns => {
                         if self.extended {
@@ -482,7 +482,7 @@ impl ShowStmt {
                         out.push_str("COLUMNS");
                         if self.table.is_some() {
                             out.push_str(" IN ");
-                            self.restore_table(out);
+                            self.restore_table(out, context);
                         }
                         self.restore_database_name_opt(out);
                     }
@@ -516,25 +516,25 @@ impl ShowStmt {
                     T::AnalyzeStatus => out.push_str("ANALYZE STATUS"),
                     T::Distributions => {
                         out.push_str("TABLE ");
-                        self.restore_table(out);
+                        self.restore_table(out, context);
                         out.push_str(" DISTRIBUTIONS");
-                        self.restore_like_or_where(out);
+                        self.restore_like_or_where(out, context);
                         return;
                     }
                     T::Regions => {
                         out.push_str("TABLE ");
-                        self.restore_table(out);
+                        self.restore_table(out, context);
                         if !self.index_name.is_empty() {
                             out.push_str(" INDEX ");
                             out.push_str(&back_quote(&self.index_name));
                         }
                         out.push_str(" REGIONS");
-                        self.restore_like_or_where(out);
+                        self.restore_like_or_where(out, context);
                         return;
                     }
                     T::TableNextRowId => {
                         out.push_str("TABLE ");
-                        self.restore_table(out);
+                        self.restore_table(out, context);
                         out.push_str(" NEXT_ROW_ID");
                         return;
                     }
@@ -548,7 +548,7 @@ impl ShowStmt {
                             out.push_str(&back_quote(&self.db_name));
                         } else if self.table.is_some() {
                             out.push_str(" FOR TABLE ");
-                            self.restore_table(out);
+                            self.restore_table(out, context);
                             if !self.partition.is_empty() {
                                 out.push_str(" PARTITION ");
                                 out.push_str(&back_quote(&self.partition));
@@ -565,7 +565,7 @@ impl ShowStmt {
                     // Go: "Unknown ShowStmt type".
                     _ => {}
                 }
-                self.restore_like_or_where(out);
+                self.restore_like_or_where(out, context);
             }
         }
     }

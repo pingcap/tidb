@@ -101,6 +101,7 @@
 //! * `addAliasName` (`:4141`) and the other `canExpandAST` AST writes are in
 //!   [`super::create_view`].
 
+use tidb_planner_core_base::PlanTree;
 use std::collections::BTreeMap;
 
 use tidb_ast::{Expr, GroupByItem, OrderItem, SelectStmt};
@@ -933,7 +934,7 @@ pub(super) fn column_paths_match(left: &[tidb_ast::Name], right: &[tidb_ast::Nam
     pairs.all(|(l, r)| super::lower_name_matches(l, r))
 }
 
-/// Whether `expr` contains an aggregate call anywhere.
+/// Go `ast.HasAggFlag`: an aggregate call in `expr`, outside any subquery.
 #[must_use]
 pub fn aggregate_anywhere(expr: &Expr) -> bool {
     let mut found = false;

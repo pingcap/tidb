@@ -128,7 +128,7 @@ fn parse_authority(scheme: &[u8], authority: &[u8]) -> Result<(Option<Userinfo>,
         return Ok((None, host));
     };
     let userinfo = &authority[..i];
-    if !valid_userinfo(userinfo) {
+    if !gostd::url::valid_userinfo(userinfo) {
         return Err(msg("net/url: invalid userinfo"));
     }
     let user = if !contains(userinfo, b':') {
@@ -243,30 +243,3 @@ pub(crate) fn valid_encoded(s: &[u8], mode: Encoding) -> bool {
     })
 }
 
-/// Go `validUserinfo` (RFC 3986 section 3.2.1, plus Go's tolerated `@`).
-/// Go ranges over runes, so a non-ASCII byte is rejected like any other.
-fn valid_userinfo(s: &[u8]) -> bool {
-    s.iter().all(|&c| {
-        c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                b'-' | b'.'
-                    | b'_'
-                    | b':'
-                    | b'~'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
-                    | b'%'
-                    | b'@'
-            )
-    })
-}

@@ -291,13 +291,8 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
     fn get_mpp_store_count(&self) -> Result<usize, String> {
         self.mpp_store_cnt.get_mpp_store_count(
             || {
-                let pd = self.store.store().pd_client();
-                // `get_all_stores` answers tombstones too; Go asks PD to
-                // leave them out (`opt.WithExcludeTombstone()`).
-                let tombstone = tikv_client::proto::metapb::StoreState::Tombstone as i32;
                 self.store
-                    .block_on(async move { pd.get_all_stores().await })
-                    .map(|stores| stores.into_iter().filter(|store| store.state != tombstone).collect())
+                    .get_all_stores(true)
                     .map_err(|error| error.to_string())
             },
             MPP_STORE_COUNT_TTL,
@@ -404,7 +399,7 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
             table_regions,
             schema_ver: (self.schema_version)(),
             ..Default::default()
-        }).map_err(|error| MppRpcError { retry: false, err: MppError::Other(error.to_string()) })?;
+        });
         // Go dispatches under the statement ctx, whose `RUDetails`
         // client-go's resource-control interceptor charges.
         self.store
@@ -429,7 +424,7 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
                             if has_regions {
                                 tidb_logutil::bg_logger().warn(
                                     "mpp dispatch meet io error",
-                                    &mpp_error_fields(&error, meta),
+                                    &mpp_error_fields(meta, error.to_string()),
                                 );
                             }
                             if has_regions || !error.canceled() {
@@ -1000,9 +995,10 @@ pub(crate) async fn mpp_backoff(
 }
 
 /// Go's fields for a failed call about the task `meta`.
-fn mpp_error_fields(error: &MppSetupError, meta: &TaskMeta) -> [tidb_log::Field; 4] {
+#[must_use]
+pub fn mpp_error_fields(meta: &TaskMeta, error: String) -> [tidb_log::Field; 4] {
     [
-        tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+        tidb_log::Field::new("error", tidb_log::Value::Str(error)),
         tidb_log::Field::new("timestamp", tidb_log::Value::U64(meta.start_ts)),
         tidb_log::Field::new("task", tidb_log::Value::I64(meta.task_id)),
         tidb_log::Field::new("mpp-version", tidb_log::Value::I64(meta.mpp_version)),
@@ -1294,7 +1290,7 @@ async fn establish_mpp_response<S: tikv_client::PdClient>(
             Err(error) => {
                 tidb_logutil::bg_logger().warn(
                     "establish mpp connection meet error",
-                    &mpp_error_fields(&error, meta),
+                    &mpp_error_fields(meta, error.to_string()),
                 );
                 target.invalidate_compute_cache();
                 if backoff_tiflash_rpc(&ctx, bo, &error).await {
@@ -1525,16 +1521,15 @@ impl<S: tikv_client::PdClient> Drop for MppQueryResponse<S> {
 fn encode_dispatch_request(
     keyspace: tikv_client::request::Keyspace,
     mut request: DispatchTaskRequest,
-) -> Result<DispatchTaskRequest, tikv_client::Error> {
+) -> DispatchTaskRequest {
     use tikv_client::tikv::Request;
     request.timeout = 60;
     request.set_api_version(keyspace.api_version());
     request.set_keyspace_id(keyspace.context_keyspace_id());
-    if let tikv_client::request::Keyspace::Enable { keyspace_id } = keyspace {
-        let codec = tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)?;
+    if let Some(codec) = keyspace.txn_codec() {
         request = codec.encode_mpp_dispatch_task_request(&request);
     }
-    Ok(request)
+    request
 }
 
 #[cfg(test)]
@@ -1638,7 +1633,7 @@ mod dispatch_context_tests {
         let dispatch = encode_dispatch_request(tikv_client::request::Keyspace::Disable, DispatchTaskRequest {
             meta: Some(sender.clone()),
             ..Default::default()
-        }).unwrap();
+        });
         let dispatched = dispatch.meta.unwrap();
         assert_eq!(dispatched.local_query_id, sender.local_query_id);
         assert_eq!(dispatched.query_ts, sender.query_ts);
@@ -1661,7 +1656,7 @@ mod dispatch_context_tests {
                 }],
                 ..Default::default()
             },
-        ).unwrap();
+        );
         let meta = request.meta.unwrap();
         assert_eq!(meta.api_version(), tidb_proto::kvrpcpb::ApiVersion::V2);
         assert_eq!(meta.keyspace, Some(tidb_proto::mpp::task_meta::Keyspace::KeyspaceId(7)));
@@ -1674,7 +1669,7 @@ mod dispatch_context_tests {
         let request = encode_dispatch_request(tikv_client::request::Keyspace::Disable, DispatchTaskRequest {
             meta: Some(TaskMeta::default()),
             ..Default::default()
-        }).unwrap();
+        });
         let wire = request.encode_to_vec();
         let request = DispatchTaskRequest::decode(wire.as_slice()).unwrap();
         assert_eq!(request.timeout, 60);

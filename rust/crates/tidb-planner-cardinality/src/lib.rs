@@ -19,7 +19,6 @@
 use tidb_jemalloc as _;
 
 pub mod selectivity_greedy;
-pub mod ranger_stats_bridge;
 
 pub mod cross_estimation;
 pub mod derive_stats;

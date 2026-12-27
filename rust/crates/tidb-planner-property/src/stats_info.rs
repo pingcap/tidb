@@ -173,19 +173,7 @@ impl HistCollExt for HistColl {
     }
 
     fn column(&self, unique_id: i64) -> Option<RowSizeColumnStats> {
-        let column = self.get_column(unique_id)?;
-        let column = &*column;
-        let code = column
-            .info
-            .as_ref()
-            .map_or(FieldTypeCode::Unspecified, |info| info.read().field_type.code());
-        Some(RowSizeColumnStats::new(
-            RowSizeType::from_field_type_code(code),
-            column.histogram.tot_col_size,
-            column.histogram.null_count,
-            column.total_row_count(),
-            column.is_handle,
-        ))
+        self.get_column(unique_id).map(|column| (&*column).into())
     }
 
     fn index_histogram(&self, index_id: i64) -> Option<tidb_stats::SharedIndex> {
@@ -936,6 +924,22 @@ pub struct RowSizeColumnStats {
     pub null_count: i64,
     /// Source `Column.TotalRowCount()`.
     pub total_row_count: f64,
+}
+
+impl From<&tidb_stats::column::Column> for RowSizeColumnStats {
+    fn from(column: &tidb_stats::column::Column) -> Self {
+        let code = column
+            .info
+            .as_ref()
+            .map_or(FieldTypeCode::Unspecified, |info| info.read().field_type.code());
+        Self::new(
+            RowSizeType::from_field_type_code(code),
+            column.histogram.tot_col_size,
+            column.histogram.null_count,
+            column.total_row_count(),
+            column.is_handle,
+        )
+    }
 }
 
 impl RowSizeColumnStats {

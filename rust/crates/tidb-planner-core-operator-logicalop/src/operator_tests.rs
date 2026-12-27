@@ -20,6 +20,8 @@
 //! no session for. Each test therefore states the CONTRACT of one ported Go
 //! body directly: what it classifies, what it keeps, what it drops.
 
+use tidb_planner_core_base::PlanTree;
+use tidb_model::TableInfoHolder;
 use tidb_planner_property::ColumnSortItem;
 
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
@@ -779,7 +781,7 @@ fn join_explain_info_opens_with_the_join_type() {
         .push(call("eq", vec![col_expr(1), col_expr(2)]).into());
     assert!(join.explain_info().starts_with("left outer join, equal:1"));
     assert_eq!(
-        LogicalJoin::join_type_name(LogicalJoinType::AntiLeftOuterSemi),
+        LogicalJoinType::AntiLeftOuterSemi.string(),
         "anti left outer semi join"
     );
 }

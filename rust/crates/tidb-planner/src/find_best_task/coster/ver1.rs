@@ -112,11 +112,7 @@ impl Ver2Coster {
         let chunk_rpc = self.session.enable_chunk_rpc;
         let columns = |cols: &mut dyn Iterator<Item = &tidb_expr::column::Column>,
                        hist: Option<&tidb_planner_property::stats_info::HistColl>| {
-            cols.map(|column| RowSizeColumn {
-                stats: hist.and_then(|hist| hist.column(column.unique_id)),
-                estimated_width: 0.0,
-            })
-            .collect::<Vec<_>>()
+            cols.map(|column| RowSizeColumn::of(column, hist)).collect::<Vec<_>>()
         };
         match plan {
             PhysicalPlan::TableScan(x) => {
@@ -666,10 +662,7 @@ fn collect_row_size_from_mpp_plan(plan: &PhysicalPlan, enable_chunk_rpc: bool) -
         .into_iter()
         .flat_map(|schema| &schema.columns)
         .filter(|column| column.id != crate::plan_builder::EXTRA_COMMIT_TS_ID)
-        .map(|column| tidb_planner_cardinality::row_size::RowSizeColumn {
-            stats: hist.column(column.unique_id),
-            estimated_width: 0.0,
-        })
+        .map(|column| tidb_planner_cardinality::row_size::RowSizeColumn::of(column, Some(hist)))
         .collect();
     tidb_planner_cardinality::row_size::get_avg_row_size(
         &columns,

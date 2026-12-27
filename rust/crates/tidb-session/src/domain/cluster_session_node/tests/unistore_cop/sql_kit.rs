@@ -26,6 +26,62 @@ pub(super) fn session(stack: &UnistoreClusterStack, connection: u64) -> Session 
     session
 }
 
+/// Runs auto-commit writes optimistically, as a classic kernel does by
+/// default (NextGen's `pessimistic-auto-commit` is on), until dropped.
+pub(super) struct OptimisticAutoCommit(bool);
+
+impl OptimisticAutoCommit {
+    pub(super) fn new() -> Self {
+        let on = tidb_config::config_tree::config::get_global_config().pessimistic_txn.pessimistic_auto_commit.load();
+        set_pessimistic_auto_commit(false);
+        Self(on)
+    }
+}
+
+impl Drop for OptimisticAutoCommit {
+    fn drop(&mut self) {
+        set_pessimistic_auto_commit(self.0);
+    }
+}
+
+fn set_pessimistic_auto_commit(on: bool) {
+    tidb_config::config_tree::config::update_global(|config| {
+        config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(on);
+    });
+}
+
+/// A logger that keeps what the process logs while it lives.
+pub(super) struct Logged(pub Arc<tidb_log::MemorySink>, #[allow(dead_code, reason = "restores the logger")] Box<dyn std::any::Any>);
+
+impl Logged {
+    pub fn new() -> Self {
+        let sink = Arc::new(tidb_log::MemorySink::default());
+        let config = tidb_log::Config { level: "info".into(), disable_timestamp: true, ..Default::default() };
+        let (logger, _) = tidb_log::init_test_logger(sink.clone(), &config).unwrap();
+        Self(sink, Box::new(tidb_log::replace_globals(logger)))
+    }
+
+    /// The messages connection `conn` logged since the last call, those of
+    /// `wanted` only.
+    pub fn take(&self, seen: &mut usize, conn: u64, wanted: &[&str]) -> Vec<String> {
+        let text = self.0.string();
+        let new = text[*seen..].to_owned();
+        *seen = text.len();
+        new.lines()
+            .filter(|line| line.contains(&format!("[conn={conn}]")))
+            .filter_map(|line| wanted.iter().find(|message| line.contains(**message)))
+            .map(|message| (*message).to_owned())
+            .collect()
+    }
+
+    /// The lines of `message` logged so far.
+    pub fn lines(&self, message: &str) -> Vec<String> {
+        // Text without a space is logged without quotes.
+        let logged = if message.contains(' ') { format!("[\"{message}\"]") } else { format!("[{message}]") };
+        self.0.string().lines().filter(|line| line.contains(&logged)).map(str::to_owned).collect()
+    }
+}
+
 pub(super) fn q(tk: &mut Session, sql: &str) -> Vec<Vec<String>> {
     displayed(rows(tk, sql))
 }
@@ -180,6 +236,7 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
     let mut lines = recorded.lines().skip_while(|line| line.strip_prefix("## ") != Some(name)).skip(1).peekable();
     assert!(lines.peek().is_some(), "no section {name}");
     let mut differences = Vec::new();
+    let mut previous = "";
     while let Some(sql) = lines.next_if(|line| !line.starts_with("## ")) {
         let mut expected = lines.next_if(|line| line.starts_with("=> ") && !line.starts_with("=> NEXTGEN ")).map(str::to_owned);
         if let Some(next_gen) = lines.next_if(|line| line.starts_with("=> NEXTGEN ")) {
@@ -204,8 +261,9 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
             None => !got.starts_with("ERR "),
         };
         if !same {
-            differences.push(format!("{sql}\n    go:   {}\n    rust: {got}", expected.map_or("OK", |expected| &expected[3..])));
+            differences.push(format!("{sql} (after: {previous})\n    go:   {}\n    rust: {got}", expected.map_or("OK", |expected| &expected[3..])));
         }
+        previous = sql;
     }
     assert!(differences.is_empty(), "{name}: {} differences\n{}", differences.len(), differences.join("\n"));
 }

@@ -52,8 +52,8 @@ pub fn encode_decimal_fixed(
     scale: i64,
 ) -> Result<(), CodecError> {
     let (precision, scale) = if precision == 0 {
-        let (precision, scale) = derived_decimal_shape(decimal)?;
-        (precision as i64, (scale as i64).min(MAX_DECIMAL_SCALE))
+        let (precision, scale) = decimal.precision_and_frac();
+        (i64::from(precision), i64::from(scale).min(MAX_DECIMAL_SCALE))
     } else {
         (precision, scale.min(MAX_DECIMAL_SCALE))
     };
@@ -89,8 +89,8 @@ pub(crate) fn decimal_encoded_len(
     scale: i64,
 ) -> Result<usize, CodecError> {
     let (precision, scale) = if precision == 0 {
-        let (precision, scale) = derived_decimal_shape(decimal)?;
-        (precision as i64, scale as i64)
+        let (precision, scale) = decimal.precision_and_frac();
+        (i64::from(precision), i64::from(scale))
     } else {
         (precision, scale)
     };
@@ -151,15 +151,6 @@ pub(crate) fn peek_decimal_len(input: &[u8]) -> Result<usize, CodecError> {
 
 fn decimal_binary_len(precision: usize, scale: usize) -> Result<usize, CodecError> {
     decimal_bin_size(precision as i32, scale as i32).map_err(|_| CodecError::DecimalOutOfRange)
-}
-
-fn derived_decimal_shape(decimal: &Decimal) -> Result<(usize, usize), CodecError> {
-    let source_scale = decimal.storage_scale() as usize;
-    let coefficient = decimal.coefficient_digits();
-    let integer_end = coefficient.len() - source_scale;
-    let integer_digits = coefficient[..integer_end].trim_start_matches('0').len();
-    let precision = (integer_digits + source_scale).max(1);
-    Ok((precision, source_scale))
 }
 
 // The mem-comparable decimal PAYLOAD codec (Go `MyDecimal.WriteBin`/`FromBin`)

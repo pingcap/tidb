@@ -513,10 +513,8 @@ fn closing_a_session_hands_its_function_usage_to_telemetry() {
     tk.session().builtin_function_usage_inc("PlusInt");
     drop(tk);
     // The kit's session dropped: its `Close` collected the count.
-    assert_eq!(
-        tidb_telemetry::GLOBAL_BUILTIN_FUNCTIONS_USAGE.dump(),
-        tidb_telemetry::BuiltinFunctionsUsage(std::collections::HashMap::from([("PlusInt", 1)]))
-    );
+    // The node's own sessions close into the same process-wide counts.
+    assert_eq!(tidb_telemetry::GLOBAL_BUILTIN_FUNCTIONS_USAGE.dump().0.get("PlusInt"), Some(&1));
 }
 
 /// Go `runStmt` updates telemetry for every statement it executes,

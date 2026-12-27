@@ -244,7 +244,8 @@ pub trait RegionStore: Send + Sync + std::fmt::Debug {
 
     /// Go `ddl.flashbackToVersion` over `ddlutil.SendPrepareFlashbackToVersionRPC`:
     /// every region of `[start_key, end_key)` is locked for a flashback to
-    /// `flashback_ts` by `concurrency` range tasks; the regions prepared.
+    /// `flashback_ts` by `concurrency` range tasks; the regions prepared are
+    /// added to `total_regions`.
     fn prepare_flashback_to_version(
         &self,
         flashback_ts: u64,
@@ -252,14 +253,17 @@ pub trait RegionStore: Send + Sync + std::fmt::Debug {
         start_key: &[u8],
         end_key: &[u8],
         concurrency: usize,
-    ) -> Result<u64, String> {
-        let _ = (flashback_ts, start_ts, start_key, end_key, concurrency);
+        total_regions: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<(), String> {
+        let _ = (flashback_ts, start_ts, start_key, end_key, concurrency, total_regions);
         Err("region cache unavailable".to_owned())
     }
 
     /// Go `ddl.flashbackToVersion` over `ddlutil.SendFlashbackToVersionRPC`:
     /// every region of `[start_key, end_key)` is flashed back to
-    /// `flashback_ts`, committed at `commit_ts`; the regions done.
+    /// `flashback_ts`, committed at `commit_ts`; the regions done
+    /// are added to `completed_regions`, which the log counts against
+    /// `total_regions`.
     fn flashback_to_version(
         &self,
         flashback_ts: u64,
@@ -268,8 +272,10 @@ pub trait RegionStore: Send + Sync + std::fmt::Debug {
         start_key: &[u8],
         end_key: &[u8],
         concurrency: usize,
-    ) -> Result<u64, String> {
-        let _ = (flashback_ts, start_ts, commit_ts, start_key, end_key, concurrency);
+        completed_regions: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+        total_regions: u64,
+    ) -> Result<(), String> {
+        let _ = (flashback_ts, start_ts, commit_ts, start_key, end_key, concurrency, completed_regions, total_regions);
         Err("region cache unavailable".to_owned())
     }
 

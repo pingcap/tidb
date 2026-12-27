@@ -211,6 +211,10 @@ macro_rules! impl_inner_shardable_state {
             self.inner.is_read_request()
         }
 
+        fn follows_moved_region_at_once(&self) -> bool {
+            self.inner.follows_moved_region_at_once()
+        }
+
         fn is_interruptible(&self) -> bool {
             self.inner.is_interruptible()
         }
@@ -482,6 +486,11 @@ pub trait Shardable {
     }
 
     fn is_read_request(&self) -> bool {
+        false
+    }
+
+    /// See [`KvRequest::follows_moved_region_at_once`].
+    fn follows_moved_region_at_once(&self) -> bool {
         false
     }
 
@@ -1022,6 +1031,10 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
 
     fn is_read_request(&self) -> bool {
         KvRequest::is_read_request(&self.request)
+    }
+
+    fn follows_moved_region_at_once(&self) -> bool {
+        KvRequest::follows_moved_region_at_once(&self.request)
     }
 
     fn is_interruptible(&self) -> bool {

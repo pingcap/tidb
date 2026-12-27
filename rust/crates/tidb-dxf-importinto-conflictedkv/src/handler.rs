@@ -17,7 +17,7 @@ use tidb_table::tables::{TableCommon, TableHandle};
 use tidb_kv::kv_storage::{Storage, Transaction};
 
 use crate::row_handle::KeyFilter;
-use crate::{other, table_handle, Result};
+use crate::{other, Result};
 
 /// Go `snapshotRefreshInterval`.
 const SNAPSHOT_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
@@ -268,7 +268,7 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
                     .ok_or_else(|| other("no handle in index key or value"))?;
                 // The filter and the snapshot need the data row key.
                 let row_key = encode_data_row_key(table_id, &handle);
-                let handle = table_handle(&handle);
+                let handle = tidb_table::tables::TableHandle::from(&handle);
                 if h.row_key_filter.as_ref().is_some_and(|f| f.is_handled_globally(&row_key)) {
                     return Ok(());
                 }

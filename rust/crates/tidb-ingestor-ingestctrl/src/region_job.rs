@@ -135,7 +135,7 @@ pub trait ImportClient: Send + Sync + SplitAndScatter {
         consume: &mut (dyn FnMut(sst::DuplicateDetectResponse) -> Result<()> + Send),
     ) -> Result<()>;
     /// Go `pdCli.GetAllStores(ctx, opt.WithExcludeTombstone())`.
-    fn all_stores(&self, _: &Context) -> Result<Vec<metapb::Store>> {
+    fn get_all_stores(&self, _: &Context) -> Result<Vec<metapb::Store>> {
         Ok(Vec::new())
     }
     /// Go `getSplitConfFromStore`: TiKV's `coprocessor.region-split-size`
@@ -237,10 +237,9 @@ impl<S: tikv_client::PdClient> RemoteImportClient<S> {
         if let Some(client) = self.clients.lock().unwrap().get(&store_id) {
             return Ok(client.clone());
         }
-        let pd = self.store.store().pd_client();
         let stores = self
             .store
-            .block_on(async move { pd.get_all_stores().await })
+            .get_all_stores(false)
             .map_err(|e| Error::Source(std::sync::Arc::new(e)))?;
         let address = stores
             .into_iter()
@@ -340,19 +339,13 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
         }
     }
     /// Go `pdCli.GetAllStores(ctx, opt.WithExcludeTombstone())`.
-    fn all_stores(&self, ctx: &Context) -> Result<Vec<metapb::Store>> {
+    fn get_all_stores(&self, ctx: &Context) -> Result<Vec<metapb::Store>> {
         if let Some(error) = ctx.err() {
             return Err(error.into());
         }
-        let pd = self.store.store().pd_client();
-        let stores = self
-            .store
-            .block_on(async move { pd.get_all_stores().await })
-            .map_err(|e| Error::Source(std::sync::Arc::new(e)))?;
-        Ok(stores
-            .into_iter()
-            .filter(|store| store.state != metapb::StoreState::Tombstone as i32)
-            .collect())
+        self.store
+            .get_all_stores(true)
+            .map_err(|e| Error::Source(std::sync::Arc::new(e)))
     }
     /// Go `getSplitConfFromStore`: `tls.WithHost(host).GetJSON(ctx, "/config")`
     /// and `units.FromHumanSize` of the split size.
@@ -453,11 +446,7 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
         if let Some(supported) = self.support_multi_ingest.get() {
             return Ok(*supported);
         }
-        let pd = self.store.store().pd_client();
-        let stores = self
-            .store
-            .block_on(pd.get_all_stores())
-            .map_err(|e| Error::Source(std::sync::Arc::new(e)))?;
+        let stores = self.get_all_stores(ctx)?;
         let supported = crate::local::check_multi_ingest_support(ctx, &stores, |id| {
             self.multi_ingest(ctx, id, sst::MultiIngestRequest::default())
                 .map(|_| ())

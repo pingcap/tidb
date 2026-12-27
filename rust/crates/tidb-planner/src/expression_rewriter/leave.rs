@@ -337,7 +337,7 @@ fn in_to_expression(
         for right in &args[1..] {
             equalities.push(construct_binary_op_function(left, right, BinaryOp::Eq, resolver)?);
         }
-        let call = compose_condition_with_binary_op(equalities, "or", resolver);
+        let call = compose_conditions(equalities, "or", resolver);
         return if not {
             new_function(unary_op_name(UnaryOp::Not), vec![call], resolver)
         } else {
@@ -897,7 +897,7 @@ fn construct_binary_op_function(
     if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::NullEq) {
         let funcs = (0..l_len).map(|i| pair(op, i)).collect_results()?;
         let join = if op == BinaryOp::Ne { "or" } else { "and" };
-        return Ok(compose_condition_with_binary_op(funcs, join, resolver));
+        return Ok(compose_conditions(funcs, join, resolver));
     }
     let mut result_dnf_list = Vec::with_capacity(l_len);
     for i in 0..l_len {
@@ -915,29 +915,20 @@ fn construct_binary_op_function(
             op
         };
         expr_list.push(pair(degenerated_op, i)?);
-        result_dnf_list.push(compose_condition_with_binary_op(expr_list, "and", resolver));
+        result_dnf_list.push(compose_conditions(expr_list, "and", resolver));
     }
-    Ok(compose_condition_with_binary_op(result_dnf_list, "or", resolver))
+    Ok(compose_conditions(result_dnf_list, "or", resolver))
 }
 
 /// Go `ComposeCNFCondition` / `ComposeDNFCondition` over the rewriter's
-/// expression context: `conditions` as a balanced tree of `func_name`, each
-/// node `expression.NewFunctionInternal`'s.
-fn compose_condition_with_binary_op(
-    mut conditions: Vec<Expression>,
-    func_name: &str,
-    resolver: &impl ColumnResolver,
-) -> Expression {
-    let length = conditions.len();
-    if length == 1 {
-        return conditions.pop().expect("one condition");
-    }
-    let right = conditions.split_off(length / 2);
-    let left = compose_condition_with_binary_op(conditions, func_name, resolver);
-    let right = compose_condition_with_binary_op(right, func_name, resolver);
+/// expression context: at least one condition, joined by `func_name`.
+fn compose_conditions(conditions: Vec<Expression>, func_name: &str, resolver: &impl ColumnResolver) -> Expression {
     let class = tidb_expr::builtin::funcs(func_name).expect("builtin_op.go registers AND and OR");
-    expression_new_function(class, func_name, vec![left, right], resolver)
-        .expect("AND and OR take any two single values")
+    tidb_expr::simple_expr::compose_condition_with_binary_op(conditions, &|left, right| {
+        expression_new_function(class, func_name, vec![left, right], resolver)
+            .expect("AND and OR take any two single values")
+    })
+    .expect("a row comparison has at least one pair")
 }
 
 /// Go `expression.CheckArgsNotMultiColumnRow` at a rewriter step: an

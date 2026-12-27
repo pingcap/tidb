@@ -25,6 +25,7 @@ use std::hash::{Hash, Hasher};
 
 use tidb_exprctx::context::EvalError;
 use crate::expr_collation::CollationInfo;
+use crate::column::optional_expression_equals;
 use crate::expression::{ConstLevel, Expression, CONSTANT_FLAG, PARAMETER_FLAG};
 use tidb_codec::{encode_int, hash_code};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
@@ -289,11 +290,16 @@ impl Constant {
 
     /// Go `Constant.getLazyDatum/Eval`: lazy values come from this execution,
     /// while the planning value and expression remain immutable.
+    /// A stored value comes back as it is; only the typed `EvalDecimal` gives a
+    /// decimal its result type's scale.
     pub fn eval_in(&self, ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
-        self.eval_lazy_in(ctx, |expression| {
-            crate::eval_expression_once(expression, ctx)
-        })
-        .map_err(|(_, error)| error)
+        self.eval_in_with_error_value(ctx).map_err(|(_, error)| error)
+    }
+
+    /// Go `Constant.Eval` with both of its results: a failed evaluation keeps
+    /// the value it stopped at, which an ignored error leaves in the row.
+    pub fn eval_in_with_error_value(&self, ctx: &dyn crate::Columns) -> Result<Datum, (Datum, EvalError)> {
+        self.eval_lazy_in(ctx, |expression| crate::eval_expression_once(expression, ctx))
     }
 
     /// Go Constant.Eval returns a saved or unconverted Datum alongside an error.
@@ -304,7 +310,17 @@ impl Constant {
         ctx: &dyn crate::Columns,
         row: tidb_chunk::row::Row<'_>,
     ) -> Result<Datum, (Datum, EvalError)> {
-        self.eval_lazy_in(ctx, |expression| expression.eval(ctx, row))
+        let value = self.eval_lazy_in(ctx, |expression| expression.eval(ctx, row))?;
+        if self.param_marker.is_some() || self.deferred_expr.is_some() {
+            return Ok(value);
+        }
+        // A stored value is read here as Go's typed `EvalDecimal` reads it:
+        // through `adjustDecimal`.
+        let target = self
+            .ret_type
+            .as_deref()
+            .filter(|target| target.code() == tidb_datatype::FieldTypeCode::NewDecimal);
+        adjust_decimal(value, target).map_err(|error| (self.value.clone(), error))
     }
 
     /// What a function reads of a constant argument: Go's typed `EvalInt`,
@@ -343,12 +359,7 @@ impl Constant {
         } else if let Some(deferred) = self.deferred_expr.as_deref() {
             evaluate_deferred(deferred).map_err(|error| (self.value.clone(), error))?
         } else {
-            // Go `Constant.EvalDecimal` runs `adjustDecimal` on every constant.
-            let target = self
-                .ret_type
-                .as_deref()
-                .filter(|target| target.code() == tidb_datatype::FieldTypeCode::NewDecimal);
-            return adjust_decimal(self.value.clone(), target).map_err(|error| (self.value.clone(), error));
+            return Ok(self.value.clone());
         };
         if self.deferred_expr.is_none() || value.is_null() {
             return Ok(value);
@@ -617,52 +628,6 @@ fn hash_collation(collation: &CollationInfo, hasher: &mut Fnv64) {
     charset.hash(hasher);
     name.hash(hasher);
     collation.is_explicit_charset().hash(hasher);
-}
-
-pub(crate) fn optional_expression_equals(
-    left: &Option<Box<Expression>>,
-    right: &Option<Box<Expression>>,
-) -> bool {
-    match (left, right) {
-        (Some(left), Some(right)) => expression_equals(left, right),
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-pub(crate) fn expression_equals(left: &Expression, right: &Expression) -> bool {
-    match (left, right) {
-        (Expression::Constant(left), Expression::Constant(right)) => left.equals(right),
-        (Expression::Column(left), Expression::Column(right)) => column_equals(left, right),
-        (Expression::CorrelatedColumn(left), Expression::CorrelatedColumn(right)) => {
-            column_equals(&left.column, &right.column)
-        }
-        (Expression::ScalarFunction(left), Expression::ScalarFunction(right)) => {
-            left.func_name.lowercase() == right.func_name.lowercase()
-                && left.ret_type == right.ret_type
-                && left.args.len() == right.args.len()
-                && left
-                    .args
-                    .iter()
-                    .zip(&right.args)
-                    .all(|(left, right)| expression_equals(left, right))
-        }
-        _ => false,
-    }
-}
-
-fn column_equals(left: &crate::column::Column, right: &crate::column::Column) -> bool {
-    left.ret_type == right.ret_type
-        && optional_expression_equals(&left.virtual_expr, &right.virtual_expr)
-        && left.id == right.id
-        && left.unique_id == right.unique_id
-        && left.index == right.index
-        && left.orig_name == right.orig_name
-        && left.is_hidden == right.is_hidden
-        && left.is_prefix == right.is_prefix
-        && left.in_operand == right.in_operand
-        && left.collation == right.collation
-        && left.correlated_col_unique_id == right.correlated_col_unique_id
 }
 
 fn datum_equals(left: &Datum, right: &Datum) -> bool {

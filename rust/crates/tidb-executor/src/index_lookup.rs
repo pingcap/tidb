@@ -1235,7 +1235,7 @@ impl IndexWorker {
             let outcome = self.fetch_handles_rolling(ranges, sender, &mut results);
             // Go `defer entry.Close()`.
             for (mut source, _) in results {
-                let _ = source.close();
+                log_closed_select_result(source.close().map_err(|error| error.error_string()));
             }
             outcome
         });
@@ -1314,7 +1314,7 @@ impl IndexWorker {
         let outcome =
             self.fetch_handles(&mut merged, partition, &mut chk, &handle_offsets, |task, done| sender.dispatch(task, done));
         // Go `defer results.Close()`.
-        let _ = merged.close();
+        log_closed_select_result(merged.close().map_err(|error| error.error_string()));
         outcome.map(|_| ())
     }
 
@@ -1452,7 +1452,7 @@ impl IndexWorker {
             // worker here is a thread that starts at once; closing the
             // result first keeps Go's order. (The later close is a no-op.)
             if self.reached_pushed_limit() {
-                let _ = source.close();
+                log_closed_select_result(source.close().map_err(|error| error.error_string()));
             }
             if let Err(tidb_goruntime::chan::SendError(mut done)) = dispatch(task, done) {
                 abort_adaptive_limit_reservation(
@@ -1548,7 +1548,7 @@ impl IndexWorker {
             idx += 1;
         }
         for (mut result, _) in results {
-            let _ = result.close();
+            log_closed_select_result(result.close().map_err(|error| error.to_string()));
         }
         outcome
     }
@@ -1864,6 +1864,32 @@ fn get_handle(
     Ok(handle)
 }
 
+/// Go `selectResultWithMeta.Close`.
+fn log_closed_select_result(closed: Result<(), String>) {
+    if let Err(error) = closed {
+        tidb_logutil::bg_logger().error("close Select result failed", &[tidb_logutil::zap_error(error)]);
+    }
+}
+
+/// The logs of a table worker's failures, silent once the reader has ended
+/// (Go `ctx.Err() != context.Canceled`).
+fn log_table_worker_failure(shared: &Shared, level: tidb_log::Level, messages: &[&str], error: &ExecError) {
+    if shared.finished.load(Ordering::Acquire) {
+        return;
+    }
+    let logger = shared.ctx.logger();
+    for message in messages {
+        logger.log_at(level, message, &[tidb_logutil::zap_error(error.error_string())]);
+    }
+}
+
+/// Go's `terror.Log(exec.Close(tableReader))`.
+fn close_table_reader(reader: &mut crate::table_reader::TableReaderExecutor) {
+    if let Err(error) = reader.close() {
+        tidb_logutil::terror_log(error.error_string());
+    }
+}
+
 /// Go `tableWorker.executeTask`: the rows of `handles` through a table read
 /// (`buildTableReaderFromHandles`), sorted back into index order when the
 /// read keeps order.
@@ -1919,7 +1945,11 @@ fn execute_table_task(
             net_data_size: shared.avg_row_size * handles.len() as f64,
         },
         &mut handles,
-    )?;
+    )
+    .inspect_err(|error| {
+        let messages = ["build table reader from handles failed", "build table reader failed"];
+        log_table_worker_failure(shared, tidb_log::Level::Error, &messages, error);
+    })?;
     if let (Some(check), Some(index_order)) = (shared.check_index_value.as_ref(), check_index_order) {
         let compared = compare_data(
             shared,
@@ -1928,7 +1958,7 @@ fn execute_table_task(
             index_order,
             idx_rows.as_ref(),
         );
-        let _ = reader.close();
+        close_table_reader(&mut reader);
         compared?;
         return Ok(TaskRows { chunks: Vec::new(), order: Vec::new(), mem_usage: 0, mem_tracker });
     }
@@ -1948,7 +1978,8 @@ fn execute_table_task(
         let mut chk = shared.table_reader_meta.new_chunk();
         let next = reader.next(&mut chk);
         if let Err(error) = next {
-            let _ = reader.close();
+            log_table_worker_failure(shared, tidb_log::Level::Warn, &["table reader fetch next chunk failed"], &error);
+            close_table_reader(&mut reader);
             return Err(error);
         }
         if chk.num_rows() == 0 {
@@ -1963,7 +1994,7 @@ fn execute_table_task(
         rows_cap = go_append_cap(order.len(), rows_cap, SIZEOF_CHUNK_ROW);
         chunks.push(chk);
     }
-    let _ = reader.close();
+    close_table_reader(&mut reader);
     let rows_usage = (rows_cap * SIZEOF_CHUNK_ROW) as i64;
     mem_usage += rows_usage;
     mem_tracker.consume(rows_usage)?;
@@ -2122,7 +2153,7 @@ fn with_reporter(
     let handle_encode = |handle: &Handle| {
         Some(tidb_tablecodec::table_key::encode_row_key_with_handle(
             physical_table_id,
-            &crate::admin_check::table_handle_of(handle).record_handle(),
+            &tidb_table::tables::TableHandle::from(handle).record_handle(),
         ))
     };
     let table = check.and_then(|_| {
@@ -2136,7 +2167,7 @@ fn with_reporter(
             .gen_index_key(
                 shared.index.read().id,
                 values,
-                Some(&crate::admin_check::table_handle_of(&idx_row.handle)),
+                Some(&tidb_table::tables::TableHandle::from(&idx_row.handle)),
                 physical_table_id,
                 &zone,
             )

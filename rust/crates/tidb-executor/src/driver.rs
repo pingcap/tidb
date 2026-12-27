@@ -28,10 +28,10 @@
 //! [`MemTableSourceExec`] remains the source for catalog-backed in-memory
 //! tables.
 
+use tidb_planner_core_base::PlanTree;
 use tidb_executor_internal_exec::Executor;
 use tidb_driver_error::ExecError;
 use tidb_table::tables::TableHandle;
-use tidb_variable::mem_quota;
 use std::sync::Arc;
 use tidb_ast::{QueryStmt, Stmt};
 use tidb_datatype::{Datum, FieldType};
@@ -55,7 +55,9 @@ pub(crate) use table_resolver::TableResolver;
 pub mod batch_dml;
 mod dml;
 #[cfg(any(test, feature = "test-util"))]
-pub use dml::{insert_target_layout_builds, update_table_meta_builds};
+pub use crate::insert_common::insert_target_layout_builds;
+#[cfg(any(test, feature = "test-util"))]
+pub use dml::update_table_meta_builds;
 pub(crate) use tidb_planner::from_scope as from;
 mod multi_dml;
 pub(crate) mod mview_cast;
@@ -210,20 +212,12 @@ pub fn validate_sequence_names(
 
     impl tidb_ast::VisitorRef for SequenceNameValidator<'_> {
         fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-            let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() else {
+            let Some(expr) = node.downcast_ref::<tidb_ast::Expr>().filter(|expr| expr.is_sequence_function()) else {
                 return self.error.is_some();
             };
-            let (tidb_ast::Expr::Func { name, args, .. }
-            | tidb_ast::Expr::GenericFuncCall { name, args, .. }) = expr
-            else {
+            let (tidb_ast::Expr::Func { args, .. } | tidb_ast::Expr::GenericFuncCall { args, .. }) = expr else {
                 return self.error.is_some();
             };
-            if !["nextval", "lastval", "setval"]
-                .iter()
-                .any(|function| name.eq_ignore_ascii_case(function))
-            {
-                return self.error.is_some();
-            }
             let Some(tidb_ast::Expr::TableName(path)) = args.first() else {
                 return self.error.is_some();
             };

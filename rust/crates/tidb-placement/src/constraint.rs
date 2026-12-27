@@ -94,7 +94,7 @@ pub fn restore_constraint(constraint: &LabelConstraint) -> Result<String, Placem
             PlacementErrorKind::InvalidConstraintFormat,
             format!(
                 "constraint should have exactly one label value, got {}",
-                go_string_slice(&constraint.values)
+                tidb_goruntime::sprint_slice(&constraint.values)
             ),
         ));
     }
@@ -112,11 +112,6 @@ pub fn restore_constraint(constraint: &LabelConstraint) -> Result<String, Placem
     builder.push('=');
     builder.push_str(&constraint.values[0]);
     Ok(builder)
-}
-
-/// Go's `%v` rendering of a `[]string`.
-fn go_string_slice(values: &[String]) -> String {
-    format!("[{}]", values.join(" "))
 }
 
 /// Go `ConstraintCompatibility`: the return type of `ConstraintCompatibleWith`.

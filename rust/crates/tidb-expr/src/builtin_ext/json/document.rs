@@ -231,14 +231,11 @@ pub(super) fn json_length(
     let Some(document) = document(vals, arg_types)? else {
         return Ok(Datum::Null);
     };
-    let path = match vals.get(1) {
-        Some(path) => match exact_document_path(path)? {
-            Some(path) => Some(path),
-            None => return Ok(Datum::Null),
-        },
-        None => None,
-    };
-    document.get_length(path.as_ref())
+    let path = vals.get(1).map(exact_document_path).transpose()?;
+    if matches!(path, Some(None)) {
+        return Ok(Datum::Null);
+    }
+    document.get_length(path.flatten().as_ref())
         .map(|count| count.map_or(Datum::Null, |count| Datum::Int(count as i64)))
         .map_err(binary_json_error)
 }
@@ -253,14 +250,11 @@ pub(super) fn json_keys(
     let Some(document) = document(vals, arg_types)? else {
         return Ok(Datum::Null);
     };
-    let path = match vals.get(1) {
-        Some(path) => match exact_document_path(path)? {
-            Some(path) => Some(path),
-            None => return Ok(Datum::Null),
-        },
-        None => None,
-    };
-    document.get_keys(path.as_ref())
+    let path = vals.get(1).map(exact_document_path).transpose()?;
+    if matches!(path, Some(None)) {
+        return Ok(Datum::Null);
+    }
+    document.get_keys(path.flatten().as_ref())
         .map(|keys| keys.map_or(Datum::Null, Datum::Json))
         .map_err(binary_json_error)
 }

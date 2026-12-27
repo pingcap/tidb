@@ -162,6 +162,23 @@ impl Session {
             // dedups at the error door's retain filter instead.
             self.append_sql_warning(warning);
         }
+        self.statement_handles.extra_warnings.append(&mut ctx.take_extra_warnings());
+    }
+
+    /// What the executor left in its statement's `StmtCtx` (Go
+    /// `SetMessage`, `AddAffectedRows`), a failed one's included.
+    pub(crate) fn publish_statement_info(&mut self, ctx: &tidb_sessionctx::StmtContext) {
+        self.statement_message = ctx.message();
+        self.statement_affected_rows = ctx.affected_rows();
+    }
+
+    /// What planning for the plan cache warned of, before the execution's own
+    /// statement context began.
+    pub(crate) fn append_planning_warnings(&mut self, mut planning: tidb_planner::plan_cache::PlanningWarnings) {
+        for warning in planning.warnings {
+            self.append_sql_warning(warning);
+        }
+        self.statement_handles.extra_warnings.append(&mut planning.extra_warnings);
     }
 
     /// Moves the thread's constant-fold stash into the statement warning
@@ -226,10 +243,7 @@ impl Session {
             self.scanner_sql_mode(),
             self.vars.build_parser_config(),
         )
-        .map_err(|error| match error.terror {
-            Some(proto) => DriverError::from(proto.gen_with_stack(error.message)),
-            None => DriverError::from(tidb_util::misc::syntax_error(error.compatibility_message(sql))),
-        })
+        .map_err(|error| tidb_executor::stmt_ctx_build::syntax_error(error, sql))
     }
 
     /// The statement boundary every command opens before its statement is
@@ -298,12 +312,7 @@ impl Session {
                 // The parse-failure door maps the error; the diagnostics
                 // a failed parse carried are dropped (go's failed parse
                 // never reaches the warning copy either).
-                let mapped = match error.terror {
-                    Some(proto) => DriverError::from((proto).gen_with_stack(error.message)),
-                    None => DriverError::from(tidb_util::misc::syntax_error(
-                        error.compatibility_message(sql),
-                    )),
-                };
+                let mapped = tidb_executor::stmt_ctx_build::syntax_error(error, sql);
                 self.log_parse_failure(sql, &mapped);
                 return Err(mapped);
             }
@@ -381,7 +390,7 @@ impl Session {
     /// fallback's error at the Error level -- behind its own.
     pub fn reopen_statement_boundary(
         &mut self,
-        fallback_error: Option<&tidb_store_driver_error::sql_query_error::SqlQueryError>,
+        fallback_error: Option<&tidb_terror::MysqlError>,
     ) {
         let mut carried = self.statement_parse_warnings.clone();
         carried.extend(fallback_error.map(|error| {
@@ -394,7 +403,7 @@ impl Session {
 
     /// Go `StatementContext.AppendError(prevErr)`: the binary protocol's TiFlash
     /// fallback files the timeout after its re-run.
-    pub fn append_statement_error(&mut self, error: &tidb_store_driver_error::sql_query_error::SqlQueryError) {
+    pub fn append_statement_error(&mut self, error: &tidb_terror::MysqlError) {
         self.append_sql_warning(SqlWarn::from_error(
             WarningLevel::Error,
             error.code,
@@ -555,6 +564,40 @@ impl Session {
         self.snapshot_previous_warning_counts();
         self.warnings.clear();
         self.in_show_warning = false;
+    }
+
+    /// Go `PrepareExec.Next` of the binary protocol (`needReset`): parses
+    /// `sql` and, once it is one statement, opens that statement's context.
+    /// The next statement therefore reads the PREPARE's own warnings, plan
+    /// origin and row count, not those of the statement before it.
+    pub(crate) fn parse_and_reset_context_to_prepare(&mut self, sql: &str) -> Result<Stmt, DriverError> {
+        use tidb_executor::compiler::prepared::PrepareExec as _;
+        let warnings_before_parse = self.warnings.len();
+        let config = self.vars.build_parser_config();
+        let stmt = self.parse_statement_to_prepare(sql, config).inspect_err(|_| {
+            // Go keeps only what the failed parse itself warned of.
+            if self.warnings.len() > warnings_before_parse {
+                self.warnings.drain(..warnings_before_parse);
+            }
+        })?;
+        let previous = std::mem::take(&mut self.warnings);
+        self.install_statement_warning_state(&stmt, previous);
+        self.reset_plan_cache_tracker();
+        self.promote_plan_origin();
+        // Go's next `PrevAffectedRows`, from the bits set for `stmt`, which
+        // affected nothing.
+        let is_select = crate::classify::statement_kind_of(&stmt) == crate::classify::StatementKind::Select;
+        self.vars.prev_row_count = if is_select { -1 } else { 0 };
+        Ok(stmt)
+    }
+
+    /// Go `handleStmtFetch`: `ClearAlloc`, and no warnings or counts of the
+    /// statement before.
+    pub fn reset_context_to_fetch(&mut self) {
+        self.use_chunk_alloc.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.warnings.clear();
+        self.vars.sys_warning_count = 0;
+        self.vars.sys_error_count = 0;
     }
 
     fn install_statement_warning_state(&mut self, stmt: &Stmt, mut previous: Vec<SqlWarn>) {

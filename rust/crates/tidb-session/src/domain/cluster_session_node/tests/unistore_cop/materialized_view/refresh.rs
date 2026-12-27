@@ -15,6 +15,7 @@
 //! Go master `pkg/executor/test/materializedview/materialized_view_refresh_test.go`
 //! with its `testutil_test.go` helpers.
 
+use super::super::sql_kit::Logged;
 use super::*;
 
 pub(super) fn mview_test_kit() -> (UnistoreClusterStack, Arc<ConfiguredUserStore>, Session) {
@@ -651,9 +652,21 @@ fn test_materialized_view_refresh_scheduling() {
         must_exec_all(&mut tk, &[&format!(
             "update mysql.tidb_mview_refresh_info set NEXT_REFRESH_UNIX_SECONDS = UNIX_TIMESTAMP() + 3 * 60 * 60 where MVIEW_ID = {id}"
         )]);
+        let logged = Logged::new();
+        let disabled = "refresh materialized view: automatic refresh schedule disabled because NEXT expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL";
         must_exec_refresh_internal(&mut tk, "refresh materialized view mv_internal_no_schedule complete delta apply");
         assert_eq!(info_check(&mut tk, id, "NEXT_REFRESH_UNIX_SECONDS is null"), rows(&["1"]));
         assert_eq!(last_refresh_method(&mut tk, id), "complete delta apply auto");
+        assert!(logged.lines(disabled).is_empty());
+        info.write().refresh_next = "cast(null as datetime)".to_owned();
+        must_exec_refresh_internal(&mut tk, "refresh materialized view mv_internal_no_schedule complete delta apply");
+        assert_eq!(info_check(&mut tk, id, "NEXT_REFRESH_UNIX_SECONDS is null"), rows(&["1"]));
+        let lines = logged.lines(disabled);
+        assert!(
+            lines.len() == 1
+                && lines[0].contains("[schemaName=test] [tableName=mv_internal_no_schedule] [refreshNext=\"cast(null as datetime)\"]"),
+            "{lines:?}"
+        );
     }
     // t.Run("out_of_place")
     {
@@ -1282,7 +1295,13 @@ fn test_materialized_view_refresh_history() {
         let _finalize = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockFinalizeRefreshHistError", "return(true)");
         let _release =
             tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockReleaseMVRefreshAdvisoryLockFullyCount", "return(0)");
+        let logged = Logged::new();
         exec_err_contains(&mut tk, "refresh materialized view mv complete delta apply", "advisory lock cleanup invariant violated");
+        let lines = logged.lines("refresh materialized view advisory lock cleanup invariant violated");
+        assert!(lines.len() == 1 && lines[0].contains(&format!("[schema=test] [mview=mv] [schemaID=")), "{lines:?}");
+        assert!(lines[0].contains(&format!("[mviewID={id}] [lockName=mv_refresh_")) && lines[0].contains("[releasedCount=0]"), "{lines:?}");
+        let lines = logged.lines("refresh materialized view: failed to finalize refresh history after retry");
+        assert!(lines.len() == 1 && lines[0].contains("[refreshStatus=success] [firstAttemptErr=\"mock finalize refresh history error\"]"), "{lines:?}");
         assert_eq!(answer(&mut tk, "select a, s, cnt from mv order by a"), rows(&["1 15 2", "2 10 2", "3 4 1"]));
         assert_eq!(
             last_hist(&mut tk, id, "REFRESH_STATUS, REFRESH_END_TIME is null, REFRESH_FAILED_REASON is null"),
@@ -2033,8 +2052,18 @@ fn test_materialized_view_refresh_failure_reports_alert_before_finalize_hist_fai
         r#"return("mock refresh data change failure")"#,
     );
     let _finalize = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockFinalizeRefreshHistError", "return(true)");
+    let logged = Logged::new();
     let error = exec_to_err(&mut tk, "refresh materialized view mv complete delta apply");
     assert!(error.contains("failed to finalize refresh history after error"), "{error}");
+    let lines = logged.lines("Materialized_view_refresh_failed");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains(&format!("[mview_id={id}] [schema=test] [mview=mv] [refresh_job_id="))
+            && lines[0].contains(
+                "[refresh_method=\"complete delta apply manual\"] [internal_sql=false] [error=\"mock refresh data change failure\"]"
+            ),
+        "{lines:?}"
+    );
     assert!(error.contains("mock refresh data change failure"), "{error}");
     assert_eq!(
         go_check(&mut tk, &format!("select REFRESH_FAILED, ALERT_LEVEL is null from mysql.tidb_mview_refresh_alert where MVIEW_ID = {id}")),
@@ -2772,6 +2801,95 @@ fn a_fast_refresh_reads_the_view_where_as_written() {
                 go_check(&mut tk, &format!("{} order by g", query(condition))),
                 "{condition}"
             );
+        }
+    }
+}
+
+/// Go `TestMaterializedViewRefreshSlowLog` (`materialized_view_refresh_runtime_test.go`): only the time a
+/// refresh spends beside its data changes makes it slow.
+#[test]
+fn test_materialized_view_refresh_slow_log() {
+    const SLOW: &str = "refresh materialized view is slow";
+    const OUT_OF_PLACE_SLOW: &str = "refresh materialized view complete out-of-place is slow";
+    let logged = Logged::new();
+    for mode in ["fast", "complete in place", "complete delta apply", "complete out of place"] {
+        let out_of_place = mode == "complete out of place";
+        let (_stack, _users, mut tk) = mview_test_kit();
+        must_exec_all(&mut tk, &[
+            "create table src_runtime (id int primary key, g int not null, v int not null)",
+            "insert into src_runtime values (1,1,10)",
+            "create materialized view log on src_runtime (id,g,v)",
+            "create materialized view mv_runtime (g,s,cnt) refresh fast as select g,sum(v),count(*) from src_runtime group by g",
+        ]);
+        for (name, execution, failed, want_log) in [
+            ("slow execution", Duration::from_secs(59), false, false),
+            ("overhead below threshold", Duration::from_secs(55) + Duration::from_nanos(1), false, false),
+            ("overhead at threshold", Duration::from_secs(55), false, true),
+            ("overhead above threshold", Duration::from_secs(54), false, true),
+            ("failed slow execution", Duration::from_secs(59), true, false),
+            ("failed overhead above threshold", Duration::from_secs(54), true, true),
+        ] {
+            let total = Duration::from_secs(60);
+            let measured = Arc::new(std::sync::Mutex::new(Vec::new()));
+            // "Preserve the real measurement for assertions while controlling
+            // elapsed time without sleeps."
+            let _durations = tidb_failpoint::enable_call_for_test(
+                "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewSlowLogDurations",
+                {
+                    let measured = Arc::clone(&measured);
+                    move |argument| {
+                        let durations = argument.downcast_mut::<(Duration, Duration)>().unwrap();
+                        measured.lock().unwrap().push(durations.1);
+                        *durations = (total, execution);
+                    }
+                },
+            );
+            let _failure = failed.then(|| {
+                let point = if out_of_place {
+                    "mockRefreshMaterializedViewOutOfPlaceBuildErrorAfterLoadShadow"
+                } else {
+                    "mockRefreshMaterializedViewErrorAfterDataChanges"
+                };
+                tidb_failpoint::enable_for_test(&format!("github.com/pingcap/tidb/pkg/executor/{point}"), r#"return("runtime failure")"#)
+            });
+            let before = (logged.lines(SLOW).len(), logged.lines(OUT_OF_PLACE_SLOW).len());
+            let sql = format!("refresh materialized view mv_runtime {mode}");
+            if failed {
+                exec_err_contains(&mut tk, &sql, "runtime failure");
+            } else {
+                must_exec_all(&mut tk, &[&sql]);
+            }
+            let measured = measured.lock().unwrap().clone();
+            assert!(matches!(measured[..], [taken] if !taken.is_zero()), "{mode}, {name}: {measured:?}");
+            let slow = logged.lines(SLOW).split_off(before.0);
+            let out_of_place_slow = logged.lines(OUT_OF_PLACE_SLOW).split_off(before.1);
+            let (entries, other) = if out_of_place { (out_of_place_slow, slow) } else { (slow, out_of_place_slow) };
+            assert!(other.is_empty(), "{mode}, {name}: {other:?}");
+            assert_eq!(entries.len(), usize::from(want_log), "{mode}, {name}: {entries:?}");
+            let Some(line) = entries.first() else {
+                continue;
+            };
+            let (execution, overhead) = (execution.as_secs(), (total - execution).as_secs());
+            let execution_field = if out_of_place { "loadShadow" } else { "executeRefreshMaterializedViewDataChanges" };
+            for field in [
+                "[total=1m0s]".to_owned(),
+                format!("[overhead={overhead}s]"),
+                "[slowOverheadThreshold=5s]".to_owned(),
+                "[schema=test] [mview=mv_runtime] [mviewID=".to_owned(),
+                format!("[success={}]", !failed),
+                format!("[{execution_field}={execution}s]"),
+            ] {
+                assert!(line.contains(&field), "{mode}, {name}: {field}: {line}");
+            }
+            if out_of_place {
+                assert!(!line.contains("[lockRefreshInfoRow=") && !line.contains("[transactionTotal="), "{line}");
+                assert!(!line.contains("[createShadow=0s]"), "{line}");
+                assert_eq!(line.contains("[cutover=0s]"), failed, "{line}");
+                assert_eq!(line.contains("[cleanupShadow=0s]"), !failed, "{line}");
+            } else {
+                assert!(line.contains("[lockRefreshInfoRow=") && line.contains("[transactionTotal="), "{line}");
+                assert!(!line.contains("[createShadow="), "{line}");
+            }
         }
     }
 }

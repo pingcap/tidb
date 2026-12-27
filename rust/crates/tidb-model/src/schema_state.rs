@@ -47,6 +47,14 @@ impl SchemaState {
     /// The database is pending to be read-only
     /// (Go `StatePendingReadOnly`, bf712cf67f6).
     pub const PENDING_READ_ONLY: SchemaState = SchemaState(8);
+
+    /// Whether DML writes the element (Go `IsIndexWritable`'s test of
+    /// `State`, which `col.State` meets inline): every state but the two
+    /// delete-only ones.
+    #[must_use]
+    pub fn is_writable(self) -> bool {
+        self != Self::DELETE_ONLY && self != Self::DELETE_REORGANIZATION
+    }
 }
 
 // Go's `SchemaState` is a `byte` with no `MarshalJSON`, so `encoding/json`

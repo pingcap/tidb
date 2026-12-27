@@ -36,7 +36,7 @@ pub trait DomainSessions {
     /// Go `Domain.SysSessionPool().Get()` for one internal statement: a
     /// session over this node with the internal identity, whose SQL an
     /// account executor runs in its own transaction.
-    fn open_system_session(&self) -> Result<Session, SqlQueryError>;
+    fn open_system_session(&self) -> Result<Session, MysqlError>;
 
     /// [`Self::open_system_session`] whose transactions come from
     /// `transactions` and whose writes stage into `buffer`: Go's DDL worker
@@ -45,10 +45,10 @@ pub trait DomainSessions {
         &self,
         transactions: Arc<dyn ClusterTransactions>,
         buffer: MutationBuffer,
-    ) -> Result<Session, SqlQueryError>;
+    ) -> Result<Session, MysqlError>;
 
     /// Opens a session in `context` on this domain.
-    fn open_session(&self, context: SessionContext) -> Result<Session, SqlQueryError>;
+    fn open_session(&self, context: SessionContext) -> Result<Session, MysqlError>;
 
     /// [`Self::open_session`] over the given transactions and buffer.
     fn open_session_over(
@@ -56,11 +56,11 @@ pub trait DomainSessions {
         context: SessionContext,
         transactions: Arc<dyn ClusterTransactions>,
         buffer: MutationBuffer,
-    ) -> Result<Session, SqlQueryError>;
+    ) -> Result<Session, MysqlError>;
 
     /// A session over this node's storage for internal work: no
     /// authentication identity, process-list entry or user transaction.
-    fn open_storage_session(&self, connection_id: u64) -> Result<Session, SqlQueryError>;
+    fn open_storage_session(&self, connection_id: u64) -> Result<Session, MysqlError>;
 
     /// [`Self::open_storage_session`] over the given transactions and
     /// buffer (Go: a session whose `kv.Transaction` is someone else's).
@@ -69,7 +69,7 @@ pub trait DomainSessions {
         connection_id: u64,
         transactions: Arc<dyn ClusterTransactions>,
         buffer: MutationBuffer,
-    ) -> Result<Session, SqlQueryError>;
+    ) -> Result<Session, MysqlError>;
 }
 
 impl DomainSessions for Domain {
@@ -115,7 +115,7 @@ impl DomainSessions for Domain {
         }
     }
 
-    fn open_system_session(&self) -> Result<Session, SqlQueryError> {
+    fn open_system_session(&self) -> Result<Session, MysqlError> {
         self.open_system_session_over(Arc::clone(&self.transactions), MutationBuffer::new())
     }
 
@@ -123,7 +123,7 @@ impl DomainSessions for Domain {
         &self,
         transactions: Arc<dyn ClusterTransactions>,
         buffer: MutationBuffer,
-    ) -> Result<Session, SqlQueryError> {
+    ) -> Result<Session, MysqlError> {
         use std::sync::atomic::{AtomicU64, Ordering};
         // Apart from client connections and the advanced pool's range.
         static NEXT_SYSTEM_CONNECTION_ID: AtomicU64 = AtomicU64::new(1_u64 << 62);
@@ -133,7 +133,7 @@ impl DomainSessions for Domain {
         Ok(session)
     }
 
-    fn open_session(&self, context: SessionContext) -> Result<Session, SqlQueryError> {
+    fn open_session(&self, context: SessionContext) -> Result<Session, MysqlError> {
         self.open_session_over(context, Arc::clone(&self.transactions), MutationBuffer::new())
     }
 
@@ -142,7 +142,7 @@ impl DomainSessions for Domain {
         context: SessionContext,
         transactions: Arc<dyn ClusterTransactions>,
         buffer: MutationBuffer,
-    ) -> Result<Session, SqlQueryError> {
+    ) -> Result<Session, MysqlError> {
         let mut opened = self.open_storage_session_over(context.connection_id, transactions, buffer)?;
         let session = &mut opened;
         let identity = &context.identity;
@@ -202,13 +202,16 @@ impl DomainSessions for Domain {
             );
         }
         self.attach_connection(session, context.connection_id, guard);
+        if identity.is_internal() {
+            session.clear_connection_id();
+        }
         Ok(opened)
     }
 
     // No authentication identity, process-list entry, or user transaction is
     // copied into internal storage work. Its MDL holds nest in the caller's
     // connection scope, while its storage and transaction are independent.
-    fn open_storage_session(&self, connection_id: u64) -> Result<Session, SqlQueryError> {
+    fn open_storage_session(&self, connection_id: u64) -> Result<Session, MysqlError> {
         self.open_storage_session_over(connection_id, Arc::clone(&self.transactions), MutationBuffer::new())
     }
 
@@ -217,7 +220,7 @@ impl DomainSessions for Domain {
         connection_id: u64,
         transactions: Arc<dyn ClusterTransactions>,
         buffer: MutationBuffer,
-    ) -> Result<Session, SqlQueryError> {
+    ) -> Result<Session, MysqlError> {
         let transactions = transactions.for_session().unwrap_or(transactions);
         // The connection's own snapshot slot and staged writes: one session,
         // one transaction, exactly as Go's session owns one `kv.Transaction`.
@@ -289,6 +292,7 @@ impl DomainSessions for Domain {
             connection_id: connection_id,
             ok_packet: WriteOutcome::default(),
             parked_local_infile: None,
+            new_txn_in_stmt: None,
             store: None,
         });
         let mut session = Session::over_catalog(crate::SharedCatalog::new((*loaded).clone()), node);
@@ -312,11 +316,7 @@ impl DomainSessions for Domain {
             // timestamp is its activation, which publishes the statement's
             // start ts (`StatementReadTs`).
             let activation_slot = Arc::clone(&slot);
-            session.set_statement_txn_activator(Arc::new(move || {
-                activation_slot
-
-                    .start_ts();
-            }));
+            session.set_statement_txn_activator(Arc::new(move || activation_slot.activate()));
         }
         {
             let transactions = Arc::clone(&self.transactions);
@@ -432,8 +432,8 @@ impl DomainSessions for Domain {
         session.set_stats_collector(self.stats_usage.new_session_stats_item());
         session.attach_pushdown_blacklists(self.pushdown_blacklists.clone());
         session.set_data_lock_waits_provider(self.data_lock_waits.clone());
-        session.set_tiflash_system_table_client(Arc::new(
-            tidb_domain_core::domain::ClusterTiFlashSystemTables {
+        session.set_tiflash_client(Arc::new(
+            tidb_domain_core::domain::ClusterTiFlashClient {
                 transactions: Arc::clone(&self.transactions),
             },
         ));
@@ -545,13 +545,19 @@ pub(crate) struct ClusterStatsSessionState {
 
 pub(crate) struct SystemSessionExecution<'a, 's> {
     session: &'a mut ClusterServerSession<'s>,
+    /// The id the domain knows the session by.
+    node_connection_id: u64,
+    /// Go `SessionVars.ConnectionID`, zero for an internal session.
     connection_id: u64,
 }
 
 impl Drop for SystemSessionExecution<'_, '_> {
     fn drop(&mut self) {
-        self.session.node.connection_id = self.connection_id;
-        self.session.session.set_connection_id(self.connection_id);
+        self.session.node.connection_id = self.node_connection_id;
+        self.session.session.set_connection_id(self.node_connection_id);
+        if self.connection_id == 0 {
+            self.session.session.clear_connection_id();
+        }
     }
 }
 
@@ -697,7 +703,8 @@ impl ClusterStatsSessionState {
         };
         let result = self.with_session(|session| {
             let execution = SystemSessionExecution {
-                connection_id: session.node.connection_id,
+                node_connection_id: session.node.connection_id,
+                connection_id: session.session.connection_id(),
                 session,
             };
             if option.track_sys_proc.is_some() {
@@ -730,7 +737,7 @@ fn materialize_on(
     ),
     tidb_sqlexec::SqlExecError,
 > {
-    let mut result = session.reborrow().execute(sql).map_err(super::boxed_sql_query_error)?;
+    let mut result = session.reborrow().execute(sql).map_err(tidb_sqlexec::SqlExecError::from)?;
     let source = result.source();
     let fields = stats_result_fields(source.fields()?, source.field_types());
     let mut rows = Vec::new();
@@ -990,6 +997,11 @@ impl ClusterStatsSessionContext {
 }
 
 impl tidb_syssession::SessionContext for ClusterStatsSessionContext {
+    fn swap_schema_read_only_bypass(&self, databases: Vec<String>) -> Vec<String> {
+        self.with_session(|session| Ok(std::mem::replace(&mut session.session.vars.schema_read_only_bypass, databases)))
+            .unwrap_or_default()
+    }
+
     fn close(&self) {
         <Self as tidb_syssession::SessionContext>::unregister_internal_session(self);
         self.state
@@ -1256,12 +1268,7 @@ impl tidb_bindinfo::binding_auto::PlanExploreSessionPool for InternalBindingWrit
         let factory = self.factory.upgrade().ok_or_else(|| {
             tidb_driver_error::DriverError::unsupported("global binding session factory is stopped")
         })?;
-        let mut internal_session = factory.open_storage_session(self.connection_id).map_err(|error| {
-            tidb_driver_error::DriverError::Mysql(
-                tidb_terror::MysqlError::from_parts(error.code, error.state, error.message)
-                    .with_identity_opt(error.identity),
-            )
-        })?;
+        let mut internal_session = factory.open_storage_session(self.connection_id).map_err(tidb_driver_error::DriverError::from)?;
         // Go bindinfo's `kv.WithInternalSourceType(ctx, kv.InternalTxnBindInfo)`.
         internal_session.set_internal_request_source(tidb_kv::INTERNAL_TXN_BIND_INFO);
         internal_session.set_global_binding_cache(self.bindings.cache());
@@ -1301,18 +1308,12 @@ impl crate::binding_arm::GlobalBindingWriter for InternalBindingWriter {
             &dyn tidb_bindinfo::binding_operator::BindingOperatorSession,
         ) -> Result<u64, tidb_driver_error::DriverError>,
     ) -> Result<u64, tidb_driver_error::DriverError> {
-        let to_driver = |error: SqlQueryError| {
-            tidb_driver_error::DriverError::Mysql(
-                tidb_terror::MysqlError::from_parts(error.code, error.state, error.message)
-                    .with_identity_opt(error.identity),
-            )
-        };
         let factory = self.factory.upgrade().ok_or_else(|| {
             tidb_driver_error::DriverError::unsupported("global binding session factory is stopped")
         })?;
         let mut internal_session = factory
             .open_storage_session(self.connection_id)
-            .map_err(to_driver)?;
+            .map_err(tidb_driver_error::DriverError::from)?;
         // Go bindinfo's `kv.WithInternalSourceType(ctx, kv.InternalTxnBindInfo)`.
         internal_session.set_internal_request_source(tidb_kv::INTERNAL_TXN_BIND_INFO);
         internal_session.set_global_binding_cache(self.bindings.cache());
@@ -1321,7 +1322,7 @@ impl crate::binding_arm::GlobalBindingWriter for InternalBindingWriter {
         let run = |sql: &str| {
             sctx.0
                 .with_session(|session| session.node_conn().execute_internal(sql).map(drop))
-                .map_err(to_driver)
+                .map_err(tidb_driver_error::DriverError::from)
         };
         run("BEGIN PESSIMISTIC")?;
         let result = (|| {
@@ -1367,7 +1368,7 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
         self.with_session(|session| {
             session
                 .new_txn(tidb_ast::TransactionMode::Optimistic)
-                .map_err(super::boxed_sql_query_error)
+                .map_err(tidb_sqlexec::SqlExecError::from)
         })
         .map_err(tidb_ddl_session::Error::from_source)
     }
@@ -1380,7 +1381,7 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
         self.with_session(|session| {
             session
                 .new_txn(tidb_ast::TransactionMode::Pessimistic)
-                .map_err(super::boxed_sql_query_error)
+                .map_err(tidb_sqlexec::SqlExecError::from)
         })
         .map_err(tidb_ddl_session::Error::from_source)
     }
@@ -1398,7 +1399,7 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
         self.with_session(|session| {
             session
                 .commit_txn()
-                .map_err(super::boxed_sql_query_error)
+                .map_err(tidb_sqlexec::SqlExecError::from)
         })
         .map_err(tidb_ddl_session::Error::from_source)
     }
@@ -1650,7 +1651,7 @@ pub(crate) fn cluster_stats_session(
 
 /// Go `getSessionFactoryInternal`: what a pooled internal session is given in
 /// place of the global tier.
-fn init_pooled_session(session: &mut Session) -> Result<(), SqlQueryError> {
+fn init_pooled_session(session: &mut Session) -> Result<(), MysqlError> {
     for (name, value) in [
         ("autocommit", "1".to_owned()),
         ("max_execution_time", "0".to_owned()),
@@ -1666,8 +1667,7 @@ fn init_pooled_session(session: &mut Session) -> Result<(), SqlQueryError> {
     ] {
         session
             .vars
-            .set_system(name, value)
-            .map_err(SqlQueryError::from)?;
+            .set_system(name, value)?;
     }
     session.vars.mark_common_global_loaded();
     session.set_restricted_sql(true);
@@ -1769,6 +1769,10 @@ struct NodeLatestInfoSchema {
 impl crate::LatestInfoSchema for NodeLatestInfoSchema {
     fn latest(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
         self.catalog.get_latest()
+    }
+
+    fn schema_meta_version(&self) -> i64 {
+        self.catalog.latest_schema_meta_version()
     }
 
     fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64> {

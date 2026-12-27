@@ -10,12 +10,12 @@ use std::sync::Arc;
 
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionTracker, MysqlConnectionError, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 struct UnusedSession;
 
 impl QuerySession for UnusedSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -26,7 +26,7 @@ impl QuerySession for UnusedSession {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         panic!("malformed connection must not reach query execution")
     }
 }
@@ -36,7 +36,7 @@ struct UnusedFactory;
 impl QuerySessionFactory for UnusedFactory {
     type Session = UnusedSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         panic!("malformed connection must not reach session creation")
     }
 }

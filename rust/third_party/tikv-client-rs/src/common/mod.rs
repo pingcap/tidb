@@ -2,6 +2,7 @@
 
 mod errors;
 pub mod security;
+pub mod tls;
 
 pub use self::errors::Error;
 pub use self::errors::ProtoKeyError;

@@ -277,7 +277,7 @@ fn explain_analyze_shows_the_row_id_allocation() {
 }
 
 /// Go `handleErr` names the column of a TIMESTAMP inside a daylight saving
-/// gap for LOAD DATA too.
+/// gap for LOAD DATA too, one row past the file's (a live Go server's answer).
 #[test]
 fn load_data_reports_a_timestamp_in_a_daylight_saving_gap() {
     super::run_load_data_cases(
@@ -289,7 +289,7 @@ fn load_data_reports_a_timestamp_in_a_daylight_saving_gap() {
                 "load data local infile '/tmp/dst.txt' into table dst",
                 b"1\t2024-03-31 02:31:00\n",
                 "ok affected=1 msg=\"Records: 1  Deleted: 0  Skipped: 0  Warnings: 1\"",
-                "[[Warning 1292 Incorrect timestamp value: '2024-03-31 02:31:00' for column 'a' at row 1]]",
+                "[[Warning 1292 Incorrect timestamp value: '2024-03-31 02:31:00' for column 'a' at row 2]]",
             ),
         ],
         985,

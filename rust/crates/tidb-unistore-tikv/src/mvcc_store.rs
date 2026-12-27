@@ -397,7 +397,7 @@ impl MvccStore {
         locks.seek_to_first();
         while locks.valid() {
             put(&mut image, locks.key());
-            put(&mut image, locks.value());
+            put(&mut image, &locks.value());
             locks.next();
         }
         image
@@ -541,7 +541,7 @@ impl MvccStore {
                 continue;
             }
             let lock = build_prewrite_lock(mutation, item.as_ref(), req)?;
-            batch.commit(&mutation.key, &lock);
+            batch.commit(&mutation.key, lock);
         }
         self.write(batch)?;
         Ok(Some(min_commit_ts))
@@ -803,7 +803,7 @@ impl MvccStore {
         }
         for Pending { key, lock } in pending {
             is_pessimistic_txn = lock.hdr.for_update_ts > 0;
-            batch.commit_owned(key, lock);
+            batch.commit(key, lock);
         }
         let written = self.write(batch);
         self.lock_waiter_manager
@@ -1210,7 +1210,7 @@ impl MvccStore {
             if exceed_end_key(it.key(), raw_end) || locks.len() == limit {
                 return locks;
             }
-            append_scanned_lock(&mut locks, it.key(), it.value(), max_ts);
+            append_scanned_lock(&mut locks, it.key(), &it.value(), max_ts);
             it.next();
         }
         locks
@@ -1233,7 +1233,7 @@ impl MvccStore {
             if locks.len() == limit {
                 break;
             }
-            append_scanned_lock(&mut locks, it.key(), it.value(), max_ts);
+            append_scanned_lock(&mut locks, it.key(), &it.value(), max_ts);
             it.next();
         }
         locks
@@ -1256,7 +1256,7 @@ impl MvccStore {
             if exceed_end_key(it.key(), raw_end) {
                 return locks;
             }
-            let lock = decode_lock(it.value());
+            let lock = decode_lock(&it.value());
             if lock.hdr.op == KvrpcOp::PessimisticLock as u8
                 && lock.hdr.start_ts == start_ts
                 && lock.hdr.for_update_ts <= for_update_ts
@@ -1888,7 +1888,7 @@ impl MvccStore {
             if it.key() >= end_key {
                 break;
             }
-            let lock = decode_lock(it.value());
+            let lock = decode_lock(&it.value());
             if ctx.is_snapshot_isolation() {
                 match check_lock(
                     lock,
@@ -2147,7 +2147,7 @@ impl MvccStore {
                 if exceed_end_key(it.key(), raw_end) {
                     break;
                 }
-                let lock = decode_lock(it.value());
+                let lock = decode_lock(&it.value());
                 if lock.hdr.start_ts == start_ts {
                     keys.push(it.key().to_vec());
                 }
@@ -2169,7 +2169,7 @@ impl MvccStore {
                 continue;
             }
             if commit_ts > 0 {
-                batch.commit(key, &lock);
+                batch.commit(key, lock);
             } else {
                 batch.rollback(key, true);
             }

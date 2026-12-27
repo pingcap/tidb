@@ -26,7 +26,7 @@
 use super::builder::{is_cast_name, tiny_int_type, FunctionBuildError, FunctionBuilder};
 use super::extract::set_expr_column_in_operand;
 use super::traits::check_collation_strictness;
-use crate::collation_derive::{check_and_derive_collation_from_exprs, coercibility_of, collation_info_mut, ret_type_mut};
+use crate::collation_derive::{check_and_derive_collation_from_exprs, coercibility_of, collation_info_mut};
 use crate::constant::Constant;
 use tidb_exprctx::context::{Columns, EvalError};
 use crate::expression::Expression;
@@ -372,7 +372,7 @@ fn substitute_cast_or_grouping(
     // `e.GetType(ctx).SetFlag(flag)`.
     let coercibility = coercibility_of(expr);
     collation_info_mut(&mut rebuilt).set_coercibility(coercibility);
-    if let (Some(flags), Some(ret_type)) = (original_flags, ret_type_mut(&mut rebuilt)) {
+    if let (Some(flags), Some(ret_type)) = (original_flags, rebuilt.ret_type_mut()) {
         ret_type.set_flag(flags);
     }
     SubstituteOutcome {

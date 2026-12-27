@@ -104,11 +104,7 @@ pub(super) fn build_add_foreign_key_jobs<S: MetaSnapshot>(
         }
     }
     let fk = created.fk;
-    let mut job = session_job(job_context, ActionType::ACTION_ADD_FOREIGN_KEY);
-    job.schema_id = schema_id;
-    job.table_id = stored.id;
-    job.schema_name = schema.go_to_lower().into();
-    job.table_name = stored.name.lowercase().to_owned().into();
+    let mut job = table_job(job_context, ActionType::ACTION_ADD_FOREIGN_KEY, schema_id, schema, &stored);
     job.involving_schema_info = GoSharedSlice::from_vec(vec![
         tidb_model::InvolvingSchemaInfo {
             database: schema.go_to_lower().into(),
@@ -192,7 +188,7 @@ pub(super) fn on_create_foreign_key(
     outcome: Option<&ReorgOutcome>,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let database_id = active.job.schema_id;
-    let mut info = checked_job_table(txn, active, true)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, true)?.read().clone();
     let args = tidb_model::get_add_foreign_key_args(&mut active.job)
         .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
         .ok_or_else(|| {
@@ -229,7 +225,7 @@ pub(super) fn on_create_foreign_key(
                 fk.id = info.max_foreign_key_id;
             }
             info.foreign_keys.push_go(fk.read().clone_like_go());
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             active.job.schema_state = SchemaState::WRITE_ONLY;
             Ok(action_step(write))
         }
@@ -258,7 +254,7 @@ pub(super) fn on_create_foreign_key(
                 info.foreign_keys.get(last).expect("in range").write().state =
                     SchemaState::WRITE_REORGANIZATION;
             }
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
             Ok(action_step(write))
         }
@@ -266,13 +262,13 @@ pub(super) fn on_create_foreign_key(
             if let Some(last) = last(&info) {
                 info.foreign_keys.get(last).expect("in range").write().state = SchemaState::PUBLIC;
             }
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
             active.job.schema_state = SchemaState::PUBLIC;
             active.job.finish_table_job(
                 JobState::DONE,
                 SchemaState::PUBLIC,
                 write.schema_version,
-                Some(GoShared::new(info.clone_like_go())),
+                Some(GoShared::new(info.clone())),
             );
             Ok(action_step(write))
         }
@@ -393,7 +389,7 @@ fn drop_foreign_key_step(
         return Err(cancel_ddl_job(active, error));
     }
     let database_id = active.job.schema_id;
-    let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
     let state = if active.job.is_rollingback() {
         JobState::ROLLBACK_DONE
     } else {
@@ -403,7 +399,7 @@ fn drop_foreign_key_step(
         state,
         SchemaState::NONE,
         write.schema_version,
-        Some(GoShared::new(info.clone_like_go())),
+        Some(GoShared::new(info.clone())),
     );
     active.job.schema_state = SchemaState::NONE;
     Ok(action_step(write))

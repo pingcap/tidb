@@ -75,7 +75,11 @@ pub fn tables() -> HashMap<String, Arc<TableEntry>> {
                 .tables_of(METRICS_SCHEMA)
                 .map(|(name, entry)| (name.to_owned(), Arc::clone(entry)))
                 .collect();
-            SessionExtendedInfoSchema::register_virtual_schema(METRICS_SCHEMA_DB_ID, "METRICS_SCHEMA", &tables);
+            SessionExtendedInfoSchema::register_virtual_schema(
+                METRICS_SCHEMA_DB_ID,
+                "METRICS_SCHEMA",
+                &tables,
+            );
             tables
         })
         .clone()

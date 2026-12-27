@@ -229,8 +229,7 @@ pub fn new_http_client(security: &tidb_pd_client::ClusterSecurity) -> Result<tid
     tidb_go_http::ClientBuilder::new()
         .timeout(std::time::Duration::from_secs(30))
         .proxy_from_environment()
-        .and_then(|builder| builder.cluster_tls_files(security.ca_path(), security.cert_path(), security.key_path()))
-        .and_then(tidb_go_http::ClientBuilder::build)
+        .and_then(|builder| builder.cluster_tls(security.to_tls_config()?).build())
         .map_err(errors::errorf)
 }
 

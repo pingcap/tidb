@@ -27,7 +27,7 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
-use tidb_datatype::{core_time_from_datetime, SessionTimeZone, Time, TimeType};
+use tidb_datatype::{from_go_time, SessionTimeZone, Time, TimeType};
 use tidb_go_zoneinfo::Location;
 
 /// Go `convertTzFunctionClass`'s `tzRegex`.
@@ -66,7 +66,7 @@ pub(crate) fn convert_tz(
     fsp: i64,
 ) -> Option<Time> {
     let instant = time.core_time().adjusted_datetime(from).ok()?;
-    let core = core_time_from_datetime(instant.with_timezone(to));
+    let core = from_go_time(instant.with_timezone(to));
     Time::new(core, TimeType::DateTime, fsp).ok()
 }
 

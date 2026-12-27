@@ -41,6 +41,13 @@ pub fn create_table_job<S: MetaSnapshot>(
     if let Some((original, _)) = build.context.ddl_query_rewrite() {
         let query = job_context.ddl_query();
         if !query.is_empty() && !query.contains(original.as_str()) {
+            tidb_ddl_logutil::ddl_logger().error(
+                "Can't find INTERVAL definition in prepare stmt",
+                &[
+                    tidb_log::Field::string("INTERVAL definition", original.as_str()),
+                    tidb_log::Field::string("prepare stmt", query),
+                ],
+            );
             return Err(DdlPlanError::Admission(DdlAdmissionError::plain(
                 "Can't find INTERVAL definition in PREPARE STMT",
             )));
@@ -175,11 +182,19 @@ pub(super) fn create_table(
                 let partition = partition.read();
                 (partition.definitions.snapshot(), partition.adding_definitions.snapshot())
             };
+            tidb_ddl_logutil::ddl_logger().info(
+                "Set TiFlash replica pd rule for partitioned table when creating",
+                &[tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id))],
+            );
             configure_tiflash_pd_for_partitions(false, &definitions, count, &labels, info.id)
                 .map_err(|error| cancel_ddl_job(active, error))?;
             configure_tiflash_pd_for_partitions(true, &adding, count, &labels, info.id)
                 .map_err(|error| cancel_ddl_job(active, error))?;
         } else {
+            tidb_ddl_logutil::ddl_logger().info(
+                "Set TiFlash replica pd rule when creating",
+                &[tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id))],
+            );
             configure_tiflash_pd_for_table(info.id, count, &labels).map_err(|error| cancel_ddl_job(active, error))?;
         }
     }
@@ -290,7 +305,7 @@ pub(super) fn on_create_table(
     )?;
     // The args carry the table on to the next step (Go mutates the pointer
     // the job re-encodes).
-    *table_handle.write() = info.clone_like_go();
+    *table_handle.write() = info.clone();
     if finished {
         if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
             append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::create_table(info.clone_like_go()))])?;
@@ -299,12 +314,10 @@ pub(super) fn on_create_table(
             JobState::DONE,
             SchemaState::PUBLIC,
             schema_version,
-            Some(GoShared::new(info.clone_like_go())),
+            Some(GoShared::new(info.clone())),
         );
     }
-    let mut write = job_only_write(active.job.id, mutations);
-    write.schema_version = schema_version;
-    write.diff = diff;
+    let mut write = versioned_write(active.job.id, mutations, schema_version, diff);
     write.created_id = Some(info.id);
     write.placement_bundles = placement_bundles;
     Ok(PersistedDdlActionStep {

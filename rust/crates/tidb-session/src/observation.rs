@@ -18,6 +18,7 @@
 //! which its RPCs charge and its summary and Top RU read. Plan digest and
 //! RPC/network/CPU measurements are not connected yet; their empty values do
 //! not certify those execution-detail contracts.
+use crate::session_log::StatementFailure;
 use crate::*;
 use tidb_executor::exec_stmt_observation::{
     ExecStmtObservation as _, StatementObservation, StatementPhases,
@@ -143,6 +144,36 @@ impl Session {
         }
     }
 
+    /// Go `StatementContext.GetResultRowsCount`: the rows the statement's
+    /// plan produced. An EXPLAIN's plan is its `Explain`, which has none.
+    fn result_rows_count(&self) -> i64 {
+        let cell = self.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cell.in_explain {
+            return 0;
+        }
+        let plan: Option<&tidb_planner_core_operator_physicalop::PhysicalPlan> =
+            cell.stmt_plan.as_ref().and_then(tidb_stmtctx::StoredPlan::downcast_ref);
+        let stats: Option<&tidb_execdetails::runtime_stats::RuntimeStatsColl> =
+            cell.stmt_runtime_stats_coll.as_ref().and_then(tidb_stmtctx::StoredPlan::downcast_ref);
+        match (plan, stats) {
+            (Some(plan), Some(stats)) => stats.get_plan_act_rows(i64::from(plan.id())),
+            _ => 0,
+        }
+    }
+
+    /// Go `ExecStmt.FinishExecuteStmt` of a TRACE reports the `Trace` plan,
+    /// which renders nothing, while the process info keeps the plan of the
+    /// statement it ran. With autocommit that statement's transaction context
+    /// is gone too, and with it the start timestamp.
+    pub(crate) fn forget_traced_statement(&mut self) {
+        self.statement_txn_start_ts = 0;
+        let mut cell = self.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cell.stmt_plan = None;
+        cell.plan_source = None;
+        cell.plan_facts = None;
+        cell.stmt_runtime_stats_coll = None;
+    }
+
     /// The running statement's `ExecStmt.phase*Durations`.
     pub(crate) fn with_executor_phases(
         &self,
@@ -159,6 +190,7 @@ impl Session {
     pub fn record_statement_retry(&mut self) {
         self.retrying_statement = true;
         self.pessimistic_retry = true;
+        self.retry_info.write().reset_offset();
         if let Some(observation) = &self.statement_observation {
             let mut phases = observation
                 .phases
@@ -181,6 +213,14 @@ impl Session {
             phases
                 .compile_started
                 .get_or_insert_with(tidb_goruntime::time::Instant::now);
+        }
+    }
+
+    /// The running statement compiled and its executor runs: a later error is
+    /// the run's.
+    pub(crate) fn end_compile(&self) {
+        if let Some(hooks) = self.statement_hooks() {
+            hooks.phase(tidb_sessionctx::StatementPhase::ExecutorReady);
         }
     }
 
@@ -346,10 +386,10 @@ impl Session {
             self.reset_stmt_trace_id(self.txn_statement_count.get().saturating_sub(1));
         }
         let PendingStatementExecDetails { source, ru_details, exec_details } =
-            pending.unwrap_or_else(|| PendingStatementExecDetails {
-                source: self.statement_source(sql.into()),
-                ru_details: Arc::new(tikv_client::RuDetails::new()),
-                exec_details: Arc::default(),
+            pending.unwrap_or_else(|| {
+                let crate::user_table::StatementCtxDetails { exec_details, ru_details } =
+                    self.ctx_exec_details.take().unwrap_or_default();
+                PendingStatementExecDetails { source: self.statement_source(sql.into()), ru_details, exec_details }
             });
         let parse = self
             .pending_observation_parse
@@ -401,15 +441,17 @@ impl Session {
             .map(|spent| (spent.cop_stats, spent.phases))
             .unwrap_or_default();
         self.statement_handles.compile_failed = false;
+        self.statement_handles.ends_by_rollback = false;
+        self.statement_handles.extra_warnings.clear();
         self.statement_observation = Some(StatementObservation {
             source,
+            text_when_empty_sql: String::new(),
             secure_text: None,
             started: tidb_goruntime::time::Instant::now(),
             start_time,
             label: std::borrow::Cow::Borrowed(""),
             prepared: false,
             plan_replayer_continues_capture_valid: false,
-            routed: false,
             original_table_hints: Vec::new(),
             binding: Default::default(),
             kv_exec_counter: Default::default(),
@@ -450,12 +492,28 @@ impl Session {
             return;
         };
         observation.phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sql_registered = true;
+        self.register_top_sql(&observation.source);
+    }
+
+    fn register_top_sql(&self, source: &tidb_sessionctx::StatementSource) {
         tidb_topsql::attach_and_register_sql_info(
             tidb_cpuprofile::labels::goroutine_labels(),
-            &observation.source.normalized,
-            Some(&observation.source.digest),
+            &source.normalized,
+            Some(&source.digest),
             self.vars.restricted_sql,
         );
+    }
+
+    /// Go `handleStmtFetch`, for the statement whose rows it sends: Top SQL's
+    /// labels and the process list's entry.
+    pub fn enter_fetched_statement(
+        &self,
+        statement: &crate::domain::session_api::PreparedGeneral,
+    ) -> Option<crate::process::ProcessStatementGuard> {
+        if tidb_topsql_state::top_profiling_enabled() {
+            self.register_top_sql(statement.source());
+        }
+        self.retain_process_statement_with_digest(statement.sql(), statement.digest())
     }
 
     /// Publishes the running statement's ctx values to the transactions,
@@ -613,6 +671,9 @@ impl Session {
     /// session's work: the source `setRequestSource` gives its statements.
     pub fn set_internal_request_source(&mut self, source: &str) {
         self.vars.request_source_type = std::borrow::Cow::Owned(source.to_owned());
+        if let Some(process) = &self.process {
+            process.set_request_source(source);
+        }
     }
 
     /// Go `session.setRequestSource`: a user statement's requests carry its
@@ -666,11 +727,11 @@ impl Session {
         if self.routed_statement_observation_depth != 0 {
             return;
         }
-        let ru_details = Arc::new(tikv_client::RuDetails::new());
-        // Go testkit's `MustQueryWithContext(ctx, ...)` runs `ExecuteStmt`
-        // on the test's ctx, past no server door: that ctx's
-        // `util.ExecDetailsKey` value is the statement's.
-        let exec_details = self.ctx_exec_details.take().unwrap_or_default();
+        // A caller that hands `ExecuteStmt` its own ctx, past no server door
+        // (`ExecuteInternal(ctx, sql)`, Go testkit's `MustQueryWithContext`),
+        // hands the details it carries too.
+        let crate::user_table::StatementCtxDetails { exec_details, ru_details } =
+            self.ctx_exec_details.take().unwrap_or_default();
         self.reset_stmt_trace_id(self.txn_statement_count.get());
         self.publish_kv_context(&ru_details, &exec_details, &source.normalized, &source.digest, None);
         self.pending_statement_exec_details =
@@ -681,6 +742,22 @@ impl Session {
     /// the next statement this session runs.
     #[doc(hidden)]
     pub fn set_ctx_exec_details_for_test(&mut self, details: Arc<tikv_client::util::ExecDetails>) {
+        self.ctx_exec_details =
+            Some(crate::user_table::StatementCtxDetails { exec_details: details, ru_details: Arc::default() });
+    }
+
+    /// The details the running statement's ctx carries, for internal SQL
+    /// run under that ctx.
+    pub(crate) fn statement_ctx_details(&self) -> Option<crate::user_table::StatementCtxDetails> {
+        self.statement_observation.as_ref().map(|observation| crate::user_table::StatementCtxDetails {
+            exec_details: Arc::clone(&observation.exec_details),
+            ru_details: Arc::clone(&observation.ru_details),
+        })
+    }
+
+    /// Go `ExecuteInternal(ctx, sql)`: the next statement charges the
+    /// details its caller's ctx carries.
+    pub(crate) fn enter_statement_ctx(&mut self, details: crate::user_table::StatementCtxDetails) {
         self.ctx_exec_details = Some(details);
     }
 
@@ -779,6 +856,8 @@ impl Session {
             if observation.label.is_empty()
                 && stmt.label() != "Execute"
                 && !matches!(stmt, Stmt::Dml(_) | Stmt::Query(_))
+                // DO is planned, and begins, as the projection it is.
+                && !matches!(stmt, Stmt::Admin(admin) if matches!(&**admin, tidb_ast::AdminStmt::Do(_)))
             {
                 observe_control_statement_begin(
                     observation,
@@ -790,6 +869,11 @@ impl Session {
                 );
             }
             observation.label = std::borrow::Cow::Borrowed(stmt.label());
+            if matches!(&*observation.label, "ExplainSQL" | "ExplainAnalyzeSQL" | "Trace" | "CreateBinding") {
+                let mut phases = observation.phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                phases.plans_another_statement = true;
+                phases.set_tables(std::iter::empty());
+            }
             if tidb_stmtsummary::v2::stmtsummary::enabled() {
                 // Go reads these off the statement node when it records the
                 // summary, after the node has been consumed.
@@ -822,10 +906,13 @@ impl Session {
             observation.select_kind_select = matches!(stmt, Stmt::Query(query)
                 if matches!(&**query, tidb_ast::QueryStmt::Select(select)
                     if select.kind == tidb_ast::SelectStatementKind::Select));
-            observation.routed = !matches!(stmt, Stmt::Dml(_) | Stmt::Query(_));
             // Go `getSQLForProcessInfo`: the process list shows a sensitive
             // statement's secure text once its node is known.
             observation.secure_text = statement_secure_text(stmt, &observation.source.text);
+            if observation.source.text.is_empty() {
+                observation.text_when_empty_sql =
+                    tidb_executor::exec_stmt_observation::restore_stmt_text_for_slow_log_when_empty_sql(stmt);
+            }
             if let (Some(text), Some(process)) = (&observation.secure_text, &self.process) {
                 process.redact_statement_info(text);
             }
@@ -838,6 +925,7 @@ impl Session {
     pub(crate) fn finish_statement_observation(
         &mut self,
         result: &Result<StatementCompletion, DriverError>,
+        reading_rows: bool,
     ) {
         if self.routed_statement_observation_depth != 0 {
             return;
@@ -846,15 +934,18 @@ impl Session {
             Ok(StatementCompletion::Affected(rows)) => *rows,
             _ => 0,
         };
-        let result_rows = match result {
-            Ok(StatementCompletion::Rows(Some(rows))) => i64::try_from(*rows).unwrap_or(i64::MAX),
-            _ => 0,
+        let result_rows = match (result, &self.statement_observation) {
+            // A query's plan returned what its reader took.
+            (Ok(StatementCompletion::Rows(Some(rows))), Some(observation)) if observation.label == "Select" => {
+                i64::try_from(*rows).unwrap_or(i64::MAX)
+            }
+            _ => self.result_rows_count(),
         };
-        let error = result
+        let failure = result
             .as_ref()
             .err()
-            .map(|error| error.error_string());
-        self.publish_statement_observation(result.is_ok(), affected_rows, result_rows, error);
+            .map(|error| StatementFailure { after_execute_stmt: reading_rows, ..error.into() });
+        self.publish_statement_observation(result.is_ok(), affected_rows, result_rows, failure);
     }
 
     /// Starts observation when durable completion belongs outside Session.
@@ -871,6 +962,11 @@ impl Session {
         // The outer routed execution owns one LazyTxn.onStmtStart, including
         // transaction control and SET. Its inner executor only republishes.
         if self.routed_statement_observation_depth == 0 {
+            // A binary EXECUTE opened its boundary before its plan-cache
+            // lookup.
+            if !self.context_of_stmt_reset {
+                self.promote_plan_origin();
+            }
             self.begin_process_plan_info();
             // Go `ResetContextOfStmt` classifies the statement an EXECUTE runs.
             self.routed_statement_kind = Some(crate::classify::statement_kind_of(self.execute_target(stmt)));
@@ -885,9 +981,6 @@ impl Session {
                     self.server_status_2_str_static(),
                 );
             }
-        }
-        if let Some(observation) = &mut self.statement_observation {
-            observation.routed = !matches!(stmt, Stmt::Dml(_) | Stmt::Query(_));
         }
         self.routed_statement_observation_depth += 1;
     }
@@ -922,12 +1015,12 @@ impl Session {
     }
 
     /// [`Self::finish_routed_statement_observation`] with the failed
-    /// statement's error text, which Go `recordLastQueryInfo` records.
+    /// statement's error, which Go logs and `recordLastQueryInfo` records.
     pub fn finish_routed_statement_observation_with_error(
         &mut self,
         succeeded: bool,
         affected_rows: u64,
-        error: Option<String>,
+        failure: Option<StatementFailure>,
     ) {
         if self.routed_statement_observation_depth == 0 {
             return;
@@ -942,7 +1035,14 @@ impl Session {
                 self.vars.prev_row_count = 0;
             }
             self.finish_routed_statement_warnings(succeeded);
-            self.publish_statement_observation(succeeded, affected_rows, 0, error);
+            // Go files the statement's error with its warnings after
+            // `FinishExecuteStmt`.
+            let error_row = self.warnings.pop_if(|row| {
+                row.warning_level() == tidb_context::WarningLevel::Error
+                    && failure.as_ref().is_some_and(|failure| failure.text.ends_with(row.message()))
+            });
+            self.publish_statement_observation(succeeded, affected_rows, self.result_rows_count(), failure);
+            self.warnings.extend(error_row);
             self.mark_planless_statement(succeeded);
             self.refresh_process_status();
         }
@@ -954,9 +1054,12 @@ impl Session {
         succeeded: bool,
         affected_rows: u64,
         result_rows: i64,
-        error: Option<String>,
+        failure: Option<StatementFailure>,
     ) {
-        self.publish_statement_observation_inner(succeeded, affected_rows, result_rows, error);
+        // Go reads `StmtCtx.AffectedRows()`, where a failed statement keeps
+        // the rows it counted before its error.
+        let affected_rows = if succeeded { affected_rows } else { self.statement_affected_rows };
+        self.publish_statement_observation_inner(succeeded, affected_rows, result_rows, failure);
         // Go `LazyInfo` renders the plan's encodings only while the
         // statement finishes (the summary, the slow log and the statement's
         // RU, just published), and the `ExecStmt` holding the plan goes with
@@ -987,15 +1090,15 @@ impl Session {
         succeeded: bool,
         affected_rows: u64,
         result_rows: i64,
-        error: Option<String>,
+        failure: Option<StatementFailure>,
     ) {
         let detached = std::mem::take(&mut self.statement_detached);
         let Some(observation) = self.statement_observation.take() else {
             return;
         };
         let sql_digest = if observation.source.normalized.is_empty() { "" } else { observation.source.digest.as_str() };
-        self.trace_stmt_finish(sql_digest, &observation.label, succeeded, error.as_deref());
-        self.publish_observation_records(&observation, detached, succeeded, affected_rows, result_rows, error);
+        self.trace_stmt_finish(sql_digest, &observation.label, succeeded, failure.as_ref().map(|failure| failure.text.as_str()));
+        self.publish_observation_records(&observation, detached, succeeded, affected_rows, result_rows, failure);
         // The statement is over: its privilege check's slot lets go of its
         // phases, and the next statement resets them in place once nothing
         // else holds them (Go resets its cached `StmtCtx`).
@@ -1044,7 +1147,7 @@ impl Session {
         succeeded: bool,
         affected_rows: u64,
         result_rows: i64,
-        error: Option<String>,
+        failure: Option<StatementFailure>,
     ) {
         if self.session_extensions.has_stmt_event_listeners() {
             self.extension_statement = Some(crate::extension::StatementFacts::from_observation(
@@ -1099,13 +1202,23 @@ impl Session {
             .phases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let duration_compile = std::mem::take(&mut self.statement_handles.duration_compile);
+        if !phases.compile_measured {
+            phases.compile = duration_compile;
+        }
         // Go GetTotalCostDuration includes parsing before ExecuteStmt.
         let elapsed = observation.started.elapsed() + phases.parse_before_start;
         // Go `ExecuteStmt` returns a failed `Compile`'s error before there is
         // an `ExecStmt` to finish.
-        if !succeeded && !phases.compile_finished && !phases.execution_started {
+        if !succeeded
+            && (self.statement_handles.compile_failed || !phases.compile_finished && !phases.execution_started)
+        {
             self.statement_handles.compile_failed = true;
             self.statement_stats.clear_ru_exec_context();
+            drop(phases);
+            if let Some(failure) = &failure {
+                self.log_compile_failure(&observation.source.text, failure);
+            }
             return;
         }
         self.count_resource_group_query();
@@ -1118,11 +1231,15 @@ impl Session {
             succeeded,
             affected_rows,
             result_rows,
-            error,
+            failure.as_ref().map(|failure| failure.text.clone()),
         );
+        drop(phases);
         // Go `runStmt`'s `logStmt`, which only a compiled statement reaches.
         if compiled {
             self.log_stmt(observation);
+        }
+        if let Some(failure) = &failure {
+            self.log_run_failure(failure);
         }
     }
 }
@@ -1605,12 +1722,14 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
     }
 
     fn slow_log_warnings(&self) -> Vec<tidb_variable::slow_log::JSONSQLWarnForSlowLog> {
-        self.warnings
-            .iter()
-            .map(|warning| tidb_variable::slow_log::JSONSQLWarnForSlowLog {
+        let reported = self.warnings.iter().map(|warning| (warning, false));
+        let extra = self.statement_handles.extra_warnings.iter().map(|warning| (warning, true));
+        reported
+            .chain(extra)
+            .map(|(warning, is_extra)| tidb_variable::slow_log::JSONSQLWarnForSlowLog {
                 level: warning.level.to_string(),
                 message: warning.message().to_owned(),
-                is_extra: false,
+                is_extra,
             })
             .collect()
     }

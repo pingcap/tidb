@@ -19,7 +19,7 @@
 //! SPLIT, CTAS, and the global-temporary `ON COMMIT` tail. The element grammar
 //! and shared payloads deliberately remain in their owning leaves.
 
-use crate::util::{back_quote, push_name_path};
+use crate::util::back_quote;
 use crate::{QueryStmt, RestoreContext};
 
 use super::{ColumnDef, CreateTableSplit, TableConstraint, TableOption, TablePartitioning};
@@ -128,11 +128,6 @@ pub struct CreateTableStmt {
 }
 
 impl CreateTableStmt {
-    /// Appends the ordinary canonical SQL used by default restoration.
-    pub(crate) fn restore_into(&self, out: &mut String) {
-        self.restore_into_with_context(out, &RestoreContext::default());
-    }
-
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         out.push_str(match self.temporary {
             CreateTableTemporary::None => "CREATE TABLE ",
@@ -142,10 +137,10 @@ impl CreateTableStmt {
         if self.if_not_exists {
             out.push_str("IF NOT EXISTS ");
         }
-        push_name_path(out, &self.name);
+        crate::select::restore_table_name(&self.name, out, context);
         if let Some(source) = &self.like_table {
             out.push_str(" LIKE ");
-            push_name_path(out, source);
+            crate::select::restore_table_name(source, out, context);
             if self.temporary == CreateTableTemporary::Global {
                 out.push_str(if self.on_commit_delete {
                     " ON COMMIT DELETE ROWS"
@@ -215,7 +210,7 @@ impl CreateTableStmt {
                 OnDuplicateKeyHandlingType::Ignore => " IGNORE AS ",
                 OnDuplicateKeyHandlingType::Replace => " REPLACE AS ",
             });
-            ctas.query.restore_into(out);
+            ctas.query.restore_into_with_context(out, context);
         }
         if self.temporary == CreateTableTemporary::Global {
             out.push_str(if self.on_commit_delete {

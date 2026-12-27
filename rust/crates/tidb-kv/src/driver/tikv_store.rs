@@ -42,6 +42,7 @@ pub fn pb_to_gc_state(pb: &tikv_client::proto::pdpb::GcState) -> GcState {
     };
     GcState {
         keyspace_id,
+        is_keyspace_level_gc: pb.is_keyspace_level_gc,
         txn_safe_point: pb.txn_safe_point,
         gc_safe_point: pb.gc_safe_point,
     }
@@ -56,6 +57,8 @@ pub const NULL_KEYSPACE_ID: u32 = u32::MAX;
 pub struct GcState {
     /// Go `KeyspaceID`.
     pub keyspace_id: u32,
+    /// Go `IsKeyspaceLevelGC`: whether the keyspace collects garbage by itself.
+    pub is_keyspace_level_gc: bool,
     /// Go `TxnSafePoint`.
     pub txn_safe_point: u64,
     /// Go `GCSafePoint`.
@@ -216,9 +219,6 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             // counted on the runtime's handle, which every connection
             // shares, for each call and again whenever a worker switched
             // between a goroutine inside the runtime and one outside it.
-            // The client's clock is the goroutine runtime's (refused if the
-            // client read its clock already: the server installs it first).
-            tikv_client::util::monotonic::set_nanotime_source(tidb_goruntime::proc::nanotime);
             tikv_client::set_blocking_bridge(tikv_client::BlockingBridge {
                 applies: tidb_goruntime::proc::is_goroutine,
                 // Generic I/O futures can use Tokio timers and tasks. The scheduler
@@ -312,26 +312,18 @@ const PD_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// PD's HTTP API over [`tidb_go_http`] (Go pdhttp's default client).
 struct GoHttpTransport(tidb_go_http::Client);
 
-fn pd_http_transport(tls: Option<&tikv_client::SecurityManager>) -> Result<GoHttpTransport, String> {
+fn pd_http_transport(tls: Option<rustls::ClientConfig>) -> Result<GoHttpTransport, String> {
     pd_http_transport_from(tls, |key| std::env::var(key).ok())
 }
 
 /// [`pd_http_transport`] over the environment `getenv` reads: Go clones its
 /// default transport for TLS too, so the environment's proxy applies.
 fn pd_http_transport_from(
-    tls: Option<&tikv_client::SecurityManager>,
+    tls: Option<rustls::ClientConfig>,
     getenv: impl Fn(&str) -> Option<String>,
 ) -> Result<GoHttpTransport, String> {
     let builder = tidb_go_http::ClientBuilder::new().timeout(PD_HTTP_TIMEOUT).proxy_from(getenv)?;
-    let builder = match tls.filter(|tls| tls.tls_configured()) {
-        Some(tls) => {
-            let (ca, cert, key) = tls.tls_paths();
-            let text = |path: Option<&std::path::Path>| path.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
-            builder.cluster_tls_files(&text(ca), &text(cert), &text(key))?
-        }
-        None => builder,
-    };
-    builder.build().map(GoHttpTransport)
+    builder.cluster_tls(tls).build().map(GoHttpTransport)
 }
 
 #[async_trait::async_trait]
@@ -408,7 +400,7 @@ impl TikvStore {
         // Go pdhttp's default `&http.Client{Timeout: defaultTimeout}` (a bare
         // TLS transport with the cluster CA, else `DefaultTransport`), as a
         // goroutine client: no tokio runtime behind PD's HTTP API.
-        let http = pd_http_transport(tls_config.as_ref())?;
+        let http = pd_http_transport(tls_config)?;
         let opts = vec![
             pd_http::with_http_client(pd_http::HttpClient::with_transport(Arc::new(http))),
             pd_http::with_metrics(
@@ -682,6 +674,20 @@ impl<PdC: PdClient> TikvStore<PdC> {
         &self.store
     }
 
+    /// Go `RegionCache.PDClient().GetAllStores(ctx)`, with
+    /// `opt.WithExcludeTombstone()` when `exclude_tombstone`.
+    ///
+    /// # Errors
+    /// PD's error.
+    pub fn get_all_stores(&self, exclude_tombstone: bool) -> tikv_client::Result<Vec<tikv_client::proto::metapb::Store>> {
+        let pd = self.store.pd_client();
+        let mut stores = self.block_on(async move { pd.get_all_stores().await })?;
+        if exclude_tombstone {
+            stores.retain(|store| store.state != tikv_client::proto::metapb::StoreState::Tombstone as i32);
+        }
+        Ok(stores)
+    }
+
     /// Runs `operation` on the store's runtime from synchronous code -- the
     /// coprocessor's worker threads, the session's statement thread --
     /// through [`IoRuntime::block_on`]: the caller parks and the reply wakes
@@ -808,6 +814,42 @@ impl<PdC: PdClient> TikvStore<PdC> {
                 Err(_) => Err("Unexpected response type: <nil>".to_owned()),
             }
         })
+    }
+
+    /// Go `CompactTableTiFlashExec`'s request: a `tikvrpc.CmdCompact`
+    /// (`StoreTp: tikvrpc.TiFlash`) to the store at `address`, which
+    /// client-go's `setAPICtx` marks with the store's API version and
+    /// keyspace.
+    pub fn compact(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        address: &str,
+        mut request: tikv_client::proto::kvrpcpb::CompactRequest,
+        timeout: Duration,
+    ) -> Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
+        use tikv_client::tikv::Request as _;
+        let keyspace = self.store.keyspace();
+        request.set_api_version(keyspace.api_version());
+        request.set_keyspace_id(keyspace.context_keyspace_id());
+        let send = async {
+            let response = self
+                .store
+                .send_request_with_store_type(
+                    address,
+                    &mut request,
+                    tikv_client::tikv::EndpointType::TiFlash,
+                    timeout,
+                )
+                .await?;
+            response
+                .downcast()
+                .map(|response| *response)
+                .map_err(|_| tikv_client::Error::from(tikv_client::error::ERR_BODY_MISSING))
+        };
+        self.block_on(ctx.under(send)).map_err(|ended| match ended {
+            tidb_gocontext::CtxError::Canceled => tikv_client::Error::ContextCanceled,
+            tidb_gocontext::CtxError::DeadlineExceeded => tikv_client::Error::ContextDeadlineExceeded,
+        })?
     }
 
     /// Go `domain.setLowResolutionTSOUpdateInterval`:
@@ -1104,7 +1146,7 @@ mod gc_state_tests {
         let mut pb = pdpb::GcState { txn_safe_point: 7, gc_safe_point: 5, ..Default::default() };
         assert_eq!(
             pb_to_gc_state(&pb),
-            GcState { keyspace_id: NULL_KEYSPACE_ID, txn_safe_point: 7, gc_safe_point: 5 }
+            GcState { keyspace_id: NULL_KEYSPACE_ID, is_keyspace_level_gc: false, txn_safe_point: 7, gc_safe_point: 5 }
         );
         pb.keyspace_scope = Some(pdpb::KeyspaceScope { keyspace: Some(pdpb::keyspace_scope::Keyspace::KeyspaceId(3)) });
         assert_eq!(pb_to_gc_state(&pb).keyspace_id, 3);
@@ -1359,9 +1401,9 @@ mod pd_http_transport_tests {
             line
         });
         let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/tikv-client-rs/tests/fixtures/config-cert.pem");
-        let security = tikv_client::SecurityManager::load_ca(ca).unwrap();
+        let tls = tikv_client::tls::to_tls_config(ca.as_ref(), None).unwrap();
         let transport =
-            super::pd_http_transport_from(Some(&security), |key| (key == "HTTPS_PROXY").then(|| proxy.clone())).unwrap();
+            super::pd_http_transport_from(Some(tls), |key| (key == "HTTPS_PROXY").then(|| proxy.clone())).unwrap();
         transport.0.get("https://pd.example:2379/pd/api/v1/version").send().unwrap_err();
         assert_eq!(seen.join().unwrap().trim_end(), "CONNECT pd.example:2379 HTTP/1.1");
     }

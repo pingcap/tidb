@@ -752,7 +752,7 @@ mod tests {
         fn put(&self, key: &str, value: &[u8]) -> Result<(), String> {
             self.put_with_lease(key, value, 0)
         }
-        fn delete_prefix(&self, prefix: &str) -> Result<(), String> {
+        fn delete_prefix(&self, prefix: &str, _: std::time::Duration) -> Result<(), String> {
             self.keys
                 .lock()
                 .unwrap()

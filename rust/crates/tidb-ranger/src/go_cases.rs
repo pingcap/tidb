@@ -237,8 +237,7 @@ fn retained_conditions_rebuild_current_ranges_without_rewriting() {
 
 /// Go's `fmt.Sprintf("%v", result)` over `Ranges`.
 fn ranges_to_go_string(ranges: &[Range]) -> String {
-    let inner: Vec<String> = ranges.iter().map(Range::to_display_string).collect();
-    format!("[{}]", inner.join(" "))
+    tidb_goruntime::sprint_slice(ranges.iter().map(Range::to_display_string))
 }
 
 /// The Go harness's pipeline over one WHERE text.

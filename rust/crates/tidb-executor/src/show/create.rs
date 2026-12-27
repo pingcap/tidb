@@ -821,8 +821,8 @@ fn ttl_clause_text(table: &crate::TableCommon) -> String {
         info.job_interval.as_str()
     };
     let mut text = format!(
-        " /*T![ttl] TTL=`{}` + INTERVAL {} {} */",
-        info.column_name.original().replace('`', "``"),
+        " /*T![ttl] TTL={} + INTERVAL {} {} */",
+        tidb_ast::back_quote(info.column_name.original()),
         info.interval_expr_str,
         unit,
     );

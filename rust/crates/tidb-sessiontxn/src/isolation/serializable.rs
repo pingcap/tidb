@@ -18,7 +18,7 @@ use super::txn_start_ts;
 use crate::{error_action, no_idea, StmtErrorAction, StmtErrorHandlePoint, TxnContext, TxnContextProvider};
 use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
 use tidb_kv::cluster_storage::ClusterSnapshot;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 /// Go `PessimisticSerializableTxnContextProvider`: Oracle-like
 /// serializable, snapshot isolation in pessimistic mode. Every statement
@@ -46,7 +46,7 @@ impl TxnContextProvider for PessimisticSerializableTxnContextProvider {
     }
 
     // Go `basePessimisticTxnContextProvider.OnPessimisticStmtStart`.
-    fn on_pessimistic_stmt_start(&mut self, cx: &mut dyn TxnContext) -> Result<(), SqlQueryError> {
+    fn on_pessimistic_stmt_start(&mut self, cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
         self.txn.set_fair_locking(cx.pessimistic_fair_locking());
         Ok(())
     }
@@ -55,36 +55,36 @@ impl TxnContextProvider for PessimisticSerializableTxnContextProvider {
         &mut self,
         _cx: &mut dyn TxnContext,
         is_successful: bool,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         super::on_pessimistic_stmt_end(&*self.txn, is_successful)
     }
 
-    fn on_stmt_retry(&mut self, _cx: &mut dyn TxnContext) -> Result<(), SqlQueryError> {
+    fn on_stmt_retry(&mut self, _cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
         super::on_stmt_retry(&*self.txn);
         Ok(())
     }
 
     // Go `getStmtReadTSFunc = getStmtForUpdateTSFunc = getTxnStartTS`.
-    fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, SqlQueryError> {
+    fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
         txn_start_ts(&*self.txn)
     }
 
-    fn get_stmt_for_update_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, SqlQueryError> {
+    fn get_stmt_for_update_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
         txn_start_ts(&*self.txn)
     }
 
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError> {
-        self.txn.snapshot_for(cx.locking_read()).map_err(SqlQueryError::unknown)
+    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
+        self.txn.snapshot_for(cx.locking_read()).map_err(MysqlError::unknown)
     }
 
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError> {
-        self.txn.snapshot_for(cx.locking_read()).map_err(SqlQueryError::unknown)
+    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
+        self.txn.snapshot_for(cx.locking_read()).map_err(MysqlError::unknown)
     }
 
     /// "In oracle-like serializable isolation, we do not retry encountering
@@ -93,8 +93,8 @@ impl TxnContextProvider for PessimisticSerializableTxnContextProvider {
         &mut self,
         _cx: &mut dyn TxnContext,
         point: StmtErrorHandlePoint,
-        error: SqlQueryError,
-    ) -> Result<StmtErrorAction, SqlQueryError> {
+        error: MysqlError,
+    ) -> Result<StmtErrorAction, MysqlError> {
         match point {
             StmtErrorHandlePoint::AfterPessimisticLock => error_action(error),
             StmtErrorHandlePoint::AfterQuery => no_idea(),

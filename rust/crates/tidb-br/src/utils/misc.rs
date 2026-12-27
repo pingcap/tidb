@@ -94,12 +94,12 @@ pub fn is_type_compatible(
     let flen_and_decimal = |t: &tidb_datatype::FieldType| {
         let (default_flen, default_decimal) = t.code().get_default_field_length_and_decimal();
         let flen = if t.flen() == tidb_datatype::UNSPECIFIED_LENGTH {
-            i64::from(default_flen)
+            default_flen
         } else {
             t.flen()
         };
         let decimal = if t.decimal() == tidb_datatype::UNSPECIFIED_LENGTH {
-            i64::from(default_decimal)
+            default_decimal
         } else {
             t.decimal()
         };

@@ -23,17 +23,27 @@ use std::sync::Arc;
 use crate::analyze::exec::AnalyzeExec;
 use tidb_stats_handle_storage::json::parse_stats_json;
 use tidb_stats_util::JsonTable;
-use crate::{DriverError, TableCommon, TableEntry};
+use crate::{DriverError, TableCommon};
 
-/// The physical tables a `FLUSH STATS_DELTA` dumps.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum FlushStatsDeltaTargets {
-    /// `FLUSH STATS_DELTA *.*`: every table.
-    All,
-    /// The named tables and databases, resolved to physical ids. Empty when
-    /// none of them exists, which Go answers with a no-op.
-    Tables(Vec<i64>),
+/// What [`StatsExec::stats_object_tables`] logs of an object that is not there
+/// or empty.
+pub struct StatsObjectLogs {
+    no_table: &'static str,
+    missing_database: &'static str,
+    missing_table: &'static str,
 }
+
+const FLUSHING_STATS_DELTA: StatsObjectLogs = StatsObjectLogs {
+    no_table: "No table in the database when flushing stats delta",
+    missing_database: "Failed to find database when flushing stats delta",
+    missing_table: "Failed to find table when flushing stats delta",
+};
+
+const REFRESHING_STATS: StatsObjectLogs = StatsObjectLogs {
+    no_table: "No table in the database when refreshing stats",
+    missing_database: "Failed to find database when refreshing stats",
+    missing_table: "Failed to find table when refreshing stats",
+};
 
 /// Writes the statistics storage the statistics statements change.
 pub trait StatsStatementService {
@@ -80,168 +90,105 @@ pub trait StatsStatementService {
 
 /// Go's statistics-statement executors over the session.
 pub trait StatsExec: AnalyzeExec {
-    /// Go `executeFlushStatsDeltaOnCurrentInstance`'s target resolution: a
-    /// missing database warns 1049 and a missing table 1146, each skipped.
-    /// `None` is a statement that is not `FLUSH STATS_DELTA`.
-    fn flush_stats_delta_targets(
-        &mut self,
-        stmt: &tidb_ast::Stmt,
-    ) -> Option<FlushStatsDeltaTargets> {
-        let tidb_ast::Stmt::Admin(admin) = stmt else {
-            return None;
-        };
-        let tidb_ast::AdminStmt::Flush(flush) = admin.as_ref() else {
-            return None;
-        };
-        let tidb_ast::FlushStmtType::StatsDelta { objects, .. } = &flush.target else {
-            return None;
-        };
-        Some(self.flush_stats_delta_objects(objects))
-    }
-
-    /// Resolves `FLUSH STATS_DELTA`'s objects to physical ids, warning for
-    /// each one that does not exist.
-    fn flush_stats_delta_objects(
+    /// The tables the planned (qualified, deduplicated) `objects` of a
+    /// `FLUSH STATS_DELTA` or `REFRESH STATS` name: a missing database warns
+    /// 1049 and a missing table 1146, each skipped. `None` is `*.*`.
+    fn stats_object_tables(
         &mut self,
         objects: &[tidb_ast::StatsObject],
-    ) -> FlushStatsDeltaTargets {
-        if objects
-            .iter()
-            .any(|object| matches!(object, tidb_ast::StatsObject::Global))
-        {
-            return FlushStatsDeltaTargets::All;
+        logs: &StatsObjectLogs,
+    ) -> Result<Option<Vec<tidb_model::GoShared<tidb_model::TableInfo>>>, DriverError> {
+        use tidb_infoschema::infoschema_errors::{ERR_DATABASE_NOT_EXISTS, ERR_TABLE_NOT_EXISTS};
+        use tidb_log::Field;
+        if matches!(objects, [tidb_ast::StatsObject::Global]) {
+            return Ok(None);
         }
+        let logger = tidb_stats_handle_logutil::stats_logger();
         let current_database = self.session_vars().current_db.clone();
-        let mut ids = Vec::new();
-        let mut warnings = Vec::new();
-        {
-            let catalog = self.catalog_ignoring_poison();
-            // Go `appendStatsDeltaTargetTableIDs`: the table, then its
-            // partitions.
-            let append_table = |database: &str,
-                                table: &str,
-                                ids: &mut Vec<i64>,
-                                warnings: &mut Vec<(u16, String)>| {
-                let Some(TableEntry::Kv(table)) = catalog.table_in(database, table) else {
-                    let error = tidb_terror::MysqlError::from_terror(
-                        &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                            .gen_with_stack_by_args(&[database.into(), table.into()]),
-                    );
-                    warnings.push((error.code, error.message));
-                    return;
-                };
-                ids.push(table.table_id());
-                if let Some(pi) = table.read_meta().get_partition_info() {
-                    ids.extend(pi.read().definitions.map_visible(|definition| definition.id));
-                }
-            };
-            for object in objects {
-                match object {
-                    tidb_ast::StatsObject::Global => unreachable!("handled above"),
-                    tidb_ast::StatsObject::Database(database) => {
-                        if let Some(tables) = catalog.table_names(database) {
-                            for table in tables {
-                                append_table(database, &table, &mut ids, &mut warnings);
+        let mut found = Vec::new();
+        for object in objects {
+            let missing = match object {
+                tidb_ast::StatsObject::Database(database) => {
+                    let tables = {
+                        let is = self.catalog_ignoring_poison();
+                        is.schema_exists(database).then(|| is.schema_table_infos(database))
+                    };
+                    let db = [Field::string("db", database)];
+                    match tables {
+                        Some(tables) => {
+                            let tables = tables.map_err(|error| DriverError::unsupported(error.to_string()))?;
+                            if tables.is_empty() {
+                                logger.info(logs.no_table, &db);
                             }
-                        } else {
-                            let error = tidb_terror::MysqlError::from_terror(
-                                &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                                    .gen_with_stack_by_args(&[database.as_str().into()]),
-                            );
-                            warnings.push((error.code, error.message));
+                            found.extend(tables);
+                            continue;
+                        }
+                        None => {
+                            logger.warn(logs.missing_database, &db);
+                            ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[database.as_str().into()])
                         }
                     }
-                    tidb_ast::StatsObject::Table { database, table } => {
-                        let database = database.as_deref().unwrap_or(&current_database);
-                        append_table(database, table, &mut ids, &mut warnings);
-                    }
                 }
-            }
+                tidb_ast::StatsObject::Table { database, table } => {
+                    let database = database.as_deref().unwrap_or(&current_database);
+                    let info = self.catalog_ignoring_poison().table_info_by_name(database, table);
+                    if let Some((_, info)) = info {
+                        found.push(info);
+                        continue;
+                    }
+                    logger.warn(
+                        logs.missing_table,
+                        &[Field::string("db", database), Field::string("table", table)],
+                    );
+                    ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[database.into(), table.into()])
+                }
+                // Go: "No other scopes should be here".
+                tidb_ast::StatsObject::Global => continue,
+            };
+            let missing = tidb_terror::MysqlError::from_terror(&missing);
+            self.append_routed_warning(missing.code, missing.message);
         }
-        ids.sort_unstable();
-        ids.dedup();
-        for (code, message) in warnings {
-            self.append_routed_warning(code, message);
-        }
-        FlushStatsDeltaTargets::Tables(ids)
+        Ok(Some(found))
     }
 
-    /// Runs `FLUSH STATS_DELTA` through `service`, after publishing this
-    /// session's own pending deltas.
+    /// Go `flushStatsDeltaOnCurrentInstance`, after publishing this session's
+    /// own pending deltas: each table and its partitions.
     fn run_flush_stats_delta(
         &mut self,
-        targets: &FlushStatsDeltaTargets,
+        objects: &[tidb_ast::StatsObject],
         service: &dyn StatsStatementService,
     ) -> Result<(), DriverError> {
-        // Go: "If all specified databases or tables do not exist, we do
-        // nothing."
-        if matches!(targets, FlushStatsDeltaTargets::Tables(ids) if ids.is_empty()) {
-            return Ok(());
+        let mut target_ids = Vec::new();
+        if let Some(tables) = self.stats_object_tables(objects, &FLUSHING_STATS_DELTA)? {
+            for table in tables {
+                let table = table.read();
+                target_ids.push(table.id);
+                if let Some(pi) = table.get_partition_info() {
+                    target_ids.extend(pi.read().definitions.map_visible(|definition| definition.id));
+                }
+            }
+            if target_ids.is_empty() {
+                tidb_stats_handle_logutil::stats_logger().info("No valid database or table to flush stats delta", &[]);
+                return Ok(());
+            }
         }
         self.publish_table_delta();
-        match targets {
-            FlushStatsDeltaTargets::All => service.flush_stats_delta(&[]),
-            FlushStatsDeltaTargets::Tables(ids) => service.flush_stats_delta(ids),
-        }
+        service.flush_stats_delta(&target_ids)
     }
 
-    /// Go `executeRefreshStatsOnCurrentInstance`: the planned (qualified,
-    /// deduplicated) objects resolve to table ids -- a database to its
-    /// tables, a missing database warning 1049 and a missing table 1146,
-    /// each skipped -- and `Handle.InitStats(Lite)` reloads them; `*.*`
-    /// reloads every table. When every named object is missing nothing is
-    /// reloaded.
+    /// Go `executeRefreshStatsOnCurrentInstance`: `Handle.InitStats(Lite)`
+    /// reloads the named tables; `*.*` reloads every table. When every named
+    /// object is missing nothing is reloaded.
     fn run_refresh_stats(
         &mut self,
         stmt: &tidb_ast::RefreshStatsStmt,
         service: &dyn StatsStatementService,
     ) -> Result<(), DriverError> {
-        let is_global_scope = matches!(stmt.objects.as_slice(), [tidb_ast::StatsObject::Global]);
         let mut table_ids = Vec::new();
-        if !is_global_scope {
-            let current_database = self.session_vars().current_db.clone();
-            let mut warnings = Vec::new();
-            {
-                let is = self.catalog_ignoring_poison();
-                for refresh_object in &stmt.objects {
-                    match refresh_object {
-                        tidb_ast::StatsObject::Database(database) => {
-                            if !is.schema_exists(database) {
-                                let error = tidb_terror::MysqlError::from_terror(
-                                    &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                                        .gen_with_stack_by_args(&[database.as_str().into()]),
-                                );
-                                warnings.push((error.code, error.message));
-                                continue;
-                            }
-                            let tables = is
-                                .schema_table_infos(database)
-                                .map_err(|error| DriverError::unsupported(error.to_string()))?;
-                            table_ids.extend(tables.iter().map(|table| table.read().id));
-                        }
-                        tidb_ast::StatsObject::Table { database, table } => {
-                            let database = database.as_deref().unwrap_or(&current_database);
-                            match is.table_info_by_name(database, table) {
-                                Some((_, info)) => table_ids.push(info.read().id),
-                                None => {
-                                    let error = tidb_terror::MysqlError::from_terror(
-                                        &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                                            .gen_with_stack_by_args(&[database.into(), table.into()]),
-                                    );
-                                    warnings.push((error.code, error.message));
-                                }
-                            }
-                        }
-                        // Go: "No other scopes should be here".
-                        tidb_ast::StatsObject::Global => {}
-                    }
-                }
-            }
-            for (code, message) in warnings {
-                self.append_routed_warning(code, message);
-            }
-            // If all specified databases or tables do not exist, we do nothing.
+        if let Some(tables) = self.stats_object_tables(&stmt.objects, &REFRESHING_STATS)? {
+            table_ids.extend(tables.iter().map(|table| table.read().id));
             if table_ids.is_empty() {
+                tidb_stats_handle_logutil::stats_logger().info("No valid database or table to refresh stats", &[]);
                 return Ok(());
             }
         }
@@ -299,13 +246,7 @@ pub trait StatsExec: AnalyzeExec {
                 ));
             }
             let table =
-                self.with_catalog_mut(|catalog| match catalog.table_in(&database, &name) {
-                    Some(TableEntry::Kv(table)) => Ok(Arc::clone(table)),
-                    _ => Err(DriverError::from(
-                        tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                            .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
-                    )),
-                })?;
+                self.with_catalog_mut(|catalog| Ok(Arc::clone(catalog.base_table_by_name(&database, &name)?)))?;
             tables.push(table);
         }
         let physical_ids = |table: &TableCommon, partitions: &[String]| {

@@ -25,7 +25,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_stats_util::JsonTable;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 use tidb_infoschema::cluster_catalog::load_info_schema;
@@ -61,7 +61,7 @@ pub enum ClusterLoadStatsCommitError {
     /// Resolution or conversion failed before any save.
     Other(String),
     /// A statistics-session statement's error, as the statement raised it.
-    Sql(SqlQueryError),
+    Sql(MysqlError),
 }
 
 impl fmt::Display for ClusterLoadStatsCommitError {

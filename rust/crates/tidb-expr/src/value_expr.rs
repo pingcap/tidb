@@ -75,6 +75,5 @@ impl ValueExprDatum {
 }
 
 fn quote(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
+    tidb_datatype::wrap_str_in_single_quotes(&String::from_utf8_lossy(bytes))
 }

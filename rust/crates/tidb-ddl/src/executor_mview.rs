@@ -64,18 +64,9 @@ pub(crate) fn create_materialized_view_log_job(
         }
         _ => return Err(MysqlError::unknown("invalid materialized view log table name".to_owned())),
     };
-    let Some(schema) = catalog.schema_by_name(&schema_name) else {
-        return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[schema_name.into()]),
-        ));
-    };
+    let (schema, base) = crate::executor::get_schema_and_table_by_ident(catalog, &schema_name, &table_name)
+        .map_err(|error| MysqlError::from_terror(&error))?;
     let schema = schema.read().clone();
-    let Some((_, base)) = catalog.table_info_by_name(&schema_name, &table_name) else {
-        return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema_name.clone().into(), table_name.clone().into()]),
-        ));
-    };
     let base = base.read().clone();
     if !crate::cluster_ddl::materialized_view::is_valid_materialized_view_log_base_table(
         &tidb_hack::go_to_lower(&schema_name),
@@ -176,12 +167,9 @@ pub(crate) fn drop_materialized_view_log_target(
     current_db: &str,
 ) -> Result<Result<(String, String), String>, MysqlError> {
     let (schema, table) = materialized_view_schema(catalog, &stmt.table, current_db)?;
-    let Some((_, base)) = catalog.table_info_by_name(&schema, &table) else {
-        return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema.clone().into(), table.clone().into()]),
-        ));
-    };
+    let (_, base) = catalog
+        .table_info_by_name(&schema, &table)
+        .ok_or_else(|| MysqlError::from_terror(&tidb_infoschema::err_table_not_exists(&schema, &table)))?;
     let base = base.read().clone();
     if !crate::cluster_ddl::materialized_view::is_valid_materialized_view_log_base_table(
         &tidb_hack::go_to_lower(&schema),
@@ -199,8 +187,7 @@ pub(crate) fn drop_materialized_view_log_target(
             return Ok(Err(format!("{schema}.{table}")));
         }
         return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema.clone().into(), mlog_name.into()]),
+            &tidb_infoschema::err_table_not_exists(&schema, &mlog_name),
         ));
     };
     let mlog = mlog.read().clone();
@@ -227,7 +214,7 @@ pub(crate) fn drop_materialized_view_log_target(
 pub(crate) enum AlterMaterializedViewLogStep {
     /// `alterMaterializedViewLogPurge`: the job, and the schedule the
     /// executor stores after it.
-    Purge { job: crate::JobWrapper, start_with: String, next: String, sql_mode: i64, mlog_id: i64 },
+    Purge { job: crate::JobWrapper, start_with: String, next: String, sql_mode: i64, mlog_id: i64, names: (String, String) },
     /// `addMaterializedViewLogColumns`: the base columns, added to the log
     /// `schema`.`mlog` after `after` (or first).
     AddColumns { schema: String, mlog: String, base_columns: Vec<tidb_model::ColumnInfo>, after: Option<String> },
@@ -243,12 +230,9 @@ pub(crate) fn alter_materialized_view_log_steps(
 ) -> Result<Vec<AlterMaterializedViewLogStep>, MysqlError> {
     let (schema_name, table) = materialized_view_schema(catalog, &stmt.table, current_db)?;
     let schema = catalog.schema_by_name(&schema_name).expect("checked above").read().clone();
-    let Some((_, base)) = catalog.table_info_by_name(&schema_name, &table) else {
-        return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema_name.clone().into(), table.clone().into()]),
-        ));
-    };
+    let (_, base) = catalog
+        .table_info_by_name(&schema_name, &table)
+        .ok_or_else(|| MysqlError::from_terror(&tidb_infoschema::err_table_not_exists(&schema_name, &table)))?;
     let base = base.read().clone();
     if base.is_view() || base.is_sequence() || base.temp_table_type != tidb_model::TempTableType::NONE {
         return Err(MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
@@ -258,12 +242,9 @@ pub(crate) fn alter_materialized_view_log_steps(
         ])));
     }
     let mlog_name = tidb_model::table::materialized_view_log_table_name(&base.name).original().to_owned();
-    let Some((_, mlog)) = catalog.table_info_by_name(&schema_name, &mlog_name) else {
-        return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema_name.clone().into(), mlog_name.into()]),
-        ));
-    };
+    let (_, mlog) = catalog
+        .table_info_by_name(&schema_name, &mlog_name)
+        .ok_or_else(|| MysqlError::from_terror(&tidb_infoschema::err_table_not_exists(&schema_name, &mlog_name)))?;
     let mlog = mlog.read().clone();
     if mlog.materialized_view_log.as_ref().is_none_or(|log| log.read().base_table_id != base.id) {
         return Err(MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
@@ -373,6 +354,7 @@ pub(crate) fn alter_materialized_view_log_steps(
             next: purge_next,
             sql_mode,
             mlog_id: mlog.id,
+            names: (schema_name.clone(), mlog.name.original().to_owned()),
         });
     }
     Ok(steps)
@@ -417,23 +399,6 @@ pub(crate) const MVIEW_REFRESH_INFO_UPDATE_SPEC: ScheduleInfoUpdateSpec = Schedu
 
 /// Go `alterMaterializedScheduleInfoUpdateLockWaitTimeoutSec`.
 const SCHEDULE_INFO_UPDATE_LOCK_WAIT_TIMEOUT_SEC: i64 = 10;
-
-/// Go's `error` value as `ErrX.Equal(err)` reads it: the cause's class and
-/// code when it has them, else a plain error with its message.
-pub(crate) fn cause_mysql_error(error: &(dyn std::error::Error + 'static)) -> MysqlError {
-    let mut cause = error;
-    loop {
-        // A statement's error is the one its client reads, whatever raised it.
-        if let Some(error) = cause.downcast_ref::<tidb_store_driver_error::sql_query_error::SqlQueryError>() {
-            return MysqlError::from(error.clone());
-        }
-        match cause.source() {
-            Some(source) => cause = source,
-            None => break,
-        }
-    }
-    MysqlError::of_cause(error)
-}
 
 /// Go `isAlterMaterializedScheduleInfoUpdateLockContentionErr`.
 fn is_schedule_info_update_lock_contention_err(error: &MysqlError) -> bool {
@@ -482,7 +447,7 @@ fn update_schedule_info_row<C: tidb_ddl_session::SessionContext + ?Sized>(
     warnings: &mut Vec<tidb_context::SqlWarn>,
 ) -> Result<bool, MysqlError> {
     let context = tidb_sqlexec::BackgroundContext;
-    session.begin_pessimistic(&context).map_err(|error| cause_mysql_error(&error))?;
+    session.begin_pessimistic(&context).map_err(|error| tidb_terror::MysqlError::of_cause(&error))?;
     let table_not_exists = |error: MysqlError| {
         if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) {
             MysqlError::unknown(spec.table_not_exists_err)
@@ -504,7 +469,7 @@ fn update_schedule_info_row<C: tidb_ddl_session::SessionContext + ?Sized>(
         ) {
             Ok(rows) => rows.unwrap_or_default(),
             Err(error) => {
-                let error = cause_mysql_error(error.as_ref());
+                let error = tidb_terror::MysqlError::of_cause(error.as_ref());
                 if is_schedule_info_update_lock_contention_err(&error) {
                     warnings.push(schedule_info_update_warning(spec));
                     return Ok(false);
@@ -524,7 +489,7 @@ fn update_schedule_info_row<C: tidb_ddl_session::SessionContext + ?Sized>(
             &format!("{}-update-schedule-unix-seconds", spec.operation),
             &[next_arg, tidb_sqlescape::SqlArg::Signed(object_id)],
         ) {
-            let error = cause_mysql_error(error.as_ref());
+            let error = tidb_terror::MysqlError::of_cause(error.as_ref());
             if is_schedule_info_update_lock_contention_err(&error) {
                 warnings.push(schedule_info_update_warning(spec));
                 return Ok(false);
@@ -532,7 +497,7 @@ fn update_schedule_info_row<C: tidb_ddl_session::SessionContext + ?Sized>(
             return Err(table_not_exists(error));
         }
         if let Err(error) = session.commit(&context) {
-            let error = cause_mysql_error(&error);
+            let error = tidb_terror::MysqlError::of_cause(&error);
             if is_schedule_info_update_lock_contention_err(&error) {
                 warnings.push(schedule_info_update_warning(spec));
                 return Ok(false);
@@ -1228,12 +1193,9 @@ pub(crate) fn create_materialized_view_plan(
     if lower(&base_schema) != lower(&schema_name) {
         return Err(general_unsupported("CREATE MATERIALIZED VIEW only supports base table in the same schema"));
     }
-    let Some((_, base)) = catalog.table_info_by_name(&base_schema, &base_table) else {
-        return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[base_schema.clone().into(), base_table.clone().into()]),
-        ));
-    };
+    let (_, base) = catalog
+        .table_info_by_name(&base_schema, &base_table)
+        .ok_or_else(|| MysqlError::from_terror(&tidb_infoschema::err_table_not_exists(&base_schema, &base_table)))?;
     let base = base.read().clone_like_go();
     resolve_group_by_items(select_stmt, &base);
     crate::cluster_ddl::materialized_view::validate_materialized_view_source_state(&schema_name, &base)?;
@@ -1241,10 +1203,7 @@ pub(crate) fn create_materialized_view_plan(
         &base,
         &mut |table_id| {
             catalog.table_info_by_id(table_id).map(|table| table.read().clone_like_go()).ok_or_else(|| {
-                MysqlError::from_terror(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                    schema_name.clone().into(),
-                    format!("(Table ID {table_id})").into(),
-                ]))
+                MysqlError::from_terror(&tidb_infoschema::err_table_not_exists(&schema_name, &format!("(Table ID {table_id})")))
             })
         },
         &crate::cluster_ddl::materialized_view::materialized_view_nesting_depth_exceeded,
@@ -1417,6 +1376,10 @@ pub(crate) fn create_materialized_view_job(
     for (name, value) in vars.mview_execution.job_system_vars() {
         session_vars.insert(name.to_owned(), value.into());
     }
+    if context.can_write_read_only_schema(&schema_l) {
+        session_vars
+            .insert(crate::cluster_ddl::materialized_view::MVIEW_BUILD_READ_ONLY_SCHEMA_KEY.to_owned(), schema_l.clone().into());
+    }
     job.session_vars = Some(GoShared::new(session_vars));
     let args = tidb_model::CreateMaterializedViewArgs {
         table_info: Some(GoShared::new(info)),
@@ -1456,14 +1419,14 @@ fn query_output_types_on(
     let exec_context = tidb_sqlexec::BackgroundContext;
     let source = tidb_ddl_session::INTERNAL_TXN_DDL;
     let run = |sql: &str, args: &[tidb_sqlescape::SqlArg<'_>]| {
-        session.execute_internal(&exec_context, source, sql, args).map_err(|error| cause_mysql_error(error.as_ref()))
+        session.execute_internal(&exec_context, source, sql, args).map_err(|error| tidb_terror::MysqlError::of_cause(error.as_ref()))
     };
     let read_vars = |record_set: Option<Box<dyn tidb_sqlexec::RecordSet>>| -> Result<Vec<String>, MysqlError> {
         let Some(mut record_set) = record_set else {
             return Ok(Vec::new());
         };
         let rows = tidb_sqlexec::drain_record_set(&exec_context, record_set.as_mut(), 1)
-            .map_err(|error| cause_mysql_error(error.as_ref()))?;
+            .map_err(|error| tidb_terror::MysqlError::of_cause(error.as_ref()))?;
         Ok(rows.first().map(|row| row.iter().map(|datum| tidb_datatype::datum_text::sysvar_datum_text(datum).unwrap_or_default()).collect()).unwrap_or_default())
     };
     // Go's `ExecOptionWithSessionVarsSetup`: the definition's settings for
@@ -1541,8 +1504,7 @@ pub(crate) fn drop_materialized_view_target(
             return Ok(Err(format!("{schema}.{view}")));
         }
         return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema.into(), view.into()]),
+            &tidb_infoschema::err_table_not_exists(&schema, &view),
         ));
     };
     let table = table.read().clone_like_go();
@@ -1581,13 +1543,12 @@ pub(crate) fn delete_materialized_view_refresh_alert(
             &id,
         )
         .map(|_| ())
-        .map_err(|error| cause_mysql_error(error.as_ref()));
+        .map_err(|error| tidb_terror::MysqlError::of_cause(error.as_ref()));
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockDeleteMaterializedViewRefreshAlertTableNotExists")
         .is_some_and(|value| value.bool())
     {
         result = Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&["mysql".to_owned().into(), "tidb_mview_refresh_alert".to_owned().into()]),
+            &tidb_infoschema::err_table_not_exists("mysql", "tidb_mview_refresh_alert"),
         ));
     }
     let result = result
@@ -1600,7 +1561,7 @@ pub(crate) fn delete_materialized_view_refresh_alert(
                     &id,
                 )
                 .map(|_| ())
-                .map_err(|error| cause_mysql_error(error.as_ref()))
+                .map_err(|error| tidb_terror::MysqlError::of_cause(error.as_ref()))
         })
         .map_err(|error| {
             if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) {
@@ -1620,7 +1581,7 @@ pub(crate) enum AlterMaterializedViewStep {
     /// COMMENT: the view's own ALTER TABLE (`alterTable(..., true)`).
     Comment(tidb_ast::AlterTableStmt),
     /// `alterMaterializedViewRefresh`: the job, then the schedule row.
-    Refresh { job: crate::JobWrapper, start_with: String, next: String, sql_mode: i64, mview_id: i64 },
+    Refresh { job: crate::JobWrapper, start_with: String, next: String, sql_mode: i64, mview_id: i64, names: (String, String) },
     /// `alterMaterializedViewAttributes`.
     Attributes(crate::JobWrapper),
 }
@@ -1643,18 +1604,9 @@ pub(crate) fn alter_materialized_view_steps(
         }
         _ => return Err(MysqlError::unknown("invalid materialized view name".to_owned())),
     };
-    let Some(schema) = catalog.schema_by_name(&schema_name) else {
-        return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[schema_name.into()]),
-        ));
-    };
+    let (schema, table) = crate::executor::get_schema_and_table_by_ident(catalog, &schema_name, &view)
+        .map_err(|error| MysqlError::from_terror(&error))?;
     let schema = schema.read().clone();
-    let Some((_, table)) = catalog.table_info_by_name(&schema_name, &view) else {
-        return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema_name.into(), view.into()]),
-        ));
-    };
     let table = table.read().clone_like_go();
     if table.materialized_view.is_none() {
         return Err(MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
@@ -1730,6 +1682,7 @@ pub(crate) fn alter_materialized_view_steps(
                     next: refresh_next,
                     sql_mode,
                     mview_id: table.id,
+                    names: (schema_name.clone(), view.clone()),
                 });
             }
             tidb_ast::AlterMaterializedViewAction::Attributes(attributes) => {

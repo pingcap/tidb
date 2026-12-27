@@ -18,6 +18,7 @@
 //! checked index (and partition), whose table scan names the handle's
 //! offsets (`HandleIdx`) for the lookup's value comparison.
 
+use tidb_model::TableInfoHolder;
 use std::collections::BTreeMap;
 
 use tidb_datatype::{FieldName, FieldType, FieldTypeCode, FieldTypeFlags};
@@ -66,8 +67,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<CheckTable, PlanError> {
         let Some(table) = self.source.try_find_table(db_name, table_name)? else {
             return Err(PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .fast_gen_by_args(&[tidb_hack::go_to_lower(db_name).into(), table_name.into()]),
+                tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(db_name), table_name),
             ));
         };
         let table = table.clone();

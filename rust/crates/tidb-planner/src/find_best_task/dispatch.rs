@@ -48,6 +48,7 @@
 //! Joins refuse toward [`crate::find_best_task`]'s own specialized search,
 //! which owns candidate enumeration for them.
 
+use tidb_model::TableInfoHolder;
 use tidb_planner_property::stats_info::HistCollExt as _;
 use hashbrown::{HashMap, HashSet};
 
@@ -2425,16 +2426,15 @@ pub(super) fn try_to_get_dual_task(
 /// converting the selected access path into a scan.  Keep the same shape for
 /// both constant-false predicates and ranger-proven empty ranges.
 pub(super) fn empty_range_dual_task(ds: &tidb_planner_core_operator_logicalop::DataSource, ctx: &DispatchContext<'_>) -> Task {
-    let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::init(
+    use tidb_planner_core_operator_physicalop::{PhysicalTableDual, PlanBox};
+    let base = &ds.base.base;
+    Task::root(PhysicalPlan::TableDual(PlanBox::new(PhysicalTableDual::init(
         ctx.allocator,
-        tidb_planner_core_operator_logicalop::LogicalTableDual::TYPE,
-        ds.base.base.query_block_offset(),
-        ds.base.base.stats_shared().cloned(),
-        Vec::new(),
-    );
-    base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
-    let dual = PhysicalPlan::TableDual(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableDual { base, row_count: 0 }));
-    Task::root(dual)
+        0,
+        base.stats_shared().cloned(),
+        base.query_block_offset(),
+        base.schema_shared().cloned(),
+    ))))
 }
 
 /// Go's `[]*util.ByItems` built from a property's sort items.

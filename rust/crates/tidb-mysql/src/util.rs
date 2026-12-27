@@ -16,8 +16,9 @@ pub const fn is_integer_type(tp: u8) -> bool {
     )
 }
 
-/// Returns the source default display length and decimal length.
-pub const fn default_field_length_and_decimal(tp: u8) -> (i64, i32) {
+/// Go `mysql.GetDefaultFieldLengthAndDecimal`: the display length and decimal
+/// digits of a column whose definition gives none.
+pub const fn get_default_field_length_and_decimal(tp: u8) -> (i64, i64) {
     match tp {
         TypeBit => (1, 0),
         TypeTiny => (4, 0),
@@ -38,13 +39,14 @@ pub const fn default_field_length_and_decimal(tp: u8) -> (i64, i32) {
         TypeMediumBlob => (16_777_215, 0),
         TypeLongBlob | TypeJSON => (4_294_967_295, 0),
         TypeNull => (0, 0),
-        TypeSet | TypeEnum => (-1, 0),
+        TypeSet | TypeEnum | TypeGeometry => (-1, 0),
         _ => (-1, -1),
     }
 }
 
-/// Returns the source default dimensions for an unspecified CAST target.
-pub const fn default_field_length_and_decimal_for_cast(tp: u8) -> (i64, i32) {
+/// Go `mysql.GetDefaultFieldLengthAndDecimalForCast`: the same for the target
+/// of a CAST.
+pub const fn get_default_field_length_and_decimal_for_cast(tp: u8) -> (i64, i64) {
     match tp {
         TypeString => (0, -1),
         TypeDate => (10, 0),

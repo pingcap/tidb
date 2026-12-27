@@ -141,21 +141,16 @@ pub use tikv_client::util::{
     WriteDetail,
 };
 
-/// Go `CopExecDetails`: cop execution detail information.
+/// Go `CopExecDetails`: cop execution detail information. A response's
+/// address and back-offs stay with its `RuntimeStats`; only the sums are kept.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CopExecDetails {
     /// Go `CopExecDetails.ScanDetail` (`*util.ScanDetail`).
     pub scan_detail: Option<ScanDetail>,
     /// Go `CopExecDetails.TimeDetail`.
     pub time_detail: TimeDetail,
-    /// Go `CopExecDetails.CalleeAddress`.
-    pub callee_address: String,
     /// Go `CopExecDetails.BackoffTime`.
     pub backoff_time: Duration,
-    /// Go `CopExecDetails.BackoffSleep`.
-    pub backoff_sleep: HashMap<String, Duration>,
-    /// Go `CopExecDetails.BackoffTimes`.
-    pub backoff_times: HashMap<String, i64>,
 }
 
 /// Go `mergeReadPoolTaskDetails`.
@@ -256,34 +251,8 @@ impl P90Summary {
         *self = Self::default();
     }
 
-    /// Go `P90Summary.Merge`.
+    /// Go `P90Summary.Merge`, over a response's own back-off counters.
     pub fn merge(
-        &mut self,
-        backoff_sleep: &HashMap<String, Duration>,
-        backoff_times: &HashMap<String, i64>,
-        callee_address: &str,
-        time_detail: &TimeDetail,
-    ) {
-        self.num_cop_tasks += 1;
-        self.process_time_percentile
-            .add_duration_with_addr(duration_nanos_i64(time_detail.process_time), callee_address);
-        self.wait_time_percentile
-            .add_duration_with_addr(duration_nanos_i64(time_detail.wait_time), callee_address);
-        for (backoff, times) in backoff_times {
-            let sleep = backoff_sleep.get(backoff).copied().unwrap_or_default();
-            let info = self.backoff_info.entry(backoff.clone()).or_default();
-            info.req_times += 1;
-            info.tot_backoff_time = info.tot_backoff_time.saturating_add(sleep);
-            info.tot_backoff_times += times;
-            info.backoff_percentile
-                .add_duration_with_addr(duration_nanos_i64(sleep), callee_address);
-        }
-    }
-
-    /// Borrowed counterpart of [`Self::merge`] accepting raw `BTreeMap`
-    /// backoff counters directly so callers avoid allocating temporary
-    /// `HashMap`s and `callee_address` copies on every coprocessor response.
-    pub fn merge_borrowed(
         &mut self,
         backoff_sleep_ns: &[(String, u64)],
         backoff_times: &[(String, u64)],
@@ -382,44 +351,6 @@ impl SyncExecDetails {
         }
     }
 
-    /// Go `MergeCopExecDetails`.
-    pub fn merge_cop_exec_details(&self, details: Option<&CopExecDetails>, cop_time: Duration) {
-        let Some(details) = details else {
-            return;
-        };
-        let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
-        let inner = guard.current_mut();
-        inner.exec_details.cop_time = inner.exec_details.cop_time.saturating_add(cop_time);
-        inner.exec_details.cop_exec_details.backoff_time = inner
-            .exec_details
-            .cop_exec_details
-            .backoff_time
-            .saturating_add(details.backoff_time);
-        inner.exec_details.request_count += 1;
-        merge_scan_detail(
-            &mut inner.exec_details.cop_exec_details.scan_detail,
-            details.scan_detail.as_ref(),
-        );
-        inner.exec_details.cop_exec_details.time_detail.process_time = inner
-            .exec_details
-            .cop_exec_details
-            .time_detail
-            .process_time
-            .saturating_add(details.time_detail.process_time);
-        inner.exec_details.cop_exec_details.time_detail.wait_time = inner
-            .exec_details
-            .cop_exec_details
-            .time_detail
-            .wait_time
-            .saturating_add(details.time_detail.wait_time);
-        inner.details_summary.merge(
-            &details.backoff_sleep,
-            &details.backoff_times,
-            &details.callee_address,
-            &details.time_detail,
-        );
-    }
-
     /// Go `MergeReadPoolTaskDetails`: merges an aggregate without changing
     /// cop-task counts or other execution details.
     pub fn merge_read_pool_task_details(&self, details: Option<&tikv_client::util::PoolTaskDetails>) {
@@ -431,10 +362,9 @@ impl SyncExecDetails {
         merge_read_pool_task_details(&mut inner.exec_details.read_pool_task_details, Some(details));
     }
 
-    /// Borrowed counterpart of [`Self::merge_cop_exec_details`] avoiding
-    /// per-response `CopExecDetails` / `HashMap` / `String` allocations.
+    /// Go `MergeCopExecDetails`, of a response's statistics as they are.
     #[allow(clippy::too_many_arguments)]
-    pub fn merge_cop_exec_details_borrowed(
+    pub fn merge_cop_exec_details(
         &self,
         scan_detail: Option<&ScanDetail>,
         time_detail: &TimeDetail,
@@ -466,7 +396,7 @@ impl SyncExecDetails {
             .time_detail
             .wait_time
             .saturating_add(time_detail.wait_time);
-        inner.details_summary.merge_borrowed(
+        inner.details_summary.merge(
             backoff_sleep_ns,
             backoff_times,
             callee_address,
@@ -624,22 +554,7 @@ impl SyncExecDetails {
     /// Go `CopTasksSummary`.
     #[must_use]
     pub fn cop_tasks_summary(&self) -> Option<CopTasksSummary> {
-        let guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
-        let inner = guard.current.as_deref()?;
-        if inner.details_summary.num_cop_tasks == 0 {
-            return None;
-        }
-        let process_max = inner.details_summary.process_time_percentile.get_max();
-        let wait_max = inner.details_summary.wait_time_percentile.get_max();
-        Some(CopTasksSummary {
-            num_cop_tasks: inner.details_summary.num_cop_tasks,
-            max_process_address: process_max.addr,
-            max_process_time: duration_from_i64_nanos(process_max.d),
-            tot_process_time: inner.exec_details.cop_exec_details.time_detail.process_time,
-            max_wait_address: wait_max.addr,
-            max_wait_time: duration_from_i64_nanos(wait_max.d),
-            tot_wait_time: inner.exec_details.cop_exec_details.time_detail.wait_time,
-        })
+        self.with_exec_details_and_cop_summary(|_, summary| summary)
     }
 }
 

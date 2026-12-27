@@ -182,6 +182,21 @@ impl std::ops::Deref for AnalyzeEvalContext {
     }
 }
 
+impl AnalyzeEvalContext {
+    /// Go `AnalyzeColumnsExec.buildResp` and
+    /// `AnalyzeIndexExec.fetchAnalyzeResult`: the built request carries the
+    /// statement's resource group tagger and explicit request source, and
+    /// `distsql.Analyze` sends it under the statement's ctx, whose request
+    /// units and KV waits it charges.
+    pub(crate) fn build_request(
+        &self,
+        builder: &mut tidb_distsql::RequestBuilder,
+        cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
+    ) -> Result<tidb_kv::TransportRequest, String> {
+        crate::statement_request::StatementRequest::of(self).build(builder, cancellation)
+    }
+}
+
 impl From<crate::StmtContext> for AnalyzeEvalContext {
     fn from(context: crate::StmtContext) -> Self {
         Self(context)
@@ -818,7 +833,10 @@ impl<'a> AnalyzeRun<'a> {
                 let (task_rx, built, failure, build) = (task_rx.clone(), &built, &failure, &build);
                 scope.spawn(tidb_cpuprofile::labels::inherit(tidb_vardef::snapshot::inherit(move || {
                     // Go `subBuildWorker`.
-                    let outcome = panic_recovery::recover_analyze_panic(|| {
+                    let log = |fields: &[tidb_log::Field]| {
+                        tidb_logutil::bg_logger().warn("analyze subBuildWorker panicked", fields);
+                    };
+                    let outcome = panic_recovery::recover_analyze_worker_panic(log, || {
                         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockAnalyzeSamplingBuildWorkerPanic")
                             .is_some()
                         {
@@ -1086,8 +1104,7 @@ mod tests {
         let original = crate::MysqlError::from_terror(
             &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL
                 .gen_with_stack("Truncated incorrect date value: '0000-00-00'"),
-        )
-            .from_evaluation();
+        );
         for error in [
             tidb_table::tables::KvTableError::Mysql(original.clone()),
             tidb_table::tables::KvTableError::Storage(tidb_kv::storage::StorageError::Sql(
@@ -1098,7 +1115,6 @@ mod tests {
             assert_eq!(error.to_string(), original.message);
             let delivered = crate::DriverError::from(error).to_mysql_error();
             assert_eq!(delivered, original);
-            assert!(delivered.is_from_evaluation());
         }
         for error in [
             AnalyzeError::Unsupported("unsupported table shape".to_owned()),
@@ -1158,7 +1174,7 @@ mod tests {
             assert_eq!(slot.size, original.len() as i64 - 1);
             let keyed = plan.columns[position].stored_value(value);
             let keyed_bytes = encode_value(std::slice::from_ref(keyed.as_ref())).unwrap();
-            assert_eq!(slot.hash, tidb_stats::hash_bytes(&keyed_bytes).h1);
+            assert_eq!(slot.hash, tidb_murmur3::sum64(&keyed_bytes));
             if position == 0 {
                 assert_ne!(slot.size, keyed_bytes.len() as i64 - 1);
             }

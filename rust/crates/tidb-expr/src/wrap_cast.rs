@@ -118,18 +118,6 @@ pub(crate) fn type_in<'a>(ctx: &dyn BuildContext, expr: &'a Expression) -> std::
     std::borrow::Cow::Borrowed(type_of(expr))
 }
 
-/// Replaces the expression's own result type in place, which is how Go
-/// mutates `expr.GetType(ctx).AddFlag(...)`.
-pub(crate) fn ret_type_mut(expr: &mut Expression) -> Option<&mut FieldType> {
-    match expr {
-        Expression::Column(c) => c.ret_type.as_deref_mut(),
-        Expression::Constant(c) => c.ret_type.as_deref_mut(),
-        Expression::CorrelatedColumn(c) => c.column.ret_type.as_deref_mut(),
-        Expression::ScalarFunction(f) => f.ret_type.as_deref_mut(),
-        Expression::ScalarSubQuery(s) => s.constant.ret_type.as_deref_mut(),
-    }
-}
-
 /// Go `WrapWithCastAsInt` (`builtin_cast.go:2666`).
 ///
 /// `target_type` is Go's nullable `targetType`: `None` inherits the source's
@@ -142,7 +130,7 @@ pub fn wrap_with_cast_as_int(
     if type_of(&expr).code() == FieldTypeCode::Enum {
         // Go deep-clones a column before touching the flag; taking `expr` by
         // value already gives us an unaliased node.
-        if let Some(ft) = ret_type_mut(&mut expr) {
+        if let Some(ft) = expr.ret_type_mut() {
             ft.add_flags(FieldTypeFlags::ENUM_SET_AS_INT);
         }
     }
@@ -219,7 +207,7 @@ pub fn wrap_with_cast_as_decimal(
     if cast_expr.const_level() == ConstLevel::STRICT {
         if let Ok(tidb_datatype::Datum::Decimal(value)) = ctx.eval_constant(&cast_expr) {
             let (precision, frac) = value.precision_and_frac();
-            if let Some(field_type) = ret_type_mut(&mut cast_expr) {
+            if let Some(field_type) = cast_expr.ret_type_mut() {
                 field_type.set_decimal_under_limit(i64::from(frac));
                 field_type.set_flen_under_limit(i64::from(precision));
             }

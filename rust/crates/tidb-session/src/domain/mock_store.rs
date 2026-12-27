@@ -24,6 +24,7 @@
 use crate::domain::cluster_session_node::DomainTestSessions as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 use tidb_goruntime::sync::Mutex;
 
 use crate::domain::cluster_session_node::NodeConn;
@@ -43,9 +44,6 @@ pub struct MockStoreDomain {
     users: Arc<ConfiguredUserStore>,
     /// Go testkit's `testKitIDGenerator`.
     next_connection_id: AtomicU64,
-    /// Go `BootstrapSession`'s last step, `dom.InitDistTaskLoop()`, which
-    /// testkit's `CreateMockStore` runs too; it stops with the domain.
-    _dist_task_loop: Option<tidb_domain_core::domain::dist_task::DistTaskLoop>,
 }
 
 /// Go testkit's `CreateMockStoreAndDomain` cleanup, `dom.Close()`: the
@@ -53,6 +51,9 @@ pub struct MockStoreDomain {
 /// DDL loop, owner campaigns and stats workers would outlive the store.
 impl Drop for MockStoreDomain {
     fn drop(&mut self) {
+        // Go `Domain.Close` waits for `distTaskFrameworkLoop` before it closes
+        // the session pools the loop reads its tasks through.
+        self.stack.dist_task_loop.take();
         self.stack.factory.close();
     }
 }
@@ -111,18 +112,16 @@ impl MockStoreDomain {
         config.global_config.keyspace_name=keyspace.to_owned();
         let users=Arc::new(users);
         let meta=tikv_client::proto::keyspacepb::KeyspaceMeta {keyspace:Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(id)),name:keyspace.into(),..Default::default()};
-        let stack=super::unistore_node::unistore_cluster_session_stack_from_for_keyspace(&config,&users,None,None,None,mock_tiflash,Some(meta)).map_err(|error|format!("unistore stack: {error:?}"))?;
+        let mut stack=super::unistore_node::unistore_cluster_session_stack_from_for_keyspace(&config,&users,None,None,None,mock_tiflash,Some(meta)).map_err(|error|format!("unistore stack: {error:?}"))?;
         // Go's bootstrap runs `InitDistTaskLoop`. In a user keyspace that
         // only installs the DXF service task manager over the SYSTEM
         // keyspace's pool (`GetKSSessPool(SYSTEM)`, resolved through
         // `kvstore.SetSystemStorage`); this mock store has no system-storage
         // registry to resolve it from, so only SYSTEM starts the loop.
-        let dist_task_loop = if keyspace == "SYSTEM" {
-            Some(stack.factory.init_dist_task_loop()?)
-        } else {
-            None
-        };
-        Ok(Arc::new(Self {stack,#[cfg(test)] users,next_connection_id:AtomicU64::new(1),_dist_task_loop:dist_task_loop}))
+        if keyspace == "SYSTEM" {
+            stack.dist_task_loop = Some(stack.factory.init_dist_task_loop()?);
+        }
+        Ok(Arc::new(Self {stack,#[cfg(test)] users,next_connection_id:AtomicU64::new(1)}))
     }
 
     /// Go `MockStorage`'s underlying target transaction capability.
@@ -186,23 +185,21 @@ impl MockStoreDomain {
         users: Arc<ConfiguredUserStore>,
         mock_tiflash: usize,
     ) -> Result<Arc<Self>, String> {
-        let image = bootstrap_image(&config.cluster_security)?;
         // The fixture's accounts, taken before the node's privilege loop
         // replaces `users`' table with the store's.
         let accounts = tidb_privilege::load::cluster_image_from_registry(&users.accounts());
-        let stack =
-            unistore_cluster_session_stack_from(&config, &users, None, None, image.as_deref(), mock_tiflash)
-            .map_err(|error| format!("unistore stack: {error:?}"))?;
+        let mut stack = unistore_cluster_session_stack_for_test(&config, &users, mock_tiflash)?;
         // A node's accounts are its store's `mysql.user`: the fixture's are
         // made the store's own, as Go's tests run `CREATE USER`.
         super::cluster_session_node::provision_accounts(&stack.factory, &accounts)?;
-        let dist_task_loop = stack.factory.init_dist_task_loop()?;
+        // Go `BootstrapSession`'s last step, which testkit's `CreateMockStore`
+        // runs too.
+        stack.dist_task_loop = Some(stack.factory.init_dist_task_loop()?);
         let domain = Arc::new(Self {
             stack,
             #[cfg(test)]
             users: Arc::clone(&users),
             next_connection_id: AtomicU64::new(1),
-            _dist_task_loop: Some(dist_task_loop),
         });
         remember_accounts_domain(&domain);
         Ok(domain)
@@ -222,12 +219,37 @@ impl MockStoreDomain {
     }
 }
 
+/// The waits Go's test mains shorten, for every mock store: a failed DDL
+/// step's retry (`ddl/tests/*/main_test.go`), and the DXF's polling intervals
+/// (`dxf/framework/scheduler/main_test.go`) at a fifth of Go's, between whose
+/// ticks an `ADD INDEX` through the framework spends its seconds. A value the
+/// test already chose stays.
+pub(crate) fn shorten_waits_for_test() {
+    use tidb_goruntime::sync::RwLock;
+    tidb_ddl::worker::shorten_wait_time_when_error_occurred_for_test();
+    let intervals: [(&RwLock<Duration>, u64); 6] = [
+        (&tidb_dxf_scheduler::CHECK_TASK_RUNNING_INTERVAL, 3000),
+        (&tidb_dxf_scheduler::CHECK_TASK_FINISHED_INTERVAL, 500),
+        (&tidb_dxf_handle::CHECK_TASK_FINISH_INTERVAL, 300),
+        (&tidb_dxf_taskexecutor::TASK_CHECK_INTERVAL, 300),
+        (&tidb_dxf_taskexecutor::SUBTASK_CHECK_INTERVAL, 300),
+        (&tidb_dxf_taskexecutor::MAX_SUBTASK_CHECK_INTERVAL, 2000),
+    ];
+    for (interval, default_ms) in intervals {
+        let mut interval = interval.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *interval == Duration::from_millis(default_ms) {
+            *interval /= 5;
+        }
+    }
+}
+
 /// The node configuration Go's testkit boots its store with: a 500ms schema
 /// lease (`vardef.SetSchemaLease(500 * time.Millisecond)`) and a negative
 /// stats lease (`session.DisableStats4Test()`). With it Go loads every
 /// histogram an ANALYZE or `h.Update` reads (`columnStatsFromStorage`'s
 /// `lease > 0` condition), and no background worker reloads statistics.
 fn testkit_config() -> Result<NodeConfig, String> {
+    shorten_waits_for_test();
     // Go `teststore.NewMockStoreWithoutBootstrap`: a NextGen mock store runs in
     // the SYSTEM keyspace with the DXF service scope, so its node registers
     // as a `dxf_service` node.
@@ -296,11 +318,19 @@ pub(crate) fn bootstrap_image(
         return Ok(Some(Arc::clone(image)));
     }
     let path = bootstrap_image_path();
-    let image = match path
-        .as_ref()
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| BootstrapImage::from_bytes(&bytes).ok())
-    {
+    let read = || {
+        let bytes = std::fs::read(path.as_ref()?).ok()?;
+        BootstrapImage::from_bytes(&bytes).ok()
+    };
+    // The test processes of a fresh build start together: one makes the
+    // image while the others wait for it.
+    let mut making = None;
+    let image = match read().or_else(|| {
+        let lock = std::fs::File::create(path.as_ref()?.with_extension("lock")).ok()?;
+        lock.lock().ok()?;
+        making = Some(lock);
+        read()
+    }) {
         Some(image) => image,
         None => {
             let image = BootstrapImage::make(security)?;
@@ -318,6 +348,19 @@ pub(crate) fn bootstrap_image(
     Ok(Some(Arc::clone(IMAGE.get_or_init(|| Arc::new(image)))))
 }
 
+/// The server's unistore stack over a store that starts from the bootstrap
+/// image, as Go's `testkit.CreateMockStore` does, for tests that build their
+/// node's configuration themselves.
+pub fn unistore_cluster_session_stack_for_test(
+    config: &NodeConfig,
+    users: &Arc<ConfiguredUserStore>,
+    mock_tiflash: usize,
+) -> Result<UnistoreClusterStack, String> {
+    let image = bootstrap_image(&config.cluster_security)?;
+    unistore_cluster_session_stack_from(config, users, None, None, image.as_deref(), mock_tiflash)
+        .map_err(|error| format!("unistore stack: {error:?}"))
+}
+
 /// `<test binary>.<identity>.bootstrap-image`, or `None` when the binary
 /// cannot be named.
 fn bootstrap_image_path() -> Option<std::path::PathBuf> {
@@ -327,8 +370,10 @@ fn bootstrap_image_path() -> Option<std::path::PathBuf> {
     let mut identity = std::collections::hash_map::DefaultHasher::new();
     metadata.len().hash(&mut identity);
     metadata.modified().ok()?.hash(&mut identity);
-    // What the bootstrap reads from its environment: the system time zone
-    // it persists and the layout a debug build may be told to use.
+    // What the bootstrap reads from its environment: the kernel type a test
+    // build runs, the system time zone it persists and the layout a debug
+    // build may be told to use.
+    tidb_config_kerneltype::is_next_gen().hash(&mut identity);
     tidb_timeutil::infer_system_tz().hash(&mut identity);
     std::env::var("TIDB_RS_TEST_BOOTSTRAP_LAYOUT")
         .ok()
@@ -495,7 +540,7 @@ impl NodeConn {
     /// The committed value of one raw key, read at a fresh timestamp.
     #[cfg(test)]
     pub(crate) fn get_key_for_test(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        let key = self.physical_key_for_test(key)?;
+        let key = self.physical_key_for_test(key);
         let version = self.fresh_timestamp_for_test()?;
         let handler = self.mock_store().stack.rpc.handler();
         handler
@@ -518,21 +563,15 @@ impl NodeConn {
 
     /// Go `codecV2.EncodeKey`: direct MVCC test mutations bypass the transaction codec.
     #[cfg(test)]
-    fn physical_key_for_test(&self, key: &[u8]) -> Result<Vec<u8>, String> {
-        match self.mock_store().stack.opener.store().store().keyspace() {
-            tikv_client::request::Keyspace::Enable { keyspace_id } => {
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
-                    .map(|codec| codec.encode_key(key)).map_err(|error| error.to_string())
-            }
-            _ => Ok(key.to_vec()),
-        }
+    fn physical_key_for_test(&self, key: &[u8]) -> Vec<u8> {
+        self.mock_store().stack.opener.store().store().keyspace().encode_key(key)
     }
 
     /// Go `kv.Transaction.Set/Delete`: test corruption commits at a fresh timestamp.
     #[cfg(test)]
     fn write_key_for_test(&self, key: &[u8], value: Option<&[u8]>) -> Result<(), String> {
         use tidb_proto::{KvrpcMutation, KvrpcOp};
-        let key = self.physical_key_for_test(key)?;
+        let key = self.physical_key_for_test(key);
         let (op, value) = match value {
             Some(value) => (KvrpcOp::Put, value.to_vec()),
             None => (KvrpcOp::Del, Vec::new()),

@@ -37,7 +37,7 @@ pub struct StatsLockStmt {
 }
 
 impl StatsLockStmt {
-    pub(crate) fn restore_into(&self, out: &mut String, locked: bool) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext, locked: bool) {
         out.push_str(if locked {
             "LOCK STATS "
         } else {
@@ -47,7 +47,7 @@ impl StatsLockStmt {
             if index > 0 {
                 out.push_str(", ");
             }
-            push_name_path(out, &table.name);
+            crate::select::restore_table_name(&table.name, out, context);
             if !table.partitions.is_empty() {
                 out.push_str(" PARTITION(");
                 for (partition_index, partition) in table.partitions.iter().enumerate() {
@@ -111,13 +111,13 @@ impl ExplainStmt {
         }
     }
 
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         // Go `ExplainStmt.Restore`: the DESCRIBE form wraps a SHOW COLUMNS
         // and restores as `DESC table [column]`.
         if let Some(Stmt::Admin(admin)) = self.statement() {
             if let crate::AdminStmt::Show(show) = admin.as_ref() {
                 out.push_str("DESC ");
-                show.restore_table(out);
+                show.restore_table(out, context);
                 if let Some(column) = &show.column {
                     out.push(' ');
                     push_name_path(out, column);
@@ -143,7 +143,7 @@ impl ExplainStmt {
             }
             ExplainTarget::ExploreStatement(statement) => {
                 out.push_str("EXPLORE ");
-                statement.restore_into(out);
+                statement.restore_into_with_context(out, context);
             }
             ExplainTarget::PlanDigest(digest) => {
                 if !self.analyze || !self.format.eq_ignore_ascii_case("row") {
@@ -155,7 +155,7 @@ impl ExplainStmt {
                 if !self.analyze || !self.format.eq_ignore_ascii_case("row") {
                     restore_format(out, &self.format);
                 }
-                statement.restore_into(out);
+                statement.restore_into_with_context(out, context);
             }
         }
     }

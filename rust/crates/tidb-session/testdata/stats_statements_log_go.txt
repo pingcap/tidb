@@ -1,0 +1,36 @@
+## flush stats_delta test.t
+[INFO] ["Successfully dumped stats delta to KV on the current instance"] [category=stats] [sql="FLUSH STATS_DELTA `test`.`t`"]
+## flush stats_delta empty_db.*
+[INFO] ["No table in the database when flushing stats delta"] [category=stats] [db=empty_db]
+[INFO] ["No valid database or table to flush stats delta"] [category=stats]
+[INFO] ["Successfully dumped stats delta to KV on the current instance"] [category=stats] [sql="FLUSH STATS_DELTA `empty_db`.*"]
+## flush stats_delta nodb.*, test.nope, test.t
+[WARN] ["Failed to find database when flushing stats delta"] [category=stats] [db=nodb]
+[WARN] ["Failed to find table when flushing stats delta"] [category=stats] [db=test] [table=nope]
+[INFO] ["Successfully dumped stats delta to KV on the current instance"] [category=stats] [sql="FLUSH STATS_DELTA `nodb`.*, `test`.`nope`, `test`.`t`"]
+## flush stats_delta nodb.*
+[WARN] ["Failed to find database when flushing stats delta"] [category=stats] [db=nodb]
+[INFO] ["No valid database or table to flush stats delta"] [category=stats]
+[INFO] ["Successfully dumped stats delta to KV on the current instance"] [category=stats] [sql="FLUSH STATS_DELTA `nodb`.*"]
+## flush stats_delta *.*
+[INFO] ["Successfully dumped stats delta to KV on the current instance"] [category=stats] [sql="FLUSH STATS_DELTA *.*"]
+## flush stats_delta test.t cluster
+[INFO] ["Successfully dumped stats delta to KV from remote"] [category=stats] [sql="FLUSH STATS_DELTA `test`.`t` CLUSTER"]
+[INFO] ["Successfully broadcast query"] [sql="FLUSH STATS_DELTA `test`.`t` CLUSTER"]
+## refresh stats empty_db.*
+[INFO] ["No table in the database when refreshing stats"] [category=stats] [db=empty_db]
+[INFO] ["No valid database or table to refresh stats"] [category=stats]
+[INFO] ["Successfully refreshed statistics on the current instance"] [category=stats] [sql="REFRESH STATS `empty_db`.*"]
+## refresh stats nodb.*, test.nope, test.t
+[WARN] ["Failed to find database when refreshing stats"] [category=stats] [db=nodb]
+[WARN] ["Failed to find table when refreshing stats"] [category=stats] [db=test] [table=nope]
+[INFO] ["Successfully refreshed statistics on the current instance"] [category=stats] [sql="REFRESH STATS `nodb`.*, `test`.`nope`, `test`.`t`"]
+## refresh stats nodb.*
+[WARN] ["Failed to find database when refreshing stats"] [category=stats] [db=nodb]
+[INFO] ["No valid database or table to refresh stats"] [category=stats]
+[INFO] ["Successfully refreshed statistics on the current instance"] [category=stats] [sql="REFRESH STATS `nodb`.*"]
+## refresh stats test.t cluster
+[INFO] ["Successfully refreshed statistics from remote"] [category=stats] [sql="REFRESH STATS `test`.`t` CLUSTER"]
+[INFO] ["Successfully broadcast query"] [sql="REFRESH STATS `test`.`t` CLUSTER"]
+## refresh stats *.*
+[INFO] ["Successfully refreshed statistics on the current instance"] [category=stats] [sql="REFRESH STATS *.*"]

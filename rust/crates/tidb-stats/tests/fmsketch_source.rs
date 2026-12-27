@@ -265,13 +265,13 @@ fn source_typed_insert_value_and_row_own_the_datum_encoding() {
     let encoded_first = tidb_codec::encode_value(&values[..1]).unwrap();
     assert_eq!(
         hash_datum(&Utc, &values[0]).unwrap(),
-        tidb_stats::hash_bytes(&encoded_first).h1
+        tidb_murmur3::sum64(&encoded_first)
     );
 
     let encoded_row = tidb_codec::encode_value(&values).unwrap();
     assert_eq!(
         hash_row(&Utc, &values).unwrap(),
-        tidb_stats::hash_bytes(&encoded_row).h1
+        tidb_murmur3::sum64(&encoded_row)
     );
 
     let mut typed_value = FmSketch::new(8);
@@ -301,7 +301,7 @@ fn source_statement_error_policy_controls_partial_hashing_and_row_continuation()
         })
         .unwrap();
     assert_eq!(warnings, 1);
-    assert_eq!(warned_hash, tidb_stats::hash_bytes(&[]).h1);
+    assert_eq!(warned_hash, tidb_murmur3::sum64(&[]));
 
     let values = [Datum::Int(1), raw, Datum::Int(2)];
     let hash_chunk_selected = hash_row_with_error_policy(&Utc, &values, |_, _| {
@@ -310,7 +310,7 @@ fn source_statement_error_policy_controls_partial_hashing_and_row_continuation()
     .unwrap();
     let mut expected = tidb_codec::encode_value(&values[..1]).unwrap();
     expected.extend_from_slice(&tidb_codec::encode_value(&values[2..]).unwrap());
-    assert_eq!(hash_chunk_selected, tidb_stats::hash_bytes(&expected).h1);
+    assert_eq!(hash_chunk_selected, tidb_murmur3::sum64(&expected));
 
     let strict: Result<u64, &str> = hash_row_with_error_policy(&Utc, &values, |_, _| Err("strict"));
     assert_eq!(strict, Err("strict"));

@@ -863,13 +863,20 @@ fn a_statement_counts_its_executors_as_go_does() {
             NO_LOOKUP,
         ),
     ] {
-        let before = (counts(), lookups());
-        tk.must_query(sql);
-        let after = (counts(), lookups());
-        let counted: Vec<_> = std::iter::zip(names, std::iter::zip(after.0, before.0))
-            .flat_map(|(name, (after, before))| std::iter::repeat_n(name, (after - before) as usize))
-            .collect();
+        // The counters are the process's. A background session's query at the
+        // same moment only adds to them: the least of a few runs is the
+        // statement's own.
+        let mut own = ([f64::INFINITY; 10], [f64::INFINITY; 8]);
+        for _ in 0..5 {
+            let before = (counts(), lookups());
+            tk.must_query(sql);
+            let after = (counts(), lookups());
+            own.0 = std::array::from_fn(|i| own.0[i].min(after.0[i] - before.0[i]));
+            own.1 = std::array::from_fn(|i| own.1[i].min(after.1[i] - before.1[i]));
+        }
+        let counted: Vec<_> =
+            std::iter::zip(names, own.0).flat_map(|(name, count)| std::iter::repeat_n(name, count as usize)).collect();
         assert_eq!(counted, executors, "{sql}");
-        assert_eq!(std::array::from_fn::<_, 8, _>(|i| after.1[i] - before.1[i]), lookup, "{sql}");
+        assert_eq!(own.1, lookup, "{sql}");
     }
 }

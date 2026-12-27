@@ -555,11 +555,11 @@ impl CollationCollator for Collation {
             }
             Self::GbkBin => encoded_binary_compare(Encoding::Gbk, left, right),
             Self::Gb18030Bin => encoded_binary_compare(Encoding::Gb18030, left, right),
-            Self::Utf8GeneralCi | Self::Utf8Mb4GeneralCi => general_ci_compare(left, right),
+            Self::Utf8GeneralCi | Self::Utf8Mb4GeneralCi => ci_compare(left, right, general_weight),
             Self::Utf8UnicodeCi | Self::Utf8Mb4UnicodeCi => unicode_0400_compare(left, right),
             Self::Utf8Mb40900AiCi => unicode_0900_compare(left, right),
-            Self::GbkChineseCi => chinese_ci_compare(left, right, gbk_chinese_ci_weight),
-            Self::Gb18030ChineseCi => chinese_ci_compare(left, right, gb18030_chinese_ci_weight),
+            Self::GbkChineseCi => ci_compare(left, right, gbk_chinese_ci_weight),
+            Self::Gb18030ChineseCi => ci_compare(left, right, gb18030_chinese_ci_weight),
             Self::Utf8Mb4ZhPinyinTiDbAsCs => {
                 panic!("implement me")
             }
@@ -819,42 +819,9 @@ pub(crate) fn general_weight(codepoint: u32) -> u16 {
     u16::from_le_bytes([GENERAL_CI[offset], GENERAL_CI[offset + 1]])
 }
 
-fn general_ci_compare(left: &[u8], right: &[u8]) -> Ordering {
-    let (left, right) = (trim_trailing_spaces(left), trim_trailing_spaces(right));
-    let (mut left_index, mut right_index) = (0, 0);
-    while left_index < left.len() && right_index < right.len() {
-        let (left_rune, left_width) = match decode_rune(&left[left_index..]) {
-            Ok(decoded) => decoded,
-            Err(()) => return Ordering::Equal,
-        };
-        let (right_rune, right_width) = match decode_rune(&right[right_index..]) {
-            Ok(decoded) => decoded,
-            Err(()) => return Ordering::Equal,
-        };
-        left_index += left_width;
-        right_index += right_width;
-        let ordering = general_weight(left_rune).cmp(&general_weight(right_rune));
-        if !ordering.is_eq() {
-            return ordering;
-        }
-    }
-    (left.len() - left_index).cmp(&(right.len() - right_index))
-}
-
-fn general_ci_key(value: &[u8], trim: bool) -> Vec<u8> {
-    let value = if trim {
-        trim_trailing_spaces(value)
-    } else {
-        value
-    };
-    let mut key = Vec::with_capacity(value.len());
-    for rune in valid_utf8_prefix(value).chars() {
-        key.extend_from_slice(&general_weight(rune as u32).to_be_bytes());
-    }
-    key
-}
-
-fn chinese_ci_compare(left: &[u8], right: &[u8], weight: fn(u32) -> u32) -> Ordering {
+/// Go `generalCICollator.Compare`, which `gbkChineseCICollator` and
+/// `gb18030ChineseCICollator` repeat with their own `sortKey`.
+fn ci_compare<W: Ord>(left: &[u8], right: &[u8], weight: impl Fn(u32) -> W) -> Ordering {
     let (left, right) = (trim_trailing_spaces(left), trim_trailing_spaces(right));
     let (mut left_index, mut right_index) = (0, 0);
     while left_index < left.len() && right_index < right.len() {
@@ -874,6 +841,19 @@ fn chinese_ci_compare(left: &[u8], right: &[u8], weight: fn(u32) -> u32) -> Orde
         }
     }
     (left.len() - left_index).cmp(&(right.len() - right_index))
+}
+
+fn general_ci_key(value: &[u8], trim: bool) -> Vec<u8> {
+    let value = if trim {
+        trim_trailing_spaces(value)
+    } else {
+        value
+    };
+    let mut key = Vec::with_capacity(value.len());
+    for rune in valid_utf8_prefix(value).chars() {
+        key.extend_from_slice(&general_weight(rune as u32).to_be_bytes());
+    }
+    key
 }
 
 fn gb18030_chinese_ci_key(value: &[u8]) -> Vec<u8> {

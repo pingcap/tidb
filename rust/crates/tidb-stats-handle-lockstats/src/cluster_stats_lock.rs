@@ -52,13 +52,13 @@ impl From<tidb_terror::TerrorError> for ClusterStatsLockError {
 #[must_use]
 pub fn cluster_stats_lock_error(
     error: ClusterStatsLockError,
-) -> tidb_store_driver_error::sql_query_error::SqlQueryError {
+) -> tidb_terror::MysqlError {
     match error {
         ClusterStatsLockError::Mysql(error) => {
-            tidb_store_driver_error::sql_query_error::SqlQueryError::from(error)
+            error
         }
         ClusterStatsLockError::Invalid(detail) => {
-            tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(detail)
+            tidb_terror::MysqlError::unknown(detail)
         }
     }
 }

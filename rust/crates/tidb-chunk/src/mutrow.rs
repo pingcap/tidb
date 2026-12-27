@@ -497,11 +497,7 @@ fn zero_column_for_type(field_type: &FieldType) -> Column {
             column
         }
         C::Date | C::Datetime | C::Timestamp => {
-            let kind = match field_type.code() {
-                C::Date => TimeType::Date,
-                C::Timestamp => TimeType::Timestamp,
-                _ => TimeType::DateTime,
-            };
+            let kind = TimeType::from(field_type.code());
             make_mut_row_column(&Datum::Time(
                 Time::new(tidb_datatype::CoreTime::default(), kind, 0).expect("zero time"),
             ))

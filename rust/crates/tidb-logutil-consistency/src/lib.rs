@@ -291,8 +291,8 @@ impl Reporter<'_> {
             Field::new("index_name", Value::Str(self.idx.name.original().to_owned())),
             Field::new("index_cnt", Value::I64(idx_cnt as i64)),
             Field::new("table_cnt", Value::I64(tbl_cnt as i64)),
-            Field::new("missing_handles", Value::Str(self.redact(&sprint_handles(miss_hd)))),
-            Field::new("total_handles", Value::Str(self.redact(&sprint_handles(&full_hd[..display_full_hd_cnt])))),
+            Field::new("missing_handles", Value::Str(self.redact(&tidb_goruntime::sprint_slice(miss_hd)))),
+            Field::new("total_handles", Value::Str(self.redact(&tidb_goruntime::sprint_slice(&full_hd[..display_full_hd_cnt])))),
         ];
         if self.enable_redact_log != REDACT_LOG_ENABLE {
             if let Some(store) = &self.storage {
@@ -442,12 +442,6 @@ impl Reporter<'_> {
             record_string(tbl_row).into(),
         ])
     }
-}
-
-/// Go `fmt.Sprint([]kv.Handle)`.
-fn sprint_handles(handles: &[Handle]) -> String {
-    let rendered: Vec<String> = handles.iter().map(ToString::to_string).collect();
-    format!("[{}]", rendered.join(" "))
 }
 
 #[cfg(test)]

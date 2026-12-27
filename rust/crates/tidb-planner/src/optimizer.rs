@@ -31,6 +31,8 @@
 //! optimization from `LogicalCTE.DeriveStats`, and `physicalOptimize` with
 //! `recordUsedItemStatsStatus`.
 
+use tidb_planner_core_base::PlanTree;
+use tidb_model::TableInfoHolder;
 use crate::resolve_indices::ResolveIndices;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};

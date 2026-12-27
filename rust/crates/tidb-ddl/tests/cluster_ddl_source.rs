@@ -76,7 +76,7 @@ fn register_mdl(store: &mut MetaStore, mdl: &MdlInfoUpdate, job_id: i64, version
         buffer: state.worker.step_buffer.clone(),
         sql: state.worker.step_sql.clone(),
         start_mode: state.worker.start_mode,
-        step_ctx: state.worker.step_ctx.clone(), schema_ver: state.worker.schema_ver.clone(), seq_allocator: state.worker.seq_allocator.clone(),
+        step_ctx: state.worker.step_ctx.clone(), schema_ver: state.worker.schema_ver.clone(), seq_allocator: state.worker.seq_allocator.clone(), check_owner: state.worker.check_owner.clone(),
     };
     mdl.register(&step, 30_000, job_id, version, owner).unwrap();
     drop(step);
@@ -530,7 +530,7 @@ fn persisted_catalog_actions_share_sync_and_history_lifecycle() {
                 keyspace: state.worker.keyspace,
                 pool: state.worker.sess_pool.clone(), buffer: state.worker.step_buffer.clone(),
                 sql: state.worker.step_sql.clone(), start_mode: state.worker.start_mode,
-                step_ctx: state.worker.step_ctx.clone(), schema_ver: state.worker.schema_ver.clone(), seq_allocator: state.worker.seq_allocator.clone(),
+                step_ctx: state.worker.step_ctx.clone(), schema_ver: state.worker.schema_ver.clone(), seq_allocator: state.worker.seq_allocator.clone(), check_owner: state.worker.check_owner.clone(),
             };
             mdl.register(&session, 20_000 + phases as u64, job.id, step.write.schema_version, "first-owner").unwrap();
             let rows = session.execute(20_000 + phases as u64,
@@ -812,6 +812,18 @@ fn the_step_barrier_leaves_the_next_schema_version_to_the_syncer() {
     }
 }
 
+/// What the history keeps of a cancelled job's submitted arguments: Go
+/// `finishDDLJob` drops those of a CREATE TABLES job, which may be too large.
+fn cancelled_raw_args(
+    action: ActionType,
+    raw: Option<tidb_model::PersistedRawJson>,
+) -> Option<tidb_model::PersistedRawJson> {
+    if action == ActionType::ACTION_CREATE_TABLES {
+        return Some(serde_json::from_str("null").unwrap());
+    }
+    raw
+}
+
 #[test]
 fn persisted_cancellation_precedes_forward_action() {
     let mut store = bootstrapped();
@@ -851,7 +863,7 @@ fn persisted_cancellation_precedes_forward_action() {
             tidb_errno::errcode::ErrCancelledDDLJob as isize,
             "{action}"
         );
-        assert_eq!(job.raw_args, raw);
+        assert_eq!(job.raw_args, cancelled_raw_args(action, raw));
         assert_eq!(
             job.error.as_ref().unwrap().read().rfc_code(),
             "ddl:8214",
@@ -1140,8 +1152,7 @@ fn persisted_errors_keep_the_same_codes_as_direct_ddl() {
         ),
         (
             DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&["db".into(), "t".into()]),
+                tidb_infoschema::err_table_not_exists("db", "t"),
             ),
             1146,
         ),
@@ -2067,7 +2078,7 @@ fn persisted_actions_cancel_through_shared_worker_without_schema_changes() {
             finished.error.as_ref().unwrap().read().code().value(),
             expected_code as isize
         );
-        assert_eq!(finished.raw_args, raw_args);
+        assert_eq!(finished.raw_args, cancelled_raw_args(action, raw_args));
         assert_eq!(
             finished.binlog_info.as_ref().unwrap().read().finished_ts,
             10_000
@@ -2129,7 +2140,7 @@ fn persisted_action_decode_errors_use_shared_cancellation() {
             tidb_ddl_build::plan_error::ddl_job_error_to_sql_error(&error).code,
             1105
         );
-        assert_eq!(finished.raw_args, raw_args);
+        assert_eq!(finished.raw_args, cancelled_raw_args(action, raw_args));
         assert_eq!(
             load_info_schema(&mut store).unwrap().schema_meta_version(),
             catalog.schema_meta_version()

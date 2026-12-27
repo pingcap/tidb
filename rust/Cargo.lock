@@ -1307,6 +1307,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-chunk",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -4447,6 +4448,7 @@ name = "tidb-autoid"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dbterror",
  "tidb-dev-unify",
  "tidb-disk",
@@ -4491,6 +4493,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-ddl",
@@ -4610,6 +4613,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -4666,7 +4670,6 @@ dependencies = [
  "tidb-sqlescape",
  "tidb-sqlexec",
  "tidb-sqlkiller",
- "tidb-store-driver-error",
  "tidb-store-driver-txn",
  "tidb-systimemon",
  "tidb-table",
@@ -4800,6 +4803,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-cpu",
  "tidb-dev-unify",
  "tidb-disk",
@@ -4840,6 +4844,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-domain-serverinfo",
@@ -4863,6 +4868,7 @@ name = "tidb-cgmon"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -4942,6 +4948,7 @@ dependencies = [
  "tidb-charset",
  "tidb-checksum",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-cpu",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -4991,11 +4998,13 @@ dependencies = [
  "tidb-cgroup",
  "tidb-charset",
  "tidb-chunk",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-go-strconv",
  "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-intest",
@@ -5057,6 +5066,7 @@ dependencies = [
  "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
+ "tidb-log",
  "tidb-logutil",
  "tidb-naming",
  "tidb-resourcegroup-ruv2",
@@ -5085,8 +5095,10 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tidb-config-configtypes",
  "tidb-config-kerneltype",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-jemalloc",
  "toml",
@@ -5096,6 +5108,7 @@ dependencies = [
 name = "tidb-config-kerneltype"
 version = "0.0.0"
 dependencies = [
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-jemalloc",
 ]
@@ -5212,6 +5225,7 @@ dependencies = [
 name = "tidb-copr-metrics"
 version = "0.0.0"
 dependencies = [
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-intest",
@@ -5249,6 +5263,7 @@ dependencies = [
  "nix",
  "pprof",
  "prost",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-intest",
@@ -5265,6 +5280,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
  "tidb-chunk",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -5312,6 +5328,7 @@ dependencies = [
  "smol_str",
  "tidb-cgroup",
  "tidb-charset",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-dbterror",
  "tidb-dev-unify",
@@ -5423,6 +5440,7 @@ dependencies = [
  "tidb-filter",
  "tidb-gcutil",
  "tidb-go-rand",
+ "tidb-go-semver",
  "tidb-go-strconv",
  "tidb-go-time-layout",
  "tidb-go-zoneinfo",
@@ -5491,7 +5509,6 @@ dependencies = [
  "tidb-sqlexec",
  "tidb-sqlkiller",
  "tidb-stats",
- "tidb-store-driver-error",
  "tidb-store-driver-txn",
  "tidb-store-helper",
  "tidb-structure",
@@ -5524,6 +5541,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-failpoint",
@@ -5628,7 +5646,6 @@ dependencies = [
  "tidb-sqlexec",
  "tidb-sqlkiller",
  "tidb-stats",
- "tidb-store-driver-error",
  "tidb-store-driver-txn",
  "tidb-syssession",
  "tidb-systimemon",
@@ -5656,6 +5673,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -5717,6 +5735,7 @@ dependencies = [
  "tidb-build-tags",
  "tidb-cgroup",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -5778,6 +5797,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-dbterror",
  "tidb-ddl-bdr",
@@ -5847,6 +5867,7 @@ dependencies = [
 name = "tidb-ddl-logutil"
 version = "0.0.0"
 dependencies = [
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-intest",
@@ -5863,6 +5884,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-ddl",
@@ -5917,6 +5939,7 @@ dependencies = [
  "serde_json",
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -5990,6 +6013,7 @@ name = "tidb-ddl-resourcegroup"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-goruntime",
@@ -6011,6 +6035,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-ddl-logutil",
  "tidb-ddl-serverstate",
  "tidb-ddl-util",
@@ -6041,6 +6066,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -6076,6 +6102,7 @@ version = "0.0.0"
 dependencies = [
  "serde_json",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
  "tidb-ddl-logutil",
@@ -6122,6 +6149,7 @@ dependencies = [
 name = "tidb-ddl-util"
 version = "0.0.0"
 dependencies = [
+ "tidb-config-kerneltype",
  "tidb-ddl-logutil",
  "tidb-dev-unify",
  "tidb-goruntime",
@@ -6138,6 +6166,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
  "tidb-charset",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -6154,7 +6183,6 @@ dependencies = [
  "tidb-sqlkiller",
  "tidb-tracing",
  "tikv-client",
- "tracing",
 ]
 
 [[package]]
@@ -6523,6 +6551,7 @@ dependencies = [
  "tidb-jemalloc",
  "tikv-client",
  "tikv-client-farmhash",
+ "tikv-client-gostd",
  "tikv-client-kvproto",
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
@@ -6605,6 +6634,7 @@ dependencies = [
  "foldhash 0.2.0",
  "hashbrown 0.17.1",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "version_check",
 ]
@@ -6618,6 +6648,7 @@ dependencies = [
  "tempfile",
  "tidb-cgroup",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-failpoint",
@@ -6902,7 +6933,6 @@ dependencies = [
  "tidb-stats-handle-usage-predicatecolumn",
  "tidb-stats-handle-util",
  "tidb-stats-util",
- "tidb-store-driver-error",
  "tidb-store-driver-txn",
  "tidb-structure",
  "tidb-syssession",
@@ -7044,6 +7074,7 @@ dependencies = [
  "serde_json",
  "tidb-cgroup",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-ddl-logutil",
  "tidb-ddl-util",
  "tidb-dev-unify",
@@ -7075,6 +7106,7 @@ name = "tidb-domain-sqlsvrapi"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-dev-unify",
  "tidb-disk",
@@ -7112,6 +7144,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-goruntime",
@@ -7130,6 +7163,7 @@ name = "tidb-driver-error"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dbterror",
  "tidb-dev-unify",
@@ -7160,7 +7194,6 @@ dependencies = [
  "tidb-spill-storage",
  "tidb-sqlexec",
  "tidb-sqlkiller",
- "tidb-store-driver-error",
  "tidb-table",
  "tidb-terror",
  "tidb-traceevent",
@@ -7179,6 +7212,7 @@ dependencies = [
  "parquet",
  "serde_json",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-failpoint",
@@ -7204,6 +7238,7 @@ dependencies = [
  "serde_json",
  "tidb-cgroup",
  "tidb-config-configtypes",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-go-time-layout",
@@ -7223,6 +7258,7 @@ dependencies = [
  "chrono",
  "prometheus",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-dxf",
  "tidb-failpoint",
@@ -7241,6 +7277,7 @@ name = "tidb-dxf-dxfutil"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-dev-unify",
  "tidb-disk",
@@ -7283,6 +7320,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-dev-unify",
@@ -7326,6 +7364,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-dxf",
  "tidb-dxf-metering",
@@ -7490,6 +7529,7 @@ dependencies = [
  "tidb-spill-storage",
  "tidb-sqlexec",
  "tidb-sqlkiller",
+ "tidb-stats-handle-storage",
  "tidb-store-driver-txn",
  "tidb-stringutil",
  "tidb-syssession",
@@ -7502,6 +7542,7 @@ dependencies = [
  "tidb-unistore",
  "tidb-util",
  "tidb-vardef",
+ "tidb-variable",
  "tikv-client",
  "uuid",
 ]
@@ -7517,6 +7558,7 @@ dependencies = [
  "tidb-build-tags",
  "tidb-cgroup",
  "tidb-config-configtypes",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -7604,6 +7646,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-ddl",
@@ -7664,6 +7707,7 @@ dependencies = [
  "serde",
  "tidb-cgroup",
  "tidb-config-configtypes",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -7749,6 +7793,7 @@ name = "tidb-dxf-mock"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-dev-unify",
@@ -7792,6 +7837,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-cpu",
  "tidb-dev-unify",
  "tidb-disk",
@@ -7832,6 +7878,7 @@ name = "tidb-dxf-planner"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-dev-unify",
  "tidb-disk",
@@ -7957,6 +8004,7 @@ dependencies = [
  "tidb-mathutil",
  "tidb-memory",
  "tidb-meta",
+ "tidb-model",
  "tidb-plancodec",
  "tidb-printer",
  "tidb-redact",
@@ -7969,7 +8017,6 @@ dependencies = [
  "tidb-sqlescape",
  "tidb-sqlexec",
  "tidb-sqlkiller",
- "tidb-store-driver-error",
  "tidb-stringutil",
  "tidb-syssession",
  "tidb-table",
@@ -7988,6 +8035,7 @@ dependencies = [
  "tidb-backoff",
  "tidb-cgroup",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-dev-unify",
@@ -8122,6 +8170,7 @@ name = "tidb-errmsg"
 version = "0.0.0"
 dependencies = [
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-intest",
@@ -8148,6 +8197,7 @@ dependencies = [
  "foldhash 0.2.0",
  "prost",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -8211,8 +8261,10 @@ dependencies = [
  "tidb-dbterror",
  "tidb-ddl",
  "tidb-ddl-build",
+ "tidb-ddl-copr",
  "tidb-ddl-jobsubmit",
  "tidb-ddl-label",
+ "tidb-ddl-logutil",
  "tidb-ddl-pdjournal",
  "tidb-ddl-serverstate",
  "tidb-ddl-session",
@@ -8414,6 +8466,7 @@ dependencies = [
  "tidb-charset",
  "tidb-chunk",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -8457,6 +8510,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-chunk",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -8620,6 +8674,7 @@ name = "tidb-executor-internal-applycache"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-goruntime",
@@ -8640,6 +8695,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-charset",
  "tidb-chunk",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -8685,6 +8741,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
  "tidb-chunk",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -8721,6 +8778,7 @@ dependencies = [
  "tidb-charset",
  "tidb-chunk",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-copr",
  "tidb-datatype",
@@ -8764,6 +8822,7 @@ dependencies = [
  "tidb-charset",
  "tidb-chunk",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -8844,6 +8903,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-dev-unify",
@@ -8897,6 +8957,7 @@ dependencies = [
  "tidb-charset",
  "tidb-chunk",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -8943,6 +9004,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-charset",
  "tidb-chunk",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -9008,6 +9070,7 @@ dependencies = [
  "tidb-build-tags",
  "tidb-cgroup",
  "tidb-chunk",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -9084,6 +9147,7 @@ dependencies = [
  "tidb-build-tags",
  "tidb-cgroup",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-dev-unify",
@@ -9149,6 +9213,7 @@ dependencies = [
  "tidb-chunk",
  "tidb-codec",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-datatype",
  "tidb-dbterror",
@@ -9214,6 +9279,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -9249,6 +9315,7 @@ dependencies = [
  "tidb-charset",
  "tidb-chunk",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -9289,6 +9356,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -9326,6 +9394,7 @@ dependencies = [
  "chrono",
  "tidb-cgroup",
  "tidb-charset",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -9368,6 +9437,7 @@ dependencies = [
  "tidb-ast",
  "tidb-cgroup",
  "tidb-chunk",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -9416,6 +9486,7 @@ name = "tidb-extworkload"
 version = "0.0.0"
 dependencies = [
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-intest",
@@ -9457,6 +9528,7 @@ name = "tidb-filter"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-go-regexp",
@@ -9488,6 +9560,7 @@ name = "tidb-format"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-goruntime",
@@ -9507,6 +9580,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-charset",
  "tidb-chunk",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -9529,6 +9603,7 @@ name = "tidb-funcdep"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-goruntime",
@@ -9548,6 +9623,7 @@ dependencies = [
  "chrono",
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -9559,15 +9635,22 @@ dependencies = [
  "tidb-jemalloc",
  "tidb-kv",
  "tidb-logutil",
+ "tidb-mathutil",
  "tidb-memory",
  "tidb-model",
+ "tidb-plancodec",
+ "tidb-redact",
  "tidb-resolve",
+ "tidb-sessionstates",
  "tidb-spill-storage",
  "tidb-sqlescape",
  "tidb-sqlexec",
  "tidb-sqlkiller",
+ "tidb-terror",
+ "tidb-traceevent",
  "tidb-tracing",
  "tidb-vardef",
+ "tidb-variable",
  "tikv-client",
 ]
 
@@ -9651,7 +9734,6 @@ dependencies = [
  "tidb-sqlescape",
  "tidb-sqlexec",
  "tidb-sqlkiller",
- "tidb-store-driver-error",
  "tidb-store-driver-txn",
  "tidb-systimemon",
  "tidb-table",
@@ -9697,7 +9779,6 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "rustls",
- "rustls-pemfile",
  "rustls-platform-verifier",
  "serde",
  "serde_json",
@@ -9782,12 +9863,9 @@ dependencies = [
 name = "tidb-go-strconv"
 version = "0.0.0"
 dependencies = [
- "itoa",
- "memchr",
- "simdutf8",
  "tidb-dev-unify",
  "tidb-jemalloc",
- "utf8_iter",
+ "tikv-client-gostd",
 ]
 
 [[package]]
@@ -9797,6 +9875,7 @@ dependencies = [
  "chrono",
  "serde",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-go-zoneinfo",
@@ -9820,6 +9899,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-go-strconv",
  "tidb-jemalloc",
+ "tikv-client-gostd",
 ]
 
 [[package]]
@@ -9875,6 +9955,7 @@ dependencies = [
  "tidb-goruntime",
  "tidb-hack",
  "tidb-jemalloc",
+ "tikv-client-gostd",
  "tokio",
 ]
 
@@ -9887,7 +9968,6 @@ dependencies = [
  "http-body",
  "hyper",
  "rustls",
- "rustls-pemfile",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-jemalloc",
@@ -9917,6 +9997,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dbterror",
  "tidb-dev-unify",
@@ -10116,6 +10197,7 @@ name = "tidb-infoschema-isvalidator"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-goruntime",
@@ -10138,6 +10220,7 @@ dependencies = [
  "tidb-ast",
  "tidb-cgroup",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpuprofile",
  "tidb-datatype",
@@ -10217,6 +10300,7 @@ dependencies = [
  "tidb-build-tags",
  "tidb-cgroup",
  "tidb-config-configtypes",
+ "tidb-config-kerneltype",
  "tidb-cpu",
  "tidb-dev-unify",
  "tidb-disk",
@@ -10273,6 +10357,7 @@ name = "tidb-ingestor-globalsort-orphandata"
 version = "0.0.0"
 dependencies = [
  "prometheus",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-gocontext",
@@ -10393,6 +10478,7 @@ dependencies = [
  "tempfile",
  "tidb-cgroup",
  "tidb-config-configtypes",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -10463,6 +10549,7 @@ dependencies = [
  "tidb-build-tags",
  "tidb-cgroup",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -10555,10 +10642,13 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "tempfile",
  "tidb-cgroup",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dbterror",
+ "tidb-ddl-logutil",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -10611,6 +10701,7 @@ dependencies = [
  "foldhash 0.2.0",
  "hashbrown 0.17.1",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-goruntime",
@@ -10650,6 +10741,7 @@ name = "tidb-lightning-backend"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -10676,6 +10768,7 @@ name = "tidb-lightning-backend-encode"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-failpoint",
@@ -10701,6 +10794,7 @@ dependencies = [
  "tidb-build-tags",
  "tidb-cgroup",
  "tidb-chunk",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -10771,6 +10865,7 @@ dependencies = [
  "tempfile",
  "tidb-cgroup",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -10801,6 +10896,7 @@ dependencies = [
  "tempfile",
  "tidb-cgroup",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -10823,6 +10919,7 @@ name = "tidb-lightning-importdef"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-goruntime",
@@ -10843,6 +10940,7 @@ dependencies = [
  "regex",
  "rustix",
  "serde",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-gocontext",
  "tidb-goruntime",
@@ -10902,6 +11000,7 @@ dependencies = [
  "tempfile",
  "tidb-cgroup",
  "tidb-charset",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-dumpformat-parquetfile",
@@ -10946,6 +11045,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-ddl-build",
  "tidb-dev-unify",
@@ -10993,6 +11093,7 @@ dependencies = [
  "serde_json",
  "tidb-config-configtypes",
  "tidb-dev-unify",
+ "tidb-go-strconv",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-jemalloc",
@@ -11007,6 +11108,7 @@ dependencies = [
  "log",
  "regex",
  "serde_json",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-hack",
@@ -11025,6 +11127,7 @@ dependencies = [
  "serde_json",
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dbterror",
  "tidb-dev-unify",
@@ -11058,6 +11161,7 @@ dependencies = [
  "aes",
  "getrandom 0.4.3",
  "tempfile",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-intest",
@@ -11090,6 +11194,7 @@ dependencies = [
  "serde_json",
  "tidb-allocator-stats",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dbterror",
  "tidb-dev-unify",
  "tidb-errno",
@@ -11118,6 +11223,7 @@ dependencies = [
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -11193,6 +11299,7 @@ dependencies = [
  "chrono",
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dbterror",
  "tidb-dev-unify",
@@ -11222,6 +11329,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
  "tidb-charset",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -11279,6 +11387,7 @@ dependencies = [
 name = "tidb-metaservice"
 version = "0.0.0"
 dependencies = [
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-intest",
@@ -11396,6 +11505,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dbterror",
  "tidb-dev-unify",
@@ -11433,6 +11543,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -11546,6 +11657,7 @@ dependencies = [
  "tidb-ast",
  "tidb-aws-sdk",
  "tidb-azure-sdk",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-go-httpproxy",
@@ -11592,6 +11704,7 @@ version = "0.0.0"
 dependencies = [
  "prometheus",
  "serde_json",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-go-url",
  "tidb-goruntime",
@@ -11635,6 +11748,7 @@ name = "tidb-owner"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -11765,6 +11879,7 @@ version = "0.0.0"
 dependencies = [
  "memchr",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-goruntime",
@@ -11784,6 +11899,7 @@ version = "0.0.0"
 dependencies = [
  "futures",
  "rustls",
+ "tidb-config-kerneltype",
  "tidb-ddl-util",
  "tidb-dev-unify",
  "tidb-goruntime",
@@ -11805,6 +11921,7 @@ name = "tidb-pdhelper"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -11836,6 +11953,7 @@ dependencies = [
  "tidb-ast",
  "tidb-cgroup",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -11864,6 +11982,7 @@ dependencies = [
  "prost",
  "snap",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-go-strconv",
@@ -12033,7 +12152,9 @@ dependencies = [
  "tidb-ast",
  "tidb-cgroup",
  "tidb-charset",
+ "tidb-chunk",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-copr",
  "tidb-datatype",
@@ -12104,6 +12225,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -12144,6 +12266,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -12176,6 +12299,7 @@ name = "tidb-planner-core-cost"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -12207,6 +12331,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -12256,6 +12381,7 @@ name = "tidb-planner-core-metrics"
 version = "0.0.0"
 dependencies = [
  "prometheus",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-intest",
@@ -12275,6 +12401,7 @@ dependencies = [
  "tidb-ast",
  "tidb-cgroup",
  "tidb-charset",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-copr",
  "tidb-datatype",
@@ -12337,6 +12464,7 @@ dependencies = [
  "smallvec",
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-copr",
  "tidb-datatype",
@@ -12396,6 +12524,7 @@ name = "tidb-planner-core-partidx"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -12435,6 +12564,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-charset",
  "tidb-chunk",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-copr",
  "tidb-cpu",
@@ -12502,6 +12632,7 @@ name = "tidb-planner-core-rule-util"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -12538,6 +12669,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -12574,6 +12706,7 @@ name = "tidb-planner-coreusage"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -12605,6 +12738,7 @@ name = "tidb-planner-costusage"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-failpoint",
@@ -12656,6 +12790,7 @@ dependencies = [
  "tidb-ast",
  "tidb-cgroup",
  "tidb-config-configtypes",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -12701,6 +12836,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-ddl",
@@ -12753,6 +12889,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -12791,6 +12928,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -12827,6 +12965,7 @@ dependencies = [
  "tidb-charset",
  "tidb-chunk",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -12867,6 +13006,7 @@ name = "tidb-planner-util-domainmisc"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-dev-unify",
  "tidb-disk",
@@ -12962,6 +13102,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -13047,6 +13188,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-go-net",
  "tidb-goruntime",
@@ -13065,6 +13207,7 @@ dependencies = [
  "flate2",
  "prost",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-cpuprofile",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -13136,6 +13279,7 @@ dependencies = [
  "tidb-charset",
  "tidb-chunk",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-copr",
  "tidb-cpu",
@@ -13198,6 +13342,7 @@ name = "tidb-ranger-context"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -13232,6 +13377,7 @@ name = "tidb-regexpr-router"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-filter",
@@ -13254,6 +13400,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "getrandom 0.4.3",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-gocontext",
@@ -13271,6 +13418,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-goruntime",
@@ -13290,6 +13438,7 @@ dependencies = [
  "chrono",
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -13362,6 +13511,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-cpu",
  "tidb-dev-unify",
  "tidb-disk",
@@ -13434,6 +13584,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-cpu",
  "tidb-dev-unify",
  "tidb-disk",
@@ -13527,6 +13678,7 @@ dependencies = [
  "smallvec",
  "tidb-cgroup",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -13552,6 +13704,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -13657,6 +13810,7 @@ dependencies = [
  "fs4",
  "rustix",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -13685,6 +13839,7 @@ name = "tidb-sem-compat"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -13717,6 +13872,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -13750,6 +13906,7 @@ name = "tidb-serialization"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-failpoint",
@@ -14008,6 +14165,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-charset",
  "tidb-chunk",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -14034,6 +14192,7 @@ name = "tidb-server-internal-dump"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-failpoint",
@@ -14061,6 +14220,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -14203,6 +14363,7 @@ dependencies = [
  "tidb-lock",
  "tidb-log",
  "tidb-logutil",
+ "tidb-logutil-consistency",
  "tidb-mathutil",
  "tidb-memory",
  "tidb-memoryusagealarm",
@@ -14352,6 +14513,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-chunk",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-copr",
  "tidb-cpu",
@@ -14384,6 +14546,7 @@ dependencies = [
  "tidb-jemalloc",
  "tidb-kv",
  "tidb-lexer",
+ "tidb-log",
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",
@@ -14439,6 +14602,7 @@ dependencies = [
  "chrono",
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -14490,6 +14654,7 @@ dependencies = [
  "tempfile",
  "tidb-cgroup",
  "tidb-config-deploymode",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-datatype",
  "tidb-dbterror",
@@ -14522,6 +14687,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-ddl",
@@ -14568,9 +14734,11 @@ dependencies = [
  "tidb-store-driver-txn",
  "tidb-systimemon",
  "tidb-table",
+ "tidb-terror",
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-unistore",
+ "tidb-variable",
  "tikv-client",
 ]
 
@@ -14581,6 +14749,7 @@ dependencies = [
  "chrono",
  "foldhash 0.2.0",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -14613,6 +14782,7 @@ dependencies = [
  "foldhash 0.2.0",
  "hashbrown 0.17.1",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-failpoint",
@@ -14663,6 +14833,7 @@ version = "0.0.0"
 dependencies = [
  "tempfile",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-failpoint",
@@ -14698,6 +14869,7 @@ dependencies = [
  "tidb-ast",
  "tidb-cgroup",
  "tidb-chunk",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -14723,6 +14895,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -14778,6 +14951,7 @@ dependencies = [
  "tidb-config",
  "tidb-config-configtypes",
  "tidb-config-deploymode",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-go-strconv",
  "tidb-goruntime",
@@ -14803,6 +14977,7 @@ dependencies = [
  "tidb-charset",
  "tidb-chunk",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -14827,6 +15002,7 @@ dependencies = [
  "tidb-memory",
  "tidb-memoryusagealarm",
  "tidb-model",
+ "tidb-murmur3",
  "tidb-mysql",
  "tidb-plancodec",
  "tidb-printer",
@@ -14860,6 +15036,7 @@ name = "tidb-stats-asyncload"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-goruntime",
@@ -14881,6 +15058,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -14944,6 +15122,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -15000,6 +15179,7 @@ dependencies = [
  "tidb-build-tags",
  "tidb-cgroup",
  "tidb-charset",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -15059,6 +15239,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-dev-unify",
@@ -15109,6 +15290,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-dev-unify",
@@ -15157,6 +15339,7 @@ dependencies = [
  "tidb-build-tags",
  "tidb-cgroup",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-dev-unify",
@@ -15207,6 +15390,7 @@ dependencies = [
  "foldhash 0.2.0",
  "rand",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -15242,6 +15426,7 @@ name = "tidb-stats-handle-cache-internal-testutil"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -15287,6 +15472,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-ddl-notifier",
@@ -15345,6 +15531,7 @@ dependencies = [
  "tidb-build-tags",
  "tidb-cgroup",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-cpuprofile",
@@ -15386,7 +15573,6 @@ dependencies = [
  "tidb-stats-handle-logutil",
  "tidb-stats-handle-storage",
  "tidb-stats-handle-util",
- "tidb-store-driver-error",
  "tidb-store-driver-txn",
  "tidb-systimemon",
  "tidb-table",
@@ -15401,6 +15587,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -15423,6 +15610,7 @@ name = "tidb-stats-handle-internal"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -15455,6 +15643,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -15501,7 +15690,6 @@ dependencies = [
  "tidb-sqlkiller",
  "tidb-stats-handle-types",
  "tidb-stats-handle-util",
- "tidb-store-driver-error",
  "tidb-store-driver-txn",
  "tidb-syssession",
  "tidb-systimemon",
@@ -15516,6 +15704,7 @@ dependencies = [
 name = "tidb-stats-handle-logutil"
 version = "0.0.0"
 dependencies = [
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-intest",
@@ -15546,6 +15735,7 @@ dependencies = [
  "tidb-build-tags",
  "tidb-cgroup",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-copr",
  "tidb-cpu",
@@ -15600,11 +15790,13 @@ dependencies = [
  "tidb-stats-handle-usage-predicatecolumn",
  "tidb-stats-handle-util",
  "tidb-stats-util",
- "tidb-store-driver-error",
  "tidb-store-driver-txn",
  "tidb-syssession",
  "tidb-systimemon",
  "tidb-table",
+ "tidb-tblctx",
+ "tidb-terror",
+ "tidb-timeutil",
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-unistore",
@@ -15625,6 +15817,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-config",
  "tidb-config-configtypes",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -15684,6 +15877,7 @@ name = "tidb-stats-handle-types"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -15717,6 +15911,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-dev-unify",
@@ -15781,6 +15976,7 @@ dependencies = [
  "chrono",
  "foldhash 0.2.0",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-goruntime",
@@ -15801,6 +15997,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -15849,6 +16046,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -15901,6 +16099,7 @@ name = "tidb-stats-handle-util-test"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -15955,6 +16154,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-chunk",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -15992,6 +16192,7 @@ name = "tidb-store"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -16018,6 +16219,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-dev-unify",
  "tidb-disk",
@@ -16055,6 +16257,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-dev-unify",
  "tidb-disk",
@@ -16164,6 +16367,7 @@ dependencies = [
  "serde",
  "tidb-cgroup",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -16207,6 +16411,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-dbterror",
  "tidb-dev-unify",
  "tidb-disk",
@@ -16255,6 +16460,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -16276,6 +16482,7 @@ dependencies = [
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
+ "tidb-log",
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",
@@ -16317,6 +16524,7 @@ dependencies = [
 name = "tidb-systimemon"
 version = "0.0.0"
 dependencies = [
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-intest",
@@ -16363,6 +16571,7 @@ dependencies = [
  "tidb-charset",
  "tidb-chunk",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-datatype",
  "tidb-dbterror",
@@ -16405,7 +16614,6 @@ dependencies = [
  "tidb-sqlescape",
  "tidb-sqlexec",
  "tidb-sqlkiller",
- "tidb-store-driver-error",
  "tidb-stringutil",
  "tidb-table",
  "tidb-tablecodec",
@@ -16429,6 +16637,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-filter",
@@ -16478,6 +16687,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-charset",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dbterror",
  "tidb-dev-unify",
@@ -16516,6 +16726,7 @@ dependencies = [
  "chrono",
  "tidb-autoid",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -16561,6 +16772,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-charset",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -16623,6 +16835,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -16697,6 +16910,7 @@ name = "tidb-texttree"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-goruntime",
@@ -16724,6 +16938,7 @@ name = "tidb-tiflash"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-goruntime",
@@ -16744,6 +16959,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-dbterror",
  "tidb-dev-unify",
  "tidb-errno",
@@ -16772,6 +16988,7 @@ dependencies = [
  "chrono",
  "tidb-cgroup",
  "tidb-config-configtypes",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-dev-unify",
  "tidb-disk",
@@ -16813,6 +17030,7 @@ dependencies = [
  "chrono",
  "prometheus",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-dev-unify",
  "tidb-disk",
@@ -16854,6 +17072,7 @@ dependencies = [
  "serde_json",
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -16901,6 +17120,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dbterror",
  "tidb-dev-unify",
@@ -16932,6 +17152,7 @@ name = "tidb-topsql"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-cpuprofile",
  "tidb-dev-unify",
  "tidb-disk",
@@ -16963,6 +17184,7 @@ dependencies = [
  "hex",
  "prost",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-cpuprofile",
  "tidb-dev-unify",
  "tidb-disk",
@@ -16993,6 +17215,7 @@ dependencies = [
  "prost",
  "tidb-cgroup",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -17028,6 +17251,7 @@ name = "tidb-topsql-reporter-metrics"
 version = "0.0.0"
 dependencies = [
  "prometheus",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-intest",
@@ -17056,6 +17280,7 @@ dependencies = [
  "foldhash 0.2.0",
  "hashbrown 0.17.1",
  "indexmap",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-intest",
@@ -17128,6 +17353,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-charset",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -17202,6 +17428,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-dev-unify",
  "tidb-disk",
@@ -17238,6 +17465,7 @@ name = "tidb-ttl-metrics"
 version = "0.0.0"
 dependencies = [
  "prometheus",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-intest",
@@ -17257,6 +17485,7 @@ dependencies = [
  "tidb-ast",
  "tidb-cgroup",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -17319,6 +17548,7 @@ version = "0.0.0"
 dependencies = [
  "serde_json",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-failpoint",
@@ -17341,6 +17571,7 @@ dependencies = [
  "prost",
  "tidb-cgroup",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -17416,6 +17647,7 @@ dependencies = [
  "tidb-mathutil",
  "tidb-memory",
  "tidb-model",
+ "tidb-murmur3",
  "tidb-mysql",
  "tidb-plancodec",
  "tidb-printer",
@@ -17487,6 +17719,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -17509,6 +17742,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
  "tidb-codec",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -17549,6 +17783,7 @@ version = "0.0.0"
 dependencies = [
  "nix",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
  "tidb-dbterror",
@@ -17596,6 +17831,7 @@ name = "tidb-util-config"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -17624,6 +17860,7 @@ name = "tidb-util-disttask"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-domain-serverinfo",
@@ -17655,6 +17892,7 @@ name = "tidb-util-regionsplit"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -17837,6 +18075,7 @@ dependencies = [
  "tidb-ast",
  "tidb-cgroup",
  "tidb-config-configtypes",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
  "tidb-dev-unify",
@@ -17879,6 +18118,7 @@ dependencies = [
  "tidb-build-tags",
  "tidb-cgroup",
  "tidb-config",
+ "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
  "tidb-datatype",
@@ -17999,6 +18239,7 @@ dependencies = [
  "take_mut",
  "thiserror 2.0.19",
  "tikv-client-farmhash",
+ "tikv-client-gostd",
  "tikv-client-kvproto",
  "tokio",
  "tonic",
@@ -18010,6 +18251,18 @@ dependencies = [
 [[package]]
 name = "tikv-client-farmhash"
 version = "0.1.0"
+
+[[package]]
+name = "tikv-client-gostd"
+version = "0.1.0"
+dependencies = [
+ "base64-simd",
+ "itoa",
+ "libc",
+ "memchr",
+ "simdutf8",
+ "utf8_iter",
+]
 
 [[package]]
 name = "tikv-client-kvproto"

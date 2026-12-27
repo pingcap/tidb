@@ -1,6 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-pub(crate) mod base64;
 pub mod collectors;
 mod dns;
 pub(crate) mod duration;
@@ -9,12 +8,10 @@ mod failpoint;
 pub(crate) mod fx_hash;
 pub mod iter;
 mod misc;
-pub mod monotonic;
 mod pd_interceptor;
 mod rate_limit;
 pub(crate) mod request_source;
 mod ru;
-pub(crate) mod strconv;
 pub(crate) mod sync;
 mod ts_set;
 

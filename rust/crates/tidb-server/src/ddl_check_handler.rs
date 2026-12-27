@@ -71,17 +71,16 @@ pub(crate) fn serve(
         session
             .set_internal_system_var("tidb_enable_fast_table_check", "ON")
             .map_err(|error| error.to_string())?;
-        let quote = |s: &str| format!("`{}`", s.replace('`', "``"));
         let sql = format!(
             "admin check index {}.{} {}",
-            quote(db),
-            quote(table),
-            quote(index)
+            tidb_ast::back_quote(db),
+            tidb_ast::back_quote(table),
+            tidb_ast::back_quote(index)
         );
         let executed = session
             .parse_at_statement_boundary(&sql)
             .map_err(|error| {
-                tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(error.to_string())
+                tidb_terror::MysqlError::unknown(error.to_string())
             })
             .and_then(|stmt| session.node_conn().execute_stmt(&sql, &stmt));
         let mut result =

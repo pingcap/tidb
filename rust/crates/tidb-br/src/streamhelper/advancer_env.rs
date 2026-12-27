@@ -375,14 +375,7 @@ impl<PdC: tikv_client::PdClient> tikv_client::transaction::range_task::RangeTask
     ) -> (tikv_client::transaction::range_task::TaskStat, tikv_client::Result<()>) {
         // The runner sees physical region bounds; the resolver takes the
         // logical ones (Go's codec PD client decodes them).
-        let range = match self.keyspace {
-            tikv_client::request::Keyspace::Enable { keyspace_id } => {
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
-                    .and_then(|codec| codec.decode_range(&range.0, &range.1))
-            }
-            _ => Ok(range),
-        };
-        let (start, end) = match range {
+        let (start, end) = match self.keyspace.decode_range(&range.0, &range.1) {
             Ok(range) => range,
             Err(error) => return (tikv_client::transaction::range_task::TaskStat::default(), Err(error)),
         };
@@ -427,14 +420,7 @@ impl<PdC: tikv_client::PdClient> TikvLockResolver<PdC> {
 
 impl<PdC: tikv_client::PdClient> LockResolverEnv for TikvLockResolver<PdC> {
     fn resolve_locks_on_range(&self, _ctx: &Context, start_key: &[u8], end_key: &[u8], plan: ResolveLockPlan) -> Result<()> {
-        let (start, end) = match self.keyspace {
-            tikv_client::request::Keyspace::Enable { keyspace_id } => {
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
-                    .map_err(crate::pdclient::from_client_error)?
-                    .encode_range(start_key, end_key)
-            }
-            _ => (start_key.to_vec(), end_key.to_vec()),
-        };
+        let (start, end) = self.keyspace.encode_range(start_key, end_key);
         let handler = AdvancerResolveLocksHandler { resolver: Arc::clone(&self.resolver), plan, keyspace: self.keyspace };
         let runner = tikv_client::transaction::range_task::Runner::new(
             "advancer-resolve-locks-runner",

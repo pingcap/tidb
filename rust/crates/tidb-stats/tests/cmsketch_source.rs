@@ -24,16 +24,17 @@ use tidb_goruntime::sync::RwLock;
 
 use chrono::Utc;
 use tidb_datatype::Datum;
+use tidb_murmur3::{sum128, Hash128};
 use tidb_stats::cmsketch::encode_integer_datum_value;
 use tidb_stats::{
     cm_sketch_and_top_n_from_proto, decode_cmsketch,
     decode_cmsketch_and_embedded_topn, decode_cmsketch_and_topn, encode_cmsketch_and_topn,
-    encode_cmsketch_without_topn, find_top_n, get_merged_topn_from_sorted_slice, hash_bytes,
+    encode_cmsketch_without_topn, find_top_n, get_merged_topn_from_sorted_slice,
     merge_topn, merge_topn_and_update_cmsketch, new_cmsketch_and_topn,
     query_top_n, query_value, sort_topn_meta,
     topn_between_count, topn_decoded_string, topn_display_string, topn_lower_bound,
     topn_meta_compare, topn_min_count, topn_total_count, CmsSketch, CmsSketchProto,
-    CmsSketchProtoRow, CmsSketchProtoTopN, CodecError, Hash128, MergeError, SharedTopNBytes, TopN,
+    CmsSketchProtoRow, CmsSketchProtoTopN, CodecError, MergeError, SharedTopNBytes, TopN,
     TopNEntry,
 };
 
@@ -815,58 +816,6 @@ impl GoZipf {
 }
 
 #[test]
-fn murmur3_hash_vectors_match_go_sum128() {
-    assert_eq!(hash_bytes(b""), Hash128 { h1: 0, h2: 0 });
-    assert_eq!(
-        hash_bytes(b"foo"),
-        Hash128 {
-            h1: 0xe271_8657_01f5_4561,
-            h2: 0x7eaf_87e4_2bba_7d87,
-        }
-    );
-    assert_eq!(
-        hash_bytes(b"hello"),
-        Hash128 {
-            h1: 0xcbd8_a7b3_41bd_9b02,
-            h2: 0x5b1e_906a_48ae_1d19,
-        }
-    );
-    assert_eq!(
-        hash_bytes(&[0x08, 0x00]),
-        Hash128 {
-            h1: 0x14ba_c8a2_2eeb_28fe,
-            h2: 0x04a9_c79e_11a3_63d1,
-        }
-    );
-    assert_eq!(
-        hash_bytes(&[0x08, 0x5e]),
-        Hash128 {
-            h1: 0xd71c_3eda_ab65_eefd,
-            h2: 0x8081_7e8a_ab48_56b6,
-        }
-    );
-}
-
-#[test]
-fn murmur3_streaming_matches_each_split_and_tail_length() {
-    use tidb_stats::cmsketch::Murmur3Hasher128;
-
-    let bytes: Vec<_> = (0..97).map(|n| (n * 41 + 9) as u8).collect();
-    for end in 0..=bytes.len() {
-        let expected = hash_bytes(&bytes[..end]);
-        for first in 0..=end {
-            for second in first..=end {
-                let mut hash = Murmur3Hasher128::default();
-                hash.write(&bytes[..first]);
-                hash.write(&bytes[first..second]);
-                hash.write(&bytes[second..end]);
-                assert_eq!(hash.finish(), expected, "split {first}/{second}/{end}");
-            }
-        }
-    }
-}
-
-#[test]
 fn source_bucket_index_uses_hash_stride_and_width() {
     let sketch = CmsSketch::new(3, 8);
     let hash = Hash128 { h1: 7, h2: 13 };
@@ -893,7 +842,7 @@ fn source_query_boundary_and_default_value_are_byte_scoped() {
 
     sketch.calc_default_value_for_analyze(0);
     assert_eq!(sketch.default_value(), 3);
-    sketch.sub_hashed(hash_bytes(b"foo"), 1);
+    sketch.sub_hashed(sum128(b"foo"), 1);
     assert_eq!(sketch.total_count(), 2);
     assert_eq!(sketch.query_bytes(b"foo"), 2);
 }

@@ -240,3 +240,98 @@ set global tidb_enable_metadata_lock=on
 => NEXTGEN ERR 1235 setting tidb_enable_metadata_lock is not supported in the next generation of TiDB
 create materialized view log on mt (a,b)
 => NEXTGEN ERR 1050 Table 'test.$mlog$mt' already exists
+## added_column_with_current_date_default
+set time_zone = '+00:00'
+create table cd (a int primary key, b int)
+insert into cd values (1, 1), (2, 2), (3, 3)
+create table cdp (a int primary key, b int) partition by hash(a) partitions 2
+insert into cdp values (1, 1), (2, 2)
+create table cdc (a varchar(10) primary key clustered, b int)
+insert into cdc values ('x', 1)
+alter table cd add column d date default (current_date)
+alter table cd add column n date not null default current_date
+alter table cdp add column d date default current_date
+alter table cdc add column d date default current_date
+set timestamp = 31536000
+select * from cd
+=> RS 1|1|1971-01-01|1971-01-01;2|2|1971-01-01|1971-01-01;3|3|1971-01-01|1971-01-01
+select * from cd where a = 1
+=> RS 1|1|1971-01-01|1971-01-01
+select * from cd where a in (1, 2)
+=> RS 1|1|1971-01-01|1971-01-01;2|2|1971-01-01|1971-01-01
+select count(*) from cd where d = '1971-01-01'
+=> RS 3
+select d, count(*) from cd group by d
+=> RS 1971-01-01|3
+select max(d), min(n) from cd
+=> RS 1971-01-01|1971-01-01
+select * from cdp
+=> RS 1|1|1971-01-01;2|2|1971-01-01
+select * from cdp where a = 1
+=> RS 1|1|1971-01-01
+select * from cdc
+=> RS x|1|1971-01-01
+select * from cdc where a = 'x'
+=> RS x|1|1971-01-01
+set time_zone = '-08:00'
+select d, n from cd where a = 1
+=> RS 1970-12-31|1970-12-31
+select d, n from cd
+=> RS 1970-12-31|1970-12-31;1970-12-31|1970-12-31;1970-12-31|1970-12-31
+select count(*) from cd where d = '1970-12-31'
+=> RS 3
+begin
+insert into cd values (4, 4, '2001-02-03', '2001-02-03')
+update cd set b = 20 where a = 2
+select * from cd
+=> RS 1|1|1970-12-31|1970-12-31;2|20|1970-12-31|1970-12-31;3|3|1970-12-31|1970-12-31;4|4|2001-02-03|2001-02-03
+select d from cd where a = 2
+=> RS 1970-12-31
+select * from cd where b > 1 order by d desc, a limit 2
+=> RS 2|20|1970-12-31|1970-12-31;4|4|2001-02-03|2001-02-03
+rollback
+insert into cd (a, b) values (1, 1) on duplicate key update b = b + 10
+replace into cd (a, b) values (3, 30)
+set timestamp = 63072000
+select * from cd
+=> RS 1|11|1970-12-31|1970-12-31;2|2|1971-12-31|1971-12-31;3|30|1970-12-31|1970-12-31
+alter table cd modify column d date not null default current_date
+alter table cd modify column n date null default current_date
+select * from cd
+=> RS 1|11|1970-12-31|1970-12-31;2|2|1971-12-31|1971-12-31;3|30|1970-12-31|1970-12-31
+select column_name, column_default, is_nullable from information_schema.columns where table_name = 'cd' and table_schema = database()
+=> RS a|NULL|NO;b|NULL|YES;d|CURRENT_DATE|NO;n|CURRENT_DATE|YES
+## wide_constant_product_reaches_the_store
+create table d(a decimal(65,0), b decimal(31,30))
+insert into d values(12345678901234567890123456789012345678901234567890123456789012345,1.234567890123456789012345678901)
+select a from d where a < 12345678901234567890123456789012345678901234567890*1.234567890123456789012345678901
+=> ERR 1105 Data truncated for column '%s' at row %d
+show warnings
+=> RS Warning|1292|Truncated incorrect DECIMAL value: '15241578753238836750495351551440329355144032935514.250877763907940987639079420'
+select 1 from d where 12345678901234567890123456789012345678901234567890123456789012345*1.234567890123456789012345678901 > 1
+=> ERR 1105 Data truncated for column '%s' at row %d
+select a from d where a < 12345678901234567890123456789012345678901234567890*1.2345678901234567890123
+=> RS 
+select a < 12345678901234567890123456789012345678901234567890*1.234567890123456789012345678901 from d
+=> ERR 1265 Data truncated for column '%s' at row %d
+select a from d where a+0 < 12345678901234567890123456789012345678901234567890*1.234567890123456789012345678901 or uuid() is null
+=> ERR 1105 Data truncated for column '%s' at row %d
+## range_constant_loses_digits
+create table d(a decimal(65,0), b decimal(31,30))
+insert into d values(1,1)
+select a from d where a < 1.5
+=> RS 1
+show warnings
+=> RS Warning|1292|Truncated incorrect DECIMAL value: '1.5'
+select a from d where a < 12345678901234567890123456789012345678901234567890*1.2345678901234567890123
+=> RS 1
+show warnings
+=> RS Warning|1292|Truncated incorrect DECIMAL value: '15241578753238836750494787625519478762551947876255.0423718379870903950470'
+select a from d where a < 12345678901234567890123456789012345678901234567890*1.234567890123456789012345678901
+=> ERR 1105 Data truncated for column '%s' at row %d
+show warnings
+=> RS Warning|1292|Truncated incorrect DECIMAL value: '15241578753238836750495351551440329355144032935514.250877763907940987639079420'
+explain select a from d where a < 12345678901234567890123456789012345678901234567890*1.234567890123456789012345678901
+=> RS   └─TableFullScan_5|10000.00|cop[tikv]|table:d|keep order:false, stats:pseudo;TableReader_7|3323.33|root||data:Selection_6;└─Selection_6|3323.33|cop[tikv]||lt(test.d.a, 15241578753238836750495351551440329355144032935514.250877763907940987639079420)
+show warnings
+=> RS Warning|1292|Truncated incorrect DECIMAL value: '15241578753238836750495351551440329355144032935514.250877763907940987639079420'

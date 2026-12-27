@@ -466,8 +466,11 @@ fn test_modify_column_partitioned_table_rollback_cleanup() {
     assert_ne!(job_id, 0);
 
     tk.must_query(&format!("select job_id from mysql.tidb_ddl_history where job_id = {job_id}")).check([job_id.to_string()]);
-    tk.must_query(&format!("select job_id, ele_id, ele_type, physical_id from mysql.tidb_ddl_reorg where job_id = {job_id}"))
-        .check(Vec::<String>::new());
+    // The reorg row is deleted after the job is in history.
+    tk.eventually_must_query_and_check(
+        &format!("select job_id, ele_id, ele_type, physical_id from mysql.tidb_ddl_reorg where job_id = {job_id}"),
+        &[],
+    );
 
     let tidb_infoschema::TableEntry::Kv(table) = tk.get_table_by_name("test", "t_rb") else {
         panic!("t_rb is not a KV table");

@@ -515,7 +515,7 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Go `RowValue`: a parenthesized list of values, possibly empty.
-    fn parse_row_value(&mut self) -> PResult<Vec<tidb_ast::Expr>> {
+    pub(crate) fn parse_row_value(&mut self) -> PResult<Vec<tidb_ast::Expr>> {
         self.expect_op("(")?;
         let mut values = Vec::new();
         if !self.is_op(")") {

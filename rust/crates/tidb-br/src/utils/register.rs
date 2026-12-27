@@ -285,7 +285,7 @@ mod tests {
             fn put(&self, _: &str, _: &[u8]) -> Result<(), String> {
                 unreachable!()
             }
-            fn delete_prefix(&self, _: &str) -> Result<(), String> {
+            fn delete_prefix(&self, _: &str, _: std::time::Duration) -> Result<(), String> {
                 unreachable!()
             }
         };

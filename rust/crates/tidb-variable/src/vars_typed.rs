@@ -771,10 +771,22 @@ fn parse_pipelined_dml_resource_policy(value: &str) -> Option<crate::session_var
     if content.is_empty() {
         return None;
     }
-    let concurrency = |text: &str| {
-        text.parse::<i64>()
-            .ok()
-            .filter(|concurrency| (MIN_PIPELINED_DML_CONCURRENCY..=MAX_PIPELINED_DML_CONCURRENCY).contains(concurrency))
+    let refuse = |message: &str, name: &'static str, text: &str, error: Option<String>| {
+        let mut fields = vec![tidb_log::Field::string("value", value), tidb_log::Field::string(name, text)];
+        fields.extend(error.map(tidb_logutil::zap_error));
+        tidb_logutil::bg_logger().warn(message, &fields);
+    };
+    let concurrency = |message: &str, name: &'static str, text: &str| {
+        let parsed = tidb_go_strconv::parse_int(text, 10, 64);
+        match parsed {
+            Ok(concurrency) if (MIN_PIPELINED_DML_CONCURRENCY..=MAX_PIPELINED_DML_CONCURRENCY).contains(&concurrency) => {
+                Some(concurrency)
+            }
+            parsed => {
+                refuse(message, name, text, parsed.err().map(|(_, error)| error.error()));
+                None
+            }
+        }
     };
     for raw_param in content.split(',') {
         let param = raw_param.trim();
@@ -788,12 +800,29 @@ fn parse_pipelined_dml_resource_policy(value: &str) -> Option<crate::session_var
         };
         let (key, text) = (key.trim(), text.trim());
         match key {
-            "concurrency" => new_config.pipelined_flush_concurrency = concurrency(text)?,
-            "resolve_concurrency" => new_config.pipelined_resolve_lock_concurrency = concurrency(text)?,
-            "write_throttle_ratio" => {
-                new_config.pipelined_write_throttle_ratio =
-                    crate::varsutil::parse_float(text).ok().filter(|ratio| !(*ratio < 0.0 || *ratio >= 1.0))?;
+            "concurrency" => {
+                new_config.pipelined_flush_concurrency =
+                    concurrency("invalid concurrency value in pipelined DML resource policy", "concurrency", text)?;
             }
+            "resolve_concurrency" => {
+                new_config.pipelined_resolve_lock_concurrency = concurrency(
+                    "invalid resolve_concurrency value in pipelined DML resource policy",
+                    "resolve_concurrency",
+                    text,
+                )?;
+            }
+            "write_throttle_ratio" => match crate::varsutil::parse_float(text) {
+                Ok(ratio) if !(ratio < 0.0 || ratio >= 1.0) => new_config.pipelined_write_throttle_ratio = ratio,
+                parsed => {
+                    refuse(
+                        "invalid write_throttle_ratio value in pipelined DML resource policy",
+                        "write_throttle_ratio",
+                        text,
+                        parsed.err(),
+                    );
+                    return None;
+                }
+            },
             _ => return None,
         }
     }

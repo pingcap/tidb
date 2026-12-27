@@ -75,9 +75,10 @@ def rust_files():
 
 
 def strip_cfg_test(text):
-    """Drop `#[cfg(test)] mod ... { ... }` bodies (brace-matched)."""
+    """Drop `#[cfg(test)]` modules and functions (brace-matched), keeping the
+    line numbers of what follows."""
     out, i = [], 0
-    marker = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([\w:]+\))?\s+)?mod\s+\w+\s*\{")
+    marker = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([\w:]+\))?\s+)?(?:mod\s+\w+\s*|(?:const\s+)?fn\s+\w+[^{;]*)\{")
     while True:
         m = marker.search(text, i)
         if not m:
@@ -91,6 +92,7 @@ def strip_cfg_test(text):
             elif text[j] == "}":
                 depth -= 1
             j += 1
+        out.append("\n" * text.count("\n", m.start(), j))
         i = j
     return "".join(out)
 
@@ -218,8 +220,8 @@ def main():
         for crate, rel, line, name, symbol in fn_claims:
             if name in ("new", "default", "fmt", "drop", "clone", "from", "eq", "hash", "next"):
                 continue
-            # The definition itself counts once.
-            if words[name] <= 1:
+            # The definition itself counts once; a test-only one is not counted.
+            if words[name] == 1:
                 rows.append(f"- {crate} `{name}` (Go `{symbol}`) {rel}:{line}")
         report(4, "Claimed Go functions with no caller outside tests", rows)
 

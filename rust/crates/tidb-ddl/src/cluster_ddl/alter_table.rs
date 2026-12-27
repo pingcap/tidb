@@ -843,7 +843,7 @@ pub(crate) fn alter_table_attributes<S: MetaSnapshot>(
     let mut warnings = Vec::new();
     let mut shared_policy: Option<String> = None;
     let (action, schema, table, args) = {
-        let Some(database) = find_database(catalog, schema) else {
+        let Some(database) = catalog.schema_by_name(schema) else {
             return Err(DdlPlanError::from(
                 tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                     .gen_with_stack_by_args(&[(schema.clone()).into()]),
@@ -898,7 +898,7 @@ pub(crate) fn alter_table_partition_attributes<S: MetaSnapshot>(
     let mut warnings = Vec::new();
     let mut shared_policy: Option<String> = None;
     let (action, schema, table, args) = {
-        let Some(database) = find_database(catalog, schema) else {
+        let Some(database) = catalog.schema_by_name(schema) else {
             return Err(DdlPlanError::from(
                 tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                     .gen_with_stack_by_args(&[(schema.clone()).into()]),
@@ -1350,11 +1350,7 @@ fn finish_alter_table_job(
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let (schema_id, stored) = locate_table(&catalog, schema, table)?;
     let stored = stored.read();
-    let mut job = session_job(job_context, action);
-    job.schema_id = schema_id;
-    job.table_id = stored.id;
-    job.schema_name = schema.go_to_lower().into();
-    job.table_name = stored.name.lowercase().to_owned().into();
+    let mut job = table_job(job_context, action, schema_id, schema, &stored);
     if action == ActionType::ACTION_DROP_FOREIGN_KEY {
         job.schema_state = SchemaState::PUBLIC;
     }
@@ -1620,7 +1616,7 @@ fn rebase_auto_increment_counter<S: MetaSnapshot>(
 fn revertible_point(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Option<PersistedDdlActionStep> {
-    if !is_revertible_sub_job(&active.job) {
+    if !active.job.is_revertible_sub_job() {
         return None;
     }
     active.job.mark_non_revertible();
@@ -1636,7 +1632,7 @@ pub(super) fn revertible_point_with_table(
     with_check: bool,
     start_ts: u64,
 ) -> Result<Option<PersistedDdlActionStep>, DdlPlanError> {
-    if !is_revertible_sub_job(&active.job) {
+    if !active.job.is_revertible_sub_job() {
         return Ok(None);
     }
     active.job.mark_non_revertible();
@@ -1670,7 +1666,7 @@ fn finish_without_version(
         JobState::DONE,
         SchemaState::PUBLIC,
         0,
-        Some(GoShared::new(info.clone_like_go())),
+        Some(GoShared::new(info.clone())),
     );
     action_step(job_only_write(active.job.id, Vec::new()))
 }
@@ -1696,7 +1692,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let mut info = checked_job_table(txn, active, true)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, true)?.read().clone();
     let schema_id = active.job.schema_id;
     let schema = active.job.schema_name.to_string();
     let table = info.name.original().to_owned();
@@ -2338,20 +2334,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
             );
             // Go `preSplitAndScatterTable` with the job's scatter scope
             // (`ScatterOff` when unset).
-            if let Some(store) = txn.region_store() {
-                let scatter_scope = active
-                    .job
-                    .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
-                    .map(|scope| scope.to_utf8_lossy_go())
-                    .unwrap_or_default();
-                crate::pre_split::pre_split_and_scatter_table(
-                    store.as_ref(),
-                    &info,
-                    &scatter_scope,
-                    &tidb_timeutil::system_location().into(),
-                    crate::pre_split::SPLIT_REGION_TIMEOUT,
-                );
-            }
+            crate::pre_split::pre_split_and_scatter_by_job(txn.region_store().as_ref(), &active.job, &info, None);
         }
         // Go `onSetTableFlashReplica`.
         ActionType::ACTION_SET_TI_FLASH_REPLICA => {
@@ -2398,6 +2381,10 @@ pub(super) fn plan_persisted_alter_table_job_step(
                         partition.adding_definitions.snapshot(),
                     )
                 };
+                tidb_ddl_logutil::ddl_logger().info(
+                    "Set TiFlash replica pd rule for partitioned table",
+                    &[tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id))],
+                );
                 configure_tiflash_pd_for_partitions(
                     false,
                     &definitions,
@@ -2409,6 +2396,10 @@ pub(super) fn plan_persisted_alter_table_job_step(
                 configure_tiflash_pd_for_partitions(true, &adding, spec.count, &labels, info.id)
                     .map_err(|error| cancel_ddl_job(active, error))?;
             } else {
+                tidb_ddl_logutil::ddl_logger().info(
+                    "Set TiFlash replica pd rule",
+                    &[tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id))],
+                );
                 configure_tiflash_pd_for_table(info.id, spec.count, &labels)
                     .map_err(|error| cancel_ddl_job(active, error))?;
             }
@@ -2479,6 +2470,13 @@ pub(super) fn plan_persisted_alter_table_job_step(
                 } else if let Some(position) = ids.iter().position(|id| *id == physical_id) {
                     ids.remove(position);
                     replica.available = false;
+                    tidb_ddl_logutil::ddl_logger().info(
+                        "TiFlash replica become unavailable",
+                        &[
+                            tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id)),
+                            tidb_log::Field::new("partitionID", tidb_log::Value::I64(physical_id)),
+                        ],
+                    );
                 }
                 replica.available_partition_ids = ids.into();
             } else {
@@ -2489,6 +2487,12 @@ pub(super) fn plan_persisted_alter_table_job_step(
                         info.name.original()
                     )),
                 ));
+            }
+            if replica.read().available {
+                tidb_ddl_logutil::ddl_logger().info(
+                    "TiFlash replica available",
+                    &[tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id))],
+                );
             }
         }
         // Go `onAlterCacheTable` / `onAlterNoCacheTable`: through
@@ -2511,7 +2515,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
                     JobState::DONE,
                     SchemaState::PUBLIC,
                     0,
-                    Some(GoShared::new(info.clone_like_go())),
+                    Some(GoShared::new(info.clone())),
                 );
                 return Ok(action_step(job_only_write(active.job.id, Vec::new())));
             }
@@ -2527,7 +2531,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
                 info.table_cache_status_type = tidb_model::TableCacheStatusType::SWITCHING;
                 check_table_info_or_cancel(active, &mut info)?;
                 let write =
-                    update_version_and_table_info(txn, active, schema_id, &info, true, start_ts)?;
+                    update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
                 return Ok(action_step(write));
             }
             if info.table_cache_status_type != tidb_model::TableCacheStatusType::SWITCHING {
@@ -2552,7 +2556,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
     if with_check {
         check_table_info_or_cancel(active, &mut info)?;
     }
-    let mut write = update_version_and_table_info(txn, active, schema_id, &info, true, start_ts)?;
+    let mut write = update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
     write.mutations.extend(counter_writes);
     write.placement_bundles = bundles;
     write.label_rules = label_steps;
@@ -2560,7 +2564,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
         JobState::DONE,
         finished_state,
         write.schema_version,
-        Some(GoShared::new(info.clone_like_go())),
+        Some(GoShared::new(info.clone())),
     );
     if let Some(args) = old_affinity_args {
         active.job.fill_args(Some(args));
@@ -2638,7 +2642,7 @@ pub(super) fn convert_job_2_rollback_job(
         ActionType::ACTION_DROP_FOREIGN_KEY => active.job.schema_state == SchemaState::PUBLIC,
         // `rollingbackRenameIndex`: cancellable while the source is public.
         ActionType::ACTION_RENAME_INDEX => {
-            let info = checked_job_table(txn, active, true)?.read().clone_like_go();
+            let info = checked_job_table(txn, active, true)?.read().clone();
             let args = tidb_model::get_modify_index_args(&mut active.job)
                 .map_err(|error| args_error(active, error))?
                 .ok_or_else(|| nil_args(active))?;

@@ -400,32 +400,22 @@ pub(super) fn check_placement_policy_ref_valid_and_can_non_valid_job<S: MetaSnap
     check_placement_policy_exist_and_cancel_non_exist_job(snapshot, active, id).map(Some)
 }
 
-/// One step publishing a policy change under a new version (Go
-/// `updateSchemaVersion` with the job's `SchemaID`).
-fn policy_step(
+/// One step publishing a change of a schema-level object, a policy or a
+/// resource group (`write`, through the step's mutator), under a new version
+/// (Go `updateSchemaVersion` with the job's `SchemaID`).
+pub(super) fn versioned_object_write(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     write: impl FnOnce(&JobMeta<'_, '_>) -> tidb_meta::Result<()>,
-    bundles: Vec<tidb_placement::Bundle>,
 ) -> Result<DdlWrite, DdlPlanError> {
     let meta = txn.meta();
     write(&meta).map_err(|error| job_meta_error(&meta, error))?;
-    let action_type = active.job.type_;
-    let schema_id = active.job.schema_id;
-    let (schema_version, diff) = update_schema_version(
-        &meta,
-        active,
-        SchemaDiff {
-            action_type,
-            schema_id,
-            ..SchemaDiff::default()
-        },
-    )?;
-    let mut write = job_only_write(active.job.id, Vec::new());
-    write.schema_version = schema_version;
-    write.diff = diff;
-    write.placement_bundles = bundles;
-    Ok(write)
+    let diff = SchemaDiff {
+        action_type: active.job.type_,
+        schema_id: active.job.schema_id,
+        ..SchemaDiff::default()
+    };
+    schema_version_write(txn, active, diff, Vec::new())
 }
 
 /// Go `updateExistPlacementPolicy`'s bundles: those of every object naming
@@ -501,7 +491,8 @@ pub(super) fn on_create_placement_policy(
         let bundles = update_exist_placement_policy(catalog, &replacement)
             .map_err(|error| cancel_ddl_job(active, error))?;
         active.job.schema_id = replacement.id;
-        let write = policy_step(txn, active, |meta| meta.update_policy(&replacement), bundles)?;
+        let mut write = versioned_object_write(txn, active, |meta| meta.update_policy(&replacement))?;
+        write.placement_bundles = bundles;
         active.job.finish_db_job(
             JobState::DONE,
             SchemaState::PUBLIC,
@@ -513,7 +504,7 @@ pub(super) fn on_create_placement_policy(
     let mut created = policy;
     created.state = SchemaState::PUBLIC;
     active.job.schema_id = created.id;
-    let write = policy_step(txn, active, |meta| meta.create_policy(&created), Vec::new())?;
+    let write = versioned_object_write(txn, active, |meta| meta.create_policy(&created))?;
     active.job.finish_db_job(
         JobState::DONE,
         SchemaState::PUBLIC,
@@ -546,7 +537,8 @@ pub(super) fn on_alter_placement_policy(
     policy.placement_settings = Some(GoShared::new(settings));
     let bundles = update_exist_placement_policy(catalog, &policy)
         .map_err(|error| cancel_ddl_job(active, error))?;
-    let write = policy_step(txn, active, |meta| meta.update_policy(&policy), bundles)?;
+    let mut write = versioned_object_write(txn, active, |meta| meta.update_policy(&policy))?;
+    write.placement_bundles = bundles;
     active.job.finish_db_job(
         JobState::DONE,
         SchemaState::PUBLIC,
@@ -596,7 +588,7 @@ pub(super) fn on_drop_placement_policy(
     };
     // Go `UpdatePolicy` on the way down, `DropPolicy` from delete-only.
     let policy_id = policy.id;
-    let write = policy_step(
+    let write = versioned_object_write(
         txn,
         active,
         |meta| {
@@ -606,7 +598,6 @@ pub(super) fn on_drop_placement_policy(
                 meta.update_policy(&policy)
             }
         },
-        Vec::new(),
     )?;
     if finished {
         active.job.finish_db_job(

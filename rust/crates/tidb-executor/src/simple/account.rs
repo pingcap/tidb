@@ -295,6 +295,11 @@ fn create_user_failed_login_json(info: &PasswordOrLockOptionsInfo) -> String {
     String::new()
 }
 
+/// Error 1396: `operation` failed for `subject`.
+pub(super) fn cannot_user(operation: &'static str, subject: String) -> DriverError {
+    DriverError::from(tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&[operation.into(), subject.into()]))
+}
+
 /// The account identity a written role names. Go's role grammar defaults the
 /// omitted host to `%`, the same wildcard host `CREATE USER r` gets, which is
 /// what makes `CREATE ROLE r` and `CREATE USER r` collide.
@@ -447,6 +452,21 @@ pub fn invalid_user_attribute_json() -> DriverError {
 /// Go `containsNonDynamicPriv`.
 fn contains_non_dynamic_priv(privileges: &[tidb_ast::GrantPrivilege]) -> bool {
     privileges.iter().any(|privilege| !privilege.dynamic)
+}
+
+/// Go `RevokeExec.checkDynamicPrivilegeUsage`: a dynamic privilege is only
+/// ever global; the error names every one of the statement.
+fn check_dynamic_privilege_usage(revoke: &tidb_ast::RevokeStmt) -> Result<(), DriverError> {
+    let dynamic: Vec<String> = revoke
+        .privileges
+        .iter()
+        .filter(|privilege| privilege.dynamic)
+        .map(|privilege| tidb_hack::go_to_upper(&privilege.name))
+        .collect();
+    if dynamic.is_empty() || matches!(revoke.level, tidb_ast::GrantLevel::Global) {
+        return Ok(());
+    }
+    Err(DriverError::from(tidb_exeerrors::ERR_ILLEGAL_PRIVILEGE_LEVEL.gen_with_stack_by_args(&[dynamic.join(",").into()])))
 }
 
 /// Go's executor arms, over the session [`super::account_tables::AccountSession`] gives them.
@@ -815,7 +835,13 @@ pub trait AccountExec: super::account_tables::UserTableExec {
              Token_issuer, Password_expired, Password_lifetime, Max_user_connections, Password_reuse_time, \
              Password_reuse_history) VALUES {}",
             values.join(",")
-        ))?;
+        ))
+        .inspect_err(|_| {
+            // Go logs the statement, which holds the password hashes.
+            let accounts = users.iter().map(|(user, host)| format!("{user}@{host}")).collect::<Vec<_>>().join(",");
+            tidb_logutil::bg_logger()
+                .warn("Fail to create user", &[tidb_log::Field::new("users", tidb_log::Value::Str(accounts))]);
+        })?;
         if !history_values.is_empty() {
             self.run_user_table_write(&format!(
                 "INSERT INTO mysql.password_history (Host, User, Password) VALUES {}",
@@ -873,7 +899,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         &mut self,
         grant: &tidb_ast::GrantRoleStmt,
     ) -> Result<(), DriverError> {
-        let roles = self.resolve_roles(&grant.roles, |role, host| {
+        let roles = self.existing_accounts(grant.roles.iter().map(role_identity).collect(), |role, host| {
             DriverError::from(
                 tidb_exeerrors::ERR_GRANT_ROLE.gen_with_stack_by_args(&[
                     format!("`{}`@`{}`", role.to_owned(), host.to_owned()).into(),
@@ -897,13 +923,8 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         &mut self,
         revoke: &tidb_ast::RevokeRoleStmt,
     ) -> Result<(), DriverError> {
-        let roles = self.resolve_roles(&revoke.roles, |role, host| {
-            DriverError::from(
-                tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&[
-                    "REVOKE ROLE".into(),
-                    (format!("`{role}`@`{host}`")).into(),
-                ]),
-            )
+        let roles = self.existing_accounts(revoke.roles.iter().map(role_identity).collect(), |role, host| {
+            cannot_user("REVOKE ROLE", format!("`{role}`@`{host}`"))
         })?;
         let grantees = self.resolve_role_grantees(&revoke.users, "REVOKE ROLE")?;
         for grantee in &grantees {
@@ -971,77 +992,25 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         // keeps the CURRENT_USER AST pseudo-user's empty username/hostname in
         // this statement: NONE deletes `@` as a no-op, while ALL/regular fail
         // the ordinary target-existence check for `@`.
-        //
-        // Go's `userExistsWithRetryVariants` rewrites each target (and, for
-        // explicit roles, each role) to the username-policy variant it finds,
-        // so every later step names the stored account.
-        let policy = self.username_policy();
-        let accounts = if sole_current {
-            set_default
-                .users
-                .iter()
-                .map(|spec| (spec.user.clone(), spec.host.clone()))
-                .collect()
-        } else if matches!(&set_default.selection, tidb_ast::DefaultRoleSelection::None) {
-            set_default
-                .users
-                .iter()
-                .map(|spec| {
-                    let mut user = spec.user.clone();
-                    // Go `setDefaultRoleNone`: in Starter mode the lookup
-                    // only resolves the name; a missing account is no error.
-                    if tidb_config_deploymode::is_starter() {
-                        super::account_tables::retry_username_variants(&policy, &mut user, |user| {
-                            Ok(registry.user_exists(user, &spec.host))
-                        })?;
-                    }
-                    Ok((user, spec.host.clone()))
-                })
-                .collect::<Result<Vec<_>, DriverError>>()?
-        } else {
-            set_default
-                .users
-                .iter()
-                .map(|spec| {
-                    let mut user = spec.user.clone();
-                    if super::account_tables::retry_username_variants(&policy, &mut user, |user| {
-                        Ok(registry.user_exists(user, &spec.host))
-                    })? {
-                        Ok((user, spec.host.clone()))
-                    } else {
-                        Err(DriverError::from(
-                            tidb_exeerrors::ERR_CANNOT_USER
-                                .gen_with_stack_by_args(&[
-                                    "SET DEFAULT ROLE".into(),
-                                    (format!("{}@{}", spec.user, spec.host)).into(),
-                                ]),
-                        ))
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let mut resolved_roles = match &set_default.selection {
-            tidb_ast::DefaultRoleSelection::Roles(roles) => roles.clone(),
+        let mut accounts: Vec<tidb_privilege::Account> =
+            set_default.users.iter().map(|spec| (spec.user.clone(), spec.host.clone())).collect();
+        let mut named_roles: Vec<tidb_privilege::Account> = match &set_default.selection {
+            tidb_ast::DefaultRoleSelection::Roles(roles) => roles.iter().map(role_identity).collect(),
             _ => Vec::new(),
         };
-        if matches!(
-            &set_default.selection,
-            tidb_ast::DefaultRoleSelection::Roles(_)
-        ) && !sole_current
-        {
-            for spec in &mut resolved_roles {
-                let (mut role, host) = role_identity(spec);
-                if !self.user_exists_with_retry_variants(&mut role, &host)? {
-                    return Err(DriverError::from(
-                        tidb_exeerrors::ERR_CANNOT_USER
-                            .gen_with_stack_by_args(&[
-                                "SET DEFAULT ROLE".into(),
-                                (format!("`{role}`@`{host}`")).into(),
-                            ]),
-                    ));
+        if matches!(&set_default.selection, tidb_ast::DefaultRoleSelection::None) {
+            // Go `setDefaultRoleNone` only looks for the stored spelling.
+            if tidb_config_deploymode::is_starter() {
+                for (user, host) in &mut accounts {
+                    self.user_exists_with_retry_variants(user, host)?;
                 }
-                spec.role = role;
             }
+        } else if !sole_current {
+            accounts = self
+                .existing_accounts(accounts, |user, host| cannot_user("SET DEFAULT ROLE", format!("{user}@{host}")))?;
+            named_roles = self.existing_accounts(named_roles, |role, host| {
+                cannot_user("SET DEFAULT ROLE", format!("`{role}`@`{host}`"))
+            })?;
         }
         // Go performs this replacement in one transaction. Resolve every
         // account's complete replacement first so a later 3530 cannot publish
@@ -1052,15 +1021,13 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 tidb_ast::DefaultRoleSelection::None => Vec::new(),
                 tidb_ast::DefaultRoleSelection::All => registry.granted_roles(account),
                 tidb_ast::DefaultRoleSelection::Roles(_) => {
-                    let roles = &resolved_roles;
                     // Go's skip-grant manager makes `FindEdge` return false:
                     // an explicit role therefore reports 3530 even when the
                     // storage row exists. `ALL` and `NONE` remain storage
                     // operations and deliberately take the arms above.
                     if self.privilege_checks_bypassed() {
-                        let role = roles
+                        let role = named_roles
                             .first()
-                            .map(role_identity)
                             .expect("the parser requires at least one explicit default role");
                         return Err(DriverError::from(
                             tidb_exeerrors::ERR_ROLE_NOT_GRANTED
@@ -1070,7 +1037,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                                 ]),
                         ));
                     }
-                    self.granted_roles_or_error(&registry, account, roles)?
+                    self.granted_roles_or_error(&registry, account, &named_roles)?
                 }
             };
             replacements.push(roles);
@@ -1087,72 +1054,32 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         Ok(())
     }
 
-    /// Resolves written role identities to accounts, requiring each to have
-    /// an account row. `missing` builds the error, because `GRANT` and
-    /// `REVOKE` report a missing role differently (3523 vs 1396).
-    fn resolve_roles(
-        &self,
-        roles: &[tidb_ast::RoleIdentity],
+    /// `accounts`, each of which must have a `mysql.user` row as of now (Go
+    /// `userExistsWithRetryVariants`), under the name it is stored with;
+    /// `missing` builds the error of the first without one,
+    /// which Go's role statements word differently.
+    fn existing_accounts(
+        &mut self,
+        mut accounts: Vec<tidb_privilege::Account>,
         missing: impl Fn(&str, &str) -> DriverError,
     ) -> Result<Vec<tidb_privilege::Account>, DriverError> {
-        let Some(registry) = self.privilege_registry() else {
-            return Err(DriverError::unsupported(
-                "roles require a server front end with a privilege registry",
-            ));
-        };
-        // Go `userExistsWithRetryVariants` rewrites each role to the
-        // username-policy variant it finds.
-        let policy = self.username_policy();
-        roles
-            .iter()
-            .map(|spec| {
-                let (mut role, host) = role_identity(spec);
-                if super::account_tables::retry_username_variants(&policy, &mut role, |role| {
-                    Ok(registry.user_exists(role, &host))
-                })? {
-                    Ok((role, host))
-                } else {
-                    Err(missing(&role, &host))
-                }
-            })
-            .collect()
+        for (user, host) in &mut accounts {
+            if !self.user_exists_with_retry_variants(user, host)? {
+                return Err(missing(user, host));
+            }
+        }
+        Ok(accounts)
     }
 
-    /// Resolves the accounts a role statement targets, requiring each to
-    /// exist (`ErrCannotUser` naming `operation`, with the account printed
-    /// bare as `user@host`).
+    /// The accounts a role statement targets, each of which must exist
+    /// (1396 naming `operation`, the account printed bare as `user@host`).
     fn resolve_role_grantees(
-        &self,
+        &mut self,
         users: &[tidb_ast::UserSpec],
         operation: &'static str,
     ) -> Result<Vec<tidb_privilege::Account>, DriverError> {
-        let Some(registry) = self.privilege_registry().cloned() else {
-            return Err(DriverError::unsupported(
-                "roles require a server front end with a privilege registry",
-            ));
-        };
-        // Go `userExistsWithRetryVariants` rewrites each account to the
-        // username-policy variant it finds.
-        let policy = self.username_policy();
-        users
-            .iter()
-            .map(|spec| {
-                let (mut user, host) = self.resolve_account(spec)?;
-                if super::account_tables::retry_username_variants(&policy, &mut user, |user| {
-                    Ok(registry.user_exists(user, &host))
-                })? {
-                    Ok((user, host))
-                } else {
-                    Err(DriverError::from(
-                        tidb_exeerrors::ERR_CANNOT_USER
-                            .gen_with_stack_by_args(&[
-                                operation.into(),
-                                (format!("{user}@{host}")).into(),
-                            ]),
-                    ))
-                }
-            })
-            .collect()
+        let accounts = users.iter().map(|spec| self.resolve_account(spec)).collect::<Result<_, _>>()?;
+        self.existing_accounts(accounts, |user, host| cannot_user(operation, format!("{user}@{host}")))
     }
 
     /// Resolves roles that must be granted DIRECTLY to `account`, which is
@@ -1161,18 +1088,16 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         &self,
         registry: &tidb_privilege::PrivilegeRegistry,
         account: &tidb_privilege::Account,
-        roles: &[tidb_ast::RoleIdentity],
+        roles: &[tidb_privilege::Account],
     ) -> Result<Vec<tidb_privilege::Account>, DriverError> {
         roles
             .iter()
-            .map(|spec| {
-                let role = role_identity(spec);
+            .map(|role| {
                 // Go `checker.FindEdge` reads the privilege cache: a role edge
                 // written into `mysql.role_edges` directly counts only after
                 // FLUSH PRIVILEGES (asked of the Go server: 3530 before it).
-                let cache = registry;
-                if cache.find_role(account, &role) {
-                    Ok(role)
+                if registry.find_role(account, role) {
+                    Ok(role.clone())
                 } else {
                     Err(DriverError::from(
                         tidb_exeerrors::ERR_ROLE_NOT_GRANTED
@@ -1249,85 +1174,40 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         &mut self,
         pairs: &[tidb_ast::RenameUserPair],
     ) -> Result<(), DriverError> {
-        let Some(registry) = self.privilege_registry().cloned() else {
-            return Err(DriverError::unsupported(
-                "RENAME USER requires a server front end with a privilege registry",
-            ));
-        };
-        let mut resolved = Vec::with_capacity(pairs.len());
         for pair in pairs {
-            resolved.push((
-                self.resolve_account(&pair.old_user)?,
-                self.resolve_account(&pair.new_user)?,
-            ));
-        }
-        // Go renames every pair inside ONE transaction and rolls all of them
-        // back at the first pair whose source is missing or whose target is
-        // taken -- each pair seeing the renames before it. Walk the pairs
-        // over that running view first, so a failing statement renames
-        // nothing.
-        {
-            let mut gone: Vec<(String, String)> = Vec::new();
-            let mut added: Vec<(String, String)> = Vec::new();
-            let exists = |account: &(String, String),
-                          gone: &[(String, String)],
-                          added: &[(String, String)]| {
-                added.contains(account)
-                    || (!gone.contains(account) && registry.user_exists(&account.0, &account.1))
-            };
-            for (old, new) in &resolved {
-                // Go `executeRenameUser` checks the NEW name against the
-                // username policy, then its lengths, before it looks either
-                // account up.
-                self.username_policy().validate_username(&new.0)?;
-                if new.0.len() > tidb_parser::auth::USER_NAME_MAX_LENGTH {
-                    return Err(tidb_planner::preprocess::wrong_string_length_error(
-                        &new.0,
-                        "user name",
-                        tidb_parser::auth::USER_NAME_MAX_LENGTH,
-                    ).into());
-                }
-                if new.1.len() > tidb_parser::auth::HOST_NAME_MAX_LENGTH {
-                    return Err(tidb_planner::preprocess::wrong_string_length_error(
-                        &new.1,
-                        "host name",
-                        tidb_parser::auth::HOST_NAME_MAX_LENGTH,
-                    ).into());
-                }
-                let old_missing = !exists(old, &gone, &added);
-                if old_missing || exists(new, &gone, &added) {
-                    return Err(DriverError::from(
-                        tidb_exeerrors::ERR_CANNOT_USER
-                            .gen_with_stack_by_args(&[
-                                "RENAME USER".into(),
-                                format!(
-                                    "{}@{} TO {}@{} {}",
-                                    old.0.clone(),
-                                    old.1.clone(),
-                                    new.0.clone(),
-                                    new.1.clone(),
-                                    if old_missing {
-                                        "old did not exist"
-                                    } else {
-                                        "new did exist"
-                                    }
-                                )
-                                .into(),
-                            ]),
-                    ));
-                }
-                added.retain(|account| account != old);
-                gone.push(old.clone());
-                gone.retain(|account| account != new);
-                added.push(new.clone());
+            // Go does not expand `CURRENT_USER` here: it names no account.
+            let (old, new) = (&pair.old_user, &pair.new_user);
+            self.username_policy().validate_username(&new.user)?;
+            if new.user.len() > tidb_parser::auth::USER_NAME_MAX_LENGTH {
+                return Err(tidb_planner::preprocess::wrong_string_length_error(
+                    &new.user,
+                    "user name",
+                    tidb_parser::auth::USER_NAME_MAX_LENGTH,
+                ).into());
             }
-        }
-        for ((old_user, old_host), (new_user, new_host)) in resolved {
-            // Go `renameUserHostInSystemTable` on `mysql.user`: the row moves
-            // with the account, authentication string included.
-            self.mirror_rename_user_row(&old_user, &old_host, &new_user, &new_host)?;
-            self.mirror_rename_password_history(&old_user, &old_host, &new_user, &new_host)?;
-            self.mirror_rename_user_privileges(&old_user, &old_host, &new_user, &new_host)?;
+            if new.host.len() > tidb_parser::auth::HOST_NAME_MAX_LENGTH {
+                return Err(tidb_planner::preprocess::wrong_string_length_error(
+                    &new.host,
+                    "host name",
+                    tidb_parser::auth::HOST_NAME_MAX_LENGTH,
+                ).into());
+            }
+            let failed = |reason: &str| {
+                cannot_user(
+                    "RENAME USER",
+                    format!("{}@{} TO {}@{} {reason}", old.user, old.host, new.user, new.host),
+                )
+            };
+            if self.user_exists_internal(&old.user, &old.host)?.is_none() {
+                return Err(failed("old did not exist"));
+            }
+            // MySQL reports the old user, even when the issue is the new user.
+            if self.user_exists_internal(&new.user, &new.host)?.is_some() {
+                return Err(failed("new did exist"));
+            }
+            if let Err(what) = self.rename_user_in_system_tables((&old.user, &old.host), (&new.user, &new.host)) {
+                return Err(failed(&format!("{what} error")));
+            }
         }
         Ok(())
     }
@@ -1435,9 +1315,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         grant: &tidb_ast::GrantStmt,
     ) -> Result<(), DriverError> {
         self.check_grant_table_level(grant)?;
-        if let Some(users) = self.resolve_current_users(&grant.users)? {
-            return self.grant_stmt(&tidb_ast::GrantStmt { users, ..grant.clone() });
-        }
+        let mut users = self.resolve_current_users(&grant.users)?;
         // Go's GrantExec / RevokeExec never read `ObjectType`: `ON TABLE`,
         // `ON FUNCTION` and `ON PROCEDURE` name the same table-level target.
         let with_grant = if grant.with_grant {
@@ -1458,8 +1336,10 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         // every row inside one transaction and rolls the whole statement
         // back when a grantee is missing (captured, `executor/grant`'s
         // TestGrantPrivilegeAtomic: `grant ... to r1, r2, r4` with `r4`
-        // absent leaves r1 and r2 at 'N'). Resolve all accounts once,
-        // before any privilege or registry write.
+        // absent leaves r1 and r2 at 'N'). Each arm below verifies every
+        // grantee AFTER its privilege gate (Go's plan-time check precedes
+        // the executor's user lookup) and BEFORE its first registry write,
+        // which reproduces the rollback without one.
         //
         // Go `GrantExec.Next` creates a missing grantee inside that same
         // transaction when `NO_AUTO_CREATE_USER` is unset (5.7 compatibility):
@@ -1467,9 +1347,6 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         // with `default_authentication_plugin`. The accounts to create are
         // collected here and written only after every check has passed.
         let no_auto_create_user = self.session_vars().sql_mode().has_no_auto_create_user_mode();
-        // Go's user lookup rewrites each grantee's name in place to the
-        // username-policy variant it finds; every later step uses `users`.
-        let mut users = grant.users.clone();
         // Go checks every grantee before the privileges it grants them.
         let missing = self.grantees_missing(&mut users, no_auto_create_user)?;
         match &grant.level {
@@ -1583,20 +1460,17 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     }
 
     /// `users` with `CURRENT_USER` replaced by the session's own account (Go
-    /// `sessVars.User.AuthUsername`/`AuthHostname`); `None` when none names it.
+    /// `sessVars.User.AuthUsername`/`AuthHostname`).
     fn resolve_current_users(
         &self,
         users: &[tidb_ast::CreateUserSpec],
-    ) -> Result<Option<Vec<tidb_ast::CreateUserSpec>>, DriverError> {
-        if !users.iter().any(|spec| spec.user.current_user) {
-            return Ok(None);
+    ) -> Result<Vec<tidb_ast::CreateUserSpec>, DriverError> {
+        let mut users = users.to_vec();
+        for spec in users.iter_mut().filter(|spec| spec.user.current_user) {
+            let (user, host) = self.own_account()?;
+            spec.user = tidb_ast::UserSpec { current_user: false, user, host };
         }
-        let (user, host) = self.own_account()?;
-        let mut resolved = users.to_vec();
-        for spec in resolved.iter_mut().filter(|spec| spec.user.current_user) {
-            spec.user = tidb_ast::UserSpec { current_user: false, user: user.clone(), host: host.clone() };
-        }
-        Ok(Some(resolved))
+        Ok(users)
     }
 
     /// Go `GrantExec.Next`'s checks of a table or column level GRANT, which
@@ -1621,8 +1495,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             || (explicit_database && catalog.schema_by_name(&database).is_none())
         {
             return Err(DriverError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[(&database).into(), table.into()]),
+                tidb_infoschema::err_table_not_exists(&database, table),
             ));
         }
         match catalog.table_info_by_name(&database, table) {
@@ -1633,10 +1506,6 @@ pub trait AccountExec: super::account_tables::UserTableExec {
 
     /// Go `GrantExec.Next`'s `userExists` pass: the positions of the
     /// grantees with no account, refused under `NO_AUTO_CREATE_USER`.
-    ///
-    /// Go `userExistsWithRetryVariants` rewrites each grantee to the
-    /// username-policy variant it finds, and a grantee to be created must
-    /// pass `ValidateUsername` (`executor/grant.go:181-189`).
     fn grantees_missing(
         &mut self,
         users: &mut [tidb_ast::CreateUserSpec],
@@ -1655,22 +1524,6 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             }
         }
         Ok(missing)
-    }
-
-    /// Go `RevokeExec.Next`: every revokee must have an account
-    /// (`Unknown user`). Go `userExistsWithRetryVariants`
-    /// (`executor/revoke.go:106`) rewrites each revokee to the
-    /// username-policy variant it finds.
-    fn revokees_exist(&mut self, users: &mut [tidb_ast::CreateUserSpec]) -> Result<(), DriverError> {
-        for spec in users {
-            if !self.user_exists_with_retry_variants(&mut spec.user.user, &spec.user.host)? {
-                return Err(DriverError::from(tidb_terror::MysqlError::unknown(format!(
-                    "Unknown user: {}@{}",
-                    spec.user.user, spec.user.host
-                ))));
-            }
-        }
-        Ok(())
     }
 
     /// Go `GrantExec.Next`'s implicit account creation: each missing grantee
@@ -1700,151 +1553,85 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         Ok(())
     }
 
-    /// `REVOKE <static privs> ON <level> FROM <user>...`. Go's `revoke.go`
-    /// requires every named account to already exist (`errors.Errorf("Unknown
-    /// user: %s", ...)`, captured); this tier does too.
+    /// Go `RevokeExec.Next`: one account after the other, in the statement's
+    /// transaction, which an error rolls back.
     fn revoke_stmt(
         &mut self,
         revoke: &tidb_ast::RevokeStmt,
     ) -> Result<(), DriverError> {
         // Go's RevokeExec never reads `ObjectType` (see `grant_stmt`).
-        let Some(registry) = self.privilege_registry().cloned() else {
-            return Err(DriverError::unsupported(
-                "REVOKE requires a server front end with a privilege registry",
-            ));
-        };
-        // Go `RevokeExec.Next` names the session's own account for
-        // `CURRENT_USER` (`sessVars.User.AuthUsername`/`AuthHostname`) before
-        // it checks the account exists.
-        if let Some(users) = self.resolve_current_users(&revoke.users)? {
-            return self.revoke_stmt(&tidb_ast::RevokeStmt { users, ..revoke.clone() });
-        }
-        // Go's `checkDynamicPrivilegeUsage` runs before any row is touched
-        // and names EVERY dynamic privilege in the statement, comma-joined,
-        // in the one 3619 it raises.
-        if !matches!(revoke.level, tidb_ast::GrantLevel::Global) {
-            let dynamic: Vec<String> = revoke
-                .privileges
-                .iter()
-                .filter(|privilege| privilege.dynamic)
-                .map(|privilege| tidb_hack::go_to_upper(&privilege.name))
-                .collect();
-            if !dynamic.is_empty() {
-                return Err(DriverError::from(
-                    tidb_exeerrors::ERR_ILLEGAL_PRIVILEGE_LEVEL
-                        .gen_with_stack_by_args(&[(dynamic.join(",")).into()]),
-                ));
+        for mut spec in self.resolve_current_users(&revoke.users)? {
+            if !self.user_exists_with_retry_variants(&mut spec.user.user, &spec.user.host)? {
+                return Err(DriverError::from(tidb_terror::MysqlError::unknown(format!(
+                    "Unknown user: {}@{}",
+                    spec.user.user, spec.user.host
+                ))));
             }
+            check_dynamic_privilege_usage(revoke)?;
+            self.revoke_one_user(revoke, &spec.user.user, &spec.user.host)?;
         }
-        // Go's REVOKE is ATOMIC across its user list, like GRANT's rollback
-        // (captured, `executor/grant`: `revoke all ... from r1, r2, r4, r3`
-        // with `r4` absent reports "Unknown user" and r1/r2/r3 keep every
-        // bit). Verified after each arm's privilege gate, before its first
-        // registry write.
-        //
-        // The user lookup rewrites each revokee's name in place to the
-        // username-policy variant it finds; every later step uses `users`.
-        let mut users = revoke.users.clone();
+        Ok(())
+    }
+
+    /// Go `RevokeExec.revokeOneUser`.
+    fn revoke_one_user(&mut self, revoke: &tidb_ast::RevokeStmt, user: &str, host: &str) -> Result<(), DriverError> {
+        let no_such_grant = |on: String| {
+            DriverError::from(tidb_terror::MysqlError::unknown(format!(
+                "There is no such grant defined for user '{user}' on host '{host}' on {on}"
+            )))
+        };
         match &revoke.level {
             tidb_ast::GrantLevel::Global => {
                 let (mask, dynamic) = self.split_global_privs(&revoke.privileges, false)?;
-                self.revokees_exist(&mut users)?;
-                let revoke_all_dynamic = revoke
-                    .privileges
-                    .iter()
-                    .any(|privilege| privilege.name == "ALL");
-                let unregistered: Vec<String> = dynamic
-                    .iter()
-                    .filter(|name| !tidb_privilege::is_dynamic_privilege(name))
-                    .cloned()
-                    .collect();
-                for spec in &users {
-                    let user = spec.user.user.as_str();
-                    let host = spec.user.host.as_str();
-                    if !self.user_exists(user, host)? {
-                        return Err(DriverError::from(tidb_terror::MysqlError::unknown(
-                            format!("Unknown user: {}@{}", user.to_owned(), host.to_owned()),
-                        )));
-                    }
-                    if revoke_all_dynamic {
-                    }
-                    // Go `revoke.go` `composeGlobalPrivUpdate(.., "N")`: the
-                    // revoked bits flip the same `mysql.user` columns back.
-                    let (user, host) = (user.to_owned(), host.to_owned());
-                    self.mirror_global_priv_columns(&user, &host, mask, false)?;
-                    // Go `revokeGlobalPriv` / `revokeDynamicPriv`.
-                    if revoke_all_dynamic {
-                        self.mirror_revoke_all_dynamic(&user, &host)?;
-                    }
-                    for name in &dynamic {
-                        self.mirror_dynamic_priv(&user, &host, name, None)?;
-                    }
+                // Go `composeGlobalPrivUpdate(.., "N")`.
+                self.mirror_global_priv_columns(user, host, mask, false)?;
+                if revoke.privileges.iter().any(|privilege| privilege.name == "ALL") {
+                    self.mirror_revoke_all_dynamic(user, host)?;
                 }
-                // An unregistered name is a WARNING here, not the error
-                // `GRANT` raises for it, and the delete still runs
-                // (captured: the statement reports OK with a 3929 warning).
-                for name in unregistered {
-                    self.append_sql_warning(tidb_context::SqlWarn::raised(
-                        tidb_context::WarningLevel::Warning,
-                        tidb_exeerrors::ERR_DYNAMIC_PRIVILEGE_NOT_REGISTERED
-                            .gen_with_stack_by_args(&[name.into()]),
-                    ));
+                for name in dynamic {
+                    // An unregistered name is a WARNING here, not the error
+                    // `GRANT` raises for it, and the delete still runs
+                    // (captured: the statement reports OK with a 3929 warning).
+                    self.mirror_dynamic_priv(user, host, &name, None)?;
+                    if !tidb_privilege::is_dynamic_privilege(&name) {
+                        self.append_sql_warning(tidb_context::SqlWarn::raised(
+                            tidb_context::WarningLevel::Warning,
+                            tidb_exeerrors::ERR_DYNAMIC_PRIVILEGE_NOT_REGISTERED
+                                .gen_with_stack_by_args(&[name.into()]),
+                        ));
+                    }
                 }
             }
             tidb_ast::GrantLevel::Database(database) => {
-                let database = self.resolve_grant_database(database.as_deref())?;
+                let requested = self.resolve_grant_database(database.as_deref())?;
+                let database = self.get_target_schema_name(requested.clone())?;
+                if !self.db_user_exists(user, host, &database)? {
+                    return Err(no_such_grant(format!("database {requested}")));
+                }
                 let privs = self.resolve_scoped_privs(&revoke.privileges, ScopeKind::Database)?;
                 let mask = privs.iter().fold(0u64, |mask, priv_| mask | priv_.bit());
-                self.revokees_exist(&mut users)?;
-                for spec in &users {
-                    let user = spec.user.user.as_str();
-                    let host = spec.user.host.as_str();
-                    if !self.user_exists(user, host)? {
-                        return Err(DriverError::from(tidb_terror::MysqlError::unknown(
-                            format!("Unknown user: {}@{}", user.to_owned(), host.to_owned()),
-                        )));
-                    }
-                    if !registry.db_user_exists(user, host, &database) {
-                        return Err(DriverError::from(tidb_terror::MysqlError::unknown(format!("There is no such grant defined for user '{}' on host '{}' on database {}", user.to_owned(), host.to_owned(), database.clone()))));
-                    }
-                    let (user, host) = (user.to_owned(), host.to_owned());
-                    self.mirror_db_privs(&user, &host, &database, mask, false)?;
-                }
+                self.mirror_db_privs(user, host, &database, mask, false)?;
             }
             tidb_ast::GrantLevel::Table { database, table } => {
-                let database = self.resolve_grant_database(database.as_deref())?;
+                // Go `getTargetSchemaAndTable`: the names as the schema stores
+                // them; a table that does not exist can be revoked too.
+                let requested = self.resolve_grant_database(database.as_deref())?;
+                let database = self.get_target_schema_name(requested.clone())?;
+                let target = self.lock_catalog()?.table_info_by_name(&database, table).map(|(_, info)| info.read().name.original().to_owned());
+                let requested_table = table;
+                let table = target.as_deref().unwrap_or(requested_table);
+                if !self.table_user_exists(user, host, &database, table)? {
+                    return Err(no_such_grant(format!("table {requested}.{requested_table}")));
+                }
                 let TableScopePrivs {
                     table: privs,
                     columns,
                 } = self.resolve_table_scope_privs(&revoke.privileges)?;
-                self.revokees_exist(&mut users)?;
-                for spec in &users {
-                    let user = spec.user.user.as_str();
-                    let host = spec.user.host.as_str();
-                    if !self.user_exists(user, host)? {
-                        return Err(DriverError::from(tidb_terror::MysqlError::unknown(
-                            format!("Unknown user: {}@{}", user.to_owned(), host.to_owned()),
-                        )));
-                    }
-                    // Go checks the TABLE row's existence for every account
-                    // BEFORE touching any row and before resolving a column
-                    // name, so revoking a nonexistent column from an account
-                    // with no grant on the table reports this and not
-                    // `Unknown column` (captured).
-                    if !registry.table_user_exists(user, host, &database, table) {
-                        return Err(DriverError::from(tidb_terror::MysqlError::unknown(format!("There is no such grant defined for user '{}' on host '{}' on table {}.{}", user.to_owned(), host.to_owned(), database.clone(), table.clone()))));
-                    }
-                }
                 // `REVOKE` resolves columns through `table.FindCol` too, but
-                // only once the table rows are known to exist.
+                // only once the table row is known to exist.
                 let columns = self.resolve_grant_columns(&database, table, &columns)?;
-                for spec in &users {
-                    let user = spec.user.user.as_str();
-                    let host = spec.user.host.as_str();
-                    let (user, host) = (user.to_owned(), host.to_owned());
-                    self.mirror_table_privs(&user, &host, &database, table, &privs, None, false)?;
-                    self.mirror_column_privs(&user, &host, &database, table, &columns, false)?;
-                }
+                self.mirror_table_privs(user, host, &database, table, &privs, None, false)?;
+                self.mirror_column_privs(user, host, &database, table, &columns, false)?;
             }
         }
         Ok(())
@@ -1868,7 +1655,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             return Err(DriverError::from(tidb_terror::MysqlError::unknown("miss DB name for grant privilege")));
         }
         Err(DriverError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[(&database).into(), "".into()]),
+            tidb_infoschema::err_table_not_exists(&database, ""),
         ))
     }
 
@@ -1970,14 +1757,8 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         let catalog = self.lock_catalog()?;
         // Go `getTargetSchemaAndTable`.
         let names = catalog
-            .table_in(database, table)
-            .map(crate::TableEntry::column_names)
-            .ok_or_else(|| {
-                DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[database.into(), table.into()]),
-                )
-            })?;
+            .table_by_name(database, table)
+            .map(crate::TableEntry::column_names)?;
         columns
             .iter()
             .map(|(column, mask)| {

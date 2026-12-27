@@ -30,7 +30,8 @@ use tidb_datatype::{
     Datum, FieldType, FieldTypeCode, strict_integer_display_width, UNSPECIFIED_LENGTH,
 };
 use tidb_privilege::PrivilegeTypeExt;
-use crate::{SessionExtendedInfoSchema, TableCommon, TableEntry};
+use tidb_stats_handle::catalog_statistics::CatalogStatistics;
+use crate::{DriverError, SessionExtendedInfoSchema, TableCommon, TableEntry};
 
 use tidb_infoschema::infoschema_meta::INFORMATION_SCHEMA;
 
@@ -237,7 +238,7 @@ pub fn set_data_from_index_usage(
     collector: &tidb_stats_handle_usage_indexusage::Collector,
 ) -> Vec<Vec<Datum>> {
     use chrono::{DateTime, Local};
-    use tidb_datatype::{core_time_from_datetime, Time, TimeType};
+    use tidb_datatype::{from_go_time, Time, TimeType};
 
     fn usage_row(
         schema: &str,
@@ -251,7 +252,7 @@ pub fn set_data_from_index_usage(
             Datum::Null
         } else {
             let local: DateTime<Local> = usage.last_used_at.with_timezone(&Local);
-            let core = core_time_from_datetime(local);
+            let core = from_go_time(local);
             Datum::new_time(
                 Time::new(core, TimeType::Timestamp, 0)
                     .expect("fsp 0 is valid for TIDB_INDEX_USAGE timestamps"),
@@ -1347,11 +1348,23 @@ pub fn set_data_for_attributes(
     })?;
     let mut rows = Vec::with_capacity(rules.len());
     for rule in rules {
-        let Ok((db_name, table_name, partition_name)) = check_label_rule(&rule) else {
-            continue;
+        let skipped = |message: &str, error: String| {
+            tidb_logutil::bg_logger()
+                .warn(message, &[tidb_log::Field::string("ID", &rule.id), tidb_logutil::zap_error(error)]);
         };
-        let Some(table_id) = decode_table_id_from_rule(&rule) else {
-            continue;
+        let (db_name, table_name, partition_name) = match check_label_rule(&rule) {
+            Ok(names) => names,
+            Err(error) => {
+                skipped("check table-rule failed", error);
+                continue;
+            }
+        };
+        let table_id = match decode_table_id_from_rule(&rule) {
+            Ok(table_id) => table_id,
+            Err(error) => {
+                skipped("decode table ID from rule failed", error);
+                continue;
+            }
         };
         if !skip_validate_table
             && table_or_partition_not_exist(catalog, &db_name, &table_name, &partition_name, table_id)
@@ -1471,33 +1484,23 @@ fn check_label_rule(
 }
 
 /// Go `decodeTableIDFromRule`: the table ID the first key range's start key
-/// encodes, or `None` (Go's error) when there is none.
-fn decode_table_id_from_rule(rule: &tidb_ddl_label::Rule) -> Option<i64> {
-    let data = rule.data.as_ref()?;
-    let data = data.read();
-    let first = data.as_array()?.first()?.as_object()?;
-    let mut key = go_hex_decode_string(&go_sprint_any(first.get("start_key")))?;
+/// encodes.
+fn decode_table_id_from_rule(rule: &tidb_ddl_label::Rule) -> Result<i64, String> {
+    let data = rule.data.as_ref().map(tidb_model::GoShared::read);
+    let Some(first) = data.as_ref().and_then(|data| data.as_array()?.first()) else {
+        return Err(format!("there is no data in rule {}", rule.id));
+    };
+    let first = first.as_object().ok_or_else(|| format!("get the label rules {} failed", rule.id))?;
+    let start_key = go_sprint_any(first.get("start_key"));
+    let mut key = tidb_goruntime::go_hex::decode_string(&start_key)
+        .map_err(|_| format!("decode key from start_key {start_key} in rule {} failed", rule.id))?;
     if let Ok((_, decoded)) = tidb_codec::decode_bytes(&key) {
         key = decoded;
     }
     match tidb_tablecodec::table_key::decode_table_id(&key) {
-        0 => None,
-        table_id => Some(table_id),
+        0 => Err(format!("decode tableID from key {} in rule {} failed", String::from_utf8_lossy(&key), rule.id)),
+        table_id => Ok(table_id),
     }
-}
-
-/// Go `hex.DecodeString`, `None` for its errors (an odd length or a byte
-/// that is not a hex digit).
-fn go_hex_decode_string(text: &str) -> Option<Vec<u8>> {
-    let digits = text.as_bytes();
-    if digits.len() % 2 != 0 {
-        return None;
-    }
-    let nibble = |digit: u8| char::from(digit).to_digit(16).map(|value| value as u8);
-    digits
-        .chunks_exact(2)
-        .map(|pair| Some(nibble(pair[0])? << 4 | nibble(pair[1])?))
-        .collect()
 }
 
 /// Go `tableOrPartitionNotExist`.
@@ -1537,28 +1540,18 @@ pub fn sys_tables() -> [(&'static str, i64); 1] {
 /// `types.FromGoTime(table.GetUpdateTime().In(loc))`), NULL for a table whose
 /// creating tier recorded no TSO.
 pub fn update_time_datum(update_ts: u64, zone: &tidb_datatype::SessionTimeZone) -> Datum {
-    use chrono::{Datelike, TimeZone, Timelike};
+    use chrono::TimeZone;
     // Go `TSConvert2Time`: a table that never recorded a TSO (the seeded
     // `metrics_schema` ones) reads as the epoch in the session zone.
-    let Some(moment) = zone
-        .timestamp_millis_opt(tidb_model::GoTime::from_tso(update_ts).unix_milli())
+    zone.timestamp_millis_opt(tidb_model::GoTime::from_tso(update_ts).unix_milli())
         .single()
-        .map(|moment| moment.naive_local())
-    else {
-        return Datum::Null;
-    };
-    tidb_datatype::Time::from_date_checked(
-        moment.year(),
-        moment.month() as i32,
-        moment.day() as i32,
-        moment.hour() as i32,
-        moment.minute() as i32,
-        moment.second() as i32,
-        0,
-        tidb_datatype::TimeType::DateTime,
-        0,
-    )
-    .map_or(Datum::Null, Datum::Time)
+        .map_or(Datum::Null, datetime_datum)
+}
+
+/// Go `types.NewTime(types.FromGoTime(moment), mysql.TypeDatetime, 0)`.
+pub(crate) fn datetime_datum<Zone: chrono::TimeZone>(moment: chrono::DateTime<Zone>) -> Datum {
+    tidb_datatype::Time::new(tidb_datatype::from_go_time(moment), tidb_datatype::TimeType::DateTime, 0)
+        .map_or(Datum::Null, Datum::Time)
 }
 
 /// Go `fetchShowTableStatus`'s restricted SQL over `information_schema.tables`:
@@ -1651,7 +1644,7 @@ fn tables_rows(
                 Datum::Int(0),
                 Datum::Int(0),
                 Datum::Null,
-                datetime_datum(0),
+                unix_time_datum(0),
                 Datum::Null,
                 Datum::Null,
                 text("utf8mb4_bin"),
@@ -2173,7 +2166,7 @@ struct TypeCells {
 /// (`table.NewColDesc`).
 fn type_cells(field_type: &FieldType) -> TypeCells {
     let code = field_type.code();
-    let (default_flen, default_decimal) = code.default_length_and_decimal();
+    let (default_flen, default_decimal) = code.get_default_field_length_and_decimal();
     let flen = if field_type.flen() == UNSPECIFIED_LENGTH {
         default_flen
     } else {
@@ -2622,7 +2615,7 @@ pub(crate) fn tiflash_system_table_rows(
     extractor: &tidb_planner::memtable_predicate_extractor::TiFlashSystemTableExtractor,
     stores: &[tidb_domain::cluster_topology::ClusterServer],
     keyspace_id: Option<u32>,
-    client: Option<&dyn tidb_kv::tiflash_system_table::TiFlashSystemTableClient>,
+    client: Option<&dyn tidb_kv::tiflash_client::TiFlashClient>,
     catalog: &SessionExtendedInfoSchema,
 ) -> Result<Vec<Vec<Datum>>, crate::DriverError> {
     const MAX_COUNT: usize = 1024;
@@ -2911,30 +2904,12 @@ fn collations_rows() -> Vec<Vec<Datum>> {
 
 /// A `DATETIME` cell for a unix timestamp, in the node's own clock -- Go's
 /// `types.NewTime(types.FromGoTime(time.Unix(ts, 0)), mysql.TypeDatetime, 0)`.
-pub fn datetime_datum(unix_seconds: i64) -> tidb_datatype::Datum {
-    use chrono::{Datelike, TimeZone, Timelike};
-    // go renders these datetimes through the node's own clock (`FromGoTime`),
-    // i.e. the system's local zone -- the UTC read answered 13:07 where the
-    // oracle shows 21:07 for the same boot instant.
-    let Some(local) = chrono::Local
+pub fn unix_time_datum(unix_seconds: i64) -> Datum {
+    use chrono::TimeZone;
+    chrono::Local
         .timestamp_opt(unix_seconds, 0)
         .single()
-        .map(|moment| moment.naive_local())
-    else {
-        return tidb_datatype::Datum::Null;
-    };
-    tidb_datatype::Time::from_date_checked(
-        local.year(),
-        local.month() as i32,
-        local.day() as i32,
-        local.hour() as i32,
-        local.minute() as i32,
-        local.second() as i32,
-        0,
-        tidb_datatype::TimeType::DateTime,
-        0,
-    )
-    .map_or(tidb_datatype::Datum::Null, tidb_datatype::Datum::Time)
+        .map_or(Datum::Null, datetime_datum)
 }
 
 
@@ -2952,10 +2927,20 @@ mod tiflash_system_table_tests {
         answer: Box<dyn Fn(&str, &str) -> serde_json::Value + Send + Sync>,
     }
 
-    impl tidb_kv::tiflash_system_table::TiFlashSystemTableClient for FakeTiFlash {
+    impl tidb_kv::tiflash_client::TiFlashClient for FakeTiFlash {
         fn get_tiflash_system_table(&self, address: &str, sql: &str, _timeout: std::time::Duration) -> Result<Vec<u8>, String> {
             self.sent.lock().unwrap().push((address.to_owned(), sql.to_owned()));
             Ok(serde_json::to_vec(&(self.answer)(address, sql)).unwrap())
+        }
+
+        fn compact(
+            &self,
+            _ctx: &tidb_gocontext::Context,
+            _address: &str,
+            _request: tikv_client::proto::kvrpcpb::CompactRequest,
+            _timeout: std::time::Duration,
+        ) -> Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
+            unreachable!("a system table reads")
         }
 
         fn keyspace_id(&self) -> u32 {
@@ -3277,4 +3262,190 @@ fn tidb_table_mview_dependencies_rows(catalog: &SessionExtendedInfoSchema, visib
         }
     }
     rows
+}
+
+/// Go `dataForAnalyzeStatusHelper` over the recorded jobs.
+pub fn data_for_analyze_status_helper(
+    provider: Option<&dyn tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider>,
+    ctx: &tidb_gocontext::Context,
+    visibility: &SchemaVisibility,
+    session_zone: &tidb_datatype::SessionTimeZone,
+    stats_handle: &tidb_stats_handle::StatsHandle,
+    catalog: &SessionExtendedInfoSchema,
+) -> Result<Vec<Vec<Datum>>, DriverError> {
+    let jobs = match provider {
+        Some(provider) => provider
+            .load_analyze_status()
+            .map_err(DriverError::unsupported)?,
+        None => Vec::new(),
+    };
+    let display_time = |mut value: tidb_datatype::Time| -> Result<Datum, DriverError> {
+        value
+            .convert_time_zone(&chrono::Utc, session_zone)
+            .map_err(|error| DriverError::unsupported(error.to_string()))?;
+        tidb_datatype::Time::new(value.core_time(), tidb_datatype::TimeType::DateTime, 0)
+            .map(Datum::Time)
+            .map_err(|error| DriverError::unsupported(error.to_string()))
+    };
+    // Hide the address as TIDB_SERVERS_INFO does. On next-gen it can also be
+    // the address of a service node that all keyspaces share.
+    let hide_instance = visibility.sem_hides_addresses();
+    let mut result_rows = Vec::new();
+    for job in jobs {
+        // Go asks for `mysql.AllPrivMask`: any effective static table
+        // privilege makes the row visible.
+        if !visibility.allows(
+            &job.table_schema,
+            &job.table_name,
+            PrivMask::Any,
+        ) {
+            continue;
+        }
+        let start_time = job
+            .start_time
+            .map(display_time)
+            .transpose()?
+            .unwrap_or(Datum::Null);
+        let end_time = job
+            .end_time
+            .map(display_time)
+            .transpose()?
+            .unwrap_or(Datum::Null);
+        let mut remaining = Datum::Null;
+        let mut progress = Datum::Null;
+        let mut estimated = Datum::Null;
+        if job.state == tidb_stats::ANALYZE_RUNNING
+            && !job.job_info.starts_with("merge global stats")
+        {
+            let Some(start_time) = job.start_time else {
+                return Err(DriverError::unsupported("invalid start time"));
+            };
+            match get_remain_duration_for_analyze_status_helper(
+                ctx, provider, stats_handle, catalog, start_time, &job,
+            ) {
+                Ok((remaining_duration, percentage, total_cnt)) => {
+                    remaining = Datum::new_string_datum(
+                        tidb_goruntime::go_duration::format_go_duration(remaining_duration).into_bytes(),
+                    );
+                    progress = Datum::Real(percentage);
+                    estimated = Datum::Int(total_cnt);
+                }
+                Err(error) => {
+                    tidb_logutil::bg_logger()
+                        .warn("get remaining duration failed", &[tidb_logutil::zap_error(error.error_string())]);
+                    progress = Datum::Real(0.0);
+                    estimated = Datum::Int(0);
+                }
+            }
+        }
+        result_rows.push(vec![
+            Datum::new_string_datum(job.table_schema.into_bytes()),
+            Datum::new_string_datum(job.table_name.into_bytes()),
+            Datum::new_string_datum(job.partition_name.into_bytes()),
+            Datum::new_string_datum(job.job_info.into_bytes()),
+            Datum::Int(job.processed_rows),
+            start_time,
+            end_time,
+            Datum::new_string_datum(job.state.into_bytes()),
+            job.fail_reason
+                .map_or(Datum::Null, |value| Datum::new_string_datum(value.into_bytes())),
+            if hide_instance {
+                Datum::Null
+            } else {
+                Datum::new_string_datum(job.instance.into_bytes())
+            },
+            job.process_id.map_or(Datum::Null, Datum::UInt),
+            remaining,
+            progress,
+            estimated,
+        ]);
+    }
+    Ok(result_rows)
+}
+
+/// Go `getRemainDurationForAnalyzeStatusHelper`: a running job's remaining
+/// time, its progress and the table's estimated row count.
+fn get_remain_duration_for_analyze_status_helper(
+    ctx: &tidb_gocontext::Context,
+    provider: Option<&dyn tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider>,
+    stats_handle: &tidb_stats_handle::StatsHandle,
+    catalog: &SessionExtendedInfoSchema,
+    start_time_utc: tidb_datatype::Time,
+    job: &tidb_stats::AnalyzeStatusJob,
+) -> Result<(i64, f64, i64), DriverError> {
+    let start = start_time_utc
+        .core_time()
+        .to_datetime(&chrono::Utc)
+        .map_err(|error| DriverError::unsupported(error.to_string()))?;
+    let duration = chrono::Utc::now().signed_duration_since(start);
+    let table = catalog.base_table_by_name(&job.table_schema, &job.table_name)?;
+    let tid = if job.partition_name.is_empty() {
+        table.table_id()
+    } else {
+        table
+            .read_meta()
+            .get_partition_info()
+            .map_or(0, |partition_info| partition_info.read().get_partition_id_by_name(&job.partition_name))
+    };
+    let mut total_cnt = catalog
+        .table_statistics_in(stats_handle, tid)
+        .map_or(0, |statistics| statistics.hist_coll.realtime_count);
+    if (tid > 0 && total_cnt == 0) || job.processed_rows > total_cnt {
+        total_cnt = provider.map_or(0, |provider| {
+            provider.approximate_table_count(ctx, tid, &job.table_schema, &job.table_name, &job.partition_name)
+        });
+    }
+    let (remaining, percentage) = cal_remain_info_for_analyze_status(
+        total_cnt,
+        job.processed_rows,
+        duration.num_nanoseconds().map_or(0.0, |nanoseconds| nanoseconds as f64 / 1e9),
+    );
+    Ok((remaining, percentage, total_cnt))
+}
+
+/// Go `calRemainInfoForAnalyzeStatus`: the remaining time in nanoseconds, a
+/// whole number of seconds, and the progress.
+fn cal_remain_info_for_analyze_status(total_cnt: i64, mut processed_rows: i64, mut seconds: f64) -> (i64, f64) {
+    if total_cnt == 0 {
+        return (0, 100.0);
+    }
+    let remain_line = total_cnt - processed_rows;
+    if processed_rows == 0 {
+        processed_rows = 1;
+    }
+    if seconds == 0.0 {
+        seconds = 1.0;
+    }
+    let remaining = remain_line as f64 * seconds / processed_rows as f64;
+    ((remaining as i64).wrapping_mul(1_000_000_000), processed_rows as f64 / total_cnt as f64)
+}
+
+#[cfg(test)]
+mod analyze_status_tests {
+    use super::cal_remain_info_for_analyze_status;
+
+    /// The answers of Go's function; a job without processed rows counts one.
+    #[test]
+    fn the_remaining_time_and_progress_are_calculated_as_in_go() {
+        const SECOND: i64 = 1_000_000_000;
+        assert_eq!(cal_remain_info_for_analyze_status(100, 10, 60.0), (540 * SECOND, 0.1));
+        assert_eq!(cal_remain_info_for_analyze_status(0, 10, 60.0), (0, 100.0));
+        assert_eq!(cal_remain_info_for_analyze_status(100, 0, 0.0), (100 * SECOND, 0.01));
+    }
+}
+
+#[cfg(test)]
+mod update_time_tests {
+    use super::update_time_datum;
+    use tidb_datatype::Datum;
+
+    /// Go `types.FromGoTime` keeps the timestamp's milliseconds in the value;
+    /// the column prints none.
+    #[test]
+    fn the_create_time_keeps_its_milliseconds() {
+        let zone = tidb_datatype::SessionTimeZone::utc();
+        let Datum::Time(time) = update_time_datum(1_700_000_000_123 << 18, &zone) else { panic!("a time") };
+        assert_eq!(time.to_string(), "2023-11-14 22:13:20");
+        assert_eq!(time.core_time().microsecond(), 123_000);
+    }
 }

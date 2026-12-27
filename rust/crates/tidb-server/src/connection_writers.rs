@@ -31,10 +31,8 @@ use tidb_protocol::PacketWriter;
 use crate::resultset::ResultSetOptions;
 
 use crate::mysql_connection::MysqlConnectionError;
-use crate::mysql_connection::ER_UNKNOWN_STMT_HANDLER;
 use crate::mysql_tls::ClientStream;
 use crate::resultset_writer::ResultSetSink;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_terror::MysqlError;
 use tidb_variable::wire_status::WireStatus;
 
@@ -94,7 +92,14 @@ pub(crate) fn write_malformed_packet<O: ConnectionPacketOutput + ?Sized>(
     output: &mut O,
     protocol_41: bool,
 ) -> Result<(), MysqlConnectionError> {
-    write_error(output, 1, crate::mysql_connection::ER_UNKNOWN_ERROR, *b"HY000", tidb_mysql::errors::ERR_MALFORM_PACKET, protocol_41)
+    write_query_error(output, &MysqlError::unknown(tidb_mysql::errors::ERR_MALFORM_PACKET), protocol_41)
+}
+
+/// An error of Go's `mysql.NewErr` / `mysql.NewErrf` as `clientConn.writeError`
+/// answers it: only a `*terror.Error` keeps its code there, so the client
+/// reads 1105 and the error's whole `Error()` text, code and state included.
+pub(crate) fn plain_mysql_error(error: &tidb_mysql::errors::SqlError) -> MysqlError {
+    MysqlError::unknown(error.to_string())
 }
 
 /// Go `TiDBContext.Prepare`: every parameter is described by
@@ -148,14 +153,11 @@ pub(crate) fn write_unknown_statement<O: ConnectionPacketOutput + ?Sized>(
     // Go names the command with the same short token it passes to
     // `mysql.NewErr(mysql.ErrUnknownStmtHandler, strconv.Itoa(stmtID), ...)`:
     // `stmt_execute`, `stmt_reset`, `stmt_fetch`, `stmt_send_longdata`.
-    write_error(
-        output,
-        1,
-        ER_UNKNOWN_STMT_HANDLER,
-        *b"HY000",
-        format!("Unknown prepared statement handler ({statement_id}) given to {command}"),
-        protocol_41,
-    )
+    let error = tidb_mysql::errors::SqlError::new(
+        tidb_mysql::errors::errcode::ErrUnknownStmtHandler,
+        &[statement_id.to_string().into(), command.into()],
+    );
+    write_query_error(output, &plain_mysql_error(&error), protocol_41)
 }
 
 /// Writes the bare OK packet Go's `writeOK` answers `COM_PING`, `COM_INIT_DB`,
@@ -247,22 +249,22 @@ tidb_goruntime::goroutine_local! {
     /// connection's commands run on one goroutine, so the slot is the
     /// connection's (writing the failure may suspend it); the command loop takes it for Go's `command dispatched
     /// failed` log once the command ends.
-    static QUERY_FAILURE: std::cell::RefCell<Option<SqlQueryError>> =
+    static QUERY_FAILURE: std::cell::RefCell<Option<MysqlError>> =
         const { std::cell::RefCell::new(None) };
 }
 
-fn record_query_failure(error: &SqlQueryError) {
+fn record_query_failure(error: &MysqlError) {
     QUERY_FAILURE.with(|slot| *slot.borrow_mut() = Some(error.clone()));
 }
 
 /// Takes the failure the current command wrote, if any.
-pub(crate) fn take_query_failure() -> Option<SqlQueryError> {
+pub(crate) fn take_query_failure() -> Option<MysqlError> {
     QUERY_FAILURE.with(|slot| slot.borrow_mut().take())
 }
 
 pub(crate) fn write_query_error<O: ConnectionPacketOutput + ?Sized>(
     output: &mut O,
-    error: &SqlQueryError,
+    error: &MysqlError,
     protocol_41: bool,
 ) -> Result<(), MysqlConnectionError> {
     write_query_error_at(output, 1, error, protocol_41)
@@ -271,7 +273,20 @@ pub(crate) fn write_query_error<O: ConnectionPacketOutput + ?Sized>(
 pub(crate) fn write_query_error_at<O: ConnectionPacketOutput + ?Sized>(
     output: &mut O,
     sequence: u8,
-    error: &SqlQueryError,
+    error: &MysqlError,
+    protocol_41: bool,
+) -> Result<(), MysqlConnectionError> {
+    if !error.is_result_undetermined() {
+        record_query_failure(error);
+    }
+    write_sql_error(output, sequence, error, protocol_41)
+}
+
+/// Go `clientConn.writeError`, for a command's error or a connection's.
+pub(crate) fn write_sql_error<O: ConnectionPacketOutput + ?Sized>(
+    output: &mut O,
+    sequence: u8,
+    error: &MysqlError,
     protocol_41: bool,
 ) -> Result<(), MysqlConnectionError> {
     // The undetermined verdict is refused here rather than at each call site,
@@ -283,20 +298,6 @@ pub(crate) fn write_query_error_at<O: ConnectionPacketOutput + ?Sized>(
             error.message.clone(),
         ));
     }
-    // Go `conn.go:1302`: every dispatch error written to the client also
-    // counts under `execute_error_total`, labeled by the error's identity
-    // (`metrics.ExecuteErrorToLabel`: a `*terror.Error`'s RFC code, else
-    // "unknown"), the database, and the resource group; the db label matches
-    // Go's disabled `RecordDBLabel` default (empty).
-    record_query_failure(error);
-    let identity_label = tidb_metrics::server::execute_error_to_label(error.identity);
-    tidb_metrics::server::EXECUTE_ERROR_TOTAL
-        .with_label_values(&[
-            &identity_label,
-            "",
-            &crate::query_metrics::current_connection_resource_group(),
-        ])
-        .inc();
     write_error(
         output,
         sequence,
@@ -305,6 +306,30 @@ pub(crate) fn write_query_error_at<O: ConnectionPacketOutput + ?Sized>(
         error.message.as_bytes(),
         protocol_41,
     )
+}
+
+#[cfg(test)]
+mod query_failure_tests {
+    use super::{record_query_failure, take_query_failure};
+    use tidb_terror::MysqlError;
+
+    /// Connections share worker threads: a failure one writes while another
+    /// waits for its client is the first one's alone.
+    #[test]
+    fn a_failure_belongs_to_its_own_connection() {
+        let connections: Vec<_> = (0..64_u16)
+            .map(|code| {
+                tidb_goruntime::go::spawn(move || {
+                    record_query_failure(&MysqlError::new(code, *b"HY000", "refused"));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
+                    take_query_failure().map(|error| error.code)
+                })
+            })
+            .collect();
+        for (code, connection) in connections.into_iter().enumerate() {
+            assert_eq!(connection.join().unwrap(), Some(u16::try_from(code).unwrap()));
+        }
+    }
 }
 
 /// Go's `errno.ErrAccessDenied` template, `pkg/parser/mysql/errname.go`:

@@ -316,12 +316,14 @@ pub fn load_info_schema_keeping<S: MetaSnapshot + ?Sized>(
     snapshot: &mut S,
     keep: &mut dyn FnMut(&GoShared<DBInfo>, &GoShared<TableInfo>) -> bool,
 ) -> Result<crate::SessionExtendedInfoSchema, ClusterCatalogError> {
-    load_info_schema_for_mode(snapshot, keep, false)
+    load_info_schema_for_mode(snapshot, &|_| false, keep, false)
 }
 
 /// Go `Loader.fetchSchemasWithTables`: V2 decodes only must-loaded metadata.
+/// `skip_load_schema` is the loader's `Filter.SkipLoadSchema`.
 pub fn load_info_schema_for_mode<S: MetaSnapshot + ?Sized>(
     snapshot: &mut S,
+    skip_load_schema: &dyn Fn(&DBInfo) -> bool,
     keep: &mut dyn FnMut(&GoShared<DBInfo>, &GoShared<TableInfo>) -> bool,
     use_v2: bool,
 ) -> Result<crate::SessionExtendedInfoSchema, ClusterCatalogError> {
@@ -340,7 +342,7 @@ pub fn load_info_schema_for_mode<S: MetaSnapshot + ?Sized>(
         .iter()
         .map(|group| (**group).clone())
         .collect();
-    let databases = fetch_all_schemas_with_tables(&reader, keep, use_v2).map_err(read)?;
+    let databases = fetch_all_schemas_with_tables(&reader, skip_load_schema, keep, use_v2).map_err(read)?;
     let mut schema = crate::SessionExtendedInfoSchema::init_with_db_infos(
         databases,
         policies,
@@ -357,6 +359,7 @@ pub fn load_info_schema_for_mode<S: MetaSnapshot + ?Sized>(
 /// (`fetchSchemasWithTables`).
 fn fetch_all_schemas_with_tables<S: MetaSnapshot + ?Sized>(
     reader: &MetaReader<'_, S>,
+    skip_load_schema: &dyn Fn(&DBInfo) -> bool,
     keep: &mut dyn FnMut(&GoShared<DBInfo>, &GoShared<TableInfo>) -> bool,
     use_v2: bool,
 ) -> tidb_meta::Result<Vec<GoShared<DBInfo>>> {
@@ -365,7 +368,7 @@ fn fetch_all_schemas_with_tables<S: MetaSnapshot + ?Sized>(
         return Err(tidb_meta::MetaError::Helper("failpoint: failed to fetch schemas with tables".to_owned()));
     }
     let mut databases = Vec::new();
-    for mut info in reader.databases()? {
+    for mut info in reader.databases()?.into_iter().filter(|info| !skip_load_schema(info)) {
         let tables = if use_v2 && !crate::infoschema_v2::is_special_db(info.name.lowercase()) {
             let (names, mut tables) = reader.get_all_name_to_id_and_the_must_loaded_table_info(info.id)?;
             info.table_name2id = Some(GoShared::new(names.into_iter().map(|(name, id)| (String::from_utf8_lossy(&name).into_owned(), id)).collect()));

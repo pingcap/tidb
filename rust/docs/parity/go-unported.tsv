@@ -1,13 +1,13 @@
 # Go functions and tests that no Rust source names: kind, package, count. Only shrinks.
 func	pkg/bindinfo	8
 func	pkg/config/deploymode	1
-func	pkg/ddl	269
+func	pkg/ddl	264
 func	pkg/ddl/ingest	5
 func	pkg/ddl/jobsubmit	3
 func	pkg/ddl/notifier	1
 func	pkg/ddl/schematracker	17
 func	pkg/distsql	9
-func	pkg/domain	28
+func	pkg/domain	27
 func	pkg/domain/crossks	4
 func	pkg/domain/infosync	12
 func	pkg/domain/serverinfo	7
@@ -23,7 +23,7 @@ func	pkg/dxf/importinto/taskinfo	3
 func	pkg/dxf/operator	1
 func	pkg/errctx	1
 func	pkg/errno	1
-func	pkg/executor	290
+func	pkg/executor	257
 func	pkg/executor/aggfuncs	59
 func	pkg/executor/aggregate	4
 func	pkg/executor/importer	8
@@ -55,7 +55,7 @@ func	pkg/inference/embedding/nvidia	5
 func	pkg/inference/embedding/openai	4
 func	pkg/inference/embedding/tidbcloud	5
 func	pkg/infoschema	66
-func	pkg/infoschema/issyncer	7
+func	pkg/infoschema/issyncer	6
 func	pkg/infoschema/perfschema	1
 func	pkg/ingestor/globalsort	3
 func	pkg/ingestor/ingestcli	2
@@ -92,7 +92,7 @@ func	pkg/planner/core/generator/hash64_equals	5
 func	pkg/planner/core/generator/plan_cache	3
 func	pkg/planner/core/generator/shallow_ref	3
 func	pkg/planner/core/joinorder	24
-func	pkg/planner/core/operator/logicalop	44
+func	pkg/planner/core/operator/logicalop	45
 func	pkg/planner/core/operator/physicalop	51
 func	pkg/planner/core/rule	67
 func	pkg/planner/extstore	1
@@ -111,7 +111,7 @@ func	pkg/resourcemanager	1
 func	pkg/resourcemanager/pool/spool	1
 func	pkg/resourcemanager/pool/workerpool	1
 func	pkg/resourcemanager/util	1
-func	pkg/server	34
+func	pkg/server	26
 func	pkg/server/handler/optimizor	2
 func	pkg/server/handler/tikvhandler	10
 func	pkg/server/internal/packetio	9
@@ -119,17 +119,17 @@ func	pkg/server/internal/resultset	2
 func	pkg/server/internal/testserverclient	9
 func	pkg/server/internal/util	3
 func	pkg/session	34
-func	pkg/session/syssession	8
+func	pkg/session/syssession	4
 func	pkg/session/txninfo	4
 func	pkg/sessionctx/slowlogrule	1
-func	pkg/sessionctx/stmtctx	11
+func	pkg/sessionctx/stmtctx	10
 func	pkg/sessionctx/vardef	1
-func	pkg/sessionctx/variable	22
+func	pkg/sessionctx/variable	21
 func	pkg/sessiontxn	1
 func	pkg/sessiontxn/internal	1
 func	pkg/sessiontxn/isolation	9
 func	pkg/sessiontxn/staleread	4
-func	pkg/statistics	21
+func	pkg/statistics	19
 func	pkg/statistics/asyncload	1
 func	pkg/statistics/handle	4
 func	pkg/statistics/handle/autoanalyze	2
@@ -157,7 +157,7 @@ func	pkg/tablecodec	17
 func	pkg/timer/metrics	1
 func	pkg/timer/runtime	1
 func	pkg/timer/tablestore	1
-func	pkg/types	77
+func	pkg/types	76
 func	pkg/types/parser_driver	1
 func	pkg/util	14
 func	pkg/util/admin	1
@@ -222,7 +222,7 @@ test	pkg/config/configtypes	1
 test	pkg/config/deploymode	3
 test	pkg/config/diagnosticmode	4
 test	pkg/config/kerneltype	2
-test	pkg/ddl	486
+test	pkg/ddl	478
 test	pkg/ddl/ingest	2
 test	pkg/ddl/jobsubmit	6
 test	pkg/ddl/notifier	12
@@ -250,7 +250,7 @@ test	pkg/dxf/importinto/conflictedkv	2
 test	pkg/dxf/importinto/taskinfo	6
 test	pkg/dxf/operator	1
 test	pkg/errno	3
-test	pkg/executor	364
+test	pkg/executor	345
 test	pkg/executor/aggfuncs	44
 test	pkg/executor/importer	26
 test	pkg/executor/internal/applycache	1

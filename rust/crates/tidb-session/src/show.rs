@@ -338,6 +338,10 @@ impl tidb_executor::admin::AdminExec for Session {
         Session::all_ddl_jobs(self)
     }
 
+    fn set_compile_failed(&mut self) {
+        Session::set_compile_failed(self);
+    }
+
     fn explain_stmt(
         &mut self,
         explain: &tidb_ast::ExplainStmt,
@@ -375,7 +379,7 @@ impl tidb_executor::admin::AdminExec for Session {
     /// `FastCheckTableExec`, whose SQL runs under `kv.InternalTxnAdmin`.
     fn get_sys_session(
         &self,
-    ) -> Result<Box<dyn tidb_sqlexec::SqlExecutor>, DriverError> {
+    ) -> Result<Box<dyn tidb_executor::fast_check_table::SysSession>, DriverError> {
         use crate::domain::cluster_session_node::DomainSessions as _;
         let domain = self
             .domain_services()
@@ -383,7 +387,7 @@ impl tidb_executor::admin::AdminExec for Session {
             .ok_or_else(|| DriverError::unsupported("the session has no domain to take a system session from"))?;
         let session = domain
             .open_system_session()
-            .map_err(crate::domain::cluster_session_node::sql_query_error_to_driver)?;
+            .map_err(tidb_driver_error::DriverError::from)?;
         Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(session)))
     }
 
@@ -446,7 +450,8 @@ impl tidb_executor::admin::AdminExec for Session {
         // Go's `Preprocess` looks up the table the SHOW names, before a plan.
         if let Some(table) = &show.table {
             tidb_planner::preprocess::PreprocessContext::table_by_name(self, table, "SHOW")
-                .map_err(tidb_executor::driver::planner_error_to_driver)?;
+                .map_err(tidb_executor::driver::planner_error_to_driver)
+                .inspect_err(|_| self.set_compile_failed())?;
         }
         let ctx = self.statement_context(false);
         let output = self.run_show_plan(show, &ctx);
@@ -550,7 +555,8 @@ impl Session {
         show: &tidb_ast::ShowStmt,
         ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<StmtOutput, DriverError> {
-        let mut physical = match self.plan_show(show, ctx)? {
+        let plan = self.plan_show(show, ctx).inspect_err(|_| self.set_compile_failed())?;
+        let mut physical = match plan {
             tidb_planner::common_plans::Plan::Physical(physical) => physical,
             tidb_planner::common_plans::Plan::ShowNextRowID(plan) => {
                 ctx.set_reading_rows();

@@ -672,23 +672,6 @@ fn build_partial_path_up_for_mv_index(
     }
 }
 
-/// Go `splitIndexFilterConditions` over an MV index's columns.
-fn split_index_filter_conditions(
-    ds: &DataSource,
-    index: &tidb_model::GoShared<tidb_model::IndexInfo>,
-    conditions: Vec<Expression>,
-    ctx: &AccessPathDerivationContext<'_>,
-) -> (Vec<Expression>, Vec<Expression>) {
-    conditions.into_iter().partition(|condition| {
-        tidb_planner_core_operator_logicalop::data_source::index_covers_condition(
-            ds,
-            index,
-            condition,
-            ctx.opt_prefix_index_single_scan,
-        )
-    })
-}
-
 /// The enumerated MV indexes an IndexMerge may read, in path order.
 fn possible_mv_indexes(ds: &DataSource) -> Vec<&tidb_model::GoShared<tidb_model::IndexInfo>> {
     enumerated_indexes(ds)
@@ -738,7 +721,7 @@ pub(crate) fn generate_and_index_merge_4_mv_index(
         // classify the remaining filters; a union needs the index filters on
         // every partial for correctness.
         let (index_filters, table_filters) =
-            split_index_filter_conditions(ds, index, remaining, ctx);
+            super::ordinary::split_index_filter_conditions(ds, index, remaining, ctx.opt_prefix_index_single_scan);
         for partial in &mut partials {
             partial.index_filters.extend(index_filters.iter().cloned());
         }
@@ -969,7 +952,12 @@ pub(crate) fn generate_and_index_merge_4_composed_index(
     let mut in_index_filter = std::collections::HashSet::new();
     for partial in &mut combined {
         let (index_filters, _) =
-            split_index_filter_conditions(ds, &partial.index.clone().expect("an index merge partial reads an index"), remained.clone(), ctx);
+            super::ordinary::split_index_filter_conditions(
+                ds,
+                partial.index.as_ref().expect("an index merge partial reads an index"),
+                remained.iter().cloned(),
+                ctx.opt_prefix_index_single_scan,
+            );
         for filter in &index_filters {
             in_index_filter.insert(filter.hash_code_bytes());
         }

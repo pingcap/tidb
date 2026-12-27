@@ -18,7 +18,6 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 percent-encoding = "2"
 rustls.workspace = true
-rustls-pemfile.workspace = true
 rustls-platform-verifier = { version = "0.6", default-features = false }
 serde.workspace = true
 serde_json.workspace = true

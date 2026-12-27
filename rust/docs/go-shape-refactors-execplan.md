@@ -24,11 +24,11 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 ### Order of work (user, 2026-12-26: "a plan to fix the structural divergence and remove duplicated implementations")
 
 This section orders the lettered items below; their details stay there.
-Measured on 2026-12-26 (`docs/parity/go-shape.tsv`, `go-copy.tsv`):
+Measured on 2026-12-27 (`docs/parity/go-shape.tsv`, `go-copy.tsv`):
 
-- Copies: 1,939 known: 280 idle ports, and 1,659 others, including the helper names
+- Copies: 1,629 known: 274 idle ports, and 1,355 others, including the helper names
   and messages that several crates repeat, and look-alikes not yet judged.
-- Shape: 256 known: oversized functions, functions that merge several Go functions,
+- Shape: 238 known: oversized functions, functions that merge several Go functions,
   and Go functions ported twice (the last judged: what is left are the layers of one
   port that name the same Go function).
 - Layers: a transaction has four layers (Go two); statement state is copied
@@ -101,9 +101,10 @@ Steps:
 - [ ] P2 The merged and oversized functions, with their files (F6, G5).
   The copies inside one crate go with the function that holds them; what is
   left is merged at the end of the step. In this order:
-  a. INSERT and REPLACE: `run_insert_rows` (994 lines, 16 Go functions);
+  a. (done) INSERT, REPLACE and LOAD DATA: `insert_common.rs`, `insert.rs`,
+     `replace.rs`, `batch_checker.rs`;
   b. ALTER TABLE: `build_alter_table_spec` (873),
-     `plan_persisted_alter_table_job_step` (808), `on_reorganize_partition` (524);
+     `plan_persisted_alter_table_job_step` (795), `on_reorganize_partition` (524);
   c. plan search: `attach2_task_in` (835), `exhaust_physical_plans` (773),
      `price_uncached` (699);
   d. the connection and SHOW: `serve_connection_inner` (563), `fetch_show`;

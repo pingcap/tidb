@@ -440,20 +440,20 @@ pub fn check_plan_privilege_requests(
         return Ok(());
     };
     check(requests)?;
-    check_table_lock(ctx, catalog, requests)
-}
-
-/// Go `core.CheckTableLock(sctx, is, visitInfo)`: with table locks enabled
-/// (`ctx.locked_tables()`), every visit must be allowed by the locks this
-/// session and the others hold.
-fn check_table_lock(
-    ctx: &tidb_sessionctx::StmtContext,
-    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
-    requests: &[TablePrivilegeRequest],
-) -> Result<(), tidb_driver_error::DriverError> {
     let Some(locked_tables) = ctx.locked_tables() else {
         return Ok(());
     };
+    check_table_lock(locked_tables, catalog, requests)
+}
+
+/// Go `core.CheckTableLock(sctx, is, visitInfo)` with table locks enabled:
+/// every visit must be allowed by the locks this session (`locked_tables`)
+/// and the others hold.
+pub fn check_table_lock(
+    locked_tables: &std::collections::BTreeMap<i64, tidb_model::TableLockTpInfo>,
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    requests: &[TablePrivilegeRequest],
+) -> Result<(), tidb_driver_error::DriverError> {
     if locked_tables.is_empty() && !catalog.has_table_locks() {
         return Ok(());
     }

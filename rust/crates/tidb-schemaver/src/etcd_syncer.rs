@@ -1282,7 +1282,7 @@ mod tests {
             self.put_raw(key, &text);
             Ok(())
         }
-        fn delete_prefix(&self, prefix: &str) -> Result<(), String> {
+        fn delete_prefix(&self, prefix: &str, _: std::time::Duration) -> Result<(), String> {
             let mut kv = self.state.kv.lock().unwrap_or_else(|e| e.into_inner());
             let doomed: Vec<String> = kv
                 .keys()

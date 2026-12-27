@@ -22,6 +22,7 @@
 use tidb_hack::collect::CollectResults;
 use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 use crate::mem_table_retrieval::StmtMemTableRetrieval as _;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -175,7 +176,7 @@ pub(crate) struct DmlExec {
     plan_id: i64,
     /// Go `InsertValues.stats` of an `InsertExec` / `ReplaceExec` whose
     /// runtime stats are collected (`collectRuntimeStatsEnabled`).
-    insert: Option<Mutex<super::dml::InsertRuntimeStat>>,
+    insert: Option<RefCell<crate::insert_common::InsertRuntimeStat>>,
     /// Go `UpdateExec.stats`, likewise.
     update: Option<super::dml::UpdateRuntimeStats>,
     /// Go `writeStats` (`InsertValues` / `UpdateExec` / `DeleteExec`):
@@ -259,7 +260,7 @@ impl DmlExec {
         let mut dml = Self::new(plan, ctx);
         // Go `collectRuntimeStatsEnabled`: the statement collects runtime stats.
         if dml.runtime_stats.is_some() {
-            dml.insert = Some(Mutex::new(super::dml::InsertRuntimeStat::default()));
+            dml.insert = Some(RefCell::new(crate::insert_common::InsertRuntimeStat::default()));
         }
         dml
     }
@@ -284,7 +285,7 @@ impl DmlExec {
     }
 
     /// The `InsertRuntimeStat` this executor's runtime stats carry.
-    pub(crate) fn insert_stats(&self) -> Option<&Mutex<super::dml::InsertRuntimeStat>> {
+    pub(crate) fn insert_stats(&self) -> Option<&RefCell<crate::insert_common::InsertRuntimeStat>> {
         self.insert.as_ref()
     }
 
@@ -339,8 +340,8 @@ impl DmlExec {
         if let Some(insert) = self.insert.take() {
             source.register_stats(
                 self.plan_id,
-                Box::new(super::dml::RegisteredInsertRuntimeStat {
-                    stat: insert,
+                Box::new(crate::insert_common::RegisteredInsertRuntimeStat {
+                    stat: Mutex::new(insert.into_inner()),
                     basic_time: calls.open + calls.next + calls.close,
                 }),
             );
@@ -932,13 +933,6 @@ pub(crate) fn resolve_expressions(
         .collect()
 }
 
-/// Whether any access condition reads a correlated column.
-fn has_correlated_access(conditions: &[Expression]) -> bool {
-    conditions
-        .iter()
-        .any(|condition| !tidb_expr::simple_expr::extract_cor_columns(condition).is_empty())
-}
-
 /// Go `SubstituteCorCol2Constant` over each access condition, with the
 /// values the Apply bound for the current outer row.
 fn substitute_correlated_access(
@@ -968,7 +962,7 @@ pub(crate) fn correlated_index_range_rebuilder(
     scan: &PhysicalIndexScan,
     ctx: &crate::StmtContext,
 ) -> Option<crate::access_path::RangeRebuilder> {
-    if !has_correlated_access(&scan.access_condition) {
+    if !tidb_planner_core_operator_physicalop::have_cor_col(&scan.access_condition) {
         return None;
     }
     let (access_condition, idx_cols, idx_col_lens) =
@@ -8642,6 +8636,7 @@ pub(super) fn open_show(
 ) -> Result<super::RecordSet, DriverError> {
     super::begin_run_stmt_region();
     prepare_execution_plan(physical, catalog, ctx)?;
+    crate::explain::publish_physical_process_info(ctx, physical, catalog)?;
     let root = build(physical, catalog, ctx)?;
     let columns = physical_result_columns(forwarded_output_names(physical), root.schema());
     let output_names = forwarded_output_names_shared(physical);
@@ -8661,6 +8656,7 @@ pub(crate) fn execute_for_explain(
     explain_fields: &[tidb_datatype::FieldType],
 ) -> Result<(), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
+    crate::explain::publish_physical_process_info(ctx, physical, catalog)?;
     let mut state = BuildState {
         projection_workers_allowed: true,
         ..BuildState::default()

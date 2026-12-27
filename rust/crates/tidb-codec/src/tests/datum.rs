@@ -94,10 +94,10 @@ fn test_decode_range_distinguishes_payload_bytes_from_terminal_sentinels() {
 
 #[test]
 fn test_cut_one_error_source_rows_and_owned_failure_modes() {
-    assert_eq!(cut_one(&[]), Err(CodecError::InvalidEncoding("empty key")));
+    assert_eq!(cut_one(&[]), Err(CodecError::InvalidEncoding("invalid encoded key")));
     assert_eq!(
         cut_one(&[UINT_FLAG, 0, 0, 0]),
-        Err(CodecError::InsufficientBytes)
+        Err(CodecError::InvalidKeyLength { expected: 9, actual: 4 })
     );
 
     let invalid_marker = [BYTES_FLAG, 0, 0, 0, 0, 0, 0, 0, 0, 246];
@@ -117,6 +117,6 @@ fn test_cut_one_error_source_rows_and_owned_failure_modes() {
     );
     assert_eq!(
         cut_one(&[MAX_FLAG]),
-        Err(CodecError::InvalidEncoding("unknown datum flag"))
+        Err(CodecError::InvalidKeyFlag(MAX_FLAG))
     );
 }

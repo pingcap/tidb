@@ -139,7 +139,10 @@ fn do_submit_task(
                     target_mode: tidb_model::TableMode::IMPORT,
                     ..Default::default()
                 };
-                se.sql_server().get_runtime().alter_table_mode(&ctx, &target).map_err(plain)?;
+                let _authorization = plan.schema_read_only_bypass.then(|| {
+                    tidb_syssession::SchemaReadOnlyBypass::new(se, vec![plan.db_name.clone()])
+                });
+                se.alter_table_mode(&target).map_err(|error| plain(error.to_string()))?;
             }
             // In a classic kernel or the SYSTEM keyspace, the task is
             // submitted in the job's transaction.

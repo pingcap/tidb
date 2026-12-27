@@ -33,6 +33,12 @@ pub fn wrap_in_single_quotes(value: &[u8]) -> Vec<u8> {
     quote_value_expr(value)
 }
 
+/// Go parser driver's `WrapInSingleQuotes`: `value` as a SQL string literal.
+#[must_use]
+pub fn wrap_str_in_single_quotes(value: &str) -> String {
+    String::from_utf8(wrap_in_single_quotes(value.as_bytes())).expect("only ASCII bytes are added")
+}
+
 /// Reverses [`wrap_in_single_quotes`]. Bytes without surrounding single
 /// quotes are returned unchanged.
 #[must_use]

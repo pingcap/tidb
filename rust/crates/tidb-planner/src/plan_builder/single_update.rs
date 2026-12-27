@@ -15,6 +15,7 @@
 //! `tidb_opt_write_row_id`, and a generated column accepts only `DEFAULT`
 //! (`IsDefaultExprSameColumn`), which leaves it to its expression.
 
+use tidb_model::TableInfoHolder;
 use tidb_ast::{Expr, UpdateKind, UpdateStmt};
 use tidb_datatype::{FieldName, FieldNameMetadata, IdentifierMetadata};
 use tidb_exprctx::Columns;
@@ -116,8 +117,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
         let table = self.source.try_find_table(&database, &written)?.ok_or_else(|| {
             PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .fast_gen_by_args(&[(&database).into(), (&written).into()]),
+                tidb_infoschema::err_table_not_exists(&database, &written),
             )
         })?;
         let field = |column: &str| {

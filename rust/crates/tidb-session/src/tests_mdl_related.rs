@@ -164,7 +164,7 @@ fn a_table_blocks_ddl_before_its_latest_definition_is_read() {
     }
     impl Latest {
         fn note(&self) {
-            self.blocked.lock().unwrap().push(self.registry.blocks(1, &[self.table_id]));
+            self.blocked.lock().unwrap().push(self.registry.blocker(1, &[self.table_id]).is_some());
         }
     }
     impl crate::LatestInfoSchema for Latest {

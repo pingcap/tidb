@@ -13,6 +13,7 @@
 //! `convertToPointGet` and `convertToBatchPointGet`), and when a candidate
 //! can become one.
 
+use tidb_model::TableInfoHolder;
 use std::sync::Arc;
 
 use tidb_kv::store_type::StoreType;

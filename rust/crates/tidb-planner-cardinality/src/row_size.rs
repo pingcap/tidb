@@ -23,7 +23,7 @@
 //! integers at this boundary; conversion happens only where Go converts them
 //! to `float64` for arithmetic.
 
-use tidb_planner_property::stats_info::RowSizeColumnStats;
+use tidb_planner_property::stats_info::{HistColl, HistCollExt, RowSizeColumnStats};
 
 
 
@@ -40,6 +40,18 @@ pub struct RowSizeColumn {
 }
 
 impl RowSizeColumn {
+    /// `column` as Go's row-size functions read it: its histogram in `hist`,
+    /// and its type's width where there is none.
+    #[must_use]
+    pub fn of(column: &tidb_expr::column::Column, hist: Option<&HistColl>) -> Self {
+        Self {
+            stats: hist.and_then(|hist| hist.column(column.unique_id)),
+            estimated_width: column
+                .get_static_type()
+                .map_or(0.0, |field_type| tidb_chunk::codec::estimate_type_width(field_type) as f64),
+        }
+    }
+
     /// Creates a column with loaded statistics.
     #[must_use]
     pub const fn with_stats(stats: RowSizeColumnStats, estimated_width: f64) -> Self {

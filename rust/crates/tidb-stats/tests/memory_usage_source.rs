@@ -14,7 +14,7 @@
 
 //! Source-backed tests for column/index memory-usage value objects.
 
-use tidb_stats::{ColumnMemUsage, IndexMemUsage};
+use tidb_stats::{CacheItemMemoryUsage, ColumnMemUsage, IndexMemUsage};
 
 #[test]
 fn source_column_memory_usage_preserves_total_and_tracking_boundaries() {

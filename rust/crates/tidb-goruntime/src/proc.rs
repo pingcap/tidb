@@ -1464,169 +1464,7 @@ struct WorkerThread {
     parking: Parking,
 }
 
-/// Non-zero epoch bias (10 years in nanoseconds) added to [`nanotime`] so
-/// `Instant::now() - duration` never underflows during early process or VM
-/// startup (off aarch64 `Instant::elapsed` starts at 0, and freshly booted
-/// aarch64 VMs can have small `CNTVCT_EL0`), and `nanotime()` never returns 0.
-const NANOTIME_EPOCH_BIAS: u64 = 10 * 365 * 86_400 * 1_000_000_000;
-
-/// Go `nanotime`: a monotonic clock in nanoseconds, cheap enough to read on
-/// every goroutine resume. On aarch64 it reads the generic timer's virtual
-/// counter directly (~1 ns): `Instant::now` on macOS goes through
-/// `clock_gettime_nsec_np` (~22 ns) and `mach_absolute_time` serializes the
-/// pipeline first (`isb`, ~30 ns), which scheduler accounting does not need.
-#[cfg(target_arch = "aarch64")]
-pub fn nanotime() -> u64 {
-    // Nanoseconds per tick as 32.32 fixed point: a multiply, not a 128-bit
-    // division (a library call) per read.
-    static SCALE: OnceLock<u128> = OnceLock::new();
-    let scale = *SCALE.get_or_init(|| {
-        let frequency: u64;
-        // SAFETY: CNTFRQ_EL0 is readable at EL0 on every aarch64 OS we run on.
-        unsafe { std::arch::asm!("mrs {}, cntfrq_el0", out(reg) frequency, options(nomem, nostack)) };
-        assert!(frequency != 0, "the generic timer reports no frequency");
-        (1_000_000_000u128 << 32) / u128::from(frequency)
-    });
-    let ticks: u64;
-    // SAFETY: CNTVCT_EL0 is readable at EL0 (macOS and Linux enable it).
-    unsafe { std::arch::asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nomem, nostack)) };
-    NANOTIME_EPOCH_BIAS
-        .saturating_add(u64::try_from((u128::from(ticks) * scale) >> 32).unwrap_or(u64::MAX))
-}
-
-/// Go `nanotime` on x86-64 Linux: the time-stamp counter read directly
-/// (`rdtsc`), where the kernel itself keeps time by it, scaled by a rate
-/// measured against [`std::time::Instant`] once: 17 ns a read on a 2-vCPU
-/// KVM guest, where `Instant::now` (the vDSO's `clock_gettime`, on every
-/// resume, spawn and spin check) took 31. The kernel's own choice is the
-/// test: it runs on the `tsc` clocksource only when the counter is
-/// invariant and in step across CPUs, which a monotonic clock read on any
-/// worker needs. Elsewhere (another clocksource, no invariant TSC, `rdtsc`
-/// disabled for the process, `TIDB_GOROUTINE_NO_TSC` set) it is
-/// `Instant`-based. The rate is measured once, so a guest live-migrated to
-/// a host of another TSC rate without TSC scaling would drift; the kernel
-/// leaves the `tsc` clocksource there too.
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-pub fn nanotime() -> u64 {
-    match tsc::clock() {
-        Some(clock) => clock.now(),
-        None => instant_nanotime(),
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-mod tsc {
-    use std::sync::OnceLock;
-
-    /// TSC ticks to nanoseconds: `base_ns + (tsc - base_tsc) * scale >> 32`.
-    pub(super) struct Clock {
-        base_tsc: u64,
-        base_ns: u64,
-        /// Nanoseconds per tick as 32.32 fixed point.
-        scale: u128,
-    }
-
-    impl Clock {
-        pub(super) fn now(&self) -> u64 {
-            let ticks = read().saturating_sub(self.base_tsc);
-            self.base_ns
-                .saturating_add(u64::try_from((u128::from(ticks) * self.scale) >> 32).unwrap_or(u64::MAX))
-        }
-    }
-
-    fn read() -> u64 {
-        // SAFETY: `rdtsc` exists on every x86-64 CPU; `trusted` checked it
-        // is enabled for this process (`PR_GET_TSC`) before any read.
-        unsafe { std::arch::x86_64::_rdtsc() }
-    }
-
-    /// The kernel keeps time by an invariant, synchronized TSC.
-    fn trusted() -> bool {
-        if std::env::var_os("TIDB_GOROUTINE_NO_TSC").is_some() {
-            return false;
-        }
-        let clocksource = std::fs::read_to_string("/sys/devices/system/clocksource/clocksource0/current_clocksource");
-        if clocksource.as_deref().map(str::trim).ok() != Some("tsc") {
-            return false;
-        }
-        let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") else { return false };
-        let flags = cpuinfo.lines().find(|line| line.starts_with("flags")).unwrap_or_default();
-        let has = |flag: &str| flags.split_whitespace().any(|word| word == flag);
-        if !(has("constant_tsc") && has("nonstop_tsc")) {
-            return false;
-        }
-        // A process (a sandbox's seccomp profile, `prctl(PR_SET_TSC)`) may
-        // make `rdtsc` fault instead.
-        let mut state: libc::c_int = 0;
-        // SAFETY: PR_GET_TSC writes one int through the pointer given.
-        let got = unsafe { libc::prctl(libc::PR_GET_TSC, std::ptr::from_mut(&mut state)) };
-        got == 0 && state == libc::PR_TSC_ENABLE
-    }
-
-    /// One TSC reading paired with an `Instant` one: the `Instant` read is
-    /// bracketed by two TSC reads and the pair is kept only when they are
-    /// close (the thread was not preempted in between), at their midpoint.
-    fn pair() -> Option<(u64, u64)> {
-        // ~2 us at 2 GHz; an undisturbed bracket is a few hundred ticks.
-        const TIGHT: u64 = 4_000;
-        (0..64).find_map(|_| {
-            let before = read();
-            let nanos = super::instant_nanotime();
-            let after = read();
-            (after >= before && after - before <= TIGHT).then(|| (before + (after - before) / 2, nanos))
-        })
-    }
-
-    /// The calibrated clock, or `None` where the TSC is not trusted or no
-    /// clean calibration was had. The rate is measured over ~2 ms against
-    /// `Instant` (one time, at the first read) between two bracketed pairs
-    /// ([`pair`]), so a preemption anywhere in the window does not skew it;
-    /// its error is a few parts in 10^5. The clock starts where the `Instant`
-    /// one stands, so the switch keeps it monotonic.
-    pub(super) fn clock() -> Option<&'static Clock> {
-        static CLOCK: OnceLock<Option<Clock>> = OnceLock::new();
-        CLOCK
-            .get_or_init(|| {
-                if !trusted() {
-                    return None;
-                }
-                let (tsc0, ns0) = pair()?;
-                while super::instant_nanotime().saturating_sub(ns0) < 2_000_000 {
-                    std::hint::spin_loop();
-                }
-                let (tsc1, ns1) = pair()?;
-                let (ticks, nanos) = (tsc1.checked_sub(tsc0)?, ns1.checked_sub(ns0)?);
-                // 100 MHz to 10 GHz, or the readings are not to be trusted.
-                if ticks < nanos / 10 || ticks > nanos.saturating_mul(10) {
-                    return None;
-                }
-                let scale = (u128::from(nanos) << 32) / u128::from(ticks);
-                // Anchored at a fresh `Instant` read, past every value the
-                // fallback returned before the switch.
-                let (base_tsc, base_ns) = pair()?;
-                Some(Clock { base_tsc, base_ns, scale })
-            })
-            .as_ref()
-    }
-}
-
-/// Go `nanotime` ([`std::time::Instant`]-based off aarch64 and x86-64 Linux).
-#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "linux"))))]
-pub fn nanotime() -> u64 {
-    instant_nanotime()
-}
-
-/// [`nanotime`] from [`std::time::Instant`].
-#[cfg(not(target_arch = "aarch64"))]
-#[cold]
-#[inline(never)]
-fn instant_nanotime() -> u64 {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    NANOTIME_EPOCH_BIAS.saturating_add(
-        u64::try_from(START.get_or_init(std::time::Instant::now).elapsed().as_nanos())
-            .unwrap_or(u64::MAX),
-    )
-}
+pub use gostd::time::nanotime;
 
 /// Milliseconds since the workers started.
 fn clock_ms() -> u64 {
@@ -2620,16 +2458,21 @@ impl IoQueue {
     }
 }
 
+/// The worker a transport task made here belongs to: the calling one, or for
+/// a dial initiated outside the scheduler the next in turn.
+fn home_worker() -> Arc<Shared> {
+    WORKER.with(|w| w.get().map(|local| Arc::clone(&local.shared))).unwrap_or_else(|| {
+        let pool = workers();
+        let index = pool.next_io.fetch_add(1, Ordering::Relaxed) % pool.shared.len();
+        Arc::clone(&pool.shared[index])
+    })
+}
+
 /// Prefer the creating worker on every wake so related transport tasks
 /// run beside their caller. Unlike a goroutine, a Send future can still
 /// move when its worker is busy, including after its first poll.
 pub fn spawn_io(future: impl Future<Output = ()> + Send + 'static) {
-    let home = WORKER.with(|w| w.get().map(|local| Arc::clone(&local.shared))).unwrap_or_else(|| {
-        // A dial initiated outside the scheduler has no calling worker.
-        let pool = workers();
-        let index = pool.next_io.fetch_add(1, Ordering::Relaxed) % pool.shared.len();
-        Arc::clone(&pool.shared[index])
-    });
+    let home = home_worker();
     let (runnable, task) = async_task::Builder::new().propagate_panic(true).spawn(
         move |()| future,
         move |runnable| {
@@ -2653,11 +2496,7 @@ pub fn spawn_io(future: impl Future<Output = ()> + Send + 'static) {
 /// that created it, which suits a connection made for that worker alone.
 /// A wake from a thread that is no worker goes to the creating worker.
 pub fn spawn_io_shared(future: impl Future<Output = ()> + Send + 'static) {
-    let home = WORKER.with(|w| w.get().map(|local| Arc::clone(&local.shared))).unwrap_or_else(|| {
-        let pool = workers();
-        let index = pool.next_io.fetch_add(1, Ordering::Relaxed) % pool.shared.len();
-        Arc::clone(&pool.shared[index])
-    });
+    let home = home_worker();
     let (runnable, task) = async_task::Builder::new().propagate_panic(true).spawn(
         move |()| future,
         move |runnable| {
@@ -2989,16 +2828,33 @@ fn deferred_wakes_held() -> bool {
 /// worker (a usage collector's merge loop): Go readies such a goroutine on
 /// the sender's P at no cost, while here it stays on its worker and every
 /// send would wake that thread through the kernel. A no-op off a goroutine.
-pub fn defer_remote_wakes() {
+/// A sender that has to wait for the goroutine wakes it by the answer.
+pub fn defer_remote_wakes() -> DeferredWakes {
     let running = running();
     if running.is_null() {
-        return;
+        return DeferredWakes(None);
     }
     // SAFETY: the running goroutine's state and entry outlive this call.
     let g = unsafe { (*running).g.get() };
     if !g.is_null() {
         // SAFETY: as above.
-        unsafe { &*g }.deferred.store(true, Ordering::Relaxed);
+        let g = unsafe { &*g };
+        g.deferred.store(true, Ordering::Relaxed);
+        return DeferredWakes(Some(Arc::clone(&g.shared)));
+    }
+    DeferredWakes(None)
+}
+
+/// The deferred wakes of a goroutine ([`defer_remote_wakes`]).
+pub struct DeferredWakes(Option<Arc<Shared>>);
+
+impl DeferredWakes {
+    /// Runs the goroutine now if a wake of it waits for its worker's next
+    /// turn.
+    pub fn wake(&self) {
+        if let Some(worker) = &self.0 {
+            worker.wake_worker();
+        }
     }
 }
 
@@ -4288,7 +4144,7 @@ mod tests {
         spawn(STACK, || {
             spawn_local(STACK, || {
                 set_priority(Priority::Low);
-                defer_remote_wakes();
+                let _ = defer_remote_wakes();
             })
             .unwrap()
             .join()
@@ -4940,17 +4796,27 @@ mod tests {
     #[test]
     fn a_deferred_remote_wake_leaves_the_parked_worker_to_sysmon() {
         let (sent, received) = tokio::sync::oneshot::channel::<()>();
+        let (again, received_again) = tokio::sync::oneshot::channel::<()>();
+        let (deferred_tx, deferred_rx) = std::sync::mpsc::channel();
         let ran = Arc::new(AtomicBool::new(false));
         let goroutine = {
             let ran = Arc::clone(&ran);
             spawn(STACK, move || {
-                defer_remote_wakes();
+                deferred_tx.send(defer_remote_wakes()).unwrap();
+                block_on(received_again).unwrap();
+                deferred_tx.send(DeferredWakes(None)).unwrap();
                 block_on(received).unwrap();
                 ran.store(true, Ordering::SeqCst);
             })
             .unwrap()
         };
+        let deferred = deferred_rx.recv().unwrap();
         HOLD_DEFERRED_WAKES.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(30));
+        // A sender that waits for the goroutine wakes it.
+        again.send(()).unwrap();
+        deferred.wake();
+        deferred_rx.recv_timeout(Duration::from_secs(10)).expect("the waiting sender's wake runs the goroutine");
         std::thread::sleep(Duration::from_millis(30));
         sent.send(()).unwrap();
         std::thread::sleep(Duration::from_millis(30));
@@ -5087,12 +4953,15 @@ mod tests {
     fn a_busy_worker_polls_the_network_every_slice() {
         use std::io::{Read, Write};
         use std::os::fd::AsRawFd;
-        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
         // Every goroutine here stays on this worker. (Process-wide: nextest
         // runs it alone.)
         STEAL_AFTER.store(u64::MAX, Ordering::Relaxed);
         const POLL: Duration = Duration::from_millis(1);
-        let delays = spawn(STACK, || {
+        // The delay is counted in the busy goroutines' polls: a worker that
+        // the machine does not run for a while makes none.
+        let polls = Arc::new(AtomicU64::new(0));
+        let delays = spawn(STACK, move || {
             // Readers first: a goroutine `go` starts runs once its worker
             // has nothing else, so they park on their sockets before the
             // busy ones start.
@@ -5100,11 +4969,12 @@ mod tests {
                 .map(|_| {
                     let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
                     reader.set_nonblocking(true).unwrap();
+                    let polls = Arc::clone(&polls);
                     let woken = go(STACK, move || {
                         let fd = Fd::new(reader.as_raw_fd());
                         let mut byte = [0u8; 1];
                         fd.wait_io(Interest::Read, None, None, || (&reader).read(&mut byte)).unwrap();
-                        Instant::now()
+                        polls.load(Ordering::Relaxed)
                     })
                     .unwrap();
                     (woken, writer)
@@ -5116,13 +4986,14 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let busy: Vec<_> = (0..2)
                 .map(|_| {
-                    let stop = Arc::clone(&stop);
+                    let (stop, polls) = (Arc::clone(&stop), Arc::clone(&polls));
                     go(STACK, move || {
                         while !stop.load(Ordering::Relaxed) {
                             let until = Instant::now() + POLL;
                             while Instant::now() < until {
                                 std::hint::spin_loop();
                             }
+                            polls.fetch_add(1, Ordering::Relaxed);
                             yield_now();
                         }
                     })
@@ -5132,14 +5003,15 @@ mod tests {
             sleep(Duration::from_millis(10));
             let mut delays = Vec::new();
             for (woken, writer) in readers.into_iter().zip(writers) {
+                let polls = Arc::clone(&polls);
                 let written = std::thread::spawn(move || {
                     (&writer).write_all(b"x").unwrap();
-                    (Instant::now(), writer)
+                    (polls.load(Ordering::Relaxed), writer)
                 })
                 .join()
                 .unwrap()
                 .0;
-                delays.push(woken.join().unwrap().saturating_duration_since(written));
+                delays.push(woken.join().unwrap().saturating_sub(written));
             }
             stop.store(true, Ordering::Relaxed);
             for handle in busy {
@@ -5153,8 +5025,8 @@ mod tests {
         let mut sorted = delays.clone();
         sorted.sort();
         // A slice, the poll in progress and the two queued ahead.
-        let bound = Duration::from_nanos(RUN_SLICE_NS) + Duration::from_millis(8);
-        assert!(sorted[sorted.len() / 2] < bound, "readable socket noticed after {delays:?}");
+        let bound = Duration::from_nanos(RUN_SLICE_NS).as_millis() as u64 + 8;
+        assert!(sorted[sorted.len() / 2] < bound, "readable socket noticed after {delays:?} polls");
     }
 
     /// Goroutines in the same runtime switch on one worker without leaving

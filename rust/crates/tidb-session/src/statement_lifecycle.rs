@@ -31,14 +31,13 @@ use tidb_log::{Field, Value};
 use tidb_store_driver_txn::cluster_table_storage::{
     LockKeysOutcome, StatementLockFailure,
 };
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_executor::access_path::StatementReadShape;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_txn::cluster_storage::{BufferCheckpoint, SwappableSnapshot};
 
 use tidb_domain_core::cluster_transactions as transactions;
 use crate::txn_manager::SessionTxnContext;
-use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
 use crate::txn_manager::TxnManager;
 use crate::Session;
 use tidb_executor::adapter::PessimisticDmlSession as _;
@@ -182,8 +181,8 @@ impl StatementLifecycle<'_> {
         resource_group: &str,
         notify_executor_breakpoint: bool,
         is_dml: bool,
-        mut run: impl FnMut(&mut Session) -> Result<T, SqlQueryError>,
-    ) -> Result<T, SqlQueryError> {
+        mut run: impl FnMut(&mut Session) -> Result<T, MysqlError>,
+    ) -> Result<T, MysqlError> {
         // Go's MDL considers a RUNNING statement a user of its schema
         // version; this hold is what keeps a Go DDL owner from publishing a
         // drop under a statement mid-flight. Dropped with the scope.
@@ -199,7 +198,7 @@ impl StatementLifecycle<'_> {
     /// because the earlier statement whose uniqueness check failed cannot be
     /// told apart. A statement that failed in `Compile` or answers rows (a
     /// locking read is `handlePessimisticSelectForUpdate`'s) keeps it.
-    pub fn abort_txn_of_lazy_uniqueness_check(&mut self, error: SqlQueryError) -> SqlQueryError {
+    pub fn abort_txn_of_lazy_uniqueness_check(&mut self, error: MysqlError) -> MysqlError {
         if !std::mem::take(&mut self.session.in_no_delay_executor)
             || self.session.pessimistic_constraint_check_in_place()
             || !self.session.server_status_in_trans()
@@ -207,6 +206,7 @@ impl StatementLifecycle<'_> {
         {
             return error;
         }
+        self.session.log_abort_for_lazy_uniqueness_check(&error);
         // Go `SetInTxn(false)`, then `RollbackTxn`: the session half, then
         // the store's.
         self.session.leave_txn_ctx_for_rollback();
@@ -216,22 +216,19 @@ impl StatementLifecycle<'_> {
         tidb_terror::MysqlError::from_terror(
             &tidb_exeerrors::ERR_LAZY_UNIQUENESS_CHECK_FAILURE.gen_with_stack_by_args(&[error.error_string().into()]),
         )
-        .into()
     }
 
     /// What Go `session.retry` does before it runs the statement again.
     fn enter_replay(&mut self, retried: u32) {
         // Go `session.retry`: `StmtCtx.ResetForRetry`.
         self.session.set_retrying_statement(true);
-        // The ids the losing attempt assigned carry into the
-        // replay -- Go's `RetryInfo.ResetOffset`
-        // (`pkg/session/session.go:1197`). The IDS cross between
-        // attempts; the timestamp must not, which is why this
-        // rewinds a list and touches nothing about the snapshot.
-        self.session
-            .retry_auto_ids()
-            .write()
-            .begin_attempt();
+        // The ids the losing attempt gave its rows carry into the replay;
+        // its timestamp must not.
+        {
+            let mut retry_info = self.session.retry_info().write();
+            retry_info.retrying = true;
+            retry_info.reset_offset();
+        }
         // Go's replay calls `RebuildPlan` per attempt
         // (`pkg/session/session.go:1207`), so a schema that moved
         // under the conflict is picked up before the next try.
@@ -250,8 +247,8 @@ impl StatementLifecycle<'_> {
         resource_group: &str,
         notify_executor_breakpoint: bool,
         is_dml: bool,
-        run: &mut impl FnMut(&mut Session) -> Result<T, SqlQueryError>,
-    ) -> Result<T, SqlQueryError> {
+        run: &mut impl FnMut(&mut Session) -> Result<T, MysqlError>,
+    ) -> Result<T, MysqlError> {
         self.session.in_no_delay_executor = false;
         let mut savepoint = self.txn.buffer().checkpoint();
         // An optimistic transaction's locking reads lock nothing during
@@ -270,7 +267,8 @@ impl StatementLifecycle<'_> {
                 .with_lock_in_execution(transaction.is_pessimistic())
             }));
         let mut retried: u32 = 0;
-        // Go `doCommitWithRetry` reads the failed transaction's
+        // Go `doCommitWithRetry` replays a statement whose commit failed, not
+        // one that failed itself. It reads the failed transaction's
         // `TxnCtx.CouldRetry` once; `s.retry` then replays within its budget
         // although each replay's transaction is pessimistic.
         let mut could_retry = None;
@@ -299,7 +297,8 @@ impl StatementLifecycle<'_> {
                     if self.txn.explicit().is_none() {
                         self.session.clear_txn_writes();
                     }
-                    let could_retry = *could_retry.get_or_insert_with(|| self.txn.could_retry());
+                    let could_retry = *could_retry
+                        .get_or_insert_with(|| self.txn.failed_commit_start_ts().is_some() && self.txn.could_retry());
                     if retried > 0 {
                         self.log_transaction_association(original_start_ts);
                     } else {
@@ -329,6 +328,9 @@ impl StatementLifecycle<'_> {
             self.session.observe_txn_retries(retried);
         }
         self.session.set_retrying_statement(false);
+        if retried > 0 {
+            self.session.set_retrying(false);
+        }
         self.session.end_external_mpp_query_scope(outcome.is_err());
         if outcome.is_ok()
             && self.txn.explicit().is_some()
@@ -344,7 +346,7 @@ impl StatementLifecycle<'_> {
         // rows, and reusing an id across statements would write the same id
         // twice.
         self.session
-            .retry_auto_ids()
+            .retry_info()
             .write()
             .clean();
         self.publish_buffer_metrics();
@@ -386,8 +388,8 @@ impl StatementLifecycle<'_> {
         notify_executor_breakpoint: bool,
         retrying: bool,
         is_dml: bool,
-        run: &mut impl FnMut(&mut Session) -> Result<T, SqlQueryError>,
-    ) -> Result<T, SqlQueryError> {
+        run: &mut impl FnMut(&mut Session) -> Result<T, MysqlError>,
+    ) -> Result<T, MysqlError> {
         let scope = self.begin_statement_scope(notify_executor_breakpoint);
         let result = self.attempt_statement_inner(
             shape,
@@ -416,9 +418,9 @@ impl StatementLifecycle<'_> {
         resource_group: &str,
         retrying: bool,
         is_dml: bool,
-        run: &mut impl FnMut(&mut Session) -> Result<T, SqlQueryError>,
+        run: &mut impl FnMut(&mut Session) -> Result<T, MysqlError>,
         read_ts: &transactions::StatementReadTs,
-    ) -> Result<T, SqlQueryError> {
+    ) -> Result<T, MysqlError> {
         // The statement checkpoint (Go `LazyTxn.stagingHandle`): the
         // activation that binds the SQL buffer moves it into the store
         // transaction's MemDB.
@@ -454,7 +456,7 @@ impl StatementLifecycle<'_> {
 
     /// Go `doCommitWithRetry`'s and `s.retry`'s log of a failed commit that
     /// is tried again.
-    fn log_retried_commit(&self, error: &SqlQueryError) {
+    fn log_retried_commit(&self, error: &MysqlError) {
         self.session.logger().warn(
             "sql",
             &[
@@ -492,7 +494,7 @@ impl StatementLifecycle<'_> {
 
     /// The failing end of Go `doCommitWithRetry`, after `retried` replays:
     /// `error` is not retried (any more).
-    fn finish_failed_autocommit(&mut self, error: &SqlQueryError, retried: u32) {
+    fn finish_failed_autocommit(&mut self, error: &MysqlError, retried: u32) {
         if self.txn.failed_commit_start_ts().is_none() {
             return;
         }
@@ -529,7 +531,7 @@ impl StatementLifecycle<'_> {
     /// history is the one autocommit statement, so an explicit transaction
     /// (whose `CouldRetry` only restricted SQL can set, since user SQL
     /// always has `tidb_disable_txn_auto_retry = ON`) is not replayed.
-    pub fn may_retry_autocommit_statement(&self, error: &SqlQueryError, retried: u32, could_retry: bool) -> bool {
+    pub fn may_retry_autocommit_statement(&self, error: &MysqlError, retried: u32, could_retry: bool) -> bool {
         is_txn_retryable_error(error)
             && !self.session.vars().batch_insert()
             && could_retry
@@ -572,8 +574,7 @@ impl StatementLifecycle<'_> {
     /// when the provider is ready to retry the statement, else the error the
     /// statement fails with (`lockErr` itself unless the provider answers
     /// another).
-    fn provider_retries_lock_error(&mut self, lock_error: LockSqlError) -> Result<(), SqlQueryError> {
-        let error = transactions::sql_error(lock_error);
+    fn provider_retries_lock_error(&mut self, error: MysqlError) -> Result<(), MysqlError> {
         let in_txn = self.session.in_transaction();
         let Some((provider, transactions)) = self.txn.provider_and_transactions() else {
             return Err(error);
@@ -592,7 +593,7 @@ impl StatementLifecycle<'_> {
     /// Go `OnStmtErrorForNextAction(StmtErrAfterQuery, error)`: whether the
     /// transaction's provider asks the connection to retry the failed
     /// statement, or the classification's own error.
-    pub fn retry_after_query_error(&mut self, error: &SqlQueryError) -> Result<bool, SqlQueryError> {
+    pub fn retry_after_query_error(&mut self, error: &MysqlError) -> Result<bool, MysqlError> {
         let in_txn = self.session.in_transaction();
         let Some((provider, transactions)) = self.txn.provider_and_transactions() else {
             return Ok(false);
@@ -609,7 +610,7 @@ impl StatementLifecycle<'_> {
     }
 
     /// Go `OnPessimisticStmtStart` on the session transaction's provider.
-    fn on_provider_pessimistic_stmt_start(&mut self) -> Result<(), SqlQueryError> {
+    fn on_provider_pessimistic_stmt_start(&mut self) -> Result<(), MysqlError> {
         let in_txn = self.session.in_transaction();
         let Some((provider, transactions)) = self.txn.provider_and_transactions() else {
             return Ok(());
@@ -619,7 +620,7 @@ impl StatementLifecycle<'_> {
     }
 
     /// Go `OnPessimisticStmtEnd` on the session transaction's provider.
-    fn on_provider_pessimistic_stmt_end(&mut self, is_successful: bool) -> Result<(), SqlQueryError> {
+    fn on_provider_pessimistic_stmt_end(&mut self, is_successful: bool) -> Result<(), MysqlError> {
         let in_txn = self.session.in_transaction();
         let Some((provider, transactions)) = self.txn.provider_and_transactions() else {
             return Ok(());
@@ -630,17 +631,17 @@ impl StatementLifecycle<'_> {
 
     /// Go `OnStmtStart(node)`, or `OnStmtRetry` when `retry`, on the session
     /// transaction's provider, if one is entered.
-    pub(crate) fn on_provider_stmt_event(&mut self, retry: bool) -> Result<(), SqlQueryError> {
+    pub(crate) fn on_provider_stmt_event(&mut self, retry: bool) -> Result<(), MysqlError> {
         self.on_provider_stmt(retry, None)
     }
 
     /// Go `TxnManager.OnStmtStart(ctx, node)` for a statement about to
     /// compile.
-    pub fn on_provider_stmt_start(&mut self, node: &tidb_ast::Stmt) -> Result<(), SqlQueryError> {
+    pub fn on_provider_stmt_start(&mut self, node: &tidb_ast::Stmt) -> Result<(), MysqlError> {
         self.on_provider_stmt(false, Some(node))
     }
 
-    fn on_provider_stmt(&mut self, retry: bool, node: Option<&tidb_ast::Stmt>) -> Result<(), SqlQueryError> {
+    fn on_provider_stmt(&mut self, retry: bool, node: Option<&tidb_ast::Stmt>) -> Result<(), MysqlError> {
         let in_txn = self.session.in_transaction();
         // Go `txnManager.OnStmtStart`'s event, before the provider's.
         if let Some(node) = node.filter(|_| !retry && self.txn.provider().is_some()) {
@@ -686,7 +687,7 @@ impl StatementLifecycle<'_> {
         &mut self,
         shape: StatementReadShape,
         is_dml: bool,
-    ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError> {
+    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
         // The explicit transaction, or an autocommit statement's implicit
         // one: its provider decides the timestamp (Go
         // `GetSnapshotWithStmtReadTS` / `GetSnapshotWithStmtForUpdateTS`; a
@@ -722,7 +723,7 @@ impl StatementLifecycle<'_> {
         }
         // Every statement outside a transaction entered its implicit one
         // (`enter_implicit_transaction`) before opening its snapshot.
-        Err(SqlQueryError::unknown(
+        Err(MysqlError::unknown(
             "an autocommit statement opened its snapshot without its implicit transaction",
         ))
     }
@@ -740,7 +741,7 @@ impl StatementLifecycle<'_> {
         autocommit_pessimistic: bool,
         resource_group: &str,
         read_ts: &transactions::StatementReadTs,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         // The explicit transaction (a stale one included) serves the statement.
         if self.txn.current().is_some() {
             return Ok(());
@@ -791,7 +792,7 @@ impl StatementLifecycle<'_> {
         &mut self,
         shape: StatementReadShape,
         resource_group: &str,
-    ) -> Result<ReadStatement, SqlQueryError> {
+    ) -> Result<ReadStatement, MysqlError> {
         self.on_provider_stmt_event(false)?;
         self.set_explicit_txn_resource_group(resource_group)?;
         // An optimistic transaction's locking read runs as a read; its lock
@@ -838,7 +839,7 @@ impl StatementLifecycle<'_> {
         &mut self,
         statement: ReadStatement,
         success: bool,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         // Go `finishStmt`'s failpoint returns before `autoCommitAfterStmt`.
         let injected = finish_stmt_error(self.session);
         let finished = self.finish_snapshot();
@@ -876,7 +877,7 @@ impl StatementLifecycle<'_> {
         });
         self.session.set_selected_lock_keys(None);
         self.session
-            .retry_auto_ids()
+            .retry_info()
             .write()
             .clean();
         self.publish_buffer_metrics();
@@ -897,7 +898,7 @@ impl StatementLifecycle<'_> {
     /// statement the session ends a transaction from is covered by the same
     /// line: an `explicit` the session no longer believes in is always one to
     /// publish.
-    pub fn commit_if_session_left_transaction(&mut self) -> Result<(), SqlQueryError> {
+    pub fn commit_if_session_left_transaction(&mut self) -> Result<(), MysqlError> {
         if self.txn.explicit().is_none() || self.session.in_transaction() {
             return Ok(());
         }
@@ -906,7 +907,7 @@ impl StatementLifecycle<'_> {
 
     /// Commits the implicit transaction when the session is not inside
     /// `BEGIN`; see [`TxnManager::flush_if_autocommit`].
-    pub fn flush_if_autocommit(&mut self) -> Result<(), SqlQueryError> {
+    pub fn flush_if_autocommit(&mut self) -> Result<(), MysqlError> {
         let outcome = self.txn.flush_if_autocommit(self.session, &self.hooks);
         if let Err(error) = &outcome {
             self.finish_failed_autocommit(error, 0);
@@ -920,7 +921,7 @@ impl StatementLifecycle<'_> {
     /// yet activated starts in the statement's group (`session/txn.go`); an
     /// active one moves only on the statement's hint or the rebind of a
     /// dropped group (`optimize.go`, `rebindDroppedResourceGroup`).
-    fn set_explicit_txn_resource_group(&mut self, resource_group: &str) -> Result<(), SqlQueryError> {
+    fn set_explicit_txn_resource_group(&mut self, resource_group: &str) -> Result<(), MysqlError> {
         // The open transaction moves to Go's `StmtCtx.ResourceGroupName`:
         // the hinted group, or the session's after an unknown hint or a
         // rebind.
@@ -934,18 +935,18 @@ impl StatementLifecycle<'_> {
         if let Some(transaction) = self.txn.explicit() {
             transaction
                 .set_activation_resource_group(resource_group)
-                .map_err(SqlQueryError::unknown)?;
+                .map_err(MysqlError::unknown)?;
             if let Some(group) = retarget {
                 transaction
                     .set_resource_group_name(&group)
-                    .map_err(SqlQueryError::unknown)?;
+                    .map_err(MysqlError::unknown)?;
             }
         }
         Ok(())
     }
 
     /// Commits the explicit transaction (`COMMIT`).
-    pub fn commit_explicit(&mut self) -> Result<(), SqlQueryError> {
+    pub fn commit_explicit(&mut self) -> Result<(), MysqlError> {
         // Go rebinds a dropped group for COMMIT too, before it runs.
         let group = self.session.active_resource_group().to_owned();
         self.set_explicit_txn_resource_group(&group)?;
@@ -956,9 +957,28 @@ impl StatementLifecycle<'_> {
 
     /// Drops the explicit transaction without publishing anything, along with
     /// every write it staged; see [`TxnManager::rollback`].
-    pub fn discard_explicit(&mut self) -> Result<(), SqlQueryError> {
+    pub fn discard_explicit(&mut self) -> Result<(), MysqlError> {
         self.finish_snapshot()?;
         self.txn.rollback(self.session)
+    }
+
+    /// Go `autoCommitAfterStmt`'s `RollbackTxn` after a materialized view
+    /// refresh, whether the statement succeeded or not.
+    fn rollback_txn_after_stmt(&mut self) -> bool {
+        if !std::mem::take(&mut self.session.statement_handles.ends_by_rollback) {
+            return false;
+        }
+        if self.txn.explicit().is_some() {
+            self.session.leave_txn_ctx_for_rollback();
+            let _ = self.discard_explicit();
+        } else {
+            let start_ts = self.session.txn_ctx_start_ts();
+            self.session.trace_txn_rollback();
+            self.txn.rollback_implicit();
+            self.txn.buffer().reset();
+            self.txn.on_txn_end(self.session, start_ts);
+        }
+        true
     }
 
     /// Go `autoCommitAfterStmt`'s record of a statement that failed outside a
@@ -974,7 +994,7 @@ impl StatementLifecycle<'_> {
     }
 
     /// See [`prepare_snapshot`].
-    pub fn prepare_snapshot(&self) -> Result<(), SqlQueryError> {
+    pub fn prepare_snapshot(&self) -> Result<(), MysqlError> {
         prepare_snapshot(self.slot)
     }
 
@@ -984,7 +1004,7 @@ impl StatementLifecycle<'_> {
     }
 
     /// See [`finish_snapshot`].
-    pub fn finish_snapshot(&self) -> Result<(), SqlQueryError> {
+    pub fn finish_snapshot(&self) -> Result<(), MysqlError> {
         finish_snapshot(self.slot)
     }
 }
@@ -994,10 +1014,10 @@ pub type SnapshotSlot = Arc<SwappableSnapshot>;
 
 /// Starts any asynchronous work the bound snapshot needs; the first read still
 /// owns error delivery and timestamp publication.
-pub fn prepare_snapshot(slot: &SnapshotSlot) -> Result<(), SqlQueryError> {
+pub fn prepare_snapshot(slot: &SnapshotSlot) -> Result<(), MysqlError> {
     slot
         .prepare()
-        .map_err(|error| SqlQueryError::unknown(error.to_string()))
+        .map_err(|error| MysqlError::unknown(error.to_string()))
 }
 
 /// Binds the statement's snapshot into the slot, returning a handle a previous
@@ -1022,7 +1042,7 @@ pub fn bind_snapshot(
 /// on its own thread; dropping an explicit transaction's handle ends only
 /// the statement, because the transaction outlives it. Either way the drop
 /// is what makes the ordering unconditional.
-pub fn finish_snapshot(slot: &SnapshotSlot) -> Result<(), SqlQueryError> {
+pub fn finish_snapshot(slot: &SnapshotSlot) -> Result<(), MysqlError> {
     let bound = slot.unbind();
     drop(bound);
     Ok(())
@@ -1108,19 +1128,19 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         read_ts.get()
     }
 
-    fn set_explicit_txn_statement_options(&mut self, resource_group: &str) -> Result<(), SqlQueryError> {
+    fn set_explicit_txn_statement_options(&mut self, resource_group: &str) -> Result<(), MysqlError> {
         self.set_explicit_txn_resource_group(resource_group)?;
         if let Some(transaction) = self.txn.explicit() {
             transaction
                 .set_statement_assertion_level(
                     tidb_domain_core::session_transaction::assertion_level_on_txn_active(self.session.vars()),
                 )
-                .map_err(SqlQueryError::unknown)?;
+                .map_err(MysqlError::unknown)?;
         }
         Ok(())
     }
 
-    fn provider_stmt_event(&mut self, retry: bool) -> Result<(), SqlQueryError> {
+    fn provider_stmt_event(&mut self, retry: bool) -> Result<(), MysqlError> {
         StatementLifecycle::on_provider_stmt_event(self, retry)
     }
 
@@ -1151,11 +1171,11 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         pessimistic: bool,
         resource_group: &str,
         read_ts: &Self::ReadTs,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         StatementLifecycle::enter_implicit_transaction(self, autocommit_write, pessimistic, resource_group, read_ts)
     }
 
-    fn bind_statement_snapshot(&mut self, shape: StatementReadShape, is_dml: bool) -> Result<(), SqlQueryError> {
+    fn bind_statement_snapshot(&mut self, shape: StatementReadShape, is_dml: bool) -> Result<(), MysqlError> {
         let snapshot = self.open_read_snapshot(shape, is_dml)?;
         if let Some(stale) = self.bind(snapshot) {
             // A previous statement that did not unbind would otherwise leave
@@ -1169,24 +1189,24 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         Ok(())
     }
 
-    fn finish_statement_snapshot(&self) -> Result<(), SqlQueryError> {
+    fn finish_statement_snapshot(&self) -> Result<(), MysqlError> {
         StatementLifecycle::finish_snapshot(self)
     }
 
-    fn provider_pessimistic_stmt_start(&mut self) -> Result<(), SqlQueryError> {
+    fn provider_pessimistic_stmt_start(&mut self) -> Result<(), MysqlError> {
         StatementLifecycle::on_provider_pessimistic_stmt_start(self)
     }
 
-    fn provider_pessimistic_stmt_end(&mut self, is_successful: bool) -> Result<(), SqlQueryError> {
+    fn provider_pessimistic_stmt_end(&mut self, is_successful: bool) -> Result<(), MysqlError> {
         StatementLifecycle::on_provider_pessimistic_stmt_end(self, is_successful)
     }
 
     fn run_execution<T>(
         &mut self,
-        run: &mut impl FnMut(&mut Session) -> Result<T, SqlQueryError>,
+        run: &mut impl FnMut(&mut Session) -> Result<T, MysqlError>,
         resource_group: &str,
         read_ts: &Self::ReadTs,
-    ) -> Result<T, SqlQueryError> {
+    ) -> Result<T, MysqlError> {
         self.run_lending_txn(run, resource_group, read_ts)
     }
 
@@ -1213,8 +1233,12 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         }
     }
 
-    fn provider_retry_lock_error(&mut self, lock_error: LockSqlError) -> Result<(), SqlQueryError> {
+    fn provider_retry_lock_error(&mut self, lock_error: MysqlError) -> Result<(), MysqlError> {
         StatementLifecycle::provider_retries_lock_error(self, lock_error)
+    }
+
+    fn statement_was_executing(&self) -> bool {
+        !self.session.compile_failed() && self.txn.current().and_then(|txn| txn.start_ts_if_active()).is_some()
     }
 
     fn is_load_data_local(&self) -> bool {
@@ -1243,17 +1267,20 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         self.session.rerecord_last_query_error(error);
     }
 
-    fn pending_sql_killer_error(&self) -> Option<SqlQueryError> {
+    fn pending_sql_killer_error(&self) -> Option<MysqlError> {
         handle_pending_sql_killer_signal(self.session)
     }
 
-    fn finish_stmt(&mut self) -> Result<(), SqlQueryError> {
+    fn finish_stmt(&mut self) -> Result<(), MysqlError> {
         if let Some(error) = finish_stmt_error(self.session) {
             return Err(error);
         }
         // Go `finishStmt`: `StmtCommit` of a valid transaction.
         if self.txn.current().and_then(|txn| txn.start_ts_if_active()).is_some() {
             self.txn.events_mut().on_stmt_commit();
+        }
+        if self.rollback_txn_after_stmt() {
+            return Ok(());
         }
         self.commit_if_session_left_transaction().and_then(|()| {
             // Go `finishStmt` -> `autoCommitAfterStmt`: outside a
@@ -1276,6 +1303,9 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         // Go `finishStmt`: `StmtRollback` of a valid transaction.
         if self.txn.current().and_then(|txn| txn.start_ts_if_active()).is_some() {
             self.txn.events_mut().on_stmt_rollback();
+        }
+        if self.rollback_txn_after_stmt() {
+            return;
         }
         let rollback_txn = !committing && self.txn.explicit().is_none() && !self.session.in_transaction();
         let _rollback_txn = rollback_txn.then(|| tidb_tracing::start_thread_region_ex("session.RollbackTxn"));
@@ -1309,13 +1339,13 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
 
 /// Go `finishStmt`'s `finishStmtError` failpoint: an integer value names the
 /// one connection that fails.
-fn finish_stmt_error(session: &Session) -> Option<SqlQueryError> {
+fn finish_stmt_error(session: &Session) -> Option<MysqlError> {
     let mut injected = None;
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/finishStmtError", |val| {
         let fail_current_session =
             val.as_int().is_none_or(|connection_id| connection_id as u64 == session.connection_id());
         if fail_current_session {
-            injected = Some(SqlQueryError::unknown("occur an error after finishStmt"));
+            injected = Some(MysqlError::unknown("occur an error after finishStmt"));
         }
     });
     injected
@@ -1323,7 +1353,7 @@ fn finish_stmt_error(session: &Session) -> Option<SqlQueryError> {
 
 /// Go `isTxnRetryableError`: `kv.IsTxnRetryableError`, or a schema that
 /// changed under the statement.
-fn is_txn_retryable_error(error: &SqlQueryError) -> bool {
+fn is_txn_retryable_error(error: &MysqlError) -> bool {
     [
         &tidb_kv::ERR_TXN_RETRYABLE,
         &tidb_kv::ERR_WRITE_CONFLICT,
@@ -1336,7 +1366,7 @@ fn is_txn_retryable_error(error: &SqlQueryError) -> bool {
 
 /// Go `shouldRollbackTxnOnError` (`pkg/session/tidb.go`): `ErrSharedLockLost`,
 /// or `exeerrors.ErrDeadlock` in a pessimistic transaction.
-fn should_rollback_txn_on_error(error: &SqlQueryError, pessimistic: bool) -> bool {
+fn should_rollback_txn_on_error(error: &MysqlError, pessimistic: bool) -> bool {
     error.identity == Some(tidb_kv::ERR_SHARED_LOCK_LOST.identity())
         || (pessimistic && error.identity == Some(tidb_exeerrors::ERR_DEADLOCK.identity()))
 }
@@ -1360,7 +1390,7 @@ fn should_check_connection_alive_before_commit(session: &Session) -> bool {
 /// Go `finishStmt`'s kill check of a statement that is not read-only
 /// (`handlePendingSQLKillerSignal`): signals other than the timeout are the
 /// executors' unless the connection was checked here.
-fn handle_pending_sql_killer_signal(session: &Session) -> Option<SqlQueryError> {
+fn handle_pending_sql_killer_signal(session: &Session) -> Option<MysqlError> {
     let killer = session.sql_killer();
     let check_connection_alive = should_check_connection_alive_before_commit(session);
     if check_connection_alive {
@@ -1374,7 +1404,7 @@ fn handle_pending_sql_killer_signal(session: &Session) -> Option<SqlQueryError> 
     }
     killer
         .handle_signal()
-        .map(|error| SqlQueryError::from(tidb_terror::MysqlError::from_terror(&error)))
+        .map(|error| tidb_terror::MysqlError::from_terror(&error))
 }
 
 #[cfg(test)]
@@ -1411,10 +1441,10 @@ mod finish_stmt_kill_tests {
 #[cfg(test)]
 mod should_rollback_txn_on_error_tests {
     use super::should_rollback_txn_on_error;
-    use tidb_store_driver_error::sql_query_error::SqlQueryError;
+    use tidb_terror::MysqlError;
 
-    fn error(terror: &tidb_terror::TerrorError) -> SqlQueryError {
-        SqlQueryError::from(tidb_terror::MysqlError::from_terror(terror))
+    fn error(terror: &tidb_terror::TerrorError) -> MysqlError {
+        tidb_terror::MysqlError::from_terror(terror)
     }
 
     /// Go `shouldRollbackTxnOnError`: `ErrSharedLockLost` always;

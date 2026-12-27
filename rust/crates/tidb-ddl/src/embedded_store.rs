@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_store_driver_txn::transaction::TikvStorage;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_pd_client::ClusterSecurity;
 use tidb_kv::driver::tikv_store::TikvStore;
 use tidb_unistore_tikv::kv_handler::KvHandler;
@@ -41,7 +41,7 @@ pub type InProcessOpener = TikvStorage<tidb_unistore::mock::StorePdClient>;
 
 /// The transaction half of [`InProcessStack`], for tests that open
 /// transactions over the embedded store.
-pub fn in_process_write_stack() -> Result<(InProcessPd, InProcessOpener), SqlQueryError> {
+pub fn in_process_write_stack() -> Result<(InProcessPd, InProcessOpener), MysqlError> {
     in_process_stack(&ClusterSecurity::plaintext()).map(|stack| (stack.pd, stack.opener))
 }
 
@@ -67,7 +67,7 @@ pub struct InProcessStack {
 
 /// Builds [`InProcessStack`]; TiDB requests to peers use `security`, as Go's
 /// mock store dials them with the cluster security.
-pub fn in_process_stack(security: &ClusterSecurity) -> Result<InProcessStack, SqlQueryError> {
+pub fn in_process_stack(security: &ClusterSecurity) -> Result<InProcessStack, MysqlError> {
     in_process_stack_from_image(security, None)
 }
 
@@ -77,7 +77,7 @@ pub fn in_process_stack(security: &ClusterSecurity) -> Result<InProcessStack, Sq
 pub fn in_process_stack_from_image(
     security: &ClusterSecurity,
     image: Option<&[u8]>,
-) -> Result<InProcessStack, SqlQueryError> {
+) -> Result<InProcessStack, MysqlError> {
     in_process_stack_from_image_for_keyspace(security,image,None)
 }
 
@@ -86,7 +86,7 @@ pub fn in_process_stack_from_image_for_keyspace(
     security:&ClusterSecurity,
     image:Option<&[u8]>,
     keyspace:Option<tikv_client::proto::keyspacepb::KeyspaceMeta>,
-)->Result<InProcessStack,SqlQueryError> {
+)->Result<InProcessStack,MysqlError> {
     let pd = InProcessPd::new();
     let regions = Arc::new(tidb_unistore::cluster::new_region_manager());
     // Go's unistore store holds THE cluster's mock PD client
@@ -95,7 +95,7 @@ pub fn in_process_stack_from_image_for_keyspace(
     // one shared oracle, both faster protocols available.
     let mut store = MvccStore::with_pd(pd.oracle());
     if let Some(image) = image {
-        store.load_data_image(image).map_err(SqlQueryError::unknown)?;
+        store.load_data_image(image).map_err(MysqlError::unknown)?;
     }
     let handler = Arc::new(KvHandler::new(store, Arc::clone(&regions)));
     let (tikv_store, rpc) =
@@ -105,7 +105,7 @@ pub fn in_process_stack_from_image_for_keyspace(
     // answer both, exactly as Go's unistore does under its mock PD.
     let transaction_opener =
         TikvStorage::from_capabilities(tikv_store.clone(), IN_PROCESS_TIMEOUT)
-            .map_err(|error| SqlQueryError::unknown(error.to_string()))?
+            .map_err(|error| MysqlError::unknown(error.to_string()))?
             .with_commit_protocol(tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol());
     Ok(InProcessStack {
         pd,
@@ -132,7 +132,7 @@ pub fn embedded_tikv_store(
         TikvStore<tidb_unistore::mock::StorePdClient>,
         tidb_unistore::rpc::RpcClient,
     ),
-    SqlQueryError,
+    MysqlError,
 > {
     embedded_tikv_store_for_keyspace(handler,regions,pd,security,None)
 }
@@ -144,7 +144,7 @@ pub fn embedded_tikv_store_for_keyspace(
     pd:&InProcessPd,
     security:&ClusterSecurity,
     mut keyspace:Option<tikv_client::proto::keyspacepb::KeyspaceMeta>,
-)->Result<(TikvStore<tidb_unistore::mock::StorePdClient>,tidb_unistore::rpc::RpcClient),SqlQueryError> {
+)->Result<(TikvStore<tidb_unistore::mock::StorePdClient>,tidb_unistore::rpc::RpcClient),MysqlError> {
     if let Some(meta)=keyspace.as_mut() {
         meta.config.entry("gc_management_type".into()).or_insert_with(||"keyspace_level".into());
     }
@@ -160,13 +160,13 @@ pub fn embedded_tikv_store_for_keyspace(
     } else { Vec::new() };
     let (rpc, pd_client, _cluster) =
         tidb_unistore::mock::over(handler, regions, pd.oracle(), keyspaces)
-            .map_err(SqlQueryError::unknown)?;
+            .map_err(MysqlError::unknown)?;
     let store = tidb_unistore::mock::new_test_tikv_store(
         &rpc,
         pd_client,
         config,
     )
-    .map_err(SqlQueryError::unknown)?;
+    .map_err(MysqlError::unknown)?;
     Ok((store, rpc))
 }
 

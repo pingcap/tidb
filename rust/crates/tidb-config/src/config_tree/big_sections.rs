@@ -51,7 +51,7 @@ pub struct Security {
     #[serde(rename = "cluster-ssl-key")]
     pub cluster_ssl_key: String,
     /// Cluster verified common names.
-    #[serde(rename = "cluster-verify-cn")]
+    #[serde(rename = "cluster-verify-cn", with = "super::marshal::nil_slice")]
     pub cluster_verify_cn: Vec<String>,
     /// Session-token signing cert (for `tidb_session_token`).
     #[serde(rename = "session-token-signing-cert")]

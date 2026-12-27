@@ -42,7 +42,7 @@
 //!
 //! # Reuse rather than restatement
 //!
-//! * [`crate::kv_table::TableHandle`] identifies local row handles. Union
+//! * [`tidb_table::tables::TableHandle`] identifies local row handles. Union
 //!   deduplicates through the shared [`tidb_kv::HandleMap`]; intersection uses the
 //!   shared [`tidb_kv::MemAwareHandleMap`] with Go's checkpoint accounting.
 //! * [`FinalTableReader`] holds Go's `buildFinalTableReader` inputs: a
@@ -53,7 +53,7 @@
 //!   order-by heap calls it rather than growing a second comparator.
 //! * Range building and key encoding are NOT here at all -- a partial path
 //!   arrives as a [`PartialHandleSource`] that has already done that work
-//!   through [`crate::index_range`] / [`crate::kv_table`].
+//!   through [`crate::index_range`] / [`tidb_table::tables`].
 //!
 //! # Sequential here, worker-parallel there
 //!
@@ -134,7 +134,6 @@
 //!   itself. It is refused here for the same reason.
 
 #[allow(unused_imports)]
-use crate::RowDecodeContextExt;
 use tidb_goruntime::go_heap;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(test)]
@@ -844,6 +843,13 @@ fn log_recovered_worker(panic: &(dyn std::any::Any + Send)) {
     }
 }
 
+/// The log of Go `syncErr`, through which a partial worker hands its failure
+/// to the reader.
+fn sync_err(error: &ExecError) {
+    tidb_logutil::bg_logger()
+        .error("IndexMergeReaderExecutor.syncErr", &[tidb_logutil::zap_error(error.error_string())]);
+}
+
 impl IndexMergeReaderExecutor {
     /// Builds the reader. `partials` are the access paths in plan order --
     /// intersection requires a handle to appear on ALL of them, so the count
@@ -936,7 +942,7 @@ impl IndexMergeReaderExecutor {
             for partial in &mut self.partials {
                 memory.check().map_err(ExecError::from)?;
                 self.opened_partials += 1;
-                partial.open()?;
+                partial.open().inspect_err(sync_err)?;
             }
             if self.is_intersection {
                 if !self.by_items.is_empty() {
@@ -1023,7 +1029,7 @@ impl IndexMergeReaderExecutor {
                 return Ok(None);
             };
             let fetch_started = std::time::Instant::now();
-            let batch = partial.next_batch_with_max_handles(process.remaining)?;
+            let batch = partial.next_batch_with_max_handles(process.remaining).inspect_err(sync_err)?;
             // Go partial workers' `FetchIdxTime` and their readers' basic
             // stats.
             if let Some(stats) = &self.merge_stats {
@@ -1114,7 +1120,7 @@ impl IndexMergeReaderExecutor {
                 limit.offset.saturating_add(limit.count) as usize
             });
             memory.check().map_err(ExecError::from)?;
-            let mut next = partial.next_batch_with_max_handles(remaining)?;
+            let mut next = partial.next_batch_with_max_handles(remaining).inspect_err(sync_err)?;
             'path: loop {
                 memory.check().map_err(ExecError::from)?;
                 let Some(batch) = next.take().filter(|batch| !batch.handles.is_empty()) else {
@@ -1124,7 +1130,7 @@ impl IndexMergeReaderExecutor {
                 // Go's partial worker runs ahead of the process worker: it
                 // fetches its next batch, and closes its results once it runs
                 // dry, while the process worker handles this one.
-                next = partial.next_batch_with_max_handles(remaining)?;
+                next = partial.next_batch_with_max_handles(remaining).inspect_err(sync_err)?;
                 memory.check().map_err(ExecError::from)?;
                 if next.as_ref().is_none_or(|batch| batch.handles.is_empty()) {
                     self.closed_partials[index] = true;
@@ -1192,7 +1198,7 @@ impl IndexMergeReaderExecutor {
         for partial in &mut self.partials {
             loop {
                 memory.check().map_err(ExecError::from)?;
-                let batch = partial.next_batch()?;
+                let batch = partial.next_batch().inspect_err(sync_err)?;
                 memory.check().map_err(ExecError::from)?;
                 let Some(batch) = batch else {
                     break;
@@ -1271,7 +1277,13 @@ impl IndexMergeReaderExecutor {
 
     /// Go `indexMergeTableScanWorker.executeTask`.
     fn execute_task(&self, handles: Vec<HandleRef>) -> Result<MergeTableTask, ExecError> {
-        let mut reader = self.build_final_table_reader(&handles)?;
+        let logger = self.final_table_reader.as_ref().map_or_else(tidb_logutil::bg_logger, |go| go.ctx.logger());
+        let mut reader = self.build_final_table_reader(&handles).inspect_err(|error| {
+            // Go logs it in `buildFinalTableReader` and again in `executeTask`.
+            let error = tidb_logutil::zap_error(error.error_string());
+            logger.error("build table reader from handles failed", std::slice::from_ref(&error));
+            logger.error("build table reader failed", &[error]);
+        })?;
         let memory = self.decode_context.expression().statement_memory();
         let mut task = MergeTableTask {
             rows: Vec::with_capacity(handles.len()),
@@ -1289,7 +1301,12 @@ impl IndexMergeReaderExecutor {
             loop {
                 memory.check().map_err(ExecError::from)?;
                 let mut chunk = reader.new_chunk();
-                reader.next(&mut chunk)?;
+                reader.next(&mut chunk).inspect_err(|error| {
+                    logger.warn(
+                        "table reader fetch next chunk failed",
+                        &[tidb_logutil::zap_error(error.error_string())],
+                    );
+                })?;
                 memory.check().map_err(ExecError::from)?;
                 if chunk.num_rows() == 0 {
                     break;
@@ -1322,7 +1339,7 @@ impl IndexMergeReaderExecutor {
         // Go defers Close and logs its error; a cleanup error must not replace
         // the task's execution error or turn its successful rows into failure.
         if let Err(error) = reader.close() {
-            tracing::warn!(?error, "index merge table reader close failed");
+            tidb_logutil::terror_log(error.error_string());
         }
         result?;
         Ok(task)
@@ -1521,7 +1538,7 @@ mod tests {
         IndexMergeReaderExecutor::new(
             ExecutorMeta::new(Schema::new(Vec::new()), 1, 32, 1024),
             TableCommon::new(1, Vec::new()),
-            RowDecodeContext::for_test_query_utc(),
+            RowDecodeContext::for_query(&crate::StmtContext::for_query()),
             partials,
             intersection,
         )
@@ -2422,10 +2439,7 @@ impl FinalTableReader {
             let handle = handle_cols
                 .build_handle(&zone, row)
                 .map_err(|error| ExecError::internal(format!("{error:?}")))?;
-            let handle = match handle {
-                tidb_kv::Handle::Int(handle) => TableHandle::Int(handle.value()),
-                handle => TableHandle::Common(handle.encoded().to_vec()),
-            };
+            let handle = TableHandle::from(&handle);
             let partition = match (phys_tbl_id_idx, &self.partition_ids) {
                 (Some(index), Some(_)) => Some(row.get_int64(*index)),
                 _ => None,
@@ -2554,10 +2568,7 @@ impl PartialIndexWorker {
                             Some(pid) if !self.physical_ids.is_empty() => self.partition_index(pid)?,
                             _ => 0,
                         };
-                        let handle = match handle {
-                            tidb_kv::Handle::Int(handle) => TableHandle::Int(handle.value()),
-                            handle => TableHandle::Common(handle.encoded().to_vec()),
-                        };
+                        let handle = TableHandle::from(&handle);
                         handles.push(HandleRef { handle, partition_index });
                         if let MergeSortKeys::Typed { chunk: keys, .. } = &mut sort_keys {
                             keys.append_row(row);
@@ -2678,12 +2689,13 @@ impl PartialHandleSource for PartialIndexWorker {
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
-        let mut first_error = Ok(());
         let scan_id = self.plans.first().map_or(0, |plan| plan.id());
         for (_, mut result) in self.results.drain(..) {
-            let closed = result.close();
-            if first_error.is_ok() {
-                first_error = closed;
+            if let Err(error) = result.close() {
+                self.ctx.logger().error(
+                    "close Select result failed",
+                    &[tidb_logutil::zap_error(error.error_string())],
+                );
             }
         }
         self.memory = None;
@@ -2697,7 +2709,7 @@ impl PartialHandleSource for PartialIndexWorker {
             )
             .report_cop_index_usage_for_table(&self.table, self.stats.as_ref(), self.index_id, scan_id as i64);
         }
-        first_error
+        Ok(())
     }
 }
 
@@ -2741,8 +2753,13 @@ pub(crate) struct PartialTableWorker {
 
 impl PartialTableWorker {
     /// Go `exec.Close(worker.tableReader)`.
-    fn close_reader(&mut self) -> Result<(), ExecError> {
-        self.reader.close()
+    fn close_reader(&mut self) {
+        if let Err(error) = self.reader.close() {
+            self.ctx.logger().error(
+                "close Select result failed:",
+                &[tidb_logutil::zap_error(error.error_string())],
+            );
+        }
     }
 
     /// Go `extractTaskHandles` (:733) over the open table, an ordered
@@ -2786,10 +2803,7 @@ impl PartialTableWorker {
                             .position(|id| *id == pid)
                             .ok_or_else(|| ExecError::internal("index-merge partial read an unknown partition"))?
                     };
-                    let handle = match handle {
-                        tidb_kv::Handle::Int(handle) => TableHandle::Int(handle.value()),
-                        handle => TableHandle::Common(handle.encoded().to_vec()),
-                    };
+                    let handle = TableHandle::from(&handle);
                     handles.push(HandleRef { handle, partition_index });
                     if let MergeSortKeys::Typed { chunk: keys, .. } = sort_keys {
                         keys.append_row_by_col_idxs(row, Some(&self.sort_key_columns));
@@ -2834,7 +2848,12 @@ impl PartialHandleSource for PartialTableWorker {
                 // Go `partialTableReader.table = tbl`, `exec.Open`, and the
                 // batch size reset for each table.
                 self.reader.set_table(physical_table_id, partitions);
-                self.reader.open()?;
+                self.reader.open().inspect_err(|error| {
+                    self.ctx.logger().error(
+                        "open Select result failed:",
+                        &[tidb_logutil::zap_error(error.error_string())],
+                    );
+                })?;
                 tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIndexMergePartialTableWorkerCoprLeak");
                 self.opened = true;
                 self.batch_size = self.max_chunk_size.min(self.max_batch_size);
@@ -2852,7 +2871,7 @@ impl PartialHandleSource for PartialTableWorker {
             };
             let handles = self.extract_task_handles(maximum, &mut sort_keys)?;
             if handles.is_empty() {
-                self.close_reader()?;
+                self.close_reader();
                 self.opened = false;
                 self.cur += 1;
                 continue;
@@ -2867,7 +2886,9 @@ impl PartialHandleSource for PartialTableWorker {
     fn close(&mut self) -> Result<(), ExecError> {
         self.memory = None;
         self.chunk = None;
-        let closed = if std::mem::take(&mut self.opened) { self.close_reader() } else { Ok(()) };
+        if std::mem::take(&mut self.opened) {
+            self.close_reader();
+        }
         // Go `IndexMergeReaderExecutor.Close`'s
         // `ReportCopIndexUsageForHandle(e.table, p.ID())`.
         if !std::mem::replace(&mut self.reported, true) {
@@ -2883,6 +2904,6 @@ impl PartialHandleSource for PartialTableWorker {
                 .report_cop_index_usage_for_table(&self.table, self.stats.as_ref(), index_id, plan_id);
             }
         }
-        closed
+        Ok(())
     }
 }

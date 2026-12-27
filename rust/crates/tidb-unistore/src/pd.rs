@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tikv_client::proto::keyspacepb::{self, keyspace_meta, KeyspaceMeta};
+use tikv_client::proto::keyspacepb::{self, KeyspaceMeta};
 use tikv_client::proto::{metapb, pdpb, resource_manager as rmpb};
 use tikv_client::{
     Error, RegionId, RegionScanOptions, RegionWithLeader, Result, RetryClientTrait, StoreId,
@@ -61,14 +61,6 @@ pub fn timestamps_served() -> u64 {
 /// PD's `constants.MaxKeyspaceID`.
 pub const MAX_KEYSPACE_ID: u32 = 0x00FF_FFFF;
 
-/// Go `keyspace.GetId()`: the v1/v2 id, zero otherwise.
-fn keyspace_id(meta: &KeyspaceMeta) -> u32 {
-    match meta.keyspace {
-        Some(keyspace_meta::Keyspace::Id(id)) => id,
-        _ => 0,
-    }
-}
-
 /// Go `mockKeyspaceManager`: the cluster's keyspaces, sorted by id.
 #[derive(Debug, Default)]
 pub struct MockKeyspaceManager {
@@ -80,16 +72,16 @@ impl MockKeyspaceManager {
     /// Go `newMockKeyspaceManager`: ids must be valid (at most
     /// `MaxKeyspaceID`) and distinct, names distinct.
     pub fn new(mut keyspaces: Vec<KeyspaceMeta>) -> std::result::Result<Self, String> {
-        keyspaces.sort_by_key(keyspace_id);
+        keyspaces.sort_by_key(KeyspaceMeta::get_id);
         let mut keyspace_names_map = std::collections::HashMap::with_capacity(keyspaces.len());
         for (i, keyspace) in keyspaces.iter().enumerate() {
-            let id = keyspace_id(keyspace);
+            let id = keyspace.get_id();
             if id > MAX_KEYSPACE_ID {
                 return Err(format!(
                     "invalid keyspace ID (note that null keyspace won't have meta), got keyspace meta: {keyspace:?}"
                 ));
             }
-            if i > 0 && id == keyspace_id(&keyspaces[i - 1]) {
+            if i > 0 && id == keyspaces[i - 1].get_id() {
                 return Err(format!(
                     "keyspace ID {id} duplicated: keyspace meta {keyspace:?}, keyspace meta {:?}",
                     keyspaces[i - 1]
@@ -111,7 +103,7 @@ impl MockKeyspaceManager {
 
     /// The position of keyspace `id`, or where it would be.
     fn search(&self, id: u32) -> std::result::Result<usize, usize> {
-        self.keyspaces.binary_search_by_key(&id, keyspace_id)
+        self.keyspaces.binary_search_by_key(&id, KeyspaceMeta::get_id)
     }
 
     /// Go `LoadKeyspace`.
@@ -551,7 +543,7 @@ mod tests {
 
     fn keyspace_meta(id: u32, name: &str) -> KeyspaceMeta {
         KeyspaceMeta {
-            keyspace: Some(keyspace_meta::Keyspace::Id(id)),
+            keyspace: Some(keyspacepb::keyspace_meta::Keyspace::Id(id)),
             name: name.to_owned(),
             ..KeyspaceMeta::default()
         }
@@ -563,11 +555,11 @@ mod tests {
         assert_eq!(ids.len(), m.keyspace_names_map.len());
         for (i, keyspace) in m.keyspaces.iter().enumerate() {
             if i > 0 {
-                assert!(keyspace_id(keyspace) > keyspace_id(&m.keyspaces[i - 1]));
+                assert!(keyspace.get_id() > m.keyspaces[i - 1].get_id());
             }
-            assert_eq!(ids[i], keyspace_id(keyspace));
+            assert_eq!(ids[i], keyspace.get_id());
             assert_eq!(names[i], keyspace.name);
-            assert_eq!(m.keyspace_names_map[&keyspace.name], keyspace_id(keyspace));
+            assert_eq!(m.keyspace_names_map[&keyspace.name], keyspace.get_id());
         }
     }
 
@@ -575,7 +567,7 @@ mod tests {
         match (m.load_keyspace(name), expected) {
             (Ok(meta), Some(id)) => {
                 assert_eq!(meta.name, name);
-                assert_eq!(keyspace_id(&meta), id);
+                assert_eq!(meta.get_id(), id);
             }
             (Err(error), None) => assert!(error.contains("ENTRY_NOT_FOUND"), "{error}"),
             (got, want) => panic!("load {name}: got {got:?}, want {want:?}"),
@@ -592,7 +584,7 @@ mod tests {
         let keyspaces = m.get_all_keyspaces(start_id, limit);
         let got: Vec<_> = keyspaces
             .iter()
-            .map(|keyspace| (keyspace_id(keyspace), keyspace.name.as_str()))
+            .map(|keyspace| (keyspace.get_id(), keyspace.name.as_str()))
             .collect();
         let want: Vec<_> = ids.iter().copied().zip(names.iter().copied()).collect();
         assert_eq!(got, want);

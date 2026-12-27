@@ -18,10 +18,10 @@
 use tidb_ddl::{ClusterDdl, CreateTableConfig, OnExist};
 use tidb_model::{DBInfo, PolicyInfo, TableInfo};
 use tidb_sessionctx::StmtContext;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
-fn query_error(message: impl Into<String>) -> SqlQueryError {
-    SqlQueryError::new(tidb_errno::errcode::ErrUnknown, *b"HY000", message.into())
+fn query_error(message: impl Into<String>) -> MysqlError {
+    MysqlError::new(tidb_errno::errcode::ErrUnknown, *b"HY000", message.into())
 }
 
 /// Go `showRestoredCreateDatabase`.
@@ -61,7 +61,7 @@ pub fn brie_create_database(
     vars: StmtContext,
     schema: &DBInfo,
     br_comment: &str,
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     let query = show_restored_create_database(&vars, schema, br_comment);
     let mut schema = schema.clone_like_go();
     if schema.charset.is_empty() {
@@ -79,7 +79,7 @@ fn show_restored_create_table(
     db_name: &str,
     table: &TableInfo,
     br_comment: &str,
-) -> Result<String, SqlQueryError> {
+) -> Result<String, MysqlError> {
     if table.is_view() {
         let text = crate::show::create::construct_result_of_show_create_view(
             table,
@@ -139,7 +139,7 @@ pub fn brie_create_table(
     table: TableInfo,
     br_comment: &str,
     id_allocated: bool,
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     let query = show_restored_create_table(&vars, db_name, &table, br_comment)?;
     let vars = vars.with_ddl_query(query).with_foreign_key_checks(false);
     let config = CreateTableConfig {
@@ -162,7 +162,7 @@ pub fn brie_create_tables(
     tables: &[(String, Vec<TableInfo>)],
     br_comment: &str,
     id_allocated: bool,
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     let vars = vars.with_foreign_key_checks(false);
     for (db, tables_in_db) in tables {
         let mut queries = Vec::with_capacity(tables_in_db.len());
@@ -201,7 +201,7 @@ fn split_batch_create_table(
     infos: &[TableInfo],
     queries: &[String],
     id_allocated: bool,
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     let config = CreateTableConfig {
         on_exist: OnExist::Ignore,
         id_allocated,
@@ -274,7 +274,7 @@ pub fn brie_create_placement_policy(
     ddl: &dyn ClusterDdl,
     vars: StmtContext,
     policy: &PolicyInfo,
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     let query = construct_result_of_show_create_placement_policy(policy);
     ddl.create_placement_policy_with_info(
         policy.clone_like_go(),
@@ -294,7 +294,7 @@ pub fn brie_alter_table_mode(
     schema_id: i64,
     table_id: i64,
     mode: tidb_model::TableMode,
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     let query = format!("ALTER TABLE MODE SCHEMA_ID={schema_id} TABLE_ID={table_id} TO {mode}");
     ddl.alter_table_mode(mode, schema_id, table_id, &vars.with_ddl_query(query))
         .map(|_| ())

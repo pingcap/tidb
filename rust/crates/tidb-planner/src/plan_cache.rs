@@ -31,8 +31,7 @@ use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_sessionctx::StmtContext;
 
 use crate::plan_cache_utils::{
-    PreparedPlanCacheEnvironment, collect_prepared_table_names, prepared_dml_kind,
-    prepared_dml_table_names,
+    PlanCacheStmtProcessor, PreparedPlanCacheEnvironment,
 };
 
 use crate::plan_cache_rebuild::RebuildPlanForCache as _;
@@ -1119,39 +1118,9 @@ impl SessionPlanCache {
         result
     }
 
-    /// Go `lookupPlanCache`: the entry for `key` whose parameter types fit.
+    /// Go `lookupPlanCache`: the entry for `key` whose parameter types fit,
+    /// without an allocation for the session's own cache.
     pub fn get(
-        &self,
-        key: &PhysicalPlanCacheKey,
-        parameter_types: &Arc<[PreparedParameterType]>,
-    ) -> Option<CachedPhysicalPlan> {
-        if self.has_instance.load(std::sync::atomic::Ordering::Acquire) {
-            if let Some(instance) = self
-                .instance
-                .lock()
-                .expect("instance cache selection poisoned")
-                .clone()
-            {
-                let value = instance.get(&self.instance_key(key), parameter_types)?;
-                let begin = std::time::Instant::now();
-                let plan = Arc::new(Mutex::new(
-                    value
-                        .plan
-                        .lock()
-                        .expect("cached plan poisoned")
-                        .clone_for_execution(),
-                ));
-                tidb_planner_core_metrics::get_plan_cache_clone_duration()
-                    .observe(begin.elapsed().as_secs_f64());
-                return Some(plan);
-            }
-        }
-        self.mutate(|plans| plans.get(key, parameter_types).map(|entry| entry.plan))
-    }
-
-    /// Allocation-free variant of [`Self::get`] over a borrowed lookup key and
-    /// parameter-type slice.
-    pub fn get_borrowed(
         &self,
         key: &crate::plan_cache_utils::PhysicalPlanCacheKeyRef<'_>,
         parameter_types: &[PreparedParameterType],
@@ -1307,6 +1276,8 @@ pub struct ResolvedTables {
     /// Every name is an ordinary stored table (Go
     /// `planCacheSnapshotVersions`' condition).
     all_stored: bool,
+    /// One of the tables' databases is read-only.
+    read_only_schema: bool,
 }
 
 impl ResolvedTables {
@@ -1329,6 +1300,9 @@ impl ResolvedTables {
                 .collect(),
             has_temporary: false,
             all_stored: !tables.is_empty() && tables.len() == statement.table_keys.len(),
+            read_only_schema: statement.table_keys.iter().any(|key| {
+                catalog.schema_by_name(tidb_infoschema::CatalogTableKeyRef::database_key(key)).is_some_and(|database| database.read().read_only)
+            }),
             tables,
         };
         for entry in &resolved.tables {
@@ -1429,6 +1403,9 @@ pub struct PlanCacheStmt {
     pub contains_sequence_functions: bool,
     /// Go `IsReadOnly(stmt.PreparedAst.Stmt, vars)`.
     pub read_only: bool,
+    /// Go `PlanCacheStmt.schemaReadOnlyTarget`: "A statement that neither
+    /// writes nor locks has no target to recheck".
+    pub schema_read_only_target: bool,
     /// Go `PlanCacheStmt.exactDecimalParamOffsets`: the parameters whose
     /// DECIMAL precision and scale a cached plan requires exactly.
     pub exact_decimal_param_offsets: Vec<usize>,
@@ -1436,6 +1413,19 @@ pub struct PlanCacheStmt {
     /// catalog image they were resolved in (Go re-resolves them only when the
     /// schema version moves).
     pub resolved_tables: Mutex<Option<(tidb_infoschema::CatalogImage, Arc<ResolvedTables>)>>,
+    /// The schema version at which none of the tables' databases was
+    /// read-only.
+    writable_schema_version: std::sync::atomic::AtomicU64,
+}
+
+/// What planning a statement for the plan cache warned of, for the statement
+/// context its execution resets.
+#[derive(Clone, Debug, Default)]
+pub struct PlanningWarnings {
+    /// Go `StmtCtx.GetWarnings`.
+    pub warnings: Vec<tidb_context::SqlWarn>,
+    /// Go `StmtCtx.GetExtraWarnings`.
+    pub extra_warnings: Vec<tidb_context::SqlWarn>,
 }
 
 /// What [`PlanCacheStmt::get_plan_from_plan_cache`] hands an execution: the
@@ -1453,7 +1443,7 @@ pub struct PlanFromCache {
     /// The schema version the entry is keyed by.
     pub schema_version: u64,
     /// The warnings a cache miss's planning raised.
-    pub planning_warnings: Vec<tidb_context::SqlWarn>,
+    pub planning_warnings: PlanningWarnings,
     /// Go `StmtCtx.ReadsMaskedColumn` as the lookup's planning or
     /// `checkCachedMaskingPolicyAccess` left it, for the statement context
     /// the execution resets (Go plans and runs under one `StmtCtx`).
@@ -1461,35 +1451,48 @@ pub struct PlanFromCache {
 }
 
 impl PlanCacheStmt {
-    /// The `PlanCacheStmt` of Go `GeneratePlanCacheStmtWithAST` over a
-    /// statement whose names `handleTableName` pinned to `current_database`,
-    /// reading `table_names`.
-    fn new(
-        stmt: &Stmt,
-        parameter_count: usize,
-        current_database: &str,
-        table_names: Vec<(tidb_ast::Name, tidb_ast::Name)>,
-    ) -> Self {
+    /// The `PlanCacheStmt` of Go `GeneratePlanCacheStmtWithAST` over a query,
+    /// INSERT, UPDATE or DELETE whose names `handleTableName` pinned to
+    /// `current_database`; `None` for any other statement and for one that
+    /// has not `parameter_count` markers. The session's cacheability checker
+    /// owns the admission before this.
+    #[must_use]
+    pub fn new(stmt: &Stmt, parameter_count: usize, current_database: &str) -> Option<Self> {
+        let cached_kind = match stmt {
+            Stmt::Query(_) => true,
+            Stmt::Dml(dml) => matches!(
+                dml.as_ref(),
+                tidb_ast::DmlStmt::Insert(_) | tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)
+            ),
+            _ => false,
+        };
+        if !cached_kind || parsed_parameter_count(stmt) != parameter_count {
+            return None;
+        }
+        let PlanCacheStmtProcessor { info, limit_parameter_orders, table_names, .. } =
+            PlanCacheStmtProcessor::of(stmt, current_database);
         let table_keys: Vec<tidb_infoschema::CatalogTableKey> = table_names
             .iter()
             .map(|(database, table)| tidb_infoschema::CatalogTableKey::new(database, table))
             .collect();
-        Self {
+        Some(Self {
             current_database: current_database.to_owned(),
             stats_table_keys: table_keys.clone(),
             table_keys,
             parameter_count,
-            limit_parameter_orders: crate::plan_cache_utils::prepared_limit_parameter_orders(stmt),
-            stmt_info: crate::plan_cache_utils::PlanCacheStmtInfo::of(stmt),
+            limit_parameter_orders,
+            stmt_info: info,
             statement: stmt.clone(),
             last_limit_values: tidb_goruntime::sync::Mutex::default(),
             resolved_tables: tidb_goruntime::sync::Mutex::default(),
+            writable_schema_version: std::sync::atomic::AtomicU64::new(u64::MAX),
             cache_key: statement_key(current_database, &stmt.restore()).into(),
             table_names,
             contains_sequence_functions: crate::plan_cache_utils::statement_contains_sequence_functions(stmt),
             read_only: stmt.is_read_only(true),
+            schema_read_only_target: crate::preprocess::stmt_may_have_schema_read_only_target(stmt),
             exact_decimal_param_offsets: Vec::new(),
-        }
+        })
     }
 
     /// Retains Go's original or parameterized SQL identity.
@@ -1512,6 +1515,22 @@ impl PlanCacheStmt {
                 tables
             }
         }
+    }
+
+    /// Whether the statement writes or locks, and one of its tables is in a
+    /// read-only database.
+    #[must_use]
+    pub fn may_write_read_only_schema(&self, catalog: &SessionExtendedInfoSchema) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.schema_read_only_target || self.writable_schema_version.load(Relaxed) == catalog.schema_version() {
+            return false;
+        }
+        let read_only = self.resolve_tables(catalog).read_only_schema;
+        // A LOCAL temporary table hides the stored one of its name.
+        if !read_only && catalog.name_resolution_image().is_some() {
+            self.writable_schema_version.store(catalog.schema_version(), Relaxed);
+        }
+        read_only
     }
 
     /// Go `planCachePreprocess`'s `stmt.snapshotVersion` (40c5806c3f6): a
@@ -1650,7 +1669,7 @@ impl PlanCacheStmt {
         let refusal = environment.refusal(self.stmt_info).or(limit_refusal);
         let admitted = refusal.is_none() && !ctx.is_some_and(StmtContext::ignore_calc_found_rows);
         let cached = admitted
-            .then(|| cache.get_borrowed(&cache_key_ref, &parameter_types))
+            .then(|| cache.get(&cache_key_ref, &parameter_types))
             .flatten();
         // Go `GetPlanFromPlanCache` refuses with `SetSkipPlanCache`, which
         // warns why.
@@ -1704,7 +1723,10 @@ impl PlanCacheStmt {
                 cache_hit: true,
                 schema_version,
                 // The rebuild converted the parameters to the key types again.
-                planning_warnings: ctx.map(StmtContext::take_local_warnings).unwrap_or_default(),
+                planning_warnings: PlanningWarnings {
+                    warnings: ctx.map(StmtContext::take_local_warnings).unwrap_or_default(),
+                    extra_warnings: Vec::new(),
+                },
                 reads_masked_column: ctx.is_some_and(StmtContext::reads_masked_column),
             }));
         }
@@ -1728,7 +1750,10 @@ impl PlanCacheStmt {
             generation,
             cache_hit: false,
             schema_version,
-            planning_warnings: ctx.take_warnings(),
+            planning_warnings: PlanningWarnings {
+                warnings: ctx.take_warnings(),
+                extra_warnings: ctx.take_extra_warnings(),
+            },
             reads_masked_column: ctx.reads_masked_column(),
         }))
     }
@@ -1899,7 +1924,7 @@ pub struct PlanCacheExecution {
     cache_hit: bool,
     cached_plan: Arc<tidb_goruntime::sync::Mutex<CachedPlan>>,
     generation: u64,
-    planning_warnings: tidb_goruntime::sync::Mutex<Vec<tidb_context::SqlWarn>>,
+    planning_warnings: tidb_goruntime::sync::Mutex<PlanningWarnings>,
     /// See [`PlanFromCache::reads_masked_column`].
     reads_masked_column: bool,
 }
@@ -1934,15 +1959,7 @@ impl PlanCacheStmt {
     /// statistics.
     #[must_use]
     pub fn with_non_prepared_stats_tables(mut self) -> Self {
-        let names = match &self.statement {
-            Stmt::Query(query) => {
-                let mut names = Vec::new();
-                collect_prepared_table_names(query, "", &mut names);
-                names
-            }
-            Stmt::Dml(_) => prepared_dml_table_names(&self.statement, ""),
-            _ => Vec::new(),
-        };
+        let names = PlanCacheStmtProcessor::of(&self.statement, "").table_names;
         self.stats_table_keys = names
             .iter()
             .map(|(database, table)| tidb_infoschema::CatalogTableKey::new(database, table))
@@ -2139,13 +2156,21 @@ impl PlanCacheExecution {
     }
 
     /// Takes the warnings planning the cached plan raised, which EXECUTE reports.
-    pub fn take_planning_warnings(&self) -> Vec<tidb_context::SqlWarn> {
+    pub fn take_planning_warnings(&self) -> PlanningWarnings {
         std::mem::take(
             &mut *self
                 .planning_warnings
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// Puts `warnings` before those the plan left: what the attempt before
+    /// this plan (Go `optimizeNoCache`'s with a binding) warned of.
+    pub(crate) fn prepend_planning_warnings(&self, mut warnings: Vec<tidb_context::SqlWarn>) {
+        let mut planning = self.planning_warnings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        warnings.append(&mut planning.warnings);
+        planning.warnings = warnings;
     }
 
     /// The immutable statement whose schema identity gates this execution.
@@ -2179,59 +2204,6 @@ impl PlanCacheExecution {
         let mut cached = self.cached_plan.lock().ok()?;
         Some(callback(cached.execution_mut(self.generation)?))
     }
-}
-
-/// Go `GeneratePlanCacheStmtWithAST` for a prepared query.
-#[must_use]
-pub fn build_prepared_select_plan(
-    stmt: &Stmt,
-    parameter_count: usize,
-    _catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    _ctx: &StmtContext,
-) -> Option<PlanCacheStmt> {
-    let Stmt::Query(query) = stmt else {
-        return None;
-    };
-    if parsed_parameter_count(stmt) != parameter_count {
-        return None;
-    }
-    let mut table_names = Vec::new();
-    collect_prepared_table_names(query, current_database, &mut table_names);
-    Some(PlanCacheStmt::new(
-        stmt,
-        parameter_count,
-        current_database,
-        table_names,
-    ))
-}
-
-/// Go `GeneratePlanCacheStmtWithAST` for a prepared INSERT, UPDATE or
-/// DELETE: the session cacheability checker owns admission before this.
-///
-/// # Errors
-///
-/// None today; kept for the statement builders that may refuse.
-pub fn build_prepared_dml_plan(
-    statement: &Stmt,
-    parameter_count: usize,
-    _catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-) -> Result<Option<PlanCacheStmt>, DriverError> {
-    if parsed_parameter_count(statement) != parameter_count
-        || !matches!(statement, Stmt::Dml(dml) if prepared_dml_kind(dml))
-    {
-        return Ok(None);
-    }
-    let table_names = prepared_dml_table_names(statement, current_db);
-    Ok(Some(
-        PlanCacheStmt::new(
-            statement,
-            parameter_count,
-            current_db,
-            table_names,
-        ),
-    ))
 }
 
 /// A plan-cache miss whose plan the optimizer refused: Go `generateNewPlan`'s

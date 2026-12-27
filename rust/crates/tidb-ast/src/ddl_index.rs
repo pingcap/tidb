@@ -21,7 +21,7 @@
 use crate::{IndexType, PrimaryKeyStorage, ReferOptionType};
 
 use super::{
-    back_quote, double_quotes, push_index_parts, push_name_path, Expr, IndexPart,
+    back_quote, double_quotes, push_index_parts,  Expr, IndexPart,
     RestoreContext, SplitOption,
 };
 
@@ -540,14 +540,14 @@ impl ReferenceDef {
     /// Restores Go's canonical `REFERENCES` payload.
     pub fn restore(&self) -> String {
         let mut out = String::new();
-        self.restore_into(&mut out);
+        self.restore_into(&mut out, &crate::RestoreContext::default());
         out
     }
 
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         if let Some(table) = &self.table {
             out.push_str("REFERENCES ");
-            push_name_path(out, table);
+            crate::select::restore_table_name(table, out, context);
         }
         if let Some(parts) = &self.parts {
             push_index_parts(out, parts);
@@ -615,7 +615,7 @@ impl ForeignKeyConstraintDefinition {
         }
         push_index_parts(out, &self.parts);
         out.push(' ');
-        self.reference.restore_into(out);
+        self.reference.restore_into(out, context);
     }
 }
 
@@ -1212,7 +1212,7 @@ mod tests {
 
     fn restore_create_index(stmt: CreateIndexStmt) -> String {
         let mut out = String::new();
-        stmt.restore_into(&mut out);
+        stmt.restore_into_with_context(&mut out, &crate::RestoreContext::default());
         out
     }
 
@@ -1231,7 +1231,7 @@ mod tests {
             splits: Vec::new(),
             ctas: None,
         }
-        .restore_into(&mut out);
+        .restore_into_with_context(&mut out, &crate::RestoreContext::default());
         out
     }
 
@@ -1553,7 +1553,7 @@ mod tests {
             ],
         };
         let mut out = String::new();
-        stmt.restore_into(&mut out);
+        stmt.restore_into_with_context(&mut out, &crate::RestoreContext::default());
         assert_eq!(
             out,
             "ALTER TABLE `t` ADD COLUMNAR INDEX IF NOT EXISTS `c_idx`(`a`) USING INVERTED COMMENT 'a', ADD CONSTRAINT `fk` FOREIGN KEY IF NOT EXISTS (`a`) REFERENCES `p`(`id`) ON UPDATE SET NULL"

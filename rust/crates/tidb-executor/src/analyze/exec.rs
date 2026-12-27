@@ -90,6 +90,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
             dctx: statement_context.dist_sql_stats(),
             plan_id: i64::from(plan.id),
         };
+        crate::explain::publish_analyze_process_info(&statement_context, plan, &self.catalog_ignoring_poison())?;
         statement_context.record_statement_ru_plan(
             crate::StoredPlan::new(Arc::new(plan.clone())),
             statement_context
@@ -111,7 +112,14 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
                 local_temporary_tables.push(tbl_info.clone());
             }
         }
+        let started = tidb_goruntime::time::Instant::now();
         let analyzed = service.execute(plan, &vars);
+        if let Some(basic) = statement_context
+            .executor_runtime_stats_source()
+            .and_then(|stats| stats.basic_runtime_stats(i64::from(plan.id)))
+        {
+            basic.record_next(started.elapsed(), 0);
+        }
         let report = match analyzed {
             Ok(report) => report,
             Err(error) => {
@@ -260,10 +268,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
             else {
                 continue;
             };
-            ids.push(table.table_id());
-            if let Some(pi) = table.read_meta().get_partition_info() {
-                ids.extend(pi.read().definitions.map_visible(|definition| definition.id));
-            }
+            ids.extend(table.read_meta().physical_table_ids());
         }
         ids
     }
@@ -285,9 +290,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         // Go `vardef.PersistAnalyzeOptions`.
         statement.persist_options =
             self.session_vars().vardef().persist_analyze_options().load(std::sync::atomic::Ordering::SeqCst);
-        statement.dynamic_partition_prune = !self
-            .session_vars()
-            .partition_prune_mode().eq_ignore_ascii_case("static");
+        statement.dynamic_partition_prune = self.session_vars().is_dynamic_partition_prune_enabled();
         statement.skip_missing_partition_stats =
             on(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS);
         statement.enable_ddl_analyze_exec_opt = self.session_vars().enable_ddl_analyze_exec_opt;

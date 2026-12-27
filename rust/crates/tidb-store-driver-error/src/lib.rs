@@ -19,5 +19,4 @@
 use tidb_jemalloc as _;
 pub mod driver_error;
 pub mod pessimistic_lock_error;
-pub mod sql_query_error;
 

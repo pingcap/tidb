@@ -326,15 +326,7 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
                         continue;
                     }
                     if eval_type == EvalType::Int
-                        && matches!(
-                            col_code,
-                            FieldTypeCode::Tiny
-                                | FieldTypeCode::Short
-                                | FieldTypeCode::Int24
-                                | FieldTypeCode::Long
-                                | FieldTypeCode::LongLong
-                                | FieldTypeCode::Year
-                        )
+                        && col_code.is_type_integer()
                     {
                         let col_read = input.column(col_idx);
                         let has_nulls = col_read.null_count() > 0;

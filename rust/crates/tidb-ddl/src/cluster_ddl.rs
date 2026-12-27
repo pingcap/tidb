@@ -1416,7 +1416,7 @@ fn apply_table_charset_and_collate(
     collate: &str,
     overwrite_columns: bool,
 ) -> Result<AlterColumnOutcome, DdlPlanError> {
-    let database = find_database(catalog, schema)
+    let database = catalog.schema_by_name(schema)
         .expect("locate_table resolved the database")
         .clone();
     // Go: an omitted charset keeps the table's own, and an omitted collation
@@ -2449,11 +2449,7 @@ fn new_check_constraint_job(
     action: ActionType,
     context: &dyn DdlSessionContext,
 ) -> Job {
-    let mut job = session_job(context, action);
-    job.schema_id = schema_id;
-    job.table_id = table.id;
-    job.schema_name = schema.go_to_lower().into();
-    job.table_name = table.name.lowercase().to_owned().into();
+    let mut job = table_job(context, action, schema_id, schema, &table);
     if action == ActionType::ACTION_ADD_CHECK_CONSTRAINT {
         job.priority = context.ddl_reorg_priority();
     }
@@ -2501,6 +2497,22 @@ pub(crate) fn session_job(context: &dyn DdlSessionContext, action: ActionType) -
         trace_id: context.ddl_trace_id().into(),
         connection_id: context.ddl_connection_id(),
     }));
+    job
+}
+
+/// [`session_job`] for a statement on one stored table.
+pub(crate) fn table_job(
+    context: &dyn DdlSessionContext,
+    action: ActionType,
+    schema_id: i64,
+    schema: &str,
+    table: &TableInfo,
+) -> Job {
+    let mut job = session_job(context, action);
+    job.schema_id = schema_id;
+    job.table_id = table.id;
+    job.schema_name = schema.go_to_lower().into();
+    job.table_name = table.name.lowercase().to_owned().into();
     job
 }
 
@@ -2690,6 +2702,7 @@ fn step_session(worker: &DdlStepWorker) -> crate::job_txn::StepSession {
         step_ctx: std::sync::Arc::clone(&worker.step_ctx),
         schema_ver: std::sync::Arc::clone(&worker.schema_ver),
         seq_allocator: std::sync::Arc::clone(&worker.seq_allocator),
+        check_owner: std::sync::Arc::clone(&worker.check_owner),
     }
 }
 
@@ -2915,7 +2928,7 @@ fn dispatch_persisted_action(
             plan_persisted_drop_table_job_step(txn, catalog, active)
         }
         ActionType::ACTION_ADD_COLUMNAR_INDEX => {
-            add_index::on_create_columnar_index(txn, active, start_ts)
+            add_index::on_create_columnar_index(txn, active, sessions, start_ts)
         }
         ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY => {
             add_index::plan_persisted_add_index_job_step(
@@ -3061,12 +3074,16 @@ fn recover_schema_before_step<S: MetaSnapshot>(
     Ok((mdl_info, None))
 }
 
+/// Go `jobCtx.logger`: `DDLLogger().With(zap.Int64("jobID", jobID))`.
+pub(crate) fn job_logger(job_id: i64) -> tidb_log::Logger {
+    tidb_ddl_logutil::ddl_logger()
+        .with_fields(&[tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id))])
+}
+
 /// Go `runOneJobStep`'s log line.
 fn log_run_one_job_step(job: &Job) {
     if job.type_ != ActionType::ACTION_MULTI_SCHEMA_CHANGE {
-        tidb_ddl_logutil::ddl_logger()
-            .with_fields(&[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id))])
-            .info("run one job step", &[tidb_log::Field::string("job", job.to_string())]);
+        job_logger(job.id).info("run one job step", &[tidb_log::Field::string("job", job.to_string())]);
     }
 }
 
@@ -3161,17 +3178,13 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
                 }
                 _ => {}
             }
+            crate::ddl_affinity::cleanup_retired_affinity_groups_for_mixed_cluster(&session.keyspace, &mut active.job);
         }
         // Go `finishDDLJob`'s `finishRecoverTable` / `finishRecoverSchema` /
         // `finishFlashbackCluster`.
         recover_table::finish_recover(&mut active.job, &schema_state.worker)?;
         flashback_cluster::finish_flashback_cluster(&mut active.job, &schema_state.worker)?;
-        return finish_persisted_ddl_job(
-            &mut active,
-            start_ts,
-            &session,
-        )
-        .map(PersistedDdlJobPlan::Step);
+        return finish_persisted_ddl_job(&mut active, start_ts, &session, true).map(PersistedDdlJobPlan::Step);
     }
     // Go `transitOneJobStep`, before `runOneJobStep`.
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", &mut active.job);
@@ -3184,6 +3197,8 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
     // signal is control flow, not an action error: keep the prior error and
     // undecoded raw args, and never publish a schema or move to history.
     if active.job.is_paused() {
+        job_logger(active.job.id)
+            .debug("paused DDL job ", &[tidb_log::Field::string("job", active.job.to_string())]);
         return Ok(PersistedDdlJobPlan::Paused);
     }
 
@@ -3191,6 +3206,8 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         active.job.real_start_ts = start_ts;
     }
     if active.job.is_pausing() {
+        job_logger(active.job.id)
+            .debug("pausing DDL job ", &[tidb_log::Field::string("job", active.job.to_string())]);
         active.job.state = JobState::PAUSED;
         let mutations = Vec::new();
         update_ddl_job_2_table(&session, start_ts, &mut active.job, false)?;
@@ -3237,6 +3254,8 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", &mut ());
         }
         if cancelling {
+            job_logger(active.job.id)
+                .debug("cancel DDL job", &[tidb_log::Field::string("job", active.job.to_string())]);
             run_in_job_txn(snapshot, start_ts, &schema_state.worker, |txn| {
                 plan_cancel_persisted_ddl_job(txn, &catalog, &mut active, start_ts)
             })
@@ -3428,17 +3447,14 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         // `finishFlashbackCluster`.
         recover_table::finish_recover(&mut active.job, &schema_state.worker)?;
         flashback_cluster::finish_flashback_cluster(&mut active.job, &schema_state.worker)?;
-        return finish_persisted_ddl_job(
-            &mut active,
-            start_ts,
-            &session,
-        )
-        .map(PersistedDdlJobPlan::Step);
+        return finish_persisted_ddl_job(&mut active, start_ts, &session, !outcome.restore_entry_job)
+            .map(PersistedDdlJobPlan::Step);
     }
     if finalize {
         // Go `handleJobDone` for a finalized outcome of a job that is not
         // cancelled.
-        return finish_persisted_ddl_job(&mut active, start_ts, &session).map(PersistedDdlJobPlan::Step);
+        return finish_persisted_ddl_job(&mut active, start_ts, &session, !outcome.restore_entry_job)
+            .map(PersistedDdlJobPlan::Step);
     }
     let raw_args_before_update = matches!(
         active.job.type_,
@@ -3503,7 +3519,8 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
                 &mut active.job,
             ),
         }
-        return finish_persisted_ddl_job(&mut active, start_ts, &session).map(PersistedDdlJobPlan::Step);
+        return finish_persisted_ddl_job(&mut active, start_ts, &session, step.update_raw_args)
+            .map(PersistedDdlJobPlan::Step);
     }
     // Only a new diff publishes a schema version; cancellation is not a
     // publication of whatever catalog version happened to be read.
@@ -3540,7 +3557,7 @@ pub type AfterGetSchemaAndTableByIdent = dyn Fn(&dyn DdlSessionContext) + Send +
 /// Go `failpoint.InjectCall("analyzeTableDone", job)`'s function.
 pub type AnalyzeTableDone = dyn Fn(&Job) + Send + Sync;
 
-/// Go `updateDDLJob2Table(ctx, w.sess, job, updateRawArgs)` on the step's
+/// Go `worker.updateDDLJob`: `updateDDLJob2Table` on the step's
 /// session, opened at the step's start timestamp.
 fn update_ddl_job_2_table(
     session: &crate::job_txn::StepSession,
@@ -3548,6 +3565,12 @@ fn update_ddl_job_2_table(
     job: &mut Job,
     update_raw_args: bool,
 ) -> Result<(), DdlPlanError> {
+    if !update_raw_args {
+        job_logger(job.id).info(
+            "meet something wrong before update DDL job, shouldn't update raw args",
+            &[tidb_log::Field::string("job", job.to_string())],
+        );
+    }
     let se = session.sess(start_ts).map_err(DdlPlanError::from_mysql_error)?;
     crate::ddl_job_scheduler::update_ddl_job_2_table(&se, job, update_raw_args)
         .map_err(DdlPlanError::from_mysql_error)
@@ -3556,11 +3579,13 @@ fn update_ddl_job_2_table(
 // Go handleJobDone/finishDDLJob. Cancellation calls this in its current
 // transaction after discarding action mutations; DONE/ROLLBACK_DONE reach it
 // only after the shared MDL barrier. No action handler writes history itself.
-#[allow(clippy::too_many_arguments)]
+// With `update_raw_args` the history entry keeps only the arguments decoded
+// since the job was read: a finished CREATE TABLE stores none.
 fn finish_persisted_ddl_job(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     start_ts: u64,
     session: &crate::job_txn::StepSession,
+    mut update_raw_args: bool,
 ) -> Result<PersistedDdlJobStep, DdlPlanError> {
     if active.job.state == JobState::DONE {
         active.job.state = JobState::SYNCED;
@@ -3573,22 +3598,18 @@ fn finish_persisted_ddl_job(
         }
     });
     stuck?;
-    if let Some(binlog) = active.job.binlog_info.as_ref() {
-        binlog.write().finished_ts = start_ts;
-    }
-    active.job.sequence_number = session.seq_allocator.fetch_add(1, Ordering::SeqCst) + 1;
-    // Preserve the submitted raw args, including invalid args on cancellation.
-    // Completed jobs have a freshly decoded, empty private Args field.
-    let encoded = active
-        .job
-        .encode(false)
-        .map_err(|error| DdlPlanError::Encode(error.to_string()))?;
     let mut mutations = Vec::new();
     // Go `finishDDLJob` -> `addDelRangeJob`: the keys the job left
     // behind, recorded before it moves to history, on a pooled session
     // in their own transactions.
-    if crate::ddl_delete_range::job_need_gc(&active.job) {
-        crate::ddl_delete_range::add_del_range_job(session.pool.as_ref(), &active.job)?;
+    if crate::ddl_delete_range::job_need_gc(&mut active.job) {
+        crate::ddl_delete_range::add_del_range_job(session.pool.as_ref(), &mut active.job)?;
+    }
+    if active.job.type_ == ActionType::ACTION_CREATE_TABLES && active.job.is_cancelled() {
+        // It may be too large to be added to the history queue, so delete its
+        // arguments.
+        active.job.clear_decoded_args();
+        update_raw_args = true;
     }
     if active.job.type_ == ActionType::ACTION_ALTER_NO_CACHE_TABLE
         && !active.job.is_cancelled()
@@ -3614,6 +3635,9 @@ fn finish_persisted_ddl_job(
             &[],
         )
         .map_err(DdlPlanError::from_mysql_error)?;
+    if let Some(binlog) = active.job.binlog_info.as_ref() {
+        binlog.write().finished_ts = start_ts;
+    }
     tidb_ddl_logutil::ddl_logger().info(
         "finish DDL job",
         &[
@@ -3621,8 +3645,14 @@ fn finish_persisted_ddl_job(
             tidb_log::Field::string("job", active.job.to_string()),
         ],
     );
+    if active.job.type_ == ActionType::ACTION_ADD_PRIMARY_KEY && !active.job.is_cancelled() {
+        // ADD PRIMARY KEY reads the job's warnings from its arguments
+        // (warnings support the non-strict mode).
+        update_raw_args = false;
+    }
+    active.job.sequence_number = session.seq_allocator.fetch_add(1, Ordering::SeqCst) + 1;
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterFinishDDLJob", &mut active.job);
-    add_history_ddl_job(session, start_ts, &mut active.job, encoded, &mut mutations)?;
+    add_history_ddl_job(session, start_ts, &mut active.job, update_raw_args, &mut mutations)?;
     Ok(PersistedDdlJobStep {
         job: Box::new(active.job.clone()),
         write: job_only_write(active.job.id, mutations),
@@ -4036,7 +4066,7 @@ fn plan_persisted_check_constraint_job_step(
     // checkpoints the job.
     let (schema_version, diff) = if schema_changed {
         let database_id = database.read().id;
-        let write = add_index::update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+        let write = add_index::update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
         (write.schema_version, write.diff)
     } else {
         (0, SchemaDiff::default())
@@ -4055,7 +4085,7 @@ fn plan_persisted_check_constraint_job_step(
                     SchemaState::PUBLIC
                 },
                 schema_version,
-                Some(GoShared::new(info.clone_like_go())),
+                Some(GoShared::new(info.clone())),
             );
         }
     }
@@ -4150,7 +4180,7 @@ fn plan_persisted_create_schema_job_step(
     // Go `onCreateSchema`: the owner re-stamps the ID from the job.
     db_info.id = active.job.schema_id;
 
-    let name_taken = find_database(catalog, db_info.name.original()).is_some();
+    let name_taken = catalog.schema_by_name(db_info.name.original()).is_some();
     let id_taken = catalog
         .schema_by_id(db_info.id).is_some();
     if name_taken || id_taken {
@@ -4293,7 +4323,7 @@ fn plan_persisted_create_tables_job_step(
     // Go: a stub job per table runs `createSequenceWithCheck` or
     // `createTable`; any failure cancels the batch.
     for (handle, fk_check) in tables {
-        let mut info = handle.read().clone_like_go();
+        let mut info = handle.read().clone();
         if info.sequence.is_some() {
             create_object::create_sequence_with_check(txn, active, database_id, &mut info, start_ts)
         } else {
@@ -4309,7 +4339,7 @@ fn plan_persisted_create_tables_job_step(
             )
         }
         .map_err(|error| cancel_ddl_job(active, error))?;
-        *handle.write() = info.clone_like_go();
+        *handle.write() = info.clone();
         table_infos.push(info);
     }
     let first_id = table_infos.first().map(|info| info.id).unwrap_or(0);
@@ -4646,7 +4676,7 @@ fn plan_persisted_drop_table_job_step(
     let ddl_job_id = active.job.id;
     let mutations = Vec::new();
 
-    let mut table = checked_job_table(txn, active, false)?.read().clone_like_go();
+    let mut table = checked_job_table(txn, active, false)?.read().clone();
     let database = job_schema(txn, active.job.schema_id)?
         .expect("checked_job_table checked the database");
 
@@ -4996,17 +5026,9 @@ pub(crate) fn submit_built_job<S: MetaSnapshot>(
     }
 }
 
-/// Go `job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible`: a
-/// multi-schema sub-job that has not reached its revertible point yet.
-fn is_revertible_sub_job(job: &Job) -> bool {
-    job.multi_schema_info
-        .as_ref()
-        .is_some_and(|info| info.read().revertible)
-}
-
 /// Go `checkAndMarkNonRevertible`.
 fn check_and_mark_non_revertible(job: &mut Job) {
-    if is_revertible_sub_job(job) {
+    if job.is_revertible_sub_job() {
         job.mark_non_revertible();
     }
 }
@@ -5051,6 +5073,28 @@ pub fn job_only_write(ddl_job_id: i64, mutations: Vec<BufferMutation>) -> DdlWri
         placement_bundles: Vec::new(),
         resource_group_update: None,
     }
+}
+
+/// The write of a step that published `diff` under `schema_version` (the
+/// answer of `update_schema_version`).
+fn versioned_write(ddl_job_id: i64, mutations: Vec<BufferMutation>, schema_version: i64, diff: SchemaDiff) -> DdlWrite {
+    DdlWrite {
+        schema_version,
+        diff,
+        ..job_only_write(ddl_job_id, mutations)
+    }
+}
+
+/// Go `updateSchemaVersion` as a step's whole write: `diff` under a new
+/// version, beside `mutations`.
+fn schema_version_write(
+    txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    diff: SchemaDiff,
+    mutations: Vec<BufferMutation>,
+) -> Result<DdlWrite, DdlPlanError> {
+    let (schema_version, diff) = update_schema_version(&txn.meta(), active, diff)?;
+    Ok(versioned_write(active.job.id, mutations, schema_version, diff))
 }
 
 fn job_control_step(job: &Job) -> PersistedDdlActionStep {
@@ -5269,6 +5313,7 @@ fn checked_job_table(
     Ok(shared)
 }
 
+/// Go `convertJob2RollbackJob` on the cancelling step's error.
 fn record_ddl_cancellation_error(
     job: &mut Job,
     error: &DdlPlanError,
@@ -5294,6 +5339,10 @@ fn record_ddl_cancellation_error(
         // Once the read-only flag was published, recovery must finish before
         // the job can enter a terminal state, even after repeated failures.
         if job.error_count > limit && !rollingback::needs_schema_read_only_rollback(job) {
+            job_logger(job.id).warn(
+                "rollback DDL job error count exceed the limit, cancelled it now",
+                &[tidb_log::Field::new("errorCountLimit", tidb_log::Value::I64(limit))],
+            );
             let message =
                 format!("rollback DDL job error count exceed the limit {limit}, cancelled it now");
             // Replacing the diagnostic must not count the same failure twice.
@@ -5301,15 +5350,31 @@ fn record_ddl_cancellation_error(
             job.state = JobState::CANCELLED;
         }
     }
+    let logger = job_logger(job.id);
+    let fields = [tidb_log::Field::string("job", job.to_string()), tidb_logutil::zap_error(error)];
+    if matches!(job.state, JobState::ROLLINGBACK | JobState::CANCELLED) {
+        logger.info("the DDL job is cancelled normally", &fields);
+    } else {
+        logger.error("run DDL job failed", &fields);
+    }
 }
 
+/// Go `worker.countForError`.
 fn count_ddl_action_error(job: &mut Job, error: &DdlPlanError, load_limit: &dyn Fn() -> i64) {
     if !record_ddl_action_error(job, error) {
         return;
     }
-    if !job.is_cancelled() {
+    let logger = job_logger(job.id);
+    if job.is_cancelled() {
+        logger.info("DDL job is cancelled normally", &[tidb_logutil::zap_error(error)]);
+    } else {
+        logger.warn("run DDL job error", &[tidb_logutil::zap_error(error)]);
         let limit = load_limit();
         if job.error_count > limit && job.is_running() && job.is_rollbackable() {
+            logger.warn(
+                "DDL job error count exceed the limit, cancelling it now",
+                &[tidb_log::Field::new("errorCountLimit", tidb_log::Value::I64(limit))],
+            );
             job.state = JobState::CANCELLING;
         }
     }
@@ -5437,8 +5502,14 @@ impl ResourceGroupUpdate {
     pub fn apply(&self) -> Result<(), String> {
         match self {
             Self::Add(group) => {
-                match tidb_domain_infosync::info_syncer::add_resource_group((**group).clone()) {
-                    Ok(()) => Ok(()),
+                let added = tidb_domain_infosync::info_syncer::add_resource_group((**group).clone());
+                if let Err(error) = &added {
+                    tidb_ddl_logutil::ddl_logger().warn(
+                        "create resource group failed",
+                        &[tidb_log::Field::string("group-name", group.name.as_str()), tidb_logutil::zap_error(error)],
+                    );
+                }
+                match added {
                     // Go: TiDB adds the default group when it bootstraps, so a
                     // keyspace-mode TiDB skips that one's "already exists".
                     Err(error)
@@ -5447,12 +5518,14 @@ impl ResourceGroupUpdate {
                     {
                         Ok(())
                     }
-                    Err(error) => Err(error),
+                    added => added,
                 }
             }
-            Self::Modify(group) => {
-                tidb_domain_infosync::info_syncer::modify_resource_group((**group).clone())
-            }
+            Self::Modify(group) => tidb_domain_infosync::info_syncer::modify_resource_group((**group).clone())
+                .inspect_err(|error| {
+                    tidb_ddl_logutil::ddl_logger()
+                        .warn("update resource group failed", &[tidb_logutil::zap_error(error)]);
+                }),
             Self::Delete(name) => tidb_domain_infosync::info_syncer::delete_resource_group(name),
         }
     }
@@ -6054,9 +6127,10 @@ fn add_history_ddl_job(
     session: &crate::job_txn::StepSession,
     start_ts: u64,
     job: &mut Job,
-    encoded: Vec<u8>,
+    update_raw_args: bool,
     writes: &mut Vec<BufferMutation>,
 ) -> Result<(), DdlPlanError> {
+    let encoded = job.encode(update_raw_args).map_err(|error| DdlPlanError::Encode(error.to_string()))?;
     let table_err = add_history_ddl_job_2_table(session, start_ts, job, &encoded).err();
     if let Some(error) = &table_err {
         if job.is_cancelled() && is_entry_too_large(error) && crate::ddl_history::compact_cancelled_job_args_for_history(job) {
@@ -6162,7 +6236,7 @@ fn build_create_table_info(
     table: &str,
     build: &CreateTableBuild,
 ) -> Result<TableInfo, DdlPlanError> {
-    let Some(database) = find_database(catalog, schema) else {
+    let Some(database) = catalog.schema_by_name(schema) else {
         return Err(DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                 .gen_with_stack_by_args(&[(schema.to_owned()).into()]),
@@ -6446,20 +6520,7 @@ pub(crate) fn locate_table<'catalog>(
     schema: &str,
     table: &str,
 ) -> Result<(i64, GoShared<TableInfo>), DdlPlanError> {
-    let Some(database) = find_database(catalog, schema) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(schema.to_owned()).into()]),
-        ));
-    };
-    let Some((_, stored)) = catalog.table_info_by_name(database.read().name.original(), table) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                (schema.to_owned()).into(),
-                (table.to_owned()).into(),
-            ]),
-        ));
-    };
+    let (database, stored) = crate::executor::get_schema_and_table_by_ident(catalog, schema, table)?;
     let db_id = database.read().id;
     Ok((db_id, stored))
 }
@@ -6612,7 +6673,7 @@ fn build_index_info(
     name: &str,
 ) -> Result<IndexInfo, DdlPlanError> {
     tidb_ddl_build::check_too_long_identifier(name)
-        .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error.into())))?;
+        .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))?;
     let mut added = template.clone_like_go();
     added.name = CiString::new(name.to_owned());
     tidb_ddl_build::index::resolve_index_columns(info, &mut added, None)
@@ -6717,14 +6778,6 @@ fn event_partition_info(definitions: Vec<PartitionDefinition>) -> PartitionInfo 
         definitions: definitions.into(),
         ..PartitionInfo::default()
     }
-}
-
-fn find_database(catalog: &SessionExtendedInfoSchema, name: &str) -> Option<GoShared<DBInfo>> {
-    let name = name.go_to_lower();
-    catalog
-        .stored_schemas()
-        .into_iter()
-        .find(|database| database.read().name.lowercase() == name)
 }
 
 /// Go `is.TableByName` within an already resolved schema: under V2 the

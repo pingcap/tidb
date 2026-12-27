@@ -41,9 +41,8 @@ mod import_store;
 mod process_shutdown;
 pub mod standby_node;
 mod auth_exchange;
-pub(crate) use tidb_session::domain::auth_identity;
 mod auth_plugin_registry;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_session::domain::cluster_session_node;
 pub(crate) use tidb_session::domain::configured_user_store;
 mod client_socket;
@@ -121,11 +120,6 @@ pub use auth_exchange::{
     decode_client_packet, AuthClientResponse, AuthExchangeError, AuthMoreData, AuthSwitchRequest,
     AUTH_MORE_DATA_PREFIX, AUTH_SWITCH_REQUEST,
 };
-pub use auth_identity::{
-    AuthPluginHandoff, AuthPluginHandoffError, IdentityCatalog, IdentityLookupPolicy,
-    IdentityLookupRequest, IdentityLookupResult, MatchedIdentity, PrivilegeRowAdmission,
-    DEFAULT_AUTH_PLUGIN,
-};
 pub use auth_plugin_registry::{
     AuthPluginAdmission, AuthPluginDescriptor, AuthPluginRegistry, AuthPluginRegistryError,
 };
@@ -188,11 +182,11 @@ pub fn run_configured_node(config: NodeConfig) -> Result<(), RunConfiguredNodeEr
         .ru_v2
         .ru_formula
         .compile()
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     tidb_executor::statement_ru_calculator::set_statement_ru_formula_calculator(Some(std::sync::Arc::new(ru_calculator)));
     // Go `main`: `signal.SetupUSR1Handler()` before `registerStores`.
     crate::shutdown_signal::setup_usr1_handler()
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string())))?;
     let result = run_node_with_log(config);
     // Go `main`: `syncLog()` after the server exited; a failed sync turns
     // the exit into a generic failure.
@@ -219,7 +213,7 @@ fn setup_extensions() -> Result<(), RunConfiguredNodeError> {
                 tidb_exprctx::EvalError::Raw(message) => message,
                 other => format!("{other:?}"),
             };
-            RunConfiguredNodeError::Engine(SqlQueryError::unknown(message))
+            RunConfiguredNodeError::Engine(MysqlError::unknown(message))
         })
 }
 
@@ -330,7 +324,7 @@ fn initialize_compute_topology(
             &config.auto_scaler_cluster_id,
             config.is_tiflash_compute_fixed_pool,
         )
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     }
     Ok(())
 }

@@ -30,6 +30,7 @@
 //!
 //! What each group proves is named on the group.
 
+use tidb_model::TableInfoHolder;
 use tidb_ast::{
     Expr, FrameBound as AstFrameBound, FrameKind, OrderItem, QueryStmt, Stmt, WindowDef,
     WindowFrame as AstWindowFrame, WindowSpec,

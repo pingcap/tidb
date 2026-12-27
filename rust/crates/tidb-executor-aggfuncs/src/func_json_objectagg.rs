@@ -195,8 +195,7 @@ impl AggFunc for JsonObjectAgg {
                 Datum::Null => {
                     // Go `ErrJSONDocumentNULLKey`, with no warning beside it.
                     return Err(ExecError::Mysql(
-                        tidb_terror::MysqlError::from_terror(&tidb_datatype::types_errors::ERR_JSON_DOCUMENT_NULL_KEY.gen_with_stack_by_args(&[]))
-                            .from_evaluation(),
+                        tidb_terror::MysqlError::from_terror(&tidb_datatype::types_errors::ERR_JSON_DOCUMENT_NULL_KEY.gen_with_stack_by_args(&[])),
                     ));
                 }
                 // Go `EvalString`.

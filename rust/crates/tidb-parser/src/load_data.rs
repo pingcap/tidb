@@ -246,7 +246,7 @@ impl<'sql> Parser<'sql> {
         let name = self.parse_identifier()?.to_ascii_lowercase();
         let value = if self.is_op("=") {
             self.advance();
-            Some(self.parse_import_signed_literal()?)
+            Some(crate::ddl::alter::parse_signed_literal(self)?)
         } else {
             None
         };

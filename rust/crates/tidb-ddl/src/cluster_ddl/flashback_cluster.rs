@@ -15,6 +15,7 @@
 //! Go `pkg/ddl/cluster.go`: FLASHBACK CLUSTER's job (`onFlashbackCluster`,
 //! `finishFlashbackCluster`) and the checks and key ranges it runs over.
 
+use super::add_index::action_step;
 use super::recover_table::{gc_error, WorkerGcContext};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -554,7 +555,7 @@ fn check_flashback_materialized_views(pool: &dyn DdlSessionPool, snapshot_ts: u6
                 ],
             )
             .map(|(rows, _)| rows)
-            .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
+            .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
         {
             Err(error) if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) => continue,
             Err(error) => {
@@ -707,7 +708,6 @@ fn flashback_schema_version_step(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     mutations: Vec<BufferMutation>,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let meta = txn.meta();
     let diff = SchemaDiff {
         action_type: active.job.type_,
         schema_id: active.job.schema_id,
@@ -716,20 +716,7 @@ fn flashback_schema_version_step(
         regenerate_schema_map: active.job.schema_state == SchemaState::WRITE_REORGANIZATION,
         ..SchemaDiff::default()
     };
-    let (schema_version, diff) = update_schema_version(&meta, active, diff)?;
-    let mut write = job_only_write(active.job.id, mutations);
-    write.schema_version = schema_version;
-    write.diff = diff;
-    Ok(args_step(write))
-}
-
-fn args_step(write: DdlWrite) -> PersistedDdlActionStep {
-    PersistedDdlActionStep {
-        write,
-        update_raw_args: true,
-        run_error: None,
-        reorg: None,
-    }
+    schema_version_write(txn, active, diff, mutations).map(action_step)
 }
 
 /// Go `onFlashbackCluster`.
@@ -786,7 +773,7 @@ pub(super) fn on_flashback_cluster(
             *args.write() = saved;
             fill_args(&mut active.job, &args)?;
             active.job.schema_state = SchemaState::DELETE_ONLY;
-            Ok(args_step(job_only_write(active.job.id, Vec::new())))
+            Ok(action_step(job_only_write(active.job.id, Vec::new())))
         }
         // Stage 2, check flashbackTS, close GC and PD schedule, get flashback key ranges.
         SchemaState::DELETE_ONLY => {
@@ -831,7 +818,7 @@ pub(super) fn on_flashback_cluster(
                 validate_flashback_ts(pool, flashback_ts).map_err(|error| cancel_ddl_job(active, error))?;
                 PD_SCHEDULE_CLOSING.clone_into(&mut args.write().pd_schedule_state);
                 fill_args(&mut active.job, &args)?;
-                return Ok(args_step(job_only_write(active.job.id, Vec::new())));
+                return Ok(action_step(job_only_write(active.job.id, Vec::new())));
             }
             let pd_schedule_state = args.read().pd_schedule_state.clone();
             let job_id = active.job.id;
@@ -888,23 +875,23 @@ pub(super) fn on_flashback_cluster(
             let region_store = flashback_region_store(sessions)?;
             let concurrency = tidb_vardef::snapshot::current().ddl_flashback_concurrency().load(std::sync::atomic::Ordering::SeqCst) as usize;
             split_regions_by_key_ranges(&tidb_gocontext::Context::background(), region_store.as_ref(), &key_ranges);
-            let mut total_regions = 0_u64;
+            let total_regions = std::sync::Arc::default();
             for (start_key, end_key) in &key_ranges {
-                total_regions += region_store
-                    .prepare_flashback_to_version(flashback_ts, start_ts, start_key, end_key, concurrency)
-                    .map_err(unknown)?;
+                region_store
+                    .prepare_flashback_to_version(flashback_ts, start_ts, start_key, end_key, concurrency, &total_regions)
+                    .map_err(flashback_failed)?;
             }
             // We should get commitTS here to avoid lost commitTS when TiDB
             // crashed during send flashback RPC.
             let commit_ts = pool.current_version().map_err(DdlPlanError::from_mysql_error)?;
             {
                 let mut args = args.write();
-                args.locked_region_cnt = total_regions;
+                args.locked_region_cnt = total_regions.load(std::sync::atomic::Ordering::Acquire);
                 args.commit_ts = commit_ts;
             }
             fill_args(&mut active.job, &args)?;
             active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
-            Ok(args_step(job_only_write(active.job.id, Vec::new())))
+            Ok(action_step(job_only_write(active.job.id, Vec::new())))
         }
         // Stage 4, get key ranges and send flashback RPC.
         SchemaState::WRITE_REORGANIZATION => {
@@ -914,17 +901,30 @@ pub(super) fn on_flashback_cluster(
                 append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::flashback_cluster())])?;
                 active.job.state = JobState::DONE;
                 active.job.schema_state = SchemaState::PUBLIC;
-                return Ok(args_step(job_only_write(active.job.id, mutations)));
+                return Ok(action_step(job_only_write(active.job.id, mutations)));
             }
             let (flashback_ts, start_ts, key_ranges) = flashback_rpc_args(&args.read());
-            let commit_ts = args.read().commit_ts;
+            let (commit_ts, locked_regions) = {
+                let args = args.read();
+                (args.commit_ts, args.locked_region_cnt)
+            };
+            let completed_regions = std::sync::Arc::default();
             let region_store = flashback_region_store(sessions)?;
             let concurrency = tidb_vardef::snapshot::current().ddl_flashback_concurrency().load(std::sync::atomic::Ordering::SeqCst) as usize;
             for (start_key, end_key) in &key_ranges {
                 // Use same startTS as prepare phase to simulate 1PC txn.
                 region_store
-                    .flashback_to_version(flashback_ts, start_ts, commit_ts, start_key, end_key, concurrency)
-                    .map_err(unknown)?;
+                    .flashback_to_version(
+                        flashback_ts,
+                        start_ts,
+                        commit_ts,
+                        start_key,
+                        end_key,
+                        concurrency,
+                        &completed_regions,
+                        locked_regions,
+                    )
+                    .map_err(flashback_failed)?;
             }
             append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::flashback_cluster())])?;
             let step = flashback_schema_version_step(txn, active, mutations)?;
@@ -932,8 +932,13 @@ pub(super) fn on_flashback_cluster(
             active.job.schema_state = SchemaState::PUBLIC;
             Ok(step)
         }
-        _ => Ok(args_step(job_only_write(active.job.id, Vec::new()))),
+        _ => Ok(action_step(job_only_write(active.job.id, Vec::new()))),
     }
+}
+
+fn flashback_failed(error: String) -> DdlPlanError {
+    tidb_ddl_logutil::ddl_logger().warn("Get error when do flashback", &[tidb_logutil::zap_error(&error)]);
+    unknown(error)
 }
 
 type FlashbackRanges = Vec<(Vec<u8>, Vec<u8>)>;
@@ -1015,6 +1020,14 @@ pub fn flashback_cluster_job(
     flashback_ts: u64,
     job_context: &dyn DdlSessionContext,
 ) -> tidb_ddl_jobsubmit::JobSpec {
+    let time = chrono::DateTime::from_timestamp_millis(physical(flashback_ts)).unwrap_or_default();
+    tidb_ddl_logutil::ddl_logger().info(
+        "get flashback cluster job",
+        &[tidb_log::Field::string(
+            "flashbackTS",
+            tidb_go_time_layout::go_time_string(time.with_timezone(&chrono::Local)),
+        )],
+    );
     let mut job = session_job(job_context, ActionType::ACTION_FLASHBACK_CLUSTER);
     // FLASHBACK CLUSTER affects all schemas and tables.
     job.involving_schema_info = GoSharedSlice::from_vec(vec![tidb_model::InvolvingSchemaInfo {

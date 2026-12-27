@@ -96,23 +96,42 @@ pub fn get_analyze_panic_error(value: AnalyzePanicValue) -> AnalyzePanicError {
     }
 }
 
-/// Reports whether an error is one of the two source analyze-worker sentinels.
+/// Go `isAnalyzeWorkerPanic`: whether an error's text is one of the two
+/// analyze-worker sentinels'.
 #[must_use]
-pub const fn is_analyze_worker_panic(error: &AnalyzePanicError) -> bool {
-    matches!(
-        error,
-        AnalyzePanicError::WorkerPanic | AnalyzePanicError::OutOfMemory
-    )
+pub fn is_analyze_worker_panic(error: &str) -> bool {
+    error == ANALYZE_WORKER_PANIC_MESSAGE || error == ANALYZE_OOM_MESSAGE
 }
 
 /// Runs one synchronous analyze phase under the source panic boundary.
 ///
 /// The returned value may itself be a `Result`; this guard owns only panic
 /// recovery and leaves ordinary error types to the caller that already owns
-/// them.
-pub fn recover_analyze_panic<T>(operation: impl FnOnce() -> T) -> Result<T, AnalyzePanicError> {
-    catch_unwind(AssertUnwindSafe(operation))
-        .map_err(|payload| get_analyze_panic_error(panic_value(payload.as_ref())))
+/// them. `log` writes the goroutine's own line, with Go's
+/// `zap.Any("recover", r), zap.Stack("stack")`.
+pub fn recover_analyze_panic<T>(
+    log: impl FnOnce(&[tidb_log::Field]),
+    operation: impl FnOnce() -> T,
+) -> Result<T, AnalyzePanicError> {
+    catch_unwind(AssertUnwindSafe(operation)).map_err(|payload| {
+        log(&tidb_driver_error::panic_recovery::panic_fields("recover", payload.as_ref()));
+        get_analyze_panic_error(panic_value(payload.as_ref()))
+    })
+}
+
+/// [`recover_analyze_panic`] of a goroutine Go counts in
+/// `metrics.PanicCounter` under `metrics.LabelAnalyze`.
+pub fn recover_analyze_worker_panic<T>(
+    log: impl FnOnce(&[tidb_log::Field]),
+    operation: impl FnOnce() -> T,
+) -> Result<T, AnalyzePanicError> {
+    recover_analyze_panic(
+        |fields| {
+            log(fields);
+            tidb_metrics::panic::PANIC_TOTAL.with_label_values(&["analyze"]).inc();
+        },
+        operation,
+    )
 }
 
 fn panic_value(payload: &(dyn Any + Send)) -> AnalyzePanicValue {
@@ -135,13 +154,13 @@ mod tests {
 
     #[test]
     fn recovery_decodes_source_shaped_panic_payloads() {
-        let out_of_memory = recover_analyze_panic(|| -> () {
+        let out_of_memory = recover_analyze_panic(|_| {}, || -> () {
             panic!("{GLOBAL_PANIC_ANALYZE_MEMORY_EXCEED}");
         })
         .expect_err("the source memory sentinel is a panic");
         assert_eq!(out_of_memory, AnalyzePanicError::OutOfMemory);
 
-        let propagated = recover_analyze_panic(|| -> () {
+        let propagated = recover_analyze_panic(|_| {}, || -> () {
             panic_any(AnalyzePanicValue::Error(
                 "wrapped analyze failure".to_owned(),
             ));
@@ -152,7 +171,7 @@ mod tests {
             AnalyzePanicError::Propagated("wrapped analyze failure".to_owned())
         );
 
-        let non_string = recover_analyze_panic(|| -> () { panic_any(7_u64) })
+        let non_string = recover_analyze_panic(|_| {}, || -> () { panic_any(7_u64) })
             .expect_err("a non-string payload is a panic");
         assert_eq!(non_string, AnalyzePanicError::WorkerPanic);
     }

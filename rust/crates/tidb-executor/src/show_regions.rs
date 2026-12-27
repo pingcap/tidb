@@ -50,12 +50,7 @@ fn resolve<'a>(
     table_name: &str,
     what: &'static str,
 ) -> Result<Target<'a>, DriverError> {
-    let Some(entry) = catalog.table_in(database, table_name) else {
-        return Err(DriverError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(&database).into(), (&table_name).into()]),
-        ));
-    };
+    let entry = catalog.table_by_name(&database, &table_name)?;
     let target = match entry {
         TableEntry::Kv(table) => Target {
             name: match table.name() {
@@ -429,6 +424,7 @@ pub fn show_table_regions(
 /// not have. The statement still validates the table and partitions first.
 pub fn show_table_distributions(
     catalog: &SessionExtendedInfoSchema,
+    keyspace: &tikv_client::request::Keyspace,
     database: &str,
     table_name: &str,
     partitions: &[String],
@@ -451,10 +447,13 @@ pub fn show_table_distributions(
     };
     let mut rows = Vec::new();
     for (pid, partition_name) in physical_ids.into_iter().zip(partition_names) {
-        let (start_key, end_key) = scope.region_range(
-            &tidb_tablecodec::table_key::gen_table_prefix(pid),
-            &tidb_tablecodec::table_key::gen_table_prefix(pid + 1),
-        );
+        let start = &tidb_tablecodec::table_key::gen_table_prefix(pid);
+        let end = &tidb_tablecodec::table_key::gen_table_prefix(pid + 1);
+        let (start_key, end_key) = if tidb_keyspace::is_multi_keyspace_mode() {
+            scope.region_range(start, end)
+        } else {
+            keyspace.encode_region_range(start, end)
+        };
         // todo: support engine type
         let resp = tidb_domain_infosync::region::get_region_distribution_by_key_range(&start_key, &end_key, "")
             .map_err(|error| DriverError::Mysql(MysqlError::unknown(error)))?;

@@ -29,7 +29,6 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_driver_error::DriverError;
 use tidb_model::TableLockTpInfo;
 
-use tidb_mysql::PrivilegeType;
 use tidb_executor::table_privilege::TablePrivilegeRequest;
 use crate::Session;
 
@@ -59,14 +58,9 @@ impl Session {
         self.locked_tables.has_locked_tables()
     }
 
-    /// Whether `CheckTableLock` can find anything: with the feature off, or
-    /// no lock held by this session nor recorded on any table, every arm of
-    /// `lock.Checker` answers nil.
-    fn table_lock_check_needed(&self, catalog: &SessionExtendedInfoSchema) -> bool {
-        table_lock_enabled() && (self.has_locked_tables() || catalog.has_table_locks())
-    }
-
-    /// [`Self::table_lock_check_needed`] against the statement's catalog.
+    /// Whether `CheckTableLock` can find anything in the statement's
+    /// catalog: with the feature off, or no lock held by this session nor
+    /// recorded on any table, every arm of `lock.Checker` answers nil.
     pub(crate) fn table_lock_check_pending(&self) -> Result<bool, DriverError> {
         if !table_lock_enabled() {
             return Ok(false);
@@ -88,23 +82,7 @@ impl Session {
         }
         let shared = self.lock_catalog()?;
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
-        if !self.table_lock_check_needed(catalog) {
-            return Ok(());
-        }
-        let visits: Vec<(&str, &str, PrivilegeType, bool)> = requests
-            .iter()
-            .filter(|request| request.dynamic_privileges.is_empty())
-            .map(|request| {
-                (
-                    request.database.as_str(),
-                    request.table.as_str(),
-                    request.privilege,
-                    request.alter_writable,
-                )
-            })
-            .collect();
-        let held = self.locked_tables.snapshot();
-        tidb_lock::check_visits(&tidb_lock::Checker::new(&held, catalog), &visits)
+        tidb_planner::privilege_check::check_table_lock(&self.locked_tables.snapshot(), catalog, requests)
     }
 
     /// Go `TableLockReadContext`: the table locks this session holds, handed

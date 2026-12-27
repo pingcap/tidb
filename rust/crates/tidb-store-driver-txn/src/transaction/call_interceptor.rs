@@ -332,7 +332,7 @@ async fn with_deadline(
     remaining: Duration,
     call: impl std::future::Future<Output = RpcDispatchResult>,
 ) -> RpcDispatchResult {
-    match tikv_client::util::monotonic::Instant::now().checked_add(remaining) {
+    match tidb_goruntime::time::Instant::now().checked_add(remaining) {
         Some(deadline) => tikv_client::go::timer::timeout_at(deadline, call)
             .await
             .unwrap_or_else(|| Err(deadline_exceeded())),

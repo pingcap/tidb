@@ -444,7 +444,7 @@ pub fn extract_key_exists_err_from_index(
         return gen_key_exists_error(&name, hex(key), Some(&"missing value"));
     }
 
-    let col_info = build_rowcodec_col_info_for_index_columns(&idx_info, tbl_info);
+    let col_info = tidb_table::tables::build_rowcodec_col_info_for_index_columns(&idx_info, tbl_info);
     match render_index_values_from_columns(
         tidb_datatype::new_collation_enabled(),
         Some(&SessionTimeZone::Local),
@@ -455,27 +455,4 @@ pub fn extract_key_exists_err_from_index(
         Ok(values) => gen_key_exists_error(&name, String::from_utf8_lossy(&values.join(&b'-')).into_owned(), None),
         Err(error) => gen_key_exists_error(&name, hex(key), Some(&format!("{error:?}"))),
     }
-}
-
-/// Go `tables.BuildRowcodecColInfoForIndexColumns`.
-fn build_rowcodec_col_info_for_index_columns(
-    idx_info: &tidb_model::IndexInfo,
-    tbl_info: &TableInfo,
-) -> Vec<tidb_rowcodec::ColumnInfo> {
-    idx_info
-        .columns
-        .iter_deref()
-        .map(|idx_col| {
-            let idx_col = idx_col.read();
-            let col = tbl_info.columns.get(idx_col.offset as usize).expect("index column offset");
-            let col = col.read();
-            let ft = tidb_model::get_idx_changing_field_type(&idx_col, &col).clone();
-            tidb_rowcodec::ColumnInfo {
-                id: col.id,
-                is_pk_handle: tbl_info.pk_is_handle && ft.has_flag(FieldTypeFlags::PRI_KEY),
-                virtual_generated: false,
-                field_type: ft,
-            }
-        })
-        .collect()
 }

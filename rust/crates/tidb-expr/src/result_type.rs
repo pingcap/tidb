@@ -136,7 +136,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             let mut ft = FieldType::new(FieldTypeCode::Year);
             // YEAR has a column width of 4, but Go's parseCastType uses
             // GetDefaultFieldLengthAndDecimalForCast for a cast target.
-            let (flen, decimal) = ft.default_length_and_decimal_for_cast();
+            let (flen, decimal) = ft.code().get_default_field_length_and_decimal_for_cast();
             ft.set_flen(flen);
             ft.set_decimal(decimal);
             set_binary_charset(&mut ft);

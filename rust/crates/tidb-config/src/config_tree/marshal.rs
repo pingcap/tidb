@@ -18,14 +18,54 @@
 //! Both carry custom TOML/JSON codecs in Go. The exact BurntSushi error
 //! *text* on a bad value is library-specific and not part of the config
 //! contract; what matters — and what the Rust port reproduces — is the
-//! value mapping: `AtomicBool` de/serializes as the strings `"true"`/
-//! `"false"` (empty/null → false), and `nullableBool` distinguishes unset
-//! (JSON null / empty text) from true/false.
+//! value mapping: `AtomicBool` is a bool in JSON and the text `"true"`/
+//! `"false"` in TOML (empty/null → false), and `nullableBool` distinguishes
+//! unset (JSON null / empty text) from true/false.
+//!
+//! Go tags each field for TOML and JSON apart; serde has one set of
+//! attributes. The configuration serializes in its JSON form, and
+//! [`to_toml`] writes the TOML form of the same fields.
 
 use std::fmt;
 
 use serde::de::Unexpected;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+pub(crate) use tidb_config_configtypes::toml_form::{duration, in_toml_form, is_toml_form};
+
+/// Go `toml.NewEncoder(w).Encode(value)`.
+///
+/// # Errors
+/// Whatever the TOML serializer reports.
+pub fn to_toml(value: &impl Serialize) -> Result<String, toml::ser::Error> {
+    in_toml_form(|| toml::to_string(value))
+}
+
+/// Go's tag `json:"-"` on a field that TOML has.
+pub(crate) fn json_hidden<T>(_: &T) -> bool {
+    !is_toml_form()
+}
+
+/// Go's tag `json:",omitempty"`; TOML writes the field always.
+pub(crate) fn omit_empty<T: Default + PartialEq>(value: &T) -> bool {
+    !is_toml_form() && *value == T::default()
+}
+
+/// A list that is nil in Go unless it is configured: null in JSON, left out
+/// of TOML.
+pub(crate) mod nil_slice {
+    use super::{Serialize, Serializer};
+
+    pub(crate) fn serialize<T: Serialize, S: Serializer>(value: &Vec<T>, serializer: S) -> Result<S::Ok, S::Error> {
+        if value.is_empty() {
+            serializer.serialize_none()
+        } else {
+            value.serialize(serializer)
+        }
+    }
+
+    pub(crate) use tidb_goruntime::go_json::null_as_default as deserialize;
+}
 
 /// Defaults an unset bool to "unset" instead of false, so conflicting
 /// options can be detected (Go `nullableBool`).
@@ -77,8 +117,16 @@ impl NullableBool {
 }
 
 impl Serialize for NullableBool {
-    // Go `MarshalJSON`: true / false / null.
+    // Go `MarshalJSON`: true / false / null; `MarshalText`: the same as
+    // text, unset is empty.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if is_toml_form() {
+            return serializer.serialize_str(match *self {
+                NB_TRUE => "true",
+                NB_FALSE => "false",
+                _ => "",
+            });
+        }
         match *self {
             NB_TRUE => serializer.serialize_bool(true),
             NB_FALSE => serializer.serialize_bool(false),
@@ -129,8 +177,7 @@ impl<'de> Deserialize<'de> for NullableBool {
     }
 }
 
-/// A bool that de/serializes as the text `"true"`/`"false"` (Go
-/// `AtomicBool`). The Go type is atomic for concurrent config reads; the
+/// A bool that is the text `"true"`/`"false"` in TOML (Go `AtomicBool`). The Go type is atomic for concurrent config reads; the
 /// value semantics are what the config contract needs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct AtomicBool(pub bool);
@@ -147,9 +194,14 @@ impl AtomicBool {
 }
 
 impl Serialize for AtomicBool {
-    // Go `MarshalText`: "true" / "false".
+    // Go `MarshalText`: "true" / "false"; JSON takes the embedded
+    // `atomic.Bool`'s `MarshalJSON`, a bool.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(if self.0 { "true" } else { "false" })
+        if is_toml_form() {
+            serializer.serialize_str(if self.0 { "true" } else { "false" })
+        } else {
+            serializer.serialize_bool(self.0)
+        }
     }
 }
 
@@ -199,11 +251,11 @@ mod tests {
     fn atomic_bool() {
         let d: AbData = toml::from_str("ab=true").unwrap();
         assert!(d.ab.load());
-        assert_eq!(toml::to_string(&d).unwrap(), "ab = \"true\"\n");
+        assert_eq!(to_toml(&d).unwrap(), "ab = \"true\"\n");
 
         let d: AbData = toml::from_str("ab=false").unwrap();
         assert!(!d.ab.load());
-        assert_eq!(toml::to_string(&d).unwrap(), "ab = \"false\"\n");
+        assert_eq!(to_toml(&d).unwrap(), "ab = \"false\"\n");
 
         // A non-string TOML value is rejected.
         assert!(toml::from_str::<AbData>("ab = 1").is_err());

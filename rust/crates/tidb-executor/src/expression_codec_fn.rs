@@ -131,8 +131,7 @@ fn find_common_or_partitioned_table(
     let (tbl_name, part_name) = extract_table_partition(tbl_name);
     let Some(entry) = is.table_by_name(db_name, tbl_name) else {
         return Err(EncodeKeyError::Eval(EvalError::Conversion(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[db_name.to_owned().into(), tbl_name.to_owned().into()]),
+            tidb_infoschema::err_table_not_exists(db_name, &tbl_name),
         )));
     };
     if !checker.request_verification(db_name, tbl_name, "", tidb_mysql::AllPrivMask) {

@@ -1841,17 +1841,13 @@ pub fn eval_numeric_row(
 /// the literal's unsigned value.
 fn numeric_argument_source(expression: &Expression, target: EvalType) -> Option<EvalType> {
     let field = expression.static_type()?;
-    Some(if is_numeric_binary_literal(expression) {
+    Some(if crate::builtin::is_binary_literal(expression) {
         target
     } else if field.is_hybrid() {
         EvalType::Int
     } else {
         field.eval_type()
     })
-}
-
-fn is_numeric_binary_literal(expression: &Expression) -> bool {
-    matches!(expression, Expression::Constant(c) if matches!(c.value, Datum::BinaryLiteral(_)))
 }
 
 // Go's builder inserts numeric argument casts. Native arithmetic retains
@@ -2147,7 +2143,7 @@ fn eval_numeric_operand_row(
     target: EvalType,
 ) -> Result<Datum, EvalError> {
     let source = numeric_argument_source(expression, target).expect("numeric argument has a type");
-    if is_numeric_binary_literal(expression) {
+    if crate::builtin::is_binary_literal(expression) {
         return eval_numeric_row(expression, ctx, row, target);
     }
     cast_numeric_argument(

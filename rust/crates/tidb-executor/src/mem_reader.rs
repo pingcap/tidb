@@ -67,7 +67,7 @@
 //! * [`tidb_executor_internal_exec::predicate_pushdown::ScanFilterProbe`] is Go
 //!   `expression.EvalBool(ctx, m.conditions, mutableRow.ToRow())` -- it owns
 //!   the scratch chunk that Go's `chunk.MutRowFromTypes` owns.
-//! * [`crate::kv_table::TableHandle`] is Go `kv.Handle`. Go's
+//! * [`tidb_table::tables::TableHandle`] is Go `kv.Handle`. Go's
 //!   `kv.PartitionHandle` is [`MemHandle`] here, a handle plus an optional
 //!   partition id, because `TableHandle` deliberately has no partition arm.
 //!   `kv.NewHandleMap` is then a plain [`BTreeMap`].
@@ -127,7 +127,7 @@ use tidb_table::tables::TableHandle;
 use tidb_terror::MysqlError;
 
 /// A half-open `[start, end)` key interval, the crate's spelling of Go
-/// `kv.KeyRange` (see [`crate::handle_range::record_key_ranges`]).
+/// `kv.KeyRange`.
 pub type MemKeyRange = (Key, Key);
 
 /// What a memory-buffer read can fail with.
@@ -643,8 +643,12 @@ impl MemTableDecoder {
     }
 
     /// Go `defVal`: the column's origin default, `EncodeValue`d.
-    fn def_val(&self, i: usize) -> Result<Vec<u8>, MysqlError> {
-        let datum = tidb_table::origin_default::origin_default(&self.columns[i].read(), &self.table_name)?;
+    fn def_val(&self, ctx: &crate::StmtContext, i: usize) -> Result<Vec<u8>, MysqlError> {
+        let datum = tidb_table::origin_default::get_col_origin_default_value_without_strict_sql_mode(
+            ctx,
+            &self.columns[i].read(),
+            &self.table_name,
+        )?;
         tidb_codec::encode_value_in_timezone(&self.zone, &[datum]).map_err(|error| MysqlError::unknown(error.to_string()))
     }
 
@@ -661,9 +665,9 @@ impl MemTableDecoder {
     }
 
     /// Go `decodeRecordKeyValue` (:475) and `decodeRowData` (:484).
-    fn decode_record(&self, key: &[u8], value: &[u8]) -> Result<(TableHandle, Vec<Datum>), MemReaderError> {
+    fn decode_record(&self, ctx: &crate::StmtContext, key: &[u8], value: &[u8]) -> Result<(TableHandle, Vec<Datum>), MemReaderError> {
         let handle = Self::record_handle(key)?;
-        let row = self.decode_row_data(&handle, value)?;
+        let row = self.decode_row_data(ctx, &handle, value)?;
         Ok((handle, row))
     }
 
@@ -688,7 +692,7 @@ impl MemTableDecoder {
     /// Go `getRowData` (:501): a new-format row through the bytes decoder,
     /// an old one through `CutRowNew` with its handle and NULL columns
     /// filled.
-    fn decode_row_data(&self, handle: &TableHandle, value: &[u8]) -> Result<Vec<Datum>, MemReaderError> {
+    fn decode_row_data(&self, ctx: &crate::StmtContext, handle: &TableHandle, value: &[u8]) -> Result<Vec<Datum>, MemReaderError> {
         let decode = |error: String| MemReaderError::Decode(error);
         let common = match handle {
             TableHandle::Common(encoded) => Some(
@@ -706,7 +710,7 @@ impl MemTableDecoder {
                 ),
                 (TableHandle::Common(_), None) => unreachable!("a common handle is decoded above"),
             };
-            let def_val = |i: usize| self.def_val(i);
+            let def_val = |i: usize| self.def_val(ctx, i);
             let columns = tidb_rowcodec::decode_row_to_old_bytes(
                 value,
                 &self.rd_columns,
@@ -830,7 +834,7 @@ impl MemTableReader {
     /// (:484) -> `getRowData` (:501), all three of which
     /// [`MemTableDecoder`] performs.
     fn decode_record(&self, key: &Key, value: &[u8]) -> Result<Vec<Datum>, MemReaderError> {
-        self.decoder.decode_record(key_bytes(key), value).map(|(_, row)| row)
+        self.decoder.decode_record(&self.ctx, key_bytes(key), value).map(|(_, row)| row)
     }
 
     /// Go `expression.EvalBool(m.ctx.GetExprCtx().GetEvalCtx(),
@@ -853,7 +857,7 @@ impl MemTableReader {
         let mut added_rows: Vec<Vec<Datum>> = Vec::new();
         let this = &*self;
         iter_txn_mem_buffer(source, &self.kv_ranges, self.desc, |key, value| {
-            let row = this.decoder.decode_record(key_bytes(key), value).map(|(_, row)| row)?;
+            let row = this.decoder.decode_record(&this.ctx, key_bytes(key), value).map(|(_, row)| row)?;
             if !this.admits(&row)? {
                 return Ok(());
             }
@@ -978,25 +982,8 @@ impl IndexDecodeMeta {
             // ExtraHandle Column tp.
             types.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
         }
-        let mut column_infos: Vec<tidb_rowcodec::ColumnInfo> = index
-            .columns
-            .iter_deref()
-            .map(|ic| {
-                let ic = ic.read();
-                let col = column(ic.offset as usize);
-                // Go `model.GetIdxChangingFieldType`.
-                let field_type = match (&col.changing_field_type, ic.use_changing_type) {
-                    (Some(changing), true) => changing.read().clone(),
-                    _ => col.field_type.clone(),
-                };
-                tidb_rowcodec::ColumnInfo {
-                    id: col.id,
-                    is_pk_handle: table.pk_is_handle && field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
-                    virtual_generated: false,
-                    field_type,
-                }
-            })
-            .collect();
+        let mut column_infos =
+            tidb_table::tables::build_rowcodec_col_info_for_index_columns(index, table).into_vec();
         if table.is_common_handle && table.common_handle_version != 0 {
             if let Some(pk) = &primary {
                 column_infos.extend(pk.read().columns.iter_deref().map(|ic| {
@@ -1599,12 +1586,12 @@ mod tests {
             &[7],
         )
         .unwrap();
-        let (handle, decoded) = decoder.decode_record(&key, &encoded).unwrap();
+        let (handle, decoded) = decoder.decode_record(&crate::StmtContext::default(), &key, &encoded).unwrap();
         assert_eq!(handle, TableHandle::Int(17));
         assert_eq!(decoded[0].go_bytes(), value.go_bytes());
         assert_eq!(&decoded[1..], &[Datum::Null, Datum::Int(17)]);
 
-        let (_, empty) = decoder.decode_record(&key, &[tidb_codec::NIL_FLAG]).unwrap();
+        let (_, empty) = decoder.decode_record(&crate::StmtContext::default(), &key, &[tidb_codec::NIL_FLAG]).unwrap();
         assert_eq!(empty, [Datum::Null, Datum::Null, Datum::Int(17)]);
     }
 

@@ -19,6 +19,8 @@
 //! with the schema and output names Go's own build would produce, and that
 //! [`crate::expression_rewriter`] is callable from the builder UNCHANGED.
 
+use tidb_planner_core_base::PlanTree;
+use tidb_model::TableInfoHolder;
 use std::collections::BTreeMap;
 
 use tidb_ast::{Expr, SelectStmt, Stmt};

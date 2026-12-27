@@ -104,21 +104,17 @@ impl Session {
     /// Go's preprocessor name resolution for one table reference: no current
     /// database is 1046 and a missing table 1146. It runs before the
     /// planner's privilege check, so a missing table answers 1146 even to a
-    /// user who holds no privilege on it.
+    /// user who holds no privilege on it. A failure is Go `Compile`'s.
     pub fn require_table_exists(&mut self, path: &[tidb_ast::Name]) -> Result<(), DriverError> {
         let current_db = self.vars.current_db.clone();
-        let (database, name) = tidb_infoschema::split_table_path_pub(path, &current_db)?;
+        let (database, name) = tidb_infoschema::split_table_path_pub(path, &current_db)
+            .inspect_err(|_| self.set_compile_failed())?;
         let (database, name) = (database.to_owned(), name.to_owned());
         self.with_catalog_mut(|catalog| {
-            if catalog.table_in(&database, &name).is_some() {
-                Ok(())
-            } else {
-                Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
-                ))
-            }
+            catalog.table_by_name(&database, &name)?;
+            Ok(())
         })
+        .inspect_err(|_| self.set_compile_failed())
     }
 
     /// Go `executor.AlterTable`'s checks before its specification loop: the
@@ -134,8 +130,7 @@ impl Session {
         let (database, name) = (database.to_owned(), name.to_owned());
         self.with_catalog_mut(|catalog| match catalog.table_in(&database, &name) {
             None => Err(DriverError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
+                tidb_infoschema::err_table_not_exists(&database, &name),
             )),
             Some(tidb_infoschema::TableEntry::View(_) | tidb_infoschema::TableEntry::Sequence(_)) => {
                 Err(DriverError::from(

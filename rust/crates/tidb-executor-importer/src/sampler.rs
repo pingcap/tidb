@@ -143,9 +143,7 @@ impl LoadDataController {
             end_offset: MAX_SAMPLE_FILE_SIZE.load(Ordering::Relaxed),
             r#type: file.r#type as i32,
             compression: file.compression as i32,
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64),
+            timestamp: tidb_goruntime::time::unix_now(),
             parquet_meta: file.parquet_meta.clone(),
             ..Chunk::default()
         };

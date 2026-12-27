@@ -1382,7 +1382,7 @@ pub struct UpdateAffinityGroupPeersRequest {
 // Go `encoding/json` for `[]byte`: standard base64 text; `null` decodes to
 // an empty key.
 mod go_bytes {
-    use crate::util::base64::{decode_string, encode_to_string};
+    use gostd::base64::{decode_string, encode_to_string};
 
     pub fn serialize<S: serde::Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&encode_to_string(value))
@@ -1393,7 +1393,7 @@ mod go_bytes {
     ) -> Result<Vec<u8>, D::Error> {
         match <Option<String> as serde::Deserialize>::deserialize(deserializer)? {
             None => Ok(Vec::new()),
-            Some(text) => decode_string(&text).map_err(serde::de::Error::custom),
+            Some(text) => decode_string(text.as_bytes()).map_err(serde::de::Error::custom),
         }
     }
 }
@@ -1404,7 +1404,7 @@ mod go_bytes {
 mod pb_json {
     use serde_derive::{Deserialize, Serialize};
 
-    use crate::util::base64::{decode_string, encode_to_string};
+    use gostd::base64::{decode_string, encode_to_string};
     use super::{is_zero_u64, pdpb};
     use crate::proto::encryptionpb;
 
@@ -1629,7 +1629,7 @@ mod pb_json {
                     let mut meta = encryptionpb::EncryptionMeta::default();
                     meta.key_id = json.key_id;
                     meta.iv =
-                        decode_string(&json.iv).map_err(<D::Error as serde::de::Error>::custom)?;
+                        decode_string(json.iv.as_bytes()).map_err(<D::Error as serde::de::Error>::custom)?;
                     Ok(meta)
                 })
                 .transpose()

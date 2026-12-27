@@ -35,6 +35,7 @@ use tidb_exprctx::Columns;
 use tidb_hack::GoCaseCompare;
 
 use tidb_infoschema::table_source::TableSource;
+use super::aggregation::aggregate_anywhere;
 use super::insert_values::InsertTarget;
 use super::marker::MarkerKind;
 use super::{ClauseCode, PlanBuilder};
@@ -96,38 +97,10 @@ pub(crate) fn detect_select_agg(select: &SelectStmt) -> bool {
         return true;
     }
     select.fields.fields().iter().any(|field| match field {
-        SelectField::Expr { expr, .. } => has_agg(expr),
+        SelectField::Expr { expr, .. } => aggregate_anywhere(expr),
         SelectField::Wildcard(_) => false,
-    }) || select.having.as_ref().is_some_and(has_agg)
-        || select.order_by.iter().any(|item| has_agg(&item.expr))
-}
-
-/// Go `ast.HasAggFlag`: an aggregate outside any subquery.
-fn has_agg(expr: &Expr) -> bool {
-    use tidb_ast::Visitable;
-    struct Finder(bool);
-    impl tidb_ast::Visitor for Finder {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            if node.is::<QueryStmt>() {
-                return true;
-            }
-            match node.downcast_mut::<Expr>() {
-                Some(Expr::Subquery(_)) => true,
-                Some(Expr::Aggregate { .. } | Expr::GroupConcat { .. }) => {
-                    self.0 = true;
-                    true
-                }
-                _ => false,
-            }
-        }
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
-            !self.0
-        }
-    }
-    let mut finder = Finder(false);
-    let mut expr = expr.clone();
-    expr.accept(&mut finder);
-    finder.0
+    }) || select.having.as_ref().is_some_and(aggregate_anywhere)
+        || select.order_by.iter().any(|item| aggregate_anywhere(&item.expr))
 }
 
 /// Go's loose field match in `buildSelectPlanOfInsert`: a column field with

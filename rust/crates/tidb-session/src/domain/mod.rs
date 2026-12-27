@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use self::node_config::NodeConfig;
 use self::real_tikv_node::RunConfiguredNodeError;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 pub mod peer_address;
 pub mod session_api;
@@ -32,7 +32,6 @@ pub mod resultset_source;
 pub mod wire_status;
 pub mod pipeline_session;
 pub mod configured_user_store;
-pub mod auth_identity;
 pub mod native_password;
 pub mod secure_transport;
 pub mod cluster_session_node;
@@ -98,7 +97,7 @@ pub fn open_spill_storage(
     if config.sem_enabled && !config.sem_config.is_empty() {
         tidb_sem::disable();
         tidb_sem_v2::enable(&config.sem_config)
-            .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+            .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     } else if config.sem_enabled {
         tidb_sem_v2::disable();
         tidb_sem::enable();
@@ -129,12 +128,12 @@ fn open_memory_arbitrator(
     let mode = tidb_memory::parse_work_mode_text(&config.memory_arbitrator.mode);
     let limit =
         tidb_memory::parse_server_memory_limit(&config.memory_arbitrator.server_memory_limit)
-            .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+            .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     // Go `initGlobalMemArbitrator`: an unlimited server arbitrates the
     // host's memory.
     let limit = if limit == 0 {
         tidb_memory::mem_total()
-            .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?
+            .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string())))?
     } else {
         limit
     };
@@ -154,7 +153,7 @@ fn open_memory_arbitrator(
         tidb_memory::DEF_AWAIT_FREE_POOL_SHARD_NUM,
         tidb_memory::DEF_TASK_TICK_DUR,
     ) {
-        return Err(RunConfiguredNodeError::Engine(SqlQueryError::unknown(
+        return Err(RunConfiguredNodeError::Engine(MysqlError::unknown(
             "failed to start global memory arbitrator".to_owned(),
         )));
     }

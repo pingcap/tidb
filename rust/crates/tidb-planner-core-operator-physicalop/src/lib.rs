@@ -1867,6 +1867,27 @@ impl PhysicalTableDual {
         Self { base, row_count }
     }
 
+    /// Go `PhysicalTableDual{RowCount: row_count}.Init(ctx, stats, offset)`
+    /// followed by `SetSchema`.
+    #[must_use]
+    pub fn init(
+        allocator: &PlanIdAllocator,
+        row_count: usize,
+        stats: Option<tidb_hack::shared::Shared<StatsInfo>>,
+        offset: i32,
+        schema: Option<std::sync::Arc<tidb_expr::schema::Schema>>,
+    ) -> Self {
+        let mut base = BasePhysicalPlan::init(
+            allocator,
+            tidb_planner_core_operator_logicalop::LogicalTableDual::TYPE,
+            offset,
+            stats,
+            Vec::new(),
+        );
+        base.base.set_schema_shared(schema);
+        Self { base, row_count }
+    }
+
     /// Go `plancodec.TypeDual` stored by `PhysicalTableDual.Init`.
     #[must_use]
     pub fn plan_type(&self) -> &str {
@@ -1918,26 +1939,21 @@ pub fn find_best_task_4_logical_table_dual(
     if prop.index_join_prop.is_some() || (!prop.is_sort_item_empty() && p.row_count > 1) {
         return Task::invalid_task();
     }
-    let mut base = BasePhysicalPlan::init(
-        allocator,
-        tidb_planner_core_operator_logicalop::LogicalTableDual::TYPE,
-        p.base.base.query_block_offset(),
-        p.base.base.stats_shared().cloned(),
-        Vec::new(),
-    );
     // Go's TableDual always carries a non-nil (possibly empty) schema once
     // the logical build derives one; the Rust logical dual's `None` means
     // the same empty schema, and projection elimination derefs the child's
     // schema, so the physical copy materialises the empty default.
-    base.base
-        .set_schema_shared(Some(p.base.base.schema_shared().cloned().unwrap_or_default()));
-    base.base
+    let mut dual = PhysicalTableDual::init(
+        allocator,
+        p.row_count,
+        p.base.base.stats_shared().cloned(),
+        p.base.base.query_block_offset(),
+        Some(p.base.base.schema_shared().cloned().unwrap_or_default()),
+    );
+    dual.base
+        .base
         .set_output_names_shared(p.base.base.output_names_shared().cloned());
-    let dual = PhysicalPlan::TableDual(crate::PlanBox::new(PhysicalTableDual {
-        base,
-        row_count: p.row_count,
-    }));
-    Task::root(dual)
+    Task::root(PhysicalPlan::TableDual(crate::PlanBox::new(dual)))
 }
 
 /// Go `physicalop.PhysicalMaxOneRow` (`physical_max_one_row.go`, whole
@@ -2710,66 +2726,13 @@ pub fn build_physical_join_schema(
     join_type: LogicalJoinType,
     join: &PhysicalPlan,
 ) -> Option<Schema> {
-    // Go indexes `join.Children()[0]` and `[1]` directly
-    // (`base_physical_join.go:191`/`:204`), nil-derefs `leftSchema` in
-    // `Clone()` and the outer-join `Len()` reads, and indexes its own
-    // trailing column unguarded.
-    let left_schema = join.children()[0].schema();
-    match join_type {
-        LogicalJoinType::Semi | LogicalJoinType::AntiSemi => Some(
-            left_schema
-                .cloned()
-                .expect("physical join schema nil-derefs the left child schema"),
-        ),
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi => {
-            let mut new_schema = left_schema
-                .cloned()
-                .expect("physical join schema nil-derefs the left child schema");
-            let own = join
-                .schema()
-                .expect("physical join schema needs the join's own schema");
-            new_schema.columns.push(
-                own.columns
-                    .last()
-                    .expect("physical join schema indexes its own trailing column")
-                    .clone(),
-            );
-            Some(new_schema)
-        }
-        LogicalJoinType::Inner
-        | LogicalJoinType::LeftOuter
-        | LogicalJoinType::RightOuter
-        | LogicalJoinType::FullOuter => {
-            let mut new_schema =
-                tidb_expr::schema::merge_schema(left_schema, join.children()[1].schema())?;
-            let total = new_schema.len();
-            match join_type {
-                LogicalJoinType::LeftOuter => {
-                    let left_len = left_schema
-                        .as_ref()
-                        .expect("physical join schema nil-derefs the left schema for outer joins")
-                        .len();
-                    tidb_planner_util::null_misc::reset_not_null_flag(
-                        &mut new_schema,
-                        left_len,
-                        total,
-                    );
-                }
-                LogicalJoinType::RightOuter => {
-                    let left_len = left_schema
-                        .as_ref()
-                        .expect("physical join schema nil-derefs the left schema for outer joins")
-                        .len();
-                    tidb_planner_util::null_misc::reset_not_null_flag(&mut new_schema, 0, left_len);
-                }
-                LogicalJoinType::FullOuter => {
-                    tidb_planner_util::null_misc::reset_not_null_flag(&mut new_schema, 0, total);
-                }
-                _ => {}
-            }
-            Some(new_schema)
-        }
-    }
+    let children = join.children();
+    tidb_planner_core_operator_logicalop::merge_join_schema(
+        join_type,
+        children[0].schema(),
+        || children[1].schema(),
+        || join.schema(),
+    )
 }
 
 /// Go `tipb.ExchangeType`: the data exchange shape an MPP fragment's
@@ -3599,7 +3562,8 @@ pub struct PhysicalIndexMergeReader {
 
 /// Go `ExtractCorColumns` over each access condition: whether one reads a
 /// correlated column.
-fn have_cor_col(access_condition: &[Expression]) -> bool {
+#[must_use]
+pub fn have_cor_col(access_condition: &[Expression]) -> bool {
     access_condition
         .iter()
         .any(|cond| !tidb_expr::simple_expr::extract_cor_columns(cond).is_empty())
@@ -3803,6 +3767,9 @@ pub struct OnDuplicateAssign {
 pub struct InsertExpressions {
     /// Go `Insert.Lists`, in insert-column order.
     pub lists: Vec<Vec<Option<Expression>>>,
+    /// Go `Insert.AllAssignmentsAreConstant`: every written value of the
+    /// lists is a constant.
+    pub all_assignments_are_constant: bool,
     /// Go `Insert.OnDuplicate`, over Schema4OnDuplicate.
     pub on_duplicate: Vec<OnDuplicateAssign>,
     /// Go `Insert.GenCols`, in stored-column order.
@@ -5790,10 +5757,7 @@ impl PhysicalPlan {
             .schema()
             .into_iter()
             .flat_map(|schema| &schema.columns)
-            .map(|column| RowSizeColumn {
-                stats: hist.and_then(|hist| hist.column(column.unique_id)),
-                estimated_width: 0.0,
-            })
+            .map(|column| RowSizeColumn::of(column, hist))
             .collect();
         get_avg_row_size(
             &columns,
@@ -5832,13 +5796,10 @@ impl PhysicalPlan {
             Some(PointAccessCols::Row(columns)) => (columns, false),
             Some(PointAccessCols::Index(columns)) => (columns, true),
         };
-        let hist = self.stats_info().and_then(StatsInfo::hist_coll);
+        let hist = self.stats_info().and_then(StatsInfo::hist_coll).map(std::convert::AsRef::as_ref);
         let columns: Vec<_> = columns
             .iter()
-            .map(|column| RowSizeColumn {
-                stats: hist.and_then(|hist| hist.column(column.unique_id)),
-                estimated_width: 0.0,
-            })
+            .map(|column| RowSizeColumn::of(column, hist))
             .collect();
         let pseudo = hist.is_none_or(|hist| hist.pseudo());
         let count = hist.map_or(0, |hist| hist.realtime_count());
@@ -6702,67 +6663,31 @@ impl PhysicalPlan {
         std::sync::Arc::get_mut(plan).expect("a fresh copy is unique")
     }
 
-    /// A deep copy of this subtree, built without recursion; see
-    /// [`tidb_planner_core_operator_logicalop::LogicalPlan::deep_clone`]. This is what
+    /// [`tidb_planner_core_base::PlanTree::deep_clone`], counted. This is what
     /// [`Self::clone_plan`] (Go `Clone`) should be reached through when the
     /// depth is not known to be small.
     #[must_use]
     pub fn deep_clone(&self) -> Self {
         DEEP_CLONES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        enum Step<'a> {
-            Enter(&'a PhysicalPlan),
-            Exit(&'a PhysicalPlan),
-        }
-        let mut work = vec![Step::Enter(self)];
-        let mut done: Vec<Self> = Vec::new();
-        while let Some(step) = work.pop() {
-            match step {
-                Step::Enter(node) => {
-                    work.push(Step::Exit(node));
-                    for child in node.children().iter().rev() {
-                        work.push(Step::Enter(child));
-                    }
-                }
-                Step::Exit(node) => {
-                    let cloned_children = done.split_off(done.len() - node.children().len());
-                    let mut copy = node.clone_shallow();
-                    copy.set_children(cloned_children);
-                    done.push(copy);
-                }
-            }
-        }
-        done.pop().unwrap_or_else(|| self.clone_shallow())
+        tidb_planner_core_base::PlanTree::deep_clone(self)
+    }
+}
+
+impl tidb_planner_core_base::PlanTree for PhysicalPlan {
+    fn children(&self) -> &[Self] {
+        self.children()
     }
 
-    /// Visits every node in pre-order using an explicit stack.
-    pub fn walk_preorder(&self, visitor: &mut impl FnMut(&Self)) {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            visitor(node);
-            for child in node.children().iter().rev() {
-                stack.push(child);
-            }
-        }
+    fn take_children(&mut self) -> Vec<Self> {
+        self.base_mut().take_children()
     }
 
-    /// The number of nodes in this subtree, counted without recursion.
-    #[must_use]
-    pub fn plan_count(&self) -> usize {
-        let mut count = 0;
-        self.walk_preorder(&mut |_| count += 1);
-        count
+    fn set_children(&mut self, children: Vec<Self>) {
+        self.set_children(children);
     }
 
-    /// Tears the subtree down iteratively; see [`tidb_planner_core_operator_logicalop::LogicalPlan::dismantle`].
-    pub fn dismantle(mut self) {
-        let mut stack = Vec::new();
-        loop {
-            stack.append(&mut self.base_mut().take_children());
-            match stack.pop() {
-                Some(next) => self = next,
-                None => break,
-            }
-        }
+    fn clone_shallow(&self) -> Self {
+        self.clone_shallow()
     }
 }
 
@@ -7020,32 +6945,11 @@ pub fn extract_cor_columns_by_schema_4_physical_plan(
     plan: &mut PhysicalPlan,
     schema: &Schema,
 ) -> Vec<CorrelatedColumn> {
-    let extracted = extract_correlated_cols_4_physical_plan(plan);
-    let mut slots: Vec<Option<CorrelatedColumn>> = vec![None; schema.len()];
-    let mut bindings = std::collections::BTreeMap::new();
-    for correlated in extracted {
-        let index = schema.column_index(&correlated.column);
-        if index < 0 {
-            continue;
-        }
-        let index = usize::try_from(index).expect("a schema position is non-negative");
-        if slots[index].is_none() {
-            let binding = CorrelatedColumn::binding();
-            let mut column = schema.columns[index].clone();
-            column.index = i64::try_from(index).expect("a schema length fits in i64");
-            bindings.insert(column.unique_id, binding.clone());
-            slots[index] = Some(CorrelatedColumn {
-                column,
-                data: Some(binding),
-            });
-        }
-    }
-    visit_physical_correlated_columns_mut(plan, &mut |correlated| {
-        if let Some(binding) = bindings.get(&correlated.column.unique_id) {
-            correlated.data = Some(binding.clone());
-        }
-    });
-    slots.into_iter().flatten().collect()
+    tidb_planner_core_operator_logicalop::correlated_misc::extract_cor_columns_by_schema(
+        |visitor| visit_physical_correlated_columns_mut(plan, &mut |column| visitor(column)),
+        schema,
+        true,
+    )
 }
 
 pub mod expand;

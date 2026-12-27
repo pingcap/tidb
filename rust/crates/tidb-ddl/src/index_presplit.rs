@@ -56,7 +56,7 @@ pub(crate) fn pre_split_index_regions(
     // Go `context.Cause(ctx)`.
     let ended = || match ctx.cause() {
         Some(cause) => Err(DdlPlanError::from_mysql_error(
-            cause.downcast_ref::<MysqlError>().cloned().unwrap_or_else(|| MysqlError::unknown(cause.to_string())),
+            MysqlError::of_cause(&*cause),
         )),
         None => Ok(()),
     };

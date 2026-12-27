@@ -32,19 +32,6 @@ fn incorrect_args(name: &str) -> EvalError {
     EvalError::Conversion(crate::expression_errors::ERR_INCORRECT_ARGS.gen_with_stack_by_args(&[name.into()]))
 }
 
-/// Go `types.IsTypeTime`.
-fn is_type_time(code: FieldTypeCode) -> bool {
-    matches!(code, FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp)
-}
-
-fn time_type(code: FieldTypeCode) -> TimeType {
-    match code {
-        FieldTypeCode::Date => TimeType::Date,
-        FieldTypeCode::Timestamp => TimeType::Timestamp,
-        _ => TimeType::DateTime,
-    }
-}
-
 fn ret_type(function: &ScalarFunction) -> FieldType {
     function.get_static_type().cloned().unwrap_or_else(|| FieldType::new(FieldTypeCode::VarString))
 }
@@ -91,7 +78,7 @@ impl FunctionClass for MaskFullFunctionClass {
         bf.tp = arg_type.clone();
         match eval_tp {
             EvalType::String => {}
-            EvalType::Datetime | EvalType::Timestamp if is_type_time(arg_type.code()) => {}
+            EvalType::Datetime | EvalType::Timestamp if arg_type.code().is_type_time() => {}
             EvalType::Duration if arg_type.code() == FieldTypeCode::Duration => {}
             EvalType::Int if arg_type.code() == FieldTypeCode::Year => {}
             EvalType::Real | EvalType::Decimal => {}
@@ -115,7 +102,7 @@ fn mask_full(function: &ScalarFunction, values: &[Datum], _: &dyn Columns) -> Re
             string_datum(function, vec![b'X'; count])
         }
         EvalType::Datetime | EvalType::Timestamp => {
-            let kind = time_type(tp.code());
+            let kind = TimeType::from(tp.code());
             let fsp = if kind == TimeType::Date { 0 } else { tp.decimal() };
             Datum::Time(Time::new(CoreTime::from_date(1970, 1, 1, 0, 0, 0, 0), kind, fsp).map_err(|error| EvalError::Raw(error.to_string()))?)
         }
@@ -144,7 +131,7 @@ impl FunctionClass for MaskNullFunctionClass {
         bf.tp.del_flag(FieldTypeFlags::NOT_NULL);
         match eval_tp {
             EvalType::String | EvalType::Int | EvalType::Real | EvalType::Decimal => {}
-            EvalType::Datetime | EvalType::Timestamp if is_type_time(arg_type.code()) => {}
+            EvalType::Datetime | EvalType::Timestamp if arg_type.code().is_type_time() => {}
             EvalType::Duration if arg_type.code() == FieldTypeCode::Duration => {}
             _ => return Err(incorrect_args("mask_null")),
         }
@@ -238,7 +225,7 @@ pub(crate) struct MaskDateFunctionClass {
 impl FunctionClass for MaskDateFunctionClass {
     fn get_function(&self, ctx: &dyn BuildContext, args: Vec<Expression>) -> Result<BaseBuiltinFunc, EvalError> {
         let arg_type = type_of(&args[0]).clone();
-        if !is_type_time(arg_type.code()) {
+        if !arg_type.code().is_type_time() {
             return Err(incorrect_args("mask_date"));
         }
         let eval_tp = arg_type.eval_type();
@@ -259,7 +246,7 @@ fn mask_date(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> 
         return Ok(Datum::Time(date));
     }
     let core = date.core_time();
-    let kind = time_type(tp.code());
+    let kind = TimeType::from(tp.code());
     Ok(Datum::Time(
         Time::new(CoreTime::from_date(core.year() as u16, core.month(), core.day(), 0, 0, 0, 0), kind, tp.decimal())
             .map_err(|error| EvalError::Raw(error.to_string()))?,

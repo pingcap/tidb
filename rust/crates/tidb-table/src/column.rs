@@ -329,10 +329,6 @@ pub trait CastCompletion {
     ) -> MysqlError {
         self.complete_error(error, source, field_type, column, row_index)
     }
-    /// The row index the caller's error handler names.
-    fn handled_row(&self, row_index: usize) -> usize {
-        row_index
-    }
     /// Whether warnings name the converted value rather than the source
     /// (`doDupRowUpdate` completes them after the cast).
     fn warns_with_converted_value(&self) -> bool {
@@ -576,7 +572,6 @@ fn cast_contextual_value(
                     Box::new(converted.value),
                 ));
             } else {
-                let row = completion.handled_row(row);
                 let handled = dst_transition_error(source, column, row);
                 if flags.truncate_as_warning() {
                     warn(handled);

@@ -179,3 +179,45 @@ fn test_lock_and_unlock_partitions_stats() {
     assert_eq!(count(&mut session, "global"), "4");
     assert!(rows(&mut session, "show stats_locked").is_empty());
 }
+
+/// Go `executeFlushStatsDelta` and `executeRefreshStats`: what each statement
+/// logs, recorded from Go master's server log.
+#[test]
+fn flush_and_refresh_stats_log_what_go_logs() {
+    let dir = crate::tests_slow_log::log_dir("stats-statements");
+    crate::tests_slow_log::install_loggers(&dir);
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(2151)).unwrap();
+    for sql in ["create database empty_db", "use test", "create table t (a int)", "insert into t values (1)"] {
+        rows(&mut session, sql);
+    }
+    let receive = crate::domain::cluster_session_node::DomainSessionSettings::broadcast_query_runner(&stack.factory);
+    let log = || crate::tests_slow_log::read(&dir.join("tidb.log").to_string_lossy());
+    let mut differences = Vec::new();
+    for case in include_str!("../../../../../testdata/stats_statements_log_go.txt").split("## ").skip(1) {
+        let (sql, expected) = case.split_once('\n').expect("the statement, then its lines");
+        let before = log().len();
+        // No peer serves this stack's TiDB store, so the test is the node
+        // that receives the broadcast.
+        if sql.ends_with(" cluster") {
+            receive(sql).unwrap();
+        }
+        rows(&mut session, sql);
+        let lines: Vec<String> = log()[before..]
+            .lines()
+            .filter(|line| line.contains("stats") || line.contains("Successfully broadcast query"))
+            .filter(|line| !line.contains("the lite mode") && !line.contains("CRUCIAL OPERATION"))
+            // `[time] [LEVEL] [file:line] [message] …`
+            .filter_map(|line| {
+                let mut parts = line.splitn(4, "] ");
+                let (_time, level, _caller) = (parts.next()?, parts.next()?, parts.next()?);
+                Some(format!("{level}] {}", parts.next()?))
+            })
+            .collect();
+        let expected: Vec<&str> = expected.lines().collect();
+        if lines != expected {
+            differences.push(format!("{sql}\n  here {lines:#?}\n  Go   {expected:#?}"));
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}

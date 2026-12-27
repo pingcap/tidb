@@ -18,7 +18,8 @@ use tidb_datatype::{FieldType, FieldTypeCode, VectorFloat32};
 
 use crate::{Datum, EvalError};
 
-fn vector(value: &Datum) -> Result<Option<VectorFloat32>, EvalError> {
+/// Go `WrapWithCastAsVectorFloat32` of an argument.
+pub(super) fn vector(value: &Datum) -> Result<Option<VectorFloat32>, EvalError> {
     if matches!(value, Datum::Null) {
         return Ok(None);
     }

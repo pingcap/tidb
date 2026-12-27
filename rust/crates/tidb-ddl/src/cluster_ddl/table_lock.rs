@@ -155,9 +155,9 @@ fn unlock_tables(
             ) {
                 None => no_table_write(active),
                 Some(next) => {
-                    let mut info = stored.clone_like_go();
+                    let mut info = stored.clone();
                     info.lock = next.map(GoShared::new);
-                    update_version_and_table_info(txn, active, target.schema_id, &info, true, start_ts)?
+                    update_version_and_table_info(txn, active, target.schema_id, &mut info, true, start_ts)?
                 }
             }
         }
@@ -212,7 +212,7 @@ pub(super) fn on_lock_tables(
     else {
         return Ok(action_step(no_table_write(active)));
     };
-    let mut info = job_table(txn, active, &target)?.read().clone_like_go();
+    let mut info = job_table(txn, active, &target)?.read().clone();
     let current = info.lock.as_ref().map(|lock| lock.read().clone());
     let mut lock = tidb_ddl_build::table_lock::lock_table(
         info.name.lowercase(),
@@ -251,7 +251,7 @@ pub(super) fn on_lock_tables(
     };
     lock.ts = start_ts;
     info.lock = Some(GoShared::new(lock));
-    let write = update_version_and_table_info(txn, active, target.schema_id, &info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, target.schema_id, &mut info, true, start_ts)?;
     if finished {
         args.index_of_lock += 1;
         active.job.fill_args(Some(GoShared::new(args.clone())));

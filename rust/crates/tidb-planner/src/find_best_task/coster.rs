@@ -42,8 +42,6 @@
 
 mod ver1;
 
-use tidb_planner_property::stats_info::HistCollExt as _;
-use tidb_planner_cardinality::row_size::RowSizeColumn;
 use tidb_planner_costusage::CostVer2;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_planner_core_base::PlanError;
@@ -55,7 +53,6 @@ use crate::plan_cost_ver2::{
 };
 use tidb_planner_core_operator_physicalop::task::Task;
 use tidb_planner_property::task_type::TaskType;
-use tidb_expr::column::Column;
 
 use super::dispatch::TaskCoster;
 
@@ -352,11 +349,9 @@ impl Ver2Coster {
     /// carrying `StatsInfo.HistColl` uses DataInDiskByRows width, while a plan
     /// with nil HistColl uses only the static type widths.
     fn row_size(plan: &PhysicalPlan) -> f64 {
-        Self::row_size_for_columns(
+        crate::plan_cost_ver2::plan_avg_row_size(
             plan.schema().into_iter().flat_map(|schema| &schema.columns),
-            plan.stats_info()
-                .and_then(tidb_planner_property::stats_info::StatsInfo::hist_coll)
-                .map(std::convert::AsRef::as_ref),
+            plan.stats_info(),
         )
     }
 
@@ -383,27 +378,6 @@ impl Ver2Coster {
                 _ => return false,
             }
         }
-    }
-
-    fn row_size_for_columns<'a>(
-        columns: impl Iterator<Item = &'a Column>,
-        hist_coll: Option<&tidb_planner_property::stats_info::HistColl>,
-    ) -> f64 {
-        let columns = columns
-            .map(|column| {
-                let width = column.ret_type.as_deref().map_or(0.0, |field_type| {
-                    tidb_chunk::codec::estimate_type_width(field_type) as f64
-                });
-                RowSizeColumn {
-                    stats: hist_coll.and_then(|hist_coll| hist_coll.column(column.unique_id)),
-                    estimated_width: width,
-                }
-            })
-            .collect::<smallvec::SmallVec<[_; 8]>>();
-        crate::plan_cost_ver2::plan_avg_row_size(
-            &columns,
-            hist_coll.map(|hist_coll| (hist_coll.pseudo(), hist_coll.realtime_count())),
-        )
     }
 
     /// The cost of a one-child operator's child, Go's `childCost`.
@@ -493,13 +467,11 @@ impl Ver2Coster {
                 let row_size = if scan.tbl_cols.is_empty() {
                     Self::row_size(plan)
                 } else {
-                    Self::row_size_for_columns(
+                    crate::plan_cost_ver2::plan_avg_row_size(
                         scan.tbl_cols
                             .iter()
                             .filter(|column| column.id != crate::plan_builder::EXTRA_COMMIT_TS_ID),
-                        plan.stats_info()
-                            .and_then(tidb_planner_property::stats_info::StatsInfo::hist_coll)
-                .map(std::convert::AsRef::as_ref),
+                        plan.stats_info(),
                     )
                 };
                 if scan.store_type == tidb_kv::store_type::StoreType::TiFlash {
@@ -511,11 +483,9 @@ impl Ver2Coster {
                             &scan.late_materialization_filter_condition,
                             None,
                         );
-                        let lm_row_size = Self::row_size_for_columns(
+                        let lm_row_size = crate::plan_cost_ver2::plan_avg_row_size(
                             cols.iter(),
-                            plan.stats_info()
-                                .and_then(tidb_planner_property::stats_info::StatsInfo::hist_coll)
-                                .map(std::convert::AsRef::as_ref),
+                            plan.stats_info(),
                         );
                         (lm_row_size, scan.late_materialization_selectivity)
                     });
@@ -577,11 +547,9 @@ impl Ver2Coster {
                 if scan.cost_columns.is_empty() {
                     Self::row_size(plan)
                 } else {
-                    Self::row_size_for_columns(
+                    crate::plan_cost_ver2::plan_avg_row_size(
                         scan.cost_columns.iter(),
-                        plan.stats_info()
-                            .and_then(tidb_planner_property::stats_info::StatsInfo::hist_coll)
-                .map(std::convert::AsRef::as_ref),
+                        plan.stats_info(),
                     )
                 },
                 self.factors.task_scan(

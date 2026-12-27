@@ -41,8 +41,8 @@ fn extract_tbl_infos(
     };
     let source_id = table_id(tables, &pair.from_schema, &pair.from_table);
     let target_exists = table_id(tables, &pair.to_schema, &pair.to_table).is_some();
-    let old_database = find_database(catalog, &pair.from_schema);
-    let new_database = find_database(catalog, &pair.to_schema);
+    let old_database = catalog.schema_by_name(&pair.from_schema);
+    let new_database = catalog.schema_by_name(&pair.to_schema);
     let source_is_view = catalog
         .table_info_by_name(&pair.from_schema, &pair.from_table)
         .is_some_and(|(_, table)| table.read().view.is_some());
@@ -58,10 +58,7 @@ fn extract_tbl_infos(
     })
     .map_err(|error| match error.code {
         tidb_mysql::errors::errcode::ErrNoSuchTable => DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                (pair.from_schema.clone()).into(),
-                (pair.from_table.clone()).into(),
-            ]),
+            tidb_infoschema::err_table_not_exists(&pair.from_schema, &pair.from_table),
         ),
         tidb_mysql::errors::errcode::ErrTableExists => DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS.gen_with_stack_by_args(&[
@@ -285,14 +282,14 @@ impl EvolvingTables {
         table_id: i64,
     ) -> Result<Option<TableInfo>, DdlPlanError> {
         if let Some((schema, table)) = self.tables.get(&table_id) {
-            return Ok((*schema == schema_id).then(|| table.clone_like_go()));
+            return Ok((*schema == schema_id).then(|| table.clone()));
         }
         let Some(table) = stored_table_by_ids(txn, schema_id, table_id)? else {
             return Ok(None);
         };
-        let table = table.read().clone_like_go();
+        let table = table.read().clone();
         self.tables
-            .insert(table_id, (schema_id, table.clone_like_go()));
+            .insert(table_id, (schema_id, table.clone()));
         Ok(Some(table))
     }
 
@@ -304,7 +301,7 @@ impl EvolvingTables {
 
     /// Go `CreateTableOrView`.
     fn create(&mut self, schema_id: i64, table: TableInfo) {
-        self.writes.push(TableWrite::Create(schema_id, table.clone_like_go()));
+        self.writes.push(TableWrite::Create(schema_id, table.clone()));
         self.tables.insert(table.id, (schema_id, table));
     }
 
@@ -317,7 +314,7 @@ impl EvolvingTables {
     /// Go `UpdateTable`: what it stores, and a later `GetTable` reads, has
     /// the revision advanced.
     fn update(&mut self, schema_id: i64, mut table: TableInfo) {
-        self.writes.push(TableWrite::Update(schema_id, table.clone_like_go()));
+        self.writes.push(TableWrite::Update(schema_id, table.clone()));
         table.revision = table.revision.wrapping_add(1);
         self.tables.insert(table.id, (schema_id, table));
     }
@@ -332,10 +329,10 @@ impl EvolvingTables {
                     meta.drop_table_or_view(*schema_id, *table_id).map_err(meta_error)?;
                 }
                 TableWrite::Create(schema_id, table) => {
-                    meta.create_table_or_view(*schema_id, &table.clone_like_go()).map_err(meta_error)?;
+                    meta.create_table_or_view(*schema_id, table).map_err(meta_error)?;
                 }
                 TableWrite::Update(schema_id, table) => {
-                    meta.update_table(*schema_id, &mut table.clone_like_go()).map_err(meta_error)?;
+                    meta.update_table(*schema_id, &mut table.clone()).map_err(meta_error)?;
                 }
             }
         }
@@ -501,7 +498,7 @@ fn rename_one(
             Some("failed to update the label rule to PD"),
         )
         .map_err(|error| cancel_ddl_job(active, error))?;
-    tables.create(new_schema_id, table.clone_like_go());
+    tables.create(new_schema_id, table.clone());
     Ok(old_table_name)
 }
 
@@ -720,7 +717,7 @@ pub(super) fn on_rename_table(
                     ),
                 ));
             };
-            finished.push(table.read().clone_like_go());
+            finished.push(table.read().clone());
         }
         set_rename_diff(&mut diff, single, &infos, |info| info.new_schema_id, active);
         push_version(txn, &diff)?;
@@ -740,9 +737,7 @@ pub(super) fn on_rename_table(
                 &GoSharedPointerSlice::from(finished),
             );
         }
-        let mut write = job_only_write(active.job.id, mutations);
-        write.schema_version = schema_version;
-        write.diff = diff;
+        let write = versioned_write(active.job.id, mutations, schema_version, diff);
         return Ok(PersistedDdlActionStep {
             write,
             update_raw_args: true,
@@ -876,9 +871,7 @@ pub(super) fn on_rename_table(
     push_version(txn, &diff)?;
     active.job.last_schema_version = schema_version;
     active.job.schema_state = SchemaState::PUBLIC;
-    let mut write = job_only_write(active.job.id, mutations);
-    write.schema_version = schema_version;
-    write.diff = diff;
+    let mut write = versioned_write(active.job.id, mutations, schema_version, diff);
     write.label_rules = label_rules.steps;
     Ok(PersistedDdlActionStep {
         write,

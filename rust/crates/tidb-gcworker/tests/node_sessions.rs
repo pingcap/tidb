@@ -15,10 +15,7 @@
 //! The node's GC sessions (Go `session.CreateSession` for the GC worker)
 //! against an embedded store.
 
-#![recursion_limit = "256"]
 
-// Runs on jemalloc, as the server binary does.
-use tidb_jemalloc as _;
 
 use std::sync::Arc;
 
@@ -28,7 +25,8 @@ use tidb_ddl::ddl_delete_range::DelRangeTask;
 use tidb_session::domain::cluster_session_node::DomainSessions as _;
 use tidb_session::domain::configured_user_store::ConfiguredUserStore;
 use tidb_domain_core::node_config::{NodeConfig, NodeOptions};
-use tidb_session::domain::unistore_node::{unistore_cluster_session_stack, UnistoreClusterStack};
+use tidb_session::domain::mock_store::unistore_cluster_session_stack_for_test;
+use tidb_session::domain::unistore_node::UnistoreClusterStack;
 
 fn unistore_stack() -> UnistoreClusterStack {
     let config = NodeConfig::with_defaults(
@@ -43,7 +41,7 @@ fn unistore_stack() -> UnistoreClusterStack {
         ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n")
             .expect("configured user store"),
     );
-    unistore_cluster_session_stack(&config, &users, None, None).expect("unistore stack")
+    unistore_cluster_session_stack_for_test(&config, &users, 0).expect("unistore stack")
 }
 
 /// The GC worker's sessions run Go's statements against the node: the
@@ -118,5 +116,3 @@ fn gc_worker_sessions_run_gos_system_table_statements() {
     assert!(session.history_job(1).unwrap().is_none());
 }
 
-// Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
-tidb_planner_init::link!();

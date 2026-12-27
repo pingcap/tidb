@@ -714,12 +714,7 @@ impl Datum {
         zone: &SessionTimeZone,
         diagnostics: &mut Diagnostics<'_, '_>,
     ) -> Result<Converted<Self>, DatumValueError> {
-        let kind = match target.code() {
-            FieldTypeCode::Date => TimeType::Date,
-            FieldTypeCode::Datetime => TimeType::DateTime,
-            FieldTypeCode::Timestamp => TimeType::Timestamp,
-            _ => unreachable!(),
-        };
+        let kind = TimeType::from(target.code());
         let fsp = if target.decimal() == UNSPECIFIED_LENGTH {
             0
         } else {

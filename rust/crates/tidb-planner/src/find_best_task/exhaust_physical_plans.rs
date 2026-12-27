@@ -14,6 +14,7 @@
 //! keys (`index_join_path.go`), the row counts from the join's own estimate
 //! of the rows one outer row meets.
 
+use tidb_model::TableInfoHolder;
 use tidb_expr::column::Column;
 use tidb_expr::expression::{Expression, SharedConditions};
 use tidb_planner_cardinality::derive_stats::{ScaleByExpectCnt, StatsInfoScale};

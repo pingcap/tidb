@@ -39,7 +39,7 @@ use tidb_domain_core::domain::ddl_notifier::{ClusterNotifierSessionPool, Cluster
 use super::super::{ClusterPriorityQueueSource, Domain, Session};
 use super::node_fixture::{rows, session_context, ABC_HASH};
 use crate::domain::configured_user_store::ConfiguredUserStore;
-use crate::domain::unistore_node::{unistore_cluster_session_stack, UnistoreClusterStack};
+use crate::domain::unistore_node::UnistoreClusterStack;
 
 mod access_path_answers;
 mod admin_alter_ddl_job;
@@ -90,6 +90,9 @@ mod fix_a15;
 mod duplicate_ports;
 mod warning_answers;
 mod fix_a16;
+mod fix_a17;
+mod ddl_reorg_errors;
+mod executor_logs;
 mod forbidden_ddl_next_gen;
 mod fts_resolve_index;
 mod go_executor_protocol;
@@ -157,6 +160,7 @@ mod transaction_tests;
 mod starter_bootstrap_file;
 mod statement_edges;
 mod statement_locks;
+mod statement_metrics;
 mod upgrade;
 mod upgrade_multi_keyspace;
 
@@ -196,6 +200,7 @@ pub(super) fn cop_backed_stack_with_config(
     f: impl FnOnce(&mut tidb_domain_core::node_config::NodeConfig),
 ) -> (UnistoreClusterStack, Arc<ConfiguredUserStore>) {
     update_config_for_nextgen();
+    crate::domain::mock_store::shorten_waits_for_test();
     let mut config = tidb_domain_core::node_config::NodeConfig::with_defaults(
         |config| {
             config.store = tidb_config::store::StoreType("unistore".to_owned());
@@ -212,17 +217,8 @@ pub(super) fn cop_backed_stack_with_config(
     // Go testkit's `CreateMockStore` over the bootstrapped image
     // (`tryMakeImage`), as every mock store here starts: the bootstrap's
     // dozens of DDL jobs run once per test binary, not once per test.
-    let image = crate::domain::mock_store::bootstrap_image(&config.cluster_security)
-        .expect("bootstrap image");
-    let mut stack = crate::domain::unistore_node::unistore_cluster_session_stack_from(
-        &config,
-        &users,
-        None,
-        None,
-        image.as_deref(),
-        0,
-    )
-    .expect("unistore stack");
+    let mut stack = crate::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 0)
+        .expect("unistore stack");
     start_dist_task_loop_on_next_gen(&mut stack);
     (stack, users)
 }
@@ -738,7 +734,7 @@ fn rc_read_check_ts_repeated_reads_see_every_peer_commit() {
     // The connection's loop (Go `handleStmt` over `StmtActionRetryReady`).
     fn read(reader: &mut Session, sql: &str) -> Vec<Vec<String>> {
         for _ in 0..3 {
-            let answer = reader.node_conn().execute(sql).map_err(tidb_store_driver_error::sql_query_error::SqlQueryError::from).and_then(|mut result| {
+            let answer = reader.node_conn().execute(sql).and_then(|mut result| {
                 let mut rows = Vec::new();
                 loop {
                     let batch = crate::domain::resultset_source::ResultSetSource::next_batch(result.source(), 8)?;
@@ -753,7 +749,7 @@ fn rc_read_check_ts_repeated_reads_see_every_peer_commit() {
             match answer {
                 Ok(rows) => return displayed(rows),
                 Err(error) => {
-                    let error = tidb_store_driver_error::sql_query_error::SqlQueryError::from(error);
+                    let error = error;
                     assert_eq!(error.code, 9007, "{sql}: {}", error.message);
                     assert_eq!(reader.retry_after_query_error(&error), Ok(true), "{sql}");
                     reader.set_retrying(true);
@@ -828,7 +824,7 @@ fn rc_read_check_ts_reads_at_the_latest_timestamp_and_conflicts_on_newer_data() 
             .expect_err("the newer row conflicts with the latest timestamp")
         };
         assert_eq!(error.code, 9007, "{read}");
-        let error = tidb_store_driver_error::sql_query_error::SqlQueryError::from(error);
+        let error = error;
         assert_eq!(reader.retry_after_query_error(&error), Ok(true), "{read}: StmtActionRetryReady");
         reader.set_retrying(true);
         let now = displayed(rows(&mut reader, read));
@@ -1028,7 +1024,7 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for ObservedSystemAnaly
         killer: &tidb_sqlkiller::SqlKiller,
         jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_store_driver_error::sql_query_error::SqlQueryError>
+    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {
         let process = self
             .processes
@@ -1067,7 +1063,7 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for ObservedSystemAnaly
         physical_ids: Vec<i64>,
         local_temporary_tables: &[tidb_model::GoShared<tidb_model::TableInfo>],
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         self.inner.update_stats_cache(physical_ids, local_temporary_tables, stats_pool)
     }
 }
@@ -1091,7 +1087,7 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for KillingSystemAnalyz
         killer: &tidb_sqlkiller::SqlKiller,
         jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_store_driver_error::sql_query_error::SqlQueryError>
+    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {
         let process_id = self
             .processes
@@ -1124,7 +1120,7 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for KillingSystemAnalyz
         physical_ids: Vec<i64>,
         local_temporary_tables: &[tidb_model::GoShared<tidb_model::TableInfo>],
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         self.inner.update_stats_cache(physical_ids, local_temporary_tables, stats_pool)
     }
 }
@@ -2961,7 +2957,14 @@ fn lazy_uniqueness_duplicate_found_by_a_later_lock_is_named_and_aborts() {
     rows(&mut session, "SET tidb_constraint_check_in_place_pessimistic=OFF");
     session.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
     rows(&mut session, "INSERT INTO t4 VALUES (1, 2), (2, 2)");
+    let logged = sql_kit::Logged::new();
     let error = session.node_conn().execute_write("DELETE FROM t4 WHERE id = 1").unwrap_err();
+    let aborted = logged.lines(
+        "Transaction abort for the safety of lazy uniqueness check. Note this may not be a uniqueness violation.",
+    );
+    assert_eq!(aborted.len(), 1, "{}", logged.0.string());
+    assert!(aborted[0].contains("[error=\"[kv:1062]Duplicate entry '1' for key 't4.PRIMARY'\"]"), "{aborted:?}");
+    assert!(aborted[0].contains("[conn=943] [txnStartTS=") && aborted[0].contains(" [forUpdateTS="), "{aborted:?}");
     assert_eq!(
         error.message,
         "transaction aborted because lazy uniqueness check is enabled and an error occurred: \
@@ -3781,7 +3784,7 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for FailingStatsCacheUp
         killer: &tidb_sqlkiller::SqlKiller,
         jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_store_driver_error::sql_query_error::SqlQueryError>
+    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {
         self.inner.execute(
             plan,
@@ -3799,9 +3802,9 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for FailingStatsCacheUp
         physical_ids: Vec<i64>,
         _local_temporary_tables: &[tidb_model::GoShared<tidb_model::TableInfo>],
         _stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         self.updated.lock().unwrap().extend(physical_ids);
-        Err(tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(
+        Err(tidb_terror::MysqlError::unknown(
             "statistics cache update failed",
         ))
     }
@@ -4611,6 +4614,8 @@ fn placement_policies_reach_the_cluster_catalog() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1143)).unwrap();
     session.node_conn().execute_write("USE test").unwrap();
+    // CREATE TABLE waits for the regions it scatters.
+    session.node_conn().execute_write("SET @@tidb_scatter_region = 'table'").unwrap();
     session
         .node_conn()
         .execute_write("CREATE PLACEMENT POLICY ppa FOLLOWERS=4")
@@ -4866,7 +4871,7 @@ fn run_load_data_cases(cases: &[(&str, &str, &[u8], &str, &str)], connection_id:
         }
     };
     let error_text =
-        |error: tidb_store_driver_error::sql_query_error::SqlQueryError| format!("ERR [{}]{}", error.code, error.message);
+        |error: tidb_terror::MysqlError| format!("ERR [{}]{}", error.code, error.message);
     rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
     rows(&mut session, "USE test");
     let mut failures = Vec::new();
@@ -6559,11 +6564,10 @@ fn the_sysvar_loop_builds_the_cache_before_it_starts_as_go() {
         "REPLACE INTO mysql.global_variables VALUES ('tidb_mem_quota_query', '536870913')",
     );
     let live = crate::GlobalSysvars::from_cluster_rows([]);
-    let _reloader = tidb_domain_core::cluster_sysvar_seam::SysvarReloader::spawn(
+    let _reloader = tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop(
         live.clone(),
         stack.factory.advanced_sys_session_pool(),
         Duration::from_secs(3600),
-        tidb_domain_core::cluster_sysvar_seam::SysvarPublicationFence::default(),
     )
     .expect("the first rebuild runs on the domain's sessions");
     assert_eq!(live.get("tidb_mem_quota_query").unwrap(), "536870913");
@@ -6592,11 +6596,10 @@ fn test_rebuild_secure_transport() {
     );
     let live = crate::GlobalSysvars::new();
     tidb_tls::REQUIRE_SECURE_TRANSPORT.store(false, Ordering::SeqCst);
-    let mut reloader = tidb_domain_core::cluster_sysvar_seam::SysvarReloader::spawn(
+    let mut reloader = tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop(
         live.clone(),
         stack.factory.advanced_sys_session_pool(),
         Duration::from_secs(3600),
-        tidb_domain_core::cluster_sysvar_seam::SysvarPublicationFence::default(),
     )
     .unwrap();
     assert!(
@@ -6978,7 +6981,7 @@ fn the_stack_arms_the_set_global_hooks_like_gos_domain() {
             .expect("configured user store")
             .with_global_vars(globals),
     );
-    let stack = unistore_cluster_session_stack(&config, &users, None, None).expect("unistore stack");
+    let stack = crate::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 0).expect("unistore stack");
     let mut session = stack.factory.open_session(session_context(1154)).unwrap();
     for sql in [
         "USE test",
@@ -7514,6 +7517,8 @@ fn a_create_tables_split_policy_splits_by_converted_bounds() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1144)).unwrap();
     session.node_conn().execute_write("USE test").unwrap();
+    // CREATE TABLE waits for the regions it scatters.
+    session.node_conn().execute_write("SET @@tidb_scatter_region = 'table'").unwrap();
     session
         .node_conn()
         .execute_write("CREATE TABLE t_lit (id BIGINT PRIMARY KEY) SPLIT BETWEEN ('0') AND ('10000') REGIONS 4")

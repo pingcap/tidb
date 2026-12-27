@@ -38,8 +38,8 @@ impl LoadDataExec for crate::Session {
     ) -> Result<tidb_executor::load_data::PreparedLoadData, DriverError> {
         // Go `Compile`'s preprocessor refuses a read-only target
         // (bf712cf67f6) before `buildLoadData` checks the input.
-        let mut statement = Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::LoadData(Box::new(load.clone()))));
-        tidb_planner::preprocess::schema_read_only_checker(&mut statement, &*self)
+        let statement = Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::LoadData(Box::new(load.clone()))));
+        tidb_planner::preprocess::schema_read_only_checker(&statement, &*self)
             .map_err(tidb_executor::driver::planner_error_to_driver)?;
         // LOCAL paths name client files and must not be interpreted as
         // storage URLs.
@@ -134,6 +134,7 @@ impl crate::Session {
             return Err(not_allowed());
         }
         let prepared = self.prepare_load_data(load)?;
+        self.end_compile();
         // Go `LoadDataExec.Next`'s `loadRemote`.
         let controller = if load.local {
             None
@@ -169,12 +170,14 @@ impl crate::Session {
         });
         if let Some(controller) = &controller {
             controller.close();
+        } else if let Err(error) = &result {
+            self.logger().error("load local data failed", &[tidb_logutil::zap_error(error.error_string())]);
         }
         self.drain_eval_warnings(&ctx);
         self.vars.statement_insert_id = ctx
             .published_last_insert_id()
             .unwrap_or_else(|| ctx.given_insert_id());
-        self.statement_message = ctx.message();
+        self.publish_statement_info(&ctx);
         let (affected, _) = result?;
         Ok(StmtOutput::Affected(affected))
     }

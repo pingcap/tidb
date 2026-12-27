@@ -35,7 +35,7 @@ pub trait BuildSession:
 {
     /// Go's account executors (`SimpleExec`'s user, role and password arms,
     /// `GrantExec`, `RevokeExec`) over the domain's privilege tables: a
-    /// system session's pessimistic transaction around `run`, then
+    /// system session's transaction around `run`, then
     /// `NotifyUpdatePrivilege`.
     ///
     /// # Errors
@@ -43,6 +43,7 @@ pub trait BuildSession:
     /// `run`'s, or the system session's.
     fn with_account_service(
         &mut self,
+        stmt: &Stmt,
         run: &mut dyn FnMut(&mut Self) -> Result<Option<StmtOutput>, DriverError>,
     ) -> Result<Option<StmtOutput>, DriverError>;
     /// Whether `stmt` is an account statement (its executor writes the
@@ -61,6 +62,16 @@ pub trait BuildSession:
         &self,
         warnings: &mut Vec<String>,
     ) -> Result<Vec<tidb_domain::cluster_topology::ClusterServer>, String>;
+    /// Go `infoschema.GetStoreServerInfo(sctx.GetStore())`: the stores PD
+    /// lists.
+    ///
+    /// # Errors
+    ///
+    /// The PD request's failure.
+    fn get_store_server_info(&self) -> Result<Vec<tidb_domain::cluster_topology::ClusterServer>, String>;
+    /// Go `sctx.GetStore().(tikv.Storage)`'s client of the TiFlash stores,
+    /// `None` for a session on no such store.
+    fn tiflash_client(&self) -> Option<std::sync::Arc<dyn tidb_kv::tiflash_client::TiFlashClient>>;
     /// The domain's cluster config client (Go `InternalHTTPClient`'s
     /// scheme and transport).
     ///
@@ -102,7 +113,7 @@ pub trait ExecutorBuild: BuildSession {
             // The account statements' executors write the domain's
             // privilege tables.
             Plan::Simple(_) if self.is_account_statement(stmt) => self
-                .with_account_service(&mut |session| crate::simple::exec::SimpleExec::simple_next(session, stmt)),
+                .with_account_service(stmt, &mut |session| crate::simple::exec::SimpleExec::simple_next(session, stmt)),
             // Go `ImportIntoActionExec`.
             Plan::Simple(_)
                 if matches!(stmt, Stmt::Admin(admin) if matches!(&**admin, tidb_ast::AdminStmt::CancelImportJob(_))) =>
@@ -171,7 +182,10 @@ pub trait ExecutorBuild: BuildSession {
             Plan::SetConfig(plan) => set_config_exec(self, plan).map(Some),
             // Go `DistributeTableExec`: the job's ID, or no row.
             Plan::DistributeTable(plan) => {
-                let job_id = crate::distribute::DistributeTableExec::open((**plan).clone())?.next()?;
+                let logger = crate::sessionctx::SessionContext::session_vars(self).logger();
+                let store = self.region_store();
+                let job_id = crate::distribute::DistributeTableExec::open((**plan).clone(), store, logger)?
+                    .next(&crate::show::exec::ShowExec::execution_context(self))?;
                 Ok(Some(StmtOutput::Rows {
                     columns: vec![(
                         "JOB_ID".to_owned(),
@@ -227,17 +241,21 @@ fn set_config_exec<S: BuildSession>(
     result.map(|()| StmtOutput::Affected(0))
 }
 
-/// Go `CompactTableTiFlashExec.Next` over the table the planner resolved
-/// through the session's infoschema (`buildCompactTable`'s
-/// `resolveCtx.GetTableName`), a read.
+/// Go `buildCompactTable` over the table the planner resolved through the
+/// session's infoschema (`resolveCtx.GetTableName`), then
+/// `CompactTableTiFlashExec.Next`: a read, not a DDL.
 fn compact_table_tiflash_exec<S: BuildSession>(
     session: &mut S,
     compact: &tidb_ast::CompactTableStmt,
 ) -> Result<StmtOutput, DriverError> {
     let ctx = crate::stmt_ctx_build::ResetContextOfStmt::statement_context(session, false);
     let current_db = crate::sessionctx::SessionContext::session_vars(session).current_db.clone();
+    let client = session.tiflash_client();
     let result = crate::import_into::ImportIntoSession::with_planning_catalog(session, |catalog| {
-        crate::compact_table::build_compact_table(compact, catalog, &current_db, &ctx)
+        crate::compact_table::build_compact_table(compact, catalog, &current_db, &ctx, client)
+    })
+    .and_then(|exec| {
+        exec.next(&crate::show::exec::ShowExec::execution_context(session), &ctx, || session.get_store_server_info())
     });
     crate::import_into::ImportIntoSession::drain_eval_warnings(session, &ctx);
     result.map(|()| StmtOutput::Affected(0))

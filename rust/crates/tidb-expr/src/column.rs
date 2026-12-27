@@ -401,7 +401,7 @@ pub(crate) fn expression_hash64(expression: &Expression) -> u64 {
     }
 }
 
-fn optional_expression_equals(
+pub(crate) fn optional_expression_equals(
     left: &Option<Box<Expression>>,
     right: &Option<Box<Expression>>,
 ) -> bool {
@@ -428,6 +428,10 @@ pub(crate) fn expression_equals(left: &Expression, right: &Expression) -> bool {
                     .iter()
                     .zip(&right.args)
                     .all(|(left, right)| expression_equals(left, right))
+        }
+        // Go `ScalarSubQueryExpr.Equals`.
+        (Expression::ScalarSubQuery(left), Expression::ScalarSubQuery(right)) => {
+            left.equal(right)
         }
         _ => false,
     }
@@ -634,7 +638,7 @@ mod tests {
     use chrono::TimeZone;
     use tidb_chunk::chunk::Chunk;
     use tidb_datatype::{
-        core_time_from_datetime, parse_bit_str, Decimal, FieldType, FieldTypeCode, MySqlDuration,
+        from_go_time, parse_bit_str, Decimal, FieldType, FieldTypeCode, MySqlDuration,
         MysqlEnum, MysqlSet, Time, TimeType,
     };
 
@@ -644,6 +648,27 @@ mod tests {
             ret_type: Some(tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::Long))),
             ..Default::default()
         }
+    }
+
+    /// Go `ScalarSubQueryExpr.Equals`.
+    #[test]
+    fn a_scalar_subquery_equals_itself() {
+        #[derive(Debug)]
+        struct NoSubquery;
+        impl crate::scalar_subquery::ScalarSubqueryEval for NoSubquery {
+            fn get_col_val(&self, _: i64) -> Result<Datum, crate::EvalError> {
+                Ok(Datum::Null)
+            }
+        }
+        let subquery = |id| {
+            Expression::ScalarSubQuery(Box::new(crate::scalar_subquery::ScalarSubQueryExpr::new(
+                id,
+                std::sync::Arc::new(NoSubquery),
+                FieldType::new(FieldTypeCode::Long),
+            )))
+        };
+        assert!(expression_equals(&subquery(1), &subquery(1)));
+        assert!(!expression_equals(&subquery(1), &subquery(2)));
     }
 
     #[test]
@@ -974,7 +999,7 @@ mod tests {
     #[test]
     fn correlated_column_eval_matches_source_datum_kinds() {
         let datetime = Time::new(
-            core_time_from_datetime(chrono::Utc.with_ymd_and_hms(2017, 1, 18, 1, 1, 1).unwrap()),
+            from_go_time(chrono::Utc.with_ymd_and_hms(2017, 1, 18, 1, 1, 1).unwrap()),
             TimeType::DateTime,
             0,
         )

@@ -132,6 +132,33 @@ fn non_transactional_job_failure_embeds_the_inner_error_class() {
     );
 }
 
+/// Go's catalog names the arguments of an error that hold data (`errno.ErrNonTransactionalJobFailure`,
+/// `ErrCutValueGroupConcat`); `tidb_redact_log` hides them from the client too. Captured on Go master.
+#[test]
+fn a_redacted_error_hides_its_data() {
+    let mut session = Session::new();
+    session.run("create table rd (id int primary key, a tinyint, b varchar(9))").unwrap();
+    session.run("insert into rd values (1, 1, 'abc'), (2, 100, 'xyz')").unwrap();
+    session.run("set group_concat_max_len = 4").unwrap();
+    let mut texts = |mode: &str| {
+        session.run(&format!("set global tidb_redact_log = '{mode}'")).unwrap();
+        session.run("update rd set a = 1 where id = 1").unwrap();
+        let batch = session.run("batch on id limit 1 update rd set a = a + 100").unwrap_err().to_mysql_error().message;
+        session.run("select group_concat(b order by b) from rd").unwrap();
+        let cut = crate::tests_support::row_text(session.run("show warnings"))[0][2].clone();
+        (batch, cut)
+    };
+    let failed = "non-transactional job failed, job id: 2, total jobs: 2. job range: ";
+    let cause = "err: [types:1264]Out of range value for column 'a' at row 1";
+    let on = texts("ON");
+    let marker = texts("MARKER");
+    session.run("set global tidb_redact_log = 'OFF'").unwrap();
+    assert_eq!(on.0, format!("{failed}[?, ?], job sql: ?, {cause}"));
+    assert_eq!(on.1, "Some rows were cut by GROUPCONCAT(?)");
+    assert!(marker.0.starts_with(&format!("{failed}[‹KindInt64 2›, ‹KindInt64 2›], job sql: ‹job id: 2, ")), "{}", marker.0);
+    assert_eq!(marker.1, "Some rows were cut by GROUPCONCAT(‹test.rd.b›)");
+}
+
 /// Go `planCachePreprocess` step 4: a prepared statement whose table vanished
 /// re-preprocesses against the new schema and wraps the failure in
 /// `plannererrors.ErrSchemaChanged` ("Schema change caused error: %s") over

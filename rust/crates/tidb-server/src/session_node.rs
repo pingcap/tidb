@@ -21,7 +21,7 @@ use std::sync::Arc;
 use tidb_domain_core::{domain::Domain, node_config::NodeConfig};
 use tidb_session::domain::configured_user_store::ConfiguredUserStore;
 use tidb_session::domain::real_tikv_node::{emit_connections_startup_failure, RunConfiguredNodeError};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 use crate::http_status::{GcResolveLocks, StatusRoutes, StatusServer};
 use crate::sql_node::{ConcurrentSqlNode, ConnectionTracker};
@@ -73,7 +73,7 @@ fn run(node: SessionNode<'_>, status_server: &mut Option<StatusServer>) -> Resul
     // A failed bind ends the boot: Go `Server.Run` returns the
     // `startStatusHTTP` error and `main` exits through `terror.MustNil`.
     *status_server = start_status_server(config, listener.tracker(), routes)
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string())))?;
     // Go `Server.Run`: the warning-only advertised status endpoint check,
     // cancelled when the run ends.
     let local_id = factory

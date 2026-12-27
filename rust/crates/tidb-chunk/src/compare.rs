@@ -723,7 +723,10 @@ fn cmp_vector_bytes(left: &[u8], right: &[u8]) -> Ordering {
         .unwrap_or_else(|error| panic!("invalid VectorFloat32 chunk cell: {error}"))
 }
 
-fn vector_view(bytes: &[u8]) -> VectorFloat32Ref<'_> {
+/// The vector a chunk cell holds (Go `types.ZeroCopyDeserializeVectorFloat32`
+/// on `Row.GetVectorFloat32`).
+#[must_use]
+pub fn vector_view(bytes: &[u8]) -> VectorFloat32Ref<'_> {
     VectorFloat32Ref::from_encoded(bytes)
         .unwrap_or_else(|error| panic!("invalid VectorFloat32 chunk cell: {error}"))
 }

@@ -111,24 +111,12 @@ impl Visitor for VariableBinder<'_> {
 /// Whether `stmt` reads an `@@var`, which [`Session::bind_variables`]
 /// replaces.
 fn reads_system_variable(stmt: &Stmt) -> bool {
-    struct Finder(bool);
-    impl tidb_ast::VisitorRef for Finder {
-        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-            self.0 |= matches!(node.downcast_ref(), Some(tidb_ast::Expr::SysVar { .. }));
-            self.0
-        }
-
-        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
-            !self.0
-        }
-    }
-    let mut finder = Finder(false);
+    let reads = |expr: &tidb_ast::Expr| matches!(expr, tidb_ast::Expr::SysVar { .. });
     match stmt {
-        Stmt::Query(query) => query.accept_ref(&mut finder),
-        Stmt::Dml(dml) => dml.accept_ref(&mut finder),
+        Stmt::Query(query) => tidb_ast::any_expr(&**query, reads),
+        Stmt::Dml(dml) => tidb_ast::any_expr(&**dml, reads),
         _ => true,
-    };
-    finder.0
+    }
 }
 
 /// Maps a variable error onto the driver error the wire layer renders.
@@ -400,9 +388,12 @@ impl Session {
         self.statement_retargets_txn_resource_group = true;
         let hinted = stmt_hints.resource_group.go_to_lower();
         // Go `ExecuteStmt`: a hinted group that does not exist falls back
-        // to the session's own group (Go only logs it).
+        // to the session's own group.
         if self.resource_group_exists(&hinted) {
             self.active_resource_group = hinted;
+        } else {
+            self.logger()
+                .warn("Unknown resource group from hint", &[tidb_log::Field::new("name", tidb_log::Value::Str(hinted))]);
         }
     }
 
@@ -453,10 +444,15 @@ impl Session {
         // cases): `WithIgnoreTruncateErr(true)`, so a truncation in a value
         // is neither an error nor a warning.
         let ctx = self.statement_context(false).with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
-        let plan = self.plan_set(set, &ctx)?;
+        let compile_started = tidb_goruntime::time::Instant::now();
+        let plan = self.plan_set(set, &ctx).inspect_err(|_| self.set_compile_failed())?;
+        self.observe_compile_duration(compile_started.elapsed());
+        self.statement_handles.compile_observed = true;
         self.in_no_delay_executor = true;
         // Go `ResetContextOfStmt`'s `sc.StmtType = "Set"` for this statement.
         self.vars.stmt_type_is_set = true;
+        // Go `handleNoDelayExecutor`'s `TryNewCacheChunk`, before the SET runs.
+        self.mark_result_write_alloc();
         let result = tidb_executor::set::execute_set(self, &ctx, &plan);
         self.vars.stmt_type_is_set = false;
         // Go's SET evaluates under the statement's own context, so what the
@@ -740,10 +736,7 @@ impl Session {
                                     ]),
                             )));
                         }
-                        return Err(var_error(tidb_terror::MysqlError::from_terror(
-                            &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                                .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-                        )));
+                        return Err(var_error(tidb_variable::error::unknown_system_var(name)));
                     }
                 };
                 if def.scope != sysvar::SCOPE_NONE {
@@ -773,10 +766,7 @@ impl Session {
                     if *scope == Some(tidb_ast::SysVarScope::Session)
                         && def.is_internal_session_variable()
                     {
-                        return Err(var_error(tidb_terror::MysqlError::from_terror(
-                            &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                                .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-                        )));
+                        return Err(var_error(tidb_variable::error::unknown_system_var(name)));
                     }
                 }
                 self.require_sem_visible_sysvar(def.name)?;

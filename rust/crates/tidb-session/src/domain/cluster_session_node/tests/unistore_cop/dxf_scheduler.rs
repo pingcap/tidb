@@ -38,13 +38,20 @@ fn err(message: &str) -> SchedulerError {
     Arc::new(std::io::Error::other(message.to_owned()))
 }
 
-/// Go `testkit.CreateMockStore` with `MockDisableDistTask` (the test stacks
-/// do not start the DXF loop); the node's exec ID is `:4000`.
+/// Go `testkit.CreateMockStore` with `MockDisableDistTask`: the node's own DXF
+/// loop, which a NextGen stack starts, would take the test's tasks. The node's
+/// exec ID is `:4000`.
 fn mock_store() -> UnistoreClusterStack {
+    let _off = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/domain/MockDisableDistTask", "return(true)");
     let (stack, _users) = cop_backed_stack_with_config(|config| {
         config.port = 4000;
         config.global_config.port = 4000;
     });
+    // Go `scheduler/main_test.go`: "Make test more fast."
+    let set = |interval: &tidb_goruntime::sync::RwLock<Duration>, ms| *interval.write().unwrap() = Duration::from_millis(ms);
+    set(&tidb_dxf_scheduler::CHECK_TASK_RUNNING_INTERVAL, 300);
+    set(&tidb_dxf_scheduler::CHECK_TASK_FINISHED_INTERVAL, 50);
+    set(&tidb_dxf_scheduler::RETRY_SQL_INTERVAL, 150);
     stack
 }
 

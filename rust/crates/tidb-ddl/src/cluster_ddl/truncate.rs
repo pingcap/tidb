@@ -35,12 +35,9 @@ pub fn truncate_table_by_name<S: MetaSnapshot>(
     let stored = stored.read();
     // A view or a sequence has no rows to truncate and reads as missing.
     if stored.view.is_some() || stored.is_sequence() {
-        let database = find_database(&catalog, schema).expect("located above");
+        let database = catalog.schema_by_name(schema).expect("located above");
         return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                (database.read().name.original().to_owned()).into(),
-                (stored.name.original().to_owned()).into(),
-            ]),
+            tidb_infoschema::err_table_not_exists(database.read().name.original(), stored.name.original()),
         ));
     }
     // Go master `checkTableMaterializedViewConstraints`.
@@ -76,11 +73,7 @@ pub fn truncate_table_by_name<S: MetaSnapshot>(
         return Err(truncate_referenced(&referred));
     }
     let old_partition_ids = add_index::partition_ids(&stored);
-    let mut job = session_job(job_context, ActionType::ACTION_TRUNCATE_TABLE);
-    job.schema_id = db_id;
-    job.table_id = stored.id;
-    job.schema_name = schema.go_to_lower().into();
-    job.table_name = stored.name.lowercase().to_owned().into();
+    let mut job = table_job(job_context, ActionType::ACTION_TRUNCATE_TABLE, db_id, schema, &stored);
     job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([(
         tidb_vardef::tidb_vars::TIDB_SCATTER_REGION.to_owned(),
         job_context.ddl_reorg_vars().scatter_region.clone().into(),
@@ -128,18 +121,13 @@ pub(super) fn on_truncate_table(
                 DdlPlanError::Encode("TRUNCATE TABLE has nil args".to_owned()),
             )
         })?;
-    let mut info = checked_job_table(txn, active, false)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, false)?.read().clone();
     let schema = active.job.schema_name.to_string();
     if info.view.is_some() || info.is_sequence() {
         return Err(cancel_ddl_job(
             active,
             DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(
-                    &[
-                        (schema.clone()).into(),
-                        (info.name.original().to_owned()).into(),
-                    ],
-                ),
+                tidb_infoschema::err_table_not_exists(&schema, info.name.original()),
             ),
         ));
     }
@@ -268,11 +256,16 @@ pub(super) fn on_truncate_table(
     if let Some((count, labels)) = tiflash_replica_spec(&info) {
         if let Some(partition) = info.get_partition_info() {
             let definitions = partition.read().definitions.snapshot();
-            configure_tiflash_pd_for_partitions(true, &definitions, count, &labels, info.id)
-                .map_err(|error| cancel_ddl_job(active, error))?;
+            configure_tiflash_pd_for_partitions(true, &definitions, count, &labels, info.id).map_err(|error| {
+                // Go's line names no error: it logs the wrong variable.
+                tidb_ddl_logutil::ddl_logger().error("ConfigureTiFlashPDForPartitions fails", &[]);
+                cancel_ddl_job(active, error)
+            })?;
         } else {
-            configure_tiflash_pd_for_table(new_table_id, count, &labels)
-                .map_err(|error| cancel_ddl_job(active, error))?;
+            configure_tiflash_pd_for_table(new_table_id, count, &labels).map_err(|error| {
+                tidb_ddl_logutil::ddl_logger().error("ConfigureTiFlashPDForTable fails", &[]);
+                cancel_ddl_job(active, error)
+            })?;
         }
     }
     if let Some(replica) = &info.tiflash_replica {
@@ -320,20 +313,7 @@ pub(super) fn on_truncate_table(
     }
     // Go `preSplitAndScatterTable(w.sess.Context, jobCtx.store, tblInfo,
     // job.GetSystemVars(TiDBScatterRegion))`.
-    if let Some(store) = txn.region_store() {
-        let scatter_scope = active
-            .job
-            .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
-            .map(|scope| scope.to_utf8_lossy_go())
-            .unwrap_or_default();
-        crate::pre_split::pre_split_and_scatter_table(
-            store.as_ref(),
-            &info,
-            &scatter_scope,
-            &tidb_timeutil::system_location().into(),
-            crate::pre_split::SPLIT_REGION_TIMEOUT,
-        );
-    }
+    crate::pre_split::pre_split_and_scatter_by_job(txn.region_store().as_ref(), &active.job, &info, None);
     // Create the new affinity groups first (critical: a failure cancels).
     // A cancelled job's `deleteAffinityGroupsOfCancelledJob` deletes the
     // replacement groups, including groups PD created before it failed. The
@@ -374,7 +354,7 @@ pub(super) fn on_truncate_table(
         JobState::DONE,
         SchemaState::PUBLIC,
         schema_version,
-        Some(GoShared::new(info.clone_like_go())),
+        Some(GoShared::new(info.clone())),
     );
     // See `truncate_table_by_reassign_partition_ids` for why they might
     // change.
@@ -386,9 +366,7 @@ pub(super) fn on_truncate_table(
             .set(GoSharedSlice::from_vec(new_partition_ids));
     }
     active.job.fill_finished_args(Some(args));
-    let mut write = job_only_write(active.job.id, Vec::new());
-    write.schema_version = schema_version;
-    write.diff = diff;
+    let mut write = versioned_write(active.job.id, Vec::new(), schema_version, diff);
     write.created_id = Some(new_table_id);
     write.placement_bundles = placement_bundles;
     write.label_rules = label_rules.steps;

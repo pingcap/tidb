@@ -27,7 +27,7 @@ use std::sync::Arc;
 use tidb_domain_core::node_config::NodeConfig;
 use tidb_session::domain::real_tikv_node::RunConfiguredNodeError;
 use tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 use crate::cluster_stack::{cluster_session_stack, ClusterStack};
 
@@ -52,7 +52,7 @@ impl ProcessServerId {
     ///
     /// The node enables 32-bit connection IDs, or the reservation failed.
     pub(crate) fn reserve(config: &NodeConfig) -> Result<Self, RunConfiguredNodeError> {
-        let engine = |message: String| RunConfiguredNodeError::Engine(SqlQueryError::unknown(message));
+        let engine = |message: String| RunConfiguredNodeError::Engine(MysqlError::unknown(message));
         let global = &config.global_config;
         // An 11-bit server ID gives 2,047 IDs to reserve across every served
         // keyspace.
@@ -169,7 +169,7 @@ impl KeyspaceRuntime {
             Arc::new(authority.transaction_opener()),
         )
         .map_err(|error| {
-            RunConfiguredNodeError::Engine(SqlQueryError::unknown(format!(
+            RunConfiguredNodeError::Engine(MysqlError::unknown(format!(
                 "start gc worker failed: {error}"
             )))
         })?;
@@ -188,11 +188,11 @@ impl KeyspaceRuntime {
         ));
         if tidb_keyspace::is_multi_keyspace_mode() {
             let bound = tidb_dxf_importinto::bind_import_store(stack.factory.vardef(), import_store)
-                .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+                .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
             stack.workers.push(Box::new(bound));
             let keyspace = authority.tikv_store().get_keyspace();
             let storage = tidb_planner_extstore::keyspaces::bind_keyspace_storage(stack.factory.vardef(), &keyspace)
-                .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+                .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
             stack.workers.push(Box::new(storage));
             crate::cluster_boot::bind_brie_node(&mut stack, &authority)?;
         } else {
@@ -205,7 +205,7 @@ impl KeyspaceRuntime {
         let dist_task_loop = stack
             .factory
             .init_dist_task_loop()
-            .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+            .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
         stack.workers.insert(1, Box::new(dist_task_loop));
         // Go `TestHandler`'s `gcworker.RunResolveLocks(ctx, h.Store,
         // h.RegionCache.PDClient(), safePoint, "testGCWorker", 3)`.
@@ -231,7 +231,7 @@ impl KeyspaceRuntime {
         };
         if let (true, Some(service)) = (tidb_keyspace::is_multi_keyspace_mode(), &auto_id) {
             let bound = tidb_autoid_service::keyspaces::bind(Arc::clone(service))
-                .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+                .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
             stack.workers.push(Box::new(bound));
         }
         Ok((

@@ -18,6 +18,8 @@ use tidb_executor_importer::job as importer_job;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_logutil::{zap_error, Logger};
+use tidb_stats_handle_storage::update::{update_stats_meta_with, DeltaUpdate};
+use tidb_variable::table_delta::TableDelta;
 
 use crate::metrics::METRICS_MANAGER;
 use crate::planner::{get_step_of_encode, LogicalPlan};
@@ -397,12 +399,18 @@ impl ImportScheduler {
     /// the job finishes, in one transaction.
     fn finish_job(&self, ctx: &Context, logger: &Logger, task: &Task, meta: &TaskMeta) -> Result<(), Error> {
         self.unregister_task(task);
-        let table_id = meta.plan.table_info.as_ref().map_or(0, |t| t.id);
         let rows = meta.summary.imported_rows;
+        let delta = DeltaUpdate {
+            table_id: meta.plan.table_info.as_ref().map_or(0, |t| t.id),
+            delta: TableDelta { delta: rows, count: rows, ..TableDelta::default() },
+            is_locked: false,
+        };
         with_retry(self, ctx, logger, true, &mut |se| {
-            // Go `statsstorage.UpdateStatsMeta` at the transaction's start
-            // TS; a failure is only logged.
-            if let Err(error) = update_stats_meta(ctx, se, table_id, rows) {
+            let start_ts = start_ts(ctx, se).map_err(|e| Arc::new(e) as Error)?;
+            // A failure to record the delta is only logged.
+            if let Err(error) = update_stats_meta_with(start_ts, &[delta], |sql| {
+                tidb_dxf_storage::exec_sql(ctx, se, sql, &[]).map(|_| ())
+            }) {
                 logger.warn("flush table stats failed", &[zap_error(&error)]);
             }
             importer_job::finish_job(ctx, se.sql_executor().as_ref(), meta.job_id, Some(&meta.summary))
@@ -470,21 +478,12 @@ impl ImportScheduler {
     }
 }
 
-/// Go `statsstorage.UpdateStatsMeta` of one unlocked table's delta.
-fn update_stats_meta(ctx: &Context, se: &dyn SessionContext, table_id: i64, rows: i64) -> tidb_dxf_storage::Result<()> {
-    let start_ts = tidb_dxf_storage::exec_sql(ctx, se, "select @@tidb_current_ts", &[])?
-        .first()
-        .and_then(|r| r.first())
-        .and_then(|d| d.sql_string().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or_default();
-    tidb_dxf_storage::exec_sql(ctx, se, &format!("select * from mysql.stats_meta where table_id in ({table_id}) for update"), &[])?;
-    let sql = format!(
-        "insert into mysql.stats_meta (version, table_id, modify_count, count) values ({start_ts}, {table_id}, {rows}, {rows}) \
-         on duplicate key update version = values(version), modify_count = modify_count + values(modify_count), \
-         count = count + values(count)"
-    );
-    tidb_dxf_storage::exec_sql(ctx, se, &sql, &[]).map(|_| ())
+/// Go `se.Txn(true)`'s `StartTS()` inside a transaction.
+fn start_ts(ctx: &Context, se: &dyn SessionContext) -> tidb_dxf_storage::Result<u64> {
+    let rows = tidb_dxf_storage::exec_sql(ctx, se, "select @@tidb_current_ts", &[])?;
+    rows.first()
+        .and_then(|row| row.first()?.sql_string().ok()?.parse().ok())
+        .ok_or_else(|| tidb_dxf_storage::StorageError::Other("the transaction has no start TS".into()))
 }
 
 impl Scheduler for ImportScheduler {

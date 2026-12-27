@@ -388,9 +388,9 @@ fn production_tables_and_locale_helpers_match_source() {
         format_by_locale("12.3.4", "2", "en_US").unwrap(),
         (b"12.00".to_vec(), true)
     );
-    assert_eq!(default_field_length_and_decimal(TypeLonglong), (20, 0));
+    assert_eq!(get_default_field_length_and_decimal(TypeLonglong), (20, 0));
     assert_eq!(
-        default_field_length_and_decimal_for_cast(TypeJSON),
+        get_default_field_length_and_decimal_for_cast(TypeJSON),
         (4_194_304, 0)
     );
     assert!(is_auth_plugin_clear_text(AuthCachingSha2Password));

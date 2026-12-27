@@ -330,7 +330,7 @@ pub fn common_prefix_length(a: &[u8], b: &[u8]) -> usize {
 /// When decoding stops at malformed input, Go deliberately ignores that
 /// error, preserves the decoded prefix, and renders the undecoded suffix as
 /// one byte datum. `idx_cols == 0` is the ordinary `Datum.ToString` path.
-pub fn value_to_bytes(
+pub fn value_to_string(
     value: &Datum,
     idx_cols: usize,
     idx_column_types: Option<&[FieldTypeCode]>,

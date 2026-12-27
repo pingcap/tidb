@@ -309,28 +309,23 @@ pub(crate) fn reorganize_partitions_job<S: MetaSnapshot>(
         .collect::<Vec<_>>();
     part_info.definitions = placeholders.into();
     part_info.new_table_id = 0;
-    let mut job = session_job(job_context, job_action);
-    job.schema_id = database_id;
-    job.table_id = stored.id;
-    job.schema_name = schema.go_to_lower().into();
-    job.table_name = stored.name.lowercase().to_owned().into();
+    let mut job = table_job(job_context, job_action, database_id, schema, &stored);
     job.query = tidb_ddl_build::partition_interval::rewritten_query(
         job_context.ddl_query(),
         planned.interval_rewrite.as_ref(),
     )
     .into();
     // Go `initJobReorgMetaFromVariables` with `setReorgParam`.
-    job.reorg_meta = Some(GoShared::new(
-        super::add_index::init_job_reorg_meta_from_variables(
-            job_context,
-            &schema.go_to_lower(),
-            &stored,
-            reorg_store,
-            true,
-            false,
-            false,
-        )?,
-    ));
+    super::add_index::init_job_reorg_meta_from_variables(
+        job_context,
+        &mut job,
+        &schema.go_to_lower(),
+        &stored,
+        reorg_store,
+        true,
+        false,
+        false,
+    )?;
     let args = tidb_model::TablePartitionArgs {
         part_names: GoField::new(GoSharedSlice::from_vec(
             part_names.into_iter().map(Into::into).collect(),
@@ -407,7 +402,7 @@ fn reorg_partition_info(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     part_info: &tidb_model::partition::PartitionInfo,
 ) -> Result<TableInfo, DdlPlanError> {
-    let mut info = checked_job_table(txn, active, true)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, true)?.read().clone();
     if active.job.schema_state == SchemaState::NONE {
         let partition = match &info.partition {
             Some(partition) => partition.clone(),
@@ -436,7 +431,7 @@ fn reorg_table_step(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     database_id: i64,
-    info: &TableInfo,
+    info: &mut TableInfo,
     start_ts: u64,
 ) -> Result<DdlWrite, DdlPlanError> {
     let modifies = active.job.type_ != ActionType::ACTION_REORGANIZE_PARTITION;
@@ -660,7 +655,7 @@ pub(super) fn on_reorganize_partition(
             active.job.schema_state = SchemaState::DELETE_ONLY;
             partition.write().ddl_state = SchemaState::DELETE_ONLY;
             check_table_info_or_cancel(active, &mut info)?;
-            let mut write = reorg_table_step(txn, active, database_id, &info, start_ts)?;
+            let mut write = reorg_table_step(txn, active, database_id, &mut info, start_ts)?;
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback1").is_some_and(|val| val.bool()) {
                 return rollback_reorganize_partition_with_err(
                     txn,
@@ -738,7 +733,7 @@ pub(super) fn on_reorganize_partition(
             }
             active.job.schema_state = SchemaState::WRITE_ONLY;
             partition.write().ddl_state = SchemaState::WRITE_ONLY;
-            let write = reorg_table_step(txn, active, database_id, &info, start_ts)?;
+            let write = reorg_table_step(txn, active, database_id, &mut info, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::WRITE_ONLY => {
@@ -751,7 +746,7 @@ pub(super) fn on_reorganize_partition(
             }
             active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
             partition.write().ddl_state = SchemaState::WRITE_REORGANIZATION;
-            let write = reorg_table_step(txn, active, database_id, &info, start_ts)?;
+            let write = reorg_table_step(txn, active, database_id, &mut info, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::WRITE_REORGANIZATION => {
@@ -826,7 +821,7 @@ pub(super) fn on_reorganize_partition(
             // writes.
             active.job.schema_state = SchemaState::DELETE_REORGANIZATION;
             partition.write().ddl_state = SchemaState::DELETE_REORGANIZATION;
-            let write = reorg_table_step(txn, active, database_id, &info, start_ts)?;
+            let write = reorg_table_step(txn, active, database_id, &mut info, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::DELETE_REORGANIZATION => {
@@ -843,7 +838,7 @@ pub(super) fn on_reorganize_partition(
             }
             active.job.schema_state = SchemaState::PUBLIC;
             partition.write().ddl_state = SchemaState::PUBLIC;
-            let write = reorg_table_step(txn, active, database_id, &info, start_ts)?;
+            let write = reorg_table_step(txn, active, database_id, &mut info, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::PUBLIC => {
@@ -866,8 +861,8 @@ pub(super) fn on_reorganize_partition(
                 .collect::<Vec<_>>();
             {
                 let mut partition = partition.write();
-                partition.dropping_definitions = Vec::new().into();
-                partition.adding_definitions = Vec::new().into();
+                partition.dropping_definitions = Default::default();
+                partition.adding_definitions = Default::default();
                 partition.ddl_state = SchemaState::NONE;
                 partition.ddl_action = ActionType::ACTION_NONE;
                 partition.original_partition_ids_order = Vec::new().into();
@@ -946,7 +941,7 @@ pub(super) fn on_reorganize_partition(
             let mut write = table_step_with_diff(txn,
                 active,
                 database_id,
-                &info,
+                &mut info,
                 true,
                 start_ts,
                 |diff| {
@@ -1139,8 +1134,7 @@ fn do_partition_reorg_work(
         ));
     }
     match outcome.map(|outcome| (&outcome.result, outcome.partition_phase)) {
-        // Only an index reorganization answers an error.
-        Some((ReorgResult::Error(error) | ReorgResult::StepError(error), _)) => Err(error.clone()),
+        Some((ReorgResult::StepError(error), _)) => Err(error.clone()),
         // Go `getReorgInfoFromPartitions`: the first visit persists the
         // snapshot and the handle.
         None if active.job.snapshot_version == 0 => Ok(
@@ -1193,19 +1187,19 @@ fn do_partition_reorg_work(
                 None => PartitionReorgWork::Done,
             })
         }
-        Some((
-            ReorgResult::Failed {
-                code,
-                message,
-                rows,
-                identity,
-            },
-            _,
-        )) => {
+        Some((ReorgResult::Failed { error, rows }, _)) => {
             active.job.row_count = *rows;
-            Ok(PartitionReorgWork::Failed(crate::cluster_ddl::reorg_failure(
-                *code, message, *identity,
-            )))
+            if crate::real_tikv_ddl::is_txn_retryable_job_error(error) {
+                return Err(error.clone());
+            }
+            tidb_ddl_logutil::ddl_logger().warn(
+                "reorg partition job failed, convert job to rollback",
+                &[
+                    tidb_log::Field::string("job", active.job.to_string()),
+                    tidb_logutil::zap_error(error),
+                ],
+            );
+            Ok(PartitionReorgWork::Failed(error.clone()))
         }
         Some((ReorgResult::Checked(_) | ReorgResult::AutoPaused { .. } | ReorgResult::Built(_), _)) => Err(DdlPlanError::Encode(
             "a partition reorganization got a check's outcome".to_owned(),
@@ -1237,7 +1231,7 @@ fn rollback_reorganize_partition_with_err(
     if active.job.schema_state == SchemaState::NONE {
         return Err(cancel_ddl_job(active, error));
     }
-    let info = checked_job_table(txn, active, true)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, true)?.read().clone();
     let partition = info
         .partition
         .clone()
@@ -1318,7 +1312,7 @@ fn rollback_reorganize_partition_with_err(
     ));
     active.job.fill_args(Some(args.clone()));
     let database_id = active.job.schema_id;
-    let write = reorg_table_step(txn, active, database_id, &info, start_ts)?;
+    let write = reorg_table_step(txn, active, database_id, &mut info, start_ts)?;
     active.job.state = JobState::ROLLINGBACK;
     super::step_savepoint::keep_rollback_transition(txn, write.schema_version);
     Ok(PersistedDdlActionStep {

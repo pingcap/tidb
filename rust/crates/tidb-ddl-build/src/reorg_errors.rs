@@ -34,6 +34,7 @@ pub fn gen_key_exists_err(
     {
         key = &key[4..];
     }
+    let index_name = format!("{}.{}", table.name.original(), index.name.original());
     let text = tidb_table::tables::index_entries::gen_index_value_from_index(
         tidb_datatype::new_collation_enabled(),
         key,
@@ -41,11 +42,22 @@ pub fn gen_key_exists_err(
         table,
         index,
     )
-    .map_or_else(|_| key.to_vec(), |values| values.join(&b'-'));
-    tidb_kv::kv_errors::ERR_KEY_EXISTS.fast_gen_by_args(&[
-        tidb_goruntime::decode_go_utf8_lossy(&text).into(),
-        format!("{}.{}", table.name.original(), index.name.original()).into(),
-    ])
+    .map(|values| values.join(&b'-'))
+    .unwrap_or_else(|error| {
+        use tidb_goruntime::go_hex::encode_to_string;
+        tidb_ddl_logutil::ddl_logger().warn(
+            "decode index key value / column value failed",
+            &[
+                tidb_log::Field::string("index", index_name.as_str()),
+                tidb_log::Field::string("key", encode_to_string(key)),
+                tidb_log::Field::string("value", encode_to_string(value)),
+                tidb_log::Field::string("error", error.into_mysql_error().to_string()),
+            ],
+        );
+        key.to_vec()
+    });
+    tidb_kv::kv_errors::ERR_KEY_EXISTS
+        .fast_gen_by_args(&[tidb_goruntime::decode_go_utf8_lossy(&text).into(), index_name.into()])
 }
 
 /// Go `updateColumnWorker.reformatErrors`: a truncation or too-long value

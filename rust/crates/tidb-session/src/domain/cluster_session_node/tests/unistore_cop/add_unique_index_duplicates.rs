@@ -595,6 +595,6 @@ fn test_add_expression_index_rollback() {
     assert!(reorg_ran && rollback_synced);
     tk.must_query("select * from t1 order by c1;")
         .check(["2 2 2", "4 4 4", "5 80 80", "6 3 3", "8 8 8", "20 20 20", "160 160 160"]);
-    // The reorg information is cleaned up.
-    tk.must_query(&format!("select count(*) from mysql.tidb_ddl_reorg where job_id = {job_id}")).check(["0"]);
+    // The reorg information is cleaned up, after the job is in history.
+    tk.eventually_must_query_and_check(&format!("select count(*) from mysql.tidb_ddl_reorg where job_id = {job_id}"), &["0"]);
 }

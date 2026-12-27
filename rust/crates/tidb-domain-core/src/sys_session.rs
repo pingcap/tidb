@@ -101,17 +101,6 @@ pub type DomainSysSessionPool = tidb_syssession::AdvancedSessionPool<dyn DomainS
 /// internal sessions.
 pub type DxfSessionPool = tidb_syssession::AdvancedSessionPool<dyn tidb_dxf_storage::SessionContext>;
 
-/// A statistics session's failure as its MySQL error: a statement's own, or
-/// an unknown error naming any other failure.
-pub fn stats_session_sql_error(
-    error: tidb_sqlexec::SqlExecError,
-) -> tidb_store_driver_error::sql_query_error::SqlQueryError {
-    match error.downcast::<tidb_store_driver_error::sql_query_error::SqlQueryError>() {
-        Ok(error) => *error,
-        Err(error) => tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(error.to_string()),
-    }
-}
-
 /// [`StatsPool`] owning its pool, for work that outlives a borrow of the
 /// domain (the init-stats range workers' threads).
 pub struct OwnedStatsPool(pub std::sync::Arc<DomainSysSessionPool>);
@@ -121,7 +110,7 @@ impl tidb_stats_handle_storage::stats_read_writer::StatsSessionPool for OwnedSta
         &self,
         f: &mut dyn FnMut(&dyn tidb_stats_handle_util::StatsSessionContext) -> Result<(), tidb_sqlexec::SqlExecError>,
         flags: &[i32],
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         StatsPool {
             session_pool: Some(&self.0),
         }
@@ -141,12 +130,12 @@ impl tidb_stats_handle_storage::stats_read_writer::StatsSessionPool for StatsPoo
         &self,
         f: &mut dyn FnMut(&dyn tidb_stats_handle_util::StatsSessionContext) -> Result<(), tidb_sqlexec::SqlExecError>,
         flags: &[i32],
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         let pool = self.session_pool.ok_or_else(|| {
-            tidb_store_driver_error::sql_query_error::SqlQueryError::unknown("the node's domain is closed")
+            tidb_terror::MysqlError::unknown("the node's domain is closed")
         })?;
         tidb_stats_handle_util::call_with_sctx(pool.as_ref(), |sctx| f(sctx), flags)
-            .map_err(stats_session_sql_error)
+            .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
     }
 }
 

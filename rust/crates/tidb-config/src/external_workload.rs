@@ -48,16 +48,16 @@ impl ExternalWorkloadRole {
 #[serde(default)]
 pub struct ExternalWorkload {
     /// Whether external workload coordination is enabled.
-    #[serde(rename = "enable")]
+    #[serde(rename = "enable", skip_serializing_if = "crate::config_tree::marshal::omit_empty")]
     pub enable: bool,
     /// The role of this instance.
-    #[serde(rename = "role")]
+    #[serde(rename = "role", skip_serializing_if = "crate::config_tree::marshal::omit_empty")]
     pub role: ExternalWorkloadRole,
     /// The serving pool name.
-    #[serde(rename = "tidb-pool")]
+    #[serde(rename = "tidb-pool", skip_serializing_if = "crate::config_tree::marshal::omit_empty")]
     pub tidb_pool: String,
     /// The external workload controller address.
-    #[serde(rename = "controller-addr")]
+    #[serde(rename = "controller-addr", skip_serializing_if = "crate::config_tree::marshal::omit_empty")]
     pub controller_addr: String,
 }
 

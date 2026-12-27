@@ -19,6 +19,20 @@ use serde::{Deserialize, Deserializer};
 
 use crate::go_base64;
 
+/// The kind of a JSON value as `encoding/json` names it in
+/// `UnmarshalTypeError.Value`.
+#[must_use]
+pub fn value_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
 /// `deserialize_with`: `null` leaves a field at its zero value.
 ///
 /// # Errors

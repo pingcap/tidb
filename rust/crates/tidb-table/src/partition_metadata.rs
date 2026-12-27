@@ -275,14 +275,15 @@ pub fn partition_spec_from_metadata(
                 })?;
             // Go keeps the stored `PartitionInfo.Expr` text as it is; restoring
             // the parsed form again would bracket it a second time.
-            let (built, dependencies) = build_stored_expression(
-                table_name,
-                &expr,
+            let resolver = crate::generated_column::TableColumnResolver::with_like_default_escape(
                 names,
                 types,
-                &ctx.get_expr_ctx().get_eval_ctx().time_zone(),
+                ctx.get_expr_ctx().get_eval_ctx().time_zone(),
                 ctx.get_expr_ctx().get_eval_ctx().like_default_escape(),
-            )?;
+            )
+            .with_qualifier(table_name.to_owned());
+            let built = rewrite_partition_expr(&expr, &resolver)?;
+            let dependencies = resolver.dependency_names();
             let kind = match kind {
                 PartitionType::RANGE => {
                     // Go's loader reads each bound with `strconv`
@@ -361,49 +362,27 @@ pub fn partition_spec_from_metadata(
 }
 
 
-/// Go `generateHashPartitionExpr`'s build of the stored `PartitionInfo.Expr`
-/// against the table's own columns: parsed and built, never re-judged (the
-/// whitelist and the no-column rule are `checkPartitionFuncValid`'s, which
-/// only the DDL runs). Returns the evaluable form and the columns it reads.
-fn build_stored_expression(
-    table_name: &str,
+/// The build of a partitioning expression against the table's columns, which
+/// `resolver` holds: parsed and built, never judged (the whitelist and the
+/// no-column rule are `checkPartitionFuncValid`'s, which only the DDL runs).
+///
+/// # Errors
+/// 1054 for an unknown column.
+pub fn rewrite_partition_expr(
     expr: &tidb_ast::Expr,
-    names: &[String],
-    types: &[FieldType],
-    zone: &tidb_datatype::SessionTimeZone,
-    like_default_escape: u8,
-) -> Result<(tidb_expr::expression::Expression, Vec<String>), MysqlError> {
-    let resolver = crate::generated_column::TableColumnResolver::with_like_default_escape(
-        names,
-        types,
-        zone.clone(),
-        like_default_escape,
-    )
-    .with_qualifier(table_name.to_owned());
-    let unknown_column = |name: &str| {
-        tidb_terror::MysqlError::from_terror(
-            &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                tidb_hack::go_to_lower(tidb_hack::go_to_lower(name)).into(),
-                ("partition function".to_owned()).to_string().into(),
-            ]),
-        )
-    };
-    let built = tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver).map_err(|_| {
-        match resolver.missing_name() {
-            // Go's `extractColumns` quotes the folded name.
-            Some(name) => unknown_column(&name),
-            None => tidb_terror::MysqlError::unknown(
-                "this partition expression is not supported yet".to_owned(),
-            ),
-        }
-    })?;
+    resolver: &crate::generated_column::TableColumnResolver<'_>,
+) -> Result<tidb_expr::expression::Expression, MysqlError> {
+    let built = tidb_expr::column_resolver::rewrite_expr_resolved(expr, resolver);
     // A rewrite can succeed while a branch failed to resolve only if the
     // resolver was never consulted, so the missing name is still the
-    // authority on 1054.
+    // authority on 1054. Go's `extractColumns` quotes the folded name.
     if let Some(name) = resolver.missing_name() {
-        return Err(unknown_column(&name));
+        return Err(MysqlError::from_terror(&tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+            tidb_hack::go_to_lower(&name).into(),
+            "partition function".into(),
+        ])));
     }
-    Ok((built, resolver.dependency_names()))
+    built.map_err(|_| MysqlError::unknown("this partition expression is not supported yet".to_owned()))
 }
 
 /// Go `generateRangePartitionExpr`'s bounds when a stored bound is not a

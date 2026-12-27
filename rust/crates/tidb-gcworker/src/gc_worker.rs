@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, FixedOffset, Local};
 use tidb_log::{Field, Value};
 use tikv_client::pd_keyspace::is_keyspace_using_keyspace_level_gc;
-use tikv_client::proto::keyspacepb::{keyspace_meta, KeyspaceMeta, KeyspaceState};
+use tikv_client::proto::keyspacepb::{KeyspaceMeta, KeyspaceState};
 use tikv_client::proto::metapb;
 use tikv_client::request::Keyspace;
 
@@ -144,13 +144,6 @@ pub(crate) fn gc_variable_comments(key: &str) -> &'static str {
         GC_SCAN_LOCK_MODE_KEY => "Mode of scanning locks, \"physical\" or \"legacy\".(Deprecated)",
         // Go indexes a map; a missing key is the empty string.
         _ => "",
-    }
-}
-
-fn keyspace_id_of(meta: &KeyspaceMeta) -> u32 {
-    match meta.keyspace {
-        Some(keyspace_meta::Keyspace::Id(id)) => id,
-        _ => 0,
     }
 }
 
@@ -293,7 +286,7 @@ impl GcWorker {
             .store
             .keyspace_meta()
             .as_ref()
-            .map_or(NULL_KEYSPACE_ID, keyspace_id_of);
+            .map_or(NULL_KEYSPACE_ID, KeyspaceMeta::get_id);
         let desc = format!(
             "host:{host_name}, pid:{}, start at {}",
             std::process::id(),
@@ -699,7 +692,7 @@ impl GcJobContext {
             .store
             .keyspace_meta()
             .as_ref()
-            .map_or(NULL_KEYSPACE_ID, keyspace_id_of);
+            .map_or(NULL_KEYSPACE_ID, KeyspaceMeta::get_id);
         logger().info(
             "start keyspace delete range",
             &[
@@ -1171,7 +1164,7 @@ impl GcJobContext {
         // DROP DATABASE prefix. Keyspace zero is distinct from a V1 store.
         let affinity_codec = match self.deps.store.keyspace_meta() {
             Some(meta) => Keyspace::Enable {
-                keyspace_id: keyspace_id_of(&meta),
+                keyspace_id: meta.get_id(),
             },
             None => Keyspace::Disable,
         };
@@ -1660,13 +1653,13 @@ impl GcJobContext {
                 }
                 let codec = match tikv_client::tikv::ApiV2Codec::new(
                     tikv_client::tikv::KeyMode::Txn,
-                    keyspace_id_of(keyspace),
+                    keyspace.get_id(),
                 ) {
                     Ok(codec) => codec,
                     Err(error) => {
                         let error = GcError::new(format!(
                             "failed to find codec for keyspace when trying to resolve locks for it, keyspaceID: {}, keyspaceName: {}: {error}",
-                            keyspace_id_of(keyspace),
+                            keyspace.get_id(),
                             keyspace.name
                         ));
                         logger().warn(
@@ -1697,11 +1690,9 @@ impl GcJobContext {
                 }
             }
 
-            let next_keyspace_id = keyspace_id_of(
-                keyspace_batch
+            let next_keyspace_id = keyspace_batch
                     .last()
-                    .expect("the loop runs only on a non-empty batch"),
-            ) + 1;
+                    .expect("the loop runs only on a non-empty batch").get_id() + 1;
             if next_keyspace_id > MAX_KEYSPACE_ID {
                 break;
             }
@@ -2154,7 +2145,7 @@ pub(crate) fn do_gc_affinity_groups(
     let outcome = (|| -> GcResult<()> {
         let mut injected: (i64, Option<tidb_model::Job>) = (range.job_id, None);
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob", &mut injected);
-        let history_job = match injected.1 {
+        let mut history_job = match injected.1 {
             Some(job) => job,
             None => {
                 if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC").is_some()
@@ -2165,7 +2156,7 @@ pub(crate) fn do_gc_affinity_groups(
                 session.history_job(range.job_id)?.ok_or_else(|| ddl_job_not_found(range.job_id))?
             }
         };
-        let group_ids = tidb_ddl::ddl_affinity::resolve_retired_affinity_group_ids(codec, &history_job)
+        let group_ids = tidb_ddl::ddl_affinity::resolve_retired_affinity_group_ids(codec, &mut history_job)
             .map_err(GcError::new)?;
         if group_ids.is_empty() {
             return Ok(());

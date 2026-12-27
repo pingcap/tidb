@@ -32,6 +32,8 @@ use crate::real_tikv_ddl::{ClusterDdlError, DdlJobDoneChMap};
 pub(crate) struct JobSubmitResult {
     pub(crate) job_id: i64,
     pub(crate) action: ActionType,
+    /// The submitted job's text, unless it was merged.
+    pub(crate) job: Option<String>,
     /// The id of the table this submission created, when its CREATE TABLE
     /// was merged into a CREATE TABLES job.
     pub(crate) merged_table_id: Option<i64>,
@@ -55,6 +57,7 @@ impl JobWrapper {
                 Ok(()) => Ok(JobSubmitResult {
                     job_id: self.spec.job.id,
                     action: self.spec.job.type_,
+                    job: (!merged).then(|| self.spec.job.to_string()),
                     merged_table_id: merged.then(|| merged_table_id(&self.spec, position)).flatten(),
                 }),
                 Err(error) => Err(error.clone()),
@@ -781,6 +784,7 @@ mod tests {
             .send(Ok(JobSubmitResult {
                 job_id: 1,
                 action: ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL,
+                job: None,
                 merged_table_id: None,
             }))
             .unwrap();

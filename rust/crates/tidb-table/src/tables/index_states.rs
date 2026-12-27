@@ -103,7 +103,7 @@ impl IndexState {
     /// Go `getKeysNeedCheckOneRow`'s key for a distinct entry: an index a DDL
     /// is backfilling (not public, backfill state not inapplicable) checks
     /// its temporary key, with the reader's key version (`tempKeyVer`).
-    pub(crate) fn check_key(self, key: Vec<u8>) -> Result<(Vec<u8>, u8), KvTableError> {
+    pub fn check_key(self, key: Vec<u8>) -> Result<(Vec<u8>, u8), KvTableError> {
         if self.is_public() || self.backfill == tidb_model::BackfillState::INAPPLICABLE {
             return Ok((key, TEMP_INDEX_KEY_TYPE_NONE));
         }
@@ -124,38 +124,36 @@ pub(super) fn with_states<'a>(
 }
 
 impl TableCommon {
-    /// The indexes Go's batch checker walks (`t.Indices()` that are
-    /// `IsIndexWritable`): the public ones, then each writable one a DDL is
-    /// still adding or dropping, as the write path orders them.
-    pub(crate) fn writable_unique_check_indexes(&self) -> impl Iterator<Item = (&Index, IndexState)> {
+    /// The indexes Go's batch checker walks (the unique ones of `t.Indices()`
+    /// that are `IsIndexWritable`): the public ones, then each writable one a
+    /// DDL is still adding or dropping, as the write path orders them.
+    pub fn writable_unique_check_indexes(&self) -> impl Iterator<Item = (&Index, IndexState)> {
         with_states(&self.indexes, &self.nonpublic_indexes)
-            .filter(|(_, state)| state.is_index_writable())
+            .filter(|(index, state)| index.read().unique && state.is_index_writable())
     }
 
     /// Go `FetchDuplicatedHandle` for a distinct key: the handle `key`
     /// already maps to in the transaction, through the temporary index's
     /// history for a temporary key.
-    pub(crate) fn fetch_duplicated_handle(
+    pub fn fetch_duplicated_handle(
         &self,
         store: &dyn TableStorage,
-        key: &[u8],
+        key: &Key,
         reader_temp_key_ver: u8,
     ) -> Result<Option<Handle>, KvTableError> {
-        if tidb_tablecodec::table_key::is_temp_index_key(key) {
+        if tidb_tablecodec::table_key::is_temp_index_key(key.as_ref()) {
             return Ok(self.fetch_duplicated_handle_for_temp_index_key(store, key, reader_temp_key_ver)?.0);
         }
         let Some(value) = self.get_key_in_txn(store, key)? else {
             return Ok(None);
         };
-        let handle = decode_handle_in_index_value(&value).map_err(|e| KvTableError::Decode(format!("{e:?}")))?;
-        let handle = handle.ok_or_else(|| KvTableError::Decode("index value contains no handle".to_owned()))?;
-        Ok(Some(handle))
+        super::index_entries::handle_of_index_value(&value).map(Some)
     }
 
     /// Go `getKeyInTxn`: the value the transaction sees, `None` for absent
     /// (or deleted).
-    pub(super) fn get_key_in_txn(&self, store: &dyn TableStorage, key: &[u8]) -> Result<Option<Vec<u8>>, KvTableError> {
-        match store.get(&Key::from_bytes(key.to_vec())) {
+    pub fn get_key_in_txn(&self, store: &dyn TableStorage, key: &Key) -> Result<Option<Vec<u8>>, KvTableError> {
+        match store.get(key) {
             Ok(value) if value.is_empty() => Ok(None),
             Ok(value) => Ok(Some(value)),
             Err(StorageError::NotFound) => Ok(None),
@@ -170,7 +168,7 @@ impl TableCommon {
     pub(super) fn fetch_duplicated_handle_for_temp_index_key(
         &self,
         store: &dyn TableStorage,
-        temp_key: &[u8],
+        temp_key: &Key,
         reader_temp_key_ver: u8,
     ) -> Result<(Option<Handle>, Option<Vec<u8>>), KvTableError> {
         let decode_error = |error| KvTableError::Encode(format!("{error:?}"));
@@ -225,12 +223,12 @@ impl TableCommon {
         }
         // A different-handle delete can also leave a stale normal key for a
         // missing row. A global index's entry names its row's partition.
-        let row_key = tidb_tablecodec::table_key::encode_row_key(
+        let row_key = Key::from_bytes(tidb_tablecodec::table_key::encode_row_key(
             origin_handle
                 .partition_id()
-                .unwrap_or_else(|| tidb_tablecodec::table_key::decode_table_id(temp_key)),
+                .unwrap_or_else(|| tidb_tablecodec::table_key::decode_table_id(temp_key.as_ref())),
             &origin_handle.clone().encoded(),
-        );
+        ));
         if self.get_key_in_txn(store, &row_key)?.is_none() {
             return Ok((None, Some(temp_raw)));
         }
@@ -242,12 +240,12 @@ impl TableCommon {
     fn fetch_origin_duplicated_handle(
         &self,
         store: &dyn TableStorage,
-        temp_key: &[u8],
+        temp_key: &Key,
     ) -> Result<Option<Handle>, KvTableError> {
-        let mut origin_key = temp_key.to_vec();
+        let mut origin_key = temp_key.as_ref().to_vec();
         temp_index_key_to_index_key(&mut origin_key)
             .map_err(|error| KvTableError::Encode(format!("{error:?}")))?;
-        let Some(origin) = self.get_key_in_txn(store, &origin_key)? else {
+        let Some(origin) = self.get_key_in_txn(store, &Key::from_bytes(origin_key))? else {
             return Ok(None);
         };
         decode_handle_in_index_value(&origin).map_err(|error| KvTableError::Encode(format!("{error:?}")))

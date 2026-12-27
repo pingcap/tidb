@@ -51,6 +51,7 @@ mod serde_shared_slices;
 mod setting_builder;
 pub mod table;
 pub mod table_info;
+mod table_info_holder;
 pub mod table_mode;
 
 pub use action_type::{ActionType, ACTION_MAP};
@@ -152,5 +153,6 @@ pub use table::{
     TableLockTpInfo, TableNameInfo, TempTableType, TiFlashReplicaInfo, ViewInfo,
     DEFAULT_TTL_JOB_INTERVAL, OLD_DEFAULT_TTL_JOB_INTERVAL, STARTER_DEFAULT_TTL_JOB_INTERVAL,
 };
+pub use table_info_holder::TableInfoHolder;
 pub use table_info::{TableInfo, TABLE_INFO_VERSION5};
 pub use table_mode::{AlterTableModeTarget, TableMode};

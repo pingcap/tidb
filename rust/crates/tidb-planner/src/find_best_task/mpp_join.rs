@@ -156,10 +156,7 @@ fn child_avg_row_size(child: &LogicalPlan, ctx: &DispatchContext<'_>) -> Option<
         .schema()
         .into_iter()
         .flat_map(|schema| &schema.columns)
-        .map(|column| RowSizeColumn {
-            stats: hist.column(column.unique_id),
-            estimated_width: 0.0,
-        })
+        .map(|column| RowSizeColumn::of(column, Some(hist)))
         .collect();
     Some(get_avg_row_size(&columns, hist.pseudo(), hist.realtime_count(), false, false, ctx.enable_chunk_rpc))
 }
@@ -369,7 +366,7 @@ fn try_to_get_mpp_hash_join(
     if prop.task_tp != TaskType::Root && prop.task_tp != TaskType::Mpp {
         return Vec::new();
     }
-    let join_type_name = LogicalJoin::join_type_name(op.join_type);
+    let join_type_name = op.join_type.string();
     if !tidb_expr::infer_pushdown::is_push_down_enabled(
         &ctx.expr_pushdown_blacklist,
         join_type_name,

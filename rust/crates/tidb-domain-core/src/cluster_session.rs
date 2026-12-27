@@ -1248,10 +1248,7 @@ impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {
         let mut info =
             with_meta_reader(&mut snapshot, |m| m.table(db_id, table_id))?.ok_or_else(|| {
                 ClusterCatalogError::Sql(tidb_terror::MysqlError::from_terror(
-                    &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.fast_gen_by_args(&[
-                        format!("(Schema ID {db_id})").into(),
-                        format!("(Table ID {table_id})").into(),
-                    ]),
+                    &tidb_infoschema::err_table_not_exists(&format!("(Schema ID {db_id})"), &format!("(Table ID {table_id})")),
                 ))
             })?;
         normalize_diff_loaded_table_info(&mut info);

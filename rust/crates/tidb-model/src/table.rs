@@ -74,56 +74,39 @@ mod ast_enum_serde {
 
 /// Serde adapter for `auth.UserIdentity`, which has no `json` tags in Go and
 /// so marshals under its Go field names, and no serde impls in `tidb-parser`.
-mod user_identity_serde {
+pub mod user_identity_serde {
     use super::UserIdentity;
 
     #[derive(serde::Serialize)]
-    struct Wire {
-        #[serde(rename = "Username", default)]
-        username: String,
-        #[serde(rename = "Hostname", default)]
-        hostname: String,
-        #[serde(rename = "CurrentUser", default)]
+    #[serde(rename_all = "PascalCase")]
+    struct Wire<'a> {
+        username: &'a str,
+        hostname: &'a str,
         current_user: bool,
-        #[serde(rename = "AuthUsername", default)]
-        auth_username: String,
-        #[serde(rename = "AuthHostname", default)]
-        auth_hostname: String,
-        #[serde(rename = "AuthPlugin", default)]
-        auth_plugin: String,
-    }
-
-    impl From<&UserIdentity> for Wire {
-        fn from(user: &UserIdentity) -> Self {
-            Wire {
-                username: user.username.clone(),
-                hostname: user.hostname.clone(),
-                current_user: user.current_user,
-                auth_username: user.auth_username.clone(),
-                auth_hostname: user.auth_hostname.clone(),
-                auth_plugin: user.auth_plugin.clone(),
-            }
-        }
+        auth_username: &'a str,
+        auth_hostname: &'a str,
+        auth_plugin: &'a str,
     }
 
     /// A Go nil `*auth.UserIdentity` marshals as `null`.
-    pub fn serialize<S: serde::Serializer>(
-        value: &Option<Box<UserIdentity>>,
+    pub fn serialize<U: std::ops::Deref<Target = UserIdentity>, S: serde::Serializer>(
+        value: &Option<U>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        match value {
-            Some(user) => serde::Serialize::serialize(&Wire::from(&**user), serializer),
-            None => serializer.serialize_none(),
-        }
+        let wire = value.as_deref().map(|user| Wire {
+            username: &user.username,
+            hostname: &user.hostname,
+            current_user: user.current_user,
+            auth_username: &user.auth_username,
+            auth_hostname: &user.auth_hostname,
+            auth_plugin: &user.auth_plugin,
+        });
+        serde::Serialize::serialize(&wire, serializer)
     }
 }
 
 fn parse_go_time<E: serde::de::Error>(text: &str) -> Result<DateTime<FixedOffset>, E> {
     tidb_go_time_layout::parse_rfc3339(text).map_err(serde::de::Error::custom)
-}
-
-fn go_zero_time() -> DateTime<FixedOffset> {
-    DateTime::parse_from_rfc3339("0001-01-01T00:00:00Z").expect("Go's zero time is valid RFC3339")
 }
 
 /// Decodes a Go `time.Time` field into its existing value. `time.Time` owns a
@@ -199,14 +182,14 @@ pub struct StatsWindowSettings {
     /// The window start time.
     #[serde(
         rename = "window_start",
-        default = "go_zero_time",
+        default = "tidb_go_time_layout::go_zero_time",
         serialize_with = "tidb_go_time_layout::go_time_json::serialize"
     )]
     pub window_start: DateTime<FixedOffset>,
     /// The window end time.
     #[serde(
         rename = "window_end",
-        default = "go_zero_time",
+        default = "tidb_go_time_layout::go_zero_time",
         serialize_with = "tidb_go_time_layout::go_time_json::serialize"
     )]
     pub window_end: DateTime<FixedOffset>,
@@ -237,8 +220,8 @@ impl_go_json_deserialize!(StatsWindowSettings);
 impl Default for StatsWindowSettings {
     fn default() -> Self {
         StatsWindowSettings {
-            window_start: go_zero_time(),
-            window_end: go_zero_time(),
+            window_start: tidb_go_time_layout::go_zero_time(),
+            window_end: tidb_go_time_layout::go_zero_time(),
             repeat_type: WindowRepeatType::NEVER,
             repeat_interval: 0,
         }

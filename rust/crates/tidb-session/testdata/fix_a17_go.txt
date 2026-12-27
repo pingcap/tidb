@@ -1,0 +1,319 @@
+## a_default_evaluated_for_every_row_warns_once
+set sql_mode=''
+create table r1(a int, b int, c int not null, d varchar(3) default 'x', e datetime not null)
+insert into r1(a,b) values (1,a),(2,a),(3,a)
+show warnings
+=> RS Warning|1364|Field 'c' doesn't have a default value;Warning|1364|Field 'e' doesn't have a default value
+select * from r1
+=> RS 1|1|0|x|0000-00-00 00:00:00;2|2|0|x|0000-00-00 00:00:00;3|3|0|x|0000-00-00 00:00:00
+insert into r1(a,b) values (1,1),(2,2),(3,3)
+show warnings
+=> RS Warning|1364|Field 'c' doesn't have a default value;Warning|1364|Field 'e' doesn't have a default value
+insert into r1(a,b) values (4,a)
+show warnings
+=> RS Warning|1364|Field 'c' doesn't have a default value;Warning|1364|Field 'e' doesn't have a default value
+insert into r1(a,b) select a+10,b from r1 where a < 3
+show warnings
+=> RS Warning|1364|Field 'c' doesn't have a default value;Warning|1364|Field 'c' doesn't have a default value;Warning|1364|Field 'c' doesn't have a default value;Warning|1364|Field 'c' doesn't have a default value;Warning|1364|Field 'e' doesn't have a default value;Warning|1364|Field 'e' doesn't have a default value;Warning|1364|Field 'e' doesn't have a default value;Warning|1364|Field 'e' doesn't have a default value
+create table r2(a int, c varchar(3) default (uuid()))
+insert into r2(a) values (1),(2),(3)
+show warnings
+=> RS Warning|1406|Data Too Long, field len 3, data len 36;Warning|1406|Data Too Long, field len 3, data len 36;Warning|1406|Data Too Long, field len 3, data len 36
+insert into r2(a) values (1),(a+1),(a+2)
+show warnings
+=> RS Warning|1406|Data Too Long, field len 3, data len 36;Warning|1406|Data Too Long, field len 3, data len 36;Warning|1406|Data Too Long, field len 3, data len 36
+set sql_mode=default
+insert into r1(a,b) values (1,a),(2,a)
+=> ERR 1364 Field 'c' doesn't have a default value
+insert ignore into r1(a,b) values (1,a),(2,a)
+show warnings
+=> RS Warning|1364|Field 'c' doesn't have a default value;Warning|1364|Field 'e' doesn't have a default value
+insert ignore into r2(a) values (1),(a+1),(a+2)
+show warnings
+=> RS Warning|1406|Data Too Long, field len 3, data len 36;Warning|1406|Data Too Long, field len 3, data len 36;Warning|1406|Data Too Long, field len 3, data len 36
+## a_failed_insert_select_consumes_its_auto_ids
+create table ai(a int primary key auto_increment, b int not null)
+insert into ai(b) select v from (select 1 as v union all select null) u order by v desc
+=> ERR 1048 Column 'b' cannot be null
+insert into ai(b) values (7)
+select * from ai
+=> RS 3|7
+create table src(k int primary key, v int)
+insert into src values (1,1),(2,2),(3,null),(4,4)
+create table ai2(a int primary key auto_increment, b int not null) auto_id_cache 100
+insert into ai2(b) select v from src order by k
+=> ERR 1048 Column 'b' cannot be null
+insert into ai2(b) values (7)
+select * from ai2
+=> RS 4|7
+insert into ai2(b) values (1),(2),(null)
+=> ERR 1048 Column 'b' cannot be null
+insert into ai2(b) values (8)
+select * from ai2
+=> RS 4|7;5|8
+create table ai3(a int primary key auto_increment, b tinyint)
+insert into ai3(b) select v from src order by k
+insert into ai3(b) select v * 100 from src where v is not null order by k
+=> ERR 1690 constant 200 overflows tinyint
+insert into ai3(b) values (9)
+select * from ai3
+=> RS 1|1;2|2;3|NULL;4|4;6|9
+insert into ai3 select a, b from (select 50 as a, 1 as b union all select null, 1000) u order by b
+=> ERR 1690 constant 1000 overflows tinyint
+insert into ai3(b) values (10)
+select * from ai3
+=> RS 1|1;2|2;3|NULL;4|4;51|10;6|9
+insert ignore into ai2(b) select v from src order by k
+show warnings
+=> RS Warning|1048|Column 'b' cannot be null
+select * from ai2
+=> RS 4|7;5|8;6|1;7|2;8|0;9|4
+## a_float_auto_increment_keeps_an_explicit_zero
+create table fa(a double primary key auto_increment, b int)
+create table fb(a float primary key auto_increment, b int)
+set sql_mode='NO_AUTO_VALUE_ON_ZERO'
+insert into fa values (0,1)
+insert into fb values (0,1)
+select * from fa
+=> RS 0|1
+select * from fb
+=> RS 0|1
+replace into fa values (0,2)
+insert into fa values (0,3) on duplicate key update b=4
+select * from fa
+=> RS 0|4
+insert into fa values (null,5),(0.4,6)
+=> ERR 1062 Duplicate entry '0' for key 'fa.PRIMARY'
+select * from fa
+=> RS 0|4
+set sql_mode=default
+insert into fb values (0,7),(0.4,8)
+select * from fb
+=> RS 0|1;1|7;2|8
+## a_deferred_constants_error_belongs_to_its_column
+create table d1(a int, b int)
+prepare p1 from 'insert into d1(a) values (? + 2147483640)'
+set @a=1
+execute p1 using @a
+set @a=100
+execute p1 using @a
+=> ERR 1264 Out of range value for column 'a' at row 1
+prepare p2 from 'insert ignore into d1(a) values (cast(? as unsigned) + 18446744073709551600)'
+set @a=1
+execute p2 using @a
+show warnings
+=> RS Warning|1264|Out of range value for column 'a' at row 1
+set @a=100
+execute p2 using @a
+show warnings
+=> RS Warning|1264|Out of range value for column 'a' at row 1;Warning|1264|Out of range value for column 'a' at row 1
+prepare p3 from 'insert into d1(a) values (cast(? as unsigned) + 18446744073709551600 - 18446744073709551600)'
+set @a=1
+execute p3 using @a
+set @a=100
+execute p3 using @a
+=> ERR 1264 Out of range value for column 'a' at row 1
+prepare p4 from 'insert into d1(a, b) values (1, 1), (2, cast(? as unsigned) + 18446744073709551600 - 18446744073709551600)'
+set @a=1
+execute p4 using @a
+set @a=100
+execute p4 using @a
+=> ERR 1264 Out of range value for column 'b' at row 2
+prepare p5 from 'insert into d1(a, b) values (1, 1), (a, cast(? as unsigned) + 18446744073709551600 - 18446744073709551600)'
+set @a=1
+execute p5 using @a
+set @a=100
+execute p5 using @a
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(cast(100, bigint UNSIGNED BINARY) + 18446744073709551600)'
+prepare p6 from 'replace into d1 set a = cast(? as unsigned) + 18446744073709551600 - 18446744073709551600'
+set @a=1
+execute p6 using @a
+set @a=100
+execute p6 using @a
+=> ERR 1264 Out of range value for column 'a' at row 1
+prepare p7 from 'insert ignore into d1(a, b) values (cast(? as unsigned) + 18446744073709551600 - 18446744073709551600, 5)'
+set @a=1
+execute p7 using @a
+set @a=100
+execute p7 using @a
+show warnings
+=> RS Warning|1264|Out of range value for column 'a' at row 1
+select * from d1
+=> RS 1|1;1|1;1|5;1|5;1|NULL;1|NULL;2147483641|NULL;2147483647|NULL;2147483647|NULL;2|1;NULL|1
+insert into d1(a) values (18446744073709551615 + 1)
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(18446744073709551615 + 1)'
+insert ignore into d1(a) values (18446744073709551615 + 1)
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(18446744073709551615 + 1)'
+show warnings
+=> RS Error|1690|BIGINT UNSIGNED value is out of range in '(18446744073709551615 + 1)'
+insert ignore into d1(a, b) values (1, a + 18446744073709551615)
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.d1.a + 18446744073709551615)'
+insert ignore into d1(a) values (1/0)
+show warnings
+=> RS Warning|1365|Division by 0
+## a_partition_a_row_does_not_match_is_warned_about_once
+create table pt(a int primary key, b int) partition by range(a) (partition p0 values less than (10), partition p1 values less than (20))
+insert into pt values (1,1),(11,11)
+insert ignore into pt values (2,2),(30,30),(12,12),(1,5)
+show warnings
+=> RS Warning|1062|Duplicate entry '1' for key 'pt.PRIMARY';Warning|1526|Table has no partition for value 30
+insert ignore into pt partition(p0) values (3,3),(13,13),(30,30),(1,5)
+show warnings
+=> RS Warning|1062|Duplicate entry '1' for key 'pt.PRIMARY';Warning|1526|Table has no partition for value 30;Warning|1748|Found a row not matching the given partition set
+insert ignore into pt partition(p0) values (30,30),(4,4),(13,13),(1,5) on duplicate key update b = b + 100
+=> ERR 1526 Table has no partition for value 30
+show warnings
+=> RS Error|1526|Table has no partition for value 30;Warning|1526|Table has no partition for value 30;Warning|1748|Found a row not matching the given partition set
+insert ignore into pt values (30,30),(5,5),(1,5) on duplicate key update a = a + 100
+=> ERR 1526 Table has no partition for value 30
+show warnings
+=> RS Error|1526|Table has no partition for value 30;Warning|1526|Table has no partition for value 30
+insert ignore into pt values (1,5) on duplicate key update a = 11
+show warnings
+=> RS Warning|1062|Duplicate entry '11' for key 'pt.PRIMARY'
+replace into pt partition(p0) values (13,13)
+=> ERR 1748 Found a row not matching the given partition set
+replace into pt values (30,1)
+=> ERR 1526 Table has no partition for value 30
+select * from pt
+=> RS 11|11;12|12;1|1;2|2;3|3
+insert ignore into pt partition(p0) select a + 9, b from pt
+show warnings
+=> RS Warning|1526|Table has no partition for value 20;Warning|1526|Table has no partition for value 21;Warning|1748|Found a row not matching the given partition set;Warning|1748|Found a row not matching the given partition set;Warning|1748|Found a row not matching the given partition set
+select * from pt
+=> RS 11|11;12|12;1|1;2|2;3|3
+## a_written_row_id_is_checked_as_in_go
+create table h(a int)
+insert into h(a, _tidb_rowid) values (1, 5)
+=> ERR 1105 insert, update and replace statements for _tidb_rowid are not supported
+set @@tidb_opt_write_row_id = 1
+insert into h(a, _tidb_rowid) values (1, 5)
+insert into h(a, _tidb_rowid) values (2, null),(3, 0)
+insert into h(a, _tidb_rowid) values (4, -3)
+insert into h(a, _tidb_rowid) values (5, 'x')
+=> ERR 1366 Incorrect bigint value: 'x' for column '_tidb_rowid' at row 1
+insert into h(a, _tidb_rowid) values (6, 1.6)
+select a, _tidb_rowid from h
+=> RS 1|5;2|6;3|7;4|-3;6|2
+insert into h(a) values (9)
+select a, _tidb_rowid from h
+=> RS 1|5;2|6;3|7;4|-3;6|2;9|8
+set sql_mode='NO_AUTO_VALUE_ON_ZERO'
+insert into h(a, _tidb_rowid) values (10, 0)
+select a, _tidb_rowid from h
+=> RS 10|0;1|5;2|6;3|7;4|-3;6|2;9|8
+select a, _tidb_rowid from h
+=> RS 10|0;1|5;2|6;3|7;4|-3;6|2;9|8
+set @@tidb_opt_write_row_id = 0
+## an_evaluation_warning_of_a_listed_value_names_its_column
+set sql_mode=''
+create table w(a varchar(10), b int, c date)
+insert into w set a='1x', b=cast(a as signed)
+show warnings
+=> RS Warning|1366|Incorrect int value: '1' for column 'b' at row 1
+insert into w(a,b) values ('2', cast('3y' as signed)), ('4', '5z')
+show warnings
+=> RS Warning|1292|Truncated incorrect INTEGER value: '3y';Warning|1366|Incorrect int value: '5z' for column 'b' at row 2
+insert into w(a,c) values ('2', date_add('2020-13-01', interval 1 day)), ('4', cast('abc' as date))
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '2020-13-1';Warning|1292|Incorrect datetime value: 'abc'
+insert into w(b) values (1/0), ('6' + '7q')
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '7q'
+select * from w
+=> RS 1x|1|NULL;2|3|NULL;2|NULL|NULL;4|5|NULL;4|NULL|NULL;NULL|13|NULL;NULL|NULL|NULL
+set sql_mode=default
+insert ignore into w(b) values (cast('3y' as signed)), (1/0)
+show warnings
+=> RS Warning|1292|Truncated incorrect INTEGER value: '3y';Warning|1365|Division by 0
+insert into w(b) values (cast('3y' as signed))
+=> ERR 1292 Truncated incorrect INTEGER value: '3y'
+insert into w(b) values (1), (1/0)
+=> ERR 1365 Division by 0
+show warnings
+=> RS Error|1365|Division by 0
+## a_generated_columns_cast_error_is_ignored_with_its_row
+create table gi(a int, b tinyint as (a * 100) stored, c varchar(3) as (concat(a, 'xy')))
+insert ignore into gi(a) values (1),(5),(12)
+show warnings
+=> RS Warning|1264|Out of range value for column 'b' at row 2;Warning|1264|Out of range value for column 'b' at row 3;Warning|1406|Data too long for column 'c' at row 3
+select * from gi
+=> RS 12|127|12x;1|100|1xy;5|127|5xy
+insert ignore into gi(a) select 7
+show warnings
+=> RS Warning|1264|Out of range value for column 'b' at row 1
+insert into gi(a) values (1),(5)
+=> ERR 1264 Out of range value for column 'b' at row 2
+insert into gi(a) values (1),(12)
+=> ERR 1264 Out of range value for column 'b' at row 2
+insert into gi(a) select 12
+=> ERR 1264 Out of range value for column 'b' at row 1
+select * from gi
+=> RS 12|127|12x;1|100|1xy;5|127|5xy;7|127|7xy
+set sql_mode=''
+insert into gi(a) values (1),(5),(12)
+show warnings
+=> RS Warning|1264|Out of range value for column 'b' at row 2;Warning|1264|Out of range value for column 'b' at row 3;Warning|1406|Data too long for column 'c' at row 3
+select * from gi
+=> RS 12|127|12x;12|127|12x;1|100|1xy;1|100|1xy;5|127|5xy;5|127|5xy;7|127|7xy
+## the_rows_of_a_batch_are_checked_for_their_partitions_first
+set @@session.tidb_enable_list_partition=1
+create table pk(a int primary key, b int, unique key ub(b, a)) partition by range(a) (partition p0 values less than (10), partition p1 values less than (20))
+insert into pk values (1,1),(11,11)
+insert ignore into pk values (1,2),(50,1),(2,2),(11,3),(60,1)
+show warnings
+=> RS Warning|1062|Duplicate entry '1' for key 'pk.PRIMARY';Warning|1062|Duplicate entry '11' for key 'pk.PRIMARY';Warning|1526|Table has no partition for value 50;Warning|1526|Table has no partition for value 60
+insert ignore into pk partition(p0) values (1,2),(12,1),(3,3),(50,1)
+show warnings
+=> RS Warning|1062|Duplicate entry '1' for key 'pk.PRIMARY';Warning|1526|Table has no partition for value 50;Warning|1748|Found a row not matching the given partition set
+insert into pk partition(p0) values (1,7),(12,1) on duplicate key update b=b+1
+=> ERR 1748 Found a row not matching the given partition set
+select * from pk
+=> RS 11|11;1|1;2|2;3|3
+insert ignore into pk values (1,7),(50,1),(2,7) on duplicate key update b=b+1
+=> ERR 1526 Table has no partition for value 50
+show warnings
+=> RS Error|1526|Table has no partition for value 50;Warning|1526|Table has no partition for value 50
+select * from pk
+=> RS 11|11;1|1;2|2;3|3
+replace into pk values (1,9),(50,1)
+=> ERR 1526 Table has no partition for value 50
+replace into pk partition(p1) values (11,9),(12,9),(3,1)
+=> ERR 1748 Found a row not matching the given partition set
+select * from pk
+=> RS 11|11;1|1;2|2;3|3
+## a_replaced_rows_duplicates_are_all_removed
+create table rr(a int primary key, b int, c varchar(4), d varbinary(5), unique key ub(b), unique key uc(c(2)), unique key ud(d))
+insert into rr values (1,1,'aa',0x0100),(2,2,'bb',0x0200),(3,3,'cc',0x0300),(4,4,'dd',0x00)
+replace into rr values (1,2,'ccx',0x00)
+select row_count()
+=> RS 5
+select a,b,c,hex(d) from rr
+=> RS 1|2|ccx|00
+insert ignore into rr values (9,9,'ccy',0x55),(9,9,'zz',0x00),(1,8,'y',0x77),(7,7,'g',0x0700),(8,8,'h',0x0700)
+show warnings
+=> RS Warning|1062|Duplicate entry '1' for key 'rr.PRIMARY';Warning|1062|Duplicate entry '\x00' for key 'rr.ud';Warning|1062|Duplicate entry '\x07' for key 'rr.ud';Warning|1062|Duplicate entry 'cc' for key 'rr.uc'
+insert into rr values (10,2,'gg',0x0700),(7,2,'q',0x99) on duplicate key update c=concat(c,'k')
+select row_count()
+=> RS 4
+select a,b,c,hex(d) from rr
+=> RS 1|2|ccxk|00;7|7|gk|0700
+create table rc(a varchar(6), b int, primary key(a(2)) clustered, unique key(b))
+insert into rc values ('abc',1),('bcd',2)
+insert ignore into rc values ('abz',5),('q',2),('w',3)
+show warnings
+=> RS Warning|1062|Duplicate entry '2' for key 'rc.b';Warning|1062|Duplicate entry 'abz' for key 'rc.PRIMARY'
+insert into rc values ('abz',5)
+=> ERR 1062 Duplicate entry 'ab' for key 'rc.PRIMARY'
+replace into rc values ('abq',2)
+select * from rc
+=> RS abq|2;w|3
+create temporary table tt(a int primary key, b int unique)
+insert into tt values (1,1),(2,2)
+insert ignore into tt values (1,5),(3,2),(4,4)
+show warnings
+=> RS Warning|1062|Duplicate entry '1' for key 'tt.PRIMARY';Warning|1062|Duplicate entry '2' for key 'tt.b'
+replace into tt values (1,2)
+insert into tt values (9,4) on duplicate key update b=40
+select * from tt
+=> RS 1|2;4|40

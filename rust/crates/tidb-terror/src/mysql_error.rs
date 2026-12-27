@@ -17,7 +17,10 @@
 //! `SHOW WARNINGS`, the log) reads. Lives beside [`tidb_mysql::errors::SqlError`], the
 //! `mysql.SQLError` view it is converted from.
 
-use crate::{TerrorError, TerrorIdentity};
+use std::any::Any;
+use std::sync::Arc;
+
+use crate::{TerrorError, TerrorIdentity, ERR_RESULT_UNDETERMINED};
 
 /// The MySQL error a driver failure becomes on the wire, which is also what
 /// `SHOW WARNINGS` reports for a failed statement.
@@ -46,19 +49,39 @@ pub struct MysqlError {
     /// classes, so the class travels with the error from the raise site that
     /// names the Go definition and is never recovered from the code.
     pub identity: Option<TerrorIdentity>,
-    /// Whether this failure ORIGINATED in expression evaluation. Go's
-    /// statement-error wire behavior is asymmetric: parse/plan/executor
-    /// failures land in the statement warning buffer (`driver_tidb.go`
-    /// `StmtCtx.AppendError`) while expression-evaluation failures do not,
-    /// so the warning-buffer seam needs to tell the two apart.
-    pub(crate) from_evaluation: bool,
     /// The messages Go's `errors.Annotate` / `Annotatef` put in front of
     /// this failure, outermost first and joined by `": "`. Go reports the
     /// CAUSE to the client and in `SHOW WARNINGS` (`errors.Cause`), so the
     /// wire [`Self::message`] stays the cause's; only `Error()`
     /// ([`Self::error_string`]) carries the annotation.
-    pub(crate) annotation: Option<String>,
+    pub annotation: Option<String>,
+    /// The typed error this was rendered from, when one was (Go keeps the
+    /// typed error under its wrapping, `errors.Cause`): a deadlock, which the
+    /// transaction's provider logs before it retries; a failed assertion,
+    /// whose key's history the session logs; a write conflict, whose text the
+    /// session rewrites with table names.
+    cause: Option<ErrorCause>,
 }
+
+/// The typed error under a [`MysqlError`], of whatever layer raised it.
+/// It is provenance, not identity: two failures with the same client-visible
+/// triple are equal whether or not either remembers its cause.
+#[derive(Clone)]
+struct ErrorCause(Box<Arc<dyn Any + Send + Sync>>);
+
+impl std::fmt::Debug for ErrorCause {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ErrorCause")
+    }
+}
+
+impl PartialEq for ErrorCause {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ErrorCause {}
 
 // Cold constructors, as `TerrorError`'s generators are.
 impl MysqlError {
@@ -116,7 +139,7 @@ impl MysqlError {
     pub fn sql_error(code: u16, message: impl Into<String>) -> Self {
         let mut state = [0u8; 5];
         state.copy_from_slice(tidb_mysql::errors::mysql_state(code).as_bytes());
-        Self::with_state(code, state, message)
+        Self::new(code, state, message)
     }
 
     /// A wire triple that remembers its Go identity: the form
@@ -131,33 +154,23 @@ impl MysqlError {
             state,
             message: error.message,
             identity: error.identity,
-            from_evaluation: false,
             annotation: None,
+            cause: None,
         }
     }
 
-    /// Reconstructs an error whose SQLSTATE was carried in from outside this
-    /// module (a stored or wire-level error already holding its state), not
-    /// one raised fresh here. It has no Go class: the stored form does not
-    /// keep one.
-    fn with_state(code: u16, state: [u8; 5], message: impl Into<String>) -> Self {
+    /// The failure of an already-rendered `(code, state, message)` triple,
+    /// which has no Go class.
+    #[cold]
+    pub fn new(code: u16, state: [u8; 5], message: impl Into<String>) -> Self {
         Self {
             code,
             state,
             message: message.into(),
             identity: None,
-            from_evaluation: false,
             annotation: None,
+            cause: None,
         }
-    }
-
-    /// Rebuilds an already-classified `(code, state, message)` triple from
-    /// outside this crate — the stored-wire-error case [`Self::with_state`]
-    /// serves internally, which struct literals outside the crate cannot
-    /// spell (the evaluation-origin field is crate-private by design).
-    #[cold]
-    pub fn from_parts(code: u16, state: [u8; 5], message: impl Into<String>) -> Self {
-        Self::with_state(code, state, message)
     }
 
     /// Go `error.Error()` for this failure: `[<class>:<code>]<message>` for a
@@ -185,15 +198,7 @@ impl MysqlError {
         self
     }
 
-    /// The `errors.Annotate` messages in front of this failure, outermost
-    /// first, when it has any.
-    #[must_use]
-    pub fn annotation(&self) -> Option<&str> {
-        self.annotation.as_deref()
-    }
-
-    /// Replaces the `errors.Annotate` messages in front of this failure: a
-    /// carrier that kept them beside the cause hands them back.
+    /// Replaces the `errors.Annotate` messages in front of this failure.
     #[must_use]
     pub fn with_annotation(mut self, annotation: Option<String>) -> Self {
         self.annotation = annotation;
@@ -216,42 +221,52 @@ impl MysqlError {
         }
     }
 
-    /// Keeps the Go identity a wire-level carrier (`SqlQueryError`,
-    /// `LockSqlError`) brought across a crate boundary.
+    /// The failure with the Go identity it was raised as, if any.
     #[must_use]
-    pub fn with_identity_opt(mut self, identity: Option<TerrorIdentity>) -> Self {
-        self.identity = identity;
+    pub fn with_identity(mut self, identity: impl Into<Option<TerrorIdentity>>) -> Self {
+        self.identity = identity.into();
         self
     }
 
-    /// Re-labels this failure with a different Go identity, keeping its wire
-    /// code, state and message: `ClassTiKV.Synthesize(code, msg)` answers a
-    /// coprocessor error under class `tikv` whatever number reaches the wire.
+    /// Remembers the typed error this failure was rendered from.
     #[must_use]
-    pub fn with_identity(mut self, identity: TerrorIdentity) -> Self {
-        self.identity = Some(identity);
+    pub fn with_cause<T: Any + Send + Sync>(mut self, cause: T) -> Self {
+        self.cause = Some(ErrorCause(Box::new(Arc::new(cause))));
         self
     }
 
-    /// Marks this error as raised by expression evaluation, the class go's
-    /// warning buffer never records (`SELECT CAST('str' AS JSON)` errors
-    /// 3140 with an EMPTY `SHOW WARNINGS`, while a 1054/1062 failure shows
-    /// its own error row there).
+    /// The typed error this failure was rendered from, when it is a `T`
+    /// (Go `errors.Cause` asserted to its type).
     #[must_use]
-    pub fn from_evaluation(mut self) -> Self {
-        self.from_evaluation = true;
-        self
+    pub fn cause_of<T: Any>(&self) -> Option<&T> {
+        self.cause.as_ref()?.0.downcast_ref::<T>()
     }
 
-    /// Whether [`Self::from_evaluation`] marked this error.
+    /// Whether this failure remembers a typed cause.
     #[must_use]
-    pub fn is_from_evaluation(&self) -> bool {
-        self.from_evaluation
+    pub fn has_cause(&self) -> bool {
+        self.cause.is_some()
+    }
+
+    /// The one failure whose answer is "nobody knows", not "it failed": Go
+    /// `terror.ErrResultUndetermined`. A client that receives an ordinary
+    /// error may retry, which applies the statement twice if its commit did
+    /// land.
+    #[must_use]
+    pub fn result_undetermined() -> Self {
+        Self::from_terror(&ERR_RESULT_UNDETERMINED)
+    }
+
+    /// Go `terror.ErrResultUndetermined.Equal(err)`: the caller closes the
+    /// connection without an ERR packet, as Go does.
+    #[must_use]
+    pub fn is_result_undetermined(&self) -> bool {
+        self.equal(&ERR_RESULT_UNDETERMINED)
     }
 
     /// Go's catch-all `ER_UNKNOWN_ERROR` (1105), whose SQLSTATE is HY000.
     pub fn unknown(message: impl Into<String>) -> Self {
-        Self::with_state(1105, *b"HY000", message)
+        Self::new(1105, *b"HY000", message)
     }
 }
 
@@ -277,6 +292,12 @@ impl From<&str> for MysqlError {
     }
 }
 
+impl From<tidb_mysql::errors::SqlError> for MysqlError {
+    #[cold]
+    fn from(error: tidb_mysql::errors::SqlError) -> Self {
+        Self::from_sql_error(error)
+    }
+}
 
 #[cfg(test)]
 mod annotate_tests {

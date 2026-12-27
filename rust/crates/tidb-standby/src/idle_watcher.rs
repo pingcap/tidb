@@ -16,7 +16,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
@@ -42,15 +42,11 @@ pub trait IdleServer: Send + Sync {
     fn set_need_request_mgr_free(&self);
 }
 
-fn now_unix() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs() as i64)
-}
-
 impl LoadKeyspaceController {
     /// Go `OnConnActive`: makes sure `lastActive` is not less than the
     /// current time.
     pub fn on_conn_active(&self) {
-        self.last_active.fetch_max(now_unix(), Ordering::SeqCst);
+        self.last_active.fetch_max(tidb_goruntime::time::unix_now(), Ordering::SeqCst);
     }
 
     /// Go `OnServerCreated`: watches `lastActive` and exits the process if
@@ -71,7 +67,7 @@ impl LoadKeyspaceController {
     /// One tick of Go `OnServerCreated`'s watcher.
     pub(crate) fn check_idle(&self, svr: &dyn IdleServer, max_idle_secs: i64) {
         let last = self.last_active.load(Ordering::SeqCst);
-        if now_unix() - last <= max_idle_secs {
+        if tidb_goruntime::time::unix_now() - last <= max_idle_secs {
             return;
         }
         let conn_count = svr.connection_count();

@@ -619,30 +619,11 @@ impl ClientOptions {
     }
 }
 
-// Go `&http.Client{Timeout: defaultTimeout}` with the TLS transport. As with a
-// Go `tls.Config` carrying `RootCAs`, only the configured CA is trusted.
+// Go `&http.Client{Timeout: defaultTimeout}` with the TLS transport.
 fn build_default_http_client(tls_conf: Option<&SecurityManager>) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder().timeout(DEFAULT_TIMEOUT);
-    if let Some(security) = tls_conf.filter(|security| security.tls_configured()) {
-        let (ca_path, cert_path, key_path) = security.tls_paths();
-        let ca_path =
-            ca_path.ok_or_else(|| Error::StringError("TLS is not configured".to_owned()))?;
-        let ca = std::fs::read(ca_path)?;
-        let certificates = reqwest::Certificate::from_pem_bundle(&ca)
-            .map_err(|error| Error::StringError(format!("failed to append ca certs: {error}")))?;
-        builder = builder.tls_certs_only(certificates);
-        if let (Some(cert_path), Some(key_path)) = (cert_path, key_path) {
-            let certificate = std::fs::read(cert_path)?;
-            let key = std::fs::read(key_path)?;
-            // rustls reads the PEM certificate chain and key directly.
-            let mut pem = certificate;
-            pem.push(b'\n');
-            pem.extend_from_slice(&key);
-            let identity = reqwest::Identity::from_pem(&pem).map_err(|error| {
-                Error::StringError(format!("could not load client key pair: {error}"))
-            })?;
-            builder = builder.identity(identity);
-        }
+    if let Some(tls) = tls_conf.map(SecurityManager::tls_config).transpose()?.flatten() {
+        builder = builder.tls_backend_preconfigured(tls);
     }
     builder
         .build()

@@ -357,13 +357,9 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
         // Go `codecV2.EncodeRequest(CmdBatchCop)`. The task retains its
         // original region ranges for retries.
         let keyspace = self.store.store().keyspace();
-        (cop_req.regions, cop_req.table_regions) = match keyspace {
-            tikv_client::request::Keyspace::Enable { keyspace_id } => {
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
-                    .map_err(|error| QueryResponseError::Source(error.to_string()))?
-                    .encode_batch_coprocessor_regions(&task.regions, &task.partition_table_regions)
-            }
-            _ => (task.regions.clone(), task.partition_table_regions.clone()),
+        (cop_req.regions, cop_req.table_regions) = match keyspace.txn_codec() {
+            Some(codec) => codec.encode_batch_coprocessor_regions(&task.regions, &task.partition_table_regions),
+            None => (task.regions.clone(), task.partition_table_regions.clone()),
         };
         let context = cop_req.context.get_or_insert_with(Default::default);
         context.api_version = keyspace.api_version() as i32;

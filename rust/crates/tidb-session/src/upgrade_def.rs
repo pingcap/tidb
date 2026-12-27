@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use tidb_datatype::Datum;
 use tidb_metadef::system_tables_def as metadef;
 use tidb_sqlescape::SqlArg;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_terror::TerrorError;
 use tidb_vardef::defaults as vardef_defaults;
 use tidb_vardef::tidb_vars as vardef;
@@ -292,7 +292,7 @@ fn err_dup_key_name() -> &'static TerrorError {
 
 /// Go `terror.ErrorEqual(err, target)` for a statement's failure: the same
 /// class and code.
-pub(crate) fn error_equal(error: &SqlQueryError, target: &TerrorError) -> bool {
+pub(crate) fn error_equal(error: &MysqlError, target: &TerrorError) -> bool {
     error.identity == Some(target.identity())
 }
 

@@ -35,6 +35,7 @@ tidb-planner-init = { path = "../../crates/tidb-planner-init" }
 tidb-breakpoint = { path = "../../crates/tidb-breakpoint", features = ["failpoints"] }
 tidb-build-tags = { path = "../../crates/tidb-build-tags", features = ["failpoints", "intest", "testexport"] }
 tidb-cgroup = { path = "../../crates/tidb-cgroup", features = ["failpoints"] }
+tidb-config-kerneltype = { path = "../../crates/tidb-config-kerneltype", features = ["test-kernel"] }
 tidb-copr = { path = "../../crates/tidb-copr", features = ["test-util"] }
 tidb-cpu = { path = "../../crates/tidb-cpu", features = ["failpoints", "intest"] }
 tidb-ddl = { path = "../../crates/tidb-ddl", features = ["failpoints"] }
@@ -84,17 +85,5 @@ tidb-unistore = { path = "../../crates/tidb-unistore", features = ["test-util"] 
 # end dev-unify
 
 [[test]]
-name = "expr_diff"
-path = "tests/expr_diff.rs"
-
-[[test]]
-name = "query_diff"
-path = "tests/query_diff.rs"
-
-[[test]]
-name = "table_diff"
-path = "tests/table_diff.rs"
-
-[[test]]
-name = "many_table_join"
-path = "tests/many_table_join.rs"
+name = "all"
+path = "tests/all.rs"

@@ -688,7 +688,13 @@ impl GlobalSysvars {
     fn cached_global(&self, def: &'static SysVarDef) -> String {
         let value = self.cache
             .get_global_var(&SysVarCacheRebuild(self), def.name)
-            .unwrap_or_else(|_| self.registry_value(def));
+            .unwrap_or_else(|_| {
+                tidb_logutil::bg_logger().info(
+                    "sysvar not in cache yet. sysvar cache may be stale",
+                    &[tidb_log::Field::string("name", def.name)],
+                );
+                self.registry_value(def)
+            });
         // Go session.GetGlobalSysVar: the cache retains the stored value;
         // the accessor does type validation for values written by older
         // versions, without rerunning the variable's Validation hook.
@@ -784,53 +790,12 @@ impl GlobalSysvars {
 
     /// Reads a node-wide value; oracle-backed variables bypass the cached image.
     pub fn get(&self, name: &str) -> Result<String, VarError> {
-        if let Some(value) = self.run_get_global_hook(name) {
-            return Ok(value);
+        match tidb_variable::sysvar::sys_var_index_lookup(name) {
+            Some(index) => self.get_by_registry_index(index),
+            None => self
+                .run_get_global_hook(name)
+                .ok_or_else(|| tidb_variable::error::unknown_system_var(name)),
         }
-        if let Some(provider) = self.own_external_timestamp(name) {
-            return provider.get().map(|ts| ts.to_string()).map_err(VarError::unknown);
-        }
-        let Some(index) = tidb_variable::sysvar::sys_var_index_lookup(name) else {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
-        };
-        let def = tidb_variable::sysvar::sys_var_at(index);
-        // Go's retired partition-statistics concurrency variable has fixed
-        // getters so upgraded persisted values cannot leak a stale setting.
-        if let Some(value) = self.instance_plan_cache_limit_getter(def) {
-            return Ok(value);
-        }
-        if def.name == tidb_vardef::tidb_vars::TIDB_MERGE_PARTITION_STATS_CONCURRENCY {
-            return Ok("1".to_owned());
-        }
-        if self.publishes_runtime_settings {
-            if let Some(value) = runtime_instance_value(self, def) {
-                return Ok(value);
-            }
-            // Go `SysVar.GetGlobal`: the variable's process-wide value is the
-            // live table's answer (a scratch table answers what it stores).
-            if let Some(value) = def.get_global_from_hook(&self.vardef) {
-                return value;
-            }
-        }
-        let snapshot = Arc::clone(
-            &*self
-                .resolved
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        if let Some(value) = snapshot.values.get(index).and_then(|slot| slot.as_ref()) {
-            return Ok(value.to_string());
-        }
-        if snapshot.values.len() == tidb_variable::sysvar::sys_var_count() {
-            // The image is current (a mutation republishes it before releasing
-            // its writer), so an empty slot means "at its registry default".
-            return Ok(tidb_variable::sysvar::effective_default(def));
-        }
-        // A pre-image from `Default`: the cache has not been built yet.
-        Ok(self.unimaged_value(def))
     }
 
     /// A node-wide value before the read image exists (a fresh `Default`
@@ -854,20 +819,7 @@ impl GlobalSysvars {
     /// accessors. INSTANCE and NONE scopes have one node value; only a
     /// SESSION-only variable has no global copy (Go error 1238).
     pub fn get_for_global_scope(&self, name: &str) -> Result<String, VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
-        if !def.has_global_scope() && !def.has_instance_scope() && def.has_session_scope() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_INCORRECT_SCOPE.gen_with_stack_by_args(&[
-                    (name.to_ascii_lowercase()).into(),
-                    "SESSION".into(),
-                ]),
-            ));
-        }
+        let def = tidb_variable::find_sys_var_for_global_read(name)?;
         self.get(name).and_then(|value| global_get_hook(def, &self.vardef, value))
     }
 
@@ -1064,8 +1016,7 @@ impl GlobalSysvars {
 
     /// Reads one variable by its registry position, skipping the name probe
     /// callers already paid (`SessionVars::get_system` resolves the index
-    /// once for both tiers). Same image-then-authoritative fallback as
-    /// [`Self::get`].
+    /// once for both tiers).
     pub fn get_by_registry_index(&self, index: usize) -> Result<String, VarError> {
         let def = tidb_variable::sysvar::sys_var_at(index);
         if let Some(value) = self.run_get_global_hook_at(index, def.name) {
@@ -1077,13 +1028,10 @@ impl GlobalSysvars {
         if let Some(value) = self.instance_plan_cache_limit_getter(def) {
             return Ok(value);
         }
+        // Go's retired partition-statistics concurrency variable has fixed
+        // getters so upgraded persisted values cannot leak a stale setting.
         if def.name == tidb_vardef::tidb_vars::TIDB_MERGE_PARTITION_STATS_CONCURRENCY {
             return Ok("1".to_owned());
-        }
-        if self.publishes_runtime_settings
-            && def.name == tidb_vardef::tidb_vars::REQUIRE_SECURE_TRANSPORT
-        {
-            return self.get(def.name);
         }
         if self.publishes_runtime_settings {
             if let Some(value) = runtime_instance_value(self, def) {
@@ -1103,8 +1051,11 @@ impl GlobalSysvars {
             return Ok(value.to_string());
         }
         if snapshot.values.len() == tidb_variable::sysvar::sys_var_count() {
+            // The image is current (a mutation republishes it before releasing
+            // its writer), so an empty slot means "at its registry default".
             return Ok(tidb_variable::sysvar::effective_default(def));
         }
+        // A pre-image from `Default`: the cache has not been built yet.
         Ok(self.unimaged_value(def))
     }
 
@@ -1150,17 +1101,9 @@ impl GlobalSysvars {
     /// is `errLocalVariable` (1228), the same error a `SET GLOBAL` on a
     /// session-only variable gets.
     pub fn set_instance(&self, name: &str, value: String) -> Result<(), VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        let def = tidb_variable::find_sys_var(name)?;
         if !def.is_read_only() && !def.has_instance_scope() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_LOCAL_VARIABLE
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(tidb_variable::error::local_variable(name));
         }
         self.write(name, value, SCOPE_INSTANCE)
     }
@@ -1295,25 +1238,12 @@ impl GlobalSysvars {
     /// Go `session.SetGlobalSysVar` / `SetInstanceSysVar`: validate the value
     /// and apply its explicit setter hook before notifying the cache.
     fn write(&self, name: &str, value: String, scope: u8) -> Result<(), VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        let def = tidb_variable::find_sys_var(name)?;
         if def.is_read_only() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_INCORRECT_SCOPE.gen_with_stack_by_args(&[
-                    (name.to_ascii_lowercase()).into(),
-                    "read only".into(),
-                ]),
-            ));
+            return Err(tidb_variable::error::incorrect_scope(name, "read only"));
         }
         if !def.has_global_scope() && !def.has_instance_scope() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_LOCAL_VARIABLE
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(tidb_variable::error::local_variable(name));
         }
         let lookup = |sibling: &str| self.get(sibling).ok();
         let validated = def
@@ -1484,25 +1414,12 @@ impl GlobalSysvars {
     /// Restores the registry default (`SET GLOBAL x = DEFAULT` against a
     /// table whose row the default replaces).
     pub fn reset(&self, name: &str) -> Result<(), VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        let def = tidb_variable::find_sys_var(name)?;
         if def.is_read_only() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_INCORRECT_SCOPE.gen_with_stack_by_args(&[
-                    (name.to_ascii_lowercase()).into(),
-                    "read only".into(),
-                ]),
-            ));
+            return Err(tidb_variable::error::incorrect_scope(name, "read only"));
         }
         if !def.has_global_scope() && !def.has_instance_scope() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_LOCAL_VARIABLE
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(tidb_variable::error::local_variable(name));
         }
         if !def.has_global_scope() {
             return self.reset_instance(name);
@@ -1520,25 +1437,12 @@ impl GlobalSysvars {
     /// Restores an INSTANCE-scoped value to its registry default, after the
     /// same scope validation as [`Self::set_instance`].
     pub fn reset_instance(&self, name: &str) -> Result<(), VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        let def = tidb_variable::find_sys_var(name)?;
         if def.is_read_only() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_INCORRECT_SCOPE.gen_with_stack_by_args(&[
-                    (name.to_ascii_lowercase()).into(),
-                    "read only".into(),
-                ]),
-            ));
+            return Err(tidb_variable::error::incorrect_scope(name, "read only"));
         }
         if !def.has_instance_scope() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_LOCAL_VARIABLE
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(tidb_variable::error::local_variable(name));
         }
         if def.has_global_scope() {
             // A `ScopeGlobal|ScopeInstance` variable's one value is its row.
@@ -1636,74 +1540,22 @@ impl GlobalSysvars {
         let _ = self.rebuild_sys_var_cache();
     }
 
-    /// Publishes only the named GLOBAL variables from `fresh`.
-    ///
-    /// The cluster writer uses this as its post-commit fallback when the
-    /// durable whole-image reread fails. Applying only the statement's own
-    /// changed names cannot erase a disjoint concurrent `SET GLOBAL`, while
-    /// `set`/`reset` retain validation aliases and runtime-setting hooks.
-    pub fn publish_global_changes_from(&self, fresh: &Self, changed: &[String]) {
-        let desired = fresh.overrides();
-        for name in changed {
-            if get_sys_var(name).is_none() {
-                // A newer peer may have stored a sysvar this binary does not
-                // know. The cluster loader deliberately skips such rows; a
-                // post-commit fallback must do the same instead of turning a
-                // confirmed durable change into a process panic.
-                continue;
-            }
-            match desired.get(name).cloned() {
-                Some(value) => {
-                    self.set(name, value)
-                        .expect("the committed scratch table contains validated sysvars");
-                }
-                None => {
-                    self.reset(name)
-                        .expect("the committed plan contains registered sysvars");
-                }
-            }
-        }
-    }
-
     /// Replays the INSTANCE-only part of one committed cluster statement into
     /// this node's live table. Mutations retain source order so repeated
     /// assignments to one name have the same last-assignment-wins behavior as
     /// the statement that produced the scratch table.
-    pub fn publish_instance_changes_from_if(
-        &self,
-        fresh: &Self,
-        mut should_publish: impl FnMut(&str) -> bool,
-    ) -> Vec<String> {
+    pub fn publish_instance_changes_from(&self, fresh: &Self) {
         let Some(mutations) = &fresh.instance_mutations else {
-            return Vec::new();
+            return;
         };
-        let mutations = std::mem::take(
-            &mut *mutations
-                .lock()
-                .expect("instance sysvar mutation lock poisoned"),
-        );
-        let mut published = Vec::new();
+        let mutations = std::mem::take(&mut *mutations.lock().expect("instance sysvar mutation lock poisoned"));
         for mutation in mutations {
-            let name = match &mutation {
-                InstanceMutation::Set(name, _) | InstanceMutation::Reset(name) => name,
-            };
-            if !should_publish(name) {
-                continue;
-            }
             match mutation {
-                InstanceMutation::Set(name, value) => {
-                    self.set_instance(&name, value)
-                        .expect("the committed scratch table contains validated instance sysvars");
-                    published.push(name);
-                }
-                InstanceMutation::Reset(name) => {
-                    self.reset_instance(&name)
-                        .expect("the committed scratch table contains registered instance sysvars");
-                    published.push(name);
-                }
+                InstanceMutation::Set(name, value) => self.set_instance(&name, value),
+                InstanceMutation::Reset(name) => self.reset_instance(&name),
             }
+            .expect("the committed scratch table contains validated instance sysvars");
         }
-        published
     }
 
     fn record_instance_mutation(&self, mutation: InstanceMutation) {

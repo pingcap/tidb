@@ -27,6 +27,67 @@ go_answers! { "fix_a14_go.txt":
     create_binding_drops_the_planner_warnings,
     prepare_of_a_begin_reports_the_plan_cache_first,
     quoted_values_is_a_function_call,
+    a_binding_whose_hints_give_no_plan_is_ignored,
+}
+
+/// Go `optimizeNoCache` for a binary EXECUTE, with and without the plan
+/// cache: a binding whose index is gone leaves two warnings and the statement
+/// is planned as it was written (the text protocol's answers are
+/// `a_binding_whose_hints_give_no_plan_is_ignored`).
+#[test]
+fn a_binary_execute_ignores_a_binding_whose_hints_give_no_plan() {
+    use crate::domain::resultset_source::ResultSetSource;
+    use crate::domain::session_api::GeneralExecuteOutcome;
+
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 1);
+    exec_all(
+        &mut tk,
+        &[
+            "create table bf (a int primary key, b int, key ib(b))",
+            "insert into bf values (1,1),(2,2)",
+            "create session binding for select * from bf where b=1 using select * from bf use index(ib) where b=1",
+            "create session binding for update bf set b=b+1 where b=1 using update bf use index(ib) set b=b+1 where b=1",
+            "alter table bf drop index ib",
+        ],
+    );
+    // The displayed rows of a binary EXECUTE with the parameter 1.
+    fn execute(tk: &mut crate::Session, sql: &str) -> String {
+        let statement = tk.node_conn().prepare_general(sql).expect("prepares");
+        let GeneralExecuteOutcome::Rows(mut result) =
+            tk.node_conn().execute_general(&statement, &[tidb_param::PreparedValue::SignedLongLong(1)]).expect("executes")
+        else {
+            return String::new();
+        };
+        let source = result.source();
+        let mut rows = Vec::new();
+        loop {
+            let batch = source.next_batch(8).expect("batch");
+            if batch.is_empty() {
+                break;
+            }
+            rows.extend(batch);
+        }
+        source.finish().expect("finish");
+        source.close().expect("close");
+        displayed(rows).into_iter().map(|row| row.join("|")).collect::<Vec<_>>().join(";")
+    }
+    for cache in ["on", "off"] {
+        exec_all(&mut tk, &[&format!("set tidb_enable_prepared_plan_cache={cache}"), "update bf set b=a"]);
+        assert_eq!(execute(&mut tk, "select * from bf where b=?"), "1|1", "cache {cache}");
+        let warned = answer(&mut tk, "show warnings");
+        assert!(
+            warned.contains(
+                "binding SELECT * FROM `test`.`bf` USE INDEX (`ib`) WHERE `b` = 1 failed: \
+                 [planner:1176]Key 'ib' doesn't exist in table 'bf';Warning|1105|no plan generated from bindings"
+            ),
+            "cache {cache}: {warned}"
+        );
+        execute(&mut tk, "update bf set b=b+1 where b=?");
+        let warned = answer(&mut tk, "show warnings");
+        assert!(warned.contains("binding UPDATE `test`.`bf` USE INDEX (`ib`)"), "cache {cache}: {warned}");
+        assert_eq!(answer(&mut tk, "select b from bf order by a"), "2;2", "cache {cache}");
+    }
 }
 
 /// The statement summary has a TRACE under its own text and label, not its

@@ -64,13 +64,13 @@ pub enum SessionStmt {
 }
 
 impl SessionStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         match self {
             Self::Use(db) => {
                 out.push_str("USE ");
                 out.push_str(&back_quote(db));
             }
-            Self::Set(set) => set.restore_into(out),
+            Self::Set(set) => set.restore_into(out, context),
             Self::SetPassword(set_password) => set_password.restore_into(out),
             Self::SetRole(set_role) => set_role.restore_into(out),
             Self::SetDefaultRole(set_default_role) => set_default_role.restore_into(out),
@@ -105,7 +105,7 @@ impl SessionStmt {
                         if i > 0 {
                             out.push(',');
                         }
-                        expression.restore_into(out);
+                        expression.restore_into_with_context(out, context);
                     }
                 }
             }

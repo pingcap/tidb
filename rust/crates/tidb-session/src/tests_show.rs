@@ -2049,12 +2049,7 @@ fn every_information_schema_cell_matches_its_declared_column_type() {
                     // A Time cell is faithful wherever the column declares a
                     // date or time type.
                     Datum::Time(_) => assert!(
-                        matches!(
-                            field_type.code(),
-                            tidb_datatype::FieldTypeCode::Datetime
-                                | tidb_datatype::FieldTypeCode::Timestamp
-                                | tidb_datatype::FieldTypeCode::Date
-                        ),
+                        field_type.code().is_type_time(),
                         "{name}.{column_name} is declared {:?} but a row holds a Time",
                         field_type.code()
                     ),

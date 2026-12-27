@@ -15,6 +15,7 @@
 //! source has none, by `schema.table`; only a source that is a base table may
 //! be deleted from.
 
+use tidb_model::TableInfoHolder;
 use std::collections::BTreeMap;
 
 use tidb_ast::{DeleteKind, DeleteStmt, Join, JoinNode, TableRef};
@@ -174,8 +175,7 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
             }
             let meta = self.source.try_find_table(database, table)?.ok_or_else(|| {
                 PlanError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .fast_gen_by_args(&[database.into(), table.into()]),
+                    tidb_infoschema::err_table_not_exists(database, table),
                 )
             })?;
             // Go master `buildDelete`: the target by the name it is written.

@@ -39,7 +39,7 @@
 //! which ids are issued, which explicit value rebases, when the domain is
 //! exhausted -- exist once and be the same rules on both.
 //!
-//! The callers that drive the allocator -- `TableCommon::adjust_auto_increment_datum`,
+//! The callers that drive the allocator -- `TableCommon::alloc_auto_increment_value`,
 //! `rebase_auto_increment`, `truncate` -- stay with the table in
 //! `tidb-table` (Go `pkg/table/tables`), above this package.
 
@@ -274,17 +274,6 @@ impl fmt::Display for AutoIdStoreError {
 pub enum AutoIdError {
     /// Go `autoid.ErrAutoincReadFailed` (1467): the column's domain is full.
     Exhausted,
-    /// Go `types.ErrOverflow` (1690) raised by `setDatumAutoIDAndCast`: the
-    /// allocated id does not fit the COLUMN, which is narrower than the
-    /// 64-bit domain the allocator counts in. Distinct from
-    /// [`Exhausted`](AutoIdError::Exhausted): ids remain, this column just
-    /// cannot hold them.
-    OutOfRange {
-        /// The refused id, printed in the column's own domain.
-        value: String,
-        /// The column type's name, as Go `types.TypeStr` prints it.
-        type_name: String,
-    },
     /// The counter's home could not be reached.
     Store(AutoIdStoreError),
 }

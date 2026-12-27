@@ -64,3 +64,59 @@ fn store_liveness() {
         "{err}"
     );
 }
+
+/// Go `TestIsTypeCompatible`, and types whose default length does not fit an
+/// `i32`.
+#[test]
+fn test_is_type_compatible() {
+    use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
+    let tp = FieldType::parser;
+    let flagged = |code, flags| tp(code).with_flags(flags);
+    let varchar = |charset: &str, collate: &str| {
+        tp(FieldTypeCode::Varchar).with_charset_name(charset.to_owned()).with_collation_name(collate.to_owned())
+    };
+    let elems = |elems: &[&str]| tp(FieldTypeCode::Enum).with_elems(elems.iter().map(|elem| (*elem).to_owned()));
+    let (int24, unsigned) = (tp(FieldTypeCode::Int24), flagged(FieldTypeCode::Int24, FieldTypeFlags::UNSIGNED));
+    let timestamp = tp(FieldTypeCode::Timestamp);
+    let not_null = flagged(FieldTypeCode::Timestamp, FieldTypeFlags::NOT_NULL);
+    let blob = tp(FieldTypeCode::Blob);
+    let long_blob = tp(FieldTypeCode::LongBlob);
+    for (name, src, target, expected) in [
+        ("unsigned source", &unsigned, &int24, (false, true)),
+        ("unsigned target", &int24, &unsigned, (false, true)),
+        ("NOT NULL to nullable", &not_null, &timestamp, (true, true)),
+        ("nullable to NOT NULL", &timestamp, &not_null, (false, true)),
+        ("both NOT NULL", &not_null, &not_null, (true, true)),
+        ("evaluation type", &int24, &tp(FieldTypeCode::Float), (false, true)),
+        ("longer integer", &int24, &tp(FieldTypeCode::Tiny), (false, true)),
+        (
+            "longer string",
+            &tp(FieldTypeCode::Varchar).with_flen(100),
+            &flagged(FieldTypeCode::Varchar, 99),
+            (false, true),
+        ),
+        (
+            "more decimals",
+            &tp(FieldTypeCode::NewDecimal).with_decimal(5),
+            &tp(FieldTypeCode::NewDecimal).with_decimal(4),
+            (false, true),
+        ),
+        ("more elements", &elems(&["a", "b"]), &elems(&["a"]), (false, true)),
+        ("other elements", &elems(&["a", "b"]), &elems(&["a", "c", "d"]), (false, true)),
+        ("charset", &varchar("gbk", ""), &varchar("utf8", ""), (false, true)),
+        ("collation", &varchar("utf8", "utf8_bin"), &varchar("utf8", "utf8_general_ci"), (true, false)),
+        (
+            "shorter string",
+            &varchar("utf8", "utf8_bin").with_flen(10),
+            &varchar("utf8", "utf8_bin").with_flen(11),
+            (true, true),
+        ),
+        ("BLOB to LONGBLOB", &blob, &long_blob, (true, true)),
+        ("LONGBLOB to BLOB", &long_blob, &blob, (false, true)),
+        ("written LONGBLOB length", &long_blob.clone().with_flen(4_294_967_295), &long_blob, (true, true)),
+        ("fewer elements", &elems(&["a", "b"]), &elems(&["a", "b", "c"]), (true, true)),
+        ("fewer decimals", &timestamp, &timestamp.clone().with_decimal(3), (true, true)),
+    ] {
+        assert_eq!(is_type_compatible(src, target), expected, "{name}");
+    }
+}

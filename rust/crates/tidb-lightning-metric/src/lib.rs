@@ -221,16 +221,7 @@ impl Common {
 
     /// Registers all common collectors.
     pub fn register_to(&self, registry: &dyn Registry) {
-        registry.must_register(vec![
-            Box::new(self.chunk_counter.clone()),
-            Box::new(self.bytes_counter.clone()),
-            Box::new(self.rows_counter.clone()),
-            Box::new(self.row_read_seconds_histogram.clone()),
-            Box::new(self.row_encode_seconds_histogram.clone()),
-            Box::new(self.block_deliver_seconds_histogram.clone()),
-            Box::new(self.block_deliver_bytes_histogram.clone()),
-            Box::new(self.block_deliver_kv_pairs_histogram.clone()),
-        ]);
+        registry.must_register(self.collectors());
     }
 
     /// Unregisters all common collectors.

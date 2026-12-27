@@ -235,8 +235,10 @@ fn test_coprocessor_priority() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sent = Arc::clone(&seen);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
-        if let Some(request) = request.as_any().downcast_ref::<coprocessor::Request>() {
-            sent.lock().unwrap().push(request.context.as_ref().map_or(0, |context| context.priority));
+        // The test's statements only, not those of the node's own loops.
+        let request = request.as_any().downcast_ref::<coprocessor::Request>();
+        if let Some(context) = request.and_then(|request| request.context.as_ref()).filter(|context| !context.request_source.contains("internal")) {
+            sent.lock().unwrap().push(context.priority);
         }
     })));
     let mut wrong = Vec::new();

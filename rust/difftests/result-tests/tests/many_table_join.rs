@@ -79,8 +79,6 @@
 //! cartesian until the OS kills the process. That is a memory-accounting
 //! gap, not a join-planning one, and nothing in this file addresses it.
 
-// Runs on jemalloc, as the server binary does.
-use tidb_jemalloc as _;
 
 use std::time::{Duration, Instant};
 
@@ -362,5 +360,3 @@ fn an_equality_is_executed_whatever_it_is_spelled_like() {
     }
 }
 
-// Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
-tidb_planner_init::link!();

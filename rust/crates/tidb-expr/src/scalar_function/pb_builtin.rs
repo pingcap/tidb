@@ -71,11 +71,7 @@ fn slice_int_column(arg: &Expression, row: Row<'_>) -> Option<usize> {
     let Expression::Column(column) = arg else {
         return None;
     };
-    if !matches!(
-        column.get_static_type()?.code(),
-        FieldTypeCode::Tiny | FieldTypeCode::Short | FieldTypeCode::Int24
-            | FieldTypeCode::Long | FieldTypeCode::LongLong | FieldTypeCode::Year
-    ) {
+    if !column.get_static_type()?.code().is_type_integer() {
         return None;
     }
     let index = usize::try_from(column.index).ok()?;
@@ -2208,7 +2204,7 @@ impl PbBuiltin {
                 }
                 if source == EvalType::String
                     && matches!(target, EvalType::Real | EvalType::Decimal)
-                    && super::is_numeric_binary_literal(&args[0])
+                    && crate::builtin::is_binary_literal(&args[0])
                 {
                     return eval_numeric_row(&args[0], ctx, row, target);
                 }

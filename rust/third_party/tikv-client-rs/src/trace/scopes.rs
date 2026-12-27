@@ -6,7 +6,6 @@
 
 use super::{ClientSpanScope, ExecutionDetailsTraceHandler, SendReqSpan, TraceContext};
 use crate::async_util::Cancellation;
-use crate::util::ExecDetails;
 use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
@@ -51,7 +50,6 @@ slots! {
     pub(super) ASYNC_FIRST_SEND: Arc<AtomicBool>,
     pub(super) RPC_SEND_ASYNC: bool,
     pub(super) GRPC_OPEN_TRACING_ENABLED: bool,
-    pub(crate) CURRENT_EXEC_DETAILS: Arc<ExecDetails>,
     pub(crate) RPC_CANCELLATION: Cancellation,
     pub(crate) BACKGROUND_RPC_CANCELLATION: Cancellation,
 }

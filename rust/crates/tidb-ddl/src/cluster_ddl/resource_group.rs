@@ -132,27 +132,25 @@ fn group_step(
     update: ResourceGroupUpdate,
     finished_state: SchemaState,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let meta = txn.meta();
-    write(&meta).map_err(|error| job_meta_error(&meta, error))?;
-    let action_type = active.job.type_;
-    let schema_id = active.job.schema_id;
-    let (schema_version, diff) = update_schema_version(
-        &meta,
-        active,
-        SchemaDiff {
-            action_type,
-            schema_id,
-            ..SchemaDiff::default()
-        },
-    )?;
+    let mut write = super::placement_policy::versioned_object_write(txn, active, write)?;
     active
         .job
-        .finish_db_job(JobState::DONE, finished_state, schema_version, None);
-    let mut write = job_only_write(active.job.id, Vec::new());
-    write.schema_version = schema_version;
-    write.diff = diff;
+        .finish_db_job(JobState::DONE, finished_state, write.schema_version, None);
     write.resource_group_update = Some(update);
     Ok(action_step(write))
+}
+
+/// Go `resourcegroup.NewGroupFromOptions` in a job step: settings that do
+/// not convert cancel the job.
+fn job_group_proto(
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    group: &tidb_model::ResourceGroupInfo,
+) -> Result<tidb_proto::resource_manager::ResourceGroup, DdlPlanError> {
+    resource_group_proto(group).map_err(|error| {
+        tidb_ddl_logutil::ddl_logger()
+            .warn("convert to resource group failed", &[tidb_logutil::zap_error(error.to_string())]);
+        cancel_ddl_job(active, error)
+    })
 }
 
 /// Go `onCreateResourceGroup`.
@@ -161,7 +159,7 @@ pub(super) fn on_create_resource_group(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let mut group = group_args(active)?;
-    let proto = resource_group_proto(&group).map_err(|error| cancel_ddl_job(active, error))?;
+    let proto = job_group_proto(active, &group)?;
     group.state = SchemaState::PUBLIC;
     active.job.schema_id = group.id;
     group_step(
@@ -180,7 +178,7 @@ pub(super) fn on_alter_resource_group(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let altered = group_args(active)?;
-    let proto = resource_group_proto(&altered).map_err(|error| cancel_ddl_job(active, error))?;
+    let proto = job_group_proto(active, &altered)?;
     let mut group = stored_group(catalog, active, altered.id)?.clone();
     group.settings = altered.settings;
     group_step(

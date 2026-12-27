@@ -41,21 +41,16 @@ pub enum DmlStmt {
 }
 
 impl DmlStmt {
-    /// Appends the DML statement's canonical SQL to `out`.
-    pub(crate) fn restore_into(&self, out: &mut String) {
-        self.restore_into_with_context(out, &RestoreContext::default());
-    }
-
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         match self {
             Self::Insert(insert) => insert.restore_into_with_context(out, context),
             Self::Update(update) => update.restore_into_with_context(out, context),
             Self::Delete(delete) => delete.restore_into_with_context(out, context),
-            Self::ImportInto(import) => import.restore_into(out),
-            Self::LoadData(load) => load.restore_into(out),
-            Self::Batch(batch) => batch.restore_into(out),
-            Self::DistributeTable(distribute) => distribute.restore_into(out),
-            Self::Call(call) => call.restore_into(out),
+            Self::ImportInto(import) => import.restore_into(out, context),
+            Self::LoadData(load) => load.restore_into(out, context),
+            Self::Batch(batch) => batch.restore_into(out, context),
+            Self::DistributeTable(distribute) => distribute.restore_into(out, context),
+            Self::Call(call) => call.restore_into(out, context),
         }
     }
 }
@@ -70,7 +65,7 @@ pub struct CallStmt {
 }
 
 impl CallStmt {
-    fn restore_into(&self, out: &mut String) {
+    fn restore_into(&self, out: &mut String, context: &RestoreContext) {
         out.push_str("CALL ");
         push_name_path(out, &self.name);
         out.push('(');
@@ -78,7 +73,7 @@ impl CallStmt {
             if index > 0 {
                 out.push_str(", ");
             }
-            arg.restore_into(out);
+            arg.restore_into_with_context(out, context);
         }
         out.push(')');
     }
@@ -114,11 +109,11 @@ pub enum BatchDml {
 }
 
 impl BatchDml {
-    fn restore_into(&self, out: &mut String) {
+    fn restore_into(&self, out: &mut String, context: &RestoreContext) {
         match self {
-            Self::Insert(insert) => insert.restore_into(out),
-            Self::Update(update) => update.restore_into(out),
-            Self::Delete(delete) => delete.restore_into(out),
+            Self::Insert(insert) => insert.restore_into_with_context(out, context),
+            Self::Update(update) => update.restore_into_with_context(out, context),
+            Self::Delete(delete) => delete.restore_into_with_context(out, context),
         }
     }
 }
@@ -142,7 +137,7 @@ pub struct BatchDmlStmt {
 }
 
 impl BatchDmlStmt {
-    fn restore_into(&self, out: &mut String) {
+    fn restore_into(&self, out: &mut String, context: &RestoreContext) {
         out.push_str("BATCH ");
         if let Some(column) = &self.shard_column {
             out.push_str("ON ");
@@ -157,7 +152,7 @@ impl BatchDmlStmt {
             BatchDmlDryRun::Query => out.push_str("DRY RUN QUERY "),
             BatchDmlDryRun::SplitDml => out.push_str("DRY RUN "),
         }
-        self.dml.restore_into(out);
+        self.dml.restore_into(out, context);
     }
 }
 

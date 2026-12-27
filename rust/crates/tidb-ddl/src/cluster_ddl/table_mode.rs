@@ -63,10 +63,7 @@ pub fn alter_table_mode_by_id<S: MetaSnapshot>(
         // Go `is.TableByID`: the table by its ID alone.
         let Some(stored) = catalog.table_info_by_id(table_id) else {
             return Err(DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                    schema_name.original().into(),
-                    format!("TableID: {table_id}").into(),
-                ]),
+                tidb_infoschema::err_table_not_exists(schema_name.original(), &format!("TableID: {table_id}")),
             ));
         };
         let stored = stored.read();
@@ -160,7 +157,7 @@ pub(super) fn on_alter_table_mode(
         .map_err(|error| DdlPlanError::Encode(error.to_string()))?
         .ok_or_else(|| DdlPlanError::Encode("alter table mode job has nil args".to_owned()))?;
     let target = args.read().table_mode.get();
-    let mut info = checked_job_table(txn, active, false)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, false)?.read().clone();
     let schema_id = active.job.schema_id;
     match info.mode {
         tidb_model::TableMode::NORMAL
@@ -179,12 +176,12 @@ pub(super) fn on_alter_table_mode(
             }
             info.mode = target;
             let write =
-                update_version_and_table_info(txn, active, schema_id, &info, true, start_ts)?;
+                update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
             active.job.finish_table_job(
                 JobState::DONE,
                 SchemaState::PUBLIC,
                 write.schema_version,
-                Some(GoShared::new(info.clone_like_go())),
+                Some(GoShared::new(info.clone())),
             );
             Ok(action_step(write))
         }
@@ -202,18 +199,14 @@ pub(super) fn on_refresh_meta(
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     tidb_model::get_refresh_meta_args(&mut active.job)
         .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?;
-    let meta = txn.meta();
     let diff = SchemaDiff {
         action_type: active.job.type_,
         schema_id: active.job.schema_id,
         table_id: active.job.table_id,
         ..SchemaDiff::default()
     };
-    let (schema_version, diff) = update_schema_version(&meta, active, diff)?;
+    let write = schema_version_write(txn, active, diff, Vec::new())?;
     active.job.state = JobState::DONE;
     active.job.schema_state = SchemaState::PUBLIC;
-    let mut write = job_only_write(active.job.id, Vec::new());
-    write.schema_version = schema_version;
-    write.diff = diff;
     Ok(action_step(write))
 }

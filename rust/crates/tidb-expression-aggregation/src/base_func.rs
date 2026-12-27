@@ -392,14 +392,7 @@ impl BaseFuncDesc {
             return Err(AggDescError::SumIntArgCount);
         }
         let arg = self.arg0_type(names::SUM_INT)?;
-        if !matches!(
-            arg.code(),
-            FieldTypeCode::Tiny
-                | FieldTypeCode::Short
-                | FieldTypeCode::Int24
-                | FieldTypeCode::Long
-                | FieldTypeCode::LongLong
-        ) {
+        if !arg.code().is_integer_type() {
             return Err(AggDescError::SumIntNonInteger);
         }
         let mut ret = FieldType::new(FieldTypeCode::LongLong);
@@ -449,7 +442,7 @@ impl BaseFuncDesc {
                 let mut ret = FieldType::new(FieldTypeCode::NewDecimal);
                 ret.set_decimal_under_limit(div_prec_incre);
                 let (flen, _) =
-                    tidb_mysql::util::default_field_length_and_decimal(arg.code().mysql_type());
+                    tidb_mysql::util::get_default_field_length_and_decimal(arg.code().mysql_type());
                 ret.set_flen_under_limit(flen + div_prec_incre);
                 ret
             }

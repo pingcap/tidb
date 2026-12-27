@@ -255,7 +255,7 @@ pub fn load_catalog_from_cluster(
     opener: &dyn Storage,
     timeout: Duration,
 ) -> Result<SessionExtendedInfoSchema, ClusterCatalogError> {
-    load_catalog_at_for_mode(opener, timeout, false).map(|(catalog, _)| catalog)
+    load_catalog_at_for_mode(opener, timeout, false, &|_| false).map(|(catalog, _)| catalog)
 }
 
 /// [`load_catalog_from_cluster`] together with the PD timestamp the load read
@@ -267,19 +267,34 @@ pub fn load_catalog_from_cluster_at(
     opener: &dyn Storage,
     timeout: Duration,
 ) -> Result<(SessionExtendedInfoSchema, u64), ClusterCatalogError> {
-    load_catalog_at_for_mode(opener, timeout, tidb_vardef::SCHEMA_CACHE_SIZE.load(std::sync::atomic::Ordering::Acquire) > 0)
+    load_catalog_with_filter_at(opener, timeout, &|_| false)
+}
+
+/// [`load_catalog_from_cluster_at`] without the schemas that
+/// `skip_load_schema` (Go `Filter.SkipLoadSchema`) answers true for.
+pub fn load_catalog_with_filter_at(
+    opener: &dyn Storage,
+    timeout: Duration,
+    skip_load_schema: &dyn Fn(&tidb_model::db::DBInfo) -> bool,
+) -> Result<(SessionExtendedInfoSchema, u64), ClusterCatalogError> {
+    let use_v2 = tidb_vardef::SCHEMA_CACHE_SIZE.load(std::sync::atomic::Ordering::Acquire) > 0;
+    load_catalog_at_for_mode(opener, timeout, use_v2, skip_load_schema)
 }
 
 /// Go Loader.shouldUseV2: domain startup may prepare a lazy image; raw
 /// metadata consumers without a table factory require the complete image.
-fn load_catalog_at_for_mode(opener: &dyn Storage, timeout: Duration, use_v2: bool)
-    -> Result<(SessionExtendedInfoSchema, u64), ClusterCatalogError> {
+fn load_catalog_at_for_mode(
+    opener: &dyn Storage,
+    timeout: Duration,
+    use_v2: bool,
+    skip_load_schema: &dyn Fn(&tidb_model::db::DBInfo) -> bool,
+) -> Result<(SessionExtendedInfoSchema, u64), ClusterCatalogError> {
     load_with_ts(opener, &|mut transaction| {
         let lease_grant_ts = transaction.start_ts();
         let mut catalog = {
             let mut snapshot = TransactionMetaSnapshot::new(transaction.as_mut(), timeout);
             let _total = tidb_metrics::domain::LOAD_SCHEMA_DURATION_TOTAL.start_timer();
-            crate::catalog_reload::load_info_schema_for_mode(&mut snapshot, use_v2)?
+            crate::catalog_reload::load_info_schema_with_filter(&mut snapshot, use_v2, skip_load_schema)?
         };
         if catalog.schema_meta_version() > 0 {
             catalog.set_schema_commit_ts(tidb_meta::transaction::get_schema_diff_commit_ts(opener, catalog.schema_meta_version(), lease_grant_ts).unwrap_or(0));
@@ -413,6 +428,7 @@ pub fn note_reload(
             let version = catalog.schema_meta_version();
             cache.upsert(catalog);
             validator.update(lease_grant_ts, previous_version, version, Some(&changes));
+            cache.post_reload(previous_version, version, &changes);
             crate::catalog_watch::CatalogReloadPass::Diffs(version)
         }
         ReloadedCatalog::Full { catalog, reason } => {

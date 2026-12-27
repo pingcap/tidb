@@ -378,7 +378,7 @@ impl Ingestor {
             && split_keys.len() - 1 >= force_split_threshold)
             .then(|| -> Result<ForceTableSplitRange<'_>> {
                 tidb_log::info("force partition range", &range_fields);
-                let stores = self.importer.all_stores(ctx)?;
+                let stores = self.importer.get_all_stores(ctx)?;
                 Ok(self.force_table_split_range(&start_key, &end_key, &stores))
             })
             .transpose()?;
@@ -1250,7 +1250,7 @@ pub fn check_disk_avail(store: &tikv_client::pd_http::StoreInfo) -> Result<()> {
 /// # Errors
 /// The stores could not be listed, or none answered.
 pub fn get_region_split_size_keys(ctx: &Context, cli: &dyn ImportClient) -> Result<(i64, i64)> {
-    for store in cli.all_stores(ctx)? {
+    for store in cli.get_all_stores(ctx)? {
         if store.status_address.is_empty() || tidb_util_engine::is_tiflash(&store) {
             continue;
         }
@@ -1671,7 +1671,7 @@ mod external_tests {
     }
 
     impl ImportClient for TwoRegions {
-        fn all_stores(&self, _: &Context) -> Result<Vec<metapb::Store>> {
+        fn get_all_stores(&self, _: &Context) -> Result<Vec<metapb::Store>> {
             Ok(self.stores.clone())
         }
         fn split_conf_from_store(&self, _: &Context, host: &str) -> Result<(i64, i64)> {

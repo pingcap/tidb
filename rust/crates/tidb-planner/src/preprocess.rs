@@ -422,15 +422,16 @@ fn pin_prepared_multi_delete_targets(stmt: &mut tidb_ast::Stmt, stmt_db: &str) {
 }
 
 #[cfg(any(test, feature = "test-util"))]
-static PREPROCESS_WALKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+std::thread_local!(static PREPROCESS_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
 
-/// How many statements the preprocessor walked in this process (a cached
-/// prepared DML statement is walked once, not at every execution). A test
-/// hook: production builds keep no count.
+/// How many statements the preprocessor walked on this thread (a cached
+/// prepared DML statement is walked once, not at every execution); the
+/// statements of background workers are not the caller's. A test hook:
+/// production builds keep no count.
 #[cfg(any(test, feature = "test-util"))]
 #[must_use]
 pub fn preprocess_walks() -> u64 {
-    PREPROCESS_WALKS.load(std::sync::atomic::Ordering::Relaxed)
+    PREPROCESS_WALKS.get()
 }
 
 fn preprocess_with(
@@ -439,7 +440,7 @@ fn preprocess_with(
     in_prepare: bool,
 ) -> Result<PreprocessorReturn, PlanError> {
     #[cfg(any(test, feature = "test-util"))]
-    PREPROCESS_WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PREPROCESS_WALKS.set(PREPROCESS_WALKS.get() + 1);
     let mut preprocessor = Preprocessor {
         ctx,
         found_rows: Default::default(),
@@ -489,6 +490,17 @@ impl Preprocessor<'_> {
         use tidb_ast::{AlterTableAction, DdlStmt};
         let prepare_skips = self.in_prepare || self.ctx.in_prepare();
         match ddl {
+            // `handleTableName` asks for a current database before the flag
+            // skips the lookup: the new name needs one before anything is
+            // said about the table itself.
+            DdlStmt::AlterTable(alter)
+                if self.ctx.current_db().is_empty()
+                    && alter.actions.iter().any(|action| {
+                        matches!(action, AlterTableAction::RenameTable { new_name } if new_name.len() == 1)
+                    }) =>
+            {
+                Err(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]).into())
+            }
             DdlStmt::AlterTable(alter)
                 if !prepare_skips
                     && !alter.actions.iter().any(|action| {
@@ -937,6 +949,10 @@ fn admin_schemas(admin: &tidb_ast::AdminStmt, current_db: &str) -> Vec<String> {
             vec![schema(&recover.table)]
         }
         tidb_ast::AdminStmt::RefreshMaterializedView(refresh) => vec![schema(&refresh.view_name)],
+        // Go walks the statement the internal one implements.
+        tidb_ast::AdminStmt::RefreshMaterializedViewImplement(implement) => {
+            vec![schema(&implement.refresh_stmt.view_name)]
+        }
         tidb_ast::AdminStmt::PurgeMaterializedViewLog(purge) => vec![schema(&purge.table)],
         _ => Vec::new(),
     }
@@ -1224,13 +1240,13 @@ impl Preprocessor<'_> {
 ///
 /// `ErrSchemaInReadOnlyMode` for the first read-only database the statement
 /// writes.
-pub fn schema_read_only_checker(stmt: &mut tidb_ast::Stmt, ctx: &dyn PreprocessContext) -> Result<(), PlanError> {
+pub fn schema_read_only_checker(stmt: &tidb_ast::Stmt, ctx: &dyn PreprocessContext) -> Result<(), PlanError> {
     struct Checker<'a>(Preprocessor<'a>);
-    impl Visitor for Checker<'_> {
-        fn enter(&mut self, _node: &mut dyn Any) -> bool {
+    impl tidb_ast::VisitorRef for Checker<'_> {
+        fn enter(&mut self, _node: &dyn Any) -> bool {
             false
         }
-        fn leave(&mut self, node: &mut dyn Any) -> bool {
+        fn leave(&mut self, node: &dyn Any) -> bool {
             self.0.check_schema_read_only_in_stmt(node);
             self.0.err.is_none()
         }
@@ -1244,11 +1260,39 @@ pub fn schema_read_only_checker(stmt: &mut tidb_ast::Stmt, ctx: &dyn PreprocessC
         result: PreprocessorReturn::default(),
         err: None,
     });
-    stmt.accept(&mut checker);
+    stmt.accept_ref(&mut checker);
     match checker.0.err {
         Some(err) => Err(err),
         None => Ok(()),
     }
+}
+
+/// Go `stmtMayHaveSchemaReadOnlyTarget`: whether any node of the statement
+/// may need a database read-only check. Whether a lock clause writes depends
+/// on its type and on the session.
+#[must_use]
+pub fn stmt_may_have_schema_read_only_target(stmt: &tidb_ast::Stmt) -> bool {
+    struct Finder(bool);
+    impl tidb_ast::VisitorRef for Finder {
+        fn enter(&mut self, node: &dyn Any) -> bool {
+            self.0 |= match node.downcast_ref::<tidb_ast::SelectStmt>() {
+                Some(select) => select.lock.is_some(),
+                None => {
+                    node.is::<tidb_ast::DmlStmt>()
+                        || node.is::<tidb_ast::DdlStmt>()
+                        || node.is::<tidb_ast::AdminStmt>()
+                        || node.is::<tidb_ast::ImportIntoStmt>()
+                }
+            };
+            self.0
+        }
+        fn leave(&mut self, _node: &dyn Any) -> bool {
+            !self.0
+        }
+    }
+    let mut finder = Finder(false);
+    stmt.accept_ref(&mut finder);
+    finder.0
 }
 
 /// The base tables of a FROM, outer join sources only (Go
@@ -1413,28 +1457,8 @@ fn check_name_const_args(args: &[tidb_ast::Expr]) -> Result<(), tidb_exprctx::Ev
 
 /// Go `preprocessor.Leave`'s `*driver.ParamMarkerExpr` case: a parameter
 /// marker in a statement that is not being prepared is a syntax error.
-pub fn check_param_marker<N: Visitable + Clone>(node: &N) -> Result<(), tidb_terror::TerrorError> {
-    struct Finder {
-        found: bool,
-    }
-    impl tidb_ast::VisitorRef for Finder {
-        fn enter(&mut self, node: &dyn Any) -> bool {
-            if matches!(
-                node.downcast_ref::<tidb_ast::Expr>(),
-                Some(tidb_ast::Expr::ParamMarker { .. })
-            ) {
-                self.found = true;
-            }
-            self.found
-        }
-        fn leave(&mut self, _node: &dyn Any) -> bool {
-            !self.found
-        }
-    }
-    
-    let mut finder = Finder { found: false };
-    tidb_ast::Visitable::accept_ref(node, &mut finder);
-    if finder.found {
+pub fn check_param_marker(node: &impl Visitable) -> Result<(), tidb_terror::TerrorError> {
+    if tidb_ast::any_expr(node, |expr| matches!(expr, tidb_ast::Expr::ParamMarker { .. })) {
         return Err(unexpected_param_marker());
     }
     Ok(())

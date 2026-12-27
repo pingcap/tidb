@@ -118,10 +118,7 @@ fn optimize_recursive(
                 let (leading_hint, conflicting_leading) =
                     check_and_generate_leading_hint(&result.join_order_hints);
                 if conflicting_leading {
-                    set_hint_warning(
-                        context,
-                        "We can only use one leading hint at most, when multiple leading hints are used, all leading hints will be invalid",
-                    );
+                    context.set_hint_warning("We can only use one leading hint at most, when multiple leading hints are used, all leading hints will be invalid");
                 }
                 if let Some(leading_hint) = leading_hint {
                     if use_greedy {
@@ -134,17 +131,11 @@ fn optimize_recursive(
                             Some(remaining) => group = remaining,
                             None => {
                                 solver.info.other_conditions = original_conditions;
-                                set_hint_warning(
-                                    context,
-                                    "leading hint is inapplicable, check if the leading hint table is valid",
-                                );
+                                context.set_hint_warning("leading hint is inapplicable, check if the leading hint table is valid");
                             }
                         }
                     } else {
-                        set_hint_warning(
-                            context,
-                            "leading hint is inapplicable for the DP join reorder algorithm",
-                        );
+                        context.set_hint_warning("leading hint is inapplicable for the DP join reorder algorithm");
                     }
                 }
                 let reordered = if use_greedy {
@@ -170,10 +161,7 @@ fn optimize_recursive(
             };
         }
         if result.group.len() == 1 && !result.join_order_hints.is_empty() {
-            set_hint_warning(
-                context,
-                "leading hint is inapplicable, check the join type or the join algorithm hint",
-            );
+            context.set_hint_warning("leading hint is inapplicable, check the join type or the join algorithm hint");
         }
     }
     let children = plan.children().to_vec();
@@ -653,12 +641,6 @@ fn restore_schema_if_changed(
     Ok(LogicalPlan::Projection(Box::new(projection)))
 }
 
-fn set_hint_warning(context: &RuleContext<'_>, message: &str) {
-    if let Some(sink) = context.hint_warning_sink {
-        sink.set_hint_warning(message);
-    }
-}
-
 fn check_and_generate_leading_hint(
     hints: &[Arc<tidb_planner_util::misc::JoinHints>],
 ) -> (Option<Arc<tidb_planner_util::misc::JoinHints>>, bool) {
@@ -875,8 +857,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
                 self.info.other_conditions = remaining;
             }
             if join_node_count > 0 && nodes.len() == join_node_count {
-                set_hint_warning(
-                    self.context,
+                self.context.set_hint_warning(
                     "leading hint is inapplicable, check if the leading hint table has join conditions with other tables",
                 );
             }
@@ -1547,6 +1528,7 @@ fn can_reuse_injected_join_expr(expression: &Expression) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use tidb_model::TableInfoHolder;
     use super::*;
     use tidb_planner_core_operator_logicalop::data_source::DataSource;
     use tidb_planner_core_base::PlanIdAllocator;

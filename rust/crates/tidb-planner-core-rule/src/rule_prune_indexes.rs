@@ -15,6 +15,7 @@
 //! Go `pkg/planner/core/rule/rule_prune_indexes.go` at the access-path stage
 //! used by `CollectPredicateColumnsPoint`.
 
+use tidb_model::TableInfoHolder;
 use std::cmp::Ordering;
 use hashbrown::HashSet;
 
@@ -93,11 +94,7 @@ fn discounted_handle_prefix(source: &DataSource, interesting: &[i64]) -> ColumnI
     }
     let mut key = ColumnIds::new();
     if source.pk_is_handle() {
-        if let Some(col) = source.table_columns.iter().find(|col| {
-            col.ret_type
-                .as_deref()
-                .is_some_and(|ty| ty.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
-        }) {
+        if let Some(col) = source.un_mutable_int_handle() {
             key.push(col.id);
         }
     } else if source.is_common_handle() {
@@ -444,6 +441,7 @@ pub fn prune_data_source_with_options(
 
 #[cfg(test)]
 mod tests {
+    use tidb_model::TableInfoHolder;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
 

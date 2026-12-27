@@ -168,13 +168,6 @@ pub fn index_state_analyzable(index: &IndexInfo, enable_ddl_analyze_exec_opt: bo
         || (index.state == SchemaState::WRITE_REORGANIZATION && enable_ddl_analyze_exec_opt)
 }
 
-/// Go `IndexInfo.IsColumnarIndex`: a vector, inverted or full-text index,
-/// which ANALYZE skips with a warning.
-#[must_use]
-pub fn is_columnar_index(index: &IndexInfo) -> bool {
-    index.vector_info.is_some() || index.inverted_info.is_some() || index.full_text_info.is_some()
-}
-
 /// Go `AnalyzeIndexExec` over one physical table's keys of `index`: the
 /// table itself for a special global index, each partition in turn for a
 /// multi-valued one. The keys are summarized by the store through
@@ -224,7 +217,7 @@ where
         resource_group,
         in_restricted_sql: statement.auto_analyze,
         runtime_stats: &statement.runtime_stats,
-        kv_vars: statement.eval_context.kv_vars(),
+        eval_context: &statement.eval_context,
     };
     let (built, count) = exec.analyze_index_pushdown(progress)?;
     Ok(AnalyzeReport {
@@ -329,7 +322,7 @@ fn cluster_analyze_plan(
         // analyzed as an independent index task over its own keys (one per
         // physical table), and a columnar index is skipped with a warning;
         // neither belongs to the column-sampling task.
-        if index.mv_index || is_columnar_index(&index) {
+        if index.mv_index || index.is_columnar_index() {
             continue;
         }
         // Selected columns carry the virtual values evaluated after sample
@@ -679,7 +672,7 @@ mod tests {
         assert_eq!(schema.handle_positions, vec![1, 0]);
         assert_eq!(schema.statistics_slots(&plan), vec![0, 1, 2]);
         let request = schema
-            .request(&plan, &AnalyzeOptions::default(), 0.01, 0, &tidb_datatype::SessionTimeZone::utc())
+            .request(&plan, &AnalyzeOptions::default(), 0.01, 0, &tidb_tblctx::StaticMutateContext::new())
             .unwrap();
         let request: tidb_proto::tipb::AnalyzeReq =
             prost::Message::decode(request.data.as_slice()).unwrap();
@@ -707,7 +700,7 @@ mod tests {
         let plan = cluster_analyze_plan(&table, None, false).unwrap();
         let schema = super::sampling::SamplingSchema::new(&table, &plan).unwrap();
         let request = schema
-            .request(&plan, &AnalyzeOptions::default(), 0.01, 0, &tidb_datatype::SessionTimeZone::utc())
+            .request(&plan, &AnalyzeOptions::default(), 0.01, 0, &tidb_tblctx::StaticMutateContext::new())
             .unwrap();
         let request: tidb_proto::tipb::AnalyzeReq =
             prost::Message::decode(request.data.as_slice()).unwrap();
@@ -738,13 +731,13 @@ mod tests {
         };
         let plan = cluster_analyze_plan(&table, None, false).unwrap();
         let schema = super::sampling::SamplingSchema::new(&table, &plan).unwrap();
-        let zone = tidb_datatype::SessionTimeZone::utc();
-        let request = schema.request(&plan, &AnalyzeOptions::default(), 0.01, 0, &zone).unwrap();
+        let ctx = tidb_tblctx::StaticMutateContext::new();
+        let request = schema.request(&plan, &AnalyzeOptions::default(), 0.01, 0, &ctx).unwrap();
         let request: tidb_proto::tipb::AnalyzeReq = prost::Message::decode(request.data.as_slice()).unwrap();
         let sent = request.col_req.unwrap().columns_info;
         assert_eq!(sent.iter().map(|column| column.default_val.is_some()).collect::<Vec<_>>(), [false, true, false]);
         let mut scanned = tidb_util::misc::columns_to_proto(&schema.columns, false, false, false);
-        tidb_table::tables::scan_from_infos::set_pb_columns_default_value(&zone, &mut scanned, &schema.columns, "t").unwrap();
+        tidb_table::tables::scan_from_infos::set_pb_columns_default_value(&ctx, &mut scanned, &schema.columns, "t").unwrap();
         assert_eq!(sent, scanned);
     }
 

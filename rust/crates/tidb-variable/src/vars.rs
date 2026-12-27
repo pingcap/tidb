@@ -465,6 +465,10 @@ pub struct SessionVars {
     /// transaction, planner-cache, process-list, and wire-status consumers
     /// read this field exactly as Go reads `SessionVars.status`.
     autocommit: bool,
+    /// Go `ctx.Value(schemaReadOnlyBypassKey{})` (bf712cf67f6): the
+    /// databases a trusted internal operation may write while they are
+    /// read-only (`privilege.WithInternalSchemaReadOnlyBypass`), lower-case.
+    pub schema_read_only_bypass: Vec<String>,
     /// Go `SessionVars.EnableDDLAnalyzeExecOpt` is a internal flag to notify
     /// internal session whether we do ddl analyze: such an ANALYZE also
     /// covers the indexes still in write-reorganization.
@@ -1140,6 +1144,7 @@ pub struct SnapshotState {
 impl Default for SessionVars {
     fn default() -> Self {
         Self {
+            schema_read_only_bypass: Vec::new(),
             stmt_warnings: Vec::new(),
             last_txn_info: LastTxnInfo::default(),
             last_commit_ts: 0,
@@ -1416,6 +1421,12 @@ impl SessionVars {
         Ok(())
     }
 
+    /// Go `len(SessionVars.PreparedStmts)`.
+    #[must_use]
+    pub fn prepared_stmt_entries(&self) -> i64 {
+        self.prepared_stmt_entries
+    }
+
     /// Go `SessionVars.RemovePreparedStmt` for a statement this session held.
     pub fn remove_prepared_stmt(&mut self) {
         if self.prepared_stmt_entries > 0 {
@@ -1640,10 +1651,7 @@ impl SessionVars {
     #[inline(never)] // seldom run: kept out of its hot caller
     pub fn set_system_var_with_relaxed_validation(&mut self, name: &str, value: String) -> Result<(), VarError> {
         let Some(def) = get_sys_var(name) else {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(crate::error::unknown_system_var(name));
         };
         let value = def.validate_with_relaxed_validation(&value, SCOPE_SESSION);
         self.set_session_from_hook(def.name.to_owned(), value)
@@ -1806,6 +1814,12 @@ impl SessionVars {
         &self.partition_prune_mode
     }
 
+    /// Go `SessionVars.IsDynamicPartitionPruneEnabled`.
+    #[must_use]
+    pub fn is_dynamic_partition_prune_enabled(&self) -> bool {
+        self.partition_prune_mode() == "dynamic"
+    }
+
     /// Go `SessionVars.EnableINLJoinInnerMultiPattern`.
     #[must_use]
     pub const fn enable_inl_join_inner_multi_pattern(&self) -> bool {
@@ -1816,6 +1830,18 @@ impl SessionVars {
     #[must_use]
     pub const fn tiflash_replica_read(&self) -> tidb_tiflash::ReplicaRead {
         self.tiflash_replica_read
+    }
+
+    /// Go `logutil.Logger(ctx)` of a statement: a connection's id and session
+    /// alias travel in its ctx, an internal session has none.
+    #[must_use]
+    pub fn logger(&self) -> tidb_log::Logger {
+        let logger = tidb_logutil::bg_logger();
+        let Some(connection_id) = self.connection_id.filter(|_| !self.restricted_sql) else {
+            return logger;
+        };
+        let logger = tidb_logutil::with_conn_id(&logger, connection_id);
+        tidb_logutil::with_session_alias(&logger, self.session_alias())
     }
 
     /// Go `SessionVars.SessionAlias`.
@@ -2200,10 +2226,7 @@ impl SessionVars {
     /// equivalent of Go copying a string header out of `SessionVars.systems`.
     pub fn system_value(&self, name: &str) -> Result<Cow<'_, str>, VarError> {
         let Some(index) = crate::sysvar::sys_var_index_lookup(name) else {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(crate::error::unknown_system_var(name));
         };
         self.system_value_at(index)
     }
@@ -2372,10 +2395,7 @@ impl SessionVars {
     /// untouched variable is omitted and the destination keeps its own).
     pub fn get_session_states_system_var(&self, name: &str) -> Result<(String, bool), VarError> {
         let Some(index) = crate::sysvar::sys_var_index_lookup(name) else {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(crate::error::unknown_system_var(name));
         };
         let definition = crate::sysvar::sys_var_at(index);
         // Call GetStateValue first if it exists. Otherwise, call GetSession.
@@ -2684,34 +2704,18 @@ impl SessionVars {
     /// The warnings of the check are dropped here; [`Self::set_system_var`]
     /// is the form that reports them to the statement.
     pub fn set_system(&mut self, name: &str, value: String) -> Result<(), VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        let def = crate::find_sys_var(name)?;
         if def.is_read_only() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_INCORRECT_SCOPE.gen_with_stack_by_args(&[
-                    (name.to_ascii_lowercase()).into(),
-                    "read only".into(),
-                ]),
-            ));
+            return Err(crate::error::incorrect_scope(name, "read only"));
         }
         // Go's `InternalSessionVariable` marker hides this name from explicit
         // `SET SESSION` while retaining its unqualified/internal read path.
         // Keep the SQL setter from bypassing that visibility rule.
         if def.is_internal_session_variable() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(crate::error::unknown_system_var(name));
         }
         if !def.has_session_scope() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_GLOBAL_VARIABLE
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(crate::error::global_variable(name));
         }
         // Go validates siblings through typed SessionVars fields. The textual
         // snapshot value can differ after SetExecutor rolls back a failed SET.
@@ -2740,10 +2744,7 @@ impl SessionVars {
         value: String,
     ) -> Result<(), VarError> {
         if get_sys_var(name).is_none() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            ));
+            return Err(crate::error::unknown_system_var(name));
         }
         self.set_session_from_hook(name.to_ascii_lowercase(), value)
     }
@@ -2824,12 +2825,7 @@ impl SessionVars {
     /// (`globalSystemVariableInitialValue`). A variable without a global scope
     /// answers its compiled default.
     pub fn global_value_for_session_default(&self, name: &str) -> Result<String, VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
+        let def = crate::find_sys_var(name)?;
         let default = crate::sysvar::effective_default(def);
         if !def.has_global_scope() {
             return Ok(default);
@@ -3438,6 +3434,12 @@ impl SessionVars {
 
     /// Go `tidb_enable_shared_lock_promotion`'s `SetSession`.
     pub(crate) fn set_session_tidb_enable_shared_lock_promotion(&mut self, value: &str) -> Result<(), VarError> {
+        if value == "ON" && self.noop_funcs_mode(false) != crate::set_hooks::NoopFuncsMode::Off {
+            tidb_logutil::bg_logger().warn(
+                "tidb_enable_shared_lock_promotion set to on would override tidb_enable_noop_functions on",
+                &[],
+            );
+        }
         self.shared_lock_promotion = value == "ON";
         Ok(())
     }

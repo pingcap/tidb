@@ -94,7 +94,12 @@ impl ClusterTopology {
     /// Go Domain.checkReplicaRead: equal numbers of eligible TiDBs per TiKV zone.
     /// Errors leave the previous decision intact; a different global setting does too.
     pub fn check_replica_read(&self, global_replica_read: &str) -> Result<(), String> {
+        let logger = tidb_logutil::bg_logger();
         if !global_replica_read.eq_ignore_ascii_case("closest-adaptive") {
+            logger.debug(
+                "closest replica read is not enabled, skip check!",
+                &[tidb_log::Field::string("mode", global_replica_read)],
+            );
             return Ok(());
         }
         let local = self.syncer.get_local_server_info();
@@ -104,6 +109,7 @@ impl ClusterTopology {
             .get("zone")
             .filter(|zone| !zone.is_empty());
         let Some(zone) = zone else {
+            logger.debug("server contains no 'zone' label, disable closest replica read", &[]);
             self.adaptive_enabled.store(false, Ordering::Release);
             return Ok(());
         };
@@ -147,7 +153,12 @@ impl ClusterTopology {
             .iter()
             .skip(enabled_count)
             .any(|id| id == &local.static_info.id);
-        self.adaptive_enabled.store(enabled, Ordering::Release);
+        if self.adaptive_enabled.swap(enabled, Ordering::AcqRel) != enabled {
+            logger.info(
+                "tidb server adaptive closest replica read is changed",
+                &[tidb_log::Field::new("enable", tidb_log::Value::Bool(enabled))],
+            );
+        }
         Ok(())
     }
 

@@ -46,7 +46,7 @@ use tidb_ddl_build::plan_error::DdlPlanError;
 
 use tidb_store_driver_txn::cluster_table_storage::{LockKeysOutcome, SessionTransaction};
 use tidb_ddl_jobsubmit::finish_insert_attempt;
-use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
+use tidb_terror::MysqlError;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 
 pub(crate) mod add_index_reorg;
@@ -84,12 +84,12 @@ pub enum ClusterDdlError {
     ConcurrentSchemaChange {
         /// The version this statement planned to produce.
         planned_version: i64,
-        /// TiKV's own conflict diagnostic.
-        detail: String,
+        /// The conflict, as the store reported it.
+        error: MysqlError,
     },
     /// A determinate commit failure with the exact driver error identity Go
     /// exposes through `ToTiDBErr`.
-    Commit(LockSqlError),
+    Commit(MysqlError),
     /// Publication reached a terminal state that is not a commit, so the
     /// catalog change cannot be reported as done.
     NotCommitted(String),
@@ -103,7 +103,7 @@ pub enum ClusterDdlError {
     /// built, so the change was abandoned before anything was published.
     Backfill(DdlPlanError),
     /// An index value failed evaluation or violated a SQL constraint.
-    IndexBackfill(LockSqlError),
+    IndexBackfill(MysqlError),
     /// A CHECK schema phase is durable but not yet acknowledged by every
     /// registered node, so advancing would violate the two-version invariant.
     SchemaSync(String),
@@ -116,12 +116,13 @@ impl fmt::Display for ClusterDdlError {
             Self::Transaction(error) => write!(formatter, "catalog transaction: {error}"),
             Self::ConcurrentSchemaChange {
                 planned_version,
-                detail,
+                error,
             } => write!(
                 formatter,
                 "another DDL changed the catalog while this statement was preparing schema \
                  version {planned_version}; this node performs DDL as the single catalog \
-                 writer and refuses to interleave: {detail}"
+                 writer and refuses to interleave: {}",
+                error.message
             ),
             // Go `pkg/parser/terror/terror.go:265-269`:
             // `mysql.Message("execution result undetermined", nil)`.
@@ -328,7 +329,7 @@ pub trait IndexBackfiller: Sync {
         _plan: &tidb_ddl_build::session_pool::ForeignKeyCheck,
         _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
-    ) -> Result<(), LockSqlError> {
+    ) -> Result<(), MysqlError> {
         Err(foreign_key_check_unavailable())
     }
 
@@ -340,10 +341,10 @@ pub trait IndexBackfiller: Sync {
         _plan: &ExchangePartitionValidation,
         _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
-    ) -> Result<(), LockSqlError> {
-        Err(LockSqlError::from(tidb_terror::MysqlError::unknown(
+    ) -> Result<(), MysqlError> {
+        Err(tidb_terror::MysqlError::unknown(
             "this path cannot validate an exchanged partition's rows",
-        )))
+        ))
     }
 
     /// Go `checkCacheTableSize` for an `ALTER TABLE ... CACHE`: the table's
@@ -353,7 +354,7 @@ pub trait IndexBackfiller: Sync {
         _table: &tidb_model::TableInfo,
         _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
-    ) -> Result<(), LockSqlError> {
+    ) -> Result<(), MysqlError> {
         Err(cache_table_check_unavailable())
     }
 
@@ -367,10 +368,10 @@ pub trait IndexBackfiller: Sync {
         _schema: &str,
         _table: &tidb_model::TableInfo,
         _column_id: i64,
-    ) -> Result<bool, LockSqlError> {
-        Err(LockSqlError::from(tidb_terror::MysqlError::unknown(
+    ) -> Result<bool, MysqlError> {
+        Err(tidb_terror::MysqlError::unknown(
             "this path cannot read a table's rows",
-        )))
+        ))
     }
 
     /// Runs one ADD INDEX reorganization step over `snapshot`, staging the
@@ -381,10 +382,10 @@ pub trait IndexBackfiller: Sync {
         _work: AddIndexReorgWork<'_>,
         _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
-    ) -> Result<AddIndexReorgAnswer, LockSqlError> {
-        Err(LockSqlError::from(tidb_terror::MysqlError::unknown(
+    ) -> Result<AddIndexReorgAnswer, MysqlError> {
+        Err(tidb_terror::MysqlError::unknown(
             "this path cannot reorganize an index",
-        )))
+        ))
     }
 
     /// Go `indexIngestWorker`'s table and index condition checkers, which
@@ -393,10 +394,10 @@ pub trait IndexBackfiller: Sync {
         &self,
         _reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
         _cop_ctx: Arc<tidb_ddl_copr::CopContext>,
-    ) -> Result<Box<dyn IngestChunkEncoder>, LockSqlError> {
-        Err(LockSqlError::from(tidb_terror::MysqlError::unknown(
+    ) -> Result<Box<dyn IngestChunkEncoder>, MysqlError> {
+        Err(tidb_terror::MysqlError::unknown(
             "this path cannot encode index entries",
-        )))
+        ))
     }
 
     /// The node's live row-ID allocators, for the `mysql.*` rows the owner
@@ -502,7 +503,7 @@ pub trait IngestChunkEncoder: Send {
         physical_id: i64,
         chunk: &tidb_chunk::chunk::Chunk,
         skip_conditions: bool,
-    ) -> Result<Vec<tidb_ddl_build::table_backfill::IndexKV>, LockSqlError>;
+    ) -> Result<Vec<tidb_ddl_build::table_backfill::IndexKV>, MysqlError>;
 }
 
 /// See [`IndexBackfiller::reorg_add_index`].
@@ -512,23 +513,23 @@ pub enum AddIndexReorgAnswer {
     /// What a batch did.
     Batch(tidb_ddl_build::backfilling::ReorgBatch),
     /// What a column check found: `None` when every row fits.
-    Checked(Option<LockSqlError>),
+    Checked(Option<MysqlError>),
     /// A task's actual end key.
     EndKey(Vec<u8>),
 }
 
 /// The default for a backfiller that cannot read a table's stored bytes.
-fn cache_table_check_unavailable() -> LockSqlError {
-    LockSqlError::from(tidb_terror::MysqlError::unknown(
+fn cache_table_check_unavailable() -> MysqlError {
+    tidb_terror::MysqlError::unknown(
         "this path cannot measure a table for ALTER TABLE ... CACHE",
-    ))
+    )
 }
 
 /// The default for a backfiller that cannot read a child and its parent.
-fn foreign_key_check_unavailable() -> LockSqlError {
-    LockSqlError::from(tidb_terror::MysqlError::unknown(
+fn foreign_key_check_unavailable() -> MysqlError {
+    tidb_terror::MysqlError::unknown(
         "this path cannot check a foreign key's existing rows",
-    ))
+    )
 }
 
 
@@ -692,12 +693,13 @@ pub fn get_job_check_interval(action: ActionType, i: usize) -> (Duration, bool) 
         | ActionType::ACTION_MODIFY_COLUMN
         | ActionType::ACTION_REORGANIZE_PARTITION
         | ActionType::ACTION_REMOVE_PARTITIONING
-        | ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
+        | ActionType::ACTION_ALTER_TABLE_PARTITIONING
+        | ActionType::ACTION_CREATE_MATERIALIZED_VIEW => {
             get_interval_from_policy(SLOW_DDL_INTERVAL_POLICY, i)
         }
-        ActionType::ACTION_CREATE_TABLE | ActionType::ACTION_CREATE_SCHEMA => {
-            get_interval_from_policy(FAST_DDL_INTERVAL_POLICY, i)
-        }
+        ActionType::ACTION_CREATE_TABLE
+        | ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW
+        | ActionType::ACTION_CREATE_SCHEMA => get_interval_from_policy(FAST_DDL_INTERVAL_POLICY, i),
         _ => get_interval_from_policy(NORMAL_DDL_INTERVAL_POLICY, i),
     }
 }
@@ -735,6 +737,22 @@ pub(crate) fn is_retryable_job_error(error: &DdlPlanError, error_count: i64, lim
     error_count.wrapping_add(1) < limit && crate::index::is_retryable_error(error, true)
 }
 
+/// Go `kv.IsTxnRetryableError` of an error's identity.
+fn is_txn_retryable_identity(identity: Option<tidb_terror::TerrorIdentity>) -> bool {
+    [
+        &tidb_kv::kv_errors::ERR_TXN_RETRYABLE,
+        &tidb_kv::kv_errors::ERR_WRITE_CONFLICT,
+        &tidb_kv::kv_errors::ERR_WRITE_CONFLICT_IN_TI_DB,
+    ]
+    .iter()
+    .any(|retryable| identity == Some(retryable.identity()))
+}
+
+/// Go `kv.IsTxnRetryableError` of a job's error.
+pub(crate) fn is_txn_retryable_job_error(error: &DdlPlanError) -> bool {
+    is_txn_retryable_identity(error.identity())
+}
+
 // Go worker.loadGlobalVars uses an independent session: a SET GLOBAL committed
 // after the action snapshot must affect this error. Failed refresh retains the
 // process value published by the previous refresh or local SET GLOBAL.
@@ -758,12 +776,7 @@ pub(crate) fn refresh_ddl_error_count_limit(
     match refreshed {
         Ok(Some(limit)) => tidb_vardef::set_ddl_error_count_limit(limit),
         Ok(None) => {}
-        // Go's `jobCtx.logger` is `DDLLogger().With(zap.Int64("jobID", ...))`.
-        Err(error) => tidb_ddl_logutil::ddl_logger()
-            .with_fields(&[tidb_log::Field::new(
-                "jobID",
-                tidb_log::Value::I64(ddl_job_id),
-            )])
+        Err(error) => crate::cluster_ddl::job_logger(ddl_job_id)
             .error("load DDL global variable failed", &[zap_error(error)]),
     }
     tidb_vardef::ddl_error_count_limit()
@@ -1109,9 +1122,7 @@ fn clean_mdl_info(
 /// Go `jobCtx.logger`, with `zap.Stringer("job", job)`.
 fn log_job(job: &tidb_model::Job, message: &str, mut fields: Vec<tidb_log::Field>) {
     fields.push(tidb_log::Field::string("job", job.to_string()));
-    tidb_ddl_logutil::ddl_logger()
-        .with_fields(&[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id))])
-        .info(message, &fields);
+    crate::cluster_ddl::job_logger(job.id).info(message, &fields);
 }
 
 /// Go `waitVersionSynced` / `waitVersionSyncedWithoutMDL`.
@@ -1188,6 +1199,27 @@ fn handle_job_done(
         job_done.notify_done();
     }
     tidb_metrics::ddl::observe_ddl_worker_operation("handle_job_done", "*", "*", started);
+}
+
+/// Deletes what the nodes wrote about a finished job's versions.
+fn clean_job_versions(schema_sync: &dyn DdlSchemaSync, job_id: i64) {
+    if let Err(error) = schema_sync.clean_job_versions(job_id) {
+        tidb_ddl_logutil::ddl_logger().warn(
+            "delete versions failed",
+            &[tidb_log::Field::new("job ID", tidb_log::Value::I64(job_id)), zap_error(error)],
+        );
+    }
+}
+
+/// The line of a committed step that published no schema version; a
+/// reorganization still in progress has none.
+fn log_unchanged_schema_version(job: &tidb_model::Job) {
+    if job.state != tidb_model::JobState::RUNNING || job.schema_state != tidb_model::SchemaState::WRITE_REORGANIZATION {
+        tidb_ddl_logutil::ddl_logger().info(
+            "schema version doesn't change",
+            &[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id))],
+        );
+    }
 }
 
 /// Go `jobScheduler.transitOneJobStepAndWaitSync`: recover the previous
@@ -1306,15 +1338,7 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
             DdlPhaseOutcome::Committed(committed) if committed.persisted_job_terminal => {
                 handle_job_done(schema_state, &committed.job, job_done, started);
                 if schema_state.mdl_enabled {
-                    if let Err(error) = schema_sync.clean_job_versions(ddl_job_id) {
-                        tidb_ddl_logutil::ddl_logger().warn(
-                            "delete versions failed",
-                            &[
-                                tidb_log::Field::new("job ID", tidb_log::Value::I64(ddl_job_id)),
-                                zap_error(error),
-                            ],
-                        );
-                    }
+                    clean_job_versions(schema_sync, ddl_job_id);
                 }
                 let mut job = committed.job;
                 mock_down_before_update_global_version(&committed.report)?;
@@ -1341,6 +1365,7 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                 // calls it now.
                 let mut job = committed.job;
                 if schema_state.pending_version.is_none() {
+                    log_unchanged_schema_version(&job);
                     tidb_failpoint::inject_call(
                         "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced",
                         &mut ((*job).clone(), 0_i64),
@@ -1922,6 +1947,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
                 pool: Arc::clone(&sess_pool), buffer: buffer.clone(),
                 sql: Arc::clone(&step_sql), start_mode: backfiller.start_mode(),
                 step_ctx: Default::default(), schema_ver: Arc::clone(&schema_ver), seq_allocator: Arc::clone(&seq_allocator),
+                check_owner: Arc::new(|| Ok(())),
             }, start_ts, write.ddl_job_id, write.schema_version, owner_id,
         );
         if let Err(error) = registered {
@@ -2003,27 +2029,18 @@ fn end_step_session(slot: &crate::job_txn::StepSqlSlot) {
 #[must_use]
 pub fn classify_session_ddl_commit_error(
     planned_version: i64,
-    error: LockSqlError,
+    error: MysqlError,
 ) -> ClusterDdlError {
     if error.is_result_undetermined() {
         return ClusterDdlError::Undetermined(
             "the session transaction returned no commit verdict".to_owned(),
         );
     }
-    // Go `kv.IsTxnRetryableError`. Every catalog change writes
-    // `SchemaVersionKey` from a value it read, so a write conflict here means
-    // the same thing it means on the meta-only path: something else committed
-    // over this transaction's snapshot.
-    let retryable = [
-        &tidb_kv::kv_errors::ERR_TXN_RETRYABLE,
-        &tidb_kv::kv_errors::ERR_WRITE_CONFLICT,
-        &tidb_kv::kv_errors::ERR_WRITE_CONFLICT_IN_TI_DB,
-    ];
-    if retryable.iter().any(|retryable| error.identity == Some(retryable.identity())) {
-        ClusterDdlError::ConcurrentSchemaChange {
-            planned_version,
-            detail: error.message,
-        }
+    // Every catalog change writes `SchemaVersionKey` from a value it read, so
+    // a write conflict here means the same thing it means on the meta-only
+    // path: something else committed over this transaction's snapshot.
+    if is_txn_retryable_identity(error.identity) {
+        ClusterDdlError::ConcurrentSchemaChange { planned_version, error }
     } else {
         ClusterDdlError::Commit(error)
     }
@@ -2063,6 +2080,18 @@ pub fn notify_schema_version(notifier: Option<&dyn SchemaVersionNotifier>, versi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `TestGetJobCheckIntervalForCreateMaterializedView`.
+    #[test]
+    fn test_get_job_check_interval_for_create_materialized_view() {
+        for (action, policy) in [
+            (ActionType::ACTION_CREATE_MATERIALIZED_VIEW, SLOW_DDL_INTERVAL_POLICY),
+            (ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW, FAST_DDL_INTERVAL_POLICY),
+        ] {
+            assert_eq!(get_job_check_interval(action, 0), (policy[0], true));
+            assert_eq!(get_job_check_interval(action, policy.len()), (policy[policy.len() - 1], false));
+        }
+    }
 
     #[test]
     fn committed_action_retry_matches_go_classification_and_budget() {
@@ -2131,10 +2160,10 @@ mod tests {
 
     #[test]
     fn session_ddl_commit_classification_preserves_determinate_errors() {
-        let conflict = LockSqlError::from(tidb_terror::MysqlError::from_terror(
+        let conflict = tidb_terror::MysqlError::from_terror(
             &tidb_kv::kv_errors::ERR_WRITE_CONFLICT
                 .gen_with_stack("write conflict at schema version key"),
-        ));
+        );
         assert!(matches!(
             classify_session_ddl_commit_error(61, conflict),
             ClusterDdlError::ConcurrentSchemaChange {
@@ -2145,16 +2174,16 @@ mod tests {
 
         // Go `kv.IsTxnRetryableError`: not only a write conflict.
         for proto in [&tidb_kv::kv_errors::ERR_TXN_RETRYABLE, &tidb_kv::kv_errors::ERR_WRITE_CONFLICT_IN_TI_DB] {
-            let retryable = LockSqlError::from(tidb_terror::MysqlError::from_terror(&proto.gen_with_stack("retry")));
+            let retryable = tidb_terror::MysqlError::from_terror(&proto.gen_with_stack("retry"));
             assert!(matches!(
                 classify_session_ddl_commit_error(61, retryable),
                 ClusterDdlError::ConcurrentSchemaChange { planned_version: 61, .. }
             ));
         }
 
-        let ordinary = LockSqlError::from(tidb_terror::MysqlError::unknown(
+        let ordinary = tidb_terror::MysqlError::unknown(
             "prewrite transport failed definitively",
-        ));
+        );
         assert!(matches!(
             classify_session_ddl_commit_error(61, ordinary),
             ClusterDdlError::Commit(error)
@@ -2198,18 +2227,16 @@ mod tests {
 
 /// Preserves the one DDL outcome that is not a failure verdict while mapping
 /// every determinate catalog error to its ordinary client diagnostic.
-pub fn cluster_ddl_error(error: ClusterDdlError) -> tidb_store_driver_error::sql_query_error::SqlQueryError {
+pub fn cluster_ddl_error(error: ClusterDdlError) -> tidb_terror::MysqlError {
     match error {
-        ClusterDdlError::Undetermined(_) => tidb_store_driver_error::sql_query_error::SqlQueryError::result_undetermined(),
-        ClusterDdlError::Commit(error) => tidb_store_driver_error::sql_query_error::lock_sql_error(&error),
-        ClusterDdlError::IndexBackfill(error) => tidb_store_driver_error::sql_query_error::lock_sql_error(&error),
+        ClusterDdlError::Undetermined(_) => tidb_terror::MysqlError::result_undetermined(),
+        ClusterDdlError::Commit(error) => error,
+        ClusterDdlError::IndexBackfill(error) => error,
         // The wire triple of the persisted job error, labelled with the Go
         // identity only when the refusal was a Go error (a plain one has none).
-        ClusterDdlError::Plan(error) => tidb_store_driver_error::sql_query_error::SqlQueryError::from(
-            tidb_terror::MysqlError::from_sql_error(error.to_sql_error()),
-        )
+        ClusterDdlError::Plan(error) => tidb_terror::MysqlError::from_sql_error(error.to_sql_error())
         .with_identity(error.identity()),
-        other => tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(other.to_string()),
+        other => tidb_terror::MysqlError::unknown(other.to_string()),
     }
 }
 

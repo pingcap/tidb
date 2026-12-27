@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-intest = { path = "../tidb-intest" }
+tidb-log = { path = "../tidb-log" }
+tidb-logutil = { path = "../tidb-logutil" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-infoschema = { path = "../tidb-infoschema" }
@@ -35,6 +37,7 @@ tidb-sessionctx = { path = "../tidb-sessionctx", features = ["test-util"] }
 tidb-breakpoint = { path = "../tidb-breakpoint", features = ["failpoints"] }
 tidb-build-tags = { path = "../tidb-build-tags", features = ["failpoints", "intest", "testexport"] }
 tidb-cgroup = { path = "../tidb-cgroup", features = ["failpoints"] }
+tidb-config-kerneltype = { path = "../tidb-config-kerneltype", features = ["test-kernel"] }
 tidb-copr = { path = "../tidb-copr", features = ["test-util"] }
 tidb-cpu = { path = "../tidb-cpu", features = ["failpoints", "intest"] }
 tidb-ddl = { path = "../tidb-ddl", features = ["failpoints"] }

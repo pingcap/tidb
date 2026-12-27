@@ -14,6 +14,7 @@
 
 //! Go `pkg/planner/core/rule/rule_partition_processor.go`.
 
+use tidb_model::TableInfoHolder;
 pub mod prune;
 pub mod pruners;
 

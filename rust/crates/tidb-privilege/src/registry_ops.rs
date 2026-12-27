@@ -296,6 +296,27 @@ impl PrivilegeRegistry {
             .cloned()
     }
 
+    /// Go `MySQLPrivilege.matchIdentity`: the account `user` logs in as from
+    /// `host`. A host that matches no row of a user with some is tried by
+    /// its names too, from `lookup_addr` (Go `net.LookupAddr`), unless
+    /// `skip_name_resolve` is set.
+    #[must_use]
+    pub fn match_identity(
+        &self,
+        user: &str,
+        host: &str,
+        skip_name_resolve: bool,
+        lookup_addr: impl FnOnce(&str) -> Vec<String>,
+    ) -> Option<Account> {
+        if let Some(account) = self.matching_account(user, host) {
+            return Some(account);
+        }
+        if skip_name_resolve || host == "localhost" || !self.lock().keys().any(|(row_user, _)| row_user == user) {
+            return None;
+        }
+        lookup_addr(host).iter().find_map(|name| self.matching_account(user, name))
+    }
+
     /// Whether this stored account row matches a presented user and host.
     ///
     /// Go's raw `USER_PRIVILEGES` cache tests every row, rather than only
@@ -797,6 +818,17 @@ impl PrivilegeRegistry {
         }
     }
 
+    fn apply_login_policy(&self, action: LoginPolicyAction, user: &str, host: &str) -> Result<(), AccountLockout> {
+        let mut guard = self.lock();
+        let Some(locking) = guard
+            .get_mut(&(user, host) as &dyn AccountRef)
+            .and_then(|record| record.password_locking.as_mut())
+        else {
+            return Ok(());
+        };
+        action.apply(locking, user, host, self.clock.now_unix())
+    }
+
     /// Go's `pkg/session.verifyAccountAutoLock`, run BEFORE the password is
     /// compared: an account still inside its `PASSWORD_LOCK_TIME` window
     /// reports 3955 no matter which password arrived, and an account whose
@@ -808,17 +840,7 @@ impl PrivilegeRegistry {
     /// has not elapsed.
     pub fn verify_account_auto_lock(&self, user: &str, host: &str) -> Result<(), AccountLockout> {
         let _view = self.read_view();
-        let mut guard = self.lock();
-        let Some(locking) = guard
-            .get_mut(&(user, host) as &dyn AccountRef)
-            .and_then(|record| record.password_locking.as_mut())
-        else {
-            return Ok(());
-        };
-        if !locking.tracking_enabled() {
-            return Ok(());
-        }
-        LoginPolicyAction::Verify.apply(locking, user, host, self.clock.now_unix())
+        self.apply_login_policy(LoginPolicyAction::Verify, user, host)
     }
 
     /// Go's `pkg/session.authFailedTracking` -> `userAutoAccountLocked` ->
@@ -832,14 +854,7 @@ impl PrivilegeRegistry {
     /// [`AccountLockout`] when this attempt locked the account (or found it
     /// already locked behind a stale cache).
     pub fn record_failed_login(&self, user: &str, host: &str) -> Result<(), AccountLockout> {
-        let mut guard = self.lock();
-        let Some(locking) = guard
-            .get_mut(&(user, host) as &dyn AccountRef)
-            .and_then(|record| record.password_locking.as_mut())
-        else {
-            return Ok(());
-        };
-        LoginPolicyAction::Failure.apply(locking, user, host, self.clock.now_unix())
+        self.apply_login_policy(LoginPolicyAction::Failure, user, host)
     }
 
     /// Go's `pkg/session.authSuccessClearCount`: the password was right, so
@@ -851,14 +866,7 @@ impl PrivilegeRegistry {
     /// # Errors
     /// [`AccountLockout`] when the account is auto-locked.
     pub fn clear_failed_login_count(&self, user: &str, host: &str) -> Result<(), AccountLockout> {
-        let mut guard = self.lock();
-        let Some(locking) = guard
-            .get_mut(&(user, host) as &dyn AccountRef)
-            .and_then(|record| record.password_locking.as_mut())
-        else {
-            return Ok(());
-        };
-        LoginPolicyAction::Success.apply(locking, user, host, self.clock.now_unix())
+        self.apply_login_policy(LoginPolicyAction::Success, user, host)
     }
 
     /// Go's `UserPrivileges.CheckPasswordExpired`, run after the password
@@ -2011,6 +2019,50 @@ mod tests {
         // The more specific host's row hides the one granted to every host.
         registry.grant_db("u", "127.0.0.1", "wildcat", insert);
         assert!(may("wildcat", insert) && !may("wildcat", select));
+    }
+
+    /// Go `matchIdentity`: the most specific host pattern of the user wins;
+    /// the names of an address are asked for only when it matches no row.
+    #[test]
+    fn a_login_matches_the_most_specific_host() {
+        let accounts = |hosts: &[&str]| {
+            let registry = PrivilegeRegistry::default();
+            for host in hosts {
+                registry.create_user("alice", host, "");
+            }
+            registry
+        };
+        let no_lookup = |_: &str| -> Vec<String> { panic!("no name is looked up") };
+        let host_of = |registry: &PrivilegeRegistry, host: &str| {
+            registry.match_identity("alice", host, false, no_lookup).map(|(_, host)| host)
+        };
+        let all = accounts(&["%", "192.168.1.%", "192.168.1.1", "localhost", "10.0.0.0/255.255.255.0"]);
+        for (host, row) in [
+            ("192.168.1.1", "192.168.1.1"),
+            ("192.168.1.2", "192.168.1.%"),
+            ("127.0.0.1", "localhost"),
+            ("10.0.0.7", "10.0.0.0/255.255.255.0"),
+            ("8.8.8.8", "%"),
+        ] {
+            assert_eq!(host_of(&all, host).as_deref(), Some(row), "{host}");
+        }
+        for (pattern, host, matches) in
+            [("db_", "db1", true), ("db_", "db12", false), (r"db\_%", "db_name", true), (r"db\_%", "dbXname", false)]
+        {
+            let one = accounts(&[pattern]);
+            assert_eq!(one.match_identity("alice", host, true, no_lookup).is_some(), matches, "{pattern} {host}");
+        }
+
+        let named = accounts(&["db.example"]);
+        let names = |_: &str| vec!["other.example".to_owned(), "db.example".to_owned()];
+        assert_eq!(
+            named.match_identity("alice", "203.0.113.7", false, names),
+            Some(("alice".to_owned(), "db.example".to_owned()))
+        );
+        assert_eq!(named.match_identity("alice", "203.0.113.7", false, |_| Vec::new()), None);
+        assert_eq!(named.match_identity("alice", "203.0.113.7", true, no_lookup), None);
+        assert_eq!(named.match_identity("alice", "localhost", false, no_lookup), None);
+        assert_eq!(named.match_identity("bob", "203.0.113.7", false, no_lookup), None);
     }
 
     #[test]

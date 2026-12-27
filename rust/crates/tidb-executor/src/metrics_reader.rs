@@ -43,6 +43,12 @@ pub struct SampleStream {
 /// Go `pmodel.Matrix`.
 pub type Matrix = Vec<SampleStream>;
 
+/// The wait between `queryMetric`'s five tries (Go: 100ms). A test's mock
+/// store has no PD, so each of its metrics queries spends all five.
+fn retry_interval() -> Duration {
+    Duration::from_millis(if tidb_intest::in_test() { 1 } else { 100 })
+}
+
 /// Go's `__mockMetricsTableData` and `MockMetricsPromDataKey` context values,
 /// which the `mockMetricsTableData` and `mockMetricsPromData` failpoints read.
 pub mod mock {
@@ -157,7 +163,7 @@ impl MetricRetriever<'_> {
             if matches!(prometheus_addr, Ok(_) | Err(PrometheusAddrError::NotSet)) {
                 break;
             }
-            tidb_goruntime::proc::sleep(Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(retry_interval());
         }
         let prometheus_addr = prometheus_addr.map_err(|error| QueryError::Other(error.to_string()))?;
         let deadline = Instant::now() + PROM_READ_TIMEOUT;
@@ -180,7 +186,7 @@ impl MetricRetriever<'_> {
             if result.is_ok() {
                 break;
             }
-            tidb_goruntime::proc::sleep(Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(retry_interval());
         }
         result
     }
@@ -238,7 +244,7 @@ fn time_datum(unix_milli: i64) -> Datum {
     match chrono::Local.timestamp_millis_opt(unix_milli) {
         chrono::LocalResult::Single(time) | chrono::LocalResult::Ambiguous(time, _) => {
             tidb_datatype::Time::new(
-                tidb_datatype::core_time_from_datetime(time),
+                tidb_datatype::from_go_time(time),
                 tidb_datatype::TimeType::DateTime,
                 6,
             )

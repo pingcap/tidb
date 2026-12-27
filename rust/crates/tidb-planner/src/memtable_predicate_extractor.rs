@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, NaiveDate, Offset, TimeZone, Utc};
 use tidb_datatype::{
-    core_time_from_datetime, Datum, FieldName, FieldType, FieldTypeCode,
+    from_go_time, Datum, FieldName, FieldType, FieldTypeCode,
     SessionTimeZone, Time, TimeType,
 };
 use tidb_expr::constant::Constant;
@@ -751,15 +751,7 @@ fn datum_to_unix_nanos(
     let Datum::Time(time) = converted.value else {
         return None;
     };
-    let core = time.core_time();
-    let naive =
-        NaiveDate::from_ymd_opt(core.year(), u32::from(core.month()), u32::from(core.day()))?
-            .and_hms_micro_opt(
-                u32::from(core.hour()),
-                u32::from(core.minute()),
-                u32::from(core.second()),
-                core.microsecond(),
-            )?;
+    let naive = time.core_time().naive_datetime().ok()?;
     let local = timezone.from_local_datetime(&naive);
     // Go `isUniqueLocalTime` under `conservativeTimeRange`: a nonexistent or
     // repeated wall-clock time can match records on either side of a zone
@@ -802,7 +794,7 @@ fn format_metric_time(instant: DateTime<Utc>, tz: &SessionTimeZone) -> String {
 /// Go `types.NewTime(types.FromGoTime(t.In(tz)), mysql.TypeDatetime,
 /// types.MaxFsp).String()`.
 fn format_max_fsp_datetime(instant: DateTime<Utc>, tz: &SessionTimeZone) -> String {
-    let core = core_time_from_datetime(wall_clock(instant, tz));
+    let core = from_go_time(wall_clock(instant, tz));
     Time::new(core, TimeType::DateTime, 6).map_or_else(|_| String::new(), |time| time.to_string())
 }
 
@@ -1631,20 +1623,7 @@ impl SlowQueryExtractor {
         };
         let time = tidb_datatype::Time::from_packed_uint(packed, tidb_datatype::TimeType::DateTime, 6)
             .map_err(|error| format!("{error:?}"))?;
-        let core = time.core_time();
-        let date = chrono::NaiveDate::from_ymd_opt(
-            core.year(),
-            u32::from(core.month()),
-            u32::from(core.day()),
-        );
-        let Some(datetime) = date.and_then(|date| {
-            date.and_hms_micro_opt(
-                u32::from(core.hour()),
-                u32::from(core.minute()),
-                u32::from(core.second()),
-                core.microsecond(),
-            )
-        }) else {
+        let Ok(datetime) = time.core_time().naive_datetime() else {
             return Ok(0);
         };
         Ok(datetime.and_utc().timestamp_nanos_opt().unwrap_or(0))

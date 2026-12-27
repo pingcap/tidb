@@ -38,7 +38,7 @@ use tidb_format_textrow::TYPE_LONGLONG;
 use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, GeneralExecuteOutcome, PreparedGeneral, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
 use tidb_variable::wire_status::WireStatus;
 use tidb_variable::wire_status::SERVER_STATUS_IN_TRANS;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_executor::ddl_exec::WriteOutcome;
 use tidb_executor::stmt_ctx_build::ResultMaterializationAuthority;
 use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
@@ -142,7 +142,7 @@ struct Session {
 }
 
 impl QuerySession for Session {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -153,7 +153,7 @@ impl QuerySession for Session {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         self.queries.lock().unwrap().push(sql.to_owned());
         Ok(Some(QueryResult::new(Box::new(Rows {
             rows: [
@@ -174,7 +174,7 @@ struct Factory {
 impl QuerySessionFactory for Factory {
     type Session = Session;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(Session {
             queries: Arc::clone(&self.queries),
             lifecycle: Arc::clone(&self.lifecycle),
@@ -314,6 +314,12 @@ fn assert_mysql_error(packet: &[u8], code: u16, state: &[u8; 5]) {
     assert_eq!(&packet[4..9], state);
 }
 
+/// Go answers its plain MySQL errors as unknown ones with their whole text.
+fn assert_cursor_is_not_open(packet: &[u8]) {
+    assert_mysql_error(packet, 1105, b"HY000");
+    assert_eq!(&packet[9..], b"ERROR 1326 (24000): Cursor is not open");
+}
+
 struct LocalInfileSession {
     received: Arc<Mutex<Vec<u8>>>,
     /// The client path the last LOAD STATS parked.
@@ -321,7 +327,7 @@ struct LocalInfileSession {
 }
 
 impl QuerySession for LocalInfileSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -332,10 +338,10 @@ impl QuerySession for LocalInfileSession {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         // Go `LoadStatsExec` parks the client path; no result set.
         if sql != "LOAD STATS 'client/stats.json'" {
-            return Err(SqlQueryError::unknown(
+            return Err(MysqlError::unknown(
                 "only LOAD STATS is part of this test",
             ));
         }
@@ -350,7 +356,7 @@ impl QuerySession for LocalInfileSession {
     fn finish_local_infile(
         &mut self,
         file: std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         let path = self.parked.take().expect("a parked request");
         let mut file = file.build(&path).expect("the request is sent");
         let mut buf = [0; 1024];
@@ -372,7 +378,7 @@ struct LocalInfileFactory {
 impl QuerySessionFactory for LocalInfileFactory {
     type Session = LocalInfileSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(LocalInfileSession {
             received: Arc::clone(&self.received),
             parked: None,
@@ -563,7 +569,7 @@ struct PreparedSession {
 }
 
 impl QuerySession for PreparedSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -574,8 +580,8 @@ impl QuerySession for PreparedSession {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
-        Err(SqlQueryError::unknown(
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
+        Err(MysqlError::unknown(
             "text execution is not part of this test",
         ))
     }
@@ -583,7 +589,7 @@ impl QuerySession for PreparedSession {
     // Every prepared statement runs through the session's general path, the
     // one Go has (`ExecutePreparedStmt`); this fake answers it without a
     // planner so the test owns the wire contract rather than storage behavior.
-    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
+    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
         let markers = sql.matches('?').count();
         let columns = if sql.trim_start().to_ascii_uppercase().starts_with("SELECT") {
             vec![prepared_balance_column()]
@@ -597,11 +603,11 @@ impl QuerySession for PreparedSession {
         &'a mut self,
         statement: &PreparedGeneral,
         values: &[tidb_param::PreparedValue],
-    ) -> Result<GeneralExecuteOutcome<'a>, SqlQueryError> {
+    ) -> Result<GeneralExecuteOutcome<'a>, MysqlError> {
         let mut integers = Vec::with_capacity(values.len());
         for value in values {
             let tidb_param::PreparedValue::SignedLongLong(value) = value else {
-                return Err(SqlQueryError::unknown("expected signed integer parameters"));
+                return Err(MysqlError::unknown("expected signed integer parameters"));
             };
             integers.push(*value);
         }
@@ -616,7 +622,7 @@ impl QuerySession for PreparedSession {
             }));
         }
         let [value] = integers.as_slice() else {
-            return Err(SqlQueryError::unknown("expected one prepared value"));
+            return Err(MysqlError::unknown("expected one prepared value"));
         };
         let authority = ResultMaterializationAuthority::new(
             StatementMemory::new(-1, OomAction::Cancel, 1).with_tmp_storage_on_oom(false),
@@ -649,7 +655,7 @@ struct PreparedFactory {
 impl QuerySessionFactory for PreparedFactory {
     type Session = PreparedSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(PreparedSession {
             executed_parameters: Arc::clone(&self.executed_parameters),
             lifecycle: Arc::clone(&self.lifecycle),
@@ -701,7 +707,7 @@ struct CursorEncodingSession {
 }
 
 impl QuerySession for CursorEncodingSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -712,13 +718,13 @@ impl QuerySession for CursorEncodingSession {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
-        Err(SqlQueryError::unknown(
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
+        Err(MysqlError::unknown(
             "text execution is not part of this test",
         ))
     }
 
-    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
+    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
         Ok(PreparedGeneral::new(
             sql.to_owned(),
             0,
@@ -730,7 +736,7 @@ impl QuerySession for CursorEncodingSession {
         &'a mut self,
         _statement: &PreparedGeneral,
         _values: &[tidb_param::PreparedValue],
-    ) -> Result<GeneralExecuteOutcome<'a>, SqlQueryError> {
+    ) -> Result<GeneralExecuteOutcome<'a>, MysqlError> {
         let field = FieldType::new(FieldTypeCode::Varchar);
         let authority = ResultMaterializationAuthority::new(
             StatementMemory::new(-1, OomAction::Cancel, 1).with_tmp_storage_on_oom(false),
@@ -754,7 +760,7 @@ struct CursorEncodingFactory {
 impl QuerySessionFactory for CursorEncodingFactory {
     type Session = CursorEncodingSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(CursorEncodingSession {
             lifecycle: Arc::clone(&self.lifecycle),
         })
@@ -822,7 +828,7 @@ fn cursor_fetch_encoding_error_resets_cursor_atomically() {
 
     write_packet(&mut client, 0, &fetch);
     reader.set_sequence(1);
-    assert_mysql_error(&reader.read_packet().unwrap(), 1326, b"24000");
+    assert_cursor_is_not_open(&reader.read_packet().unwrap());
     assert_eq!(lifecycle.lock().unwrap().finished, 1);
     assert_eq!(lifecycle.lock().unwrap().closed, 1);
 
@@ -907,7 +913,7 @@ struct CursorReaderFailureSession {
 }
 
 impl QuerySession for CursorReaderFailureSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -918,13 +924,13 @@ impl QuerySession for CursorReaderFailureSession {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
-        Err(SqlQueryError::unknown(
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
+        Err(MysqlError::unknown(
             "text execution is not part of this test",
         ))
     }
 
-    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
+    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
         Ok(PreparedGeneral::new(
             sql.to_owned(),
             0,
@@ -950,7 +956,7 @@ impl QuerySession for CursorReaderFailureSession {
         &'a mut self,
         _statement: &PreparedGeneral,
         _values: &[tidb_param::PreparedValue],
-    ) -> Result<GeneralExecuteOutcome<'a>, SqlQueryError> {
+    ) -> Result<GeneralExecuteOutcome<'a>, MysqlError> {
         let field = FieldType::new(FieldTypeCode::Varchar).with_flen(4096);
         let memory = StatementMemory::new(1, OomAction::Cancel, 9)
             .with_spill_storage(Arc::clone(&self.storage))
@@ -979,7 +985,7 @@ struct CursorReaderFailureFactory {
 impl QuerySessionFactory for CursorReaderFailureFactory {
     type Session = CursorReaderFailureSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(CursorReaderFailureSession {
             lifecycle: Arc::clone(&self.lifecycle),
             storage: Arc::clone(&self.storage),
@@ -1062,7 +1068,7 @@ fn cursor_reader_error_is_reported_by_fetch_and_closes_cursor() {
 
     write_packet(&mut client, 0, &fetch);
     reader.set_sequence(1);
-    assert_mysql_error(&reader.read_packet().unwrap(), 1326, b"24000");
+    assert_cursor_is_not_open(&reader.read_packet().unwrap());
     assert_eq!(storage.global_tracker().bytes_consumed(), 0);
     assert_eq!(
         fs::read_dir(&spill_path)
@@ -1584,7 +1590,7 @@ fn assert_prepared_point_read_cursor_protocol(deprecate_eof: bool) {
 
     write_packet(&mut client, 0, &fetch);
     reader.set_sequence(1);
-    assert_mysql_error(&reader.read_packet().unwrap(), 1326, b"24000");
+    assert_cursor_is_not_open(&reader.read_packet().unwrap());
 
     assert_eq!(
         open_prepared_point_cursor(&mut client, &mut reader, statement_id, false, 9),
@@ -1784,7 +1790,7 @@ fn real_tcp_malformed_prepared_execute_counts_command_without_success() {
 struct RejectingSession;
 
 impl QuerySession for RejectingSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -1795,8 +1801,8 @@ impl QuerySession for RejectingSession {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
-        Err(SqlQueryError::new(1142, *b"42000", "read denied"))
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
+        Err(MysqlError::new(1142, *b"42000", "read denied"))
     }
 }
 
@@ -1805,7 +1811,7 @@ struct RejectingFactory;
 impl QuerySessionFactory for RejectingFactory {
     type Session = RejectingSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(RejectingSession)
     }
 }
@@ -1879,7 +1885,7 @@ impl QuerySession for TransactionSession {
         WireStatus::autocommit_session(self.transaction_open)
     }
 
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -1890,7 +1896,7 @@ impl QuerySession for TransactionSession {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         self.affected_rows = 0;
         if self.control_transaction(sql)?.is_some() {
             return Ok(None);
@@ -1900,11 +1906,11 @@ impl QuerySession for TransactionSession {
             return Ok(None);
         }
         if self.transaction_open {
-            return Err(SqlQueryError::unknown(
+            return Err(MysqlError::unknown(
                 "this test session runs no statement inside a transaction",
             ));
         }
-        Err(SqlQueryError::unknown(
+        Err(MysqlError::unknown(
             "text execution is not part of this test",
         ))
     }
@@ -1918,7 +1924,7 @@ impl TransactionSession {
     /// One DML, answered with an OK packet the way MySQL answers a text-protocol
     /// write. It exists so the status word that OK packet carries can be pinned
     /// while a transaction this session really owns is open.
-    fn execute_write(&mut self, sql: &str) -> Result<Option<WriteOutcome>, SqlQueryError> {
+    fn execute_write(&mut self, sql: &str) -> Result<Option<WriteOutcome>, MysqlError> {
         if !sql.to_ascii_uppercase().starts_with("INSERT") {
             return Ok(None);
         }
@@ -1928,7 +1934,7 @@ impl TransactionSession {
         }))
     }
 
-    fn control_transaction(&mut self, sql: &str) -> Result<Option<bool>, SqlQueryError> {
+    fn control_transaction(&mut self, sql: &str) -> Result<Option<bool>, MysqlError> {
         match classify_transaction_control(sql) {
             None => Ok(None),
             Some(TransactionControl::Begin { .. }) => {
@@ -1944,10 +1950,10 @@ impl TransactionSession {
                 TransactionControl::Savepoint(_)
                 | TransactionControl::RollbackToSavepoint(_)
                 | TransactionControl::ReleaseSavepoint(_),
-            ) => Err(SqlQueryError::unknown(
+            ) => Err(MysqlError::unknown(
                 "savepoints are not part of this test",
             )),
-            Some(TransactionControl::Unsupported(feature)) => Err(SqlQueryError::unknown(format!(
+            Some(TransactionControl::Unsupported(feature)) => Err(MysqlError::unknown(format!(
                 "{feature} is not supported by the read-only Rust SQL node"
             ))),
         }
@@ -1960,7 +1966,7 @@ struct TransactionFactory;
 impl QuerySessionFactory for TransactionFactory {
     type Session = TransactionSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(TransactionSession::default())
     }
 }
@@ -2198,11 +2204,11 @@ struct LongDataSession {
     bound: Arc<Mutex<Vec<Vec<BoundValue>>>>,
     long_data_quota: Option<i64>,
     long_data_consumed: Option<Arc<Mutex<i64>>>,
-    max_allowed_packet: Option<usize>,
+    max_allowed_packet: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl QuerySession for LongDataSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -2213,13 +2219,13 @@ impl QuerySession for LongDataSession {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
-        Err(SqlQueryError::unknown(
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
+        Err(MysqlError::unknown(
             "text execution is not part of this test",
         ))
     }
 
-    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
+    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
         Ok(PreparedGeneral::new(sql.to_owned(), sql.matches('?').count(), Vec::new()))
     }
 
@@ -2227,7 +2233,7 @@ impl QuerySession for LongDataSession {
         &'a mut self,
         _statement: &PreparedGeneral,
         values: &[tidb_param::PreparedValue],
-    ) -> Result<GeneralExecuteOutcome<'a>, SqlQueryError> {
+    ) -> Result<GeneralExecuteOutcome<'a>, MysqlError> {
         self.bound
             .lock()
             .unwrap()
@@ -2258,7 +2264,7 @@ impl QuerySession for LongDataSession {
     }
 
     fn max_allowed_packet(&self) -> Option<usize> {
-        self.max_allowed_packet
+        self.max_allowed_packet.as_ref().map(|limit| limit.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     fn connection_id(&self) -> u64 {
@@ -2270,18 +2276,18 @@ struct LongDataFactory {
     bound: Arc<Mutex<Vec<Vec<BoundValue>>>>,
     long_data_quota: Option<i64>,
     long_data_consumed: Option<Arc<Mutex<i64>>>,
-    max_allowed_packet: Option<usize>,
+    max_allowed_packet: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl QuerySessionFactory for LongDataFactory {
     type Session = LongDataSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(LongDataSession {
             bound: Arc::clone(&self.bound),
             long_data_quota: self.long_data_quota,
             long_data_consumed: self.long_data_consumed.as_ref().map(Arc::clone),
-            max_allowed_packet: self.max_allowed_packet,
+            max_allowed_packet: self.max_allowed_packet.clone(),
         })
     }
 }
@@ -2692,7 +2698,7 @@ struct MessageFactory;
 impl QuerySessionFactory for MessageFactory {
     type Session = MessageSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(MessageSession)
     }
 }
@@ -2702,7 +2708,7 @@ impl QuerySessionFactory for MessageFactory {
 struct MessageSession;
 
 impl QuerySession for MessageSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -2713,9 +2719,9 @@ impl QuerySession for MessageSession {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         if !sql.to_ascii_uppercase().starts_with("REPLACE") {
-            return Err(SqlQueryError::unknown(
+            return Err(MysqlError::unknown(
                 "only the REPLACE is part of this test",
             ));
         }
@@ -2740,15 +2746,15 @@ impl QuerySession for MessageSession {
 struct LastStatementSession;
 
 impl QuerySession for LastStatementSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
-        tidb_parser::parse(sql).map_err(|error| SqlQueryError::unknown(format!("{error:?}")))
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
+        tidb_parser::parse(sql).map_err(|error| MysqlError::unknown(format!("{error:?}")))
     }
 
     fn execute_stmt<'a>(
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         Ok(None)
     }
 
@@ -2766,8 +2772,8 @@ impl QuerySession for LastStatementSession {
 
     /// A text that parses to no statement splits into none (Go
     /// `handleQuery`'s `len(stmts) == 0`).
-    fn split_statements(&mut self, sql: &str, _client_multi_statements: bool) -> Result<Vec<String>, SqlQueryError> {
-        let statements = tidb_parser::parse_multi(sql).map_err(|error| SqlQueryError::unknown(format!("{error:?}")))?;
+    fn split_statements(&mut self, sql: &str, _client_multi_statements: bool) -> Result<Vec<String>, MysqlError> {
+        let statements = tidb_parser::parse_multi(sql).map_err(|error| MysqlError::unknown(format!("{error:?}")))?;
         Ok(if statements.is_empty() { Vec::new() } else { vec![sql.to_owned()] })
     }
 }
@@ -2777,7 +2783,7 @@ struct LastStatementFactory;
 impl QuerySessionFactory for LastStatementFactory {
     type Session = LastStatementSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(LastStatementSession)
     }
 }
@@ -2847,6 +2853,8 @@ fn test_stmt_send_long_data_max_allowed_packet() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let bound = Arc::new(Mutex::new(Vec::new()));
+    let limit = Arc::new(std::sync::atomic::AtomicUsize::new(1024));
+    let worker_limit = Arc::clone(&limit);
     let tracker = Arc::new(ConnectionTracker::default());
     let worker_bound = Arc::clone(&bound);
     let worker_tracker = Arc::clone(&tracker);
@@ -2856,7 +2864,7 @@ fn test_stmt_send_long_data_max_allowed_packet() {
             bound: worker_bound,
             long_data_quota: None,
             long_data_consumed: None,
-            max_allowed_packet: Some(1024),
+            max_allowed_packet: Some(worker_limit),
         };
         serve_mysql_connection(
             stream,
@@ -2907,6 +2915,18 @@ fn test_stmt_send_long_data_max_allowed_packet() {
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0, "EXECUTE after RESET succeeds");
     assert_eq!(bound.lock().unwrap().len(), 1);
+
+    // Go `CheckLongDataSize`: EXECUTE measures what is bound against the
+    // limit in force now, which may be lower than when the data came.
+    write_packet(&mut client, 0, &send_long_data_command(statement_id, 1, &vec![b'e'; 1000]));
+    assert_no_pending_packet(&timeout_side, &mut reader, "after a chunk within the limit");
+    limit.store(999, std::sync::atomic::Ordering::SeqCst);
+    write_packet(&mut client, 0, &execute);
+    reader.set_sequence(1);
+    let error = reader.read_packet().unwrap();
+    assert_eq!(error[0], 0xff, "EXECUTE must return an ERR packet");
+    assert_eq!(u16::from_le_bytes([error[1], error[2]]), 1153);
+    assert_eq!(bound.lock().unwrap().len(), 1, "the oversized parameter skips the write");
     write_packet(&mut client, 0, &[COM_QUIT]);
     worker.join().unwrap();
 }
@@ -2943,7 +2963,7 @@ impl ResultSetSource for FailingBeforeBytesRows {
 struct MultiStatementStreamErrorSession;
 
 impl QuerySession for MultiStatementStreamErrorSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         Ok(tidb_parser::parse(sql)
             .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
     }
@@ -2952,7 +2972,7 @@ impl QuerySession for MultiStatementStreamErrorSession {
         &mut self,
         sql: &str,
         _client_multi_statements: bool,
-    ) -> Result<Vec<String>, SqlQueryError> {
+    ) -> Result<Vec<String>, MysqlError> {
         Ok(sql
             .split(';')
             .map(str::trim)
@@ -2965,7 +2985,7 @@ impl QuerySession for MultiStatementStreamErrorSession {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         if sql.starts_with("SELECT") {
             Ok(Some(QueryResult::new(Box::new(FailingBeforeBytesRows))))
         } else {
@@ -2979,7 +2999,7 @@ struct MultiStatementStreamErrorFactory;
 impl QuerySessionFactory for MultiStatementStreamErrorFactory {
     type Session = MultiStatementStreamErrorSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(MultiStatementStreamErrorSession)
     }
 }
@@ -3024,4 +3044,199 @@ fn multi_statement_result_set_error_preserves_packet_sequence() {
     write_packet(&mut client, 0, &[COM_QUIT]);
     drop(client);
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
+}
+
+struct EndingSession;
+
+impl QuerySession for EndingSession {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
+        Ok(tidb_parser::parse(sql).expect("a statement"))
+    }
+
+    fn execute_stmt<'a>(
+        &'a mut self,
+        _sql: &str,
+        _stmt: &tidb_ast::Stmt,
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
+        Ok(None)
+    }
+
+    fn wait_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(1)
+    }
+}
+
+/// Refuses its sessions with `refusal`, if there is one.
+struct EndingFactory {
+    refusal: Option<MysqlError>,
+}
+
+impl QuerySessionFactory for EndingFactory {
+    type Session = EndingSession;
+
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
+        self.refusal.clone().map_or(Ok(EndingSession), Err)
+    }
+}
+
+/// Go `clientConn.handleDispatchError`: the error any command returns is
+/// answered by `writeError`, which knows only `*terror.Error`s, counted and
+/// logged. The answers are a Go server's.
+#[test]
+fn a_refused_command_is_answered_counted_and_logged_as_in_go() {
+    let sink = Arc::new(tidb_log::MemorySink::default());
+    let config = tidb_log::Config { level: "info".into(), disable_timestamp: true, ..Default::default() };
+    let (logger, _) = tidb_log::init_test_logger(sink.clone(), &config).unwrap();
+    let _restore = tidb_log::replace_globals(logger);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (stream, peer_addr) = listener.accept().unwrap();
+        serve_mysql_connection(
+            stream,
+            peer_addr,
+            ConnectionCancellation::default(),
+            &EndingFactory { refusal: None },
+            &users(),
+            &Arc::new(ConnectionTracker::default()),
+            DEFAULT_MAX_ALLOWED_PACKET,
+        )
+        .unwrap();
+    });
+    let mut client = TcpStream::connect(address).unwrap();
+    let mut reader = PacketReader::new(client.try_clone().unwrap());
+    authenticate(&mut client, &mut reader, "alice", b"secret");
+    reader.set_sequence(2);
+    assert_eq!(reader.read_packet().unwrap()[0], 0);
+
+    let counted = || tidb_metrics::server::EXECUTE_ERROR_TOTAL.with_label_values(&["unknown", "", "default"]).get();
+    let unknown = |command| format!("ERROR 1243 (HY000): Unknown prepared statement handler 999 given to {command}");
+    let handle = 999_u32.to_le_bytes();
+    for (command, answer) in [
+        ([&[0x17][..], &handle, &[0, 1, 0, 0, 0]].concat(), unknown("stmt_execute")),
+        ([&[0x18][..], &handle, &[0, 0, 1]].concat(), unknown("stmt_send_longdata")),
+        ([&[0x1a][..], &handle].concat(), unknown("stmt_reset")),
+        ([&[0x1c][..], &handle, &[1, 0, 0, 0]].concat(), unknown("stmt_fetch")),
+        (vec![29], "ERROR 1105 (HY000): command 29 not supported now".to_owned()),
+    ] {
+        let (before, start) = (counted(), sink.string().len());
+        write_packet(&mut client, 0, &command);
+        reader.set_sequence(1);
+        let packet = reader.read_packet().unwrap();
+        assert_mysql_error(&packet, 1105, b"HY000");
+        assert_eq!(String::from_utf8_lossy(&packet[9..]), answer);
+        // The connection answers PING once the command's end is done.
+        write_packet(&mut client, 0, &[0x0e]);
+        reader.set_sequence(1);
+        assert_eq!(reader.read_packet().unwrap()[0], 0);
+        assert_eq!(counted() - before, 1, "{answer}");
+        let log = sink.string()[start..].to_owned();
+        let line = log.lines().find(|line| line.contains("command dispatched failed")).unwrap_or_else(|| panic!("{answer}: {log}"));
+        assert!(line.contains("[\"command dispatched failed\"] [conn="), "{line}");
+        assert!(line.contains(&answer), "{line}");
+    }
+    write_packet(&mut client, 0, &[COM_QUIT]);
+    worker.join().unwrap();
+}
+
+/// Go `Server.onConn`'s `handleHandshakeError` and `clientConn.Run`'s
+/// `handleReadCommandError`: what a connection's end logs, with the
+/// connection's ID, and which counter it moves. The refused logins' lines and
+/// the idle one are a Go server's.
+#[test]
+fn a_connections_end_is_logged_and_counted_as_in_go() {
+    let sink = Arc::new(tidb_log::MemorySink::default());
+    let config = tidb_log::Config { level: "info".into(), disable_timestamp: true, ..Default::default() };
+    let (logger, _) = tidb_log::init_test_logger(sink.clone(), &config).unwrap();
+    let _restore = tidb_log::replace_globals(logger);
+    let counters = || {
+        let ended = |kind| tidb_metrics::server::DISCONNECTION_TOTAL.with_label_values(&[kind]).get();
+        [tidb_metrics::server::HANDSHAKE_ERROR_TOTAL.get(), ended("ok"), ended("error"), ended("undetermined")]
+    };
+    let unknown_database = || {
+        MysqlError::new(1049, *b"42000", "Unknown database 'no_such_db'")
+            .with_identity(Some(tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.identity()))
+    };
+    let denied = "[server:1045]Access denied for user 'alice'@'127.0.0.1' (using password: YES)";
+    // The client's last act, the refusal of its session, and Go's lines and
+    // counts: handshake errors, then `ok`, `error` and `undetermined` ends.
+    for (act, refusal, lines, counted) in [
+        (
+            "a wrong password",
+            None,
+            vec![
+                format!("[WARN] [\"open new session or authentication failure\"] [conn=ID] [error=\"{denied}\"]"),
+                format!("[WARN] [\"Server.onConn handshake\"] [conn=ID] [error=\"{denied}\"] [\"remote addr\"=ADDR]"),
+            ],
+            [1, 0, 0, 0],
+        ),
+        (
+            "a session that does not open",
+            Some(unknown_database()),
+            vec![
+                "[WARN] [\"failed to check the user authplugin\"] [conn=ID] [error=\"[schema:1049]Unknown database 'no_such_db'\"]".to_owned(),
+                "[WARN] [\"Server.onConn handshake\"] [conn=ID] [error=\"[schema:1049]Unknown database 'no_such_db'\"] [\"remote addr\"=ADDR]".to_owned(),
+            ],
+            [1, 0, 0, 0],
+        ),
+        (
+            "idle",
+            None,
+            vec!["[INFO] [\"read packet timeout, close this connection\"] [conn=ID] [idle=TIME] [waitTimeout=1] [error=".to_owned()],
+            [0, 0, 1, 0],
+        ),
+        ("a quit", None, vec![], [0, 1, 0, 0]),
+        ("a hang-up", None, vec![], [0, 0, 1, 0]),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let start = sink.string().len();
+        let before = counters();
+        let refused = refusal.is_some();
+        let worker = std::thread::spawn(move || {
+            let (stream, peer_addr) = listener.accept().unwrap();
+            let report = serve_mysql_connection(
+                stream,
+                peer_addr,
+                ConnectionCancellation::default(),
+                &EndingFactory { refusal },
+                &users(),
+                &Arc::new(ConnectionTracker::default()),
+                DEFAULT_MAX_ALLOWED_PACKET,
+            );
+            drop(report);
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let client_addr = client.local_addr().unwrap().to_string();
+        let mut reader = PacketReader::new(client.try_clone().unwrap());
+        let password: &[u8] = if act == "a wrong password" { b"wrong" } else { b"secret" };
+        authenticate(&mut client, &mut reader, "alice", password);
+        reader.set_sequence(2);
+        let answer = reader.read_packet().unwrap();
+        assert_eq!(answer[0] == 0, act != "a wrong password" && !refused, "{act}: {answer:?}");
+        match act {
+            "a quit" => write_packet(&mut client, 0, &[COM_QUIT]),
+            "a hang-up" => {
+                drop(reader);
+                drop(client);
+            }
+            _ => {}
+        }
+        worker.join().unwrap();
+
+        let after = counters();
+        let moved: Vec<_> = after.iter().zip(before).map(|(after, before)| *after as i64 - before as i64).collect();
+        assert_eq!(moved, counted, "{act}: handshake errors, ends ok, error, undetermined");
+        let log = sink.string()[start..].to_owned();
+        let logged: Vec<_> = log.lines().filter(|line| ["connection\"]", "onConn", "open new session", "user authplugin"].iter().any(|part| line.contains(part))).collect();
+        assert_eq!(logged.len(), lines.len(), "{act}: {log}");
+        for (line, want) in logged.iter().zip(&lines) {
+            // A line is `[LEVEL] [file:line] ["message"] [field=value]…`.
+            for part in want.split("] [").map(|part| part.trim_matches(['[', ']'])) {
+                let part = part.replace("ADDR", &client_addr);
+                let part = part.trim_end_matches("ID").trim_end_matches("TIME");
+                assert!(line.contains(part), "{act}: {part} in {line}");
+            }
+        }
+    }
 }

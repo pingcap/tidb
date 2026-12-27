@@ -282,32 +282,5 @@ fn path_join(elems: &[&str]) -> String {
     if joined.is_empty() {
         return String::new();
     }
-    path_clean(&joined)
-}
-
-// Go `path.Clean`.
-fn path_clean(path: &str) -> String {
-    let rooted = path.starts_with('/');
-    let mut out: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                if out.last().is_some_and(|last| *last != "..") {
-                    out.pop();
-                } else if !rooted {
-                    out.push("..");
-                }
-            }
-            part => out.push(part),
-        }
-    }
-    let body = out.join("/");
-    if rooted {
-        format!("/{body}")
-    } else if body.is_empty() {
-        ".".to_owned()
-    } else {
-        body
-    }
+    gostd::filepath::clean(&joined)
 }

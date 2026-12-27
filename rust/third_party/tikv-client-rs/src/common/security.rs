@@ -90,30 +90,24 @@ impl SecurityManager {
         self.ca_path.is_some()
     }
 
-    /// The CA, certificate and private-key PEM paths, for HTTP clients that
-    /// build their own TLS connector from the same configuration.
-    pub fn tls_paths(&self) -> (Option<&Path>, Option<&Path>, Option<&Path>) {
-        (
-            self.ca_path.as_deref(),
-            self.cert_path.as_deref(),
-            self.key_path.as_deref(),
-        )
+    /// client-go `Security.ToTLSConfig`; `None` without a CA.
+    pub fn tls_config(&self) -> Result<Option<rustls::ClientConfig>> {
+        let key_pair = self.cert_path.as_deref().zip(self.key_path.as_deref());
+        self.ca_path
+            .as_deref()
+            .map(|ca| crate::tls::to_tls_config(ca, key_pair))
+            .transpose()
+            .map_err(crate::Error::StringError)
     }
 
-    pub(crate) async fn store_origin(
+    pub(crate) fn store_origin(
         &self,
         address: &str,
-    ) -> Result<(tonic::codegen::http::Uri, Option<crate::go::transport::Tls>)> {
+    ) -> Result<(tonic::codegen::http::Uri, Option<rustls::ClientConfig>)> {
         let address = SCHEME_REG.replace(address, "");
-        if self.tls_configured() {
-            let (ca, identity) = self.load_tls_materials().await?;
-            Ok((
-                format!("https://{address}").parse()?,
-                Some(crate::go::transport::Tls { ca, identity }),
-            ))
-        } else {
-            Ok((format!("http://{address}").parse()?, None))
-        }
+        let tls = self.tls_config()?;
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        Ok((format!("{scheme}://{address}").parse()?, tls))
     }
 
     /// Connect to gRPC server using TLS connection. If TLS is not configured, use normal connection.
@@ -275,7 +269,7 @@ impl SecurityManager {
         initial_connection_window_size: Option<u32>,
         dial_timeout: Duration,
     ) -> Result<crate::go::transport::Settings> {
-        let (origin, tls) = self.store_origin(addr).await?;
+        let (origin, tls) = self.store_origin(addr)?;
         Ok(crate::go::transport::Settings {
             origin,
             tls,
@@ -366,12 +360,7 @@ impl SecurityManager {
             };
             Ok((load_pem_file("ca", &ca_path)?, identity))
         };
-        // An embedder's goroutine reads the files in place, as Go's
-        // `ToTLSConfig` does; the standalone client keeps them off its
-        // runtime's workers.
-        if crate::go::transport::shared().is_some() {
-            return read();
-        }
+        // The standalone client keeps file reads off its runtime's workers.
         tokio::runtime::Handle::current().spawn_blocking(read).await?
     }
 

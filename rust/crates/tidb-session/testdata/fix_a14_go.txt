@@ -67,3 +67,112 @@ create table t (a int primary key, b int)
 insert into t values (1,1) on duplicate key update b=values(b)
 insert into t values (1,1) on duplicate key update b=`values`(b)
 => ERR 1305 FUNCTION test.values does not exist
+## a_binding_whose_hints_give_no_plan_is_ignored
+create table bf(a int primary key, b int, key ib(b))
+insert into bf values (1,1),(2,2)
+create session binding for select * from bf where b=1 using select * from bf use index(ib) where b=1
+create session binding for update bf set a=a where b=1 using update bf use index(ib) set a=a where b=1
+create session binding for delete from bf where b=1 using delete from bf use index(ib) where b=1
+create session binding for insert into bf select a+10,b from bf where b=1 using insert into bf select /*+ use_index(bf, ib) */ a+10,b from bf where b=1
+create session binding for select * from bf where b=1 for update using select * from bf use index(ib) where b=1 for update
+create session binding for select a from bf where b=1 union all select a from bf where b=2 using select a from bf use index(ib) where b=1 union all select a from bf where b=2
+select /*+ hash_agg() */ * from bf where b=1
+=> RS 1|1
+show warnings
+=> RS Warning|1105|The system ignores the hints in the current query and uses the hints specified in the bindSQL: SELECT * FROM `test`.`bf` USE INDEX (`ib`) WHERE `b` = 1
+select /*+ hash_agg() */ * from bf where b=1
+=> RS 1|1
+select @@last_plan_from_binding
+=> RS 1
+explain format='verbose' select /*+ hash_agg() */ * from bf where b=1
+=> RS IndexReader_6|10.00|220.15|root||index:IndexRangeScan_5;└─IndexRangeScan_5|10.00|2035.00|cop[tikv]|table:bf, index:ib(b)|range:[1,1], keep order:false, stats:pseudo
+show warnings
+=> RS Note|1105|Using the bindSQL: SELECT * FROM `test`.`bf` USE INDEX (`ib`) WHERE `b` = 1;Warning|1105|The system ignores the hints in the current query and uses the hints specified in the bindSQL: SELECT * FROM `test`.`bf` USE INDEX (`ib`) WHERE `b` = 1
+alter table bf drop index ib
+select * from bf where b=1
+=> RS 1|1
+select @@last_plan_from_binding
+=> RS 0
+select * from bf where b=1
+=> RS 1|1
+show warnings
+=> RS Warning|1105|binding SELECT * FROM `test`.`bf` USE INDEX (`ib`) WHERE `b` = 1 failed: [planner:1176]Key 'ib' doesn't exist in table 'bf';Warning|1105|no plan generated from bindings
+select /*+ hash_agg() */ * from bf where b=1
+=> RS 1|1
+show warnings
+=> RS Warning|1105|binding SELECT * FROM `test`.`bf` USE INDEX (`ib`) WHERE `b` = 1 failed: [planner:1176]Key 'ib' doesn't exist in table 'bf';Warning|1105|no plan generated from bindings
+select * from bf where b=1 for update
+=> RS 1|1
+show warnings
+=> RS Warning|1105|binding SELECT * FROM `test`.`bf` USE INDEX (`ib`) WHERE `b` = 1 for update failed: [planner:1176]Key 'ib' doesn't exist in table 'bf';Warning|1105|no plan generated from bindings
+update bf set a=a where b=1
+show warnings
+=> RS Warning|1105|binding UPDATE `test`.`bf` USE INDEX (`ib`) SET `a`=`a` WHERE `b` = 1 failed: [planner:1176]Key 'ib' doesn't exist in table 'bf';Warning|1105|no plan generated from bindings
+delete from bf where b=9
+show warnings
+=> RS Warning|1105|binding DELETE FROM `test`.`bf` USE INDEX (`ib`) WHERE `b` = 1 failed: [planner:1176]Key 'ib' doesn't exist in table 'bf';Warning|1105|no plan generated from bindings
+select a from bf where b=1 union all select a from bf where b=2
+=> RS 1;2
+show warnings
+=> RS Warning|1105|binding SELECT `a` FROM `test`.`bf` USE INDEX (`ib`) WHERE `b` = 1 UNION ALL SELECT `a` FROM `test`.`bf` WHERE `b` = 2 failed: [planner:1176]Key 'ib' doesn't exist in table 'bf';Warning|1105|no plan generated from bindings
+explain format='brief' select * from bf where b=1
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:bf|keep order:false, stats:pseudo;TableReader|10.00|root||data:Selection;└─Selection|10.00|cop[tikv]||eq(test.bf.b, 1)
+show warnings
+=> RS Warning|1105|binding SELECT * FROM `test`.`bf` USE INDEX (`ib`) WHERE `b` = 1 failed: [planner:1176]Key 'ib' doesn't exist in table 'bf';Warning|1105|no plan generated from bindings
+explain format='brief' update bf set a=a where b=1
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:bf|keep order:false, stats:pseudo;  └─Selection|10.00|cop[tikv]||eq(test.bf.b, 1);Update|N/A|root||N/A;└─TableReader|10.00|root||data:Selection
+=> NEXTGEN RS       └─TableFullScan|10000.00|cop[tikv]|table:bf|keep order:false, stats:pseudo;    └─Selection|10.00|cop[tikv]||eq(test.bf.b, 1);  └─TableReader|10.00|root||data:Selection;Update|N/A|root||N/A;└─SelectLock|10.00|root||for update 0
+show warnings
+=> RS Warning|1105|binding UPDATE `test`.`bf` USE INDEX (`ib`) SET `a`=`a` WHERE `b` = 1 failed: [planner:1176]Key 'ib' doesn't exist in table 'bf';Warning|1105|no plan generated from bindings
+prepare s from 'select * from bf where b=?'
+set @a=1
+execute s using @a
+=> RS 1|1
+show warnings
+=> RS Warning|1105|binding SELECT * FROM `test`.`bf` USE INDEX (`ib`) WHERE `b` = 1 failed: [planner:1176]Key 'ib' doesn't exist in table 'bf';Warning|1105|no plan generated from bindings
+execute s using @a
+=> RS 1|1
+show warnings
+=> RS 
+execute s using @a
+=> RS 1|1
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 1|1
+prepare u from 'update bf set a=a where b=?'
+execute u using @a
+show warnings
+=> RS Warning|1105|binding UPDATE `test`.`bf` USE INDEX (`ib`) SET `a`=`a` WHERE `b` = 1 failed: [planner:1176]Key 'ib' doesn't exist in table 'bf';Warning|1105|no plan generated from bindings
+execute u using @a
+show warnings
+=> RS 
+set tidb_enable_prepared_plan_cache=0
+prepare s from 'select * from bf where b=?'
+execute s using @a
+=> RS 1|1
+show warnings
+=> RS Warning|1105|binding SELECT * FROM `test`.`bf` USE INDEX (`ib`) WHERE `b` = 1 failed: [planner:1176]Key 'ib' doesn't exist in table 'bf';Warning|1105|no plan generated from bindings;Warning|1105|skip prepared plan-cache: plan cache is disabled
+execute s using @a
+=> RS 1|1
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 0|0
+prepare u from 'update bf set a=a where b=?'
+execute u using @a
+show warnings
+=> RS Warning|1105|binding UPDATE `test`.`bf` USE INDEX (`ib`) SET `a`=`a` WHERE `b` = 1 failed: [planner:1176]Key 'ib' doesn't exist in table 'bf';Warning|1105|no plan generated from bindings;Warning|1105|skip prepared plan-cache: plan cache is disabled
+set tidb_enable_prepared_plan_cache=1
+set tidb_enable_non_prepared_plan_cache=1
+select * from bf where b=1
+=> RS 1|1
+show warnings
+=> RS Warning|1105|binding SELECT * FROM `test`.`bf` USE INDEX (`ib`) WHERE `b` = 1 failed: [planner:1176]Key 'ib' doesn't exist in table 'bf';Warning|1105|no plan generated from bindings
+select * from bf where b=2
+=> RS 2|2
+show warnings
+=> RS 
+update bf set a=a where b=1
+show warnings
+=> RS Warning|1105|binding UPDATE `test`.`bf` USE INDEX (`ib`) SET `a`=`a` WHERE `b` = 1 failed: [planner:1176]Key 'ib' doesn't exist in table 'bf';Warning|1105|no plan generated from bindings
+update bf set a=a where b=2
+show warnings
+=> RS 
+set tidb_enable_non_prepared_plan_cache=0

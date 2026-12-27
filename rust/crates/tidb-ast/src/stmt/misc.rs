@@ -150,7 +150,7 @@ pub struct CalibrateResourceStmt {
 }
 
 impl TraceStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("TRACE ");
         if self.trace_plan {
             out.push_str("PLAN ");
@@ -164,7 +164,7 @@ impl TraceStmt {
             out.push_str(&double_quotes(&self.format));
             out.push_str("' ");
         }
-        self.statement.restore_into(out);
+        self.statement.restore_into_with_context(out, context);
     }
 }
 
@@ -270,7 +270,7 @@ fn restore_recommend_options(out: &mut String, prefix: &str, options: &[Recommen
 }
 
 impl CreateStatisticsStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("CREATE STATISTICS ");
         if self.if_not_exists {
             out.push_str("IF NOT EXISTS ");
@@ -281,7 +281,7 @@ impl CreateStatisticsStmt {
             ExtendedStatsType::Dependency => " (DEPENDENCY) ON ",
             ExtendedStatsType::Correlation => " (CORRELATION) ON ",
         });
-        push_name_path(out, &self.table);
+        crate::select::restore_table_name(&self.table, out, context);
         out.push('(');
         for (index, column) in self.columns.iter().enumerate() {
             if index > 0 {

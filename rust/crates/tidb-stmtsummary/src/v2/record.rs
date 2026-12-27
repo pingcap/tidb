@@ -1472,7 +1472,6 @@ pub fn generate_stmt_exec_info_4_test(digest: &str) -> StmtExecInfo<'static> {
                     wait_time: Duration::from_nanos(50),
                     ..TimeDetail::default()
                 },
-                callee_address: "129".to_owned(),
                 ..CopExecDetails::default()
             },
             ..ExecDetails::default()

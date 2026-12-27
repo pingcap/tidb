@@ -63,8 +63,7 @@ impl Session {
         };
         let Some(table) = table else {
             return Err(DriverError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[db_name.into(), table_name.into()]),
+                tidb_infoschema::err_table_not_exists(db_name, table_name),
             ));
         };
         let table = table.read();

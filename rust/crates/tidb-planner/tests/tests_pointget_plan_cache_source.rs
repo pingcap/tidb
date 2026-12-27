@@ -14,6 +14,7 @@
 
 //! Behavioral tests retained from the Go source inventory.
 
+use tidb_model::TableInfoHolder;
 use tidb_ast::{QueryStmt, Stmt};
 use tidb_datatype::FieldTypeCode;
 use tidb_exprctx::ZonedNoColumns;

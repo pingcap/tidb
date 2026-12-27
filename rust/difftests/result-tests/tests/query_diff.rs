@@ -34,8 +34,6 @@
 //!   > rust/difftests/corpus/query_golden.txt
 //! ```
 
-// Runs on jemalloc, as the server binary does.
-use tidb_jemalloc as _;
 
 use difftest_result_tests::result_label;
 
@@ -173,5 +171,3 @@ fn check_query_results() {
     );
 }
 
-// Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
-tidb_planner_init::link!();

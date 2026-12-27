@@ -84,10 +84,10 @@ pub struct SessionToken {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hostname: String,
     /// When the token was signed.
-    #[serde(rename = "sign-time", default = "go_zero_time", with = "tidb_go_time_layout::go_time_json")]
+    #[serde(rename = "sign-time", default = "tidb_go_time_layout::go_zero_time", with = "tidb_go_time_layout::go_time_json")]
     pub sign_time: DateTime<FixedOffset>,
     /// When the token stops being accepted.
-    #[serde(rename = "expire-time", default = "go_zero_time", with = "tidb_go_time_layout::go_time_json")]
+    #[serde(rename = "expire-time", default = "tidb_go_time_layout::go_zero_time", with = "tidb_go_time_layout::go_time_json")]
     pub expire_time: DateTime<FixedOffset>,
     /// The signature over the token's JSON without it.
     #[serde(
@@ -666,10 +666,6 @@ fn get_now() -> DateTime<FixedOffset> {
 
 fn add(time: DateTime<FixedOffset>, duration: Duration) -> DateTime<FixedOffset> {
     time + chrono::Duration::from_std(duration).expect("token durations fit chrono")
-}
-
-fn go_zero_time() -> DateTime<FixedOffset> {
-    DateTime::parse_from_rfc3339("0001-01-01T00:00:00Z").expect("Go's zero time is valid RFC3339")
 }
 
 #[cfg(test)]

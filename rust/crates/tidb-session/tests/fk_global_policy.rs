@@ -10,8 +10,6 @@
 //! Go vardef/sysvar and ddl/foreign_key policy in an isolated process, so OFF
 //! cannot race the other suites' ordinary ON fixtures.
 
-// Runs on jemalloc, as the server binary does.
-use tidb_jemalloc as _;
 use std::sync::atomic::Ordering;
 use tidb_infoschema::TableEntry;
 use tidb_session::Session;
@@ -271,5 +269,3 @@ fn create_table_build(statement: &tidb_ast::Stmt) -> tidb_ddl::cluster_ddl::Crea
     tidb_ddl::cluster_ddl::CreateTableBuild::new(create, &schema, &context).unwrap()
 }
 
-// Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
-tidb_planner_init::link!();

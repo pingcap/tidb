@@ -23,7 +23,7 @@ use tidb_metrics::ddl::{
 
 use crate::cluster_ddl::add_index::{AddIndexReorg, PartitionReorgPhase};
 
-/// What a backfill's metrics read of its job.
+/// What a backfill's metrics and log lines read of its job.
 #[derive(Clone, Debug)]
 pub struct JobMetricInfo {
     /// Go `job.Type`.
@@ -33,6 +33,10 @@ pub struct JobMetricInfo {
     /// The indexes' or the changed column's name in the job's arguments,
     /// empty for any other job.
     pub col_or_idx_name: String,
+    /// Go `job.String()`.
+    pub job: String,
+    /// Go `job.ReorgMeta.IsFastReorg`.
+    pub is_fast_reorg: bool,
 }
 
 impl JobMetricInfo {
@@ -55,7 +59,13 @@ impl JobMetricInfo {
             },
             _ => String::new(),
         };
-        Self { job_type: job.type_, table_id: job.table_id, col_or_idx_name }
+        Self {
+            job_type: job.type_,
+            table_id: job.table_id,
+            col_or_idx_name,
+            job: job.to_string(),
+            is_fast_reorg: job.reorg_meta.as_ref().is_some_and(|meta| meta.read().is_fast_reorg),
+        }
     }
 
     /// Go `backfillMetricsTableID`: a partition reorganization's metrics,
@@ -237,6 +247,8 @@ mod tests {
             job_type: ActionType::ACTION_REORGANIZE_PARTITION,
             table_id: 200,
             col_or_idx_name: String::new(),
+            job: String::new(),
+            is_fast_reorg: false,
         };
         let id = job.backfill_metrics_table_id(201, m::LBL_REORG_PARTITION_RATE);
         m::get_backfill_total_by_table_id(id, m::LBL_REORG_PARTITION_RATE, "test_db_reorg", "test_table_reorg", "").inc_by(1.0);
@@ -267,7 +279,13 @@ mod tests {
             (ActionType::ACTION_TRUNCATE_TABLE_PARTITION, m::LBL_CLEANUP_IDX_RATE, LOGICAL),
             (ActionType::ACTION_MODIFY_COLUMN, m::LBL_UPDATE_COL_RATE, PHYSICAL),
         ] {
-            let job = JobMetricInfo { job_type, table_id: LOGICAL, col_or_idx_name: String::new() };
+            let job = JobMetricInfo {
+                job_type,
+                table_id: LOGICAL,
+                col_or_idx_name: String::new(),
+                job: String::new(),
+                is_fast_reorg: false,
+            };
             assert_eq!(job.backfill_metrics_table_id(PHYSICAL, label), expected, "{job_type:?} {label}");
         }
     }

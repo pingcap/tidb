@@ -57,6 +57,23 @@ fn defaults() -> tidb_model::DDLReorgProcessDefaults {
     tidb_model::DDLReorgProcessDefaults::new(|| 4, || 256)
 }
 
+/// Go's `intest.Assert` in `loadAndDeliverJobs`: a mock job without a version
+/// ends the scheduling loop, so the DDL owner never runs the job a test put
+/// into the table, however long the test takes.
+#[test]
+fn the_ddl_owner_never_runs_a_mock_job() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2949)).unwrap();
+    let mut job = Job::default();
+    job.id = 1;
+    job.type_ = ActionType::ACTION_ADD_INDEX;
+    job.reorg_meta = Some(GoShared::new(reorg_meta(4, 128)));
+    insert_mock_job_2_table(&mut tk, &mut job);
+    // Several of the scheduler's 50 ms ticks.
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(400));
+    assert_eq!(get_job_meta_by_id(&mut tk, job.id).id, 1);
+}
+
 /// Go `TestAdminAlterDDLJobUpdateSysTable`.
 #[test]
 fn test_admin_alter_ddl_job_update_sys_table() {

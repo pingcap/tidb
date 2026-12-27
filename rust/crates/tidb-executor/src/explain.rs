@@ -337,6 +337,10 @@ fn process_plan_info_over(
     with_brief: bool,
 ) -> crate::ProcessPlanInfo {
     let physical: &PhysicalPlan = &stored;
+    // An EXPLAIN's plan is its `Explain`, which `EXPLAIN FOR CONNECTION`
+    // shows nothing of; Go `SetProcessInfo` publishes an EXPLAIN ANALYZE's
+    // target.
+    let explains = statement_context.in_explain_stmt() && !statement_context.in_explain_analyze_stmt();
     // The summary and the slow log render the encodings when they sample or
     // write the plan (Go `LazyInfo`), after the statement ran; the process
     // list renders the brief plan when read. One renderer serves them all.
@@ -392,7 +396,9 @@ fn process_plan_info_over(
         // Go `runStmt`: a binary-protocol EXECUTE's `currentPlan` is nil, so
         // its process info publishes no plan.
         stmt_plan: Some(crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
-        plan: with_brief.then(|| crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
+        plan: (with_brief && !explains).then(|| crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
+        explain_marker: explains,
+        in_explain: statement_context.in_explain_stmt(),
         // Go `SetProcessInfo`'s `RuntimeStatsColl: sc.RuntimeStatsColl`: the
         // one collection, stored once and shared by both readers.
         runtime_stats_coll: if with_brief { runtime_stats_coll.clone() } else { None },
@@ -432,7 +438,7 @@ fn process_plan_info_over(
     // Go evaluates `StatsInfo(info.Plan)` on the process row's plan, which
     // a binary EXECUTE does not publish (`currentPlan` nil): only a row with
     // its own plan reads its tables' statistics.
-    if with_brief {
+    if with_brief && !explains {
         collect_stats_info(physical, catalog, &mut info.stats_info);
     }
     info
@@ -862,6 +868,37 @@ pub fn explain_mview_delta_merge(
     render_physical_plan(ctx, ctx, &physical, catalog, format, false, false, &[])
 }
 
+/// The plan of a statement whose Go plan has an operator but no reader,
+/// over the SELECT it reads, if any.
+fn plan_of_operator(
+    go_operator: &str,
+    base: tidb_planner_core_operator_physicalop::BasePhysicalPlan,
+    select_plan: Option<PhysicalPlan>,
+) -> PhysicalPlan {
+    PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(
+        tidb_planner_core_operator_physicalop::PhysicalDmlRoot {
+            base,
+            go_operator: go_operator.to_owned(),
+            select_plan,
+            ..Default::default()
+        },
+    ))
+}
+
+/// [`publish_physical_process_info`] for an ANALYZE, whose plan is the
+/// `Analyze` operator alone.
+///
+/// # Errors
+/// The quarantine error of a KILL runaway watch.
+pub(crate) fn publish_analyze_process_info(
+    ctx: &crate::StmtContext,
+    plan: &tidb_planner::plan_builder::analyze::Analyze,
+    catalog: &SessionExtendedInfoSchema,
+) -> Result<(), DriverError> {
+    let base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::with_id(plan.id, "Analyze", 0);
+    publish_process_info_over(ctx, || std::sync::Arc::new(plan_of_operator("Analyze", base, None)), catalog)
+}
+
 /// Go `Explain.RenderResult` over `ImportInto`: the operator over its
 /// optimized SELECT, or alone for an import from files.
 pub fn explain_import_into(
@@ -874,14 +911,7 @@ pub fn explain_import_into(
         tidb_planner::common_plans::Plan::Physical(select) => select.deep_clone(),
         _ => unreachable!("the SELECT of an import is optimized"),
     });
-    let mut physical = PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(
-        tidb_planner_core_operator_physicalop::PhysicalDmlRoot {
-            base: import.base.clone(),
-            go_operator: "ImportInto".to_owned(),
-            select_plan,
-            ..Default::default()
-        },
-    ));
+    let mut physical = plan_of_operator("ImportInto", import.base.clone(), select_plan);
     crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
     render_built_plan(ctx, &physical, catalog, format, &[])
 }

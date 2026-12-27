@@ -19,12 +19,12 @@ use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::substitute::{build_not_null_expr, SubstituteOptions};
 use tidb_expr::expression::Expression;
-use tidb_expr::schema::{merge_schema, Schema};
+use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::extract_columns;
 
 use tidb_planner_core_operator_logicalop::aggregation::{AGG_FUNC_MAX, AGG_FUNC_MIN};
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
-use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalAggregation, LogicalJoin, LogicalLimit, LogicalPlan, LogicalSelection, LogicalSort};
+use tidb_planner_core_operator_logicalop::{build_logical_join_schema, BaseLogicalPlan, LogicalAggregation, LogicalJoin, LogicalLimit, LogicalPlan, LogicalSelection, LogicalSort};
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_base::PlanError;
 
@@ -283,11 +283,11 @@ fn compose_by_inner_join(
     let mut plan = LogicalPlan::Aggregation(Box::new(aggregations.remove(0)));
     for aggregation in aggregations {
         let right = LogicalPlan::Aggregation(Box::new(aggregation));
-        let schema = merge_schema(plan.schema(), right.schema());
-        let mut base = BaseLogicalPlan::new(ctx.allocator, LogicalJoin::TYPE, query_block_offset);
-        base.base.set_schema(schema);
+        let base = BaseLogicalPlan::new(ctx.allocator, LogicalJoin::TYPE, query_block_offset);
         let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)));
         join.set_children(vec![plan, right]);
+        let schema = build_logical_join_schema(LogicalJoinType::Inner, &join);
+        join.base_mut().base.set_schema(schema);
         plan = join;
     }
     Some(plan)
@@ -360,6 +360,7 @@ impl LogicalOptRule for MaxMinEliminator {
 
 #[cfg(test)]
 mod tests {
+    use tidb_planner_core_base::PlanTree;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
     use tidb_expr::column::Column;

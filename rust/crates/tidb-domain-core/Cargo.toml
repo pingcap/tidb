@@ -51,7 +51,6 @@ tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 tidb-domain-globalconfigsync = { path = "../tidb-domain-globalconfigsync" }
 tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
-tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-sessmgr = { path = "../tidb-sessmgr" }
 tidb-fastrand = { path = "../tidb-fastrand" }
 tidb-globalconn = { path = "../tidb-globalconn" }
@@ -130,6 +129,7 @@ tidb-executor = { path = "../tidb-executor", features = ["test-util"] }
 tidb-breakpoint = { path = "../tidb-breakpoint", features = ["failpoints"] }
 tidb-build-tags = { path = "../tidb-build-tags", features = ["failpoints", "intest", "testexport"] }
 tidb-cgroup = { path = "../tidb-cgroup", features = ["failpoints"] }
+tidb-config-kerneltype = { path = "../tidb-config-kerneltype", features = ["test-kernel"] }
 tidb-copr = { path = "../tidb-copr", features = ["test-util"] }
 tidb-cpu = { path = "../tidb-cpu", features = ["failpoints", "intest"] }
 tidb-ddl = { path = "../tidb-ddl", features = ["failpoints"] }

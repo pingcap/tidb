@@ -38,6 +38,8 @@ use tidb_kv::TransportRequest;
 use tidb_proto::tipb;
 
 use tidb_kv::storage::StorageError;
+use tidb_log::{Field, Value};
+use crate::statement_request::StatementRequest;
 use crate::{DriverError, ExecError, StmtContext};
 
 /// Go `checksumContext`: one table of the statement, with the metadata its
@@ -66,7 +68,17 @@ struct ChecksumTask {
     /// Position of the owning table in [`ChecksumTableExec::tables`], the
     /// stand-in for Go's `tableID` map key.
     table: usize,
+    physical_table_id: i64,
+    index_id: i64,
     request: TransportRequest,
+}
+
+/// Go `checksumResult`.
+struct ChecksumResult {
+    table: usize,
+    physical_table_id: i64,
+    index_id: i64,
+    response: Result<tipb::ChecksumResponse, DriverError>,
 }
 
 /// The session state Go's request builders read for every request.
@@ -75,14 +87,8 @@ struct RequestSettings {
     start_ts: u64,
     dist_sql_scan_concurrency: u64,
     resource_group_name: String,
-    explicit_request_source_type: String,
     statement: crate::StatementMemory,
-    rpc_interceptor: tidb_kv::RpcInterceptorOption,
-    /// The statement ctx's values the requests carry: its `RUDetails`, which
-    /// the sends charge, and its `StmtCtx.GetResourceGroupTagger`.
-    kv_context: tidb_kv::StatementKvContext,
-    /// Go `SessionVars.KVVars`.
-    kv_vars: tidb_kv::KvVars,
+    request: StatementRequest,
 }
 
 /// Go `ChecksumTableExec`.
@@ -90,6 +96,7 @@ pub struct ChecksumTableExec {
     tables: Vec<ChecksumContext>,
     client: Option<Arc<dyn tidb_kv::Client>>,
     settings: RequestSettings,
+    logger: tidb_log::Logger,
 }
 
 impl ChecksumContext {
@@ -151,11 +158,15 @@ impl ChecksumContext {
     ) -> Result<(), DriverError> {
         tasks.push(ChecksumTask {
             table,
+            physical_table_id,
+            index_id: -1,
             request: self.build_table_request(physical_table_id, settings)?,
         });
         for index_id in &self.public_index_ids {
             tasks.push(ChecksumTask {
                 table,
+                physical_table_id,
+                index_id: *index_id,
                 request: build_index_request(physical_table_id, *index_id, settings)?,
             });
         }
@@ -232,22 +243,13 @@ fn finish_request(
         .set_paging(false)
         .set_start_ts(settings.start_ts)
         .set_concurrency(settings.dist_sql_scan_concurrency)
-        .set_resource_group_name(settings.resource_group_name.clone())
-        .set_explicit_request_source_type(settings.explicit_request_source_type.clone());
-    if let Some(tagger) = &settings.kv_context.resource_group_tagger {
-        builder.set_resource_group_tagger(tagger.tag_builder());
-    }
-    let request = builder
-        .build_transport_request(settings.statement.coprocessor_request_cancellation())
-        .map_err(|error| {
-            DriverError::Exec(ExecError::Internal(
-                format!("checksum request: {error:?}").into(),
-            ))
-        })?;
-    Ok(request
-        .with_rpc_interceptor(settings.rpc_interceptor.clone())
-        .with_kv_context(settings.kv_context.clone())
-        .with_variables(Arc::clone(&settings.kv_vars.0)))
+        .set_resource_group_name(settings.resource_group_name.clone());
+    let cancellation = settings.statement.coprocessor_request_cancellation();
+    settings
+        .request
+        .clone()
+        .build(&mut builder, cancellation)
+        .map_err(|error| DriverError::Exec(ExecError::Internal(format!("checksum request: {error}").into())))
 }
 
 /// Go `updateChecksumResponse`.
@@ -285,21 +287,25 @@ impl ChecksumTableExec {
                 None => distinct.push(table),
             }
         }
+        let request = StatementRequest::of(ctx);
+        // Go `handleChecksumRequest` sends under `context.TODO()`: the
+        // statement is charged neither request units nor KV waits.
+        let kv_context = tidb_kv::StatementKvContext {
+            caller_context: None,
+            ru_details: None,
+            exec_details: None,
+            ..request.kv_context.clone()
+        };
         Self {
             tables: distinct,
             client,
+            logger: ctx.logger(),
             settings: RequestSettings {
                 start_ts,
                 dist_sql_scan_concurrency: ctx.dist_sql_scan_concurrency(),
                 resource_group_name: ctx.resource_group_name().to_owned(),
-                explicit_request_source_type,
                 statement: ctx.statement_memory(),
-                rpc_interceptor: ctx.rpc_interceptor(),
-                kv_context: ctx
-                    .statement_kv_context()
-                    .map(|context| context.get())
-                    .unwrap_or_default(),
-                kv_vars: ctx.kv_vars().clone(),
+                request: StatementRequest { explicit_request_source_type, kv_context, ..request },
             },
         }
     }
@@ -325,10 +331,27 @@ impl ChecksumTableExec {
         });
         drop(result_tx);
         let mut error = None;
-        for (table, result) in result_rx.iter().take(task_count) {
-            match result {
-                Ok(response) => self.tables[table].handle_response(&response),
-                Err(err) => error = Some(err),
+        for result in result_rx.iter().take(task_count) {
+            let table = &mut self.tables[result.table];
+            match result.response {
+                Ok(response) => {
+                    self.logger.info(
+                        "got one checksum result",
+                        &[
+                            Field::new("tableID", Value::I64(table.table_id)),
+                            Field::new("physicalTableID", Value::I64(result.physical_table_id)),
+                            Field::new("indexID", Value::I64(result.index_id)),
+                            Field::new("checksum", Value::U64(response.checksum())),
+                            Field::new("totalKvs", Value::U64(response.total_kvs())),
+                            Field::new("totalBytes", Value::U64(response.total_bytes())),
+                        ],
+                    );
+                    table.handle_response(&response);
+                }
+                Err(err) => {
+                    self.logger.warn("checksum failed", &[tidb_logutil::zap_error(err.error_string())]);
+                    error = Some(err);
+                }
             }
         }
         match error {
@@ -350,7 +373,7 @@ impl ChecksumTableExec {
     fn checksum_worker(
         &self,
         queue: &Mutex<VecDeque<ChecksumTask>>,
-        results: &tidb_goruntime::chan::Sender<(usize, Result<tipb::ChecksumResponse, DriverError>)>,
+        results: &tidb_goruntime::chan::Sender<ChecksumResult>,
     ) {
         loop {
             let task = queue
@@ -360,8 +383,13 @@ impl ChecksumTableExec {
             let Some(task) = task else {
                 return;
             };
-            let result = self.handle_checksum_request(&task.request);
-            if results.send((task.table, result)).is_err() {
+            let result = ChecksumResult {
+                table: task.table,
+                physical_table_id: task.physical_table_id,
+                index_id: task.index_id,
+                response: self.handle_checksum_request(&task.request),
+            };
+            if results.send(result).is_err() {
                 return;
             }
         }
@@ -425,11 +453,11 @@ mod tests {
             start_ts: 42,
             dist_sql_scan_concurrency: 15,
             resource_group_name: "default".to_owned(),
-            explicit_request_source_type: "lightning".to_owned(),
             statement: crate::StatementMemory::default(),
-            rpc_interceptor: Default::default(),
-            kv_context: Default::default(),
-            kv_vars: Default::default(),
+            request: StatementRequest {
+                explicit_request_source_type: "lightning".to_owned(),
+                ..StatementRequest::default()
+            },
         }
     }
 
@@ -633,6 +661,7 @@ mod tests {
             tables,
             client,
             settings: settings(),
+            logger: tidb_logutil::bg_logger(),
         }
     }
 

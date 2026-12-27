@@ -374,6 +374,17 @@ pub fn statement_priority(stmt: &tidb_ast::Stmt) -> tidb_ast::StatementPriority 
     }
 }
 
+/// Go `util.SyntaxError` over the parser's error of `sql`: an error the parser
+/// gave a code keeps it, any other is a syntax error whose text is the
+/// parser's own `line L column C near "..."`.
+#[must_use]
+pub fn syntax_error(error: tidb_parser::ParseError, sql: &str) -> DriverError {
+    match error.terror {
+        Some(proto) => DriverError::from(proto.gen_with_stack(error.message)),
+        None => DriverError::from(tidb_util::misc::syntax_error(error.compatibility_message(sql))),
+    }
+}
+
 /// Go `ResetContextOfStmt` (`executor/select.go`) and the statement-context builders over the session.
 pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// Installs the transaction owner's selected-row collector while it runs
@@ -855,13 +866,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     ) -> Result<tidb_ast::Stmt, DriverError> {
         let parsed =
             tidb_parser::parse_with_sql_mode_and_config(sql, self.scanner_sql_mode(), config);
-        parsed.map_err(|e| match e.terror {
-            Some(proto) => DriverError::from((proto).gen_with_stack(e.message)),
-            // Go's session layer wraps a positional parser error through
-            // `util.SyntaxError`, whose message body is the parser's own
-            // `line L column C near "..."` text — not a Debug dump.
-            None => DriverError::from(tidb_util::misc::syntax_error(e.compatibility_message(sql))),
-        })
+        parsed.map_err(|error| syntax_error(error, sql))
     }
 
     /// The statement context a session-aware DDL front end must carry through
@@ -1260,9 +1265,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let join_reorder_through_proj = self.session_vars().tidb_opt_join_reorder_through_proj();
         let join_reorder_through_sel = self.session_vars().tidb_opt_join_reorder_through_sel();
         let outer_join_reorder = self.session_vars().enable_outer_join_reorder();
-        let static_partition_prune = self
-                .session_vars()
-                .partition_prune_mode().eq_ignore_ascii_case("static");
+        let static_partition_prune = !self.session_vars().is_dynamic_partition_prune_enabled();
         let new_only_full_group_by_check = self.session_vars().optimizer_enable_new_only_full_group_by_check();
         let auto_increment_in_generated = self.session_vars().enable_auto_increment_in_generated();
         let tmp_table_max_size = self.session_vars().tmp_table_size();
@@ -2641,10 +2644,10 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn builtin_function_usage_inc_fn(&self) -> Arc<dyn Fn(&'static str) + Send + Sync>;
     /// Go `SessionVars` / `StmtCtx` state `rand`, mutably.
     fn rand_mut(&mut self) -> &mut Arc<MysqlRng>;
-    /// Go `SessionVars` / `StmtCtx` state `retry_auto_ids`, read.
-    fn retry_auto_ids_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<crate::RetryAutoIds>>;
-    /// Go `SessionVars` / `StmtCtx` state `retry_auto_ids`, mutably.
-    fn retry_auto_ids_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<crate::RetryAutoIds>>;
+    /// Go `SessionVars` / `StmtCtx` state `retry_info`, read.
+    fn retry_info_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<crate::RetryInfo>>;
+    /// Go `SessionVars` / `StmtCtx` state `retry_info`, mutably.
+    fn retry_info_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<crate::RetryInfo>>;
     /// Go `SessionVars` / `StmtCtx` state `row_id_shards`, read.
     fn row_id_shards_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<crate::RowIdShardGenerator>>;
     /// Go `SessionVars` / `StmtCtx` state `row_id_shards`, mutably.
@@ -2844,8 +2847,8 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `kv.Storage.GetMinSafeTS` of the session's store, which the
     /// statement's `GetStmtMinSafeTime` reads; `None` without a store.
     fn min_safe_ts_provider(&self) -> Option<tidb_sessionctx::MinSafeTsProvider>;
-    /// See [`tidb_sessionctx::StmtSessionHandles::sequence_write_access`].
-    fn sequence_write_access(&self) -> Option<tidb_sessionctx::SequenceWriteAccess> {
+    /// See [`tidb_sessionctx::StmtSessionHandles::schema_read_only_activation`].
+    fn schema_read_only_activation(&self) -> Option<tidb_sessionctx::SchemaReadOnlyActivation> {
         None
     }
     /// The statement's privilege checks, built over one reading of the
@@ -2930,11 +2933,11 @@ pub fn build_statement_session_handles<S: StmtCtxSession>(session: &S) -> tidb_s
         global_sysvars: Some(session.session_vars().global_sysvar_accessor()),
         advisory_locks: session.advisory_locks_ref().clone(),
         related_table_ids: session.related_table_ids_recorder(),
-        sequence_write_access: session.sequence_write_access(),
+        schema_read_only_activation: session.schema_read_only_activation(),
         rand_session: Some(Arc::clone(session.rand_ref())),
         builtin_function_usage_inc: Some(session.builtin_function_usage_inc_fn()),
         last_insert_id: Arc::clone(session.published_last_insert_id_ref()),
-        retry_auto_ids: Arc::clone(session.retry_auto_ids_ref()),
+        retry_info: Arc::clone(session.retry_info_ref()),
         row_id_shards: Arc::clone(session.row_id_shards_ref()),
         planned_apply: Arc::clone(session.planned_apply_ref()),
         phase_durations: session.phase_durations_ref().clone(),

@@ -3,11 +3,10 @@
 //! Go BinaryJSON.Walk and extractToCallback over validated binary cells.
 
 use std::collections::HashSet;
-use std::ops::Range;
 
 use smallvec::SmallVec;
 
-use super::normalize_index;
+use super::selected_indices;
 use crate::binary_json::{BinaryJSONRef, JSONContainer};
 use crate::json_path::{JSONPathLocation, format_concrete_path};
 use crate::{
@@ -101,7 +100,7 @@ where
             {
                 let array = value.container()?;
                 let next = Visit::Select(remain);
-                for index in walk_indices(selection, array.count) {
+                for index in selected_indices(selection, array.count) {
                     let leg = JSONPathLocation::Index(walk_index(selection, index));
                     if self.child(array, index, leg, next)? {
                         return Ok(true);
@@ -170,31 +169,7 @@ fn object_location(
     Ok(JSONPathLocation::Key(key))
 }
 
-pub(super) fn walk_indices(selection: &JSONPathArraySelection, length: usize) -> Range<usize> {
-    match selection {
-        JSONPathArraySelection::Asterisk => 0..length,
-        JSONPathArraySelection::Index(index) => {
-            normalize_index(*index, length).map_or(0..0, |index| index..index + 1)
-        }
-        JSONPathArraySelection::Range { start, end } if length != 0 => {
-            let Some(start) = normalize_index(*start, length) else {
-                return 0..0;
-            };
-            let end = if *end < 0 {
-                let Some(end) = normalize_index(*end, length) else {
-                    return 0..0;
-                };
-                end
-            } else {
-                usize::try_from(*end).unwrap_or(usize::MAX).min(length - 1)
-            };
-            start..end + 1
-        }
-        JSONPathArraySelection::Range { .. } => 0..0,
-    }
-}
-
-pub(super) fn walk_index(selection: &JSONPathArraySelection, actual: usize) -> i64 {
+fn walk_index(selection: &JSONPathArraySelection, actual: usize) -> i64 {
     match selection {
         // Go's callback retains the requested index spelling, including last-N.
         JSONPathArraySelection::Index(requested) => *requested,

@@ -163,17 +163,16 @@ fn derive_mlog_purge_next_unix_seconds(target: &PurgeTarget) -> Result<(Option<i
     if info.purge_next.trim().is_empty() {
         return Ok((None, true));
     }
-    let (next, should_update) = tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
+    tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
         "",
         &info.purge_next,
         info.purge_schedule_sql_mode,
         chrono::Utc::now(),
+        &|_, _, next| {
+            log_runtime_materialized_view_log_purge_next_unix_seconds_update_null(&target.schema, &target.mlog_name, next);
+        },
     )
-    .map_err(DriverError::Mysql)?;
-    if next.is_none() && should_update {
-        log_runtime_materialized_view_log_purge_next_unix_seconds_update_null(&target.schema, &target.mlog_name, &info.purge_next);
-    }
-    Ok((next, should_update))
+    .map_err(DriverError::Mysql)
 }
 
 /// Go master `logRuntimeMaterializedViewLogPurgeNextUnixSecondsUpdateNull`.
@@ -227,11 +226,13 @@ fn apply_mlog_purge_maintenance_session_vars<S: MvSession>(
     target_mem_quota: &str,
     target_isolation_read_engines: &str,
     best_effort: bool,
-) -> Result<Vec<(&'static str, String)>, DriverError> {
+) -> Result<Vec<RestoreVar>, DriverError> {
     let original = read_vars(session, &["tidb_mview_enable", "tidb_mem_quota_query", "tidb_isolation_read_engines"])?;
     let (enable, mem_quota, engines) = (original[0].clone(), original[1].clone(), original[2].clone());
-    let restore_enable = |session: &mut S| {
-        let _ = set_var(session, "tidb_mview_enable", &enable);
+    let restore_enable = RestoreVar {
+        name: "tidb_mview_enable",
+        value: enable.clone(),
+        failed: "mv maintenance: failed to restore materialized view enablement",
     };
     if enable != "1" && !enable.eq_ignore_ascii_case("ON") {
         set_var(session, "tidb_mview_enable", "ON")
@@ -245,7 +246,7 @@ fn apply_mlog_purge_maintenance_session_vars<S: MvSession>(
         };
         if let Err(error) = applied {
             if !best_effort {
-                restore_enable(session);
+                restore_vars(session, &[restore_enable]);
                 return Err(annotate(&error, "mv maintenance: failed to apply maintenance memory quota"));
             }
             tidb_logutil::bg_logger().warn(
@@ -258,7 +259,7 @@ fn apply_mlog_purge_maintenance_session_vars<S: MvSession>(
         if let Err(error) = set_var(session, "tidb_isolation_read_engines", target_isolation_read_engines) {
             if !best_effort {
                 let _ = set_var(session, "tidb_mem_quota_query", &mem_quota);
-                restore_enable(session);
+                restore_vars(session, &[restore_enable]);
                 return Err(annotate(&error, "mv maintenance: failed to apply isolation read engines"));
             }
             tidb_logutil::bg_logger().warn(
@@ -268,9 +269,17 @@ fn apply_mlog_purge_maintenance_session_vars<S: MvSession>(
         }
     }
     Ok(vec![
-        ("tidb_mview_enable", enable),
-        ("tidb_isolation_read_engines", engines),
-        ("tidb_mem_quota_query", mem_quota),
+        restore_enable,
+        RestoreVar {
+            name: "tidb_isolation_read_engines",
+            value: engines,
+            failed: "mv maintenance: failed to restore isolation read engines",
+        },
+        RestoreVar {
+            name: "tidb_mem_quota_query",
+            value: mem_quota,
+            failed: "mv maintenance: failed to restore memory quota",
+        },
     ])
 }
 
@@ -280,7 +289,7 @@ fn apply_mlog_purge_delete_tiflash_threads<S: MvSession>(
     session: &mut S,
     target_threads: i64,
     best_effort: bool,
-) -> Result<Vec<(&'static str, String)>, DriverError> {
+) -> Result<Vec<RestoreVar>, DriverError> {
     let original = read_vars(session, &["tidb_max_tiflash_threads"])?.remove(0);
     if target_threads <= 0 || original == target_threads.to_string() {
         return Ok(Vec::new());
@@ -300,7 +309,11 @@ fn apply_mlog_purge_delete_tiflash_threads<S: MvSession>(
         "github.com/pingcap/tidb/pkg/executor/mvMLogPurgeDeleteTiFlashThreadsAppliedOnPurgeDeleteSession",
         &mut (applied, target_threads),
     );
-    Ok(vec![("tidb_max_tiflash_threads", original)])
+    Ok(vec![RestoreVar {
+        name: "tidb_max_tiflash_threads",
+        value: original,
+        failed: "mv maintenance: failed to restore TiFlash thread limit",
+    }])
 }
 
 fn set_var<S: MvSession>(session: &mut S, name: &str, value: &str) -> Result<(), DriverError> {
@@ -313,9 +326,19 @@ fn read_vars<S: MvSession>(session: &mut S, names: &[&str]) -> Result<Vec<String
     Ok(rows.first().map(|row| row.iter().map(|datum| tidb_datatype::datum_text::sysvar_datum_text(datum).unwrap_or_default()).collect()).unwrap_or_default())
 }
 
-fn restore_vars<S: MvSession>(session: &mut S, vars: &[(&'static str, String)]) {
-    for (name, value) in vars {
-        let _ = set_var(session, name, value);
+/// A session variable's value before the purge changed it.
+struct RestoreVar {
+    name: &'static str,
+    value: String,
+    /// What is logged when it cannot be set back.
+    failed: &'static str,
+}
+
+fn restore_vars<S: MvSession>(session: &mut S, vars: &[RestoreVar]) {
+    for var in vars {
+        if let Err(error) = set_var(session, var.name, &var.value) {
+            tidb_logutil::bg_logger().warn(var.failed, &[tidb_logutil::zap_error(driver_message(&error))]);
+        }
     }
 }
 
@@ -600,7 +623,14 @@ fn read_mlog_purge_pending_row_stats_on_tiflash<S: MvSession>(
         session.vars_mut().internal_sql_scan_user_table = original_scan_user_table;
         counted
     })();
-    restore_vars(session, &restore);
+    for (name, value) in &restore {
+        if let Err(error) = set_var(session, name, value) {
+            tidb_logutil::bg_logger().warn(
+                "purge materialized view log: failed to restore session variable",
+                &[tidb_log::Field::string("var", *name), tidb_logutil::zap_error(driver_message(&error))],
+            );
+        }
+    }
     let rows = counted?;
     let Some(row) = rows.first() else {
         return Ok(MLogPurgePendingRowStats::default());
@@ -956,9 +986,11 @@ fn finalize_mlog_purge_hist<S: MvSession>(
 
 /// Go master `finalizeMLogPurgeHistWithRetry`.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn finalize_mlog_purge_hist_with_retry<S: MvSession>(
     session: &mut S,
     purge_job_id: u64,
+    mlog_id: i64,
     status: &str,
     start: chrono::DateTime<chrono::Local>,
     end: chrono::DateTime<chrono::Local>,
@@ -969,8 +1001,19 @@ fn finalize_mlog_purge_hist_with_retry<S: MvSession>(
         Ok(()) => return Ok(()),
         Err(error) => error,
     };
-    finalize_mlog_purge_hist(session, purge_job_id, status, start, end, rows, reason)
-        .map_err(|retry| annotate(&retry, &format!("first finalize attempt failed: {}", driver_message(&first))))
+    finalize_mlog_purge_hist(session, purge_job_id, status, start, end, rows, reason).map_err(|retry| {
+        tidb_logutil::bg_logger().warn(
+            "purge materialized view log: failed to finalize purge history after retry",
+            &[
+                tidb_log::Field::new("purgeJobID", tidb_log::Value::U64(purge_job_id)),
+                tidb_log::Field::new("mlogID", tidb_log::Value::I64(mlog_id)),
+                tidb_log::Field::string("status", status),
+                tidb_log::Field::string("firstAttemptErr", driver_message(&first)),
+                tidb_log::Field::string("retryErr", driver_message(&retry)),
+            ],
+        );
+        annotate(&retry, &format!("first finalize attempt failed: {}", driver_message(&first)))
+    })
 }
 
 /// Go master `updateMaterializedViewLogPurgeInfoOnSuccess` for a manual
@@ -1025,7 +1068,7 @@ fn purge_locked<S: MvSession>(
     progress: &mut PurgeProgress,
     txn_started: &mut bool,
     txn_finished: &mut bool,
-    restore_delete_threads: &mut Vec<(&'static str, String)>,
+    restore_delete_threads: &mut Vec<RestoreVar>,
     controller: &std::sync::Arc<MvTaskCancelController>,
     purge_handle: &tidb_sqlkiller::StatementCancellation,
     open_session: &dyn Fn() -> Result<S, DriverError>,
@@ -1055,6 +1098,7 @@ fn purge_locked<S: MvSession>(
         match finalize_mlog_purge_hist_with_retry(
             hist,
             progress.purge_job_id,
+            mlog_id,
             MV_TASK_HIST_STATUS_FAILED,
             purge_start,
             chrono::Local::now(),
@@ -1235,6 +1279,7 @@ fn purge_locked<S: MvSession>(
             finalize_mlog_purge_hist_with_retry(
                 hist,
                 progress.purge_job_id,
+                mlog_id,
                 MV_TASK_HIST_STATUS_SUCCESS,
                 purge_start,
                 chrono::Local::now(),
@@ -1486,8 +1531,7 @@ pub trait MlogPurgeExec: MvSession {
         }
         let table_not_exists = |name: &str| {
             DriverError::Mysql(MysqlError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[schema.clone().into(), name.to_owned().into()]),
+                &tidb_infoschema::err_table_not_exists(&schema, name),
             ))
         };
         let Some((_, base)) = catalog.table_info_by_name(&schema, &table) else {
@@ -1582,7 +1626,7 @@ pub trait MlogPurgeExec: MvSession {
         let release_advisory_lock = |purge: &mut Self| {
             let _ = sys_sql(purge, "SELECT RELEASE_LOCK(%?)", &[SqlArg::String(advisory_lock_name.as_bytes())]);
         };
-        let mut delete = match self.open_refresh_system_session() {
+        let mut delete = match self.open_system_session_writing(&target.schema) {
             Ok(delete) => delete,
             Err(error) => {
                 release_advisory_lock(&mut purge);

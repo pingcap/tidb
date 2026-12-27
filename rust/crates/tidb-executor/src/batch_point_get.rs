@@ -285,7 +285,7 @@ impl BatchPointGetExec {
             .table
             .stored_records_batched(&*self.store, &self.handles, self.partition_ids.as_deref())
             .map_err(ExecError::from)?;
-        let tidb_table::tables::PointReadValues::Batch { keys: found_keys, values } = &rows else {
+        let tidb_table::tables::PointReadValues::Batch { keys: found_keys, .. } = &rows else {
             return Err(ExecError::internal("a batch point read answered a single row"));
         };
         // Go: the first handle a unique index (not a clustered PRIMARY) named
@@ -302,7 +302,6 @@ impl BatchPointGetExec {
                 return Err(self.report_missing_row(report, *index_id, i, record_key, idx_key));
             }
         }
-        self.table.note_keys_read(values.len() as u64).map_err(ExecError::from)?;
         // Go `initialize` under read committed: "Lock exists keys only", the
         // found rows and their index keys. A partitioned read whose handles
         // were not routed to one partition could name no key before reading

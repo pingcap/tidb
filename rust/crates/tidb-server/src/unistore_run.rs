@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use tidb_session::domain::real_tikv_node::node_accounts;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_session::domain::unistore_node::*;
 
 /// Runs the wide cluster-session surface over the embedded store.
@@ -85,7 +85,7 @@ pub fn run_unistore_cluster_session(
     // Go `BootstrapSession`: the expression push-down and optimizer rule
     // blacklists load before telemetry starts.
     tidb_session::domain::cluster_session_node::load_pushdown_blacklists(&factory)
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     // Go `BootstrapSession`: there is no way to turn telemetry on with the
     // global variable when the configuration disables it.
     if tidb_config::config_tree::config::get_global_config().enable_telemetry {
@@ -105,12 +105,12 @@ pub fn run_unistore_cluster_session(
     // Go master `BootstrapSession`'s `dom.StartMVService()` (outside tests).
     let mv_service = factory
         .start_mv_service()
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     // Go `BootstrapSession` ends with `dom.InitDistTaskLoop()`; its loop
     // stops with the domain (Go `Domain.Close`), when this guard drops.
     let _dist_task_loop = factory
         .init_dist_task_loop()
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     // Go `repository.SetupRepository(dom)` in the server's main.
     let workload_repository = tidb_workloadrepo::node::setup_repository(&factory);
     // Go `TestHandler`'s `gcworker.RunResolveLocks` over the embedded store.

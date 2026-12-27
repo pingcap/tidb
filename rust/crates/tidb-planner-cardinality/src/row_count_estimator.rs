@@ -49,9 +49,8 @@ use tidb_stats::cmsketch::TopN;
 use tidb_stats::histogram::{Histogram, OutOfRangeContext};
 
 use super::pseudo::{
-    pseudo_equal_count, pseudo_row_count_by_scalar_ranges, pseudo_row_count_by_signed_int_ranges,
-    pseudo_row_count_by_unsigned_int_ranges, PseudoBoundKind, ScalarRange, SignedIntRange,
-    UnsignedIntRange,
+    pseudo_row_count_by_column_ranges, pseudo_row_count_by_index_ranges, pseudo_row_count_by_signed_int_ranges,
+    pseudo_row_count_by_unsigned_int_ranges,
 };
 use tidb_stats::RowEstimate;
 use super::uniform::{estimate_uniform_equality, UniformEqualityStats};
@@ -807,7 +806,7 @@ pub fn get_row_count_by_column_ranges(
             collation,
             realtime_row_count,
             pk_is_handle,
-        )));
+        )?));
     };
     get_column_row_count(
         column,
@@ -822,7 +821,8 @@ pub fn get_row_count_by_column_ranges(
 
 #[cfg(test)]
 mod tests {
-    use super::{get_row_count_by_column_ranges, pseudo_equal_count, ColumnRange};
+    use super::{get_row_count_by_column_ranges, ColumnRange};
+    use crate::pseudo::pseudo_equal_count;
     use tidb_datatype::{Datum, StringDatum};
 use tidb_charset::Collation;
 
@@ -904,46 +904,16 @@ use tidb_charset::Collation;
     }
 }
 
-fn bound_kind(value: &Datum) -> PseudoBoundKind {
-    match value {
-        Datum::Null => PseudoBoundKind::Null,
-        Datum::MinNotNull => PseudoBoundKind::MinNotNull,
-        Datum::MaxValue => PseudoBoundKind::MaxValue,
-        _ => PseudoBoundKind::Value,
-    }
-}
-
-fn datum_int(value: &Datum) -> i64 {
-    match value {
-        Datum::Int(v) => *v,
-        Datum::UInt(v) => *v as i64,
-        _ => 0,
-    }
-}
-
-/// Go `types.Datum.GetUint64`, which REINTERPRETS the stored 64-bit value
-/// rather than converting it: a datum holding `-1` reads back as `u64::MAX`.
-/// The unsigned pseudo estimator is fed by that accessor even when the range
-/// came off a signed column, so the reinterpretation is the behavior, not a
-/// rounding of it.
-fn datum_uint(value: &Datum) -> u64 {
-    match value {
-        Datum::Int(v) => *v as u64,
-        Datum::UInt(v) => *v,
-        _ => 0,
-    }
-}
-
 fn pseudo_row_count(
     ranges: &[ColumnRange],
     collation: Collation,
     realtime_row_count: i64,
     pk_is_handle: bool,
-) -> f64 {
+) -> Result<f64, EstimationError> {
     let table_row_count = realtime_row_count as f64;
     if pk_is_handle {
         if ranges.is_empty() {
-            return 0.0;
+            return Ok(0.0);
         }
         // Go `GetRowCountByColumnRanges` dispatches on the FIRST range's low
         // bound alone, and its `else` is the UNSIGNED estimator -- not the
@@ -962,70 +932,15 @@ fn pseudo_row_count(
         // unreachable, which it is only while nothing builds a clustered
         // handle range at all; it becomes reachable with the first one.
         let signed_low = matches!(ranges[0].low, Datum::Int(_));
-        if signed_low {
-            let signed: Vec<SignedIntRange> = ranges
-                .iter()
-                .map(|range| {
-                    SignedIntRange::new(
-                        datum_int(&range.low),
-                        datum_int(&range.high),
-                        bound_kind(&range.low),
-                        bound_kind(&range.high),
-                    )
-                })
-                .collect();
-            return pseudo_row_count_by_signed_int_ranges(&signed, table_row_count);
-        }
-        let unsigned: Vec<UnsignedIntRange> = ranges
-            .iter()
-            .map(|range| {
-                UnsignedIntRange::new(
-                    datum_uint(&range.low),
-                    datum_uint(&range.high),
-                    bound_kind(&range.low),
-                    bound_kind(&range.high),
-                )
-            })
-            .collect();
-        return pseudo_row_count_by_unsigned_int_ranges(&unsigned, table_row_count);
+        let bounds = ranges.iter().map(|range| (&range.low, &range.high));
+        return Ok(if signed_low {
+            pseudo_row_count_by_signed_int_ranges(bounds, table_row_count)
+        } else {
+            pseudo_row_count_by_unsigned_int_ranges(bounds, table_row_count)
+        });
     }
-
-    // Go's pseudo column estimator charges the equality rate once for each
-    // closed point range.  Long literal IN lists are already normalized into
-    // exactly that shape by the ranger.  Avoid materializing a second
-    // `ScalarRange` for every point and the collation comparison that the
-    // generic path repeats for each one; keep the source's left-to-right
-    // accumulation so the floating-point result remains the same.
-    if ranges.len() >= 32
-        && ranges.iter().all(|range| {
-            range.low == range.high
-                && !matches!(range.low, Datum::Null | Datum::MinNotNull | Datum::MaxValue)
-        })
-    {
-        let equality_count = pseudo_equal_count(table_row_count);
-        let row_count = (0..ranges.len()).fold(0.0_f64, |total, _| total + equality_count);
-        return tidb_mathutil::float_min(row_count, table_row_count);
-    }
-    let scalar: Vec<ScalarRange> = ranges
-        .iter()
-        .map(|range| {
-            // Go compares the original Datum bounds under the range's
-            // collator. A numeric surrogate cannot preserve that contract:
-            // in particular, mapping every string to 0 turns every string
-            // interval into an equality range.
-            let equal = range
-                .low
-                .compare(&range.high, collation)
-                .is_ok_and(|ordering| ordering.is_eq());
-            ScalarRange::new(
-                0.0,
-                if equal { 0.0 } else { 1.0 },
-                bound_kind(&range.low),
-                bound_kind(&range.high),
-            )
-        })
-        .collect();
-    pseudo_row_count_by_scalar_ranges(&scalar, table_row_count)
+    let bounds = ranges.iter().map(|range| (&range.low, &range.high, collation));
+    Ok(pseudo_row_count_by_column_ranges(bounds, table_row_count)?)
 }
 
 /// Estimates the rows where an index key equals `encoded`, Go
@@ -1300,18 +1215,11 @@ pub fn get_index_row_count(
                 return Ok(estimate);
             }
         }
-        if stats.row_counts.table_realtime != 0 {
-            for range in ranges {
-                range.prefix_equal_len()?;
-            }
-        }
-        return Ok(tidb_stats::default_row_est(
-            crate::ranger_stats_bridge::pseudo_count_by_index_ranges(
-                ranges,
-                stats.row_counts.table_realtime as f64,
-                stats.unique_columns,
-            ),
-        ));
+        return Ok(tidb_stats::default_row_est(pseudo_row_count_by_index_ranges(
+            ranges,
+            stats.row_counts.table_realtime as f64,
+            stats.unique_columns,
+        )?));
     };
     if index.stats_version != VERSION1 || index.cmsketch.is_none() {
         return get_index_row_count_for_stats_v2(

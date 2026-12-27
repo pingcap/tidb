@@ -138,7 +138,7 @@ fn namespace_operations(endpoint: &str, namespace: &str) {
         (vec![(b"key".to_vec(), b"v5".to_vec())], true)
     );
     assert_eq!(a.delete_count(b"missing").unwrap(), 0);
-    a.delete_prefix(b"key").unwrap();
+    a.delete_prefix(b"key", Duration::from_secs(10)).unwrap();
     assert_eq!(a.get(b"key").unwrap(), None);
     assert_eq!(b.get(b"key").unwrap(), Some(b"other".to_vec()));
     assert!(a.create(b"new", b"new").unwrap());
@@ -148,5 +148,5 @@ fn namespace_operations(endpoint: &str, namespace: &str) {
         .unwrap());
     assert!(a.lease_keep_alive_once(lease).unwrap() > 0);
     a.lease_revoke(lease).unwrap();
-    raw.delete_prefix(prefix.as_bytes()).unwrap();
+    raw.delete_prefix(prefix.as_bytes(), Duration::from_secs(10)).unwrap();
 }

@@ -98,13 +98,26 @@ pub trait ExplainCompile: super::CompilerSession {
     // `actRows` and which print the honest `N/A` placeholder this tier uses
     // for every counter (timing, memory, disk) it does not collect at all.
     /// Go `ExplainExec`: compiles and, for EXPLAIN ANALYZE, runs `explain`.
-    fn explain_stmt(
+    fn explain_stmt(&mut self, explain: &tidb_ast::ExplainStmt) -> Result<Option<StmtOutput>, DriverError> {
+        let mut compiled = false;
+        let explained = self.compile_and_explain(explain, &mut compiled);
+        if !compiled {
+            return self.compile_step(explained);
+        }
+        explained
+    }
+
+    /// [`Self::explain_stmt`]; `compiled` is set once an error is no longer
+    /// Go `Compile`'s.
+    fn compile_and_explain(
         &mut self,
         explain: &tidb_ast::ExplainStmt,
+        compiled: &mut bool,
     ) -> Result<Option<StmtOutput>, DriverError> {
         // Go `buildExplain`: the DESCRIBE form's SHOW COLUMNS is `buildShow`'s.
         if let Some(Stmt::Admin(admin)) = explain.statement() {
             if let tidb_ast::AdminStmt::Show(show) = admin.as_ref() {
+                *compiled = true;
                 return self.run_planned_show(show).map(Some);
             }
         }
@@ -134,6 +147,7 @@ pub trait ExplainCompile: super::CompilerSession {
             _ => None,
         } {
             self.stmt_ctx_shared().set_reading_rows();
+            *compiled = true;
             let plans = self.explore_plans_for_sql(&sql_or_digest, explain.analyze)?;
             return Ok(Some(explore_output(&plans)));
         }
@@ -155,28 +169,41 @@ pub trait ExplainCompile: super::CompilerSession {
         // normalizing), so `EXPLAIN <query>` shows the plan the binding
         // produces -- which is how TiDB's own `bindinfo` suite checks that a
         // binding took effect at all.
-        let mut binding = self.bind_explained_statement(target);
-        let mut notes_binding = None;
-        let bound = binding.as_mut().and_then(|binding| {
-            notes_binding = Some((format!("Using the bindSQL: {}", binding.bind_sql), binding.replaced_hints_warning()));
-            binding.statement.take()
-        });
-        // Go `optimizeNoCache` reports the binding once the statement is
-        // planned with it.
-        let note_binding = |ctx: &crate::StmtContext| {
-            if let Some((note, warning)) = &notes_binding {
-                ctx.append_planner_note(note.clone());
-                if let Some(warning) = warning {
-                    ctx.append_warning_parts(1105, warning);
-                }
-            }
+        let matched = self.bind_explained_statement(target);
+        let Some((binding, bound)) =
+            matched.as_ref().and_then(|binding| Some((binding, binding.statement.as_ref()?)))
+        else {
+            return self.explain_with_binding(explain, target, None, format, compiled);
         };
-        if let Some(bound) = bound.as_ref() {
-            self.apply_set_var_hints(bound)?;
+        // Go `optimizeNoCache` plans the statement with the binding's hints,
+        // and when they give no plan, as it was written.
+        let own_hints = self.stmt_hints_ref().clone();
+        self.apply_set_var_hints(bound)?;
+        let error = match self.explain_with_binding(explain, bound, Some(binding), format, compiled) {
+            Err(error) if binding.pending() => error,
+            result => return result,
+        };
+        for warning in binding.fail(&error) {
+            self.append_sql_warning(warning);
         }
+        *self.stmt_hints_mut() = own_hints;
+        self.explain_with_binding(explain, target, None, format, compiled)
+    }
+
+    /// Explains `target`, the statement as written or with the hints of
+    /// `binding`. While `binding` is still pending after an error, its hints
+    /// gave no plan and nothing ran.
+    fn explain_with_binding(
+        &mut self,
+        explain: &tidb_ast::ExplainStmt,
+        target: &Stmt,
+        binding: Option<&tidb_planner::optimize::SqlBinding>,
+        format: crate::ExplainFormat,
+        compiled: &mut bool,
+    ) -> Result<Option<StmtOutput>, DriverError> {
         // Go `planner.Optimize`: "add the extra Limit after matching the bind
         // record" -- `TryAddExtraLimit` caps the statement the EXPLAIN wraps.
-        let mut target = bound.unwrap_or_else(|| target.clone());
+        let mut target = target.clone();
         self.try_add_extra_limit(&mut target);
         let target = &target;
         // EXPLAIN follows the same resolved privilege boundary as execution;
@@ -270,8 +297,11 @@ pub trait ExplainCompile: super::CompilerSession {
             None => (target, ctx, None),
         };
         let explained = self.explain_target(explain, target, &ctx, planned, &current_db, format);
-        if explained.is_ok() {
-            note_binding(&ctx);
+        // An EXPLAIN ANALYZE that fails while it runs was planned.
+        *compiled = explained.is_ok() || explain.analyze && ctx.stmt_plan().is_some();
+        if let Some(binding) = binding.filter(|_| *compiled) {
+            self.session_vars_mut().found_in_binding = true;
+            binding.planned(&ctx);
         }
         // Planning an `EXPLAIN` raises the same plan-time warnings planning
         // the statement itself does -- an inapplicable optimizer hint is 1815
@@ -521,16 +551,12 @@ pub trait ExplainCompile: super::CompilerSession {
             skip(self, "ignore_plan_cache hint used in SQL query");
             return Ok(None);
         }
-        let execution = if matches!(target, Stmt::Dml(_)) {
-            self.bind_non_prepared_dml(&parameterized, &parameterized.statement, None, true)?
-                .map(|(execution, _)| execution)
-        } else {
-            self.bind_non_prepared_select_warning(&parameterized, &parameterized.statement, None, true)?
-        };
-        let Some(execution) = execution else {
+        let Some((execution, _)) =
+            self.get_plan_from_non_prepared_plan_cache(&parameterized, &parameterized.statement, None, true)?
+        else {
             return Ok(None);
         };
-        for warning in execution.take_planning_warnings() {
+        for warning in execution.take_planning_warnings().warnings {
             self.append_sql_warning(warning);
         }
         let planned = execution.with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, .. }| {

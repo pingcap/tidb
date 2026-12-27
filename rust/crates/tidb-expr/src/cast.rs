@@ -953,10 +953,7 @@ pub(crate) fn cast_arg_as_duration(
     }
     let fsp = source
         .filter(|field_type| {
-            matches!(
-                field_type.code(),
-                FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp
-            )
+            field_type.code().is_type_time()
         })
         .map_or(6, FieldType::decimal);
     cast_to_duration(value, source, ctx, fsp)

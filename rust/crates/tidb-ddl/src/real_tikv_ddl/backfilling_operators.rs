@@ -85,7 +85,7 @@ impl ScanContext {
         physical_id: i64,
         vardef: Arc<tidb_vardef::VardefSnapshot>,
     ) -> Result<Arc<Self>, PipelineError> {
-        let sql_error = |error| PipelineError::Sql(LockSqlError::from(error));
+        let sql_error = |error| PipelineError::Sql(error);
         let table = reorg.table.clone_like_go();
         let indexes = reorg
             .index_ids
@@ -681,7 +681,7 @@ impl TableScanWorker {
 
 /// A failure of the scan that carries a SQL error.
 fn sql_failure(error: tidb_terror::MysqlError) -> OperatorError {
-    operator_error(PipelineError::Sql(LockSqlError::from(error)))
+    operator_error(PipelineError::Sql(error))
 }
 
 /// Go hands `w.ctx` to the scan's requests: a request scope that ends with
@@ -1536,6 +1536,13 @@ impl TempIndexResultSink {
     }
 }
 
+/// Go `tempIndexResultSink.collectResult`'s `<-s.ctx.Done()`.
+fn temp_index_sink_canceled(ctx: &Context) -> OperatorError {
+    let error = ctx.err().unwrap_or_else(OperatorError::canceled);
+    tidb_logutil::bg_logger().info("temp index result sink context done", &[tidb_logutil::zap_error(&error)]);
+    error
+}
+
 /// Go `tempIndexResultSink.collectResult`.
 fn collect_temp_index_result(
     ctx: &Context,
@@ -1546,8 +1553,8 @@ fn collect_temp_index_result(
     let [own, parent] = ctx.done();
     loop {
         tidb_goruntime::select! {
-            recv(own) -> _ => return Err(ctx.err().unwrap_or_else(OperatorError::canceled)),
-            recv(parent) -> _ => return Err(ctx.err().unwrap_or_else(OperatorError::canceled)),
+            recv(own) -> _ => return Err(temp_index_sink_canceled(ctx)),
+            recv(parent) -> _ => return Err(temp_index_sink_canceled(ctx)),
             recv(receiver) -> result => {
                 let Ok(result) = result else {
                     return Ok(());
@@ -1633,7 +1640,7 @@ pub fn new_add_index_ingest_pipeline(
     let mut injected_err: Option<tidb_terror::MysqlError> = None;
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/mockNewAddIndexIngestPipelineError", &mut injected_err);
     if let Some(error) = injected_err {
-        return Err(PipelineError::Sql(LockSqlError::from(error)));
+        return Err(PipelineError::Sql(error));
     }
     let use_cloud_storage = reorg_meta.as_ref().is_some_and(|meta| meta.read().use_cloud_storage);
     let (reader_cnt, writer_cnt) = expected_ingest_worker_cnt(concurrency, avg_row_size, use_cloud_storage);

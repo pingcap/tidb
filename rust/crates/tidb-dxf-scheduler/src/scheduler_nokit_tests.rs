@@ -34,7 +34,18 @@ use crate::mock::{MockExtension, MockTaskManager, TaskAnswer, TaskMutAnswer};
 use crate::{NodeManager, SlotManager, TaskManager};
 
 /// Go `createScheduler`.
+/// Go `TestMain` (`main_test.go`): "Make test more fast."
+pub(crate) fn shorten_intervals() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        *crate::CHECK_TASK_RUNNING_INTERVAL.write().unwrap() /= 10;
+        *crate::CHECK_TASK_FINISHED_INTERVAL.write().unwrap() /= 10;
+        *crate::RETRY_SQL_INTERVAL.write().unwrap() /= 20;
+    });
+}
+
 fn create_scheduler(task: &Task, allocated_slots: bool, task_mgr: Arc<MockTaskManager>) -> BaseScheduler {
+    shorten_intervals();
     let param = Param {
         task_mgr: task_mgr as Arc<dyn TaskManager>,
         node_mgr: Arc::new(NodeManager::new("")),

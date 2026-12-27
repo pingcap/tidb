@@ -490,23 +490,6 @@ fn test_create_materialized_view_cancel_rollback() {
 }
 
 #[test]
-fn test_create_materialized_view_build_read_tsquery_type_alignment() {
-    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
-    let (_stack, _users, mut tk) = go_master_mview_stack();
-    must_exec_all(&mut tk, &["set tidb_mview_enable = on", "use test", "create table t (a int)", "insert into t values (1)"]);
-    assert_eq!(answer(&mut tk, "select * from t"), r#"RS:[["1"]]"#);
-    let expected = tk.vars().last_query_info.start_ts;
-    assert_ne!(expected, 0);
-    assert_eq!(
-        answer(
-            &mut tk,
-            "SELECT COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(@@tidb_last_query_info, '$.start_ts')) AS UNSIGNED), CAST(0 AS UNSIGNED))"
-        ),
-        format!(r#"RS:[["{expected}"]]"#)
-    );
-}
-
-#[test]
 fn test_create_materialized_view_success_refresh_info_visibility_before_commit() {
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");

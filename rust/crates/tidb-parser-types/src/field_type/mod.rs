@@ -293,53 +293,17 @@ impl FieldTypeCode {
         }
     }
 
-    /// Returns Go `mysql.GetDefaultFieldLengthAndDecimal` metadata.
-    pub const fn default_length_and_decimal(self) -> (i64, i64) {
-        match self {
-            Self::Bit => (1, 0),
-            Self::Tiny => (4, 0),
-            Self::Short => (6, 0),
-            Self::Int24 => (9, 0),
-            Self::Long => (11, 0),
-            Self::LongLong => (20, 0),
-            Self::Double => (22, -1),
-            Self::Float => (12, -1),
-            Self::NewDecimal => (10, 0),
-            Self::Duration => (10, 0),
-            Self::Date => (10, 0),
-            Self::Timestamp => (19, 0),
-            Self::Datetime => (19, 0),
-            Self::Year => (4, 0),
-            Self::String => (1, 0),
-            Self::Varchar | Self::VarString => (5, 0),
-            Self::TinyBlob => (255, 0),
-            Self::Blob => (65_535, 0),
-            Self::MediumBlob => (16_777_215, 0),
-            Self::LongBlob | Self::Json => (4_294_967_295, 0),
-            Self::Null => (0, 0),
-            Self::Enum | Self::Set => (-1, 0),
-            Self::Unspecified
-            | Self::NewDate
-            | Self::Geometry
-            | Self::VectorFloat32
-            | Self::Unknown(_) => (UNSPECIFIED_LENGTH, UNSPECIFIED_LENGTH),
-        }
+    /// [`tidb_mysql::util::get_default_field_length_and_decimal`] of this type.
+    #[must_use]
+    pub const fn get_default_field_length_and_decimal(self) -> (i64, i64) {
+        tidb_mysql::util::get_default_field_length_and_decimal(self.mysql_type())
     }
 
-    /// Returns Go `mysql.GetDefaultFieldLengthAndDecimalForCast` metadata.
-    pub const fn default_length_and_decimal_for_cast(self) -> (i64, i64) {
-        match self {
-            Self::String => (0, -1),
-            Self::Date => (10, 0),
-            Self::Datetime => (19, 0),
-            Self::NewDecimal => (10, 0),
-            Self::Duration => (10, 0),
-            Self::LongLong => (22, 0),
-            Self::Double => (22, -1),
-            Self::Float => (12, -1),
-            Self::Json => (4_194_304, 0),
-            _ => (UNSPECIFIED_LENGTH, UNSPECIFIED_LENGTH),
-        }
+    /// [`tidb_mysql::util::get_default_field_length_and_decimal_for_cast`] of
+    /// this type.
+    #[must_use]
+    pub const fn get_default_field_length_and_decimal_for_cast(self) -> (i64, i64) {
+        tidb_mysql::util::get_default_field_length_and_decimal_for_cast(self.mysql_type())
     }
 
     /// Mirrors `pkg/parser/types/field_type.go::IsVarLengthType`.
@@ -466,34 +430,6 @@ impl FieldTypeCode {
             Self::Tiny | Self::Short | Self::Int24 | Self::Long | Self::LongLong
         )
     }
-
-    /// Go `mysql.GetDefaultFieldLengthAndDecimal`
-    /// (`parser/mysql/util.go:65`), whose table this reproduces entry for
-    /// entry; an unlisted type is Go's `(-1, -1)`.
-    pub const fn get_default_field_length_and_decimal(self) -> (i32, i32) {
-        match self {
-            Self::Bit => (1, 0),
-            Self::Tiny => (4, 0),
-            Self::Short => (6, 0),
-            Self::Int24 => (9, 0),
-            Self::Long => (11, 0),
-            Self::LongLong => (20, 0),
-            Self::Double => (22, -1),
-            Self::Float => (12, -1),
-            Self::NewDecimal | Self::Duration | Self::Date => (10, 0),
-            Self::Timestamp | Self::Datetime => (19, 0),
-            Self::Year => (4, 0),
-            Self::String => (1, 0),
-            Self::Varchar | Self::VarString => (5, 0),
-            Self::TinyBlob => (255, 0),
-            Self::Blob => (65535, 0),
-            Self::MediumBlob => (16_777_215, 0),
-            Self::LongBlob | Self::Json => (4_294_967_295_u32 as i32, 0),
-            Self::Null => (0, 0),
-            Self::Set | Self::Enum => (-1, 0),
-            _ => (-1, -1),
-        }
-    }
 }
 
 /// The source-backed `FieldType` metadata required to choose binary versus
@@ -578,7 +514,7 @@ impl FieldType {
             Collation::Binary
         };
         let (flen, decimal) = if code.is_type_integer() {
-            code.default_length_and_decimal()
+            code.get_default_field_length_and_decimal()
         } else {
             (UNSPECIFIED_LENGTH, UNSPECIFIED_LENGTH)
         };
@@ -772,16 +708,6 @@ impl FieldType {
     /// Returns the parser's decimal/FSP metadata.
     pub const fn decimal(&self) -> i64 {
         self.decimal
-    }
-
-    /// Returns default parser metadata for this field's type code.
-    pub const fn default_length_and_decimal(&self) -> (i64, i64) {
-        self.code().default_length_and_decimal()
-    }
-
-    /// Returns default CAST metadata for this field's type code.
-    pub const fn default_length_and_decimal_for_cast(&self) -> (i64, i64) {
-        self.code().default_length_and_decimal_for_cast()
     }
 
     /// Replaces the parser's display/storage length metadata.
@@ -1221,7 +1147,7 @@ impl FieldType {
         // InfoSchemaStr can append " unsigned" to a bare type name.
         let mut output = String::with_capacity(name.len() + " unsigned".len());
         output.push_str(name);
-        let (default_flen, default_decimal) = self.code().default_length_and_decimal();
+        let (default_flen, default_decimal) = self.code().get_default_field_length_and_decimal();
         let decimal_not_default = self.decimal != default_decimal
             && self.decimal != 0
             && self.decimal != UNSPECIFIED_LENGTH;
@@ -2129,19 +2055,18 @@ mod tests {
             (FieldTypeCode::Enum, (-1, 0)),
         ];
         for (code, expected) in defaults {
-            assert_eq!(code.default_length_and_decimal(), expected);
-            assert_eq!(FieldType::new(code).default_length_and_decimal(), expected);
+            assert_eq!(code.get_default_field_length_and_decimal(), expected);
         }
         assert_eq!(
-            FieldTypeCode::String.default_length_and_decimal_for_cast(),
+            FieldTypeCode::String.get_default_field_length_and_decimal_for_cast(),
             (0, -1)
         );
         assert_eq!(
-            FieldTypeCode::Json.default_length_and_decimal_for_cast(),
+            FieldTypeCode::Json.get_default_field_length_and_decimal_for_cast(),
             (4_194_304, 0)
         );
         assert_eq!(
-            FieldTypeCode::Unknown(0xdd).default_length_and_decimal(),
+            FieldTypeCode::Unknown(0xdd).get_default_field_length_and_decimal(),
             (UNSPECIFIED_LENGTH, UNSPECIFIED_LENGTH)
         );
 

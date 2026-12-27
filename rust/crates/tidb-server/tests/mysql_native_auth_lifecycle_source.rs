@@ -22,7 +22,7 @@ use tidb_server::command::COM_QUERY;
 use tidb_server::command::COM_QUIT;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
 const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
@@ -143,7 +143,7 @@ struct Session {
 }
 
 impl QuerySession for Session {
-    fn set_collation(&mut self, collation_id: u8) -> Result<(), SqlQueryError> {
+    fn set_collation(&mut self, collation_id: u8) -> Result<(), MysqlError> {
         // Go TiDBDriver.OpenCtx applies the handshake collation (46,
         // utf8mb4_bin) directly -- no statement -- before commands.
         assert_eq!(collation_id, 46);
@@ -152,7 +152,7 @@ impl QuerySession for Session {
     }
 
     /// The fixture's commands are not all SQL; any statement stands for them.
-    fn parse_statement(&mut self, _sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, _sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         Ok(tidb_parser::parse("SELECT 1").expect("a statement"))
     }
 
@@ -160,7 +160,7 @@ impl QuerySession for Session {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         assert!(self.initialized, "the handshake collation precedes every command");
         assert_eq!(sql, "select id from campaign21.rows");
         Ok(Some(QueryResult::new(Box::new(Rows {
@@ -177,7 +177,7 @@ struct RecordingFactory {
 impl QuerySessionFactory for RecordingFactory {
     type Session = Session;
 
-    fn open_session(&self, context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, context: SessionContext) -> Result<Self::Session, MysqlError> {
         self.contexts.lock().unwrap().push(context);
         Ok(Session::default())
     }

@@ -121,9 +121,11 @@ pub fn encode_compact_bytes(buffer: &mut Vec<u8>, input: &[u8]) {
 /// Decodes one length-prefixed byte representation and returns its remainder.
 pub fn decode_compact_bytes(input: &[u8]) -> Result<(&[u8], &[u8]), CodecError> {
     let (payload, declared_len) = decode_varint(input)?;
-    let length = usize::try_from(declared_len).map_err(|_| CodecError::InsufficientBytes)?;
-    let value = payload.get(..length).ok_or(CodecError::InsufficientBytes)?;
-    Ok((&payload[length..], value))
+    let (value, remain) = usize::try_from(declared_len)
+        .ok()
+        .and_then(|length| payload.split_at_checked(length))
+        .ok_or(CodecError::InsufficientCompactBytes(declared_len))?;
+    Ok((remain, value))
 }
 
 /// Returns the encoded byte-value length without allocating its decoded payload.
@@ -166,11 +168,11 @@ fn validate_terminal_padding(
     let marker = group[GROUP_SIZE];
     let padding = usize::from(if reverse { marker } else { MARKER - marker });
     if padding > GROUP_SIZE {
-        return Err(CodecError::InvalidEncoding("invalid bytes marker"));
+        return Err(CodecError::InvalidMarkerByte(*group));
     }
     // Little-endian order puts the trailing padding at the high end of the word.
     if u64::from_le_bytes(decoded_group(group, reverse)).leading_zeros() < 8 * padding as u32 {
-        return Err(CodecError::InvalidEncoding("invalid bytes padding"));
+        return Err(CodecError::InvalidPaddingByte(*group));
     }
     Ok(padding)
 }

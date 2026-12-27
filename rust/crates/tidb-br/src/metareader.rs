@@ -45,19 +45,6 @@ fn storage_err(e: &crate::errors::Error) -> MetaError {
     MetaError::Storage(e.to_string())
 }
 
-/// The end of a prefix scan: the prefix with its last byte incremented.
-fn prefix_end(prefix: &[u8]) -> Vec<u8> {
-    let mut end = prefix.to_vec();
-    while let Some(last) = end.last_mut() {
-        if *last < 0xff {
-            *last += 1;
-            return end;
-        }
-        end.pop();
-    }
-    Vec::new()
-}
-
 impl RawTransaction for SnapshotTxn {
     type Error = MetaError;
 
@@ -85,7 +72,7 @@ impl RawTransaction for SnapshotTxn {
         self.snapshot
             .lock()
             .unwrap()
-            .scan(prefix, &prefix_end(prefix), None)
+            .scan(prefix, tidb_kv::Key::from(prefix).prefix_next().as_bytes(), None)
             .map_err(|e| storage_err(&e))
     }
 

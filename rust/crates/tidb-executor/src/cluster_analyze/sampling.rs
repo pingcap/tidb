@@ -244,12 +244,12 @@ impl SamplingSchema {
         options: &AnalyzeOptions,
         rate: f64,
         flags: u64,
-        zone: &tidb_datatype::SessionTimeZone,
+        ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<EncodedColumnRequest, AnalyzeError> {
         let sample_rate = if options.num_samples > 0 { 0.0 } else { rate };
         let mut columns_info = tidb_util::misc::columns_to_proto(&self.columns, self.pk_is_handle, false, false);
         tidb_table::tables::scan_from_infos::set_pb_columns_default_value(
-            zone,
+            ctx,
             &mut columns_info,
             &self.columns,
             &self.table_name,
@@ -258,7 +258,7 @@ impl SamplingSchema {
         let data = tipb::AnalyzeReq {
             tp: Some(tipb::AnalyzeType::TypeFullSampling as i32),
             flags: Some(flags),
-            time_zone_offset: Some(zone.dag_zone().1),
+            time_zone_offset: Some(ctx.time_zone().dag_zone().1),
             col_req: Some(tipb::AnalyzeColumnsReq {
                 bucket_size: Some(options.num_buckets as i64),
                 sample_size: Some(options.num_samples as i64),
@@ -451,7 +451,7 @@ where
         options,
         rate,
         statement.eval_context.push_down_flags(),
-        &statement.eval_context.session_zone(),
+        &*statement.eval_context,
     )?;
     // Go `AnalyzeColumnsExec.open`: `memTracker = memory.NewTracker(PlanID, -1)`
     // attached to the statement's tracker, which ANALYZE attached to
@@ -628,7 +628,7 @@ where
                         resource_group,
                         in_restricted_sql: statement.auto_analyze,
                         runtime_stats: &statement.runtime_stats,
-                        kv_vars: statement.eval_context.kv_vars(),
+                        eval_context: &statement.eval_context,
                     };
                     match exec.analyze_index_ndv_push_down() {
                         Ok((null_count, sketch)) => {
@@ -764,10 +764,7 @@ where
         .set_start_ts(read_ts)
         .set_concurrency(concurrency);
     set_analyze_store_batch(&mut builder, store_batch_size).set_resource_group_name(resource_group);
-    let request = builder
-        .build_transport_request(cancellation)
-        .map_err(|e| error(format!("{e:?}")))?
-        .with_variables(std::sync::Arc::clone(&statement.eval_context.kv_vars().0));
+    let request = statement.eval_context.build_request(&mut builder, cancellation).map_err(error)?;
     tidb_failpoint::inject_call(
         "github.com/pingcap/tidb/pkg/executor/analyzeColumnsRequestBuilt",
         &mut request.metadata().clone(),
@@ -822,7 +819,8 @@ fn build_sampling_collector<R: tidb_distsql::query_runtime::QueryResponse>(
             let merge_result_tx = merge_result_tx.clone();
             let task_canceled = &task_canceled;
             scope.spawn(tidb_cpuprofile::labels::inherit(tidb_vardef::snapshot::inherit(move || {
-                let merged = crate::analyze::panic_recovery::recover_analyze_panic(|| {
+                let log = |fields: &[tidb_log::Field]| tidb_logutil::bg_logger().warn("analyze worker panicked", fields);
+                let merged = crate::analyze::panic_recovery::recover_analyze_worker_panic(log, || {
                     sub_merge_worker(&merge_task_rx, schema, plan, policy, progress, mem_tracker, index)
                 })
                 .unwrap_or_else(|panic| Err(AnalyzeError::unsupported(panic.rendered_message().to_owned())));

@@ -14,6 +14,7 @@
 //! IndexMerge path, with `generateNormalIndexPartialPath` and
 //! `accessPathsForConds` of `indexmerge_path.go`.
 
+use tidb_model::TableInfoHolder;
 use tidb_expr::expression::Expression;
 use tidb_expr::expr_util::normal_form::{flatten_dnf_conditions, split_cnf_items};
 use tidb_planner_core_base::PlanError;
@@ -495,12 +496,14 @@ fn access_paths_for_conds(
         let mut new_path = AccessPath::index_path(index.clone());
         new_path.noncacheable_reason = path.noncacheable_reason.clone();
         super::ordinary::fill_index_path(ds, &mut new_path, conditions, ctx).ok()?;
-        super::ordinary::split_index_filter_conditions(
+        let (index_filters, table_filters) = super::ordinary::split_index_filter_conditions(
             ds,
             &index,
-            &mut new_path,
+            std::mem::take(&mut new_path.table_filters),
             ctx.opt_prefix_index_single_scan,
         );
+        new_path.index_filters.extend(index_filters);
+        new_path.table_filters = table_filters.into();
         // If the newPath contains a full range, ignore it.
         if tidb_ranger::types::has_full_range(&new_path.ranges, false) {
             return None;

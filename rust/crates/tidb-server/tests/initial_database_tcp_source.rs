@@ -49,7 +49,7 @@ use tidb_server::command::COM_QUERY;
 use tidb_server::command::COM_QUIT;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
@@ -119,7 +119,7 @@ struct Session {
 
 impl QuerySession for Session {
     /// The fixture's commands are not all SQL; any statement stands for them.
-    fn parse_statement(&mut self, _sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, _sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         Ok(tidb_parser::parse("SELECT 1").expect("a statement"))
     }
 
@@ -127,21 +127,21 @@ impl QuerySession for Session {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         let qualified = format!("SELECT id FROM {SCHEMA}.rows");
         if sql == qualified || (sql == "SELECT id FROM rows" && self.current == SCHEMA) {
             return Ok(Some(QueryResult::new(Box::new(Rows::default()))));
         }
-        Err(SqlQueryError::new(
+        Err(MysqlError::new(
             1146,
             *b"42S02",
             format!("Table '{}.rows' doesn't exist", self.current),
         ))
     }
 
-    fn select_database(&mut self, name: &str) -> Result<(), SqlQueryError> {
+    fn select_database(&mut self, name: &str) -> Result<(), MysqlError> {
         if !self.databases.contains(name) {
-            return Err(SqlQueryError::new(
+            return Err(MysqlError::new(
                 1049,
                 *b"42000",
                 format!("Unknown database '{name}'"),
@@ -157,7 +157,7 @@ struct Factory;
 impl QuerySessionFactory for Factory {
     type Session = Session;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(Session {
             databases: [SCHEMA.to_owned(), "other31".to_owned()]
                 .into_iter()

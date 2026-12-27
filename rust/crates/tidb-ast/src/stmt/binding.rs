@@ -81,11 +81,11 @@ pub struct BindingStatementTarget {
 }
 
 impl BindingStatementTarget {
-    fn restore_into(&self, out: &mut String) {
-        self.origin.restore_into(out);
+    fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
+        self.origin.restore_into_with_context(out, context);
         if let Some(hinted) = &self.hinted {
             out.push_str(" USING ");
-            hinted.restore_into(out);
+            hinted.restore_into_with_context(out, context);
         }
     }
 }
@@ -116,13 +116,13 @@ pub struct CreateBindingStmt {
 }
 
 impl CreateBindingStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("CREATE ");
         self.scope.restore_into(out);
         match &self.source {
             CreateBindingSource::Statement { target } => {
                 out.push_str("BINDING FOR ");
-                target.restore_into(out);
+                target.restore_into(out, context);
             }
             CreateBindingSource::History { plan_digests } => {
                 out.push_str("BINDING FROM HISTORY USING PLAN DIGEST ");
@@ -157,12 +157,12 @@ pub struct DropBindingStmt {
 }
 
 impl DropBindingStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("DROP ");
         self.scope.restore_into(out);
         out.push_str("BINDING FOR ");
         match &self.target {
-            DropBindingTarget::Statement(target) => target.restore_into(out),
+            DropBindingTarget::Statement(target) => target.restore_into(out, context),
             DropBindingTarget::SqlDigests(digests) => {
                 out.push_str("SQL DIGEST ");
                 for (index, digest) in digests.iter().enumerate() {
@@ -206,14 +206,14 @@ pub struct SetBindingStmt {
 }
 
 impl SetBindingStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("SET BINDING ");
         out.push_str(match self.status {
             BindingStatus::Enabled => "ENABLED FOR ",
             BindingStatus::Disabled => "DISABLED FOR ",
         });
         match &self.target {
-            SetBindingTarget::Statement(target) => target.restore_into(out),
+            SetBindingTarget::Statement(target) => target.restore_into(out, context),
             SetBindingTarget::SqlDigest(digest) => {
                 out.push_str("SQL DIGEST ");
                 out.push('\'');

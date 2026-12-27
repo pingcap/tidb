@@ -2041,7 +2041,7 @@ fn cursor_materialization_without_tmp_storage_is_8175_and_never_opens_cursor() {
     write_packet(&mut client, 0, &fetch);
     reader.set_sequence(1);
     let fetch_error = reader.read_packet().unwrap();
-    assert_error_packet(&fetch_error, 1326, b"24000");
+    assert_error_packet_exact(&fetch_error, 1105, b"HY000", "ERROR 1326 (24000): Cursor is not open");
 
     // The same statement and quota succeed when the one policy difference is
     // restored: cursor spill runs before CANCEL, and FETCH returns the exact

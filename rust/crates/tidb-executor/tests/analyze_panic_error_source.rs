@@ -34,7 +34,7 @@ fn source_memory_panic_maps_to_the_oom_sentinel() {
 
     assert_eq!(text, AnalyzePanicError::OutOfMemory);
     assert_eq!(error, AnalyzePanicError::OutOfMemory);
-    assert!(is_analyze_worker_panic(&text));
+    assert!(is_analyze_worker_panic(text.rendered_message()));
     assert!(!text.rendered_message().contains("%!(EXTRA"));
     assert!(text
         .rendered_message()
@@ -52,13 +52,13 @@ fn source_non_memory_errors_propagate_and_other_values_use_worker_sentinel() {
         AnalyzePanicError::Propagated("wrapped analyze failure".to_owned())
     );
     assert_eq!(propagated.rendered_message(), "wrapped analyze failure");
-    assert!(!is_analyze_worker_panic(&propagated));
+    assert!(!is_analyze_worker_panic(propagated.rendered_message()));
 
     let text = get_analyze_panic_error(AnalyzePanicValue::Text("ordinary panic".to_owned()));
     let other = get_analyze_panic_error(AnalyzePanicValue::Other);
     assert_eq!(text, AnalyzePanicError::WorkerPanic);
     assert_eq!(other, AnalyzePanicError::WorkerPanic);
-    assert!(is_analyze_worker_panic(&text));
-    assert!(is_analyze_worker_panic(&other));
+    assert!(is_analyze_worker_panic(text.rendered_message()));
+    assert!(is_analyze_worker_panic(other.rendered_message()));
     assert_eq!(text.rendered_message(), "analyze worker panic");
 }

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::{btree_map::Entry, BTreeMap, HashSet};
 use std::ops::Range;
 
@@ -21,15 +22,15 @@ use smallvec::SmallVec;
 mod walk;
 
 use crate::json_path::format_concrete_path;
-use walk::{visit_binary, walk_index, walk_indices};
+use walk::visit_binary;
 
 use crate::{
     binary_json::{
-        compare_json_refs, decode_node, encode_sorted_object_views, encode_uvarint,
+        compare_json_refs, encode_sorted_object_views, encode_uvarint,
         encode_view_array, fixed_payload_len, uvarint_size, BinaryJSONRef, JSONContainerEdit,
-        JSONKeyArray, JSONNode, ValidatedBinaryJSONRef, EMPTY_JSON_CONTAINER, MAX_JSON_DEPTH,
+        JSONKeyArray, ValidatedBinaryJSONRef, EMPTY_JSON_CONTAINER, MAX_JSON_DEPTH,
     },
-    compare_binary_json, BinaryJSON, BinaryJSONError, EncodedJSONLayout, JSONPathArraySelection,
+    BinaryJSON, BinaryJSONError, EncodedJSONLayout, JSONPathArraySelection,
     JSONPathExpression, JSONPathLeg, JSON_LITERAL_NULL, JSON_TYPE_CODE_ARRAY,
     JSON_TYPE_CODE_FLOAT64, JSON_TYPE_CODE_INT64, JSON_TYPE_CODE_LITERAL, JSON_TYPE_CODE_OBJECT,
     JSON_TYPE_CODE_UINT64,
@@ -101,27 +102,14 @@ impl BinaryJSON {
         &self,
         paths: &[JSONPathExpression],
     ) -> Result<Option<BinaryJSON>, BinaryJSONError> {
-        if let Some(root) = self.canonical_view() {
-            if let [path] = paths {
-                if !path.requires_walk() {
-                    return extract_exact(root, path.legs())
-                        .map(|value| value.map(|value| self.share_view(value)));
-                }
+        let document = self.canonicalized()?;
+        if let [path] = paths {
+            if !path.requires_walk() {
+                return extract_exact(document.view(), path.legs())
+                    .map(|value| value.map(|value| document.share_view(value)));
             }
-            return pack_path_matches(root, paths);
         }
-        let root = self.to_node()?;
-        let mut matches = Vec::new();
-        for path in paths {
-            extract_value(&root, path.legs(), &mut matches, &mut HashSet::new());
-        }
-        if matches.is_empty() {
-            return Ok(None);
-        }
-        if paths.len() == 1 && !paths[0].could_match_multiple_values() && matches.len() == 1 {
-            return BinaryJSON::from_node(matches.remove(0)).map(Some);
-        }
-        BinaryJSON::from_node(&JSONNode::Array(matches.into_iter().cloned().collect())).map(Some)
+        pack_path_matches(document.view(), paths)
     }
 
     /// Go SQL extraction reads only the selected path entries.
@@ -193,14 +181,7 @@ impl BinaryJSON {
 
     /// Returns an array/object element count, or one for a scalar.
     pub fn element_count(&self) -> Result<usize, BinaryJSONError> {
-        if let Some(value) = self.canonical_view() {
-            return count_elements(value);
-        }
-        Ok(match self.to_node()? {
-            JSONNode::Array(values) => values.len(),
-            JSONNode::Object(values) => values.len(),
-            _ => 1,
-        })
+        count_elements(self.canonicalized()?.view())
     }
 
     /// Reads the SQL JSON_LENGTH result from the root's type and header.
@@ -246,50 +227,38 @@ impl BinaryJSON {
 
     /// Returns one array element by zero-based index.
     pub fn array_get(&self, index: usize) -> Result<Option<BinaryJSON>, BinaryJSONError> {
-        if let Some(root) = self.canonical_view() {
-            if root.type_code != JSON_TYPE_CODE_ARRAY {
-                return Ok(None);
-            }
-            let array = root.container()?;
-            return if index < array.count {
-                Ok(Some(self.share_view(array.child(index)?)))
-            } else {
-                Ok(None)
-            };
-        }
-        let JSONNode::Array(values) = self.to_node()? else {
+        let document = self.canonicalized()?;
+        let root = document.view();
+        if root.type_code != JSON_TYPE_CODE_ARRAY {
             return Ok(None);
-        };
-        values.get(index).map(BinaryJSON::from_node).transpose()
+        }
+        let array = root.container()?;
+        if index >= array.count {
+            return Ok(None);
+        }
+        Ok(Some(document.share_view(array.child(index)?)))
     }
 
     /// Returns one object member by exact UTF-8 key.
     pub fn object_get(&self, key: &str) -> Result<Option<BinaryJSON>, BinaryJSONError> {
-        if let Some(root) = self.canonical_view() {
-            if root.type_code != JSON_TYPE_CODE_OBJECT {
-                return Ok(None);
-            }
-            return root.container()?.find(key.as_bytes())
-                .map(|value| value.map(|value| self.share_view(value)));
-        }
-        let JSONNode::Object(values) = self.to_node()? else {
+        let document = self.canonicalized()?;
+        let root = document.view();
+        if root.type_code != JSON_TYPE_CODE_OBJECT {
             return Ok(None);
-        };
-        values
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| BinaryJSON::from_node(value))
-            .transpose()
+        }
+        root.container()?.find(key.as_bytes())
+            .map(|value| value.map(|value| document.share_view(value)))
     }
 
     /// Returns object entries in source byte-sorted key order.
     pub fn object_entries(&self) -> Result<Vec<(String, BinaryJSON)>, BinaryJSONError> {
-        let JSONNode::Object(values) = self.to_node()? else {
-            return Ok(Vec::new());
-        };
-        values
-            .into_iter()
-            .map(|(key, value)| Ok((key, BinaryJSON::from_node(&value)?)))
+        let document = self.canonicalized()?;
+        let entries = object_entries(Some(document.view()))?;
+        entries
+            .map(|(key, value)| {
+                let key = std::str::from_utf8(key).map_err(|_| BinaryJSONError::InvalidBinary)?;
+                Ok((key.to_owned(), document.share_view(value)))
+            })
             .collect()
     }
 
@@ -300,40 +269,25 @@ impl BinaryJSON {
         values: &[BinaryJSON],
         mode: JSONModifyType,
     ) -> Result<BinaryJSON, BinaryJSONError> {
-        if paths.len() != values.len() {
-            return Err(BinaryJSONError::InvalidPath);
-        }
-        if self.canonical_view().is_some()
-            && values.iter().all(|value| value.canonical_view().is_some())
-        {
-            if paths
+        if paths.len() != values.len()
+            || paths
                 .iter()
                 .any(|path| path.contains_any_asterisk() || path.contains_any_range())
-            {
-                return Err(BinaryJSONError::InvalidPath);
-            }
-            let mut edited = None;
-            for (path, value) in paths.iter().zip(values) {
-                let document = edited.as_ref().unwrap_or(self);
-                if let Some(rewritten) =
-                    edit_binary(document.view(), path.legs(), PathEdit::Modify(mode, value))?
-                {
-                    edited = Some(rewritten);
-                }
-            }
-            return match edited {
-                Some(value) => value.finish_edit(true),
-                None => Ok(self.clone()),
-            };
+        {
+            return Err(BinaryJSONError::InvalidPath);
         }
-        let mut document = self.to_node()?;
+        let mut document = self.canonicalized()?;
+        let mut edited = false;
         for (path, value) in paths.iter().zip(values) {
-            if path.contains_any_asterisk() || path.contains_any_range() {
-                return Err(BinaryJSONError::InvalidPath);
+            let value = value.canonicalized()?;
+            if let Some(rewritten) =
+                edit_binary(document.view(), path.legs(), PathEdit::Modify(mode, &value))?
+            {
+                document = Cow::Owned(rewritten);
+                edited = true;
             }
-            document = modify_node(document, path.legs(), value.to_node()?, mode);
         }
-        BinaryJSON::from_node(&document)
+        if edited { document.into_owned().finish_edit(true) } else { Ok(document.into_owned()) }
     }
 
     /// Inserts before one exact array cell, or appends when the index is past the end.
@@ -350,73 +304,44 @@ impl BinaryJSON {
         else {
             return Err(BinaryJSONError::InvalidPath);
         };
-        if let (Some(root), Some(replacement)) = (self.canonical_view(), value.canonical_view()) {
-            let mut ancestors = SmallVec::<[_; 8]>::new();
-            let Some(parent) = extract_exact_with(root, parent_legs, |value, index| {
-                ancestors.push((value, index));
-            })?
-            else {
-                return Ok(self.clone());
-            };
-            if parent.type_code != JSON_TYPE_CODE_ARRAY {
-                return Ok(self.clone());
-            }
-            let array = parent.container()?;
-            let Some(index) = array_insert_index(*index, array.count) else {
-                return Ok(self.clone());
-            };
-            return array
-                .rewrite(
-                    JSON_TYPE_CODE_ARRAY,
-                    JSONContainerEdit::Insert {
-                        index,
-                        key: &[],
-                        value: replacement,
-                    },
-                    &ancestors,
-                )?
-                .finish_edit(true);
-        }
-
-        let (parent, _) = path.pop_last().expect("array insertion path is nonempty");
-        let Some(parent_value) = self.extract(std::slice::from_ref(&parent))? else {
+        let document = self.canonicalized()?;
+        let value = value.canonicalized()?;
+        let mut ancestors = SmallVec::<[_; 8]>::new();
+        let parent = extract_exact_with(document.view(), parent_legs, |value, index| {
+            ancestors.push((value, index));
+        })?;
+        let Some(parent) = parent.filter(|parent| parent.type_code == JSON_TYPE_CODE_ARRAY) else {
             return Ok(self.clone());
         };
-        let JSONNode::Array(mut array) = parent_value.to_node()? else {
+        let array = parent.container()?;
+        let Some(index) = array_insert_index(*index, array.count) else {
             return Ok(self.clone());
         };
-        let Some(index) = array_insert_index(*index, array.len()) else {
-            return Ok(self.clone());
-        };
-        array.insert(index, value.to_node()?);
-        let new_array = BinaryJSON::from_node(&JSONNode::Array(array))?;
-        self.modify(&[parent], &[new_array], JSONModifyType::Set)
+        array
+            .rewrite(
+                JSON_TYPE_CODE_ARRAY,
+                JSONContainerEdit::Insert {
+                    index,
+                    key: &[],
+                    value: value.view(),
+                },
+                &ancestors,
+            )?
+            .finish_edit(true)
     }
 
     /// Removes exact paths from left to right.
     pub fn remove(&self, paths: &[JSONPathExpression]) -> Result<BinaryJSON, BinaryJSONError> {
-        if self.canonical_view().is_some() {
-            let mut edited = None;
-            for path in paths {
-                validate_remove_path(path)?;
-                let document = edited.as_ref().unwrap_or(self);
-                if let Some(rewritten) =
-                    edit_binary(document.view(), path.legs(), PathEdit::Remove)?
-                {
-                    edited = Some(rewritten);
-                }
-            }
-            return match edited {
-                Some(value) => value.finish_edit(false),
-                None => Ok(self.clone()),
-            };
-        }
-        let mut document = self.to_node()?;
+        let mut document = self.canonicalized()?;
+        let mut edited = false;
         for path in paths {
             validate_remove_path(path)?;
-            remove_node(&mut document, path.legs());
+            if let Some(rewritten) = edit_binary(document.view(), path.legs(), PathEdit::Remove)? {
+                document = Cow::Owned(rewritten);
+                edited = true;
+            }
         }
-        BinaryJSON::from_node(&document)
+        if edited { document.into_owned().finish_edit(false) } else { Ok(document.into_owned()) }
     }
 
     /// Builds TiDB's equality hash representation.
@@ -430,11 +355,7 @@ impl BinaryJSON {
     /// Leaves the buffer's contents intact when the value cannot be hashed.
     pub fn append_hash_value(&self, output: &mut Vec<u8>) -> Result<(), BinaryJSONError> {
         let start = output.len();
-        let result = if let Some(value) = self.canonical_view() {
-            append_hash_ref(value, output)
-        } else {
-            append_hash_value_fallback(self, output)
-        };
+        let result = self.canonicalized().and_then(|value| append_hash_ref(value.view(), output));
         if result.is_err() {
             output.truncate(start);
         }
@@ -444,11 +365,7 @@ impl BinaryJSON {
     /// Returns the exact number of bytes produced by [`BinaryJSON::hash_value`].
     #[inline]
     pub fn hash_value_size(&self) -> Result<usize, BinaryJSONError> {
-        if let Some(value) = self.canonical_view() {
-            hash_ref_size(value)
-        } else {
-            self.hash_value().map(|value| value.len())
-        }
+        hash_ref_size(self.canonicalized()?.view())
     }
 
     /// Walks selected subtrees in source preorder and reports each full path once.
@@ -456,38 +373,7 @@ impl BinaryJSON {
         &self,
         paths: &[JSONPathExpression],
     ) -> Result<Vec<(JSONPathExpression, BinaryJSON)>, BinaryJSONError> {
-        if let Some(root) = self.canonical_view() {
-            let mut output = Vec::new();
-            visit_binary(root, paths, true, |path, value| {
-                output.push((
-                    JSONPathExpression::from_locations(path),
-                    self.share_view(value),
-                ));
-                false
-            })?;
-            return Ok(output);
-        }
-        let root = self.to_node()?;
-        let mut roots = Vec::new();
-        if paths.is_empty() {
-            roots.push((JSONPathExpression::default(), &root));
-        } else {
-            for path in paths {
-                select_walk_roots(
-                    &root,
-                    path.legs(),
-                    JSONPathExpression::default(),
-                    &mut roots,
-                );
-            }
-        }
-
-        let mut seen = HashSet::new();
-        let mut output = Vec::new();
-        for (path, value) in roots {
-            walk_value(value, path, &mut seen, &mut output)?;
-        }
-        Ok(output)
+        self.visited(paths, true)
     }
 
     /// Extracts path matches without scalar-to-array autowrapping.
@@ -498,29 +384,24 @@ impl BinaryJSON {
         &self,
         path: &JSONPathExpression,
     ) -> Result<Vec<(JSONPathExpression, BinaryJSON)>, BinaryJSONError> {
-        if let Some(root) = self.canonical_view() {
-            let mut output = Vec::new();
-            visit_binary(root, std::slice::from_ref(path), false, |path, value| {
-                output.push((
-                    JSONPathExpression::from_locations(path),
-                    self.share_view(value),
-                ));
-                false
-            })?;
-            return Ok(output);
-        }
-        let root = self.to_node()?;
-        let mut matches = Vec::new();
-        select_walk_roots(
-            &root,
-            path.legs(),
-            JSONPathExpression::default(),
-            &mut matches,
-        );
-        matches
-            .into_iter()
-            .map(|(path, value)| Ok((path, BinaryJSON::from_node(value)?)))
-            .collect()
+        self.visited(std::slice::from_ref(path), false)
+    }
+
+    fn visited(
+        &self,
+        paths: &[JSONPathExpression],
+        visit_subtrees: bool,
+    ) -> Result<Vec<(JSONPathExpression, BinaryJSON)>, BinaryJSONError> {
+        let document = self.canonicalized()?;
+        let mut output = Vec::new();
+        visit_binary(document.view(), paths, visit_subtrees, |path, value| {
+            output.push((
+                JSONPathExpression::from_locations(path),
+                document.share_view(value),
+            ));
+            false
+        })?;
+        Ok(output)
     }
 
     /// Implements JSON_SEARCH over string values.
@@ -533,27 +414,16 @@ impl BinaryJSON {
     ) -> Result<Option<BinaryJSON>, BinaryJSONError> {
         let pattern = SearchPattern::compile(pattern, escape);
         let mut matches = Vec::new();
-        if let Some(root) = self.canonical_view() {
-            visit_binary(root, paths, true, |path, value| {
-                if value
-                    .string_bytes()
-                    .is_some_and(|text| pattern.is_match(text))
-                {
-                    matches.push(Value::String(format_concrete_path(path)));
-                    return mode == JSONSearchMode::One;
-                }
-                false
-            })?;
-        } else {
-            for (path, value) in self.walk(paths)? {
-                if value.as_string().is_some_and(|text| pattern.is_match(text)) {
-                    matches.push(Value::String(path.to_string()));
-                    if mode == JSONSearchMode::One {
-                        break;
-                    }
-                }
+        visit_binary(self.canonicalized()?.view(), paths, true, |path, value| {
+            if value
+                .string_bytes()
+                .is_some_and(|text| pattern.is_match(text))
+            {
+                matches.push(Value::String(format_concrete_path(path)));
+                return mode == JSONSearchMode::One;
             }
-        }
+            false
+        })?;
         match matches.len() {
             0 => Ok(None),
             1 => BinaryJSON::from_value(&matches.remove(0)).map(Some),
@@ -633,10 +503,7 @@ pub fn contains_binary_json(
     object: &BinaryJSON,
     target: &BinaryJSON,
 ) -> Result<bool, BinaryJSONError> {
-    if let (Some(object), Some(target)) = (object.canonical_view(), target.canonical_view()) {
-        return contains_ref(object, target);
-    }
-    contains_node(&object.to_node()?, &target.to_node()?)
+    contains_ref(object.canonicalized()?.view(), target.canonicalized()?.view())
 }
 
 /// Implements MySQL JSON_OVERLAPS structural overlap.
@@ -644,36 +511,28 @@ pub fn overlaps_binary_json(
     object: &BinaryJSON,
     target: &BinaryJSON,
 ) -> Result<bool, BinaryJSONError> {
-    if let (Some(object), Some(target)) = (object.canonical_view(), target.canonical_view()) {
-        return overlaps_ref(object, target);
-    }
-    overlaps_node(&object.to_node()?, &target.to_node()?)
+    overlaps_ref(object.canonicalized()?.view(), target.canonicalized()?.view())
 }
 
 /// Implements MySQL JSON_MERGE_PRESERVE.
 pub fn merge_binary_json(values: &[BinaryJSON]) -> Result<BinaryJSON, BinaryJSONError> {
-    let views: Option<SmallVec<[BinaryJSONRef<'_>; 4]>> =
-        values.iter().map(BinaryJSON::canonical_view).collect();
-    if let Some(views) = views {
-        if let [value] = values {
-            if value.type_code() != JSON_TYPE_CODE_OBJECT {
-                return Ok(value.clone());
-            }
-        }
-        let merged = merge_preserve_refs(&views)?;
-        // Flattening arrays cannot add a nesting level. Merging other
-        // values can, so retain the encoder's output depth check there.
-        if views.iter().all(|view| view.type_code == JSON_TYPE_CODE_ARRAY) {
-            return Ok(merged);
-        }
-        return merged.validate_layout();
-    }
     let values = values
         .iter()
-        .map(BinaryJSON::to_node)
-        .collect::<Result<Vec<_>, _>>()?;
-    let merged = merge_binary_nodes(&values);
-    BinaryJSON::from_node(&merged)
+        .map(BinaryJSON::canonicalized)
+        .collect::<Result<SmallVec<[Cow<'_, BinaryJSON>; 4]>, _>>()?;
+    if let [value] = values.as_slice() {
+        if value.type_code() != JSON_TYPE_CODE_OBJECT {
+            return Ok(value.clone().into_owned());
+        }
+    }
+    let views: SmallVec<[BinaryJSONRef<'_>; 4]> = values.iter().map(|value| value.view()).collect();
+    let merged = merge_preserve_refs(&views)?;
+    // Flattening arrays cannot add a nesting level. Merging other
+    // values can, so retain the encoder's output depth check there.
+    if views.iter().all(|view| view.type_code == JSON_TYPE_CODE_ARRAY) {
+        return Ok(merged);
+    }
+    merged.validate_layout()
 }
 
 /// Go `MergePatchBinaryJSON` (RFC 7396), whose `nil` arguments are SQL
@@ -698,34 +557,13 @@ pub fn merge_patch_binary_json(
     let Some(first) = first else {
         return Ok(None);
     };
-    if first.canonical_view().is_some()
-        && patches.iter().all(|value| {
-            value
-                .as_ref()
-                .is_some_and(|value| value.canonical_view().is_some())
-        })
-    {
-        let mut target = first.clone();
-        for patch in patches.iter().flatten() {
-            target = merge_object_pair(Some(target.view()), patch.view(), ObjectMerge::Patch)?;
-        }
-        return Ok(Some(target));
+    let mut target = first.canonicalized()?;
+    // The suffix after its first value holds objects only.
+    for patch in patches.iter().flatten() {
+        let patch = patch.canonicalized()?;
+        target = Cow::Owned(merge_object_pair(Some(target.view()), patch.view(), ObjectMerge::Patch)?);
     }
-
-    let mut target = Some(first.to_node()?);
-    for patch in patches {
-        target = match (target, patch) {
-            (_, None) => None,
-            (None, Some(patch)) if patch.type_code() == crate::JSON_TYPE_CODE_OBJECT => None,
-            (target, Some(patch)) => Some(merge_patch_node(
-                target.unwrap_or_else(|| {
-                    JSONNode::Scalar(BinaryJSON::parse("null").expect("static JSON null"))
-                }),
-                patch.to_node()?,
-            )),
-        };
-    }
-    target.map(|node| BinaryJSON::from_node(&node)).transpose()
+    Ok(Some(target.into_owned()))
 }
 
 enum MergeValue<'a> {
@@ -789,24 +627,14 @@ fn select_key_object<'a>(
 }
 
 fn keys_from_view(root: BinaryJSONRef<'_>, canonical: bool) -> Result<BinaryJSON, BinaryJSONError> {
-    if canonical {
-        return if root.type_code == JSON_TYPE_CODE_OBJECT {
-            root.container()?.encode_keys()
-        } else {
-            Ok(BinaryJSON::empty_array())
-        };
+    if !canonical {
+        return keys_from_view(root.canonical_copy(0)?.view(), true);
     }
-    let keys = match decode_node(root, 0)? {
-        JSONNode::Object(values) => {
-            let mut keys = values.into_iter().map(|(key, _)| key).collect::<Vec<_>>();
-            keys.sort_unstable_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
-            keys.into_iter()
-                .map(|key| BinaryJSON::from_value(&Value::String(key)).map(JSONNode::Scalar))
-                .collect::<Result<Vec<_>, _>>()?
-        }
-        _ => Vec::new(),
-    };
-    BinaryJSON::from_node(&JSONNode::Array(keys))
+    if root.type_code == JSON_TYPE_CODE_OBJECT {
+        root.container()?.encode_keys()
+    } else {
+        Ok(BinaryJSON::empty_array())
+    }
 }
 
 fn object_entries<'a>(
@@ -866,6 +694,7 @@ fn merge_object_pair(
     encode_sorted_object_views(entries.iter().map(|(key, value)| (*key, value.view())))
 }
 
+/// Go `mergeBinaryObject`: the values of a key both objects have are merged.
 fn merge_preserve_objects(objects: &[BinaryJSONRef<'_>]) -> Result<BinaryJSON, BinaryJSONError> {
     match objects {
         [object] => return encode_sorted_object_views(object_entries(Some(*object))?),
@@ -1154,179 +983,6 @@ fn visit_path_matches_at<'a>(
     Ok(false)
 }
 
-fn extract_value<'a>(
-    value: &'a JSONNode,
-    legs: &[JSONPathLeg],
-    output: &mut Vec<&'a JSONNode>,
-    seen: &mut HashSet<*const JSONNode>,
-) {
-    let Some((leg, remain)) = legs.split_first() else {
-        if seen.insert(value) {
-            output.push(value);
-        }
-        return;
-    };
-    match leg {
-        JSONPathLeg::Key(key) if key == "*" => {
-            if let JSONNode::Object(values) = value {
-                let mut entries = values.iter().collect::<Vec<_>>();
-                entries.sort_unstable_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-                for (_, value) in entries {
-                    extract_value(value, remain, output, seen);
-                }
-            }
-        }
-        JSONPathLeg::Key(key) => {
-            if let JSONNode::Object(values) = value {
-                if let Some((_, value)) = values.iter().find(|(name, _)| name == key) {
-                    extract_value(value, remain, output, seen);
-                }
-            }
-        }
-        JSONPathLeg::Array(selection) => {
-            if let JSONNode::Array(values) = value {
-                for index in selected_indices(selection, values.len()) {
-                    extract_value(&values[index], remain, output, seen);
-                }
-            } else if autowraps_non_array(selection) {
-                extract_value(value, remain, output, seen);
-            }
-        }
-        JSONPathLeg::DoubleAsterisk => {
-            extract_value(value, remain, output, seen);
-            match value {
-                JSONNode::Array(values) => {
-                    for value in values {
-                        extract_descendants(value, remain, output, seen);
-                    }
-                }
-                JSONNode::Object(values) => {
-                    let mut entries = values.iter().collect::<Vec<_>>();
-                    entries
-                        .sort_unstable_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-                    for (_, value) in entries {
-                        extract_descendants(value, remain, output, seen);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-fn extract_descendants<'a>(
-    value: &'a JSONNode,
-    remain: &[JSONPathLeg],
-    output: &mut Vec<&'a JSONNode>,
-    seen: &mut HashSet<*const JSONNode>,
-) {
-    extract_value(value, remain, output, seen);
-    match value {
-        JSONNode::Array(values) => {
-            for value in values {
-                extract_descendants(value, remain, output, seen);
-            }
-        }
-        JSONNode::Object(values) => {
-            let mut entries = values.iter().collect::<Vec<_>>();
-            entries.sort_unstable_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-            for (_, value) in entries {
-                extract_descendants(value, remain, output, seen);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn select_walk_roots<'a>(
-    value: &'a JSONNode,
-    legs: &[JSONPathLeg],
-    path: JSONPathExpression,
-    output: &mut Vec<(JSONPathExpression, &'a JSONNode)>,
-) {
-    let Some((leg, remain)) = legs.split_first() else {
-        output.push((path, value));
-        return;
-    };
-    match leg {
-        JSONPathLeg::Key(key) if key == "*" => {
-            if let JSONNode::Object(values) = value {
-                let mut values = values.iter().collect::<Vec<_>>();
-                values.sort_unstable_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-                for (key, value) in values {
-                    select_walk_roots(value, remain, path.push_back_key(key), output);
-                }
-            }
-        }
-        JSONPathLeg::Key(key) => {
-            if let JSONNode::Object(values) = value {
-                if let Some((_, value)) = values.iter().find(|(name, _)| name == key) {
-                    select_walk_roots(value, remain, path.push_back_key(key), output);
-                }
-            }
-        }
-        JSONPathLeg::Array(selection) => {
-            if let JSONNode::Array(values) = value {
-                for index in walk_indices(selection, values.len()) {
-                    select_walk_roots(
-                        &values[index],
-                        remain,
-                        path.push_back_index(walk_index(selection, index)),
-                        output,
-                    );
-                }
-            }
-        }
-        JSONPathLeg::DoubleAsterisk => {
-            select_walk_roots(value, remain, path.clone(), output);
-            match value {
-                JSONNode::Array(values) => {
-                    for (index, value) in values.iter().enumerate() {
-                        select_walk_roots(value, legs, path.push_back_index(index as i64), output);
-                    }
-                }
-                JSONNode::Object(values) => {
-                    let mut values = values.iter().collect::<Vec<_>>();
-                    values
-                        .sort_unstable_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-                    for (key, value) in values {
-                        select_walk_roots(value, legs, path.push_back_key(key), output);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-fn walk_value(
-    value: &JSONNode,
-    path: JSONPathExpression,
-    seen: &mut HashSet<String>,
-    output: &mut Vec<(JSONPathExpression, BinaryJSON)>,
-) -> Result<(), BinaryJSONError> {
-    if !seen.insert(path.to_string()) {
-        return Ok(());
-    }
-    output.push((path.clone(), BinaryJSON::from_node(value)?));
-    match value {
-        JSONNode::Array(values) => {
-            for (index, value) in values.iter().enumerate() {
-                walk_value(value, path.push_back_index(index as i64), seen, output)?;
-            }
-        }
-        JSONNode::Object(values) => {
-            let mut values = values.iter().collect::<Vec<_>>();
-            values.sort_unstable_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-            for (key, value) in values {
-                walk_value(value, path.push_back_key(key), seen, output)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 /// MySQL `LIKE` over chars: `%` any run, `_` any one, `escape` quotes the
 /// next pattern char. Case handling is the caller's (fold for `_ci`
 /// collations); this matcher is the wildcard state machine itself.
@@ -1475,6 +1131,13 @@ fn contains_ref(
     }
 }
 
+/// Go `OverlapsBinaryJSON` (`pkg/types/json_binary_functions.go`).
+///
+/// Overlap is decided ONE level down and by whole-value equality: two objects
+/// overlap when they share a key whose values compare equal, two arrays when
+/// they share an equal element. It does not recurse. `{"a":[1,2]}` and
+/// `{"a":[2]}` do NOT overlap, and neither do `[[1,2]]` and `[1,2]` — the
+/// shared `2` is one level too deep in both.
 fn overlaps_ref<'a>(
     mut left: BinaryJSONRef<'a>,
     mut right: BinaryJSONRef<'a>,
@@ -1519,176 +1182,6 @@ fn overlaps_ref<'a>(
         }
         _ => Ok(compare_json_refs(left, right).is_eq()),
     }
-}
-
-fn contains_node(object: &JSONNode, target: &JSONNode) -> Result<bool, BinaryJSONError> {
-    Ok(match (object, target) {
-        (JSONNode::Object(object), JSONNode::Object(target)) => {
-            target.iter().all(|(key, target)| {
-                object
-                    .iter()
-                    .find(|(name, _)| name == key)
-                    .is_some_and(|(_, object)| contains_node(object, target).unwrap_or(false))
-            })
-        }
-        (JSONNode::Array(_), JSONNode::Array(target)) => target
-            .iter()
-            .all(|target| contains_node(object, target).unwrap_or(false)),
-        (JSONNode::Array(object), target) => object
-            .iter()
-            .any(|object| contains_node(object, target).unwrap_or(false)),
-        _ => {
-            let object = BinaryJSON::from_node(object)?;
-            let target = BinaryJSON::from_node(target)?;
-            compare_binary_json(&object, &target).is_eq()
-        }
-    })
-}
-
-/// Go `OverlapsBinaryJSON` (`pkg/types/json_binary_functions.go`).
-///
-/// Overlap is decided ONE level down and by whole-value equality: two objects
-/// overlap when they share a key whose values compare equal, two arrays when
-/// they share an equal element. It does not recurse. `{"a":[1,2]}` and
-/// `{"a":[2]}` do NOT overlap, and neither do `[[1,2]]` and `[1,2]` — the
-/// shared `2` is one level too deep in both.
-fn overlaps_node(left: &JSONNode, right: &JSONNode) -> Result<bool, BinaryJSONError> {
-    // Go's single normalisation: a non-array against an array is answered as
-    // that array against the non-array, so only one asymmetric arm exists.
-    let (object, target) = match (left, right) {
-        (left @ (JSONNode::Object(_) | JSONNode::Scalar(_)), right @ JSONNode::Array(_)) => {
-            (right, left)
-        }
-        _ => (left, right),
-    };
-    Ok(match (object, target) {
-        (JSONNode::Object(object), JSONNode::Object(target)) => {
-            target.iter().try_fold(false, |found, (key, value)| {
-                if found {
-                    return Ok(true);
-                }
-                match object.iter().find(|(name, _)| name == key) {
-                    Some((_, existing)) => nodes_equal(existing, value),
-                    None => Ok(false),
-                }
-            })?
-        }
-        // Go returns false for an object against anything that is not an
-        // object, which the equality below also answers.
-        (JSONNode::Object(_), _) => false,
-        (JSONNode::Array(object), JSONNode::Array(target)) => {
-            object.iter().try_fold(false, |found, element| {
-                if found {
-                    return Ok(true);
-                }
-                target.iter().try_fold(false, |found, other| {
-                    if found {
-                        return Ok(true);
-                    }
-                    nodes_equal(element, other)
-                })
-            })?
-        }
-        (JSONNode::Array(object), target) => object.iter().try_fold(false, |found, element| {
-            if found {
-                return Ok(true);
-            }
-            nodes_equal(element, target)
-        })?,
-        (object, target) => nodes_equal(object, target)?,
-    })
-}
-
-/// Go `CompareBinaryJSON(a, b) == 0`, the only comparison overlap uses.
-fn nodes_equal(left: &JSONNode, right: &JSONNode) -> Result<bool, BinaryJSONError> {
-    let left = BinaryJSON::from_node(left)?;
-    let right = BinaryJSON::from_node(right)?;
-    Ok(compare_binary_json(&left, &right).is_eq())
-}
-
-/// Go `MergeBinaryJSON` groups each adjacent run of objects before flattening
-/// the remaining arrays. A left fold is observably different when an array
-/// interrupts two objects: the objects after that array still merge with each
-/// other, but never with the earlier array element.
-fn merge_binary_nodes(values: &[JSONNode]) -> JSONNode {
-    if values.is_empty() {
-        return JSONNode::Array(Vec::new());
-    }
-
-    let mut results = Vec::with_capacity(values.len());
-    let mut index = 0;
-    while index < values.len() {
-        if matches!(values[index], JSONNode::Object(_)) {
-            let start = index;
-            while index < values.len() && matches!(values[index], JSONNode::Object(_)) {
-                index += 1;
-            }
-            results.push(merge_binary_objects(&values[start..index]));
-        } else {
-            results.push(values[index].clone());
-            index += 1;
-        }
-    }
-
-    if results.len() == 1 {
-        return results.pop().expect("one merge result");
-    }
-    let mut flattened = Vec::new();
-    for result in results {
-        match result {
-            JSONNode::Array(values) => flattened.extend(values),
-            value => flattened.push(value),
-        }
-    }
-    JSONNode::Array(flattened)
-}
-
-/// Go `mergeBinaryObject`: duplicate keys recursively use the same adjacent
-/// object/array grouping rules, and the final object is bytewise key-sorted.
-fn merge_binary_objects(objects: &[JSONNode]) -> JSONNode {
-    let mut entries: Vec<(String, JSONNode)> = Vec::new();
-    for object in objects {
-        let JSONNode::Object(values) = object else {
-            unreachable!("merge_binary_objects receives only objects");
-        };
-        for (key, value) in values {
-            if let Some(index) = entries.iter().position(|(name, _)| name == key) {
-                let previous = entries[index].1.clone();
-                entries[index].1 = merge_binary_nodes(&[previous, value.clone()]);
-            } else {
-                entries.push((key.clone(), value.clone()));
-            }
-        }
-    }
-    entries.sort_unstable_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-    JSONNode::Object(entries)
-}
-
-fn merge_patch_node(target: JSONNode, patch: JSONNode) -> JSONNode {
-    let JSONNode::Object(patch) = patch else {
-        return patch;
-    };
-    let mut target = match target {
-        JSONNode::Object(target) => target,
-        _ => Vec::new(),
-    };
-    for (key, patch) in patch {
-        if node_is_null(&patch) {
-            if let Some(index) = target.iter().position(|(name, _)| name == &key) {
-                target.remove(index);
-            }
-        } else {
-            let current = target
-                .iter()
-                .position(|(name, _)| name == &key)
-                .map(|index| target.remove(index).1)
-                .unwrap_or_else(|| {
-                    JSONNode::Scalar(BinaryJSON::parse("null").expect("static JSON null"))
-                });
-            target.push((key, merge_patch_node(current, patch)));
-        }
-    }
-    JSONNode::Object(target)
 }
 
 impl ValidatedBinaryJSONRef<'_> {
@@ -1774,64 +1267,12 @@ fn append_hash_ref(value: BinaryJSONRef<'_>, output: &mut Vec<u8>) -> Result<(),
     Ok(())
 }
 
-fn append_hash_value_fallback(
-    value: &BinaryJSON,
-    output: &mut Vec<u8>,
-) -> Result<(), BinaryJSONError> {
-    if let Some(integer) = value.as_i64() {
-        if significant_fraction_bits(integer.unsigned_abs()) <= 52 {
-            let real = integer as f64;
-            output.push(crate::JSON_TYPE_CODE_FLOAT64);
-            output.extend_from_slice(&real.to_bits().to_le_bytes());
-            return Ok(());
-        }
-    }
-    if let Some(integer) = value.as_u64() {
-        if significant_fraction_bits(integer) <= 52 {
-            let real = integer as f64;
-            output.push(crate::JSON_TYPE_CODE_FLOAT64);
-            output.extend_from_slice(&real.to_bits().to_le_bytes());
-            return Ok(());
-        }
-    }
-    match value.to_node()? {
-        JSONNode::Array(values) => {
-            output.push(crate::JSON_TYPE_CODE_ARRAY);
-            output.extend_from_slice(&(values.len() as u32).to_le_bytes());
-            for value in values {
-                append_hash_value_fallback(&BinaryJSON::from_node(&value)?, output)?;
-            }
-        }
-        JSONNode::Object(mut values) => {
-            output.push(crate::JSON_TYPE_CODE_OBJECT);
-            output.extend_from_slice(&(values.len() as u32).to_le_bytes());
-            values.sort_unstable_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-            for (key, value) in values {
-                let key = BinaryJSON::from_value(&Value::String(key))?;
-                output.extend_from_slice(key.value());
-                append_hash_value_fallback(&BinaryJSON::from_node(&value)?, output)?;
-            }
-        }
-        _ => output.extend_from_slice(&value.encoded()),
-    }
-    Ok(())
-}
-
 fn significant_fraction_bits(value: u64) -> u32 {
     if value == 0 {
         0
     } else {
         64 - value.leading_zeros() - value.trailing_zeros() - 1
     }
-}
-
-fn node_is_null(value: &JSONNode) -> bool {
-    matches!(
-        value,
-        JSONNode::Scalar(value)
-            if value.type_code() == crate::JSON_TYPE_CODE_LITERAL
-                && value.value() == [crate::JSON_LITERAL_NULL]
-    )
 }
 
 #[derive(Clone, Copy)]
@@ -1943,74 +1384,6 @@ fn array_insert_index(index: i64, length: usize) -> Option<usize> {
     }
 }
 
-fn modify_node(
-    mut document: JSONNode,
-    legs: &[JSONPathLeg],
-    replacement: JSONNode,
-    mode: JSONModifyType,
-) -> JSONNode {
-    let Some((leg, remain)) = legs.split_first() else {
-        return match mode {
-            JSONModifyType::Insert => document,
-            JSONModifyType::Replace | JSONModifyType::Set => replacement,
-        };
-    };
-    match leg {
-        JSONPathLeg::Key(key) => {
-            let JSONNode::Object(values) = &mut document else {
-                return document;
-            };
-            let position = values.iter().position(|(name, _)| name == key);
-            if remain.is_empty() {
-                match (position.is_some(), mode) {
-                    (true, JSONModifyType::Insert) | (false, JSONModifyType::Replace) => {}
-                    _ => {
-                        if let Some(position) = position {
-                            values[position].1 = replacement;
-                        } else {
-                            values.push((key.clone(), replacement));
-                        }
-                    }
-                }
-            } else if let Some(position) = position {
-                let (_, value) = values.remove(position);
-                values.push((key.clone(), modify_node(value, remain, replacement, mode)));
-            }
-            document
-        }
-        JSONPathLeg::Array(JSONPathArraySelection::Index(index)) => {
-            if let JSONNode::Array(values) = &mut document {
-                if let Some(index) = normalize_index(*index, values.len()) {
-                    if remain.is_empty() && mode == JSONModifyType::Insert {
-                        return document;
-                    }
-                    let value = values.remove(index);
-                    values.insert(index, modify_node(value, remain, replacement, mode));
-                } else if remain.is_empty() && mode != JSONModifyType::Replace {
-                    // Go `binaryModifier.doInsert`: when the path selected no
-                    // cell, the new value is APPENDED to the parent array.
-                    // Which cell it named does not matter, so `$[last]` on an
-                    // empty array appends exactly like `$[7]` does.
-                    values.push(replacement);
-                }
-                return document;
-            }
-
-            if normalize_index(*index, 1) == Some(0) {
-                return modify_node(document, remain, replacement, mode);
-            }
-            if remain.is_empty() && mode != JSONModifyType::Replace {
-                // Go `doInsert` again, its non-array arm: a document that is
-                // not an array becomes `[document, value]`. `$[last-1]` names
-                // no cell of a one-element autowrap, so it lands here.
-                return JSONNode::Array(vec![document, replacement]);
-            }
-            document
-        }
-        JSONPathLeg::Array(_) | JSONPathLeg::DoubleAsterisk => document,
-    }
-}
-
 fn validate_remove_path(path: &JSONPathExpression) -> Result<(), BinaryJSONError> {
     if path.legs().is_empty() || path.contains_any_asterisk() || path.contains_any_range() {
         Err(BinaryJSONError::InvalidPath)
@@ -2019,49 +1392,10 @@ fn validate_remove_path(path: &JSONPathExpression) -> Result<(), BinaryJSONError
     }
 }
 
-fn remove_node(document: &mut JSONNode, legs: &[JSONPathLeg]) {
-    let Some((leg, remain)) = legs.split_first() else {
-        return;
-    };
-    match leg {
-        JSONPathLeg::Key(key) => {
-            let JSONNode::Object(values) = document else {
-                return;
-            };
-            if remain.is_empty() {
-                if let Some(position) = values.iter().position(|(name, _)| name == key) {
-                    values.remove(position);
-                }
-            } else if let Some((_, value)) = values.iter_mut().find(|(name, _)| name == key) {
-                remove_node(value, remain);
-            }
-        }
-        JSONPathLeg::Array(JSONPathArraySelection::Index(index)) => {
-            let JSONNode::Array(values) = document else {
-                // A non-array can stand for a one-element array while walking
-                // to the parent, but its virtual element cannot be removed.
-                if !remain.is_empty() && normalize_index(*index, 1) == Some(0) {
-                    remove_node(document, remain);
-                }
-                return;
-            };
-            let Some(index) = normalize_index(*index, values.len()) else {
-                return;
-            };
-            if remain.is_empty() {
-                values.remove(index);
-            } else {
-                remove_node(&mut values[index], remain);
-            }
-        }
-        JSONPathLeg::Array(_) | JSONPathLeg::DoubleAsterisk => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parse_json_path_expr, CoreTime, MySqlDuration, Time, TimeType};
+    use crate::{compare_binary_json, parse_json_path_expr, CoreTime, MySqlDuration, Time, TimeType};
 
     fn json(text: &str) -> BinaryJSON {
         BinaryJSON::parse(text).unwrap()
@@ -3300,12 +2634,7 @@ mod tests {
             type_code: 233,
             bytes: vec![1, 2, 3],
         });
-        let document = BinaryJSON::from_node(&JSONNode::Array(vec![
-            JSONNode::Scalar(time.clone()),
-            JSONNode::Scalar(duration.clone()),
-            JSONNode::Scalar(opaque.clone()),
-        ]))
-        .unwrap();
+        let document = encode_view_array([&time, &duration, &opaque].into_iter().map(BinaryJSON::view)).unwrap();
 
         assert_eq!(
             document

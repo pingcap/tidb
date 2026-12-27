@@ -15,7 +15,6 @@
 //! The cluster storage seam (`tidb_store_driver_txn::cluster_storage`) under the tables
 //! the executor builds over it.
 
-use crate::KvTableReader;
 use tidb_kv::cluster_storage::*;
 use tidb_store_driver_txn::cluster_storage::*;
 use tidb_store_driver_txn::cluster_storage_test_util::*;
@@ -670,7 +669,20 @@ use tidb_kv::Key;
                         &[Datum::Int(1), Datum::Int(3)],
                         &ctx,
                     ),
-                    "conflicts" => table.row_conflicts(&mut store, &candidate, &ctx).map(|_| ()),
+                    "conflicts" => {
+                        let checked = crate::batch_checker::get_keys_need_check(
+                            &ctx,
+                            &table,
+                            None,
+                            false,
+                            std::iter::once(candidate.as_slice()),
+                        )
+                        .unwrap();
+                        checked[0]
+                            .unique_keys
+                            .iter()
+                            .try_for_each(|uk| table.get_key_in_txn(&store, &uk.new_key).map(|_| ()))
+                    }
                     _ => unreachable!(),
                 };
                 match result {
@@ -693,10 +705,10 @@ use tidb_kv::Key;
                 }
                 assert_eq!(
                     table
-                        .get_row_by_handle(
+                        .read_row(
                             &*crate::statement_store(&ctx),
                             &TableHandle::Int(1),
-                            &ctx.session_zone(),
+                            &tidb_table::tables::RowDecodeContext::for_query(&ctx),
                         )
                         .unwrap(),
                     Some(old.to_vec())

@@ -387,6 +387,9 @@ pub fn insert_col_stats_2_kv<C: StatsSessionContext + ?Sized>(
     };
     let count = row.get_int64(0);
     let mut has_stats_update = false;
+    // Go `sctx.GetExprCtx()`.
+    let zone = tidb_timeutil::parse_time_zone(&sctx.location())?;
+    let expr_ctx = tidb_tblctx::StaticMutateContext::for_reorg_meta(0, zone.into());
     for col_info in col_infos {
         if col_info.is_virtual_generated() {
             // Virtual generated columns have no column stats: the same zero
@@ -403,8 +406,10 @@ pub fn insert_col_stats_2_kv<C: StatsSessionContext + ?Sized>(
             has_stats_update |= sctx.affected_rows() > 0;
             continue;
         }
-        let value = tidb_table::origin_default::origin_default(col_info, table_name)
-            .map_err(|error| Box::new(error) as SqlExecError)?;
+        let value = tidb_table::origin_default::get_col_origin_default_value_without_strict_sql_mode(
+            &expr_ctx, col_info, table_name,
+        )
+        .map_err(|error| Box::new(error) as SqlExecError)?;
         if value.is_null() {
             // Every existing row holds NULL in the new column.
             exec(

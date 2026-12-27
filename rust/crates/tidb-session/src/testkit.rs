@@ -51,6 +51,16 @@ pub struct TestKit {
     prepared: Vec<Option<crate::domain::session_api::PreparedGeneral>>,
 }
 
+/// Go `require.Eventually(cond, 5*time.Second, 10*time.Millisecond)`.
+#[track_caller]
+pub fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !condition() {
+        assert!(std::time::Instant::now() < deadline, "condition never satisfied: {what}");
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 impl TestKit {
     /// Go `testkit.CreateMockStore(t)` + `testkit.NewTestKit(t, store)` +
     /// `tk.MustExec("use test")`, the prologue nearly every Go test opens
@@ -82,12 +92,13 @@ impl TestKit {
 
     /// Go `createTiFlashContext` (`pkg/ddl/tests/tiflash`): a store with two
     /// TiFlash stores (`tiflash0`, `tiflash1`), a `MockTiFlash` that knows
-    /// them installed as infosync's (`infosync.SetMockTiFlash`), and
-    /// `PollTiFlashInterval` at one second.
+    /// them installed as infosync's (`infosync.SetMockTiFlash`), and a short
+    /// `PollTiFlashInterval`. Go's is one second because its tests sleep for
+    /// their rounds; these count them (`wait_poll_rounds_for_test`).
     #[must_use]
     pub fn new_with_tiflash_context() -> (Self, std::sync::Arc<tidb_domain_infosync::tiflash_manager::MockTiFlash>) {
-        tidb_ddl::tiflash_replica_manager::set_poll_tiflash_interval(std::time::Duration::from_millis(1000));
-        tidb_ddl::tiflash_replica_manager::PULL_TIFLASH_PD_TICK.store(60, std::sync::atomic::Ordering::SeqCst);
+        tidb_ddl::tiflash_replica_manager::set_poll_tiflash_interval(std::time::Duration::from_millis(50));
+        tidb_ddl::tiflash_replica_manager::PULL_TIFLASH_PD_TICK.store(60 * 20, std::sync::atomic::Ordering::SeqCst);
         let tiflash = std::sync::Arc::new(tidb_domain_infosync::tiflash_manager::MockTiFlash::new());
         let tk = Self::new_with_mock_tiflash(2);
         for (store_id, address) in tk.session.mock_tiflash_stores_for_test() {
@@ -239,7 +250,7 @@ impl TestKit {
                 *slot = None;
                 None
             }
-            _ => Some(MysqlError::from_parts(8113, *b"HY000", format!("statement not found, id: {stmt_id}"))),
+            _ => Some(MysqlError::new(8113, *b"HY000", format!("statement not found, id: {stmt_id}"))),
         }
     }
 
@@ -331,6 +342,16 @@ impl TestKit {
             Ok(_) => TkResult::new(sql, &[]),
             Err(error) => panic!("sql: {sql}, error: {}", error.error_string()),
         }
+    }
+
+    /// Go `tk.EventuallyMustQueryAndCheck`: asks until the rows match, for at
+    /// most five seconds.
+    #[track_caller]
+    pub fn eventually_must_query_and_check(&mut self, sql: &str, expected: &[&str]) {
+        eventually(sql, || {
+            let got: Vec<String> = self.must_query(sql).rows.iter().map(|row| row.join(" ")).collect();
+            got == expected
+        });
     }
 
     /// Go `tk.MustQueryWithContext(ctx, sql)` with a ctx carrying

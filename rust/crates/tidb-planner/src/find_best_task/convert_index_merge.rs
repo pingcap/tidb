@@ -14,6 +14,7 @@
 //! `convertToIndexMergeScan`): the partial scans, the table scan that reads
 //! the handles they find, and the filters between them.
 
+use tidb_model::TableInfoHolder;
 use tidb_hack::shared::Shared;
 use tidb_expr::expression::{Expression, SharedConditions};
 use tidb_expression_aggregation::ByItems;
@@ -553,12 +554,7 @@ fn partial_handle_columns(
         return Ok(ds.common_handle_cols.clone());
     }
     if ds.pk_is_handle() {
-        if let Some(column) = ds.table_columns.iter().find(|column| {
-            column
-                .ret_type
-                .as_deref()
-                .is_some_and(|ty| ty.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
-        }) {
+        if let Some(column) = ds.un_mutable_int_handle() {
             return Ok(vec![column.clone()]);
         }
         return Err(PlanError::internal(

@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! All topology-independent `tidb-session` integration tests in one process.
+//! The `tidb-session` integration tests, in one binary: it links the whole
+//! session, so another one costs seconds of every build. Nextest gives each test
+//! a process of its own; those that change process-wide state (Go
+//! `config.UpdateGlobal`, a sysvar Go keeps in a process atomic, the collation
+//! mode) rely on it.
 
 #![recursion_limit = "256"]
 
@@ -396,6 +400,16 @@ mod sequence_lastval_setval_source;
 mod sequence_lifecycle_source;
 mod serial_auto_random_source;
 mod serial_create_table_like_source;
+mod check_constraint_write_source;
+mod serial_column_flags_and_limits_source;
+mod serial_create_table_source;
+mod serial_db_integration_config_source;
+mod serial_ddl_ingest_source;
+mod serial_multi_schema_change_config_source;
+mod serial_recover_table_source;
+mod cardinality_stats_loading;
+mod fk_global_policy;
+mod topn_assisted_string_match;
 mod set_chain_names_source;
 mod set_membership_source;
 mod set_names_collation_source;

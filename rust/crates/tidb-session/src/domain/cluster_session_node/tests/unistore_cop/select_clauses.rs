@@ -29,7 +29,7 @@ fn q(tk: &mut Session, sql: &str) -> Vec<Vec<String>> {
     displayed(rows(tk, sql))
 }
 
-fn error(tk: &mut Session, sql: &str) -> tidb_store_driver_error::sql_query_error::SqlQueryError {
+fn error(tk: &mut Session, sql: &str) -> tidb_terror::MysqlError {
     tk.node_conn().execute(sql).map(|_| ()).expect_err(sql)
 }
 

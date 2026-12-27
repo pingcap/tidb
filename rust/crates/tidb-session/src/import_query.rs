@@ -112,9 +112,7 @@ impl Session {
         Ok(QuerySource {
             read_ts,
             schema_version,
-            encode_timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64),
+            encode_timestamp: tidb_goruntime::time::unix_now(),
             tables,
             session_states: Some(session_states),
             in_mview_maintenance: self.vars.in_mview_maintenance,
@@ -192,7 +190,10 @@ impl Session {
         self.vars.request_source_type = std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_DIST_TASK);
         // Go `ContextWithInitializedExecDetails`: the caller reads what the
         // query's requests received.
-        self.ctx_exec_details = Some(std::sync::Arc::clone(query.exec_details));
+        self.ctx_exec_details = Some(crate::user_table::StatementCtxDetails {
+            exec_details: std::sync::Arc::clone(query.exec_details),
+            ru_details: std::sync::Arc::default(),
+        });
         self.context_with_initialized_exec_details(query.import_sql);
         let domain = self
             .domain_services()

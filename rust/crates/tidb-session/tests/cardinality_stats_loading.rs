@@ -15,8 +15,6 @@
 //! Cardinality fixtures that drain the process-global async statistics queue.
 //! Isolate the domain lifecycle from other session tests' catalogs and queues.
 
-// Runs on jemalloc, as the server binary does.
-use tidb_jemalloc as _;
 
 use tidb_stats_handle::catalog_statistics::CatalogStatistics;
 use tidb_session::{Session, StmtResult};
@@ -173,5 +171,3 @@ fn datetime_range_overflow_survives_async_statistics_load() {
     assert!(rows(&mut session, sql).is_empty());
 }
 
-// Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
-tidb_planner_init::link!();

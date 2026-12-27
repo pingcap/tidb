@@ -17,6 +17,7 @@
 //! large `job.go`).
 
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::LazyLock;
 
 /// Go `JobState` (an `int32`): the state of a DDL job. A newtype over `i32`
 /// so any stored value round-trips; [`Display`](std::fmt::Display) yields
@@ -208,10 +209,8 @@ impl std::fmt::Display for JobVersion {
 /// Go's `jobVerInUse`: the DDL-job version new jobs use on this node. Go's
 /// `init` starts classic TiDB at v1 (the cluster may be upgraded from an old
 /// TiDB; `ddl.Start` detects the right version) and NextGen at v2.
-static JOB_VER_IN_USE: AtomicI64 = AtomicI64::new(if tidb_config_kerneltype::is_next_gen() {
-    JobVersion::V2.0
-} else {
-    JobVersion::V1.0
+static JOB_VER_IN_USE: LazyLock<AtomicI64> = LazyLock::new(|| {
+    AtomicI64::new(if tidb_config_kerneltype::is_next_gen() { JobVersion::V2.0 } else { JobVersion::V1.0 })
 });
 
 /// Go `SetJobVerInUse`.

@@ -125,6 +125,8 @@ impl StatsMaintenanceWorker {
                         return;
                     }
                 }
+                let logger = tidb_logutil::bg_logger();
+                logger.info("gcStatsWorker started.", &[]);
                 let start = Instant::now();
                 for (deadline, interval) in deadlines.iter_mut().zip(intervals) {
                     *deadline = start + interval;
@@ -167,6 +169,7 @@ impl StatsMaintenanceWorker {
                         }
                     }
                 }));
+                logger.info("gcStatsWorker exited.", &[]);
                 // Go `defer util.Recover(metrics.LabelDomain, "gcStatsWorker", nil, false)`.
                 if let Err(payload) = result {
                     tidb_util::misc::recover("domain", "gcStatsWorker", payload);
@@ -193,8 +196,17 @@ impl StatsMaintenanceWorker {
             let _ = thread.join();
         }
         if let Some(factory) = self.factory.take() {
-            if let Some(owner) = &factory.stats_owner {
-                owner.close();
+            // Go `gcStatsWorkerExitPreprocessing`.
+            if let Some(owner) = factory.stats_owner.clone() {
+                super::exit_preprocessing(
+                    "stats-owner-close",
+                    move || {
+                        tidb_logutil::bg_logger().info("gcStatsWorker ready to release owner", &[]);
+                        owner.close();
+                    },
+                    "gcStatsWorker exit preprocessing finished",
+                    "gcStatsWorker exit preprocessing timeout, force exiting",
+                );
             }
         }
     }

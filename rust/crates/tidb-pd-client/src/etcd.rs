@@ -948,9 +948,9 @@ impl EtcdClient {
 
     /// Deletes every key under the prefix -- Go's
     /// `DeleteKeysWithPrefixFromEtcd`.
-    pub fn delete_prefix(&self, prefix: &[u8]) -> Result<(), EtcdError> {
+    pub fn delete_prefix(&self, prefix: &[u8], timeout: Duration) -> Result<(), EtcdError> {
         let prefix = self.namespace_key(prefix);
-        self.call(self.shared.timeout, |client| {
+        self.call(timeout, |client| {
             let prefix = prefix.clone();
             async move {
                 let (key, end) = etcd_rpc::prefix_range(&prefix);

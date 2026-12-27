@@ -34,7 +34,7 @@ use tidb_stats_handle_storage::cluster_stats_load::ClusterStatsItem;
 use tidb_stats_handle_storage::read;
 use tidb_stats_handle_storage::stats_read_writer::{self, StatsSessionPool};
 use tidb_stats_handle_util::StatsSessionContext;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 use crate::{unique_global_ndv, GlobalStatsMergeError};
 
@@ -100,7 +100,7 @@ pub enum GlobalStatsError {
     /// A statistics-session statement failed (`storage.*FromStorage`).
     Exec(SqlExecError),
     /// The statistics session pool or a save failed.
-    Sql(SqlQueryError),
+    Sql(MysqlError),
     /// Go `types.ErrPartitionColumnStatsMissing`, which ANALYZE reports as a
     /// warning.
     Mysql(tidb_terror::MysqlError),
@@ -194,7 +194,7 @@ pub fn write_global_stats_to_storage(
     global_stats: &GlobalStats,
     info: &GlobalStatsInfo,
     gid: i64,
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     let mut result = Ok(());
     for i in 0..global_stats.num {
         let Some(hg) = global_stats.hg[i].clone() else {

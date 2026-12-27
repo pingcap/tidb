@@ -51,17 +51,17 @@
 //! schema changes and `/tidb/privilege` notifies grants (checked: neither
 //! `pkg/statistics/handle` nor `pkg/domain/domain.go`'s stats worker touch an
 //! `etcdCli.Watch`; `ANALYZE` becomes visible to a follower only when its own
-//! next tick re-reads `stats_meta.version`). [`StatsReloader`] is therefore
+//! next tick re-reads `stats_meta.version`). [`load_stats_worker`] is therefore
 //! tick-only, matching Go's real mechanism rather than inventing a watch Go
 //! does not have.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
+use tidb_infoschema_issyncer::reload_signal::{ReloadCounters, ReloadError, ReloadLoop, ReloadWake};
 use tidb_stats_handle_storage::cluster_stats_load::ClusterStatsItem;
 use tidb_stats::{Column, CopyIntent, Index, Table};
 use tidb_stats_handle_cache::{
@@ -642,54 +642,6 @@ fn published_state(table: Option<Arc<Table>>) -> TableStatsState {
     }
 }
 
-/// Why a stats reload thread could not be started or stopped.
-#[derive(Debug)]
-pub enum StatsReloadError {
-    /// A zero tick would spin the reload thread against PD without pause.
-    ZeroInterval,
-    /// The reload thread could not be created.
-    Spawn(std::io::Error),
-    /// The reload thread panicked.
-    WorkerPanicked,
-}
-
-impl std::fmt::Display for StatsReloadError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ZeroInterval => formatter.write_str("stats reload interval must be nonzero"),
-            Self::Spawn(error) => write!(formatter, "failed to spawn stats reloader: {error}"),
-            Self::WorkerPanicked => formatter.write_str("stats reloader panicked"),
-        }
-    }
-}
-
-impl std::error::Error for StatsReloadError {}
-
-#[derive(Debug, Default)]
-struct StatsReloadCounters {
-    passes: AtomicU64,
-    reloads: AtomicU64,
-    failures: AtomicU64,
-}
-
-/// What the reload thread has done so far, for tests and for operators.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct StatsReloadStats {
-    /// Passes that ran to a decision, successful or not.
-    pub passes: u64,
-    /// Passes that found at least one table's `version` had moved and
-    /// published the re-read snapshot.
-    pub reloads: u64,
-    /// Passes whose read failed; the previously published snapshot stays in
-    /// force.
-    pub failures: u64,
-}
-
-#[derive(Debug, Default)]
-struct StatsReloadSignal {
-    shutdown: bool,
-}
-
 /// The result of one statistics reload read/update pass.
 pub enum StatsReloadReadResult {
     /// The source proved that no cache object moved.
@@ -709,86 +661,41 @@ pub enum StatsReloadReadResult {
 pub type StatsReloadRead =
     Box<dyn FnMut() -> Result<StatsReloadReadResult, String> + Send + 'static>;
 
-/// Re-reads a node's tracked tables' statistics on a plain tick.
+/// Go `loadStatsWorker`: `initStats`, then a reload every `interval`,
+/// publishing into `shared` whatever a pass found moved.
 ///
-/// See the module doc for why this has no watch/nudge half the way
-/// [`tidb_infoschema_issyncer::catalog_watch::Syncer`] does: Go's own stats refresh is
-/// tick-only.
-#[derive(Debug)]
-pub struct StatsReloader {
-    signal: Arc<(Mutex<StatsReloadSignal>, Condvar)>,
-    stats: Arc<StatsReloadCounters>,
-    worker: Option<JoinHandle<()>>,
+/// The first pass releases `initialized` (Go `InitStatsDone`) also when it is
+/// skipped, fails or panics. See the module doc for why no watch wakes the
+/// loop: Go's own stats refresh is tick-only.
+///
+/// # Errors
+/// A zero `interval`, or a goroutine that could not be created.
+pub fn load_stats_worker(
+    shared: Arc<SharedStats>,
+    interval: Duration,
+    read: StatsReloadRead,
+    initialized: Option<AsyncStatsLoaderInit>,
+) -> Result<ReloadLoop, ReloadError> {
+    spawn_stats_worker(shared, interval, read, true, initialized)
 }
 
-impl StatsReloader {
-    /// A lifecycle guard with no worker, used when Go's stats lease is
-    /// negative and `UpdateTableStatsLoop` deliberately skips
-    /// `loadStatsWorker`.
-    #[must_use]
-    pub fn disabled() -> Self {
-        Self {
-            signal: Arc::new((Mutex::new(StatsReloadSignal::default()), Condvar::new())),
-            stats: Arc::new(StatsReloadCounters::default()),
-            worker: None,
-        }
-    }
-
-    /// Starts the reload thread ticking every `interval`, publishing into
-    /// `shared` whenever a pass's read reports a snapshot that differs from
-    /// the one currently published.
-    pub fn spawn(
-        shared: Arc<SharedStats>,
-        interval: Duration,
-        read: StatsReloadRead,
-    ) -> Result<Self, StatsReloadError> {
-        Self::spawn_impl(shared, interval, read, false, None)
-    }
-
-    /// Starts the reload thread with one immediate pass before its first
-    /// tick, matching Go's `loadStatsWorker` call to `initStats`.
-    pub fn spawn_with_initial_pass(
-        shared: Arc<SharedStats>,
-        interval: Duration,
-        read: StatsReloadRead,
-    ) -> Result<Self, StatsReloadError> {
-        Self::spawn_impl(shared, interval, read, true, None)
-    }
-
-    /// Releases the shared InitStatsDone boundary only after the initial read
-    /// and cache publication, including a skipped or failed initial pass.
-    pub fn spawn_with_initial_pass_notify(
-        shared: Arc<SharedStats>,
-        interval: Duration,
-        read: StatsReloadRead,
-        initialized: Option<AsyncStatsLoaderInit>,
-    ) -> Result<Self, StatsReloadError> {
-        Self::spawn_impl(shared, interval, read, true, initialized)
-    }
-
-    fn spawn_impl(
-        shared: Arc<SharedStats>,
-        interval: Duration,
-        mut read: StatsReloadRead,
-        initial_pass: bool,
-        initialized: Option<AsyncStatsLoaderInit>,
-    ) -> Result<Self, StatsReloadError> {
-        if interval.is_zero() {
-            return Err(StatsReloadError::ZeroInterval);
-        }
-        let signal = Arc::new((Mutex::new(StatsReloadSignal::default()), Condvar::new()));
-        let stats = Arc::new(StatsReloadCounters::default());
-        let worker_signal = Arc::clone(&signal);
-        let worker_stats = Arc::clone(&stats);
-        let worker = tidb_goruntime::go::Builder::new()
-            .name("stats-reloader".to_owned())
-            .spawn(tidb_util::misc::recovered("domain", "loadStatsWorker", move || {
-                let (lock, condvar) = &*worker_signal;
+fn spawn_stats_worker(
+    shared: Arc<SharedStats>,
+    interval: Duration,
+    mut read: StatsReloadRead,
+    initial_pass: bool,
+    initialized: Option<AsyncStatsLoaderInit>,
+) -> Result<ReloadLoop, ReloadError> {
+    ReloadLoop::spawn("loadStatsWorker", interval, move |signal, counters: Arc<ReloadCounters>| {
+        tidb_goruntime::go::Builder::new().name("stats-reloader".to_owned()).spawn(tidb_util::misc::recovered(
+            "domain",
+            "loadStatsWorker",
+            tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "loadStatsWorker exited.", move || {
                 if initial_pass {
                     // Go `initStats` recovers a panic and closes InitStatsDone
                     // either way: the server must not wait for it forever.
                     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_one_stats_reload_pass(&shared, read.as_mut(), &worker_stats);
+                        run_one_stats_reload_pass(&shared, read.as_mut(), &counters);
                     })) {
                         tidb_logutil::bg_logger().error(
                             "panic when initiating stats",
@@ -799,71 +706,12 @@ impl StatsReloader {
                 if let Some(initialized) = initialized {
                     initialized.finish();
                 }
-                loop {
-                    // Waiting on the condvar rather than sleeping is what
-                    // makes shutdown prompt: a stop does not wait out the
-                    // interval.
-                    let mut state = match lock.lock() {
-                        Ok(state) => state,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    if !state.shutdown {
-                        state = match condvar.wait_timeout(state, interval) {
-                            Ok((state, _)) => state,
-                            Err(poisoned) => poisoned.into_inner().0,
-                        };
-                    }
-                    let stopping = state.shutdown;
-                    drop(state);
-                    if stopping {
-                        return;
-                    }
-                    run_one_stats_reload_pass(&shared, read.as_mut(), &worker_stats);
+                while signal.wait(interval) != ReloadWake::Stop {
+                    run_one_stats_reload_pass(&shared, read.as_mut(), &counters);
                 }
-            }))
-            .map_err(StatsReloadError::Spawn)?;
-        Ok(Self {
-            signal,
-            stats,
-            worker: Some(worker),
-        })
-    }
-
-    /// What the thread has done so far.
-    #[must_use]
-    pub fn stats(&self) -> StatsReloadStats {
-        StatsReloadStats {
-            passes: self.stats.passes.load(Ordering::Acquire),
-            reloads: self.stats.reloads.load(Ordering::Acquire),
-            failures: self.stats.failures.load(Ordering::Acquire),
-        }
-    }
-
-    /// Stops the thread and waits for it, reporting a panicking worker.
-    ///
-    /// Idempotent: [`Drop`] calls it, so an explicit call is only needed when
-    /// the caller wants to observe the failure.
-    pub fn shutdown(&mut self) -> Result<(), StatsReloadError> {
-        let (lock, condvar) = &*self.signal;
-        {
-            let mut state = match lock.lock() {
-                Ok(state) => state,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            state.shutdown = true;
-        }
-        condvar.notify_all();
-        match self.worker.take() {
-            Some(worker) => worker.join().map_err(|_| StatsReloadError::WorkerPanicked),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for StatsReloader {
-    fn drop(&mut self) {
-        let _ = self.shutdown();
-    }
+            }),
+        ))
+    })
 }
 
 /// Lifecycle guard for Go Domain's independent asynchronous histogram loader.
@@ -935,15 +783,15 @@ impl AsyncStatsLoader {
     pub fn spawn_waiting_for_init(
         interval: Duration,
         mut load: Box<dyn FnMut() + Send + 'static>,
-    ) -> Result<(Self, AsyncStatsLoaderInit), StatsReloadError> {
+    ) -> Result<(Self, AsyncStatsLoaderInit), ReloadError> {
         if interval.is_zero() {
-            return Err(StatsReloadError::ZeroInterval);
+            return Err(ReloadError::ZeroInterval("asyncLoadHistogram"));
         }
         let signal = Arc::new((Mutex::new(AsyncStatsLoadSignal::default()), Condvar::new()));
         let worker_signal = Arc::clone(&signal);
         let worker = tidb_goruntime::go::Builder::new()
             .name("async-stats-loader".to_owned())
-            .spawn(tidb_util::misc::recovered("domain", "asyncLoadStats", move || {
+            .spawn(tidb_util::misc::recovered("domain", "asyncLoadStats", tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "asyncLoadStats exited.", move || {
                 let (lock, condvar) = &*worker_signal;
                 let mut next_tick = Instant::now() + interval;
                 let mut tick_pending = false;
@@ -984,8 +832,8 @@ impl AsyncStatsLoader {
                     tick_pending = false;
                     load();
                 }
-            }))
-            .map_err(StatsReloadError::Spawn)?;
+            })))
+            .map_err(|error| ReloadError::Spawn("asyncLoadHistogram", error))?;
         let init = AsyncStatsLoaderInit {
             signal: Arc::clone(&signal),
         };
@@ -999,7 +847,7 @@ impl AsyncStatsLoader {
     }
 
     /// Stops and joins the asynchronous loader.
-    pub fn shutdown(&mut self) -> Result<(), StatsReloadError> {
+    pub fn shutdown(&mut self) -> Result<(), ReloadError> {
         let (lock, condvar) = &*self.signal;
         {
             let mut state = match lock.lock() {
@@ -1010,7 +858,7 @@ impl AsyncStatsLoader {
         }
         condvar.notify_all();
         match self.worker.take() {
-            Some(worker) => worker.join().map_err(|_| StatsReloadError::WorkerPanicked),
+            Some(worker) => worker.join().map_err(|_| ReloadError::WorkerPanicked("asyncLoadHistogram")),
             None => Ok(()),
         }
     }
@@ -1064,32 +912,26 @@ fn snapshots_differ_by_object(current: &StatsSnapshot, next: &StatsSnapshot) -> 
 fn run_one_stats_reload_pass(
     shared: &SharedStats,
     read: &mut dyn FnMut() -> Result<StatsReloadReadResult, String>,
-    stats: &StatsReloadCounters,
+    counters: &ReloadCounters,
 ) {
-    stats.passes.fetch_add(1, Ordering::AcqRel);
-    match read() {
+    let published = read().map(|result| match result {
         // The ordered stats_meta read proved nothing moved, so the published
         // index stays unchanged.
-        Ok(StatsReloadReadResult::Unchanged) => {}
-        Ok(StatsReloadReadResult::Publish(next)) => {
-            let current = shared.load();
-            if snapshots_differ(&current, &next) {
+        StatsReloadReadResult::Unchanged => false,
+        StatsReloadReadResult::Publish(next) => {
+            let moved = snapshots_differ(&shared.load(), &next);
+            if moved {
                 shared.store(next);
-                stats.reloads.fetch_add(1, Ordering::AcqRel);
             }
+            moved
         }
-        Ok(StatsReloadReadResult::Updated) => {
-            stats.reloads.fetch_add(1, Ordering::AcqRel);
-        }
-        // Go `loadStatsWorker`'s line for a failed `statsHandle.Update`; a
-        // successful reload logs nothing.
-        Err(message) => {
-            stats.failures.fetch_add(1, Ordering::AcqRel);
-            tidb_logutil::bg_logger().warn(
-                "update stats info failed",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(message))],
-            );
-        }
+        StatsReloadReadResult::Updated => true,
+    });
+    counters.record(&published);
+    // Go `loadStatsWorker`'s line for a failed `statsHandle.Update`; a
+    // successful reload logs nothing.
+    if let Err(error) = published {
+        tidb_logutil::bg_logger().warn("update stats info failed", &[tidb_logutil::zap_error(error)]);
     }
 }
 
@@ -1103,6 +945,7 @@ mod tests {
     use tidb_stats::{ColAndIdxExistenceMap, HistColl, Table};
     use tidb_stats_handle_cache::StatsMetaRow;
 
+    use tidb_infoschema_issyncer::reload_signal::ReloadStats;
     use super::*;
 
     /// Readers see the snapshot in force until a writer lets go of the one
@@ -1140,7 +983,7 @@ mod tests {
             .unwrap();
             let (entered, entry) = mpsc::unbounded();
             let (release, blocked) = mpsc::unbounded();
-            let mut reloader = StatsReloader::spawn_with_initial_pass_notify(
+            let mut reloader = load_stats_worker(
                 shared,
                 Duration::from_secs(3600),
                 Box::new(move || {
@@ -1670,21 +1513,20 @@ mod tests {
 
     #[test]
     fn a_zero_interval_is_refused_rather_than_spinning() {
-        let error = StatsReloader::spawn(
+        let error = spawn_stats_worker(
             Arc::new(shared_stats(StatsSnapshot::new())),
             Duration::ZERO,
-            Box::new(|| Ok(StatsReloadReadResult::Publish(StatsSnapshot::new()))),
-        )
+            Box::new(|| Ok(StatsReloadReadResult::Publish(StatsSnapshot::new()))), false, None)
         .unwrap_err();
-        assert!(matches!(error, StatsReloadError::ZeroInterval));
+        assert!(matches!(error, ReloadError::ZeroInterval(_)));
     }
 
     #[test]
     fn a_negative_go_lease_has_no_reload_worker() {
-        let mut reloader = StatsReloader::disabled();
-        assert_eq!(reloader.stats(), StatsReloadStats::default());
+        let mut reloader = ReloadLoop::<()>::disabled("loadStatsWorker");
+        assert_eq!(reloader.stats(), ReloadStats::default());
         reloader.shutdown().unwrap();
-        assert_eq!(reloader.stats(), StatsReloadStats::default());
+        assert_eq!(reloader.stats(), ReloadStats::default());
     }
 
     #[test]
@@ -1744,7 +1586,7 @@ mod tests {
         .unwrap();
         let (sender, receiver) = mpsc::unbounded();
         let mut first = true;
-        let mut reloader = StatsReloader::spawn_with_initial_pass_notify(
+        let mut reloader = load_stats_worker(
             Arc::clone(&shared),
             Duration::from_millis(5),
             Box::new(move || {
@@ -1769,14 +1611,13 @@ mod tests {
             .swap(1024 * 1024, std::sync::atomic::Ordering::SeqCst);
         let shared = Arc::new(shared_stats(StatsSnapshot::new()));
         let (sender, receiver) = mpsc::unbounded();
-        let mut reloader = StatsReloader::spawn_with_initial_pass(
+        let mut reloader = spawn_stats_worker(
             Arc::clone(&shared),
             Duration::from_secs(60),
             Box::new(move || {
                 sender.send(()).unwrap();
                 Ok(StatsReloadReadResult::Unchanged)
-            }),
-        )
+            }), true, None)
         .unwrap();
         receiver.recv_timeout(Duration::from_secs(1)).unwrap();
         reloader.shutdown().unwrap();
@@ -1790,7 +1631,7 @@ mod tests {
         let shared = Arc::new(shared_stats(StatsSnapshot::from([loaded_at(1, 1)])));
         let (sender, receiver) = mpsc::unbounded();
         let mut version = 1u64;
-        let mut reloader = StatsReloader::spawn(
+        let mut reloader = spawn_stats_worker(
             Arc::clone(&shared),
             Duration::from_millis(5),
             Box::new(move || {
@@ -1799,8 +1640,7 @@ mod tests {
                 Ok(StatsReloadReadResult::Publish(StatsSnapshot::from([
                     loaded_at(1, version),
                 ])))
-            }),
-        )
+            }), false, None)
         .unwrap();
 
         assert_eq!(receiver.recv().unwrap(), 2);
@@ -1818,22 +1658,22 @@ mod tests {
     fn a_proven_unchanged_pass_costs_no_reload_and_publishes_nothing() {
         let shared = Arc::new(shared_stats(StatsSnapshot::from([loaded_at(7, 3)])));
         let published = shared.load();
-        let stats = Arc::new(StatsReloadCounters::default());
+        let stats = Arc::new(ReloadCounters::default());
         // The version probe answered "nothing moved" without re-reading any
         // statistics -- the whole cost of this pass was the probe itself.
         let mut read: Box<dyn FnMut() -> Result<StatsReloadReadResult, String>> =
             Box::new(|| Ok(StatsReloadReadResult::Unchanged));
         run_one_stats_reload_pass(&shared, read.as_mut(), &stats);
         assert!(Arc::ptr_eq(&published, &shared.load()));
-        assert_eq!(stats.passes.load(Ordering::Acquire), 1);
-        assert_eq!(stats.reloads.load(Ordering::Acquire), 0);
+        assert_eq!(stats.snapshot().passes, 1);
+        assert_eq!(stats.snapshot().reloads, 0);
     }
 
     #[test]
     fn an_unchanged_read_publishes_nothing() {
         let shared = Arc::new(shared_stats(StatsSnapshot::from([loaded_at(7, 3)])));
         let published = shared.load();
-        let stats = Arc::new(StatsReloadCounters::default());
+        let stats = Arc::new(ReloadCounters::default());
         let mut read: Box<dyn FnMut() -> Result<StatsReloadReadResult, String>> = Box::new(|| {
             Ok(StatsReloadReadResult::Publish(StatsSnapshot::from([
                 loaded_at(7, 3),
@@ -1841,19 +1681,19 @@ mod tests {
         });
         run_one_stats_reload_pass(&shared, read.as_mut(), &stats);
         assert!(Arc::ptr_eq(&published, &shared.load()));
-        assert_eq!(stats.passes.load(Ordering::Acquire), 1);
-        assert_eq!(stats.reloads.load(Ordering::Acquire), 0);
+        assert_eq!(stats.snapshot().passes, 1);
+        assert_eq!(stats.snapshot().reloads, 0);
     }
 
     #[test]
     fn a_failed_pass_keeps_the_previous_snapshot_published() {
         let shared = Arc::new(shared_stats(StatsSnapshot::from([loaded_at(7, 3)])));
-        let stats = Arc::new(StatsReloadCounters::default());
+        let stats = Arc::new(ReloadCounters::default());
         let mut read: Box<dyn FnMut() -> Result<StatsReloadReadResult, String>> =
             Box::new(|| Err("snapshot read failed".to_owned()));
         run_one_stats_reload_pass(&shared, read.as_mut(), &stats);
         assert_eq!(shared.load()[&7].version(), Some(3));
-        assert_eq!(stats.failures.load(Ordering::Acquire), 1);
+        assert_eq!(stats.snapshot().failures, 1);
     }
 
     #[test]
@@ -1865,7 +1705,7 @@ mod tests {
             1,
             TableStatsState::Pseudo,
         )])));
-        let stats = Arc::new(StatsReloadCounters::default());
+        let stats = Arc::new(ReloadCounters::default());
         let mut read: Box<dyn FnMut() -> Result<StatsReloadReadResult, String>> = Box::new(|| {
             Ok(StatsReloadReadResult::Publish(StatsSnapshot::from([
                 loaded_at(1, 1),
@@ -1873,21 +1713,20 @@ mod tests {
         });
         run_one_stats_reload_pass(&shared, read.as_mut(), &stats);
         assert_eq!(shared.load()[&1].version(), Some(1));
-        assert_eq!(stats.reloads.load(Ordering::Acquire), 1);
+        assert_eq!(stats.snapshot().reloads, 1);
     }
 
     #[test]
     fn dropping_the_reloader_stops_its_thread() {
         let shared = Arc::new(shared_stats(StatsSnapshot::new()));
         let (sender, receiver) = mpsc::unbounded();
-        let reloader = StatsReloader::spawn(
+        let reloader = spawn_stats_worker(
             Arc::clone(&shared),
             Duration::from_millis(5),
             Box::new(move || {
                 let _ = sender.send(());
                 Ok(StatsReloadReadResult::Publish(StatsSnapshot::new()))
-            }),
-        )
+            }), false, None)
         .unwrap();
         receiver.recv().unwrap();
         drop(reloader);
@@ -1959,5 +1798,28 @@ mod tests {
             .get_physical_table_stats(7, false, true, pseudo)
             .is_none());
         assert!(full.get(7).is_some());
+    }
+
+    /// A statement caches a new table's `PseudoTable` and ANALYZE publishes
+    /// the real statistics right after it: the second write finds the first
+    /// one still queued for admission, and the LFU then keeps the first (Go
+    /// ristretto does the same). In test builds an update waits until it is
+    /// admitted, so a test reads what the last ANALYZE wrote.
+    #[test]
+    fn an_analyze_right_after_a_stats_miss_is_what_statements_read() {
+        let info = tidb_model::TableInfo::default();
+        let shared = shared_stats(StatsSnapshot::new());
+        for table_id in 1..=200 {
+            assert!(shared
+                .get_physical_table_stats(table_id, false, true, || tidb_stats::pseudo_table(&info, false, true))
+                .is_none());
+            let (_, analyzed) = loaded_at(table_id, 1);
+            shared.publish_analyzed_table(table_id, Arc::clone(analyzed.loaded().unwrap()));
+        }
+        shared.cache.wait_for_async_updates();
+        let stale = (1..=200)
+            .filter(|table_id| shared.get(*table_id).unwrap().hist_coll.pseudo)
+            .collect::<Vec<_>>();
+        assert!(stale.is_empty(), "tables that lost their ANALYZE: {stale:?}");
     }
 }

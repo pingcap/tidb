@@ -38,6 +38,7 @@ use crate::scheduler::plain;
 use crate::{clear_scheduler_factory, register_scheduler_factory, BaseScheduler, Extension, Scheduler, TaskManager};
 
 fn new_manager(ctx: &Context, task_mgr: Arc<MockTaskManager>) -> Arc<Manager> {
+    crate::scheduler::nokit_tests::shorten_intervals();
     Manager::new(ctx, None, task_mgr as Arc<dyn TaskManager>, "1", NODE_RESOURCE_FOR_TEST.clone(), Arc::new(MockServerInfo::new(&[])))
 }
 

@@ -228,6 +228,8 @@ impl BrieQueue {
         };
         item.cancel.cancel();
         item.progress.close();
+        drop(tasks);
+        tidb_logutil::bg_logger().info("BRIE job canceled.", &[tidb_log::Field::new("ID", tidb_log::Value::U64(id))]);
         true
     }
     /// Go `brieQueue.clearTask`.
@@ -295,7 +297,7 @@ impl Default for BrieQueue {
 /// Go `types.CurrentTime(mysql.TypeDatetime)` / zero-valued `types.Time`.
 fn local_time(timestamp: Option<i64>) -> Datum {
     let core = timestamp.map_or_else(tidb_datatype::CoreTime::default, |ts| {
-        tidb_datatype::core_time_from_datetime(
+        tidb_datatype::from_go_time(
             chrono::DateTime::from_timestamp(ts, 0)
                 .unwrap()
                 .with_timezone(&chrono::Local),
@@ -368,7 +370,7 @@ pub fn show_meta_next(
             .with_timezone(zone);
         Datum::Time(
             Time::new(
-                tidb_datatype::core_time_from_datetime(time),
+                tidb_datatype::from_go_time(time),
                 TimeType::DateTime,
                 0,
             )

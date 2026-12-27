@@ -38,9 +38,8 @@ use tidb_planner::plan_builder::analyze::{
 };
 use tidb_stats_handle_storage::save::{AnalyzeResults as AnalyzeResults_, STATS_VERSION_2};
 use tidb_stats_handle_storage::stats_read_writer::{self, StatsSessionPool};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_sqlescape::SqlArg;
-use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
 pub use crate::analyze::sample_rate_reason;
 use tidb_pdhelper::ApproximateTableCountProvider;
 
@@ -543,7 +542,7 @@ pub fn save_analyze_options(
     stats_pool: &dyn StatsSessionPool,
     vars: &AnalyzeStatement,
     options_map: &std::collections::BTreeMap<i64, tidb_planner::plan_builder::analyze::V2AnalyzeOptions>,
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     if !vars.persist_options || options_map.is_empty() {
         return Ok(());
     }
@@ -623,7 +622,7 @@ fn reset_analyze_options_for_partitions(
     stats_pool: &dyn StatsSessionPool,
     resets: &AnalyzeResets,
     partition_ids: &[i64],
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     let columns = [
         (AnalyzeOptionType::NumSamples, "sample_num=DEFAULT"),
         (AnalyzeOptionType::SampleRate, "sample_rate=DEFAULT"),
@@ -658,7 +657,7 @@ pub enum ClusterAnalyzeError {
     /// The commit may have landed, so the server must not report failure.
     Undetermined(String),
     /// A determinate commit failure with its driver error code and SQLSTATE.
-    Commit(LockSqlError),
+    Commit(MysqlError),
     /// A statement kill retaining its MySQL error identity.
     Killed(SqlError),
     /// A determinate failure with its existing diagnostic.
@@ -669,7 +668,7 @@ pub enum ClusterAnalyzeError {
     /// `ErrPartitionColumnStatsMissing` that ANALYZE demotes to a warning.
     Mysql(tidb_terror::MysqlError),
     /// A statistics-session statement's error, as the statement raised it.
-    Sql(SqlQueryError),
+    Sql(MysqlError),
     /// A statement error inside a statistics-session callback, returned
     /// through the callback so the pool keeps its MySQL code.
     StatsRead(Box<dyn std::error::Error + Send + Sync>),
@@ -1112,7 +1111,10 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                 self.finish(task, Some(&interrupted().to_string()));
                 return;
             }
-            let outcome = crate::analyze::panic_recovery::recover_analyze_panic(|| {
+            let log = |fields: &[tidb_log::Field]| {
+                tidb_stats_handle_logutil::stats_logger().warn("analyze worker panicked", fields);
+            };
+            let outcome = crate::analyze::panic_recovery::recover_analyze_worker_panic(log, || {
                 tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/handleAnalyzeWorkerPanic");
                 self.handles[task].start(self.jobs);
                 self.analyze_task(task)
@@ -1120,7 +1122,6 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
             let (result, exit) = match outcome {
                 Ok(result) => (result, false),
                 Err(panic) => {
-                    tidb_stats_handle_logutil::stats_logger().warn("analyze worker panicked", &[]);
                     let table_id = self.tasks[task].table_id;
                     (
                         AnalyzeResults {
@@ -1136,10 +1137,11 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                     )
                 }
             };
-            self.try_send_analyze_result(results_tx, err_exit_rx, result);
             if exit {
+                self.send_panicked_worker_result(results_tx, err_exit_rx, result);
                 return;
             }
+            self.try_send_analyze_result(results_tx, err_exit_rx, result);
         }
     }
 
@@ -1156,6 +1158,23 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         }
     }
 
+    /// Go `analyzeWorker`'s deferred send: a panicked worker's result, which
+    /// an aborted statement no longer waits for.
+    fn send_panicked_worker_result(
+        &self,
+        results_tx: &tidb_goruntime::chan::Sender<AnalyzeResults>,
+        err_exit_rx: &tidb_goruntime::chan::Receiver<()>,
+        result: AnalyzeResults,
+    ) {
+        if let Some((task, failure)) = send_or_finish_analyze_result(results_tx, err_exit_rx, self.killer, result) {
+            tidb_stats_handle_logutil::stats_err_verbose_logger().warn(
+                "analyze worker exits because the whole analyze task is aborted",
+                &[tidb_logutil::zap_error(&failure)],
+            );
+            self.finish(task, Some(&failure));
+        }
+    }
+
     /// Go `handleResultsError`.
     fn handle_results_error(
         &self,
@@ -1167,8 +1186,17 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         // The concurrency of saving partition-level stats does not exceed the
         // number of tasks.
         let save_stats_concurrency = session.analyze_partition_concurrency.clamp(1, self.tasks.len());
-        crate::analyze::panic_recovery::recover_analyze_panic(|| {
-            if save_stats_concurrency <= 1 {
+        let logger = tidb_stats_handle_logutil::stats_logger();
+        crate::analyze::panic_recovery::recover_analyze_panic(|fields| logger.error("analyze save stats panic", fields), || {
+            let concurrency = |name, value| tidb_log::Field::new(name, tidb_log::Value::U64(value as u64));
+            let fields = [
+                concurrency("buildStatsConcurrency", build_stats_concurrency),
+                concurrency("saveStatsConcurrency", save_stats_concurrency),
+            ];
+            if save_stats_concurrency > 1 {
+                logger.info("save analyze results concurrently", &fields);
+            } else {
+                logger.info("save analyze results in single-thread", &fields);
                 tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/handleResultsErrorSingleThreadPanic");
             }
             self.handle_results_error_with_concurrency(
@@ -1180,7 +1208,6 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
             )
         })
         .unwrap_or_else(|panic| {
-            tidb_stats_handle_logutil::stats_logger().error("analyze save stats panic", &[]);
             Err(ClusterAnalyzeError::Other(panic.rendered_message().to_owned()))
         })
     }
@@ -1224,6 +1251,12 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                     break;
                 };
                 if let Some(error) = results.err.take() {
+                    if !crate::analyze::panic_recovery::is_analyze_worker_panic(&error.to_string()) {
+                        tidb_stats_handle_logutil::stats_err_verbose_logger().error(
+                            "receive error when saving analyze results",
+                            &[tidb_logutil::zap_error(&error)],
+                        );
+                    }
                     self.finish(results.task, Some(&error.to_string()));
                     err = Some(error);
                     continue;
@@ -1442,24 +1475,24 @@ fn stats_meta_count_and_modify_count(
 }
 
 /// The session-visible error of a cluster ANALYZE.
-pub fn cluster_analyze_error(error: ClusterAnalyzeError) -> tidb_store_driver_error::sql_query_error::SqlQueryError {
+pub fn cluster_analyze_error(error: ClusterAnalyzeError) -> tidb_terror::MysqlError {
     match error {
         ClusterAnalyzeError::Analyze(error) => {
             let error = crate::DriverError::from(error).to_mysql_error();
-            tidb_store_driver_error::sql_query_error::SqlQueryError::from(error)
+            error
         }
-        ClusterAnalyzeError::Undetermined(_) => tidb_store_driver_error::sql_query_error::SqlQueryError::result_undetermined(),
-        ClusterAnalyzeError::Commit(error) => tidb_store_driver_error::sql_query_error::lock_sql_error(&error),
+        ClusterAnalyzeError::Undetermined(_) => tidb_terror::MysqlError::result_undetermined(),
+        ClusterAnalyzeError::Commit(error) => error,
         ClusterAnalyzeError::Killed(error) => {
-            tidb_store_driver_error::sql_query_error::SqlQueryError::from(tidb_terror::MysqlError::from_sql_error(error))
+            tidb_terror::MysqlError::from_sql_error(error)
         }
-        ClusterAnalyzeError::Other(detail) => tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(detail),
-        ClusterAnalyzeError::Mysql(error) => tidb_store_driver_error::sql_query_error::SqlQueryError::from(error),
+        ClusterAnalyzeError::Other(detail) => tidb_terror::MysqlError::unknown(detail),
+        ClusterAnalyzeError::Mysql(error) => error,
         ClusterAnalyzeError::Sql(error) => error,
         // Returned through its callback before it gets here; the pool's own
         // conversion of an error it does not recognize.
         ClusterAnalyzeError::StatsRead(error) => {
-            tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(error.to_string())
+            tidb_terror::MysqlError::unknown(error.to_string())
         }
     }
 }

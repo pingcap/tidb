@@ -25,7 +25,7 @@ use tidb_ranger::types::Range;
 use std::sync::Arc;
 use prost::bytes::Bytes;
 use tidb_tablecodec::table_key::{append_index_key_prefix, encode_index_seek_key, INDEX_KEY_PREFIX_LEN};
-use tidb_codec::encode_key;
+use tidb_codec::{encode_int, encode_key};
 use tidb_tablecodec::table_key::encode_row_key;
 use tidb_datatype::Datum;
 use tidb_kv::{Handle, Key, ResourceGroupTagBuilder};
@@ -688,7 +688,7 @@ pub fn table_ranges_to_kv_ranges(
                 .first()
                 .and_then(int_bits)
                 .ok_or(KvRequestBuildError::RangeEncoding)?;
-            Ok(crate::signed_handle_range::encode_signed_handle_range(
+            Ok(encode_handle_key(
                 table_id,
                 low,
                 high,
@@ -697,6 +697,32 @@ pub fn table_ranges_to_kv_ranges(
             ))
         })
         .collect()
+}
+
+/// Go `encodeHandleKey`: the half-open record keys of one integer handle range.
+fn encode_handle_key(
+    table_id: i64,
+    low: i64,
+    high: i64,
+    low_exclude: bool,
+    high_exclude: bool,
+) -> KeyRange {
+    let mut low_encoded = Vec::with_capacity(8);
+    encode_int(&mut low_encoded, low);
+    if low_exclude {
+        low_encoded = Key::from_bytes(low_encoded).prefix_next().into_bytes();
+    }
+
+    let mut high_encoded = Vec::with_capacity(8);
+    encode_int(&mut high_encoded, high);
+    if !high_exclude {
+        high_encoded = Key::from_bytes(high_encoded).prefix_next().into_bytes();
+    }
+
+    KeyRange {
+        start_key: encode_row_key(table_id, &low_encoded).into(),
+        end_key: encode_row_key(table_id, &high_encoded).into(),
+    }
 }
 
 /// Encodes index ranges for every physical table without flattening groups.

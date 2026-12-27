@@ -46,6 +46,16 @@ pub fn record_fold_sql_warn(warning: crate::SqlWarn) {
     PENDING.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Records the warning of `error`, which keeps its identity.
+pub fn record_fold_error(error: tidb_mysql::errors::SqlError) {
+    record_fold_sql_warn(crate::SqlWarn::from_error(
+        crate::WarningLevel::Warning,
+        error.code,
+        error.message,
+        error.identity,
+    ));
+}
+
 /// The warnings stashed on every goroutine together: never zero while any
 /// goroutine holds one (each adds its own before and removes its own after),
 /// so a zero read lets a statement with nothing stashed -- every cached

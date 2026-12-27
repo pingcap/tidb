@@ -30,7 +30,7 @@ use tidb_executor::adapter::HandlePessimisticDml as _;
 use tidb_executor::driver::batch_dml::{BatchDml, BatchDmlVars, BatchTxn};
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_sessiontxn::EnterNewTxnType;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 use crate::statement_lifecycle::{CatalogFollowing, SnapshotSlot, StatementLifecycle};
 use crate::store_session::CommitHooksFactory;
@@ -65,7 +65,7 @@ impl LentTxn {
     /// commits the statement's transaction (`CommitBeforeEnterNewTxn`) and
     /// enters an optimistic one over the latest schema, active; then the
     /// provider's `OnStmtStart`.
-    fn new_txn_in_stmt(&mut self, session: &mut Session) -> Result<(), SqlQueryError> {
+    fn new_txn_in_stmt(&mut self, session: &mut Session) -> Result<(), MysqlError> {
         let latest = session.domain_handle().map(|domain| domain.catalog.latest_schema_meta_version());
         let read_ts = self.read_ts.clone();
         let mut lifecycle = StatementLifecycle {
@@ -77,7 +77,10 @@ impl LentTxn {
         };
         lifecycle.hooks.schema_version = lifecycle.follower.schema_version();
         lifecycle.end_execution_attempt(&read_ts, true);
-        lifecycle.flush_if_autocommit()?;
+        lifecycle.session.uncount_running_statement();
+        let committed = lifecycle.flush_if_autocommit();
+        lifecycle.session.count_txn_statement(true);
+        committed?;
         if let Some(observer) = lifecycle.session.transaction_observer() {
             observer.finished();
         }
@@ -102,10 +105,10 @@ impl StatementLifecycle<'_> {
     /// commit in batches (Go `!sessVars.InTxn() && vardef.EnableBatchDML`).
     pub(crate) fn run_lending_txn<T>(
         &mut self,
-        run: &mut impl FnMut(&mut Session) -> Result<T, SqlQueryError>,
+        run: &mut impl FnMut(&mut Session) -> Result<T, MysqlError>,
         resource_group: &str,
         read_ts: &StatementReadTs,
-    ) -> Result<T, SqlQueryError> {
+    ) -> Result<T, MysqlError> {
         if self.txn.explicit().is_some() || self.session.batch_dml_vars().is_none() {
             return run(self.session);
         }
@@ -132,7 +135,7 @@ impl StatementLifecycle<'_> {
         &mut self,
         resource_group: &str,
         read_ts: &StatementReadTs,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         self.attach_txn_footprint();
         self.begin_autocommit_statement_locks(false);
         self.enter_implicit_provider(true, false, resource_group, read_ts);
@@ -186,22 +189,40 @@ impl BatchTxn for Session {
         let mut lent = self.lent_txn.take().expect("a batching statement holds its transaction");
         let entered = lent.new_txn_in_stmt(self);
         self.lent_txn = Some(lent);
-        entered.map_err(|error| DriverError::Mysql(error.into()))
+        entered.map_err(|error| DriverError::Mysql(error))
     }
 
     fn check_latest_schema_read_only(&mut self, database: &str) -> Result<(), DriverError> {
-        let read_only = match self.domain_handle() {
-            Some(domain) => domain.catalog.get_latest().read_only_stored_schemas(),
-            None => return Ok(()),
-        };
-        let database = tidb_hack::go_to_lower(database);
-        match read_only.get(&database) {
-            Some(name) if !self.schema_read_only_write_check().is_some_and(|can_write| can_write(Some(&database))) => {
-                Err(DriverError::from(
-                    tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[name.clone().into()]),
-                ))
-            }
-            _ => Ok(()),
-        }
+        Session::check_latest_schema_read_only(self, database)
     }
+}
+
+impl Session {
+    /// Go `checkLatestSchemaReadOnly(sctx, database)`.
+    pub(crate) fn check_latest_schema_read_only(&self, database: &str) -> Result<(), DriverError> {
+        let Some(latest) = &self.latest_info_schema else {
+            return Ok(());
+        };
+        check_latest_schema_read_only(&latest.latest(), database, &|database| self.can_write_read_only_schema(database))
+            .map_err(DriverError::Mysql)
+    }
+}
+
+/// Go `checkLatestSchemaReadOnly`: `ErrSchemaInReadOnlyMode` when `database`
+/// is read-only in the latest schema and `can_write` does not allow it.
+pub(crate) fn check_latest_schema_read_only(
+    latest: &tidb_infoschema::SessionExtendedInfoSchema,
+    database: &str,
+    can_write: &dyn Fn(&str) -> bool,
+) -> Result<(), tidb_terror::MysqlError> {
+    let Some(database) = latest.schema_by_name(database) else {
+        return Ok(());
+    };
+    let info = database.read();
+    if !info.read_only || can_write(info.name.lowercase()) {
+        return Ok(());
+    }
+    Err(tidb_terror::MysqlError::from_terror(
+        &tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[info.name.original().into()]),
+    ))
 }

@@ -31,8 +31,6 @@
 //! `<topic>.golden.txt` the same way — never append to an existing topic's
 //! file unless the addition genuinely belongs to that topic.
 
-// Runs on jemalloc, as the server binary does.
-use tidb_jemalloc as _;
 
 use std::path::PathBuf;
 
@@ -101,5 +99,3 @@ fn expr_eval_matches_go_engine() {
     );
 }
 
-// Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
-tidb_planner_init::link!();

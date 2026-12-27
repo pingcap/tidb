@@ -133,7 +133,7 @@ pub struct Cse {
     #[serde(rename = "columnar-store-type")]
     pub columnar_store_type: String,
     /// Columnar collect timeout (nanoseconds, Go `time.Duration`).
-    #[serde(rename = "columnar-collect-timeout")]
+    #[serde(rename = "columnar-collect-timeout", with = "super::marshal::duration")]
     pub columnar_collect_timeout: i64,
 }
 
@@ -393,7 +393,8 @@ impl<'de> Deserialize<'de> for OrderedValue {
 }
 
 fn ordered_config_value(config: &Config) -> OrderedValue {
-    let json = serde_json::to_string(config).expect("Config must serialize");
+    // Go walks the struct: the fields hidden from JSON count too.
+    let json = super::marshal::in_toml_form(|| serde_json::to_string(config)).expect("Config must serialize");
     let mut value: OrderedValue =
         serde_json::from_str(&json).expect("Config JSON must deserialize");
     let OrderedValue::Object(root) = &mut value else {
@@ -407,7 +408,7 @@ fn ordered_config_value(config: &Config) -> OrderedValue {
         ),
         (
             "Capacity".to_owned(),
-            OrderedValue::Scalar((config.txn_local_latches.capacity as u64).into()),
+            OrderedValue::Scalar(config.txn_local_latches.capacity.into()),
         ),
     ]);
     let position = root
@@ -515,19 +516,6 @@ fn ordered_config_value(config: &Config) -> OrderedValue {
             OrderedValue::Scalar(config.performance.mem_profile_interval.clone().into()),
         ),
     );
-
-    let experimental = root
-        .iter_mut()
-        .find(|(name, _)| name == "experimental")
-        .map(|(_, value)| value)
-        .expect("Config contains Experimental");
-    let OrderedValue::Object(fields) = experimental else {
-        unreachable!("Experimental serializes as an object")
-    };
-    fields.push((
-        "EnableNewCharset".to_owned(),
-        OrderedValue::Scalar(config.experimental.enable_new_charset.into()),
-    ));
     value
 }
 

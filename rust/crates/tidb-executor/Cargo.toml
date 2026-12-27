@@ -84,8 +84,8 @@ tidb-lightning-mydump = { path = "../tidb-lightning-mydump" }
 tidb-dxf-handle = { path = "../tidb-dxf-handle" }
 tidb-dxf-storage = { path = "../tidb-dxf-storage" }
 tidb-go-url = { path = "../tidb-go-url" }
-tidb-config-deploymode = { path = "../tidb-config-deploymode" }
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }
+tidb-config-deploymode = { path = "../tidb-config-deploymode" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-domain-affinity = { path = "../tidb-domain-affinity" }
 tidb-domain-infosync = { path = "../tidb-domain-infosync" }
@@ -161,12 +161,14 @@ tidb-ddl-build = { path = "../tidb-ddl-build" }
 tidb-ddl-session = { path = "../tidb-ddl-session" }
 tidb-ddl-jobsubmit = { path = "../tidb-ddl-jobsubmit" }
 tidb-ddl = { path = "../tidb-ddl" }
+tidb-ddl-copr = { path = "../tidb-ddl-copr" }
 tidb-ddl-label = { path = "../tidb-ddl-label" }
 tidb-ddl-pdjournal = { path = "../tidb-ddl-pdjournal" }
 tidb-domain = { path = "../tidb-domain" }
 tidb-replayer = { path = "../tidb-replayer" }
 tidb-planner-extstore = { path = "../tidb-planner-extstore" }
 tidb-lexer = { path = "../tidb-lexer" }
+tidb-ddl-logutil = { path = "../tidb-ddl-logutil" }
 tidb-log = { path = "../tidb-log" }
 tidb-stats-handle-logutil = { path = "../tidb-stats-handle-logutil" }
 tidb-pd-client = { path = "../tidb-pd-client" }
@@ -250,6 +252,7 @@ tokio-stream = { workspace = true, features = ["net"] }
 tidb-breakpoint = { path = "../tidb-breakpoint", features = ["failpoints"] }
 tidb-build-tags = { path = "../tidb-build-tags", features = ["failpoints", "intest", "testexport"] }
 tidb-cgroup = { path = "../tidb-cgroup", features = ["failpoints"] }
+tidb-config-kerneltype = { path = "../tidb-config-kerneltype", features = ["test-kernel"] }
 tidb-copr = { path = "../tidb-copr", features = ["test-util"] }
 tidb-cpu = { path = "../tidb-cpu", features = ["failpoints", "intest"] }
 tidb-ddl = { path = "../tidb-ddl", features = ["failpoints"] }

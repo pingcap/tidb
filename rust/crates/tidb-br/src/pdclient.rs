@@ -201,12 +201,7 @@ impl<S: tikv_client::PdClient> PdClient for TikvPdClient<S> {
     }
 
     fn get_all_stores(&self, _: &Context, exclude_tombstone: bool) -> Result<Vec<metapb::Store>> {
-        let pd = self.store.store().pd_client();
-        let stores = self.store.block_on(async move { pd.get_all_stores().await }).map_err(from_client_error)?;
-        Ok(stores
-            .into_iter()
-            .filter(|s| !exclude_tombstone || s.state != metapb::StoreState::Tombstone as i32)
-            .collect())
+        self.store.get_all_stores(exclude_tombstone).map_err(from_client_error)
     }
 
     fn get_ts(&self, _: &Context) -> Result<(i64, i64)> {

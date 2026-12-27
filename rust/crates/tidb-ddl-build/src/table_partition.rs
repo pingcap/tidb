@@ -346,7 +346,7 @@ fn resolve_partition_columns(
                         &tidb_dbterror::ERR_FIELD_NOT_FOUND_PART.gen_with_stack_by_args(&[]),
                     )
                 })?;
-            if !super::table_partition_list::list_columns_type_allowed(&types[offset]) {
+            if !is_col_type_allowed_as_partitioning_col(tidb_ast::PartitionType::LIST, &types[offset]) {
                 return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_NOT_ALLOWED_TYPE_IN_PARTITION
                         .gen_with_stack_by_args(&[name.into()]),
@@ -623,7 +623,7 @@ fn build_key_partition_columns(
                     &tidb_dbterror::ERR_FIELD_NOT_FOUND_PART.gen_with_stack_by_args(&[]),
                 )
             })?;
-        if !key_partition_type_allowed(&types[offset]) {
+        if !is_valid_key_partition_col_type(&types[offset]) {
             return Err(tidb_terror::MysqlError::from_terror(
                 &tidb_dbterror::ERR_NOT_ALLOWED_TYPE_IN_PARTITION
                     .gen_with_stack_by_args(&[name.to_string().into()]),
@@ -694,7 +694,7 @@ fn handle_offsets(meta: &TableInfo) -> Vec<usize> {
 /// so TINYBLOB and TINYTEXT fall to `default: return true` and are legal KEY
 /// partitioning columns. Adding TinyBlob here "corrected" a quirk Go does not
 /// have and rejected `PARTITION BY KEY (a)` over a TINYTEXT that Go accepts.
-fn key_partition_type_allowed(field_type: &FieldType) -> bool {
+fn is_valid_key_partition_col_type(field_type: &FieldType) -> bool {
     !matches!(
         field_type.code(),
         FieldTypeCode::Blob
@@ -703,6 +703,32 @@ fn key_partition_type_allowed(field_type: &FieldType) -> bool {
             | FieldTypeCode::Json
             | FieldTypeCode::Geometry
             | FieldTypeCode::VectorFloat32
+    )
+}
+
+/// Go `isColTypeAllowedAsPartitioningCol`: KEY takes what
+/// [`is_valid_key_partition_col_type`] does; the COLUMNS forms take the
+/// integer types, DATE, DATETIME, TIME and the CHAR/VARCHAR family.
+#[must_use]
+pub fn is_col_type_allowed_as_partitioning_col(
+    part_type: tidb_ast::PartitionType,
+    field_type: &FieldType,
+) -> bool {
+    if part_type == tidb_ast::PartitionType::KEY {
+        return is_valid_key_partition_col_type(field_type);
+    }
+    matches!(
+        field_type.code(),
+        FieldTypeCode::Tiny
+            | FieldTypeCode::Short
+            | FieldTypeCode::Int24
+            | FieldTypeCode::Long
+            | FieldTypeCode::LongLong
+            | FieldTypeCode::Date
+            | FieldTypeCode::Datetime
+            | FieldTypeCode::Duration
+            | FieldTypeCode::Varchar
+            | FieldTypeCode::String
     )
 }
 
@@ -783,34 +809,7 @@ fn build_partition_expression(
         zone.clone(),
         like_default_escape,
     );
-    let built =
-        tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver).map_err(|_| match resolver
-            .missing_name()
-        {
-            // Go's `extractColumns` quotes `columnNameExpr.Name.Name.L`,
-            // the folded name, so a mixed-case `NoSuch` is reported as
-            // `Unknown column 'nosuch'`.
-            Some(name) => tidb_terror::MysqlError::from_terror(
-                &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                    tidb_hack::go_to_lower(go_to_lower(&name)).into(),
-                    ("partition function".to_owned()).to_string().into(),
-                ]),
-            ),
-            None => tidb_terror::MysqlError::unknown(
-                "this partition expression is not supported yet".to_owned(),
-            ),
-        })?;
-    // A rewrite can succeed while a branch failed to resolve only if the
-    // resolver was never consulted, so the missing name is still the
-    // authority on 1054.
-    if let Some(name) = resolver.missing_name() {
-        return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                tidb_hack::go_to_lower(go_to_lower(&name)).into(),
-                ("partition function".to_owned()).to_string().into(),
-            ]),
-        ));
-    }
+    let built = tidb_table::partition_metadata::rewrite_partition_expr(expr, &resolver)?;
     let dependency_offsets = resolver.dependencies();
     let dependencies = resolver.dependency_names();
     // Go `checkPartitionFuncValid`: an expression naming no column at all is
@@ -1190,22 +1189,7 @@ pub fn partition_comment_text(comment: &str) -> String {
     if comment.is_empty() {
         return String::new();
     }
-    // Go `format.OutputFormat` (`parser/format/format.go:48`) replaces
-    // exactly four runes: NUL -> `\0`, `'` -> `''`, LF -> `\n`, CR -> `\r`.
-    // A BACKSLASH is NOT among them -- doubling it turned a stored `a\b`
-    // into `a\\b`, and leaving a real newline unescaped broke the statement
-    // across lines.
-    let mut escaped = String::with_capacity(comment.len());
-    for character in comment.chars() {
-        match character {
-            '\0' => escaped.push_str("\\0"),
-            '\'' => escaped.push_str("''"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            other => escaped.push(other),
-        }
-    }
-    format!(" COMMENT '{escaped}'")
+    format!(" COMMENT '{}'", tidb_parser_format::output_format(comment))
 }
 
 /// Go `checkPartitionExprArgs` (`ddl/partition.go:4981`): the ARGUMENT types
@@ -1780,7 +1764,8 @@ fn partition_info_for(
     // Go dispatches the stored shape on whether an EXPRESSION was written:
     // `pi.Expr` for one, `pi.Columns` for a written column list.
     let (expr, columns, is_empty_columns) = if method.expr.is_some() {
-        (expr_text, Vec::new(), false)
+        // Go leaves `pi.Columns` nil here.
+        (expr_text, None, false)
     } else {
         let written = method
             .columns
@@ -1793,9 +1778,9 @@ fn partition_info_for(
         // The routing spec resolved the same columns, which is why they are
         // taken from it rather than resolved a second time.
         if written.is_empty() {
-            (String::new(), spec.dependencies.clone(), true)
+            (String::new(), Some(spec.dependencies.clone()), true)
         } else {
-            (String::new(), written, false)
+            (String::new(), Some(written), false)
         }
     };
     let mut info = PartitionInfo {
@@ -1808,11 +1793,9 @@ fn partition_info_for(
         num: method.count,
         ..PartitionInfo::default()
     };
-    info.columns = columns
-        .into_iter()
-        .map(tidb_ast::CiString::new)
-        .collect::<Vec<_>>()
-        .into();
+    if let Some(columns) = columns {
+        info.columns = columns.into_iter().map(tidb_ast::CiString::new).collect::<Vec<_>>().into();
+    }
     info.definitions = definitions.into();
     info
 }

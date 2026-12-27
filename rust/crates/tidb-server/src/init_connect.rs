@@ -16,7 +16,7 @@
 //! statements a new connection runs before it is told that it is ready.
 
 use tidb_session::domain::resultset_source::ResultSetSource as _;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 use crate::driver::QuerySession;
 
@@ -30,9 +30,10 @@ pub(crate) fn init_connect<S: QuerySession>(
     connection_id: u64,
     user: &str,
     peer_host: &str,
-) -> Result<(), SqlQueryError> {
-    run_init_connect(engine).map_err(|error| {
-        tidb_logutil::with_conn_id(&tidb_logutil::bg_logger(), connection_id).warn(
+) -> Result<(), MysqlError> {
+    let logger = tidb_logutil::with_conn_id(&tidb_logutil::bg_logger(), connection_id);
+    run_init_connect(engine, &logger).map_err(|error| {
+        logger.warn(
             "init_connect failed",
             &[tidb_log::Field::new(
                 "error",
@@ -48,22 +49,21 @@ pub(crate) fn init_connect<S: QuerySession>(
                 "init_connect command failed".into(),
             ]),
         )
-        .into()
     })
 }
 
-fn run_init_connect<S: QuerySession>(engine: &mut S) -> Result<(), SqlQueryError> {
+fn run_init_connect<S: QuerySession>(engine: &mut S, logger: &tidb_log::Logger) -> Result<(), MysqlError> {
     let Some(session) = engine.migration_session() else {
         return Ok(());
     };
     let statements = session
         .vars()
-        .get_global("init_connect")
-        .map_err(tidb_terror::MysqlError::from)?;
+        .get_global("init_connect")?;
     // Go `skipInitConnect`.
     if statements.is_empty() || session.has_dynamic_privilege("CONNECTION_ADMIN", false) {
         return Ok(());
     }
+    logger.debug("init_connect starting", &[]);
     for sql in engine.split_statements(&statements, true)? {
         let stmt = engine.parse_statement(&sql)?;
         // The results are of no interest, but lazy ones run as they are read.
@@ -73,6 +73,7 @@ fn run_init_connect<S: QuerySession>(engine: &mut S) -> Result<(), SqlQueryError
             source.close()?;
         }
     }
+    logger.debug("init_connect complete", &[]);
     Ok(())
 }
 
@@ -107,9 +108,7 @@ mod tests {
             ))
             .unwrap(),
         );
-        let stack = tidb_session::domain::unistore_node::unistore_cluster_session_stack(
-            &config, &users, None, None,
-        )
+        let stack = tidb_session::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 0)
         .unwrap();
         let mut root = stack.factory.open_session(session_context(1351)).unwrap();
         root.run("create user ic1").unwrap();

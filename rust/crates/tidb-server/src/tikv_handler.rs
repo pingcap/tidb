@@ -47,7 +47,7 @@ struct TableFlashReplicaInfo {
 }
 
 /// Go `tableFlashReplicaStatus`.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct TableFlashReplicaStatus {
     // Modifying the field name needs to negotiate with TiFlash colleague.
     #[serde(default)]
@@ -202,7 +202,7 @@ impl FlashReplicaDeprecated {
 
     fn handle_status_report(&self, domain: &Domain, body: &str) -> Result<(), String> {
         let status: TableFlashReplicaStatus =
-            serde_json::from_str(body).map_err(|error| error.to_string())?;
+            crate::http_status::decode_body(body).map_err(|error| error.text())?;
         let available = status.check_table_flash_replica_available();
         // Go writes the DDL's error and still records the progress.
         let ddl_result = domain

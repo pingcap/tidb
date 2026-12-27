@@ -21,6 +21,18 @@ include!("generated/mod.rs");
 
 mod key_range;
 
+impl keyspacepb::KeyspaceMeta {
+    /// Go's generated `KeyspaceMeta.GetId()`: 0 when the keyspace is named
+    /// by no numeric id.
+    #[must_use]
+    pub fn get_id(&self) -> u32 {
+        match self.keyspace {
+            Some(keyspacepb::keyspace_meta::Keyspace::Id(id)) => id,
+            _ => 0,
+        }
+    }
+}
+
 /// Pinned descriptor set generated from the same inputs as the Rust modules.
 pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!("generated/file_descriptor_set.bin");
 

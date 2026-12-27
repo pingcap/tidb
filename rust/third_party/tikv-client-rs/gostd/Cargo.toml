@@ -1,0 +1,29 @@
+[package]
+name = "tikv-client-gostd"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93.0"
+license = "Apache-2.0"
+authors = ["The TiKV Project Authors"]
+repository = "https://github.com/tikv/client-rust"
+description = "The parts of Go's standard library whose exact answers client-go and TiDB rely on"
+publish = false
+
+[lib]
+name = "gostd"
+
+[dependencies]
+base64-simd = "0.8"
+itoa = "1"
+memchr = "2"
+simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
+utf8_iter = "1"
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tikv-jemallocator = "0.7"
+
+[lints.rust]
+missing_docs = "warn"

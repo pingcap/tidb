@@ -18,6 +18,17 @@
 
 use super::*;
 
+/// Go `infosync.SetMockTiFlash(infosync.NewMockTiFlash())` for a test that
+/// marks its replicas available itself: the DDL owner's own poller
+/// (`DisableTiFlashPoll`) would mark them first when the test takes longer
+/// than its two seconds, and the test's update would then be refused.
+pub(super) fn mock_tiflash(stack: &UnistoreClusterStack) -> Arc<tidb_domain_infosync::tiflash_manager::MockTiFlash> {
+    (stack.set_tiflash_poll)(false);
+    let mock = Arc::new(tidb_domain_infosync::tiflash_manager::MockTiFlash::new());
+    tidb_domain_infosync::info_syncer::set_mock_tiflash(Arc::clone(&mock));
+    mock
+}
+
 /// Go `UpdateTableReplicaInfo(sctx, tableID, true)` for `table`.
 pub(super) fn replica_available(stack: &UnistoreClusterStack, session: &mut Session, table: &str) {
     let table_id: i64 = displayed(rows(
@@ -2518,9 +2529,7 @@ fn test_mpp_shared_cte_scan() {
 #[test]
 fn test_tiflash_ann_index() {
     let (stack, mut session) = tiflash_session(2, 2171);
-    tidb_domain_infosync::info_syncer::set_mock_tiflash(std::sync::Arc::new(
-        tidb_domain_infosync::tiflash_manager::MockTiFlash::new(),
-    ));
+    mock_tiflash(&stack);
     tidb_failpoint::enable("github.com/pingcap/tidb/pkg/ddl/MockCheckColumnarIndexProcess", "return(1)").unwrap();
     rows(&mut session, "drop table if exists t1");
     rows(&mut session, "create table t1 (vec vector(3), a int, b int, c vector(3), d vector)");
@@ -2551,9 +2560,7 @@ fn test_tiflash_ann_index() {
 /// table for joins, and `t1`'s TiFlash replica available.
 fn vector_search_with_pk_session(connection_id: u64) -> (UnistoreClusterStack, Session) {
     let (stack, mut session) = tiflash_session(2, connection_id);
-    tidb_domain_infosync::info_syncer::set_mock_tiflash(std::sync::Arc::new(
-        tidb_domain_infosync::tiflash_manager::MockTiFlash::new(),
-    ));
+    mock_tiflash(&stack);
     rows(&mut session, "drop table if exists t1");
     rows(&mut session, "drop table if exists doc");
     rows(
@@ -2626,9 +2633,7 @@ fn test_vector_search_heavy_function() {
 #[test]
 fn test_inverted_index() {
     let (stack, mut session) = tiflash_session(2, 2175);
-    tidb_domain_infosync::info_syncer::set_mock_tiflash(std::sync::Arc::new(
-        tidb_domain_infosync::tiflash_manager::MockTiFlash::new(),
-    ));
+    mock_tiflash(&stack);
     rows(&mut session, "drop table if exists t1;");
     rows(
         &mut session,
@@ -2682,9 +2687,7 @@ fn test_inverted_index() {
 /// late-materialization tests give their `t1`: 32768 of them.
 fn late_materialization_session(connection_id: u64, t1: &str) -> (UnistoreClusterStack, Session) {
     let (stack, mut session) = tiflash_session(2, connection_id);
-    tidb_domain_infosync::info_syncer::set_mock_tiflash(std::sync::Arc::new(
-        tidb_domain_infosync::tiflash_manager::MockTiFlash::new(),
-    ));
+    mock_tiflash(&stack);
     rows(&mut session, t1);
     rows(&mut session, "insert into t1 values(1,1,1,'08:00:00'), (2,2,2,'09:00:00'), (3,3,3,'10:00:00'), (4,4,4,'11:00:00')");
     for _ in 0..13 {

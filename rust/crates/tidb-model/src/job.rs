@@ -873,6 +873,15 @@ pub type JobWarnings = (
 );
 
 impl Job {
+    /// Go `job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible`
+    /// (`rollbackMultiSchemaChange`): a multi-schema sub-job that has not
+    /// reached its revertible point yet.
+    #[must_use]
+    pub fn is_revertible_sub_job(&self) -> bool {
+        self.multi_schema_info.as_ref().is_some_and(|info| info.read().revertible)
+    }
+
+
     /// Sets the processed row count.
     pub fn set_row_count(&mut self, count: i64) {
         let _guard = self.mu.lock();

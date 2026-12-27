@@ -2524,7 +2524,7 @@ fn cluster_bdr_role_lives_in_meta_and_refuses_denied_ddl() {
     fn run(
         session: &mut Session,
         sql: &str,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         if session.node_conn().execute_write(sql)?.is_some() {
             return Ok(());
         }
@@ -7070,7 +7070,8 @@ fn test_process_modify_column_options_generated() {
 #[test]
 fn plan_stats_load_timeout_marks_the_statement_and_caps_the_wait() {
     use crate::domain::resultset_source::ResultSetSource as _;
-    let (stack, _users) = cop_backed_stack();
+    // The failpoints would fail the statements of NextGen's task loop too.
+    let (stack, _users) = super::dxf_cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(316)).unwrap();
     rows(&mut session, "CREATE TABLE test.t (a INT, b INT, c INT, PRIMARY KEY (a))");
     rows(&mut session, "INSERT INTO test.t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)");

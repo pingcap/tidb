@@ -40,7 +40,7 @@ impl LoginPolicyStorage for LoginStorage {
         action: LoginPolicyAction,
     ) -> Result<(), AuthenticationFailure> {
         let factory = self.0.upgrade().ok_or_else(|| {
-            AuthenticationFailure::Storage(SqlQueryError::unknown(
+            AuthenticationFailure::Storage(MysqlError::unknown(
                 "login storage session factory is stopped",
             ))
         })?;
@@ -58,21 +58,9 @@ fn apply_login_policy(
         .advanced_sys_session_pool()
         .with_session(|lease| {
             lease.with_session_context(|context| {
-                let mut slot = cluster_stats_session(context)
-                    .state
-                    .session
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let session = slot.as_mut().ok_or_else(|| {
-                    tidb_syssession::SysSessionError::new("login session is closed")
-                })?;
-                let result = apply_login_policy_in_session(
-                    domain,
-                    &mut session.node_conn(),
-                    user,
-                    host,
-                    action,
-                );
+                let result = cluster_stats_session(context)
+                    .with_session(|session| Ok(apply_login_policy_in_session(domain, session, user, host, action)))
+                    .map_err(|error| tidb_syssession::SysSessionError::new(error.to_string()))?;
                 if matches!(result, Err(AuthenticationFailure::Storage(_))) {
                     lease.avoid_reuse();
                 }
@@ -80,7 +68,7 @@ fn apply_login_policy(
             })
         })
         .map_err(|error| {
-            AuthenticationFailure::Storage(SqlQueryError::unknown(error.to_string()))
+            AuthenticationFailure::Storage(MysqlError::unknown(error.to_string()))
         })?
 }
 
@@ -95,7 +83,7 @@ fn apply_login_policy_in_session(
     session
         .execute_internal("BEGIN PESSIMISTIC")
         .map_err(storage_error)?;
-    let result = (|| -> Result<_, SqlQueryError> {
+    let result = (|| -> Result<_, MysqlError> {
         let select = escaped(
             "SELECT user_attributes FROM mysql.user WHERE User=%? AND Host=%? FOR UPDATE",
             &[user.into(), host.into()],
@@ -106,20 +94,20 @@ fn apply_login_policy_in_session(
                 [row] => match row.first() {
                     Some(tidb_datatype::Datum::Json(json)) => json.to_string(),
                     _ => {
-                        return Err(SqlQueryError::unknown(
+                        return Err(MysqlError::unknown(
                             "login user_attributes is NULL or not JSON",
                         ))
                     }
                 },
                 _ => {
-                    return Err(SqlQueryError::unknown(
+                    return Err(MysqlError::unknown(
                         "login user_attributes row not found",
                     ))
                 }
             }
         };
         let before = PasswordLocking::from_attributes(Some(&attributes))
-            .map_err(SqlQueryError::unknown)?
+            .map_err(MysqlError::unknown)?
             .unwrap_or_default();
         let mut after = before;
         let admission = action.apply(&mut after, user, host, domain.privileges.clock().now_unix());
@@ -146,14 +134,14 @@ fn apply_login_policy_in_session(
         // Go: "Notification auto (un)lock" -- `NotifyUpdatePrivilege`
         // reloads the privileges from the tables and announces the change.
         domain.accounts.notify_update_privilege(&[user.to_owned()]).map_err(|error| {
-            AuthenticationFailure::Storage(SqlQueryError::unknown(error))
+            AuthenticationFailure::Storage(MysqlError::unknown(error))
         })?;
     }
     admission.map_err(AuthenticationFailure::AutoLocked)
 }
 
-fn escaped(sql: &str, arguments: &[SqlArg<'_>]) -> Result<String, SqlQueryError> {
+fn escaped(sql: &str, arguments: &[SqlArg<'_>]) -> Result<String, MysqlError> {
     tidb_sqlexec::sql_with_params(sql, arguments)
         .map(std::borrow::Cow::into_owned)
-        .map_err(|e| SqlQueryError::unknown(e.to_string()))
+        .map_err(|e| MysqlError::unknown(e.to_string()))
 }

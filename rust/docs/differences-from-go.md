@@ -24,6 +24,13 @@ Rules for performance work:
 | A session's statement contexts are a free list; Go alternates between two. | `CachedStmtCtxPool` | A context the process list still reads made every later statement build its own. | Prepared point read: 119 to 106 allocations. | `c4ce25a9f4` |
 | The server defines C's `bcmp`, which every `==` of strings calls, and answers length 0 itself. Go's runtime compares strings in its own assembly. | `tidb-jemalloc/src/lib.rs` | glibc's AVX-512 `memcmp` reads its arguments even at length 0; an empty Rust string points at address 1, and the suppressed fault is slow. | An empty comparison on a Xeon 8573C: 109 to 1.4 ns. | `41a79f5b89` |
 
+## Go defects not followed
+
+- Slow log: Go logs an autocommit prepared point get as `Prepared: false`, and
+  as `Storage_from_kv: false` when its plan is reused. Rust logs what happened.
+- Statement summary: Go names no table for a fast batch point get (an `IN` list
+  over the primary or a unique key), and has no row for `SHOW TABLE STATUS`.
+
 ## Not ported yet
 
 These do change what a user sees. Remove a row when it is ported.
@@ -33,3 +40,4 @@ These do change what a user sees. Remove a row when it is ported.
 | ADD INDEX run by a NextGen service node reads through a session of the task's keyspace. | `backfillDistExecutor`, `TaskRuntime.SysSessionPool()` | Reads and writes the task's store, but takes the scan's start timestamp from a session of its own keyspace; timestamps are cluster-wide. | The task's session pool passed to the scan operator. |
 | Under `sql_select_limit`, an `IN` point read warns that its fast plan was discarded, and `sql_select_limit = 0` warns for an equality too. | `optimizeNoCache` calls `TryFastPlan` before `TryAddExtraLimit` | The session adds the `LIMIT` first, so the fast plan is never built and nothing warns. The rows are the same. | The extra `LIMIT` added after `TryFastPlan`. |
 | With `tidb_enable_local_txn` on and `txn_scope = 'local'`, a commit checks that every table written has a placement policy whose leader is in the session's data center. | `session.checkPlacementPolicyBeforeCommit` | Every transaction is global. | A decision whether to port it: the variable is hidden and off, and client-go takes global timestamps whatever the scope. |
+| The status port serves a viewer of recorded statement traces at `/web/trace`. | `server/http_status.go`, the `sourcegraph.com/sourcegraph/appdash` packages | The route is not found. `TRACE` itself works. | The appdash store and its web pages. |

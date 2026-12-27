@@ -26,7 +26,7 @@ use crate::process_shutdown::run_with_process_shutdown;
 use tidb_session::domain::real_tikv_node::RunConfiguredNodeError;
 
 use crate::sql_node::ConcurrentSqlNode;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 fn install_import_node(
     stack: &ClusterStack,
@@ -76,7 +76,7 @@ pub fn realtikv_test_stack(
     let dist_task_loop = stack
         .factory
         .init_dist_task_loop()
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     stack.workers.insert(0, Box::new(dist_task_loop));
     Ok((stack, authority))
 }
@@ -96,7 +96,7 @@ pub(crate) fn bind_brie_node(
     stack: &mut ClusterStack,
     authority: &tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority,
 ) -> Result<(), RunConfiguredNodeError> {
-    let engine = |error: String| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error));
+    let engine = |error: String| RunConfiguredNodeError::Engine(MysqlError::unknown(error));
     let keyspace = stack
         .factory
         .keyspace_context()
@@ -155,7 +155,7 @@ pub(crate) fn setup_auto_id_service(
         }
         // One keyspace's failure does not stop the node that serves others.
         Err(error) if tidb_keyspace::is_multi_keyspace_mode() => Err(RunConfiguredNodeError::Engine(
-            SqlQueryError::unknown(format!("initialize auto ID service failed: {error}")),
+            MysqlError::unknown(format!("initialize auto ID service failed: {error}")),
         )),
         // Go master e52b3131151: `logutil.BgLogger().Fatal("initialize auto
         // ID service failed")` unless shutdown canceled the initialization,
@@ -291,7 +291,7 @@ pub(crate) fn run_cluster_session_node_with_spill(
             keyspace_domain,
             auto_id.clone(),
         )
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string())))?;
         // Go `Server.Run`: the warning-only advertised status endpoint check,
         // cancelled when the run ends.
         let _endpoint_check = crate::advertised_status::start(&crate::advertised_status::Options {

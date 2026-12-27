@@ -19,7 +19,7 @@
 //! keeping those leaves here preserves source ownership even though only the
 //! three sequence statements mutate sequence metadata.
 
-use crate::util::{back_quote, push_name_path};
+use crate::util::back_quote;
 use crate::{PlacementOption, PlacementRestoreMode, TableOption};
 
 /// A `CREATE SEQUENCE [IF NOT EXISTS] name [options...]` statement.
@@ -41,12 +41,12 @@ pub struct CreateSequenceStmt {
 }
 
 impl CreateSequenceStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("CREATE SEQUENCE ");
         if self.if_not_exists {
             out.push_str("IF NOT EXISTS ");
         }
-        push_name_path(out, &self.name);
+        crate::select::restore_table_name(&self.name, out, context);
         for option in &self.options {
             out.push(' ');
             option.restore_into(out);
@@ -70,12 +70,12 @@ pub struct AlterSequenceStmt {
 }
 
 impl AlterSequenceStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("ALTER SEQUENCE ");
         if self.if_exists {
             out.push_str("IF EXISTS ");
         }
-        push_name_path(out, &self.name);
+        crate::select::restore_table_name(&self.name, out, context);
         for option in &self.options {
             out.push(' ');
             option.restore_into(out);
@@ -93,7 +93,7 @@ pub struct DropSequenceStmt {
 }
 
 impl DropSequenceStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("DROP SEQUENCE ");
         if self.if_exists {
             out.push_str("IF EXISTS ");
@@ -102,7 +102,7 @@ impl DropSequenceStmt {
             if index > 0 {
                 out.push_str(", ");
             }
-            push_name_path(out, name);
+            crate::select::restore_table_name(name, out, context);
         }
     }
 }

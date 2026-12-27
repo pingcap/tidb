@@ -87,8 +87,8 @@ pub use cmsketch::{
     topn_total_count, CodecError,
 };
 pub use cmsketch::{
-    hash_bytes, query_value, query_value_with_encoder, topn_decoded_string, topn_display_string,
-    CmsSketch, CmsSketchProto, CmsSketchProtoRow, CmsSketchProtoTopN, Hash128, MergeError,
+    query_value, query_value_with_encoder, topn_decoded_string, topn_display_string,
+    CmsSketch, CmsSketchProto, CmsSketchProtoRow, CmsSketchProtoTopN, MergeError,
     SharedTopNBytes, TopN, TopNEntry,
 };
 pub use column::{column_is_all_evicted, copy_column, empty_column, Column, ColumnInfo};
@@ -111,7 +111,7 @@ pub use analyze_index::{
 };
 pub use index::{copy_index, index_is_all_evicted, Index, IndexInfo};
 pub use index_query::query_index_bytes;
-pub use memory_usage::{ColumnMemUsage, IndexMemUsage};
+pub use memory_usage::{CacheItemMemoryUsage, ColumnMemUsage, IndexMemUsage};
 pub use overlap_geometry::{left_overlap_percent, right_overlap_percent};
 pub use row_estimate::{calculate_skew_ratio_counts, default_row_est, RowEstimate};
 pub use row_sample_collector::{

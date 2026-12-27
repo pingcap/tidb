@@ -19,6 +19,7 @@
 //! does not add a production optimizer path.
 
 // Every test binary runs on jemalloc, as the server binary does.
+use tidb_model::TableInfoHolder;
 #[cfg(test)]
 use tidb_jemalloc as _;
 

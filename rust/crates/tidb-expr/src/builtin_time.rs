@@ -26,7 +26,7 @@ use crate::builtin_string::string_class;
 use crate::constant::Constant;
 use crate::expression::Expression;
 use crate::wrap_cast::{
-    ret_type_mut, type_of, wrap_with_cast_as_string, wrap_with_cast_as_time,
+    type_of, wrap_with_cast_as_string, wrap_with_cast_as_time,
 };
 use crate::EvalError;
 use tidb_datatype::{
@@ -644,7 +644,7 @@ string_class!(
                         EvalType::Int,
                         &[EvalType::String, EvalType::String],
                     )?;
-                    if let Some(tp) = ret_type_mut(&mut bf.args[1]) {
+                    if let Some(tp) = bf.args[1].ret_type_mut() {
                         tp.set_decimal(MAX_FSP);
                     }
                     bf.pb_code = ScalarFuncSig::ExtractDatetimeFromString;

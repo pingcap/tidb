@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use tidb_goruntime::chan::{Receiver, RecvTimeoutError};
+use tidb_goruntime::chan::Receiver;
 use tidb_gocontext::{CancelFunc, Context as GoContext};
 
 use tidb_timeutil::TimeZone;
@@ -526,14 +526,10 @@ impl Context {
         self.inner.err().is_some()
     }
 
-    /// Go's `select { case <-ctx.Done(): case <-time.After(d): }`, which
-    /// `pkg/timer/runtime`'s `sleep` helper spells exactly. Returns whether the
-    /// context was cancelled before the deadline.
-    pub fn wait_done(&self, timeout: std::time::Duration) -> bool {
-        matches!(
-            self.done().recv_timeout(timeout),
-            Err(RecvTimeoutError::Disconnected)
-        )
+    /// Go `pkg/timer/runtime`'s `sleep`: whether the context ended before
+    /// `d` elapsed.
+    pub fn sleep(&self, d: std::time::Duration) -> bool {
+        self.inner.sleep(d)
     }
 }
 

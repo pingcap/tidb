@@ -45,20 +45,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn duplicate_error_falls_back_to_key_when_index_offset_is_invalid() {
-        let table = tidb_model::TableInfo::default();
-        let index = tidb_model::IndexInfo {
-            columns: vec![tidb_model::IndexColumn {
-                offset: 1,
-                ..Default::default()
-            }]
+    fn duplicate_error_falls_back_to_key_when_it_cannot_be_decoded() {
+        let table = tidb_model::TableInfo {
+            columns: vec![tidb_model::column::ColumnInfo::new(
+                1,
+                "a",
+                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+            )]
             .into(),
             ..Default::default()
         };
-        let error = gen_key_exists_err(b"raw-key", &[], &index, &table);
+        let index = tidb_model::IndexInfo {
+            columns: vec![tidb_model::IndexColumn::default()].into(),
+            ..Default::default()
+        };
+        // Table ID and index ID, then a value whose flag no codec has.
+        let error = gen_key_exists_err(b"taaaaaaaa_ibbbbbbbbzz", &[], &index, &table);
         assert_eq!(
             error.to_string(),
-            "[kv:1062]Duplicate entry 'raw-key' for key '.'",
+            "[kv:1062]Duplicate entry 'taaaaaaaa_ibbbbbbbbzz' for key '.'",
         );
     }
 }

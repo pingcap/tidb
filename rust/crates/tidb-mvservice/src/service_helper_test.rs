@@ -585,7 +585,7 @@ fn test_server_helper_load_all_tidb_mv_refresh() {
 
 /// Go `types.NewTime(types.FromGoTime(t), mysql.TypeDatetime, types.MaxFsp)`.
 fn snapshot_datum(time: &GoTime) -> Datum {
-    let core = tidb_datatype::core_time_from_datetime(time.naive_local().and_utc());
+    let core = tidb_datatype::from_go_time(time.naive_local().and_utc());
     Datum::Time(tidb_datatype::Time::new(core, tidb_datatype::TimeType::DateTime, 6).unwrap())
 }
 

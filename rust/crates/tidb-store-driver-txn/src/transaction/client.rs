@@ -957,13 +957,7 @@ impl<S: PdClient> TikvTxn<S> {
         // final row with a successful response that actually supplied it.
         // Go `codecV2.DecodeResponse`: RPC interception precedes the codec,
         // while `scanner` returns logical keys and region bounds to TiDB.
-        let codec = match self.store.store().keyspace() {
-            tikv_client::request::Keyspace::Enable { keyspace_id } => Some(
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
-                    .map_err(Self::read_error)?
-            ),
-            _ => None,
-        };
+        let codec = self.store.store().keyspace().txn_codec();
         let mut served = std::collections::BTreeMap::new();
         for page in pages {
             let end_key = match &codec {
@@ -1224,7 +1218,11 @@ impl<S: PdClient> Drop for TikvTxn<S> {
             if self.is_statement_locking() {
                 let _ = self.cancel_statement_locking();
             }
-            let _ = self.kv_finish_without_writes();
+            // Go drops a transaction that ended without a commit or rollback
+            // (`doCommit` for a read-only one).
+            if self.kv_txn.inner_mut().abandon().is_none() {
+                let _ = self.kv_finish_without_writes();
+            }
         }
     }
 }

@@ -23,6 +23,7 @@
 //! DEALLOCATE and `DO` are answered by the session before it compiles, as
 //! Go's `session.ExecuteStmt` answers them around `Compile`.
 
+use tidb_planner_core_base::PlanTree;
 use tidb_ast::{AdminStmt, DdlStmt, SessionStmt, Stmt};
 use tidb_exprctx::Columns;
 use tidb_hack::go_to_lower;
@@ -848,8 +849,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             && self.source.find_sequence(&schema, &name_l).is_none()
         {
             return Err(PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[schema.into(), name.to_string().into()]),
+                tidb_infoschema::err_table_not_exists(&schema, name),
             ));
         }
         Ok(())
@@ -886,8 +886,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let (database, table, _) = self.qualified(&node.table);
         let source = self.source.try_find_table(&database, &table)?.ok_or_else(|| {
             PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[database.clone().into(), table.clone().into()]),
+                tidb_infoschema::err_table_not_exists(&database, &table),
             )
         })?;
         let table_info = source
@@ -1633,8 +1632,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 Some(sequence) => tidb_ast::CiString::new(sequence.to_owned()),
                 None => {
                     return Err(PlanError::from(
-                        tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                            .gen_with_stack_by_args(&[written_db.into(), original.into()]),
+                        tidb_infoschema::err_table_not_exists(&written_db, &original),
                     ));
                 }
             },
@@ -1664,8 +1662,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 _ => self.source.current_database().to_owned(),
             };
             return Err(PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[written_db.into(), original.into()]),
+                tidb_infoschema::err_table_not_exists(&written_db, &original),
             ));
         }
         Ok(Plan::PurgeMaterializedViewLog(Box::new(purge.clone())))
@@ -1732,8 +1729,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .and_then(|table| table.table_info.as_ref().map(|info| info.read().clone_like_go()));
         let Some(info) = info else {
             return Err(PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[database.clone().into(), original.into()]),
+                tidb_infoschema::err_table_not_exists(&database, &original),
             ));
         };
         if info.materialized_view.is_none() {
@@ -1811,8 +1807,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 _ => self.source.current_database().to_owned(),
             };
             return Err(PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[written_db.into(), original.into()]),
+                tidb_infoschema::err_table_not_exists(&written_db, &original),
             ));
         }
         self.visit_info.push(visit(tidb_mysql::OperateViewPriv, &database, &table, table_denied("OPERATE VIEW", &table)));

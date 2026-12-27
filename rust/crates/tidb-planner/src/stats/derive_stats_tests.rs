@@ -20,6 +20,7 @@
 //! none of it reachable from this crate. Each expectation cites the Go rule
 //! it checks instead.
 
+use tidb_model::TableInfoHolder;
 use tidb_ast::CiString;
 use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
@@ -58,6 +59,15 @@ fn base(allocator: &PlanIdAllocator, tp: &str, schema: Option<Schema>) -> BaseLo
     base
 }
 
+/// Table statistics as Go's `initStats` attaches them: always with a
+/// collection, here the empty one of a table that is not analyzed.
+fn table_stats(row_count: f64, ndvs: &[(i64, f64)]) -> StatsInfo {
+    let mut coll =
+        tidb_planner_property::stats_info::HistColl::new_hist_coll_with_cols_and_idxs(0, row_count as i64, 0, [], []);
+    coll.pseudo = true;
+    StatsInfo::new(row_count, ndvs.iter().copied()).with_hist_coll(std::sync::Arc::new(coll))
+}
+
 /// A `DataSource` whose `table_stats` is already attached, as Go's
 /// `initStats` guarantees before any `DeriveStats` runs.
 fn stated_source(
@@ -67,7 +77,7 @@ fn stated_source(
     ndvs: &[(i64, f64)],
 ) -> LogicalPlan {
     let mut source = DataSource::new(base(allocator, "DataSource", Some(schema_of(ids))), 1, "t");
-    source.table_stats = Some(StatsInfo::new(row_count, ndvs.iter().copied()).into());
+    source.table_stats = Some(table_stats(row_count, ndvs).into());
     LogicalPlan::DataSource(Box::new(source))
 }
 
@@ -488,10 +498,11 @@ fn a_projection_passes_the_count_through() {
 fn depth_costs_no_host_stack() {
     // The driver rides `fold_owned`; a chain that would overflow a recursive
     // walk must derive. Sorts adopt the child profile, so the root's answer
-    // is the source's, sixty thousand levels down.
+    // is the source's, twenty thousand levels down (a plan's schema is read
+    // through the sorts below it, so the cost grows with the square).
     let allocator = PlanIdAllocator::new();
     let mut plan = stated_source(&allocator, &[1], 42.0, &[(1, 7.0)]);
-    for _ in 0..60_000 {
+    for _ in 0..20_000 {
         let mut sort =
             LogicalPlan::Sort(Box::new(LogicalSort::new(base(&allocator, "Sort", None), Vec::new())));
         sort.set_children(vec![plan]);
@@ -501,7 +512,7 @@ fn depth_costs_no_host_stack() {
     let (stats, _) = derive(&mut plan).expect("depth alone must not fail");
     assert!((stats.row_count() - 42.0).abs() < f64::EPSILON);
 
-    // Owned drop of a 60k chain is itself recursive if left to `Drop`;
+    // Owned drop of a deep chain is itself recursive if left to `Drop`;
     // detach one level at a time so each drop is shallow.
     let mut cursor = plan;
     loop {
@@ -877,7 +888,7 @@ fn derive_stats_by_filter_uses_mlog_commit_ts_selectivity() {
         materialized_view_log: Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewLogInfo::default())),
         ..tidb_model::TableInfo::default()
     }));
-    source.table_stats = Some(StatsInfo::new(100.0, []).into());
+    source.table_stats = Some(table_stats(100.0, &[]).into());
     let bound = |name: &str, tso: u64| {
         tidb_expr::new_function_base(
             &tidb_exprctx::NoColumns,

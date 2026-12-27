@@ -509,7 +509,7 @@ pub struct Session {
     catalog: SharedCatalog,
     /// The system session an account statement's executor runs its
     /// `mysql.*` SQL on while the statement runs (Go `GetSysSession`).
-    account_sql: Option<Box<dyn crate::user_table::AccountSqlSession>>,
+    account_sql: Option<crate::user_table::AccountSql>,
     /// The statement its node compiled ahead of the executor that runs it
     /// ([`Session::compile_statement`]), which that executor's own compile
     /// takes instead of building and checking the plan again.
@@ -595,9 +595,9 @@ pub struct Session {
     tso_counters: std::sync::Arc<tidb_sessiontxn::failpoint::TsoCounters>,
     pending_observation_parse: Option<(String, Duration)>,
     pending_statement_exec_details: Option<observation::PendingStatementExecDetails>,
-    /// The `util.ExecDetailsKey` value of the ctx a Go testkit
-    /// `MustQueryWithContext` hands `ExecuteStmt`, for the next statement.
-    ctx_exec_details: Option<Arc<tikv_client::util::ExecDetails>>,
+    /// The `util.ExecDetailsKey` and `util.RUDetailsCtxKey` values of the
+    /// ctx a caller hands `ExecuteStmt`, for the next statement.
+    ctx_exec_details: Option<user_table::StatementCtxDetails>,
     /// Go `SessionVars.PrevTraceID` and the running statement's own.
     stmt_trace_ids: session_traceevent::StmtTraceIds,
     /// Go `TxnCtx.StatementCount`.
@@ -774,7 +774,7 @@ pub struct Session {
     connection_attributes: std::collections::BTreeMap<String, String>,
     /// Go `txn.GetMemBuffer()`: the current transaction's (or, in autocommit,
     /// the current statement's) staged-write tracker. See
-    /// [`tidb_executor::kv_table::StagedWrites`].
+    /// [`tidb_kv::staged_writes::StagedWrites`].
     ///
     /// Reset by replacing the whole handle with a fresh, empty one at every
     /// transaction/statement boundary that starts clean (`open_txn_ctx`
@@ -823,7 +823,7 @@ pub struct Session {
         Option<Arc<Mutex<tidb_stats_handle_usage_indexusage::SessionIndexUsageCollector>>>,
     /// The node's storage-backed current lock-wait reader.
     data_lock_waits: Option<std::sync::Arc<dyn DataLockWaitsProvider>>,
-    tiflash_system_table: Option<std::sync::Arc<dyn tidb_kv::tiflash_system_table::TiFlashSystemTableClient>>,
+    tiflash_client: Option<std::sync::Arc<dyn tidb_kv::tiflash_client::TiFlashClient>>,
     historical_read_provider: Option<Arc<txn::HistoricalReadProvider>>,
     /// The server's activation of the statement's transaction; see
     /// [`Self::set_statement_txn_activator`].
@@ -932,16 +932,11 @@ pub struct Session {
     /// [`tidb_sessionctx::StmtContext`] the statement builds, so an allocating
     /// INSERT and `LAST_INSERT_ID(expr)` write one place, not two.
     published_last_insert_id: Arc<tidb_hack::go_plain::GoPlain<Option<u64>>>,
-    /// Go `SessionVars.RetryInfo`'s auto-increment half: the ids the statement
-    /// running now has assigned, kept across a write-conflict replay so the
-    /// replay writes the ids the losing attempt picked. It lives on the
-    /// session because the retry loop is above the statement -- each attempt
-    /// builds its own `StmtContext`, and this is the one thing that has to
-    /// cross between them. See `tidb_sessionctx::RetryAutoIds`.
-    retry_auto_ids: Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RetryAutoIds>>,
-    /// Go `SessionVars.RetryInfo.Retrying`: the connection is re-running a
-    /// statement its transaction asked to retry (`StmtErrAfterQuery`).
-    retrying: bool,
+    /// Go `SessionVars.RetryInfo`: whether a statement is being run again and
+    /// the ids its attempts gave their rows. The retry loop is above the
+    /// statement: each attempt builds its own `StmtContext`, and this crosses
+    /// between them.
+    retry_info: Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RetryInfo>>,
     /// The running statement is being re-executed (Go
     /// `handlePessimisticLockError`, `session.retry`): its next entry is
     /// `StmtCtx.ResetForRetry`, not `ResetContextOfStmt`.
@@ -1328,7 +1323,7 @@ impl Session {
             index_usage_collector: Arc::new(tidb_stats_handle_usage_indexusage::Collector::new()),
             session_index_usage_collector: None,
             data_lock_waits: None,
-            tiflash_system_table: None,
+            tiflash_client: None,
             historical_read_provider: None,
             statement_txn_activator: None,
             snapshot_schema_provider: None,
@@ -1366,8 +1361,7 @@ impl Session {
             cost_env_cache: std::cell::RefCell::new(None),
             prepared_plan_cache_environment_cache: std::cell::RefCell::new(None),
             published_last_insert_id: Arc::default(),
-            retry_auto_ids: Arc::default(),
-            retrying: false,
+            retry_info: Arc::default(),
             retrying_statement: false,
             stmt_rc_check_ts: false,
             stmt_txn_plan_advisor: None,
@@ -1482,9 +1476,7 @@ impl Session {
     /// must precede the fused Rust session runner to carry the locked value.
     #[doc(hidden)]
     pub fn notify_before_executor_first_run(&self) {
-        if let Some(hooks) = self.statement_hooks() {
-            hooks.phase(tidb_sessionctx::StatementPhase::ExecutorReady);
-        }
+        self.end_compile();
         if self
             .executor_first_run_breakpoint
             .swap(true, std::sync::atomic::Ordering::AcqRel)
@@ -1644,6 +1636,11 @@ pub use vars::{SessionVars, VarError};
 pub trait LatestInfoSchema: Send + Sync {
     /// Go `GetLatestISWithoutSessExt`.
     fn latest(&self) -> Arc<SessionExtendedInfoSchema>;
+
+    /// The latest schema's version.
+    fn schema_meta_version(&self) -> i64 {
+        self.latest().schema_meta_version()
+    }
 
     /// The latest schema's version while its names resolve as in `image`.
     fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64> {
@@ -1994,11 +1991,23 @@ impl Session {
         self.latest_info_schema
             .as_ref()
             .filter(|_| tidb_vardef::is_mdl_enabled(false))
-            .filter(|_| self.snapshot_schema.is_none() && !self.is_staleness_txn())
+            .filter(|_| self.reads_current_schema())
     }
 
-    /// What [`Session::sequence_write_access`] closes over, by identity.
-    pub(crate) fn sequence_write_access_key(&self) -> [usize; 3] {
+    /// Go's `SnapshotInfoschema == nil && !TxnCtx.IsStaleness`.
+    pub(crate) fn reads_current_schema(&self) -> bool {
+        self.snapshot_schema.is_none() && !self.is_staleness_txn()
+    }
+
+    /// The new transaction's `GetRelatedTableForReadOnly`, empty.
+    pub(crate) fn enter_related_table_for_read_only(&self) -> Arc<lazy_transaction::RelatedTableForReadOnly> {
+        let related = &self.statement_handles.related_table_for_read_only;
+        related.enter(self.connection_id());
+        Arc::clone(related)
+    }
+
+    /// What [`Session::schema_read_only_activation`] closes over, by identity.
+    pub(crate) fn schema_read_only_activation_key(&self) -> [usize; 3] {
         fn addr<T: ?Sized>(handle: &std::sync::Arc<T>) -> usize {
             std::sync::Arc::as_ptr(handle) as *const () as usize
         }
@@ -2052,13 +2061,10 @@ impl Session {
         self.vars.last_txn_info_value()
     }
 
-    /// The plan the last executed statement published (for `TRACE`).
-    pub fn published_plan(&self) -> Option<std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>> {
-        let cell = self
-            .process_plan_info
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cell.plan.as_ref().and_then(tidb_stmtctx::StoredPlan::get)
+    /// The plan of the statement that just ended, until the next one starts.
+    #[cfg(test)]
+    pub(crate) fn last_statement_plan(&self) -> Option<std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>> {
+        self.statement_handles.deferred_plans.plans().iter().rev().find_map(tidb_stmtctx::StoredPlan::get)
     }
 
     /// Go `recordLastDDLInfo`: the query of a DDL job this session waited for
@@ -2084,6 +2090,8 @@ impl Session {
     /// Binds the node's latest published schema, which a transaction reads a
     /// table changed since it began from (see [`LatestInfoSchema`]).
     pub fn set_latest_info_schema(&mut self, source: std::sync::Arc<dyn LatestInfoSchema>) {
+        self.statement_handles.related_table_for_read_only =
+            Arc::new(lazy_transaction::RelatedTableForReadOnly::new(Arc::clone(&source)));
         self.latest_info_schema = Some(source);
     }
 
@@ -2171,13 +2179,12 @@ impl Session {
         self.data_lock_waits = Some(provider);
     }
 
-    /// Installs the store client Go's `TiFlashSystemTableRetriever` sends
-    /// its requests through.
-    pub fn set_tiflash_system_table_client(
+    /// Installs the client of the node's TiFlash stores.
+    pub fn set_tiflash_client(
         &mut self,
-        client: std::sync::Arc<dyn tidb_kv::tiflash_system_table::TiFlashSystemTableClient>,
+        client: std::sync::Arc<dyn tidb_kv::tiflash_client::TiFlashClient>,
     ) {
-        self.tiflash_system_table = Some(client);
+        self.tiflash_client = Some(client);
     }
 
     /// Installs the node-global persisted predicate-column usage reader.
@@ -2539,13 +2546,10 @@ impl Session {
         self.vars.last_insert_id
     }
 
-    /// The auto-increment ids the running statement has assigned, which a
-    /// caller that RUNS THE STATEMENT AGAIN rewinds between attempts and
-    /// clears when the statement is finally over. See
-    /// `tidb_sessionctx::RetryAutoIds`.
+    /// Go `SessionVars.RetryInfo`.
     #[must_use]
-    pub fn retry_auto_ids(&self) -> &Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RetryAutoIds>> {
-        &self.retry_auto_ids
+    pub fn retry_info(&self) -> &Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RetryInfo>> {
+        &self.retry_info
     }
 
     /// The id the last statement allocated, which the OK packet reports and
@@ -3034,7 +3038,7 @@ impl Session {
     ) -> Result<crate::domain::session_api::PreparedGeneral, DriverError> {
         self.node_conn()
             .prepare_general(sql)
-            .map_err(crate::txn::driver_error_of)
+            .map_err(DriverError::from)
     }
 
     /// Go `session.ExecutePreparedStmt`: one execution of a prepared
@@ -3419,20 +3423,23 @@ impl Session {
         // Go's `ResetContextOfStmt` promotes the PRECEDING statement's
         // publication into the `Prev*` fields the next statement reads, so
         // the promotion happens at the boundary, once, for every statement.
-        // Go promotes `FoundInPlanCache` into `PrevFoundInPlanCache` in
-        // `ResetContextOfStmt`, at the same boundary as the other `Prev*`
-        // fields above -- which is why `select @@last_plan_from_cache`
-        // reports the PRECEDING statement rather than itself.
-        self.vars.prev_found_in_plan_cache = std::mem::take(&mut self.vars.found_in_plan_cache);
+        // A routed statement opened its boundary with its observation.
+        if self.routed_statement_observation_depth == 0 {
+            self.promote_plan_origin();
+        }
         // Go `ExchangeChunkStatus`, at the same `ResetContextOfStmt` boundary.
         self.vars.pre_use_chunk_alloc =
             self.use_chunk_alloc.swap(false, std::sync::atomic::Ordering::Relaxed);
         self.reset_chunk_allocator();
-        // Go promotes `FoundInBinding` at the same boundary, which is why
-        // `select @@last_plan_from_binding` reports the statement BEFORE it
-        // rather than itself (that SELECT matches no binding of its own).
-        self.vars.prev_found_in_binding = std::mem::take(&mut self.vars.found_in_binding);
         Ok(())
+    }
+
+    /// Go `ResetContextOfStmt` promotes `FoundInPlanCache` and
+    /// `FoundInBinding` into their `Prev*` fields, which is why
+    /// `select @@last_plan_from_cache` reports the statement BEFORE it.
+    pub(crate) fn promote_plan_origin(&mut self) {
+        self.vars.prev_found_in_plan_cache = std::mem::take(&mut self.vars.found_in_plan_cache);
+        self.vars.prev_found_in_binding = std::mem::take(&mut self.vars.found_in_binding);
     }
 
     /// Go `ExecuteStmt`'s `ResetContextOfStmt` for a binary EXECUTE: it runs
@@ -3640,7 +3647,7 @@ impl Session {
     /// statement's entries go — captured: after a failing `mid()` the next
     /// failed parse reports ONLY its own 1064) and the syntax error is
     /// appended into it, so `SHOW WARNINGS` after a failed parse reports the
-    /// error row. Evaluation-origin errors never reach here.
+    /// error row.
     /// go `ResetContextOfStmt` opens every statement with a fresh warning
     /// context: the previous statement's entries go unless this statement
     /// reports them itself. Front-end doors that bypass the session's own
@@ -3710,7 +3717,7 @@ impl Session {
         &mut self,
     ) -> Result<
         Option<crate::txn_manager::CachedTableRenewLease>,
-        tidb_store_driver_error::sql_query_error::SqlQueryError,
+        tidb_terror::MysqlError,
     > {
         let now = tidb_goruntime::time::Instant::now();
         let renew = crate::txn_manager::CachedTableRenewLease::start(&self.txn_cached_tables)?;
@@ -3816,7 +3823,7 @@ impl Session {
         // (`ExecStmt.FinishExecuteStmt` -> `SummaryStmt`), before
         // `TiDBContext.ExecuteStmt` files the error with
         // `StmtCtx.AppendError`: its warning count excludes the error row.
-        self.finish_statement_observation(result);
+        self.finish_statement_observation(result, reading_rows);
         if let Some(reported) = error_row {
             self.append_sql_warning(SqlWarn::from_error(
                 WarningLevel::Error,
@@ -4149,7 +4156,7 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
             analyze_version: system(tidb_vars::TIDB_ANALYZE_VERSION)
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(2),
-            dynamic_prune: !vars.partition_prune_mode().eq_ignore_ascii_case("static"),
+            dynamic_prune: vars.is_dynamic_partition_prune_enabled(),
             enable_ddl_analyze_exec_opt: vars.enable_ddl_analyze_exec_opt,
             analyze_skip_column_types: system(tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES)
                 .map(|value| tidb_variable::varsutil::parse_analyze_skip_column_types(&value))
@@ -4556,6 +4563,8 @@ pub(crate) struct StatementHandles {
     /// The table IDs the session's statements named for MDL, valid while
     /// the catalog image they were resolved in is unchanged.
     pub(crate) mdl_name_ids: std::cell::RefCell<MdlNameIds>,
+    /// Go `SessionVars.GetRelatedTableForReadOnly`, for the activation.
+    pub(crate) related_table_for_read_only: Arc<lazy_transaction::RelatedTableForReadOnly>,
     /// The tables the bodies of recently read views name.
     pub(crate) view_tables: std::cell::RefCell<ViewTables>,
     /// The resource group and goroutine priority the statement last
@@ -4567,6 +4576,20 @@ pub(crate) struct StatementHandles {
     /// Whether the last observed statement failed in Go's `Compile`, before
     /// `ExecStmt.Exec` sets `StmtCtx.StmtType`.
     compile_failed: bool,
+    /// The running statement ends its transaction by rolling it back, as Go
+    /// `autoCommitAfterStmt` does for a materialized view refresh.
+    ends_by_rollback: bool,
+    /// Go `SessionVars.DurationCompile` of the running statement, whose
+    /// compile may end before its observation begins.
+    duration_compile: std::time::Duration,
+    /// Go `StmtCtx.GetExtraWarnings`: what only the statement's slow-log
+    /// entry reports.
+    extra_warnings: Vec<SqlWarn>,
+    /// The compile of the statement about to run is already in Go's
+    /// `SessionExecuteCompileDuration`.
+    compile_observed: bool,
+    /// Go `Preprocess` finished: a later error is the plan's or the run's.
+    preprocessed: bool,
     /// Go `SetOptionsOnTxnActive`'s values read off the session variables,
     /// kept for the variable-table generation (and restricted flag) they
     /// were read at.
@@ -4638,6 +4661,10 @@ pub(crate) struct StatementHandles {
     /// enter the compile funnel ([`Session::stage_cached_dml_preprocess`]);
     /// taken there or cleared.
     pub(crate) staged_preprocess: Option<StagedPreprocess>,
+    /// The binding whose hints the EXECUTE about to enter the compile funnel
+    /// carries, and the statement with its own
+    /// ([`Session::hand_over_prepared_binding`]); taken there.
+    pub(crate) prepared_binding: Option<Box<(tidb_planner::optimize::SqlBinding, Stmt)>>,
     /// The last statement's per-statement state, which the next statement
     /// resets in place where nothing else holds it.
     pub(crate) spent_observation: Option<SpentObservation>,
@@ -4645,8 +4672,8 @@ pub(crate) struct StatementHandles {
     /// mode and the identities of what it records into.
     pub(crate) mdl_recorder:
         std::cell::RefCell<Option<(MdlStatementLocks, [usize; 6], tidb_variable::MdlRelatedTableRecorder)>>,
-    /// [`Session::sequence_write_access`], with the handles it was built from.
-    pub(crate) sequence_write_access: std::cell::RefCell<Option<([usize; 3], tidb_sessionctx::SequenceWriteAccess)>>,
+    /// [`Session::schema_read_only_activation`], with the handles it was built from.
+    pub(crate) schema_read_only_activation: std::cell::RefCell<Option<([usize; 3], tidb_sessionctx::SchemaReadOnlyActivation)>>,
     /// The statement contexts' shared session handles, with the identities
     /// of the session handles they were built from.
     pub(crate) session_handles:
@@ -4664,6 +4691,8 @@ pub(crate) struct StatementHandles {
 pub(crate) struct MdlNameIds {
     key: Option<(tidb_infoschema::CatalogImage, usize, usize)>,
     entries: Vec<(Box<str>, Box<str>, MdlName)>,
+    /// The databases' read-only states; `None` for one the image lacks.
+    read_only: Vec<(Box<str>, Option<bool>)>,
 }
 
 /// What a table name a statement writes stands for.
@@ -4723,6 +4752,32 @@ impl MdlNameIds {
         self.resolve_name(catalog, database, table).related
     }
 
+    /// Forgets the answers another image gave.
+    fn follow(&mut self, catalog: &tidb_infoschema::SessionExtendedInfoSchema) {
+        if !self.key.as_ref().is_some_and(|key| catalog.has_name_lookup_key(key)) {
+            self.key = Some(catalog.name_lookup_key());
+            self.entries.clear();
+            self.read_only.clear();
+        }
+    }
+
+    /// Go `is.SchemaByName(db).ReadOnly`, looked up once per name.
+    pub(crate) fn schema_read_only(
+        &mut self,
+        catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+        database: &str,
+    ) -> Option<bool> {
+        self.follow(catalog);
+        if let Some((_, known)) = self.read_only.iter().find(|(db, _)| **db == *database) {
+            return *known;
+        }
+        let read_only = catalog.schema_by_name(database).map(|db| db.read().read_only);
+        if self.read_only.len() < 16 {
+            self.read_only.push((database.into(), read_only));
+        }
+        read_only
+    }
+
     /// [`Self::resolve`] and whether the name is a view's.
     pub(crate) fn resolve_name(
         &mut self,
@@ -4730,10 +4785,7 @@ impl MdlNameIds {
         database: &str,
         table: &str,
     ) -> MdlName {
-        if !self.key.as_ref().is_some_and(|key| catalog.has_name_lookup_key(key)) {
-            self.key = Some(catalog.name_lookup_key());
-            self.entries.clear();
-        }
+        self.follow(catalog);
         if let Some((_, _, known)) = self.entries.iter().find(|(db, name, _)| **db == *database && **name == *table) {
             return *known;
         }
@@ -4785,10 +4837,14 @@ impl Default for StatementHandles {
         Self {
             recent_digests: Default::default(),
             mdl_name_ids: Default::default(),
+            related_table_for_read_only: Default::default(),
             view_tables: Default::default(),
             published_resource_group: std::cell::RefCell::new((String::new(), tidb_goruntime::proc::Priority::Normal)),
             resource_group_queries: std::cell::RefCell::new(None),
             compile_failed: false,
+            ends_by_rollback: false,
+            compile_observed: false,
+            preprocessed: false,
             txn_options_from_vars: Default::default(),
             pipelined_dml_decision: Default::default(),
             kv_kill_signal: Default::default(),
@@ -4809,12 +4865,15 @@ impl Default for StatementHandles {
             column_stats_usage: std::sync::OnceLock::new(),
             tiflash_cluster: std::sync::OnceLock::new(),
             current_db: std::cell::RefCell::new(None),
-            sequence_write_access: std::cell::RefCell::new(None),
+            schema_read_only_activation: std::cell::RefCell::new(None),
             session_handles: std::cell::RefCell::new(None),
             statement_chunk_pool_allocator: std::cell::RefCell::default(),
             mdl_recorder: std::cell::RefCell::new(None),
             staged_preprocess: None,
+            prepared_binding: None,
             spent_observation: None,
+            duration_compile: std::time::Duration::ZERO,
+            extra_warnings: Vec::new(),
             restricted_sql_issuer_refreshed: std::cell::Cell::new(None),
         }
     }

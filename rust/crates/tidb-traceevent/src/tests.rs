@@ -243,7 +243,7 @@ fn flight_recorder_cooling_off() {
     );
 
     // Simulate passage of time by setting lastDumpTime to 11 seconds ago.
-    let eleven_seconds_ago = unix_seconds(SystemTime::now()) - 11;
+    let eleven_seconds_ago = tidb_goruntime::time::unix(SystemTime::now()) - 11;
     LAST_DUMP_TIME.store(eleven_seconds_ago, Ordering::SeqCst);
 
     // Third dump should succeed (outside cooling-off period).

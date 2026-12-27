@@ -586,10 +586,7 @@ enum MapKey<'a> {
 
 impl<'a> MapKey<'a> {
     fn from_handle(handle: &'a Handle) -> (Option<i64>, Self) {
-        let partition_id = match handle {
-            Handle::Partition(partition) => Some(partition.partition_id()),
-            _ => None,
-        };
+        let partition_id = handle.partition_id();
         let mut inner = handle;
         while let Handle::Partition(partition) = inner {
             inner = partition.inner();
@@ -988,10 +985,7 @@ impl<V: tidb_hack::MapValueLayout> MemAwareHandleMap<V> {
     /// delta. No existing entries are traversed to account for an insertion.
     pub fn set(&mut self, handle: impl Into<Handle>, value: V) -> i64 {
         let handle = handle.into();
-        let partition = match &handle {
-            Handle::Partition(partition) => Some(partition.partition_id()),
-            _ => None,
-        };
+        let partition = handle.partition_id();
         let delta = if let Some(key) = handle.int_value() {
             let map = match partition {
                 Some(id) => self

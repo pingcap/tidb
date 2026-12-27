@@ -167,6 +167,31 @@ pub(crate) fn restore_table_name(name: &[crate::Name], out: &mut String, context
     crate::util::push_name_path(out, visible);
 }
 
+impl crate::IndexHint {
+    /// Go `(*ast.IndexHint).Restore`.
+    pub fn restore_into(&self, out: &mut String) {
+        out.push_str(match self.kind {
+            IndexHintKind::Use => "USE INDEX",
+            IndexHintKind::Force => "FORCE INDEX",
+            IndexHintKind::Ignore => "IGNORE INDEX",
+        });
+        out.push_str(match self.scope {
+            IndexHintScope::All => "",
+            IndexHintScope::Join => " FOR JOIN",
+            IndexHintScope::OrderBy => " FOR ORDER BY",
+            IndexHintScope::GroupBy => " FOR GROUP BY",
+        });
+        out.push_str(" (");
+        for (i, name) in self.indexes.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&back_quote(name));
+        }
+        out.push(')');
+    }
+}
+
 impl TableRef {
     /// Restores this table reference, matching Go's public
     /// `ast.TableName.Restore`/`ast.TableSource.Restore` envelope.
@@ -192,25 +217,7 @@ impl TableRef {
         }
         for hint in &self.hints {
             out.push(' ');
-            out.push_str(match hint.kind {
-                IndexHintKind::Use => "USE INDEX",
-                IndexHintKind::Force => "FORCE INDEX",
-                IndexHintKind::Ignore => "IGNORE INDEX",
-            });
-            out.push_str(match hint.scope {
-                IndexHintScope::All => "",
-                IndexHintScope::Join => " FOR JOIN",
-                IndexHintScope::OrderBy => " FOR ORDER BY",
-                IndexHintScope::GroupBy => " FOR GROUP BY",
-            });
-            out.push_str(" (");
-            for (i, name) in hint.indexes.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&back_quote(name));
-            }
-            out.push(')');
+            hint.restore_into(out);
         }
         if let Some(s) = &self.sample {
             out.push(' ');

@@ -20,7 +20,6 @@ use std::time::Duration;
 
 use super::ReadEngineGeneration;
 use crate::copr_cache::CoprCache;
-use crate::copr_cache::CoprCacheConfig;
 
 /// The coprocessor read's per-node policy.
 #[derive(Clone, Debug)]
@@ -31,9 +30,6 @@ pub struct CopRuntimeConfig {
     pub read_engine_generation: ReadEngineGeneration,
     /// Initial shared read-byte prediction for one request runtime.
     pub seed_read_bytes: u64,
-    /// Optional cache configuration. Each returned query response owns one
-    /// cache instance for all of its logical tasks and paging attempts.
-    pub cache: Option<CoprCacheConfig>,
     /// Process-owned coprocessor cache shared by every query transport.
     ///
     /// Go owns this cache on the TiKV store, outside any one request.
@@ -48,7 +44,6 @@ impl Default for CopRuntimeConfig {
             default_timeout: Duration::from_secs(60),
             read_engine_generation: ReadEngineGeneration::from_kernel_type(),
             seed_read_bytes: 0,
-            cache: None,
             shared_cache: None,
         }
     }

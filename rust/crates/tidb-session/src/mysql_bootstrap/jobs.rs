@@ -148,25 +148,13 @@ impl<S: MetaSnapshot> MetaSnapshot for Overlay<'_, S> {
     }
 
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> =
-            self.base.scan_prefix(prefix)?.into_iter().collect();
-        for (raw_key, stored) in self.writes.range(prefix.to_vec()..) {
-            if !raw_key.starts_with(prefix) {
-                break;
-            }
-            if self.withheld(raw_key) {
-                continue;
-            }
-            match stored {
-                Some(stored) => {
-                    merged.insert(raw_key.clone(), stored.clone());
-                }
-                None => {
-                    merged.remove(raw_key);
-                }
-            }
-        }
-        Ok(merged.into_iter().collect())
+        let stored = self.base.scan_prefix(prefix)?;
+        let written = self
+            .writes
+            .range(prefix.to_vec()..)
+            .take_while(|(raw_key, _)| raw_key.starts_with(prefix))
+            .filter(|(raw_key, _)| !self.withheld(raw_key));
+        Ok(tidb_store_driver_txn::meta_txn::union_writes(stored, written))
     }
 }
 
@@ -350,26 +338,6 @@ fn parse_statement(sql: &str) -> Result<tidb_ast::Stmt, BootstrapError> {
     })
 }
 
-/// Refuses a keyspace that already carries the `mysql` database, found by
-/// name: under the classic layout no id is reserved for it.
-fn refuse_if_present<S: MetaSnapshot>(snapshot: &mut S) -> Result<(), BootstrapError> {
-    for (raw_key, stored) in snapshot.scan_prefix(&key::databases_kv_prefix())? {
-        let (_, field) = tidb_tablecodec::table_key::decode_meta_key(&raw_key)
-            .map_err(|error| BootstrapError::Encode(format!("DBs hash key: {error}")))?;
-        if !key::has_prefix(key::DB_PREFIX, &field) {
-            continue;
-        }
-        let database = value::parse_db_info(&stored)
-            .map_err(|error| BootstrapError::Encode(format!("DBInfo: {error}")))?;
-        if database.name.lowercase() == SYSTEM_DB {
-            return Err(BootstrapError::AlreadyPresent {
-                object: format!("the `{SYSTEM_DB}` database"),
-            });
-        }
-    }
-    Ok(())
-}
-
 /// Plans the bootstrap in `layout`.
 pub(super) fn plan<S: MetaSnapshot>(
     snapshot: &mut S,
@@ -504,13 +472,15 @@ fn plan_with_executor<S: MetaSnapshot>(
     run: &mut impl FnMut(&mut Overlay<'_, S>, &mut Clock, &mut JobOutcome, &str, Option<&TableInfo>) -> Result<(), BootstrapError>,
 ) -> Result<BootstrapWrite, BootstrapError> {
     let classic = layout == BootstrapLayout::Classic;
-    let existing_database = if resume {
-        let catalog = load_info_schema(snapshot)?;
-        catalog.schema_by_name(SYSTEM_DB).map(|database| database.read().id)
-    } else {
-        refuse_if_present(snapshot)?;
-        None
-    };
+    // By name: under the classic layout no id is reserved for it.
+    let existing_database = load_info_schema(snapshot)?
+        .schema_by_name(SYSTEM_DB)
+        .map(|database| database.read().id);
+    if existing_database.is_some() && !resume {
+        return Err(BootstrapError::AlreadyPresent {
+            object: format!("the `{SYSTEM_DB}` database"),
+        });
+    }
     let mut overlay = Overlay::new(snapshot);
     let mut clock = Clock(start_ts, Default::default());
 

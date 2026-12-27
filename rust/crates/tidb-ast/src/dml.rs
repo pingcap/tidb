@@ -51,9 +51,9 @@ pub struct DistributeTableStmt {
 }
 
 impl DistributeTableStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("DISTRIBUTE TABLE ");
-        push_name_path(out, &self.table);
+        crate::select::restore_table_name(&self.table, out, context);
         restore_partition_clause(out, &self.partitions);
         for (name, value) in [
             ("RULE", &self.rule),
@@ -152,10 +152,6 @@ pub struct InsertStmt {
 }
 
 impl InsertStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
-        self.restore_into_with_context(out, &RestoreContext::default());
-    }
-
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         if self.replace {
             out.push_str("REPLACE ");
@@ -168,19 +164,7 @@ impl InsertStmt {
             out.push_str("IGNORE ");
         }
         out.push_str("INTO ");
-        // Go `InsertStmt.Restore` restores `Table` as a `TableName`, which
-        // takes the default database and honors `RestoreWithoutSchemaName`.
-        if self.table.len() == 1 {
-            if let Some(database) = context.default_db_for_table(&self.table[0], false) {
-                out.push_str(&back_quote(database));
-                out.push('.');
-            }
-        }
-        if self.table.len() > 1 && context.flags().has_without_schema_name() {
-            push_name_path(out, &self.table[self.table.len() - 1..]);
-        } else {
-            push_name_path(out, &self.table);
-        }
+        crate::select::restore_table_name(&self.table, out, context);
         restore_partition_clause(out, &self.partitions);
         if self.set_syntax {
             // `SET col=val, ...` — zip the typed assignment paths with the
@@ -270,9 +254,9 @@ pub struct ImportIntoStmt {
 }
 
 impl ImportIntoStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("IMPORT INTO ");
-        push_name_path(out, &self.table);
+        crate::select::restore_table_name(&self.table, out, context);
         if !self.columns_and_user_vars.is_empty() {
             out.push_str(" (");
             for (index, column) in self.columns_and_user_vars.iter().enumerate() {
@@ -344,7 +328,7 @@ impl ImportIntoStmt {
             }
         }
         let mut out = String::new();
-        redacted.restore_into(&mut out);
+        redacted.restore_into(&mut out, &crate::RestoreContext::default());
         out
     }
 }
@@ -402,10 +386,6 @@ pub enum UpdateKind {
 }
 
 impl UpdateStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
-        self.restore_into_with_context(out, &RestoreContext::default());
-    }
-
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         let scoped;
         let context = match &self.with {
@@ -497,10 +477,6 @@ pub enum DeleteKind {
 }
 
 impl DeleteStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
-        self.restore_into_with_context(out, &RestoreContext::default());
-    }
-
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         let scoped;
         let context = match &self.with {
@@ -592,19 +568,7 @@ fn restore_target_list(out: &mut String, targets: &[crate::NamePath], context: &
         if i > 0 {
             out.push(',');
         }
-        if t.len() == 1 {
-            if let Some(database) = context.default_db_for_table(&t[0], false) {
-                out.push_str(&back_quote(database));
-                out.push('.');
-            }
-        }
-        // See `TableRef::restore_into_with_context`: the flag erases an
-        // explicitly written schema too, as Go's `restoreName` does.
-        if t.len() > 1 && context.flags().has_without_schema_name() {
-            push_name_path(out, &t[t.len() - 1..]);
-        } else {
-            push_name_path(out, t);
-        }
+        crate::select::restore_table_name(t, out, context);
     }
 }
 

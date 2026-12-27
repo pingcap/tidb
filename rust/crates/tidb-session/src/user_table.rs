@@ -22,7 +22,7 @@
 //!
 //! On a node, as in Go, `mysql.user` IS the storage: an account statement
 //! validates against the stored accounts, writes these rows on a system
-//! session (an installed [`AccountSqlSession`]) inside its own pessimistic
+//! session (an installed [`AccountSqlSession`]) inside its own
 //! transaction, and after the commit the node's live privilege cache reloads
 //! from the tables (Go `NotifyUpdatePrivilege`). A session without one writes
 //! the rows into its own catalog through [`Session::run_internal_write`].
@@ -39,10 +39,35 @@ use crate::*;
 
 /// Go `sysSession.GetSQLExecutor()` as an account executor uses it: the
 /// system session its `mysql.*` SQL runs on, inside the statement's own
-/// `BEGIN PESSIMISTIC` .. `COMMIT` (Go `executeCreateUser` and friends).
+/// transaction (Go `executeCreateUser` and friends).
 pub trait AccountSqlSession: Send {
-    /// Runs one statement and answers its rows (none for a write).
-    fn execute(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>, DriverError>;
+    /// Runs one statement and answers its rows (none for a write). `ctx`
+    /// holds the details of the ctx Go's executor passes; `None` for its
+    /// `context.Background()`.
+    fn execute(&mut self, sql: &str, ctx: Option<StatementCtxDetails>) -> Result<Vec<Vec<Datum>>, DriverError>;
+}
+
+/// The values of a statement's ctx that its KV requests are charged to.
+#[derive(Clone, Default)]
+pub struct StatementCtxDetails {
+    /// Go `ctx.Value(util.ExecDetailsKey)`.
+    pub exec_details: std::sync::Arc<tikv_client::util::ExecDetails>,
+    /// Go `ctx.Value(util.RUDetailsCtxKey)`.
+    pub ru_details: std::sync::Arc<tikv_client::RuDetails>,
+}
+
+/// The system session of the account statement that is running.
+pub(crate) struct AccountSql {
+    pub(crate) system: Box<dyn AccountSqlSession>,
+    /// The statement's ctx while the executor passes it on; Go's others run
+    /// their SQL under `context.Background()`.
+    pub(crate) ctx: Option<StatementCtxDetails>,
+}
+
+impl AccountSql {
+    pub(crate) fn execute(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
+        self.system.execute(sql, self.ctx.clone())
+    }
 }
 
 pub(crate) use tidb_executor::simple::account_tables::{datum_text, sql_str};
@@ -150,6 +175,14 @@ impl tidb_executor::simple::account_tables::AccountSession for Session {
 
     fn user_table_rows(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
         Session::user_table_rows(self, sql)
+    }
+
+    fn run_user_table_write_on_statement_ctx(&mut self, sql: &str) -> Result<(), DriverError> {
+        let ctx = self.statement_ctx_details();
+        match self.account_sql.as_mut() {
+            Some(account) => account.system.execute(sql, ctx).map(|_| ()),
+            None => self.run_user_table_write(sql),
+        }
     }
 
     fn current_identity(&self) -> Option<(&str, &str)> {

@@ -16,6 +16,11 @@ cargo nextest run --locked -p tidb-executor -E 'test(window_executor_source)'
 
 `cargo build --locked -p tidb-server` builds the server executable.
 
+`python3 -I scripts/tia.py select --base COMMIT` lists the tests that a change
+can affect, from a map of the functions each test executes; `tia.py record`
+makes the map (`~/.cargo/tidb-tia/map.sqlite`). Its docstring says what it
+cannot see: run every test from time to time.
+
 Integration suites use their crate's `tests/all.rs` aggregate (for example
 `tidb-planner` and `tidb-kv` keep their primitive translations under
 `primitives::`). Register a new suite there; intentional isolated targets
@@ -64,6 +69,8 @@ With a Go master server and a Rust server running, `difftests/` compares them:
 | `compare-plans.py` | random queries: plans and rows |
 | `compare-metrics.py` | what each statement does to `/metrics` (`corpus/metrics/`); `--present`: the families and labels only one server has |
 | `compare-sysvars.py` | every system variable set to its own and to given values |
+| `compare-ddl-history.py` | the finished jobs a DDL script leaves in `/ddl/history` (`corpus/ddl/history.sql`) |
+| `compare-routes.py` | the status routes: status, Content-Type and body (`corpus/routes.txt`) |
 
 `difftests/record-go-answers.py` records what Go's test kit answers, classic and
 NextGen, in the form the `go_answers!` tests of tidb-session read.

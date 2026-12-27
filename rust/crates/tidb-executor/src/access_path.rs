@@ -12,48 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The narrowed access paths as streaming source executors: Go's
-//! `PointGet`/`Batch_Point_Get` and `IndexRangeScan` + row lookup.
-//!
-//! # Why these are executors and not a `Vec`
-//!
-//! Each of these paths reads a *subset* of a table rather than all of it, but
-//! a subset is not a bound: `WHERE b > 4` over a ten-million-row index is an
-//! index range, and materializing it into a `Vec<Vec<Datum>>` to hand to a
-//! `MemTableSourceExec` costs the whole relation in decoded form before the
-//! first row leaves the source. These executors hold the cursor instead
-//! ([`TableCommon::row_cursor_with_context`], [`TableCommon::index_range_cursor`]) and decode one
-//! row per pull, so the decoded rows alive at once are one chunk's worth
-//! regardless of how many rows the range covers, and a pushed `LIMIT` never
-//! decodes or looks up a row past its cap.
-//!
-//! # How far down the streaming reaches today
-//!
-//! The executors are fully pull-based, and so is the row decoding above the
-//! [`TableStorage`](tidb_kv::storage::TableStorage) seam. Below it, neither
-//! backend's `iter` is lazy yet: `MemStorage::iter` copies the range's
-//! key/value bytes into a `Vec`, and `ClusterTableStorage::iter` scans the
-//! snapshot range and merges the staged buffer into another one. So a scan
-//! today holds the range's *packed bytes*, not its decoded rows -- which is
-//! the smaller of the two by a wide margin (no per-row `Vec<Datum>`, no
-//! per-value allocation), and on the index path the row lookups are avoided
-//! outright: a capped scan performs `cap` point reads instead of one per
-//! entry in the range.
-//!
-//! This is the seam, not a workaround: the executors pull one row at a time
-//! through `StorageIterator`, so the day a backend's `iter` returns a real
-//! lazy cursor (a TiKV region iterator, or a borrowing `MemIterator`) the
-//! whole path streams end to end with no change above the seam.
-//!
-//! # `actRows`
-//!
-//! Both sources expose a live produced-row counter, which the plan trace
-//! reads for the access operator's `actRows`. Without a pushed limit that
-//! count is exactly the row count a materializing path would have reported;
-//! with one it reports the truncation, as Go's does.
-
-#[allow(unused_imports)]
-use crate::RowDecodeContextExt;
+//! What the readers share: a point read's lock, a statement's read shape, the
+//! columns a handle read answers, ranges rebuilt for an Apply's outer row, and
+//! an index lookup's batch size and probe parts.
 
 use tidb_datatype::Datum;
 use tidb_driver_error::ExecError;

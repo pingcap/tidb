@@ -194,7 +194,7 @@ fn seed_process_settings(config: &NodeConfig) {
         u64::try_from(config.commit_timeout.as_millis()).unwrap_or(u64::MAX),
         std::sync::atomic::Ordering::Relaxed,
     );
-    tikv_client::set_region_cache_ttl_secs(i64::from(source.tikv_client.region_cache_ttl));
+    tikv_client::set_region_cache_ttl_secs(source.tikv_client.region_cache_ttl as i64);
     tidb_datatype::set_strict_integer_display_width(source.deprecate_integer_display_width);
     tidb_chunk::alloc::init_chunk_alloc_size(source.tidb_max_reuse_chunk, source.tidb_max_reuse_column);
     tidb_vardef::GLOBAL_LOG_MAX_DAYS.store(source.log.file.max_days as i32, std::sync::atomic::Ordering::SeqCst);

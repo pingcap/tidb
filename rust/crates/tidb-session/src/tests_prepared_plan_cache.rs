@@ -124,7 +124,7 @@ fn cached_dml_binding_refuses_a_pinned_historical_read() {
     let prepared = session
         .prepare_ast("UPDATE t SET v = ? WHERE id = ?")
         .unwrap();
-    let plan = prepared.dml_plan().expect("prepared point UPDATE plan");
+    let plan = prepared.plan_cache_stmt().cloned().expect("prepared point UPDATE plan");
 
     assert!(session
         .bind_cached_prepared(&plan, &[Datum::Int(20), Datum::Int(1)])
@@ -1735,7 +1735,7 @@ fn session_plan_cache_counts_parameter_variants_as_entries() {
         .unwrap();
     for value in [Datum::Int(1), Datum::UInt(1), Datum::Int(1)] {
         let execution = session
-            .bind_cached_prepared(&prepared.select_plan().unwrap(), &[value])
+            .bind_cached_prepared(prepared.plan_cache_stmt().unwrap(), &[value])
             .unwrap();
         assert!(
             !execution.cache_hit(),
@@ -1951,7 +1951,7 @@ fn session_plan_cache_sql_and_binary_close_share_gos_retention_policy() {
         let prepared = session
             .prepare_ast("SELECT v FROM cache_lifecycle WHERE id=?")
             .unwrap();
-        let plan = prepared.select_plan().unwrap();
+        let plan = prepared.plan_cache_stmt().cloned().unwrap();
         let execution = session
             .bind_cached_prepared(&plan, &[Datum::Int(1)])
             .unwrap();
@@ -1968,14 +1968,14 @@ fn session_plan_cache_eviction_does_not_destroy_an_open_execution() {
         .prepare_ast("SELECT v FROM cache_lifecycle WHERE id=?")
         .unwrap();
     let execution = session
-        .bind_cached_prepared(&prepared.select_plan().unwrap(), &[Datum::Int(2)])
+        .bind_cached_prepared(prepared.plan_cache_stmt().unwrap(), &[Datum::Int(2)])
         .unwrap();
     assert!(session.plan_cache_rebuild.memory_usage() > 0);
     let other = session
         .prepare_ast("SELECT id FROM cache_lifecycle WHERE id=?")
         .unwrap();
     session
-        .bind_cached_prepared(&other.select_plan().unwrap(), &[Datum::Int(1)])
+        .bind_cached_prepared(other.plan_cache_stmt().unwrap(), &[Datum::Int(1)])
         .unwrap();
     session.bind_committed_snapshot().unwrap();
     let output = session
@@ -1987,7 +1987,7 @@ fn session_plan_cache_eviction_does_not_destroy_an_open_execution() {
     };
     assert_eq!(rows, vec![vec![Datum::Int(20)]]);
     assert!(!session
-        .bind_cached_prepared(&prepared.select_plan().unwrap(), &[Datum::Int(1)])
+        .bind_cached_prepared(prepared.plan_cache_stmt().unwrap(), &[Datum::Int(1)])
         .unwrap()
         .cache_hit());
 }
@@ -2099,10 +2099,10 @@ fn instance_cache_bindings_do_not_invalidate_another_sessions_open_execution() {
         .prepare_ast("SELECT v FROM cache_lifecycle WHERE id=?")
         .unwrap();
     let first_bound = first
-        .bind_cached_prepared(&a.select_plan().unwrap(), &[Datum::Int(1)])
+        .bind_cached_prepared(a.plan_cache_stmt().unwrap(), &[Datum::Int(1)])
         .unwrap();
     let peer_bound = peer
-        .bind_cached_prepared(&b.select_plan().unwrap(), &[Datum::Int(2)])
+        .bind_cached_prepared(b.plan_cache_stmt().unwrap(), &[Datum::Int(2)])
         .unwrap();
     first.bind_committed_snapshot().unwrap();
     let first_rows = crate::tests_support::collect_record_set(
@@ -3773,7 +3773,7 @@ fn a_prepared_statement_does_not_inherit_the_tables_of_the_ones_before_it() {
     session.prepare_ast("SELECT id FROM own_tmp WHERE id = ?").unwrap();
     session.prepare_ast("DELETE FROM own_a WHERE id = ?").unwrap();
     let delete = session.prepare_ast("DELETE FROM own_b WHERE id = ?").unwrap();
-    let plan = delete.dml_plan().unwrap();
+    let plan = delete.plan_cache_stmt().cloned().unwrap();
     assert_eq!(plan.table_keys, [tidb_infoschema::CatalogTableKey::new("test", "own_b")]);
 
     session.run("BEGIN").unwrap();

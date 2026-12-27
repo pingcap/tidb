@@ -203,10 +203,7 @@ pub fn generate_part_defs_from_interval(
             ));
         }
         let bound = if unit.is_some() {
-            parse(&format!(
-                "'{}'",
-                text.replace('\\', "\\\\").replace('\'', "''")
-            ))?
+            parse(&tidb_datatype::wrap_str_in_single_quotes(&text))?
         } else {
             parse(&text)?
         };
@@ -632,7 +629,7 @@ pub fn get_partition_interval_from_table(
         };
         let stored = bound(ordinal)?;
         let stored = if found.column.is_some() {
-            let literal = format!("'{}'", stored.replace('\\', "\\\\").replace('\'', "''"));
+            let literal = tidb_datatype::wrap_str_in_single_quotes(&stored);
             convert(
                 eval(&parse(&literal).ok()?, ctx).ok()?,
                 found.column.as_ref(),

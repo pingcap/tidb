@@ -11,7 +11,7 @@
 //! behind.
 
 use super::super::*;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tidb_ddl::real_tikv_ddl::ClusterDdlReport;
 
@@ -80,8 +80,8 @@ impl ClusterDdl for MockDdl {
         _: tidb_model::DBInfo,
         _: tidb_ddl::OnExist,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute persisted jobs"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute persisted jobs"))
     }
 
     fn create_table_with_info(
@@ -91,8 +91,8 @@ impl ClusterDdl for MockDdl {
         _: &[tidb_model::InvolvingSchemaInfo],
         _: tidb_ddl::CreateTableConfig,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute persisted jobs"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute persisted jobs"))
     }
 
     fn batch_create_table_with_info(
@@ -101,8 +101,8 @@ impl ClusterDdl for MockDdl {
         _: Vec<tidb_model::TableInfo>,
         _: tidb_ddl::CreateTableConfig,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute persisted jobs"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute persisted jobs"))
     }
 
     fn create_placement_policy_with_info(
@@ -110,8 +110,8 @@ impl ClusterDdl for MockDdl {
         _: tidb_model::PolicyInfo,
         _: tidb_ddl::OnExist,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute persisted jobs"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute persisted jobs"))
     }
 
     fn update_table_replica_info(
@@ -119,8 +119,8 @@ impl ClusterDdl for MockDdl {
         _: i64,
         _: bool,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn alter_table(
@@ -128,8 +128,8 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::AlterTableStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn recover_schema(
@@ -138,8 +138,8 @@ impl ClusterDdl for MockDdl {
         _: &str,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn recover_table(
@@ -150,8 +150,8 @@ impl ClusterDdl for MockDdl {
         _: bool,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn drop_index(
@@ -159,8 +159,8 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::DropIndexStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn create_index(
@@ -168,8 +168,8 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::CreateIndexStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn alter_table_set_tiflash_replica(
@@ -181,8 +181,8 @@ impl ClusterDdl for MockDdl {
         _: bool,
         _: bool,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn alter_schema(
@@ -190,32 +190,32 @@ impl ClusterDdl for MockDdl {
         _: &str,
         _: &[tidb_ast::DatabaseOption],
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn drop_placement_policy(
         &self,
         _: &tidb_ast::DropPlacementPolicyStmt,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn alter_placement_policy(
         &self,
         _: &tidb_ast::AlterPlacementPolicyStmt,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn create_placement_policy(
         &self,
         _: &tidb_ast::CreatePlacementPolicyStmt,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn refresh_meta(
@@ -225,8 +225,8 @@ impl ClusterDdl for MockDdl {
         _: &str,
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn alter_table_mode(
@@ -235,8 +235,8 @@ impl ClusterDdl for MockDdl {
         _: i64,
         _: i64,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn lock_tables(
@@ -244,16 +244,16 @@ impl ClusterDdl for MockDdl {
         _: &[tidb_ast::TableLock],
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn unlock_tables(
         &self,
         _: Vec<tidb_model::TableLockTpInfo>,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn cleanup_table_lock(
@@ -261,8 +261,8 @@ impl ClusterDdl for MockDdl {
         _: &[tidb_ast::NamePath],
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn create_masking_policy(
@@ -270,7 +270,7 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::CreateMaskingPolicyStmt,
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests create no masking policy")
     }
 
@@ -279,7 +279,7 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::CreateMaterializedViewLogStmt,
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests create no materialized view log")
     }
 
@@ -288,7 +288,7 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::AlterMaterializedViewStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests alter no materialized view")
     }
 
@@ -297,7 +297,7 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::DropMaterializedViewStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests drop no materialized view")
     }
 
@@ -306,7 +306,7 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::CreateMaterializedViewStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests create no materialized view")
     }
 
@@ -315,7 +315,7 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::AlterMaterializedViewLogStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests alter no materialized view log")
     }
 
@@ -324,7 +324,7 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::DropMaterializedViewLogStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests drop no materialized view log")
     }
 
@@ -335,16 +335,16 @@ impl ClusterDdl for MockDdl {
         _: bool,
         _: &tidb_model::TableInfo,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn do_ddl_job_wrapper(
         &self,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
         _: tidb_ddl::JobWrapper,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn drop_table(
@@ -352,8 +352,8 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::DropTableStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn drop_sequence(
@@ -361,8 +361,8 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::DropSequenceStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn rename_table(
@@ -370,8 +370,8 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::RenameTableStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn drop_view(
@@ -380,8 +380,8 @@ impl ClusterDdl for MockDdl {
         _: bool,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn drop_schema(
@@ -389,8 +389,8 @@ impl ClusterDdl for MockDdl {
         _: &str,
         _: bool,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn create_table(
@@ -398,8 +398,8 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::CreateTableStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn create_sequence(
@@ -407,8 +407,8 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::CreateSequenceStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn alter_sequence(
@@ -416,8 +416,8 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::AlterSequenceStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn repair_table(
@@ -425,8 +425,8 @@ impl ClusterDdl for MockDdl {
         _: &tidb_ast::RepairTableStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn truncate_table(
@@ -434,8 +434,8 @@ impl ClusterDdl for MockDdl {
         _: &[tidb_ast::Name],
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     fn create_schema(
@@ -444,12 +444,12 @@ impl ClusterDdl for MockDdl {
         _: bool,
         _: &[tidb_ast::DatabaseOption],
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute DDL"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
     // A cluster without TiFlash stores.
-    fn tiflash_store_count(&self) -> Result<u64, SqlQueryError> {
+    fn tiflash_store_count(&self) -> Result<u64, MysqlError> {
         Ok(0)
     }
 }
@@ -583,9 +583,9 @@ impl tidb_domain_core::cluster_sysvar_seam::PendingSysvarChange for MockPendingS
         _name: &str,
         _stored: &str,
         _pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         if !self.persists.load(Ordering::Acquire) {
-            return Err(SqlQueryError::unknown("the persist was rejected"));
+            return Err(MysqlError::unknown("the persist was rejected"));
         }
         self.stored
             .replace_from(&GlobalSysvars::from_cluster_rows(self.scratch.overrides()));
@@ -612,8 +612,8 @@ impl ClusterAnalyze for MockAnalyze {
         _: &tidb_sqlkiller::SqlKiller,
         _: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
         _: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, SqlQueryError> {
-        Err(SqlQueryError::unknown(format!(
+    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, MysqlError> {
+        Err(MysqlError::unknown(format!(
             "the mock node stores no statistics for `{}`.`{}`",
             plan.col_tasks.first().map_or("", |task| task.analyze_info.db_name.as_str()),
             plan.col_tasks.first().map_or("", |task| task.analyze_info.table_name.as_str())

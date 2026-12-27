@@ -15,7 +15,7 @@
 //! Typed payload and canonical restore for the grammar owned by Go's
 //! `ddl_masking_parser.go` source domain.
 
-use crate::{util::back_quote, util::push_name_path, Expr};
+use crate::{util::back_quote, Expr};
 
 /// Whether the optional policy state was absent, `ENABLE`, or `DISABLE`.
 ///
@@ -183,7 +183,7 @@ pub enum AlterMaskingPolicyAction {
 }
 
 impl CreateMaskingPolicyStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("CREATE ");
         if self.or_replace {
             out.push_str("OR REPLACE ");
@@ -194,7 +194,7 @@ impl CreateMaskingPolicyStmt {
         }
         out.push_str(&back_quote(&self.name));
         out.push_str(" ON ");
-        push_name_path(out, &self.table);
+        crate::select::restore_table_name(&self.table, out, context);
         out.push_str(" (");
         out.push_str(&back_quote(&self.column));
         out.push_str(") AS ");

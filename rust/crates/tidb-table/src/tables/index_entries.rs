@@ -37,7 +37,7 @@ use tidb_tablecodec::{
     encode_truncated_index_key_refs, generate_index_value_with_columns, render_index_values_from_columns,
     skip_index_key_columns,
     index_kv_is_unique, IndexColumn as CodecIndexColumn, IndexInfo as CodecIndexInfo,
-    IndexValueHandle, TableColumn as CodecTableColumn, TableIndexError, TableInfo as CodecTableInfo,
+    IndexValueHandle, TableColumn as CodecTableColumn, TableInfo as CodecTableInfo,
 };
 use tidb_kv::{AssertionOp, CommonHandle, Key};
 
@@ -61,12 +61,35 @@ pub struct IndexEntryForCheck {
     pub physical_id: i64,
 }
 
+/// Go `tables.BuildRowcodecColInfoForIndexColumns`: each key part's column at
+/// `GetIdxChangingFieldType`.
+pub fn build_rowcodec_col_info_for_index_columns(
+    index: &tidb_model::IndexInfo,
+    table: &tidb_model::TableInfo,
+) -> smallvec::SmallVec<[tidb_rowcodec::ColumnInfo; 4]> {
+    index
+        .columns
+        .iter_deref()
+        .map(|part| {
+            let part = part.read();
+            let column = table.columns.get(part.offset as usize).expect("an index part names a column");
+            let column = column.read();
+            let field_type = tidb_model::get_idx_changing_field_type(&part, &column).clone();
+            tidb_rowcodec::ColumnInfo {
+                id: column.id,
+                is_pk_handle: table.pk_is_handle && field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
+                virtual_generated: false,
+                field_type,
+            }
+        })
+        .collect()
+}
+
 /// Go `tables.GenIndexValueFromIndex`: the indexed columns' values of one
 /// index KV, rendered as text, time values in `time.Local`.
 ///
 /// # Errors
-/// The key or the value does not decode as an entry of `index`, or a part
-/// names no column of `table`.
+/// The key or the value does not decode as an entry of `index`.
 pub fn gen_index_value_from_index(
     use_new_collation: bool,
     key: &[u8],
@@ -74,28 +97,7 @@ pub fn gen_index_value_from_index(
     table: &tidb_model::TableInfo,
     index: &tidb_model::IndexInfo,
 ) -> Result<Vec<Vec<u8>>, KvTableError> {
-    // Go `BuildRowcodecColInfoForIndexColumns`.
-    let columns = index
-        .columns
-        .iter_deref()
-        .map(|part| {
-            let part = part.read();
-            let stored = usize::try_from(part.offset)
-                .ok()
-                .filter(|offset| *offset < table.columns.len())
-                .and_then(|offset| table.columns.get(offset))
-                .ok_or_else(|| KvTableError::Decode("invalid index column offset".to_owned()))?;
-            let column = stored.read();
-            let built = tidb_rowcodec::ColumnInfo {
-                id: column.id,
-                is_pk_handle: table.pk_is_handle
-                    && column.field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
-                virtual_generated: false,
-                field_type: tidb_model::get_idx_changing_field_type(&part, &column).clone(),
-            };
-            Ok(built)
-        })
-        .collect::<Result<Vec<_>, KvTableError>>()?;
+    let columns = build_rowcodec_col_info_for_index_columns(index, table);
     render_index_values_from_columns(use_new_collation, Some(&SessionTimeZone::Local), &columns, key, value)
         .map_err(|error| KvTableError::Decode(format!("{error:?}")))
 }
@@ -109,6 +111,14 @@ pub struct IndexEntryKey<V = Datum> {
     pub distinct: bool,
     /// The value tuple the key encodes, before key truncation.
     pub values: Vec<V>,
+}
+
+/// `tablecodec.DecodeHandleInIndexValue` of a distinct entry, whose value
+/// always holds its row's handle.
+pub fn handle_of_index_value(value: &[u8]) -> Result<tidb_kv::Handle, KvTableError> {
+    decode_handle_in_index_value(value)
+        .map_err(|error| KvTableError::Decode(format!("{error:?}")))?
+        .ok_or_else(|| KvTableError::Decode("index value contains no handle".to_owned()))
 }
 
 pub(crate) struct UniquePointRead {
@@ -139,12 +149,8 @@ impl UniquePointRead {
             ));
             match store.get(&key) {
                 Ok(entry) => {
-                    let handle = decode_handle_in_index_value(&entry)
-                        .map_err(|e| KvTableError::Decode(format!("{e:?}")))?;
-                    let handle = handle.ok_or_else(|| {
-                        KvTableError::Decode("index value contains no handle".to_owned())
-                    })?;
-                    return Ok(Some((convert_handle(&handle), global_partition_id(&handle))));
+                    let handle = handle_of_index_value(&entry)?;
+                    return Ok(Some((convert_handle(&handle), handle.partition_id())));
                 }
                 Err(StorageError::NotFound) => {}
                 Err(error) => return Err(KvTableError::from(error)),
@@ -296,7 +302,7 @@ impl TableCommon {
                     tidb_tablecodec::decode_index_handle(&key, &value, index.column_offsets.len())
                         .map_err(|e| KvTableError::Decode(format!("{e:?}")))?
                         .as_ref()
-                        .and_then(global_partition_id)
+                        .and_then(tidb_kv::Handle::partition_id)
                         .unwrap_or(physical_id)
                 } else {
                     physical_id
@@ -322,7 +328,7 @@ impl TableCommon {
         value: &[u8],
         zone: &SessionTimeZone,
     ) -> Result<Vec<Datum>, KvTableError> {
-        let columns = self.index_entry_columns(index)?;
+        let columns = build_rowcodec_col_info_for_index_columns(&index.read(), &self.read_meta());
         decode_index_values_from_columns(self.use_new_collation, Some(zone), &columns, key, value)
             .map_err(|error| KvTableError::Decode(format!("{error:?}")))
     }
@@ -563,7 +569,9 @@ impl TableCommon {
         })
     }
 
-    pub(crate) fn index_keys_for_row(
+    /// Go `GenIndexKVIter` without the values: the key of each entry `row`
+    /// files in `index`, and whether it is distinct.
+    pub fn index_keys_for_row(
         &self,
         index: &Index,
         row: &[Datum],
@@ -802,36 +810,6 @@ impl TableCommon {
     /// The key or the value does not decode as an entry of `index`.
     pub fn gen_index_value_from_index(&self, index: &Index, key: &[u8], value: &[u8]) -> Result<Vec<Vec<u8>>, KvTableError> {
         gen_index_value_from_index(self.use_new_collation, key, value, &self.read_meta(), &index.read())
-    }
-
-    fn index_entry_columns(&self, index: &Index) -> Result<Vec<tidb_rowcodec::ColumnInfo>, KvTableError> {
-        let index_id = index.read().id;
-        let changing_parts = self.changing_index_parts.get(&index_id);
-        let pk_is_handle = self.pk_handle_offset().is_some();
-        index
-            .column_offsets
-            .iter()
-            .enumerate()
-            .map(|(position, &offset)| {
-                let column = self.columns.get(offset).ok_or_else(|| {
-                    let error = TableIndexError::Metadata("invalid index column offset");
-                    KvTableError::Decode(format!("{error:?}"))
-                })?;
-                let column = column.read();
-                let field_type = if changing_parts.is_some_and(|parts| parts.contains(&position)) {
-                    self.changing_field_types.get(&offset).unwrap_or(&column.field_type)
-                } else {
-                    &column.field_type
-                };
-                Ok(tidb_rowcodec::ColumnInfo {
-                    id: column.id,
-                    is_pk_handle: pk_is_handle
-                        && column.field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
-                    virtual_generated: false,
-                    field_type: field_type.clone(),
-                })
-            })
-            .collect()
     }
 
     /// The `tidb-tablecodec` view of one of this table's indexes.
@@ -1214,7 +1192,7 @@ impl TableCommon {
                 let previous = if entry.distinct {
                     let probe = temp_key.as_deref().unwrap_or(key.as_bytes());
                     let (duplicate, previous) =
-                        self.fetch_duplicated_handle_for_temp_index_key(store, probe, key_version)?;
+                        self.fetch_duplicated_handle_for_temp_index_key(store, &Key::from_bytes(probe.to_vec()), key_version)?;
                     if duplicate.is_some() {
                         return Err(key_exists());
                     }
@@ -1349,7 +1327,7 @@ impl TableCommon {
                 None => None,
                 Some(temp_key) => {
                     let previous = if index.read().unique {
-                        self.get_key_in_txn(store, temp_key)?.unwrap_or_default()
+                        self.get_key_in_txn(store, &Key::from_bytes(temp_key.clone()))?.unwrap_or_default()
                     } else {
                         Vec::new()
                     };
@@ -1371,7 +1349,7 @@ impl TableCommon {
                 // row.
                 let replaced = distinct
                     && state.backfill != tidb_model::BackfillState::INAPPLICABLE
-                    && match self.get_key_in_txn(store, &key)? {
+                    && match self.get_key_in_txn(store, &Key::from_bytes(key.clone()))? {
                         None => false,
                         Some(origin) => {
                             let origin = decode_handle_in_index_value(&origin)
@@ -1864,14 +1842,10 @@ impl TableCommon {
                 entries
                     .get(key)
                     .map(|entry| {
-                        let handle = decode_handle_in_index_value(entry)
-                            .map_err(|error| KvTableError::Decode(format!("{error:?}")))?
-                            .ok_or_else(|| {
-                                KvTableError::Decode("index value contains no handle".to_owned())
-                            })?;
+                        let handle = handle_of_index_value(entry)?;
                         Ok((
                             convert_handle(&handle),
-                            route.or_else(|| global_partition_id(&handle)),
+                            route.or_else(|| handle.partition_id()),
                         ))
                     })
                     .transpose()
@@ -1911,13 +1885,6 @@ fn json_element_datum(element: &tidb_datatype::BinaryJSON) -> Result<Datum, KvTa
 ///
 /// A distinct entry keeps the handle in its value; a non-distinct entry keeps
 /// it appended to its key, which is the same split Go's index reader makes.
-/// The partition a global index entry's value records for its row.
-fn global_partition_id(handle: &tidb_kv::Handle) -> Option<i64> {
-    match handle {
-        tidb_kv::Handle::Partition(partition) => Some(partition.partition_id()),
-        _ => None,
-    }
-}
 
 /// A kv handle as a table handle.
 pub fn convert_handle(handle: &tidb_kv::Handle) -> TableHandle {
@@ -1941,11 +1908,7 @@ pub fn index_entry_handle(
     // rowcodec payload, and a version-1 common-handle table stores its three
     // version bytes.
     if index.read().unique && index_kv_is_unique(value) {
-        let handle = decode_handle_in_index_value(value)
-            .map_err(|e| KvTableError::Decode(format!("{e:?}")))?;
-        let handle = handle
-            .ok_or_else(|| KvTableError::Decode("index value contains no handle".to_owned()))?;
-        return Ok(convert_handle(&handle));
+        return Ok(convert_handle(&handle_of_index_value(value)?));
     }
     // The handle is appended to the key after the indexed values.
     let rest = skip_index_key_columns(key, index.column_offsets.len())

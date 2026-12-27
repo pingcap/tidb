@@ -33,7 +33,7 @@ use std::time::Duration;
 use chrono::{DateTime, FixedOffset, Utc};
 use tidb_hack::raw_bytes::{bytes_to_str, str_to_bytes};
 use tidb_datatype::{
-    core_time_from_datetime, BinaryJSON, Datum, FieldType, SessionTimeZone, Time, TimeType,
+    from_go_time, BinaryJSON, Datum, FieldType, SessionTimeZone, Time, TimeType,
 };
 
 /// Go `variable.SlowLogStartPrefixStr`.
@@ -402,7 +402,7 @@ fn split_by_colon(line: &str) -> (Vec<String>, Vec<String>) {
     let mut values = Vec::new();
     let mut parse_key = true;
     let mut current = 0usize;
-    let mut failed = false;
+    let mut err_msg = "";
     let slice = |start: usize, end: usize| String::from_utf8_lossy(&bytes[start..end]).into_owned();
     while current < length {
         if parse_key {
@@ -426,7 +426,7 @@ fn split_by_colon(line: &str) -> (Vec<String>, Vec<String>) {
             let start = current;
             if current < length && (bytes[current] == b'{' || bytes[current] == b'[') {
                 let Some(right) = find_matched_right_bracket(bytes, current) else {
-                    failed = true;
+                    err_msg = "Braces matched error";
                     break;
                 };
                 current = right + 1;
@@ -446,7 +446,22 @@ fn split_by_colon(line: &str) -> (Vec<String>, Vec<String>) {
             parse_key = true;
         }
     }
-    if failed || fields.len() != values.len() {
+    if !err_msg.is_empty() {
+        tidb_logutil::bg_logger().warn(
+            "slow query parse slow log error",
+            &[tidb_log::Field::string("Error", err_msg), tidb_log::Field::string("Log", line)],
+        );
+        return (Vec::new(), Vec::new());
+    }
+    if fields.len() != values.len() {
+        tidb_logutil::bg_logger().warn(
+            "slow query parse slow log error",
+            &[
+                tidb_log::Field::new("field_count", tidb_log::Value::I64(fields.len() as i64)),
+                tidb_log::Field::new("value_count", tidb_log::Value::I64(values.len() as i64)),
+                tidb_log::Field::string("Log", line),
+            ],
+        );
         return (Vec::new(), Vec::new());
     }
     (fields, values)
@@ -471,7 +486,13 @@ fn parse_plan(plan: &str) -> Vec<u8> {
     let inner = &plan[SLOW_LOG_PLAN_PREFIX.len()..plan.len() - SLOW_LOG_PLAN_SUFFIX.len()];
     match tidb_plancodec::decode_plan(inner) {
         Ok(decoded) => decoded,
-        Err(_) => str_to_bytes(inner).into_owned(),
+        Err(error) => {
+            tidb_logutil::bg_logger().error(
+                "decode plan in slow log failed",
+                &[tidb_log::Field::string("plan", inner), tidb_logutil::zap_error(error.to_string())],
+            );
+            str_to_bytes(inner).into_owned()
+        }
     }
 }
 
@@ -769,7 +790,7 @@ impl Parser<'_> {
                     }
                     let local = t.with_timezone(self.tz);
                     Datum::new_time(
-                        Time::new(core_time_from_datetime(local), TimeType::Timestamp, 6)
+                        Time::new(from_go_time(local), TimeType::Timestamp, 6)
                             .map_err(|error| error.to_string())?,
                     )
                 }
@@ -1410,6 +1431,20 @@ pub fn retrieve_slow_query_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `splitByColon` and `parsePlan`: what they cannot read is logged.
+    #[test]
+    fn an_unreadable_slow_log_line_is_logged() {
+        let sink = std::sync::Arc::new(tidb_log::MemorySink::default());
+        let config = tidb_log::Config { level: "info".into(), disable_timestamp: true, ..Default::default() };
+        let (logger, _) = tidb_log::init_test_logger(sink.clone(), &config).unwrap();
+        let _logger = tidb_log::replace_globals(logger);
+        let logged = |want: &str| assert!(sink.last_line().unwrap_or_default().contains(want), "{:?}", sink.last_line());
+        assert_eq!(split_by_colon("Cop_time: {a b"), (Vec::new(), Vec::new()));
+        logged("[\"slow query parse slow log error\"] [Error=\"Braces matched error\"] [Log=\"Cop_time: {a b\"]");
+        assert_eq!(parse_plan("tidb_decode_plan('@@')"), b"@@");
+        logged("[\"decode plan in slow log failed\"] [plan=@@] [error=");
+    }
 
     /// Go `TestSlowQueryUnredactedMemoryAccounting`: the lookup does not
     /// consult tidb_redact_log, the column is filled whenever the cache

@@ -142,8 +142,7 @@ fn query_masking_policies_from_sys_table(
 ) -> Result<Vec<MaskingPolicyInfo>, MysqlError> {
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockMissingMaskingPolicySysTable").is_some() {
         return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&["mysql".into(), "tidb_masking_policy".into()]),
+            &tidb_infoschema::err_table_not_exists("mysql", "tidb_masking_policy"),
         ));
     }
     let rows = execute(
@@ -215,10 +214,7 @@ fn validate_masking_policy_target(
     // Go `is.TableByID`.
     let Some(stored) = catalog.table_info_by_id(policy.table_id) else {
         return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                policy.db_name.original().into(),
-                policy.table_name.original().into(),
-            ]),
+            tidb_infoschema::err_table_not_exists(policy.db_name.original(), policy.table_name.original()),
         ));
     };
     let table = stored.read();
@@ -799,26 +795,16 @@ fn finish_masking_policy_job(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     finished_state: SchemaState,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let meta = txn.meta();
-    let action_type = active.job.type_;
-    let schema_id = active.job.schema_id;
-    let table_id = active.job.table_id;
-    let (schema_version, diff) = update_schema_version(
-        &meta,
-        active,
-        SchemaDiff {
-            action_type,
-            schema_id,
-            table_id,
-            ..SchemaDiff::default()
-        },
-    )?;
+    let diff = SchemaDiff {
+        action_type: active.job.type_,
+        schema_id: active.job.schema_id,
+        table_id: active.job.table_id,
+        ..SchemaDiff::default()
+    };
+    let write = schema_version_write(txn, active, diff, Vec::new())?;
     active
         .job
-        .finish_db_job(JobState::DONE, finished_state, schema_version, None);
-    let mut write = job_only_write(active.job.id, Vec::new());
-    write.schema_version = schema_version;
-    write.diff = diff;
+        .finish_db_job(JobState::DONE, finished_state, write.schema_version, None);
     Ok(action_step(write))
 }
 
@@ -922,10 +908,7 @@ fn validate_masking_policy_expression_of_job(
 ) -> Result<(), DdlPlanError> {
     let Some(stored) = catalog.table_info_by_id(policy.table_id) else {
         return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                policy.db_name.original().into(),
-                policy.table_name.original().into(),
-            ]),
+            tidb_infoschema::err_table_not_exists(policy.db_name.original(), policy.table_name.original()),
         ));
     };
     let table = stored.read().clone_like_go();

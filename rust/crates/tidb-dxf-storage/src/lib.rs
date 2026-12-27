@@ -156,17 +156,13 @@ impl From<tidb_sqlexec::SqlExecError> for StorageError {
             Ok(error) => return Self::Context(*error),
             Err(error) => error,
         };
-        match error.downcast::<tidb_store_driver_error::sql_query_error::SqlQueryError>() {
+        match error.downcast::<tidb_terror::MysqlError>() {
             Ok(query_error) => match query_error.identity {
                 // Go `err.Error()` of a class without a description: `[code]message`.
                 Some(identity) if identity.class().description().is_empty() => {
                     Self::Terror(tidb_terror::TerrorError::compatible(identity.code(), query_error.message))
                 }
-                Some(identity) => Self::Terror(tidb_terror::TerrorError::synthesize(
-                    identity.class(),
-                    identity.code(),
-                    query_error.message,
-                )),
+                Some(_) => Self::Terror(query_error.to_terror()),
                 None => Self::Other(query_error.message),
             },
             Err(error) => Self::Other(error.to_string()),
@@ -221,6 +217,15 @@ pub trait SessionContext: tidb_syssession::SessionContext + std::any::Any {
     fn get_store(&self) -> Arc<dyn tidb_meta::MetaStore>;
     /// Go `GetSQLServer()`.
     fn sql_server(&self) -> Arc<dyn tidb_domain_sqlsvrapi::Server<dyn SessionContext>>;
+    /// Go `ddl.AlterTableMode(domain.GetDomain(se).DDLExecutor(), se, mode,
+    /// schemaID, tableID)`: the job is submitted under this session.
+    ///
+    /// # Errors
+    /// The DDL failed.
+    fn alter_table_mode(&self, target: &tidb_model::AlterTableModeTarget) -> Result<()> {
+        let _ = target;
+        Err(StorageError::Other("the session has no DDL executor".to_owned()))
+    }
 }
 
 /// Go `Manager`: the task manager's methods the application side uses,

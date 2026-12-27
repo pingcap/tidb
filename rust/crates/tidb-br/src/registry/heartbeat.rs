@@ -38,7 +38,7 @@ const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 /// # Errors
 /// The update fails.
 pub fn update_heartbeat(ctx: &Context, se: &SharedSession, restore_id: u64) -> Result<()> {
-    let now = super::now_unix();
+    let now = tidb_goruntime::time::unix_now();
     se.lock()
         .unwrap()
         .execute_internal(

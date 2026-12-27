@@ -181,6 +181,10 @@ pub fn process_jobs(
         };
         for mut job in jobs {
             let Some(i) = job_map.remove(&job.id) else {
+                tidb_ddl_logutil::ddl_logger().debug(
+                    "Job ID from meta is not consistent with requested job id,",
+                    &[tidb_log::Field::new("fetched job ID", tidb_log::Value::I64(job.id))],
+                );
                 // Go reads index 0 of a missing map entry.
                 job_errs[0] = Some(JobCommandError::Terror(
                     dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[job.id.into()]),

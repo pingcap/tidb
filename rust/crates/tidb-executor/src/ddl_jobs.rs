@@ -31,7 +31,7 @@ pub fn ts_2_time(timestamp: u64, tz: &tidb_datatype::SessionTimeZone) -> Time {
         .timestamp_millis_opt(milliseconds)
         .single()
         .unwrap_or_else(chrono::Utc::now);
-    let core = tidb_datatype::core_time_from_datetime(utc.with_timezone(tz));
+    let core = tidb_datatype::from_go_time(utc.with_timezone(tz));
     Time::new(core, TimeType::DateTime, 6)
         .or_else(|_| Time::new(core, TimeType::DateTime, 0))
         .expect("a TSO's time is a valid DATETIME")

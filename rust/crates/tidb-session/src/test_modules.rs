@@ -52,6 +52,7 @@ mod tests_core;
 mod tests_cop_statement_clock;
 mod tests_datetime_year_compare;
 mod tests_ddl_forbidden_next_gen;
+mod tests_compact_table;
 mod tests_ddl_go_checks;
 mod tests_ddl_go_checks_multi_keyspace;
 mod tests_ddl_column_modify;

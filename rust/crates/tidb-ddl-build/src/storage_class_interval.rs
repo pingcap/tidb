@@ -131,41 +131,18 @@ impl StorageClassInterval {
             StorageClassIntervalUnit::Day => days = self.count,
         }
         let now = now.naive_utc().with_nanosecond(0).expect("zero nanoseconds is valid");
-        let core = core_time_from_naive(now);
+        let core = tidb_datatype::from_go_time(now.and_utc());
         let less_than = core.add_date(-years, -months, -days).map_err(|_| out_of_range())?;
         if less_than.year() < 1 {
             return Err(out_of_range());
         }
-        let less_than = naive_from_core_time(less_than).ok_or_else(out_of_range)?;
+        let less_than = less_than.naive_datetime().map_err(|_| out_of_range())?;
         // Keep intervals within what a time.Duration measures, about 292 years.
         if now.signed_duration_since(less_than).num_seconds() > MAX_DURATION_SECONDS {
             return Err(out_of_range());
         }
         Ok(less_than)
     }
-}
-
-fn core_time_from_naive(time: NaiveDateTime) -> CoreTime {
-    use chrono::Datelike;
-    CoreTime::from_date(
-        u16::try_from(time.year()).expect("a chrono UTC year since 1 fits in u16"),
-        u8::try_from(time.month()).expect("a month fits in u8"),
-        u8::try_from(time.day()).expect("a day fits in u8"),
-        u8::try_from(time.hour()).expect("an hour fits in u8"),
-        u8::try_from(time.minute()).expect("a minute fits in u8"),
-        u8::try_from(time.second()).expect("a second fits in u8"),
-        time.nanosecond() / 1_000,
-    )
-}
-
-fn naive_from_core_time(time: CoreTime) -> Option<NaiveDateTime> {
-    chrono::NaiveDate::from_ymd_opt(i32::from(time.year()), u32::from(time.month()), u32::from(time.day()))?
-        .and_hms_micro_opt(
-            u32::from(time.hour()),
-            u32::from(time.minute()),
-            u32::from(time.second()),
-            time.microsecond(),
-        )
 }
 
 /// Go `storageClassIntervalNow`: the time interval selectors are evaluated
@@ -330,7 +307,7 @@ pub fn convert_storage_class_interval_to_less_than(
 ) -> Result<String, MysqlError> {
     let kind = get_storage_class_interval_key_kind(key)?;
     let less_than = interval.less_than_time(now)?;
-    let less_than_datetime = Time::new(core_time_from_naive(less_than), TimeType::DateTime, 6)
+    let less_than_datetime = Time::new(tidb_datatype::from_go_time(less_than.and_utc()), TimeType::DateTime, 6)
         .expect("a DATETIME(6) built from a calendar time is valid");
     let zero_date = Time::new(CoreTime::default(), TimeType::Date, 0).expect("the zero date is valid");
     // Each key function rounds the less_than time down, the same way it maps a

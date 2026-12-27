@@ -178,6 +178,11 @@ pub trait SessionManager: Send + Sync {
     /// asked, which picks the statement's kill signal.
     fn kill(&self, connection_id: u64, query: bool, max_execution_time: bool, runaway: bool);
 
+    /// Go `Manager.KillNonFlashbackClusterConn`: after FLASHBACK CLUSTER every
+    /// connection except the one that runs it is killed, "to make sure they
+    /// use the latest info".
+    fn kill_non_flashback_cluster_conn(&self) {}
+
     /// Go `Server.GetClientCapabilityList`: the client capability of every
     /// connection that has a session.
     fn get_client_capability_list(&self) -> Vec<u32> {

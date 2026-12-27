@@ -15,6 +15,7 @@
 //! Semantic tests for the physical plan tree. Written, not transcreated; see
 //! the note in `tidb_planner_core_operator_logicalop::tests`.
 
+use tidb_planner_core_base::PlanTree;
 use crate::plan_cache_rebuild::RebuildPlanForCache;
 use crate::post_optimize::{eliminate_physical_projection, eliminate_union_scan_and_lock, remove_union_scans};
 use crate::resolve_indices::ResolveIndices;

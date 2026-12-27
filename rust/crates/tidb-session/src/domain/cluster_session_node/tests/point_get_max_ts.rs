@@ -93,7 +93,7 @@ fn cached_prepared_index_lookup_uses_one_timestamp() {
         .node_conn().prepare_general("SELECT id, v FROM indexed_read WHERE a = ?")
         .unwrap();
     assert!(
-        statement.prepared_ast().unwrap().select_plan().is_some(),
+        statement.prepared_ast().unwrap().plan_cache_stmt().is_some(),
         "a non-unique index read retains the general SELECT descriptor"
     );
     for (value, expected) in [

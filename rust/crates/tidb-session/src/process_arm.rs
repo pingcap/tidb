@@ -74,7 +74,7 @@ impl Session {
             ddl_job_history_store: self.ddl_job_history_store.clone(),
             analyze_status: self.analyze_status.clone(),
             data_lock_waits: self.data_lock_waits.clone(),
-            tiflash_system_table: self.tiflash_system_table.clone(),
+            tiflash_client: self.tiflash_client.clone(),
             cluster_topology: self.cluster_topology.clone(),
             cluster_config: self.cluster_config.clone(),
             cluster_diagnostics: self.cluster_diagnostics.clone(),

@@ -19,6 +19,7 @@
 //! `logicalop.AddSelection` / `Conds2TableDual`. The rule list and the rules
 //! themselves are the planner's `rule` module (Go `core` and `core/rule`).
 
+use tidb_planner_core_base::PlanTree;
 use tidb_planner_core_base::PlanCacheMarker;
 use tidb_expr::expr_util::builder::FunctionBuilder;
 use tidb_expr::expr_util::predicates::{is_const_null, maybe_over_optimized_4_plan_cache};
@@ -187,6 +188,15 @@ pub struct RuleContext<'a> {
     /// Go `utilfuncp.GetPossibleAccessPaths`: core's `getPossibleAccessPaths`
     /// hint resolution, which the partition processor re-runs per partition.
     pub access_path_resolver: &'a dyn AccessPathResolver,
+}
+
+impl RuleContext<'_> {
+    /// Go `SessionVars.StmtCtx.SetHintWarning`.
+    pub fn set_hint_warning(&self, message: &str) {
+        if let Some(sink) = self.hint_warning_sink {
+            sink.set_hint_warning(message);
+        }
+    }
 }
 
 /// Go `utilfuncp.GetPossibleAccessPaths` (`core_init.go` registers core's

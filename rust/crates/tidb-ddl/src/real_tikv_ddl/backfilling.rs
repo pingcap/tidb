@@ -24,12 +24,16 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
+use tidb_goruntime::wait_group::WaitGroup;
 use std::time::{Duration, Instant};
 
 use tidb_goruntime::chan::bounded;
 use tidb_kv::region_map::RegionStore;
 
-use super::{ClusterDdlError, LockSqlError};
+use tidb_ddl_build::plan_error::DdlPlanError;
+
+use super::add_index_reorg::{reorg_fn_error, reorg_sql_error};
+use super::{ClusterDdlError, MysqlError};
 
 /// Go `backfillTaskChanSize`.
 pub(super) const BACKFILL_TASK_CHAN_SIZE: usize = 128;
@@ -59,7 +63,7 @@ pub(super) enum BatchStep {
     /// The job is no longer runnable (Go `isReorgRunnable`).
     Interrupted,
     /// The reorganization's own SQL failure.
-    Failed(LockSqlError),
+    Failed(MysqlError),
 }
 
 /// How a physical table's backfill ended.
@@ -69,7 +73,7 @@ pub(super) enum TableRecordOutcome {
     /// The job was cancelled or paused.
     Interrupted,
     /// A batch failed.
-    Failed(LockSqlError),
+    Failed(DdlPlanError),
 }
 
 /// What [`write_physical_table_record`] runs its tasks with.
@@ -78,6 +82,8 @@ pub(super) struct BackfillExecutor<'a> {
     pub job: crate::job_ctx::JobKey,
     /// Go `job.Query`.
     pub job_query: &'a str,
+    /// Go `backfillerType.String()`.
+    pub worker_type: &'static str,
     /// Go `jobCtx.store`'s region cache; `None` is Go's non-TiKV storage.
     pub region_store: Option<&'a dyn RegionStore>,
     /// The physical table.
@@ -109,6 +115,20 @@ struct ReorgBackfillTask {
     id: usize,
     start_key: Vec<u8>,
     end_key: Vec<u8>,
+}
+
+impl ReorgBackfillTask {
+    /// Go `reorgBackfillTask.String`.
+    fn describe(&self, exec: &BackfillExecutor<'_>) -> String {
+        format!(
+            "taskID: {}, physicalTableID: {}, range: [{}, {}), jobID: {}",
+            self.id,
+            exec.physical_id,
+            hex::encode(&self.start_key),
+            hex::encode(&self.end_key),
+            exec.job.job_id
+        )
+    }
 }
 
 /// Go `backfillResult`.
@@ -157,11 +177,9 @@ impl DoneTaskKeeper {
 }
 
 fn invalid_split_region_ranges(message: String) -> ClusterDdlError {
-    ClusterDdlError::backfill_message(
-        tidb_dbterror::ERR_INVALID_SPLIT_REGION_RANGES
-            .gen_with_stack_by_args(&[message.into()])
-            .to_string(),
-    )
+    ClusterDdlError::Backfill(DdlPlanError::from(
+        tidb_dbterror::ERR_INVALID_SPLIT_REGION_RANGES.gen_with_stack_by_args(&[message.into()]),
+    ))
 }
 
 /// Go `validateAndFillRanges`.
@@ -222,7 +240,7 @@ fn info(message: &str, fields: Vec<tidb_log::Field>) {
     tidb_ddl_logutil::ddl_logger().info(message, &fields);
 }
 
-fn hex_field(key: &str, value: &[u8]) -> tidb_log::Field {
+pub(super) fn hex_field(key: &str, value: &[u8]) -> tidb_log::Field {
     tidb_log::Field::new(key, tidb_log::Value::Str(hex::encode(value)))
 }
 
@@ -277,9 +295,9 @@ pub(super) fn load_table_ranges(
         let mut mock_err = false;
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeLoadRangeFromPD", &mut mock_err);
         if mock_err {
-            return Err(ClusterDdlError::backfill_message(
-                tidb_kv::kv_errors::ERR_TXN_RETRYABLE.gen_with_stack_by_args(&[]).to_string(),
-            ));
+            return Err(ClusterDdlError::Backfill(DdlPlanError::from(
+                tidb_kv::kv_errors::ERR_TXN_RETRYABLE.gen_with_stack_by_args(&[]),
+            )));
         }
         match validate_and_fill_ranges(&mut ranges, start_key, end_key) {
             Ok(()) => break ranges,
@@ -305,6 +323,29 @@ pub(super) fn load_table_ranges(
     Ok(ranges)
 }
 
+/// Go `getActualEndKey`: the end of the rows the range has; a failure keeps
+/// the region end.
+fn get_actual_end_key(exec: &BackfillExecutor<'_>, range_start: &[u8], range_end: &[u8], task_id: usize) -> Vec<u8> {
+    match (exec.range_end_key)(range_start, range_end) {
+        Ok(actual_end_key) => {
+            info(
+                "get backfill range task, change end key",
+                vec![
+                    tidb_log::Field::new("id", tidb_log::Value::I64(task_id as i64)),
+                    tidb_log::Field::new("pTbl", tidb_log::Value::I64(exec.physical_id)),
+                    hex_field("end key", range_end),
+                    hex_field("current end key", &actual_end_key),
+                ],
+            );
+            actual_end_key
+        }
+        Err(error) => {
+            info("get backfill range task, get reverse key failed", vec![tidb_logutil::zap_error(error)]);
+            range_end.to_vec()
+        }
+    }
+}
+
 /// Go `backfillWorker.handleBackfillTask`: the task's batches, each in its
 /// own transaction, until its range is exhausted or the job stops being
 /// runnable.
@@ -325,14 +366,7 @@ fn handle_backfill_task(
         done: false,
         err: None,
     };
-    let task_name = format!(
-        "taskID: {}, physicalTableID: {}, range: [{}, {}), jobID: {}",
-        task.id,
-        exec.physical_id,
-        hex::encode(&task.start_key),
-        hex::encode(&task.end_key),
-        exec.job.job_id
-    );
+    let task_name = task.describe(exec);
     let start_time = Instant::now();
     let (mut last_log_count, mut last_log_time) = (0, start_time);
     let mut start = task.start_key;
@@ -408,13 +442,11 @@ fn handle_backfill_task(
                 return result;
             }
             Ok(BatchStep::Failed(error)) => {
-                result.err = Some(TableRecordOutcome::Failed(error));
+                result.err = Some(TableRecordOutcome::Failed(reorg_sql_error(&error)));
                 return result;
             }
             Err(error) => {
-                result.err = Some(TableRecordOutcome::Failed(LockSqlError::from(
-                    tidb_terror::MysqlError::unknown(error.to_string()),
-                )));
+                result.err = Some(TableRecordOutcome::Failed(reorg_fn_error(error)));
                 return result;
             }
         }
@@ -446,9 +478,12 @@ pub(super) fn write_physical_table_record(
     // Go `txnBackfillExecutor.expectedWorkerSize`.
     let expected_worker_size = |concurrency: usize| concurrency.clamp(1, MAX_BACKFILL_WORKER_SIZE);
     let stop = AtomicBool::new(false);
-    let generated = AtomicBool::new(false);
-    // The workers still running (Go `txnBackfillExecutor.wg`).
-    let live = AtomicUsize::new(0);
+    // Go `txnBackfillExecutor.wg`: the workers still running.
+    let wg = WaitGroup::new();
+    let (result_tx, result_rx) = bounded::<BackfillResult>(BACKFILL_TASK_CHAN_SIZE);
+    // Go `resultCh`, for the workers; `exec.close(false)` closes it after
+    // the workers' `wg`.
+    let result_ch = Mutex::new(Some(result_tx.clone()));
     // Go `backfillCtx.batchCnt`, which each worker takes up per task.
     let batch_cnt = AtomicUsize::new(exec.batch_size.max(1));
     let generate_error: Mutex<Option<ClusterDdlError>> = Mutex::new(None);
@@ -458,29 +493,51 @@ pub(super) fn write_physical_table_record(
     let mut all_done = true;
     tidb_goruntime::thread::scope(|scope| {
         let (task_tx, task_rx) = bounded::<ReorgBackfillTask>(BACKFILL_TASK_CHAN_SIZE);
-        let (result_tx, result_rx) = bounded::<BackfillResult>(BACKFILL_TASK_CHAN_SIZE);
-        let (stop, generated, batch_cnt, live) = (&stop, &generated, &batch_cnt, &live);
+        let (stop, batch_cnt, wg, result_ch) = (&stop, &batch_cnt, &wg, &result_ch);
         // Go `backfillWorker.run`; a worker `adjustWorkerSize` closes leaves
         // after its task.
         let spawn_worker = |id: usize, result_tx: tidb_goruntime::chan::Sender<BackfillResult>| {
             let task_rx = task_rx.clone();
             let closed = Arc::new(AtomicBool::new(false));
             let worker_closed = Arc::clone(&closed);
-            live.fetch_add(1, Ordering::SeqCst);
+            wg.add(1);
             scope.spawn(tidb_cpuprofile::labels::inherit(move || {
-                struct Done<'a>(&'a AtomicUsize);
+                struct Done<'a>(&'a WaitGroup);
                 impl Drop for Done<'_> {
                     fn drop(&mut self) {
-                        self.0.fetch_sub(1, Ordering::SeqCst);
+                        self.0.done();
                     }
                 }
-                let _done = Done(live);
+                let _done = Done(wg);
+                let logger = tidb_ddl_logutil::ddl_logger().with_fields(&[
+                    tidb_log::Field::string("worker", format!("backfill-worker {id}, tp {}", exec.worker_type)),
+                    tidb_log::Field::new("jobID", tidb_log::Value::I64(exec.job.job_id)),
+                ]);
+                let mut exited = false;
                 while !worker_closed.load(Ordering::SeqCst) {
                     let Ok(task) = task_rx.recv() else {
+                        if !exited {
+                            logger.info("backfill worker exit", &[]);
+                        }
                         return;
                     };
                     crate::job_ctx::attach_top_profiling_info(exec.job, exec.job_query);
-                    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockBackfillRunErr").is_some() && id == 0 {
+                    if logger.enabled(tidb_log::Level::Debug) {
+                        logger.debug(
+                            "backfill worker got task",
+                            &[
+                                tidb_log::Field::new("workerID", tidb_log::Value::I64(id as i64)),
+                                tidb_log::Field::string("task", task.describe(exec)),
+                            ],
+                        );
+                    }
+                    let mock_err = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockBackfillRunErr").filter(|_| id == 0);
+                    if let Some(mock_err) = mock_err {
+                        let error = if mock_err.as_string().as_deref() == Some("txnRetryable") {
+                            DdlPlanError::from(tidb_kv::kv_errors::ERR_TXN_RETRYABLE.clone())
+                        } else {
+                            DdlPlanError::Encode("mock backfill error".to_owned())
+                        };
                         let result = BackfillResult {
                             task_id: task.id,
                             added_count: 0,
@@ -488,9 +545,7 @@ pub(super) fn write_physical_table_record(
                             next_key: Vec::new(),
                             warnings: Vec::new(),
                             done: false,
-                            err: Some(TableRecordOutcome::Failed(LockSqlError::from(
-                                tidb_terror::MysqlError::unknown("mock backfill error"),
-                            ))),
+                            err: Some(TableRecordOutcome::Failed(error)),
                         };
                         if result_tx.send(result).is_err() {
                             stop.store(true, Ordering::SeqCst);
@@ -520,14 +575,16 @@ pub(super) fn write_physical_table_record(
                             next_key: Vec::new(),
                             warnings: Vec::new(),
                             done: false,
-                            err: Some(TableRecordOutcome::Failed(LockSqlError::from(
-                                tidb_terror::MysqlError::from_terror(
-                                    &tidb_dbterror::ERR_REORG_PANIC.gen_with_stack_by_args(&[]),
-                                ),
+                            err: Some(TableRecordOutcome::Failed(DdlPlanError::from(
+                                tidb_dbterror::ERR_REORG_PANIC.gen_with_stack_by_args(&[]),
                             ))),
                         }
                     });
                     let failed = result.err.is_some();
+                    if let (false, Some(TableRecordOutcome::Failed(error))) = (exited, &result.err) {
+                        logger.info("backfill worker exit on error", &[tidb_logutil::zap_error(error)]);
+                        exited = true;
+                    }
                     if result_tx.send(result).is_err() || failed {
                         stop.store(true, Ordering::SeqCst);
                     }
@@ -538,10 +595,7 @@ pub(super) fn write_physical_table_record(
         let mut workers: Vec<Arc<AtomicBool>> = (0..expected_worker_size(exec.concurrency))
             .map(|id| spawn_worker(id, result_tx.clone()))
             .collect();
-        // The sender new workers get, held until the workers have run every
-        // task (Go's `doneCh`, closed after `exec.close(false)` waits for
-        // them, ends the worker-count goroutine).
-        let mut spawn_tx = Some(result_tx);
+        drop(result_tx);
         // Go's generate task goroutine.
         let generate_error = &generate_error;
         let worker_cnt = workers.len();
@@ -583,8 +637,7 @@ pub(super) fn write_physical_table_record(
                         break;
                     }
                     let end_key = if exec.shrink_end_key {
-                        // Go `getActualEndKey`: a failure keeps the region end.
-                        (exec.range_end_key)(range_start, range_end).unwrap_or_else(|_| range_end.clone())
+                        get_actual_end_key(exec, range_start, range_end, task_id)
                     } else {
                         range_end.clone()
                     };
@@ -604,34 +657,34 @@ pub(super) fn write_physical_table_record(
                     break;
                 }
             }
-            // Go `exec.close(false)`: the workers finish the queued tasks.
+            // Go `exec.close(false)`: the workers finish the queued tasks,
+            // then the result channel closes.
             drop(task_tx);
-            generated.store(true, Ordering::SeqCst);
+            wg.wait();
+            result_ch.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         }));
         // Go's process result goroutine, with the worker-count goroutine's
         // ticker.
         let mut cnt = 0;
         let mut last_config = Instant::now();
         loop {
-            if spawn_tx.is_some() && generated.load(Ordering::SeqCst) && live.load(Ordering::SeqCst) == 0 {
-                spawn_tx = None;
-            }
-            if spawn_tx.is_some() && last_config.elapsed() >= UPDATE_DDL_JOB_REORG_CFG_INTERVAL {
+            if last_config.elapsed() >= UPDATE_DDL_JOB_REORG_CFG_INTERVAL {
                 last_config = Instant::now();
                 if let Some((concurrency, batch_size)) = (exec.reload_config)() {
                     batch_cnt.store(batch_size.max(1), Ordering::SeqCst);
                     // Go `adjustWorkerSize`.
                     let target = expected_worker_size(concurrency);
                     while workers.len() < target {
-                        let result_tx = spawn_tx.clone().expect("held while tasks are generated");
-                        workers.push(spawn_worker(workers.len(), result_tx));
+                        let result_ch = result_ch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let Some(result_tx) = result_ch.as_ref() else { break };
+                        workers.push(spawn_worker(workers.len(), result_tx.clone()));
                     }
                     while workers.len() > target {
                         workers.pop().expect("more workers than the target").store(true, Ordering::SeqCst);
                     }
                 }
             }
-            let result = match result_rx.recv_timeout(UPDATE_DDL_JOB_REORG_CFG_INTERVAL / 4) {
+            let result = match result_rx.recv_timeout(UPDATE_DDL_JOB_REORG_CFG_INTERVAL.saturating_sub(last_config.elapsed())) {
                 Ok(result) => result,
                 Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => continue,
                 Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => break,
@@ -781,7 +834,7 @@ mod tests {
             );
             tidb_goruntime::proc::sleep(Duration::from_millis(20));
             if start == b"f" && end == b"j" {
-                return Ok(BatchStep::Failed(LockSqlError::from(tidb_terror::MysqlError::unknown("dup"))));
+                return Ok(BatchStep::Failed(tidb_terror::MysqlError::unknown("dup")));
             }
             Ok(BatchStep::Advanced { next_key: end.to_vec(), done: true, scanned: 1, added: 1, row_count: 1, batch_warnings: Vec::new() })
         };
@@ -792,6 +845,7 @@ mod tests {
         let exec = BackfillExecutor {
             job: crate::job_ctx::JobKey::new(u32::MAX, 7),
             job_query: "ALTER TABLE t ADD INDEX i (a)",
+            worker_type: "add index",
             region_store: Some(&Regions),
             physical_id: 1,
             concurrency: 4,
@@ -831,6 +885,24 @@ mod tests {
             "every task ran under the job's SQL digest"
         );
         tidb_topsql_state::disable_top_sql();
+        // Go closes `resultCh` once the workers are done: a backfill whose
+        // workers get no task ends with them, not at a tick. The shortest of
+        // three runs, as the machine may be busy.
+        let shortest = {
+            let _error = tidb_failpoint::enable_for_test(
+                "github.com/pingcap/tidb/pkg/ddl/loadTableRangesFromPDErr",
+                "return(\"boom\")",
+            );
+            (0..3)
+                .map(|_| {
+                    let begun = Instant::now();
+                    write_physical_table_record(&exec, b"a", b"z", &AtomicI64::new(0), &mut Vec::new()).err().expect("boom");
+                    begun.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        assert!(shortest < UPDATE_DDL_JOB_REORG_CFG_INTERVAL / 4, "{shortest:?}");
 
         let failing = BackfillExecutor { shrink_end_key: true, concurrency: 1, ..exec };
         ran.lock().unwrap().clear();
@@ -894,6 +966,7 @@ mod tests {
         let exec = BackfillExecutor {
             job: crate::job_ctx::JobKey::new(u32::MAX, 7),
             job_query: "",
+            worker_type: "add index",
             region_store: Some(&Regions),
             physical_id: 1,
             concurrency: 1,

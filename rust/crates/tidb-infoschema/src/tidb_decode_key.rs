@@ -49,52 +49,9 @@ struct DecodeTable {
     use_new_collation: bool,
 }
 
-/// Why a key does not decode: the warning Go's `decodeKeyFromString` appends.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DecodeKeyError {
-    /// The MySQL error number, 1105 for a plain error.
-    pub code: u16,
-    /// The warning's text.
-    pub message: String,
-}
-
-impl From<String> for DecodeKeyError {
-    fn from(message: String) -> Self {
-        Self { code: 1105, message }
-    }
-}
-
-/// Immutable table metadata used by `TIDB_DECODE_KEY` and
-/// `TIDB_ENCODE_RECORD_KEY` / `TIDB_ENCODE_INDEX_KEY` during one catalog
-/// version, taken when the statement starts so evaluation never locks the
-/// domain's catalog (planning may hold it while it folds constants).
-#[derive(Clone, Debug, Default)]
-pub struct TidbDecodeKeySnapshot {
-    tables: HashMap<i64, DecodeTable>,
-    by_name: HashMap<(String, String), std::sync::Arc<crate::TableEntry>>,
-    lazy: Option<crate::infoschema_v2::InfoSchemaV2>,
-}
-
-impl TidbDecodeKeySnapshot {
-    pub(crate) fn set_lazy_reader(&mut self, reader: Option<crate::infoschema_v2::InfoSchemaV2>) { self.lazy = reader; }
-
-    pub(crate) fn insert_name(&mut self, database: &str, table: &str, entry: std::sync::Arc<crate::TableEntry>) {
-        self.by_name.insert((database.go_to_lower(), table.go_to_lower()), entry);
-    }
-
-    /// Go `is.TableByName(db, table)` over this version: the table entry.
-    #[must_use]
-    pub fn table_by_name(&self, database: &str, table: &str) -> Option<std::sync::Arc<crate::TableEntry>> {
-        if let Some(entry) = self.by_name.get(&(database.go_to_lower(), table.go_to_lower())) {
-            return Some(std::sync::Arc::clone(entry));
-        }
-        let reader = self.lazy.as_ref()?;
-        reader.table_by_name(database, table, Some(false)).ok().map(|cached| std::sync::Arc::clone(&cached.table))
-    }
-
-    /// Adds `table` to the snapshot's lookups.
-    pub fn insert_table(&mut self, table: &TableCommon) {
-        let metadata = DecodeTable {
+impl DecodeTable {
+    fn of(table: &TableCommon) -> Self {
+        Self {
             logical_id: table.table_id(),
             partitioned: table.partition().is_some(),
             columns: table
@@ -112,18 +69,90 @@ impl TidbDecodeKeySnapshot {
             indexes: table
                 .indexes()
                 .iter()
-                .map(|index| DecodeIndex {
-                    id: index.read().id,
-                    columns: index.column_offsets.clone(),
-                })
+                .map(|index| DecodeIndex { id: index.read().id, columns: index.column_offsets.clone() })
                 .collect(),
             use_new_collation: table.use_new_collation(),
-        };
-        self.tables.insert(table.table_id(), metadata.clone());
-        if let Some(pi) = table.read_meta().get_partition_info() {
-            for id in pi.read().definitions.map_visible(|definition| definition.id) {
-                self.tables.insert(id, metadata.clone());
-            }
+        }
+    }
+}
+
+/// Why a key does not decode: the warning Go's `decodeKeyFromString` appends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodeKeyError {
+    /// The MySQL error number, 1105 for a plain error.
+    pub code: u16,
+    /// The warning's text.
+    pub message: String,
+}
+
+impl From<String> for DecodeKeyError {
+    fn from(message: String) -> Self {
+        Self { code: 1105, message }
+    }
+}
+
+/// The tables of one catalog version, as `TIDB_DECODE_KEY` and
+/// `TIDB_ENCODE_RECORD_KEY` / `TIDB_ENCODE_INDEX_KEY` look them up: the
+/// catalog's own, so evaluation never locks the domain's catalog (planning may
+/// hold it while it folds constants).
+#[derive(Clone, Debug, Default)]
+pub struct TidbDecodeKeySnapshot {
+    databases: std::sync::Arc<crate::CatalogMap<std::sync::Arc<crate::Database>>>,
+    /// `databases`' tables by their own and their partitions' IDs, indexed by
+    /// the first lookup that needs one.
+    by_id: tidb_goruntime::sync::OnceLock<std::sync::Arc<HashMap<i64, std::sync::Arc<TableCommon>>>>,
+    lazy: Option<crate::infoschema_v2::InfoSchemaV2>,
+}
+
+impl TidbDecodeKeySnapshot {
+    pub(crate) fn new(
+        databases: std::sync::Arc<crate::CatalogMap<std::sync::Arc<crate::Database>>>,
+        lazy: Option<crate::infoschema_v2::InfoSchemaV2>,
+    ) -> Self {
+        Self { databases, by_id: Default::default(), lazy }
+    }
+
+    /// Go `is.TableByName(db, table)` over this version: the table entry.
+    #[must_use]
+    pub fn table_by_name(&self, database: &str, table: &str) -> Option<std::sync::Arc<crate::TableEntry>> {
+        let held = self.databases.get(&database.go_to_lower()).and_then(|held| held.tables.get(&table.go_to_lower()));
+        if let Some(entry) = held {
+            return Some(std::sync::Arc::clone(entry));
+        }
+        let reader = self.lazy.as_ref()?;
+        reader.table_by_name(database, table, Some(false)).ok().map(|cached| std::sync::Arc::clone(&cached.table))
+    }
+
+    /// The table of this version whose ID, or whose partition's, is `id`; one
+    /// the lazy reader would load is not among them.
+    pub(crate) fn table_by_id(&self, id: i64) -> Option<&std::sync::Arc<TableCommon>> {
+        self.by_id
+            .get_or_init(|| {
+                let mut by_id = HashMap::new();
+                for entry in self.databases.values().flat_map(|database| database.tables.values()) {
+                    let crate::TableEntry::Kv(table) = &**entry else { continue };
+                    by_id.insert(table.table_id(), std::sync::Arc::clone(table));
+                    if let Some(pi) = table.read_meta().get_partition_info() {
+                        for id in pi.read().definitions.map_visible(|definition| definition.id) {
+                            by_id.insert(id, std::sync::Arc::clone(table));
+                        }
+                    }
+                }
+                std::sync::Arc::new(by_id)
+            })
+            .get(&id)
+    }
+
+    /// Go `findTableByTblOrPartID`: the table a key's physical ID names.
+    fn decode_table(&self, physical_table_id: i64) -> Option<DecodeTable> {
+        if let Some(table) = self.table_by_id(physical_table_id) {
+            return Some(DecodeTable::of(table));
+        }
+        let reader = self.lazy.as_ref()?;
+        let logical_id = reader.table_id_by_partition_id(physical_table_id).unwrap_or(physical_table_id);
+        match reader.table_by_id(logical_id, Some(false))?.table.as_ref() {
+            crate::TableEntry::Kv(table) => Some(DecodeTable::of(table)),
+            _ => None,
         }
     }
 
@@ -143,16 +172,8 @@ impl TidbDecodeKeySnapshot {
         if physical_table_id <= 0 {
             return Err(invalid_key(&key).into());
         }
-        let mut loaded = Self::default();
-        if !self.tables.contains_key(&physical_table_id) {
-            if let Some(reader) = &self.lazy {
-                let logical_id = reader.table_id_by_partition_id(physical_table_id).unwrap_or(physical_table_id);
-                if let Some(entry) = reader.table_by_id(logical_id, Some(false)) {
-                    if let crate::TableEntry::Kv(table) = entry.table.as_ref() { loaded.insert_table(table); }
-                }
-            }
-        }
-        let table = self.tables.get(&physical_table_id).or_else(|| loaded.tables.get(&physical_table_id));
+        let table = self.decode_table(physical_table_id);
+        let table = table.as_ref();
         let output = if tidb_tablecodec::is_record_key(&key) {
             decode_record(&key, physical_table_id, table, zone)?
         } else if tidb_tablecodec::table_key::is_index_key(&key) {
@@ -340,13 +361,9 @@ fn datum_json(datum: &Datum) -> Result<Value, String> {
 fn invalid_record_key(key: &[u8]) -> String {
     let mut message = format!("invalid record key - \"{}\"", tidb_goruntime::go_hex::encode_uppercase_to_string(key).to_lowercase());
     let mut encoded = key.get((tidb_tablecodec::table_key::RECORD_ROW_KEY_LEN - 8)..).unwrap_or_default();
-    while let Some(flag) = encoded.first() {
+    while !encoded.is_empty() {
         match tidb_codec::decode_one(encoded) {
             Ok((remain, _)) => encoded = remain,
-            Err(tidb_codec::CodecError::InvalidEncoding("unknown datum flag")) => {
-                message.push_str(&format!(" invalid encoded key flag {flag}"));
-                break;
-            }
             Err(error) => {
                 message.push_str(&format!(" {error}"));
                 break;

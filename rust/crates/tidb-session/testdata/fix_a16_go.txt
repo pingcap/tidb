@@ -1,0 +1,100 @@
+## a_full_outer_join_answers_null_for_not_null_columns
+use test
+set @@tidb_enable_full_outer_join = 1
+create table fl(a int not null, b int not null, key(a))
+create table fr(a int not null, c int not null, key(a))
+create table ft(a int not null, d int not null)
+insert into fl values (1,1),(2,2)
+insert into fr values (2,20),(3,30)
+insert into ft values (1,100),(3,300)
+select * from fl full outer join fr on fl.a=fr.a order by fl.a, fr.a
+=> RS 1|1|NULL|NULL;2|2|2|20;NULL|NULL|3|30
+select fl.a, fr.c from fl full outer join fr on fl.a=fr.a where fl.a is null order by fr.c
+=> RS NULL|30
+select fl.b, fr.c from fl full outer join fr on fl.a=fr.a where fr.a is null order by fl.b
+=> RS 1|NULL
+select fl.b, isnull(fr.c), ifnull(fl.b, 7) from fl full outer join fr on fl.a=fr.a order by fl.b, fr.c
+=> RS 1|1|1;2|0|2;NULL|0|7
+select count(fl.a), count(fr.c), count(*) from fl full outer join fr on fl.a=fr.a
+=> RS 2|2|3
+select x.b, ft.d from (select fl.b, fr.a from fl full outer join fr on fl.a=fr.a) x left join ft on x.a=ft.a where x.b is null order by ft.d
+=> RS NULL|300
+select x.b, x.a from (select fl.b, fr.a from fl full outer join fr on fl.a=fr.a) x where not exists (select 1 from ft where ft.a=x.a) order by x.b
+=> RS 1|NULL;2|2
+select x.b, x.a from (select fl.b, fr.a from fl full outer join fr on fl.a=fr.a) x where x.a not in (select a from ft) order by x.b
+=> RS 2|2
+select max(x.b), min(x.a), count(distinct x.b) from (select fl.b, fr.a from fl full outer join fr on fl.a=fr.a) x
+=> RS 2|2|2
+explain format='brief' select fl.a, fr.c from fl full outer join fr on fl.a=fr.a where fl.a is null
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:fr|keep order:false, stats:pseudo;  │ └─IndexFullScan|10000.00|cop[tikv]|table:fl, index:a(a)|keep order:false, stats:pseudo;  └─TableReader(Probe)|10000.00|root||data:TableFullScan;  ├─IndexReader(Build)|10000.00|root||index:IndexFullScan;Selection|10000.00|root||isnull(test.fl.a);└─HashJoin|12500.00|root||full outer join, left side:IndexReader, equal:[eq(test.fl.a, test.fr.a)]
+explain format='brief' select x.b, x.a from (select fl.b, fr.a from fl full outer join fr on fl.a=fr.a) x where x.a not in (select a from ft)
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:fl|keep order:false, stats:pseudo;  │ └─IndexFullScan|10000.00|cop[tikv]|table:fr, index:a(a)|keep order:false, stats:pseudo;  └─TableReader(Probe)|10000.00|root||data:TableFullScan;  ├─IndexReader(Build)|10000.00|root||index:IndexFullScan;HashJoin|10000.00|root||Null-aware anti semi join, left side:HashJoin, equal:[eq(test.fr.a, test.ft.a)];│ └─TableFullScan|10000.00|cop[tikv]|table:ft|keep order:false, stats:pseudo;└─HashJoin(Probe)|12500.00|root||full outer join, left side:TableReader, equal:[eq(test.fl.a, test.fr.a)];├─TableReader(Build)|10000.00|root||data:TableFullScan
+explain format='brief' select count(x.b) from (select fl.b, fr.a from fl full outer join fr on fl.a=fr.a) x
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:fl|keep order:false, stats:pseudo;  │ └─IndexFullScan|10000.00|cop[tikv]|table:fr, index:a(a)|keep order:false, stats:pseudo;  └─TableReader(Probe)|10000.00|root||data:TableFullScan;  ├─IndexReader(Build)|10000.00|root||index:IndexFullScan;HashAgg|1.00|root||funcs:count(test.fl.b)->Column#9;└─HashJoin|12500.00|root||full outer join, left side:TableReader, equal:[eq(test.fl.a, test.fr.a)]
+## a_join_above_a_full_outer_join_filters_its_null_keys
+use test
+set @@tidb_enable_full_outer_join = 1
+create table fl(a int not null, b int not null, key(a))
+create table fr(a int not null, c int not null, key(a))
+create table ft(a int not null, d int not null)
+insert into fl values (1,1),(2,2)
+insert into fr values (2,20),(3,30)
+insert into ft values (1,100),(3,300)
+explain format='brief' select x.b, ft.d from (select fl.b, fr.a from fl full outer join fr on fl.a=fr.a) x join ft on x.a=ft.a
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:fl|keep order:false, stats:pseudo;  │ └─IndexFullScan|10000.00|cop[tikv]|table:fr, index:a(a)|keep order:false, stats:pseudo;  └─TableReader(Probe)|10000.00|root||data:TableFullScan;  ├─IndexReader(Build)|10000.00|root||index:IndexFullScan;HashJoin|15625.00|root||inner join, equal:[eq(test.fr.a, test.ft.a)];│ └─TableFullScan|10000.00|cop[tikv]|table:ft|keep order:false, stats:pseudo;└─HashJoin(Probe)|12500.00|root||right outer join, left side:TableReader, equal:[eq(test.fl.a, test.fr.a)];├─TableReader(Build)|10000.00|root||data:TableFullScan
+explain format='brief' select x.b, ft.d from (select fl.b, fr.a from fl full outer join fr on fl.a=fr.a) x join ft on x.b=ft.a
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:fl|keep order:false, stats:pseudo;  │ └─IndexFullScan|10000.00|cop[tikv]|table:fr, index:a(a)|keep order:false, stats:pseudo;  └─TableReader(Probe)|10000.00|root||data:TableFullScan;  ├─IndexReader(Build)|10000.00|root||index:IndexFullScan;HashJoin|15625.00|root||inner join, equal:[eq(test.fl.b, test.ft.a)];│ └─TableFullScan|10000.00|cop[tikv]|table:ft|keep order:false, stats:pseudo;└─HashJoin(Probe)|12500.00|root||left outer join, left side:TableReader, equal:[eq(test.fl.a, test.fr.a)];├─TableReader(Build)|10000.00|root||data:TableFullScan
+explain format='brief' select x.b, ft.d from ft left join (select fl.b, fr.a from fl full outer join fr on fl.a=fr.a) x on x.b=ft.a
+=> RS       └─TableFullScan|10000.00|cop[tikv]|table:ft|keep order:false, stats:pseudo;    │ └─TableFullScan|10000.00|cop[tikv]|table:fl|keep order:false, stats:pseudo;    └─TableReader(Probe)|10000.00|root||data:TableFullScan;    ├─TableReader(Build)|10000.00|root||data:TableFullScan;  │ └─IndexFullScan|10000.00|cop[tikv]|table:fr, index:a(a)|keep order:false, stats:pseudo;  └─HashJoin(Probe)|12500.00|root||left outer join, left side:TableReader, equal:[eq(test.ft.a, test.fl.b)];  ├─IndexReader(Build)|10000.00|root||index:IndexFullScan;Projection|15625.00|root||test.fl.b, test.ft.d;└─HashJoin|15625.00|root||left outer join, left side:HashJoin, equal:[eq(test.fl.a, test.fr.a)]
+explain format='brief' select x.b, ft.d from ft left join (select fl.b, fr.a, fl.a la from fl full outer join fr on fl.a=fr.a) x on x.b=ft.a and x.a=ft.d
+=> RS       └─TableFullScan|10000.00|cop[tikv]|table:fl|keep order:false, stats:pseudo;    │ └─IndexFullScan|10000.00|cop[tikv]|table:fr, index:a(a)|keep order:false, stats:pseudo;    └─TableReader(Probe)|10000.00|root||data:TableFullScan;    ├─IndexReader(Build)|10000.00|root||index:IndexFullScan;  │ └─TableFullScan|10000.00|cop[tikv]|table:ft|keep order:false, stats:pseudo;  └─HashJoin(Probe)|12500.00|root||inner join, equal:[eq(test.fl.a, test.fr.a)];  ├─TableReader(Build)|10000.00|root||data:TableFullScan;Projection|15625.00|root||test.fl.b, test.ft.d;└─HashJoin|15625.00|root||left outer join, left side:TableReader, equal:[eq(test.ft.a, test.fl.b) eq(test.ft.d, test.fr.a)]
+explain format='brief' select ft.d from ft where exists (select 1 from fl full outer join fr on fl.a=fr.a where fl.b=ft.a)
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:fl|keep order:false, stats:pseudo;  │ └─IndexFullScan|10000.00|cop[tikv]|table:fr, index:a(a)|keep order:false, stats:pseudo;  └─TableReader(Probe)|10000.00|root||data:TableFullScan;  ├─IndexReader(Build)|10000.00|root||index:IndexFullScan;HashJoin|8000.00|root||semi join, left side:TableReader, equal:[eq(test.ft.a, test.fl.b)];│ └─TableFullScan|10000.00|cop[tikv]|table:ft|keep order:false, stats:pseudo;└─HashJoin(Probe)|12500.00|root||left outer join, left side:TableReader, equal:[eq(test.fl.a, test.fr.a)];├─TableReader(Build)|10000.00|root||data:TableFullScan
+explain format='brief' select ft.d from ft where ft.a not in (select fl.b from fl full outer join fr on fl.a=fr.a)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:ft|keep order:false, stats:pseudo;HashJoin|8000.00|root||Null-aware anti semi join, left side:TableReader, equal:[eq(test.ft.a, test.fl.b)];│   └─TableFullScan|10000.00|cop[tikv]|table:fl|keep order:false, stats:pseudo;│ │ └─IndexFullScan|10000.00|cop[tikv]|table:fr, index:a(a)|keep order:false, stats:pseudo;│ └─TableReader(Probe)|10000.00|root||data:TableFullScan;│ ├─IndexReader(Build)|10000.00|root||index:IndexFullScan;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─HashJoin(Build)|12500.00|root||full outer join, left side:TableReader, equal:[eq(test.fl.a, test.fr.a)]
+explain format='brief' select ft.d from ft where ft.a in (select fr.c from fl full outer join fr on fl.a=fr.a)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:ft|keep order:false, stats:pseudo;HashJoin|10000.00|root||inner join, equal:[eq(test.ft.a, test.fr.c)];│     └─TableFullScan|10000.00|cop[tikv]|table:fr|keep order:false, stats:pseudo;│   └─HashAgg|8000.00|cop[tikv]||group by:test.fr.c, ;│ └─TableReader|8000.00|root||data:HashAgg;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─HashAgg(Build)|8000.00|root||group by:test.fr.c, funcs:firstrow(test.fr.c)->test.fr.c
+explain format='brief' select max(x.b) from (select fl.b, fr.a from fl full outer join fr on fl.a=fr.a) x
+=> RS       └─TableFullScan|10000.00|cop[tikv]|table:fl|keep order:false, stats:pseudo;    └─TopN|1.00|cop[tikv]||test.fl.b:desc, offset:0, count:1;  └─TableReader|1.00|root||data:TopN;StreamAgg|1.00|root||funcs:max(test.fl.b)->Column#9;└─TopN|1.00|root||test.fl.b:desc, offset:0, count:1
+explain format='brief' select min(x.a) from (select fl.b, fr.a from fl full outer join fr on fl.a=fr.a) x
+=> RS       └─IndexFullScan|1.00|cop[tikv]|table:fr, index:a(a)|keep order:true, stats:pseudo;    └─Limit|1.00|cop[tikv]||offset:0, count:1;  └─IndexReader|1.00|root||index:Limit;StreamAgg|1.00|root||funcs:min(test.fr.a)->Column#9;└─Limit|1.00|root||offset:0, count:1
+explain format='brief' select x.b, count(*) from (select fl.b, fr.a from fl full outer join fr on fl.a=fr.a) x group by x.b
+=> RS       └─TableFullScan|10000.00|cop[tikv]|table:fl|keep order:false, stats:pseudo;    │ └─IndexFullScan|10000.00|cop[tikv]|table:fr, index:a(a)|keep order:false, stats:pseudo;    └─TableReader(Probe)|10000.00|root||data:TableFullScan;    ├─IndexReader(Build)|10000.00|root||index:IndexFullScan;  └─HashJoin|12500.00|root||full outer join, left side:TableReader, equal:[eq(test.fl.a, test.fr.a)];Projection|8000.00|root||test.fl.b, Column#9;└─HashAgg|8000.00|root||group by:test.fl.b, funcs:count(1)->Column#9, funcs:firstrow(test.fl.b)->test.fl.b
+select x.b, ft.d from ft left join (select fl.b, fr.a from fl full outer join fr on fl.a=fr.a) x on x.b=ft.a order by ft.d
+=> RS 1|100;NULL|300
+select ft.d from ft where ft.a not in (select fl.b from fl full outer join fr on fl.a=fr.a) order by ft.d
+=> RS 
+select ft.d, ft.a in (select fl.b from fl full outer join fr on fl.a=fr.a) from ft order by ft.d
+=> RS 100|1;300|NULL
+select max(x.b), min(x.a) from (select fl.b, fr.a from fl full outer join fr on fl.a=fr.a) x
+=> RS 2|2
+## a_rename_without_a_database_is_refused_before_the_table_is_looked_up
+create database rz
+create database gone
+use gone
+drop database gone
+create table rz.t(a int)
+alter table rz.t rename to zz
+=> ERR 1046 No database selected
+alter table rz.nope rename to zz
+=> ERR 1046 No database selected
+alter table rz.nope add column b int, rename to zz
+=> ERR 1046 No database selected
+alter table nodb.nope rename to zz
+=> ERR 1046 No database selected
+alter table information_schema.tables rename to zz
+=> ERR 1046 No database selected
+prepare s from 'alter table rz.nope rename to zz'
+=> ERR 1046 No database selected
+alter table rz.nope rename to rz.zz
+=> ERR 1146 Table 'rz.nope' doesn't exist
+alter table rz.nope add constraint f foreign key (a) references p(a)
+=> ERR 1146 Table 'rz.nope' doesn't exist
+alter table rz.t exchange partition p with table u
+=> ERR 1046 No database selected
+use rz
+alter table nope rename to zz
+=> ERR 1146 Table 'rz.nope' doesn't exist
+alter table t rename to zz
+show tables
+=> RS zz

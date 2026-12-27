@@ -376,7 +376,7 @@ pub use user::{
     UserSpec,
 };
 pub use util::{back_quote, push_name_path, redact_url, INVALID_URL_PLACEHOLDER, REDACTED_VALUE};
-pub use visitor::{Visitable, Visitor, VisitorRef};
+pub use visitor::{any_expr, Visitable, Visitor, VisitorRef};
 
 /// Parser payload for an optional `BINARY` modifier.
 ///
@@ -578,30 +578,14 @@ impl Stmt {
         out
     }
 
-    /// Like [`Stmt::restore`], but appends into an existing buffer —
-    /// used by [`Expr::InSubquery`]'s own restore, the only `Expr`
-    /// variant whose subquery may be a full [`Stmt`] (`Select` or
-    /// `SetOpr`) rather than always a plain [`SelectStmt`].
-    pub(crate) fn restore_into(&self, out: &mut String) {
-        match self {
-            Stmt::Query(query) => query.restore_into(out),
-            Stmt::Dml(dml) => dml.restore_into(out),
-            Stmt::Ddl(ddl) => ddl.restore_into(out),
-            Stmt::Admin(admin) => admin.restore_into(out),
-            Stmt::Session(session) => session.restore_into(out),
-        }
-    }
-
-    /// Context-aware internal restore path.  Most statement families do not
-    /// yet own a context-sensitive source feature, so they retain their
-    /// existing narrow restore implementations until they do.
+    /// Go `StmtNode.Restore(ctx)`.
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         match self {
             Stmt::Query(query) => query.restore_into_with_context(out, context),
             Stmt::Dml(dml) => dml.restore_into_with_context(out, context),
             Stmt::Ddl(ddl) => ddl.restore_into_with_context(out, context),
-            Stmt::Admin(admin) => admin.restore_into(out),
-            Stmt::Session(session) => session.restore_into(out),
+            Stmt::Admin(admin) => admin.restore_into(out, context),
+            Stmt::Session(session) => session.restore_into(out, context),
         }
     }
 }

@@ -133,14 +133,14 @@ pub fn decode_as_date_time<'a, TZ: TimeZone>(
 ) -> Result<(&'a [u8], Datum), CodecError> {
     let (&flag, payload) = input
         .split_first()
-        .ok_or(CodecError::InvalidEncoding("empty key"))?;
+        .ok_or(CodecError::InvalidEncoding("invalid encoded key"))?;
     if flag == NIL_FLAG {
         return Ok((payload, Datum::Null));
     }
     let (remain, packed) = match flag {
         UINT_FLAG => decode_uint(payload)?,
         UVARINT_FLAG => decode_uvarint(payload)?,
-        _ => return Err(CodecError::InvalidEncoding("invalid datetime datum flag")),
+        _ => return Err(CodecError::InvalidKeyFlag(flag)),
     };
     let mut value = Time::from_packed_uint(packed, kind, 0)
         .map_err(|_| CodecError::InvalidEncoding("invalid packed MySQL time"))?;
@@ -156,18 +156,21 @@ pub fn decode_as_date_time<'a, TZ: TimeZone>(
 
 /// Source `DecodeAsFloat32`.
 pub fn decode_as_float32(input: &[u8]) -> Result<(&[u8], Datum), CodecError> {
-    let (remain, value) = decode_one(input)?;
-    match value {
-        Datum::Real(value) => Ok((remain, Datum::new_float32_from_f64(value))),
-        _ => Err(CodecError::InvalidEncoding("expected float datum")),
+    let (&flag, payload) = input
+        .split_first()
+        .ok_or(CodecError::InvalidEncoding("invalid encoded key"))?;
+    if flag != FLOAT_FLAG {
+        return Err(CodecError::InvalidFloat32Flag(flag));
     }
+    let (remain, value) = decode_float(payload)?;
+    Ok((remain, Datum::new_float32_from_f64(value)))
 }
 
 /// Source `CutColumnID`.
 pub fn cut_column_id(input: &[u8]) -> Result<(&[u8], i64), CodecError> {
     let (_, payload) = input
         .split_first()
-        .ok_or(CodecError::InvalidEncoding("empty key"))?;
+        .ok_or(CodecError::InvalidEncoding("invalid encoded key"))?;
     decode_varint(payload)
 }
 
@@ -934,15 +937,7 @@ fn decode_chunk_value<'a, TZ: TimeZone>(
             Ok(remain)
         }
         [flag @ (INT_FLAG | UINT_FLAG | VARINT_FLAG | UVARINT_FLAG), payload @ ..]
-            if matches!(
-                field_type.code(),
-                FieldTypeCode::Tiny
-                    | FieldTypeCode::Short
-                    | FieldTypeCode::Int24
-                    | FieldTypeCode::Long
-                    | FieldTypeCode::LongLong
-                    | FieldTypeCode::Year
-            ) =>
+            if field_type.code().is_type_integer() =>
         {
             let (remain, bits) = match *flag {
                 INT_FLAG => decode_int(payload).map(|(rest, value)| (rest, value as u64))?,
@@ -1027,12 +1022,7 @@ pub fn decode_one_typed_in_timezone<'a, TZ: TimeZone>(
             FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp,
             Datum::UInt(value),
         ) => {
-            let kind = match field_type.code() {
-                FieldTypeCode::Date => TimeType::Date,
-                FieldTypeCode::Datetime => TimeType::DateTime,
-                FieldTypeCode::Timestamp => TimeType::Timestamp,
-                _ => unreachable!(),
-            };
+            let kind = TimeType::from(field_type.code());
             let mut value = Time::from_packed_uint(value, kind, field_type.decimal())
                 .map_err(|_| CodecError::InvalidEncoding("invalid packed MySQL time"))?;
             if kind == TimeType::Timestamp && !value.is_zero() {

@@ -63,7 +63,7 @@ pub enum PlanReplayerTarget {
 }
 
 impl PlanReplayerStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         match self {
             Self::Load(file) => {
                 out.push_str("PLAN REPLAYER LOAD '");
@@ -101,16 +101,16 @@ impl PlanReplayerStmt {
                 } else {
                     "EXPLAIN "
                 });
-                target.restore_into(out);
+                target.restore_into(out, context);
             }
         }
     }
 }
 
 impl PlanReplayerTarget {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         match self {
-            Self::Statement(statement) => statement.restore_into(out),
+            Self::Statement(statement) => statement.restore_into_with_context(out, context),
             Self::File(file) => {
                 out.push('\'');
                 out.push_str(&double_quotes(file));

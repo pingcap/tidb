@@ -29,11 +29,11 @@ struct AtomicData {
 fn atomic_bool_matches_source() {
     let data: AtomicData = toml::from_str("ab=true").unwrap();
     assert!(data.ab.load());
-    assert_eq!(toml::to_string(&data).unwrap(), "ab = \"true\"\n");
+    assert_eq!(tidb_config::config_tree::to_toml(&data).unwrap(), "ab = \"true\"\n");
 
     let data: AtomicData = toml::from_str("ab=false").unwrap();
     assert!(!data.ab.load());
-    assert_eq!(toml::to_string(&data).unwrap(), "ab = \"false\"\n");
+    assert_eq!(tidb_config::config_tree::to_toml(&data).unwrap(), "ab = \"false\"\n");
 
     assert!(toml::from_str::<AtomicData>("ab = 1").is_err());
 }

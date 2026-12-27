@@ -114,7 +114,7 @@ mod tests {
             ],
             ctas: None,
         }
-        .restore_into(&mut out);
+        .restore_into_with_context(&mut out, &crate::RestoreContext::default());
         assert_eq!(
             out,
             "CREATE GLOBAL TEMPORARY TABLE `t` SPLIT BY (1) SPLIT INDEX `idx` BETWEEN (2) AND (3) REGIONS 4 ON COMMIT DELETE ROWS"

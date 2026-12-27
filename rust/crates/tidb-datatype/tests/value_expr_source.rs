@@ -114,6 +114,7 @@ fn single_quote_helpers_are_byte_preserving_inverses() {
     };
     assert!(std::ptr::eq(plain, &quoted[1..quoted.len() - 1]));
     assert_eq!(wrap_in_single_quotes(br"a\'b"), br"'a\\''b'");
+    assert_eq!(tidb_datatype::wrap_str_in_single_quotes(r"é\'b"), r"'é\\''b'");
     assert_eq!(unwrap_from_single_quotes(b"not quoted"), b"not quoted");
     assert_eq!(unwrap_from_single_quotes(b"'unterminated"), b"'unterminated");
 }

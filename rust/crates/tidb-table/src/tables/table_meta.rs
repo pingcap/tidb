@@ -183,6 +183,30 @@ pub enum TableHandle {
     Common(Vec<u8>),
 }
 
+/// The logical handle of a `kv.Handle`: a partition handle's inner one.
+impl From<&tidb_kv::Handle> for TableHandle {
+    fn from(handle: &tidb_kv::Handle) -> Self {
+        match handle {
+            tidb_kv::Handle::Int(handle) => Self::Int(handle.value()),
+            tidb_kv::Handle::Common(handle) => Self::Common(handle.encoded().to_vec()),
+            tidb_kv::Handle::Partition(partition) => Self::from(partition.inner()),
+        }
+    }
+}
+
+/// Go `kv.Handle.String()`.
+impl std::fmt::Display for TableHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Int(value) => write!(f, "{value}"),
+            Self::Common(encoded) => match tidb_kv::CommonHandle::new(encoded.clone()) {
+                Ok(handle) => handle.fmt(f),
+                Err(error) => write!(f, "{error}"),
+            },
+        }
+    }
+}
+
 impl TableHandle {
     /// The record-key component this handle contributes.
     pub fn record_handle(&self) -> RecordHandle {
@@ -236,8 +260,10 @@ pub(crate) struct NonPublicIndex {
 /// the index key, the temporary index's key, or both. A partition under
 /// reorganization has indexes in a state of its own.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct IndexState {
+pub struct IndexState {
+    /// Go `IndexInfo.State`.
     pub state: tidb_model::SchemaState,
+    /// Go `IndexInfo.BackfillState`.
     pub backfill: tidb_model::BackfillState,
 }
 
@@ -257,8 +283,7 @@ impl IndexState {
 
     /// Go `IsIndexWritable`: every state except the two delete-only ones.
     pub(crate) fn is_index_writable(self) -> bool {
-        self.state != tidb_model::SchemaState::DELETE_ONLY
-            && self.state != tidb_model::SchemaState::DELETE_REORGANIZATION
+        self.state.is_writable()
     }
 
     /// Go `mayDDLMergingTempIndex`: a DDL may be writing the same index keys,
@@ -402,6 +427,19 @@ pub struct TableCharset {
     pub collation: Collation,
 }
 
+impl TableCharset {
+    /// A stored charset and collation. A name this tier does not know falls
+    /// back to the server default.
+    #[must_use]
+    pub fn from_names(charset: &str, collate: &str) -> Self {
+        let default = Self::default();
+        Self {
+            charset: Charset::from_name(charset).unwrap_or(default.charset),
+            collation: Collation::from_name(collate).unwrap_or(default.collation),
+        }
+    }
+}
+
 impl Default for TableCharset {
     /// The server default this tier runs with: `utf8mb4` / `utf8mb4_bin`.
     ///
@@ -424,15 +462,22 @@ impl crate::column::Column {
     /// Go stores the written DEFAULT as given and casts it to the column's
     /// own type when a row reads it (`GetColOriginDefaultValue` ->
     /// `CastValue`), which is why `DECIMAL(6,2) DEFAULT 3.14159` reports
-    /// `'3.14159'` in SHOW CREATE but reads back as `3.14`.
+    /// `'3.14159'` in SHOW CREATE but reads back as `3.14`. A clock word is
+    /// read from the clock of `ctx`, the statement's.
     pub fn origin_default_value(
         &self,
         flags: ConversionFlags,
         zone: &SessionTimeZone,
+        ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<Datum, super::KvTableError> {
         let Some(value) = &self.origin_default else {
             return Ok(Datum::Null);
         };
+        if let Datum::String(text) = value {
+            if let Some(value) = crate::origin_default::clock_word_default(ctx, &self.read(), text.bytes()) {
+                return value.map_err(super::KvTableError::Mysql);
+            }
+        }
         let converted = crate::column_default::materialize_stored_literal(
             value,
             &self.read().field_type,

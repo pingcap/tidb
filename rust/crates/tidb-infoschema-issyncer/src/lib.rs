@@ -26,6 +26,7 @@ use tidb_jemalloc as _;
 pub mod catalog_reload;
 pub mod catalog_watch;
 pub mod real_tikv_catalog;
+pub mod reload_signal;
 pub mod mdl_info_load;
 
 /// Go cross-keyspace loader and schema-coordination predicates.

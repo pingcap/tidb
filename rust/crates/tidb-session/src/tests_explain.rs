@@ -10145,6 +10145,9 @@ fn a_global_index_lookup_cuts_its_tasks_at_response_chunks_like_go() {
     // `ddl.EnableSplitTableRegion`).
     tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
     let mut session = Session::new();
+    // A scattering CREATE TABLE waits for its splits; the default leaves them
+    // to the background.
+    session.run("SET tidb_scatter_region = 'table'").unwrap();
     session
         .run("CREATE TABLE t (a INT, b INT, c INT, PRIMARY KEY (a) NONCLUSTERED, UNIQUE KEY ub (b) GLOBAL) PARTITION BY HASH(a) PARTITIONS 2")
         .unwrap();
@@ -10264,6 +10267,9 @@ fn a_keep_order_global_index_lookup_reads_its_index_remotely_like_go() {
         (Some(2), "num: 4,", "loops:5,", ["cop_task: {num: 8,", "store_batch_num: 4}", "num_rpc:4,"]),
     ] {
         let mut session = Session::new();
+        // A scattering CREATE TABLE waits for its splits; the default leaves them
+        // to the background.
+        session.run("SET tidb_scatter_region = 'table'").unwrap();
         session
             .run("CREATE TABLE t (a INT, b INT, c INT, PRIMARY KEY (a) NONCLUSTERED, UNIQUE KEY ub (b) GLOBAL) PARTITION BY HASH(a) PARTITIONS 2")
             .unwrap();
@@ -11374,7 +11380,7 @@ fn test_union_string_cast_length() {
         assert!(error.is_none(), "{sql}: {error:?}");
         let field_type = &result.fields()[0].field_type;
         let flen = field_type.flen.map_or_else(
-            || tidb_mysql::util::default_field_length_and_decimal(field_type.code.mysql_type()).0,
+            || tidb_mysql::util::get_default_field_length_and_decimal(field_type.code.mysql_type()).0,
             i64::from,
         );
         assert!(flen >= 1592, "{sql}: flen {flen}");

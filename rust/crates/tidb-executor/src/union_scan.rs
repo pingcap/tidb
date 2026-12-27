@@ -543,15 +543,13 @@ impl<C: Columns> UnionScanExec<C> {
         for index in 0..buffer.num_rows() {
             let row = buffer.get_row(index);
             // :261.
-            let snapshot_handle = match self
+            let snapshot_handle = TableHandle::from(
+                &self
                 .compare_exec
                 .handle_cols
                 .build_handle(&self.ctx.time_zone(), row)
-                .map_err(|error| ExecError::internal(format!("{error:?}")))?
-            {
-                tidb_kv::Handle::Int(handle) => TableHandle::Int(handle.value()),
-                handle => TableHandle::Common(handle.encoded().to_vec()),
-            };
+                .map_err(|error| ExecError::internal(format!("{error:?}")))?,
+            );
             // :265-271.
             let check_key = if self.phys_tbl_id_idx >= 0 {
                 let table_id =

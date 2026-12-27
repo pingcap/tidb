@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
-use crate::util::monotonic::Instant;
+use gostd::time::Instant;
 
 /// One armed timer: its waker until it fires or its sleep is dropped.
 struct Slot {

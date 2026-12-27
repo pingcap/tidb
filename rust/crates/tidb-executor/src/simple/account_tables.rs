@@ -32,6 +32,9 @@ pub trait AccountSession: crate::stmt_ctx_build::ResetContextOfStmt {
     fn user_table_present(&mut self) -> bool;
     /// Runs one internal write against the `mysql` schema.
     fn run_user_table_write(&mut self, sql: &str) -> Result<(), DriverError>;
+    /// [`Self::run_user_table_write`] under the statement's own ctx, which
+    /// Go's `revokeTablePriv` and `revokeColumnPriv` pass on.
+    fn run_user_table_write_on_statement_ctx(&mut self, sql: &str) -> Result<(), DriverError>;
     /// Runs one internal read against the `mysql` schema.
     fn user_table_rows(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>, DriverError>;
     /// The authenticated `(user, host)` the session runs as.
@@ -55,13 +58,12 @@ pub trait AccountSession: crate::stmt_ctx_build::ResetContextOfStmt {
     fn target_has_dynamic_privilege(&self, user: &str, host: &str, name: &str) -> bool;
     /// Go `ExecRestrictedSQL`.
     fn exec_restricted_sql(&mut self, source: &str, sql: &str) -> Result<Vec<Vec<Datum>>, DriverError>;
+    /// The username policy of the session's keyspace.
+    fn username_policy(&self) -> tidb_keyspace::UsernamePolicy;
     /// The statement's infoschema.
     fn lock_catalog(&self) -> Result<tidb_goruntime::sync::MutexGuard<'_, crate::SessionExtendedInfoSchema>, DriverError>;
     /// The `RESOURCE_GROUP` user attribute after Go's resource-group checks.
     fn user_resource_group_attribute(&self, name: &str, is_role: bool) -> Result<String, DriverError>;
-    /// Go `keyspace.GetUsernamePolicy()` for the keyspace the session acts
-    /// for, which a multi-keyspace node does not share between its tenants.
-    fn username_policy(&self) -> tidb_keyspace::UsernamePolicy;
     /// Go `domain.GetDomain(e.Ctx()).NotifyUpdatePrivilege(users)` at the
     /// end of an account executor: the users whose privilege rows it
     /// changed, reloaded once its writes commit.
@@ -188,32 +190,9 @@ pub fn alter_user_failed_login_json(info: &AlterUserPasswordLocking, lock_accoun
     format!("\"Password_locking\": {{{}}}", password_locking_array.join(","))
 }
 
-/// The shared body of Go `userExistsWithRetryVariants` and
-/// `userExistsInternalWithRetryVariants` (`executor/simple.go:2705`,
-/// `:2726`) over any account-existence probe: the first `policy` variant of
-/// `name` that exists rewrites `name` to it; otherwise, unless
-/// [`skip_exact_username_lookup`] says the name belongs to another keyspace,
-/// the exact name is probed. `policy` is Go's `keyspace.GetUsernamePolicy()`.
-pub fn retry_username_variants(
-    policy: &tidb_keyspace::UsernamePolicy,
-    name: &mut String,
-    mut user_exists: impl FnMut(&str) -> Result<bool, DriverError>,
-) -> Result<bool, DriverError> {
-    for variant in policy.get_username_variants(name) {
-        if user_exists(&variant)? {
-            *name = variant;
-            return Ok(true);
-        }
-    }
-    if skip_exact_username_lookup(policy, name) {
-        return Ok(false);
-    }
-    user_exists(name)
-}
-
-/// Go `skipExactUsernameLookup` (`executor/simple.go:2743`): a name with one
-/// dot that fails the policy carries another keyspace's prefix.
-pub fn skip_exact_username_lookup(policy: &tidb_keyspace::UsernamePolicy, name: &str) -> bool {
+/// Go `skipExactUsernameLookup`: a name that has the policy's format but
+/// another keyspace's prefix is never this keyspace's account.
+fn skip_exact_username_lookup(policy: &tidb_keyspace::UsernamePolicy, name: &str) -> bool {
     policy.validate_username(name).is_err() && policy.validate_username_format(name)
 }
 
@@ -233,32 +212,6 @@ pub trait UserTableExec: AccountSession {
         Ok(!rows.is_empty())
     }
 
-    /// Go `userExistsWithRetryVariants` (`executor/simple.go:2705`):
-    /// [`Self::user_exists`] through the username policy's variants,
-    /// rewriting `name` to the variant that exists.
-    fn user_exists_with_retry_variants(
-        &mut self,
-        name: &mut String,
-        host: &str,
-    ) -> Result<bool, DriverError> {
-        let policy = self.username_policy();
-        retry_username_variants(&policy, name, |user| self.user_exists(user, host))
-    }
-
-    fn user_exists_internal_with_retry_variants(
-        &mut self,
-        name: &mut String,
-        host: &str,
-    ) -> Result<Option<(String, String)>, DriverError> {
-        let policy = self.username_policy();
-        let mut row = None;
-        retry_username_variants(&policy, name, |user| {
-            row = self.user_exists_internal(user, host)?;
-            Ok(row.is_some())
-        })?;
-        Ok(row)
-    }
-
     /// Go `userExistsInternal`: the account's plugin and authentication
     /// string from its row, locked in the statement's own transaction;
     /// `None` without a row.
@@ -269,6 +222,65 @@ pub trait UserTableExec: AccountSession {
             sql_str(&host.to_lowercase())
         ))?;
         Ok(rows.first().map(|row| (datum_text(&row[0]), datum_text(&row[1]))))
+    }
+
+    /// Go `userExistsWithRetryVariants`: [`Self::user_exists`], which first
+    /// looks for the name as the user-name policy spells it and rewrites
+    /// `name` to that spelling when such an account exists.
+    fn user_exists_with_retry_variants(&mut self, name: &mut String, host: &str) -> Result<bool, DriverError> {
+        let policy = self.username_policy();
+        for variant in policy.get_username_variants(name) {
+            if self.user_exists(&variant, host)? {
+                *name = variant;
+                return Ok(true);
+            }
+        }
+        Ok(!skip_exact_username_lookup(&policy, name) && self.user_exists(name, host)?)
+    }
+
+    /// Go `userExistsInternalWithRetryVariants`: the same over
+    /// [`Self::user_exists_internal`].
+    fn user_exists_internal_with_retry_variants(
+        &mut self,
+        name: &mut String,
+        host: &str,
+    ) -> Result<Option<(String, String)>, DriverError> {
+        let policy = self.username_policy();
+        for variant in policy.get_username_variants(name) {
+            if let Some(row) = self.user_exists_internal(&variant, host)? {
+                *name = variant;
+                return Ok(Some(row));
+            }
+        }
+        if skip_exact_username_lookup(&policy, name) {
+            return Ok(None);
+        }
+        self.user_exists_internal(name, host)
+    }
+
+    /// Go `dbUserExists`: whether the account has a `mysql.db` row for `db`,
+    /// read in the statement's own transaction.
+    fn db_user_exists(&mut self, user: &str, host: &str, db: &str) -> Result<bool, DriverError> {
+        let rows = self.user_table_rows(&format!(
+            "SELECT * FROM mysql.db WHERE User={} AND Host={} AND DB={};",
+            sql_str(user),
+            sql_str(host),
+            sql_str(db)
+        ))?;
+        Ok(!rows.is_empty())
+    }
+
+    /// Go `tableUserExists`: whether the account has a `mysql.tables_priv`
+    /// row for the table, read in the statement's own transaction.
+    fn table_user_exists(&mut self, user: &str, host: &str, db: &str, table: &str) -> Result<bool, DriverError> {
+        let rows = self.user_table_rows(&format!(
+            "SELECT * FROM mysql.tables_priv WHERE User={} AND Host={} AND DB={} AND Table_name={};",
+            sql_str(user),
+            sql_str(host),
+            sql_str(db),
+            sql_str(table)
+        ))?;
+        Ok(!rows.is_empty())
     }
 
     /// Go `isRole`: a locked account with an expired password.
@@ -457,12 +469,20 @@ pub trait UserTableExec: AccountSession {
             ));
         }
         // Go `checkPasswordsMatch`: whether no stored hash matches.
-        let passwords_match = |rows: &[Vec<Datum>]| -> bool {
-            !rows.iter().any(|row| {
-                !row[0].is_null()
-                    && tidb_parser::auth::check_hashing_password(datum_text(&row[0]).as_bytes(), auth_string, auth_plugin)
-                        .unwrap_or(false)
-            })
+        let passwords_match = |rows: &[Vec<Datum>]| -> Result<bool, DriverError> {
+            for row in rows.iter().filter(|row| !row[0].is_null()) {
+                let hash = datum_text(&row[0]);
+                let same = tidb_parser::auth::check_hashing_password(hash.as_bytes(), auth_string, auth_plugin).map_err(|error| {
+                    let error = error.to_string();
+                    tidb_logutil::bg_logger()
+                        .error("Failed to check caching_sha2_password", &[tidb_logutil::zap_error(&error)]);
+                    DriverError::Mysql(crate::MysqlError::unknown(error))
+                })?;
+                if same {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         };
         let can_use = if password_history <= 0 && password_reuse_interval <= 0 {
             true
@@ -478,7 +498,7 @@ pub trait UserTableExec: AccountSession {
                     "SELECT Password FROM mysql.password_history WHERE User= {} AND Host= {} ;",
                     sql_str(user), sql_str(&lower_host)
                 ))?;
-                passwords_match(&rows)
+                passwords_match(&rows)?
             }
         } else {
             let mut can_use = true;
@@ -494,7 +514,7 @@ pub trait UserTableExec: AccountSession {
                         "SELECT Password FROM mysql.password_history WHERE User={} AND Host={} ORDER BY Password_timestamp DESC LIMIT {}",
                         sql_str(user), sql_str(&lower_host), password_history
                     ))?;
-                    passwords_match(&rows)
+                    passwords_match(&rows)?
                 };
             }
             if can_use && password_reuse_interval > 0 {
@@ -510,7 +530,7 @@ pub trait UserTableExec: AccountSession {
                         "SELECT Password FROM mysql.password_history WHERE User={} AND Host={} AND Password_timestamp >= {};",
                         sql_str(user), sql_str(&lower_host), sql_str(&before)
                     ))?;
-                    passwords_match(&rows)
+                    passwords_match(&rows)?
                 };
             }
             can_use
@@ -561,27 +581,6 @@ pub trait UserTableExec: AccountSession {
             sql_str(host)
         ))
     }
-
-    /// Moves the account's `mysql.password_history` rows to its new name.
-    fn mirror_rename_password_history(
-        &mut self,
-        old_user: &str,
-        old_host: &str,
-        new_user: &str,
-        new_host: &str,
-    ) -> Result<(), DriverError> {
-        if !self.user_table_present() {
-            return Ok(());
-        }
-        self.run_user_table_write(&format!(
-            "UPDATE mysql.password_history SET User={}, Host={} WHERE User={} AND Host={}",
-            sql_str(new_user),
-            sql_str(new_host),
-            sql_str(old_user),
-            sql_str(old_host)
-        ))
-    }
-
 
     /// Mirrors one freshly created account into `mysql.user` -- Go
     /// `executeCreateUser`'s `INSERT INTO mysql.user (Host, User,
@@ -680,28 +679,35 @@ pub trait UserTableExec: AccountSession {
         self.run_user_table_write(&sql)
     }
 
-    /// Mirrors `RENAME USER`'s row move -- Go `executeRenameUser` ->
-    /// `renameUserHostInSystemTable` on `mysql.user`: `UPDATE %n.%n SET
-    /// User=%?, Host=%? WHERE User=%? AND Host=%?` (host lowercased on both
-    /// sides).
-    fn mirror_rename_user_row(
-        &mut self,
-        old_user: &str,
-        old_host: &str,
-        new_user: &str,
-        new_host: &str,
-    ) -> Result<(), DriverError> {
+    /// Go `executeRenameUser`'s `renameUserHostInSystemTable` calls: the
+    /// account's rows of every privilege table take its new name, hosts
+    /// lowercased on both sides, and -- as in Go -- `mysql.columns_priv` left
+    /// alone. The error is the name Go gives the table that failed.
+    fn rename_user_in_system_tables(&mut self, old: (&str, &str), new: (&str, &str)) -> Result<(), &'static str> {
         if !self.user_table_present() {
             return Ok(());
         }
-        let sql = format!(
-            "UPDATE mysql.user SET User={}, Host={} WHERE User={} AND Host={}",
-            sql_str(new_user),
-            sql_str(&go_to_lower(new_host)),
-            sql_str(old_user),
-            sql_str(&go_to_lower(old_host)),
-        );
-        self.run_user_table_write(&sql)
+        let (old_user, old_host) = (sql_str(old.0), sql_str(&old.1.go_to_lower()));
+        let (new_user, new_host) = (sql_str(new.0), sql_str(&new.1.go_to_lower()));
+        for (table, user_column, host_column, failed) in [
+            ("user", "User", "Host", "user"),
+            ("global_priv", "User", "Host", "global_priv"),
+            ("db", "User", "Host", "db"),
+            ("tables_priv", "User", "Host", "tables_priv"),
+            ("role_edges", "TO_USER", "TO_HOST", "role_edges (to)"),
+            ("role_edges", "FROM_USER", "FROM_HOST", "role_edges (from)"),
+            ("default_roles", "DEFAULT_ROLE_USER", "DEFAULT_ROLE_HOST", "default_roles (default role user)"),
+            ("default_roles", "USER", "HOST", "default_roles"),
+            ("password_history", "USER", "HOST", "password_history"),
+            ("global_grants", "User", "Host", "mysql.global_grants"),
+        ] {
+            self.run_user_table_write(&format!(
+                "UPDATE mysql.{table} SET {user_column} = {new_user}, {host_column} = {new_host} \
+                 WHERE {user_column} = {old_user} and {host_column} = {old_host};"
+            ))
+            .map_err(|_| failed)?;
+        }
+        Ok(())
     }
 
     /// Mirrors a GLOBAL `GRANT`/`REVOKE`'s static-privilege bits into the
@@ -776,11 +782,7 @@ pub trait UserTableExec: AccountSession {
             .filter(|priv_| mask & priv_.bit() != 0)
             .map(|priv_| format!("{}={value}", priv_.user_table_column()))
             .collect();
-        if grant
-            && self
-                .user_table_rows(&format!("SELECT 1 FROM mysql.db WHERE {key}"))?
-                .is_empty()
-        {
+        if grant && !self.db_user_exists(user, host, db)? {
             self.run_user_table_write(&format!(
                 "INSERT INTO mysql.db (Host, User, DB) VALUES ({}, {}, {})",
                 sql_str(host),
@@ -892,14 +894,19 @@ pub trait UserTableExec: AccountSession {
                 delete_from_set(&mut column_privs, priv_.set_name());
             }
         }
-        self.run_user_table_write(&format!(
+        let update = format!(
             "UPDATE mysql.tables_priv SET Table_priv={}, Column_priv={}, Grantor={} WHERE {key}",
             sql_str(&table_privs.join(",")),
             sql_str(&column_privs.join(",")),
             sql_str(&self.grantor())
-        ))?;
+        );
+        if grant {
+            self.run_user_table_write(&update)?;
+        } else {
+            self.run_user_table_write_on_statement_ctx(&update)?;
+        }
         if !grant && table_privs.is_empty() {
-            self.run_user_table_write(&format!("DELETE FROM mysql.tables_priv WHERE {key}"))?;
+            self.run_user_table_write_on_statement_ctx(&format!("DELETE FROM mysql.tables_priv WHERE {key}"))?;
         }
         Ok(())
     }
@@ -958,12 +965,17 @@ pub trait UserTableExec: AccountSession {
                     delete_from_set(&mut column_privs, priv_.set_name());
                 }
             }
-            self.run_user_table_write(&format!(
+            let update = format!(
                 "UPDATE mysql.columns_priv SET Column_priv={} WHERE {key}",
                 sql_str(&column_privs.join(","))
-            ))?;
+            );
+            if grant {
+                self.run_user_table_write(&update)?;
+            } else {
+                self.run_user_table_write_on_statement_ctx(&update)?;
+            }
             if !grant && column_privs.is_empty() {
-                self.run_user_table_write(&format!("DELETE FROM mysql.columns_priv WHERE {key}"))?;
+                self.run_user_table_write_on_statement_ctx(&format!("DELETE FROM mysql.columns_priv WHERE {key}"))?;
             }
         }
         Ok(())
@@ -1063,6 +1075,13 @@ pub trait UserTableExec: AccountSession {
         }
     }
 
+    /// One write of GRANT ROLE or SET DEFAULT ROLE; Go logs the text that failed.
+    fn run_role_write(&mut self, sql: &str) -> Result<(), DriverError> {
+        self.run_user_table_write(sql).inspect_err(|_| {
+            tidb_logutil::bg_logger().error(&format!("Error occur when executing {sql}"), &[]);
+        })
+    }
+
     /// Go `executeGrantRole` (`INSERT IGNORE INTO mysql.role_edges`) and
     /// `executeRevokeRole` (the edge and the matching default role).
     fn mirror_role_edge(
@@ -1077,10 +1096,12 @@ pub trait UserTableExec: AccountSession {
         let (role_user, role_host) = (sql_str(role.0), sql_str(role.1));
         let (to_user, to_host) = (sql_str(user.0), sql_str(user.1));
         if grant {
-            return self.run_user_table_write(&format!(
-                "INSERT IGNORE INTO mysql.role_edges (FROM_HOST, FROM_USER, TO_HOST, TO_USER) \
-                 VALUES ({role_host},{role_user},{to_host},{to_user})"
-            ));
+            return self
+                .run_role_write(&format!(
+                    "INSERT IGNORE INTO mysql.role_edges (FROM_HOST, FROM_USER, TO_HOST, TO_USER) \
+                     VALUES ({role_host},{role_user},{to_host},{to_user})"
+                ))
+                .map_err(|_| super::account::cannot_user("GRANT ROLE", format!("{}@{}", user.0, user.1)));
         }
         self.run_user_table_write(&format!(
             "DELETE IGNORE FROM mysql.role_edges WHERE FROM_HOST={role_host} and \
@@ -1104,13 +1125,13 @@ pub trait UserTableExec: AccountSession {
             return Ok(());
         }
         let (user_lit, host_lit) = (sql_str(user), sql_str(host));
-        self.run_user_table_write(&format!(
+        self.run_role_write(&format!(
             "DELETE IGNORE FROM mysql.default_roles WHERE USER={user_lit} AND HOST={host_lit}"
         ))?;
         match roles {
             Some(roles) => {
                 for (role_user, role_host) in roles {
-                    self.run_user_table_write(&format!(
+                    self.run_role_write(&format!(
                         "INSERT IGNORE INTO mysql.default_roles values({host_lit}, {user_lit}, \
                          {}, {})",
                         sql_str(role_host),
@@ -1120,7 +1141,7 @@ pub trait UserTableExec: AccountSession {
                 Ok(())
             }
             // `SET DEFAULT ROLE ALL`: every role granted to the account.
-            None => self.run_user_table_write(&format!(
+            None => self.run_role_write(&format!(
                 "INSERT IGNORE INTO mysql.default_roles(HOST,USER,DEFAULT_ROLE_HOST,\
                  DEFAULT_ROLE_USER) SELECT TO_HOST,TO_USER,FROM_HOST,FROM_USER FROM \
                  mysql.role_edges WHERE TO_HOST={host_lit} AND TO_USER={user_lit}"
@@ -1156,132 +1177,7 @@ pub trait UserTableExec: AccountSession {
         }
         Ok(())
     }
-
-    /// Go `executeRenameUser`'s `renameUserHostInSystemTable` calls after
-    /// `mysql.user`: hosts lowercased on both sides, and -- as in Go --
-    /// `mysql.columns_priv` left alone.
-    fn mirror_rename_user_privileges(
-        &mut self,
-        old_user: &str,
-        old_host: &str,
-        new_user: &str,
-        new_host: &str,
-    ) -> Result<(), DriverError> {
-        if !self.user_table_present() {
-            return Ok(());
-        }
-        let (old_user, old_host) = (sql_str(old_user), sql_str(&old_host.go_to_lower()));
-        let (new_user, new_host) = (sql_str(new_user), sql_str(&new_host.go_to_lower()));
-        for (table, user_column, host_column) in [
-            ("global_priv", "User", "Host"),
-            ("db", "User", "Host"),
-            ("tables_priv", "User", "Host"),
-            ("role_edges", "TO_USER", "TO_HOST"),
-            ("role_edges", "FROM_USER", "FROM_HOST"),
-            ("default_roles", "DEFAULT_ROLE_USER", "DEFAULT_ROLE_HOST"),
-            ("default_roles", "USER", "HOST"),
-            ("global_grants", "User", "Host"),
-        ] {
-            self.run_user_table_write(&format!(
-                "UPDATE mysql.{table} SET {user_column} = {new_user}, {host_column} = {new_host} \
-                 WHERE {user_column} = {old_user} and {host_column} = {old_host}"
-            ))?;
-        }
-        Ok(())
-    }
 }
 
 impl<S: AccountSession> UserTableExec for S {}
 
-
-#[cfg(test)]
-mod tests {
-    use super::{retry_username_variants, skip_exact_username_lookup};
-    use crate::DriverError;
-
-    fn prefix(user_prefix: &str) -> tidb_keyspace::UsernamePolicy {
-        tidb_keyspace::UsernamePolicy::Prefix {
-            user_prefix: user_prefix.to_owned(),
-        }
-    }
-
-    /// Probes `name` against `accounts`, recording every name asked for.
-    fn probe(
-        policy: &tidb_keyspace::UsernamePolicy,
-        accounts: &[&str],
-        name: &str,
-    ) -> (Result<bool, DriverError>, String, Vec<String>) {
-        let mut name = name.to_owned();
-        let mut asked = Vec::new();
-        let exists = retry_username_variants(policy, &mut name, |user| {
-            asked.push(user.to_owned());
-            Ok(accounts.contains(&user))
-        });
-        (exists, name, asked)
-    }
-
-    /// Go `userExistsWithRetryVariants`: under the `SYSTEM` prefix an
-    /// unprefixed name resolves to its `SYSTEM.` account and is rewritten to
-    /// it; with no such account the exact name is still asked for.
-    #[test]
-    fn username_variants_resolve_to_the_prefixed_account() {
-        let policy = prefix("SYSTEM");
-        let accounts = ["SYSTEM.u1", "SYSTEM.keao.yang", "plain"];
-
-        let (exists, name, asked) = probe(&policy, &accounts, "u1");
-        assert!(exists.unwrap());
-        assert_eq!(name, "SYSTEM.u1");
-        assert_eq!(asked, ["SYSTEM.u1"]);
-
-        let (exists, name, _) = probe(&policy, &accounts, "keao.yang");
-        assert!(exists.unwrap());
-        assert_eq!(name, "SYSTEM.keao.yang");
-
-        // A prefixed name has no variant: one exact lookup.
-        let (exists, name, asked) = probe(&policy, &accounts, "SYSTEM.u1");
-        assert!(exists.unwrap());
-        assert_eq!(name, "SYSTEM.u1");
-        assert_eq!(asked, ["SYSTEM.u1"]);
-
-        // A variant that does not exist falls back to the exact name.
-        let (exists, name, asked) = probe(&policy, &accounts, "plain");
-        assert!(exists.unwrap());
-        assert_eq!(name, "plain");
-        assert_eq!(asked, ["SYSTEM.plain", "plain"]);
-    }
-
-    /// Go `skipExactUsernameLookup`: a one-dot name with another keyspace's
-    /// prefix is never looked up exactly, so it does not exist here even
-    /// when that account row is present; a two-dot name is.
-    #[test]
-    fn another_keyspaces_prefixed_name_skips_the_exact_lookup() {
-        let policy = prefix("SYSTEM");
-        let accounts = ["OTHER.u1", "a.b.c"];
-        assert!(skip_exact_username_lookup(&policy, "OTHER.u1"));
-        let (exists, name, asked) = probe(&policy, &accounts, "OTHER.u1");
-        assert!(!exists.unwrap());
-        assert_eq!(name, "OTHER.u1");
-        assert_eq!(asked, ["SYSTEM.OTHER.u1"]);
-
-        assert!(!skip_exact_username_lookup(&policy, "a.b.c"));
-        let (exists, _, asked) = probe(&policy, &accounts, "a.b.c");
-        assert!(exists.unwrap());
-        assert_eq!(asked, ["SYSTEM.a.b.c", "a.b.c"]);
-    }
-
-    /// Outside Starter (Go's `defaultUsernamePolicy`), and under an empty
-    /// prefix, the lookup is exactly Go `userExists`.
-    #[test]
-    fn the_default_policy_looks_up_the_exact_name() {
-        for policy in [tidb_keyspace::UsernamePolicy::Default, prefix("")] {
-            assert!(!skip_exact_username_lookup(&policy, "OTHER.u1"));
-            let (exists, name, asked) = probe(&policy, &["u1"], "u1");
-            assert!(exists.unwrap());
-            assert_eq!(name, "u1");
-            assert_eq!(asked, ["u1"]);
-            let (exists, _, asked) = probe(&policy, &["u1"], "OTHER.u1");
-            assert!(!exists.unwrap());
-            assert_eq!(asked, ["OTHER.u1"]);
-        }
-    }
-}

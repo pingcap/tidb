@@ -127,9 +127,17 @@ impl GcStorage {
 impl DumpFileStorage for GcStorage {
     fn walk_dir(&self, sub_dir: &str) -> Result<Vec<String>, PlanReplayerError> {
         // Go `gcDumpFilesByPath`: `WalkDir` with `SubDir`, every file name.
+        let storage = match Self::storage() {
+            Ok(storage) => storage,
+            Err(error) => {
+                tidb_logutil::with_category(&tidb_logutil::bg_logger(), "dumpFileGcChecker")
+                    .warn("get global ext storage failed", &[tidb_logutil::zap_error(error)]);
+                return Ok(Vec::new());
+            }
+        };
         let mut names = Vec::new();
         let option = tidb_objstore::storeapi::WalkOption { sub_dir: sub_dir.to_owned(), ..Default::default() };
-        Self::storage()?
+        storage
             .walk_dir(&tidb_gocontext::Context::background(), Some(&option), &mut |name, _| {
                 names.push(name.to_owned());
                 Ok(())
@@ -192,7 +200,8 @@ impl PlanReplayerRuntime {
             let stop = Arc::clone(&stop);
             threads.push(
                 tidb_worker_stack::sql_worker_thread("plan-replayer-collect")
-                    .spawn(in_keyspace(Box::new(tidb_util::misc::recovered("domain", "PlanReplayerTaskCollectHandle", move || {
+                    .spawn(in_keyspace(Box::new(tidb_util::misc::recovered("domain", "PlanReplayerTaskCollectHandle", tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "PlanReplayerTaskCollectHandle exited.", move || {
+                        tidb_logutil::bg_logger().info("PlanReplayerTaskCollectHandle started", &[]);
                         while !stop.wait(PLAN_REPLAYER_HANDLE_LEASE) {
                             if let Err(error) = handle.collector.collect_plan_replayer_task() {
                                 tidb_logutil::bg_logger().warn(
@@ -201,7 +210,7 @@ impl PlanReplayerRuntime {
                                 );
                             }
                         }
-                    }))))
+                    })))))
                     .expect("plan replayer collector spawns"),
             );
         }
@@ -212,13 +221,14 @@ impl PlanReplayerRuntime {
                 .performance
                 .plan_replayer_dump_worker_concurrency;
             for index in 0..workers {
+                tidb_logutil::bg_logger().info("planReplayerTaskDumpWorker started.", &[]);
                 let receiver = Arc::clone(&receiver);
                 let stop = Arc::clone(&stop);
                 let worker =
                     PlanReplayerTaskDumpWorker::new(sql.clone(), dumper.clone(), handle.dump_handle.get_task_status());
                 threads.push(
                     tidb_worker_stack::sql_worker_thread(format!("plan-replayer-dump-{index}"))
-                        .spawn(in_keyspace(Box::new(move || loop {
+                        .spawn(in_keyspace(Box::new(tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "planReplayerTaskDumpWorker exited.", move || loop {
                             if *stop.stopped.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
                                 return;
                             }
@@ -233,7 +243,7 @@ impl PlanReplayerRuntime {
                                 Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {}
                                 Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => return,
                             }
-                        })))
+                        }))))
                         .expect("plan replayer dump worker spawns"),
                 );
             }
@@ -260,12 +270,13 @@ impl PlanReplayerRuntime {
             if !lease.is_zero() {
                 threads.push(
                     tidb_worker_stack::sql_worker_thread("dump-file-gc")
-                        .spawn(in_keyspace(Box::new(tidb_util::misc::recovered("domain", "dumpFileGcCheckerLoop", move || {
+                        .spawn(in_keyspace(Box::new(tidb_util::misc::recovered("domain", "dumpFileGcCheckerLoop", tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "dumpFileGcChecker exited.", move || {
+                            tidb_logutil::bg_logger().info("dumpFileGcChecker started", &[]);
                             while !stop.wait(lease) {
                                 let retention = chrono::Duration::nanoseconds(tidb_vardef::plan_replayer_file_retention_time());
                                 checker.gc_dump_files(&storage, chrono::Utc::now(), retention, chrono::Duration::days(7));
                             }
-                        }))))
+                        })))))
                         .expect("dump file gc checker spawns"),
                 );
             }

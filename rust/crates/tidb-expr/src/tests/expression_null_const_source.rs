@@ -139,11 +139,7 @@ fn test_correlated_decorrelate_requires_schema() {
 /// - the RET TYPE never matters, only the datum kind.
 #[test]
 fn test_is_binary_literal_kind_membership() {
-    /// Go `IsBinaryLiteral`: `con.Value.Kind() == types.KindBinaryLiteral`,
-    /// reachable only for `*Constant`.
-    fn is_binary_literal(expr: &Expression) -> bool {
-        matches!(expr, Expression::Constant(con) if matches!(con.value, Datum::BinaryLiteral(_)))
-    }
+    use crate::builtin::is_binary_literal;
 
     // Columns are never binary literals whatever their declared type.
     for code in [

@@ -199,7 +199,7 @@ pub struct LoadDataStmt {
 }
 
 impl LoadDataStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("LOAD DATA ");
         if self.low_priority {
             out.push_str("LOW_PRIORITY ");
@@ -219,7 +219,7 @@ impl LoadDataStmt {
             LoadDataOnDuplicate::Ignore => out.push_str(" IGNORE"),
         }
         out.push_str(" INTO TABLE ");
-        push_name_path(out, &self.table);
+        crate::select::restore_table_name(&self.table, out, context);
         if let Some(charset) = &self.charset {
             out.push_str(" CHARACTER SET ");
             out.push_str(charset);

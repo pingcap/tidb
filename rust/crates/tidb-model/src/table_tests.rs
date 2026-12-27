@@ -721,7 +721,7 @@ fn time_fields_stop_on_custom_unmarshal_errors() {
     // time.Time.UnmarshalJSON returns directly: the later duplicate is not
     // visited, unlike a recoverable scalar type error.
     assert_eq!(window.repeat_interval, 1);
-    assert_eq!(window.window_start, go_zero_time());
+    assert_eq!(window.window_start, tidb_go_time_layout::go_zero_time());
 
     let decoded: StatsWindowSettings = serde_json::from_str(
         r#"{"WINDOW_START":"1970-01-01T00:00:00Z","window_start":null,"repeat_interval":3}"#,
@@ -845,8 +845,8 @@ fn stats_options_embedded_window() {
     )
     .unwrap();
     let window = present_null.stats_window_settings.as_ref().unwrap();
-    assert_eq!(window.window_start, go_zero_time());
-    assert_eq!(window.window_end, go_zero_time());
+    assert_eq!(window.window_start, tidb_go_time_layout::go_zero_time());
+    assert_eq!(window.window_end, tidb_go_time_layout::go_zero_time());
     assert_eq!(
         go_json(&present_null),
         r#"{"window_start":"0001-01-01T00:00:00Z","window_end":"0001-01-01T00:00:00Z","repeat_type":0,"repeat_interval":0,"auto_recalc":false,"column_choice":0,"column_list":null,"sample_num":0,"sample_rate":0,"buckets":0,"topn":0,"concurrency":0}"#
@@ -897,7 +897,7 @@ fn go_time_format() {
     assert_eq!(tidb_go_time_layout::format_rfc3339_nano(&fractional), "1970-01-01T00:00:00.5Z");
     let nanos = base + chrono::Duration::nanoseconds(123_456_789);
     assert_eq!(tidb_go_time_layout::format_rfc3339_nano(&nanos), "1970-01-01T00:00:00.123456789Z");
-    assert_eq!(tidb_go_time_layout::format_rfc3339_nano(&go_zero_time()), "0001-01-01T00:00:00Z");
+    assert_eq!(tidb_go_time_layout::format_rfc3339_nano(&tidb_go_time_layout::go_zero_time()), "0001-01-01T00:00:00Z");
 
     let offset = DateTime::parse_from_rfc3339("2026-08-08T12:00:00+05:30").unwrap();
     assert_eq!(tidb_go_time_layout::format_rfc3339_nano(&offset), "2026-08-08T12:00:00+05:30");

@@ -691,7 +691,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `:2183` "Fix issue #8189. If there are extra expressions generated
         // from `ORDER BY` clause, generate a `Projection` to remove them."
         if old_len != schema_len(&set_opr_plan) {
-            set_opr_plan = self.build_set_opr_trim_projection(set_opr_plan, old_len);
+            set_opr_plan = self.build_trim_projection(set_opr_plan, old_len);
         }
         // Go's `checkMaskingStateWrite` of the set operation's own clauses.
         self.check_masking_state_writes(&set_opr_plan, None)?;
@@ -708,37 +708,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             set_opr_plan = self.build_final_projection_with_masking(set_opr_plan, old_len, None)?;
         }
         Ok(self.try_to_build_sequence(current_layer_ctes, set_opr_plan))
-    }
-
-    /// `buildSetOpr`'s own trailing projection (`logical_plan_builder.go:2183`).
-    ///
-    /// Deliberately NOT [`PlanBuilder::build_trim_projection`], which is
-    /// `buildSelect`'s (`:4640`): this one RE-ALLOCATES every surviving
-    /// column's unique ID, because the columns it trims back to are the
-    /// union's own and a second reference to them under a different operator
-    /// must not share their identity.
-    fn build_set_opr_trim_projection(&mut self, plan: LogicalPlan, old_len: usize) -> LogicalPlan {
-        let (schema, names) = snapshot_schema_and_names(&plan);
-        let exprs: Vec<Expression> = schema
-            .columns
-            .iter()
-            .take(old_len)
-            .cloned()
-            .map(Expression::Column)
-            .collect();
-        let mut kept_columns: Vec<Column> = schema.columns.iter().take(old_len).cloned().collect();
-        for column in &mut kept_columns {
-            column.unique_id = self.column_ids.alloc();
-        }
-        let kept_names: Vec<FieldName> = names.iter().take(old_len).cloned().collect();
-        let mut projection = LogicalProjection::new(self.base(LogicalProjection::TYPE), exprs);
-        projection.base.set_children(vec![plan]);
-        projection
-            .base
-            .base
-            .set_schema(Some(Schema::new(kept_columns)));
-        projection.base.base.set_output_names(kept_names);
-        LogicalPlan::Projection(Box::new(projection))
     }
 }
 

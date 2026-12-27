@@ -19,21 +19,22 @@ use std::time::Duration;
 
 use crate::GlobalSysvars;
 
-use tidb_infoschema_issyncer::catalog_watch::{CatalogReloadError, Syncer, InfoCache};
+use tidb_infoschema_issyncer::catalog_watch::{Syncer, InfoCache};
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema_issyncer::real_tikv_catalog::reload;
 use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_stats_handle::bootstrap::InitialStatsLoad;
 use tidb_stats_handle_syncload::stats_watch::{
-    AsyncStatsLoader, SharedStats, StatsReloadError, StatsReloadReadResult, StatsReloader,
+    AsyncStatsLoader, SharedStats, StatsReloadReadResult,
 };
 use tidb_pd_client::{EtcdClient, EtcdWatcher, PRIVILEGE_UPDATE_KEY, SYSVAR_UPDATE_KEY};
 use tidb_store_driver_txn::transaction::StoreClient;
 
-use tidb_domain_core::cluster_privileges::PrivilegeReloader;
+use tidb_domain_core::cluster_privileges::PrivilegeEvent;
+use tidb_infoschema_issyncer::reload_signal::{ReloadError, ReloadLoop};
 use crate::domain::configured_user_store::ConfiguredUserStore;
 use tidb_domain_core::node_config::NodeConfig;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 pub(crate) mod schema_following;
 
@@ -66,11 +67,7 @@ pub fn apply_account_policies(
 /// every session's `Uptime` measures from process bootstrap.
 pub fn server_start_unix_timestamp() -> i64 {
     static START: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *START.get_or_init(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs() as i64)
-    })
+    *START.get_or_init(tidb_goruntime::time::unix_now)
 }
 
 /// This node's live account table over `global_vars`, the process's sysvar
@@ -109,7 +106,7 @@ pub fn new_privilege_handle(
 /// domain's system sessions ([`new_privilege_handle`]), then keeps it
 /// following the cluster.
 ///
-/// The returned [`PrivilegeReloader`], when present, must be kept alive for
+/// The returned [`ReloadLoop`], when present, must be kept alive for
 /// the node's whole run: dropping it stops the reload thread.
 ///
 /// # Errors
@@ -119,11 +116,11 @@ pub fn load_privilege_loop(
     config: &NodeConfig,
     users: &ConfiguredUserStore,
     domain: &Arc<tidb_domain_core::domain::Domain>,
-) -> Result<Option<PrivilegeReloader>, RunConfiguredNodeError> {
+) -> Result<Option<ReloadLoop<PrivilegeEvent>>, RunConfiguredNodeError> {
     if config.skip_grant_table {
         return Ok(None);
     }
-    let engine = |error: String| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error));
+    let engine = |error: String| RunConfiguredNodeError::Engine(MysqlError::unknown(error));
     crate::domain::cluster_session_node::init_privilege_loop_session(domain).map_err(engine)?;
     let accounts = users.accounts();
     // Go's handle starts empty: each user loads as it is first used
@@ -131,9 +128,9 @@ pub fn load_privilege_loop(
     // Ticks at Go `LoadPrivilegeLoop`'s fallback cadence
     // (pkg/domain/domain.go:1394-1396): ten minutes when the etcd watch is up
     // (the watch makes a peer's GRANT prompt), five when it is not.
-    PrivilegeReloader::spawn(
-        accounts,
+    tidb_domain_core::cluster_privileges::load_privilege_in_loop(
         privilege_reload_interval(!config.pd_endpoints.is_empty()),
+        Box::new(move |event| tidb_domain_core::cluster_privileges::priv_reload_event(&accounts, event)),
     )
     .map(Some)
     .map_err(|error| engine(error.to_string()))
@@ -145,7 +142,7 @@ fn load_cluster_sysvars_with_read(
     read: impl FnOnce() -> Result<Vec<(String, String)>, String>,
 ) -> Result<(), RunConfiguredNodeError> {
     let sysvars =
-        read().map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        read().map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     let fresh = crate::GlobalSysvars::from_cluster_rows(sysvars);
     users.global_vars().replace_from(&fresh);
     Ok(())
@@ -157,7 +154,7 @@ fn load_cluster_sysvars_with_read(
 /// in bootstrap mode; an upgrade runs `InitMDLVariableForUpgrade` itself),
 /// then `initGlobalVarFromSystemDB` the bootstrap-persisted system time zone.
 /// The sysvar cache itself is the domain's (`LoadSysVarCacheLoop`, started by
-/// [`tidb_domain_core::cluster_sysvar_seam::SysvarReloader::spawn`]).
+/// [`tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop`]).
 pub fn init_startup_variables_from_cluster<S>(
     opener: &TikvStorage<S>,
     start_mode: tidb_ddl::StartMode,
@@ -174,7 +171,7 @@ where
         crate::upgrade_run::init_mdl_for_bootstrap(&store, start_mode).map(drop)
     };
     initialized.map_err(|error| {
-        RunConfiguredNodeError::Engine(SqlQueryError::unknown(format!(
+        RunConfiguredNodeError::Engine(MysqlError::unknown(format!(
             "init metadata lock before starting domain failed: {error}"
         )))
     })?;
@@ -200,7 +197,7 @@ pub fn init_global_var_from_system_db<S>(
 where
     S: StoreClient,
 {
-    let engine = |error: String| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error));
+    let engine = |error: String| RunConfiguredNodeError::Engine(MysqlError::unknown(error));
     // we have to use a separate Domain to init the global variables, and then
     // close it. as we are using a captured new_collate setting inside TableCommon
     // now, otherwise, the captured new_collate setting in TableCommon is still
@@ -238,14 +235,14 @@ where
         crate::upgrade_run::MdlInitPolicy::EnableOnNull,
     )
     .map(drop)
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))
+    .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))
 }
 
 fn initialize_cluster_system_tz_with_read(
     read: impl FnOnce() -> Result<String, String>,
 ) -> Result<(), RunConfiguredNodeError> {
     let system_tz =
-        read().map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        read().map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     tidb_timeutil::set_system_tz(&system_tz);
     Ok(())
 }
@@ -255,8 +252,8 @@ fn prepare_cluster_sysvar_runtime_with_reads(
     config: &NodeConfig,
     users: &ConfiguredUserStore,
     startup_read: impl FnOnce() -> Result<Vec<(String, String)>, String>,
-    reload_read: tidb_domain_core::cluster_sysvar_seam::SysvarReloadRead,
-) -> Result<Option<tidb_domain_core::cluster_sysvar_seam::SysvarReloader>, RunConfiguredNodeError> {
+    reload_read: Box<dyn FnMut() -> Result<Vec<(String, String)>, String> + Send>,
+) -> Result<Option<ReloadLoop>, RunConfiguredNodeError> {
     load_cluster_sysvars_with_read(users, startup_read)?;
     spawn_cluster_sysvar_reloader_with_read(config, users, reload_read)
 }
@@ -265,16 +262,18 @@ fn prepare_cluster_sysvar_runtime_with_reads(
 fn spawn_cluster_sysvar_reloader_with_read(
     config: &NodeConfig,
     users: &ConfiguredUserStore,
-    read: tidb_domain_core::cluster_sysvar_seam::SysvarReloadRead,
-) -> Result<Option<tidb_domain_core::cluster_sysvar_seam::SysvarReloader>, RunConfiguredNodeError> {
-    tidb_domain_core::cluster_sysvar_seam::SysvarReloader::spawn_with_read(
-        users.global_vars(),
+    mut read: Box<dyn FnMut() -> Result<Vec<(String, String)>, String> + Send>,
+) -> Result<Option<ReloadLoop>, RunConfiguredNodeError> {
+    let live = users.global_vars();
+    tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_in_loop(
         sysvar_reload_interval(config.schema_lease),
-        tidb_domain_core::cluster_sysvar_seam::SysvarPublicationFence::default(),
-        read,
+        Box::new(move || {
+            live.replace_from(&crate::GlobalSysvars::from_cluster_rows(read()?));
+            Ok(true)
+        }),
     )
     .map(Some)
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))
+    .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string())))
 }
 
 /// Go `LoadSysVarCacheLoop`'s fallback tick: a fixed 30 seconds.
@@ -317,7 +316,7 @@ pub enum RunConfiguredNodeError {
     /// The process SIGINT/SIGTERM handler could not be installed.
     Signal(std::io::Error),
     /// Production query-authority construction failed.
-    Engine(SqlQueryError),
+    Engine(MysqlError),
     /// Listener or connection runtime failed (the server's `SqlNodeError`).
     Node(Box<dyn std::error::Error + Send + Sync>),
     /// Process authority shutdown failed after the node drained (Go

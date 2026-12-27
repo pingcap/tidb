@@ -44,7 +44,7 @@ use crate::cluster_ddl::ExchangePartitionValidation;
 use tidb_ddl_build::plan_error::DdlPlanError;
 use crate::ddl_job_scheduler::{must_reload_schemas, SchemaLoader};
 use tidb_ddl_systable::MinJobIdRefresher;
-use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
+use tidb_terror::MysqlError;
 use tidb_tracing::TraceCategory;
 use tidb_infoschema_issyncer::real_tikv_catalog::reload;
 use crate::real_tikv_ddl::{
@@ -62,7 +62,6 @@ use tidb_table::tables::{RowDecodeContext, TableHandle};
 use tidb_pd_client::EtcdClient;
 
 use crate::real_tikv_ddl::cluster_ddl_error;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_table::table_from_meta::{cluster_table, AutoIdSource};
 
 /// This node's one route to the cluster's stored schema.
@@ -84,7 +83,7 @@ pub trait ClusterDdl: Send + Sync {
         table_id: i64,
         available: bool,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.AlterTable`.
     fn alter_table(
@@ -92,7 +91,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &tidb_ast::AlterTableStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.RecoverSchema`.
     fn recover_schema(
@@ -101,7 +100,7 @@ pub trait ClusterDdl: Send + Sync {
         new_name: &str,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.RecoverTable`.
     fn recover_table(
@@ -112,7 +111,7 @@ pub trait ClusterDdl: Send + Sync {
         flashback: bool,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.DropIndex`.
     fn drop_index(
@@ -120,7 +119,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &tidb_ast::DropIndexStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.CreateIndex`.
     fn create_index(
@@ -128,7 +127,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &tidb_ast::CreateIndexStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.AlterTableSetTiFlashReplica`.
     fn alter_table_set_tiflash_replica(
@@ -140,7 +139,7 @@ pub trait ClusterDdl: Send + Sync {
         reset_available: bool,
         hypo: bool,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.AlterSchema`.
     fn alter_schema(
@@ -148,28 +147,28 @@ pub trait ClusterDdl: Send + Sync {
         name: &str,
         options: &[tidb_ast::DatabaseOption],
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.DropPlacementPolicy`.
     fn drop_placement_policy(
         &self,
         statement: &tidb_ast::DropPlacementPolicyStmt,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.AlterPlacementPolicy`.
     fn alter_placement_policy(
         &self,
         statement: &tidb_ast::AlterPlacementPolicyStmt,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.CreatePlacementPolicy`.
     fn create_placement_policy(
         &self,
         statement: &tidb_ast::CreatePlacementPolicyStmt,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.RefreshMeta`.
     fn refresh_meta(
@@ -179,7 +178,7 @@ pub trait ClusterDdl: Send + Sync {
         involved_db: &str,
         involved_table: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.AlterTableMode`.
     fn alter_table_mode(
@@ -188,7 +187,7 @@ pub trait ClusterDdl: Send + Sync {
         schema_id: i64,
         table_id: i64,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.LockTables`: the session's locks change through
     /// `context.table_lock_context()`.
@@ -197,14 +196,14 @@ pub trait ClusterDdl: Send + Sync {
         locks: &[tidb_ast::TableLock],
         current_db: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.UnlockTables` over the session's held locks.
     fn unlock_tables(
         &self,
         unlock_tables: Vec<tidb_model::TableLockTpInfo>,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.CleanupTableLock`.
     fn cleanup_table_lock(
@@ -212,7 +211,7 @@ pub trait ClusterDdl: Send + Sync {
         tables: &[tidb_ast::NamePath],
         current_db: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.CreateMaskingPolicy`.
     fn create_masking_policy(
@@ -220,7 +219,7 @@ pub trait ClusterDdl: Send + Sync {
         stmt: &tidb_ast::CreateMaskingPolicyStmt,
         current_db: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go master `executor.CreateMaterializedViewLog`.
     fn create_materialized_view_log(
@@ -228,7 +227,7 @@ pub trait ClusterDdl: Send + Sync {
         stmt: &tidb_ast::CreateMaterializedViewLogStmt,
         current_db: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.CreateView` after `DDLExec.executeCreateView` resolves its body.
     fn create_view(
@@ -238,14 +237,14 @@ pub trait ClusterDdl: Send + Sync {
         or_replace: bool,
         info: &tidb_model::TableInfo,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.DoDDLJobWrapper` for an executor's already-built job.
     fn do_ddl_job_wrapper(
         &self,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
         job: crate::JobWrapper,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.CreateSchemaWithInfo`.
     fn create_schema_with_info(
@@ -253,7 +252,7 @@ pub trait ClusterDdl: Send + Sync {
         info: tidb_model::DBInfo,
         on_exist: crate::OnExist,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.CreateTableWithInfo` (BR restore's entry point).
     fn create_table_with_info(
@@ -263,7 +262,7 @@ pub trait ClusterDdl: Send + Sync {
         involving_ref: &[tidb_model::InvolvingSchemaInfo],
         config: crate::CreateTableConfig,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.BatchCreateTableWithInfo` (BR restore's entry point).
     fn batch_create_table_with_info(
@@ -272,7 +271,7 @@ pub trait ClusterDdl: Send + Sync {
         infos: Vec<tidb_model::TableInfo>,
         config: crate::CreateTableConfig,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.CreatePlacementPolicyWithInfo` (BR restore's entry point).
     fn create_placement_policy_with_info(
@@ -280,7 +279,7 @@ pub trait ClusterDdl: Send + Sync {
         policy: tidb_model::PolicyInfo,
         on_exist: crate::OnExist,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.CreateSchema`.
     fn create_schema(
@@ -289,7 +288,7 @@ pub trait ClusterDdl: Send + Sync {
         if_not_exists: bool,
         options: &[tidb_ast::DatabaseOption],
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.CreateTable`.
     fn create_table(
@@ -297,7 +296,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &tidb_ast::CreateTableStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.CreateSequence`.
     fn create_sequence(
@@ -305,7 +304,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &tidb_ast::CreateSequenceStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.AlterSequence`.
     fn alter_sequence(
@@ -313,7 +312,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &tidb_ast::AlterSequenceStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.RepairTable`.
     fn repair_table(
@@ -321,7 +320,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &tidb_ast::RepairTableStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.TruncateTable`.
     fn truncate_table(
@@ -329,7 +328,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &[tidb_ast::Name],
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.DropTable`.
     fn drop_table(
@@ -337,7 +336,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &tidb_ast::DropTableStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go master `executor.DropMaterializedViewLog`.
     fn drop_materialized_view_log(
@@ -345,7 +344,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &tidb_ast::DropMaterializedViewLogStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go master `executor.AlterMaterializedView`.
     fn alter_materialized_view(
@@ -353,7 +352,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &tidb_ast::AlterMaterializedViewStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go master `executor.DropMaterializedView`.
     fn drop_materialized_view(
@@ -361,7 +360,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &tidb_ast::DropMaterializedViewStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go master `executor.CreateMaterializedViewShadowTable`.
     fn create_materialized_view_shadow_table(
@@ -370,8 +369,8 @@ pub trait ClusterDdl: Send + Sync {
         _schema_name: &str,
         _shadow: tidb_model::TableInfo,
         _context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("materialized view complete out-of-place refresh is not supported"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("materialized view complete out-of-place refresh is not supported"))
     }
 
     /// Go master `executor.DropMaterializedViewShadowTable`.
@@ -380,8 +379,8 @@ pub trait ClusterDdl: Send + Sync {
         _schema_name: &str,
         _shadow_name: &str,
         _context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("materialized view complete out-of-place refresh is not supported"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("materialized view complete out-of-place refresh is not supported"))
     }
 
     /// Go master `executor.RefreshMaterializedViewCompleteOutOfPlaceCutover`.
@@ -392,8 +391,8 @@ pub trait ClusterDdl: Send + Sync {
         _view_name: &str,
         _args: tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
         _context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("materialized view complete out-of-place refresh is not supported"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("materialized view complete out-of-place refresh is not supported"))
     }
 
     /// Go master `executor.CreateMaterializedView`.
@@ -402,7 +401,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &tidb_ast::CreateMaterializedViewStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go master `executor.AlterMaterializedViewLog`.
     fn alter_materialized_view_log(
@@ -410,7 +409,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &tidb_ast::AlterMaterializedViewLogStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.DropSequence`.
     fn drop_sequence(
@@ -418,7 +417,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &tidb_ast::DropSequenceStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.RenameTable`.
     fn rename_table(
@@ -426,7 +425,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &tidb_ast::RenameTableStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.DropView`.
     fn drop_view(
@@ -435,7 +434,7 @@ pub trait ClusterDdl: Send + Sync {
         if_exists: bool,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `executor.DropSchema`.
     fn drop_schema(
@@ -443,7 +442,7 @@ pub trait ClusterDdl: Send + Sync {
         name: &str,
         if_exists: bool,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError>;
+    ) -> Result<ClusterDdlReport, MysqlError>;
 
     /// Go `DDLExec.Next`: dispatch the AST to the owning executor method.
     fn execute_ddl(
@@ -451,7 +450,7 @@ pub trait ClusterDdl: Send + Sync {
         statement: &tidb_ast::Stmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         if let tidb_ast::Stmt::Ddl(ddl) = statement {
             return match &**ddl {
                 tidb_ast::DdlStmt::AlterTable(statement) => {
@@ -570,12 +569,12 @@ pub trait ClusterDdl: Send + Sync {
                 tidb_ast::DdlStmt::DropDatabase { name, if_exists } => {
                     self.drop_schema(name, *if_exists, context)
                 }
-                _ => Err(SqlQueryError::unknown(
+                _ => Err(MysqlError::unknown(
                     "statement has no DDL executor method",
                 )),
             };
         }
-        Err(SqlQueryError::unknown(
+        Err(MysqlError::unknown(
             "statement has no DDL executor method",
         ))
     }
@@ -616,37 +615,23 @@ pub trait ClusterDdl: Send + Sync {
     /// Go `infoschema.GetTiFlashStoreCount(ctx.GetStore())`: the TiFlash
     /// stores PD lists, which `checkTiFlashReplicaCount` bounds a replica
     /// count by.
-    fn tiflash_store_count(&self) -> Result<u64, SqlQueryError>;
+    fn tiflash_store_count(&self) -> Result<u64, MysqlError>;
 }
 
 pub(crate) use tidb_logutil::zap_error;
 
 /// Go `jobV2FirstVer`: every TiDB at or above it runs job version 2.
-const JOB_V2_FIRST_VER: (u64, u64, u64) = (8, 4, 0);
+const JOB_V2_FIRST_VER: &str = "8.4.0";
 /// Go `globalIdxV1FirstVer`: every TiDB at or above it reads the global
 /// index V1 key format (the partition ID in a non-unique global key).
-const GLOBAL_IDX_V1_FIRST_VER: (u64, u64, u64) = (8, 5, 6);
+const GLOBAL_IDX_V1_FIRST_VER: &str = "8.5.6";
 /// Go `modernECDSASessionTokenVer`: every TiDB at or above it verifies only
 /// digest-signed ECDSA session tokens.
-const MODERN_ECDSA_SESSION_TOKEN_VER: (u64, u64, u64) = (8, 5, 9);
+const MODERN_ECDSA_SESSION_TOKEN_VER: &str = "8.5.9";
 /// Go `detectClassicCompatibilityInterval`, a `var` its test shortens:
 /// nanoseconds.
 static DETECT_CLASSIC_COMPATIBILITY_INTERVAL: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(10_000_000_000);
-
-/// Go `semver.NewVersion` with the pre-release cleared, as
-/// `detectAndUpdateJobVersionOnce` compares it: `MAJOR.MINOR.PATCH`, an
-/// optional `-pre-release` and `+build`.
-fn parse_release_version(text: &str) -> Option<(u64, u64, u64)> {
-    let core = text.split('+').next()?.split('-').next()?;
-    let mut parts = core.split('.');
-    let version = (
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-    );
-    parts.next().is_none().then_some(version)
-}
 
 /// Whether Go's detection has nothing left to wait for.
 fn classic_compatibility_settled() -> bool {
@@ -686,26 +671,37 @@ fn detect_and_update_classic_compatibility_once(
             all_support_v2 = false;
             all_support_global_idx_v1 = false;
             all_support_modern_ecdsa = false;
+            // see https://github.com/pingcap/tidb/issues/31823
+            tidb_ddl_logutil::sample_logger().warn(
+                "unknown server version, might be changed directly in config",
+                &[tidb_log::Field::string("version", tidb_version.to_string())],
+            );
             break;
         };
         let release = tidb_version[index + tidb_mysql::consts::VersionSeparator.len()..]
             .trim_start_matches('v');
-        let Some(version) = parse_release_version(release) else {
-            all_support_v2 = false;
-            all_support_global_idx_v1 = false;
-            all_support_modern_ecdsa = false;
-            break;
+        let mut version = match tidb_go_semver::new_version(release) {
+            Ok(version) => version,
+            Err(error) => {
+                all_support_v2 = false;
+                all_support_global_idx_v1 = false;
+                all_support_modern_ecdsa = false;
+                tidb_ddl_logutil::sample_logger().warn(
+                    "parse server version failed",
+                    &[
+                        tidb_log::Field::string("version", tidb_version.to_string()),
+                        tidb_log::Field::string("err", error),
+                    ],
+                );
+                break;
+            }
         };
         // All compatibility checks ignore pre-release labels.
-        if version < JOB_V2_FIRST_VER {
-            all_support_v2 = false;
-        }
-        if version < GLOBAL_IDX_V1_FIRST_VER {
-            all_support_global_idx_v1 = false;
-        }
-        if version < MODERN_ECDSA_SESSION_TOKEN_VER {
-            all_support_modern_ecdsa = false;
-        }
+        version.pre_release.clear();
+        let older_than = |first: &str| version.less_than(&tidb_go_semver::new(first));
+        all_support_modern_ecdsa &= !older_than(MODERN_ECDSA_SESSION_TOKEN_VER);
+        all_support_v2 &= !older_than(JOB_V2_FIRST_VER);
+        all_support_global_idx_v1 &= !older_than(GLOBAL_IDX_V1_FIRST_VER);
         if !all_support_v2 && !all_support_global_idx_v1 {
             break;
         }
@@ -715,10 +711,26 @@ fn detect_and_update_classic_compatibility_once(
     } else {
         tidb_model::JobVersion::V1
     };
+    let logger = tidb_ddl_logutil::ddl_logger();
     if tidb_model::get_job_ver_in_use() != target {
+        logger.info(
+            "change job version in use",
+            &[
+                tidb_log::Field::string("old", tidb_model::get_job_ver_in_use().to_string()),
+                tidb_log::Field::string("new", target.to_string()),
+            ],
+        );
         tidb_model::set_job_ver_in_use(target);
     }
-    if tidb_model::index::get_global_index_v_1_supported() != all_support_global_idx_v1 {
+    let global_idx_v1_supported = tidb_model::index::get_global_index_v_1_supported();
+    if global_idx_v1_supported != all_support_global_idx_v1 {
+        logger.info(
+            "change global index V1 support",
+            &[
+                tidb_log::Field::new("old", tidb_log::Value::Bool(global_idx_v1_supported)),
+                tidb_log::Field::new("new", tidb_log::Value::Bool(all_support_global_idx_v1)),
+            ],
+        );
         tidb_model::index::set_global_index_v_1_supported(all_support_global_idx_v1);
     }
     if all_support_modern_ecdsa && !tidb_vardef::is_legacy_ecdsa_session_token_disabled() {
@@ -729,7 +741,7 @@ fn detect_and_update_classic_compatibility_once(
         // one-way security transition rather than a token-lifetime grace
         // period.
         tidb_vardef::set_legacy_ecdsa_session_token_disabled(true);
-        tidb_ddl_logutil::ddl_logger().info("disabled legacy ECDSA session tokens after cluster upgrade", &[]);
+        logger.info("disabled legacy ECDSA session tokens after cluster upgrade", &[]);
     }
     Ok(())
 }
@@ -848,6 +860,20 @@ fn detect_and_update_classic_compatibility(
     if classic_compatibility_settled() {
         return None;
     }
+    tidb_ddl_logutil::ddl_logger().info(
+        "cluster compatibility checks remain pending, start detecting",
+        &[
+            tidb_log::Field::string("current", tidb_model::get_job_ver_in_use().to_string()),
+            tidb_log::Field::new(
+                "globalIndexV1Supported",
+                tidb_log::Value::Bool(tidb_model::index::get_global_index_v_1_supported()),
+            ),
+            tidb_log::Field::new(
+                "legacyECDSASessionTokenDisabled",
+                tidb_log::Value::Bool(tidb_vardef::is_legacy_ecdsa_session_token_disabled()),
+            ),
+        ],
+    );
     let (stop, stopped) = unbounded::<()>();
     let server_info = Arc::clone(server_info);
     let worker = tidb_worker_stack::sql_worker_thread("ddl-detect-job-version")
@@ -879,7 +905,14 @@ fn detect_and_update_classic_compatibility(
 
 use tidb_ddl_util::DDL_OWNER_KEY;
 const ADDING_DDL_JOB_NOTIFY_KEY: &[u8] = tidb_ddl_util::ADDING_DDL_JOB_NOTIFY_KEY.as_bytes();
-const DDL_SCHEDULER_INTERVAL: Duration = Duration::from_secs(1);
+/// Go `schedulerLoopRetryInterval`.
+const SCHEDULER_LOOP_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Go `dispatchLoopWaitingDuration` (job_scheduler.go). Its `init`: "In test
+/// the wait duration can be reduced to make test case run faster".
+fn dispatch_loop_waiting_duration() -> Duration {
+    Duration::from_millis(if tidb_intest::in_test() { 50 } else { 1000 })
+}
 
 /// Go `WaitTimeWhenErrorOccurred` (job_worker.go): how long a job waits
 /// before retrying a step that failed, in nanoseconds.
@@ -895,6 +928,13 @@ pub fn get_wait_time_when_error_occurred() -> Duration {
 /// Go `SetWaitTimeWhenErrorOccurred`.
 pub fn set_wait_time_when_error_occurred(dur: Duration) {
     WAIT_TIME_WHEN_ERROR_OCCURRED.store(i64::try_from(dur.as_nanos()).unwrap_or(i64::MAX), Ordering::Relaxed);
+}
+
+/// The `ddl.SetWaitTimeWhenErrorOccurred` of Go's ddl `main_test.go`s, for
+/// the shared mock stores: a failed step is retried soon, unless the test
+/// already chose its own wait.
+pub fn shorten_wait_time_when_error_occurred_for_test() {
+    let _ = WAIT_TIME_WHEN_ERROR_OCCURRED.compare_exchange(1_000_000_000, 10_000_000, Ordering::Relaxed, Ordering::Relaxed);
 }
 
 /// Go `generalWorkerCnt`.
@@ -1110,19 +1150,28 @@ fn check_and_update_cluster_state(
     if !event && !need_update {
         return Ok(false);
     }
+    let logger = tidb_ddl_logutil::ddl_logger();
+    let old_state = server_state.is_upgrading_state();
     let state = server_state.get_global_state(context).map_err(|error| {
-        tidb_ddl_logutil::ddl_logger().warn("get global state failed", &[zap_error(&error)]);
+        logger.warn("get global state failed", &[zap_error(&error)]);
         error.to_string()
     })?;
+    logger.info(
+        "get global state and global state change",
+        &[
+            tidb_log::Field::new("oldState", tidb_log::Value::Bool(old_state)),
+            tidb_log::Field::new("currState", tidb_log::Value::Bool(server_state.is_upgrading_state())),
+        ],
+    );
     let op = if state.state == tidb_ddl_serverstate::STATE_UPGRADING {
         tidb_owner::OpType::SYNC_UPGRADING_STATE
     } else {
         tidb_owner::OpType::NONE
     };
     owner.set_owner_op_value(&tidb_owner::Context::background(), op).inspect_err(|error| {
-        tidb_ddl_logutil::ddl_logger()
-            .warn("the owner sets global state to owner operator value failed", &[zap_error(error)]);
+        logger.warn("the owner sets global state to owner operator value failed", &[zap_error(error)]);
     })?;
+    logger.info("the owner sets owner operator value", &[tidb_log::Field::string("ownerOp", op.to_string())]);
     Ok(!watching)
 }
 
@@ -1176,7 +1225,7 @@ where
     /// Go `ddlCtx.autoidCli`, bound once the node has its AutoID service.
     auto_ids: Arc<std::sync::OnceLock<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>>,
     /// Go `ddlCtx.startMode`.
-    start_mode: crate::StartMode,
+    start_mode: std::sync::OnceLock<crate::StartMode>,
     /// Go `ddlCtx.schemaVersionManager`.
     schema_ver: Arc<crate::SchemaVersionManager>,
     /// Go `ownerListener.ddlExecutor`'s job submitter, which the owner's
@@ -1189,6 +1238,11 @@ impl<S> PersistedDdlScheduler<S>
 where
     S: StoreClient,
 {
+    /// Go `executor.startMode`, which `ddl.Start` sets.
+    pub(crate) fn start_mode(&self) -> crate::StartMode {
+        self.start_mode.get().copied().unwrap_or(crate::StartMode::Normal)
+    }
+
     fn notify(&self) {
         let (generation, condvar) = &*self.wake;
         let mut generation = generation
@@ -1237,7 +1291,7 @@ where
         schema_ver: Arc<crate::SchemaVersionManager>,
         submitter: Option<crate::job_submitter::JobSubmitter>,
     ) {
-        must_reload_schemas(schema_sync.as_ref(), &stopped, DDL_SCHEDULER_INTERVAL);
+        must_reload_schemas(schema_sync.as_ref(), &stopped, SCHEDULER_LOOP_RETRY_INTERVAL);
         if stop.load(Ordering::Acquire) {
             return;
         }
@@ -1269,8 +1323,13 @@ where
         let mut need_update_state = loop {
             match check_state(true) {
                 Ok(need_update) => break need_update,
-                Err(_) if stopped.recv_timeout(Duration::from_secs(3)) == Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {}
-                Err(_) => break true,
+                Err(error) => {
+                    tidb_ddl_logutil::ddl_logger().warn("scheduleLoop failed, retrying", &[zap_error(error)]);
+                    if stopped.recv_timeout(Duration::from_secs(3)) != Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) {
+                        tidb_ddl_logutil::ddl_logger().info("scheduleLoop quit due to context done", &[]);
+                        break true;
+                    }
+                }
             }
         };
         // Go `jobScheduler.runningJobs` and its worker pools: each job runs
@@ -1288,7 +1347,7 @@ where
         let mut se: Option<(Arc<tidb_ddl_session::DynPool>, Arc<dyn tidb_ddl_session::SessionContext>)> =
             None;
         let trace_ctx = tidb_traceevent::recorded_context(&tikv_client::trace::TraceContext::new());
-        while !stop.load(Ordering::Acquire) {
+        let mut schedule = || while !stop.load(Ordering::Acquire) {
             // The wake generation is read BEFORE the jobs are loaded: a job
             // submitted while this pass runs bumps it, and the wait below then
             // returns at once instead of sleeping a whole interval with the
@@ -1347,6 +1406,10 @@ where
                 Ok(jobs) => {
                     for (reorg_job, job_w) in jobs {
                         let job = job_w.job.as_ref().expect("loaded job").read().clone();
+                        tidb_intest::assert_with_message(
+                            job.version > tidb_model::JobVersion::default(),
+                            "job version should be greater than 0",
+                        );
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
@@ -1520,7 +1583,7 @@ where
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let (guard, _) = condvar
-                    .wait_timeout_while(guard, DDL_SCHEDULER_INTERVAL, |generation| {
+                    .wait_timeout_while(guard, dispatch_loop_waiting_duration(), |generation| {
                         !stop.load(Ordering::Acquire) && *generation == observed
                     })
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1537,6 +1600,15 @@ where
                     break;
                 }
             }
+        };
+        // Go `s.wg.RunWithLog(s.scheduleLoop)`: a panic ends the loop alone;
+        // the rest runs until `close`.
+        tidb_logutil::run_with_log(|| {
+            schedule();
+            tidb_ddl_logutil::ddl_logger().info("scheduleLoop quit due to context canceled", &[]);
+        });
+        if !stop.load(Ordering::Acquire) {
+            let _ = stopped.recv();
         }
         if let Some((pool, sess_ctx)) = se {
             pool.put(sess_ctx);
@@ -1616,7 +1688,7 @@ where
                 let session_pool = Arc::clone(&self.session_pool);
                 let region_store = Arc::clone(&self.region_store);
                 let auto_ids = Arc::clone(&self.auto_ids);
-                let start_mode = self.start_mode;
+                let start_mode = self.start_mode();
                 let schema_ver = Arc::clone(&self.schema_ver);
                 let submitter = self.submitter.get().cloned();
                 let owner = self
@@ -1683,6 +1755,7 @@ where
     /// Whether `owner` is the process's owner manager (Go
     /// `getOwnerManager`), whose session outlives this DDL.
     owner_is_global: bool,
+    server_info: Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>,
     server_state: Arc<dyn Syncer>,
     /// Go `ddl.cancel` of the context the state syncer runs under.
     server_state_cancel: tidb_gocontext::CancelFunc,
@@ -1690,8 +1763,8 @@ where
     /// statement still waiting for its job (`DoDDLJobWrapper`).
     ctx: GoContext,
     min_job_id_refresher: Arc<MinJobIdRefresher>,
-    min_job_id_stop: Sender<()>,
-    min_job_id_worker: Mutex<Option<JoinHandle<()>>>,
+    /// Go `ddl.Start`'s `minJobIDRefresher.Start`.
+    min_job_id_worker: Mutex<Option<(Sender<()>, JoinHandle<()>)>>,
     /// Go `ddl.Start`'s `CleanUpTempDirLoop`, while the ingest environment
     /// is initialized.
     clean_up_temp_dir_loop: Mutex<Option<(Sender<()>, JoinHandle<()>)>>,
@@ -1743,34 +1816,6 @@ fn ddl_switch(
     })
 }
 
-/// Go `ddl.Start`'s owner half.
-fn start_owner(
-    owner: &dyn tidb_owner::Manager,
-    campaign_owner: bool,
-    start_mode: crate::StartMode,
-) -> Result<(), String> {
-    // Go `ddl.Start` (`ddl.go:872`): an upgrading node runs the upgrade's
-    // DDL itself.
-    if start_mode == crate::StartMode::Upgrade {
-        if !campaign_owner {
-            return Err("DDL must be enabled when upgrading".to_owned());
-        }
-
-        tidb_ddl_logutil::ddl_logger().info("DDL is in upgrade mode, force to be owner", &[]);
-        owner.force_to_be_owner(&tidb_owner::Context::background())?;
-    }
-    // Go `ddl.Start` (`ddl.go:871`, `:926`): only `Instance.TiDBEnableDDL`
-    // (`--run-ddl`) campaigns and runs the worker; a node with it off
-    // submits its DDL to whichever node owns the cluster's queue. This
-    // tier's owner loop runs the CHECK CONSTRAINT job types only, so the
-    // switch is how a mixed cluster keeps every other job type on a
-    // node that executes it.
-    if campaign_owner {
-        owner.campaign_owner(&[])?;
-    }
-    Ok(())
-}
-
 impl<S> RealClusterDdl<S>
 where
     S: StoreClient,
@@ -1778,13 +1823,13 @@ where
     /// Go `newDelRangeManager` for a store without delete-range support
     /// (`SupportDeleteRange` false, the embedded store): the owner works off
     /// `mysql.gc_delete_range` itself.
-    pub fn new_del_range_manager(self) -> Result<Self, String> {
+    pub fn new_del_range_manager(&self) -> Result<(), String> {
         let emulator = crate::real_tikv_ddl::delete_range::start_del_range_emulator(
             Arc::clone(&self.opener),
             Arc::clone(&self.scheduler.session_pool),
         )?;
         let _ = self.scheduler.del_range.set(emulator);
-        Ok(self)
+        Ok(())
     }
 
     /// DDL rebases use the process AutoID service rather than stale IID metadata.
@@ -1802,8 +1847,11 @@ where
         self
     }
 
-    /// Binds the writer to an already-connected authority and the catalog slot
-    /// the reload thread publishes into.
+    /// Go `newDDL`: the DDL of an already-connected store and the catalog slot
+    /// the reload thread publishes into, which does nothing before
+    /// [`Self::start`]. Go's domain owns one `MinJobIDRefresher`; both the
+    /// scheduler and `refreshMDLCheckTableInfo` read that same monotonic lower
+    /// bound.
     pub fn new(
         opener: TikvStorage<S>,
         catalog: Arc<InfoCache>,
@@ -1812,43 +1860,10 @@ where
         server_info: Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>,
         schema_version_syncer: Option<Arc<dyn tidb_schemaver::Syncer>>,
         schema_validator: Arc<SchemaValidator>,
-        campaign_owner: bool,
-        session_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
-        row_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds>,
-    ) -> Result<Self, String> {
-        Self::new_with_min_job_id_refresher(
-            opener,
-            catalog,
-            timeout,
-            notifier,
-            server_info,
-            schema_version_syncer,
-            schema_validator,
-            campaign_owner,
-            Arc::new(MinJobIdRefresher::new()),
-            session_pool,
-            row_ids,
-            crate::StartMode::Normal,
-        )
-    }
-
-    /// Constructs the DDL owner with a refresher shared by the schema ACK
-    /// loop. Go's domain owns one `MinJobIDRefresher`; both the scheduler and
-    /// `refreshMDLCheckTableInfo` read that same monotonic lower bound.
-    pub fn new_with_min_job_id_refresher(
-        opener: TikvStorage<S>,
-        catalog: Arc<InfoCache>,
-        timeout: Duration,
-        notifier: Option<Arc<EtcdClient>>,
-        server_info: Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>,
-        schema_version_syncer: Option<Arc<dyn tidb_schemaver::Syncer>>,
-        schema_validator: Arc<SchemaValidator>,
-        campaign_owner: bool,
         min_job_id_refresher: Arc<MinJobIdRefresher>,
         session_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
         row_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds>,
-        start_mode: crate::StartMode,
-    ) -> Result<Self, String> {
+    ) -> Self {
         // Go Loader keeps the allocator requirement for every load caller.
         catalog.set_row_ids(Arc::clone(&row_ids));
         // Go `newDDL`: with etcd, the DDL campaigns through the process's
@@ -1860,18 +1875,7 @@ where
             || server_info.get_local_server_info().static_info.id,
             |manager| manager.id().to_owned(),
         );
-        // Go `ddl.Start`: on the classic kernel, settle the job version and
-        // the global index V1 key format before any job is submitted.
         let opener = Arc::new(opener);
-        let job_version_detector = if tidb_config_kerneltype::is_classic() {
-            detect_and_update_classic_compatibility(
-                notifier.is_some(),
-                &server_info,
-                Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&opener), timeout)),
-            )
-        } else {
-            None
-        };
         let (server_state_context, server_state_cancel) = GoContext::with_cancel(&GoContext::background());
         let server_state: Arc<dyn Syncer> = match notifier.as_ref() {
             Some(etcd) => Arc::new(EtcdSyncer::new(
@@ -1880,30 +1884,6 @@ where
             )),
             None => Arc::new(MemSyncer::new()),
         };
-        server_state
-            .init(&server_state_context)
-            .map_err(|error| error.to_string())?;
-        let (min_job_id_stop, min_job_id_stopped) = unbounded();
-        let min_job_id_worker = tidb_worker_stack::sql_worker_thread("ddl-min-job-id-refresher")
-            .spawn({
-                let refresher = Arc::clone(&min_job_id_refresher);
-                let session_pool = Arc::clone(&session_pool);
-                move || {
-                    // Go `MinJobIDRefresher.refresh`: `sysTblMgr.GetMinJobID`
-                    // on a session of `ddl.sessPool`.
-                    refresher.start(&min_job_id_stopped, |previous| {
-                        match session_pool.sess_pool() {
-                            Some(pool) => tidb_ddl_systable::Manager::get_min_job_id(
-                                &tidb_ddl_systable::SystemTableManager::new(pool),
-                                previous,
-                            )
-                            .map_err(|error| error.to_string()),
-                            None => Err("the DDL session pool has no sessions".to_owned()),
-                        }
-                    });
-                }
-            })
-            .map_err(|error| error.to_string())?;
         let schema_sync = Arc::new(ClusterSchemaSync {
             opener: Arc::clone(&opener),
             catalog: Arc::clone(&catalog),
@@ -1912,12 +1892,6 @@ where
             notifier: notifier.clone(),
             schema_version_syncer,
             owner_id: owner_id.clone(),
-        });
-        // Go `ddl.Start`: `d.executor.startMode = startMode`, then
-        // `mockBRStartMode`.
-        let mut executor_start_mode = start_mode;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockBRStartMode", |_| {
-            executor_start_mode = crate::StartMode::Br;
         });
         let scheduler = Arc::new(PersistedDdlScheduler {
             opener: Arc::clone(&opener),
@@ -1935,7 +1909,7 @@ where
             session_pool,
             region_store: Arc::default(),
             auto_ids: Arc::default(),
-            start_mode: executor_start_mode,
+            start_mode: std::sync::OnceLock::new(),
             schema_ver: Arc::new(crate::SchemaVersionManager::new(Arc::new(
                 tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&opener), timeout),
             ))),
@@ -1982,29 +1956,15 @@ where
                 backfiller:Arc::new({let scheduler=Arc::downgrade(&scheduler);move |region_store| {
                     let scheduler=scheduler.upgrade().expect("DDL owns backfill task factories");
                     Arc::new(KvTableIndexBackfiller::new(&scheduler.row_ids,&scheduler.session_pool,&scheduler.schema_ver)
-                        .with_start_mode(scheduler.start_mode).with_region_store(region_store.or_else(||scheduler.region_store.get().cloned()))
+                        .with_start_mode(scheduler.start_mode()).with_region_store(region_store.or_else(||scheduler.region_store.get().cloned()))
                         .with_auto_ids(scheduler.auto_ids.get().cloned())) as Arc<dyn IndexBackfiller>
                 }}),
             }
         ));
         if !tidb_keyspace::is_multi_keyspace_mode() {
-            tidb_variable::domain_slots::set_ddl_switch(ddl_switch(&owner, server_info));
+            tidb_variable::domain_slots::set_ddl_switch(ddl_switch(&owner, Arc::clone(&server_info)));
         }
-        let clean_dead_table_lock_loop = match notifier.as_ref() {
-            Some(etcd) if tidb_config::config_tree::config::table_lock_enabled() => {
-                let cleaner = dead_table_lock_cleaner(&scheduler, submitter.clone(), Arc::clone(&catalog));
-                let (owner, etcd) = (Arc::clone(&owner), Arc::clone(etcd));
-                let worker = tidb_worker_stack::sql_worker_thread("ddl-clean-dead-table-lock")
-                    .spawn(tidb_util::misc::recovered("ddl", "startCleanDeadTableLock", move || cleaner.run(owner.as_ref(), &etcd)))
-                    .map_err(|error| error.to_string())?;
-                Some(worker)
-            }
-            _ => None,
-        };
-        start_owner(owner.as_ref(), campaign_owner, start_mode)?;
-        tidb_metrics::ddl::DDL_COUNTER.with_label_values(&["create_ddl_instance"]).inc();
-        let clean_up_temp_dir_loop = init_ingest_env(&scheduler.session_pool);
-        Ok(Self {
+        Self {
             auto_ids: None,
             opener,
             timeout,
@@ -2018,13 +1978,97 @@ where
             server_state_cancel,
             ctx: server_state_context.clone(),
             min_job_id_refresher,
-            min_job_id_stop,
-            min_job_id_worker: Mutex::new(Some(min_job_id_worker)),
-            clean_up_temp_dir_loop: Mutex::new(clean_up_temp_dir_loop),
-            clean_dead_table_lock_loop: Mutex::new(clean_dead_table_lock_loop),
-            job_version_detector: Mutex::new(job_version_detector),
+            min_job_id_worker: Mutex::default(),
+            clean_up_temp_dir_loop: Mutex::default(),
+            clean_dead_table_lock_loop: Mutex::default(),
+            job_version_detector: Mutex::default(),
             enable_tiflash_poll: AtomicBool::new(true),
-        })
+            server_info,
+        }
+    }
+
+    /// Go `ddl.Start`, once the session pool has sessions. `campaign_owner` is
+    /// `Instance.TiDBEnableDDL` (`--run-ddl`): a node with it off submits its
+    /// DDL to whichever node owns the cluster's queue.
+    pub fn start(&self, mut start_mode: crate::StartMode, campaign_owner: bool) -> Result<(), String> {
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeDDLStart", &mut start_mode);
+        let put = |slot: &Mutex<_>, worker| *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = worker;
+        // On the classic kernel, settle the job version and the global index
+        // V1 key format before any job is submitted.
+        if tidb_config_kerneltype::is_classic() {
+            put(&self.job_version_detector, detect_and_update_classic_compatibility(
+                self.notifier.is_some(),
+                &self.server_info,
+                Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&self.opener), self.timeout)),
+            ));
+        }
+        // An upgrading node runs the upgrade's DDL itself.
+        if start_mode == crate::StartMode::Upgrade {
+            if !campaign_owner {
+                return Err("DDL must be enabled when upgrading".to_owned());
+            }
+            tidb_ddl_logutil::ddl_logger().info("DDL is in upgrade mode, force to be owner", &[]);
+            self.owner.force_to_be_owner(&tidb_owner::Context::background())?;
+        }
+        tidb_ddl_logutil::ddl_logger().info(
+            "start DDL",
+            &[
+                tidb_log::Field::string("ID", self.owner.id()),
+                tidb_log::Field::new("runWorker", tidb_log::Value::Bool(campaign_owner)),
+                tidb_log::Field::string("jobVersion", tidb_model::get_job_ver_in_use().to_string()),
+                tidb_log::Field::string("startMode", start_mode.as_str()),
+            ],
+        );
+        let mut executor_start_mode = start_mode;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockBRStartMode", |_| {
+            executor_start_mode = crate::StartMode::Br;
+        });
+        let _ = self.scheduler.start_mode.set(executor_start_mode);
+
+        // Go `MinJobIDRefresher.refresh`: `sysTblMgr.GetMinJobID` on a
+        // session of `ddl.sessPool`.
+        let (stop, stopped) = unbounded();
+        let refresher = Arc::clone(&self.min_job_id_refresher);
+        let session_pool = Arc::clone(&self.scheduler.session_pool);
+        let worker = tidb_worker_stack::sql_worker_thread("ddl-min-job-id-refresher")
+            .spawn(move || {
+                refresher.start(&stopped, |previous| match session_pool.sess_pool() {
+                    Some(pool) => tidb_ddl_systable::Manager::get_min_job_id(
+                        &tidb_ddl_systable::SystemTableManager::new(pool),
+                        previous,
+                    )
+                    .map_err(|error| error.to_string()),
+                    None => Err("the DDL session pool has no sessions".to_owned()),
+                });
+            })
+            .map_err(|error| error.to_string())?;
+        put(&self.min_job_id_worker, Some((stop, worker)));
+
+        tidb_ddl_logutil::ddl_logger().info(
+            "start delRangeManager OK",
+            &[tidb_log::Field::new("is a emulator", tidb_log::Value::Bool(self.scheduler.del_range.get().is_some()))],
+        );
+        self.server_state.init(&self.ctx).map_err(|error| {
+            let error = error.to_string();
+            tidb_ddl_logutil::ddl_logger().warn("start DDL init state syncer failed", &[zap_error(&error)]);
+            error
+        })?;
+        self.owner.set_listener(Arc::clone(&self.scheduler) as Arc<dyn tidb_owner::Listener>);
+        if let Some(etcd) = self.notifier.as_ref().filter(|_| tidb_config::config_tree::config::table_lock_enabled()) {
+            let cleaner =
+                dead_table_lock_cleaner(&self.scheduler, self.submitter.clone(), Arc::clone(&self.schema_sync.catalog));
+            let (owner, etcd) = (Arc::clone(&self.owner), Arc::clone(etcd));
+            let worker = tidb_worker_stack::sql_worker_thread("ddl-clean-dead-table-lock")
+                .spawn(tidb_util::misc::recovered("ddl", "startCleanDeadTableLock", move || cleaner.run(owner.as_ref(), &etcd)))
+                .map_err(|error| error.to_string())?;
+            *self.clean_dead_table_lock_loop.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(worker);
+        }
+        if campaign_owner {
+            self.owner.campaign_owner(&[])?;
+        }
+        tidb_metrics::ddl::DDL_COUNTER.with_label_values(&["create_ddl_instance"]).inc();
+        put(&self.clean_up_temp_dir_loop, init_ingest_env(&self.scheduler.session_pool));
+        Ok(())
     }
 
     /// Test support: one round of Go `startCleanDeadTableLock` when only
@@ -2091,7 +2135,7 @@ where
         &self,
         job_context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
         spec: tidb_ddl_jobsubmit::JobSpec,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         if let Some(trace_info) = spec.job.trace_info.as_ref().filter(|_| tidb_traceevent::is_enabled(TraceCategory::DDL_JOB)) {
             let trace_info = trace_info.read();
             tidb_traceevent::trace_client_event(
@@ -2110,6 +2154,7 @@ where
         let twice = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockParallelSameDDLJobTwice")
             .is_some_and(|val| val.bool())
             .then(|| spec.clone());
+        let query = spec.job.query.to_utf8_lossy_go().to_string();
         let mut submitted = self
             .submitter
             .delivery_job(spec)
@@ -2119,6 +2164,15 @@ where
         if let Some(spec) = twice {
             submitted = self.submitter.delivery_job(spec).map_err(cluster_ddl_error)?;
         }
+        let mut fields = match &submitted.job {
+            Some(job) => vec![tidb_log::Field::string("job", job.clone())],
+            None => vec![tidb_log::Field::new("job_id", tidb_log::Value::I64(submitted.job_id))],
+        };
+        fields.push(tidb_log::Field::string("query", query));
+        if submitted.job.is_none() {
+            fields.push(tidb_log::Field::string("merged", "true"));
+        }
+        tidb_ddl_logutil::ddl_logger().info("DDL job submitted", &fields);
         self.notify_new_job_submitted();
         let mut report =
             self.wait_persisted_job(job_context, submitted.job_id, submitted.action)?;
@@ -2138,7 +2192,7 @@ where
         job_context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
         ddl_job_id: i64,
         action: tidb_model::ActionType,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         // Go `DoDDLJobWrapper`: once the job is queued the session's
         // `StmtCtx.IsDDLJobInQueue` is set, so the min-start-TS reporter
         // ignores the waiting session; `DDLExec.Next` clears it when the
@@ -2166,15 +2220,15 @@ where
         };
         match cancel_job_by_system(&sess, ddl_job_id) {
             Ok(()) => false,
-            Err(error) => {
+            Err(JobCommandError::Sql(error)) => {
+                tidb_ddl_logutil::ddl_logger()
+                    .warn("Kill command could not cancel DDL job", &error_field(error.to_string()));
+                true
+            }
+            Err(JobCommandError::Terror(error)) => {
                 tidb_ddl_logutil::ddl_logger()
                     .warn("error canceling DDL job", &error_field(error.to_string()));
-                match &error {
-                    JobCommandError::Terror(error) => {
-                        tidb_ddl_build::ddl_executor::is_retryable_ddl_cancel_err(error)
-                    }
-                    JobCommandError::Sql(_) => true,
-                }
+                tidb_ddl_build::ddl_executor::is_retryable_ddl_cancel_err(&error)
             }
         }
     }
@@ -2186,7 +2240,7 @@ where
         job_context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
         ddl_job_id: i64,
         action: tidb_model::ActionType,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let start_time = std::time::Instant::now();
         let action_name = action.to_string();
         let jobs = tidb_metrics::ddl::JOBS_GAUGE.with_label_values(&[action_name.as_str()]);
@@ -2204,7 +2258,7 @@ where
         job_context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
         ddl_job_id: i64,
         action: tidb_model::ActionType,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         use crate::real_tikv_ddl::{choose_lease_time, get_job_check_interval};
         let lease = self.schema_sync.schema_validator.lease().saturating_mul(10);
         let mut tick = choose_lease_time(lease, get_job_check_interval(action, 0).0);
@@ -2247,7 +2301,7 @@ where
             // statement.
             if self.ctx.err().is_some() {
                 tidb_ddl_logutil::ddl_logger().info("DoDDLJob will quit because context done", &[]);
-                return Err(SqlQueryError::unknown("context canceled"));
+                return Err(MysqlError::unknown("context canceled"));
             }
             // If the connection being killed, we need to CANCEL the DDL job.
             if let Some(killer) = sql_killer.as_ref().filter(|killer| {
@@ -2257,7 +2311,7 @@ where
             }) {
                 if killer.is_connection_shutdown() {
                     tidb_ddl_logutil::ddl_logger().info("DoDDLJob will quit because context done", &[]);
-                    return Err(SqlQueryError::unknown("context canceled"));
+                    return Err(MysqlError::unknown("context canceled"));
                 }
                 if cancellable {
                     if self.cancel_killed_job(ddl_job_id) {
@@ -2298,18 +2352,26 @@ where
                             .map(|table| table.read().id)
                     })
                     .flatten();
+                    let warnings = synced_job_warnings(&job);
+                    tidb_ddl_logutil::ddl_logger().info(
+                        "DDL job is finished",
+                        &[tidb_log::Field::new("jobID", tidb_log::Value::I64(ddl_job_id))],
+                    );
                     return Ok(ClusterDdlReport::Applied {
                         schema_version: job.last_schema_version,
                         created_id,
-                        warnings: synced_job_warnings(&job),
+                        warnings,
                         seq_num: job.sequence_number,
                     });
                 }
                 if let Some(error) = job.error.as_ref() {
-                    let error = error.read();
-                    return Err(persisted_job_error(&error));
+                    tidb_ddl_logutil::ddl_logger().info(
+                        "DDL job is failed",
+                        &[tidb_log::Field::new("jobID", tidb_log::Value::I64(ddl_job_id))],
+                    );
+                    return Err(persisted_job_error(&error.read()));
                 }
-                return Err(SqlQueryError::unknown(format!(
+                return Err(MysqlError::unknown(format!(
                     "DDL job {ddl_job_id} reached terminal state {} without an error",
                     job.state
                 )));
@@ -2335,7 +2397,10 @@ where
                             .gen_with_stack_by_args(&[ddl_job_id.into(), message.into()]),
                     ));
                 }
-                Ok(_) => {}
+                Ok(_) => tidb_ddl_logutil::ddl_logger().debug(
+                    "DDL job is not in history, maybe not run",
+                    &[tidb_log::Field::new("jobID", tidb_log::Value::I64(ddl_job_id))],
+                ),
                 Err(error) => tidb_ddl_logutil::ddl_logger().warn(
                     "get current DDL job failed, check again",
                     &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
@@ -2345,9 +2410,9 @@ where
     }
 }
 
-fn persisted_job_error(error: &tidb_terror::TerrorError) -> SqlQueryError {
+fn persisted_job_error(error: &tidb_terror::TerrorError) -> MysqlError {
     let error = tidb_ddl_build::plan_error::ddl_job_error_to_sql_error(error);
-    SqlQueryError::from(error)
+    MysqlError::from(error)
 }
 
 fn local_ddl_owner(owner_id: String, authority_id: u64) -> tidb_owner::MockManager {
@@ -2522,36 +2587,90 @@ mod schema_sync_tests {
     }
 
 
+    /// A DDL over its own embedded store, not started.
+    fn new_ddl(
+        session_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
+    ) -> RealClusterDdl<impl StoreClient> {
+        let (_pd, opener) = crate::embedded_store::in_process_write_stack().unwrap();
+        let mut info = tidb_domain_serverinfo::serverinfo::ServerInfo::default();
+        info.static_info.id = tidb_domain_serverinfo::serverinfo_syncer::new_node_id();
+        RealClusterDdl::new(
+            opener,
+            Arc::new(InfoCache::new(tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 0))),
+            Duration::from_secs(20),
+            None,
+            Arc::new(tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(info, None)),
+            None,
+            Arc::new(SchemaValidator::new(Duration::from_secs(45))),
+            Arc::new(MinJobIdRefresher::new()),
+            session_pool,
+            Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
+        )
+    }
+
+    fn becomes_owner(owner: &dyn tidb_owner::Manager, within: Duration) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        while !owner.is_owner() && std::time::Instant::now() < deadline {
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
+        }
+        owner.is_owner()
+    }
+
     /// Go `ddl.Start`: an upgrade needs a DDL-enabled node, which it makes
     /// the owner; otherwise only a DDL-enabled node campaigns.
     #[test]
     fn upgrade_mode_requires_and_takes_the_ddl_owner() {
-        let manager = |id: &str| {
-            tidb_owner::MockManager::new(
-                tidb_owner::Context::background(),
-                id,
-                Some(&format!("start-owner-{id}")),
-                DDL_OWNER_KEY,
-            )
-        };
-        let refused = manager("refused");
+        let new_ddl = || new_ddl(Arc::new(tidb_session::ddl_session_pool::NodeDdlSessionPool::default()));
+        let refused = new_ddl();
         assert_eq!(
-            start_owner(&refused, false, crate::StartMode::Upgrade),
+            refused.start(crate::StartMode::Upgrade, false),
             Err("DDL must be enabled when upgrading".to_owned())
         );
-        assert!(!tidb_owner::Manager::is_owner(&refused));
+        assert!(!refused.owner.is_owner());
 
-        let upgrading = manager("upgrading");
-        start_owner(&upgrading, true, crate::StartMode::Upgrade).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !tidb_owner::Manager::is_owner(&upgrading) && std::time::Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
+        let upgrading = new_ddl();
+        upgrading.start(crate::StartMode::Upgrade, true).unwrap();
+        assert!(becomes_owner(upgrading.owner.as_ref(), Duration::from_secs(10)));
+
+        let normal = new_ddl();
+        normal.start(crate::StartMode::Normal, false).unwrap();
+        assert!(!normal.owner.is_owner());
+    }
+
+    /// Go `newDDL` only builds the DDL: nothing asks for a session of the
+    /// pool, which has none yet, until `ddl.Start` gets the domain's.
+    #[test]
+    fn a_ddl_takes_no_session_before_it_starts() {
+        #[derive(Debug, Default)]
+        struct Asked(AtomicBool);
+        impl tidb_ddl_build::session_pool::DdlSessionPool for Asked {
+            fn keyspace_id(&self) -> u32 {
+                u32::MAX
+            }
+
+            fn sess_pool(&self) -> Option<Arc<tidb_ddl_session::DynPool>> {
+                self.0.store(true, Ordering::SeqCst);
+                None
+            }
+            fn system_session(&self) -> Box<dyn tidb_ddl_build::session_context::DdlSessionContext> {
+                panic!("no session is taken")
+            }
+            fn restricted_sql_executor(&self) -> Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
+                panic!("no statement is run")
+            }
         }
-        assert!(tidb_owner::Manager::is_owner(&upgrading));
+        let pool = Arc::new(Asked::default());
+        let ddl = new_ddl(Arc::clone(&pool) as _);
+        assert!(!becomes_owner(ddl.owner.as_ref(), Duration::from_millis(300)));
+        assert!(!pool.0.load(Ordering::SeqCst));
 
-        let normal = manager("normal");
-        start_owner(&normal, false, crate::StartMode::Normal).unwrap();
-        assert!(!tidb_owner::Manager::is_owner(&normal));
+        ddl.start(crate::StartMode::Normal, true).unwrap();
+        assert!(becomes_owner(ddl.owner.as_ref(), Duration::from_secs(10)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !pool.0.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "the min job ID refresher asks for a session");
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Go `GetAllDDLJobs` in the store-level worker harness.
@@ -3015,23 +3134,12 @@ mod schema_sync_tests {
         assert!(barrier.cleaned.lock().unwrap().is_empty());
         barrier.fail.store(false, Ordering::Relaxed);
         run(500, Some(&FailedNotifier), &|| Ok(())).unwrap();
-        let mut history = load_history_persisted_ddl_job(opener.clone(), 500)
+        let history = load_history_persisted_ddl_job(opener.clone(), 500)
             .unwrap()
             .unwrap();
         assert_eq!(history.state, JobState::SYNCED);
         assert_eq!(history.last_schema_version, before + 2);
-        assert_eq!(
-            tidb_model::get_create_schema_args(&mut history)
-                .unwrap()
-                .unwrap()
-                .read()
-                .db_info
-                .get()
-                .unwrap()
-                .read()
-                .id,
-            501
-        );
+        assert_eq!(history.schema_id, 501);
         assert_eq!(
             *barrier.waits.lock().unwrap(),
             vec![(500, before + 2), (500, before + 2), (500, before + 2)]
@@ -3950,20 +4058,6 @@ mod schema_sync_tests {
         );
     }
 
-    /// Go `detectAndUpdateJobVersionOnce` reads `semver.NewVersion` with
-    /// the pre-release cleared.
-    #[test]
-    fn release_versions_parse_as_go_semver_compares_them() {
-        assert_eq!(parse_release_version("8.5.6"), Some((8, 5, 6)));
-        assert_eq!(
-            parse_release_version("8.4.0-this-is-a-placeholder"),
-            Some((8, 4, 0))
-        );
-        assert_eq!(parse_release_version("9.0.0-beta.1+build"), Some((9, 0, 0)));
-        assert_eq!(parse_release_version("8.5"), None);
-        assert!(parse_release_version("8.5.5").unwrap() < GLOBAL_IDX_V1_FIRST_VER);
-    }
-
     /// Go `flakyStateSyncer`: a watch channel and a state read the test sets.
     #[derive(Default)]
     struct FlakyStateSyncer {
@@ -4134,8 +4228,12 @@ where
         let Some(etcd) = self.notifier.as_ref() else {
             return Ok(());
         };
-        etcd.delete_prefix(format!("{}/{ddl_job_id}/", tidb_ddl_util::DDL_ALL_SCHEMA_VERSIONS_BY_JOB).as_bytes())
-            .map_err(|error| error.to_string())
+        tidb_domain_serverinfo::serverinfo_syncer::delete_keys_with_prefix_from_etcd(
+            &crate::etcd_ops::EtcdClientOps::new(Arc::clone(etcd)),
+            tidb_domain_serverinfo::serverinfo::KEY_OP_DEFAULT_RETRY_CNT,
+            tidb_domain_serverinfo::serverinfo::KEY_OP_DEFAULT_TIMEOUT,
+            &format!("{}/{ddl_job_id}/", tidb_ddl_util::DDL_ALL_SCHEMA_VERSIONS_BY_JOB),
+        )
     }
 }
 
@@ -4155,10 +4253,11 @@ where
     /// closes), the job scheduler stops and the delete-range emulator clears.
     /// A second call finds every worker already taken.
     fn stop(&self) {
+        let start_time = std::time::Instant::now();
         self.server_state_cancel.cancel();
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterDDLCloseCancel", &mut ());
-        let _ = self.min_job_id_stop.send(());
-        if let Some(worker) = take_slot(&self.min_job_id_worker) {
+        if let Some((stop, worker)) = take_slot(&self.min_job_id_worker) {
+            let _ = stop.send(());
             let _ = worker.join();
         }
         if let Some((stop, worker)) = take_slot(&self.job_version_detector) {
@@ -4181,6 +4280,10 @@ where
         if let Some(emulator) = self.scheduler.del_range.get() {
             emulator.clear();
         }
+        let id = tidb_log::Field::string("ID", self.owner.id());
+        tidb_ddl_logutil::ddl_logger()
+            .info("DDL closed", &[id.clone(), tidb_log::Field::duration("take time", start_time.elapsed())]);
+        tidb_ddl_logutil::ddl_logger().info("stop DDL", &[id]);
     }
 
     fn update_table_replica_info(
@@ -4188,7 +4291,7 @@ where
         table_id: i64,
         available: bool,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::update_table_replica_info(self, table_id, available, context)
     }
 
@@ -4197,7 +4300,7 @@ where
         statement: &tidb_ast::AlterTableStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::alter_table(self, statement, current_db, context)
     }
 
@@ -4207,7 +4310,7 @@ where
         new_name: &str,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::recover_schema(self, name, new_name, current_db, context)
     }
 
@@ -4219,7 +4322,7 @@ where
         flashback: bool,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::recover_table(
             self, table, job_id, new_name, flashback, current_db, context,
         )
@@ -4230,7 +4333,7 @@ where
         statement: &tidb_ast::DropIndexStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_index(self, statement, current_db, context)
     }
 
@@ -4239,7 +4342,7 @@ where
         statement: &tidb_ast::CreateIndexStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_index(self, statement, current_db, context)
     }
 
@@ -4252,7 +4355,7 @@ where
         reset_available: bool,
         hypo: bool,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::alter_table_set_tiflash_replica(
             self,
             schema,
@@ -4270,7 +4373,7 @@ where
         name: &str,
         options: &[tidb_ast::DatabaseOption],
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::alter_schema(self, name, options, context)
     }
 
@@ -4278,7 +4381,7 @@ where
         &self,
         statement: &tidb_ast::DropPlacementPolicyStmt,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_placement_policy(self, statement, context)
     }
 
@@ -4286,7 +4389,7 @@ where
         &self,
         statement: &tidb_ast::AlterPlacementPolicyStmt,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::alter_placement_policy(self, statement, context)
     }
 
@@ -4294,7 +4397,7 @@ where
         &self,
         statement: &tidb_ast::CreatePlacementPolicyStmt,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_placement_policy(self, statement, context)
     }
 
@@ -4305,7 +4408,7 @@ where
         involved_db: &str,
         involved_table: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::refresh_meta(
             self,
             schema_id,
@@ -4322,7 +4425,7 @@ where
         schema_id: i64,
         table_id: i64,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::alter_table_mode(self, table_mode, schema_id, table_id, context)
     }
 
@@ -4331,7 +4434,7 @@ where
         locks: &[tidb_ast::TableLock],
         current_db: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::lock_tables(self, locks, current_db, context)
     }
 
@@ -4339,7 +4442,7 @@ where
         &self,
         unlock_tables: Vec<tidb_model::TableLockTpInfo>,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::unlock_tables(self, unlock_tables, context)
     }
 
@@ -4348,7 +4451,7 @@ where
         tables: &[tidb_ast::NamePath],
         current_db: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::cleanup_table_lock(self, tables, current_db, context)
     }
 
@@ -4357,7 +4460,7 @@ where
         stmt: &tidb_ast::CreateMaskingPolicyStmt,
         current_db: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_masking_policy(self, stmt, current_db, context)
     }
 
@@ -4366,7 +4469,7 @@ where
         stmt: &tidb_ast::CreateMaterializedViewLogStmt,
         current_db: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_materialized_view_log(self, stmt, current_db, context)
     }
 
@@ -4377,7 +4480,7 @@ where
         or_replace: bool,
         info: &tidb_model::TableInfo,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_view(self, schema, name, or_replace, info, context)
     }
 
@@ -4385,7 +4488,7 @@ where
         &self,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
         job: crate::JobWrapper,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::do_ddl_job_wrapper(self, context, job)
     }
 
@@ -4394,7 +4497,7 @@ where
         info: tidb_model::DBInfo,
         on_exist: crate::OnExist,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_schema_with_info(self, info, on_exist, context)
     }
 
@@ -4405,7 +4508,7 @@ where
         involving_ref: &[tidb_model::InvolvingSchemaInfo],
         config: crate::CreateTableConfig,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_table_with_info(self, db_name, info, involving_ref, config, context)
     }
 
@@ -4415,7 +4518,7 @@ where
         infos: Vec<tidb_model::TableInfo>,
         config: crate::CreateTableConfig,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::batch_create_table_with_info(self, db_name, infos, config, context)
     }
 
@@ -4424,7 +4527,7 @@ where
         policy: tidb_model::PolicyInfo,
         on_exist: crate::OnExist,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_placement_policy_with_info(self, policy, on_exist, context)
     }
 
@@ -4433,7 +4536,7 @@ where
         statement: &tidb_ast::DropTableStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_table(self, statement, current_db, context)
     }
 
@@ -4442,7 +4545,7 @@ where
         statement: &tidb_ast::DropMaterializedViewLogStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_materialized_view_log(self, statement, current_db, context)
     }
 
@@ -4451,7 +4554,7 @@ where
         statement: &tidb_ast::AlterMaterializedViewLogStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::alter_materialized_view_log(self, statement, current_db, context)
     }
 
@@ -4460,7 +4563,7 @@ where
         statement: &tidb_ast::CreateMaterializedViewStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_materialized_view(self, statement, current_db, context)
     }
 
@@ -4469,7 +4572,7 @@ where
         statement: &tidb_ast::DropMaterializedViewStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_materialized_view(self, statement, current_db, context)
     }
 
@@ -4479,7 +4582,7 @@ where
         schema_name: &str,
         shadow: tidb_model::TableInfo,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_materialized_view_shadow_table(self, schema_id, schema_name, shadow, context)
     }
 
@@ -4488,7 +4591,7 @@ where
         schema_name: &str,
         shadow_name: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_materialized_view_shadow_table(self, schema_name, shadow_name, context)
     }
 
@@ -4499,7 +4602,7 @@ where
         view_name: &str,
         args: tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::refresh_materialized_view_complete_out_of_place_cutover(
             self, schema_id, schema_name, view_name, args, context,
         )
@@ -4510,7 +4613,7 @@ where
         statement: &tidb_ast::AlterMaterializedViewStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::alter_materialized_view(self, statement, current_db, context)
     }
 
@@ -4519,7 +4622,7 @@ where
         statement: &tidb_ast::DropSequenceStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_sequence(self, statement, current_db, context)
     }
 
@@ -4528,7 +4631,7 @@ where
         statement: &tidb_ast::RenameTableStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::rename_table(self, statement, current_db, context)
     }
 
@@ -4538,7 +4641,7 @@ where
         if_exists: bool,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_view(self, names, if_exists, current_db, context)
     }
 
@@ -4547,7 +4650,7 @@ where
         name: &str,
         if_exists: bool,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::drop_schema(self, name, if_exists, context)
     }
 
@@ -4556,7 +4659,7 @@ where
         statement: &tidb_ast::CreateTableStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_table(self, statement, current_db, context)
     }
 
@@ -4565,7 +4668,7 @@ where
         statement: &tidb_ast::CreateSequenceStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_sequence(self, statement, current_db, context)
     }
 
@@ -4574,7 +4677,7 @@ where
         statement: &tidb_ast::AlterSequenceStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::alter_sequence(self, statement, current_db, context)
     }
 
@@ -4583,7 +4686,7 @@ where
         statement: &tidb_ast::RepairTableStmt,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::repair_table(self, statement, current_db, context)
     }
 
@@ -4592,7 +4695,7 @@ where
         statement: &[tidb_ast::Name],
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::truncate_table(self, statement, current_db, context)
     }
 
@@ -4602,7 +4705,7 @@ where
         if_not_exists: bool,
         options: &[tidb_ast::DatabaseOption],
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_schema(self, name, if_not_exists, options, context)
     }
 
@@ -4626,11 +4729,11 @@ where
         self.scheduler.session_pool.store_name()
     }
 
-    fn tiflash_store_count(&self) -> Result<u64, SqlQueryError> {
+    fn tiflash_store_count(&self) -> Result<u64, MysqlError> {
         self.opener
             .store()
             .get_tiflash_store_count()
-            .map_err(SqlQueryError::unknown)
+            .map_err(MysqlError::unknown)
     }
 }
 
@@ -4687,6 +4790,12 @@ fn reorg_meta_warnings(job: &tidb_model::Job) -> Vec<tidb_context::SqlWarn> {
     };
     let (warnings, counts) = (warnings.read(), counts.read());
     if warnings.len() != counts.len() {
+        if warnings.len() != 0 {
+            tidb_ddl_logutil::ddl_logger().info(
+                "DDL warnings doesn't match the warnings count",
+                &[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id))],
+            );
+        }
         return Vec::new();
     }
     warnings
@@ -5004,8 +5113,12 @@ impl IndexBackfiller for KvTableIndexBackfiller {
 
     fn check_owner(&self) -> Result<(), String> {
         match &self.owner {
-            Some((owner, stop)) if stop.load(Ordering::Acquire) || !is_owner(owner.as_ref()) => {
-                Err("DDL worker stopped or ownership lost".to_owned())
+            Some((_, stop)) if stop.load(Ordering::Acquire) => Err("DDL worker stopped".to_owned()),
+            Some((owner, _)) if !is_owner(owner.as_ref()) => {
+                // If it's not the owner, we will try later, so here just returns an error.
+                tidb_ddl_logutil::ddl_logger()
+                    .info("DDL is not the DDL owner", &[tidb_log::Field::string("ID", owner.id())]);
+                Err("DDL ownership lost".to_owned())
             }
             _ => Ok(()),
         }
@@ -5040,7 +5153,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
         schema: &str,
         table: &tidb_model::TableInfo,
         column_id: i64,
-    ) -> Result<bool, LockSqlError> {
+    ) -> Result<bool, MysqlError> {
         let Some(column) = table
             .columns
             .iter_deref()
@@ -5054,15 +5167,13 @@ impl IndexBackfiller for KvTableIndexBackfiller {
             schema,
             table.name.lowercase(),
             &[column.as_str()],
-        )
-        .map_err(LockSqlError::from)
-    }
+        )}
 
     fn ingest_chunk_encoder(
         &self,
         reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
         cop_ctx: Arc<tidb_ddl_copr::CopContext>,
-    ) -> Result<Box<dyn crate::real_tikv_ddl::IngestChunkEncoder>, LockSqlError> {
+    ) -> Result<Box<dyn crate::real_tikv_ddl::IngestChunkEncoder>, MysqlError> {
         let context = reorg_table_mutate_context(&reorg.session_vars);
         let mut table = reorg_table(reorg)?;
         add_partial_index_conditions(&mut table, reorg, &context)?;
@@ -5092,7 +5203,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
         work: crate::real_tikv_ddl::AddIndexReorgWork<'_>,
         snapshot: Arc<dyn ClusterSnapshot>,
         buffer: &MutationBuffer,
-    ) -> Result<crate::real_tikv_ddl::AddIndexReorgAnswer, LockSqlError> {
+    ) -> Result<crate::real_tikv_ddl::AddIndexReorgAnswer, MysqlError> {
         use crate::real_tikv_ddl::{AddIndexReorgAnswer, AddIndexReorgWork};
         let storage = ClusterTableStorage::new(buffer.clone(), snapshot);
         let context = &reorg_table_mutate_context(&reorg.session_vars);
@@ -5113,8 +5224,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                     db_id: reorg.schema_id,
                     ids: &ids,
                 },
-            )
-            .map_err(LockSqlError::from)?
+            )?
             .with_new_collation_mode(tidb_datatype::new_collation_enabled());
             return table
                 .reorg_partition_batch(
@@ -5150,8 +5260,8 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                 check.check_value_range,
             ) {
                 Ok(()) => Ok(AddIndexReorgAnswer::Checked(None)),
-                Err((true, error)) => Ok(AddIndexReorgAnswer::Checked(Some(LockSqlError::from(error)))),
-                Err((false, error)) => Err(LockSqlError::from(error)),
+                Err((true, error)) => Ok(AddIndexReorgAnswer::Checked(Some(error))),
+                Err((false, error)) => Err(error),
             };
         }
         let mut table = reorg_table(reorg)?;
@@ -5192,7 +5302,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                     .map(AddIndexReorgAnswer::Batch)
                     .map_err(|error| {
                         let error = tidb_ddl_build::column_changes::modify_column_error(error);
-                        LockSqlError::from(error)
+                        error
                     })
             }
             AddIndexReorgWork::TableRange { physical_id } => table
@@ -5282,7 +5392,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
         plan: &ExchangePartitionValidation,
         snapshot: Arc<dyn ClusterSnapshot>,
         buffer: &MutationBuffer,
-    ) -> Result<(), LockSqlError> {
+    ) -> Result<(), MysqlError> {
         self.validate_exchange_partition(plan, snapshot, buffer)
     }
 
@@ -5293,19 +5403,16 @@ impl IndexBackfiller for KvTableIndexBackfiller {
         plan: &tidb_ddl_build::session_pool::ForeignKeyCheck,
         _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
-    ) -> Result<(), LockSqlError> {
-        crate::cluster_ddl::foreign_key::check_foreign_key_constrain(self.session_pool.as_ref(), plan)
-            .map_err(LockSqlError::from)
-    }
+    ) -> Result<(), MysqlError> {
+        crate::cluster_ddl::foreign_key::check_foreign_key_constrain(self.session_pool.as_ref(), plan)}
     fn stage_cache_table_check(
         &self,
         table: &tidb_model::TableInfo,
         snapshot: Arc<dyn ClusterSnapshot>,
         buffer: &MutationBuffer,
-    ) -> Result<(), LockSqlError> {
+    ) -> Result<(), MysqlError> {
         let mut storage = ClusterTableStorage::new(buffer.clone(), snapshot);
-        let mut probe = cluster_table(table, &AutoIdSource::Unavailable)
-            .map_err(LockSqlError::from)?;
+        let mut probe = cluster_table(table, &AutoIdSource::Unavailable)?;
         probe.enable_cache(&mut storage).map_err(|error| {
             let error = match error {
                 tidb_table::tables::KvTableError::Mysql(error) => error,
@@ -5313,7 +5420,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                     "cache table size check failed: {other:?}"
                 )),
             };
-            LockSqlError::from(error)
+            error
         })
     }
 }
@@ -5326,13 +5433,11 @@ impl KvTableIndexBackfiller {
         plan: &ExchangePartitionValidation,
         _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
-    ) -> Result<(), LockSqlError> {
+    ) -> Result<(), MysqlError> {
         crate::cluster_ddl::exchange_partition::check_exchange_partition_record_validation(
             self.session_pool.as_ref(),
             plan,
-        )
-        .map_err(LockSqlError::from)
-    }
+        )}
 }
 
 /// Go `dbterror.ErrCheckConstraintIsViolated.GenWithStackByArgs(constr.Name.L)`.
@@ -5346,14 +5451,14 @@ fn check_constraint_violated(constraint_name: &str) -> DdlPlanError {
         .into()
 }
 
-fn exchange_validation_internal(message: String) -> LockSqlError {
-    LockSqlError::from(tidb_terror::MysqlError::unknown(message))
+fn exchange_validation_internal(message: String) -> MysqlError {
+    tidb_terror::MysqlError::unknown(message)
 }
 
 /// Preserve the shared table/expression error identity through DDL rollback.
-fn backfill_failure(error: tidb_table::tables::KvTableError) -> LockSqlError {
+fn backfill_failure(error: tidb_table::tables::KvTableError) -> MysqlError {
     let error = tidb_ddl_build::table_backfill::index_backfill_error(error);
-    LockSqlError::from(error)
+    error
 }
 
 
@@ -5362,7 +5467,7 @@ fn backfill_failure(error: tidb_table::tables::KvTableError) -> LockSqlError {
 /// columns as ordinary ones.
 fn reorg_table(
     reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
-) -> Result<tidb_table::tables::TableCommon, LockSqlError> {
+) -> Result<tidb_table::tables::TableCommon, MysqlError> {
     let info = reorg.table.clone_like_go();
     for index in info.indices.iter_deref() {
         let mut index = index.write();
@@ -5384,8 +5489,7 @@ fn reorg_table(
             }
         }
     }
-    Ok(cluster_table(&info, &AutoIdSource::Unavailable)
-        .map_err(LockSqlError::from)?
+    Ok(cluster_table(&info, &AutoIdSource::Unavailable)?
         .with_new_collation_mode(tidb_datatype::new_collation_enabled()))
 }
 
@@ -5395,7 +5499,7 @@ fn add_partial_index_conditions(
     table: &mut tidb_table::tables::TableCommon,
     reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
     context: &tidb_tblctx::StaticMutateContext,
-) -> Result<(), LockSqlError> {
+) -> Result<(), MysqlError> {
     for index in reorg.table.indices.iter_deref() {
         let index = index.read();
         if !reorg.index_ids.contains(&index.id) || !index.has_condition() {
@@ -5458,7 +5562,7 @@ impl crate::real_tikv_ddl::IngestChunkEncoder for KvTableIngestChunkEncoder {
         physical_id: i64,
         chunk: &tidb_chunk::chunk::Chunk,
         skip_conditions: bool,
-    ) -> Result<Vec<tidb_ddl_build::table_backfill::IndexKV>, LockSqlError> {
+    ) -> Result<Vec<tidb_ddl_build::table_backfill::IndexKV>, MysqlError> {
         let cop_ctx = Arc::clone(&self.cop_ctx);
         let field_types = &cop_ctx.base().field_types;
         let mut entries = Vec::new();

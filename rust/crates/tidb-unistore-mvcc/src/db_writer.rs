@@ -65,8 +65,9 @@ pub trait LatchHandle {
 pub trait WriteBatch {
     /// Go `Prewrite(key, lock)`.
     fn prewrite(&mut self, key: &[u8], lock: &Lock);
-    /// Go `Commit(key, lock)`.
-    fn commit(&mut self, key: &[u8], lock: &Lock);
+    /// Go `Commit(key, lock)`; the entry takes the lock's value, which Go's
+    /// shares.
+    fn commit(&mut self, key: &[u8], lock: Lock);
     /// Go `Rollback(key, deleteLock)` — Go spells the parameter `deleleLock`;
     /// the typo is Go's, the meaning is this spelling's.
     fn rollback(&mut self, key: &[u8], delete_lock: bool);

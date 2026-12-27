@@ -55,9 +55,7 @@ impl Statistics for ServerStatistics {
             }
         }
         let start = tidb_session::domain::real_tikv_node::server_start_unix_timestamp();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs() as i64);
+        let now = tidb_goruntime::time::unix_now();
         m.insert(UP_TIME.to_owned(), (now - start).to_string());
         Ok(m)
     }

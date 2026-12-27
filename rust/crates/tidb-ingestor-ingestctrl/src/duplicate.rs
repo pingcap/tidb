@@ -345,21 +345,6 @@ pub struct DupTask {
     /// Go `indexInfo`; None denotes record rows.
     pub index_info: Option<tidb_model::GoShared<tidb_model::IndexInfo>>,
 }
-/// Go `physicalTableIDs`: include the logical ID as well as all partitions.
-pub fn physical_table_ids(table: &tidb_model::TableInfo) -> Vec<i64> {
-    let mut ids = vec![table.id];
-    if let Some(partition) = &table.partition {
-        ids.extend(
-            partition
-                .read()
-                .definitions
-                .snapshot()
-                .iter()
-                .map(|def| def.id),
-        );
-    }
-    ids
-}
 /// Go `dupeDetector`'s table/keyspace task planner.
 pub struct DupeDetector<'a> {
     /// Go `tbl.Meta()`.
@@ -374,7 +359,7 @@ impl DupeDetector<'_> {
     pub fn build_dup_tasks(&self) -> Result<Vec<DupTask>> {
         let mut tasks = Vec::new();
         let mut add = |index: Option<tidb_model::GoShared<tidb_model::IndexInfo>>| -> Result<()> {
-            for id in physical_table_ids(self.table) {
+            for id in self.table.physical_table_ids() {
                 let mut builder = tidb_distsql::RequestBuilder::new();
                 match &index {
                     Some(index) => {
@@ -494,15 +479,6 @@ fn decoder_session() -> tidb_lightning_backend_kv::Session {
     })
 }
 
-/// Go `kv.Handle.String()` of a stored handle.
-fn handle_string(handle: &tidb_table::tables::TableHandle) -> String {
-    match handle {
-        tidb_table::tables::TableHandle::Int(h) => h.to_string(),
-        tidb_table::tables::TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded.clone())
-            .map_or_else(|error| format!("{error:?}"), |h| h.to_string()),
-    }
-}
-
 /// Go `newErrFoundConflictRecords`: the error for a duplicated data or
 /// index KV.
 fn new_err_found_conflict_records(key: &[u8], value: Vec<u8>, tbl: &tidb_table::tables::TableCommon) -> Error {
@@ -529,7 +505,7 @@ fn new_err_found_conflict_records(key: &[u8], value: Vec<u8>, tbl: &tidb_table::
             .unwrap_or_else(|error| format!("/* ERROR: {error} */"));
         return Error::Ingest(tidb_lightning_common::errors::ERR_FOUND_DATA_CONFLICT_RECORDS.fast_gen_by_args(&[
             table_name.as_str().into(),
-            handle_string(&handle).as_str().into(),
+            handle.to_string().as_str().into(),
             row_data.as_str().into(),
         ]));
     }
@@ -576,7 +552,7 @@ fn new_err_found_index_conflict_records(
     };
     // Go `fmt.Sprintf("%s", []string)`.
     let value_str =
-        format!("[{}]", values.iter().map(|v| String::from_utf8_lossy(v)).collect::<Vec<_>>().join(" "));
+        tidb_goruntime::sprint_slice(values.iter().map(|v| String::from_utf8_lossy(v)));
     // Go `TableKVDecoder.DecodeHandleFromIndex`.
     let handle = match tidb_tablecodec::decode_index_handle(key, value, index.column_offsets.len()) {
         Ok(Some(handle)) => handle,

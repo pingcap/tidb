@@ -125,8 +125,7 @@ pub(crate) fn schema_storage(factory: &Arc<Domain>) -> crate::http_status::Schem
             params.push(schema.read().name.original().to_owned());
             if let Some(table) = table {
                 let (_, info) = catalog.table_info_by_name(database, table).ok_or_else(|| {
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[database.to_owned().into(), table.to_owned().into()])
+                    tidb_infoschema::err_table_not_exists(database, table)
                         .to_string()
                 })?;
                 conditions.push("TABLE_NAME = %?");
@@ -182,10 +181,10 @@ pub(crate) fn schema_storage(factory: &Arc<Domain>) -> crate::http_status::Schem
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn stack() -> tidb_session::domain::unistore_node::UnistoreClusterStack {
+    pub(crate) fn stack() -> tidb_session::domain::unistore_node::UnistoreClusterStack {
         let mut config = crate::parse_node_config([
             "tidb-server",
             "--store",
@@ -234,7 +233,7 @@ mod tests {
         ))
         .unwrap());
         let stack =
-            tidb_session::domain::unistore_node::unistore_cluster_session_stack(&config, &users, None, None)
+            tidb_session::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 0)
                 .unwrap();
         let status = serve_status_for_test(&config, &stack.factory);
         (stack, status)
@@ -831,7 +830,7 @@ mod tests {
             .unwrap()
     }
 
-    fn run(factory: &Arc<Domain>, sql: &str) {
+    pub(crate) fn run(factory: &Arc<Domain>, sql: &str) {
         factory
             .advanced_sys_session_pool()
             .with_session(|session| {
@@ -1026,7 +1025,7 @@ mod tests {
         );
         // Go `mockstore.WithMockTiFlash(2)`.
         let stack =
-            tidb_session::domain::unistore_node::unistore_cluster_session_stack_from(&config, &users, None, None, None, 2)
+            tidb_session::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 2)
                 .unwrap();
         let factory = &stack.factory;
         let handler = crate::node_status::flash_replica_deprecated(factory);
@@ -1441,14 +1440,10 @@ mod tests {
         let stack = stack();
         let ts = || stack.factory.transactions.fresh_timestamp().unwrap();
         let handler = Arc::clone(stack.rpc.handler());
-        let codec = match stack.opener.store().store().keyspace() {
-            tikv_client::request::Keyspace::Enable { keyspace_id } => Some(
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id).unwrap()),
-            _ => None,
-        };
+        let keyspace = stack.opener.store().store().keyspace();
         let prewrite = |key: &[u8], start: u64| {
             // Go mockstore's RPC codec prefixes mutations before MVCC storage.
-            let key = codec.as_ref().map_or_else(|| key.to_vec(), |codec| codec.encode_key(key));
+            let key = keyspace.encode_key(key);
             handler
                 .store
                 .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
@@ -1465,7 +1460,7 @@ mod tests {
                 .store
                 .scan_lock(&[], &[], u64::MAX, 16)
                 .into_iter()
-                .map(|lock| codec.as_ref().map_or_else(|| lock.key.clone(), |codec| codec.decode_key(&lock.key).unwrap()))
+                .map(|lock| keyspace.decode_range(&lock.key, &[]).unwrap().0)
                 .collect();
             keys.sort();
             keys
@@ -1498,7 +1493,6 @@ mod tests {
             )
             .unwrap()
         };
-        let _api = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/enableTestAPI", "return");
         run(factory, "create table test.hooked (a int)");
         run(factory, "insert into test.hooked values (1)");
         assert_eq!(hook("GET", "ddl_hook=ctc_hook").unwrap_err(), "This api only support POST method");

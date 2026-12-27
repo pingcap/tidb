@@ -135,6 +135,20 @@ pub struct LockFreeCircularPool {
     slots: Vec<LockFreePoolItem>,
 }
 
+/// `size` slots holding `init(i)`.
+fn ring_slots(size: u32, init: impl Fn(u32) -> (u32, u32)) -> Vec<LockFreePoolItem> {
+    // Collected over a range, so the loop has no per-slot capacity check.
+    (0..size)
+        .map(|i| {
+            let (value, seq) = init(i);
+            LockFreePoolItem {
+                value: AtomicU32::new(value),
+                seq: AtomicU32::new(seq),
+            }
+        })
+        .collect()
+}
+
 impl LockFreeCircularPool {
     fn ring_mask(&self) -> u32 {
         self.cap.wrapping_sub(1)
@@ -144,21 +158,14 @@ impl LockFreeCircularPool {
     /// cap-1)]`; pass `u32::MAX` to fill the pool (Go `InitExt`).
     pub fn init_ext(&mut self, size: u32, fill_count: u32) {
         self.cap = size;
-        self.slots = Vec::with_capacity(size as usize);
-
         let fill_count = fill_count.min(self.ring_mask());
-        for i in 0..fill_count {
-            self.slots.push(LockFreePoolItem {
-                value: AtomicU32::new(i + 1),
-                seq: AtomicU32::new(i + 1),
-            });
-        }
-        for i in fill_count..self.cap {
-            self.slots.push(LockFreePoolItem {
-                value: AtomicU32::new(u32::MAX),
-                seq: AtomicU32::new(i),
-            });
-        }
+        self.slots = ring_slots(size, |i| {
+            if i < fill_count {
+                (i + 1, i + 1)
+            } else {
+                (u32::MAX, i)
+            }
+        });
 
         self.head.store(0, SeqCst);
         self.tail.store(fill_count, SeqCst);

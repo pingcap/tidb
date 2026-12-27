@@ -71,7 +71,7 @@ use tidb_store_driver_txn::cluster_table_storage::{
     LockKeysOutcome, MaxTsSnapshot,
     PreparedStatementSnapshot, SessionTransaction, StatementSnapshot,
 };
-use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
+use tidb_terror::MysqlError;
 use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::ClusterSnapshot;
@@ -80,13 +80,6 @@ use tidb_kv::storage::StorageError;
 use tidb_kv::driver::transaction_error::{RedactArg, Redaction};
 use tidb_kv::transaction::SchemaLeaseChecker;
 
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
-
-/// Carries a commit's own client-visible triple onto the wire, so a 9007 stays
-/// a 9007 instead of collapsing into the generic 1105.
-pub fn sql_error(error: LockSqlError) -> SqlQueryError {
-    tidb_store_driver_error::sql_query_error::lock_sql_error(&error)
-}
 
 /// Go `session.tryReplaceWriteConflictError` (`pkg/session/session.go:913`):
 /// "adds more information about the table in the error message" of a
@@ -101,18 +94,17 @@ pub fn sql_error(error: LockSqlError) -> SqlQueryError {
 /// strings, so no table is named, but the new error still redacts its
 /// arguments again, as Go's `FastGenByArgs` does.
 pub fn try_replace_write_conflict_error(
-    mut error: SqlQueryError,
+    mut error: MysqlError,
     redaction: Redaction,
     table_by_id: impl Fn(i64) -> Option<(Option<String>, String)>,
-) -> SqlQueryError {
-    let Some(args) = error.write_conflict.take() else {
+) -> MysqlError {
+    let Some(args) = error.cause_of::<tidb_kv::driver::transaction_error::WriteConflictArgs>() else {
         return error;
     };
     if redaction == Redaction::Enabled {
-        error.write_conflict = Some(args);
         return error;
     }
-    let mut args = *args;
+    let mut args = args.clone();
     if let Some(field) = add_table_name_in_table_id_field(&args.key_table_id, &table_by_id) {
         args.key_table_id = RedactArg::Str(field);
     }
@@ -121,8 +113,7 @@ pub fn try_replace_write_conflict_error(
     }
     let args = args.fast_gen_by_args(redaction);
     error.message = args.message();
-    error.write_conflict = Some(Box::new(args));
-    error
+    error.with_cause(args)
 }
 
 /// Go `addTableNameInTableIDField` (`pkg/session/session.go:944`): appends
@@ -252,6 +243,21 @@ pub trait ClusterTransactions: Send + Sync {
         Err("Get tiflash system tables can only run with tikv compatible storage".to_owned())
     }
 
+    /// Go `CompactTableTiFlashExec`'s `CmdCompact` request to the TiFlash
+    /// store at `address`; a store that is not TiKV-compatible refuses it
+    /// with Go's error.
+    fn compact(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        _address: &str,
+        _request: tikv_client::proto::kvrpcpb::CompactRequest,
+        _timeout: std::time::Duration,
+    ) -> Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
+        Err(tikv_client::Error::StringError(
+            tidb_kv::tiflash_client::COMPACT_NEEDS_TIKV.to_owned(),
+        ))
+    }
+
     /// Starts preparing one ordinary autocommit snapshot without waiting for
     /// its timestamp. The first read consumes the returned future.
     /// `low_resolution` is Go `newOracleFuture`'s `UseLowResolutionTSO`: the
@@ -333,7 +339,7 @@ pub trait ClusterTransactions: Send + Sync {
         read_ts: u64,
         resource_group: &str,
         options: SessionTransactionOptions,
-    ) -> Result<(), SqlQueryError>;
+    ) -> Result<(), MysqlError>;
 
     /// Opens the one transaction an explicit `BEGIN` holds until `COMMIT` or
     /// `ROLLBACK`. `pessimistic` is the session's `tidb_txn_mode` verdict at
@@ -391,7 +397,7 @@ pub trait OpenClusterTransaction: Send {
     /// Go `baseTxnContextProvider.ActivateTxn`: waits the transaction's
     /// timestamp and makes it valid. An eagerly opened transaction is
     /// active already; a pending one (`lazy_transaction`) opens here.
-    fn activate(&self) -> Result<(), String> {
+    fn activate(&self) -> Result<(), tidb_kv::storage::StorageError> {
         Ok(())
     }
 
@@ -484,7 +490,7 @@ pub trait OpenClusterTransaction: Send {
     /// The error is the client-visible one: a transaction whose prewrite lost
     /// the race against a newer commit reports 9007, as Go's does. The value
     /// is Go `CommitTS()`: 0 when the commit wrote nothing.
-    fn commit(self: Box<Self>, buffer: &MutationBuffer) -> Result<u64, SqlQueryError>;
+    fn commit(self: Box<Self>, buffer: &MutationBuffer) -> Result<u64, MysqlError>;
 
     /// Ends the transaction without publishing anything.
     fn rollback(self: Box<Self>) -> Result<(), String>;
@@ -698,7 +704,7 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
         true
     }
 
-    fn commit(self: Box<Self>, _buffer: &MutationBuffer) -> Result<u64, SqlQueryError> {
+    fn commit(self: Box<Self>, _buffer: &MutationBuffer) -> Result<u64, MysqlError> {
         Ok(0)
     }
 
@@ -1072,6 +1078,16 @@ where
         self.opener.store().get_tiflash_system_table(address, sql, timeout)
     }
 
+    fn compact(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        address: &str,
+        request: tikv_client::proto::kvrpcpb::CompactRequest,
+        timeout: std::time::Duration,
+    ) -> Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
+        self.opener.store().compact(ctx, address, request, timeout)
+    }
+
     fn get_gc_state(&self) -> Result<tidb_kv::driver::tikv_store::GcState, String> {
         self.opener.store().get_gc_state()
     }
@@ -1207,14 +1223,14 @@ where
         read_ts: u64,
         resource_group: &str,
         options: SessionTransactionOptions,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         if mutations.is_empty() {
             return Ok(());
         }
         let mut transaction = self
             .opener_for_resource_group(resource_group)
             .begin_at(read_ts)
-            .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
+            .map_err(|error| MysqlError::unknown(error.to_string()))?;
         options.apply(&mut transaction);
         // The statement's writes go into the MemBuffer, then Go `Commit`.
         let committed = match transaction.stage_mutations(mutations) {
@@ -1222,7 +1238,7 @@ where
             Err(error) => Err(error),
         };
         committed.map(|_| ()).map_err(|error| {
-            sql_error(tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error))
+            tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error)
         })
     }
 
@@ -1325,8 +1341,8 @@ where
         SessionTransaction::snapshot_for(self, locking).map_err(|error| error.to_string())
     }
 
-    fn commit(self: Box<Self>, buffer: &MutationBuffer) -> Result<u64, SqlQueryError> {
-        SessionTransaction::commit(*self, buffer).map_err(sql_error)
+    fn commit(self: Box<Self>, buffer: &MutationBuffer) -> Result<u64, MysqlError> {
+        SessionTransaction::commit(*self, buffer)
     }
 
     fn rollback(self: Box<Self>) -> Result<(), String> {
@@ -1411,10 +1427,10 @@ mod write_conflict_rewrite_tests {
     use tidb_kv::driver::transaction_error::{RedactArg, Redaction, WriteConflict};
 
     use super::try_replace_write_conflict_error;
-    use tidb_store_driver_error::sql_query_error::SqlQueryError;
+    use tidb_terror::MysqlError;
 
     /// The commit error `sql_error` hands the session for one conflict.
-    fn commit_error(key: &[u8], primary: &[u8], redaction: Redaction) -> SqlQueryError {
+    fn commit_error(key: &[u8], primary: &[u8], redaction: Redaction) -> MysqlError {
         let args = new_write_conflict_args(
             &WriteConflict {
                 start_ts: 10,
@@ -1426,12 +1442,7 @@ mod write_conflict_rewrite_tests {
             },
             redaction,
         );
-        SqlQueryError {
-            write_conflict: Some(Box::new(args.clone())),
-            ..SqlQueryError::from(tidb_terror::MysqlError::from_terror(
-                &tidb_kv::kv_errors::ERR_WRITE_CONFLICT.gen_with_stack(args.message()),
-            ))
-        }
+        MysqlError::from_terror(&tidb_kv::kv_errors::ERR_WRITE_CONFLICT.gen_with_stack(args.message())).with_cause(args)
     }
 
     /// Table 28 is `acc2.t`, table 29 has lost its schema, and nothing else
@@ -1472,7 +1483,7 @@ mod write_conflict_rewrite_tests {
             )
         );
         let args = error
-            .write_conflict
+            .cause_of::<tidb_kv::driver::transaction_error::WriteConflictArgs>()
             .expect("the arguments stay with the error");
         assert_eq!(
             args.key_table_id,
@@ -1557,7 +1568,7 @@ mod write_conflict_rewrite_tests {
 
     #[test]
     fn errors_without_conflict_arguments_pass_through() {
-        let error = SqlQueryError::new(9007, *b"HY000", "Write conflict");
+        let error = MysqlError::new(9007, *b"HY000", "Write conflict");
         assert_eq!(
             try_replace_write_conflict_error(error.clone(), Redaction::Disabled, tables),
             error
@@ -1687,7 +1698,7 @@ impl tidb_kv::NewTxnTransaction for ClusterWriteTxn {
         transaction
             .commit(&self.storage.buffer())
             .map(|_| ())
-            .map_err(|error| ClusterWriteTxnError(StorageError::Sql(error.into())))
+            .map_err(|error| ClusterWriteTxnError(StorageError::Sql(error)))
     }
 }
 
@@ -1758,7 +1769,7 @@ impl ClusterNewTxn {
     /// The mutation's refusal of `key`.
     pub fn delete(&mut self, key: Vec<u8>) -> Result<(), ClusterNewTxnError> {
         let mutation = tidb_kv::transaction::BufferMutation::delete(key)
-            .map_err(|error| ClusterNewTxnError(SqlQueryError::unknown(error.to_string())))?;
+            .map_err(|error| ClusterNewTxnError(MysqlError::unknown(error.to_string())))?;
         self.mutations.push(mutation);
         Ok(())
     }
@@ -1766,7 +1777,7 @@ impl ClusterNewTxn {
 
 /// A `ClusterNewTxnStorage` attempt's failure.
 #[derive(Debug)]
-pub struct ClusterNewTxnError(pub SqlQueryError);
+pub struct ClusterNewTxnError(pub MysqlError);
 
 impl fmt::Display for ClusterNewTxnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1785,11 +1796,11 @@ impl tidb_kv::NewTxnError for ClusterNewTxnError {
     }
 
     fn txn_retryable() -> Self {
-        Self(SqlQueryError::from(tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE)))
+        Self(tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE))
     }
 
     fn new_error(message: &str) -> Self {
-        Self(SqlQueryError::unknown(message))
+        Self(MysqlError::unknown(message))
     }
 }
 
@@ -1851,7 +1862,7 @@ impl tidb_kv::NewTxnStorage for ClusterNewTxnStorage {
         let snapshot = self
             .0
             .open_snapshot("default")
-            .map_err(|error| ClusterNewTxnError(SqlQueryError::unknown(error)))?;
+            .map_err(|error| ClusterNewTxnError(MysqlError::unknown(error)))?;
         Ok(ClusterNewTxn {
             transactions: Arc::clone(&self.0),
             start_ts: snapshot.start_ts(),
@@ -1871,7 +1882,7 @@ mod cluster_new_txn_tests {
     /// transaction error, the write conflicts and nothing else.
     #[test]
     fn cluster_new_txn_retries_gos_retryable_errors() {
-        let error = |code| ClusterNewTxnError(SqlQueryError::new(code, *b"HY000", "e"));
+        let error = |code| ClusterNewTxnError(MysqlError::new(code, *b"HY000", "e"));
         assert!(error(tidb_errno::errcode::ErrTxnRetryable).is_retryable());
         assert!(error(tidb_errno::errcode::ErrWriteConflict).is_retryable());
         assert!(error(tidb_errno::errcode::ErrWriteConflictInTiDB).is_retryable());
@@ -1913,11 +1924,7 @@ impl<S: StoreClient> tidb_dxf_scheduler::DaemonPdClient for RealDaemonPdClient<S
         let name = name.to_owned();
         store
             .block_on(async move { tikv_client::PdClient::load_keyspace(pd.as_ref(), &name).await })
-            // Go `meta.GetId()`: 0 for a meta without an ID.
-            .map(|meta| match meta.keyspace {
-                Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(id)) => id,
-                _ => 0,
-            })
+            .map(|meta| meta.get_id())
             .map_err(|error| error.to_string())
     }
 

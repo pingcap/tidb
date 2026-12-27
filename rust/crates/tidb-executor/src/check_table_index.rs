@@ -106,9 +106,8 @@ pub(crate) struct CheckTableExec {
     done: bool,
     /// Go `checkIndex`.
     pub(crate) check_index: bool,
-    /// Whether `tidb_enable_fast_table_check` is on: the check of a partial
-    /// multi-valued index is then not refused.
-    fast_check: bool,
+    /// Go `logutil.Logger(ctx)`.
+    logger: tidb_log::Logger,
 }
 
 impl CheckTableExec {
@@ -119,9 +118,9 @@ impl CheckTableExec {
         index_infos: Vec<GoShared<IndexInfo>>,
         srcs: Vec<IndexLookUpExecutor>,
         check_index: bool,
-        fast_check: bool,
+        logger: tidb_log::Logger,
     ) -> Self {
-        Self { db_name, table_name, index_infos, srcs, done: false, check_index, fast_check }
+        Self { db_name, table_name, index_infos, srcs, done: false, check_index, logger }
     }
 
     /// Go `Open`: every lookup opened.
@@ -185,7 +184,7 @@ impl CheckTableExec {
         let mut idx_names = Vec::with_capacity(self.index_infos.len());
         for idx in &self.index_infos {
             let idx = idx.read();
-            if idx.has_condition() && !self.fast_check {
+            if idx.has_condition() {
                 return Err(DriverError::from(
                     crate::executor_errors::ERR_CHECK_PARTIAL_INDEX_WITHOUT_FAST_CHECK.gen_with_stack_by_args(&[]),
                 ));
@@ -220,11 +219,14 @@ impl CheckTableExec {
         // the first failure; only a lookup's own failure reaches `retCh`,
         // a multi-valued index's `checkTableRecord` failure stops the
         // workers without one.
+        let log_failure = |error: &DriverError| {
+            self.logger.info("check index handle failed", &[tidb_logutil::zap_error(error.error_string())]);
+        };
         for src in &mut self.srcs {
-            Self::check_index_handle(src)?;
+            Self::check_index_handle(src).inspect_err(log_failure)?;
             if src.index().mv_index {
                 let index = src.index().clone();
-                if session.check_table_record(&index).is_err() {
+                if session.check_table_record(&index).inspect_err(log_failure).is_err() {
                     return Ok(());
                 }
             }

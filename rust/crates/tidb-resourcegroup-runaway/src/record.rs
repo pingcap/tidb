@@ -491,10 +491,7 @@ fn in_transaction(
         Ok(()) => execute_internal(session, "COMMIT", &[]).map(drop),
         Err(error) => {
             if let Err(rollback) = execute_internal(session, "ROLLBACK", &[]) {
-                tidb_logutil::bg_logger().error(
-                    "encountered error",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(rollback))],
-                );
+                tidb_logutil::terror_log(rollback);
             }
             Err(error)
         }

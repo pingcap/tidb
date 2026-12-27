@@ -37,6 +37,29 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
     ///
     /// When the session has no domain, or the pool's failure.
     fn open_refresh_system_session(&self) -> Result<Self, DriverError>;
+    /// Go `privilege.CanWriteReadOnlySchema(sctx, database)`.
+    fn can_write_read_only_schema(&self, database: &str) -> bool;
+    /// [`Self::open_refresh_system_session`] for writes to `database`: Go
+    /// follows `GetSysSession` with `if CanWriteReadOnlySchema(e.Ctx(), db) {
+    /// defer WithInternalSchemaReadOnlyBypass(sess, db)() }`. The session is
+    /// this statement's own, so nothing restores it.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::open_refresh_system_session`].
+    fn open_system_session_writing(&self, database: &str) -> Result<Self, DriverError> {
+        let mut session = self.open_refresh_system_session()?;
+        let database = tidb_hack::go_to_lower(database);
+        if self.can_write_read_only_schema(&database) {
+            session.vars_mut().schema_read_only_bypass = vec![database];
+        }
+        Ok(session)
+    }
+    /// Go `autoCommitAfterStmt`: "Refresh rejects existing user transactions
+    /// and writes through internal sessions. End its outer read-only draining
+    /// transaction after the executor and pessimistic statement hooks finish,
+    /// even with autocommit disabled."
+    fn end_txn_after_stmt(&mut self);
     /// Go `sctx.GetSessionVars()`.
     fn vars(&self) -> &tidb_variable::SessionVars;
     /// Go `sctx.GetSessionVars()`, changed.
@@ -171,7 +194,7 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
         &mut self,
         sql: &str,
         stmt: &tidb_ast::Stmt,
-    ) -> Result<(u64, u64), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    ) -> Result<(u64, u64), tidb_terror::MysqlError>;
     /// Go `domain.GetDomain(sctx).InfoSchema()`.
     fn refresh_latest_info_schema(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>;
     /// Go `staleread.GetSessionSnapshotInfoSchema` at `ts`.

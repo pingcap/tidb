@@ -212,7 +212,7 @@ pub fn build_field_type(
             // and `checkColumnAttributes` refuses it afterwards with 1426.
             // See [`check_column_attributes`].
             decimal = fsp;
-            let (base, _) = code.default_length_and_decimal();
+            let (base, _) = code.get_default_field_length_and_decimal();
             flen = if fsp == 0 { base } else { base + 1 + fsp };
         }
         FieldTypeCode::Geometry => {
@@ -265,7 +265,7 @@ pub fn build_field_type(
         && flen == 0
         && (decimal == 0 || decimal == UNSPECIFIED_LENGTH)
     {
-        let (default_flen, default_decimal) = code.default_length_and_decimal();
+        let (default_flen, default_decimal) = code.get_default_field_length_and_decimal();
         field_type.set_flen(default_flen);
         field_type.set_decimal(default_decimal);
     }
@@ -294,7 +294,7 @@ pub fn set_charset_collation_flen_decimal(
         field_type.set_charset_name(BINARY_CHARSET);
         field_type.set_collation_name(BINARY_CHARSET);
     }
-    let (default_flen, default_decimal) = code.default_length_and_decimal();
+    let (default_flen, default_decimal) = code.get_default_field_length_and_decimal();
     if field_type.decimal() == UNSPECIFIED_LENGTH {
         field_type.set_decimal(default_decimal);
     }

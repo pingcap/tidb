@@ -88,19 +88,14 @@ fn run_emulator<S>(
 ) where
     S: StoreClient,
 {
+    tidb_ddl_logutil::ddl_logger().info("start delRange emulator", &[]);
     while woken.recv().is_ok() {
         if !tidb_ddl_util::is_emulator_gc_enable() {
             continue;
         }
         // Go `terror.Log(errors.Trace(err))`.
         if let Err(error) = do_del_range_work(opener, sess_pool) {
-            tidb_log::error(
-                "encountered error",
-                &[
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                    tidb_logutil::zap_stack(),
-                ],
-            );
+            tidb_logutil::terror_log(error);
         }
     }
 }

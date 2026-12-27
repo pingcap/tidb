@@ -21,11 +21,11 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod go_base64;
+pub use gostd::base64 as go_base64;
 pub mod go_bytes;
 pub mod go_crc64;
 pub mod go_duration;
-pub mod go_filepath;
+pub use gostd::filepath as go_filepath;
 pub mod go_heap;
 pub mod go_hex;
 pub mod go_json;
@@ -58,7 +58,7 @@ pub mod go;
 pub mod notify;
 pub mod recovered;
 pub mod thread;
-pub mod time;
+pub use gostd::time;
 pub mod go_runtime;
 pub mod go_syscall;
 pub mod go_unicode;
@@ -66,4 +66,5 @@ mod go_string;
 #[cfg(test)]
 mod bench_vs_go;
 
-pub use go_string::{append_go_json_string, decode_go_utf8_lossy, go_chars, go_json_literal, go_utf8_text, GoChars, GoString, GoStringSource};
+pub use gostd::json::{append_go_json_string, go_json_literal};
+pub use go_string::{sprint_slice, decode_go_utf8_lossy, go_chars, go_utf8_text, GoChars, GoString, GoStringSource};

@@ -41,7 +41,7 @@ impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for FakeEtcd {
         self.0.lock().unwrap().insert(key.to_owned(), value.to_vec());
         Ok(())
     }
-    fn delete_prefix(&self, prefix: &str) -> Result<(), String> {
+    fn delete_prefix(&self, prefix: &str, _: std::time::Duration) -> Result<(), String> {
         self.0.lock().unwrap().retain(|k, _| !k.starts_with(prefix));
         Ok(())
     }

@@ -39,13 +39,13 @@ pub struct SetStmt {
 }
 
 impl SetStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("SET ");
         for (index, variable) in self.variables.iter().enumerate() {
             if index > 0 {
                 out.push_str(", ");
             }
-            variable.restore_into(out);
+            variable.restore_into(out, context);
         }
     }
 
@@ -55,7 +55,7 @@ impl SetStmt {
     #[inline(never)] // seldom run: kept out of its hot caller
     pub fn secure_text(&self) -> String {
         let mut out = String::new();
-        self.restore_into(&mut out);
+        self.restore_into(&mut out, &crate::RestoreContext::default());
         out
     }
 }
@@ -94,7 +94,7 @@ impl VariableAssignment {
     }
 
     /// Go `VariableAssignment.Restore`.
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         if self.is_system {
             out.push_str("@@");
             out.push_str(if self.is_global {
@@ -127,11 +127,11 @@ impl VariableAssignment {
             {
                 out.push_str(&redact_url(text));
             }
-            value => value.restore_into(out),
+            value => value.restore_into_with_context(out, context),
         }
         if let Some(extend_value) = &self.extend_value {
             out.push_str(" COLLATE ");
-            extend_value.restore_into(out);
+            extend_value.restore_into_with_context(out, context);
         }
     }
 }

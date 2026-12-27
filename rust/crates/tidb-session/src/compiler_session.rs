@@ -113,8 +113,8 @@ impl tidb_executor::compiler::CompilerSession for Session {
         Session::retrieving_memory_tables(self, ctx, run)
     }
 
-    fn release_prepared_plans(&self, select: Option<&tidb_executor::PlanCacheStmt>, dml: Option<&tidb_executor::PlanCacheStmt>) {
-        Session::release_prepared_plans(self, select, dml)
+    fn release_prepared_plan(&self, plan: Option<&tidb_executor::PlanCacheStmt>) {
+        Session::release_prepared_plan(self, plan)
     }
 
     fn bind_variables(&mut self, stmt: &mut Stmt) -> Result<(), DriverError> {
@@ -260,6 +260,10 @@ impl tidb_planner::plan_cache_utils::PlanCacheSessionContext for Session {
 }
 
 impl tidb_planner::optimize::PlanCacheContext for Session {
+    fn check_schema_read_only(&self, statement: &tidb_ast::Stmt) -> Result<(), tidb_planner_core_base::PlanError> {
+        tidb_planner::preprocess::schema_read_only_checker(statement, self)
+    }
+
     fn non_prepared_plan_cache_mut(&mut self) -> &mut tidb_planner::optimize::NonPreparedPlanCache {
         &mut self.non_prepared_plan_cache
     }
@@ -311,6 +315,7 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
 
     fn apply_hints_of_new_plan(&mut self, statement: &tidb_ast::Stmt) -> Result<Vec<tidb_context::SqlWarn>, DriverError> {
         let kept = self.warnings.len();
+        self.stmt_hints = tidb_hint::StmtHints::default();
         Session::apply_set_var_hints(self, statement)?;
         Ok(self.warnings.split_off(kept))
     }

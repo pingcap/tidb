@@ -186,9 +186,7 @@ pub fn metrics_summary_rows(
 
 /// Go `memtableRetriever.dataForTiKVStoreStatus`: one row per store PD
 /// lists. Without PD, Go's `TryGetPDHTTPClient` fails the statement with
-/// 1105 'pd http client unavailable' (oracle-captured); the Eval wrap marks
-/// that error evaluation-origin, which the statement completion door treats
-/// as buffer-invisible.
+/// 1105 'pd http client unavailable' (oracle-captured).
 pub fn data_for_tikv_store_status(
     store: &dyn RegionStore,
     sem_redacts: bool,
@@ -201,15 +199,6 @@ pub fn data_for_tikv_store_status(
     let stores_stat =
         tidb_kv::driver::tikv_store::block_on_pd(client.get_stores()).map_err(|error| plain_error(&error))?;
     tikv_store_status_rows_from(&stores_stat, sem_redacts).map_err(|error| plain_error(&error))
-}
-
-/// A `DATETIME` cell for a PD time: Go `types.NewTime(types.FromGoTime(t),
-/// mysql.TypeDatetime, types.DefaultFsp)`, in the wall clock of the offset
-/// PD wrote.
-fn pd_time_datum(time: &pd_http::Time) -> Datum {
-    let core = tidb_datatype::core_time_from_datetime(time.0);
-    tidb_datatype::Time::new(core, tidb_datatype::TimeType::DateTime, 0)
-        .map_or(Datum::Null, Datum::Time)
 }
 
 /// The rows Go `dataForTiKVStoreStatus` builds from PD's `GetStores`
@@ -248,8 +237,8 @@ pub fn tikv_store_status_rows_from(
             Datum::Real(status.region_weight),
             Datum::Real(status.region_score),
             Datum::Int(status.region_size),
-            pd_time_datum(&status.start_ts),
-            pd_time_datum(&status.last_heartbeat_ts),
+            crate::infoschema_reader::datetime_datum(status.start_ts.0),
+            crate::infoschema_reader::datetime_datum(status.last_heartbeat_ts.0),
             text(&status.uptime),
         ];
         if sem_redacts {
@@ -754,7 +743,7 @@ pub fn get_hot_region_row_with_schema_info(
         .timestamp_millis_opt(his_hot_region.update_time)
         .single()
         .and_then(|update_timestamp| {
-            let core = tidb_datatype::core_time_from_datetime(update_timestamp);
+            let core = tidb_datatype::from_go_time(update_timestamp);
             tidb_datatype::Time::new(core, tidb_datatype::TimeType::Timestamp, 0).ok()
         })
         .map_or(Datum::Null, Datum::Time);

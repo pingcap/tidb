@@ -47,6 +47,9 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+mod plan_tree;
+pub use plan_tree::PlanTree;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
@@ -558,6 +561,23 @@ pub enum LogicalJoinType {
     AntiLeftOuterSemi,
     /// Go master `FullOuterJoin`.
     FullOuter,
+}
+
+impl LogicalJoinType {
+    /// Go `JoinType.String()` (`base/plan_base.go:353`).
+    #[must_use]
+    pub const fn string(self) -> &'static str {
+        match self {
+            Self::Inner => "inner join",
+            Self::LeftOuter => "left outer join",
+            Self::RightOuter => "right outer join",
+            Self::Semi => "semi join",
+            Self::AntiSemi => "anti semi join",
+            Self::LeftOuterSemi => "left outer semi join",
+            Self::AntiLeftOuterSemi => "anti left outer semi join",
+            Self::FullOuter => "full outer join",
+        }
+    }
 }
 
 /// Go `base.PossiblePropertiesInfo` (`plan_base.go:383`).

@@ -202,9 +202,9 @@ pub fn no_precision_loss_cast_compatible(cast: &FieldType, arg_col: &FieldType) 
         // For integers `flen` is only a display width, so compare the types'
         // DEFAULT lengths instead, and require the signedness to match.
         let (cast_flen, _) =
-            tidb_mysql::util::default_field_length_and_decimal(cast.code().mysql_type());
+            tidb_mysql::util::get_default_field_length_and_decimal(cast.code().mysql_type());
         let (origin_flen, _) =
-            tidb_mysql::util::default_field_length_and_decimal(arg_col.code().mysql_type());
+            tidb_mysql::util::get_default_field_length_and_decimal(arg_col.code().mysql_type());
         if cast_flen < origin_flen {
             return false;
         }

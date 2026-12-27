@@ -58,7 +58,6 @@ mod cluster_log_keyspace;
 mod expression_codec_fn;
 pub mod inspection_profile;
 pub mod admin_errors;
-pub mod handle_range;
 pub mod exec_stmt_observation;
 pub mod adapter;
 pub mod sessionctx;
@@ -74,6 +73,7 @@ pub mod stats_exec;
 pub mod record_set;
 pub mod staticrecordset;
 pub mod stmt_ctx_build;
+mod statement_request;
 pub mod statement_ru_calculator;
 mod statement_ru_expr;
 mod statement_ru_mpp;
@@ -123,6 +123,7 @@ pub mod plan_replayer;
 pub mod point_get;
 pub mod admin_check;
 pub(crate) mod check_table_index;
+pub(crate) mod check_table_mv_index;
 pub mod fast_check_table;
 pub mod checksum;
 
@@ -151,15 +152,20 @@ pub mod mppcoordmanager;
 pub mod dag_request;
 pub mod driver;
 pub mod explain;
+mod batch_checker;
 pub(crate) mod foreign_key;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 #[cfg(test)]
 mod tests_generated_column_ddl;
 use tidb_distsql::split_ranges_across_int64_boundary;
 pub mod import_into;
+pub(crate) mod insert;
+pub(crate) mod insert_common;
+pub(crate) mod replace;
 pub mod mview;
 pub mod index_merge_reader;
-pub mod kv_table;
+#[cfg(test)]
+mod kv_table;
 pub mod limit;
 pub mod calc_found_rows;
 pub mod load_data;
@@ -227,11 +233,10 @@ pub use driver::plan_cache::{PlanCacheInvalidation, SessionPlanCache};
 pub use driver::planner_bridge::driver_hooks;
 pub use driver::{
     access::{
-        build_prepared_select_plan, PreparedPlanCacheEnvironment, PlanCacheExecution,
-        PlanCacheStmt,
+        PreparedPlanCacheEnvironment, PlanCacheExecution, PlanCacheStmt,
     },
     bind_statement, bound_parameter_values, check_bind,
-    build_prepared_dml_plan, parameter_count, parsed_parameter_count,
+    parameter_count, parsed_parameter_count,
     plan_query_meta_stmt_with_subqueries, prepared_query_columns, PlannedResultColumns,
     run_delete_in, run_delete_on, run_delete_stmt, run_delete_stmt_with_physical, run_insert_in,
     run_insert_on, run_insert_reporting, run_insert_stmt, run_insert_stmt_with_physical,
@@ -247,7 +252,6 @@ use tidb_driver_error::ExecError;
 pub use foreign_key::update_fk_check_lock_stats;
 pub use explain::{brief_binary_plan, calculate_plan_digest, gen_brief_plan, record_relevant_opt_vars_and_fixes, AnalyzedWrite, explain_analyze_delete_stmt, explain_analyze_insert_stmt, explain_connection_brief_plan, explain_connection_plan, query_plan_cost, explain_analyze_physical_plan, explain_analyze_select_stmt, explain_analyze_set_opr_stmt, explain_analyze_update_stmt, explain_delete_stmt, explain_insert_stmt, explain_mview_complete_delta_apply, explain_mview_delta_merge, explain_physical_plan, explain_select_stmt, explain_set_opr_stmt, explain_update_stmt, process_plan_info};
 use tidb_sessionctx::explain_format::ExplainFormat;
-pub use kv_table::{KvTableReader, RowDecodeContextExt};
 
 /// An adapter over `txn_store`: Go `sctx.Txn()`: the store the statement's session reads and writes
 /// through. Every statement runs over one -- a session's transaction, or a
@@ -336,7 +340,7 @@ pub use mem_table::MemTableSourceExec;
 pub use mpp_query::MppQueryInfo;
 pub use projection::ProjectionExec;
 pub use selection::SelectionExec;
-use tidb_sessionctx::{scanner_sql_mode, SessionPrivilegeCheck, LockedTables, RetryAutoIds, RowIdShardGenerator, StatementClass, StmtContext, StmtContextSessionState};
+use tidb_sessionctx::{scanner_sql_mode, SessionPrivilegeCheck, LockedTables, RetryInfo, RowIdShardGenerator, StatementClass, StmtContext, StmtContextSessionState};
 use tidb_stmtctx::{PlanSource, ProcessPlanInfo, StoredPlan};
 use tidb_variable::session_vars::DdlReorgVars;
 use tidb_variable::MdlRelatedTableRecorder;

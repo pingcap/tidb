@@ -125,11 +125,11 @@ impl Session {
         stmt: &'a Stmt,
         params: impl FnOnce(&mut Self) -> Vec<tidb_datatype::Datum>,
     ) -> (std::borrow::Cow<'a, Stmt>, Option<SqlBinding>) {
-        let mut binding = tidb_planner::optimize::bind_sql_binding(self, stmt, |session| {
+        let binding = tidb_planner::optimize::bind_sql_binding(self, stmt, |session| {
             let params = params(session);
             tidb_executor::bind_statement(stmt.clone(), &params).is_ok_and(|bound| session.takes_point_plan(&bound))
         });
-        let rewritten = binding.as_mut().and_then(|binding| binding.statement.clone());
+        let rewritten = binding.as_ref().and_then(|binding| binding.statement.clone());
         (rewritten.map_or(std::borrow::Cow::Borrowed(stmt), std::borrow::Cow::Owned), binding)
     }
 
@@ -139,9 +139,38 @@ impl Session {
     /// point plan (`optimizeNoCache`).
     pub(crate) fn note_prepared_binding(&mut self, binding: &SqlBinding) {
         let cached = self.vars.found_in_plan_cache;
-        self.vars.found_in_binding = cached || binding.statement.is_some();
-        if let Some(warning) = binding.replaced_hints_warning().filter(|_| !cached) {
+        self.vars.found_in_binding |= cached || binding.pending();
+        if cached || !binding.pending() {
+            return;
+        }
+        let note = binding.used_note();
+        self.statement_handles.extra_warnings.push(crate::SqlWarn::with_code(crate::WarningLevel::Note, 1105, note));
+        if let Some(warning) = binding.replaced_hints_warning() {
             self.append_warning(crate::WarningLevel::Warning, 1105, warning);
+        }
+    }
+
+    /// Leaves the binding of an EXECUTE that no cached plan serves to the
+    /// compile of its bound statement, with `statement` as PREPARE retained
+    /// it, which is planned when the binding's hints give no plan.
+    pub(crate) fn hand_over_prepared_binding(
+        &mut self,
+        binding: Option<&SqlBinding>,
+        statement: &Stmt,
+        params: &[tidb_datatype::Datum],
+    ) -> Result<(), DriverError> {
+        self.statement_handles.prepared_binding = match binding.and_then(SqlBinding::hand_over) {
+            Some(binding) => Some(Box::new((binding, tidb_executor::bind_statement(statement.clone(), params)?))),
+            None => None,
+        };
+        Ok(())
+    }
+
+    /// The compile planned the statement with the binding it matched.
+    pub(crate) fn planned_with_binding(&mut self, binding: Option<&SqlBinding>, ctx: &tidb_sessionctx::StmtContext) {
+        if let Some(binding) = binding.filter(|binding| binding.pending()) {
+            self.vars.found_in_binding = true;
+            binding.planned(ctx);
         }
     }
 
@@ -155,6 +184,10 @@ impl Session {
         let _fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
         let use_plan_baselines = self.vars.use_plan_baselines();
         self.vars.set_use_plan_baselines(false);
+        let published = self.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        // The EXPLAIN is a statement of its own in Go: that it does not
+        // compile fails the run of the CREATE BINDING.
+        let compile_failed = self.statement_handles.compile_failed;
         let explained = self.bind_variables(&mut hinted).and_then(|()| {
             let explain = tidb_ast::ExplainStmt {
                 analyze: false,
@@ -163,8 +196,10 @@ impl Session {
             };
             tidb_executor::compiler::ExplainCompile::explain_stmt(self, &explain)
         });
+        self.statement_handles.compile_failed = compile_failed;
         self.vars.set_use_plan_baselines(use_plan_baselines);
         self.truncate_warnings(warnings);
+        *self.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = published;
         explained.map(|_| ())
     }
 
@@ -342,9 +377,5 @@ impl tidb_planner::optimize::PlannerBindingContext for Session {
 
     fn append_binding_warning(&mut self, message: String) {
         self.append_warning(crate::WarningLevel::Warning, 1105, message);
-    }
-
-    fn set_found_in_binding(&mut self) {
-        self.vars.found_in_binding = true;
     }
 }

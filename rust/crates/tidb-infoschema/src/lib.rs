@@ -277,12 +277,7 @@ impl Database {
     /// server default, as the loader always did.
     fn charset(&self) -> TableCharset {
         let info = self.info.read();
-        TableCharset {
-            charset: tidb_charset::Charset::from_name(&info.charset)
-                .unwrap_or(TableCharset::default().charset),
-            collation: tidb_charset::Collation::from_name(&info.collate)
-                .unwrap_or(TableCharset::default().collation),
-        }
+        TableCharset::from_names(&info.charset, &info.collate)
     }
 
     /// Go `DBInfo.PlacementPolicyRef`.
@@ -432,15 +427,9 @@ pub struct InfoSchema {
     /// statement's overlay guard asks for them; shared and invalidated as
     /// [`Self::latest_index_schema`] is.
     global_temporary_tables: tidb_goruntime::sync::OnceLock<Arc<[(String, String)]>>,
-    /// The planner's memory-table columns (Go `buildColumnInfo`'s
-    /// `ColumnInfo`s), keyed by the stored table's shared column list, which
-    /// each entry holds, so a key names one list for as long as it is here.
-    /// Shared by every version of this image: a memory table never changes,
-    /// and a planner image rebuilt per schema version re-derived all of them.
-    memory_columns: Arc<tidb_goruntime::sync::Mutex<crate::planner_view::MemoryColumns>>,
-    /// The planner's memory-table map, reused by every version whose memory
-    /// databases are the same (see [`crate::planner_view::PlannerSchemaImage`]).
-    memory_planner_part: Arc<tidb_goruntime::sync::Mutex<crate::planner_view::MemorySchemaPart>>,
+    /// The planner's memory tables, reused by every version whose memory
+    /// databases are the same.
+    memory_planner_tables: Arc<tidb_goruntime::sync::Mutex<Arc<crate::planner_view::MemoryPlannerTables>>>,
 }
 
 impl InfoSchema {
@@ -717,7 +706,9 @@ impl SessionExtendedInfoSchema {
 
     /// Go `InfoSchema.SchemaSimpleTableInfos`: enumerate IDs and names without loads.
     pub fn schema_simple_table_infos(&self, schema: &str) -> Vec<infoschema_v2::TableItem> {
-        if let Some(v2) = self.v2() { return v2.schema_simple_table_infos(schema); }
+        if let Some(v2) = self.v2().filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower())) {
+            return v2.schema_simple_table_infos(schema);
+        }
         let Some(db) = self.schema_by_name(schema) else { return Vec::new(); };
         let db = db.read();
         db.deprecated_tables.iter_deref().map(|table| {
@@ -815,15 +806,21 @@ impl SessionExtendedInfoSchema {
         if self.v2_origin.is_some() { self.v2_steps.push((version, self.stored_schemas())); }
     }
 
-    /// Go `SessionExtendedInfoSchema.TableByName`: fallible owned lookup.
-    pub fn try_table_handle_by_key(&self, key: &CatalogTableKey) -> Result<Option<Arc<TableEntry>>, cluster_catalog::ClusterCatalogError> {
+    /// Go `SessionExtendedInfoSchema.TableByName`: a local temporary table
+    /// hides the stored one, which a V2 schema may have to load.
+    fn try_table_by_key(&self, key: &CatalogTableKey) -> Result<Option<&Arc<TableEntry>>, cluster_catalog::ClusterCatalogError> {
         if let Some(entry) = self.local_temporary_entry(key).or_else(|| self.schema.databases.get(&key.database).and_then(|db| db.tables.get(&key.table))) {
-            return Ok(Some(entry.clone()));
+            return Ok(Some(entry));
         }
         match self.v2() {
-            Some(v2) => self.v2_pins.get(v2, key).map(|t| t.map(|t| t.table.clone())),
+            Some(v2) => self.v2_pins.get(v2, key).map(|t| t.map(|t| &t.table)),
             None => Ok(None),
         }
+    }
+
+    /// Go `SessionExtendedInfoSchema.TableByName`: fallible owned lookup.
+    pub fn try_table_handle_by_key(&self, key: &CatalogTableKey) -> Result<Option<Arc<TableEntry>>, cluster_catalog::ClusterCatalogError> {
+        self.try_table_by_key(key).map(|entry| entry.cloned())
     }
 
     /// Go `InfoSchema.TableInfoByID` (storage failures return not found).
@@ -881,14 +878,9 @@ impl SessionExtendedInfoSchema {
 
     /// Go `TableByName`: preserve storage errors at fallible SQL entrypoints.
     pub fn try_get_in(&self, database: &str, name: &str) -> Result<Option<&TableEntry>, DriverError> {
-        let key = CatalogTableKey::new(database, name);
-        if let Some(entry) = self.local_temporary_entry(&key).or_else(|| self.schema.databases.get(&key.database).and_then(|db| db.tables.get(&key.table))) {
-            return Ok(Some(entry.as_ref()));
-        }
-        match self.v2() {
-            Some(v2) => self.v2_pins.get(v2, &key).map(|t| t.map(|t| t.table.as_ref())).map_err(|e| DriverError::from(e.to_mysql_error())),
-            None => Ok(None),
-        }
+        self.try_table_by_key(&CatalogTableKey::new(database, name))
+            .map(|entry| entry.map(Arc::as_ref))
+            .map_err(|e| DriverError::from(e.to_mysql_error()))
     }
 
     /// Go IsV2.
@@ -942,7 +934,8 @@ impl SessionExtendedInfoSchema {
 
     /// Go `RegisterVirtualTable` for a memory schema whose `tables` its
     /// init-time builder made: the schema joins every infoschema the DDL
-    /// reads (`TableByName`), as Go's `initVirtualTables` adds it.
+    /// reads (`TableByName`), as Go's `initVirtualTables` adds it. Go leaves
+    /// the state of these schemas' `DBInfo` unset.
     pub fn register_virtual_schema(
         db_id: i64,
         name: &str,
@@ -961,7 +954,6 @@ impl SessionExtendedInfoSchema {
                 name: tidb_ast::CiString::new(name.to_owned()),
                 charset: tidb_mysql::charset::DefaultCharset.to_owned(),
                 collate: tidb_mysql::charset::DefaultCollationName.to_owned(),
-                state: tidb_model::SchemaState::PUBLIC,
                 deprecated_tables: tables.into(),
                 ..tidb_model::db::DBInfo::default()
             },
@@ -1067,8 +1059,7 @@ impl SessionExtendedInfoSchema {
                 latest_index_schema: tidb_goruntime::sync::OnceLock::new(),
                 read_only_schemas: ImageMemo::default(),
                 global_temporary_tables: tidb_goruntime::sync::OnceLock::new(),
-                memory_columns: Arc::default(),
-                memory_planner_part: Arc::default(),
+                memory_planner_tables: Arc::default(),
                 foreign_keys_present: false,
                 table_locks_present: false,
                 table_modes_present: false,
@@ -1117,6 +1108,12 @@ pub enum TableEntry {
     /// why `SELECT * FROM <sequence>` and `DROP TABLE <sequence>` are
     /// errors rather than name-not-found.
     Sequence(SequenceDef),
+}
+
+/// Go `ErrTableNotExists.FastGenByArgs(schema, table)`.
+#[must_use]
+pub fn err_table_not_exists(schema: &str, table: &str) -> tidb_terror::TerrorError {
+    infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[schema.into(), table.into()])
 }
 
 impl TableEntry {
@@ -1396,6 +1393,23 @@ impl SessionExtendedInfoSchema {
             .collect();
         schemas.sort_by_key(|info| info.read().id);
         schemas
+    }
+
+    /// Go `InfoSchema.AllSchemas`: the stored schemas by descending name, as
+    /// `infoschemaV2.allSchemas` walks them, then the memory schemas, which
+    /// Go keeps in a map and are taken by name here.
+    #[must_use]
+    pub fn all_schemas(&self) -> Vec<tidb_model::GoShared<tidb_model::db::DBInfo>> {
+        let mut stored = Vec::new();
+        let mut memory = Vec::new();
+        for database in self.schema.databases.values() {
+            let to = if database.id() & (1 << 62) == 0 { &mut stored } else { &mut memory };
+            to.push(database.info.clone());
+        }
+        stored.sort_by(|a, b| b.read().name.lowercase().cmp(a.read().name.lowercase()));
+        memory.sort_by(|a, b| a.read().name.lowercase().cmp(b.read().name.lowercase()));
+        stored.append(&mut memory);
+        stored
     }
 
     /// The stored schemas whose `DBInfo.ReadOnly` is set, as
@@ -1722,16 +1736,8 @@ impl SessionExtendedInfoSchema {
             self.resource_groups().cloned().collect(),
             self.schema_meta_version(),
         );
-        copied.schema_mut().schema_ts = self.schema.schema_ts;
-        copied.schema_mut().uses_infoschema_v2 = self.schema.uses_infoschema_v2;
+        copied.inherit_loader_state(self);
         copied.schema_mut().masking_policies = Arc::new(self.schema.masking_policies.clone_for_builder());
-        copied.v2_origin = self.v2_origin.clone();
-        copied.v2_steps = self.v2_steps.clone();
-        copied.set_schema_commit_ts(self.schema_commit_ts());
-        copied.schema_mut().empty_schema_versions = self.schema.empty_schema_versions.clone();
-        copied.schema_mut().foreign_keys_present = self.schema.foreign_keys_present;
-        copied.schema_mut().table_locks_present = self.schema.table_locks_present;
-        copied.schema_mut().table_modes_present = self.schema.table_modes_present;
         copied
     }
 
@@ -2506,17 +2512,7 @@ impl SessionExtendedInfoSchema {
     /// Captures only the immutable schema metadata needed by `TIDB_DECODE_KEY`.
     #[must_use]
     pub fn tidb_decode_key_snapshot(&self) -> crate::TidbDecodeKeySnapshot {
-        let mut snapshot = crate::TidbDecodeKeySnapshot::default();
-        snapshot.set_lazy_reader(self.v2().cloned());
-        for (database_name, database) in self.schema.databases.iter() {
-            for (table_name, entry) in &database.tables {
-                if let TableEntry::Kv(table) = &**entry {
-                    snapshot.insert_table(table);
-                }
-                snapshot.insert_name(database_name, table_name, Arc::clone(entry));
-            }
-        }
-        snapshot
+        crate::TidbDecodeKeySnapshot::new(Arc::clone(&self.schema.databases), self.v2().cloned())
     }
 
     /// A mutable table of `database`, for the schema-changing statements.
@@ -2534,6 +2530,30 @@ impl SessionExtendedInfoSchema {
     #[must_use]
     pub fn table_in(&self, database: &str, name: &str) -> Option<&TableEntry> {
         self.get_in(database, name)
+    }
+
+    /// Go `SessionExtendedInfoSchema.TableByName`.
+    ///
+    /// # Errors
+    /// Go `ErrTableNotExists`.
+    pub fn table_by_name(&self, schema: &str, table: &str) -> Result<&TableEntry, tidb_terror::TerrorError> {
+        self.get_in(schema, table).ok_or_else(|| err_table_not_exists(schema, table))
+    }
+
+    /// [`Self::table_by_name`] for a reader of stored rows, to which a view
+    /// or a sequence is no table.
+    ///
+    /// # Errors
+    /// Go `ErrTableNotExists`.
+    pub fn base_table_by_name(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Result<&Arc<crate::TableCommon>, tidb_terror::TerrorError> {
+        match self.get_in(schema, table) {
+            Some(TableEntry::Kv(table)) => Ok(table),
+            _ => Err(err_table_not_exists(schema, table)),
+        }
     }
 
     /// The base table selected by a retained physical access node.

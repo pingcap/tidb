@@ -14,7 +14,7 @@
 
 //! Complete standalone `FLUSH` payload translated from `pkg/parser/ast/misc.go`.
 
-use crate::util::push_name_path;
+
 use crate::StatsObject;
 
 /// A standalone `FLUSH` statement.
@@ -75,7 +75,7 @@ pub enum FlushLogType {
 }
 
 impl FlushStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("FLUSH ");
         if self.no_write_to_binlog {
             out.push_str("NO_WRITE_TO_BINLOG ");
@@ -87,7 +87,7 @@ impl FlushStmt {
                 out.push_str("TABLES");
                 for (index, table) in tables.iter().enumerate() {
                     out.push_str(if index == 0 { " " } else { ", " });
-                    push_name_path(out, table);
+                    crate::select::restore_table_name(table, out, context);
                 }
                 if *read_lock {
                     out.push_str(" WITH READ LOCK");

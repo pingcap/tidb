@@ -66,9 +66,10 @@ use tidb_kv::transaction::{BufferMutation, SchemaLease, SchemaLeaseChecker};
 use crate::transaction::{TikvStorage, TikvTxn, StoreClient};
 use tidb_kv::Key;
 
+use tidb_terror::MysqlError;
 use tidb_store_driver_error::pessimistic_lock_error::{
     go_error_to_sql_error, lock_error_action, lock_error_to_sql_error,
-    write_conflict_sql_error, LockErrorAction, LockSqlError,
+    write_conflict_sql_error, LockErrorAction,
 };
 
 /// What one statement's lock acquisition came to -- the session layer's
@@ -90,13 +91,13 @@ pub enum LockKeysOutcome {
         /// as `generateWriteConflictForLockedWithConflict` renders it) or the
         /// retryable deadlock. The statement's provider decides whether the
         /// statement retries (`OnStmtErrorForNextAction`).
-        lock_error: LockSqlError,
+        lock_error: MysqlError,
     },
     /// The statement fails with this error and its locks are released; the
     /// transaction stays open (Go's statement-scoped 1205/1213 family).
-    StatementError(LockSqlError),
+    StatementError(MysqlError),
     /// The transaction itself is no longer usable.
-    TransactionError(LockSqlError),
+    TransactionError(MysqlError),
 }
 
 /// What a lock taken DURING execution (Go `PointGetExecutor.getAndLock`)
@@ -107,12 +108,12 @@ pub enum StatementLockFailure {
     /// Re-execute the statement reading at this advanced `for_update_ts`.
     Retry {
         /// Go's `lockErr` (see [`LockKeysOutcome::RetryStatement`]).
-        lock_error: LockSqlError,
+        lock_error: MysqlError,
     },
     /// The statement fails with this error; the transaction stays open.
-    Statement(LockSqlError),
+    Statement(MysqlError),
     /// The transaction itself is no longer usable.
-    Transaction(LockSqlError),
+    Transaction(MysqlError),
 }
 
 /// Where a statement's lock leaves its [`StatementLockFailure`] for the
@@ -701,6 +702,15 @@ impl<S: StoreClient> SessionTransactionState<S> {
             Self::Finished => {}
         }
     }
+
+    fn is_read_only(&self) -> bool {
+        match self {
+            Self::Optimistic(transaction) | Self::Pessimistic { transaction, .. } => {
+                transaction.kv_txn.inner().is_read_only()
+            }
+            Self::Finished => true,
+        }
+    }
 }
 
 /// Go `basePessimisticTxnContextProvider.OnPessimisticStmtStart`: the
@@ -953,15 +963,10 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// Go `KVTxn.IsReadOnly`: nothing written and nothing locked yet.
     #[must_use]
     pub fn is_read_only(&self) -> bool {
-        let state = self
-            .shared.state
+        self.shared.state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &*state {
-            SessionTransactionState::Optimistic(transaction)
-            | SessionTransactionState::Pessimistic { transaction, .. } => transaction.kv_txn.inner().is_read_only(),
-            SessionTransactionState::Finished => true,
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_read_only()
     }
 
     /// Go `TransactionContext.forUpdateTS` as client-go keeps it: the
@@ -1100,11 +1105,9 @@ impl<S: StoreClient> SessionTransaction<S> {
             (Some(outcome), _) => Ok(outcome),
             (None, SessionTransactionState::Finished) => Err(invalid_txn()),
             (None, _) => {
-                let error = LockKeysOutcome::TransactionError(LockSqlError::from(
-                    tidb_terror::MysqlError::unknown(
+                let error = LockKeysOutcome::TransactionError(tidb_terror::MysqlError::unknown(
                         "a pessimistic lock requires a pessimistic transaction",
-                    ),
-                ));
+                    ));
                 let _ = finish_session_transaction(&mut state);
                 Ok(error)
             }
@@ -1175,7 +1178,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             start_ts: self.start_ts,
             read_ts,
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
-            for_update_ts_source: Mutex::new(for_update_ts_source),
+            for_update_ts_source: for_update_ts_source.map(|source| Mutex::new(Some(source))),
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(locking),
         }
@@ -1229,7 +1232,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// Returns the client-visible error of any 2PC that did not commit -- the
     /// 9007 of a lost race above all. The value is Go `CommitTS()`, 0 when
     /// nothing was written.
-    pub fn commit(self, buffer: &MutationBuffer) -> Result<u64, LockSqlError> {
+    pub fn commit(self, buffer: &MutationBuffer) -> Result<u64, MysqlError> {
         // The bound native transaction already owns the staged entries.
         // Commit consumes them directly without a second SQL mutation vector.
         self.commit_with(buffer, Vec::new())
@@ -1281,7 +1284,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         self,
         buffer: &MutationBuffer,
         extra: Vec<BufferMutation>,
-    ) -> Result<u64, LockSqlError> {
+    ) -> Result<u64, MysqlError> {
         // Go commits the same MemDB used by SQL. Transfer an unbound buffer
         // intact, including tombstone flags and assertions; an empty SQL handle
         // attaches to existing native lock metadata without replacing it.
@@ -1298,7 +1301,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         self,
         buffer: &MutationBuffer,
         extra: Vec<BufferMutation>,
-    ) -> Result<u64, LockSqlError> {
+    ) -> Result<u64, MysqlError> {
         // The staged keys' tables, read in the MemDB where they are: the
         // keys are not copied out for it.
         let schema_lease = self.schema_lease_checker.clone().map(|checker| {
@@ -1320,7 +1323,7 @@ impl<S: StoreClient> SessionTransaction<S> {
                 .shared.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            finish_session_transaction(&mut state).map_err(storage_sql_error)?;
+            leave_session_transaction(&mut state).map_err(storage_sql_error)?;
             return Ok(0);
         }
         let mutations = extra;
@@ -1399,13 +1402,23 @@ fn finish_session_transaction<S: StoreClient>(
     }
 }
 
+/// Ends a transaction nobody rolls back: Go `doCommit` drops one that only read
+/// without a `Rollback`.
+fn leave_session_transaction<S: StoreClient>(state: &mut SessionTransactionState<S>) -> Result<(), StorageError> {
+    if state.is_read_only() {
+        *state = SessionTransactionState::Finished;
+        return Ok(());
+    }
+    finish_session_transaction(state)
+}
+
 impl<S: StoreClient> Drop for SessionTransaction<S> {
     fn drop(&mut self) {
         let mut state = self
             .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = finish_session_transaction(&mut state);
+        let _ = leave_session_transaction(&mut state);
     }
 }
 
@@ -1431,8 +1444,9 @@ struct SessionSnapshot<S: StoreClient> {
     /// read; zero until then (see
     /// [`SessionTransaction::deferred_statement_snapshot`]).
     deferred_read_ts: std::sync::atomic::AtomicU64,
-    /// Go's provider `getForUpdateTs`, asked once at the first read.
-    for_update_ts_source: Mutex<Option<ForUpdateTsSource>>,
+    /// Go's provider `getForUpdateTs`, asked once at the first read; `None`
+    /// when the statement reads at a timestamp the transaction already has.
+    for_update_ts_source: Option<Mutex<Option<ForUpdateTsSource>>>,
     /// Whether this statement may use rows returned with pessimistic locks.
     locking: std::sync::atomic::AtomicBool,
     /// The statement's snapshot settings (Go `SetOption` on the snapshot,
@@ -1558,12 +1572,16 @@ impl<S: StoreClient> SessionSnapshot<S> {
         if let Some(read_ts) = self.read_ts {
             return Ok(read_ts);
         }
+        let Some(source) = &self.for_update_ts_source else {
+            return Ok(self.start_ts);
+        };
+        match self.deferred_read_ts.load(Ordering::Acquire) {
+            0 => {}
+            advanced => return Ok(advanced),
+        }
         // Held across the ask, so a concurrent first read waits for the
         // statement's timestamp instead of reading at the start one.
-        let mut pending = self
-            .for_update_ts_source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending = source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(source) = pending.take() {
             let fetched = source().map_err(StorageError::Backend)?;
             let mut state = self
@@ -1880,7 +1898,7 @@ pub fn physical_table_ids(mutations: &[BufferMutation]) -> Vec<i64> {
 /// Go session's commit error as the SQL error it reports:
 /// `handleAssertionFailure`, then `terror.ToSQLError`. A write conflict keeps
 /// its retry arguments.
-pub fn commit_sql_error(error: &(dyn std::error::Error + 'static)) -> LockSqlError {
+pub fn commit_sql_error(error: &(dyn std::error::Error + 'static)) -> MysqlError {
     if let Some(crate::txn_error::TransactionError::WriteConflict { conflict, redaction, .. }) = error.downcast_ref() {
         return write_conflict_sql_error(crate::txn_error::new_write_conflict_args(conflict, *redaction));
     }
@@ -1893,11 +1911,11 @@ fn invalid_txn() -> StorageError {
     StorageError::Sql(tidb_terror::MysqlError::from_terror(&tidb_kv::ERR_INVALID_TXN))
 }
 
-fn storage_sql_error(error: StorageError) -> LockSqlError {
+fn storage_sql_error(error: StorageError) -> MysqlError {
     match error {
-        StorageError::Sql(error) => LockSqlError::from(error),
+        StorageError::Sql(error) => error,
         // Go `ToSQLError` of an error with no TiDB identity: 1105, its text.
-        other => LockSqlError::from(tidb_terror::MysqlError::unknown(other.to_string())),
+        other => tidb_terror::MysqlError::unknown(other.to_string()),
     }
 }
 
@@ -1927,7 +1945,7 @@ mod tests {
         }
         .into());
         assert_eq!(conflict.code, 9007);
-        assert!(conflict.write_conflict.is_some());
+        assert!(conflict.cause_of::<tidb_kv::driver::transaction_error::WriteConflictArgs>().is_some());
 
         let assertion = sql(tikv_client::error::AssertionFailedError {
             assertion_failed: tikv_client::proto::kvrpcpb::AssertionFailed { start_ts: 5, ..Default::default() },
@@ -2006,7 +2024,7 @@ mod tests {
             start_ts: 10,
             read_ts: None,
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
-            for_update_ts_source: Mutex::new(None),
+            for_update_ts_source: None,
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(false),
         };
@@ -2121,7 +2139,7 @@ mod tests {
             start_ts: 100,
             read_ts: None,
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
-            for_update_ts_source: Mutex::new(None),
+            for_update_ts_source: None,
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(false),
         };
@@ -2137,7 +2155,7 @@ mod tests {
             start_ts: 100,
             read_ts: Some(200),
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
-            for_update_ts_source: Mutex::new(None),
+            for_update_ts_source: None,
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(false),
         };

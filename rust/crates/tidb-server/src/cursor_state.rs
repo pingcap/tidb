@@ -31,7 +31,7 @@ use crate::resultset_writer::RowDumper;
 use tidb_session::domain::resultset_source::ResultSetSource;
 use tidb_server_internal_column::ColumnInfo;
 use crate::sql_node::{CursorMaterializationAuthority, QueryResult};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 pub(crate) struct CursorState {
     current_tso: Option<tidb_exprctx::CurrentTso>,
@@ -112,11 +112,10 @@ impl LazyCursorState {
         mut source: Box<dyn ResultSetSource>,
         capacity: usize,
         max_chunk_size: usize,
-    ) -> Result<Self, SqlQueryError> {
+    ) -> Result<Self, MysqlError> {
         let columns = source
             .fields()
-            .map(|fields| Arc::new(crate::column_convert::convert_column_infos(fields)))
-            .map_err(SqlQueryError::from)?;
+            .map(|fields| Arc::new(crate::column_convert::convert_column_infos(fields)))?;
         let max_chunk_size = max_chunk_size.max(1);
         let chk = Chunk::new(source.field_types(), capacity.max(1).min(max_chunk_size), max_chunk_size);
         Ok(Self {
@@ -210,14 +209,14 @@ impl CursorState {
     /// its producer. Both general prepared reads and optimized point reads go
     /// through this door, so neither route can silently fall back to an
     /// unrelated quota or spill directory.
-    pub(crate) fn materialize_result(result: &mut QueryResult<'_>) -> Result<Self, SqlQueryError> {
+    pub(crate) fn materialize_result(result: &mut QueryResult<'_>) -> Result<Self, MysqlError> {
         let Some(authority) = result.take_cursor_materialization() else {
             let close = result
                 .source()
                 .close()
-                .map_err(|error| SqlQueryError::from(error));
+                .map_err(|error| error);
             return match close {
-                Ok(()) => Err(SqlQueryError::unknown(
+                Ok(()) => Err(MysqlError::unknown(
                     "prepared cursor result is missing its materialization authority",
                 )),
                 Err(error) => Err(error),
@@ -229,7 +228,7 @@ impl CursorState {
     pub(crate) fn materialize(
         result: &mut QueryResult<'_>,
         authority: CursorMaterializationAuthority,
-    ) -> Result<Self, SqlQueryError> {
+    ) -> Result<Self, MysqlError> {
         let CursorMaterializationAuthority {
             current_tso,
             start_ts_guard,
@@ -279,7 +278,7 @@ impl CursorState {
         let closed = result
             .source()
             .close()
-            .map_err(|error| SqlQueryError::from(error));
+            .map_err(|error| error);
         materialized?;
         closed?;
 
@@ -306,13 +305,12 @@ impl CursorState {
         }
     }
 
-    fn materialize_source(&mut self, result: &mut QueryResult<'_>) -> Result<(), SqlQueryError> {
+    fn materialize_source(&mut self, result: &mut QueryResult<'_>) -> Result<(), MysqlError> {
         let mut chunk = result.source().new_chunk();
         loop {
             result
                 .source()
-                .next_chunk(&mut chunk)
-                .map_err(SqlQueryError::from)?;
+                .next_chunk(&mut chunk)?;
             self.retain_activated_snapshot();
             if chunk.num_rows() == 0 {
                 break;
@@ -328,9 +326,9 @@ impl CursorState {
             .source()
             .fields()
             .map(|fields| Arc::new(crate::column_convert::convert_column_infos(fields)))
-            .map_err(|error| SqlQueryError::from(error))?;
+            .map_err(|error| error)?;
         if self.columns.len() != self.field_types.len() {
-            return Err(SqlQueryError::unknown(format!(
+            return Err(MysqlError::unknown(format!(
                 "cursor metadata has {} columns for {} field types",
                 self.columns.len(),
                 self.field_types.len()
@@ -339,7 +337,7 @@ impl CursorState {
         result
             .source()
             .finish()
-            .map_err(|error| SqlQueryError::from(error))
+            .map_err(|error| error)
     }
 
     pub(crate) fn columns(&self) -> &[ColumnInfo] {
@@ -414,12 +412,12 @@ impl Drop for CursorState {
     }
 }
 
-fn cursor_exec_error(error: tidb_driver_error::ExecError) -> SqlQueryError {
+fn cursor_exec_error(error: tidb_driver_error::ExecError) -> MysqlError {
     let mapped = tidb_driver_error::DriverError::Exec(error).to_mysql_error();
-    SqlQueryError::from(mapped)
+    mapped
 }
 
-fn cursor_disk_error(error: DiskError) -> SqlQueryError {
+fn cursor_disk_error(error: DiskError) -> MysqlError {
     cursor_exec_error(tidb_driver_error::ExecError::SpillFailed(error.to_string()))
 }
 

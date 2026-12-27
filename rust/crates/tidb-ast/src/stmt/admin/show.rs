@@ -26,9 +26,9 @@ pub struct AdminShowNextRowIdStmt {
 }
 
 impl AdminShowNextRowIdStmt {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("ADMIN SHOW ");
-        push_name_path(out, &self.table);
+        crate::select::restore_table_name(&self.table, out, context);
         out.push_str(" NEXT_ROW_ID");
     }
 }

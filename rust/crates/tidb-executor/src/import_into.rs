@@ -17,13 +17,7 @@ use tidb_driver_error::DriverError;
 
 /// A failure of `tidb_dxf_importinto`, as the statement's error.
 fn import_error(error: &tidb_dxf_importinto::Error) -> DriverError {
-    if let Some(terror) = error.downcast_ref::<tidb_terror::TerrorError>() {
-        return DriverError::from(terror.clone());
-    }
-    if let Some(mysql) = error.downcast_ref::<tidb_terror::MysqlError>() {
-        return DriverError::from(mysql.clone());
-    }
-    DriverError::from(tidb_terror::MysqlError::unknown(error.to_string()))
+    DriverError::from(tidb_terror::MysqlError::of_cause(&**error))
 }
 
 fn other(error: impl std::fmt::Display) -> DriverError {
@@ -70,7 +64,7 @@ fn zone_name(zone: &tidb_datatype::SessionTimeZone) -> String {
 fn to_mysql_time(t: chrono::DateTime<chrono::FixedOffset>, zone: &tidb_datatype::SessionTimeZone) -> Datum {
     use chrono::Timelike;
     let t = t.with_nanosecond(0).unwrap_or(t).with_timezone(zone);
-    tidb_datatype::Time::new(tidb_datatype::core_time_from_datetime(t), tidb_datatype::TimeType::DateTime, 0)
+    tidb_datatype::Time::new(tidb_datatype::from_go_time(t), tidb_datatype::TimeType::DateTime, 0)
         .map_or(Datum::Null, Datum::Time)
 }
 
@@ -392,7 +386,7 @@ pub trait ImportIntoExec: ImportIntoSession {
         let cpu = get_target_node_cpu_cnt(ctx, plan.select_plan.is_some(), &plan.path, self.enable_dist_task())?;
         let cluster_id = tidb_dxf_importinto::import_store().ok().and_then(|s| s.cluster_id());
         let cloud_uri = tidb_dxf_importinto::job::get_cloud_storage_uri(cluster_id);
-        Ok(ImportPlan::new_import_plan_from_input(
+        let mut import_plan = ImportPlan::new_import_plan_from_input(
             stmt,
             &db_name,
             db_id,
@@ -400,7 +394,10 @@ pub trait ImportIntoExec: ImportIntoSession {
             &self.import_session_info(),
             cpu,
             &cloud_uri,
-        )?)
+        )?;
+        import_plan.schema_read_only_bypass =
+            self.import_statement_context().can_write_read_only_schema(Some(&db_name));
+        Ok(import_plan)
     }
 
     /// Go `ImportIntoExec.prepareQuery`: captures the SELECT for the query

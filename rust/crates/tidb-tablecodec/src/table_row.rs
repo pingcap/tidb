@@ -23,8 +23,8 @@ use chrono::Utc;
 use smallvec::SmallVec;
 
 use tidb_datatype::{
-    parse_enum_value, parse_set_value, BinaryJSON, BinaryLiteralIntOutcome, BinaryLiteralWidth, CoreTime,
-    Datum, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum, PackedTime, SessionTimeZone,
+    parse_enum_value, parse_set_value, BinaryJSON, BinaryLiteralIntOutcome, BinaryLiteralWidth, 
+    Datum, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum, SessionTimeZone,
     StringDatum, Time, TimeType, VectorFloat32,
 };
 
@@ -179,22 +179,9 @@ fn unflatten_datum_in_place<TZ: chrono::TimeZone>(
         },
         FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp => {
             let packed = datum.as_uint().ok_or(TableRowError::InvalidDatum("time"))?;
-            let kind = match code {
-                FieldTypeCode::Date => TimeType::Date,
-                FieldTypeCode::Timestamp => TimeType::Timestamp,
-                _ => TimeType::DateTime,
-            };
-            let parts = PackedTime::from_raw(packed).parts();
-            let mut value = Time::new(
-                CoreTime::from_date(
-                    parts.year,
-                    parts.month,
-                    parts.day,
-                    parts.hour,
-                    parts.minute,
-                    parts.second,
-                    parts.microsecond,
-                ),
+            let kind = TimeType::from(code);
+            let mut value = Time::from_packed_uint(
+                packed,
                 kind,
                 field_type.decimal(),
             )
@@ -520,7 +507,8 @@ fn decode_legacy_row_into_map(
             decode_varint(id)?
         } else {
             let (tail, id) = decode_one(remaining)?;
-            let id = id.as_int().ok_or(TableRowError::InvalidDatum("column ID"))?;
+            // Go `cid.GetInt64()`, 0 for a value that holds no integer.
+            let id = id.as_int().or_else(|| id.as_uint().map(|id| id as i64)).unwrap_or(0);
             (tail, id)
         };
         let (encoded, tail) = cut_one(tail)?;

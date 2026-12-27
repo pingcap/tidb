@@ -96,7 +96,7 @@ pub fn drop_table<S: MetaSnapshot>(
                 .gen_with_stack_by_args(&[format!("{schema}.{table}").into()]),
         ))
     };
-    let Some(database) = find_database(&catalog, schema) else {
+    let Some(database) = catalog.schema_by_name(schema) else {
         return missing();
     };
     let Some(stored) = find_table(&catalog, &database.read(), table) else {
@@ -225,7 +225,7 @@ pub fn drop_materialized_view_object<S: MetaSnapshot>(
                 .gen_with_stack_by_args(&[format!("{schema}.{mlog}").into()]),
         ))
     };
-    let Some(database) = find_database(&catalog, schema) else {
+    let Some(database) = catalog.schema_by_name(schema) else {
         return missing();
     };
     let Some(stored) = find_table(&catalog, &database.read(), mlog) else {
@@ -269,7 +269,7 @@ pub fn drop_view<S: MetaSnapshot>(
     upgrading: bool,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let stored = find_database(&catalog, schema)
+    let stored = catalog.schema_by_name(schema)
         .and_then(|db| find_table(&catalog, &db.read(), name).map(|table| (db.read().id, table)));
     let Some((db_id, table)) = stored else {
         if if_exists {
@@ -310,7 +310,7 @@ pub fn drop_sequence<S: MetaSnapshot>(
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
 
-    let found = find_database(&catalog, schema).and_then(|database| {
+    let found = catalog.schema_by_name(schema).and_then(|database| {
         find_table(&catalog, &database.read(), name).map(|table| (database.read().id, table))
     });
     let Some((db_id, stored)) = found else {
@@ -351,7 +351,7 @@ pub fn drop_schema<S: MetaSnapshot>(
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
 
-    let Some(database) = find_database(&catalog, name) else {
+    let Some(database) = catalog.schema_by_name(name) else {
         if if_exists {
             return Ok(Some(AddIndexSubmission::AlreadySatisfied {
                 detail: format!("database `{name}` does not exist"),
@@ -479,8 +479,7 @@ pub(crate) fn build_drop_table_involving_schema_info(
             }
             let Some(mlog_tbl) = catalog.table_info_by_id(mlog_id) else {
                 return Err(DdlPlanError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[schema_name.to_owned().into(), format!("(Table ID {mlog_id})").into()]),
+                    tidb_infoschema::err_table_not_exists(schema_name, &format!("(Table ID {mlog_id})")),
                 ));
             };
             let mlog_tbl = mlog_tbl.read();

@@ -153,7 +153,7 @@ impl Session {
     #[must_use]
     pub fn can_write_read_only_schema(&self, database: &str) -> bool {
         self.has_explicit_replica_writer_admin()
-            || self.privilege_extras.schema_read_only_bypass.iter().any(|target| target == database)
+            || self.vars.schema_read_only_bypass.iter().any(|target| target == database)
     }
 
     /// What this statement's privilege checks read of the session, built
@@ -190,6 +190,7 @@ impl Session {
         if let Some(cached) = cached.as_ref().filter(|cached| {
             cached.identity.as_ref() == identity
                 && cached.bypassed == self.privilege_bypassed
+                && cached.schema_read_only_bypass == self.vars.schema_read_only_bypass
                 && cached.roles == roles
                 && match (&cached.registry, &self.privileges) {
                     (Some(kept), Some(current)) => kept.same_tables(current),
@@ -212,6 +213,7 @@ impl Session {
             registry: self.privileges.clone(),
             roles: roles.to_vec(),
             bypassed: self.privilege_bypassed,
+            schema_read_only_bypass: self.vars.schema_read_only_bypass.clone(),
             checks: checks.clone(),
         });
         checks
@@ -220,16 +222,11 @@ impl Session {
     /// An owned [`Self::has_explicit_replica_writer_admin`] (asked with
     /// `None`) and [`Self::can_write_read_only_schema`] (`Some(database)`)
     /// for the statement context.
-    #[must_use]
-    pub(crate) fn schema_read_only_write_check(&self) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
-        self.schema_read_only_write_check_over(self.statement_account())
-    }
-
     fn schema_read_only_write_check_over(
         &self,
         account: Option<Arc<StatementAccount>>,
     ) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
-        let bypass = self.privilege_extras.schema_read_only_bypass.clone();
+        let bypass = self.vars.schema_read_only_bypass.clone();
         if account.is_none() && bypass.is_empty() {
             return None;
         }
@@ -1645,6 +1642,15 @@ impl Session {
         self.advisory_locks.set_owner(connection_id);
     }
 
+    /// Go never calls `SetConnectionID` on a session TiDB opened for itself:
+    /// its `ConnectionID` is zero. The domain still knows the session by the
+    /// id it was opened under (its schema pins, process entry and advisory
+    /// locks).
+    pub(crate) fn clear_connection_id(&mut self) {
+        self.vars.connection_id = Some(0);
+        self.session_memory.set_connection_id(0);
+    }
+
     /// Charges bytes retained by `COM_STMT_SEND_LONG_DATA` against the same
     /// persistent session tracker Go stores in `SessionVars.MemTracker`.
     ///
@@ -1983,8 +1989,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
             }
         }
         Err(PlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
+            tidb_infoschema::err_table_not_exists(&database, &name),
         ))
     }
 
@@ -1997,13 +2002,9 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
             .map_err(|_| PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
         let shared = self.lock_catalog().map_err(|error| PlanError::internal(error.to_string()))?;
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
-        match catalog.table_in(database, name) {
-            Some(tidb_infoschema::TableEntry::Kv(table)) => Ok(Some(table.meta())),
-            Some(_) => Ok(None),
-            None => Err(PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[database.into(), name.into()]),
-            )),
+        match catalog.table_by_name(database, name)? {
+            tidb_infoschema::TableEntry::Kv(table) => Ok(Some(table.meta())),
+            _ => Ok(None),
         }
     }
 
@@ -2016,8 +2017,10 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
     }
 
     fn latest_read_only_schema(&self, db: &str) -> Option<String> {
-        let shared = self.lock_catalog().ok()?;
-        let database = shared.schema_by_name(db)?;
+        let database = match &self.latest_info_schema {
+            Some(latest) => latest.latest().schema_by_name(db)?,
+            None => self.lock_catalog().ok()?.schema_by_name(db)?,
+        };
         let database = database.read();
         database.read_only.then(|| database.name.original().to_owned())
     }
@@ -2054,10 +2057,6 @@ pub(crate) struct PrivilegeExtras {
     /// Go `authPluginRequestVerification`'s plugin, kept after a successful
     /// plugin login.
     pub(crate) auth_plugin: Option<tidb_privilege::AuthPluginVerification>,
-    /// Go `ctx.Value(schemaReadOnlyBypassKey{})` (bf712cf67f6): the
-    /// databases a trusted internal operation may write while read-only
-    /// (`WithInternalSchemaReadOnlyBypass`).
-    pub(crate) schema_read_only_bypass: Vec<String>,
     checks: tidb_hack::go_plain::GoPlain<Option<CachedPrivilegeChecks>>,
     /// The plan privilege check last built ([`Session::plan_privilege_check_any`]).
     plan_check: tidb_hack::go_plain::GoPlain<Option<CachedPlanPrivilegeCheck>>,
@@ -2100,6 +2099,7 @@ struct CachedPrivilegeChecks {
     registry: Option<tidb_privilege::PrivilegeRegistry>,
     roles: Vec<tidb_privilege::Account>,
     bypassed: bool,
+    schema_read_only_bypass: Vec<String>,
     checks: tidb_executor::stmt_ctx_build::StatementPrivilegeChecks,
 }
 

@@ -17,7 +17,6 @@
 //! The tikvcfg-embedded fields use [`crate::tikvcfg`]; the actual TiKV
 //! client is `tikv/client-rust`.
 
-use tidb_hack::go_to_lower;
 
 pub mod big_sections;
 pub mod config;
@@ -38,20 +37,10 @@ pub use load::{
     initialize_config, is_all_removed_config_items, is_defined, InstanceConfigSection, LoadError,
 };
 pub use log_instance::{Instance, Log, LOG_TIMEOUT_ACTION_DISCARD, LOG_TIMEOUT_ACTION_PANIC};
-pub use marshal::{AtomicBool, NullableBool, NB_FALSE, NB_TRUE, NB_UNSET};
+pub use marshal::{to_toml, AtomicBool, NullableBool, NB_FALSE, NB_TRUE, NB_UNSET};
 pub use sections::{
     Experimental, IsolationRead, OpenTracing, OpenTracingReporter, OpenTracingSampler,
     PessimisticTxn, PlanCache, Plugin, PreparedPlanCache, ProxyProtocol, RuV2Config, Standby,
     StarterParams, TopSql, TracingConfiguration,
 };
 
-/// Validates a zap log level string (Go's final `Config.Valid` check via
-/// `zap.AtomicLevel.UnmarshalText`).
-pub fn parse_log_level(level: &str) -> Result<(), String> {
-    match go_to_lower(level).as_str() {
-        "debug" | "info" | "warn" | "warning" | "error" | "dpanic" | "panic" | "fatal" | "" => {
-            Ok(())
-        }
-        other => Err(format!("unrecognized level: {other:?}")),
-    }
-}

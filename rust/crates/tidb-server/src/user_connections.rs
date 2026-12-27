@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use tidb_goruntime::sync::Mutex;
 
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 use crate::configured_user_store::ConfiguredUserStore;
 
@@ -31,12 +31,11 @@ fn target_user(user: &str, host: &str) -> String {
     format!("{user}@{host}")
 }
 
-fn too_many_user_connections(target_user: &str) -> SqlQueryError {
+fn too_many_user_connections(target_user: &str) -> MysqlError {
     tidb_terror::MysqlError::from_terror(
         &tidb_server_err::ERR_TOO_MANY_USER_CONNECTIONS
             .gen_with_stack_by_args(&[tidb_mysql::errors::FormatArg::from(target_user)]),
     )
-    .into()
 }
 
 impl UserResource {
@@ -51,13 +50,13 @@ impl UserResource {
         users: &ConfiguredUserStore,
         auth_user: &str,
         auth_host: &str,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         let target_user = target_user(auth_user, auth_host);
         let global_limit = tidb_vardef::MAX_USER_CONNECTIONS_VALUE.load(Ordering::SeqCst);
         // Go: "check the number of connections again".
         let user_limit = users
             .get_user_resources(auth_user, auth_host)
-            .map_err(SqlQueryError::unknown)?;
+            .map_err(MysqlError::unknown)?;
         let limit = calculate_connection_limit(global_limit, user_limit as u32);
         let mut connections = self.lock();
         let Some(count) = connections.get_mut(&target_user) else {
@@ -79,7 +78,7 @@ impl UserResource {
         users: &ConfiguredUserStore,
         auth_user: &str,
         auth_host: &str,
-    ) -> Result<UserConnection<'a>, SqlQueryError> {
+    ) -> Result<UserConnection<'a>, MysqlError> {
         self.increase_user_connections_count(users, auth_user, auth_host)?;
         Ok(UserConnection {
             resource: self,
@@ -114,7 +113,7 @@ impl UserResource {
         users: &ConfiguredUserStore,
         user: &str,
         host: &str,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         // Go `session.MatchIdentity`'s error: the identity it failed to
         // match is the empty one.
         let Some((auth_user, auth_host)) = users.match_identity_account(user, host) else {
@@ -123,12 +122,11 @@ impl UserResource {
                     tidb_mysql::errors::FormatArg::from(""),
                     tidb_mysql::errors::FormatArg::from(""),
                 ]),
-            )
-            .into());
+            ));
         };
         let user_limit = users
             .get_user_resources(&auth_user, &auth_host)
-            .map_err(SqlQueryError::unknown)?;
+            .map_err(MysqlError::unknown)?;
         let limit = calculate_connection_limit(
             tidb_vardef::MAX_USER_CONNECTIONS_VALUE.load(Ordering::SeqCst),
             user_limit as u32,

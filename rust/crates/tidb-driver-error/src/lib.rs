@@ -47,10 +47,40 @@ use tidb_terror::MysqlError;
 
 /// An error raised with its Go identity already rendered (Go returns it as a
 /// plain `error`): the statement reports it unchanged.
+/// The driver error a statement error was rendered from, its typed cause (Go
+/// `errors.Cause`), while its client-visible code and message are still that
+/// error's own (a caller that reworded the message has made the cause stale);
+/// else the statement error itself.
 impl From<MysqlError> for DriverError {
     #[cold]
     fn from(error: MysqlError) -> Self {
+        if let Some(cause) = error.cause_of::<Self>() {
+            let rendered = cause.clone().to_mysql_error();
+            if rendered.code == error.code && rendered.message == error.message {
+                return cause.clone();
+            }
+        }
         DriverError::Mysql(error)
+    }
+}
+
+/// A driver error as the client sees it: Go's code, SQLSTATE and message, with
+/// the error's own identity and its typed cause (Go `errors.Cause`).
+impl From<DriverError> for MysqlError {
+    #[cold]
+    fn from(error: DriverError) -> Self {
+        match error {
+            DriverError::Mysql(error) => error,
+            // Go's `errors.Cause` is the innermost error: one that is there stays.
+            error => {
+                let rendered = error.clone().to_mysql_error();
+                if rendered.has_cause() {
+                    rendered
+                } else {
+                    rendered.with_cause(error)
+                }
+            }
+        }
     }
 }
 
@@ -59,6 +89,14 @@ impl From<tidb_terror::TerrorError> for DriverError {
     #[cold]
     fn from(error: tidb_terror::TerrorError) -> Self {
         DriverError::Mysql(MysqlError::from_terror(&error))
+    }
+}
+
+impl ExecError {
+    /// Go `err.Error()`: the error's text, its class and code included.
+    #[must_use]
+    pub fn error_string(&self) -> String {
+        DriverError::Exec(self.clone()).error_string()
     }
 }
 
@@ -128,6 +166,29 @@ mod source_tests {
         assert_eq!(error.code, tidb_errno::errcode::ErrRegionUnavailable);
         assert_eq!(error.state, *b"HY000");
         assert_eq!(error.message, "Region is unavailable");
+    }
+
+    /// Go returns one `error` value through every layer: its typed cause
+    /// (`errors.Cause`), identity and annotations stay with it.
+    #[test]
+    fn a_typed_cause_survives_the_layers() {
+        #[derive(Debug, PartialEq)]
+        struct Deadlock(u64);
+        let raised = MysqlError::from_terror(&tidb_kv::tikv_errors::ERR_REGION_UNAVAILABLE.gen_with_stack_by_args(&[]))
+            .with_cause(Deadlock(7))
+            .annotate("outer");
+        for carried in [DriverError::from(raised.clone()), DriverError::Exec(ExecError::Mysql(raised.clone()))] {
+            let back = MysqlError::from(DriverError::from(MysqlError::from(carried)));
+            assert_eq!(back.cause_of::<Deadlock>(), Some(&Deadlock(7)));
+            assert_eq!(back.error_string(), raised.error_string());
+            assert_eq!(back, raised);
+        }
+        // An error of the driver's own is its statement error's cause, until
+        // a caller rewords the message.
+        let mut rendered = MysqlError::from(DriverError::Unsupported("own".into()));
+        assert!(matches!(DriverError::from(rendered.clone()), DriverError::Unsupported(_)));
+        rendered.message.push('!');
+        assert!(matches!(DriverError::from(rendered), DriverError::Mysql(_)));
     }
 
     #[test]
@@ -241,5 +302,5 @@ mod go_error_identity_tests;
 /// A SQL executor's failure as the statement error it carries, or Go's
 /// unknown error naming any other.
 pub fn sql_exec_driver_error(error: tidb_sqlexec::SqlExecError) -> DriverError {
-    DriverError::Mysql(tidb_store_driver_error::sql_query_error::mysql_error_of(error))
+    DriverError::from(MysqlError::of_cause(&*error))
 }

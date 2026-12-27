@@ -192,6 +192,35 @@ pub struct LifecycleHooks {
     pub post: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+/// A background task of a transaction from client-go's `KVTxn.spawn`: the
+/// store waits for it when it closes, and the lifecycle hooks run around it,
+/// the first one before the task starts.
+struct BackgroundTask {
+    post: Option<Arc<dyn Fn() + Send + Sync>>,
+    store: Option<crate::txnkv::txnlock::lock_resolver::StoreTask>,
+}
+
+impl BackgroundTask {
+    fn begin(hooks: &LifecycleHooks, store: &ResolveLocksContext) -> Self {
+        if let Some(pre) = &hooks.pre {
+            pre();
+        }
+        Self {
+            post: hooks.post.clone(),
+            store: Some(store.begin_store_task()),
+        }
+    }
+}
+
+impl Drop for BackgroundTask {
+    fn drop(&mut self) {
+        self.store = None;
+        if let Some(post) = self.post.take() {
+            post();
+        }
+    }
+}
+
 pub trait SchemaVersion: Send + Sync {
     fn schema_meta_version(&self) -> i64;
 }
@@ -730,15 +759,6 @@ impl HeartbeatControl {
     }
 }
 
-struct LifecyclePostGuard(Option<Arc<dyn Fn() + Send + Sync>>);
-
-impl Drop for LifecyclePostGuard {
-    fn drop(&mut self) {
-        if let Some(post) = self.0.take() {
-            post();
-        }
-    }
-}
 type TxnFileResourceAccounting = (
     ResourceGroupControllerHandle,
     String,
@@ -1224,7 +1244,7 @@ fn send_pessimistic_lock_first_blocking<PdC: PdClient>(
     if dispatch.apply_store(&store).is_err() {
         return FirstLock::NotSent;
     }
-    let started_at = crate::util::monotonic::Instant::now();
+    let started_at = gostd::time::Instant::now();
     // client-go `sender.SendReq(bo, ...)` on the lock's Backoffer ctx.
     let result = dispatch.execute_attempt_blocking(
         &crate::context::Context::background().with_cancellation(crate::async_util::Cancellation::background()),
@@ -1519,7 +1539,7 @@ impl<PdC: PdClient + 'static> DirectGetAttempt<PdC> {
             if dispatch.apply_store(&store).is_err() {
                 return retry(plan);
             }
-            let started_at = crate::util::monotonic::Instant::now();
+            let started_at = gostd::time::Instant::now();
             // client-go `s.client.SendRequest(bo.GetCtx(), ...)` on a fresh
             // Backoffer's ctx.
             let result = dispatch.execute_attempt_blocking(
@@ -5749,7 +5769,9 @@ impl<PdC: PdClient> Transaction<PdC> {
             )
         });
         let background = crate::async_util::background_rpc_cancellation();
+        let store_task = committer.lock_resolver_context.begin_store_task();
         crate::go::go_sync(move || {
+            let _store_task = store_task;
             let run = || {
                 if let Err(error) = committer.rollback_with_retry_owner_blocking(false, retry_owner) {
                     log::warn!(error:% = error; "[kv] pessimisticRollback failed.");
@@ -5782,11 +5804,15 @@ impl<PdC: PdClient> Transaction<PdC> {
         crate::go::run_sync(move || self.rollback_blocking())
     }
 
-    /// [`Self::rollback`] on the caller's goroutine.
+    /// [`Self::rollback`] on the caller's goroutine, under
+    /// `context.Background()` as client-go's `KVTxn.Rollback` and the
+    /// committer's `cleanup`: the statement that ends the transaction is
+    /// charged neither KV waits nor request units.
     pub fn rollback_blocking(&mut self) -> Result<()> {
-        if let Some(statement) = self.statement_trace_context() {
-            return crate::go::block_on(self.rollback_with_statement(statement));
-        }
+        crate::trace::with_trace_context_blocking(crate::trace::TraceContext::new(), || self.rollback_in_background())
+    }
+
+    fn rollback_in_background(&mut self) -> Result<()> {
         // A transaction that already started committing may have placed prewrite
         // (2PC) locks; use the persisted flag so the committer rolls those back
         // with `BatchRollback` rather than `PessimisticRollback` (which cannot
@@ -5857,7 +5883,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.rpc_interceptor.clone(),
             self.resource_group_name.clone(),
             self.resource_control.clone(),
-            self.ru_details.clone(),
+            None,
             self.lock_resolver_context().clone(),
             self.pipelined_state.clone(),
             self.buffer.get_write_size() as u64,
@@ -5866,18 +5892,13 @@ impl<PdC: PdClient> Transaction<PdC> {
         )
         .with_pessimistic_lock_keys(pessimistic_lock_keys);
         if self.is_pipelined() {
-            let hooks = self.commit_settings.lifecycle_hooks.clone();
             let committer = committer.detached();
+            let task = committer.begin_background_task();
             let cancellation = committer.lock_resolver_context.background_cancellation();
             crate::go::go_sync(move || {
-                if let Some(pre) = hooks.pre {
-                    pre();
-                }
+                let _task = task;
                 // `finish_pipelined_locks` logs a failure as client-go does.
                 let _ = committer.rollback_blocking(prewritten, cancellation);
-                if let Some(post) = hooks.post {
-                    post();
-                }
             });
         } else if let Err(error) = committer.rollback_blocking(prewritten, crate::async_util::Cancellation::default())
         {
@@ -5895,6 +5916,18 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// statement's transaction without building the committer's rollback
     /// future.
     pub fn rollback_without_committer(&mut self) -> Option<Result<()>> {
+        let ended = self.abandon()?;
+        if ended.is_ok() {
+            drop(crate::stats::txn_command_timer("rollback", self.commit_settings.request_source.is_internal()));
+        }
+        Some(ended)
+    }
+
+    /// Lets go of a transaction with no committer, as a Go caller that drops
+    /// its last reference does: unlike [`Self::rollback_without_committer`]
+    /// this is no `Rollback` call and observes none. `None` when there is
+    /// something to clean up.
+    pub fn abandon(&mut self) -> Option<Result<()>> {
         if self.prewritten || self.is_pipelined() || self.aggressive_locking.is_some() {
             return None;
         }
@@ -5909,18 +5942,8 @@ impl<PdC: PdClient> Transaction<PdC> {
         ) {
             return Some(Err(crate::error::StaticError::InvalidTransaction.into()));
         }
-        let _timer = crate::stats::txn_command_timer("rollback", self.commit_settings.request_source.is_internal());
         self.set_status(TransactionStatus::Rolledback);
         Some(Ok(()))
-    }
-
-    /// [`Self::rollback`] under its statement ctx. The future is built on the
-    /// heap in this frame, so the common path keeps `rollback`'s own stack use.
-    fn rollback_with_statement(
-        &mut self,
-        statement: crate::trace::TraceContext,
-    ) -> futures::future::BoxFuture<'_, Result<()>> {
-        Box::pin(crate::trace::with_trace_context(statement, self.rollback()))
     }
 
     /// Get the start timestamp of this transaction.
@@ -7611,7 +7634,9 @@ impl<PdC: PdClient> Transaction<PdC> {
         let rollback = self.pessimistic_lock_rollback(keys, for_update_ts, interceptor);
         let background = crate::async_util::background_rpc_cancellation();
         let (done, wait) = tokio::sync::oneshot::channel();
+        let store_task = self.lock_resolver_context().begin_store_task();
         crate::go::go_sync(move || {
+            let _store_task = store_task;
             let _done = done;
             let run = || {
                 if let Err(error) = rollback() {
@@ -7737,7 +7762,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     fn spawn_auto_heartbeat_task(prepared: PreparedAutoHeartbeat<PdC>) {
-        let PreparedAutoHeartbeat { started, heartbeat_control, status, lifecycle_hooks, keep_alive } = prepared;
+        let PreparedAutoHeartbeat { started, heartbeat_control, status, keep_alive } = prepared;
         if started
             .compare_exchange(
                 false,
@@ -7755,7 +7780,9 @@ impl<PdC: PdClient> Transaction<PdC> {
         let generation = heartbeat_control.next_generation();
         let control_for_task = heartbeat_control.clone();
         let status_for_task = status.clone();
-        // client-go `go tm.keepAlive(c, ...)`: a goroutine of the embedder,
+        // client-go `go keepAlive(c, ...)`, not `txn.spawn`: the lifecycle
+        // hooks do not see it, so who waits for a session's background commits
+        // does not wait for its open transaction. A goroutine of the embedder,
         // stopped through its abort handle. As a tokio task it woke a thread
         // of the background runtime when every pessimistic transaction
         // started it and again when the commit stopped it (2 of a sysbench
@@ -7764,10 +7791,6 @@ impl<PdC: PdClient> Transaction<PdC> {
         let keep_alive = crate::async_util::with_background_rpc_context(
             crate::async_util::Cancellation::default(),
             async move {
-                if let Some(pre) = lifecycle_hooks.pre {
-                    pre();
-                }
-                let _post_guard = LifecyclePostGuard(lifecycle_hooks.post);
                 keep_alive
                     .run(|| {
                         control_for_task.current_generation() != generation
@@ -7810,7 +7833,6 @@ impl<PdC: PdClient> Transaction<PdC> {
             started: self.is_heartbeat_started.clone(),
             heartbeat_control: self.heartbeat_control.clone(),
             status: self.status.clone(),
-            lifecycle_hooks: self.commit_settings.lifecycle_hooks.clone(),
             keep_alive: KeepAlive {
                 start_ts: self.timestamp.clone(),
                 primary_key: self.buffer.get_primary_key()?,
@@ -8012,7 +8034,6 @@ struct PreparedAutoHeartbeat<PdC: PdClient> {
     started: FlagRef,
     heartbeat_control: HeartbeatRef,
     status: StatusRef,
-    lifecycle_hooks: LifecycleHooks,
     keep_alive: KeepAlive<PdC>,
 }
 
@@ -8022,7 +8043,6 @@ impl<PdC: PdClient> Clone for PreparedAutoHeartbeat<PdC> {
             started: self.started.clone(),
             heartbeat_control: self.heartbeat_control.clone(),
             status: self.status.clone(),
-            lifecycle_hooks: self.lifecycle_hooks.clone(),
             keep_alive: self.keep_alive.clone(),
         }
     }
@@ -9192,22 +9212,20 @@ impl<PdC: PdClient> Committer<PdC> {
     }
 
     #[inline(never)]
+    fn begin_background_task(&self) -> BackgroundTask {
+        BackgroundTask::begin(&self.settings.lifecycle_hooks, &self.lock_resolver_context)
+    }
+
     fn cleanup_without_wait(self, prewritten: bool) {
         // client-go's cleanup goroutine runs on `store.Ctx()`.
         let committer = self.detached();
-        let hooks = committer.settings.lifecycle_hooks.clone();
-        // client-go starts the cleanup goroutine before returning from
-        // CleanupWithoutWait; its lifecycle pre-hook is therefore observable
-        // immediately by the caller. Invoke it before handing the action to
-        // Tokio, while keeping the rollback and post-hook asynchronous.
-        if let Some(pre) = &hooks.pre {
-            pre();
-        }
+        let task = committer.begin_background_task();
         let start_timestamp = committer.start_version.version();
         let is_pessimistic = matches!(committer.options.kind, TransactionKind::Pessimistic(_));
         let is_one_pc = committer.options.try_one_pc;
         let cancellation = committer.lock_resolver_context.background_cancellation();
         crate::go::go_sync(move || {
+            let _task = task;
             match committer.rollback_blocking(prewritten, cancellation) {
                 Err(error) => {
                     crate::stats::increment_secondary_lock_cleanup_failure("rollback");
@@ -9228,9 +9246,6 @@ impl<PdC: PdClient> Committer<PdC> {
                     txnStartTS = start_timestamp;
                     "2PC pessimistic lock rollback finished"
                 ),
-            }
-            if let Some(post) = hooks.post {
-                post();
             }
         });
     }
@@ -9542,7 +9557,7 @@ impl<PdC: PdClient> Committer<PdC> {
         if self.mutations.is_empty() {
             return Ok(Some(commit_ts));
         }
-        let hooks = self.settings.lifecycle_hooks.clone();
+        let hooks = &self.settings.lifecycle_hooks;
         if !cfg!(any(test, feature = "failpoints", feature = "integration-tests"))
             && !self.options.async_commit
             && self.mutations.len() <= self.primary_commit_batch.len().max(1)
@@ -9556,11 +9571,10 @@ impl<PdC: PdClient> Committer<PdC> {
         let async_commit = self.options.async_commit;
         let session_id = self.settings.session_id;
         let start_ts = self.start_version.version();
-        if let Some(pre) = &hooks.pre {
-            pre();
-        }
+        let task = self.begin_background_task();
         // client-go `go func() { ... commitSecondaries }`.
         crate::go::go_sync(move || {
+            let _task = task;
             let skip_async_commit = crate::util::eval_failpoint_blocking("asyncCommitDoNothing", |_| ())
                 .ok()
                 .flatten()
@@ -9586,9 +9600,6 @@ impl<PdC: PdClient> Committer<PdC> {
                         crate::stats::increment_secondary_lock_cleanup_failure("commit");
                     }
                 }
-            }
-            if let Some(post) = hooks.post {
-                post();
             }
         });
         Ok(Some(commit_ts))
@@ -9664,18 +9675,13 @@ impl<PdC: PdClient> Committer<PdC> {
         }
         let secondary = self.clone().detached();
         let secondary_commit_timestamp = commit_timestamp.clone();
-        let hooks = self.settings.lifecycle_hooks.clone();
+        let task = self.begin_background_task();
         let cancellation = secondary.lock_resolver_context.background_cancellation();
         crate::go::go_sync(move || {
+            let _task = task;
             crate::async_util::with_background_rpc_context_blocking(cancellation, || {
-                if let Some(pre) = hooks.pre {
-                    pre();
-                }
                 // `finish_pipelined_locks` logs a failure as client-go does.
                 let _ = secondary.finish_pipelined_locks_blocking(secondary_commit_timestamp.version());
-                if let Some(post) = hooks.post {
-                    post();
-                }
             })
         });
         Ok(Some(commit_timestamp))
@@ -10118,7 +10124,9 @@ impl<PdC: PdClient> Committer<PdC> {
         )
         .broadcast_tikv_stores(BROADCAST_RPC_TIMEOUT)
         .plan();
+        let task = self.begin_background_task();
         let broadcast = async move {
+            let _task = task;
             let results = match plan.execute().await {
                 Ok(results) => results,
                 // Go's region cache answers the store list without failing.
@@ -10480,15 +10488,13 @@ impl<PdC: PdClient> Committer<PdC> {
 
             let mut secondary = self.clone().detached();
             let secondary_chunks = chunks.clone();
-            let hooks = self.settings.lifecycle_hooks.clone();
+            let task = self.begin_background_task();
             crate::go::spawn(crate::async_util::with_background_rpc_context(
                 secondary.lock_resolver_context.background_cancellation(),
                 async move {
+                    let _task = task;
                     let retry_backoff =
                         secondary.txn_file_retry_backoff(COMMIT_SECONDARY_MAX_BACKOFF);
-                    if let Some(pre) = hooks.pre {
-                        pre();
-                    }
                     if let Err(error) = secondary
                         .execute_txn_file_slice_with_retry(
                             secondary_chunks,
@@ -10504,9 +10510,6 @@ impl<PdC: PdClient> Committer<PdC> {
                             error:% = error;
                             "txn file: async execute secondaries failed"
                         );
-                    }
-                    if let Some(post) = hooks.post {
-                        post();
                     }
                 },
             ));
@@ -21215,17 +21218,9 @@ mod tests {
         assert_eq!(*observed.lock().unwrap(), Some((77, true)));
     }
 
-    #[tokio::test]
-    async fn auto_heartbeat_cancels_immediately_on_terminal_status_and_runs_post_hook() {
-        let pre_notify = Arc::new(tokio::sync::Notify::new());
-        let post_notify = Arc::new(tokio::sync::Notify::new());
-        let pre_count = Arc::new(AtomicUsize::new(0));
-        let post_count = Arc::new(AtomicUsize::new(0));
-        let pre_notify_hook = Arc::clone(&pre_notify);
-        let post_notify_hook = Arc::clone(&post_notify);
-        let pre_count_hook = Arc::clone(&pre_count);
-        let post_count_hook = Arc::clone(&post_count);
-
+    /// A transaction whose keep-alive never sends, and whose lifecycle hooks
+    /// must not run: client-go starts `keepAlive` outside `txn.spawn`.
+    fn transaction_with_a_silent_keep_alive() -> Transaction<MockPdClient> {
         let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
             |_: &dyn Any| panic!("heartbeat RPC must not fire before the long interval"),
         )));
@@ -21238,92 +21233,86 @@ mod tests {
             Keyspace::Disable,
         );
         transaction.set_background_task_lifecycle_hooks(crate::LifecycleHooks {
-            pre: Some(Arc::new(move || {
-                pre_count_hook.fetch_add(1, Ordering::SeqCst);
-                pre_notify_hook.notify_one();
-            })),
-            post: Some(Arc::new(move || {
-                post_count_hook.fetch_add(1, Ordering::SeqCst);
-                post_notify_hook.notify_one();
-            })),
+            pre: Some(Arc::new(|| panic!("the keep-alive is no tracked background task"))),
+            post: Some(Arc::new(|| panic!("the keep-alive is no tracked background task"))),
         });
         transaction
             .buffer
             .primary_key_or(&Key::from(b"primary".to_vec()));
+        transaction
+    }
 
+    #[tokio::test]
+    async fn auto_heartbeat_ends_at_once_on_terminal_status() {
+        let mut transaction = transaction_with_a_silent_keep_alive();
+        let state = Arc::downgrade(&transaction.heartbeat_control.0);
+        let holders = state.strong_count();
         transaction.start_auto_heartbeat(None).await;
-        tokio::time::timeout(Duration::from_secs(1), pre_notify.notified())
-            .await
-            .expect("heartbeat pre lifecycle hook ran");
+        // The keep-alive has begun its wait.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(state.strong_count() > holders);
 
-        // Committing cancels the 60s sleeping task immediately and runs `post`.
         transaction.set_status(TransactionStatus::Committed);
-        tokio::time::timeout(Duration::from_secs(1), post_notify.notified())
-            .await
-            .expect("heartbeat post lifecycle hook ran immediately upon terminal status");
-        assert_eq!(pre_count.load(Ordering::SeqCst), 1);
-        assert_eq!(post_count.load(Ordering::SeqCst), 1);
+        super::keep_alive_ends(&state, holders).await;
     }
 
     #[tokio::test]
     async fn auto_heartbeat_cancels_on_reset_and_allows_restart() {
-        let pre_notify = Arc::new(tokio::sync::Notify::new());
-        let post_notify = Arc::new(tokio::sync::Notify::new());
-        let pre_count = Arc::new(AtomicUsize::new(0));
-        let post_count = Arc::new(AtomicUsize::new(0));
-        let pre_notify_hook = Arc::clone(&pre_notify);
-        let post_notify_hook = Arc::clone(&post_notify);
-        let pre_count_hook = Arc::clone(&pre_count);
-        let post_count_hook = Arc::clone(&post_count);
-
-        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
-            |_: &dyn Any| panic!("heartbeat RPC must not fire before the long interval"),
-        )));
-        let mut transaction = Transaction::new(
-            Timestamp::from_version(1),
-            pd_client,
-            TransactionOptions::new_optimistic()
-                .heartbeat_option(HeartbeatOption::FixedTime(Duration::from_secs(60)))
-                .drop_check(CheckLevel::None),
-            Keyspace::Disable,
-        );
-        transaction.set_background_task_lifecycle_hooks(crate::LifecycleHooks {
-            pre: Some(Arc::new(move || {
-                pre_count_hook.fetch_add(1, Ordering::SeqCst);
-                pre_notify_hook.notify_one();
-            })),
-            post: Some(Arc::new(move || {
-                post_count_hook.fetch_add(1, Ordering::SeqCst);
-                post_notify_hook.notify_one();
-            })),
-        });
-        transaction
-            .buffer
-            .primary_key_or(&Key::from(b"primary".to_vec()));
-
+        let mut transaction = transaction_with_a_silent_keep_alive();
+        let state = Arc::downgrade(&transaction.heartbeat_control.0);
+        let holders = state.strong_count();
         transaction.start_auto_heartbeat(None).await;
-        tokio::time::timeout(Duration::from_secs(1), pre_notify.notified())
-            .await
-            .expect("first heartbeat pre hook ran");
-
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(state.strong_count() > holders);
         transaction.reset_auto_heartbeat();
-        tokio::time::timeout(Duration::from_secs(1), post_notify.notified())
-            .await
-            .expect("reset cancelled first heartbeat task immediately");
-        assert_eq!(pre_count.load(Ordering::SeqCst), 1);
-        assert_eq!(post_count.load(Ordering::SeqCst), 1);
+        super::keep_alive_ends(&state, holders).await;
 
         // Restarting after reset spawns a fresh generation, cancelled on Drop.
         transaction.start_auto_heartbeat(None).await;
-        tokio::time::timeout(Duration::from_secs(1), pre_notify.notified())
-            .await
-            .expect("second heartbeat pre hook ran");
+        assert!(state.strong_count() > holders);
         drop(transaction);
-        tokio::time::timeout(Duration::from_secs(1), post_notify.notified())
-            .await
-            .expect("dropping transaction cancelled restarted heartbeat task immediately");
-        assert_eq!(pre_count.load(Ordering::SeqCst), 2);
-        assert_eq!(post_count.load(Ordering::SeqCst), 2);
+        super::keep_alive_ends(&state, 0).await;
+    }
+
+    /// client-go `KVStore.Close` waits for the store's `WaitGroup`, which
+    /// counts each commit's background secondaries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closing_store_waits_for_background_commits() {
+        let (sending, sent) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let sending = Mutex::new(sending);
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |request: &dyn Any| {
+                if request.is::<kvrpcpb::PrewriteRequest>() {
+                    return Ok(Box::<kvrpcpb::PrewriteResponse>::default() as Box<dyn Any>);
+                }
+                let commit = request.downcast_ref::<kvrpcpb::CommitRequest>().expect("a commit");
+                if commit.keys != [vec![1]] {
+                    sending.lock().unwrap().send(()).unwrap();
+                    released.lock().unwrap().recv().unwrap();
+                }
+                Ok(Box::<kvrpcpb::CommitResponse>::default() as Box<dyn Any>)
+            },
+        )));
+        pd_client.set_timestamp(Timestamp::from_version(20));
+        let mut transaction = Transaction::new(
+            Timestamp::from_version(10),
+            pd_client,
+            TransactionOptions::new_optimistic().drop_check(CheckLevel::None),
+            Keyspace::Disable,
+        );
+        transaction.put(vec![1], vec![1]).await.unwrap();
+        transaction.put(vec![20], vec![1]).await.unwrap();
+        let store = transaction.lock_resolver_context().clone();
+        transaction.commit().await.unwrap();
+        sent.recv_timeout(Duration::from_secs(5)).expect("the secondary is committed in the background");
+
+        let close = tokio::spawn(async move { store.close().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!close.is_finished(), "the store is closed under a running commit");
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), close).await.unwrap().unwrap();
     }
 
     /// client-go's `broadcastToAllStores` logs each TiKV store's failure on
@@ -22763,6 +22752,95 @@ mod tests {
             "{:?}",
             stats.detail.backoff_types
         );
+    }
+
+    /// client-go `KVTxn.Rollback` unlocks under `context.Background()`: the
+    /// statement that ends the transaction is not charged for it, the one
+    /// that locked is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_rollback_is_not_charged_to_the_statement() {
+        let charged = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&charged);
+        let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
+            let charged = crate::util::current_stmt_exec_details().is_some();
+            if request.is::<kvrpcpb::PessimisticLockRequest>() {
+                seen.lock().unwrap().push(("lock", charged));
+                return Ok(Box::<kvrpcpb::PessimisticLockResponse>::default() as Box<dyn Any>);
+            }
+            assert!(request.is::<kvrpcpb::PessimisticRollbackRequest>());
+            seen.lock().unwrap().push(("rollback", charged));
+            Ok(Box::<kvrpcpb::PessimisticRollbackResponse>::default() as Box<dyn Any>)
+        })));
+        let mut transaction = Transaction::new(
+            Timestamp::from_version(1),
+            rpc,
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::None),
+            Keyspace::Disable,
+        );
+        let statement =
+            crate::util::context_with_exec_details(&crate::trace::TraceContext::new(), Arc::default());
+        crate::trace::with_trace_context(statement, async {
+            let mut context = LockContext::new(2, 0, SystemTime::now());
+            transaction.lock_keys_with_context(&mut context, [vec![1]]).await.unwrap();
+            transaction.rollback().await.unwrap();
+        })
+        .await;
+        assert_eq!(*charged.lock().unwrap(), [("lock", true), ("rollback", false)]);
+    }
+
+    /// client-go `MayBackoffForRegionError`: a store that sends the regions
+    /// that took over is asked again at once; one that sends none is slept on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_pessimistic_lock_follows_a_moved_region_at_once() {
+        for moved in [true, false] {
+            let mut current = MockPdClient::region2();
+            current.region.region_epoch.get_or_insert_default().version += 1;
+            let pd_slot = Arc::new(Mutex::new(None::<Arc<MockPdClient>>));
+            let captured_pd_slot = Arc::clone(&pd_slot);
+            let answered = Arc::new(AtomicBool::new(false));
+            let rpc = Arc::new(MockPdClient::with_client_and_regions(
+                MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
+                    assert!(request.is::<kvrpcpb::PessimisticLockRequest>());
+                    if answered.swap(true, Ordering::SeqCst) {
+                        return Ok(Box::<kvrpcpb::PessimisticLockResponse>::default() as Box<dyn Any>);
+                    }
+                    let pd = captured_pd_slot.lock().unwrap();
+                    pd.as_ref().unwrap().replace_regions(vec![current.clone()]);
+                    let codec = crate::request::ApiV1Codec::new(crate::request::KeyMode::Txn);
+                    let mut region = current.region.clone();
+                    (region.start_key, region.end_key) =
+                        codec.encode_region_range(&region.start_key, &region.end_key);
+                    Ok(Box::new(kvrpcpb::PessimisticLockResponse {
+                        region_error: Some(Box::new(crate::proto::errorpb::Error {
+                            epoch_not_match: Some(crate::proto::errorpb::EpochNotMatch {
+                                current_regions: if moved { vec![region] } else { Vec::new() },
+                            }),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }) as Box<dyn Any>)
+                }),
+                vec![MockPdClient::region2()],
+            ));
+            *pd_slot.lock().unwrap() = Some(Arc::clone(&rpc));
+            let mut transaction = Transaction::new(
+                Timestamp::from_version(1),
+                rpc,
+                TransactionOptions::new_pessimistic()
+                    .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                    .drop_check(CheckLevel::None),
+                Keyspace::Disable,
+            );
+            let mut context = LockContext::new(2, 0, SystemTime::now());
+            transaction.lock_keys_with_context(&mut context, [vec![20]]).await.unwrap();
+            transaction.set_status(TransactionStatus::Rolledback);
+
+            let stats = context.stats.expect("lock_keys fills the stats");
+            assert_eq!(stats.lock_rpc_count, 2, "moved: {moved}");
+            assert_eq!(stats.backoff_time_ns == 0, moved, "{:?}", stats.detail.backoff_types);
+        }
     }
 
     /// client-go's 2PC batch executor gives each concurrent batch a forked
@@ -27659,11 +27737,6 @@ mod ownership_regressions {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn failed_commit_cancels_pessimistic_auto_heartbeat_immediately() {
-        let post_called = Arc::new(tokio::sync::Notify::new());
-        let post_notify = Arc::clone(&post_called);
-        let pre_called = Arc::new(tokio::sync::Notify::new());
-        let pre_notify = Arc::clone(&pre_called);
-
         let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
             move |request| {
                 if request.is::<kvrpcpb::PessimisticLockRequest>() {
@@ -27705,32 +27778,33 @@ mod ownership_regressions {
                 .drop_check(CheckLevel::None),
             Keyspace::Disable,
         );
-        txn.set_background_task_lifecycle_hooks(LifecycleHooks {
-            pre: Some(Arc::new(move || {
-                pre_notify.notify_one();
-            })),
-            post: Some(Arc::new(move || {
-                post_notify.notify_one();
-            })),
-        });
+        let state = Arc::downgrade(&txn.heartbeat_control.0);
+        let holders = state.strong_count();
 
         txn.put(vec![1], vec![2]).await.unwrap();
         txn.pessimistic_lock([(Key::from(vec![1]), kvrpcpb::Assertion::None)], false)
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), pre_called.notified())
-            .await
-            .expect("heartbeat task must start and invoke pre hook");
+        assert!(state.strong_count() > holders, "the lock starts the keep-alive");
 
-        let err = txn.commit().await.expect_err("prewrite conflict must fail commit");
-        let _ = err;
-
-        tokio::time::timeout(Duration::from_millis(500), post_called.notified())
-            .await
-            .expect("failed commit must immediately abort 30s sleeping heartbeat task and fire post hook");
+        txn.commit().await.expect_err("prewrite conflict must fail commit");
+        keep_alive_ends(&state, holders).await;
     }
 }
 
+
+/// Waits until only `holders` hold the state that a running keep-alive
+/// shares with its transaction.
+#[cfg(test)]
+async fn keep_alive_ends(state: &std::sync::Weak<TxnFlags>, holders: usize) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while state.strong_count() != holders {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the sleeping keep-alive ends at once");
+}
 
 /// A transaction's status, heartbeat flags and heartbeat control, shared with its committer
 /// and background heartbeats in one allocation.

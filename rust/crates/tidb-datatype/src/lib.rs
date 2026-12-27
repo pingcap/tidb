@@ -83,8 +83,6 @@ mod fsp_tests;
 #[cfg(test)]
 mod overflow_tests;
 
-#[cfg(test)]
-mod type_name_tests;
 
 pub use binary_json::{
     compare_binary_json, decode_escaped_unicode, json_marshal_string_bytes_to, json_marshal_string_to,
@@ -145,7 +143,7 @@ pub use core_time::{
 pub use datum::{
     clone_row, datums_contain_null, datums_to_bytes, datums_to_string, datums_to_str_no_err,
     datums_to_str_no_err_smart, estimated_mem_usage, is_printable, sort_datums,
-    unwrap_from_single_quotes, unwrap_from_single_quotes_ref, wrap_in_single_quotes, Datum,
+    unwrap_from_single_quotes, unwrap_from_single_quotes_ref, wrap_in_single_quotes, wrap_str_in_single_quotes, Datum,
     DatumKind, DatumStringError, DatumValueError, StringDatum, EMPTY_DATUM_SIZE,
 };
 pub use datum_convert::{
@@ -206,7 +204,7 @@ pub use mydecimal::{
     format_float_g_shortest, DecimalError, MyDecimal, RoundMode, MYDECIMAL_STRUCT_SIZE,
 };
 pub use mysql_time::{
-    core_time_from_datetime, date_fsp, format_int_width, get_frac_index, get_fsp, get_timezone,
+    from_go_time, date_fsp, format_int_width, get_frac_index, get_fsp, get_timezone,
     round_datetime_fraction, truncate_datetime_fraction, Time, TimeError, TimeType, TimezoneSuffix,
 };
 pub use numeric_helper::{

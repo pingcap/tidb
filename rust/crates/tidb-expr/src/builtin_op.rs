@@ -390,14 +390,7 @@ impl FunctionClass for UnaryMinusFunctionClass {
             }
             _ => {
                 let as_decimal = eval_type == EvalType::Decimal
-                    || matches!(
-                        arg_expr_tp.code(),
-                        FieldTypeCode::Date
-                            | FieldTypeCode::NewDate
-                            | FieldTypeCode::Datetime
-                            | FieldTypeCode::Timestamp
-                            | FieldTypeCode::Duration
-                    );
+                    || arg_expr_tp.code().is_type_temporal();
                 if as_decimal {
                     let mut bf = build(args, EvalType::Decimal)?;
                     bf.tp.set_decimal_under_limit(arg_expr_tp.decimal());

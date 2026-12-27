@@ -153,18 +153,9 @@ impl tidb_gcutil::Context for WorkerGcContext<'_> {
     }
 }
 
+/// The DDL error of a failed `gcutil` call.
 pub(super) fn gc_error(error: tidb_gcutil::Error<tidb_terror::MysqlError>) -> DdlPlanError {
-    match error {
-        tidb_gcutil::Error::Context(error) => DdlPlanError::from_mysql_error(error),
-        tidb_gcutil::Error::Sql(error) => DdlPlanError::from_mysql_error(
-            tidb_store_driver_error::sql_query_error::mysql_error_of(error),
-        ),
-        tidb_gcutil::Error::SnapshotTooOld { safe_point_time } => DdlPlanError::from(
-            tidb_variable::variable_errors::ERR_SNAPSHOT_TOO_OLD
-                .gen_with_stack_by_args(&[safe_point_time.into()]),
-        ),
-        other => DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(other.to_string())),
-    }
+    DdlPlanError::from_mysql_error(error.into())
 }
 
 /// Go `onRecoverTable`.
@@ -457,7 +448,7 @@ pub(super) fn on_recover_table(
             );
             cancel_on_recover_barrier_renew_err(recovered, active, &renewer)?;
             drop(renewer);
-            let mut table_info = table.read().clone_like_go();
+            let mut table_info = table.read().clone();
             table_info.state = SchemaState::PUBLIC;
             table_info.update_ts = start_ts;
             let mut tids = add_index::partition_ids(&table_info);
@@ -470,7 +461,7 @@ pub(super) fn on_recover_table(
                 txn,
                 active,
                 schema_id,
-                &table_info,
+                &mut table_info,
                 true,
                 start_ts,
                 // Go `SetSchemaDiffForRecoverTable`: the placement rule cache
@@ -486,7 +477,7 @@ pub(super) fn on_recover_table(
                 JobState::DONE,
                 SchemaState::PUBLIC,
                 write.schema_version,
-                Some(GoShared::new(table.read().clone_like_go())),
+                Some(GoShared::new(table_info.clone())),
             );
             write.created_id = Some(table_info.id);
             write.placement_bundles = placement_bundles;
@@ -707,9 +698,7 @@ pub(super) fn on_recover_schema(
                 schema_version,
                 Some(GoShared::new(schema_info.read().clone())),
             );
-            let mut write = job_only_write(active.job.id, Vec::new());
-            write.schema_version = schema_version;
-            write.diff = diff;
+            let mut write = versioned_write(active.job.id, Vec::new(), schema_version, diff);
             write.created_id = Some(schema_id);
             write.placement_bundles = placement_bundles;
             write.label_rules = label_rules.steps;
@@ -795,7 +784,7 @@ fn recover_schema_materialized_view_infos(
             let rows = read_ctx
                 .exec_restricted_sql(&ctx, &read_opts, &query, &read_args)
                 .map(|(rows, _)| rows)
-                .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
+                .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
                 .map_err(|error| {
                     unknown(format!("flashback database: read mysql.{table_name} at TSO {snapshot_ts}: {error}"))
                 })?;
@@ -957,7 +946,7 @@ fn recover_table(
                 read_ctx
                     .exec_restricted_sql(&ctx, &read_opts, query, args)
                     .map(|(rows, _)| rows)
-                    .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
+                    .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
             },
         )?;
     }
@@ -982,7 +971,7 @@ fn recover_table(
     )
     .map_err(|error| cancel_ddl_job(active, pd_step_error(Some("failed to get old label rules from PD"), error)))?;
     clear_table_placement_and_bundles(&table, placement_bundles)?;
-    let mut table_info = table.read().clone_like_go();
+    let mut table_info = table.read().clone();
     table_info.state = SchemaState::PUBLIC;
     table_info.update_ts = start_ts;
     let meta = txn.meta();
@@ -1204,11 +1193,7 @@ pub(crate) fn recover_table_by_job_or_name<S: MetaSnapshot>(
                 .table_at(snapshot_ts, job.schema_id, job.table_id)?
                 .ok_or_else(|| {
                     DdlPlanError::from(
-                        tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                            .gen_with_stack_by_args(&[
-                                format!("(Schema ID {})", job.schema_id).into(),
-                                format!("(Table ID {})", job.table_id).into(),
-                            ]),
+                        tidb_infoschema::err_table_not_exists(&format!("(Schema ID {})", job.schema_id), &format!("(Table ID {})", job.table_id)),
                     )
                 })?;
             (job, table)
@@ -1515,7 +1500,7 @@ pub(crate) fn recover_schema<S: MetaSnapshot>(
 ) -> Result<tidb_ddl_jobsubmit::JobSpec, DdlPlanError> {
     let db_name = if new_name.is_empty() { name } else { new_name };
     // Check the schema name does not exist.
-    if super::find_database(catalog, db_name).is_some() {
+    if catalog.schema_by_name(db_name).is_some() {
         return Err(DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_DATABASE_EXISTS
                 .gen_with_stack_by_args(&[db_name.as_str().into()]),

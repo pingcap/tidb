@@ -413,11 +413,13 @@ fn a_worker_reuses_its_batch_connection_without_a_local_reactor() {
     assert_eq!(tikv_client::raw_batch_streams_opened(), 2);
 }
 
-#[test]
-fn embedded_store_batches_gets_over_mutual_tls() {
-    use tikv_client::tikv::{Client as _, KvConnect as _, TikvConnect};
-    let dir =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tidb-pd-client/testdata/tls");
+fn tls_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tidb-pd-client/testdata/tls")
+}
+
+/// A server that requires a client certificate of the test CA.
+fn mutual_tls_acceptor() -> tokio_rustls::TlsAcceptor {
+    let dir = tls_dir();
     let certs = |name| {
         let bytes = std::fs::read(dir.join(name)).unwrap();
         rustls_pemfile::certs(&mut bytes.as_slice())
@@ -444,7 +446,14 @@ fn embedded_store_batches_gets_over_mutual_tls() {
         .with_single_cert(certs("server.crt"), key)
         .unwrap();
     server.alpn_protocols.push(b"h2".to_vec());
-    let (addr, peer) = peer(Some(tokio_rustls::TlsAcceptor::from(Arc::new(server))));
+    tokio_rustls::TlsAcceptor::from(Arc::new(server))
+}
+
+#[test]
+fn embedded_store_batches_gets_over_mutual_tls() {
+    use tikv_client::tikv::{Client as _, KvConnect as _, TikvConnect};
+    let dir = tls_dir();
+    let (addr, peer) = peer(Some(mutual_tls_acceptor()));
     let security = tikv_client::SecurityManager::load(
         dir.join("ca.crt"),
         dir.join("client.crt"),
@@ -478,6 +487,63 @@ fn embedded_store_batches_gets_over_mutual_tls() {
     )
     .expect("batch driver stalled");
     peer.join().unwrap();
+}
+
+/// Go `Security.ToTLSConfig`'s `GetClientCertificate` loads the key pair for
+/// every handshake: a connection dialed after the files changed presents the
+/// new certificate.
+#[test]
+fn a_redial_presents_the_renewed_client_certificate() {
+    use tikv_client::tikv::{Client as _, KvConnect as _, TikvConnect};
+    let files = tempfile::tempdir().unwrap();
+    let install = |name: &str| {
+        for ext in ["crt", "key"] {
+            std::fs::copy(tls_dir().join(format!("{name}.{ext}")), files.path().join(ext)).unwrap();
+        }
+    };
+    let leaf = |name: &str| {
+        let pem = std::fs::read(tls_dir().join(name)).unwrap();
+        let certificate = rustls_pemfile::certs(&mut pem.as_slice()).next().unwrap().unwrap();
+        certificate
+    };
+    install("client");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let mut presented = Vec::new();
+            for lifetime in [Duration::from_millis(300), Duration::from_secs(2)] {
+                let (socket, _) = listener.accept().unwrap();
+                socket.set_nonblocking(true).unwrap();
+                let socket = tokio::net::TcpStream::from_std(socket).unwrap();
+                let socket = mutual_tls_acceptor().accept(socket).await.unwrap();
+                presented.push(socket.get_ref().1.peer_certificates().unwrap()[0].clone().into_owned());
+                let _ = tokio::time::timeout(lifetime, serve(socket, true)).await;
+            }
+            presented
+        })
+    });
+    let security =
+        tikv_client::SecurityManager::load(tls_dir().join("ca.crt"), files.path().join("crt"), files.path().join("key"))
+            .unwrap();
+    let mut config = tikv_client::Config::default();
+    config.tikv_client.grpc_connection_count = 1;
+    let connector = TikvConnect::from_config(Arc::new(security), &config);
+    super::tikv_store::store_runtime().unwrap();
+    proc::block_on_until(
+        async {
+            let client = connector.connect(&addr.to_string()).await.unwrap();
+            let get = GetRequest { key: b"key".to_vec(), ..Default::default() };
+            client.dispatch(&get).await.unwrap();
+            install("server");
+            WorkerSleep::new(Duration::from_millis(600)).await;
+            client.dispatch(&get).await.unwrap();
+            client.close();
+        },
+        Instant::now() + Duration::from_secs(8),
+    )
+    .expect("the redial stalled");
+    assert_eq!(peer.join().unwrap(), [leaf("client.crt"), leaf("server.crt")]);
 }
 
 /// A batch request and its answer each larger than the stream's window

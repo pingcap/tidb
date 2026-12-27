@@ -370,7 +370,7 @@ pub(crate) fn entry_for(log: &str, sql: &str) -> String {
 
 /// The value of `# key: value`, or of `key: value` inside a line carrying
 /// several (`Optimize_time: .. Opt_logical: ..`).
-fn field<'a>(entry: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn field<'a>(entry: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("{key}: ");
     entry.lines().find_map(|line| {
         let line = line.strip_prefix("# ")?;

@@ -52,17 +52,13 @@ impl Session {
     /// Close a binary-protocol prepared definition under the same policy as
     /// SQL DEALLOCATE. The caller releases the definition after this call.
     pub fn close_prepared(&self, prepared: &crate::PreparedAst) {
-        self.release_prepared_plans(
-            prepared.select_plan().as_deref(),
-            prepared.dml_plan().as_deref(),
-        );
+        self.release_prepared_plan(prepared.plan_cache_stmt().map(std::sync::Arc::as_ref));
     }
 
-    pub(crate) fn release_prepared_plans(
-        &self,
-        select: Option<&tidb_executor::PlanCacheStmt>,
-        dml: Option<&tidb_executor::PlanCacheStmt>,
-    ) {
+    pub(crate) fn release_prepared_plan(&self, plan: Option<&tidb_executor::PlanCacheStmt>) {
+        let Some(plan) = plan else {
+            return;
+        };
         if !self.vars.enable_prepared_plan_cache()
             || self.session_bool("tidb_ignore_prepared_cache_close_stmt", false)
         {
@@ -75,12 +71,7 @@ impl Session {
         let Ok(catalog) = self.lock_catalog() else {
             return;
         };
-        if let Some(plan) = select {
-            plan.discard_cached_plan(&self.plan_cache_rebuild, &catalog, &environment);
-        }
-        if let Some(plan) = dml {
-            plan.discard_cached_plan(&self.plan_cache_rebuild, &catalog, &environment);
-        }
+        plan.discard_cached_plan(&self.plan_cache_rebuild, &catalog, &environment);
     }
 
     pub(crate) fn configure_session_plan_cache(&self) {

@@ -107,8 +107,7 @@ pub struct ClientBuilder {
     timeout: Option<Duration>,
     no_redirects: bool,
     proxy: Option<Selector>,
-    roots: Option<Vec<u8>>,
-    identity: Option<(Vec<u8>, Vec<u8>)>,
+    tls: Option<rustls::ClientConfig>,
 }
 
 impl ClientBuilder {
@@ -141,60 +140,29 @@ impl ClientBuilder {
         Ok(self)
     }
 
-    /// Go `Security.ToTLSConfig` on a transport: `ca` (PEM) as the only
-    /// roots, and `identity` (certificate and key PEM) as the client's.
-    pub fn cluster_tls(mut self, ca: Vec<u8>, identity: Option<(Vec<u8>, Vec<u8>)>) -> Self {
-        self.roots = Some(ca);
-        self.identity = identity;
+    /// Go `http.Transport.TLSClientConfig`: `None` keeps the platform's roots.
+    pub fn cluster_tls(mut self, tls: Option<rustls::ClientConfig>) -> Self {
+        self.tls = tls;
         self
-    }
-
-    /// [`Self::cluster_tls`] with the PEM files a cluster's security settings
-    /// name; without a CA the builder is unchanged (Go's nil `tls.Config`).
-    pub fn cluster_tls_files(self, ca: &str, cert: &str, key: &str) -> Result<Self, String> {
-        if ca.is_empty() {
-            return Ok(self);
-        }
-        let read = |path: &str| std::fs::read(path).map_err(|error| error.to_string());
-        let identity = if cert.is_empty() || key.is_empty() { None } else { Some((read(cert)?, read(key)?)) };
-        Ok(self.cluster_tls(read(ca)?, identity))
     }
 
     /// The client.
     pub fn build(self) -> Result<Client, String> {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
-        let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-            .with_safe_default_protocol_versions()
-            .map_err(|error| error.to_string())?;
-        let builder = match &self.roots {
-            Some(ca) => {
-                let mut roots = rustls::RootCertStore::empty();
-                let certs = rustls_pemfile::certs(&mut ca.as_slice())
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|error| error.to_string())?;
-                if roots.add_parsable_certificates(certs).0 == 0 {
-                    return Err("cluster CA contains no certificates".to_owned());
-                }
-                builder.with_root_certificates(roots)
-            }
+        let mut config = match self.tls {
+            Some(config) => config,
             None => {
-                let verifier = rustls_platform_verifier::Verifier::new(provider).map_err(|error| error.to_string())?;
-                builder.dangerous().with_custom_certificate_verifier(Arc::new(verifier))
-            }
-        };
-        let mut config = match self.identity {
-            Some((cert, key)) => {
-                let cert = rustls_pemfile::certs(&mut cert.as_slice())
-                    .collect::<Result<Vec<_>, _>>()
+                let provider = rustls::crypto::CryptoProvider::get_default()
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+                let verifier = rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
                     .map_err(|error| error.to_string())?;
-                let key = rustls_pemfile::private_key(&mut key.as_slice())
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
                     .map_err(|error| error.to_string())?
-                    .ok_or("missing client key")?;
-                builder.with_client_auth_cert(cert, key).map_err(|error| error.to_string())?
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(verifier))
+                    .with_no_client_auth()
             }
-            None => builder.with_no_client_auth(),
         };
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Client(Arc::new(Inner {

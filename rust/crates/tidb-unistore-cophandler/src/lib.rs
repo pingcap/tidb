@@ -751,14 +751,11 @@ fn datum_fits_chunk_column(
     let code = field_type.code();
     match value {
         Datum::Null => true,
-        Datum::Int(_) | Datum::UInt(_) => matches!(
-            code,
-            Code::Tiny | Code::Short | Code::Int24 | Code::Long | Code::LongLong | Code::Year
-        ),
+        Datum::Int(_) | Datum::UInt(_) => code.is_type_integer(),
         Datum::Real(_) => code == Code::Double,
         Datum::Float32(_) => code == Code::Float,
         Datum::Decimal(_) => code == Code::NewDecimal,
-        Datum::Time(_) => matches!(code, Code::Date | Code::Datetime | Code::Timestamp),
+        Datum::Time(_) => code.is_type_time(),
         Datum::Duration(_) => code == Code::Duration,
         Datum::String(_) | Datum::Bytes(_) => matches!(
             code,

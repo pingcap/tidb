@@ -297,7 +297,7 @@ fn loaded_column_ndv_reaches_grouped_cluster_plans() {
     assert_eq!(
         loaded_stats
             .hist_coll
-            .stable_columns()
+            .stable_order_col_slice()
             .iter()
             .map(|column| column.histogram.id)
             .collect::<Vec<_>>(),

@@ -30,7 +30,6 @@ tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-stats-handle-logutil = { path = "../tidb-stats-handle-logutil" }
 tidb-stats-handle-storage = { path = "../tidb-stats-handle-storage" }
 tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
-tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-terror = { path = "../tidb-terror" }
 
 [[bench]]
@@ -45,6 +44,7 @@ tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-breakpoint = { path = "../tidb-breakpoint", features = ["failpoints"] }
 tidb-build-tags = { path = "../tidb-build-tags", features = ["failpoints", "intest", "testexport"] }
 tidb-cgroup = { path = "../tidb-cgroup", features = ["failpoints"] }
+tidb-config-kerneltype = { path = "../tidb-config-kerneltype", features = ["test-kernel"] }
 tidb-copr = { path = "../tidb-copr", features = ["test-util"] }
 tidb-cpu = { path = "../tidb-cpu", features = ["failpoints", "intest"] }
 tidb-dev-unify = { path = "../tidb-dev-unify" }

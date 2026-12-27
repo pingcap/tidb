@@ -29,7 +29,7 @@ use crate::DriverError;
 
 use crate::memtable_reader::ViewerState;
 use std::sync::Arc;
-use crate::infoschema_reader::datetime_datum;
+use crate::infoschema_reader::unix_time_datum;
 use crate::memtable_reader::go_uptime_string;
 
 
@@ -283,9 +283,7 @@ impl ViewerState {
             ctx.append_warning_parts(1105, &warning);
         }
         let servers = servers.map_err(DriverError::unsupported)?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs() as i64);
+        let now = tidb_goruntime::time::unix_now();
         let redact = self.hides_cluster_metadata;
         Ok(servers
             .into_iter()
@@ -320,7 +318,7 @@ impl ViewerState {
                     if redact {
                         Datum::Null
                     } else {
-                        datetime_datum(start)
+                        unix_time_datum(start)
                     },
                     if redact { Datum::Null } else { text(&uptime) },
                     Datum::UInt(info.server_id),
@@ -572,7 +570,7 @@ impl ViewerState {
         needs_text: bool,
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
         use chrono::{DateTime, Local};
-        use tidb_datatype::{core_time_from_datetime, Datum, MysqlEnum, Time, TimeType};
+        use tidb_datatype::{from_go_time, Datum, MysqlEnum, Time, TimeType};
 use tidb_charset::Collation;
 
         // Go (bf712cf67f6): an internal reader, which has no session manager
@@ -588,8 +586,15 @@ use tidb_charset::Collation;
         let login_username = self.user.as_deref().map(|user| user.username.as_str());
         let has_process = self.has_process;
         let own_connection = self.own_process_id;
-        let transactions: Vec<_> = registry
-            .transaction_snapshot()
+        let mut transactions = registry.transaction_snapshot();
+        // Go: "Internal SQL requests have no authenticated user, including on
+        // remote TiDB coprocessors. Only these requests need internal write
+        // transactions for database read-only draining; preserve
+        // client-visible TIDB_TRX rows."
+        if login_username.is_none() {
+            transactions.extend(registry.internal_transaction_snapshot());
+        }
+        let transactions: Vec<_> = transactions
             .into_iter()
             .map(|mut transaction| {
                 // Go `ExecuteStmt` returns the record set before any row is
@@ -633,7 +638,7 @@ use tidb_charset::Collation;
                     .map(DateTime::<Local>::from)
                     .map(|value| {
                         Datum::new_time(
-                            Time::new(core_time_from_datetime(value), TimeType::Timestamp, 6)
+                            Time::new(from_go_time(value), TimeType::Timestamp, 6)
                                 .expect("fsp 6 is valid"),
                         )
                     })
@@ -643,7 +648,7 @@ use tidb_charset::Collation;
                     .map(DateTime::<Local>::from)
                     .map(|value| {
                         Datum::new_time(
-                            Time::new(core_time_from_datetime(value), TimeType::Timestamp, 6)
+                            Time::new(from_go_time(value), TimeType::Timestamp, 6)
                                 .expect("fsp 6 is valid"),
                         )
                     })
@@ -721,10 +726,14 @@ use tidb_charset::Collation;
             return Ok(Vec::new());
         };
         let waits = provider.lock_waits().map_err(DriverError::unsupported)?;
+        let logger = ctx.logger();
         let digests: Vec<_> = waits
             .iter()
             .map(|wait| {
                 tidb_resourcegrouptag::decode_resource_group_tag(&wait.resource_group_tag)
+                    .inspect_err(|error| {
+                        logger.warn("failed to decode resource group tag", &[tidb_logutil::zap_error(error.to_string())]);
+                    })
                     .ok()
                     .flatten()
                     .map(|bytes| tidb_goruntime::go_hex::encode_to_string(&bytes))
@@ -740,6 +749,9 @@ use tidb_charset::Collation;
                 .iter()
                 .map(|wait| {
                     tidb_keydecoder::decode_key(&wait.key, catalog)
+                        .inspect_err(|error| {
+                            ctx.logger().warn("decode key failed", &[tidb_logutil::zap_error(error.to_string())]);
+                        })
                         .ok()
                         .and_then(|decoded| serde_json::to_vec(&decoded).ok())
                         .map(Datum::Bytes)
@@ -902,6 +914,9 @@ use tidb_charset::Collation;
                                     &item.key,
                                     catalog.expect("requested key metadata"),
                                 )
+                                .inspect_err(|error| {
+                                    ctx.logger().warn("decode key failed", &[tidb_logutil::zap_error(error.to_string())]);
+                                })
                                 .ok()
                                 .and_then(|decoded| serde_json::to_vec(&decoded).ok())
                                 .map(|json| {

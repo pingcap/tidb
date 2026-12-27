@@ -46,7 +46,7 @@ pub struct FileLogConfig {
     #[serde(rename = "buffer-size")]
     pub buffer_size: i64,
     /// Buffer flush interval (nanoseconds, Go `time.Duration`).
-    #[serde(rename = "buffer-flush-interval")]
+    #[serde(rename = "buffer-flush-interval", with = "tidb_config_configtypes::toml_form::duration")]
     pub buffer_flush_interval: i64,
 }
 

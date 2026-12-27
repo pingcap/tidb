@@ -22,6 +22,7 @@ use tidb_ast::{TrafficCaptureOption, TrafficReplayOption};
 use tidb_datatype::{Datum, Time, TimeType};
 use tidb_domain::cluster_topology::ClusterServer;
 use tidb_gocontext::Context;
+use tidb_log::{Field, Logger, Value};
 use tidb_objstore::storeapi::{Storage, WalkOption};
 
 use crate::{DriverError, MysqlError};
@@ -138,12 +139,12 @@ use tidb_go_time_layout::now_rfc3339;
 ///
 /// # Errors
 /// An output path that is missing or no URL, or a TiProxy's.
-pub fn traffic_capture(addrs: &[String], mut args: Args) -> Result<(), DriverError> {
+pub fn traffic_capture(logger: &Logger, addrs: &[String], mut args: Args) -> Result<(), DriverError> {
     args.insert(START_TIME_KEY, now_rfc3339());
     // For shared storage, append a suffix to the output path for each TiProxy
     // so that they won't write to the same path.
     let forms = form_reader_4_capture(&args, addrs.len())?;
-    request(addrs, Some(&forms), CAPTURE_PATH).map(|_| ())
+    request(logger, addrs, Some(&forms), CAPTURE_PATH).map(|_| ())
 }
 
 /// Go `TrafficReplayExec.Next`: the warning to report, if any. `store`
@@ -154,6 +155,7 @@ pub fn traffic_capture(addrs: &[String], mut args: Args) -> Result<(), DriverErr
 /// input paths than TiProxy instances, or a TiProxy's.
 pub fn traffic_replay(
     ctx: &Context,
+    logger: &Logger,
     addrs: &[String],
     mut args: Args,
     store: Option<&dyn Storage>,
@@ -166,17 +168,28 @@ pub fn traffic_replay(
     cancel.cancel();
     let forms = forms?;
     let (reader_num, tiproxy_num) = (forms.len(), addrs.len());
+    let numbers = || {
+        [
+            Field::new("tiproxy number", Value::U64(tiproxy_num as u64)),
+            Field::new("path number", Value::U64(reader_num as u64)),
+        ]
+    };
     if reader_num > tiproxy_num {
+        logger.error("tiproxy instances number is less than input paths number", &numbers());
         return Err(unknown(format!(
             "tiproxy instances number ({tiproxy_num}) is less than input paths number ({reader_num})"
         )));
     }
     let warning = (reader_num < tiproxy_num).then(|| {
+        logger.warn(
+            "tiproxy instances number is greater than input paths number, some instances won't replay",
+            &numbers(),
+        );
         format!(
             "tiproxy instances number ({tiproxy_num}) is greater than input paths number ({reader_num}), some instances won't replay"
         )
     });
-    request(&addrs[..reader_num], Some(&forms), REPLAY_PATH)?;
+    request(logger, &addrs[..reader_num], Some(&forms), REPLAY_PATH)?;
     Ok(warning)
 }
 
@@ -185,14 +198,19 @@ pub fn traffic_replay(
 ///
 /// # Errors
 /// A TiProxy's.
-pub fn traffic_cancel(addrs: &[String], capture_priv: bool, replay_priv: bool) -> Result<(), DriverError> {
+pub fn traffic_cancel(
+    logger: &Logger,
+    addrs: &[String],
+    capture_priv: bool,
+    replay_priv: bool,
+) -> Result<(), DriverError> {
     let mut args = Args::new();
     if capture_priv && !replay_priv {
         args.insert("type", "capture".to_owned());
     } else if replay_priv && !capture_priv {
         args.insert("type", "replay".to_owned());
     }
-    request(addrs, Some(&vec![get_form(&args); addrs.len()]), CANCEL_PATH).map(|_| ())
+    request(logger, addrs, Some(&vec![get_form(&args); addrs.len()]), CANCEL_PATH).map(|_| ())
 }
 
 /// Go `TrafficShowExec`: the jobs the user may see, the latest first.
@@ -201,15 +219,26 @@ pub fn traffic_cancel(addrs: &[String], capture_priv: bool, replay_priv: bool) -
 /// # Errors
 /// A TiProxy's, or an answer that is no job list.
 pub fn traffic_show(
+    logger: &Logger,
     addrs: &[String],
     capture_priv: bool,
     replay_priv: bool,
     append_error: &mut dyn FnMut(String),
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
     let mut all_jobs = Vec::new();
-    for (addr, resp) in addrs.iter().zip(request(addrs, None, SHOW_PATH)?) {
+    for (addr, resp) in addrs.iter().zip(request(logger, addrs, None, SHOW_PATH)?) {
         // Go unmarshals a `null` list as an empty one.
-        let jobs: Option<Vec<TrafficJob>> = serde_json::from_str(&resp).map_err(|error| unknown(error.to_string()))?;
+        let jobs: Option<Vec<TrafficJob>> = serde_json::from_str(&resp).map_err(|error| {
+            logger.error(
+                "unmarshal traffic job failed",
+                &[
+                    Field::string("addr", addr.as_str()),
+                    Field::string("jobs", resp.as_str()),
+                    tidb_logutil::zap_error(&error),
+                ],
+            );
+            unknown(error.to_string())
+        })?;
         for mut job in jobs.unwrap_or_default() {
             if (job.tp == "capture" && !capture_priv) || (job.tp == "replay" && !replay_priv) {
                 continue;
@@ -218,6 +247,7 @@ pub fn traffic_show(
             all_jobs.push(job);
         }
     }
+    let mut parse_time = |text: &str| parse_time(logger, text, append_error);
     all_jobs.sort_by(|a, b| b.start_time.cmp(&a.start_time).then_with(|| a.instance.cmp(&b.instance)));
     let text = |value: String| Datum::Bytes(value.into_bytes());
     Ok(all_jobs
@@ -235,12 +265,12 @@ pub fn traffic_show(
                 )
             };
             vec![
-                Datum::Time(parse_time(&job.start_time, append_error)),
+                Datum::Time(parse_time(&job.start_time)),
                 // Running jobs don't have an end time.
                 if job.end_time.is_empty() {
                     Datum::Null
                 } else {
-                    Datum::Time(parse_time(&job.end_time, append_error))
+                    Datum::Time(parse_time(&job.end_time))
                 },
                 text(job.instance),
                 text(job.tp),
@@ -255,31 +285,45 @@ pub fn traffic_show(
 
 /// Go `request`: sends `forms[i]` to `addrs[i]` (a GET without forms) and
 /// answers each TiProxy's response, stopping at the first failure.
-fn request(addrs: &[String], forms: Option<&[String]>, path: &str) -> Result<Vec<String>, DriverError> {
+fn request(
+    logger: &Logger,
+    addrs: &[String],
+    forms: Option<&[String]>,
+    path: &str,
+) -> Result<Vec<String>, DriverError> {
     let mut resps = Vec::with_capacity(addrs.len());
     for (i, addr) in addrs.iter().enumerate() {
-        let resp = request_one(addr, path, forms.map(|forms| forms[i].as_str())).map_err(|error| {
-            let error = format!("request to tiproxy '{addr}' failed: {error}");
-            tidb_log::error(
+        let resp = request_one(addr, path, forms.map(|forms| forms[i].as_str())).map_err(|(resp, error)| {
+            logger.error(
                 "traffic request to tiproxy failed",
                 &[
-                    tidb_log::Field::new("path", tidb_log::Value::Str(path.to_owned())),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.clone())),
+                    Field::string("path", path),
+                    Field::string("addr", addr.as_str()),
+                    Field::string("resp", resp),
+                    tidb_logutil::zap_error(&error),
                 ],
             );
-            unknown(error)
+            unknown(format!("request to tiproxy '{addr}' failed: {error}"))
         })?;
         resps.push(resp);
     }
+    logger.info(
+        "traffic request to tiproxy succeeds",
+        &[
+            Field::new("addrs", Value::Array(addrs.iter().cloned().map(Value::Str).collect())),
+            Field::string("path", path),
+        ],
+    );
     Ok(resps)
 }
 
 /// Go `requestOne`: a POST of `form`, or a GET without one. An answer other
-/// than 200 is an error of its body.
-fn request_one(addr: &str, path: &str, form: Option<&str>) -> Result<String, String> {
+/// than 200 is an error of its body. An error comes with the response.
+fn request_one(addr: &str, path: &str, form: Option<&str>) -> Result<String, (String, String)> {
+    let no_response = |error: String| (String::new(), error);
     let security = tidb_store_driver_txn::cluster_http::global_cluster_security();
     let url = format!("{}://{addr}{path}", tidb_store_driver_txn::cluster_http::internal_http_schema(&security));
-    let client = tidb_store_driver_txn::cluster_http::internal_http_client(&security)?;
+    let client = tidb_store_driver_txn::cluster_http::internal_http_client(&security).map_err(no_response)?;
     let request = match form {
         Some(form) => client
             .post(&url)
@@ -287,13 +331,13 @@ fn request_one(addr: &str, path: &str, form: Option<&str>) -> Result<String, Str
             .body(form.to_owned()),
         None => client.get(&url),
     };
-    let response = request.send().map_err(|error| error.to_string())?;
+    let response = request.send().map_err(|error| no_response(error.to_string()))?;
     let status = response.status();
-    let body = response.text().map_err(|error| error.to_string())?;
+    let body = response.text().map_err(|error| no_response(error.to_string()))?;
     if status == tidb_go_http::StatusCode::OK {
         Ok(body)
     } else {
-        Err(body)
+        Err((body.clone(), body))
     }
 }
 
@@ -307,12 +351,16 @@ fn get_form(args: &Args) -> String {
 }
 
 /// Go `parseTime`: a job's time as written, or the zero time and an error.
-fn parse_time(text: &str, append_error: &mut dyn FnMut(String)) -> Time {
+fn parse_time(logger: &Logger, text: &str, append_error: &mut dyn FnMut(String)) -> Time {
     let core = match tidb_go_time_layout::parse_rfc3339(text) {
-        Ok(time) => tidb_datatype::core_time_from_datetime(time),
+        Ok(time) => tidb_datatype::from_go_time(time),
         Err(error) => {
+            logger.error(
+                "parse time failed",
+                &[Field::string("time", text), tidb_logutil::zap_error(&error)],
+            );
             append_error(error);
-            tidb_datatype::core_time_from_datetime(
+            tidb_datatype::from_go_time(
                 chrono::NaiveDate::from_ymd_opt(1, 1, 1)
                     .and_then(|date| date.and_hms_opt(0, 0, 0))
                     .expect("Go's zero time is a date")

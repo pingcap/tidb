@@ -102,7 +102,7 @@ impl EtcdOps for KeyspaceEtcd {
         self.own.put(key, value)
     }
 
-    fn delete_prefix(&self, prefix: &str) -> Result<(), String> {
-        self.own.delete_prefix(prefix)
+    fn delete_prefix(&self, prefix: &str, timeout: std::time::Duration) -> Result<(), String> {
+        self.own.delete_prefix(prefix, timeout)
     }
 }

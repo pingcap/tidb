@@ -248,6 +248,9 @@ pub fn truncate_process_info(info: &str, full: bool) -> String {
 struct ProcessEntry {
     /// Its guard is dropped; the connection's session is gone.
     retired: bool,
+    connection_id: u64,
+    /// Go `SessionVars.RequestSourceType` of an internal session.
+    request_source: String,
     user: String,
     host: String,
     db: String,
@@ -390,16 +393,39 @@ fn transaction_lock_waiting_of(entry: &SharedProcessEntry, waiting: bool) {
     }
 }
 
-fn transaction_related_table_of(entry: &SharedProcessEntry, table_id: i64) {
-    let mut entry = entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    match &mut entry.transaction {
-        Some(transaction) => {
-            transaction.related_table_ids.insert(table_id);
-        }
-        None => {
-            entry.pending_related_table_ids.insert(table_id);
+impl ProcessEntry {
+    /// The tables of the live transaction, or of the one still to activate.
+    fn related_table_ids(&mut self) -> &mut RelatedTableIds {
+        match &mut self.transaction {
+            Some(transaction) => &mut transaction.related_table_ids,
+            None => &mut self.pending_related_table_ids,
         }
     }
+}
+
+/// Go `session.TxnInfo`: the live transaction of the process `id`.
+fn transaction_row(id: u64, entry: &SharedProcessEntry) -> Option<TransactionRow> {
+    let entry = entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let transaction = entry.transaction.as_ref()?;
+    Some(TransactionRow {
+        start_ts: transaction.start_ts,
+        current_sql_digest: transaction.current_sql_digest.as_deref().map(str::to_owned),
+        state: entry.txn_state.state,
+        waiting_start: entry.txn_state.waiting_start,
+        mem_buffer_keys: transaction.mem_buffer_keys,
+        mem_buffer_bytes: transaction.mem_buffer_bytes,
+        session_id: id,
+        user: entry.user.clone(),
+        db: entry.db.clone(),
+        all_sql_digests: transaction.all_sql_digests.iter().map(|digest| digest.to_string()).collect(),
+        related_table_ids: transaction.related_table_ids.iter().copied().collect(),
+    })
+}
+
+/// Whether the table is new to the transaction.
+fn transaction_related_table_of(entry: &SharedProcessEntry, table_id: i64) -> bool {
+    let mut entry = entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    entry.related_table_ids().insert(table_id)
 }
 
 /// [`ProcessGuard::transaction_updater`]: one process's transaction state
@@ -679,6 +705,27 @@ impl ProcessRegistry {
         Some(access(&mut entry))
     }
 
+    /// A session's transaction, internal sessions included: its start
+    /// timestamp, whether it is internal and an internal one's request source.
+    pub fn connection_transaction(&self, connection_id: u64) -> Option<(u64, bool, String)> {
+        fn read(entry: &ProcessEntry) -> (u64, bool, String) {
+            (entry.published_start_ts(), entry.restricted, entry.request_source.clone())
+        }
+        self.with_entry(connection_id, |entry| read(entry)).or_else(|| {
+            let internal: Vec<SharedProcessEntry> = self
+                .internal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect();
+            internal.iter().find_map(|entry| {
+                let entry = entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                (entry.connection_id == connection_id).then(|| read(&entry))
+            })
+        })
+    }
+
     fn client_entry_snapshot(&self) -> Vec<(u64, SharedProcessEntry)> {
         self.lock()
             .iter()
@@ -779,6 +826,8 @@ impl ProcessRegistry {
     ) -> ProcessGuard {
         let entry = Arc::new(Mutex::new(ProcessEntry {
             retired: false,
+            connection_id: id,
+            request_source: String::new(),
             user,
             host,
             db,
@@ -967,13 +1016,8 @@ impl ProcessRegistry {
 
     /// Records one physical table used by the live transaction.
     pub fn transaction_related_table(&self, id: u64, table_id: i64) {
-        self.with_entry(id, |entry| match &mut entry.transaction {
-            Some(transaction) => {
-                transaction.related_table_ids.insert(table_id);
-            }
-            None => {
-                entry.pending_related_table_ids.insert(table_id);
-            }
+        self.with_entry(id, |entry| {
+            entry.related_table_ids().insert(table_id);
         });
     }
 
@@ -983,28 +1027,28 @@ impl ProcessRegistry {
         let mut rows = self
             .client_entry_snapshot()
             .into_iter()
-            .filter_map(|(id, entry)| {
-                let entry = entry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let transaction = entry.transaction.as_ref()?;
-                Some(TransactionRow {
-                    start_ts: transaction.start_ts,
-                    current_sql_digest: transaction.current_sql_digest.as_deref().map(str::to_owned),
-                    state: entry.txn_state.state,
-                    waiting_start: entry.txn_state.waiting_start,
-                    mem_buffer_keys: transaction.mem_buffer_keys,
-                    mem_buffer_bytes: transaction.mem_buffer_bytes,
-                    session_id: id,
-                    user: entry.user.clone(),
-                    db: entry.db.clone(),
-                    all_sql_digests: transaction.all_sql_digests.iter().map(|digest| digest.to_string()).collect(),
-                    related_table_ids: transaction.related_table_ids.iter().copied().collect(),
-                })
-            })
+            .filter_map(|(id, entry)| transaction_row(id, &entry))
             .collect::<Vec<_>>();
         rows.sort_by_key(|row| row.session_id);
         rows
+    }
+
+    /// Go `Server.ShowInternalTxnList`: the internal sessions' transactions,
+    /// which have neither connection nor user.
+    #[must_use]
+    pub fn internal_transaction_snapshot(&self) -> Vec<TransactionRow> {
+        let entries: Vec<_> = self
+            .internal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        entries
+            .iter()
+            .filter_map(|entry| transaction_row(0, entry))
+            .map(|row| TransactionRow { user: String::new(), db: String::new(), ..row })
+            .collect()
     }
 
     /// Every live connection, ordered by identity so the list is stable.
@@ -1345,6 +1389,25 @@ impl SessionManager for ProcessRegistry {
     /// `QueryInterrupted`.
     fn kill(&self, connection_id: u64, query: bool, max_execution_time: bool, runaway: bool) {
         self.kill_with_signal(connection_id, query, kill_signal(max_execution_time, runaway), "");
+    }
+
+    /// Go `Server.KillNonFlashbackClusterConn`.
+    fn kill_non_flashback_cluster_conn(&self) {
+        for (id, entry) in self.client_entry_snapshot() {
+            let plan = entry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .process_plan_info
+                .clone();
+            let flashback_cluster = plan.is_some_and(|plan| {
+                plan.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_flashback_cluster
+            });
+            if !flashback_cluster {
+                SessionManager::kill(self, id, false, false, false);
+            }
+        }
     }
 
     fn get_client_capability_list(&self) -> Vec<u32> {
@@ -1747,8 +1810,19 @@ impl ProcessGuard {
     }
 
     /// Direct per-entry variant of [`ProcessRegistry::transaction_related_table`].
-    pub fn transaction_related_table(&self, table_id: i64) {
-        transaction_related_table_of(&self.entry, table_id);
+    /// Returns whether the table is new to the transaction.
+    pub fn transaction_related_table(&self, table_id: i64) -> bool {
+        transaction_related_table_of(&self.entry, table_id)
+    }
+
+    /// Go `GetRelatedTableForReadOnly().Delete(tableID)`: the table's first
+    /// access was refused.
+    pub fn forget_transaction_related_table(&self, table_id: i64) {
+        self.entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .related_table_ids()
+            .remove(&table_id);
     }
 
     /// Which entry this is: the same value is the same entry.
@@ -1780,6 +1854,13 @@ impl ProcessGuard {
     /// Installs the session's live `BriefBinaryPlan` publication cell.
     pub fn set_process_plan_info(&self, plan: Arc<Mutex<tidb_stmtctx::ProcessPlanInfo>>) {
         self.registry.set_process_plan_info(self.id, plan);
+    }
+
+    /// The request source an internal session runs under.
+    pub fn set_request_source(&self, source: &str) {
+        source.clone_into(
+            &mut self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).request_source,
+        );
     }
 
     /// Go `ProcessInfo.SQLCPUUsage = &vars.SQLCPUUsages`.
