@@ -67,3 +67,30 @@ func TestGeometryControlFuncType(t *testing.T) {
 		require.True(t, mysql.HasBinaryFlag(ret.GetFlag()), name)
 	}
 }
+
+// A function missing from geometryPassThroughFuncs would get a bare value where it returns a
+// stored one.
+func TestGeometryPassThroughFuncs(t *testing.T) {
+	ctx := mock.NewContext()
+	got := make(map[string]struct{})
+	for name, fc := range funcs {
+		for n := 1; n <= 4; n++ {
+			// CASE has a WHEN and a THEN at least.
+			if name == ast.Case && n == 1 {
+				continue
+			}
+			args := make([]Expression, n)
+			for i := range args {
+				args[i] = &Constant{Value: types.NewBytesDatum(nil), RetType: types.NewFieldType(mysql.TypeGeometry)}
+			}
+			if f, err := fc.getFunction(ctx, args); err == nil && f.getRetTp().GetType() == mysql.TypeGeometry {
+				got[name] = struct{}{}
+			}
+		}
+	}
+	// The MASK functions keep their argument's type but change its bytes, so they mask the bare value.
+	for _, name := range []string{ast.MaskFull, ast.MaskNull, ast.MaskPartial} {
+		delete(got, name)
+	}
+	require.Equal(t, geometryPassThroughFuncs, got)
+}
