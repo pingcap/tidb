@@ -220,7 +220,7 @@ pub fn find_depended_column_names(
 
 /// Visit column paths in AST order. Arithmetic trees can be read directly;
 /// the general AST visitor also traverses nested statements and subqueries.
-fn visit_column_paths(
+pub(crate) fn visit_column_paths(
     expr: &tidb_ast::Expr,
     visit: &mut impl FnMut(&[tidb_ast::Name]) -> Result<(), MysqlError>,
 ) -> Result<(), MysqlError> {

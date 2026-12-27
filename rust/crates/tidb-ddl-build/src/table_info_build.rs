@@ -1079,7 +1079,12 @@ fn check_global_indexes(
                     .gen_with_stack_by_args(&["Global Index on non-partitioned table".into()]),
             ));
         }
-        validate_global_index_with_generated_columns(append_warning, tb_info, &index_info);
+        validate_global_index_with_generated_columns(
+            append_warning,
+            tb_info,
+            index_info.name.original(),
+            &index_info.columns,
+        );
     }
     Ok(())
 }
@@ -1087,12 +1092,13 @@ fn check_global_indexes(
 /// Go `validateGlobalIndexWithGeneratedColumns`: auto analyze is not
 /// effective when a global index contains prefix columns or virtual generated
 /// columns, so Go warns once.
-fn validate_global_index_with_generated_columns(
+pub(crate) fn validate_global_index_with_generated_columns(
     append_warning: &mut dyn FnMut(WarnErr),
     tb_info: &TableInfo,
-    index_info: &IndexInfo,
+    index_name: &str,
+    index_columns: &tidb_model::GoSharedPointerSlice<tidb_model::IndexColumn>,
 ) {
-    for col in index_info.columns.iter_deref() {
+    for col in index_columns.iter_deref() {
         let col = col.read();
         let is_virtual_generated = usize::try_from(col.offset)
             .ok()
@@ -1102,7 +1108,7 @@ fn validate_global_index_with_generated_columns(
         if is_virtual_generated || is_prefix_col {
             append_warning(WarnErr::Terror(
                 tidb_dbterror::ERR_WARN_GLOBAL_INDEX_NEED_MANUALLY_ANALYZE
-                    .fast_gen_by_args(&[index_info.name.original().into()]),
+                    .fast_gen_by_args(&[index_name.into()]),
             ));
             return;
         }

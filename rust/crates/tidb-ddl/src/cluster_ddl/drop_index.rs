@@ -17,7 +17,7 @@
 //! `onDropIndex` -- write-only, delete-only, delete-reorganization, gone --
 //! leaving the entries to the delete range the finished job records.
 
-use super::add_index::{action_step, modify_index_args, partition_ids, remove_index_and_hidden_columns};
+use super::add_index::{action_step, modify_index_args, drop_index_column_flag, partition_ids, remove_dependent_hidden_columns, remove_index_info};
 use super::table::{job_args, update_version_and_table_info};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
@@ -224,8 +224,11 @@ pub(super) fn drop_index_infos(
     indexes: &[GoShared<IndexInfo>],
 ) -> Result<(super::DdlWrite, Vec<i64>), DdlPlanError> {
     let index_ids: Vec<i64> = indexes.iter().map(|index| index.read().id).collect();
-    for index_id in &index_ids {
-        remove_index_and_hidden_columns(info, *index_id);
+    for index in indexes {
+        let index = index.read().clone_like_go();
+        drop_index_column_flag(info, &index);
+        remove_dependent_hidden_columns(info, &index);
+        remove_index_info(info, index.id);
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockExceedErrorLimit").is_some_and(|val| val.bool()) {
         panic!("panic test in cancelling add index");

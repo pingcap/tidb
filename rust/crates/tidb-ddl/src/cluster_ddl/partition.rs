@@ -420,9 +420,9 @@ pub(super) fn alter_table_partition_bundles<S: MetaSnapshot>(
     Ok(bundles)
 }
 
-/// Go `droppedPartitionBundles`: a dropped partition keeps its placement,
-/// its own or the table's, until GC deletes its range.
-fn dropped_partition_bundles<S: MetaSnapshot>(
+/// Go `partitionBundlesForDroppedDefinitions`: a dropped partition keeps its
+/// placement, its own or the table's, until GC deletes its range.
+fn partition_bundles_for_dropped_definitions<S: MetaSnapshot>(
     snapshot: &mut S,
     info: &TableInfo,
     dropped: &[tidb_model::partition::PartitionDefinition],
@@ -586,7 +586,7 @@ fn clean_global_index_entries_from_dropped_partitions(
 }
 
 /// Go `checkAddPartitionTooManyPartitions`.
-fn check_add_partition_too_many_partitions(count: usize) -> Result<(), DdlPlanError> {
+pub(super) fn check_add_partition_too_many_partitions(count: usize) -> Result<(), DdlPlanError> {
     if count > PARTITION_COUNT_LIMIT {
         return Err(coded_refusal(
             &tidb_dbterror::ERR_TOO_MANY_PARTITIONS,
@@ -682,6 +682,73 @@ fn check_add_partition_name_unique(
     Ok(())
 }
 
+/// Go `updateAddingPartitionInfo`.
+pub(super) fn update_adding_partition_info(
+    part_info: &tidb_model::partition::PartitionInfo,
+    partition: &GoShared<tidb_model::partition::PartitionInfo>,
+) {
+    partition.write().adding_definitions = part_info.definitions.snapshot().into();
+}
+
+/// Go `configureAddPartitionTiFlashRules`: the adding partitions' TiFlash PD
+/// rules must be set.
+pub(super) fn configure_add_partition_tiflash_rules(info: &TableInfo) -> Result<(), DdlPlanError> {
+    let (Some((count, labels)), Some(partition)) = (tiflash_replica_spec(info), &info.partition) else {
+        return Ok(());
+    };
+    let adding = partition.read().adding_definitions.snapshot();
+    configure_tiflash_pd_for_partitions(true, &adding, count, &labels, info.id).inspect_err(|error| {
+        tidb_ddl_logutil::ddl_logger()
+            .error("ConfigureTiFlashPDForPartitions fails", &[tidb_logutil::zap_error(error)]);
+    })
+}
+
+/// What a partition job sends PD with its step: placement bundles and label
+/// rules.
+pub(super) type PartitionRules = (Vec<tidb_placement::Bundle>, Vec<LabelRuleStep>);
+
+/// Go `applyAddPartitionPlacementAndLabelRules`: the bundles of the table with
+/// its adding partitions, and the table's label rule over them all.
+pub(super) fn apply_add_partition_placement_and_label_rules(
+    txn: &mut JobTxn<'_>,
+    job: &Job,
+    info: &TableInfo,
+) -> Result<PartitionRules, DdlPlanError> {
+    let adding = info
+        .partition
+        .as_ref()
+        .map(|partition| partition.read().adding_definitions.snapshot())
+        .unwrap_or_default();
+    let mut ids = LabelRuleTable::from_table_info(info).ids();
+    ids.extend(get_partition_ids_from_definitions(&adding));
+    let bundles = alter_table_partition_bundles(txn, info, adding)?;
+    let mut label_rules = LabelRuleSteps::new(txn.keyspace());
+    label_rules.alter_table_label_rule(&job.schema_name.to_string(), info, &ids)?;
+    Ok((bundles, label_rules.steps))
+}
+
+/// Go `applyDropPartitionLabelAndPlacementRules`.
+fn apply_drop_partition_label_and_placement_rules(
+    txn: &mut JobTxn<'_>,
+    job: &Job,
+    info: &TableInfo,
+    part_names: &[String],
+) -> Result<PartitionRules, DdlPlanError> {
+    let schema = job.schema_name.to_string();
+    let mut label_rules = LabelRuleSteps::new(txn.keyspace());
+    label_rules.drop_label_rules(&schema, info, part_names)?;
+    label_rules.alter_table_label_rule(&schema, info, &LabelRuleTable::from_table_info(info).ids())?;
+    let dropping = info
+        .partition
+        .as_ref()
+        .map(|partition| partition.read().dropping_definitions.snapshot())
+        .unwrap_or_default();
+    let mut bundles = partition_bundles_for_dropped_definitions(txn, info, &dropping)?;
+    // The table's bundle loses the dropped partitions' rules.
+    bundles.extend(table_bundle(txn, info)?);
+    Ok((bundles, label_rules.steps))
+}
+
 /// Go `onAddTablePartition`.
 pub(super) fn on_add_table_partition(
     txn: &mut JobTxn<'_>,
@@ -699,7 +766,6 @@ pub(super) fn on_add_table_partition(
         .get()
         .map(|info| info.read().clone_like_go())
         .unwrap_or_default();
-    let schema = active.job.schema_name.to_string();
     match active.job.schema_state {
         SchemaState::NONE => {
             if info.affinity.is_some() {
@@ -719,11 +785,10 @@ pub(super) fn on_add_table_partition(
             if let Err(error) = checked {
                 return Err(cancel_ddl_job(active, error));
             }
-            let before = info.clone_like_go();
-            let adding = part_info.definitions.snapshot();
+            update_adding_partition_info(&part_info, &partition);
+            let adding = partition.read().adding_definitions.snapshot();
             {
                 let mut partition = partition.write();
-                partition.adding_definitions = adding.clone().into();
                 partition.ddl_state = SchemaState::REPLICA_ONLY;
                 partition.ddl_action = active.job.type_;
             }
@@ -736,34 +801,11 @@ pub(super) fn on_add_table_partition(
                     &definition.placement_policy_ref,
                 )?;
             }
-            // Go: the new partitions' TiFlash PD rules must be set; a
-            // refusal fails the step.
-            if let Some((count, labels)) = tiflash_replica_spec(&info) {
-                configure_tiflash_pd_for_partitions(true, &adding, count, &labels, info.id)?;
-            }
-            let bundles = alter_table_partition_bundles(txn, &info, adding.clone())
-                .map_err(|error| cancel_ddl_job(active, error))?;
-            // `alterTableLabelRule` over the table's ids and the adding ones.
-            let mut spanning = info.clone_like_go();
-            if let Some(partition) = &spanning.partition {
-                let mut partition = partition.read().clone_like_go();
-                let mut definitions = partition.definitions.snapshot();
-                definitions.extend(adding);
-                partition.definitions = definitions.into();
-                spanning.partition = Some(GoShared::new(partition));
-            }
-            let mut label_rules = LabelRuleSteps::new(txn.keyspace());
-            label_rules
-                .partition(
-                    &schema,
-                    &before,
-                    &spanning,
-                    label_rules::PartitionLabelJob::AddOrReorganize,
-                )
+            configure_add_partition_tiflash_rules(&info)?;
+            let rules = apply_add_partition_placement_and_label_rules(txn, &active.job, &info)
                 .map_err(|error| cancel_ddl_job(active, error))?;
             active.job.schema_state = SchemaState::REPLICA_ONLY;
-            write.placement_bundles = bundles;
-            write.label_rules = label_rules.steps;
+            (write.placement_bundles, write.label_rules) = rules;
             Ok(action_step(write))
         }
         SchemaState::REPLICA_ONLY => {
@@ -857,6 +899,41 @@ pub(super) fn on_add_table_partition(
     }
 }
 
+/// Go `removePartitionAddingDefinitionsFromTableInfo`: the ids and names the
+/// adding definitions had.
+fn remove_partition_adding_definitions_from_table_info(
+    partition: &GoShared<tidb_model::partition::PartitionInfo>,
+) -> (Vec<i64>, Vec<String>) {
+    let mut partition = partition.write();
+    let adding = std::mem::take(&mut partition.adding_definitions).snapshot();
+    adding
+        .iter()
+        .map(|definition| (definition.id, definition.name.lowercase().to_owned()))
+        .unzip()
+}
+
+/// Go `removePartitionIndexes`: `indexes` leave the table. The global ones'
+/// entries need a delete range of their own; a local one's go with its
+/// partitions.
+pub(super) fn remove_partition_indexes(
+    info: &mut TableInfo,
+    indexes: &[GoShared<IndexInfo>],
+) -> Vec<tidb_model::TableIDIndexID> {
+    let indexes = indexes.iter().map(|index| index.read().clone_like_go()).collect::<Vec<_>>();
+    for index in &indexes {
+        super::add_index::drop_index_column_flag(info, index);
+        super::add_index::remove_dependent_hidden_columns(info, index);
+    }
+    let mut cleanup = Vec::new();
+    for index in &indexes {
+        super::add_index::remove_index_info(info, index.id);
+        if index.global {
+            cleanup.push(tidb_model::TableIDIndexID { table_id: info.id, index_id: index.id });
+        }
+    }
+    cleanup
+}
+
 /// Go `rollbackLikeDropPartition`, for an ADD PARTITION and a partition
 /// reorganization: the adding definitions (never used) go with their label
 /// rules, and the placement bundles are rebuilt without them.
@@ -882,42 +959,16 @@ pub(super) fn rollback_like_drop_partition(
         return Ok(action_step(write));
     }
     let partition = job_partition(active, &info)?;
+    partition.write().dropping_definitions = Default::default();
+    let (mut physical_table_ids, part_names) = remove_partition_adding_definitions_from_table_info(&partition);
     let schema = active.job.schema_name.to_string();
-    // The table as the label rules know it: the adding partitions included.
-    let before = {
-        let mut before = info.clone_like_go();
-        if let Some(partition) = &before.partition {
-            let mut partition = partition.read().clone_like_go();
-            let mut definitions = partition.definitions.snapshot();
-            definitions.extend(partition.adding_definitions.snapshot());
-            partition.definitions = definitions.into();
-            before.partition = Some(GoShared::new(partition));
-        }
-        before
-    };
-    // `removePartitionAddingDefinitionsFromTableInfo`.
-    let mut physical_table_ids = {
-        let mut partition = partition.write();
-        partition.dropping_definitions = Default::default();
-        let ids = partition
-            .adding_definitions
-            .snapshot()
-            .iter()
-            .map(|definition| definition.id)
-            .collect::<Vec<_>>();
-        partition.adding_definitions = Default::default();
-        ids
-    };
     let mut label_rules = LabelRuleSteps::new(txn.keyspace());
     label_rules
-        .partition(
-            &schema,
-            &before,
-            &info,
-            label_rules::PartitionLabelJob::Drop,
-        )
+        .drop_label_rules(&schema, &info, &part_names)
+        .and_then(|()| {
+            label_rules.alter_table_label_rule(&schema, &info, &LabelRuleTable::from_table_info(&info).ids())
+        })
         .map_err(|error| cancel_ddl_job(active, error))?;
-    let mut info = info;
     // ALTER TABLE ... PARTITION BY: the new table id goes too, and a table
     // that was not partitioned before is again.
     let part_info = args
@@ -942,20 +993,13 @@ pub(super) fn rollback_like_drop_partition(
     // The index copies the job created (delete only by now) go with it, each
     // removal visible to the next one's column-flag and hidden-column cleanup.
     let mut old_global_indexes = Vec::new();
-    let delete_only = info
+    let drop_indices = info
         .indices
         .iter_deref()
         .filter(|index| index.read().state == SchemaState::DELETE_ONLY)
-        .map(|index| index.read().clone_like_go())
         .collect::<Vec<_>>();
-    for index in delete_only {
-        super::add_index::remove_index_and_hidden_columns(&mut info, index.id);
-        if index.global {
-            old_global_indexes.push(tidb_model::TableIDIndexID {
-                table_id: info.id,
-                index_id: index.id,
-            });
-        }
+    for index in drop_indices {
+        old_global_indexes.extend(remove_partition_indexes(&mut info, &[index]));
     }
     if let Some(partition) = &info.partition {
         partition.write().clear_reorg_intermediate_info();
@@ -993,19 +1037,19 @@ fn check_drop_table_partition(info: &TableInfo, names: &[String]) -> Result<(), 
     tidb_ddl_build::partition_ddl::check_drop_table_partition(info, names).map_err(admission)
 }
 
-/// Go `updateDroppingPartitionInfo`.
-fn update_dropping_partition_info(
-    partition: &GoShared<tidb_model::partition::PartitionInfo>,
-    names: &[String],
+/// Go `splitPartitionDefinitions`: the definitions that remain, and the ones
+/// `part_lower_names` names.
+pub(super) fn split_partition_definitions(
+    definitions: &GoSharedSlice<tidb_model::partition::PartitionDefinition>,
+    part_lower_names: &[String],
+) -> (
+    Vec<tidb_model::partition::PartitionDefinition>,
+    Vec<tidb_model::partition::PartitionDefinition>,
 ) {
-    let mut partition = partition.write();
-    let (dropping, kept): (Vec<_>, Vec<_>) = partition
-        .definitions
+    definitions
         .snapshot()
         .into_iter()
-        .partition(|definition| names.iter().any(|name| definition.name.lowercase() == name));
-    partition.definitions = kept.into();
-    partition.dropping_definitions = dropping.into();
+        .partition(|definition| !part_lower_names.iter().any(|name| definition.name.lowercase() == name))
 }
 
 /// Go `onDropTablePartition`.
@@ -1025,7 +1069,6 @@ pub(super) fn on_drop_table_partition(
         .map(|name| name.to_string())
         .collect::<Vec<_>>();
     let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
-    let schema = active.job.schema_name.to_string();
     match active.job.schema_state {
         SchemaState::PUBLIC => {
             check_drop_table_partition(&info, &names)
@@ -1033,11 +1076,10 @@ pub(super) fn on_drop_table_partition(
             let partition = job_partition(active, &info)?;
             // Only marked: the partitions are neither read nor written, but
             // stay in the definitions until every node knows it.
-            let original = partition.read().definitions.snapshot();
-            update_dropping_partition_info(&partition, &names);
             {
                 let mut partition = partition.write();
-                partition.definitions = original.into();
+                let (_, dropping) = split_partition_definitions(&partition.definitions, &names);
+                partition.dropping_definitions = dropping.into();
                 partition.ddl_state = SchemaState::WRITE_ONLY;
                 partition.ddl_action = active.job.type_;
             }
@@ -1047,29 +1089,18 @@ pub(super) fn on_drop_table_partition(
         }
         SchemaState::WRITE_ONLY => {
             let partition = job_partition(active, &info)?;
-            let before = info.clone_like_go();
-            update_dropping_partition_info(&partition, &names);
-            let mut label_rules = LabelRuleSteps::new(txn.keyspace());
-            label_rules
-                .partition(
-                    &schema,
-                    &before,
-                    &info,
-                    label_rules::PartitionLabelJob::Drop,
-                )
+            {
+                let mut partition = partition.write();
+                let (remaining, dropping) = split_partition_definitions(&partition.definitions, &names);
+                partition.definitions = remaining.into();
+                partition.dropping_definitions = dropping.into();
+            }
+            let rules = apply_drop_partition_label_and_placement_rules(txn, &active.job, &info, &names)
                 .map_err(|error| cancel_ddl_job(active, error))?;
-            let dropping = partition.read().dropping_definitions.snapshot();
-            let mut bundles = dropped_partition_bundles(txn, &info, &dropping)
-                .map_err(|error| cancel_ddl_job(active, error))?;
-            // The table's bundle loses the dropped partitions' rules.
-            bundles.extend(
-                table_bundle(txn, &info).map_err(|error| cancel_ddl_job(active, error))?,
-            );
             partition.write().ddl_state = SchemaState::DELETE_ONLY;
             active.job.schema_state = SchemaState::DELETE_ONLY;
             let mut write = update_version_and_table_info(txn, active, &mut info, true)?;
-            write.placement_bundles = bundles;
-            write.label_rules = label_rules.steps;
+            (write.placement_bundles, write.label_rules) = rules;
             Ok(action_step(write))
         }
         // Not a real delete-only state: it makes sure no node still sees
@@ -1273,7 +1304,6 @@ pub(super) fn on_truncate_table_partition(
                 args.write().affinity_groups_prepared = GoField::new(true);
                 active.job.fill_args(Some(args.clone()));
             }
-            let before = info.clone_like_go();
             let (old_definitions, new_definitions) = {
                 let partition = partition.read();
                 let mut definitions = partition.definitions.snapshot();
@@ -1296,14 +1326,16 @@ pub(super) fn on_truncate_table_partition(
                 bundles = tidb_placement::new_partition_list_bundles(&policies, &new_definitions)
                     .map_err(bundle_error)?;
                 bundles.extend(table_bundle(txn, &info)?);
-                bundles.extend(dropped_partition_bundles(txn, &info, &old_definitions)?);
-                // `updateTruncatePartitionLabelRules`.
-                label_rules.partition(
-                    &schema,
-                    &before,
+                bundles.extend(partition_bundles_for_dropped_definitions(txn, &info, &old_definitions)?);
+                let write = label_rules::update_truncate_partition_label_rules(
+                    &label_rules.codec,
+                    label_rules.manager(),
+                    &schema.go_to_lower(),
                     &info,
-                    label_rules::PartitionLabelJob::Truncate,
-                )?;
+                    &new_definitions,
+                )
+                .map_err(|error| pd_step_error(Some("failed to get label rules from PD"), error))?;
+                label_rules.push(write, Some(LABEL_RULES_NOTIFY_ERROR))?;
                 let ids = get_partition_ids_from_definitions(&new_definitions);
                 crate::pre_split::pre_split_and_scatter_by_job(txn.region_store().as_ref(), &active.job, &info, Some(&ids));
             }
@@ -1449,7 +1481,7 @@ fn replace_truncate_partitions(
 }
 
 /// Go `getPartitionIDsFromDefinitions`.
-fn get_partition_ids_from_definitions(definitions: &[tidb_model::PartitionDefinition]) -> Vec<i64> {
+pub(super) fn get_partition_ids_from_definitions(definitions: &[tidb_model::PartitionDefinition]) -> Vec<i64> {
     definitions.iter().map(|definition| definition.id).collect()
 }
 
@@ -1583,7 +1615,7 @@ fn cancelled_ddl_job_error() -> DdlPlanError {
 }
 
 /// Go `tiflashCheckTiDBHTTPAPIHalfInterval`.
-const TIFLASH_CHECK_TIDB_HTTP_API_HALF_INTERVAL: std::time::Duration =
+pub(super) const TIFLASH_CHECK_TIDB_HTTP_API_HALF_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(2500);
 
 /// Go `checkPartitionReplica`: whether the adding partitions must still wait

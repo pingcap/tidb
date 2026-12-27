@@ -230,15 +230,15 @@ pub fn alter_table_label_rule(
     codec: &dyn LabelCodec,
     manager: &dyn LabelRuleManager,
     schema_name: &str,
-    table: &LabelRuleTable,
+    table_name: &str,
     ids: &[i64],
 ) -> Result<Option<LabelRuleWrite>, String> {
-    let table_rule_id = ddl_label::new_rule_id(codec, schema_name, &table.name, "");
+    let table_rule_id = ddl_label::new_rule_id(codec, schema_name, table_name, "");
     let mut old_rule = manager.get_label_rules(std::slice::from_ref(&table_rule_id))?;
     let Some(mut rule) = old_rule.remove(&table_rule_id) else {
         return Ok(None);
     };
-    rule.reset(codec, schema_name, &table.name, "", ids);
+    rule.reset(codec, schema_name, table_name, "", ids);
     Ok(Some(LabelRuleWrite::Put(rule)))
 }
 
@@ -260,19 +260,19 @@ pub fn drop_label_rules(
 /// The label half of Go `updateTruncatePartitionLabelRules` (the placement
 /// half delivers bundles): the table's rule spans every current partition
 /// again, and each truncated partition's rule moves to the partition's new
-/// ID. `new_partitions` are the truncated partitions' lower-case names and
-/// new IDs.
+/// ID. `new_partitions` are the truncated partitions with their new IDs.
 pub fn update_truncate_partition_label_rules(
     codec: &dyn LabelCodec,
     manager: &dyn LabelRuleManager,
     schema_name: &str,
-    table: &LabelRuleTable,
-    new_partitions: &[(String, i64)],
+    table: &tidb_model::TableInfo,
+    new_partitions: &[tidb_model::partition::PartitionDefinition],
 ) -> Result<LabelRuleWrite, String> {
+    let table = LabelRuleTable::from_table_info(table);
     let table_rule_id = ddl_label::new_rule_id(codec, schema_name, &table.name, "");
     let old_part_rules = new_partitions
         .iter()
-        .map(|(name, _)| ddl_label::new_rule_id(codec, schema_name, &table.name, name))
+        .map(|partition| ddl_label::new_rule_id(codec, schema_name, &table.name, partition.name.lowercase()))
         .collect::<Vec<_>>();
     let mut rule_ids = old_part_rules.clone();
     rule_ids.push(table_rule_id.clone());
@@ -285,10 +285,10 @@ pub fn update_truncate_partition_label_rules(
         rule.reset(codec, schema_name, &table.name, "", &ids);
         new_rules.push(rule);
     }
-    for ((name, id), rule_id) in new_partitions.iter().zip(&old_part_rules) {
+    for (partition, rule_id) in new_partitions.iter().zip(&old_part_rules) {
         if let Some(rule) = rules.get(rule_id) {
             let mut rule = rule.clone_rule();
-            rule.reset(codec, schema_name, &table.name, name, &[*id]);
+            rule.reset(codec, schema_name, &table.name, partition.name.lowercase(), &[partition.id]);
             new_rules.push(rule);
         }
     }
@@ -296,82 +296,6 @@ pub fn update_truncate_partition_label_rules(
         new_rules,
         Vec::new(),
     )))
-}
-
-/// Which of Go's partition jobs a statement ran, for its label-rule step.
-#[derive(Clone, Copy, Debug)]
-pub enum PartitionLabelJob {
-    /// `onAddTablePartition` and `onReorganizePartition` (REORGANIZE,
-    /// COALESCE, HASH/KEY ADD, PARTITION BY, REMOVE PARTITIONING): the
-    /// table's rule spans the table, the partitions it had, and the ones the
-    /// job added (Go's `getIDs(tblInfo)` plus `AddingDefinitions`).
-    AddOrReorganize,
-    /// `onDropTablePartition`: the dropped partitions' rules go, and the
-    /// table's rule spans what remains.
-    Drop,
-    /// `onTruncateTablePartition`: `updateTruncatePartitionLabelRules`.
-    Truncate,
-}
-
-/// The label-rule step Go's job worker takes for a partition job, derived
-/// from the table's partitions before and after it: the IDs it added,
-/// dropped or replaced. A job that changed nothing (an `IF EXISTS` or
-/// `IF NOT EXISTS` with nothing to do) submits none in Go, so takes no step.
-pub fn partition_label_writes(
-    codec: &dyn LabelCodec,
-    manager: &dyn LabelRuleManager,
-    schema_name: &str,
-    before: &LabelRuleTable,
-    after: &LabelRuleTable,
-    job: PartitionLabelJob,
-) -> Result<Vec<LabelRuleWrite>, String> {
-    let after_ids = after.ids();
-    let before_ids = before.ids();
-    if after_ids == before_ids && after.partitions == before.partitions {
-        return Ok(Vec::new());
-    }
-    let mut writes = Vec::new();
-    match job {
-        PartitionLabelJob::AddOrReorganize => {
-            let mut ids = before_ids;
-            for id in after_ids {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-            writes.extend(alter_table_label_rule(codec, manager, schema_name, after, &ids)?);
-        }
-        PartitionLabelJob::Drop => {
-            let dropped = before
-                .partitions
-                .iter()
-                .filter(|(_, id)| !after_ids.contains(id))
-                .map(|(name, _)| name.clone())
-                .collect::<Vec<_>>();
-            writes.push(drop_label_rules(codec, schema_name, &after.name, &dropped));
-            writes.extend(alter_table_label_rule(codec,
-                manager,
-                schema_name,
-                after,
-                &after_ids,
-            )?);
-        }
-        PartitionLabelJob::Truncate => {
-            let replaced = after
-                .partitions
-                .iter()
-                .filter(|partition| !before.partitions.contains(partition))
-                .cloned()
-                .collect::<Vec<_>>();
-            writes.push(update_truncate_partition_label_rules(codec,
-                manager,
-                schema_name,
-                after,
-                &replaced,
-            )?);
-        }
-    }
-    Ok(writes)
 }
 
 /// Go `append(getPartitionRuleIDs(codec, schema, tblInfo), label.NewRuleID(...))`

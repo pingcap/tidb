@@ -22,6 +22,13 @@
 //! -> public -> none, DML double writing both partition sets meanwhile.
 
 use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, AddIndexReorg, PartitionReorgPhase, ReorgOutcome, ReorgResult, ReorgStageRequest, COLUMN_ELEMENT_KEY};
+use super::index::allocate_added_index;
+use super::partition::{
+    alter_table_partition_bundles, apply_add_partition_placement_and_label_rules,
+    check_add_partition_too_many_partitions, configure_add_partition_tiflash_rules,
+    get_partition_ids_from_definitions, remove_partition_indexes, split_partition_definitions,
+    update_adding_partition_info, PartitionRules, TIFLASH_CHECK_TIDB_HTTP_API_HALF_INTERVAL,
+};
 use super::table::{job_args, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::executor_alter::{Executor, ExecutorResult};
 use crate::executor::ExecutorStore;
@@ -34,6 +41,7 @@ use tidb_ddl_build::session_pool::ReorgSessionVars;
 use super::*;
 use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
+use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 
 /// The planner's ids at admission: placeholders the job submitter replaces
 /// (Go draws them in `assignGIDsForJobs`, not in the executor).
@@ -73,7 +81,7 @@ impl tidb_ddl_build::partition_ddl::ReorgHost for AdmissionReorgHost {
 
     fn handle_partition_placement(
         &mut self,
-        definitions: &mut [tidb_model::partition::PartitionDefinition],
+        definitions: &mut [PartitionDefinition],
     ) -> Result<(), tidb_terror::MysqlError> {
         if self.placement_mode_ignore {
             // `removePartitionPlacement`.
@@ -112,18 +120,18 @@ impl tidb_ddl_build::partition_ddl::ReorgHost for AdmissionReorgHost {
 
 /// Go `getPartitionInfoTypeNone`: the single partition a table that is not
 /// partitioned yet is seen as during ALTER TABLE ... PARTITION BY.
-fn partition_info_type_none() -> tidb_model::partition::PartitionInfo {
-    tidb_model::partition::PartitionInfo {
+fn partition_info_type_none() -> PartitionInfo {
+    PartitionInfo {
         partition_type: tidb_ast::PartitionType::NONE,
         enable: true,
-        definitions: vec![tidb_model::partition::PartitionDefinition {
+        definitions: vec![PartitionDefinition {
             name: CiString::new("pFullTable".to_owned()),
             comment: "Intermediate partition during ALTER TABLE ... PARTITION BY ...".to_owned(),
-            ..tidb_model::partition::PartitionDefinition::default()
+            ..PartitionDefinition::default()
         }]
         .into(),
         num: 1,
-        ..tidb_model::partition::PartitionInfo::default()
+        ..PartitionInfo::default()
     }
 }
 
@@ -230,7 +238,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             (&schema, &stored),
             planned.interval_rewrite.as_ref(),
             part_names,
-            tidb_model::partition::PartitionInfo {
+            PartitionInfo {
                 num: added.snapshot().len() as u64,
                 definitions: added,
                 ..partition_scheme(&old)
@@ -259,12 +267,12 @@ impl<E: ExecutorStore> Executor<'_, E> {
             (&schema, &stored),
             None,
             partition_names(&old),
-            tidb_model::partition::PartitionInfo {
+            PartitionInfo {
                 partition_type: tidb_ast::PartitionType::NONE,
                 num: 1,
-                definitions: vec![tidb_model::partition::PartitionDefinition {
+                definitions: vec![PartitionDefinition {
                     name: CiString::new("CollapsedPartitions".to_owned()),
-                    ..tidb_model::partition::PartitionDefinition::default()
+                    ..PartitionDefinition::default()
                 }]
                 .into(),
                 ..partition_scheme(&old)
@@ -304,7 +312,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         (schema, stored): (&GoShared<DBInfo>, &GoShared<TableInfo>),
         rewrite: Option<&(String, String)>,
         part_names: Vec<String>,
-        mut part_info: tidb_model::partition::PartitionInfo,
+        mut part_info: PartitionInfo,
     ) -> ExecutorResult {
         let mut definitions = part_info.definitions.snapshot();
         for definition in &mut definitions {
@@ -344,12 +352,12 @@ impl<E: ExecutorStore> Executor<'_, E> {
 }
 
 /// Go `GetPartitionInfo().Clone()`.
-fn partition_info(table: &GoShared<TableInfo>) -> Option<tidb_model::partition::PartitionInfo> {
+fn partition_info(table: &GoShared<TableInfo>) -> Option<PartitionInfo> {
     Some(table.read().get_partition_info()?.read().clone_like_go())
 }
 
 /// The names of every partition of `partition`.
-fn partition_names(partition: &tidb_model::partition::PartitionInfo) -> Vec<String> {
+fn partition_names(partition: &PartitionInfo) -> Vec<String> {
     partition
         .definitions
         .snapshot()
@@ -360,21 +368,21 @@ fn partition_names(partition: &tidb_model::partition::PartitionInfo) -> Vec<Stri
 
 /// The table's partitioning without its definitions, as Go
 /// `BuildAddedPartitionInfo` starts from it.
-fn partition_scheme(old: &tidb_model::partition::PartitionInfo) -> tidb_model::partition::PartitionInfo {
-    tidb_model::partition::PartitionInfo {
+fn partition_scheme(old: &PartitionInfo) -> PartitionInfo {
+    PartitionInfo {
         partition_type: old.partition_type,
         expr: old.expr.clone(),
         columns: old.columns.clone(),
         enable: old.enable,
-        ..tidb_model::partition::PartitionInfo::default()
+        ..PartitionInfo::default()
     }
 }
 
 /// Go `checkReorgPartitionNames`.
 fn check_reorg_partition_names(
-    partition: &tidb_model::partition::PartitionInfo,
+    partition: &PartitionInfo,
     dropped: &[String],
-    part_info: &tidb_model::partition::PartitionInfo,
+    part_info: &PartitionInfo,
 ) -> Result<(), DdlPlanError> {
     let mut names = partition
         .definitions
@@ -401,9 +409,9 @@ fn check_reorg_partition_names(
     Ok(())
 }
 
-/// Go `getNewGlobal`: an index's locality after the job, as `UPDATE
-/// INDEXES` names it.
-fn get_new_global(part_info: &tidb_model::partition::PartitionInfo, index: &IndexInfo) -> bool {
+/// Go `resolveIndexGlobal`: whether an index is global after the job, as
+/// `UPDATE INDEXES` names it.
+fn resolve_index_global(part_info: &PartitionInfo, index: &IndexInfo) -> bool {
     part_info
         .ddl_update_indexes
         .snapshot()
@@ -412,48 +420,74 @@ fn get_new_global(part_info: &tidb_model::partition::PartitionInfo, index: &Inde
         .map_or(index.global, |update| update.global)
 }
 
-fn changed_indexes(partition: &tidb_model::partition::PartitionInfo) -> BTreeMap<i64, bool> {
-    partition
-        .ddl_changed_index
-        .as_ref()
-        .map(|changed| changed.read().clone())
-        .unwrap_or_default()
+/// Go `partitionIndexRole`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PartitionIndexRole {
+    Unchanged,
+    /// Replaced by a new one.
+    Old,
+    New,
 }
 
-/// Go `getReorgPartitionInfo`: the table, and at the first step the DDL's
-/// target scheme recorded on its partitioning.
-fn reorg_partition_info(
-    txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    part_info: &tidb_model::partition::PartitionInfo,
-) -> Result<TableInfo, DdlPlanError> {
-    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
-    if active.job.schema_state == SchemaState::NONE {
-        let partition = match &info.partition {
-            Some(partition) => partition.clone(),
-            None => {
-                let none = partition_info_type_none();
-                none.definitions
-                    .update(0, |definition| definition.id = info.id);
-                let partition = GoShared::new(none);
-                info.partition = Some(partition.clone());
-                partition
-            }
-        };
-        let mut partition = partition.write();
-        partition.new_table_id = part_info.new_table_id;
-        partition.ddl_type = part_info.partition_type;
-        partition.ddl_expr = part_info.expr.clone();
-        partition.ddl_columns = part_info.columns.clone();
+/// Go `getPartitionIndexRole`: what the reorganization does with the index.
+fn get_partition_index_role(part_info: &PartitionInfo, index_id: i64) -> PartitionIndexRole {
+    let changed = part_info.ddl_changed_index.as_ref().and_then(|changed| changed.read().get(&index_id).copied());
+    match changed {
+        None => PartitionIndexRole::Unchanged,
+        Some(false) => PartitionIndexRole::Old,
+        Some(true) => PartitionIndexRole::New,
     }
-    Ok(info)
+}
+
+/// Go `updateReorgPartitionTableInfo`: the job's target partitioning recorded
+/// on the table's own; a table without one gets `getPartitionInfoTypeNone`'s.
+fn update_reorg_partition_table_info(info: &mut TableInfo, part_info: &PartitionInfo) {
+    if info.partition.is_none() {
+        let none = partition_info_type_none();
+        none.definitions.update(0, |definition| definition.id = info.id);
+        info.partition = Some(GoShared::new(none));
+    }
+    let mut partition = reorganized_partition(info).write();
+    partition.new_table_id = part_info.new_table_id;
+    partition.ddl_type = part_info.partition_type;
+    partition.ddl_expr = part_info.expr.clone();
+    partition.ddl_columns = part_info.columns.clone();
+}
+
+/// The partitioning a table has while it is reorganized.
+fn reorganized_partition(info: &TableInfo) -> &GoShared<PartitionInfo> {
+    info.partition.as_ref().expect("updateReorgPartitionTableInfo gives the table a partitioning")
+}
+
+/// Moves the job and the table's partitioning to `state`.
+fn set_reorganize_partition_state(active: &mut ActiveDdlJob, info: &TableInfo, state: SchemaState) {
+    active.job.schema_state = state;
+    reorganized_partition(info).write().ddl_state = state;
+}
+
+/// Go's `getBackfillProgressByTableID(...).Set(tenths / 10 / MaxUint64)`: the
+/// progress of the states before the backfill, which no count of rows reaches.
+fn set_reorganize_partition_progress(job: &Job, info: &TableInfo, progress: f64) {
+    tidb_metrics::ddl::get_backfill_progress_by_table_id(
+        info.id,
+        tidb_metrics::ddl::LBL_REORG_PARTITION,
+        &job.schema_name.to_string(),
+        info.name.original(),
+        "",
+    )
+    .set(progress / u64::MAX as f64);
+}
+
+/// Go's `reorgPartRollback*` failpoints: the error the step rolls back with.
+fn reorg_part_rollback(path: &str) -> Option<DdlPlanError> {
+    tidb_failpoint::eval(path).is_some_and(|val| val.bool()).then(|| injected_error(path))
 }
 
 /// Go `onReorganizePartition`.
 pub(super) fn on_reorganize_partition(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    active: &mut ActiveDdlJob,
     reorg_outcome: Option<&ReorgOutcome>,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_table_partition_args)?;
@@ -464,48 +498,15 @@ pub(super) fn on_reorganize_partition(
     let (part_names, mut part_info) = {
         let args = args.read();
         (
-            args.part_names
-                .get()
-                .snapshot()
-                .into_iter()
-                .map(|name| name.to_string())
-                .collect::<Vec<_>>(),
-            args.part_info
-                .get()
-                .map(|info| info.read().clone_like_go())
-                .unwrap_or_default(),
+            args.part_names.get().snapshot().into_iter().map(|name| name.to_string()).collect::<Vec<_>>(),
+            args.part_info.get().map(|info| info.read().clone_like_go()).unwrap_or_default(),
         )
     };
-    let mut info = reorg_partition_info(txn, active, &part_info)?;
-    let partition = info
-        .partition
-        .clone()
-        .expect("getReorgPartitionInfo gives the table a partitioning");
-    let database_id = active.job.schema_id;
-    let schema = active.job.schema_name.to_string();
-    match active.job.schema_state {
+    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
+    let write = match active.job.schema_state {
         SchemaState::NONE => {
-            // Go `validateReorganizePartition` (#73830).
-            if active.job.type_ == ActionType::ACTION_ALTER_TABLE_PARTITIONING
-                && (info
-                    .foreign_keys
-                    .iter_deref()
-                    .any(|fk| fk.read().version >= tidb_model::table::FK_VERSION1)
-                    || !catalog.get_table_referred_foreign_keys(&schema,
-                        info.name.lowercase(),
-                    )
-                    .is_empty())
-            {
-                return Err(cancel_ddl_job(
-                    active,
-                    DdlPlanError::from_mysql_error(tidb_terror::MysqlError::from_terror(
-                        &tidb_infoschema::infoschema_errors::ERR_FOREIGN_KEY_ON_PARTITIONED
-                            .gen_with_stack_by_args(&[]),
-                    )),
-                ));
-            }
-            // Go master (74567244061): the rules can change after the SQL
-            // node checked them for the new key.
+            // The rules can change after the SQL node checked them for the
+            // new key.
             if active.job.type_ == ActionType::ACTION_ALTER_TABLE_PARTITIONING {
                 let mut new_info = info.clone_like_go();
                 new_info.partition = Some(GoShared::new(part_info.clone_like_go()));
@@ -514,451 +515,462 @@ pub(super) fn on_reorganize_partition(
                 )
                 .map_err(|error| cancel_ddl_job(active, DdlPlanError::from_mysql_error(error)))?;
             }
-            if info.affinity.is_some() {
-                return Err(cancel_ddl_job(
-                    active,
-                    coded_refusal(
-                        &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL,
-                        "Unsupported REORGANIZE PARTITION of a table with AFFINITY option",
-                    ),
-                ));
-            }
-            partition.write().ddl_action = active.job.type_;
-            let checked = {
-                let current = partition.read();
-                let count =
-                    part_info.definitions.len() + current.definitions.len() - part_names.len();
-                (if count > 8192 {
-                    Err(coded_refusal(
-                        &tidb_dbterror::ERR_TOO_MANY_PARTITIONS,
-                        "Too many partitions (including subpartitions) were defined",
-                    ))
-                } else {
-                    Ok(())
-                })
-                .and_then(|()| check_reorg_partition_names(&current, &part_names, &part_info))
-            }
-            .and_then(|()| {
-                recheck_reorg_partition(
-                    &info,
-                    &schema,
-                    active.job.type_,
-                    &part_names,
-                    &mut part_info,
-                    &tidb_metabuild::Context::new([]),
-                )
-                .map_err(DdlPlanError::from_mysql_error)
-            });
-            if let Err(error) = checked {
-                return Err(cancel_ddl_job(active, error));
-            }
-            let before = info.clone_like_go();
-            // `updateAddingPartitionInfo`, then the dropping partitions
-            // marked while the definitions stay as they are.
-            let adding = part_info.definitions.snapshot();
-            {
-                let mut partition = partition.write();
-                partition.adding_definitions = adding.clone().into();
-                let (dropping, _): (Vec<_>, Vec<_>) = partition
-                    .definitions
-                    .snapshot()
-                    .into_iter()
-                    .partition(|definition| {
-                        part_names
-                            .iter()
-                            .any(|name| definition.name.lowercase() == name.go_to_lower())
-                    });
-                partition.dropping_definitions = dropping.into();
-            }
-            for definition in &adding {
-                placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(
-                    txn,
-                    active,
-                    &definition.placement_policy_ref,
-                )?;
-            }
-            // Every global index, and every index the new scheme makes
-            // global, is recreated under a new id: both partition id sets
-            // must be in it at once.
-            let mut changed = BTreeMap::new();
-            let mut duplicates = Vec::new();
-            for index in info.indices.iter_deref() {
-                let index = index.read();
-                let new_global = active.job.type_ != ActionType::ACTION_REMOVE_PARTITIONING
-                    && get_new_global(&part_info, &index);
-                if !index.global && !new_global {
-                    continue;
-                }
-                let mut duplicate = index.clone_like_go();
-                duplicate.state = SchemaState::DELETE_ONLY;
-                info.max_index_id += 1;
-                duplicate.id = info.max_index_id;
-                changed.insert(index.id, false);
-                changed.insert(duplicate.id, true);
-                duplicate.global = new_global;
-                duplicates.push(duplicate);
-            }
-            for mut duplicate in duplicates {
-                set_global_index_version(&info, &mut duplicate);
-                info.indices.push_go(duplicate);
-            }
-            if !changed.is_empty() {
-                partition.write().ddl_changed_index = Some(GoShared::new(changed));
-            }
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartCancel1").is_some_and(|val| val.bool()) {
-                return Err(cancel_ddl_job(active, DdlPlanError::plain_refusal("Injected error by reorgPartCancel1")));
-            }
-            // Go: the adding partitions' TiFlash PD rules must be set; a
-            // refusal cancels.
-            if let Some((count, labels)) = tiflash_replica_spec(&info) {
-                configure_tiflash_pd_for_partitions(true, &adding, count, &labels, info.id)
-                    .map_err(|error| cancel_ddl_job(active, error))?;
-            }
-            let bundles =
-                super::partition::alter_table_partition_bundles(txn, &info, adding.clone())
-                    .map_err(|error| cancel_ddl_job(active, error))?;
-            let adding_ids: Vec<i64> = adding.iter().map(|definition| definition.id).collect();
-            // `alterTableLabelRule` over the table's ids and the adding ones.
-            let mut spanning = info.clone_like_go();
-            if let Some(partition) = &spanning.partition {
-                let mut partition = partition.read().clone_like_go();
-                let mut definitions = partition.definitions.snapshot();
-                definitions.extend(adding);
-                partition.definitions = definitions.into();
-                spanning.partition = Some(GoShared::new(partition));
-            }
-            let mut label_rules = LabelRuleSteps::new(txn.keyspace());
-            label_rules
-                .partition(
-                    &schema,
-                    &before,
-                    &spanning,
-                    label_rules::PartitionLabelJob::AddOrReorganize,
-                )
-                .map_err(|error| cancel_ddl_job(active, error))?;
-            // Go: split the new partitions after validation and before
-            // writes begin (`ScatterTable` waits for the scatter).
-            if let Some(store) = txn.region_store() {
-                crate::pre_split::split_partition_table_region(
-                    store.as_ref(),
-                    &info,
-                    &adding_ids,
-                    crate::pre_split::SCATTER_TABLE,
-                    &tidb_timeutil::system_location().into(),
-                    crate::pre_split::SPLIT_REGION_TIMEOUT,
-                );
-            }
-            if active.job.type_ == ActionType::ACTION_REORGANIZE_PARTITION {
-                partition.write().set_original_partition_ids();
-            }
-            active.job.schema_state = SchemaState::DELETE_ONLY;
-            partition.write().ddl_state = SchemaState::DELETE_ONLY;
+            let rules = prepare_reorganize_partition(txn, catalog, active, &mut info, &part_names, &mut part_info)?;
+            set_reorganize_partition_state(active, &info, SchemaState::DELETE_ONLY);
             let mut write = update_version_and_table_info_with_check(txn, active, &mut info, &mut [], true)?;
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback1").is_some_and(|val| val.bool()) {
-                return rollback_reorganize_partition_with_err(
-                    txn,
-                    active,
-                    &args,
-                    DdlPlanError::plain_refusal("Injected error by reorgPartRollback1"),
-                );
+            if let Some(error) = reorg_part_rollback("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback1") {
+                return rollback_reorganize_partition_with_err(txn, active, error);
             }
-            write.placement_bundles = bundles;
-            write.label_rules = label_rules.steps;
-            Ok(action_step(write))
+            (write.placement_bundles, write.label_rules) = rules;
+            write
         }
         SchemaState::DELETE_ONLY => {
-            if let Some(replica) = info.tiflash_replica.clone() {
-                let (available, count) = {
-                    let replica = replica.read();
-                    (replica.available, replica.count)
-                };
-                if available {
-                    // For available state, the new added partition should wait its replica to
-                    // be finished, otherwise the query to this partition will be blocked.
-                    let adding = partition.read().adding_definitions.snapshot();
-                    let need_retry = match super::partition::check_partition_replica(count, &adding, txn) {
-                        Ok(need_retry) => need_retry,
-                        Err(error) => {
-                            return rollback_reorganize_partition_with_err(txn, active, &args, error);
-                        }
-                    };
-                    if need_retry {
-                        // The new added partition hasn't been replicated.
-                        // Do nothing to the job this time, wait next worker round.
-                        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(2500));
-                        // Set the error here which will lead this job exit when it's retry times beyond the limitation.
-                        return Err(DdlPlanError::plain_refusal(
-                            "[ddl] add partition wait for tiflash replica to complete",
-                        ));
-                    }
-
-                    // When TiFlash Replica is ready, we must move them into `AvailablePartitionIDs`.
-                    // Since onUpdateFlashReplicaStatus cannot see the partitions yet (not public)
-                    let mut replica = replica.write();
-                    let mut ids = replica
-                        .available_partition_ids
-                        .iter()
-                        .copied()
-                        .collect::<Vec<_>>();
-                    ids.extend(
-                        partition
-                            .read()
-                            .adding_definitions
-                            .snapshot()
-                            .iter()
-                            .map(|definition| definition.id),
-                    );
-                    replica.available_partition_ids = ids.into();
-                }
+            if let Err(error) = enable_reorganize_partition_writes(txn, active, &info)? {
+                return rollback_reorganize_partition_with_err(txn, active, error);
             }
-            for index in info.indices.iter_deref() {
-                let mut index = index.write();
-                if index.state == SchemaState::DELETE_ONLY {
-                    index.state = SchemaState::WRITE_ONLY;
-                }
-            }
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback2").is_some_and(|val| val.bool()) {
-                return rollback_reorganize_partition_with_err(
-                    txn,
-                    active,
-                    &args,
-                    DdlPlanError::plain_refusal("Injected error by reorgPartRollback2"),
-                );
-            }
-            active.job.schema_state = SchemaState::WRITE_ONLY;
-            partition.write().ddl_state = SchemaState::WRITE_ONLY;
-            let write = update_version_and_table_info(txn, active, &mut info, true)?;
-            Ok(action_step(write))
+            set_reorganize_partition_state(active, &info, SchemaState::WRITE_ONLY);
+            update_version_and_table_info(txn, active, &mut info, true)?
         }
         SchemaState::WRITE_ONLY => {
-            active.job.snapshot_version = 0;
-            for index in info.indices.iter_deref() {
-                let mut index = index.write();
-                if index.state == SchemaState::WRITE_ONLY {
-                    index.state = SchemaState::WRITE_REORGANIZATION;
-                }
-            }
-            active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
-            partition.write().ddl_state = SchemaState::WRITE_REORGANIZATION;
-            let write = update_version_and_table_info(txn, active, &mut info, true)?;
-            Ok(action_step(write))
+            start_reorganize_partition_backfill(&mut active.job, &info);
+            set_reorganize_partition_state(active, &info, SchemaState::WRITE_REORGANIZATION);
+            update_version_and_table_info(txn, active, &mut info, true)?
         }
         SchemaState::WRITE_REORGANIZATION => {
-            if let Some(error) = reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail1") {
-                return Err(error);
-            }
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback3").is_some_and(|val| val.bool()) {
-                return rollback_reorganize_partition_with_err(
-                    txn,
-                    active,
-                    &args,
-                    DdlPlanError::plain_refusal("Injected error by reorgPartRollback3"),
-                );
-            }
-            match do_partition_reorg_work(txn, active, &info, reorg_outcome)? {
+            match backfill_reorganize_partition(txn, active, &info, &part_names, reorg_outcome)? {
                 PartitionReorgWork::Step(step) => return Ok(step),
                 PartitionReorgWork::Failed(error) => {
-                    return rollback_reorganize_partition_with_err(txn, active, &args, error)
+                    return rollback_reorganize_partition_with_err(txn, active, error);
                 }
                 PartitionReorgWork::Done => {}
-            }
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback4").is_some_and(|val| val.bool()) {
-                return rollback_reorganize_partition_with_err(
-                    txn,
-                    active,
-                    &args,
-                    DdlPlanError::plain_refusal("Injected error by reorgPartRollback4"),
-                );
-            }
-            let changed = changed_indexes(&partition.read());
-            for index in info.indices.iter_deref() {
-                let mut index = index.write();
-                match changed.get(&index.id) {
-                    // The new index replaces the old one ...
-                    Some(true) => index.state = SchemaState::PUBLIC,
-                    // ... which is kept up to date in case of a rollback.
-                    Some(false) => index.state = SchemaState::WRITE_ONLY,
-                    None => {}
-                }
-            }
-            let new_definitions = {
-                let current = partition.read();
-                let replaced = get_replaced_partition_ids(&part_names, &current)
-                    .map_err(DdlPlanError::from_mysql_error)?;
-                get_reorganized_definitions(
-                    current.definitions.snapshot(),
-                    current.adding_definitions.snapshot(),
-                    &replaced,
-                )
-            };
-            {
-                let mut partition = partition.write();
-                partition.num = new_definitions.len() as u64;
-                partition.definitions = new_definitions.into();
-                if active.job.type_ != ActionType::ACTION_REORGANIZE_PARTITION {
-                    let partition = &mut *partition;
-                    std::mem::swap(&mut partition.partition_type, &mut partition.ddl_type);
-                    std::mem::swap(&mut partition.expr, &mut partition.ddl_expr);
-                    std::mem::swap(&mut partition.columns, &mut partition.ddl_columns);
-                }
-            }
-            if let Some(error) = reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail2") {
-                return Err(error);
             }
             // The copies are done, but other nodes still see the dropping
             // definitions as ordinary ones: one more version of double
             // writes.
-            active.job.schema_state = SchemaState::DELETE_REORGANIZATION;
-            partition.write().ddl_state = SchemaState::DELETE_REORGANIZATION;
-            let write = update_version_and_table_info(txn, active, &mut info, true)?;
-            Ok(action_step(write))
+            set_reorganize_partition_state(active, &info, SchemaState::DELETE_REORGANIZATION);
+            update_version_and_table_info(txn, active, &mut info, true)?
         }
         SchemaState::DELETE_REORGANIZATION => {
-            // The replaced indexes only take deletions from here on.
-            let changed = changed_indexes(&partition.read());
-            for index in info.indices.iter_deref() {
-                let mut index = index.write();
-                if changed.get(&index.id) == Some(&false) {
-                    index.state = SchemaState::DELETE_ONLY;
-                }
-            }
-            if let Some(error) = reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail3") {
-                return Err(error);
-            }
-            active.job.schema_state = SchemaState::PUBLIC;
-            partition.write().ddl_state = SchemaState::PUBLIC;
-            let write = update_version_and_table_info(txn, active, &mut info, true)?;
-            Ok(action_step(write))
+            retire_reorganize_partition_indexes(active, &info)?;
+            set_reorganize_partition_state(active, &info, SchemaState::PUBLIC);
+            update_version_and_table_info(txn, active, &mut info, true)?
         }
-        SchemaState::PUBLIC => {
-            let (dropped, added) = {
-                let current = partition.read();
-                (
-                    current.dropping_definitions.snapshot(),
-                    current.adding_definitions.snapshot(),
-                )
-            };
-            let mut physical_table_ids = dropped
-                .iter()
-                .map(|definition| definition.id)
-                .collect::<Vec<_>>();
-            let new_ids = part_info
-                .definitions
-                .snapshot()
-                .iter()
-                .map(|definition| definition.id)
-                .collect::<Vec<_>>();
-            {
-                let mut partition = partition.write();
-                partition.dropping_definitions = Default::default();
-                partition.adding_definitions = Default::default();
-                partition.ddl_state = SchemaState::NONE;
-                partition.ddl_action = ActionType::ACTION_NONE;
-                partition.original_partition_ids_order = Vec::new().into();
-            }
-            // The replaced indexes go (Go `onDropIndex`'s last step); the
-            // global ones' entries are left to the delete range.
-            let mut old_global_indexes = Vec::new();
-            let dropped_indexes = info
-                .indices
-                .iter_deref()
-                .filter(|index| index.read().state == SchemaState::DELETE_ONLY)
-                .map(|index| index.read().clone_like_go())
-                .collect::<Vec<_>>();
-            for index in &dropped_indexes {
-                super::add_index::remove_index_and_hidden_columns(&mut info, index.id);
-                if index.global {
-                    old_global_indexes.push(tidb_model::TableIDIndexID {
-                        table_id: info.id,
-                        index_id: index.id,
-                    });
-                }
-            }
-            if let Some(error) = reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail4") {
-                return Err(error);
-            }
-            let mut old_table_id = 0;
-            if active.job.type_ != ActionType::ACTION_REORGANIZE_PARTITION {
-                // PARTITION BY / REMOVE PARTITIONING: the table is recreated
-                // under its new id, its auto-ID counters carried across.
-                old_table_id = info.id;
-                let meta = txn.meta();
-                let meta_error = |error| job_meta_error(&meta, error);
-                let auto_ids = meta.auto_ids(database_id, old_table_id).get().map_err(meta_error)?;
-                meta.drop_table_or_view(database_id, old_table_id).map_err(meta_error)?;
-                info.id = part_info.new_table_id;
-                if physical_table_ids.first() != Some(&old_table_id) {
-                    physical_table_ids.push(old_table_id);
-                }
-                if active.job.type_ == ActionType::ACTION_REMOVE_PARTITIONING {
-                    info.partition = None;
-                } else if let Some(partition) = &info.partition {
-                    partition.write().clear_reorg_intermediate_info();
-                }
-                meta.auto_ids(database_id, info.id).put(auto_ids).map_err(meta_error)?;
-                meta.create_table_or_view(database_id, &info).map_err(meta_error)?;
-                drop(meta);
-                // Go master `updateMaskingPolicyTableID` (ff28966df44).
-                super::masking_policy::update_masking_policy_table_id(txn, old_table_id, info.id)?;
-            }
-            // The bundles of the final partitions.
-            let bundles =
-                super::partition::alter_table_partition_bundles(txn, &info, Vec::new())?;
-            if let Some(error) = reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail5") {
-                return Err(error);
-            }
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/updateVersionAndTableInfoErrInStateDeleteReorganization").is_some() {
-                return Err(DdlPlanError::plain_refusal("Injected error in StateDeleteReorganization"));
-            }
-            active.job.schema_state = SchemaState::NONE;
-            {
-                let args = args.write();
-                args.old_physical_table_ids
-                    .set(GoSharedSlice::from_vec(physical_table_ids));
-                args.new_partition_ids.set(GoSharedSlice::from_vec(new_ids));
-            }
-            let mut write = update_version_and_table_info(txn, active, &mut info, true)?;
-            let event = match active.job.type_ {
-                ActionType::ACTION_REORGANIZE_PARTITION => {
-                    SchemaChangeEvent::reorganize_partitions(
-                        info.clone_like_go(),
-                        event_partition_info(added),
-                        event_partition_info(dropped),
-                    )
-                }
-                ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
-                    SchemaChangeEvent::new_add_partitioning_event(
-                        old_table_id,
-                        info.clone_like_go(),
-                        event_partition_info(added),
-                    )
-                }
-                _ => SchemaChangeEvent::remove_partitioning(
-                    old_table_id,
-                    info.clone_like_go(),
-                    event_partition_info(dropped),
-                ),
-            };
-            async_notify_event(txn, event, &active.job, NO_SUB_JOB)?;
-            active.job.finish_table_job(
-                JobState::DONE,
-                SchemaState::NONE,
-                write.schema_version,
-                Some(GoShared::new(info)),
-            );
-            args.write()
-                .old_global_indexes
-                .set(GoSharedSlice::from_vec(old_global_indexes));
-            active.job.fill_finished_args(Some(args));
-            write.placement_bundles = bundles;
-            Ok(action_step(write))
-        }
-        state => Err(DdlPlanError::from(
-            tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
+        SchemaState::PUBLIC => finish_reorganize_partition(txn, active, info, args, &part_info)?,
+        state => {
+            return Err(DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("partition"),
                 schema_state_arg(state),
-            ]),
+            ])))
+        }
+    };
+    Ok(action_step(write))
+}
+
+/// Go `prepareReorganizePartition`: the job checked against the table as it is
+/// now, and the new partitions and indexes staged in it before nodes delete
+/// from them.
+fn prepare_reorganize_partition(
+    txn: &mut JobTxn<'_>,
+    catalog: &SessionExtendedInfoSchema,
+    active: &mut ActiveDdlJob,
+    info: &mut TableInfo,
+    part_names: &[String],
+    part_info: &mut PartitionInfo,
+) -> Result<PartitionRules, DdlPlanError> {
+    update_reorg_partition_table_info(info, part_info);
+    validate_reorganize_partition(catalog, &active.job, info, part_names, part_info)
+        .map_err(|error| cancel_ddl_job(active, error))?;
+    let partition = reorganized_partition(info).clone();
+    // Both partition sets are staged, the original definitions still visible.
+    update_adding_partition_info(part_info, &partition);
+    {
+        let mut partition = partition.write();
+        partition.ddl_action = active.job.type_;
+        let (_, dropping) = split_partition_definitions(&partition.definitions, part_names);
+        partition.dropping_definitions = dropping.into();
+    }
+    let adding = partition.read().adding_definitions.snapshot();
+    for definition in &adding {
+        placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(
+            txn,
+            active,
+            &definition.placement_policy_ref,
+        )?;
+    }
+    prepare_reorganize_partition_indexes(active, info, part_info)?;
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartCancel1").is_some_and(|val| val.bool()) {
+        return Err(cancel_ddl_job(active, DdlPlanError::plain_refusal("Injected error by reorgPartCancel1")));
+    }
+    // Go rolls back instead when a rule was already set, which in this state
+    // cancels the job too.
+    let rules = apply_reorganize_partition_external_effects(txn, &active.job, info)
+        .map_err(|error| cancel_ddl_job(active, error))?;
+    // Split the new partitions after validation and before writes begin;
+    // `ScatterTable` waits for the scatter.
+    if let Some(store) = txn.region_store() {
+        crate::pre_split::split_partition_table_region(
+            store.as_ref(),
+            info,
+            &get_partition_ids_from_definitions(&adding),
+            crate::pre_split::SCATTER_TABLE,
+            &tidb_timeutil::system_location().into(),
+            crate::pre_split::SPLIT_REGION_TIMEOUT,
+        );
+    }
+    if active.job.type_ == ActionType::ACTION_REORGANIZE_PARTITION {
+        partition.write().set_original_partition_ids();
+    }
+    set_reorganize_partition_progress(&active.job, info, 0.1);
+    Ok(rules)
+}
+
+/// Go `applyReorganizePartitionExternalEffects`: the TiFlash rules of the new
+/// partitions, the placement bundles and the table's label rule.
+fn apply_reorganize_partition_external_effects(
+    txn: &mut JobTxn<'_>,
+    job: &Job,
+    info: &TableInfo,
+) -> Result<PartitionRules, DdlPlanError> {
+    configure_add_partition_tiflash_rules(info)?;
+    apply_add_partition_placement_and_label_rules(txn, job, info)
+}
+
+/// Go `validateReorganizePartition`: the statement's checks again over the
+/// table the job finds, `part_info`'s definitions as they are evaluated now.
+fn validate_reorganize_partition(
+    catalog: &SessionExtendedInfoSchema,
+    job: &Job,
+    info: &TableInfo,
+    part_names: &[String],
+    part_info: &mut PartitionInfo,
+) -> Result<(), DdlPlanError> {
+    let schema = job.schema_name.to_string();
+    if job.type_ == ActionType::ACTION_ALTER_TABLE_PARTITIONING
+        && (info.foreign_keys.iter_deref().any(|fk| fk.read().version >= tidb_model::table::FK_VERSION1)
+            || !catalog.get_table_referred_foreign_keys(&schema, info.name.lowercase()).is_empty())
+    {
+        return Err(DdlPlanError::from(
+            tidb_infoschema::infoschema_errors::ERR_FOREIGN_KEY_ON_PARTITIONED.gen_with_stack_by_args(&[]),
+        ));
+    }
+    if info.affinity.is_some() {
+        return Err(DdlPlanError::from(
+            tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
+                .gen_with_stack_by_args(&["REORGANIZE PARTITION of a table with AFFINITY option".into()]),
+        ));
+    }
+    let partition = reorganized_partition(info);
+    {
+        let current = partition.read();
+        // Go's `uint64(partCount)`: a table that lost partitions since the
+        // statement can bring the count below zero, which is too many.
+        let part_count =
+            (part_info.definitions.len() + current.definitions.len()).wrapping_sub(part_names.len());
+        check_add_partition_too_many_partitions(part_count)?;
+        check_reorg_partition_names(&current, part_names, part_info)?;
+    }
+    recheck_reorg_partition(
+        info,
+        &schema,
+        job.type_,
+        part_names,
+        part_info,
+        &tidb_metabuild::Context::new([]),
+    )
+    .map_err(DdlPlanError::from_mysql_error)
+}
+
+/// Go `prepareReorganizePartitionIndexes`: every index that is global, or that
+/// the new partitioning makes global, gets a copy under a new id, since the
+/// entries of the old and the new partitions must coexist until the end.
+fn prepare_reorganize_partition_indexes(
+    active: &mut ActiveDdlJob,
+    info: &mut TableInfo,
+    part_info: &PartitionInfo,
+) -> Result<(), DdlPlanError> {
+    for index in info.indices.iter_deref().collect::<Vec<_>>() {
+        let index = index.read();
+        // A table without partitions has only local indexes.
+        let target_index_is_global = active.job.type_ != ActionType::ACTION_REMOVE_PARTITIONING
+            && resolve_index_global(part_info, &index);
+        if !index.global && !target_index_is_global {
+            continue;
+        }
+        let includes_all_part_columns =
+            tidb_ddl_build::table_partition::check_partition_keys_constraint(part_info, &index.columns, info)
+                .map_err(DdlPlanError::from_mysql_error)?;
+        // Uniqueness cannot be enforced inside each partition alone.
+        if index.unique && !includes_all_part_columns && !target_index_is_global {
+            return Err(cancel_ddl_job(
+                active,
+                tidb_dbterror::ERR_GLOBAL_INDEX_NOT_EXPLICITLY_SET
+                    .gen_with_stack_by_args(&[index.name.original().into()]),
+            ));
+        }
+        let mut new_index = index.clone_like_go();
+        new_index.state = SchemaState::DELETE_ONLY;
+        new_index.global = target_index_is_global;
+        allocate_added_index(info, &mut new_index);
+        let mut partition = reorganized_partition(info).write();
+        let changed = partition.ddl_changed_index.get_or_insert_with(|| GoShared::new(BTreeMap::new()));
+        changed.write().extend([(index.id, false), (new_index.id, true)]);
+        drop(partition);
+        info.indices.push_go(new_index);
+    }
+    Ok(())
+}
+
+/// Go `enableReorganizePartitionWrites`: every node deletes from both partition
+/// sets by now, so nodes may insert into both. Waits for the new partitions'
+/// TiFlash replicas while they are still mostly empty. `Ok(Err(error))` rolls
+/// the job back.
+fn enable_reorganize_partition_writes(
+    txn: &mut JobTxn<'_>,
+    active: &mut ActiveDdlJob,
+    info: &TableInfo,
+) -> Result<Result<(), DdlPlanError>, DdlPlanError> {
+    let replica = info.tiflash_replica.as_ref().filter(|replica| replica.read().available);
+    if let Some(replica) = replica {
+        // For available state, the new added partition should wait its replica to
+        // be finished, otherwise the query to this partition will be blocked.
+        let adding = reorganized_partition(info).read().adding_definitions.snapshot();
+        let count = replica.read().count;
+        match super::partition::check_partition_replica(count, &adding, txn) {
+            Err(error) => return Ok(Err(error)),
+            Ok(true) => {
+                // The new added partition hasn't been replicated.
+                // Do nothing to the job this time, wait next worker round.
+                tidb_goruntime::proc::sleep(TIFLASH_CHECK_TIDB_HTTP_API_HALF_INTERVAL);
+                // Set the error here which will lead this job exit when it's retry times beyond the limitation.
+                return Err(DdlPlanError::plain_refusal("[ddl] add partition wait for tiflash replica to complete"));
+            }
+            Ok(false) => {}
+        }
+        // When TiFlash Replica is ready, we must move them into `AvailablePartitionIDs`.
+        // Since onUpdateFlashReplicaStatus cannot see the partitions yet (not public)
+        let mut replica = replica.write();
+        let mut ids = replica.available_partition_ids.iter().copied().collect::<Vec<_>>();
+        ids.extend(get_partition_ids_from_definitions(&adding));
+        replica.available_partition_ids = ids.into();
+    }
+    set_index_states(info, |index| {
+        (index.state == SchemaState::DELETE_ONLY).then_some(SchemaState::WRITE_ONLY)
+    });
+    set_reorganize_partition_progress(&active.job, info, 0.2);
+    Ok(reorg_part_rollback("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback2").map_or(Ok(()), Err))
+}
+
+/// Gives each index `state` answers one for that state.
+fn set_index_states(info: &TableInfo, state: impl Fn(&IndexInfo) -> Option<SchemaState>) {
+    for index in info.indices.iter_deref() {
+        let mut index = index.write();
+        if let Some(state) = state(&index) {
+            index.state = state;
+        }
+    }
+}
+
+/// Go `startReorganizePartitionBackfill`: every node writes the new partitions
+/// before the snapshot the rows are copied from is taken.
+fn start_reorganize_partition_backfill(job: &mut Job, info: &TableInfo) {
+    job.snapshot_version = 0;
+    set_index_states(info, |index| {
+        (index.state == SchemaState::WRITE_ONLY).then_some(SchemaState::WRITE_REORGANIZATION)
+    });
+    set_reorganize_partition_progress(job, info, 0.3);
+}
+
+/// Go `backfillReorganizePartition`: the rows copied into the new partitions,
+/// then the new definitions and indexes in place of the old, which stay for
+/// double writes.
+fn backfill_reorganize_partition(
+    txn: &mut JobTxn<'_>,
+    active: &mut ActiveDdlJob,
+    info: &TableInfo,
+    part_names: &[String],
+    reorg_outcome: Option<&ReorgOutcome>,
+) -> Result<PartitionReorgWork, DdlPlanError> {
+    reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail1")?;
+    if let Some(error) = reorg_part_rollback("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback3") {
+        return Ok(PartitionReorgWork::Failed(error));
+    }
+    let work = do_partition_reorg_work(txn, active, info, reorg_outcome)?;
+    if !matches!(work, PartitionReorgWork::Done) {
+        return Ok(work);
+    }
+    if let Some(error) = reorg_part_rollback("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback4") {
+        return Ok(PartitionReorgWork::Failed(error));
+    }
+    let mut partition = reorganized_partition(info).write();
+    set_index_states(info, |index| match get_partition_index_role(&partition, index.id) {
+        // Newly created index, replacing old unique/global index.
+        PartitionIndexRole::New => Some(SchemaState::PUBLIC),
+        // Not visible any longer, but kept up to date in case of a rollback.
+        PartitionIndexRole::Old => Some(SchemaState::WRITE_ONLY),
+        PartitionIndexRole::Unchanged => None,
+    });
+    let replaced = get_replaced_partition_ids(part_names, &partition).map_err(DdlPlanError::from_mysql_error)?;
+    let reorganized = get_reorganized_definitions(
+        partition.definitions.snapshot(),
+        partition.adding_definitions.snapshot(),
+        &replaced,
+    );
+    partition.num = reorganized.len() as u64;
+    partition.definitions = reorganized.into();
+    if active.job.type_ != ActionType::ACTION_REORGANIZE_PARTITION {
+        swap_partitioning(&mut partition);
+    }
+    drop(partition);
+    reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail2")?;
+    Ok(PartitionReorgWork::Done)
+}
+
+/// Go's three assignments that exchange a table's partitioning with the one
+/// ALTER TABLE ... PARTITION BY or REMOVE PARTITIONING gives it.
+fn swap_partitioning(partition: &mut PartitionInfo) {
+    std::mem::swap(&mut partition.partition_type, &mut partition.ddl_type);
+    std::mem::swap(&mut partition.expr, &mut partition.ddl_expr);
+    std::mem::swap(&mut partition.columns, &mut partition.ddl_columns);
+}
+
+/// Go `retireReorganizePartitionIndexes`: the replaced indexes only take
+/// deletions for one more version, so no node adds an entry behind the delete
+/// range that clears them. From public on the job no longer rolls back.
+fn retire_reorganize_partition_indexes(active: &mut ActiveDdlJob, info: &TableInfo) -> Result<(), DdlPlanError> {
+    let partition = reorganized_partition(info).read();
+    set_index_states(info, |index| {
+        (get_partition_index_role(&partition, index.id) == PartitionIndexRole::Old)
+            .then_some(SchemaState::DELETE_ONLY)
+    });
+    reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail3")
+}
+
+/// Go `finishReorganizePartition`: the old partitions and indexes leave the
+/// table, their ids kept for the delete range, and the job finishes.
+fn finish_reorganize_partition(
+    txn: &mut JobTxn<'_>,
+    active: &mut ActiveDdlJob,
+    mut info: TableInfo,
+    args: GoShared<tidb_model::TablePartitionArgs>,
+    part_info: &PartitionInfo,
+) -> Result<DdlWrite, DdlPlanError> {
+    let (dropped, added) = {
+        let mut partition = reorganized_partition(&info).write();
+        partition.ddl_state = SchemaState::NONE;
+        partition.ddl_action = ActionType::ACTION_NONE;
+        partition.original_partition_ids_order = Default::default();
+        (
+            std::mem::take(&mut partition.dropping_definitions).snapshot(),
+            std::mem::take(&mut partition.adding_definitions).snapshot(),
+        )
+    };
+    let mut physical_table_ids = get_partition_ids_from_definitions(&dropped);
+    let new_partition_ids = get_partition_ids_from_definitions(&part_info.definitions.snapshot());
+    remove_replaced_partition_indexes(&mut info, &args);
+    reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail4")?;
+    let mut old_table_id = 0;
+    if active.job.type_ != ActionType::ACTION_REORGANIZE_PARTITION {
+        // The statistics move from the old table id to the new one.
+        old_table_id = info.id;
+        recreate_table_for_partitioning_change(
+            txn,
+            &active.job,
+            &mut info,
+            part_info.new_table_id,
+            &mut physical_table_ids,
+        )?;
+        super::masking_policy::update_masking_policy_table_id(txn, old_table_id, info.id)?;
+    }
+    // The bundles of the final partitions.
+    let bundles = alter_table_partition_bundles(txn, &info, Vec::new())?;
+    reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail5")?;
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/updateVersionAndTableInfoErrInStateDeleteReorganization").is_some() {
+        return Err(DdlPlanError::plain_refusal("Injected error in StateDeleteReorganization"));
+    }
+    {
+        let args = args.write();
+        args.old_physical_table_ids.set(GoSharedSlice::from_vec(physical_table_ids));
+        args.new_partition_ids.set(GoSharedSlice::from_vec(new_partition_ids));
+    }
+    active.job.schema_state = SchemaState::NONE;
+    let mut write = update_version_and_table_info(txn, active, &mut info, true)?;
+    write.placement_bundles = bundles;
+    let event = new_stats_ddl_event_for_job(active.job.type_, old_table_id, &info, added, dropped)?;
+    async_notify_event(txn, event, &active.job, NO_SUB_JOB)?;
+    active.job.finish_table_job(
+        JobState::DONE,
+        SchemaState::NONE,
+        write.schema_version,
+        Some(GoShared::new(info)),
+    );
+    // A delete range is enqueued when the job finishes.
+    active.job.fill_finished_args(Some(args));
+    Ok(write)
+}
+
+/// Go `removeReplacedPartitionIndexes`.
+fn remove_replaced_partition_indexes(info: &mut TableInfo, args: &GoShared<tidb_model::TablePartitionArgs>) {
+    let drop_indices = info
+        .indices
+        .iter_deref()
+        .filter(|index| index.read().state == SchemaState::DELETE_ONLY)
+        .collect::<Vec<_>>();
+    let args = args.write();
+    let mut old_global_indexes = args.old_global_indexes.get().snapshot();
+    old_global_indexes.extend(remove_partition_indexes(info, &drop_indices));
+    args.old_global_indexes.set(GoSharedSlice::from_vec(old_global_indexes));
+}
+
+/// Go `recreateTableForPartitioningChange`: the table under its new id, with
+/// its auto-ID counters; the old id joins the ones the delete range clears.
+fn recreate_table_for_partitioning_change(
+    txn: &mut JobTxn<'_>,
+    job: &Job,
+    info: &mut TableInfo,
+    new_table_id: i64,
+    physical_table_ids: &mut Vec<i64>,
+) -> Result<(), DdlPlanError> {
+    let old_table_id = info.id;
+    let meta = txn.meta();
+    let meta_error = |error| job_meta_error(&meta, error);
+    let auto_ids = meta.auto_ids(job.schema_id, old_table_id).get().map_err(meta_error)?;
+    meta.drop_table_or_view(job.schema_id, old_table_id).map_err(meta_error)?;
+    info.id = new_table_id;
+    // A table without partitions was its own first partition.
+    if physical_table_ids.first() != Some(&old_table_id) {
+        physical_table_ids.push(old_table_id);
+    }
+    if job.type_ == ActionType::ACTION_REMOVE_PARTITIONING {
+        info.partition = None;
+    } else {
+        reorganized_partition(info).write().clear_reorg_intermediate_info();
+    }
+    meta.auto_ids(job.schema_id, info.id).put(auto_ids).map_err(meta_error)?;
+    meta.create_table_or_view(job.schema_id, info).map_err(meta_error)
+}
+
+/// Go `newStatsDDLEventForJob`.
+fn new_stats_ddl_event_for_job(
+    job_type: ActionType,
+    old_table_id: i64,
+    info: &TableInfo,
+    added: Vec<PartitionDefinition>,
+    dropped: Vec<PartitionDefinition>,
+) -> Result<SchemaChangeEvent, DdlPlanError> {
+    let info = info.clone_like_go();
+    match job_type {
+        ActionType::ACTION_REORGANIZE_PARTITION => Ok(SchemaChangeEvent::reorganize_partitions(
+            info,
+            event_partition_info(added),
+            event_partition_info(dropped),
         )),
+        ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
+            Ok(SchemaChangeEvent::new_add_partitioning_event(old_table_id, info, event_partition_info(added)))
+        }
+        ActionType::ACTION_REMOVE_PARTITIONING => {
+            Ok(SchemaChangeEvent::remove_partitioning(old_table_id, info, event_partition_info(dropped)))
+        }
+        _ => Err(DdlPlanError::plain_refusal(format!("unknown job type: {job_type}"))),
     }
 }
 
@@ -971,17 +983,16 @@ enum PartitionReorgWork {
 /// The partitions and indexes each reorganization phase covers.
 fn phase_scope(info: &TableInfo, phase: PartitionReorgPhase) -> (Vec<i64>, Vec<i64>) {
     let partition = info.partition.as_ref().expect("a reorganized table").read();
-    let ids = |definitions: &GoSharedSlice<tidb_model::partition::PartitionDefinition>| {
+    let ids = |definitions: &GoSharedSlice<PartitionDefinition>| {
         definitions
             .snapshot()
             .iter()
             .map(|definition| definition.id)
             .collect::<Vec<_>>()
     };
-    let changed = changed_indexes(&partition);
     match phase {
         PartitionReorgPhase::CopyRows => (ids(&partition.dropping_definitions), Vec::new()),
-        // Every index but the replaced ones (`DDLChangedIndex` false) and a
+        // Every index but the replaced ones and a
         // clustered PRIMARY KEY: "A clustered PRIMARY KEY has no index KV of
         // its own, the record written by the data copy phase is the index."
         PartitionReorgPhase::AddingIndexes => (
@@ -990,7 +1001,7 @@ fn phase_scope(info: &TableInfo, phase: PartitionReorgPhase) -> (Vec<i64>, Vec<i
                 .iter_deref()
                 .filter(|index| !(index.read().primary && info.has_clustered_index()))
                 .map(|index| index.read().id)
-                .filter(|id| changed.get(id) != Some(&false))
+                .filter(|id| get_partition_index_role(&partition, *id) != PartitionIndexRole::Old)
                 .collect(),
         ),
         // The new global indexes, over the partitions neither added nor
@@ -1025,7 +1036,7 @@ fn phase_scope(info: &TableInfo, phase: PartitionReorgPhase) -> (Vec<i64>, Vec<i
 /// between steps.
 fn do_partition_reorg_work(
     snapshot: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    active: &mut ActiveDdlJob,
     info: &TableInfo,
     outcome: Option<&ReorgOutcome>,
 ) -> Result<PartitionReorgWork, DdlPlanError> {
@@ -1033,7 +1044,7 @@ fn do_partition_reorg_work(
     if let Some(meta) = &active.job.reorg_meta {
         meta.write().reorg_type = tidb_model::ReorgType::TXN;
     }
-    let request = |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    let request = |active: &ActiveDdlJob,
                    phase: PartitionReorgPhase,
                    stage: ReorgStageRequest| {
         let (physical_ids, index_ids) = phase_scope(info, phase);
@@ -1070,7 +1081,7 @@ fn do_partition_reorg_work(
         PartitionReorgPhase::AddingIndexes => Some(PartitionReorgPhase::UntouchedGlobalIndexes),
         PartitionReorgPhase::UntouchedGlobalIndexes => None,
     };
-    let start_from = |active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    let start_from = |active: &mut ActiveDdlJob,
                       mut phase: Option<PartitionReorgPhase>| {
         while let Some(current) = phase {
             if has_work(current) {
@@ -1169,114 +1180,113 @@ fn do_partition_reorg_work(
 
 /// Go's `reorgPartFail*` failpoints: "Failures will retry, then do
 /// rollback" -- the error counts half the error limit.
-fn reorg_part_fail(active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob, path: &str) -> Option<DdlPlanError> {
+fn reorg_part_fail(active: &mut ActiveDdlJob, path: &str) -> Result<(), DdlPlanError> {
     if !tidb_failpoint::eval(path).is_some_and(|val| val.bool()) {
-        return None;
+        return Ok(());
     }
     active.job.error_count += tidb_vardef::ddl_error_count_limit() / 2;
-    let name = path.rsplit('/').next().unwrap_or(path);
-    Some(DdlPlanError::plain_refusal(format!("Injected error by {name}")))
+    Err(injected_error(path))
 }
 
-/// Go `rollbackReorganizePartitionWithErr` (`convertReorgPartitionJob2RollbackJob`):
-/// the job turns to roll back, the adding partitions to be dropped by
-/// `rollbackLikeDropPartition`.
+/// `Injected error by <failpoint>`.
+fn injected_error(path: &str) -> DdlPlanError {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    DdlPlanError::plain_refusal(format!("Injected error by {name}"))
+}
+
+/// Go `rollbackReorganizePartitionWithErr`.
 fn rollback_reorganize_partition_with_err(
     txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    args: &GoShared<tidb_model::TablePartitionArgs>,
-    error: DdlPlanError,
+    active: &mut ActiveDdlJob,
+    otherwise_err: DdlPlanError,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     if active.job.schema_state == SchemaState::NONE {
-        return Err(cancel_ddl_job(active, error));
+        return Err(cancel_ddl_job(active, otherwise_err));
     }
-    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
-    let partition = info
-        .partition
-        .clone()
-        .expect("a reorganizing table is partitioned");
-    let (part_names, changed, ddl_state) = {
-        let current = partition.read();
-        (
-            current
-                .adding_definitions
-                .snapshot()
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
+    convert_reorg_partition_job_2_rollback_job(txn, active, otherwise_err, info)
+}
+
+/// Go `restoreOriginalPartitionDefinitions`: the original partitions in their
+/// original order, which for a LIST table only the recorded ids give. A new
+/// partition may have the name of an old one, so they are matched by id.
+fn restore_original_partition_definitions(
+    original_ids: &[i64],
+    current: &[PartitionDefinition],
+    dropping: &[PartitionDefinition],
+) -> Result<Vec<PartitionDefinition>, DdlPlanError> {
+    original_ids
+        .iter()
+        .map(|id| {
+            dropping
                 .iter()
-                .map(|definition| definition.name.lowercase().to_owned())
-                .collect::<Vec<_>>(),
-            changed_indexes(&current),
-            current.ddl_state,
-        )
-    };
-    for index in info.indices.iter_deref() {
-        let mut index = index.write();
-        match changed.get(&index.id) {
-            None => {}
-            // `partitionIndexOld`: revert the non-public state.
-            Some(false) => {
-                if ddl_state == SchemaState::DELETE_REORGANIZATION {
-                    index.state = SchemaState::PUBLIC;
-                }
-            }
-            // `partitionIndexNew`: a copy may be public in delete
-            // reorganization, so it keeps taking writes for one more schema
-            // version; `rollbackLikeDropPartition` then moves it to delete
-            // only and removes it. A copy still in delete only never took
-            // writes and stays as is.
-            Some(true) => {
-                if index.state != SchemaState::DELETE_ONLY {
-                    index.state = SchemaState::WRITE_ONLY;
-                }
-            }
-        }
-    }
-    if ddl_state == SchemaState::DELETE_REORGANIZATION {
-        let mut current = partition.write();
+                .chain(current)
+                .find(|definition| definition.id == *id)
+                .map(PartitionDefinition::clone_like_go)
+                .ok_or_else(|| {
+                    DdlPlanError::plain_refusal(format!(
+                        "Internal error, failed to find original partition definitions: missing partition ID {id}"
+                    ))
+                })
+        })
+        .collect()
+}
+
+/// Go `convertReorgPartitionJob2RollbackJob`: the job turns to roll back, the
+/// adding partitions to be dropped by `rollbackLikeDropPartition`.
+fn convert_reorg_partition_job_2_rollback_job(
+    txn: &mut JobTxn<'_>,
+    active: &mut ActiveDdlJob,
+    otherwise_err: DdlPlanError,
+    mut info: TableInfo,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let shared = reorganized_partition(&info).clone();
+    let mut partition = shared.write();
+    let part_names = partition
+        .adding_definitions
+        .snapshot()
+        .iter()
+        .map(|definition| definition.name.lowercase().into())
+        .collect::<Vec<_>>();
+    let new_is_public = partition.ddl_state == SchemaState::DELETE_REORGANIZATION;
+    set_index_states(&info, |index| match get_partition_index_role(&partition, index.id) {
+        PartitionIndexRole::Old if new_is_public => Some(SchemaState::PUBLIC),
+        // A copy may be public in delete reorganization, so it keeps taking
+        // writes for one more schema version; `rollbackLikeDropPartition` then
+        // moves it to delete only and removes it. A copy still in delete only
+        // never took writes and stays as is.
+        PartitionIndexRole::New if index.state != SchemaState::DELETE_ONLY => Some(SchemaState::WRITE_ONLY),
+        _ => None,
+    });
+    if new_is_public {
+        // The old partitions are still double written: back to them.
         if active.job.type_ == ActionType::ACTION_REORGANIZE_PARTITION {
-            // Back to the original order, which only
-            // `OriginalPartitionIDsOrder` records for a LIST table.
-            let definitions = current.definitions.snapshot();
-            let dropping = current.dropping_definitions.snapshot();
-            let order = current.original_partition_ids_order.snapshot();
-            let mut restored = Vec::with_capacity(order.len());
-            for id in &order {
-                if let Some(definition) = definitions
-                    .iter()
-                    .chain(dropping.iter())
-                    .find(|definition| definition.id == *id)
-                {
-                    restored.push(definition.clone_like_go());
-                }
-            }
-            if restored.len() != order.len() {
-                return Err(DdlPlanError::Encode(
-                    "Internal error, failed to find original partition definitions".to_owned(),
-                ));
-            }
-            current.definitions = restored.into();
+            let restored = restore_original_partition_definitions(
+                &partition.original_partition_ids_order.snapshot(),
+                &partition.definitions.snapshot(),
+                &partition.dropping_definitions.snapshot(),
+            )?;
+            partition.definitions = restored.into();
         } else {
-            let current = &mut *current;
-            std::mem::swap(&mut current.partition_type, &mut current.ddl_type);
-            std::mem::swap(&mut current.expr, &mut current.ddl_expr);
-            std::mem::swap(&mut current.columns, &mut current.ddl_columns);
-            current.definitions = current.dropping_definitions.clone();
+            swap_partitioning(&mut partition);
+            partition.definitions = partition.dropping_definitions.clone();
         }
-        current.num = current.definitions.len() as u64;
+        partition.num = partition.definitions.len() as u64;
         // One state back: other sessions may see the new partitions.
         active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
-        current.ddl_state = SchemaState::WRITE_REORGANIZATION;
+        partition.ddl_state = SchemaState::WRITE_REORGANIZATION;
     }
-    args.read().part_names.set(GoSharedSlice::from_vec(
-        part_names.into_iter().map(Into::into).collect(),
-    ));
-    active.job.fill_args(Some(args.clone()));
+    drop(partition);
+    let args = job_args(active, tidb_model::get_table_partition_args)?;
+    args.read().part_names.set(GoSharedSlice::from_vec(part_names));
+    active.job.fill_args(Some(args));
     let write = update_version_and_table_info(txn, active, &mut info, true)?;
     active.job.state = JobState::ROLLINGBACK;
     super::step_savepoint::keep_rollback_transition(txn, write.schema_version);
     Ok(PersistedDdlActionStep {
         write,
         update_raw_args: true,
-        run_error: Some(error),
+        run_error: Some(otherwise_err),
         reorg: None,
     })
 }
@@ -1285,7 +1295,7 @@ fn rollback_reorganize_partition_with_err(
 /// destroyed, so the job rolls on.
 pub(super) fn on_rollback_reorganize_partition(
     txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    active: &mut ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_table_partition_args)?;
     if active.job.schema_state == SchemaState::PUBLIC {
@@ -1293,8 +1303,128 @@ pub(super) fn on_rollback_reorganize_partition(
         return Ok(job_control_step(&active.job));
     }
     txn.set_job_args(&args);
-    rollback_reorganize_partition_with_err(txn, active, &args, DdlPlanError::from(
+    rollback_reorganize_partition_with_err(txn, active, DdlPlanError::from(
             tidb_dbterror::ERR_CANCELLED_DDL_JOB
                 .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table_info(sql: &str) -> TableInfo {
+        let tidb_ast::Stmt::Ddl(ddl) = tidb_parser::parse(sql).unwrap() else { panic!("{sql} is DDL") };
+        let tidb_ast::DdlStmt::CreateTable(create) = ddl.as_ref() else { panic!("{sql} creates a table") };
+        tidb_ddl_build::table_info_build::build_table_info_from_ast(
+            create,
+            "utf8mb4",
+            "utf8mb4_bin",
+            &tidb_metabuild::Context::new([]),
+            false,
+        )
+        .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
+    }
+
+    fn job(action: ActionType) -> ActiveDdlJob {
+        let mut job = Job::default();
+        job.type_ = action;
+        ActiveDdlJob::from_job(job)
+    }
+
+    /// The index can have changed since the statement was admitted. A unique
+    /// index that is to be LOCAL without every partition column could not keep
+    /// its rows unique, so the owner refuses it.
+    #[test]
+    fn a_unique_index_without_the_partition_columns_must_be_global() {
+        let hash_a = |global| PartitionInfo {
+            partition_type: tidb_ast::PartitionType::HASH,
+            expr: "`a`".to_owned(),
+            enable: true,
+            ddl_update_indexes: vec![tidb_model::partition::UpdateIndexInfo {
+                index_name: "UK".to_owned(),
+                global,
+            }]
+            .into(),
+            ..PartitionInfo::default()
+        };
+        let table = |key: &str| {
+            let mut info = table_info(&format!(
+                "create table t (a int, b int, unique key uk({key}) global) partition by hash(a + b) partitions 2"
+            ));
+            info.max_index_id = 1;
+            info
+        };
+        let states = |info: &TableInfo| {
+            let partition = reorganized_partition(info).read();
+            info.indices
+                .iter_deref()
+                .map(|index| {
+                    let index = index.read();
+                    (index.id, index.state, index.global, get_partition_index_role(&partition, index.id))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut info = table("b");
+        let before = states(&info);
+        let mut active = job(ActionType::ACTION_ALTER_TABLE_PARTITIONING);
+        let error = prepare_reorganize_partition_indexes(&mut active, &mut info, &hash_a(false)).unwrap_err();
+        assert!(error.to_string().contains("Global Index is needed for index 'uk'"), "{error}");
+        assert_eq!(active.job.state, JobState::CANCELLED);
+        assert_eq!(states(&info), before);
+
+        for (action, key, part_info, global) in [
+            (ActionType::ACTION_ALTER_TABLE_PARTITIONING, "b", hash_a(true), true),
+            (ActionType::ACTION_ALTER_TABLE_PARTITIONING, "a, b", hash_a(false), false),
+            (ActionType::ACTION_REMOVE_PARTITIONING, "b", PartitionInfo::default(), false),
+        ] {
+            let mut info = table(key);
+            prepare_reorganize_partition_indexes(&mut job(action), &mut info, &part_info).unwrap();
+            assert_eq!(
+                states(&info),
+                [
+                    (1, SchemaState::PUBLIC, true, PartitionIndexRole::Old),
+                    (2, SchemaState::DELETE_ONLY, global, PartitionIndexRole::New),
+                ],
+                "{action} {key}"
+            );
+        }
+    }
+
+    fn definition(id: i64, name: &str, value: &str) -> PartitionDefinition {
+        PartitionDefinition {
+            id,
+            name: CiString::new(name.to_owned()),
+            in_values: vec![vec![value.to_owned()].into()].into(),
+            ..PartitionDefinition::default()
+        }
+    }
+
+    /// Go `TestRestoreOriginalPartitionDefinitions`.
+    #[test]
+    fn test_restore_original_partition_definitions() {
+        let current = [
+            definition(100, "p1", "10"),
+            definition(10, "p0", "0"),
+            definition(30, "p2", "2"),
+            definition(101, "p3", "30"),
+            definition(50, "p4", "4"),
+            definition(102, "p5", "50"),
+        ];
+        let dropping = [definition(20, "p1", "1"), definition(40, "p3", "3")];
+        let restored = restore_original_partition_definitions(&[10, 20, 30, 40, 50], &current, &dropping).unwrap();
+        let restored = restored
+            .iter()
+            .map(|def| (def.id, def.name.lowercase().to_owned(), def.in_values.snapshot()[0].snapshot()))
+            .collect::<Vec<_>>();
+        let expected = [(10, "p0", "0"), (20, "p1", "1"), (30, "p2", "2"), (40, "p3", "3"), (50, "p4", "4")]
+            .map(|(id, name, value)| (id, name.to_owned(), vec![value.to_owned()]));
+        assert_eq!(restored, expected);
+
+        let error =
+            restore_original_partition_definitions(&[1, 2, 3], &[definition(1, "", "")], &[definition(3, "", "")])
+                .unwrap_err();
+        assert!(error.to_string().contains("missing partition ID 2"), "{error}");
+    }
 }

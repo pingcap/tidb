@@ -1154,96 +1154,48 @@ pub fn reject_duplicate_index_columns(
 }
 
 
-/// One column of the table an index is built over, as Go
-/// `checkCreateGlobalIndex` reads it.
-pub struct IndexedTableColumn<'a> {
-    /// The column's name.
-    pub name: &'a str,
-    /// The column's type.
-    pub field_type: &'a tidb_datatype::FieldType,
-    /// Whether it is a VIRTUAL generated column (an expression part's hidden
-    /// column is one).
-    pub virtual_generated: bool,
-}
-
 /// Go `checkCreateGlobalIndex`: GLOBAL needs a partitioned table; a unique
-/// index on one must cover every column the partition expression reads
-/// unless it is GLOBAL (`checkPartitionKeysConstraint`, 8264); and a global
-/// index over a prefix or virtual part warns that auto analyze skips it.
-/// `partition_offsets` is `None` for an unpartitioned table.
+/// index on one must have every column of the partitioning unless it is
+/// GLOBAL; and a global index over a prefix or virtual part warns that auto
+/// analyze skips it.
 ///
 /// # Errors
 ///
 /// 8200 for GLOBAL on an unpartitioned table, 8264 for an uncovered unique
 /// key.
-#[allow(clippy::too_many_arguments)]
 pub fn check_create_global_index(
+    append_warning: &mut dyn FnMut(WarnErr),
+    table: &TableInfo,
     index_name: &str,
+    index_columns: &tidb_model::GoSharedPointerSlice<IndexColumn>,
     unique: bool,
     global: bool,
-    partition_offsets: Option<&[usize]>,
-    columns: &[IndexedTableColumn<'_>],
-    offsets: &[usize],
-    prefix_lengths: &[i64],
-    expression_parts: &[bool],
-    ctx: &tidb_metabuild::Context,
 ) -> Result<(), MysqlError> {
-    if global && partition_offsets.is_none() {
+    let partition = table.get_partition_info();
+    if global && partition.is_none() {
         return Err(MysqlError::from_terror(
-            &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX
-                .gen_with_stack("Unsupported Global Index on non-partitioned table"),
+            &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
+                .gen_with_stack_by_args(&["Global Index on non-partitioned table".into()]),
         ));
     }
-    if global {
-        warn_global_index_needs_manual_analyze(
-            ctx,
-            index_name,
-            offsets
-                .iter()
-                .zip(prefix_lengths)
-                .zip(expression_parts.iter().chain(std::iter::repeat(&false)))
-                .map(|((offset, prefix), expression)| {
-                    // Go reads `tblInfo.Columns[col.Offset]`; an expression
-                    // part's hidden column is not in the table yet and still
-                    // carries `Offset` 0, so Go judges the first column.
-                    let column = if *expression {
-                        columns.first()
-                    } else {
-                        columns.get(*offset)
-                    };
-                    column.is_none_or(|column| column.virtual_generated)
-                        || *prefix != tidb_datatype::UNSPECIFIED_LENGTH
-                }),
-        );
-    }
-    if let Some(partition_offsets) = partition_offsets.filter(|_| unique && !global) {
-        if !partition_offsets
-            .iter()
-            .all(|offset| crate::table_partition::check_unique_key_include_part_key(offsets, prefix_lengths, *offset))
-        {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_GLOBAL_INDEX_NOT_EXPLICITLY_SET
-                    .gen_with_stack_by_args(&[index_name.to_owned().into()]),
+    if let Some(partition) = partition.filter(|_| unique) {
+        let includes_all =
+            crate::table_partition::check_partition_keys_constraint(&partition.read(), index_columns, table)?;
+        if !includes_all && !global {
+            return Err(MysqlError::from_terror(
+                &tidb_dbterror::ERR_GLOBAL_INDEX_NOT_EXPLICITLY_SET.gen_with_stack_by_args(&[index_name.into()]),
             ));
         }
     }
-    Ok(())
-}
-
-/// Go `validateGlobalIndexWithGeneratedColumns`: auto analyze cannot
-/// sample a global index with a prefix or virtual generated part, so Go
-/// warns once (`ErrWarnGlobalIndexNeedManuallyAnalyze`).
-pub fn warn_global_index_needs_manual_analyze(
-    ctx: &tidb_metabuild::Context,
-    index_name: &str,
-    mut part_is_prefix_or_virtual: impl Iterator<Item = bool>,
-) {
-    if part_is_prefix_or_virtual.any(|flag| flag) {
-        ctx.append_warning(tidb_context::WarnErr::Terror(
-            tidb_dbterror::ERR_WARN_GLOBAL_INDEX_NEED_MANUALLY_ANALYZE
-                .fast_gen_by_args(&[index_name.into()]),
-        ));
+    if global {
+        crate::table_info_build::validate_global_index_with_generated_columns(
+            append_warning,
+            table,
+            index_name,
+            index_columns,
+        );
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1398,57 +1350,34 @@ pub fn build_index_info(
     // Go `checkAddColumnTooManyColumns(len(t.Cols()) + len(hiddenCols))`
     // (`pkg/ddl/executor.go:4910`), before the key parts are built.
     crate::table_info_build::check_too_many_columns(public_columns + hidden_columns)?;
-    let (columns, offsets, prefix_lengths) =
-        resolve_index_columns(info, &mut added, Some(&context.metabuild_context()))?;
+    resolve_index_columns(info, &mut added, Some(&context.metabuild_context()))?;
     if added.primary {
         check_pk_columns(info, &added)?;
     }
-    let indexed = columns
-        .iter()
-        .map(|column| IndexedTableColumn {
-            name: column.name.original(),
-            field_type: &column.field_type,
-            virtual_generated: !column.generated_expr_string.is_empty() && !column.generated_stored,
-        })
-        .collect::<Vec<_>>();
-    let partition_offsets = match info.partition.as_ref() {
-        Some(partition) => {
-            let stored_columns = info.columns.iter_deref().collect::<Vec<_>>();
-            let spec = tidb_table::table_from_meta::partition_spec_for(info.name.original(), &stored_columns, &partition.read())
-                .map_err(DdlAdmissionError::from_mysql_error)?;
-            let mut partition_offsets = Vec::with_capacity(spec.dependencies.len());
-            for dependency in &spec.dependencies {
-                let Some(offset) = columns
-                    .iter()
-                    .position(|column| column.name.original().go_lower_eq(dependency))
-                else {
-                    return Err(DdlAdmissionError::plain(format!(
-                            "the partition expression of `{}` reads column `{dependency}`, \
-                             which the table does not define",
-                            info.name.original()
-                        ),
-                    ));
-                };
-                partition_offsets.push(offset);
-            }
-            Some(partition_offsets)
-        }
-        None => None,
-    };
-    let expression_parts = expressions
-        .iter()
-        .map(Option::is_some)
-        .collect::<Vec<_>>();
-    crate::index::check_create_global_index(
+    // An expression part's hidden column has no offset in the table yet when
+    // Go checks the index, so Go judges the table's first column for it.
+    let judged = tidb_model::GoSharedPointerSlice::from_handles(
+        added
+            .columns
+            .iter_deref()
+            .zip(expressions)
+            .map(|(part, expression)| {
+                let mut part = part.read().clone();
+                if expression.is_some() {
+                    part.offset = 0;
+                }
+                Some(tidb_model::GoShared::new(part))
+            })
+            .collect(),
+    );
+    let warnings = context.metabuild_context();
+    check_create_global_index(
+        &mut |warning| warnings.append_warning(warning),
+        info,
         name,
+        &judged,
         added.unique,
         added.global,
-        partition_offsets.as_deref(),
-        &indexed,
-        &offsets,
-        &prefix_lengths,
-        &expression_parts,
-        &context.metabuild_context(),
     )
     .map_err(admission)?;
     added.comment = crate::validate_comment_length(
@@ -1478,12 +1407,12 @@ pub fn check_pk_columns(info: &TableInfo, index: &IndexInfo) -> Result<(), DdlAd
 
 /// The call of `buildIndexColumns` in Go `BuildIndexInfo`, over the table's columns, the new
 /// hidden ones included: the index's key parts resolved to their columns and
-/// normalized lengths. Returns the columns, each part's offset and length.
+/// normalized lengths.
 pub fn resolve_index_columns(
     info: &TableInfo,
     added: &mut IndexInfo,
     ctx: Option<&tidb_metabuild::Context>,
-) -> Result<(Vec<tidb_model::ColumnInfo>, Vec<usize>, Vec<i64>), DdlAdmissionError> {
+) -> Result<(), DdlAdmissionError> {
     // Go's `IndexColumn.Offset` is a position in `TableInfo.Columns`, and the
     // loader reads it back that way, so it is resolved against the table
     // rather than trusted from the statement.
@@ -1492,14 +1421,10 @@ pub fn resolve_index_columns(
         .iter_deref()
         .map(|column| column.read().clone_like_go())
         .collect::<Vec<_>>();
-    let mut offsets = Vec::with_capacity(added.columns.len());
     let mut specs: Vec<(String, i64)> = Vec::with_capacity(added.columns.len());
     for part in added.columns.iter_deref() {
         let part = part.read();
-        let Some(offset) = columns
-            .iter()
-            .position(|column| column.name.lowercase() == part.name.lowercase())
-        else {
+        if !columns.iter().any(|column| column.name.lowercase() == part.name.lowercase()) {
             // Go `buildIndexColumns`' `GenWithStack("column does not exist: %s")`.
             return Err(DdlAdmissionError::from_terror(
                 &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS.gen_with_stack(format!(
@@ -1507,8 +1432,7 @@ pub fn resolve_index_columns(
                     part.name.original()
                 )),
             ));
-        };
-        offsets.push(offset);
+        }
         specs.push((part.name.original().to_owned(), part.length));
     }
     let specs = specs
@@ -1537,11 +1461,7 @@ pub fn resolve_index_columns(
         // normalized one `buildIndexColumns` settled.
         part.length = built.length;
     }
-    let prefix_lengths = index_columns
-        .iter()
-        .map(|part| part.length)
-        .collect::<Vec<_>>();
-    Ok((columns, offsets, prefix_lengths))
+    Ok(())
 }
 
 /// The index a `CREATE INDEX` names before `BuildIndexInfo` resolves it

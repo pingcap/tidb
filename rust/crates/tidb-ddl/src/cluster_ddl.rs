@@ -792,33 +792,32 @@ impl LabelRuleSteps {
         Ok(())
     }
 
-    /// A partition job's label step, from the table before and after it.
-    /// Go's `alterTableLabelRule` puts with "failed to notify PD label rule";
-    /// `dropLabelRules` and the truncate patch wrap with the plural context.
-    fn partition(
-        &mut self,
-        schema: &str,
-        before: &TableInfo,
-        after: &TableInfo,
-        job: label_rules::PartitionLabelJob,
-    ) -> Result<(), DdlPlanError> {
-        let writes = label_rules::partition_label_writes(
+    /// Go `dropLabelRules`, with the context both its callers wrap it in.
+    fn drop_label_rules(&mut self, schema: &str, table: &TableInfo, part_names: &[String]) -> Result<(), DdlPlanError> {
+        let write = label_rules::drop_label_rules(
+            &self.codec,
+            &schema.go_to_lower(),
+            table.name.lowercase(),
+            part_names,
+        );
+        self.push(write, Some(LABEL_RULES_NOTIFY_ERROR))
+    }
+
+    /// Go `alterTableLabelRule`: the table's rule, when it has one, over
+    /// `ids`.
+    fn alter_table_label_rule(&mut self, schema: &str, table: &TableInfo, ids: &[i64]) -> Result<(), DdlPlanError> {
+        let write = label_rules::alter_table_label_rule(
             &self.codec,
             self.manager(),
             &schema.go_to_lower(),
-            &LabelRuleTable::from_table_info(before),
-            &LabelRuleTable::from_table_info(after),
-            job,
+            table.name.lowercase(),
+            ids,
         )
         .map_err(|error| pd_step_error(None, error))?;
-        for write in writes {
-            let context = match write {
-                LabelRuleWrite::Put(_) => "failed to notify PD label rule",
-                LabelRuleWrite::Patch(_) => LABEL_RULES_NOTIFY_ERROR,
-            };
-            self.push(write, Some(context))?;
+        match write {
+            Some(write) => self.push(write, Some("failed to notify PD label rule")),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 

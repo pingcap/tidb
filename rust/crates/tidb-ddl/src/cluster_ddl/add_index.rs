@@ -2228,29 +2228,26 @@ fn plan_rollback_add_index(
     }
 }
 
-/// Go `DropIndexColumnFlag`, `RemoveDependentHiddenColumns` and
-/// `removeIndexInfo` for the table's index `index_id`. A hidden column another
-/// index still uses (a copy of the index a partition reorganization made)
-/// stays.
-pub(super) fn remove_index_and_hidden_columns(info: &mut TableInfo, index_id: i64) {
-    let Some(index) = info.indices.iter_deref().find(|index| index.read().id == index_id) else {
-        return;
-    };
-    drop_index_column_flag(info, &index.read());
+/// Go `RemoveDependentHiddenColumns`: the hidden columns of `index` that no
+/// other index uses, e.g. a copy of it that a partition reorganization made.
+pub(super) fn remove_dependent_hidden_columns(info: &mut TableInfo, index: &IndexInfo) {
     let mut hidden: Vec<i64> = index
-        .read()
         .columns
         .iter_deref()
         .map(|part| part.read().offset)
         .filter(|offset| {
             info.columns.get(*offset as usize).is_some_and(|column| column.read().hidden)
-                && !is_column_used_by_other_index(info, index_id, *offset)
+                && !is_column_used_by_other_index(info, index.id, *offset)
         })
         .collect();
     hidden.sort_unstable();
     for offset in hidden.into_iter().rev() {
         remove_column(info, offset as usize);
     }
+}
+
+/// Go `removeIndexInfo`.
+pub(super) fn remove_index_info(info: &mut TableInfo, index_id: i64) {
     let kept: Vec<_> = info
         .indices
         .handles()
@@ -2280,7 +2277,7 @@ fn is_column_used_by_other_index(info: &TableInfo, index_id: i64, offset: i64) -
 
 /// Go `DropIndexColumnFlag`: the flag the index gave its columns goes, and
 /// another index led by the same first column puts its own flag back.
-fn drop_index_column_flag(info: &TableInfo, index: &IndexInfo) {
+pub(super) fn drop_index_column_flag(info: &TableInfo, index: &IndexInfo) {
     use tidb_datatype::FieldTypeFlags;
     let unflag = |offset: i64, flag| {
         if let Some(column) = usize::try_from(offset)

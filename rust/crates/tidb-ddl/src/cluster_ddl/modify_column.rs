@@ -592,11 +592,10 @@ fn check_partition_modifiable_column(
         )
     };
     let is_partition_column = if columns.is_empty() {
-        // Go `extractPartitionColumns(Partition.Expr, tblInfo)`.
-        stored_partition_spec(info)?
-            .dependencies
+        tidb_ddl_build::table_partition::extract_partition_columns(&expr, info)
+            .map_err(DdlPlanError::from_mysql_error)?
             .iter()
-            .any(|name| name.go_to_lower() == col.name.lowercase())
+            .any(|column| column.read().name.lowercase() == col.name.lowercase())
     } else {
         columns
             .iter()
@@ -2658,6 +2657,37 @@ fn remove_old_objects(
     removed
 }
 
+/// The end of the first step of both of Go's MODIFY COLUMN reorganizations:
+/// the changing objects are delete only from here on, and the job's arguments
+/// record them.
+fn enter_modify_column_delete_only(
+    txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    target: &mut ModifyTarget,
+    args: &mut tidb_model::ModifyColumnArgs,
+    changing_indexes: &[GoShared<IndexInfo>],
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let write = update_version_and_table_info_with_check(txn, active, &mut target.info, &mut [], true)?;
+    active.job.schema_state = SchemaState::DELETE_ONLY;
+    tidb_metrics::ddl::get_backfill_progress_by_table_id(
+        target.info.id,
+        tidb_metrics::ddl::LBL_MODIFY_COLUMN,
+        &active.job.schema_name.to_string(),
+        target.info.name.original(),
+        args.old_column_name.original(),
+    )
+    .set(0.0);
+    args.changing_idxs = changing_indexes
+        .iter()
+        .map(|index| index.read().clone_like_go())
+        .collect();
+    tidb_failpoint::inject_call_ref::<crate::cluster_ddl::ModifyColumnTypeWithData>(
+        "github.com/pingcap/tidb/pkg/ddl/modifyColumnTypeWithData",
+        |f| f(&active.job, args),
+    );
+    Ok(with_args(active, args, action_step(write)))
+}
+
 /// Go `doModifyColumnIndexReorg`.
 fn do_modify_column_index_reorg(
     txn: &mut JobTxn<'_>,
@@ -2734,17 +2764,7 @@ fn do_modify_column_index_reorg(
                 active.job.state = JobState::ROLLINGBACK;
                 return Err(error);
             }
-            let write = update_version_and_table_info_with_check(txn, active, &mut target.info, &mut [], true)?;
-            active.job.schema_state = SchemaState::DELETE_ONLY;
-            args.changing_idxs = changing_indexes
-                .iter()
-                .map(|index| index.read().clone_like_go())
-                .collect();
-            tidb_failpoint::inject_call_ref::<crate::cluster_ddl::ModifyColumnTypeWithData>(
-                "github.com/pingcap/tidb/pkg/ddl/modifyColumnTypeWithData",
-                |f| f(&active.job, args),
-            );
-            Ok(with_args(active, args, action_step(write)))
+            enter_modify_column_delete_only(txn, active, target, args, &changing_indexes)
         }
         SchemaState::DELETE_ONLY => match ReorgOutcome::checked(outcome, active.job.id) {
             None => {
@@ -3001,18 +3021,8 @@ fn do_modify_column_type_with_data(
                     return Err(DdlPlanError::plain_refusal(error.to_string()));
                 }
             }
-            let write = update_version_and_table_info_with_check(txn, active, &mut target.info, &mut [], true)?;
-            active.job.schema_state = SchemaState::DELETE_ONLY;
             args.changing_column = Some(GoShared::new(changing.read().clone_like_go()));
-            args.changing_idxs = changing_indexes
-                .iter()
-                .map(|index| index.read().clone_like_go())
-                .collect();
-            tidb_failpoint::inject_call_ref::<crate::cluster_ddl::ModifyColumnTypeWithData>(
-                "github.com/pingcap/tidb/pkg/ddl/modifyColumnTypeWithData",
-                |f| f(&active.job, args),
-            );
-            Ok(with_args(active, args, action_step(write)))
+            enter_modify_column_delete_only(txn, active, target, args, &changing_indexes)
         }
         SchemaState::DELETE_ONLY => {
             // Go: NULL -> NOT NULL checks the rows first.

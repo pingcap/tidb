@@ -13,13 +13,11 @@ long	tidb-datatype::convert_to_time_target	208
 long	tidb-datatype::default_field_type_for_value	153
 long	tidb-ddl-build::build_column	287
 long	tidb-ddl-build::build_constraint_infos	163
-long	tidb-ddl-build::build_index_info	158
 long	tidb-ddl-build::build_table_info_with_column_types	358
 long	tidb-ddl-build::hash_partition_management	165
 long	tidb-ddl-build::merge_temp_index_batch	171
 long	tidb-ddl-build::update_column_batch	179
 long	tidb-ddl::commit_cluster_ddl_phase	202
-long	tidb-ddl::on_reorganize_partition	478
 long	tidb-ddl::poll_once	171
 long	tidb-ddl::recover_table_by_job_or_name	164
 long	tidb-ddl::reorg_add_index	181

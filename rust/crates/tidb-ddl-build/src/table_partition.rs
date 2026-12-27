@@ -72,7 +72,7 @@ use tidb_table::partition_routing::{PartitionKind, PartitionExpr, RangeBound, Ra
 use tidb_terror::MysqlError;
 
 use tidb_table::partition_metadata::PARTITION_MAX_VALUE;
-use tidb_hack::GoCaseCompare;
+use tidb_hack::{GoCaseCompare, GoToLower};
 
 /// Go `checkAddPartitionTooManyPartitions`: the hard cap on partitions.
 pub const MAX_PARTITIONS: u64 = 8192;
@@ -282,17 +282,9 @@ fn build_table_partitioning_inner(
         allocate_id,
         ctx,
     )?;
-    let dependency_offsets = dependencies
-        .iter()
-        .map(|name| {
-            names
-                .iter()
-                .position(|candidate| candidate.go_lower_eq(name))
-                .expect("the partition columns were resolved")
-        })
-        .collect::<Vec<_>>();
     let indexes = apply_update_indexes(partitioning, table)?;
-    check_unique_keys_include_partition_columns(&indexes, names, &handle_offsets(table), &dependency_offsets)?;
+    let part_cols = dependencies.iter().map(|name| name.go_to_lower()).collect::<Vec<_>>();
+    check_unique_keys_include_partition_columns(table, &indexes, &part_cols)?;
 
     let columns = if method.expr.is_some() { &[][..] } else { dependencies.as_slice() };
     let (definitions, kind) = partitions.check_constraints(columns)?;
@@ -533,7 +525,7 @@ pub fn apply_update_indexes(
             .iter_mut()
             .find(|index| index.name.original().go_equal_fold(&update.name))
         else {
-            if update.name.go_equal_fold("primary") && !handle_offsets(table).is_empty() {
+            if update.name.go_equal_fold("primary") && table.pk_is_handle {
                 return Err(tidb_terror::MysqlError::from_terror(
                     &tidb_dbterror::ERR_UNIQUE_KEY_NEED_ALL_FIELDS_IN_PF
                         .gen_with_stack_by_args(&[("CLUSTERED INDEX".to_owned())
@@ -634,22 +626,6 @@ fn build_key_partition_columns(
     Ok((dependencies, unresolved_with_keys))
 }
 
-/// An index's key parts as offsets into `names` (resolved by name, as Go's
-/// partition checks compare column names) and their prefix lengths.
-fn index_key_parts(index: &IndexInfo, names: &[String]) -> (Vec<usize>, Vec<i64>) {
-    index
-        .columns
-        .iter_deref()
-        .filter_map(|column| {
-            let column = column.read();
-            names
-                .iter()
-                .position(|name| name.go_lower_eq(column.name.original()))
-                .map(|offset| (offset, column.length))
-        })
-        .unzip()
-}
-
 /// The names and types of the table's columns.
 pub(crate) fn names_and_types(meta: &TableInfo) -> (Vec<String>, Vec<FieldType>) {
     meta
@@ -657,32 +633,6 @@ pub(crate) fn names_and_types(meta: &TableInfo) -> (Vec<String>, Vec<FieldType>)
         .iter_deref()
         .map(|column| column.read().name_and_type())
         .unzip()
-}
-
-/// The clustered primary key's column offsets in [`names_and_types`]:
-/// Go `GetPkColInfo` for an integer handle, the PRIMARY index's columns for a
-/// common handle, none for a heap table.
-fn handle_offsets(meta: &TableInfo) -> Vec<usize> {
-    let names = names_and_types(meta).0;
-    let offset_of = |name: &str| names.iter().position(|candidate| candidate.go_lower_eq(name));
-    if meta.pk_is_handle {
-        return meta
-            .get_pk_col_info()
-            .and_then(|column| offset_of(column.read().name.original()))
-            .into_iter()
-            .collect();
-    }
-    if meta.is_common_handle {
-        if let Some(primary) = meta.indices.iter_deref().find(|index| index.read().primary) {
-            return primary
-                .read()
-                .columns
-                .iter_deref()
-                .filter_map(|column| offset_of(column.read().name.original()))
-                .collect();
-        }
-    }
-    Vec::new()
 }
 
 /// Go `isValidKeyPartitionColType` (`ddl/partition.go:798`): only LOB/JSON/
@@ -1636,62 +1586,110 @@ pub fn check_too_long_table(name: &str) -> Result<(), MysqlError> {
     Ok(())
 }
 
-/// Go `checkUniqueKeyIncludePartKey`: a partition column is covered only by
-/// a key part over the WHOLE column; a prefix part (`Length > 0`) is not.
-pub fn check_unique_key_include_part_key(offsets: &[usize], prefix_lengths: &[i64], column: usize) -> bool {
-    offsets
-        .iter()
-        .position(|offset| *offset == column)
-        .is_some_and(|position| {
-            prefix_lengths
-                .get(position)
-                .is_none_or(|length| *length <= 0)
-        })
+/// Go `extractPartitionColumns`: the columns the partition expression names.
+///
+/// # Errors
+///
+/// The expression does not parse, or names no column of the table (1054).
+pub fn extract_partition_columns(
+    part_expr: &str,
+    table: &TableInfo,
+) -> Result<Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>, MysqlError> {
+    let expr = tidb_model::generated_expr::parse_expression(part_expr)
+        .map_err(|error| MysqlError::from_terror(&tidb_util::misc::syntax_error(error.message)))?;
+    let mut extracted = Vec::new();
+    crate::generated_column::visit_column_paths(&expr, &mut |path| {
+        let Some(name) = path.last() else { return Ok(()) };
+        let lower = name.go_to_lower();
+        let column = table
+            .columns
+            .iter_deref()
+            .find(|column| column.read().name.lowercase() == lower)
+            .ok_or_else(|| {
+                MysqlError::from_terror(
+                    &tidb_dbterror::ERR_BAD_FIELD
+                        .gen_with_stack_by_args(&[name.as_str().into(), "expression".into()]),
+                )
+            })?;
+        extracted.push(column);
+        Ok(())
+    })?;
+    Ok(extracted)
 }
 
-/// Go `checkPartitionKeysConstraint` and `ErrGlobalIndexNotExplicitlySet`
-/// (8264): every UNIQUE key must contain every column the partition
-/// expression reads, unless the index was declared GLOBAL.
+/// Go `checkPartitionKeysConstraint`: whether an index over `index_columns`
+/// has every column of the partitioning. Every unique key must, or be GLOBAL.
 ///
-/// This rule is also what makes a LOCAL unique index and a GLOBAL one
-/// indistinguishable in this tier: because a unique key covers the partition
-/// columns, two rows sharing that key route to the SAME partition, so
-/// per-partition uniqueness and table-wide uniqueness are the same
-/// constraint. That equivalence is why index entries here stay keyed by the
-/// TABLE id rather than by the partition id -- and it holds only while this
-/// check does, which is why the two live in one file.
+/// # Errors
+///
+/// The partitioning names a column the table does not have.
+pub fn check_partition_keys_constraint(
+    pi: &tidb_model::partition::PartitionInfo,
+    index_columns: &tidb_model::GoSharedPointerSlice<tidb_model::IndexColumn>,
+    table: &TableInfo,
+) -> Result<bool, MysqlError> {
+    if pi.partition_type == PartitionType::NONE {
+        return Ok(true);
+    }
+    // The expression is empty for PARTITION BY RANGE COLUMNS (...).
+    let part_cols = if pi.expr.is_empty() {
+        pi.columns
+            .snapshot()
+            .into_iter()
+            .map(|column| {
+                table.find_public_column_by_name(column.lowercase()).ok_or_else(|| {
+                    MysqlError::from_terror(
+                        &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS.gen_with_stack_by_args(&[
+                            column.original().into(),
+                            table.name.original().into(),
+                        ]),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        extract_partition_columns(&pi.expr, table)?
+    };
+    Ok(part_cols
+        .iter()
+        .all(|column| index_includes_part_column(index_columns, column.read().name.lowercase())))
+}
+
+/// Go `checkUniqueKeyIncludePartKey` for one partition column: only a key
+/// part over the whole column covers it, a prefix (`Length > 0`) does not.
+fn index_includes_part_column(
+    index_columns: &tidb_model::GoSharedPointerSlice<tidb_model::IndexColumn>,
+    part_column: &str,
+) -> bool {
+    index_columns
+        .iter_deref()
+        .find(|part| part.read().name.lowercase() == part_column)
+        .is_some_and(|part| part.read().length <= 0)
+}
+
+/// Go `checkPartitionKeysConstraint` over a new partitioning's columns
+/// (`part_cols`, lower case) for every key of the table: a UNIQUE one must
+/// contain them all, unless it is GLOBAL (8264).
+///
+/// Two rows with the same key of a LOCAL unique index are then in the same
+/// partition, so uniqueness inside each partition is uniqueness in the table.
 fn check_unique_keys_include_partition_columns(
+    table: &TableInfo,
     indexes: &[IndexInfo],
-    names: &[String],
-    handle_offsets: &[usize],
-    dependencies: &[usize],
+    part_cols: &[String],
 ) -> Result<(), MysqlError> {
+    // The clustered primary key is the row key and can never be global.
+    let clustered = || {
+        MysqlError::from_terror(
+            &tidb_dbterror::ERR_UNIQUE_KEY_NEED_ALL_FIELDS_IN_PF
+                .gen_with_stack_by_args(&["CLUSTERED INDEX".into()]),
+        )
+    };
     for index in indexes {
-        let covers = || {
-            let (offsets, lengths) = index_key_parts(index, names);
-            dependencies
-                .iter()
-                .all(|offset| check_unique_key_include_part_key(&offsets, &lengths, *offset))
-        };
-        if index.unique && !covers() {
-            // Go `ddl/partition.go:700` reports the CLUSTERED primary key as
-            // `CLUSTERED INDEX` (1503) rather than by name, and does so BEFORE
-            // the global exemption below -- a clustered primary key is the row
-            // key itself and can never be a global index.
-            //
-            // Only a COMMON handle reaches here: a `pk_is_handle` table encodes
-            // its primary key as the handle and builds no index for it, so there
-            // is no PRIMARY entry in this list to test.
-            if !handle_offsets.is_empty() && index.primary {
-                return Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_UNIQUE_KEY_NEED_ALL_FIELDS_IN_PF
-                        .gen_with_stack_by_args(&[("CLUSTERED INDEX".to_owned())
-                            .to_string()
-                            .into()]),
-                ));
+        if index.unique && !part_cols.iter().all(|column| index_includes_part_column(&index.columns, column)) {
+            if index.primary && table.is_common_handle {
+                return Err(clustered());
             }
-            // Go `ddl/partition.go:703`: a GLOBAL index is exempt because its
-            // entries share the logical table's index keyspace.
             if !index.global {
                 return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_GLOBAL_INDEX_NOT_EXPLICITLY_SET
@@ -1706,18 +1704,12 @@ fn check_unique_keys_include_partition_columns(
             ));
         }
     }
-    // A clustered primary key is no entry in `indexes` -- its encoding IS the
-    // row key -- so Go checks it separately, and reports it as
-    // `CLUSTERED INDEX` rather than by name.
-    if !handle_offsets.is_empty()
-        && !dependencies
-            .iter()
-            .all(|offset| handle_offsets.contains(offset))
-    {
-        return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_UNIQUE_KEY_NEED_ALL_FIELDS_IN_PF
-                .gen_with_stack_by_args(&[("CLUSTERED INDEX".to_owned()).to_string().into()]),
-        ));
+    // An integer handle has no entry in the indexes.
+    if table.pk_is_handle {
+        let handle = table.get_pk_name();
+        if part_cols.iter().any(|column| column != handle.lowercase()) {
+            return Err(clustered());
+        }
     }
     Ok(())
 }

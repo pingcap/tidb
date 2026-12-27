@@ -12,7 +12,7 @@ code	tidb-ddl-build::convert tidb-table::convert_column_value	42
 code	tidb-ddl-build::from_kv tidb-executor::new	44
 code	tidb-ddl-build::new tidb-ddl::stored_partition_spec	43
 code	tidb-ddl::alter_materialized_view_steps tidb-ddl::drop_materialized_view_target	101
-code	tidb-ddl::do_modify_column_index_reorg tidb-ddl::do_modify_column_type_with_data	635
+code	tidb-ddl::do_modify_column_index_reorg tidb-ddl::do_modify_column_type_with_data	567
 code	tidb-ddl::index_contains_other_reorg tidb-planner::rebuild_table_scan	43
 code	tidb-ddl::on_recover_schema tidb-ddl::on_recover_table	199
 code	tidb-ddl::prepare_executor_job tidb-infoschema::table_info_by_id	42
@@ -1348,7 +1348,6 @@ words	tidb-ddl-build::find_column_info tidb-model::find_column_info	3
 words	tidb-ddl-build::get_range_value tidb-table::convert_column_value	11
 words	tidb-ddl-build::range_columns_bound_increases tidb-ddl-build::range_columns_bounds_equal	12
 words	tidb-ddl-build::validate tidb-ddl::extract_auto_random_bits_from_col_def	22
-words	tidb-ddl-build::validate_global_index_with_generated_columns tidb-ddl-build::warn_global_index_needs_manual_analyze	5
 words	tidb-ddl-ingest::create_dir tidb-disk::create_dir_all_0750	6
 words	tidb-ddl-ingest::create_dir tidb-extsort::create_sort_directory	6
 words	tidb-ddl::check_request@foreign_key.rs tidb-ddl::check_request@modify_column.rs	15
