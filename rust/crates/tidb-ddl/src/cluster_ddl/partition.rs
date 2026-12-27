@@ -60,14 +60,6 @@ fn interval_query_rewrite(
     ))
 }
 
-/// Go's `job.AddSystemVars(vardef.TiDBScatterRegion, ...)`.
-fn scatter_region_vars(job: &mut Job, job_context: &dyn DdlSessionContext) {
-    job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([(
-        tidb_vardef::tidb_vars::TIDB_SCATTER_REGION.to_owned(),
-        job_context.ddl_reorg_vars().scatter_region.clone().into(),
-    )])));
-}
-
 impl<E: ExecutorStore> Executor<'_, E> {
     /// Go `executor.AddTablePartitions`; LAST PARTITION LESS THAN adds the
     /// definitions it generates.
@@ -139,7 +131,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         };
         let mut job = self.table_job(ActionType::ACTION_ADD_TABLE_PARTITION, &schema, &stored.read());
         job.query = self.rewritten_query(interval_query_rewrite(action, change.query_rewrite).as_ref());
-        scatter_region_vars(&mut job, self.context.as_ref());
+        add_scatter_region(&mut job, self.context.as_ref());
         let result = self.do_ddl_job2(
             job,
             JobArgsValue::TablePartition(Some(GoShared::new(tidb_model::TablePartitionArgs {
@@ -230,7 +222,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             (self.table_job(ActionType::ACTION_TRUNCATE_TABLE_PARTITION, &schema, &stored), ids)
         };
         job.schema_state = SchemaState::PUBLIC;
-        scatter_region_vars(&mut job, self.context.as_ref());
+        add_scatter_region(&mut job, self.context.as_ref());
         self.do_ddl_job2(
             job,
             JobArgsValue::TruncateTable(Some(GoShared::new(tidb_model::TruncateTableArgs {

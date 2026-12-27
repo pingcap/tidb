@@ -435,11 +435,6 @@ pub trait DdlExec {
                 return Ok(());
             }
         }
-        tidb_ddl::cluster_ddl::cached_table::check_cached_table_ddl(
-            &self.published_catalog(),
-            self.current_database(),
-            stmt,
-        )?;
         Err(unplanned_ddl())
     }
 
@@ -1089,14 +1084,6 @@ pub trait DdlService {
         job_context: &StmtContext,
     ) -> Result<ClusterDdlReport, DriverError>;
 
-    /// Go's DDL executor entry refusals for a cached table
-    /// (`ErrOptOnCacheTable`), against the latest schema the DDL holds.
-    fn check_cached_table_ddl(
-        &self,
-        stmt: &tidb_ast::Stmt,
-        current_db: &str,
-    ) -> Result<(), DriverError>;
-
     /// Go `infoschema.GetTiFlashStoreCount(ctx.GetStore())`.
     fn tiflash_store_count(&self) -> Result<u64, String>;
 
@@ -1287,7 +1274,6 @@ pub trait DdlExecSession {
                     .gen_with_stack("Drop 'mysql' database is forbidden".to_owned()),
             ));
         }
-        service.check_cached_table_ddl(parsed, self.current_database())?;
         self.validate_executor_ddl_references(parsed)?;
         let lock_effect = self.cluster_executor_lock_effect(parsed);
         let context = self.ddl_statement_context().with_ddl_query(sql);

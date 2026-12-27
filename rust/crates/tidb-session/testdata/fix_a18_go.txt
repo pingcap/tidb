@@ -373,3 +373,150 @@ rename table e2 to e
 => ERR 1050 Table 'test.e' already exists
 rename table nope to nope2
 => ERR 1146 Table 'test.nope' doesn't exist
+## the_index_and_column_methods_check_in_gos_order
+create table sp(a int not null, b int, c varchar(10), key ib(b))
+alter table sp split index ib between (0) and (1000) regions 4
+show warnings
+=> RS 
+alter table sp add primary key(a) nonclustered
+show warnings
+=> RS 
+alter table sp add index ic(c)
+show warnings
+=> RS Warning|1105|It is recommended to add a region split strategy to the new index 'ic' to avoid write hotspots
+create unique index ud on sp(b, c)
+show warnings
+=> RS Warning|1105|It is recommended to add a region split strategy to the new index 'ud' to avoid write hotspots
+create index ib on sp(c)
+=> ERR 1061 Duplicate key name 'ib'
+create index if not exists ib on sp(nope)
+show warnings
+=> RS Note|1061|Duplicate key name 'ib'
+create index ie on sp(nope)
+=> ERR 1072 column does not exist: nope
+create index ie on sp((nope + 1))
+=> ERR 1054 Unknown column 'nope' in 'expression'
+create index ie on sp((b + 1), (lower(c)))
+show warnings
+=> RS Warning|1105|It is recommended to add a region split strategy to the new index 'ie' to avoid write hotspots
+create index on_long_name_0123456789012345678901234567890123456789012345678901234567890 on sp(c)
+=> ERR 1059 Identifier name 'on_long_name_0123456789012345678901234567890123456789012345678901234567890' is too long
+alter table sp add primary key(b)
+=> ERR 1068 Multiple primary key defined
+alter table sp add primary key((b + 1))
+=> ERR 1068 Multiple primary key defined
+alter table sp drop primary key
+alter table sp add primary key((b + 1))
+=> ERR 3756 The primary key cannot be an expression index
+alter table sp add primary key(a) clustered
+=> ERR 8200 Adding clustered primary key is not supported. Please consider adding NONCLUSTERED primary key instead
+alter table sp add constraint a_long_name_0123456789012345678901234567890123456789012345678901234567890 primary key(a)
+=> ERR 1059 Identifier name 'PRIMARY' is too long
+alter table sp add primary key(a) comment 'x' global
+=> ERR 8200 Unsupported Global Index on non-partitioned table
+alter table sp add primary key ix(a) nonclustered comment 'pk'
+show warnings
+=> RS 
+drop index ib on nope
+=> ERR 1146 Table 'test.nope' doesn't exist
+drop index if exists ib on nope
+=> ERR 1146 Table 'test.nope' doesn't exist
+drop index nope on sp
+=> ERR 1091 index nope doesn't exist
+drop index if exists nope on sp
+show warnings
+=> RS Note|1091|index nope doesn't exist
+drop index `primary` on sp
+alter table sp add column b int, add column if not exists c int
+=> ERR 1060 Duplicate column name 'b'
+alter table sp add column if not exists b int, add column d int
+show warnings
+=> RS Note|1060|Duplicate column name 'b'
+alter table sp add column e int after nope
+=> ERR 1054 Unknown column 'nope' in 'sp'
+alter table sp add column f int primary key
+=> ERR 8200 unsupported add column 'f' constraint PRIMARY KEY when altering 'test.sp'
+alter table sp add column f int auto_increment
+=> ERR 8200 unsupported add column 'f' constraint AUTO_INCREMENT when altering 'test.sp'
+alter table sp add column f int unique
+=> ERR 8200 unsupported add column 'f' constraint UNIQUE KEY when altering 'test.sp'
+alter table sp drop column nope
+=> ERR 1091 Can't DROP 'nope'; check that column/key exists
+alter table sp drop column if exists nope, drop column d
+show warnings
+=> RS Note|1091|Can't DROP 'nope'; check that column/key exists
+alter table sp rename column b to _tidb_rowid
+=> ERR 1166 Incorrect column name '_tidb_rowid'
+alter table sp change column b _tidb_rowid int
+=> ERR 1166 Incorrect column name '_tidb_rowid'
+alter table sp modify column other.b int
+=> ERR 1103 Incorrect table name 'other'
+alter table sp modify column other.sp.b int
+=> ERR 1102 Incorrect database name 'other'
+alter table sp change column other.b b int
+=> ERR 1103 Incorrect table name 'other'
+show create table sp
+=> RS sp|CREATE TABLE `sp` (\n  `a` int NOT NULL,\n  `b` int DEFAULT NULL,\n  `c` varchar(10) DEFAULT NULL,\n  KEY `ib` (`b`),\n  KEY `ic` (`c`),\n  UNIQUE KEY `ud` (`b`,`c`),\n  KEY `ie` ((`b` + 1),(lower(`c`)))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\n/*T![region_split] SPLIT INDEX `ib` BETWEEN (0) AND (1000) REGIONS 4 */
+create table only_one(a int)
+alter table only_one drop column a
+=> ERR 1090 can't drop only column a in table only_one
+create table ct(a int, b int, key ia(a))
+alter table ct cache
+create index ib on ct(b)
+=> ERR 8242 'Create Index' is unsupported on cache tables.
+create index ia on ct(b)
+=> ERR 8242 'Create Index' is unsupported on cache tables.
+create index if not exists ia on ct(b)
+=> ERR 8242 'Create Index' is unsupported on cache tables.
+create index ib on ct(nope)
+=> ERR 8242 'Create Index' is unsupported on cache tables.
+drop index ia on ct
+=> ERR 8242 'Drop Index' is unsupported on cache tables.
+drop index nope on ct
+=> ERR 8242 'Drop Index' is unsupported on cache tables.
+drop index if exists nope on ct
+=> ERR 8242 'Drop Index' is unsupported on cache tables.
+truncate table ct
+=> ERR 8242 'Truncate Table' is unsupported on cache tables.
+rename table ct to ct2
+=> ERR 8242 'Rename Table' is unsupported on cache tables.
+rename table ct to ct2, ct2 to ct3
+=> ERR 8242 'Rename Tables' is unsupported on cache tables.
+drop table ct
+=> ERR 8242 'Drop Table' is unsupported on cache tables.
+alter table ct nocache
+create table hy(a int, b varchar(10), key ia(a))
+create index hx type hypo on hy(b)
+create index hx type hypo on hy(b)
+=> ERR 1105 conflict hypo index name hx
+create index ia type hypo on hy(b)
+=> ERR 1061 Duplicate key name 'ia'
+drop hypo index hx on hy
+drop hypo index hx on hy
+=> ERR 1091 index hx doesn't exist
+drop hypo index if exists hx on hy
+create view vv as select 1 as a
+create index ia on vv(a)
+=> ERR 1105 Unknown charset 
+drop index ia on vv
+=> ERR 1091 index ia doesn't exist
+truncate table vv
+=> ERR 1146 Table 'test.vv' doesn't exist
+create sequence sq2
+create index ia on sq2(a)
+=> ERR 1072 column does not exist: a
+truncate table sq2
+=> ERR 1146 Table 'test.sq2' doesn't exist
+create global temporary table gg(a int, b int) on commit delete rows
+create index ia on gg(b)
+show warnings
+=> RS 
+alter table gg add column c int
+alter table gg drop column c
+alter table gg modify column a bigint
+alter table gg add primary key(a)
+create temporary table lt(a int, b int)
+create index ia on lt(b)
+=> ERR 8200 TiDB doesn't support CREATE INDEX for local temporary table
+alter table lt add column c int
+=> ERR 8200 TiDB doesn't support ALTER TABLE for local temporary table

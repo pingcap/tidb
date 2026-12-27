@@ -404,7 +404,7 @@ fn reorg_meta_record_fast_reorg_disabled_on_a_system_db() {
     let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/reorgMetaRecordFastReorgDisabled", "return");
     tk.must_exec("create table test.fp_user_t (a int)");
     tk.must_exec("alter table test.fp_user_t add index i(a)");
-    assert!(!tidb_ddl::cluster_ddl::add_index::LAST_REORG_META_FAST_REORG_DISABLED.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!tidb_ddl::reorg_util::LAST_REORG_META_FAST_REORG_DISABLED.load(std::sync::atomic::Ordering::SeqCst));
     tk.must_exec("alter table mysql.fp_sys_t add index i(a)");
-    assert!(tidb_ddl::cluster_ddl::add_index::LAST_REORG_META_FAST_REORG_DISABLED.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(tidb_ddl::reorg_util::LAST_REORG_META_FAST_REORG_DISABLED.load(std::sync::atomic::Ordering::SeqCst));
 }

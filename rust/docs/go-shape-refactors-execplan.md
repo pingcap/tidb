@@ -103,8 +103,11 @@ Steps:
   left is merged at the end of the step. In this order:
   a. (done) INSERT, REPLACE and LOAD DATA: `insert_common.rs`, `insert.rs`,
      `replace.rs`, `batch_checker.rs`;
-  b. ALTER TABLE: `build_alter_table_spec` (873),
-     `plan_persisted_alter_table_job_step` (795), `on_reorganize_partition` (524);
+  b. ALTER TABLE: the submitter is `Executor` with one method per Go executor
+     method; the statements that still build an `AddIndexSubmission` under
+     `with_meta` (CREATE and DROP, placement policies, schemas) follow. Then the
+     owner: `plan_persisted_alter_table_job_step` (795), `on_reorganize_partition`
+     (524);
   c. plan search: `attach2_task_in` (835), `exhaust_physical_plans` (773),
      `price_uncached` (699);
   d. the connection and SHOW: `serve_connection_inner` (563), `fetch_show`;

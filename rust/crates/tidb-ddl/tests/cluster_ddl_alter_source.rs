@@ -722,18 +722,13 @@ fn drop_primary_key_refuses_a_clustered_one_and_drops_a_nonclustered_one() {
         200,
     )
     .expect_err("a clustered primary key cannot be dropped");
-    match error {
-        DdlPlanError::Admission(ref admission) => {
-            assert_eq!(admission.code, 8200, "{admission:?}");
-            assert!(
-                admission
-                    .reason
-                    .contains("Unsupported drop primary key when the table is using clustered index"),
-                "{admission:?}"
-            );
-        }
-        other => panic!("expected an admission refusal, got {other:?}"),
-    }
+    assert!(
+        error.equal(&tidb_dbterror::ERR_UNSUPPORTED_MODIFY_PRIMARY_KEY)
+            && error
+                .to_string()
+                .contains("Unsupported drop primary key when the table is using clustered index"),
+        "{error:?}"
+    );
 
     // No primary key at all is Go's ErrCantDropFieldOrKey, the same 1091
     // DROP INDEX answers for a name that is not there.

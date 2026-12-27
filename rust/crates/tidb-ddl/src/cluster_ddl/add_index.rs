@@ -23,7 +23,10 @@
 //! transactions, and the next plan reads its [`ReorgOutcome`] -- Go's
 //! `reorgCtx.doneCh` -- from the job's in-memory schema state.
 
+use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
+use crate::executor::ExecutorStore;
+use tidb_model::Ident;
 
 /// Go `meta.IndexElementKey`.
 pub const INDEX_ELEMENT_KEY: &[u8] = b"_idx_";
@@ -262,20 +265,46 @@ pub enum AddIndexSubmission {
     },
 }
 
-/// Go `checkIndexNameAndColumns` for a columnar index: the name the job
-/// adds, or the note of an `IF NOT EXISTS` over an existing name, which adds
-/// nothing.
-fn check_index_name_and_columns(
+/// The index options of Go `ast.IndexOption` a columnar index is written with.
+fn columnar_index_option(options: &tidb_ast::IndexOptions, tp: tidb_ast::IndexType) -> tidb_ast::IndexOption {
+    tidb_ast::IndexOption {
+        key_block_size: options.key_block_size.unwrap_or(0),
+        tp: tp.0,
+        comment: options.comment.clone().unwrap_or_default(),
+        full_text_parser: options.full_text_parser.clone().map(Box::new),
+        parser_name: CiString::default(),
+        visibility: match options.visibility {
+            None => 0,
+            Some(tidb_ast::IndexVisibility::Visible) => 1,
+            Some(tidb_ast::IndexVisibility::Invisible) => 2,
+        },
+        primary_key_tp: match options.primary_key_storage {
+            None => 0,
+            Some(tidb_ast::PrimaryKeyStorage::Clustered) => 1,
+            Some(tidb_ast::PrimaryKeyStorage::NonClustered) => 2,
+            Some(tidb_ast::PrimaryKeyStorage::Unknown(value)) => value,
+        },
+        global: options.global,
+        secondary_engine_attr: options.secondary_engine_attribute.clone().unwrap_or_default(),
+        add_columnar_replica_on_demand: options.add_columnar_replica_on_demand,
+    }
+}
+
+/// Go `checkIndexNameAndColumns` before it builds the hidden columns
+/// ([`tidb_ddl_build::index::build_index_info`] does): the name the job adds,
+/// or `None` where IF NOT EXISTS notes an existing one. Go names every
+/// sub-job of an ALTER against the table as it was before the statement.
+fn check_index_name(
     stored: &TableInfo,
-    spec: &ColumnarIndexSpec,
+    statement: &CreateIndexStmt,
     columnar_index_type: tidb_model::ColumnarIndexType,
-    if_not_exists: bool,
-) -> Result<Result<String, tidb_context::SqlWarn>, DdlPlanError> {
-    let mut index_name = spec.index_name.clone();
+    context: &DdlContext,
+) -> Result<Option<CiString>, DdlPlanError> {
+    let mut index_name = statement.name.clone();
     // Deal with anonymous index.
     if index_name.is_empty() {
         // Go `getAnonymousIndexPrefix`.
-        let prefix = match spec.parts.first() {
+        let prefix = match statement.parts.first() {
             Some(tidb_ast::IndexPart::Column { name, .. }) => name.as_str(),
             _ if columnar_index_type == tidb_model::ColumnarIndexType::VECTOR => "vector_index",
             _ => "expression_index",
@@ -295,24 +324,15 @@ fn check_index_name_and_columns(
                 "index already exist {index_name}; a background job is trying to add the same index, please check by `ADMIN SHOW DDL JOBS`"
             ))
         } else {
-            tidb_dbterror::ERR_DUP_KEY_NAME.gen_with_stack_by_args(&[index_name.clone().into()])
+            tidb_dbterror::ERR_DUP_KEY_NAME.gen_with_stack_by_args(&[index_name.into()])
         };
-        if !if_not_exists {
-            return Err(DdlPlanError::from(error));
+        if !statement.if_not_exists {
+            return Err(error.into());
         }
-        return Ok(Err(crate::real_tikv_ddl::ddl_note(error)));
+        context.append_sql_warn(crate::real_tikv_ddl::ddl_note(error));
+        return Ok(None);
     }
-    // Go `checkTooLongIndex`.
-    tidb_ddl_build::check_too_long_identifier(&index_name)
-        .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))?;
-    // Go `checkAddColumnTooManyColumns(len(t.Cols()))`, the public columns.
-    let public_columns = stored
-        .columns
-        .iter_deref()
-        .filter(|column| column.read().state == SchemaState::PUBLIC)
-        .count();
-    check_add_column_too_many_columns(public_columns)?;
-    Ok(Ok(index_name))
+    Ok(Some(CiString::new(index_name)))
 }
 
 /// Go `ast.ColumnName` of a key part.
@@ -416,103 +436,6 @@ fn columnar_parts_of_job(arg: &tidb_model::IndexArg) -> Result<Vec<tidb_ast::Ind
         .collect()
 }
 
-/// Go `executor.createColumnarIndex` after `getSchemaAndTableByIdent`: the
-/// `ActionAddColumnarIndex` job of a vector, inverted or full-text index.
-fn create_columnar_index(
-    schema_id: i64,
-    schema: &str,
-    stored: &TableInfo,
-    spec: &ColumnarIndexSpec,
-    if_not_exists: bool,
-    context: &DdlStatementContext,
-) -> Result<AddIndexSubmission, DdlPlanError> {
-    let tp = tidb_ast::IndexType(spec.option.tp);
-    let columnar_index_type = if tp == tidb_ast::IndexType::INVERTED {
-        tidb_model::ColumnarIndexType::INVERTED
-    } else if tp == tidb_ast::IndexType::VECTOR {
-        tidb_model::ColumnarIndexType::VECTOR
-    } else if tp == tidb_ast::IndexType::FULLTEXT {
-        tidb_model::ColumnarIndexType::FULLTEXT
-    } else {
-        return Err(DdlPlanError::from(
-            tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE.gen_with_stack_by_args(&[tp.sql().into()]),
-        ));
-    };
-    check_table_type_for_columnar_index(stored)?;
-    super::alter_table::check_columnar_storage_enabled_for_index(&|name| context.0.get_global_var(name))?;
-    let index_name = match check_index_name_and_columns(stored, spec, columnar_index_type, if_not_exists)? {
-        Ok(index_name) => CiString::new(index_name),
-        // IF NOT EXISTS found the index, so there is nothing to add.
-        Err(note) => {
-            return Ok(AddIndexSubmission::AlreadySatisfied {
-                detail: "the index already exists".to_owned(),
-                warnings: vec![note],
-            })
-        }
-    };
-    let metabuild = context.0.metabuild_context();
-    // Go `build{Inverted,Vector,FullText}InfoWithCheck` and
-    // `buildIndexColumns`, whose results the executor drops but for the
-    // vector function's text.
-    let (_, columnar) = tidb_ddl_build::table_info_build::build_columnar_index_info(
-        Some(&metabuild),
-        stored,
-        &index_name,
-        columnar_index_type,
-        &spec.parts,
-        &spec.option,
-        SchemaState::NONE,
-    )
-    .map_err(DdlPlanError::Admission)?;
-    // May be truncate comment here, when index comment too long and
-    // sql_mode is't strict.
-    let mut option = spec.option.clone();
-    option.comment = tidb_ddl_build::validate_comment_length(
-        &option.comment,
-        index_name.original(),
-        tidb_ddl_build::CommentOwner::Table,
-        &metabuild,
-    )
-    .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))?;
-
-    let full_text_parts = if columnar_index_type == tidb_model::ColumnarIndexType::FULLTEXT {
-        option.fill_legacy_full_text_parser_name();
-        full_text_job_parts(&spec.parts)
-    } else {
-        Vec::new()
-    };
-
-    let mut job = index_job(&*context.0, ActionType::ACTION_ADD_COLUMNAR_INDEX, schema_id, schema, stored);
-    let (charset, collate) = context.0.connection_charset_info();
-    job.charset = charset.to_owned().into();
-    job.collate = collate.to_owned().into();
-    job.session_vars = Some(GoShared::new(std::collections::BTreeMap::new()));
-
-    let arg = tidb_model::IndexArg {
-        index_name,
-        index_part_specifications: columnar_job_parts(&spec.parts).into(),
-        full_text_index_part_specifications: full_text_parts.into(),
-        index_option: Some(GoShared::new(option)),
-        func_expr: columnar.func_expr,
-        is_columnar: true,
-        columnar_index_type,
-        ..tidb_model::IndexArg::default()
-    };
-    let args = GoShared::new(tidb_model::ModifyIndexArgs {
-        index_args: vec![arg].into(),
-        op_type: tidb_model::IndexOp::ADD_INDEX,
-        ..tidb_model::ModifyIndexArgs::default()
-    });
-    Ok(AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::ModifyIndex(Some(args)),
-            id_allocated: true,
-        }),
-        Vec::new(),
-    ))
-}
-
 /// Go `buildIndexPresplitOpt`: the index option's `PRE_SPLIT_REGIONS`, its
 /// expressions kept as their restored SQL.
 fn build_index_presplit_opt(
@@ -557,145 +480,16 @@ fn build_index_presplit_opt(
     }))
 }
 
-/// Go `checkTableTypeForColumnarIndex`.
-fn check_table_type_for_columnar_index(stored: &TableInfo) -> Result<(), DdlPlanError> {
-    tidb_ddl_build::table_info_build::check_table_type_for_columnar_index(stored)
-        .map_err(DdlPlanError::Admission)
-}
-
-/// Go `executor.CreateIndex` with the prepared column/index definition.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn create_index_with_info<S: MetaSnapshot>(
-    _snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    if_not_exists: &bool,
-    index: &Box<IndexInfo>,
-    expressions: &Vec<Option<tidb_ast::Expr>>,
-    condition: &Option<tidb_ast::Expr>,
-    context: &DdlStatementContext,
-    columnar: &Option<Box<ColumnarIndexSpec>>,
+/// Go's `ModifyIndexArgs` of an ADD INDEX or ADD PRIMARY KEY: `added` is the
+/// index built over `candidate`, which is `stored` with the hidden columns of
+/// the expression parts appended, and `written` the index as written.
+fn add_index_args(
+    stored: &TableInfo,
+    candidate: &TableInfo,
+    written: &IndexInfo,
+    added: &IndexInfo,
     pre_split_regions: Option<&tidb_ast::IndexPreSplitRegions>,
-    reorg_store: crate::reorg_util::ReorgStore<'_>,
-    job_context: &dyn DdlSessionContext,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let (schema_id, stored) = locate_table(&catalog, schema, table)?;
-    let stored = stored.read();
-    // Go master `CheckIndexOperationMaterializedViewConstraints` in
-    // `CreatePrimaryKey`, `createColumnarIndex` and `createIndex`.
-    let (op, unique) = if index.primary {
-        ("ALTER TABLE ADD PRIMARY KEY", true)
-    } else if columnar.is_some() {
-        ("CREATE INDEX", false)
-    } else if index.unique {
-        ("CREATE UNIQUE INDEX", true)
-    } else {
-        ("CREATE INDEX", false)
-    };
-    super::materialized_view::check_index_operation_materialized_view_constraints(&stored, op, unique)
-        .map_err(DdlPlanError::from_mysql_error)?;
-    if let Some(spec) = columnar {
-        return create_columnar_index(schema_id, schema, &stored, spec, *if_not_exists, context)
-            .map(Some);
-    }
-    // Go `executor.CreatePrimaryKey`: check the written name, then use
-    // mysql.PrimaryKeyName for every lookup and for the submitted job.
-    let name = if index.primary {
-        tidb_ddl_build::check_too_long_identifier(index.name.original()).map_err(|_| {
-            DdlPlanError::from(
-                tidb_dbterror::ERR_TOO_LONG_IDENT
-                    .gen_with_stack_by_args(&[tidb_mysql::consts::PrimaryKeyName.into()]),
-            )
-        })?;
-        tidb_mysql::consts::PrimaryKeyName.to_owned()
-    } else {
-        settle_added_index_name(&stored, index, expressions)
-    };
-    if index.primary && (find_index(&stored, "PRIMARY").is_some() || stored.pk_is_handle) {
-        return Err(DdlPlanError::Admission(
-            tidb_ddl_build::table_info_build::DdlAdmissionError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_MULTIPLE_PRI_KEY
-                    .gen_with_stack_by_args(&[]),
-            ),
-        ));
-    }
-    if index.primary && expressions.iter().any(Option::is_some) {
-        return Err(coded_refusal(
-            &tidb_dbterror::ERR_FUNCTIONAL_INDEX_PRIMARY_KEY,
-            "The primary key cannot be an expression index",
-        ));
-    }
-    if let Some(existing) = find_index(&stored, &name) {
-        let existing = existing.read();
-        if *if_not_exists {
-            return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                detail: format!(
-                    "index `{}` already exists on `{schema}`.`{table}`",
-                    existing.name.original()
-                ),
-                warnings: vec![crate::real_tikv_ddl::ddl_note(
-                    tidb_dbterror::ERR_DUP_KEY_NAME.gen_with_stack_by_args(&[name.into()]),
-                )],
-            }));
-        }
-        return Err(DdlPlanError::from(
-            tidb_dbterror::ERR_DUP_KEY_NAME.gen_with_stack_by_args(&[name.into()]),
-        ));
-    }
-    let hypo = index.tp == tidb_ast::IndexType::HYPO && !index.primary;
-    let mut candidate = stored.clone_like_go();
-    let added = tidb_ddl_build::index::build_index_info(
-        &mut candidate,
-        index,
-        expressions,
-        condition.as_ref(),
-        &name,
-        &context.0,
-    )
-    .map_err(DdlPlanError::Admission)?;
-    // Go `checkMaterializedViewIndexWritableColumnConstraints`: an index that
-    // adds hidden (expression) columns to a materialized view table.
-    if !hypo && stored.materialized_view.is_some() && candidate.columns.len() > stored.columns.len() {
-        return Err(DdlPlanError::from(
-            tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
-                "ADD INDEX on materialized view table that changes writable columns".into(),
-            ]),
-        ));
-    }
-    // Go `createIndex`'s hypo branch (c09f6278deb): `BuildIndexInfo` over
-    // the table with the expression parts' hidden columns appended, and
-    // `addHypoIndexIntoCtx` with those columns, no job.
-    if hypo {
-        let hidden_columns = candidate
-            .columns
-            .iter_deref()
-            .skip(stored.columns.len())
-            .map(|column| column.read().clone_like_go())
-            .collect();
-        job_context
-            .add_hypo_index(&schema.go_to_lower(), stored.name.lowercase(), added, hidden_columns)
-            .map_err(DdlPlanError::from_mysql_error)?;
-        return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-            detail: format!("hypothetical index `{name}` added to the session"),
-            warnings: Vec::new(),
-        }));
-    }
-    warn_missing_region_split_policy(&stored, &name, &context.0);
-
-    let action = if index.primary {
-        ActionType::ACTION_ADD_PRIMARY_KEY
-    } else {
-        ActionType::ACTION_ADD_INDEX
-    };
-    let mut job = index_job(&*context.0, action, schema_id, schema, &stored);
-    init_job_reorg_meta_from_variables(&context.0, &mut job, schema, &stored, reorg_store, true, true, true)?;
-    // Go `createIndex`: a partial index needs a fast reorganization.
-    if !added.condition_expr_string.is_empty()
-        && !job.reorg_meta.as_ref().is_some_and(|meta| meta.read().is_fast_reorg)
-    {
-        return Err(unsupported_partial_index());
-    }
+) -> Result<tidb_model::IndexArg, DdlPlanError> {
     // The hidden columns the job carries are the executor's: no id, no
     // offset, state none (Go `buildHiddenColumnInfoWithCheck`); the owner's
     // `checkAndBuildIndexInfo` adds them to the table.
@@ -715,15 +509,14 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
     let parts: Vec<tidb_ast::IndexPartSpecification> = added
         .columns
         .iter_deref()
-        .zip(index.columns.iter_deref())
+        .zip(written.columns.iter_deref())
         .map(|(planned, written)| {
-            let planned = planned.read();
             let written = written.read();
             tidb_ast::IndexPartSpecification {
                 column: Some(Box::new(tidb_ast::ColumnName {
                     schema: CiString::default(),
                     table: CiString::default(),
-                    name: planned.name.clone(),
+                    name: planned.read().name.clone(),
                 })),
                 length: if written.length > 0 {
                     written.length
@@ -736,78 +529,264 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
         })
         .collect();
     let option = tidb_ast::IndexOption {
-        tp: index.tp.0,
+        tp: written.tp.0,
         // Go `validateCommentLength` truncated the option's comment in place.
         comment: added.comment.clone(),
-        visibility: if index.invisible { 2 } else { 0 },
-        global: index.global,
+        visibility: if written.invisible { 2 } else { 0 },
+        global: written.global,
         ..tidb_ast::IndexOption::default()
     };
-    let split_opt = build_index_presplit_opt(pre_split_regions)?;
-    let arg = tidb_model::IndexArg {
-        unique: index.unique,
-        index_name: CiString::new(name.clone()),
-        split_opt: split_opt.map(GoShared::new),
+    Ok(tidb_model::IndexArg {
+        unique: written.unique,
+        index_name: added.name.clone(),
+        split_opt: build_index_presplit_opt(pre_split_regions)?.map(GoShared::new),
         auto_pre_split: matches!(pre_split_regions, Some(tidb_ast::IndexPreSplitRegions::Auto)),
         index_part_specifications: parts.into(),
         index_option: Some(GoShared::new(option)),
         hidden_cols: hidden_cols.into(),
-        is_pk: index.primary,
-        sql_mode: context.0.ddl_sql_mode() as u64,
-        condition_string: added.condition_expr_string.clone(),
         ..tidb_model::IndexArg::default()
-    };
-    let args = GoShared::new(tidb_model::ModifyIndexArgs {
-        index_args: vec![arg].into(),
-        op_type: tidb_model::IndexOp::ADD_INDEX,
-        ..tidb_model::ModifyIndexArgs::default()
-    });
-
-    let mut session_vars = std::collections::BTreeMap::new();
-    // Go `CreatePrimaryKey` builds its job without the connection's charset
-    // and the ANALYZE settings.
-    if !index.primary {
-        let (charset, collate) = context.0.connection_charset_info();
-        job.charset = charset.to_owned().into();
-        job.collate = collate.to_owned().into();
-        let vars = context.0.ddl_reorg_vars();
-        session_vars.insert(
-            tidb_vardef::tidb_vars::TIDB_ENABLE_DDL_ANALYZE.to_owned(),
-            vars.enable_ddl_analyze.clone().into(),
-        );
-        session_vars.insert(
-            tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION.to_owned(),
-            vars.analyze_version.clone().into(),
-        );
-        session_vars.insert(
-            tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY.to_owned(),
-            vars.dist_sql_scan_concurrency.to_string().into(),
-        );
-    }
-    job.session_vars = Some(GoShared::new(session_vars));
-
-    Ok(Some(AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::ModifyIndex(Some(args)),
-            id_allocated: true,
-        }),
-        Vec::new(),
-    )))
+    })
 }
 
-/// The fields the jobs of Go `buildAddIndexJobWithoutTypeAndArgs` and
-/// `CreatePrimaryKey` share.
-fn index_job(
-    context: &dyn DdlSessionContext,
-    action: ActionType,
-    schema_id: i64,
-    schema: &str,
-    table: &tidb_model::TableInfo,
-) -> Job {
-    let mut job = table_job(context, action, schema_id, schema, &table);
-    job.priority = context.ddl_reorg_priority();
-    job
+/// Go's `ModifyIndexArgs{IndexArgs: []*IndexArg{arg}, OpType: op}`.
+pub(super) fn modify_index_args(arg: tidb_model::IndexArg, op_type: tidb_model::IndexOp) -> JobArgsValue {
+    JobArgsValue::ModifyIndex(Some(GoShared::new(tidb_model::ModifyIndexArgs {
+        index_args: vec![arg].into(),
+        op_type,
+        ..tidb_model::ModifyIndexArgs::default()
+    })))
+}
+
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.CreateIndex` / `createIndex`.
+    pub(crate) fn create_index(&mut self, statement: &CreateIndexStmt) -> ExecutorResult {
+        // Go `checkCreateIndexGrammar` / `checkConstraintGrammar` in the
+        // preprocessor.
+        let (is_columnar, tp) = tidb_ddl_build::table_info_build::check_index_grammar(
+            statement.kind,
+            &statement.options,
+            &statement.parts,
+        )?;
+        let (schema, table) = split_name(&statement.table, self.current_db, "table")?;
+        let ident = crate::executor::ident_of(&schema, &table);
+        if is_columnar {
+            return self.create_columnar_index(&ident, statement, tp);
+        }
+        let (index, expressions) = tidb_ddl_build::index::index_template(statement, false)?;
+        let (schema, table) = self.get_schema_and_table_by_ident(&ident)?;
+        let (job, arg) = {
+            let stored = table.read();
+            let op = if index.unique { "CREATE UNIQUE INDEX" } else { "CREATE INDEX" };
+            super::materialized_view::check_index_operation_materialized_view_constraints(&stored, op, index.unique)?;
+            check_not_cached(&stored, "Create Index")?;
+            let Some(name) =
+                check_index_name(&stored, statement, tidb_model::ColumnarIndexType::NA, self.context)?
+            else {
+                return Ok(());
+            };
+            let mut candidate = stored.clone_like_go();
+            let added = tidb_ddl_build::index::build_index_info(
+                &mut candidate,
+                &index,
+                &expressions,
+                statement.options.condition.as_ref(),
+                name.original(),
+                self.context.as_ref(),
+            )?;
+            let hypo = index.tp == tidb_ast::IndexType::HYPO;
+            // Go `checkMaterializedViewIndexWritableColumnConstraints`: an index that
+            // adds hidden (expression) columns to a materialized view table.
+            if !hypo && stored.materialized_view.is_some() && candidate.columns.len() > stored.columns.len() {
+                return Err(tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
+                    .gen_with_stack_by_args(&[
+                        "ADD INDEX on materialized view table that changes writable columns".into(),
+                    ])
+                    .into());
+            }
+            // Go's hypo branch (c09f6278deb): `BuildIndexInfo` over the table
+            // with the expression parts' hidden columns appended, and
+            // `addHypoIndexIntoCtx` with those columns, no job.
+            if hypo {
+                let hidden_columns = candidate
+                    .columns
+                    .iter_deref()
+                    .skip(stored.columns.len())
+                    .map(|column| column.read().clone_like_go())
+                    .collect();
+                return Ok(self.context.add_hypo_index(
+                    ident.schema.lowercase(),
+                    stored.name.lowercase(),
+                    added,
+                    hidden_columns,
+                )?);
+            }
+            let mut arg =
+                add_index_args(&stored, &candidate, &index, &added, statement.options.pre_split_regions.as_ref())?;
+            let mut job = self.build_add_index_job(ActionType::ACTION_ADD_INDEX, &schema, &stored);
+            add_ddl_analyze_vars(&mut job, self.context.as_ref());
+            self.init_job_reorg_meta_from_variables(&mut job, &stored)?;
+            // A partial index needs a fast reorganization.
+            if !added.condition_expr_string.is_empty()
+                && !job.reorg_meta.as_ref().is_some_and(|meta| meta.read().is_fast_reorg)
+            {
+                return Err(unsupported_partial_index().into());
+            }
+            arg.condition_string = added.condition_expr_string;
+            check_and_warn_missing_region_split_policy(&stored, &name, self.context.as_ref());
+            (job, arg)
+        };
+        let result = self.do_ddl_job2(job, modify_index_args(arg, tidb_model::IndexOp::ADD_INDEX));
+        // Key exists, but the IF NOT EXISTS flag is true, so we ignore this
+        // error. Go passes `false` for a unique index of ALTER TABLE.
+        self.ignore_job_error(result, statement.if_not_exists, &tidb_dbterror::ERR_DUP_KEY_NAME)
+    }
+
+    /// Go `buildAddIndexJobWithoutTypeAndArgs`.
+    fn build_add_index_job(&self, action: ActionType, schema: &GoShared<DBInfo>, table: &TableInfo) -> Job {
+        let mut job = self.table_job(action, schema, table);
+        job.priority = self.context.ddl_reorg_priority();
+        let (charset, collate) = self.context.connection_charset_info();
+        job.charset = charset.to_owned().into();
+        job.collate = collate.to_owned().into();
+        job
+    }
+
+    /// Go `executor.createColumnarIndex`: the `ActionAddColumnarIndex` job of
+    /// a vector, inverted or full-text index.
+    fn create_columnar_index(
+        &mut self,
+        ident: &Ident,
+        statement: &CreateIndexStmt,
+        tp: tidb_ast::IndexType,
+    ) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let (job, arg) = {
+            let stored = table.read();
+            super::materialized_view::check_index_operation_materialized_view_constraints(&stored, "CREATE INDEX", false)?;
+            let columnar_index_type = if tp == tidb_ast::IndexType::INVERTED {
+                tidb_model::ColumnarIndexType::INVERTED
+            } else if tp == tidb_ast::IndexType::VECTOR {
+                tidb_model::ColumnarIndexType::VECTOR
+            } else if tp == tidb_ast::IndexType::FULLTEXT {
+                tidb_model::ColumnarIndexType::FULLTEXT
+            } else {
+                return Err(tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE
+                    .gen_with_stack_by_args(&[tp.sql().into()])
+                    .into());
+            };
+            tidb_ddl_build::table_info_build::check_table_type_for_columnar_index(&stored)?;
+            super::alter_table::check_columnar_storage_enabled_for_index(&|name| self.context.get_global_var(name))?;
+            let Some(index_name) = check_index_name(&stored, statement, columnar_index_type, self.context)? else {
+                return Ok(());
+            };
+            tidb_ddl_build::check_too_long_identifier(index_name.original())?;
+            check_add_column_too_many_columns(public_column_count(&stored))?;
+            let mut option = columnar_index_option(&statement.options, tp);
+            let metabuild = self.context.metabuild_context();
+            // Go `build{Inverted,Vector,FullText}InfoWithCheck` and
+            // `buildIndexColumns`, whose results the executor drops but for the
+            // vector function's text.
+            let (_, columnar) = tidb_ddl_build::table_info_build::build_columnar_index_info(
+                Some(&metabuild),
+                &stored,
+                &index_name,
+                columnar_index_type,
+                &statement.parts,
+                &option,
+                SchemaState::NONE,
+            )?;
+            // May be truncate comment here, when index comment too long and
+            // sql_mode is't strict.
+            option.comment = tidb_ddl_build::validate_comment_length(
+                &option.comment,
+                index_name.original(),
+                tidb_ddl_build::CommentOwner::Table,
+                &metabuild,
+            )?;
+            let full_text_parts = if columnar_index_type == tidb_model::ColumnarIndexType::FULLTEXT {
+                option.fill_legacy_full_text_parser_name();
+                full_text_job_parts(&statement.parts)
+            } else {
+                Vec::new()
+            };
+            let arg = tidb_model::IndexArg {
+                index_name,
+                index_part_specifications: columnar_job_parts(&statement.parts).into(),
+                full_text_index_part_specifications: full_text_parts.into(),
+                index_option: Some(GoShared::new(option)),
+                func_expr: columnar.func_expr,
+                is_columnar: true,
+                columnar_index_type,
+                ..tidb_model::IndexArg::default()
+            };
+            (self.build_add_index_job(ActionType::ACTION_ADD_COLUMNAR_INDEX, &schema, &stored), arg)
+        };
+        let result = self.do_ddl_job2(job, modify_index_args(arg, tidb_model::IndexOp::ADD_INDEX));
+        self.ignore_job_error(result, statement.if_not_exists, &tidb_dbterror::ERR_DUP_KEY_NAME)
+    }
+
+    /// Go `executor.CreatePrimaryKey`.
+    pub(super) fn create_primary_key(&mut self, ident: &Ident, statement: &CreateIndexStmt) -> ExecutorResult {
+        if statement.options.condition.is_some() {
+            return Err(tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX
+                .gen_with_stack_by_args(&["create an primary key with partial index is not supported".into()])
+                .into());
+        }
+        if matches!(
+            statement.options.primary_key_storage,
+            Some(tidb_ast::PrimaryKeyStorage::Clustered)
+        ) {
+            return Err(tidb_dbterror::ERR_UNSUPPORTED_MODIFY_PRIMARY_KEY
+                .gen_with_stack(
+                    "Adding clustered primary key is not supported. Please consider adding NONCLUSTERED primary key instead",
+                )
+                .into());
+        }
+        tidb_ddl_build::table_info_build::check_index_grammar(statement.kind, &statement.options, &statement.parts)?;
+        let (index, expressions) = tidb_ddl_build::index::index_template(statement, true)?;
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let (job, arg) = {
+            let stored = table.read();
+            super::materialized_view::check_index_operation_materialized_view_constraints(
+                &stored,
+                "ALTER TABLE ADD PRIMARY KEY",
+                true,
+            )?;
+            // The written name is checked, then every lookup and the job use
+            // `mysql.PrimaryKeyName`.
+            let name = tidb_mysql::consts::PrimaryKeyName;
+            tidb_ddl_build::check_too_long_identifier(&statement.name)
+                .map_err(|_| tidb_dbterror::ERR_TOO_LONG_IDENT.gen_with_stack_by_args(&[name.into()]))?;
+            if find_index(&stored, name).is_some() || stored.pk_is_handle {
+                return Err(tidb_infoschema::infoschema_errors::ERR_MULTIPLE_PRI_KEY
+                    .gen_with_stack_by_args(&[])
+                    .into());
+            }
+            if expressions.iter().any(Option::is_some) {
+                return Err(tidb_dbterror::ERR_FUNCTIONAL_INDEX_PRIMARY_KEY
+                    .gen_with_stack_by_args(&[])
+                    .into());
+            }
+            let mut candidate = stored.clone_like_go();
+            let added = tidb_ddl_build::index::build_index_info(
+                &mut candidate,
+                &index,
+                &expressions,
+                None,
+                name,
+                self.context.as_ref(),
+            )?;
+            let mut arg =
+                add_index_args(&stored, &candidate, &index, &added, statement.options.pre_split_regions.as_ref())?;
+            arg.is_pk = true;
+            arg.sql_mode = self.context.ddl_sql_mode() as u64;
+            let mut job = self.table_job(ActionType::ACTION_ADD_PRIMARY_KEY, &schema, &stored);
+            job.priority = self.context.ddl_reorg_priority();
+            self.init_job_reorg_meta_from_variables(&mut job, &stored)?;
+            (job, arg)
+        };
+        self.do_ddl_job2(job, modify_index_args(arg, tidb_model::IndexOp::ADD_INDEX))
+    }
 }
 
 /// Go `checkPartialIndexOnTxnMerge` (455bee4611b): TIMESTAMP comparisons can
@@ -854,123 +833,6 @@ pub(super) fn unsupported_partial_index() -> DdlPlanError {
     )
 }
 
-
-/// Go `LastReorgMetaFastReorgDisabled`: whether a job on a system DB had
-/// fast reorg disabled (`reorgMetaRecordFastReorgDisabled`), for tests.
-pub static LAST_REORG_META_FAST_REORG_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Go `initJobReorgMetaFromVariables`: the session's reorganization
-/// settings when the job may reorganize (`setReorgParam`), and its
-/// distributed-task settings when it may run as one (`setDistTaskParam`).
-/// `validate_dist_task_at_submit` refuses a distributed reorg without fast
-/// reorg now (ADD INDEX / ADD PRIMARY KEY); MODIFY COLUMN checks it when its
-/// index reorg starts (`initForReorgIndexes`).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn init_job_reorg_meta_from_variables(
-    context: &dyn DdlSessionContext,
-    job: &mut Job,
-    schema: &str,
-    table: &tidb_model::TableInfo,
-    reorg_store: crate::reorg_util::ReorgStore<'_>,
-    set_reorg_param: bool,
-    set_dist_task_param: bool,
-    validate_dist_task_at_submit: bool,
-) -> Result<(), DdlPlanError> {
-    let vars = context.ddl_reorg_vars();
-    let mut meta = tidb_model::DDLReorgMeta::new(
-        context.ddl_sql_mode() as u64,
-        tidb_model::TimeZoneLocation::new(vars.time_zone_name.clone(), vars.time_zone_offset),
-        vars.resource_group_name.clone(),
-    );
-    // Go: "we don't use DXF service for bootstrap/upgrade related DDL, so no
-    // need to calculate resources".
-    let should_cal_resource = tidb_config_kerneltype::is_next_gen() && !vars.initing;
-    let ctx = tidb_gocontext::Context::background();
-    let (mut table_size_in_bytes, mut cpu_num) = (0, 0);
-    if (set_reorg_param || set_dist_task_param) && should_cal_resource {
-        table_size_in_bytes = (reorg_store.table_size)(table);
-        cpu_num = tidb_dxf_scheduler::get_exec_cpu_node(&ctx)
-            .map_err(|error| DdlPlanError::plain_refusal(error.to_string()))?;
-    }
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/MockTableSize", |value| {
-        if let Some(size) = value.as_int().filter(|size| *size > 0) {
-            table_size_in_bytes = size;
-        }
-    });
-    let (mut auto_conc, mut auto_max_node, mut factor_field) = (0, 0, None);
-    if should_cal_resource {
-        let factors = tidb_dxf_handle::get_schedule_tune_factors(&ctx, reorg_store.keyspace)
-            .map_err(|error| DdlPlanError::plain_refusal(error.to_string()))?;
-        let calc = tidb_dxf_scheduler::ResourceCalc::new_for_add_index(table_size_in_bytes, cpu_num, &factors);
-        auto_conc = calc.calc_required_slots();
-        auto_max_node = calc.calc_max_node_count_for_add_index();
-        factor_field = Some(tidb_log::Field::new("amplifyFactor", tidb_log::Value::F64(factors.amplify_factor)));
-    }
-    if set_reorg_param {
-        if should_cal_resource && set_dist_task_param {
-            meta.set_concurrency(auto_conc as i64);
-        } else {
-            meta.set_concurrency(vars.worker_count);
-        }
-        meta.set_batch_size(vars.batch_size);
-        meta.set_max_write_speed(vars.max_write_speed);
-    }
-    if set_dist_task_param {
-        meta.is_dist_reorg = vars.enable_dist_task;
-        meta.is_fast_reorg = vars.enable_fast_reorg;
-        meta.target_scope = vars.target_scope.clone().into();
-        meta.max_node_count = if should_cal_resource {
-            auto_max_node as i64
-        } else if vars.max_dist_task_nodes == -1 {
-            // Go `scheduler.CalcMaxNodeCountByStoresNum`.
-            (reorg_store.store_count / 3).max(3) as i64
-        } else {
-            vars.max_dist_task_nodes
-        };
-        if tidb_metadef::is_system_related_db(&schema.go_to_lower()) {
-            if meta.is_dist_reorg {
-                tidb_ddl_logutil::ddl_logger().info(
-                    "cannot use distributed task execution on system DB",
-                    &[tidb_log::Field::string("job", job.to_string())],
-                );
-            }
-            meta.is_dist_reorg = false;
-            meta.is_fast_reorg = false;
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/reorgMetaRecordFastReorgDisabled", |_| {
-                LAST_REORG_META_FAST_REORG_DISABLED.store(true, std::sync::atomic::Ordering::SeqCst);
-            });
-        }
-        // MODIFY/CHANGE COLUMN reserves NeedReorg=true before execution
-        // classifies the conversion; defer its dist-reorg check until index
-        // reorg starts.
-        if validate_dist_task_at_submit && meta.is_dist_reorg && !meta.is_fast_reorg {
-            return Err(DdlPlanError::Admission(
-                tidb_ddl_build::table_info_build::DdlAdmissionError::from_terror(
-                    &tidb_dbterror::ERR_UNSUPPORTED_DIST_TASK.gen_with_stack_by_args(&[]),
-                ),
-            ));
-        }
-    }
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeInitReorgMeta", &mut meta);
-    let int = |name, value| tidb_log::Field::new(name, tidb_log::Value::I64(value));
-    let mut fields = vec![
-        int("jobID", job.id),
-        tidb_log::Field::string("jobSchema", job.schema_name.to_utf8_lossy_go()),
-        tidb_log::Field::string("jobTable", job.table_name.to_utf8_lossy_go()),
-        tidb_log::Field::string("jobType", job.type_.to_string()),
-        tidb_log::Field::new("enableDistTask", tidb_log::Value::Bool(meta.is_dist_reorg)),
-        tidb_log::Field::new("enableFastReorg", tidb_log::Value::Bool(meta.is_fast_reorg)),
-        tidb_log::Field::string("targetScope", meta.target_scope.to_utf8_lossy_go()),
-        int("maxNodeCount", meta.max_node_count),
-        tidb_log::Field::string("tableSizeInBytes", tidb_config_configtypes::bytes_size(table_size_in_bytes as f64)),
-        int("concurrency", meta.get_concurrency(crate::index::reorg_defaults())),
-        int("batchSize", meta.get_batch_size(crate::index::reorg_defaults())),
-    ];
-    fields.extend(factor_field);
-    tidb_ddl_logutil::ddl_logger().info("initialize reorg meta", &fields);
-    job.reorg_meta = Some(GoShared::new(meta));
-    Ok(())
-}
 
 /// The multi-schema sub-job a reorganization request comes from: its proxy
 /// job's sequence.
@@ -1651,7 +1513,7 @@ pub(super) fn on_create_columnar_index(
     let stored = checked_job_table(txn, active, true)?;
     let stored = stored.read();
     let database_id = active.job.schema_id;
-    check_table_type_for_columnar_index(&stored)?;
+    tidb_ddl_build::table_info_build::check_table_type_for_columnar_index(&stored)?;
     let args = tidb_model::get_modify_index_args(&mut active.job)
         .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
         .ok_or_else(|| DdlPlanError::Encode("ADD COLUMNAR INDEX job has nil args".to_owned()))?;

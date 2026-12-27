@@ -695,11 +695,9 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 &self.context.session_zone(),
             )
             .map_err(driver_refusal)?;
-            (
-                self.table_job(ActionType::ACTION_ALTER_TABLE_SET_REGION_SPLIT_POLICY, &schema, &table),
-                index_name,
-                policy,
-            )
+            let mut job = self.table_job(ActionType::ACTION_ALTER_TABLE_SET_REGION_SPLIT_POLICY, &schema, &table);
+            add_scatter_region(&mut job, self.context.as_ref());
+            (job, index_name, policy)
         };
         self.do_ddl_job2(
             job,

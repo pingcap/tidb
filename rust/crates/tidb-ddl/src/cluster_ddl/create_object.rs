@@ -321,10 +321,7 @@ pub(crate) fn create_table_with_info_job<S: MetaSnapshot>(
         involving.extend(shared);
         job.involving_schema_info = GoSharedSlice::from_vec(involving);
     }
-    job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([(
-        tidb_vardef::tidb_vars::TIDB_SCATTER_REGION.to_owned(),
-        job_context.ddl_reorg_vars().scatter_region.clone().into(),
-    )])));
+    add_scatter_region(&mut job, job_context);
     let args = GoShared::new(tidb_model::CreateTableArgs {
         table_info: GoField::new(Some(GoShared::new(info))),
         on_exist_replace: GoField::new(on_exist == OnExist::Replace),
@@ -396,10 +393,7 @@ pub fn batch_create_table_with_info<S: MetaSnapshot>(
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
     let mut warnings = Vec::new();
     let mut job = session_job(job_context, ActionType::ACTION_NONE);
-    job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([(
-        tidb_vardef::tidb_vars::TIDB_SCATTER_REGION.to_owned(),
-        job_context.ddl_reorg_vars().scatter_region.clone().into(),
-    )])));
+    add_scatter_region(&mut job, job_context);
     // Check if there are any duplicated table names.
     let mut duplication = std::collections::HashSet::new();
     for info in &infos {

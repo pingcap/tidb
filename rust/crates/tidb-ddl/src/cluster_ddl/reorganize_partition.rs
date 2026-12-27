@@ -315,19 +315,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             let stored = stored.read();
             let mut job = self.table_job(action, schema, &stored);
             job.query = self.rewritten_query(rewrite);
-            // Go `initJobReorgMetaFromVariables` with `setReorgParam`.
-            crate::executor::with_reorg_store(self.store, |reorg_store| {
-                super::add_index::init_job_reorg_meta_from_variables(
-                    self.context.as_ref(),
-                    &mut job,
-                    schema.read().name.lowercase(),
-                    &stored,
-                    reorg_store,
-                    true,
-                    false,
-                    false,
-                )
-            })?;
+            self.init_job_reorg_meta_from_variables(&mut job, &stored)?;
             job
         };
         self.do_ddl_job2(

@@ -17,72 +17,62 @@
 //! `onTruncateTable` swaps the table under the new identity in one step,
 //! leaving the old rows to the delete range.
 
-use super::add_index::AddIndexSubmission;
+use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
+use crate::executor::ExecutorStore;
+use tidb_model::Ident;
 
-/// Go `executor.TruncateTable`: typed arguments through `doDDLJob2`.
-#[allow(clippy::too_many_arguments)]
-pub fn truncate_table_by_name<S: MetaSnapshot>(
-    snapshot: &mut S,
-    schema: &str,
-    table: &str,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let (db_id, stored) = locate_table(&catalog, schema, table)?;
-    let stored = stored.read();
-    // A view or a sequence has no rows to truncate and reads as missing.
-    if stored.view.is_some() || stored.is_sequence() {
-        let database = catalog.schema_by_name(schema).expect("located above");
-        return Err(DdlPlanError::from(
-            tidb_infoschema::err_table_not_exists(database.read().name.original(), stored.name.original()),
-        ));
-    }
-    // Go master `checkTableMaterializedViewConstraints`.
-    super::materialized_view::check_table_materialized_view_constraints(&stored, "TRUNCATE TABLE")
-        .map_err(DdlPlanError::from_mysql_error)?;
-    tidb_failpoint::inject_call(
-        "github.com/pingcap/tidb/pkg/ddl/afterCheckTruncateTableMaterializedViewConstraints",
-        &mut stored.id.clone(),
-    );
-    let (system_schema, system_table) = (schema.go_to_lower(), stored.name.lowercase());
-    tidb_ddl_build::ddl_executor::check_system_table_in_next_gen(&system_schema, system_table, || {
-        format!("Truncate system table '{system_schema}.{system_table}'")
-    })?;
-    // Go `TruncateTable` checks under the session's `foreign_key_checks`
-    // alone; only the owner's re-check follows `tidb_enable_foreign_key`.
-    let fk_check = job_context.foreign_key_checks();
-    if let Some(referred) = crate::foreign_key_build::check_table_has_foreign_key_referred(
-        &catalog,
-        schema,
-        table,
-        &[(schema.to_owned(), table.to_owned())],
-        fk_check,
-    ) {
-        return Err(truncate_referenced(&referred));
-    }
-    let old_partition_ids = add_index::partition_ids(&stored);
-    let mut job = table_job(job_context, ActionType::ACTION_TRUNCATE_TABLE, db_id, schema, &stored);
-    job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([(
-        tidb_vardef::tidb_vars::TIDB_SCATTER_REGION.to_owned(),
-        job_context.ddl_reorg_vars().scatter_region.clone().into(),
-    )])));
-    let args = GoShared::new(tidb_model::TruncateTableArgs {
-        fk_check: GoField::new(fk_check),
-        old_partition_ids: GoField::new(GoSharedSlice::from_vec(old_partition_ids)),
-        ..tidb_model::TruncateTableArgs::default()
-    });
-    let mut specs = [tidb_ddl_jobsubmit::JobSpec {
-        job,
-        args: JobArgsValue::TruncateTable(Some(args)),
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.TruncateTable`.
+    pub(crate) fn truncate_table(&mut self, ident: &Ident) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        // Go `TruncateTable` checks under the session's `foreign_key_checks`
+        // alone; only the owner's re-check follows `tidb_enable_foreign_key`.
+        let fk_check = self.context.foreign_key_checks();
+        let (job, old_partition_ids) = {
+            let stored = table.read();
+            // A view or a sequence has no rows to truncate and reads as missing.
+            if stored.view.is_some() || stored.is_sequence() {
+                return Err(tidb_infoschema::err_table_not_exists(
+                    schema.read().name.original(),
+                    stored.name.original(),
+                )
+                .into());
+            }
+            super::materialized_view::check_table_materialized_view_constraints(&stored, "TRUNCATE TABLE")?;
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/afterCheckTruncateTableMaterializedViewConstraints",
+                &mut stored.id.clone(),
+            );
+            check_not_cached(&stored, "Truncate Table")?;
+            let (system_schema, system_table) = (ident.schema.lowercase(), stored.name.lowercase());
+            tidb_ddl_build::ddl_executor::check_system_table_in_next_gen(system_schema, system_table, || {
+                format!("Truncate system table '{system_schema}.{system_table}'")
+            })?;
+            let (schema_name, table_name) = (ident.schema.original(), ident.name.original());
+            if let Some(referred) = crate::foreign_key_build::check_table_has_foreign_key_referred(
+                &*self.info_schema()?,
+                schema_name,
+                table_name,
+                &[(schema_name.to_owned(), table_name.to_owned())],
+                fk_check,
+            ) {
+                return Err(truncate_referenced(&referred).into());
+            }
+            let mut job = self.table_job(ActionType::ACTION_TRUNCATE_TABLE, &schema, &stored);
+            add_scatter_region(&mut job, self.context.as_ref());
+            (job, add_index::partition_ids(&stored))
+        };
         // `assignGIDsForJobs` draws the new table and partition ids.
-        id_allocated: false,
-    }];
-    tidb_ddl_jobsubmit::prepare_submit_batch(snapshot, &mut specs, start_ts, upgrading)?;
-    let [spec] = specs;
-    Ok(Some(AddIndexSubmission::Job(Box::new(spec), Vec::new())))
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::TruncateTable(Some(GoShared::new(tidb_model::TruncateTableArgs {
+                fk_check: GoField::new(fk_check),
+                old_partition_ids: GoField::new(GoSharedSlice::from_vec(old_partition_ids)),
+                ..tidb_model::TruncateTableArgs::default()
+            }))),
+        )
+    }
 }
 
 /// Go `ErrTruncateIllegalForeignKey` with the child named.

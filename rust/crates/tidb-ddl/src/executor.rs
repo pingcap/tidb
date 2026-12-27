@@ -145,17 +145,9 @@ pub fn truncate_table<E: ExecutorStore>(
     current_db: &str,
     context: &DdlContext,
 ) -> Result<ClusterDdlReport, MysqlError> {
-    let (schema, table) = split_name(name, current_db, "table")
-        .map_err(|e| e.to_mysql_error())?;
-    executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
-        crate::cluster_ddl::truncate::truncate_table_by_name(
-            snapshot,
-            &schema,
-            &table,
-            context.as_ref(),
-            start_ts,
-            upgrading,
-        )
+    Executor::run(executor, current_db, context, |executor| {
+        let (schema, table) = split_name(name, current_db, "table")?;
+        executor.truncate_table(&ident_of(&schema, &table))
     })
 }
 
@@ -1541,7 +1533,7 @@ pub(crate) fn with_reorg_store<E: ExecutorStore, T>(
     })
 }
 
-fn ident_of(schema: &str, name: &str) -> tidb_model::Ident {
+pub(crate) fn ident_of(schema: &str, name: &str) -> tidb_model::Ident {
     tidb_model::Ident {
         schema: tidb_ast::CiString::new(schema),
         name: tidb_ast::CiString::new(name),

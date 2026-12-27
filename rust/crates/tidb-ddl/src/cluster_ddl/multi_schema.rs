@@ -45,15 +45,15 @@ pub(super) fn append_to_sub_jobs(
 
 /// Go `appendToSubJobs` for each built job, then `multiSchemaChange`: the
 /// parent job, `checkMultiSchemaInfo` and `mergeAddIndex`.
-pub(super) fn build_multi_schema_job(
+pub(super) fn build_multi_schema_job<E: crate::executor::ExecutorStore>(
     catalog: &SessionExtendedInfoSchema,
-    schema: &str,
-    table: &str,
+    executor: &super::Executor<'_, E>,
+    ident: &tidb_model::Ident,
     specs: Vec<tidb_ddl_jobsubmit::JobSpec>,
-    job_context: &dyn DdlSessionContext,
-    reorg_store: crate::reorg_util::ReorgStore<'_>,
-) -> Result<tidb_ddl_jobsubmit::JobSpec, DdlPlanError> {
-    let (schema_id, stored) = locate_table(catalog, schema, table)?;
+) -> super::executor_alter::ExecutorResult<tidb_ddl_jobsubmit::JobSpec> {
+    let job_context = executor.context.as_ref();
+    let schema = ident.schema.original();
+    let (schema_id, stored) = locate_table(catalog, schema, ident.name.original())?;
     let stored = stored.read();
     let mut info = MultiSchemaInfo::default();
     let mut names = MultiSchemaNames::default();
@@ -99,23 +99,6 @@ pub(super) fn build_multi_schema_job(
     // Go `checkMultiSchemaInfo`'s `checkOperateBaseTableDependentMViewMinMaxIndexConstraints`.
     check_operate_base_table_dependent_mview_min_max_index_constraints(catalog, job_context, schema, &stored, &sub_ops)?;
     merge_add_index(&mut sub_jobs);
-    let set_reorg_param = sub_jobs.iter().any(|sub| {
-        matches!(
-            sub.type_,
-            ActionType::ACTION_ADD_INDEX
-                | ActionType::ACTION_ADD_PRIMARY_KEY
-                | ActionType::ACTION_MODIFY_COLUMN
-        )
-    });
-    let set_dist_task_param = sub_jobs.iter().any(|sub| {
-        matches!(
-            sub.type_,
-            ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY
-        ) || (sub.type_ == ActionType::ACTION_MODIFY_COLUMN && sub.need_reorg)
-    });
-    let validate_dist_task_at_submit = sub_jobs
-        .iter()
-        .any(|sub| matches!(sub.type_, ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY));
     info.sub_jobs = GoSharedPointerSlice::from_handles(
         sub_jobs.into_iter().map(GoShared::new).map(Some).collect(),
     );
@@ -143,32 +126,8 @@ pub(super) fn build_multi_schema_job(
     }
     info.involving_schema_info = GoSharedSlice::from_vec(sub_involving);
     job.multi_schema_info = Some(GoShared::new(info));
-    // Go `initJobReorgMetaFromVariables` and `AddSystemVars`.
-    add_index::init_job_reorg_meta_from_variables(
-        job_context,
-        &mut job,
-        schema,
-        &stored,
-        reorg_store,
-        set_reorg_param,
-        set_dist_task_param,
-        validate_dist_task_at_submit,
-    )?;
-    let vars = job_context.ddl_reorg_vars();
-    job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([
-        (
-            tidb_vardef::tidb_vars::TIDB_ENABLE_DDL_ANALYZE.to_owned(),
-            vars.enable_ddl_analyze.clone().into(),
-        ),
-        (
-            tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION.to_owned(),
-            vars.analyze_version.clone().into(),
-        ),
-        (
-            tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY.to_owned(),
-            vars.dist_sql_scan_concurrency.to_string().into(),
-        ),
-    ])));
+    executor.init_job_reorg_meta_from_variables(&mut job, &stored)?;
+    add_ddl_analyze_vars(&mut job, job_context);
     Ok(tidb_ddl_jobsubmit::JobSpec {
         job,
         args: tidb_model::EmptyArgs::into_job_args_value(Some(GoShared::new(

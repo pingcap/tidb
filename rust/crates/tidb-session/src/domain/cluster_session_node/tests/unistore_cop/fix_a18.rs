@@ -31,4 +31,7 @@ go_answers! { "fix_a18_go.txt":
     /// Go `AddTablePartitions`, `ReorganizePartitions`,
     /// `hashPartitionManagement`, `ExchangeTablePartition`, ...
     the_partition_methods_answer_like_go,
+    /// Go `createIndex`, `CreatePrimaryKey`, `dropIndex`, `AddColumn`,
+    /// `DropColumn`, `ModifyColumn` and `ChangeColumn`.
+    the_index_and_column_methods_check_in_gos_order,
 }

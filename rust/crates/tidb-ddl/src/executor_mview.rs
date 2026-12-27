@@ -118,10 +118,7 @@ pub(crate) fn create_materialized_view_log_job(
             ..tidb_model::InvolvingSchemaInfo::default()
         },
     ]);
-    job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([(
-        tidb_vardef::tidb_vars::TIDB_SCATTER_REGION.to_owned(),
-        context.ddl_reorg_vars().scatter_region.clone().into(),
-    )])));
+    crate::cluster_ddl::add_scatter_region(&mut job, context);
     let args = tidb_model::CreateMaterializedViewLogArgs { table_info: Some(GoShared::new(mlog)) };
     Ok((
         crate::JobWrapper {
@@ -1362,25 +1359,21 @@ pub(crate) fn create_materialized_view_job(
         involving(plan.mlog.name.lowercase()),
     ]);
     // Go `initMaterializedViewReorgMetaFromVariables`.
-    let reorg = tidb_model::DDLReorgMeta::new(
-        sql_mode as u64,
-        tidb_model::TimeZoneLocation::new(vars.time_zone_name.clone(), vars.time_zone_offset),
-        vars.resource_group_name.clone(),
-    );
+    let reorg = crate::reorg_util::new_ddl_reorg_meta(context);
     reorg.set_concurrency(vars.worker_count);
     reorg.set_batch_size(vars.batch_size);
     reorg.set_max_write_speed(vars.max_write_speed);
     job.reorg_meta = Some(GoShared::new(reorg));
-    let mut session_vars = std::collections::BTreeMap::new();
-    session_vars.insert(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION.to_owned(), vars.scatter_region.clone().into());
+    crate::cluster_ddl::add_scatter_region(&mut job, context);
     for (name, value) in vars.mview_execution.job_system_vars() {
-        session_vars.insert(name.to_owned(), value.into());
+        job.add_system_var(name, value);
     }
     if context.can_write_read_only_schema(&schema_l) {
-        session_vars
-            .insert(crate::cluster_ddl::materialized_view::MVIEW_BUILD_READ_ONLY_SCHEMA_KEY.to_owned(), schema_l.clone().into());
+        job.add_system_var(
+            crate::cluster_ddl::materialized_view::MVIEW_BUILD_READ_ONLY_SCHEMA_KEY,
+            schema_l.clone(),
+        );
     }
-    job.session_vars = Some(GoShared::new(session_vars));
     let args = tidb_model::CreateMaterializedViewArgs {
         table_info: Some(GoShared::new(info)),
         mlog_table_ids: vec![plan.mlog.id],
@@ -1755,10 +1748,7 @@ pub(crate) fn create_materialized_view_shadow_table_job(
     job.schema_name = schema_l.clone().into();
     job.table_name = shadow.name.lowercase().to_owned().into();
     job.involving_schema_info = GoSharedSlice::from_vec(involving_schemas);
-    job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([(
-        tidb_vardef::tidb_vars::TIDB_SCATTER_REGION.to_owned(),
-        context.ddl_reorg_vars().scatter_region.clone().into(),
-    )])));
+    crate::cluster_ddl::add_scatter_region(&mut job, context);
     let args = tidb_model::CreateTableArgs {
         table_info: tidb_model::GoField::new(Some(GoShared::new(shadow))),
         fk_check: tidb_model::GoField::new(context.foreign_key_checks()),

@@ -31,182 +31,161 @@ use tidb_model::job_enums::modify_type;
 
 use super::add_index::{
     action_step, do_reorg_work_for_create_index, partition_ids, reorg_step, update_version_and_table_info, AddIndexReorg,
-    AddIndexSubmission, ColumnDataCheck, ColumnReorgSpec, CreateIndexReorg, ReorgOutcome,
+    ColumnDataCheck, ColumnReorgSpec, CreateIndexReorg, ReorgOutcome,
     ReorgResult, ReorgStageRequest,
 };
 use super::alter_table::revertible_point_with_table;
+use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
+use crate::executor::ExecutorStore;
+use tidb_model::Ident;
 
 /// Go `mysql.TypeNull`, the `ModifyColumnType` older versions submitted.
 const MYSQL_TYPE_NULL: u8 = 6;
 
-/// Go `executor.ModifyColumn`: its typed column arguments and reorganization job.
-#[allow(unused_variables, clippy::too_many_arguments)]
-pub(crate) fn modify_column_with_info<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &str,
-    table: &str,
-    column: &tidb_ast::ColumnDef,
-    position: &tidb_ast::ColumnPosition,
-    context: &DdlStatementContext,
-    rename_from: Option<&str>,
-    if_exists: bool,
-    job_context: &dyn DdlSessionContext,
-    reorg_store: crate::reorg_util::ReorgStore<'_>,
-    has_null: &mut dyn FnMut(&str, &TableInfo, i64) -> Result<bool, DdlPlanError>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let (schema, stored, schema_id, args, need_reorg) = {
-        // Go `ModifyColumn` / `ChangeColumn`: the qualifiers first.
-        tidb_ddl_build::column_changes::check_column_qualifier(&column.qualifier, schema, table)
-            .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))?;
-        let (schema_id, shared) = locate_table(&catalog, schema, table)?;
-        let stored = shared.read();
-        let original_col_name = rename_from.unwrap_or(column.name.as_str());
-        let bdr_role = snapshot.get(&key::bdr_role_kv_key())?.unwrap_or_default();
-        let built = match get_modifiable_column_job(
-            catalog,
-            &bdr_role,
-            schema,
-            table,
-            &stored,
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.ModifyColumn`.
+    pub(super) fn modify_column(
+        &mut self,
+        ident: &Ident,
+        if_exists: bool,
+        column: &tidb_ast::ColumnDef,
+        position: &tidb_ast::ColumnPosition,
+    ) -> ExecutorResult {
+        tidb_ddl_build::column_changes::check_column_qualifier(
+            &column.qualifier,
+            ident.schema.original(),
+            ident.name.original(),
+        )?;
+        self.modify_or_change_column(ident, if_exists, None, column, position)
+    }
+
+    /// Go `executor.ChangeColumn`.
+    pub(super) fn change_column(
+        &mut self,
+        ident: &Ident,
+        if_exists: bool,
+        old_name: &tidb_ast::NamePath,
+        column: &tidb_ast::ColumnDef,
+        position: &tidb_ast::ColumnPosition,
+    ) -> ExecutorResult {
+        let Some((old, old_qualifier)) = old_name.split_last() else {
+            return Err(DdlAdmissionError::plain("CHANGE COLUMN names no column").into());
+        };
+        tidb_ddl_build::column_changes::check_change_column_qualifiers(
+            &column.qualifier,
+            old_qualifier,
+            ident.schema.original(),
+            ident.name.original(),
+        )?;
+        self.modify_or_change_column(ident, if_exists, Some(old.as_str()), column, position)
+    }
+
+    /// What Go's `ModifyColumn` and `ChangeColumn` share once the column's
+    /// qualifiers are checked: `getModifiableColumnJob`, the masking policy
+    /// check and the submission.
+    fn modify_or_change_column(
+        &mut self,
+        ident: &Ident,
+        if_exists: bool,
+        rename_from: Option<&str>,
+        column: &tidb_ast::ColumnDef,
+        position: &tidb_ast::ColumnPosition,
+    ) -> ExecutorResult {
+        let original_col_name = rename_from.unwrap_or(&column.name);
+        let catalog = self.info_schema()?;
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let bdr_role = self
+            .snapshot()?
+            .get(&key::bdr_role_kv_key())
+            .map_err(DdlPlanError::from)?
+            .unwrap_or_default();
+        let (mut job, args) = {
+            let stored = table.read();
+            let built = match get_modifiable_column_job(
+                &catalog,
+                &bdr_role,
+                ident.schema.original(),
+                ident.name.original(),
+                &stored,
+                original_col_name,
+                column,
+                position,
+                // Go master: the spec's `op` for the materialized view checks.
+                if rename_from.is_some() { "CHANGE COLUMN" } else { "MODIFY COLUMN" },
+                &DdlStatementContext(self.context.clone()),
+                &mut |schema, table, column_id| self.store.has_null_value(schema, table, column_id),
+            ) {
+                Err(error)
+                    if if_exists && error.equal(&tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS) =>
+                {
+                    self.context.append_sql_warn(crate::real_tikv_ddl::ddl_note(
+                        tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
+                            .fast_gen_by_args(&[original_col_name.into(), ident.name.original().into()]),
+                    ));
+                    return Ok(());
+                }
+                built => built?,
+            };
+            let mut job = self.table_job(ActionType::ACTION_MODIFY_COLUMN, &schema, &stored);
+            // Go `NeedReorg: mayNeedChangeColData`.
+            job.need_reorg = built.need_reorg;
+            let involving = super::materialized_view::involving_schema_info_for_materialized_view_base_modify_column(
+                &catalog,
+                ident.schema.lowercase(),
+                &stored,
+            );
+            if !involving.is_empty() {
+                job.involving_schema_info = GoSharedSlice::from_vec(involving);
+            }
+            self.init_job_reorg_meta_from_variables(&mut job, &stored)?;
+            let args = tidb_model::ModifyColumnArgs {
+                column: Some(GoShared::new(built.column)),
+                old_column_name: CiString::new(original_col_name),
+                position: Some(GoShared::new(tidb_ast::JobColumnPosition::from_statement(position))),
+                new_shard_bits: built.new_shard_bits,
+                ..tidb_model::ModifyColumnArgs::default()
+            };
+            (job, args)
+        };
+        crate::worker::executor_masking::check_masking_policy_on_modify_column(
+            &catalog,
+            ident,
             original_col_name,
             column,
-            position,
-            // Go master: the spec's `op` for the materialized view checks.
-            if rename_from.is_some() { "CHANGE COLUMN" } else { "MODIFY COLUMN" },
-            context,
-            has_null,
-        ) {
-            Ok(built) => built,
-            // Go: `ErrColumnNotExists` under IF EXISTS becomes a note
-            // and the statement succeeds.
-            Err(error)
-                if if_exists
-                    && error.equal(&tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS) =>
-            {
-                return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                    detail: format!(
-                        "column `{original_col_name}` does not exist on `{schema}`.`{table}`"
-                    ),
-                    warnings: vec![crate::real_tikv_ddl::ddl_note(
-                        tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
-                            .gen_with_stack_by_args(&[original_col_name.into(), table.into()]),
-                    )],
-                }));
-            }
-            Err(error) => return Err(error),
-        };
-        let args = tidb_model::ModifyColumnArgs {
-            column: Some(GoShared::new(built.column)),
-            old_column_name: CiString::new(original_col_name),
-            position: Some(GoShared::new(tidb_ast::JobColumnPosition::from_statement(
-                position,
-            ))),
-            new_shard_bits: built.new_shard_bits,
-            ..tidb_model::ModifyColumnArgs::default()
-        };
-        (
-            schema,
-            GoShared::clone(&shared),
-            schema_id,
-            args,
-            built.need_reorg,
+        )?;
+        add_ddl_analyze_vars(&mut job, self.context.as_ref());
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob", &mut ());
+        let result = self.do_ddl_job2(job, JobArgsValue::ModifyColumn(Some(GoShared::new(args))));
+        self.ignore_job_error(
+            result,
+            if_exists,
+            &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS,
         )
-    };
-    let stored = stored.read();
-    let mut job = table_job(job_context, ActionType::ACTION_MODIFY_COLUMN, schema_id, schema, &stored);
-    // Go `NeedReorg: mayNeedChangeColData`.
-    job.need_reorg = need_reorg;
-    let involving = super::materialized_view::involving_schema_info_for_materialized_view_base_modify_column(
-        catalog,
-        &schema.go_to_lower(),
-        &stored,
-    );
-    if !involving.is_empty() {
-        job.involving_schema_info = GoSharedSlice::from_vec(involving);
     }
-    let vars = job_context.ddl_reorg_vars();
-    job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([
-        (
-            tidb_vardef::tidb_vars::TIDB_ENABLE_DDL_ANALYZE.to_owned(),
-            vars.enable_ddl_analyze.clone().into(),
-        ),
-        (
-            tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION.to_owned(),
-            vars.analyze_version.clone().into(),
-        ),
-        (
-            tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY.to_owned(),
-            vars.dist_sql_scan_concurrency.to_string().into(),
-        ),
-    ])));
-    // Go `initJobReorgMetaFromVariables`.
-    add_index::init_job_reorg_meta_from_variables(job_context, &mut job, schema, &stored, reorg_store, true, need_reorg, false)?;
-    Ok(Some(AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::ModifyColumn(Some(GoShared::new(args))),
-            id_allocated: true,
-        }),
-        Vec::new(),
-    )))
-}
 
-/// Go `executor.RenameColumn`: its typed column arguments and reorganization job.
-#[allow(unused_variables, clippy::too_many_arguments)]
-pub(crate) fn rename_column(
-    catalog: &SessionExtendedInfoSchema,
-    schema: &str,
-    table: &str,
-    from: &str,
-    to: &str,
-    job_context: &dyn DdlSessionContext,
-    reorg_store: crate::reorg_util::ReorgStore<'_>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let (schema, stored, schema_id, args, need_reorg) = {
-        let (schema_id, shared) = locate_table(&catalog, schema, table)?;
-        let stored = shared.read();
-        // Go `RenameColumn`: the column cloned under its new name.
-        let Some(renamed) = prepare_rename_column(&stored, table, from, to)? else {
-            return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                detail: format!("column `{from}` already has the requested name"),
-                warnings: Vec::new(),
-            }));
+    /// Go `executor.RenameColumn`.
+    pub(super) fn rename_column(&mut self, ident: &Ident, from: &str, to: &str) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let (job, renamed) = {
+            let stored = table.read();
+            // The column cloned under its new name.
+            let Some(renamed) = prepare_rename_column(&stored, ident.name.original(), from, to)? else {
+                return Ok(());
+            };
+            let mut job = self.table_job(ActionType::ACTION_MODIFY_COLUMN, &schema, &stored);
+            self.init_job_reorg_meta_from_variables(&mut job, &stored)?;
+            (job, renamed)
         };
-        let args = tidb_model::ModifyColumnArgs {
-            column: Some(GoShared::new(renamed)),
-            old_column_name: CiString::new(from),
-            ..tidb_model::ModifyColumnArgs::default()
-        };
-        // Go `RenameColumn` submits no reorganization.
-        (schema, GoShared::clone(&shared), schema_id, args, false)
-    };
-    let stored = stored.read();
-    let mut job = table_job(job_context, ActionType::ACTION_MODIFY_COLUMN, schema_id, schema, &stored);
-    // Go `NeedReorg: mayNeedChangeColData`.
-    job.need_reorg = need_reorg;
-    let vars = job_context.ddl_reorg_vars();
-    job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([
-        (
-            tidb_vardef::tidb_vars::TIDB_ENABLE_DDL_ANALYZE.to_owned(),
-            vars.enable_ddl_analyze.clone().into(),
-        ),
-        (
-            tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY.to_owned(),
-            vars.dist_sql_scan_concurrency.to_string().into(),
-        ),
-    ])));
-    // Go `initJobReorgMetaFromVariables`.
-    add_index::init_job_reorg_meta_from_variables(job_context, &mut job, schema, &stored, reorg_store, true, need_reorg, false)?;
-    Ok(Some(AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
+        self.do_ddl_job2(
             job,
-            args: JobArgsValue::ModifyColumn(Some(GoShared::new(args))),
-            id_allocated: true,
-        }),
-        Vec::new(),
-    )))
+            JobArgsValue::ModifyColumn(Some(GoShared::new(tidb_model::ModifyColumnArgs {
+                column: Some(GoShared::new(renamed)),
+                old_column_name: CiString::new(from),
+                ..tidb_model::ModifyColumnArgs::default()
+            }))),
+        )
+    }
 }
 
 /// What Go `GetModifiableColumnJob` hands its job: the new column, whether

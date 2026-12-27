@@ -1493,37 +1493,32 @@ fn verify_no_overflow_shard_bits<S: MetaSnapshot>(
     Ok(())
 }
 
-/// Go executor `AddColumn` -> `checkAndCreateNewColumn` against `info`: the
-/// column the job adds (no id yet) and where it lands once appended.
-/// `Ok(Err(detail))` is IF NOT EXISTS over an existing column.
-pub(super) fn build_add_column(
+/// Go `checkAndCreateNewColumn` and `CheckAfterPositionExists`. `None` when
+/// the column exists and `if_not_exists` notes so.
+#[allow(clippy::too_many_arguments)]
+fn check_and_create_new_column(
     info: &TableInfo,
-    schema: &str,
-    table: &str,
+    ident: &tidb_model::Ident,
     column: &tidb_ast::ColumnDef,
     built_type: Option<&tidb_datatype::FieldType>,
     position: &tidb_ast::ColumnPosition,
     if_not_exists: bool,
     context: &dyn DdlSessionContext,
-) -> Result<Result<(tidb_model::ColumnInfo, usize), String>, DdlPlanError> {
-    // Go `AddColumn`, then `checkAndCreateNewColumn`.
-    check_add_column_too_many_columns(info.columns.len() + 1)?;
-    check_unsupported_column_constraint(column, schema, table)?;
+) -> Result<Option<tidb_model::ColumnInfo>, DdlPlanError> {
+    let schema = ident.schema.original();
+    check_unsupported_column_constraint(column, schema, ident.name.original())?;
     // Go `table.FindCol`: `strings.EqualFold(col.Name.O, name)`, so `s`
     // finds an existing `ſ` here although CREATE TABLE keys by `.L`.
     if info.columns.iter_deref().any(|candidate| {
         tidb_hack::GoCaseCompare::go_equal_fold(candidate.read().name.original(), &column.name)
     }) {
+        let error = tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
+            .gen_with_stack_by_args(&[column.name.clone().into()]);
         if if_not_exists {
-            return Ok(Err(format!(
-                "column `{}` already exists on `{schema}`.`{table}`",
-                column.name
-            )));
+            context.append_sql_warn(crate::real_tikv_ddl::ddl_note(error));
+            return Ok(None);
         }
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
-                .gen_with_stack_by_args(&[(column.name.clone()).into()]),
-        ));
+        return Err(error.into());
     }
     tidb_ddl_build::check_too_long_identifier(&column.name)
         .map_err(DdlPlanError::from_mysql_error)?;
@@ -1569,7 +1564,8 @@ pub(super) fn build_add_column(
             "Generated column can refer only to generated columns defined prior to it.",
         ));
     }
-    Ok(Ok((added, destination)))
+    add_column::check_unsupported_charset_for_tiflash(info, &added)?;
+    Ok(Some(added))
 }
 
 /// Go `LocateOffsetToMove` (`ddl/column.go:516`): where a column at
@@ -1719,7 +1715,7 @@ fn check_is_droppable_column(
     info: &TableInfo,
     column: &str,
     if_exists: bool,
-    allow_remove_auto_inc: bool,
+    context: &dyn DdlSessionContext,
 ) -> Result<bool, DdlPlanError> {
     let col_name = column.go_to_lower();
     // Go `table.FindCol(t.VisibleCols(), colName.L)`: a hidden
@@ -1730,13 +1726,12 @@ fn check_is_droppable_column(
         .map(|candidate| candidate.read().clone_like_go())
         .find(|candidate| !candidate.hidden && candidate.name.lowercase() == col_name)
     else {
+        let error = tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY.gen_with_stack_by_args(&[column.into()]);
         if if_exists {
+            context.append_sql_warn(crate::real_tikv_ddl::ddl_note(error));
             return Ok(false);
         }
-        return Err(DdlPlanError::from(
-            tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY
-                .gen_with_stack_by_args(&[(column.to_owned()).into()]),
-        ));
+        return Err(error.into());
     };
     is_droppable_column(info, column, info.columns.len())?;
     check_drop_column_with_partition_constraint(info, &col_name)?;
@@ -1754,7 +1749,7 @@ fn check_is_droppable_column(
     }
     // Go `ErrCantDropColWithAutoInc`.
     if col.get_flag() & u64::from(tidb_datatype::FieldTypeFlags::AUTO_INCREMENT) != 0
-        && !allow_remove_auto_inc
+        && !context.allow_remove_auto_inc()
     {
         return Err(coded_refusal(
             &tidb_dbterror::ERR_CANT_DROP_COL_WITH_AUTO_INC,
@@ -2093,97 +2088,6 @@ pub fn split_name(
     }
 }
 
-/// Go `executor.CreateIndex` / `CreatePrimaryKey`: AST options to the typed job.
-pub(crate) fn create_index_job<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    create: &CreateIndexStmt,
-    default_schema: &str,
-    primary: bool,
-    context: &DdlContext,
-    reorg_store: crate::reorg_util::ReorgStore<'_>,
-) -> Result<Option<add_index::AddIndexSubmission>, DdlPlanError> {
-    let (schema, table) = split_name(&create.table, default_schema, "table")?;
-    let mut build = |index: Box<IndexInfo>,
-                     expressions: Vec<Option<tidb_ast::Expr>>,
-                     condition: Option<tidb_ast::Expr>,
-                     columnar: Option<Box<ColumnarIndexSpec>>| {
-        let built = add_index::create_index_with_info(
-            snapshot,
-            catalog,
-            &schema,
-            &table,
-            &create.if_not_exists,
-            &index,
-            &expressions,
-            &condition,
-            &DdlStatementContext(context.clone()),
-            &columnar,
-            create.options.pre_split_regions.as_ref(),
-            reorg_store,
-            context.as_ref(),
-        )?;
-        Ok(built)
-    };
-
-    // go's `ADD PRIMARY KEY` lowers through the CreateIndex statement with
-    // `primary = true`; the caller decides, since the AST's own
-    // `CREATE INDEX` grammar has no PRIMARY spelling.
-
-    // Go `checkCreateIndexGrammar` / `checkConstraintGrammar` in the
-    // preprocessor.
-    let (is_columnar, tp) = tidb_ddl_build::table_info_build::check_index_grammar(
-        create.kind,
-        &create.options,
-        &create.parts,
-    )?;
-    // Go `createColumnarIndex`: its checks need the stored table.
-    if is_columnar {
-        let options = &create.options;
-        let option = tidb_ast::IndexOption {
-            key_block_size: options.key_block_size.unwrap_or(0),
-            tp: tp.0,
-            comment: options.comment.clone().unwrap_or_default(),
-            full_text_parser: options.full_text_parser.clone().map(Box::new),
-            parser_name: CiString::default(),
-            visibility: match options.visibility {
-                None => 0,
-                Some(tidb_ast::IndexVisibility::Visible) => 1,
-                Some(tidb_ast::IndexVisibility::Invisible) => 2,
-            },
-            primary_key_tp: match options.primary_key_storage {
-                None => 0,
-                Some(tidb_ast::PrimaryKeyStorage::Clustered) => 1,
-                Some(tidb_ast::PrimaryKeyStorage::NonClustered) => 2,
-                Some(tidb_ast::PrimaryKeyStorage::Unknown(value)) => value,
-            },
-            global: options.global,
-            secondary_engine_attr: options
-                .secondary_engine_attribute
-                .clone()
-                .unwrap_or_default(),
-            add_columnar_replica_on_demand: options.add_columnar_replica_on_demand,
-        };
-        return build(
-            Box::default(),
-            Vec::new(),
-            None,
-            Some(Box::new(ColumnarIndexSpec {
-                index_name: create.name.clone(),
-                parts: create.parts.clone(),
-                option,
-            })),
-        );
-    }
-    let (index, expressions) = tidb_ddl_build::index::index_template(create, primary)?;
-    build(
-        Box::new(index),
-        expressions,
-        create.options.condition.clone(),
-        None,
-    )
-}
-
 /// One worker transaction decoded from a persisted active DDL job.
 #[derive(Clone, Debug)]
 pub struct PersistedDdlJobStep {
@@ -2352,7 +2256,47 @@ pub(crate) fn session_job(context: &dyn DdlSessionContext, action: ActionType) -
         trace_id: context.ddl_trace_id().into(),
         connection_id: context.ddl_connection_id(),
     }));
+    job.session_vars = Some(GoShared::default());
     job
+}
+
+/// Go's `len(t.Cols())`.
+fn public_column_count(table: &TableInfo) -> usize {
+    table
+        .columns
+        .iter_deref()
+        .filter(|column| column.read().state == SchemaState::PUBLIC)
+        .count()
+}
+
+/// Go's `if tblInfo.TableCacheStatusType != model.TableCacheStatusDisable`.
+fn check_not_cached(table: &TableInfo, operation: &str) -> Result<(), TerrorError> {
+    if table.table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE {
+        return Err(tidb_dbterror::ERR_OPT_ON_CACHE_TABLE.gen_with_stack_by_args(&[operation.into()]));
+    }
+    Ok(())
+}
+
+/// Go's `job.AddSystemVars(vardef.TiDBScatterRegion,
+/// getScatterScopeFromSessionctx(ctx))`.
+pub(crate) fn add_scatter_region(job: &mut Job, context: &dyn DdlSessionContext) {
+    job.add_system_var(
+        tidb_vardef::tidb_vars::TIDB_SCATTER_REGION,
+        context.ddl_reorg_vars().scatter_region.clone(),
+    );
+}
+
+/// The `job.AddSystemVars` of a job whose owner may analyze the table: the
+/// session's `tidb_enable_ddl_analyze`, `tidb_analyze_version` and
+/// `tidb_distsql_scan_concurrency`.
+fn add_ddl_analyze_vars(job: &mut Job, context: &dyn DdlSessionContext) {
+    let vars = context.ddl_reorg_vars();
+    job.add_system_var(tidb_vardef::tidb_vars::TIDB_ENABLE_DDL_ANALYZE, vars.enable_ddl_analyze.clone());
+    job.add_system_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION, vars.analyze_version.clone());
+    job.add_system_var(
+        tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY,
+        vars.dist_sql_scan_concurrency.to_string(),
+    );
 }
 
 /// [`session_job`] for a statement on one stored table.
@@ -2455,7 +2399,6 @@ pub mod add_index;
 pub(crate) mod analyze;
 pub mod alter_schema;
 pub mod alter_table;
-pub mod cached_table;
 pub mod create_object;
 pub mod create_schema;
 pub mod create_table;
@@ -6101,33 +6044,6 @@ pub(crate) fn locate_table<'catalog>(
     Ok((db_id, stored))
 }
 
-/// The name an added index takes: as written, or Go `GetName4AnonymousIndex`
-/// against `stored`'s indexes, after the first key column -- or
-/// `expression_index` when the first part is an expression
-/// (`checkIndexNameAndColumns`). Go names every sub-job of an ALTER against
-/// the table as it was before the statement.
-fn settle_added_index_name(
-    stored: &TableInfo,
-    index: &IndexInfo,
-    expressions: &[Option<tidb_ast::Expr>],
-) -> String {
-    if !index.name.original().is_empty() {
-        return index.name.original().to_owned();
-    }
-    let first_column = index.columns.iter_deref().next();
-    let prefix = match (expressions.first(), first_column) {
-        (Some(Some(_)), _) | (_, None) => "expression_index".to_owned(),
-        (_, Some(column)) => column.read().name.original().to_owned(),
-    };
-    let existing = stored
-        .indices
-        .iter_deref()
-        .map(|index| index.read().name.original().to_owned())
-        .collect::<Vec<_>>();
-    let existing = existing.iter().map(String::as_str).collect::<Vec<_>>();
-    tidb_ddl_build::index::get_name_for_anonymous_index(&existing, &prefix, "")
-}
-
 /// Go `CreateForeignKey` (`executor.go`) for one ADD FOREIGN KEY, as its
 /// submitter checks it against the original table.
 struct CreatedForeignKey {
@@ -6218,9 +6134,9 @@ fn create_foreign_key(
 /// Go `checkAndWarnMissingRegionSplitPolicy`: a new index on a table whose
 /// indexes carry a region split policy draws a warning, read against the
 /// table as the statement found it.
-fn warn_missing_region_split_policy(
+fn check_and_warn_missing_region_split_policy(
     stored: &TableInfo,
-    new_index_name: &str,
+    new_index_name: &CiString,
     context: &dyn DdlSessionContext,
 ) {
     if stored
@@ -6232,7 +6148,8 @@ fn warn_missing_region_split_policy(
             tidb_errno::errcode::ErrUnknown,
             &format!(
                 "It is recommended to add a region split strategy to the new index \
-                 '{new_index_name}' to avoid write hotspots"
+                 '{}' to avoid write hotspots",
+                new_index_name.original()
             ),
         );
     }

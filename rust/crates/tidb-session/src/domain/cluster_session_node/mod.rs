@@ -3962,8 +3962,6 @@ impl crate::stored_state_service::PendingSysvarChange for ClusterPendingSysvarCh
 
 struct ClusterDdlService {
     ddl: Arc<dyn ClusterDdl>,
-    /// The node's latest schema (Go the DDL's `infoCache.GetLatest()`).
-    catalog: Arc<InfoCache>,
     /// The domain whose system sessions the job commands run on.
     domain: Weak<Domain>,
 }
@@ -4119,19 +4117,6 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
             .into_iter()
             .map(|err| err.map(|err| err.to_string()))
             .collect())
-    }
-
-    fn check_cached_table_ddl(
-        &self,
-        stmt: &Stmt,
-        current_db: &str,
-    ) -> Result<(), tidb_driver_error::DriverError> {
-        tidb_ddl::cluster_ddl::cached_table::check_cached_table_ddl(
-            &self.catalog.get_latest(),
-            current_db,
-            stmt,
-        )
-        .map_err(tidb_driver_error::DriverError::Mysql)
     }
 
     fn tiflash_store_count(&self) -> Result<u64, String> {

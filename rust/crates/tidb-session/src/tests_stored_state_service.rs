@@ -67,15 +67,6 @@ impl DdlService for Unreached {
         unreachable!("a SET runs no DDL job")
     }
 
-
-    fn check_cached_table_ddl(
-        &self,
-        _stmt: &tidb_ast::Stmt,
-        _current_db: &str,
-    ) -> Result<(), DriverError> {
-        unreachable!("a SET runs no DDL job")
-    }
-
     fn tiflash_store_count(&self) -> Result<u64, String> {
         unreachable!("a SET runs no DDL job")
     }

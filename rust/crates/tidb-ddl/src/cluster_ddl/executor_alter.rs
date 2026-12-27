@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use super::add_index::AddIndexSubmission;
 use super::*;
 use crate::executor::{ExecutorStore, StatementMeta};
 use crate::real_tikv_ddl::ClusterDdlReport;
@@ -175,20 +174,11 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
         Ok(())
     }
 
-    /// Submits what a job builder answered, its warnings first.
-    fn do_built_job(&mut self, built: Option<AddIndexSubmission>) -> ExecutorResult {
-        let (job, warnings) = match built {
-            Some(AddIndexSubmission::Job(job, warnings)) => (Some(job), warnings),
-            Some(AddIndexSubmission::AlreadySatisfied { warnings, .. }) => (None, warnings),
-            None => (None, Vec::new()),
-        };
-        for warning in warnings {
-            self.context.append_sql_warn(warning);
-        }
-        match job {
-            Some(job) => self.do_ddl_job_wrapper(*job),
-            None => Ok(()),
-        }
+    /// Go `initJobReorgMetaFromVariables`.
+    pub(super) fn init_job_reorg_meta_from_variables(&self, job: &mut Job, table: &TableInfo) -> ExecutorResult {
+        Ok(crate::executor::with_reorg_store(self.store, |reorg_store| {
+            crate::reorg_util::init_job_reorg_meta_from_variables(self.context.as_ref(), job, table, reorg_store)
+        })?)
     }
 
     /// Go's `if errXxx.Equal(err) && ifExists { AppendNote(err); return nil }`
@@ -294,7 +284,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                     self.alter_table_writeable(&alter, *read_only)?;
                 }
                 AlterTableAction::AddIndexConstraint(index) if index.kind == IndexConstraintKind::PrimaryKey => {
-                    self.create_primary_key(&ident, index)?;
+                    self.create_primary_key(&ident, &index_statement(&ident, index, tidb_ast::IndexKind::Unique))?;
                 }
                 AlterTableAction::AddIndexConstraint(index) => {
                     let kind = match index.kind {
@@ -629,16 +619,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
             return Ok(());
         };
         let catalog = self.info_schema()?;
-        let job = crate::executor::with_reorg_store(self.store, |reorg_store| {
-            multi_schema::build_multi_schema_job(
-                &catalog,
-                ident.schema.original(),
-                ident.name.original(),
-                jobs,
-                self.context.as_ref(),
-                reorg_store,
-            )
-        })?;
+        let job = multi_schema::build_multi_schema_job(&catalog, self, ident, jobs)?;
         self.do_ddl_job_wrapper(job)
     }
 
@@ -669,205 +650,6 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
             )?;
         }
         self.multi_schema_change(mlog)
-    }
-
-    /// Go `executor.AddColumn`; `built_type` is the type of a column that is
-    /// not written as SQL.
-    fn add_column(
-        &mut self,
-        ident: &Ident,
-        if_not_exists: bool,
-        column: &tidb_ast::ColumnDef,
-        built_type: Option<&FieldType>,
-        position: &tidb_ast::ColumnPosition,
-    ) -> ExecutorResult {
-        let catalog = self.info_schema()?;
-        let context = self.context;
-        let built = add_column::add_column_with_info(
-            self.snapshot()?,
-            &catalog,
-            ident.schema.original(),
-            ident.name.original(),
-            if_not_exists,
-            column,
-            built_type,
-            position,
-            &DdlStatementContext(context.clone()),
-            context.as_ref(),
-        )?;
-        self.do_built_job(built)
-    }
-
-    /// Go `executor.DropColumn`.
-    fn drop_column(&mut self, ident: &Ident, if_exists: bool, column: &str) -> ExecutorResult {
-        let built = drop_column::drop_column_by_name(
-            &*self.info_schema()?,
-            ident.schema.original(),
-            ident.name.original(),
-            if_exists,
-            column,
-            self.context.allow_remove_auto_inc(),
-            self.context.as_ref(),
-        )?;
-        self.do_built_job(built)
-    }
-
-    /// Go `executor.dropIndex`.
-    pub(crate) fn drop_index(&mut self, ident: &Ident, index: &str, if_exists: bool, is_hypo: bool) -> ExecutorResult {
-        let built = drop_index::drop_index_by_name(
-            &*self.info_schema()?,
-            ident.schema.original(),
-            ident.name.original(),
-            index,
-            if_exists,
-            is_hypo,
-            self.context.as_ref(),
-            self.multi_schema_info.is_some(),
-        )?;
-        self.do_built_job(built)
-    }
-
-    /// Go `executor.CreatePrimaryKey`.
-    fn create_primary_key(&mut self, ident: &Ident, index: &IndexConstraintDefinition) -> ExecutorResult {
-        if index.options.condition.is_some() {
-            return Err(tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX
-                .gen_with_stack_by_args(&["create an primary key with partial index is not supported".into()])
-                .into());
-        }
-        if matches!(
-            index.options.primary_key_storage,
-            Some(tidb_ast::PrimaryKeyStorage::Clustered)
-        ) {
-            return Err(tidb_dbterror::ERR_UNSUPPORTED_MODIFY_PRIMARY_KEY
-                .gen_with_stack(
-                    "Adding clustered primary key is not supported. Please consider adding NONCLUSTERED primary key instead",
-                )
-                .into());
-        }
-        let mut statement = index_statement(ident, index, tidb_ast::IndexKind::Unique);
-        if statement.name.is_empty() {
-            statement.name = tidb_mysql::consts::PrimaryKeyName.to_owned();
-        }
-        let built = self.build_index_job(&statement, true)?;
-        self.do_built_job(built)
-    }
-
-    /// Go `executor.createIndex` / `createColumnarIndex`.
-    pub(crate) fn create_index(&mut self, statement: &CreateIndexStmt) -> ExecutorResult {
-        let built = self.build_index_job(statement, false)?;
-        let result = self.do_built_job(built);
-        // Go passes `false` for a unique index of ALTER TABLE.
-        self.ignore_job_error(result, statement.if_not_exists, &tidb_dbterror::ERR_DUP_KEY_NAME)
-    }
-
-    fn build_index_job(
-        &mut self,
-        statement: &CreateIndexStmt,
-        primary: bool,
-    ) -> ExecutorResult<Option<AddIndexSubmission>> {
-        let catalog = self.info_schema()?;
-        let (store, context, current_db) = (self.store, self.context, self.current_db);
-        let snapshot = self.snapshot()?;
-        Ok(crate::executor::with_reorg_store(store, |reorg_store| {
-            create_index_job(snapshot, &catalog, statement, current_db, primary, context, reorg_store)
-        })?)
-    }
-
-    /// Go `executor.ModifyColumn`.
-    fn modify_column(
-        &mut self,
-        ident: &Ident,
-        if_exists: bool,
-        column: &tidb_ast::ColumnDef,
-        position: &tidb_ast::ColumnPosition,
-    ) -> ExecutorResult {
-        self.modify_or_change_column(ident, if_exists, None, column, position)
-    }
-
-    /// Go `executor.ChangeColumn`.
-    fn change_column(
-        &mut self,
-        ident: &Ident,
-        if_exists: bool,
-        old_name: &tidb_ast::NamePath,
-        column: &tidb_ast::ColumnDef,
-        position: &tidb_ast::ColumnPosition,
-    ) -> ExecutorResult {
-        let Some((old, old_qualifier)) = old_name.split_last() else {
-            return Err(DdlAdmissionError::plain("CHANGE COLUMN names no column").into());
-        };
-        tidb_ddl_build::column_changes::check_change_column_qualifiers(
-            &column.qualifier,
-            old_qualifier,
-            ident.schema.original(),
-            ident.name.original(),
-        )?;
-        self.modify_or_change_column(ident, if_exists, Some(old.as_str()), column, position)
-    }
-
-    /// What Go's `ModifyColumn` and `ChangeColumn` share once the column's
-    /// qualifiers are checked: `getModifiableColumnJob`, the masking policy
-    /// check and the submission.
-    fn modify_or_change_column(
-        &mut self,
-        ident: &Ident,
-        if_exists: bool,
-        rename_from: Option<&str>,
-        column: &tidb_ast::ColumnDef,
-        position: &tidb_ast::ColumnPosition,
-    ) -> ExecutorResult {
-        let catalog = self.info_schema()?;
-        let (store, context) = (self.store, self.context);
-        let snapshot = self.snapshot()?;
-        let built = crate::executor::with_reorg_store(store, |reorg_store| {
-            modify_column::modify_column_with_info(
-                snapshot,
-                &catalog,
-                ident.schema.original(),
-                ident.name.original(),
-                column,
-                position,
-                &DdlStatementContext(context.clone()),
-                rename_from,
-                if_exists,
-                context.as_ref(),
-                reorg_store,
-                &mut |schema, table, column_id| store.has_null_value(schema, table, column_id),
-            )
-        })?;
-        if let Some(AddIndexSubmission::Job(..)) = &built {
-            crate::worker::executor_masking::check_masking_policy_on_modify_column(
-                &catalog,
-                ident,
-                rename_from.unwrap_or(&column.name),
-                column,
-            )?;
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob", &mut ());
-        }
-        let result = self.do_built_job(built);
-        self.ignore_job_error(
-            result,
-            if_exists,
-            &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS,
-        )
-    }
-
-    /// Go `executor.RenameColumn`.
-    fn rename_column(&mut self, ident: &Ident, from: &str, to: &str) -> ExecutorResult {
-        let catalog = self.info_schema()?;
-        let (store, context) = (self.store, self.context);
-        let built = crate::executor::with_reorg_store(store, |reorg_store| {
-            modify_column::rename_column(
-                &catalog,
-                ident.schema.original(),
-                ident.name.original(),
-                from,
-                to,
-                context.as_ref(),
-                reorg_store,
-            )
-        })?;
-        self.do_built_job(built)
     }
 }
 

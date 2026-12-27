@@ -12,12 +12,158 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/ddl/reorg_util.go`: the table size a NextGen reorganization sizes
-//! its concurrency and node count by.
+//! Go `pkg/ddl/reorg_util.go`: the reorganization settings of a job, and the
+//! table size a NextGen reorganization sizes its concurrency and node count by.
 
+use tidb_ddl_build::plan_error::DdlPlanError;
+use tidb_ddl_build::session_context::DdlSessionContext;
 use tidb_log::{Field, Value};
+use tidb_model::action_type::ActionType;
+use tidb_model::Job;
 
 const MIB: i64 = 1 << 20;
+
+/// Go `LastReorgMetaFastReorgDisabled`: whether a job on a system DB had
+/// fast reorg disabled (`reorgMetaRecordFastReorgDisabled`), for tests.
+pub static LAST_REORG_META_FAST_REORG_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Go `NewDDLReorgMeta`.
+pub(crate) fn new_ddl_reorg_meta(context: &dyn DdlSessionContext) -> tidb_model::DDLReorgMeta {
+    let vars = context.ddl_reorg_vars();
+    tidb_model::DDLReorgMeta::new(
+        context.ddl_sql_mode() as u64,
+        tidb_model::TimeZoneLocation::new(vars.time_zone_name.clone(), vars.time_zone_offset),
+        vars.resource_group_name.clone(),
+    )
+}
+
+/// Go `initJobReorgMetaFromVariables`: the session's reorganization settings
+/// for a job that may reorganize (`setReorgParam`), and its distributed-task
+/// settings for one that may run as such a task (`setDistTaskParam`). ADD
+/// INDEX and ADD PRIMARY KEY refuse a distributed reorganization without fast
+/// reorg here; MODIFY COLUMN does when its index reorg starts
+/// (`initForReorgIndexes`).
+pub(crate) fn init_job_reorg_meta_from_variables(
+    context: &dyn DdlSessionContext,
+    job: &mut Job,
+    table: &tidb_model::TableInfo,
+    reorg_store: ReorgStore<'_>,
+) -> Result<(), DdlPlanError> {
+    let mut set_reorg_param = false;
+    let mut set_dist_task_param = false;
+    let mut validate_dist_task_at_submit = false;
+    let mut set = |action: ActionType, need_reorg: bool| match action {
+        ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY => {
+            set_reorg_param = true;
+            set_dist_task_param = true;
+            validate_dist_task_at_submit = true;
+        }
+        ActionType::ACTION_MODIFY_COLUMN => {
+            set_reorg_param = true;
+            set_dist_task_param |= need_reorg;
+        }
+        ActionType::ACTION_REORGANIZE_PARTITION
+        | ActionType::ACTION_REMOVE_PARTITIONING
+        | ActionType::ACTION_ALTER_TABLE_PARTITIONING => set_reorg_param = true,
+        _ => {}
+    };
+    match &job.multi_schema_info {
+        Some(info) if job.type_ == ActionType::ACTION_MULTI_SCHEMA_CHANGE => {
+            for sub in info.read().sub_jobs.iter_deref() {
+                let sub = sub.read();
+                set(sub.type_, sub.need_reorg);
+            }
+        }
+        _ => set(job.type_, job.need_reorg),
+    }
+    let vars = context.ddl_reorg_vars();
+    let mut meta = new_ddl_reorg_meta(context);
+    // Go: "we don't use DXF service for bootstrap/upgrade related DDL, so no
+    // need to calculate resources".
+    let should_cal_resource = tidb_config_kerneltype::is_next_gen() && !vars.initing;
+    let ctx = tidb_gocontext::Context::background();
+    let (mut table_size_in_bytes, mut cpu_num) = (0, 0);
+    if (set_reorg_param || set_dist_task_param) && should_cal_resource {
+        table_size_in_bytes = (reorg_store.table_size)(table);
+        cpu_num = tidb_dxf_scheduler::get_exec_cpu_node(&ctx)
+            .map_err(|error| DdlPlanError::plain_refusal(error.to_string()))?;
+    }
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/MockTableSize", |value| {
+        if let Some(size) = value.as_int().filter(|size| *size > 0) {
+            table_size_in_bytes = size;
+        }
+    });
+    let (mut auto_conc, mut auto_max_node, mut factor_field) = (0, 0, None);
+    if should_cal_resource {
+        let factors = tidb_dxf_handle::get_schedule_tune_factors(&ctx, reorg_store.keyspace)
+            .map_err(|error| DdlPlanError::plain_refusal(error.to_string()))?;
+        let calc = tidb_dxf_scheduler::ResourceCalc::new_for_add_index(table_size_in_bytes, cpu_num, &factors);
+        auto_conc = calc.calc_required_slots();
+        auto_max_node = calc.calc_max_node_count_for_add_index();
+        factor_field = Some(Field::new("amplifyFactor", Value::F64(factors.amplify_factor)));
+    }
+    if set_reorg_param {
+        if should_cal_resource && set_dist_task_param {
+            meta.set_concurrency(auto_conc as i64);
+        } else {
+            meta.set_concurrency(vars.worker_count);
+        }
+        meta.set_batch_size(vars.batch_size);
+        meta.set_max_write_speed(vars.max_write_speed);
+    }
+    if set_dist_task_param {
+        meta.is_dist_reorg = vars.enable_dist_task;
+        meta.is_fast_reorg = vars.enable_fast_reorg;
+        meta.target_scope = vars.target_scope.clone().into();
+        meta.max_node_count = if should_cal_resource {
+            auto_max_node as i64
+        } else if vars.max_dist_task_nodes == -1 {
+            // Go `scheduler.CalcMaxNodeCountByStoresNum`.
+            (reorg_store.store_count / 3).max(3) as i64
+        } else {
+            vars.max_dist_task_nodes
+        };
+        if crate::job_control::has_sys_db(job) {
+            if meta.is_dist_reorg {
+                tidb_ddl_logutil::ddl_logger().info(
+                    "cannot use distributed task execution on system DB",
+                    &[Field::string("job", job.to_string())],
+                );
+            }
+            meta.is_dist_reorg = false;
+            meta.is_fast_reorg = false;
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/reorgMetaRecordFastReorgDisabled", |_| {
+                LAST_REORG_META_FAST_REORG_DISABLED.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        // MODIFY/CHANGE COLUMN reserves NeedReorg=true before execution
+        // classifies the conversion; defer its dist-reorg check until index
+        // reorg starts.
+        if validate_dist_task_at_submit && meta.is_dist_reorg && !meta.is_fast_reorg {
+            return Err(tidb_dbterror::ERR_UNSUPPORTED_DIST_TASK.gen_with_stack_by_args(&[]).into());
+        }
+    }
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeInitReorgMeta", &mut meta);
+    let int = |name, value| Field::new(name, Value::I64(value));
+    let mut fields = vec![
+        int("jobID", job.id),
+        Field::string("jobSchema", job.schema_name.to_utf8_lossy_go()),
+        Field::string("jobTable", job.table_name.to_utf8_lossy_go()),
+        Field::string("jobType", job.type_.to_string()),
+        Field::new("enableDistTask", Value::Bool(meta.is_dist_reorg)),
+        Field::new("enableFastReorg", Value::Bool(meta.is_fast_reorg)),
+        Field::string("targetScope", meta.target_scope.to_utf8_lossy_go()),
+        int("maxNodeCount", meta.max_node_count),
+        Field::string("tableSizeInBytes", tidb_config_configtypes::bytes_size(table_size_in_bytes as f64)),
+        int("concurrency", meta.get_concurrency(crate::index::reorg_defaults())),
+        int("batchSize", meta.get_batch_size(crate::index::reorg_defaults())),
+    ];
+    fields.extend(factor_field);
+    tidb_ddl_logutil::ddl_logger().info("initialize reorg meta", &fields);
+    job.reorg_meta = Some(tidb_model::GoShared::new(meta));
+    Ok(())
+}
+
 
 /// What Go `initJobReorgMetaFromVariables` reads off the session's store
 /// (`sctx.GetStore()`): the TiKV store count `CalcMaxNodeCountByStoresNum`

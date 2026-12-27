@@ -51,7 +51,7 @@ long	tidb-executor::build_reader_node	159
 long	tidb-executor::build_with_state	478
 long	tidb-executor::check_password_reuse_policy	173
 long	tidb-executor::copy_statement_vars	504
-long	tidb-executor::execute_ddl	191
+long	tidb-executor::execute_ddl	186
 long	tidb-executor::optimizer_cost_env	222
 long	tidb-executor::point_prune_partitions	173
 long	tidb-executor::refresh_complete_in_place_locked	307
