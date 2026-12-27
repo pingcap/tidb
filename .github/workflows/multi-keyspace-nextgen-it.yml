@@ -244,6 +244,7 @@ jobs:
             -store tikv -path 127.0.0.1:2379 -keyspace-name SYSTEM --tidb-service-scope dxf_service \
             > tidb-server.log 2>&1 &
           pid=$!
+          echo $pid > "$RUNNER_TEMP/tidb-server.pid"  # sh became tidb-server
           unset IT_S3_ID IT_S3_SECRET
           for i in $(seq 1 900); do
             if (exec 3<>/dev/tcp/127.0.0.1/4000) 2>/dev/null; then break; fi
@@ -326,20 +327,22 @@ jobs:
           #!/bin/bash
           command -v gdb > /dev/null || { sudo apt-get update; sudo apt-get install -y gdb; } > /dev/null 2>&1
           sudo ss -tnpo > "$RUNNER_TEMP/hang-connections.out" 2>&1
-          for name in tidb-server rustfs; do
-            sudo timeout 120 gdb -p "$(pgrep -o -x "$name")" -batch -ex "set pagination off" \
-              -ex "set print frame-arguments none" -ex "set print entry-values no" \
-              -ex "thread apply all bt 60" > "$RUNNER_TEMP/hang-$name.out" 2>&1
-          done
+          # -iex: before gdb attaches, which itself prints a frame.
+          stacks() {
+            sudo timeout 120 gdb -iex "set pagination off" -iex "set print frame-arguments none" \
+              -iex "set print entry-values no" -p "$2" -batch -ex "thread apply all bt 60" > "$RUNNER_TEMP/hang-$1.out" 2>&1
+          }
+          stacks rustfs "$1"
+          stacks tidb-server "$(cat "$RUNNER_TEMP/tidb-server.pid")"
           SH
           chmod +x "$RUNNER_TEMP/dump-hang.sh"
           # Memory and disk once a minute, so a runner that dies shows why. No case
           # ending for ten minutes (the longest takes under four) is a hang.
           ( while sleep 60; do
               last=$(stat -c %Y "$RUNNER_TEMP"/it-*.out 2>/dev/null | sort -n | tail -1 || true)
-              if [ -n "$last" ] && [ $(($(date +%s) - last)) -gt 600 ] && [ ! -e "$RUNNER_TEMP/hang-connections.out" ]; then
+              if [ -n "$last" ] && [ $(($(date +%s) - last)) -gt 600 ] && ! grep -qs "^#0" "$RUNNER_TEMP/hang-tidb-server.out"; then
                 echo "::warning::no case ended for ten minutes: stacks are in the logs artifact"
-                "$RUNNER_TEMP/dump-hang.sh"
+                "$RUNNER_TEMP/dump-hang.sh" "$store_pid" || true
               fi
               mem=$(free -m | awk '/^Mem:/ {print $7}'); disk=$(df -m --output=avail / | tail -1)
               rss=$(ps -C tidb-server -o rss= | awk '{s += $1} END {print int(s / 1024)}')
