@@ -886,6 +886,34 @@ impl Session {
         }))
     }
 
+    /// Go `runJobs` when `KILL` cancelled the statement between two jobs: the
+    /// jobs left do not run.
+    fn non_transactional_worker_cancelled(
+        &self,
+        run: &JobRun,
+        cancelled: tidb_gocontext::CtxError,
+    ) -> DriverError {
+        let mut fields = vec![
+            Field::new("finished", Value::U64(run.next as u64)),
+            Field::new("total", Value::U64(run.jobs.len() as u64)),
+        ];
+        let failed: Vec<Value> = run
+            .jobs
+            .iter()
+            .filter_map(|job| {
+                let error = job.err.as_ref()?.error_string();
+                Some(Value::Str(format!("job:{}, error: {error}", job.describe(&run.redact))))
+            })
+            .collect();
+        if failed.is_empty() {
+            self.logger().warn("Non-transactional DML worker exit because context canceled. No errors", &fields);
+        } else {
+            fields.push(Field::new("errors found", Value::Array(failed)));
+            self.logger().warn("Non-transactional DML worker exit because context canceled. Errors found", &fields);
+        }
+        plain_error(cancelled.to_string())
+    }
+
     /// Go `runJobs`: the single-threaded worker over the jobs' key ranges,
     /// up to the next job the host has to run.
     fn advance_non_transactional_jobs(
@@ -896,6 +924,9 @@ impl Session {
         let total = run.jobs.len();
         while run.next < total {
             let index = run.next;
+            if let Some(cancelled) = self.session_memory.context().err() {
+                return Err(self.non_transactional_worker_cancelled(&run, cancelled));
+            }
             let JobRun {
                 jobs,
                 shard_column,
@@ -1123,14 +1154,15 @@ fn non_transactional_job_failure(run: &JobRun, index: usize) -> Option<DriverErr
     if run.ignore_error {
         return None;
     }
-    Some(DriverError::from((&crate::session_errors::ERR_NON_TRANSACTIONAL_JOB_FAILURE).gen_with_stack(format!(
-            "non-transactional job failed, job id: {}, total jobs: {total}. job range: [{}, {}], job sql: {}, err: {}",
-            job.job_id,
-            job.start.string(),
-            job.end.string(),
-            job.describe(&run.redact),
-            error.error_string(),
-        ))))
+    let failure = crate::session_errors::ERR_NON_TRANSACTIONAL_JOB_FAILURE.gen_with_stack_by_args(&[
+        (job.job_id as i64).into(),
+        (total as i64).into(),
+        job.start.string().into(),
+        job.end.string().into(),
+        job.describe(&run.redact).into(),
+        error.error_string().into(),
+    ]);
+    Some(DriverError::from(failure))
 }
 
 /// Go `checkReadClauses`.

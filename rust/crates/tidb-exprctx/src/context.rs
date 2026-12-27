@@ -215,7 +215,7 @@ pub enum EvalError {
     /// Go `expression.ErrCutValueGroupConcat` (1260) raised when
     /// `GROUP_CONCAT` exceeds `group_concat_max_len` in a statement whose
     /// truncate policy is `Error`. Reads and non-strict writes instead append
-    /// the same code and message as a warning.
+    /// the same error as a warning. Holds the argument's text.
     GroupConcatCut(String),
     /// A `json`-class error that carries its own MySQL error code.
     Json(JsonError),

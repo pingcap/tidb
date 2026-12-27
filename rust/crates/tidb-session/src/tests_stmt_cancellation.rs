@@ -129,6 +129,32 @@ fn a_kill_ends_the_request_in_flight() {
     }
 }
 
+/// Go `runJobs`: a kill cancels the BATCH statement's ctx, so the jobs left do not run, whether or not
+/// failed jobs are ignored (Go master answers `1105 context canceled`).
+#[test]
+fn a_killed_batch_dml_runs_no_further_job() {
+    let mut session = Session::new();
+    session.run("create table batch_kill (id int primary key, v int)").unwrap();
+    session.run("insert into batch_kill values (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)").unwrap();
+    session.run("set tidb_nontransactional_ignore_error = 1").unwrap();
+    let command = session.begin_command();
+    let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_writes = std::sync::Arc::clone(&writes);
+    session.set_store_send_hook(Some(std::sync::Arc::new(move |request| {
+        if request.as_any().is::<tikv_client::proto::kvrpcpb::PrewriteRequest>()
+            && hook_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+        {
+            command.cancel_with(tidb_sqlkiller::KillSignal::QueryInterrupted);
+        }
+    })));
+    let result = session.run("batch on id limit 1 update batch_kill set v = v + 1");
+    session.set_store_send_hook(None);
+    let error = result.map(drop).unwrap_err().to_mysql_error();
+    assert_eq!((error.code, error.message.as_str()), (1105, "context canceled"));
+    let _command = session.begin_command();
+    assert_eq!(crate::tests_support::row_text(session.run("select count(*) from batch_kill where id > 2 and v > 0")), [["0"]]);
+}
+
 /// Go `builtinSleepSig` in a query that reads a table answers the kill error;
 /// `buildIndexLookUpReader` is such a reader (`StmtCtx.IsReadOnly` readers
 /// mark the statement), as a table scan is.

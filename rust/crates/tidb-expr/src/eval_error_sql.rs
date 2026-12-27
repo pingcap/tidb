@@ -192,8 +192,8 @@ impl EvalErrorSql for EvalError {
                 classed(&types::ERR_TRUNCATED_WRONG_VAL, message)
             }
             EvalError::Conversion(error) => error.to_sql_error(),
-            EvalError::GroupConcatCut(message) => {
-                classed(&expression::ERR_CUT_VALUE_GROUP_CONCAT, message)
+            EvalError::GroupConcatCut(argument) => {
+                go(&expression::ERR_CUT_VALUE_GROUP_CONCAT, &[argument.into()])
             }
             // Go `errWarnAllowedPacketOverflowed` (1301), the ERROR spelling of
             // the warning a read takes: same code, same text.

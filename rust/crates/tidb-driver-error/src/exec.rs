@@ -122,7 +122,7 @@ use tidb_exprctx::SequenceEvalError;
             EvalError::IllegalMixCollation("mixed".to_owned()),
             EvalError::IllegalMixCollationGeneric("mixed".to_owned()),
             EvalError::TruncatedWrongValue("truncated".to_owned()),
-            EvalError::GroupConcatCut("group concat cut".to_owned()),
+            EvalError::GroupConcatCut("t.a".to_owned()),
             EvalError::AllowedPacketOverflowed("overflowed".to_owned()),
             EvalError::WrongParameterCount("aes_encrypt"),
             EvalError::IncorrectArguments("bad AES initialization vector".to_owned()),
