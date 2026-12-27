@@ -1451,7 +1451,7 @@ fn clones_build_the_planner_image_once_and_a_mutated_clone_rebuilds_it() {
 }
 
 /// Regression test for same-worker goroutine deadlock on `planner_view`:
-/// `build_planner_schema_view` acquires goroutine-aware `memory_planner_part`
+/// `build_planner_schema_view` acquires goroutine-aware `memory_planner_tables`
 /// (`tidb_goruntime::sync::Mutex`), so a goroutine initializing `planner_view`
 /// can suspend while holding the `OnceLock` initialization slot. If a second
 /// goroutine on the SAME worker calls `planner_schema_view()` concurrently,
@@ -1478,11 +1478,11 @@ fn planner_schema_view_does_not_deadlock_same_worker_goroutines() {
     schema.set_schema_ts(42);
     schema.init_with_db_infos_v2(Arc::new(Data::new()), store, 1 << 20);
 
-    // Hold `memory_planner_part` from an external OS thread so the first
+    // Hold `memory_planner_tables` from an external OS thread so the first
     // goroutine enters `planner_view.get_or_init` and then suspends on the
     // goroutine-aware mutex, letting the second goroutine on the SAME worker
     // contend on `planner_view`.
-    let memory_lock = Arc::clone(&schema.schema.memory_planner_part);
+    let memory_lock = Arc::clone(&schema.schema.memory_planner_tables);
     let held = memory_lock.lock().unwrap();
 
     let s1 = schema.clone();
@@ -1500,7 +1500,7 @@ fn planner_schema_view_does_not_deadlock_same_worker_goroutines() {
     })
     .expect("spawn driver");
 
-    // Give both local goroutines time to reach `planner_view` / `memory_planner_part`.
+    // Give both local goroutines time to reach `planner_view` / `memory_planner_tables`.
     std::thread::sleep(Duration::from_millis(100));
     drop(held);
 

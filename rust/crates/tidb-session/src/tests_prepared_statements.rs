@@ -1117,6 +1117,7 @@ fn a_cached_update_walks_its_statement_once() {
         assert!(err.is_none());
     }
     let walks = tidb_planner::preprocess::preprocess_walks();
+    assert!(walks > 0, "the statements run on this thread");
     let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(100), SignedLongLong(2)]);
     assert!(err.is_none());
     let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1000), SignedLongLong(3)]);

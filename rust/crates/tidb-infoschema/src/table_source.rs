@@ -837,7 +837,8 @@ pub trait PrivilegeVerifier {
 pub struct LatestIndexSchema {
     /// Go `InfoSchema.SchemaMetaVersion()`.
     pub schema_meta_version: u64,
-    /// Go `InfoSchema.TableByID` followed by `TableInfo.Indices`.
+    /// The indexes of tables the domain's infoschema does not hold (the
+    /// session's local temporary tables), by table ID.
     pub table_indexes: BTreeMap<i64, Vec<tidb_model::GoShared<tidb_model::IndexInfo>>>,
     /// Go V2's lazy TableByID at the latest schema timestamp.
     pub lazy: Option<crate::infoschema_v2::InfoSchemaV2>,
@@ -852,9 +853,14 @@ pub struct LatestIndexSchema {
 impl LatestIndexSchema {
     /// Go `GetLatestIndexInfo`: retrieve only this logical table's indexes.
     pub fn indexes_for_table(&self, id: i64) -> Option<Vec<tidb_model::GoShared<tidb_model::IndexInfo>>> {
-        self.table_indexes.get(&id).cloned().or_else(|| {
-            self.lazy.as_ref()?.table_by_id(id, None).map(|t| t.info.read().indices.iter_deref().collect())
-        })
+        self.table_indexes
+            .get(&id)
+            .cloned()
+            .or_else(|| {
+                let table = self.codec.table_by_id(id).filter(|table| table.table_id() == id)?;
+                Some(table.read_meta().indices.iter_deref().collect())
+            })
+            .or_else(|| self.lazy.as_ref()?.table_by_id(id, None).map(|t| t.info.read().indices.iter_deref().collect()))
     }
 }
 

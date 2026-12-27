@@ -257,11 +257,7 @@ impl std::ops::Deref for PlannerSchemaView {
 pub struct PlannerSchemaImage {
     databases: std::collections::HashSet<String>,
     tables: KeyMap<crate::table_source::SourceTable>,
-    /// The memory schemas' tables (`information_schema`, `metrics_schema`,
-    /// `performance_schema`'s virtual tables): DDL never changes them, so
-    /// every schema version that shares their databases shares this map
-    /// rather than converting hundreds of tables again.
-    memory: Arc<KeyMap<crate::table_source::SourceTable>>,
+    memory: Arc<MemoryPlannerTables>,
     views: KeyMap<SourceView>,
     /// The sequences (Go `TableInfo.IsSequence()`), which a FROM reads as a
     /// one-row dual and so carry no planner table.
@@ -276,45 +272,144 @@ impl PlannerSchemaImage {
     /// The eagerly built table under `key`, a memory table included.
     #[must_use]
     pub fn table(&self, key: &CatalogTableKey) -> Option<&crate::table_source::SourceTable> {
-        self.tables.get(key).or_else(|| self.memory.get(key))
+        self.table_by(&key.database, &key.table)
     }
 
     /// [`Self::table`] probed with borrowed lower-case names.
     #[must_use]
     pub fn table_by(&self, database: &str, table: &str) -> Option<&crate::table_source::SourceTable> {
         let key = &(database, table) as &dyn crate::CatalogTableKeyRef;
-        self.tables.get(key).or_else(|| self.memory.get(key))
+        self.tables.get(key).or_else(|| self.memory.get(database, table))
     }
 
-    /// How many tables the image holds eagerly, memory tables included.
+    /// How many tables the image names, memory tables included.
     #[must_use]
     pub fn table_count(&self) -> usize {
-        self.tables.len() + self.memory.len()
+        self.tables.len() + self.memory.names().count()
     }
 
-    /// Whether two images share one memory-table map (built once per set of
+    /// Whether two images share one set of memory tables (one per set of
     /// memory databases).
     #[doc(hidden)]
     #[must_use]
     pub fn shares_memory_tables_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.memory, &other.memory) && !self.memory.is_empty()
+        Arc::ptr_eq(&self.memory, &other.memory) && self.memory.names().next().is_some()
     }
 
     fn holds(&self, key: &CatalogTableKey) -> bool {
-        self.table(key).is_some() || self.views.contains_key(key) || self.sequences.contains_key(key)
+        self.tables.contains_key(key)
+            || self.memory.stored(&key.database, &key.table).is_some()
+            || self.views.contains_key(key) || self.sequences.contains_key(key)
     }
 
     fn is_empty(&self) -> bool {
-        self.tables.is_empty() && self.memory.is_empty() && self.views.is_empty() && self.sequences.is_empty()
+        self.tables.is_empty() && self.memory.names().next().is_none() && self.views.is_empty() && self.sequences.is_empty()
     }
 }
 
-/// The memory-table part of a [`PlannerSchemaImage`], keyed by the memory
-/// databases it was built from (shared `Arc`s across schema versions).
+/// The memory schemas' tables (`information_schema`, `metrics_schema`,
+/// `performance_schema`'s virtual tables). There are hundreds, and a
+/// statement names a few at most, so each is converted when it is first
+/// planned. DDL never changes them: every schema version that shares their
+/// databases shares these conversions too.
 #[derive(Debug, Default)]
-pub(crate) struct MemorySchemaPart {
-    databases: Vec<Arc<crate::Database>>,
-    tables: Arc<KeyMap<crate::table_source::SourceTable>>,
+pub(crate) struct MemoryPlannerTables {
+    /// The memory databases under their catalog keys, in catalog order.
+    databases: Vec<(String, Arc<Database>)>,
+    converted: infoschema_v2::BorrowCache<CatalogTableKey, crate::table_source::SourceTable>,
+    /// Every table's lower-case names, sorted: what [`Self::table_id`]
+    /// numbers the tables without an ID of their own by.
+    sorted_names: std::sync::OnceLock<Vec<(String, String)>>,
+}
+
+impl MemoryPlannerTables {
+    /// The stored form of a memory table under its lower-case names.
+    fn stored(&self, database: &str, table: &str) -> Option<(&Database, &Arc<crate::TableCommon>)> {
+        let (_, database) = self.databases.iter().find(|(key, _)| key == database)?;
+        match database.tables.get(table).map(|entry| &**entry) {
+            Some(TableEntry::Kv(stored)) if is_virtual_schema_table(&database.name(), table) => Some((database, stored)),
+            _ => None,
+        }
+    }
+
+    /// The database and table key of every memory table.
+    fn names(&self) -> impl Iterator<Item = (&Database, &str)> {
+        self.databases.iter().flat_map(|(_, database)| {
+            let database_name = database.name();
+            database.tables.iter().filter_map(move |(table, entry)| {
+                (matches!(&**entry, TableEntry::Kv(_)) && is_virtual_schema_table(&database_name, table))
+                    .then_some((&**database, table.as_str()))
+            })
+        })
+    }
+
+    /// The planner's form of a memory table.
+    ///
+    /// Go plans every `information_schema` and `performance_schema` table as
+    /// a memory table (`buildDataSource`'s `LogicalMemTable`). The stored
+    /// objects carry the schema SHOW and DESCRIBE answer from; a plan reads
+    /// one through a `MemTableScan` of the rows the session generates for the
+    /// statement.
+    fn get(&self, database_key: &str, table_key: &str) -> Option<&crate::table_source::SourceTable> {
+        if let Some((_, converted)) = self.converted.get_by_strs(database_key, table_key) {
+            return Some(converted);
+        }
+        let (database, stored) = self.stored(database_key, table_key)?;
+        let db_name = database.name();
+        let table_name = if db_name.go_lower_eq(crate::infoschema_meta::INFORMATION_SCHEMA) {
+            crate::infoschema_meta::canonical_table_name(table_key)
+                .map_or_else(|| table_key.to_owned(), str::to_owned)
+        } else {
+            stored.name().clone()
+        };
+        let table_id = match stored.table_id() {
+            0 => self.table_id(&db_name, table_key),
+            id => id,
+        };
+        let columns = stored
+            .shared_columns()
+            .iter()
+            .enumerate()
+            .map(|(offset, column)| {
+                let column = column.read();
+                memory_column(offset, column.name.original(), &column.field_type)
+            })
+            .collect();
+        let mut source_table = crate::table_source::SourceTable {
+            is_memory_table: true,
+            db_name,
+            physical_table_id: table_id,
+            columns: Arc::new(columns),
+            ..crate::table_source::SourceTable::default()
+        };
+        // A memory table has no stored `TableInfo`; the one
+        // `attach_resolve_metadata` synthesizes carries these.
+        source_table.set_table_id(table_id);
+        source_table.set_table_name(table_name);
+        mark_cluster_table(&mut source_table, &database.name(), table_key);
+        source_table.attach_resolve_metadata(database.info.clone(), None);
+        let key = CatalogTableKey { database: database_key.to_owned(), table: table_key.to_owned() };
+        Some(self.converted.insert(key, source_table).1)
+    }
+
+    /// The ID of a memory table stored without one: Go's `TableInfo.ID` where
+    /// the schema has one (`information_schema`'s `tableIDMap`), and otherwise
+    /// a negative ID fixed by its schema and name, since two views of one
+    /// catalog must agree on which table an ID names.
+    fn table_id(&self, database: &str, table: &str) -> i64 {
+        if database.go_lower_eq(crate::infoschema_meta::INFORMATION_SCHEMA) {
+            if let Some(id) = crate::infoschema_meta::memory_table_id(table) {
+                return id;
+            }
+        }
+        let names = self.sorted_names.get_or_init(|| {
+            let mut names: Vec<_> =
+                self.names().map(|(database, table)| (database.name().go_to_lower(), table.go_to_lower())).collect();
+            names.sort_unstable();
+            names
+        });
+        -1 - names.binary_search(&(database.go_to_lower(), table.go_to_lower())).map_or(0, |index| index as i64)
+    }
 }
 
 #[derive(Debug)]
@@ -766,127 +861,38 @@ impl SessionExtendedInfoSchema {
         view
     }
 
-    /// Builds the view, with the session's LOCAL temporary tables resolving
-    /// first when `with_local_temporary` (Go's `SessionExtendedInfoSchema`),
-    /// or without them (its `DetachLocalTemporaryTableInfoSchema`).
-    /// The memory schemas' tables, converted once per set of memory
-    /// databases: a schema version that shares them (every DDL leaves them
-    /// alone) shares the map instead of converting them again.
-    fn memory_planner_tables(&self) -> Arc<KeyMap<crate::table_source::SourceTable>> {
-        use crate::table_source::SourceTable;
-
+    /// The memory schemas' tables, one set per set of memory databases: a
+    /// schema version that shares them (every DDL leaves them alone) shares
+    /// what earlier versions converted.
+    fn memory_planner_tables(&self) -> Arc<MemoryPlannerTables> {
         let is_memory_database = |name: &str| {
             name.go_lower_eq(crate::infoschema_meta::INFORMATION_SCHEMA)
                 || name.go_lower_eq(crate::metricsschema::METRICS_SCHEMA)
                 || name.go_lower_eq("performance_schema")
         };
-        let mut memory_databases: Vec<(&String, &Arc<crate::Database>)> = self
+        let databases: Vec<(String, Arc<Database>)> = self
             .schema
             .databases
             .iter()
             .filter(|(_, database)| is_memory_database(&database.name()))
+            .map(|(key, database)| (key.clone(), Arc::clone(database)))
             .collect();
-        memory_databases.sort_unstable_by_key(|(_, database)| Arc::as_ptr(database) as usize);
         let mut cache = self
             .schema
-            .memory_planner_part
+            .memory_planner_tables
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.databases.len() == memory_databases.len()
-            && cache
-                .databases
-                .iter()
-                .zip(&memory_databases)
-                .all(|(cached, (_, database))| Arc::ptr_eq(cached, database))
-        {
-            return Arc::clone(&cache.tables);
+        let shared = cache.databases.len() == databases.len()
+            && cache.databases.iter().zip(&databases).all(|((_, cached), (_, database))| Arc::ptr_eq(cached, database));
+        if !shared {
+            *cache = Arc::new(MemoryPlannerTables { databases, ..MemoryPlannerTables::default() });
         }
-        // A memory table's ID is Go's `TableInfo.ID` where the schema has one
-        // (`information_schema`'s `tableIDMap`), and otherwise a negative id
-        // fixed by its schema and name: two views of one catalog must agree
-        // on which table an id names, so it cannot follow hash-map order.
-        let mut memory_tables: Vec<(String, String)> = memory_databases
-            .iter()
-            .flat_map(|(_, database)| {
-                database.tables.keys().filter_map(move |name| {
-                    is_virtual_schema_table(&database.name(), name)
-                        .then(|| (database.name().go_to_lower(), name.go_to_lower()))
-                })
-            })
-            .collect();
-        memory_tables.sort_unstable();
-        let memory_table_id = |database: &str, name: &str| {
-            if database.go_lower_eq(crate::infoschema_meta::INFORMATION_SCHEMA) {
-                if let Some(id) = crate::infoschema_meta::memory_table_id(name) {
-                    return id;
-                }
-            }
-            let key = (database.go_to_lower(), name.go_to_lower());
-            -1 - memory_tables
-                .binary_search(&key)
-                .map_or(0, |index| index as i64)
-        };
-        let mut tables = HashMap::default();
-        for (database_key, database) in &memory_databases {
-            let resolve_db_info = database.info.clone();
-            for (entry_name, entry) in &database.tables {
-                // Go plans every `information_schema` and
-                // `performance_schema` table as a memory table
-                // (`buildDataSource`'s `LogicalMemTable`). The stored
-                // objects here carry the schema SHOW and DESCRIBE answer
-                // from; a plan reads one through a `MemTableScan` of the
-                // rows the session generates for the statement. Planned
-                // as stored tables, all the `information_schema` ones
-                // shared table ID 0, so a scan read whichever table that
-                // ID found.
-                let TableEntry::Kv(table) = &**entry else {
-                    continue;
-                };
-                if !is_virtual_schema_table(&database.name(), entry_name) {
-                    continue;
-                }
-                let table_name = if database
-                    .name()
-                    .go_lower_eq(crate::infoschema_meta::INFORMATION_SCHEMA)
-                {
-                    crate::infoschema_meta::canonical_table_name(entry_name)
-                        .map_or_else(|| entry_name.clone(), str::to_owned)
-                } else {
-                    table.name().clone()
-                };
-                let table_id = if table.table_id() != 0 {
-                    table.table_id()
-                } else {
-                    memory_table_id(&database.name(), entry_name)
-                };
-                let mut source_table = SourceTable {
-                    is_memory_table: true,
-                    db_name: database.name(),
-                    physical_table_id: table_id,
-                    columns: self.memory_columns(table),
-                    ..SourceTable::default()
-                };
-                // A memory table has no stored `TableInfo`; the one
-                // `attach_resolve_metadata` synthesizes carries these.
-                source_table.set_table_id(table_id);
-                source_table.set_table_name(table_name);
-                mark_cluster_table(&mut source_table, &database.name(), entry_name);
-                source_table.attach_resolve_metadata(resolve_db_info.clone(), None);
-                // The owning catalog already stores Go-folded keys.
-                tables.insert(
-                    CatalogTableKey { database: (*database_key).clone(), table: entry_name.clone() },
-                    source_table,
-                );
-            }
-        }
-        let tables = Arc::new(tables);
-        *cache = MemorySchemaPart {
-            databases: memory_databases.into_iter().map(|(_, database)| Arc::clone(database)).collect(),
-            tables: Arc::clone(&tables),
-        };
-        tables
+        Arc::clone(&cache)
     }
 
+    /// Builds the view, with the session's LOCAL temporary tables resolving
+    /// first when `with_local_temporary` (Go's `SessionExtendedInfoSchema`),
+    /// or without them (its `DetachLocalTemporaryTableInfoSchema`).
     fn build_planner_schema_view(&self, with_local_temporary: bool) -> PlannerSchemaImage {
         let databases = self.schema.databases.keys().cloned().collect();
         let memory = self.memory_planner_tables();
@@ -895,6 +901,7 @@ impl SessionExtendedInfoSchema {
         let mut sequences = HashMap::default();
         for (database_key, database) in self.schema.databases.iter() {
             let resolve_db_info = database.info.clone();
+            let db_name = database.name();
             for (entry_name, entry) in &database.tables {
                 // The owning catalog already stores Go-folded keys. Preserve
                 // those keys rather than folding original metadata again.
@@ -904,11 +911,11 @@ impl SessionExtendedInfoSchema {
                 };
                 match &**entry {
                     // In `memory`.
-                    TableEntry::Kv(_) if is_virtual_schema_table(&database.name(), entry_name) => {}
+                    TableEntry::Kv(_) if is_virtual_schema_table(&db_name, entry_name) => {}
                     TableEntry::Kv(table) => {
                         tables.insert(
                             key(),
-                            kv_source_table(table, &database.name(), resolve_db_info.clone()),
+                            kv_source_table(table, &db_name, resolve_db_info.clone()),
                         );
                     }
                     TableEntry::View(view) => {
@@ -971,21 +978,9 @@ impl SessionExtendedInfoSchema {
     #[must_use]
     pub fn latest_index_schema(&self) -> &Arc<crate::table_source::LatestIndexSchema> {
         self.schema.latest_index_schema.get_or_init(|| {
-            let mut table_indexes = std::collections::BTreeMap::new();
-            for database in self.schema.databases.values() {
-                for entry in database.tables.values() {
-                    let TableEntry::Kv(table) = &**entry else {
-                        continue;
-                    };
-                    table_indexes.insert(
-                        table.table_id(),
-                        table.read_meta().indices.iter_deref().collect(),
-                    );
-                }
-            }
             Arc::new(crate::table_source::LatestIndexSchema {
                 schema_meta_version: self.schema.metadata_version,
-                table_indexes,
+                table_indexes: Default::default(),
                 lazy: self.v2().cloned(),
                 codec: Arc::new(self.tidb_decode_key_snapshot()),
                 resource_group_burst_limits: self
@@ -997,37 +992,6 @@ impl SessionExtendedInfoSchema {
                     .collect(),
             })
         })
-    }
-}
-
-/// [`InfoSchema`]'s memo of the planner's memory-table columns: the stored
-/// table's column list (held, so its address stays unique) and the columns
-/// derived from it.
-pub(crate) type MemoryColumns = HashMap<
-    usize,
-    (Arc<Vec<tidb_table::column::Column>>, Arc<Vec<crate::table_source::SourceColumn>>),
->;
-
-impl SessionExtendedInfoSchema {
-    /// A memory table's planner columns, derived once per stored column list.
-    fn memory_columns(&self, table: &crate::TableCommon) -> Arc<Vec<crate::table_source::SourceColumn>> {
-        let stored = table.shared_columns();
-        let mut memo = self
-            .schema
-            .memory_columns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (_, derived) = memo.entry(Arc::as_ptr(&stored) as usize).or_insert_with(|| {
-            let derived = stored
-                .iter()
-                .enumerate()
-                .map(|(offset, column)| {
-                    memory_column(offset, column.read().name.original(), &column.read().field_type)
-                })
-                .collect();
-            (Arc::clone(&stored), Arc::new(derived))
-        });
-        Arc::clone(derived)
     }
 }
 

@@ -431,15 +431,9 @@ pub struct InfoSchema {
     /// statement's overlay guard asks for them; shared and invalidated as
     /// [`Self::latest_index_schema`] is.
     global_temporary_tables: tidb_goruntime::sync::OnceLock<Arc<[(String, String)]>>,
-    /// The planner's memory-table columns (Go `buildColumnInfo`'s
-    /// `ColumnInfo`s), keyed by the stored table's shared column list, which
-    /// each entry holds, so a key names one list for as long as it is here.
-    /// Shared by every version of this image: a memory table never changes,
-    /// and a planner image rebuilt per schema version re-derived all of them.
-    memory_columns: Arc<tidb_goruntime::sync::Mutex<crate::planner_view::MemoryColumns>>,
-    /// The planner's memory-table map, reused by every version whose memory
-    /// databases are the same (see [`crate::planner_view::PlannerSchemaImage`]).
-    memory_planner_part: Arc<tidb_goruntime::sync::Mutex<crate::planner_view::MemorySchemaPart>>,
+    /// The planner's memory tables, reused by every version whose memory
+    /// databases are the same.
+    memory_planner_tables: Arc<tidb_goruntime::sync::Mutex<Arc<crate::planner_view::MemoryPlannerTables>>>,
 }
 
 impl InfoSchema {
@@ -1063,8 +1057,7 @@ impl SessionExtendedInfoSchema {
                 latest_index_schema: tidb_goruntime::sync::OnceLock::new(),
                 read_only_schemas: ImageMemo::default(),
                 global_temporary_tables: tidb_goruntime::sync::OnceLock::new(),
-                memory_columns: Arc::default(),
-                memory_planner_part: Arc::default(),
+                memory_planner_tables: Arc::default(),
                 foreign_keys_present: false,
                 table_locks_present: false,
                 table_modes_present: false,
@@ -2518,17 +2511,7 @@ impl SessionExtendedInfoSchema {
     /// Captures only the immutable schema metadata needed by `TIDB_DECODE_KEY`.
     #[must_use]
     pub fn tidb_decode_key_snapshot(&self) -> crate::TidbDecodeKeySnapshot {
-        let mut snapshot = crate::TidbDecodeKeySnapshot::default();
-        snapshot.set_lazy_reader(self.v2().cloned());
-        for (database_name, database) in self.schema.databases.iter() {
-            for (table_name, entry) in &database.tables {
-                if let TableEntry::Kv(table) = &**entry {
-                    snapshot.insert_table(table);
-                }
-                snapshot.insert_name(database_name, table_name, Arc::clone(entry));
-            }
-        }
-        snapshot
+        crate::TidbDecodeKeySnapshot::new(Arc::clone(&self.schema.databases), self.v2().cloned())
     }
 
     /// A mutable table of `database`, for the schema-changing statements.
