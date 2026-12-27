@@ -56,6 +56,8 @@ type objects struct {
 	schemas           map[string]map[string]int
 	placementPolicies map[string]int
 	resourceGroups    map[string]int
+
+	affinityTableGroups map[string]int
 }
 
 func newObjects() *objects {
@@ -63,11 +65,14 @@ func newObjects() *objects {
 		schemas:           make(map[string]map[string]int),
 		placementPolicies: make(map[string]int),
 		resourceGroups:    make(map[string]int),
+
+		affinityTableGroups: make(map[string]int),
 	}
 }
 
 func (o *objects) empty() bool {
-	return len(o.schemas) == 0 && len(o.placementPolicies) == 0 && len(o.resourceGroups) == 0
+	return len(o.schemas) == 0 && len(o.placementPolicies) == 0 && len(o.resourceGroups) == 0 &&
+		len(o.affinityTableGroups) == 0
 }
 
 func newRunningJobs() *runningJobs {
@@ -144,6 +149,18 @@ func (j *runningJobs) checkRunnable(jobID int64, involves []model.InvolvingSchem
 					return false
 				}
 				// model.InvolvingSchemaInfo is like an enumerate type
+				intest.Assert(
+					info.Policy == "" && info.ResourceGroup == "" && info.AffinityTableGroup == "",
+					"InvolvingSchemaInfo should be like an enumerate type: %#v",
+					info,
+				)
+				continue
+			}
+
+			if info.AffinityTableGroup != "" {
+				if _, ok := checkingObj.affinityTableGroups[info.AffinityTableGroup]; ok {
+					return false
+				}
 				intest.Assert(
 					info.Policy == "" && info.ResourceGroup == "",
 					"InvolvingSchemaInfo should be like an enumerate type: %#v",
@@ -230,6 +247,9 @@ func (j *runningJobs) addRunning(jobID int64, involves []model.InvolvingSchemaIn
 		if info.ResourceGroup != model.InvolvingNone {
 			toAdd.resourceGroups[info.ResourceGroup]++
 		}
+		if info.AffinityTableGroup != model.InvolvingNone {
+			toAdd.affinityTableGroups[info.AffinityTableGroup]++
+		}
 	}
 }
 
@@ -296,6 +316,13 @@ func (j *runningJobs) removeRunningWithoutLock(jobID int64, involves []model.Inv
 				delete(toRemove.resourceGroups, info.ResourceGroup)
 			}
 		}
+
+		if len(info.AffinityTableGroup) > 0 {
+			toRemove.affinityTableGroups[info.AffinityTableGroup]--
+			if toRemove.affinityTableGroups[info.AffinityTableGroup] == 0 {
+				delete(toRemove.affinityTableGroups, info.AffinityTableGroup)
+			}
+		}
 	}
 }
 
@@ -324,6 +351,9 @@ func (j *runningJobs) addPendingWithoutLock(involves []model.InvolvingSchemaInfo
 		}
 		if info.ResourceGroup != model.InvolvingNone {
 			j.pending.resourceGroups[info.ResourceGroup]++
+		}
+		if info.AffinityTableGroup != model.InvolvingNone {
+			j.pending.affinityTableGroups[info.AffinityTableGroup]++
 		}
 	}
 }

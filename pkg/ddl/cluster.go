@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -168,6 +169,7 @@ func isFlashbackSupportedDDLAction(action model.ActionType) bool {
 	case model.ActionSetTiFlashReplica, model.ActionUpdateTiFlashReplicaStatus, model.ActionAlterPlacementPolicy,
 		model.ActionAlterTablePlacement, model.ActionAlterTablePartitionPlacement, model.ActionCreatePlacementPolicy,
 		model.ActionDropPlacementPolicy, model.ActionModifySchemaDefaultPlacement,
+		model.ActionCreateAffinityTableGroup, model.ActionDropAffinityTableGroup,
 		model.ActionAlterTableAttributes, model.ActionAlterTablePartitionAttributes:
 		return false
 	default:
@@ -369,6 +371,32 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 		if err = checkFlashbackAffinityGroups(ctx, se, store, flashbackSnapshotMeta, t, flashbackTS, flashbackTSString, affinityDiffs); err != nil {
 			return err
 		}
+	}
+	return checkFlashbackAffinityTableGroups(flashbackSnapshotMeta, t, flashbackTSString)
+}
+
+// checkFlashbackAffinityTableGroups compares the group sets at both endpoints,
+// because the affinity groups in PD do not flash back with the metadata, and a
+// schema diff in between may be missing.
+func checkFlashbackAffinityTableGroups(snapshot, current meta.Reader, flashbackTSString string) error {
+	groupStates := func(m meta.Reader) (map[int64]model.SchemaState, error) {
+		groups, err := m.ListAffinityTableGroups()
+		states := make(map[int64]model.SchemaState, len(groups))
+		for _, group := range groups {
+			states[group.ID] = group.State
+		}
+		return states, errors.Trace(err)
+	}
+	before, err := groupStates(snapshot)
+	if err != nil {
+		return err
+	}
+	now, err := groupStates(current)
+	if err != nil {
+		return err
+	}
+	if !maps.Equal(before, now) {
+		return errors.Errorf("Detected affinity table group changes during [%s, now), can't do flashback", flashbackTSString)
 	}
 	return nil
 }

@@ -167,3 +167,30 @@ select a,max(b) as max_b from (select * from t union all select * from t) x ;
 select a,max(b) as max_b from (select * from t union all select 1,2,3 ) x ;
 -- error 8123
 select a,max(b) as max_b from (select * from t where a=1 union all select 1,2,3 ) x ;
+
+# A parenthesised GROUP BY expression matches the same expression in the select list, see #74836.
+drop table if exists t_paren;
+create table t_paren(a int, b int);
+insert into t_paren values (1, 1), (1, 2), (2, 1);
+set @@session.tidb_enable_new_only_full_group_by_check = 'off';
+--sorted_result
+select a+1, count(*) from t_paren group by (a+1);
+--sorted_result
+select a+1, count(*) from t_paren group by (a+1) with rollup;
+--sorted_result
+select a+1 as x, count(*) from t_paren group by ((a+1)) with rollup;
+--sorted_result
+select a + 1, grouping((a+1)), count(*) from t_paren group by (a+1) with rollup;
+--sorted_result
+select a+1, count(*) from t_paren group by +(a+1);
+-- error 1055
+select a+2, count(*) from t_paren group by (a+1);
+-- error 1055
+select b, count(*) from t_paren group by (a+1);
+set @@session.tidb_enable_new_only_full_group_by_check = 'on';
+--sorted_result
+select a+1, count(*) from t_paren group by (a+1) with rollup;
+-- error 1055
+select a+2, count(*) from t_paren group by (a+1);
+set @@session.tidb_enable_new_only_full_group_by_check = default;
+drop table t_paren;

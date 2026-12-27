@@ -32,11 +32,20 @@ func TestActionSpecsComplete(t *testing.T) {
 			activeCount++
 			require.NotNilf(t, spec.runStep, "active ActionType %s (%d) must declare runStep", tp, tp)
 			require.NotNilf(t, spec.cancelStep, "active ActionType %s (%d) must declare cancelStep", tp, tp)
-			require.NotNilf(t, spec.needGC, "active ActionType %s (%d) must declare needGC", tp, tp)
+			require.NotNilf(t, spec.gc, "active ActionType %s (%d) must declare gc (use noActionGC to opt out)", tp, tp)
+			if spec.gc == noActionGC {
+				require.Nilf(t, spec.gc.needGC, "noActionGC must not set needGC")
+				require.Nilf(t, spec.gc.insertDelRange, "noActionGC must not set insertDelRange")
+				require.Nilf(t, spec.gc.expectedDelRangeCnt, "noActionGC must not set expectedDelRangeCnt")
+			} else {
+				require.NotNilf(t, spec.gc.needGC, "GC-enabled ActionType %s (%d) must declare needGC", tp, tp)
+				require.NotNilf(t, spec.gc.insertDelRange, "GC-enabled ActionType %s (%d) must declare insertDelRange", tp, tp)
+				require.NotNilf(t, spec.gc.expectedDelRangeCnt, "GC-enabled ActionType %s (%d) must declare expectedDelRangeCnt", tp, tp)
+			}
 		} else {
 			require.Nilf(t, spec.runStep, "non-active ActionType %s (%d) must not declare runStep", tp, tp)
 			require.Nilf(t, spec.cancelStep, "non-active ActionType %s (%d) must not declare cancelStep", tp, tp)
-			require.Nilf(t, spec.needGC, "non-active ActionType %s (%d) must not declare needGC", tp, tp)
+			require.Nilf(t, spec.gc, "non-active ActionType %s (%d) must not declare gc", tp, tp)
 		}
 	}
 	require.Positive(t, activeCount)
@@ -63,6 +72,10 @@ func TestActionSpecsDispatchAndEdgeCases(t *testing.T) {
 		require.Equal(t, model.JobStateCancelled, job.State)
 
 		require.False(t, JobNeedGC(&model.Job{Type: tp, State: model.JobStateDone}))
+
+		cnt, err := expectedDeleteRangeCnt(delRangeCntCtx{idxIDs: map[int64]struct{}{}}, &model.Job{Type: tp, State: model.JobStateDone})
+		require.NoError(t, err)
+		require.Zero(t, cnt)
 	}
 
 	// Cancel-only-at-initial-state policies preserve StateNone vs StatePublic transitions.
@@ -112,24 +125,36 @@ func TestActionSpecsDispatchAndEdgeCases(t *testing.T) {
 			OpType:    model.OpDropIndex,
 			IndexArgs: []*model.IndexArg{{IsColumnar: true}},
 		})
-		require.False(t, JobNeedGC(decodeFreshJob(dropColIdxJob)))
+		decodedCol := decodeFreshJob(dropColIdxJob)
+		require.False(t, JobNeedGC(decodedCol))
+		cnt, err := expectedDeleteRangeCnt(delRangeCntCtx{idxIDs: map[int64]struct{}{}}, decodedCol)
+		require.NoError(t, err)
+		require.Zero(t, cnt)
 
 		dropNormIdxJob := &model.Job{Version: ver, Type: model.ActionDropIndex, State: model.JobStateDone}
 		dropNormIdxJob.FillFinishedArgs(&model.ModifyIndexArgs{
 			OpType:    model.OpDropIndex,
-			IndexArgs: []*model.IndexArg{{IsColumnar: false}},
+			IndexArgs: []*model.IndexArg{{IndexID: 7, IsColumnar: false}},
 		})
-		require.True(t, JobNeedGC(decodeFreshJob(dropNormIdxJob)))
+		decodedNorm := decodeFreshJob(dropNormIdxJob)
+		require.True(t, JobNeedGC(decodedNorm))
+		cnt, err = expectedDeleteRangeCnt(delRangeCntCtx{idxIDs: map[int64]struct{}{}}, decodedNorm)
+		require.NoError(t, err)
+		require.Equal(t, 1, cnt)
 
 		cancelledDropIdxJob := &model.Job{Version: ver, Type: model.ActionDropIndex, State: model.JobStateCancelled}
 		cancelledDropIdxJob.FillFinishedArgs(&model.ModifyIndexArgs{
 			OpType:    model.OpDropIndex,
-			IndexArgs: []*model.IndexArg{{IsColumnar: false}},
+			IndexArgs: []*model.IndexArg{{IndexID: 7, IsColumnar: false}},
 		})
-		require.False(t, JobNeedGC(decodeFreshJob(cancelledDropIdxJob)))
+		decodedCancelled := decodeFreshJob(cancelledDropIdxJob)
+		require.False(t, JobNeedGC(decodedCancelled))
+		cnt, err = expectedDeleteRangeCnt(delRangeCntCtx{idxIDs: map[int64]struct{}{}}, decodedCancelled)
+		require.NoError(t, err)
+		require.Zero(t, cnt)
 	}
 
-	// Malformed V2 finished args (null args, empty slice, or nil first element) must not panic.
+	// Malformed V2 finished args (null args, empty slice, or nil first element) must not panic in JobNeedGC.
 	for _, raw := range []string{`null`, `{"index_args":[]}`, `{"index_args":[null]}`} {
 		malformedDropIdx := &model.Job{
 			Version: model.JobVersion2,

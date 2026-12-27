@@ -105,7 +105,7 @@ func (p *pkRangeProber) evaluate(ctx context.Context, rctx *rangerctx.RangerCont
 	}
 	p.evaluated = true
 	// Cancelling the statement interrupts the index reads.
-	p.snapshot.SetOption(kv.ScanContext, ctx)
+	p.snapshot.SetOption(kv.WriteResourceContext, kv.WriteResourceOptions{ScanContext: ctx})
 	start := time.Now()
 	defer func() { p.stats.probeTime = time.Since(start) }()
 	prefix := tablecodec.GenTableRecordPrefix(p.tableID)
@@ -273,7 +273,7 @@ func newOuterKeyBounds(b *executorBuilder, v *physicalop.PhysicalIndexJoin) ([]*
 			IsInt:    mysql.IsIntegerType(outerKey.RetType.GetType()),
 			Unsigned: mysql.HasUnsignedFlag(outerKey.RetType.GetFlag()),
 			Probe: func(ctx context.Context) (lo, hi types.Datum, empty, ok bool, err error) {
-				prober.snapshot.SetOption(kv.ScanContext, ctx)
+				prober.snapshot.SetOption(kv.WriteResourceContext, kv.WriteResourceOptions{ScanContext: ctx})
 				return prober.probeIndexColumn(sctx.GetRangerCtx(), sctx.GetDistSQLCtx(), prober.probes[0])
 			},
 		}

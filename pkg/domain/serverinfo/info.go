@@ -87,6 +87,9 @@ type StaticInfo struct {
 	// 'less_than' interval selectors. Older nodes omit it, and new interval rules
 	// are rejected until every node advertises it.
 	StorageClassInterval bool `json:"storage_class_interval,omitempty"`
+	// AffinityTableGroup advertises that this node supports affinity table groups.
+	// They can only be used when every node advertises it.
+	AffinityTableGroup bool `json:"affinity_table_group,omitempty"`
 }
 
 // IsAssumed checks if the StaticInfo is assumed to be in a keyspace other than its own.

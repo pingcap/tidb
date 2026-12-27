@@ -416,10 +416,14 @@ func (e *memtableRetriever) setDataForUserAttributes(ctx context.Context, sctx s
 	var filter privileges.UserAttrFilter
 	viewer := sctx.GetSessionVars().User
 	if viewer != nil {
+		user, host := viewer.Username, viewer.Hostname
+		if viewer.AuthUsername != "" || viewer.AuthHostname != "" {
+			user, host = viewer.AuthUsername, viewer.AuthHostname
+		}
 		filter = privileges.NewUserAttrFilter(
 			sctx.GetSessionVars().ActiveRoles,
-			viewer.Username,
-			viewer.Hostname,
+			user,
+			host,
 			privilege.GetPrivilegeManager(sctx),
 		)
 	}
@@ -2020,7 +2024,14 @@ func (e *memtableRetriever) setDataForProcessList(ctx sessionctx.Context) {
 func (e *memtableRetriever) setDataFromUserPrivileges(ctx sessionctx.Context) {
 	pm := privilege.GetPrivilegeManager(ctx)
 	// The results depend on the user querying the information.
-	e.rows = pm.UserPrivilegesTable(ctx.GetSessionVars().ActiveRoles, ctx.GetSessionVars().User.Username, ctx.GetSessionVars().User.Hostname)
+	var user, host string
+	if u := ctx.GetSessionVars().User; u != nil {
+		user, host = u.Username, u.Hostname
+		if u.AuthUsername != "" || u.AuthHostname != "" {
+			user, host = u.AuthUsername, u.AuthHostname
+		}
+	}
+	e.rows = pm.UserPrivilegesTable(ctx.GetSessionVars().ActiveRoles, user, host)
 }
 
 func (e *memtableRetriever) setDataForMetricTables() {
@@ -2632,6 +2643,10 @@ func dataForAnalyzeStatusHelper(ctx context.Context, e *memtableRetriever, sctx 
 		return nil, err
 	}
 	checker := privilege.GetPrivilegeManager(sctx)
+	// Hide the address as TIDB_SERVERS_INFO does. On next-gen it can also be the address of a
+	// service node that all keyspaces share.
+	hideInstance := sem.IsEnabled() &&
+		(checker == nil || !checker.RequestDynamicVerification(sctx.GetSessionVars().ActiveRoles, "RESTRICTED_TABLES_ADMIN", false))
 
 	for _, chunkRow := range chunkRows {
 		dbName := chunkRow.GetString(0)
@@ -2667,7 +2682,10 @@ func dataForAnalyzeStatusHelper(ctx context.Context, e *memtableRetriever, sctx 
 		if !chunkRow.IsNull(8) {
 			failReason = chunkRow.GetString(8)
 		}
-		instance := chunkRow.GetString(9)
+		var instance any
+		if !hideInstance {
+			instance = chunkRow.GetString(9)
+		}
 		var procID any
 		if !chunkRow.IsNull(10) {
 			procID = chunkRow.GetUint64(10)
@@ -4268,8 +4286,28 @@ func (e *memtableRetriever) setDataFromClusterIndexUsage(ctx context.Context, sc
 func (e *memtableRetriever) setDataFromPlanCache(_ context.Context, sctx sessionctx.Context, cluster bool) (err error) {
 	values := domain.GetDomain(sctx).GetInstancePlanCache().All()
 	rows := make([][]types.Datum, 0, len(values))
+	loginUser := sctx.GetSessionVars().User
+	hasProcessPriv := hasPriv(sctx, mysql.ProcessPriv)
+	userName, userHost := "", ""
+	if loginUser != nil {
+		userName = loginUser.AuthUsername
+		if userName == "" {
+			userName = loginUser.Username
+		}
+		userHost = loginUser.AuthHostname
+		if userHost == "" {
+			userHost = loginUser.Hostname
+		}
+	}
 	for _, v := range values {
 		pcv := v.(*plannercore.PlanCacheValue)
+		// A plan cache entry may contain the SQL text and parameter values of
+		// another user. Users without PROCESS should only see their own entries.
+		if !hasProcessPriv && loginUser != nil {
+			if pcv.ParseUser != userName || pcv.ParseHost != userHost {
+				continue
+			}
+		}
 
 		row := make([]types.Datum, 0, 16)
 		row = append(row, types.NewStringDatum(pcv.SQLDigest))
