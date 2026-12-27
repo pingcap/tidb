@@ -15,7 +15,6 @@
 package executor
 
 import (
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -239,10 +238,4 @@ func (p *workerPool) run() {
 		task.f()
 		globalTaskPool.Put(task)
 	}
-}
-
-//go:noinline
-func growWorkerStack16K() {
-	var data [8192]byte
-	runtime.KeepAlive(&data)
 }
