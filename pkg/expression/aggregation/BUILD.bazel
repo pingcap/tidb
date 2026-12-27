@@ -71,7 +71,7 @@ go_test(
     ],
     embed = [":aggregation"],
     flaky = True,
-    shard_count = 26,
+    shard_count = 27,
     deps = [
         "//pkg/expression",
         "//pkg/kv",

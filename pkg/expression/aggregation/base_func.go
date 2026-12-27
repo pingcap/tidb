@@ -42,18 +42,23 @@ type baseFuncDesc struct {
 	RetTp *types.FieldType
 }
 
+// geometryPassThroughAggFuncs are the aggregate and window functions that can return a GEOMETRY
+// argument.
+var geometryPassThroughAggFuncs = map[string]struct{}{
+	ast.AggFuncMax: {}, ast.AggFuncMin: {}, ast.AggFuncFirstRow: {}, ast.AggFuncApproxPercentile: {},
+	ast.WindowFuncFirstValue: {}, ast.WindowFuncLastValue: {}, ast.WindowFuncNthValue: {},
+	ast.WindowFuncLead: {}, ast.WindowFuncLag: {},
+}
+
 func newBaseFuncDesc(ctx expression.BuildContext, name string, args []expression.Expression) (baseFuncDesc, error) {
 	b := baseFuncDesc{Name: strings.ToLower(name), Args: args}
 	// A geometry argument is read as its bare value, except by COUNT, which reads no byte, and
 	// by the functions that can return it, which take it stored.
 	var storedArgs []expression.Expression
 	if slices.ContainsFunc(args, func(a expression.Expression) bool { return expression.IsGeometry(ctx.GetEvalCtx(), a) }) {
-		switch b.Name {
-		case ast.AggFuncCount, ast.AggFuncApproxCountDistinct:
-		case ast.AggFuncMax, ast.AggFuncMin, ast.AggFuncFirstRow, ast.WindowFuncFirstValue, ast.WindowFuncLastValue,
-			ast.WindowFuncNthValue, ast.WindowFuncLead, ast.WindowFuncLag:
+		if _, ok := geometryPassThroughAggFuncs[b.Name]; ok {
 			storedArgs = slices.Clone(args)
-		default:
+		} else if b.Name != ast.AggFuncCount && b.Name != ast.AggFuncApproxCountDistinct {
 			b.Args = slices.Clone(args)
 			if _, err := expression.WrapGeometryArgs(ctx, b.Name, b.Args); err != nil {
 				return b, err

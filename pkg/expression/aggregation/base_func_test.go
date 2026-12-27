@@ -325,3 +325,40 @@ func TestGeometryArgs(t *testing.T) {
 		require.Equal(t, c.bare, isBare(desc.Args[0]), "%s %v", c.name, desc.Args)
 	}
 }
+
+// A function missing from geometryPassThroughAggFuncs would get a bare value where it returns a
+// stored one.
+func TestGeometryPassThroughAggFuncs(t *testing.T) {
+	ctx := mock.NewContext()
+	g := &expression.Column{RetType: types.NewFieldType(mysql.TypeGeometry), Index: 0, UniqueID: 1}
+	got := make(map[string]struct{})
+	for _, name := range []string{
+		ast.AggFuncCount, ast.AggFuncSum, ast.AggFuncSumInt, ast.AggFuncAvg, ast.AggFuncFirstRow,
+		ast.AggFuncMax, ast.AggFuncMin, ast.AggFuncMaxCount, ast.AggFuncMinCount, ast.AggFuncGroupConcat,
+		ast.AggFuncBitOr, ast.AggFuncBitXor, ast.AggFuncBitAnd, ast.AggFuncVarPop, ast.AggFuncVarSamp,
+		ast.AggFuncStddevPop, ast.AggFuncStddevSamp, ast.AggFuncJsonArrayagg, ast.AggFuncJsonObjectAgg,
+		ast.AggFuncApproxCountDistinct, ast.AggFuncApproxPercentile, ast.WindowFuncRowNumber,
+		ast.WindowFuncRank, ast.WindowFuncDenseRank, ast.WindowFuncCumeDist, ast.WindowFuncPercentRank,
+		ast.WindowFuncNtile, ast.WindowFuncLead, ast.WindowFuncLag, ast.WindowFuncFirstValue,
+		ast.WindowFuncLastValue, ast.WindowFuncNthValue,
+	} {
+		// The geometry first, then each mix of geometries and integer constants.
+		for n := 1; n <= 3; n++ {
+			for mix := range 1 << (n - 1) {
+				args := []expression.Expression{g}
+				for i := 1; i < n; i++ {
+					if mix&(1<<(i-1)) != 0 {
+						args = append(args, expression.NewOne())
+					} else {
+						args = append(args, g)
+					}
+				}
+				desc := baseFuncDesc{Name: name, Args: args}
+				if desc.TypeInfer(ctx) == nil && desc.RetTp.GetType() == mysql.TypeGeometry {
+					got[name] = struct{}{}
+				}
+			}
+		}
+	}
+	require.Equal(t, geometryPassThroughAggFuncs, got)
+}
