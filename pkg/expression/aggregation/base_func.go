@@ -52,6 +52,9 @@ var geometryPassThroughAggFuncs = map[string]struct{}{
 
 func newBaseFuncDesc(ctx expression.BuildContext, name string, args []expression.Expression) (baseFuncDesc, error) {
 	b := baseFuncDesc{Name: strings.ToLower(name), Args: args}
+	if err := expression.CheckGeometryOperands(ctx.GetEvalCtx(), b.Name, args); err != nil {
+		return b, err
+	}
 	// A geometry argument is read as its bare value, except by COUNT, which reads no byte, and
 	// by the functions that can return it, which take it stored.
 	var storedArgs []expression.Expression

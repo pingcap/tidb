@@ -532,9 +532,12 @@ func checkIllegalFn4Generated(ctx exprctx.BuildContext, schemaName ast.CIStr, tb
 	}) {
 		// Folding warnings from this build are not the statement's.
 		probeCtx := exprctx.CtxWithWarnHandler(ctx, contextutil.NewStaticWarnHandler(0))
+		// Generated columns as plain columns: their expressions may not build.
+		cols, names := expression.ColumnInfos2ColumnsNoExpr(probeCtx, schemaName, tblInfo.Name, tblInfo.Cols())
+		schema := expression.NewSchema(cols...)
 		c.isGeometry = func(expr ast.ExprNode) bool {
 			// An expression that does not build is left to the other checks.
-			e, err := expression.BuildSimpleExpr(probeCtx, expr, expression.WithTableInfo(schemaName.O, tblInfo))
+			e, err := expression.BuildSimpleExpr(probeCtx, expr, expression.WithInputSchemaAndNames(schema, names, tblInfo))
 			return err == nil && e.GetType(probeCtx.GetEvalCtx()).GetType() == mysql.TypeGeometry
 		}
 	}

@@ -44,6 +44,9 @@ var geometryPassThroughFuncs = map[string]struct{}{
 
 // WrapGeometryArgs wraps the GEOMETRY arguments in geometry_to_bare and reports whether any were.
 func WrapGeometryArgs(ctx BuildContext, funcName string, args []Expression) (bool, error) {
+	if _, ok := geometryFuncs[funcName]; ok {
+		return false, nil
+	}
 	// IS NULL reads no byte.
 	if funcName == ast.IsNull {
 		return false, nil

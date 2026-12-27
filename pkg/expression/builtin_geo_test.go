@@ -1,0 +1,43 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package expression
+
+import (
+	"testing"
+
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/mock"
+	"github.com/stretchr/testify/require"
+)
+
+func TestGeometryFunctionCorruptStoredValue(t *testing.T) {
+	ctx := mock.NewContext()
+	tp := types.NewFieldType(mysql.TypeGeometry)
+	tp.SetCharset(charset.CharsetBin)
+	tp.SetCollate(charset.CollationBin)
+	f, err := geometryFuncs[ast.StAsEWKB].getFunction(ctx, []Expression{&Column{RetType: tp, Index: 0}})
+	require.NoError(t, err)
+	// No version byte, and an unknown one.
+	for _, stored := range [][]byte{{}, {0x02, 0, 0, 0, 0}} {
+		input := chunk.NewChunkWithCapacity([]*types.FieldType{tp}, 1)
+		input.AppendBytes(0, stored)
+		_, _, err := f.evalString(ctx, input.GetRow(0))
+		require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v", err)
+	}
+}

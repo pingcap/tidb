@@ -81,9 +81,6 @@ func collectionOf(typ GeomType, d dims, members ...[]byte) []byte {
 	return le(typ, d, append([][]byte{count(len(members))}, members...)...)
 }
 
-// byteOrderBig is the byte-order byte of big-endian WKB, which no bare value holds.
-const byteOrderBig byte = 0
-
 // bareOf makes a little-endian root geometry g without an SRID the bare value at srid:
 // MySQL's binary format for a 2D value, extended with the Z and M flags otherwise.
 func bareOf(srid uint32, g []byte) []byte {

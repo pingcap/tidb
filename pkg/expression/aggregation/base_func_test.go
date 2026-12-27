@@ -316,7 +316,7 @@ func TestGeometryArgs(t *testing.T) {
 	}{
 		{ast.AggFuncFirstRow, []expression.Expression{g}, false},
 		{ast.AggFuncCount, []expression.Expression{g}, false},
-		{ast.AggFuncJsonArrayagg, []expression.Expression{g}, true},
+		{ast.AggFuncGroupConcat, []expression.Expression{g, sep}, true},
 		{ast.WindowFuncLag, []expression.Expression{g, expression.NewOne(), g}, false},
 		{ast.WindowFuncLag, []expression.Expression{g, expression.NewOne(), x}, true},
 	} {

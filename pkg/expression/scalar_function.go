@@ -443,7 +443,7 @@ func newFunctionImpl(ctx BuildContext, fold int, funcName string, retType *types
 			funcName = ast.Now
 		}
 	}
-	fc, ok := funcs[funcName]
+	fc, ok := lookupFunctionClass(funcName)
 	if !ok {
 		if extFunc, exist := extensionFuncs.Load(funcName); exist {
 			fc = extFunc.(functionClass)
@@ -481,6 +481,9 @@ func newFunctionImpl(ctx BuildContext, fold int, funcName string, retType *types
 		typeInferForNull(ctx.GetEvalCtx(), funcArgs)
 	}
 
+	if err := checkGeometryCallArgs(ctx.GetEvalCtx(), fc, funcName, funcArgs); err != nil {
+		return nil, err
+	}
 	// Functions such as HEX and LENGTH read a geometry argument as its bare value (geocodec),
 	// without the stored version byte. One that can return its argument takes it stored.
 	var storedArgs []Expression
