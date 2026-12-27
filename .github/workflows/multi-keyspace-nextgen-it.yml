@@ -317,8 +317,26 @@ jobs:
           curl -fsS --retry 12 --retry-delay 1 --retry-connrefused --max-time 5 \
             --aws-sigv4 aws:amz:us-east-1:s3 --user "$id:$secret" -X PUT http://127.0.0.1:9000/next-gen-test
           kill -0 "$store_pid"
-          # Memory and disk once a minute, so a runner that dies shows why.
+          # What a server that stopped answers for: every thread's stack, and the
+          # connections with their queues (whose side holds unread bytes).
+          cat > "$RUNNER_TEMP/dump-hang.sh" <<'SH'
+          #!/bin/bash
+          command -v gdb > /dev/null || { sudo apt-get update; sudo apt-get install -y gdb; } > /dev/null 2>&1
+          sudo ss -tnpo > "$RUNNER_TEMP/hang-connections.out" 2>&1
+          for name in tidb-server rustfs; do
+            sudo timeout 120 gdb -p "$(pgrep -o -x "$name")" -batch -ex "set pagination off" \
+              -ex "thread apply all bt 60" > "$RUNNER_TEMP/hang-$name.out" 2>&1
+          done
+          SH
+          chmod +x "$RUNNER_TEMP/dump-hang.sh"
+          # Memory and disk once a minute, so a runner that dies shows why. No case
+          # ending for ten minutes (the longest takes under four) is a hang.
           ( while sleep 60; do
+              last=$(stat -c %Y "$RUNNER_TEMP"/it-*.out 2>/dev/null | sort -n | tail -1 || true)
+              if [ -n "$last" ] && [ $(($(date +%s) - last)) -gt 600 ] && [ ! -e "$RUNNER_TEMP/hang-connections.out" ]; then
+                echo "::warning::no case ended for ten minutes: stacks are in the logs artifact"
+                "$RUNNER_TEMP/dump-hang.sh"
+              fi
               mem=$(free -m | awk '/^Mem:/ {print $7}'); disk=$(df -m --output=avail / | tail -1)
               rss=$(ps -C tidb-server -o rss= | awk '{s += $1} END {print int(s / 1024)}')
               echo "$(date -u +%T) available memory ${mem} MB, disk ${disk} MB, tidb-server ${rss} MB" >> "$RUNNER_TEMP/resources.out"
@@ -363,7 +381,7 @@ jobs:
           print(f"shard {os.environ['SHARD']}: {ok} passed, {len(rows) - ok} failed")
           PY
           mkdir -p "$RUNNER_TEMP/logs"
-          cp "$RUNNER_TEMP"/*.out tests/integrationtest/*.log "$RUNNER_TEMP/logs/" 2>/dev/null || true
+          cp "$RUNNER_TEMP"/*.out "$RUNNER_TEMP/rustfs.log" tests/integrationtest/*.log "$RUNNER_TEMP/logs/" 2>/dev/null || true
           # Profiles tidb-server writes when its memory use crosses the alarm ratio.
           # (tarred: their directory names contain ':', which artifacts refuse).
           [ -d tests/integrationtest/oom_record ] && tar czf "$RUNNER_TEMP/logs/oom_record.tar.gz" -C tests/integrationtest oom_record || true
