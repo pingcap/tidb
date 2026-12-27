@@ -447,7 +447,9 @@ async fn source_go_resource_group_controller_limiter_test_TestCancelErrorOfReser
     assert!(error.to_string().contains("context canceled"), "{error}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+/// Go runs this in a `synctest` bubble: the clock moves only when every task
+/// waits.
+#[tokio::test(start_paused = true)]
 #[serial]
 #[allow(non_snake_case)]
 async fn source_go_resource_group_controller_limiter_test_TestQPS() {
@@ -555,12 +557,15 @@ async fn source_go_resource_group_controller_limiter_test_TestReconfiguredChWake
 const TEST_CASE_RUN_TIME: Duration = Duration::from_secs(4);
 
 async fn test_qps_case(concurrency: usize, reserve_n: i64, limit: i64) -> (f64, f64, Duration) {
+    // The paused clock, as the limiter's `Instant`.
+    let (clock, base) = (tokio::time::Instant::now(), Instant::now());
+    let now = move || base + clock.elapsed();
     let (nc, _rx) = notify_channel();
-    let lim = new_limiter(Instant::now(), limit as f64, limit, limit as f64, &nc);
+    let lim = new_limiter(now(), limit as f64, limit, limit as f64, &nc);
     let (ctx, cancel) = Context::with_cancel(&Context::background());
 
     let total_requests = Arc::new(AtomicI64::new(0));
-    let start = Instant::now();
+    let start = now();
 
     let mut workers = Vec::new();
     for _ in 0..concurrency {
@@ -575,11 +580,11 @@ async fn test_qps_case(concurrency: usize, reserve_n: i64, limit: i64) -> (f64, 
                 let r = lim.reserve(
                     &Context::background(),
                     Duration::from_secs(30),
-                    Instant::now(),
+                    now(),
                     reserve_n as f64,
                 );
                 if r.reserved() {
-                    let delay = r.delay_from(Instant::now());
+                    let delay = r.delay_from(now());
                     tokio::time::sleep(delay).await;
                 } else {
                     panic!("r not ok");
@@ -597,26 +602,31 @@ async fn test_qps_case(concurrency: usize, reserve_n: i64, limit: i64) -> (f64, 
         let v_qps = v_qps.clone();
         let wait = wait.clone();
         tokio::spawn(async move {
-            let mut window_start = Instant::now();
+            let mut last_sample = start;
             loop {
-                if start.elapsed() >= TEST_CASE_RUN_TIME {
+                if now() - start >= TEST_CASE_RUN_TIME {
                     break;
                 }
                 let window_requests = total_requests.swap(0, Ordering::SeqCst);
-                // Go's window is a `time.Sleep(time.Second)`; a sleep that
-                // overshoots under load counts more than a second's requests,
-                // so the rate is the count over the window's actual length.
-                let window = window_start.elapsed();
-                window_start = Instant::now();
-                *v_qps.lock().unwrap() = window_requests as f64 / window.as_secs_f64().max(1e-9);
+                let sample = now();
+                let elapsed = sample - last_sample;
+                if !elapsed.is_zero() {
+                    *v_qps.lock().unwrap() = window_requests as f64 / elapsed.as_secs_f64();
+                }
+                last_sample = sample;
                 let r = lim.reserve(
                     &ctx,
                     Duration::from_secs(30),
-                    Instant::now(),
+                    now(),
                     reserve_n as f64,
                 );
-                *wait.lock().unwrap() = r.delay();
+                *wait.lock().unwrap() = r.delay_from(now());
                 tokio::time::sleep(Duration::from_secs(1)).await;
+                // Settle the reservations due at the boundary before the next
+                // window is sampled (Go's `synctest.Sleep`).
+                for _ in 0..concurrency {
+                    tokio::task::yield_now().await;
+                }
             }
         })
     };

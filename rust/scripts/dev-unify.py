@@ -26,8 +26,10 @@ Regenerate after adding a crate, a dependency or a feature.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UNIFY = "tidb-dev-unify"
@@ -49,20 +51,29 @@ def unit_graph():
     """The workspace test graph WITHOUT the unify crate's own pins: computed
     from them, a pinned version or feature could never drop out again (a
     removed dependency's old version stayed pinned, and built, forever)."""
-    manifest = os.path.join(UNIFY_DIR, "Cargo.toml")
-    lock = os.path.join(ROOT, "Cargo.lock")
-    saved = {path: open(path).read() for path in (manifest, lock)}
-    try:
-        with open(manifest, "w") as f:
+    # On a mirror of the tree, whose own manifest and lock file stay as they
+    # are: a build may run beside this one.
+    with tempfile.TemporaryDirectory() as mirror:
+        mirror = os.path.realpath(mirror)
+        crates = os.path.join(mirror, "crates")
+        os.makedirs(os.path.join(crates, UNIFY))
+        for entry in os.listdir(ROOT):
+            if entry not in ("Cargo.lock", "crates", "target"):
+                os.symlink(os.path.join(ROOT, entry), os.path.join(mirror, entry))
+        for entry in os.listdir(os.path.join(ROOT, "crates")):
+            if entry != UNIFY:
+                os.symlink(os.path.join(ROOT, "crates", entry), os.path.join(crates, entry))
+        for entry in os.listdir(UNIFY_DIR):
+            if entry != "Cargo.toml":
+                os.symlink(os.path.join(UNIFY_DIR, entry), os.path.join(crates, UNIFY, entry))
+        shutil.copy(os.path.join(ROOT, "Cargo.lock"), mirror)
+        with open(os.path.join(crates, UNIFY, "Cargo.toml"), "w") as f:
             f.write(unify_manifest([], []))
-        out = run("cargo", "test", "--profile", "gate", "--no-run", "--workspace",
-                  "-Z", "unstable-options", "--unit-graph")
-    finally:
-        # The real pins are written from this graph; until then (and in
-        # --check mode, for good) the tree is as it was.
-        for path, text in saved.items():
-            with open(path, "w") as f:
-                f.write(text)
+        out = subprocess.run(
+            ["cargo", "test", "--profile", "gate", "--no-run", "--workspace",
+             "-Z", "unstable-options", "--unit-graph"],
+            cwd=mirror, check=True, capture_output=True, text=True).stdout
+        out = out.replace(mirror, ROOT)
     return json.loads(out)
 
 
