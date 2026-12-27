@@ -153,6 +153,65 @@ func StoredToBare(stored []byte) ([]byte, error) {
 	return stored[1:], nil
 }
 
+// Force2D drops Z and M from every position of a bare value and keeps every geometry, empty
+// ones included, with POINT EMPTY's NaNs as they are. A 2D value is returned as it is.
+func Force2D(bare []byte) ([]byte, error) {
+	if err := CheckBare(bare); err != nil {
+		return nil, err
+	}
+	_, d, _, _ := splitType(binary.LittleEndian.Uint32(bare[sridSize+1:]))
+	if d == dimsXY {
+		return bare, nil
+	}
+	f := flattener{c: cursor{buf: bare[sridSize:]}, size: d.size(), out: make([]byte, sridSize, len(bare))}
+	copy(f.out, bare)
+	f.geometry()
+	return f.out, nil
+}
+
+// flattener copies WKB that CheckBare accepted to out, each position cut to X and Y, so it
+// ignores the cursor's errors. Every member has the root's position size, as CheckBare
+// requires.
+type flattener struct {
+	c    cursor
+	size int
+	out  []byte
+}
+
+func (f *flattener) geometry() {
+	_ = f.c.littleEndian()
+	word, _ := f.c.uint32()
+	typ := GeomType(word &^ ewkbFlags)
+	f.out = binary.LittleEndian.AppendUint32(append(f.out, byteOrderLittle), uint32(typ))
+	switch typ {
+	case TypePoint:
+		f.positions(1)
+	case TypeLineString:
+		f.positions(f.count())
+	case TypePolygon:
+		for range f.count() {
+			f.positions(f.count())
+		}
+	default:
+		for range f.count() {
+			f.geometry()
+		}
+	}
+}
+
+func (f *flattener) count() int {
+	n, _ := f.c.count(1)
+	f.out = binary.LittleEndian.AppendUint32(f.out, uint32(n))
+	return n
+}
+
+func (f *flattener) positions(n int) {
+	coords, _ := f.c.next(n * f.size)
+	for i := 0; i < len(coords); i += f.size {
+		f.out = append(f.out, coords[i:i+dimsXY.size()]...)
+	}
+}
+
 // Header reads only the root header of a bare value.
 func Header(bare []byte) (srid uint32, typ GeomType, err error) {
 	c := cursor{buf: bare}

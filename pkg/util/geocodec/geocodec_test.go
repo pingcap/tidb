@@ -47,8 +47,9 @@ var (
 	triangle = polygon(dimsXY, []float64{0, 0, 0, 1, 1, 1, 0, 0})
 )
 
-// checkAccepted requires a bare value b that CheckBare accepts to agree with Header and to
-// read back unchanged through the stored format.
+// checkAccepted requires a bare value b that CheckBare accepts to agree with Header, to
+// read back unchanged through the stored format, and to become a 2D value through Force2D,
+// the same slice if it is 2D.
 func checkAccepted(t testing.TB, b []byte) {
 	srid, typ, err := Header(b)
 	require.NoError(t, err, "%X", b)
@@ -59,16 +60,31 @@ func checkAccepted(t testing.TB, b []byte) {
 	back, err := StoredToBare(s)
 	require.NoError(t, err, "%X", b)
 	require.Equal(t, b, back, "%X", b)
+	flat, err := Force2D(b)
+	require.NoError(t, err, "%X", b)
+	require.NoError(t, CheckBare(flat), "%X", b)
+	require.Equal(t, dimsXY, dimsOf(flat), "%X", b)
+	if dimsOf(b) == dimsXY {
+		require.Same(t, &b[0], &flat[0], "%X", b)
+	}
 }
 
-// checkAny requires CheckBare and ParseColumnValue to agree on b: CheckBare accepts what
-// ParseColumnValue accepts, a value either accepts is consistent with Header and the
-// stored format, and a refusal is ErrInvalid or ErrTooDeep. It reports whether
-// ParseColumnValue accepted b.
+// dimsOf is the dimensions of a bare value's root.
+func dimsOf(b []byte) dims {
+	_, d, _, _ := splitType(binary.LittleEndian.Uint32(b[5:]))
+	return d
+}
+
+// checkAny requires CheckBare, ParseColumnValue and Force2D to agree on b: CheckBare
+// accepts what ParseColumnValue accepts, a value either accepts is consistent with Header,
+// the stored format and Force2D, and a refusal is ErrInvalid or ErrTooDeep, from Force2D
+// too. It reports whether ParseColumnValue accepted b.
 func checkAny(t testing.TB, b []byte) bool {
 	checkErr := CheckBare(b)
 	if checkErr != nil {
 		require.True(t, errors.Is(checkErr, ErrInvalid) || errors.Is(checkErr, ErrTooDeep), "%X: %v", b, checkErr)
+		_, err := Force2D(b)
+		require.Equal(t, checkErr, err, "%X", b)
 	} else {
 		checkAccepted(t, b)
 	}
@@ -248,6 +264,103 @@ func TestZMAndEmpty(t *testing.T) {
 		require.NoError(t, CheckBare(b))
 		checkAccepted(t, b)
 	}
+}
+
+func TestForce2D(t *testing.T) {
+	gc := TypeGeometryCollection
+	ring := []float64{0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 0, 1}
+	// Each want is PostGIS 3.6.1's ST_AsEWKB(ST_Force2D(g), 'NDR') at SRID 0, except where
+	// noted.
+	for _, c := range []struct {
+		in   []byte
+		want string
+	}{
+		{point12M, "01 01000000 000000000000F03F 0000000000000040"},
+		{le(TypePoint, dimsXYZ, coords(1, 2, 3)), "01 01000000 000000000000F03F 0000000000000040"},
+		{le(TypePoint, dimsXYZM, coords(1, 2, 3, 4)), "01 01000000 000000000000F03F 0000000000000040"},
+		{emptyPoint(dimsXYZM), "01 01000000 000000000000F87F 000000000000F87F"},
+		{line(dimsXYM, 0, 0, 1, 1, 1, 2), "01 02000000 02000000 0000000000000000 0000000000000000" +
+			" 000000000000F03F 000000000000F03F"},
+		{polygon(dimsXYZ, ring, []float64{0.2, 0.1, 5, 0.8, 0.1, 5, 0.8, 0.7, 5, 0.2, 0.1, 5}),
+			"01 03000000 02000000 04000000 0000000000000000 0000000000000000 000000000000F03F 0000000000000000" +
+				" 000000000000F03F 000000000000F03F 0000000000000000 0000000000000000" +
+				" 04000000 9A9999999999C93F 9A9999999999B93F 9A9999999999E93F 9A9999999999B93F" +
+				" 9A9999999999E93F 666666666666E63F 9A9999999999C93F 9A9999999999B93F"},
+		{collectionOf(TypeMultiPoint, dimsXYZM, le(TypePoint, dimsXYZM, coords(1, 2, 3, 4)), emptyPoint(dimsXYZM)),
+			"01 04000000 02000000 01 01000000 000000000000F03F 0000000000000040" +
+				" 01 01000000 000000000000F87F 000000000000F87F"},
+		{collectionOf(TypeMultiLineString, dimsXYM, line(dimsXYM, 0, 0, 1, 1, 1, 2), line(dimsXYM)),
+			"01 05000000 02000000 01 02000000 02000000 0000000000000000 0000000000000000" +
+				" 000000000000F03F 000000000000F03F 01 02000000 00000000"},
+		{collectionOf(TypeMultiPolygon, dimsXYZ, polygon(dimsXYZ, ring), polygon(dimsXYZ)),
+			"01 06000000 02000000 01 03000000 01000000 04000000 0000000000000000 0000000000000000" +
+				" 000000000000F03F 0000000000000000 000000000000F03F 000000000000F03F" +
+				" 0000000000000000 0000000000000000 01 03000000 00000000"},
+		{collectionOf(gc, dimsXYZ), "01 07000000 00000000"},
+		// PostGIS makes a Z or M collection of empty geometries an empty collection; Force2D
+		// keeps it, as it keeps the 2D value of the same shape.
+		{collectionOf(gc, dimsXYM, point12M, collectionOf(gc, dimsXYM, line(dimsXYM)), polygon(dimsXYM)),
+			"01 07000000 03000000 01 01000000 000000000000F03F 0000000000000040" +
+				" 01 07000000 01000000 01 02000000 00000000 01 03000000 00000000"},
+		{collectionOf(TypeMultiPoint, dimsXYZ, emptyPoint(dimsXYZ)),
+			"01 04000000 01000000 01 01000000 000000000000F87F 000000000000F87F"},
+	} {
+		for _, srid := range []uint32{0, 4326} {
+			in := bareOf(srid, c.in)
+			got, err := Force2D(in)
+			require.NoError(t, err, "%X", in)
+			require.Equal(t, bareOf(srid, mustHex(t, c.want)), got, "%X", in)
+		}
+	}
+
+	// Any NaN of POINT EMPTY is kept as it is.
+	for _, nan := range nanBits {
+		f := math.Float64frombits(nan)
+		got, err := Force2D(bareOf(0, le(TypePoint, dimsXYM, coords(f, f, f))))
+		require.NoError(t, err)
+		require.Equal(t, bareOf(0, le(TypePoint, dimsXY, coords(f, f))), got)
+	}
+
+	// At the depth bound, as the deepest member.
+	got, err := Force2D(chainOf(MaxDepth, ewkbZ|ewkbM, le(TypePoint, dimsXYZM, coords(1, 2, 3, 4))))
+	require.NoError(t, err)
+	require.Equal(t, bareChain(MaxDepth, point12), got)
+
+	rnd := rand.New(rand.NewPCG(20261218, 1))
+	for _, d := range []dims{dimsXY, dimsXYZ, dimsXYM, dimsXYZM} {
+		gen := wkbGen{rnd: rnd, d: d, empty: 0.15}
+		for i := range 500 {
+			gen.geometry(allTypes[i%len(allTypes)], 1)
+			srid := gen.srid()
+			in := bareOf(srid, gen.canon)
+			got, err := Force2D(in)
+			require.NoError(t, err, "%X", in)
+			require.Equal(t, bareOf(srid, gen.flat), got, "%X", in)
+		}
+	}
+
+	for _, b := range [][]byte{
+		nil,
+		mustHex(t, "000000"),
+		// A stored value is not a bare value.
+		BareToStored(bareOf(4326, point12M)),
+		// Every member has its root's dimensions.
+		bareOf(0, collectionOf(TypeMultiPoint, dimsXYM, point12)),
+		bareOf(0, collectionOf(gc, dimsXY, point12M)),
+		mustHex(t, "00000000 01 01000040 000000000000F03F 0000000000000040"),
+	} {
+		_, err := Force2D(b)
+		require.ErrorIs(t, err, ErrInvalid, "%X", b)
+	}
+	for _, v := range [][]byte{point12M, collectionOf(gc, dimsXYZ, collectionOf(TypeMultiPoint, dimsXYZ, emptyPoint(dimsXYZ)))} {
+		b := bareOf(4326, v)
+		for n := range b {
+			_, err := Force2D(b[:n])
+			require.ErrorIs(t, err, ErrInvalid, "%X cut to %d", b, n)
+		}
+	}
+	_, err = Force2D(chainOf(MaxDepth+1, ewkbM, point12M))
+	require.ErrorIs(t, err, ErrTooDeep)
 }
 
 // TestNaNRewrite checks that ParseColumnValue returns a POINT EMPTY of another NaN as the
@@ -486,9 +599,9 @@ func TestGeneratedMutations(t *testing.T) {
 	require.Greater(t, accepted, 1000)
 }
 
-// TestAllocs checks that CheckBare, ParseColumnValue and StoredToBare allocate nothing,
-// whatever the input's counts claim, except ParseColumnValue's rewritten value and
-// BareToStored's result.
+// TestAllocs checks that CheckBare, ParseColumnValue, StoredToBare and Force2D allocate
+// nothing, whatever the input's counts claim, except ParseColumnValue's rewritten value and
+// the results of BareToStored and of Force2D given Z or M.
 func TestAllocs(t *testing.T) {
 	deep := bareChain(MaxDepth-1, multiPointWKB(10000))
 	nan := bareOf(0, collectionOf(TypeMultiPoint, dimsXY, le(TypePoint, dimsXY, coords(math.NaN(), math.NaN()))))
@@ -505,6 +618,9 @@ func TestAllocs(t *testing.T) {
 	}
 	s := BareToStored(deep)
 	require.Zero(t, testing.AllocsPerRun(3, func() { _, _ = StoredToBare(s) }))
+	require.Zero(t, testing.AllocsPerRun(3, func() { _, _ = Force2D(deep) }))
+	deepM := chainOf(MaxDepth, ewkbM, le(TypePoint, dimsXYM, coords(1, 2, 3)))
+	require.Equal(t, 1.0, testing.AllocsPerRun(3, func() { _, _ = Force2D(deepM) }))
 	require.Equal(t, 1.0, testing.AllocsPerRun(3, func() { _ = BareToStored(deep) }))
 }
 
