@@ -5440,8 +5440,7 @@ fn test_materialized_view_refresh_complete_out_of_place_cutover_keeps_tiflash_pr
     use tidb_domain_infosync::tiflash_manager as tiflash;
     let _store_count = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount", "return(true)");
     let (stack, _users, mut tk) = go_master_mview_stack();
-    let mock = Arc::new(tiflash::MockTiFlash::new());
-    tiflash::set_mock_tiflash(Arc::clone(&mock));
+    let mock = super::mpp_execution::mock_tiflash(&stack);
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
         "use test",
