@@ -207,7 +207,11 @@ pub fn spawn_node_stats(
     session_pool: Arc<tidb_domain_core::sys_session::DomainSysSessionPool>,
 ) -> Result<(ReloadLoop, AsyncStatsLoader), ReloadError> {
     let Some(reload_interval) = stats_lease.reload_interval() else {
-        return Ok((ReloadLoop::disabled("loadStatsWorker"), AsyncStatsLoader::disabled()));
+        let loader = AsyncStatsLoader::disabled();
+        // Nothing loads the statistics, so nothing waits for them. Go's
+        // server never opens its port under a negative lease.
+        loader.initialization().finish();
+        return Ok((ReloadLoop::disabled("loadStatsWorker"), loader));
     };
     // The read closure needs its own handle to compare against what is
     // published; the caller keeps the original for queries.
@@ -256,9 +260,11 @@ pub fn spawn_node_stats(
                 }
             }}),
         )?;
-        (loader, Some(init))
+        (loader, init)
     } else {
-        (AsyncStatsLoader::disabled(), None)
+        let loader = AsyncStatsLoader::disabled();
+        let init = loader.initialization();
+        (loader, init)
     };
     let update_catalog = Arc::clone(&catalog);
     let update_pool = Arc::clone(&session_pool);
@@ -338,7 +344,7 @@ pub fn spawn_node_stats(
                 Err(error) => Err(error.to_string()),
             }
         }}),
-        async_init,
+        Some(async_init),
     )?;
     Ok((reloader, async_loader))
 }

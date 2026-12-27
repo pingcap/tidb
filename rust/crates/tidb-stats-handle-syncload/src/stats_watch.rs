@@ -742,6 +742,22 @@ impl AsyncStatsLoaderInit {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .initialized
     }
+    /// Go `<-InitStatsDone`, or until `stop` answers true at a [`Self::wake`].
+    pub fn wait(&self, stop: impl Fn() -> bool) {
+        let (lock, condvar) = &*self.signal;
+        let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !state.initialized && !stop() {
+            state = condvar.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Has the waiters look at their stop condition again.
+    pub fn wake(&self) {
+        // Under the lock, so a waiter between its check and its wait hears it.
+        let _state = self.signal.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.signal.1.notify_all();
+    }
+
     /// Releases the asynchronous histogram worker after the initial statistics
     /// pass finishes, fails, or is skipped.
     pub fn finish(&self) {

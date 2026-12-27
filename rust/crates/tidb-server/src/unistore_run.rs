@@ -58,7 +58,7 @@ pub fn run_unistore_cluster_session(
         _stats_reloader: stats_reloader,
         _binding_reloader: binding_reloader,
         _schema_sync_ack: schema_sync_ack,
-        _async_stats_loader,
+        _async_stats_loader: async_stats_loader,
         _stats_maintenance: stats_maintenance,
         rpc: _rpc,
         opener,
@@ -122,7 +122,8 @@ pub fn run_unistore_cluster_session(
         store: "unistore",
         schema_version,
         skipped_tables: "",
-        stats_receipt: &stats.receipt(),
+        stats: &stats,
+        init_stats_done: async_stats_loader.initialization(),
         regions: None,
         auto_id: None,
         gc_resolve_locks: Arc::new(move |safe_point| {

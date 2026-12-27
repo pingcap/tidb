@@ -68,8 +68,8 @@ pub struct ClusterStack {
     pub schema_version: i64,
     /// The boot catalog's refusals, rendered for the ready event.
     pub skipped: String,
-    /// The statistics the node booted with.
-    pub stats_receipt: tidb_stats_handle_syncload::stats_watch::StatsReceipt,
+    /// Go `StatsHandle().InitStatsDone`.
+    pub init_stats_done: tidb_stats_handle_syncload::stats_watch::AsyncStatsLoaderInit,
     /// Go `ddl.sessPool`: the DDL's system sessions.
     pub ddl_session_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     /// The domain loops, retired in this order after the listeners drain:
@@ -422,7 +422,6 @@ pub fn cluster_session_stack(
         .start_mv_service()
         .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     let skipped = render_skipped(factory.boot_skipped_tables());
-    let stats_receipt = stats.receipt();
     // The controller stops in the closure, before the authority closes the
     // store it runs on.
     let tikv_store_for_shutdown = authority.tikv_store().clone();
@@ -432,7 +431,7 @@ pub fn cluster_session_stack(
         users,
         schema_version,
         skipped,
-        stats_receipt,
+        init_stats_done: async_stats_loader.initialization(),
         ddl_session_pool: Arc::clone(&ddl_session_pool) as _,
         workers: vec![
             Box::new(ttl_job_manager),

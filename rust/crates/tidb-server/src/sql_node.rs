@@ -653,19 +653,18 @@ impl ActiveSockets {
 /// -- Go's `go s.onConn(clientConn)` per accept -- under a bounded
 /// accepted-socket queue.
 pub struct ConcurrentSqlNode<F: QuerySessionFactory> {
+    /// Go `Server.cfg`.
+    config: NodeConfig,
     /// Go's TCP listener, when `host` is configured.
     listener: Option<TcpListener>,
     /// Go `proxyprotocol.NewLazyListener` around the first listener, when
     /// `proxy-protocol.networks` is configured.
     proxy_protocol: Option<Arc<crate::proxy_protocol::ProxyProtocolListener>>,
-    /// Go `Server.cfg.Port`, also reported for Unix connections.
-    server_port: u16,
     /// Go's `socket` listener, when `socket` is configured.
     socket: Option<SocketListener>,
     factory: Arc<F>,
     users: Arc<ConfiguredUserStore>,
     tracker: Arc<ConnectionTracker>,
-    max_allowed_packet: usize,
     /// Shared TLS owner; each accepted connection uses its current material
     /// to advertise `CLIENT_SSL` and retains that snapshot through handshake.
     tls: Arc<MysqlTlsManager>,
@@ -754,32 +753,27 @@ impl Drop for MemoryUsageAlarmRunner {
 }
 
 impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
-    /// Binds the configured loopback endpoint and retains process authorities.
+    /// Go `createServer` with its listener: [`Self::new`],
+    /// [`Self::prepare_for_activation`] and [`Self::init_tidb_listener`].
     pub fn bind(
+        config: &NodeConfig,
+        factory: Arc<F>,
+        users: Arc<ConfiguredUserStore>,
+    ) -> Result<Self, SqlNodeError> {
+        let mut node = Self::new(config, factory, users)?;
+        node.prepare_for_activation()?;
+        node.init_tidb_listener()?;
+        Ok(node)
+    }
+
+    /// Go `NewServer`: the server before it listens.
+    pub fn new(
         config: &NodeConfig,
         factory: Arc<F>,
         users: Arc<ConfiguredUserStore>,
     ) -> Result<Self, SqlNodeError> {
         let tls =
             MysqlTlsManager::new(config).map_err(|error| SqlNodeError::Tls(error.to_string()))?;
-        // Go's listener blocks in `Accept`; shutdown and a panicked serving
-        // thread wake it (`AcceptWaker`).
-        // Go `initTiDBListener`: an empty `host` is no TCP listener.
-        let bound = if !config.host.is_empty() {
-            crate::net_listen::listen_tcp(&config.host, config.port, config.global_config.enable_tcp4_only).map(Some)
-        } else if config.socket.is_empty() {
-            Err(std::io::Error::other(
-                "Server not configured to listen on either -socket or -host and -port",
-            ))
-        } else {
-            Ok(None)
-        };
-        // Go `standbyController.PrepareForActivation(svr)`: the activation
-        // API answers once the listener is bound (or with its failure).
-        if let Some(controller) = crate::standby_node::standby_controller() {
-            controller.end_standby(bound.as_ref().err().map(ToString::to_string));
-        }
-        let listener = bound.map_err(SqlNodeError::Bind)?;
         let tls_variables = tls.variables();
         if tls.current().is_some() {
             // Go `NewServer`, once a TLS config is in place.
@@ -794,6 +788,101 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
                 )],
             );
         }
+        factory.install_tls_manager(tls.clone(), tls_variables);
+        // Go `NewServer`: `variable.RegisterStatistics(s)`.
+        let statistics = crate::stat::RegisteredStatistics::register(Arc::new(
+            crate::stat::ServerStatistics {
+                tls: Arc::clone(&tls),
+            },
+        ));
+        let tls_rotation = TlsRotation::start(Arc::clone(&tls));
+        let auth_token_jwks = AuthTokenJwksReload::start(&tidb_config::config_tree::config::get_global_config().security);
+        let session_manager = factory.session_manager();
+        let server_memory_limit = session_manager
+            .as_ref()
+            .map(|manager| ServerMemoryLimitRunner::start(Arc::clone(manager)));
+        if let (Some(handle), Some(manager)) = (factory.expensive_query_handle(), &session_manager) {
+            run_expensive_query_handle(handle, Arc::clone(manager));
+        }
+        let standby_session_manager = session_manager.clone();
+        let memory_usage_alarm = session_manager.map(MemoryUsageAlarmRunner::start);
+        let shutdown = ShutdownHandle::default();
+        let tracker = Arc::new(ConnectionTracker::with_config(
+            &config.global_config,
+            factory.server_identity(),
+            factory.connection_ids(),
+        ));
+        Ok(Self {
+            config: config.clone(),
+            listener: None,
+            proxy_protocol: None,
+            socket: None,
+            factory,
+            users,
+            tracker,
+            tls,
+            _statistics: statistics,
+            _tls_rotation: tls_rotation,
+            _auth_token_jwks: auth_token_jwks,
+            shutdown,
+            shutdown_grace: None,
+            auto_id: None,
+            session_manager: standby_session_manager,
+            _server_memory_limit: server_memory_limit,
+            _memory_usage_alarm: memory_usage_alarm,
+        })
+    }
+
+    /// What Go `main` does with the created server before it runs it: a
+    /// standby node binds its listener and answers the activation API, and
+    /// `keyspace-activate-mode` ends here.
+    pub fn prepare_for_activation(&mut self) -> Result<(), SqlNodeError> {
+        // Go `standbyController.PrepareForActivation(svr)`: the activation
+        // API answers once the listener is bound (or with its failure).
+        if let Some(controller) = crate::standby_node::standby_controller() {
+            let bound = self.init_tidb_listener();
+            controller.end_standby(bound.as_ref().err().map(ToString::to_string));
+            bound?;
+        }
+        // Go `main`: `svr.StandbyController.OnServerCreated(svr)`.
+        if let Some(controller) = crate::standby_node::server_standby_controller() {
+            controller.on_server_created(Arc::new(crate::standby_node::NodeStandbyServer {
+                tracker: Arc::clone(&self.tracker),
+                session_manager: self.session_manager.clone(),
+                auto_id: None,
+            }));
+        }
+        // Go `main`: `if deploymode.IsStarter() && cfg.KeyspaceActivateMode {
+        // exitAfterKeyspaceActivate(svr, storage, dom) }` -- the node closes
+        // as soon as its server is created, and the process exits cleanly.
+        if tidb_config_deploymode::is_starter()
+            && tidb_config::config_tree::config::get_global_config().keyspace_activate_mode
+        {
+            tidb_logutil::bg_logger().info("keyspace activation completed, exiting", &[]);
+            self.shutdown.shutdown();
+        }
+        Ok(())
+    }
+
+    /// Go `initTiDBListener`: binds what is configured and not bound yet.
+    pub fn init_tidb_listener(&mut self) -> Result<(), SqlNodeError> {
+        if self.listener.is_some() || self.socket.is_some() {
+            return Ok(());
+        }
+        let config = &self.config;
+        // Go's listener blocks in `Accept`; shutdown and a panicked serving
+        // thread wake it (`AcceptWaker`).
+        // Go `initTiDBListener`: an empty `host` is no TCP listener.
+        let listener = if !config.host.is_empty() {
+            crate::net_listen::listen_tcp(&config.host, config.port, config.global_config.enable_tcp4_only).map(Some)
+        } else if config.socket.is_empty() {
+            Err(std::io::Error::other(
+                "Server not configured to listen on either -socket or -host and -port",
+            ))
+        } else {
+            Ok(None)
+        }
+        .map_err(SqlNodeError::Bind)?;
         if listener.is_some() {
             crate::log_mysql_listening(&config.host, config.port);
         }
@@ -819,74 +908,17 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
                 &[tidb_log::Field::new(name, tidb_log::Value::Str(value.clone()))],
             );
         }
-        factory.install_tls_manager(tls.clone(), tls_variables);
-        // Go `NewServer`: `variable.RegisterStatistics(s)`.
-        let statistics = crate::stat::RegisteredStatistics::register(Arc::new(
-            crate::stat::ServerStatistics {
-                tls: Arc::clone(&tls),
-            },
-        ));
-        let tls_rotation = TlsRotation::start(Arc::clone(&tls));
-        let auth_token_jwks = AuthTokenJwksReload::start(&tidb_config::config_tree::config::get_global_config().security);
-        let session_manager = factory.session_manager();
-        let server_memory_limit = session_manager
-            .as_ref()
-            .map(|manager| ServerMemoryLimitRunner::start(Arc::clone(manager)));
-        if let (Some(handle), Some(manager)) = (factory.expensive_query_handle(), &session_manager) {
-            run_expensive_query_handle(handle, Arc::clone(manager));
-        }
-        let standby_session_manager = session_manager.clone();
-        let memory_usage_alarm = session_manager.map(MemoryUsageAlarmRunner::start);
-        let shutdown = ShutdownHandle::default();
         if let Some(listener) = &listener {
-            shutdown.waker.bind_to(listener);
+            self.shutdown.waker.bind_to(listener);
         }
         #[cfg(unix)]
         if let (None, Some(socket)) = (&listener, &socket) {
-            shutdown.waker.bind_to_socket(&socket.path);
+            self.shutdown.waker.bind_to_socket(&socket.path);
         }
-        // Go `main`: `if deploymode.IsStarter() && cfg.KeyspaceActivateMode {
-        // exitAfterKeyspaceActivate(svr, storage, dom) }` -- the node closes
-        // as soon as its server is created, and the process exits cleanly.
-        if tidb_config_deploymode::is_starter()
-            && tidb_config::config_tree::config::get_global_config().keyspace_activate_mode
-        {
-            tidb_logutil::bg_logger().info("keyspace activation completed, exiting", &[]);
-            shutdown.shutdown();
-        }
-        let tracker = Arc::new(ConnectionTracker::with_config(
-            &config.global_config,
-            factory.server_identity(),
-            factory.connection_ids(),
-        ));
-        // Go `main`: `svr.StandbyController.OnServerCreated(svr)`.
-        if let Some(controller) = crate::standby_node::server_standby_controller() {
-            controller.on_server_created(Arc::new(crate::standby_node::NodeStandbyServer {
-                tracker: Arc::clone(&tracker),
-                session_manager: standby_session_manager.clone(),
-                auto_id: None,
-            }));
-        }
-        Ok(Self {
-            listener,
-            proxy_protocol,
-            server_port: config.port,
-            socket,
-            factory,
-            users,
-            tracker,
-            max_allowed_packet: config.max_allowed_packet,
-            tls,
-            _statistics: statistics,
-            _tls_rotation: tls_rotation,
-            _auth_token_jwks: auth_token_jwks,
-            shutdown,
-            shutdown_grace: None,
-            auto_id: None,
-            session_manager: standby_session_manager,
-            _server_memory_limit: server_memory_limit,
-            _memory_usage_alarm: memory_usage_alarm,
-        })
+        self.listener = listener;
+        self.socket = socket;
+        self.proxy_protocol = proxy_protocol;
+        Ok(())
     }
 
     /// Returns the operating-system-selected listener address: `0.0.0.0:0`
@@ -1007,8 +1039,8 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         let mut dedicated_workers: Vec<WorkerHandle> = Vec::new();
         let mut next_worker_index = 0;
         let connection_config = WorkerConnectionConfig {
-            server_port: self.server_port,
-            max_allowed_packet: self.max_allowed_packet,
+            server_port: self.config.port,
+            max_allowed_packet: self.config.max_allowed_packet,
             tls: Some(Arc::clone(&self.tls)),
             proxy_protocol: self.proxy_protocol.clone(),
             proxy_unix: self.listener.is_none(),

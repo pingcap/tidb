@@ -206,7 +206,8 @@ pub(crate) fn run_cluster_session_node_with_spill(
             store: "tikv",
             schema_version: stack.schema_version,
             skipped_tables: &stack.skipped,
-            stats_receipt: &stack.stats_receipt,
+            stats: &stack.factory.stats,
+            init_stats_done: stack.init_stats_done.clone(),
             // Go registers the region routes only for a TiKV store, which
             // this node always is.
             regions: stack.factory.region_store.clone(),
