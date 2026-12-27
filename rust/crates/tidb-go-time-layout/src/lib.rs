@@ -34,6 +34,14 @@ use std::sync::LazyLock;
 
 use chrono::{Datelike as _, Offset as _, TimeZone as _, Timelike as _};
 
+/// Go's zero `time.Time`.
+#[must_use]
+pub fn go_zero_time() -> chrono::DateTime<chrono::FixedOffset> {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(-62_135_596_800, 0)
+        .expect("Go's zero time is representable")
+        .fixed_offset()
+}
+
 /// Go `time.Time.String()` of a time in `location` without a monotonic
 /// reading: the layout `2006-01-02 15:04:05.999999999 -0700 MST`, the
 /// fraction without trailing zeros and the zone named by its abbreviation

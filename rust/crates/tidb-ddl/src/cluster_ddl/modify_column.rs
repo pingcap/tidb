@@ -2042,10 +2042,7 @@ fn load_related_table_from_meta<'t, 'a>(
         match meta.table(schema_id, table_id) {
             Ok(Some(info)) => Ok((schema_id, info)),
             Ok(None) => Err(tidb_terror::MysqlError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                    format!("(Schema ID {schema_id})").into(),
-                    format!("(Table ID {table_id})").into(),
-                ]),
+                &tidb_infoschema::err_table_not_exists(&format!("(Schema ID {schema_id})"), &format!("(Table ID {table_id})")),
             )),
             Err(error) => Err(tidb_terror::MysqlError::unknown(job_meta_error(&meta, error).to_string())),
         }

@@ -1416,7 +1416,7 @@ fn apply_table_charset_and_collate(
     collate: &str,
     overwrite_columns: bool,
 ) -> Result<AlterColumnOutcome, DdlPlanError> {
-    let database = find_database(catalog, schema)
+    let database = catalog.schema_by_name(schema)
         .expect("locate_table resolved the database")
         .clone();
     // Go: an omitted charset keeps the table's own, and an omitted collation
@@ -4103,7 +4103,7 @@ fn plan_persisted_create_schema_job_step(
     // Go `onCreateSchema`: the owner re-stamps the ID from the job.
     db_info.id = active.job.schema_id;
 
-    let name_taken = find_database(catalog, db_info.name.original()).is_some();
+    let name_taken = catalog.schema_by_name(db_info.name.original()).is_some();
     let id_taken = catalog
         .schema_by_id(db_info.id).is_some();
     if name_taken || id_taken {
@@ -4899,17 +4899,9 @@ pub(crate) fn submit_built_job<S: MetaSnapshot>(
     }
 }
 
-/// Go `job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible`: a
-/// multi-schema sub-job that has not reached its revertible point yet.
-fn is_revertible_sub_job(job: &Job) -> bool {
-    job.multi_schema_info
-        .as_ref()
-        .is_some_and(|info| info.read().revertible)
-}
-
 /// Go `checkAndMarkNonRevertible`.
 fn check_and_mark_non_revertible(job: &mut Job) {
-    if is_revertible_sub_job(job) {
+    if job.is_revertible_sub_job() {
         job.mark_non_revertible();
     }
 }
@@ -6076,7 +6068,7 @@ fn build_create_table_info(
     table: &str,
     build: &CreateTableBuild,
 ) -> Result<TableInfo, DdlPlanError> {
-    let Some(database) = find_database(catalog, schema) else {
+    let Some(database) = catalog.schema_by_name(schema) else {
         return Err(DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                 .gen_with_stack_by_args(&[(schema.to_owned()).into()]),
@@ -6358,20 +6350,7 @@ pub(crate) fn locate_table<'catalog>(
     schema: &str,
     table: &str,
 ) -> Result<(i64, GoShared<TableInfo>), DdlPlanError> {
-    let Some(database) = find_database(catalog, schema) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(schema.to_owned()).into()]),
-        ));
-    };
-    let Some((_, stored)) = catalog.table_info_by_name(database.read().name.original(), table) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                (schema.to_owned()).into(),
-                (table.to_owned()).into(),
-            ]),
-        ));
-    };
+    let (database, stored) = crate::executor::get_schema_and_table_by_ident(catalog, schema, table)?;
     let db_id = database.read().id;
     Ok((db_id, stored))
 }
@@ -6629,14 +6608,6 @@ fn event_partition_info(definitions: Vec<PartitionDefinition>) -> PartitionInfo 
         definitions: definitions.into(),
         ..PartitionInfo::default()
     }
-}
-
-fn find_database(catalog: &SessionExtendedInfoSchema, name: &str) -> Option<GoShared<DBInfo>> {
-    let name = name.go_to_lower();
-    catalog
-        .stored_schemas()
-        .into_iter()
-        .find(|database| database.read().name.lowercase() == name)
 }
 
 /// Go `is.TableByName` within an already resolved schema: under V2 the

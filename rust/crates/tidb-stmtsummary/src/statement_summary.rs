@@ -21,7 +21,7 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, LazyLock};
 use tidb_goruntime::sync::{Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tidb_execdetails::exec_details::{get_ia_remote_read_segment_stats, CopTasksSummary, ExecDetails};
@@ -1220,7 +1220,7 @@ impl StmtSummaryByDigestElement {
             // beginTime + interval.
             self.end_time = self.begin_time + interval_seconds;
         } else if self.begin_time + interval_seconds < self.end_time {
-            let now = unix_now();
+            let now = tidb_goruntime::time::unix_now();
             // If interval changes to a smaller value and now > beginTime +
             // interval, update endTime to current time.
             if now > self.begin_time + interval_seconds {
@@ -1640,7 +1640,7 @@ impl StmtSummaryByDigestMap {
     /// map.
     pub fn add_statement(&self, sei: &StmtExecInfo) {
         // All times are counted in seconds.
-        let mut now = unix_now();
+        let mut now = tidb_goruntime::time::unix_now();
         // Go: the failpoint's string is a Unix timestamp.
         if let Some(unix_time) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/stmtsummary/mockTimeForStatementsSummary")
             .and_then(|value| value.as_string())
@@ -1786,7 +1786,7 @@ impl StmtSummaryByDigestMap {
     /// again.
     #[must_use]
     pub fn update_statement(&self, fast: &StmtExecFastUpdate<'_>) -> bool {
-        let mut now = unix_now();
+        let mut now = tidb_goruntime::time::unix_now();
         if let Some(unix_time) = tidb_failpoint::eval(
             "github.com/pingcap/tidb/pkg/util/stmtsummary/mockTimeForStatementsSummary",
         )
@@ -2108,13 +2108,6 @@ impl StmtSummaryByDigestMap {
             .cloned()
             .collect()
     }
-}
-
-/// Go's `time.Now().Unix()`.
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// Go `formatSQL`: truncates SQL to `maxSQLLength` bytes and appends its full

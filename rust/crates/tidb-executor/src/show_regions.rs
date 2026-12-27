@@ -50,12 +50,7 @@ fn resolve<'a>(
     table_name: &str,
     what: &'static str,
 ) -> Result<Target<'a>, DriverError> {
-    let Some(entry) = catalog.table_in(database, table_name) else {
-        return Err(DriverError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(&database).into(), (&table_name).into()]),
-        ));
-    };
+    let entry = catalog.table_by_name(&database, &table_name)?;
     let target = match entry {
         TableEntry::Kv(table) => Target {
             name: match table.name() {

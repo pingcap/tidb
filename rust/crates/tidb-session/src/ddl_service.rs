@@ -111,14 +111,8 @@ impl Session {
             .inspect_err(|_| self.set_compile_failed())?;
         let (database, name) = (database.to_owned(), name.to_owned());
         self.with_catalog_mut(|catalog| {
-            if catalog.table_in(&database, &name).is_some() {
-                Ok(())
-            } else {
-                Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
-                ))
-            }
+            catalog.table_by_name(&database, &name)?;
+            Ok(())
         })
         .inspect_err(|_| self.set_compile_failed())
     }
@@ -136,8 +130,7 @@ impl Session {
         let (database, name) = (database.to_owned(), name.to_owned());
         self.with_catalog_mut(|catalog| match catalog.table_in(&database, &name) {
             None => Err(DriverError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
+                tidb_infoschema::err_table_not_exists(&database, &name),
             )),
             Some(tidb_infoschema::TableEntry::View(_) | tidb_infoschema::TableEntry::Sequence(_)) => {
                 Err(DriverError::from(

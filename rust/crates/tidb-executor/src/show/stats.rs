@@ -144,8 +144,7 @@ pub fn data_for_analyze_status_helper(
                 // Go logs the table-lookup failure but still projects the
                 // helper's named zero return values for these two fields.
                 let error = DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[(&job.table_schema).into(), (&job.table_name).into()]),
+                    tidb_infoschema::err_table_not_exists(&job.table_schema, &job.table_name),
                 );
                 tidb_logutil::bg_logger()
                     .warn("get remaining duration failed", &[tidb_logutil::zap_error(error.error_string())]);

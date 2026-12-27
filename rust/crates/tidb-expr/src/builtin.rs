@@ -907,7 +907,8 @@ pub fn new_base_builtin_func(
 }
 
 /// Go `IsBinaryLiteral`.
-pub(crate) fn is_binary_literal(expr: &Expression) -> bool {
+#[must_use]
+pub fn is_binary_literal(expr: &Expression) -> bool {
     matches!(expr, Expression::Constant(constant) if matches!(constant.value, Datum::BinaryLiteral(_)))
 }
 

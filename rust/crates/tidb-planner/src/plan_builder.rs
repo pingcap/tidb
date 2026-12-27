@@ -3949,10 +3949,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // schema in lower case and the table as written (captured on the
             // oracle: `ACC2.NonExistent` answers `acc2.NonExistent`).
             return Err(PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.fast_gen_by_args(&[
-                    (tidb_hack::go_to_lower(&db_name)).into(),
-                    table_name.as_str().into(),
-                ]),
+                tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&db_name), &table_name),
             ));
         };
         // Go `buildDataSource` (c09f6278deb): under EXPLAIN the table is

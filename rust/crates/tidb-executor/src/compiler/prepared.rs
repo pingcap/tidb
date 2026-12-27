@@ -128,12 +128,7 @@ pub trait PrepareExec: super::CompilerSession {
         for (path, _) in tidb_planner::preprocess::table_names_by_verb(statement) {
             let (database, table) = tidb_infoschema::split_table_path_pub(&path, current_db)
                 .map_err(|_| DriverError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
-            if catalog.table_in(database, table).is_none() {
-                return Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[tidb_hack::go_to_lower(database).into(), table.into()]),
-                ));
-            }
+            catalog.table_by_name(&tidb_hack::go_to_lower(database), table)?;
         }
         Ok(())
     }

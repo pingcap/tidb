@@ -336,7 +336,7 @@ fn test_set_up() {
 #[allow(clippy::too_many_lines)]
 fn test_add_statement() {
     let ss_map = StmtSummaryByDigestMap::new();
-    let now = unix_now();
+    let now = tidb_goruntime::time::unix_now();
     ss_map.set_begin_time_for_cur_interval(now + 60);
 
     let sc = Arc::new(StmtSummaryStmtCtx {
@@ -915,7 +915,7 @@ fn test_add_statement() {
 #[test]
 fn test_add_statement_parallel() {
     let ss_map = StmtSummaryByDigestMap::new();
-    let now = unix_now();
+    let now = tidb_goruntime::time::unix_now();
     // to disable expiration
     ss_map.set_begin_time_for_cur_interval(now + 60);
 
@@ -968,7 +968,7 @@ fn mock_time_for_statements_summary_picks_the_window() {
 #[test]
 fn test_add_statement_plan_encode_error_uses_discarded_marker() {
     let ss_map = StmtSummaryByDigestMap::new();
-    ss_map.set_begin_time_for_cur_interval(unix_now() + 60);
+    ss_map.set_begin_time_for_cur_interval(tidb_goruntime::time::unix_now() + 60);
 
     let mut info = generate_any_exec_info();
     info.lazy_info = Box::leak(Box::new(MockLazyInfo {
@@ -1007,7 +1007,7 @@ fn test_add_statement_plan_encode_error_uses_discarded_marker() {
 fn test_internal_summary_initialization_and_clear() {
     let ss_map = StmtSummaryByDigestMap::new();
     ss_map.set_enabled_internal_query(true);
-    ss_map.set_begin_time_for_cur_interval(unix_now() + 60);
+    ss_map.set_begin_time_for_cur_interval(tidb_goruntime::time::unix_now() + 60);
 
     let mut internal_only = generate_any_exec_info();
     internal_only.digest = "internal_only".to_owned().into();
@@ -1073,7 +1073,7 @@ fn test_internal_summary_initialization_and_clear() {
 #[test]
 fn test_max_stmt_count() {
     let ss_map = StmtSummaryByDigestMap::new();
-    let now = unix_now();
+    let now = tidb_goruntime::time::unix_now();
     // to disable expiration
     ss_map.set_begin_time_for_cur_interval(now + 60);
 
@@ -1130,7 +1130,7 @@ fn test_max_stmt_count() {
 #[test]
 fn test_max_sql_length() {
     let ss_map = StmtSummaryByDigestMap::new();
-    let now = unix_now();
+    let now = tidb_goruntime::time::unix_now();
     // to disable expiration
     ss_map.set_begin_time_for_cur_interval(now + 60);
 
@@ -1208,7 +1208,7 @@ fn test_format_sql_clone() {
 #[test]
 fn test_set_max_stmt_count_parallel() {
     let ss_map = StmtSummaryByDigestMap::new();
-    let now = unix_now();
+    let now = tidb_goruntime::time::unix_now();
     // to disable expiration
     ss_map.set_begin_time_for_cur_interval(now + 60);
 
@@ -1263,7 +1263,7 @@ fn test_stmt_summary_metrics() {
     let ss_map = StmtSummaryByDigestMap::new();
     ss_map.set_max_stmt_count(2).unwrap();
 
-    ss_map.set_begin_time_for_cur_interval(unix_now() + 60);
+    ss_map.set_begin_time_for_cur_interval(tidb_goruntime::time::unix_now() + 60);
     let mut info = generate_any_exec_info();
 
     info.digest = "digest1".to_owned().into();
@@ -1276,7 +1276,7 @@ fn test_stmt_summary_metrics() {
     ss_map.add_statement(&info);
     assert_eq!(window_metrics(), (2.0, 1.0));
 
-    ss_map.set_begin_time_for_cur_interval(unix_now() - ss_map.refresh_interval() - 1);
+    ss_map.set_begin_time_for_cur_interval(tidb_goruntime::time::unix_now() - ss_map.refresh_interval() - 1);
     info.digest = "digest3".to_owned().into();
     ss_map.add_statement(&info);
     assert_eq!(window_metrics(), (2.0, 0.0));
@@ -1291,7 +1291,7 @@ fn test_stmt_summary_metrics_after_capacity_change() {
     let ss_map = StmtSummaryByDigestMap::new();
     ss_map.set_max_stmt_count(3).unwrap();
 
-    ss_map.set_begin_time_for_cur_interval(unix_now() + 60);
+    ss_map.set_begin_time_for_cur_interval(tidb_goruntime::time::unix_now() + 60);
     let mut info = generate_any_exec_info();
 
     info.digest = "digest1".to_owned().into();
@@ -1310,7 +1310,7 @@ fn test_stmt_summary_metrics_after_capacity_change() {
 #[test]
 fn test_disable_stmt_summary() {
     let ss_map = StmtSummaryByDigestMap::new();
-    let now = unix_now();
+    let now = tidb_goruntime::time::unix_now();
 
     ss_map.set_enabled(false);
     ss_map.set_begin_time_for_cur_interval(now + 60);
@@ -1408,7 +1408,7 @@ fn test_format_backoff_types() {
 #[test]
 fn test_refresh_current_summary() {
     let ss_map = StmtSummaryByDigestMap::new();
-    let now = unix_now();
+    let now = tidb_goruntime::time::unix_now();
 
     ss_map.set_begin_time_for_cur_interval(now + 10);
     let info1 = generate_any_exec_info();
@@ -1468,7 +1468,7 @@ fn test_refresh_current_summary() {
 #[test]
 fn a_statement_in_the_current_interval_trims_the_history() {
     let ss_map = StmtSummaryByDigestMap::new();
-    let now = unix_now();
+    let now = tidb_goruntime::time::unix_now();
     ss_map.set_refresh_interval(10);
     ss_map.set_history_size(10);
     let info = generate_any_exec_info();
@@ -1493,7 +1493,7 @@ fn a_statement_in_the_current_interval_trims_the_history() {
 #[test]
 fn test_summary_history() {
     let ss_map = StmtSummaryByDigestMap::new();
-    let now = unix_now();
+    let now = tidb_goruntime::time::unix_now();
     ss_map.set_refresh_interval(10);
     ss_map.set_history_size(10);
 
@@ -1588,7 +1588,7 @@ fn test_summary_history() {
 #[test]
 fn test_prev_sql() {
     let ss_map = StmtSummaryByDigestMap::new();
-    let now = unix_now();
+    let now = tidb_goruntime::time::unix_now();
     // to disable expiration
     ss_map.set_begin_time_for_cur_interval(now + 60);
 
@@ -1632,7 +1632,7 @@ fn test_prev_sql() {
 #[test]
 fn test_end_time() {
     let ss_map = StmtSummaryByDigestMap::new();
-    let now = unix_now();
+    let now = tidb_goruntime::time::unix_now();
     ss_map.set_begin_time_for_cur_interval(now - 100);
 
     let info1 = generate_any_exec_info();
@@ -1667,7 +1667,7 @@ fn test_end_time() {
 
     ss_map.set_refresh_interval(60);
     ss_map.add_statement(&info1);
-    let now2 = unix_now();
+    let now2 = tidb_goruntime::time::unix_now();
     {
         let ssbd = value.lock().unwrap();
         assert_eq!(ssbd.history.len(), 2);
@@ -1689,7 +1689,7 @@ fn test_end_time() {
 #[test]
 fn test_point_get() {
     let ss_map = StmtSummaryByDigestMap::new();
-    let now = unix_now();
+    let now = tidb_goruntime::time::unix_now();
     ss_map.set_begin_time_for_cur_interval(now - 100);
 
     let mut info1 = generate_any_exec_info();

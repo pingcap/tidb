@@ -221,7 +221,7 @@ pub(super) fn on_drop_column(
     let database_id = active.job.schema_id;
     let original_state = column.read().state;
     // Go: a multi-schema sub-job stops at its revertible point first.
-    if !active.job.is_rollingback() && is_revertible_sub_job(&active.job) {
+    if !active.job.is_rollingback() && active.job.is_revertible_sub_job() {
         active.job.mark_non_revertible();
         active.job.schema_state = original_state;
         check_table_info_or_cancel(active, &mut info)?;

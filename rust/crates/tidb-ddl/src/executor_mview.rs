@@ -64,18 +64,9 @@ pub(crate) fn create_materialized_view_log_job(
         }
         _ => return Err(MysqlError::unknown("invalid materialized view log table name".to_owned())),
     };
-    let Some(schema) = catalog.schema_by_name(&schema_name) else {
-        return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[schema_name.into()]),
-        ));
-    };
+    let (schema, base) = crate::executor::get_schema_and_table_by_ident(catalog, &schema_name, &table_name)
+        .map_err(|error| MysqlError::from_terror(&error))?;
     let schema = schema.read().clone();
-    let Some((_, base)) = catalog.table_info_by_name(&schema_name, &table_name) else {
-        return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema_name.clone().into(), table_name.clone().into()]),
-        ));
-    };
     let base = base.read().clone();
     if !crate::cluster_ddl::materialized_view::is_valid_materialized_view_log_base_table(
         &tidb_hack::go_to_lower(&schema_name),
@@ -176,12 +167,9 @@ pub(crate) fn drop_materialized_view_log_target(
     current_db: &str,
 ) -> Result<Result<(String, String), String>, MysqlError> {
     let (schema, table) = materialized_view_schema(catalog, &stmt.table, current_db)?;
-    let Some((_, base)) = catalog.table_info_by_name(&schema, &table) else {
-        return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema.clone().into(), table.clone().into()]),
-        ));
-    };
+    let (_, base) = catalog
+        .table_info_by_name(&schema, &table)
+        .ok_or_else(|| MysqlError::from_terror(&tidb_infoschema::err_table_not_exists(&schema, &table)))?;
     let base = base.read().clone();
     if !crate::cluster_ddl::materialized_view::is_valid_materialized_view_log_base_table(
         &tidb_hack::go_to_lower(&schema),
@@ -199,8 +187,7 @@ pub(crate) fn drop_materialized_view_log_target(
             return Ok(Err(format!("{schema}.{table}")));
         }
         return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema.clone().into(), mlog_name.into()]),
+            &tidb_infoschema::err_table_not_exists(&schema, &mlog_name),
         ));
     };
     let mlog = mlog.read().clone();
@@ -243,12 +230,9 @@ pub(crate) fn alter_materialized_view_log_steps(
 ) -> Result<Vec<AlterMaterializedViewLogStep>, MysqlError> {
     let (schema_name, table) = materialized_view_schema(catalog, &stmt.table, current_db)?;
     let schema = catalog.schema_by_name(&schema_name).expect("checked above").read().clone();
-    let Some((_, base)) = catalog.table_info_by_name(&schema_name, &table) else {
-        return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema_name.clone().into(), table.clone().into()]),
-        ));
-    };
+    let (_, base) = catalog
+        .table_info_by_name(&schema_name, &table)
+        .ok_or_else(|| MysqlError::from_terror(&tidb_infoschema::err_table_not_exists(&schema_name, &table)))?;
     let base = base.read().clone();
     if base.is_view() || base.is_sequence() || base.temp_table_type != tidb_model::TempTableType::NONE {
         return Err(MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
@@ -258,12 +242,9 @@ pub(crate) fn alter_materialized_view_log_steps(
         ])));
     }
     let mlog_name = tidb_model::table::materialized_view_log_table_name(&base.name).original().to_owned();
-    let Some((_, mlog)) = catalog.table_info_by_name(&schema_name, &mlog_name) else {
-        return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema_name.clone().into(), mlog_name.into()]),
-        ));
-    };
+    let (_, mlog) = catalog
+        .table_info_by_name(&schema_name, &mlog_name)
+        .ok_or_else(|| MysqlError::from_terror(&tidb_infoschema::err_table_not_exists(&schema_name, &mlog_name)))?;
     let mlog = mlog.read().clone();
     if mlog.materialized_view_log.as_ref().is_none_or(|log| log.read().base_table_id != base.id) {
         return Err(MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
@@ -1212,12 +1193,9 @@ pub(crate) fn create_materialized_view_plan(
     if lower(&base_schema) != lower(&schema_name) {
         return Err(general_unsupported("CREATE MATERIALIZED VIEW only supports base table in the same schema"));
     }
-    let Some((_, base)) = catalog.table_info_by_name(&base_schema, &base_table) else {
-        return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[base_schema.clone().into(), base_table.clone().into()]),
-        ));
-    };
+    let (_, base) = catalog
+        .table_info_by_name(&base_schema, &base_table)
+        .ok_or_else(|| MysqlError::from_terror(&tidb_infoschema::err_table_not_exists(&base_schema, &base_table)))?;
     let base = base.read().clone_like_go();
     resolve_group_by_items(select_stmt, &base);
     crate::cluster_ddl::materialized_view::validate_materialized_view_source_state(&schema_name, &base)?;
@@ -1225,10 +1203,7 @@ pub(crate) fn create_materialized_view_plan(
         &base,
         &mut |table_id| {
             catalog.table_info_by_id(table_id).map(|table| table.read().clone_like_go()).ok_or_else(|| {
-                MysqlError::from_terror(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                    schema_name.clone().into(),
-                    format!("(Table ID {table_id})").into(),
-                ]))
+                MysqlError::from_terror(&tidb_infoschema::err_table_not_exists(&schema_name, &format!("(Table ID {table_id})")))
             })
         },
         &crate::cluster_ddl::materialized_view::materialized_view_nesting_depth_exceeded,
@@ -1529,8 +1504,7 @@ pub(crate) fn drop_materialized_view_target(
             return Ok(Err(format!("{schema}.{view}")));
         }
         return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema.into(), view.into()]),
+            &tidb_infoschema::err_table_not_exists(&schema, &view),
         ));
     };
     let table = table.read().clone_like_go();
@@ -1574,8 +1548,7 @@ pub(crate) fn delete_materialized_view_refresh_alert(
         .is_some_and(|value| value.bool())
     {
         result = Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&["mysql".to_owned().into(), "tidb_mview_refresh_alert".to_owned().into()]),
+            &tidb_infoschema::err_table_not_exists("mysql", "tidb_mview_refresh_alert"),
         ));
     }
     let result = result
@@ -1631,18 +1604,9 @@ pub(crate) fn alter_materialized_view_steps(
         }
         _ => return Err(MysqlError::unknown("invalid materialized view name".to_owned())),
     };
-    let Some(schema) = catalog.schema_by_name(&schema_name) else {
-        return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[schema_name.into()]),
-        ));
-    };
+    let (schema, table) = crate::executor::get_schema_and_table_by_ident(catalog, &schema_name, &view)
+        .map_err(|error| MysqlError::from_terror(&error))?;
     let schema = schema.read().clone();
-    let Some((_, table)) = catalog.table_info_by_name(&schema_name, &view) else {
-        return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema_name.into(), view.into()]),
-        ));
-    };
     let table = table.read().clone_like_go();
     if table.materialized_view.is_none() {
         return Err(MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[

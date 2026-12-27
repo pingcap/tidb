@@ -273,9 +273,7 @@ impl ViewerState {
             ctx.append_warning_parts(1105, &warning);
         }
         let servers = servers.map_err(DriverError::unsupported)?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs() as i64);
+        let now = tidb_goruntime::time::unix_now();
         let redact = self.hides_cluster_metadata;
         Ok(servers
             .into_iter()

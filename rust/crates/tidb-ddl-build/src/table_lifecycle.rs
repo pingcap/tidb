@@ -149,8 +149,7 @@ pub fn check_rename(admission: RenameAdmission<'_>) -> Result<bool, MysqlError> 
             return Err(occupied());
         }
         return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[from_db.into(), from_name.into()]),
+            &tidb_infoschema::err_table_not_exists(&from_db, &from_name),
         ));
     }
     if is_alter

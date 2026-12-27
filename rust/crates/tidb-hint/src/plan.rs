@@ -78,6 +78,34 @@ pub mod join_hint_flags {
     pub const RIGHT_AS_HJ_PROBE: u32 = 1 << 24;
 }
 
+/// Go `containDifferentJoinTypes` (`logical_join.go:2087`).
+#[must_use]
+pub fn contain_different_join_types(prefer_join_type: u32) -> bool {
+    use join_hint_flags as f;
+    let prefer_join_type = prefer_join_type
+        & !f::NO_HASH_JOIN
+        & !f::NO_MERGE_JOIN
+        & !f::NO_INDEX_JOIN
+        & !f::NO_INDEX_HASH_JOIN
+        & !f::NO_INDEX_MERGE_JOIN;
+    let inl_mask = f::RIGHT_AS_INLJ_INNER ^ f::LEFT_AS_INLJ_INNER;
+    let inlhj_mask = f::RIGHT_AS_INLHJ_INNER ^ f::LEFT_AS_INLHJ_INNER;
+    let inlmj_mask = f::RIGHT_AS_INLMJ_INNER ^ f::LEFT_AS_INLMJ_INNER;
+    let hj_right_build_mask = f::RIGHT_AS_HJ_BUILD ^ f::LEFT_AS_HJ_PROBE;
+    let hj_left_build_mask = f::LEFT_AS_HJ_BUILD ^ f::RIGHT_AS_HJ_PROBE;
+    let mpp_mask = f::SHUFFLE_JOIN ^ f::BC_JOIN;
+    let mask = inl_mask ^ inlhj_mask ^ inlmj_mask ^ hj_right_build_mask ^ hj_left_build_mask;
+    let ones_count = (prefer_join_type & !mask & !mpp_mask).count_ones();
+    if ones_count > 1 || (ones_count == 1 && prefer_join_type & mask > 0) {
+        return true;
+    }
+    [inl_mask, inlhj_mask, inlmj_mask, hj_left_build_mask, hj_right_build_mask]
+        .into_iter()
+        .filter(|side_mask| prefer_join_type & side_mask > 0)
+        .count()
+        > 1
+}
+
 /// Go `PreferHashAgg`.
 pub const PREFER_HASH_AGG: u32 = 1 << 25;
 /// Go `PreferStreamAgg`.

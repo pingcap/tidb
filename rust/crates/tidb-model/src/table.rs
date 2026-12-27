@@ -109,10 +109,6 @@ fn parse_go_time<E: serde::de::Error>(text: &str) -> Result<DateTime<FixedOffset
     tidb_go_time_layout::parse_rfc3339(text).map_err(serde::de::Error::custom)
 }
 
-fn go_zero_time() -> DateTime<FixedOffset> {
-    DateTime::parse_from_rfc3339("0001-01-01T00:00:00Z").expect("Go's zero time is valid RFC3339")
-}
-
 /// Decodes a Go `time.Time` field into its existing value. `time.Time` owns a
 /// custom `UnmarshalJSON`: null is a no-op, while a malformed non-null value
 /// aborts the enclosing object immediately rather than becoming a recoverable
@@ -186,14 +182,14 @@ pub struct StatsWindowSettings {
     /// The window start time.
     #[serde(
         rename = "window_start",
-        default = "go_zero_time",
+        default = "tidb_go_time_layout::go_zero_time",
         serialize_with = "tidb_go_time_layout::go_time_json::serialize"
     )]
     pub window_start: DateTime<FixedOffset>,
     /// The window end time.
     #[serde(
         rename = "window_end",
-        default = "go_zero_time",
+        default = "tidb_go_time_layout::go_zero_time",
         serialize_with = "tidb_go_time_layout::go_time_json::serialize"
     )]
     pub window_end: DateTime<FixedOffset>,
@@ -224,8 +220,8 @@ impl_go_json_deserialize!(StatsWindowSettings);
 impl Default for StatsWindowSettings {
     fn default() -> Self {
         StatsWindowSettings {
-            window_start: go_zero_time(),
-            window_end: go_zero_time(),
+            window_start: tidb_go_time_layout::go_zero_time(),
+            window_end: tidb_go_time_layout::go_zero_time(),
             repeat_type: WindowRepeatType::NEVER,
             repeat_interval: 0,
         }

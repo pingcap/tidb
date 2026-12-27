@@ -1019,8 +1019,7 @@ impl InfoSchemaV2 {
 }
 fn not_exists(schema: &str, table: &str) -> ClusterCatalogError {
     ClusterCatalogError::Sql(tidb_terror::MysqlError::from_terror(
-        &crate::infoschema_errors::ERR_TABLE_NOT_EXISTS
-            .fast_gen_by_args(&[schema.to_owned().into(), table.to_owned().into()]),
+        &crate::err_table_not_exists(schema, table),
     ))
 }
 

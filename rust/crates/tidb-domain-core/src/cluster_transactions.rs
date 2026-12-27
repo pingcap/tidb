@@ -1909,11 +1909,7 @@ impl<S: StoreClient> tidb_dxf_scheduler::DaemonPdClient for RealDaemonPdClient<S
         let name = name.to_owned();
         store
             .block_on(async move { tikv_client::PdClient::load_keyspace(pd.as_ref(), &name).await })
-            // Go `meta.GetId()`: 0 for a meta without an ID.
-            .map(|meta| match meta.keyspace {
-                Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(id)) => id,
-                _ => 0,
-            })
+            .map(|meta| meta.get_id())
             .map_err(|error| error.to_string())
     }
 

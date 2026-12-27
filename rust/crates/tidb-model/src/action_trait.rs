@@ -112,11 +112,6 @@ fn rollback_truncate_table_partition(job: &Job) -> bool {
     matches!(job.schema_state, SchemaState::PUBLIC | SchemaState::WRITE_ONLY)
 }
 
-/// Go `rollbackMultiSchemaChange`.
-fn rollback_multi_schema_change(job: &Job) -> bool {
-    job.multi_schema_info.as_ref().is_some_and(|info| info.read().revertible)
-}
-
 /// Go `rollbackFlashbackCluster`.
 fn rollback_flashback_cluster(job: &Job) -> bool {
     !matches!(job.schema_state, SchemaState::WRITE_REORGANIZATION | SchemaState::WRITE_ONLY)
@@ -192,7 +187,7 @@ const fn build_action_traits() -> [ActionTrait; 256] {
     traits[ActionType::ACTION_ALTER_TABLE_STATS_OPTIONS.0 as usize] = inactive_action_trait(ActionLifecycle::Reserved);
     traits[ActionType::ACTION_ALTER_NO_CACHE_TABLE.0 as usize] = active_action_trait(ReorgNeed::Never, rollback_always);
     traits[ActionType::ACTION_CREATE_TABLES.0 as usize] = active_action_trait(ReorgNeed::Never, rollback_always);
-    traits[ActionType::ACTION_MULTI_SCHEMA_CHANGE.0 as usize] = active_action_trait(ReorgNeed::SubJobs, rollback_multi_schema_change);
+    traits[ActionType::ACTION_MULTI_SCHEMA_CHANGE.0 as usize] = active_action_trait(ReorgNeed::SubJobs, Job::is_revertible_sub_job);
     traits[ActionType::ACTION_FLASHBACK_CLUSTER.0 as usize] = active_action_trait(ReorgNeed::Never, rollback_flashback_cluster);
     traits[ActionType::ACTION_RECOVER_SCHEMA.0 as usize] = active_action_trait(ReorgNeed::Never, rollback_always);
     traits[ActionType::ACTION_REORGANIZE_PARTITION.0 as usize] = active_action_trait(ReorgNeed::Always, rollback_except_public);

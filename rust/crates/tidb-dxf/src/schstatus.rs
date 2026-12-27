@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
-use crate::task::go_zero_time;
+use tidb_go_time_layout::go_zero_time;
 
 /// Go `Version`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]

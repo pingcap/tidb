@@ -281,8 +281,7 @@ impl IndexState {
 
     /// Go `IsIndexWritable`: every state except the two delete-only ones.
     pub(crate) fn is_index_writable(self) -> bool {
-        self.state != tidb_model::SchemaState::DELETE_ONLY
-            && self.state != tidb_model::SchemaState::DELETE_REORGANIZATION
+        self.state.is_writable()
     }
 
     /// Go `mayDDLMergingTempIndex`: a DDL may be writing the same index keys,
@@ -424,6 +423,19 @@ pub struct TableCharset {
     pub charset: Charset,
     /// The table's default collation.
     pub collation: Collation,
+}
+
+impl TableCharset {
+    /// A stored charset and collation. A name this tier does not know falls
+    /// back to the server default.
+    #[must_use]
+    pub fn from_names(charset: &str, collate: &str) -> Self {
+        let default = Self::default();
+        Self {
+            charset: Charset::from_name(charset).unwrap_or(default.charset),
+            collation: Collation::from_name(collate).unwrap_or(default.collation),
+        }
+    }
 }
 
 impl Default for TableCharset {

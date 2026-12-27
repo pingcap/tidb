@@ -423,7 +423,7 @@ pub fn dump_flight_recorder_to_logger(reason: &str) {
     }
 
     let logger = logutil::bg_logger();
-    let now = unix_seconds(SystemTime::now());
+    let now = tidb_goruntime::time::unix(SystemTime::now());
     let last = LAST_DUMP_TIME.load(Ordering::SeqCst);
     let elapsed = now.saturating_sub(last);
 
@@ -623,14 +623,6 @@ fn unix_micro(time: SystemTime) -> i64 {
     match time.duration_since(UNIX_EPOCH) {
         Ok(delta) => i64::try_from(delta.as_micros()).unwrap_or(i64::MAX),
         Err(error) => -i64::try_from(error.duration().as_micros()).unwrap_or(i64::MAX),
-    }
-}
-
-/// Go `time.Time.Unix`.
-fn unix_seconds(time: SystemTime) -> i64 {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(delta) => i64::try_from(delta.as_secs()).unwrap_or(i64::MAX),
-        Err(error) => -i64::try_from(error.duration().as_secs()).unwrap_or(i64::MAX),
     }
 }
 

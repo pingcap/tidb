@@ -357,9 +357,7 @@ impl MockTiFlash {
                 global_tiflash_placement_rules: std::collections::HashMap::new(),
                 pd_enabled: true,
                 tiflash_delay: std::time::Duration::ZERO,
-                start_time: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)),
+                start_time: tidb_goruntime::time::unix_now(),
                 not_available: false,
                 network_error: false,
             })),

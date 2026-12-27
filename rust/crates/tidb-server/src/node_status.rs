@@ -125,8 +125,7 @@ pub(crate) fn schema_storage(factory: &Arc<Domain>) -> crate::http_status::Schem
             params.push(schema.read().name.original().to_owned());
             if let Some(table) = table {
                 let (_, info) = catalog.table_info_by_name(database, table).ok_or_else(|| {
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[database.to_owned().into(), table.to_owned().into()])
+                    tidb_infoschema::err_table_not_exists(database, table)
                         .to_string()
                 })?;
                 conditions.push("TABLE_NAME = %?");

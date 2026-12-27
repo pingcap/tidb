@@ -201,8 +201,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 }
                 None => {
                     return Err(DriverError::from(
-                        tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                            .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&name).into()]),
+                        tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&database), &name),
                     ))
                 }
             };
@@ -262,8 +261,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                     }
                     None => {
                         return Err(DriverError::from(
-                            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                                .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&name).into()]),
+                            tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&database), &name),
                         ))
                     }
                 }
@@ -1332,12 +1330,9 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 if let tidb_ast::FlushStmtType::Tables { tables, .. } = &flush.target {
                     for path in tables {
                         let (database, name) = self.split_table_path(path)?;
-                        self.with_catalog_mut(|catalog| match catalog.table_in(&database, &name) {
-                            Some(_) => Ok(()),
-                            None => Err(DriverError::from(
-                                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                                    .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&name).into()]),
-                            )),
+                        self.with_catalog_mut(|catalog| {
+                            catalog.table_by_name(&tidb_hack::go_to_lower(&database), &name)?;
+                            Ok(())
                         })?;
                     }
                 }
@@ -1842,8 +1837,7 @@ pub(crate) fn admin_check_table_mut<'a>(
 ) -> Result<&'a mut tidb_table::tables::TableCommon, DriverError> {
     let Some(entry) = catalog.table_mut_in(database, name) else {
         return Err(DriverError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&name).into()]),
+            tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&database), &name),
         ));
     };
     match entry {
@@ -1883,8 +1877,7 @@ pub(crate) fn admin_index_table_mut<'a>(
             Err(secondary_index_not_found(index, &sequence.name))
         }
         None => Err(DriverError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&name).into()]),
+            tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&database), &name),
         )),
     }
 }

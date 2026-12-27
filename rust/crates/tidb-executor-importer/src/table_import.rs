@@ -880,9 +880,7 @@ impl LoadDataController {
         };
         let regions = tidb_lightning_mydump::make_table_regions(ctx, &cfg)
             .inspect_err(|err| self.logger.error("populate chunks failed", &[tidb_logutil::zap_error(err)]))?;
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
+        let timestamp = tidb_goruntime::time::unix_now();
         let mut engine_chunks: std::collections::BTreeMap<i32, Vec<Chunk>> = std::collections::BTreeMap::new();
         for region in regions {
             engine_chunks.entry(region.engine_id).or_default().push(Chunk {

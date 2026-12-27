@@ -1531,8 +1531,7 @@ pub trait MlogPurgeExec: MvSession {
         }
         let table_not_exists = |name: &str| {
             DriverError::Mysql(MysqlError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[schema.clone().into(), name.to_owned().into()]),
+                &tidb_infoschema::err_table_not_exists(&schema, name),
             ))
         };
         let Some((_, base)) = catalog.table_info_by_name(&schema, &table) else {

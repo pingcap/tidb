@@ -490,6 +490,17 @@ impl Preprocessor<'_> {
         use tidb_ast::{AlterTableAction, DdlStmt};
         let prepare_skips = self.in_prepare || self.ctx.in_prepare();
         match ddl {
+            // `handleTableName` asks for a current database before the flag
+            // skips the lookup: the new name needs one before anything is
+            // said about the table itself.
+            DdlStmt::AlterTable(alter)
+                if self.ctx.current_db().is_empty()
+                    && alter.actions.iter().any(|action| {
+                        matches!(action, AlterTableAction::RenameTable { new_name } if new_name.len() == 1)
+                    }) =>
+            {
+                Err(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]).into())
+            }
             DdlStmt::AlterTable(alter)
                 if !prepare_skips
                     && !alter.actions.iter().any(|action| {

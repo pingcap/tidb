@@ -130,7 +130,7 @@ pub fn modify_schema_charset_and_collate<S: MetaSnapshot>(
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
     let (name, action, args, policy) = {
-        let Some(database) = find_database(&catalog, name) else {
+        let Some(database) = catalog.schema_by_name(name) else {
             return Err(DdlPlanError::from(
                 tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                     .gen_with_stack_by_args(&[(name.clone()).into()]),
@@ -153,7 +153,7 @@ pub fn modify_schema_charset_and_collate<S: MetaSnapshot>(
             None::<String>,
         )
     };
-    let database = find_database(&catalog, name).expect("checked above");
+    let database = catalog.schema_by_name(name).expect("checked above");
     let mut job = session_job(job_context, action);
     job.schema_id = database.read().id;
     job.schema_name = database.read().name.lowercase().to_owned().into();
@@ -192,7 +192,7 @@ pub fn modify_schema_default_placement<S: MetaSnapshot>(
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
     let (name, action, args, policy) = {
-        if find_database(&catalog, name).is_none() {
+        if catalog.schema_by_name(name).is_none() {
             return Err(DdlPlanError::from(
                 tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                     .gen_with_stack_by_args(&[(name.clone()).into()]),
@@ -215,7 +215,7 @@ pub fn modify_schema_default_placement<S: MetaSnapshot>(
             policy,
         )
     };
-    let database = find_database(&catalog, name).expect("checked above");
+    let database = catalog.schema_by_name(name).expect("checked above");
     let mut job = session_job(job_context, action);
     job.schema_id = database.read().id;
     job.schema_name = database.read().name.lowercase().to_owned().into();
@@ -417,7 +417,7 @@ pub fn modify_schema_read_only_state<S: MetaSnapshot>(
         check_schema_read_only_compatibility()?;
     }
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let Some(database) = find_database(&catalog, name) else {
+    let Some(database) = catalog.schema_by_name(name) else {
         return Err(DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                 .gen_with_stack_by_args(&[(name.clone()).into()]),
@@ -759,7 +759,7 @@ pub(super) fn check_schema_read_only_before_job(
         {
             continue;
         }
-        let Some(latest) = find_database(catalog, &database) else {
+        let Some(latest) = catalog.schema_by_name(&database) else {
             continue;
         };
         let id = latest.read().id;

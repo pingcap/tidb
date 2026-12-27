@@ -5,7 +5,7 @@
 use super::{ScalarFunction, vec_eval};
 use crate::{Columns, EvalError};
 use tidb_chunk::{chunk::Chunk, column::Column};
-use tidb_datatype::{EvalType, VectorFloat32, VectorFloat32Ref, peek_vector_float32};
+use tidb_datatype::{EvalType, VectorFloat32, peek_vector_float32};
 use tidb_proto::tipb::ScalarFuncSig;
 
 /// Go vector builtin `vectorized` methods.
@@ -51,7 +51,7 @@ pub(super) fn eval(
                         result.append_null();
                     } else {
                         text.clear();
-                        decoded(cells.get(row)).append_text(&mut text);
+                        tidb_chunk::compare::vector_view(cells.get(row)).append_text(&mut text);
                         result.append_bytes(text.as_bytes());
                     }
                 }
@@ -89,7 +89,7 @@ pub(super) fn eval(
                                         &mut output[i],
                                         &mut bitmap[i / 8],
                                         1 << (i % 8),
-                                        decoded(cells.get(row)).l2_norm(),
+                                        tidb_chunk::compare::vector_view(cells.get(row)).l2_norm(),
                                     );
                                 }
                             }
@@ -133,8 +133,8 @@ pub(super) fn eval(
             if *present & bit == 0 {
                 continue;
             }
-            let x = decoded(left.get(left_row));
-            let y = decoded(right.get(right_row));
+            let x = tidb_chunk::compare::vector_view(left.get(left_row));
+            let y = tidb_chunk::compare::vector_view(right.get(right_row));
             let distance = match sig {
                 VecL1DistanceSig => x.l1_distance(&y),
                 VecL2DistanceSig => x.l2_distance(&y),
@@ -147,11 +147,6 @@ pub(super) fn eval(
         }
         Ok(())
     })
-}
-
-fn decoded(bytes: &[u8]) -> VectorFloat32Ref<'_> {
-    VectorFloat32Ref::from_encoded(bytes)
-        .unwrap_or_else(|error| panic!("invalid VectorFloat32 chunk cell: {error}"))
 }
 
 /// Go: a NaN distance is NULL.

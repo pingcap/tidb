@@ -123,11 +123,8 @@ pub fn check_related_tables(
 ) -> Result<(), DriverError> {
     for (database, name) in related_tables {
         // A memory table is never dropped, and may not be loaded yet.
-        if !tidb_metadef::is_mem_db(database) && catalog.table_in(database, name).is_none() {
-            return Err(schema_changed_error(DriverError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[database.as_str().into(), name.as_str().into()]),
-            )));
+        if !tidb_metadef::is_mem_db(database) {
+            catalog.table_by_name(database, name).map_err(|error| schema_changed_error(error.into()))?;
         }
     }
     Ok(())

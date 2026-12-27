@@ -52,12 +52,7 @@ pub fn build_compact_table(
     client: Option<Arc<dyn TiFlashClient>>,
 ) -> Result<CompactTableTiFlashExec, DriverError> {
     let (database, name) = tidb_infoschema::split_table_path_pub(&compact.table, current_db)?;
-    let Some(entry) = catalog.table_in(database, name) else {
-        return Err(DriverError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
-        ));
-    };
+    let entry = catalog.table_by_name(&database, &name)?;
     if compact.replica_kind == CompactReplicaKind::TiKv {
         return Err(DriverError::unsupported("compact tikv replica is not supported".to_owned()));
     }

@@ -41,8 +41,8 @@ fn extract_tbl_infos(
     };
     let source_id = table_id(tables, &pair.from_schema, &pair.from_table);
     let target_exists = table_id(tables, &pair.to_schema, &pair.to_table).is_some();
-    let old_database = find_database(catalog, &pair.from_schema);
-    let new_database = find_database(catalog, &pair.to_schema);
+    let old_database = catalog.schema_by_name(&pair.from_schema);
+    let new_database = catalog.schema_by_name(&pair.to_schema);
     let source_is_view = catalog
         .table_info_by_name(&pair.from_schema, &pair.from_table)
         .is_some_and(|(_, table)| table.read().view.is_some());
@@ -58,10 +58,7 @@ fn extract_tbl_infos(
     })
     .map_err(|error| match error.code {
         tidb_mysql::errors::errcode::ErrNoSuchTable => DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                (pair.from_schema.clone()).into(),
-                (pair.from_table.clone()).into(),
-            ]),
+            tidb_infoschema::err_table_not_exists(&pair.from_schema, &pair.from_table),
         ),
         tidb_mysql::errors::errcode::ErrTableExists => DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS.gen_with_stack_by_args(&[

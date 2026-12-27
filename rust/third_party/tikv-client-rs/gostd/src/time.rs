@@ -9,7 +9,22 @@
 
 use std::ops::{Add, AddAssign, Sub, SubAssign};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+
+/// Go `time.Unix()` of `time`: seconds since 1970, negative before it.
+#[must_use]
+pub fn unix(time: SystemTime) -> i64 {
+    match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(since) => i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
+        Err(before) => -i64::try_from(before.duration().as_secs()).unwrap_or(i64::MAX),
+    }
+}
+
+/// Go `time.Now().Unix()`.
+#[must_use]
+pub fn unix_now() -> i64 {
+    unix(SystemTime::now())
+}
 
 /// A monotonic instant in [`nanotime`] nanoseconds, with
 /// `std::time::Instant`'s API.

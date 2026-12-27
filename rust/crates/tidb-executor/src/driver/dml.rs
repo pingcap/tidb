@@ -600,8 +600,7 @@ fn resolve_insert_target(
     let (database, table_name) = (database.to_owned(), table_name.to_owned());
     let table = catalog.get_in(&database, &table_name).ok_or_else(|| {
         DriverError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(&database).into(), (&table_name).into()]),
+            tidb_infoschema::err_table_not_exists(&database, &table_name),
         )
     })?;
     let TableEntry::Kv(kv) = table else {
@@ -3277,8 +3276,7 @@ fn run_update_with_physical(
     let (database, name) = single_table_name(table_ref, current_db)?;
     let table = catalog.get_in(&database, &name).ok_or_else(|| {
         DriverError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
+            tidb_infoschema::err_table_not_exists(&database, &name),
         )
     })?;
     if !table_ref.partitions.is_empty() && !matches!(table, TableEntry::Kv(_)) {
@@ -3959,8 +3957,7 @@ impl PhysicalWriteShape {
             .len();
         let table = catalog.get_in(database, name).ok_or_else(|| {
             DriverError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
+                tidb_infoschema::err_table_not_exists(&database, &name),
             )
         })?;
         let TableEntry::Kv(table) = table else {

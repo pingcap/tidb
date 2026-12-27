@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use chrono::{DateTime, FixedOffset};
 
 use crate::step::Step;
-use crate::task::{go_zero_time, TaskType};
+use tidb_go_time_layout::go_zero_time;
+use crate::task::{TaskType};
 
 go_string_type! {
     /// Go `SubtaskState`: the state of a subtask.

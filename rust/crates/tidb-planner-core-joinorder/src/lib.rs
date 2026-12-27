@@ -1172,11 +1172,8 @@ pub fn set_new_join_with_hint(
     }
     join.prefer_join_type = preferred_join_type_from_side(join.left_prefer_join_type, true)
         | preferred_join_type_from_side(join.right_prefer_join_type, false);
-    if contains_different_join_types(join.prefer_join_type) {
-        set_hint_warning(
-            context,
-            "Join hints conflict after join reorder phase, you can only specify one type of join",
-        );
+    if tidb_hint::contain_different_join_types(join.prefer_join_type) {
+        context.set_hint_warning("Join hints conflict after join reorder phase, you can only specify one type of join");
         join.prefer_join_type = 0;
     }
 }
@@ -1218,33 +1215,6 @@ fn preferred_join_type_from_side(mut preference: u32, left: bool) -> u32 {
         }
     }
     result | preference
-}
-
-fn contains_different_join_types(preference: u32) -> bool {
-    use tidb_hint::join_hint_flags as flags;
-
-    let preference = preference
-        & !flags::NO_HASH_JOIN
-        & !flags::NO_MERGE_JOIN
-        & !flags::NO_INDEX_JOIN
-        & !flags::NO_INDEX_HASH_JOIN
-        & !flags::NO_INDEX_MERGE_JOIN;
-    let inl = flags::RIGHT_AS_INLJ_INNER | flags::LEFT_AS_INLJ_INNER;
-    let inlhj = flags::RIGHT_AS_INLHJ_INNER | flags::LEFT_AS_INLHJ_INNER;
-    let inlmj = flags::RIGHT_AS_INLMJ_INNER | flags::LEFT_AS_INLMJ_INNER;
-    let hash_right_build = flags::RIGHT_AS_HJ_BUILD | flags::LEFT_AS_HJ_PROBE;
-    let hash_left_build = flags::LEFT_AS_HJ_BUILD | flags::RIGHT_AS_HJ_PROBE;
-    let directional = inl | inlhj | inlmj | hash_right_build | hash_left_build;
-    let mpp = flags::SHUFFLE_JOIN | flags::BC_JOIN;
-    let ordinary_count = (preference & !directional & !mpp).count_ones();
-    if ordinary_count > 1 || ordinary_count == 1 && preference & directional != 0 {
-        return true;
-    }
-    [inl, inlhj, inlmj, hash_left_build, hash_right_build]
-        .into_iter()
-        .filter(|mask| preference & mask != 0)
-        .count()
-        > 1
 }
 
 fn align_not_null_with_schema(expression: Expression, schema: &Schema) -> Expression {
@@ -1666,10 +1636,7 @@ fn build_join_by_leading_hint(
         .any(|hints| !std::sync::Arc::ptr_eq(&hints[0], &hints[1]))
     {
         if group.has_user_leading_hint {
-            set_hint_warning(
-                context,
-                "We can only use one leading hint at most, when multiple leading hints are used, all leading hints will be invalid",
-            );
+            context.set_hint_warning("We can only use one leading hint at most, when multiple leading hints are used, all leading hints will be invalid");
         }
         return Ok((None, nodes.to_vec()));
     }
@@ -1687,10 +1654,7 @@ fn build_join_by_leading_hint(
     )?;
     if hinted.is_none() {
         if group.has_user_leading_hint {
-            set_hint_warning(
-                context,
-                "leading hint is inapplicable, check if the leading hint table is valid",
-            );
+            context.set_hint_warning("leading hint is inapplicable, check if the leading hint table is valid");
         }
         return Ok((None, nodes.to_vec()));
     }
@@ -1844,10 +1808,7 @@ fn optimize_dp(
     group: &JoinGroup,
 ) -> Result<Option<Node>, PlanError> {
     if !group.leading_hints.is_empty() {
-        set_hint_warning(
-            context,
-            "leading hint is inapplicable for the DP join reorder algorithm",
-        );
+        context.set_hint_warning("leading hint is inapplicable for the DP join reorder algorithm");
     }
     if nodes.is_empty() {
         return Err(PlanError::internal("join group has no nodes"));
@@ -1982,10 +1943,7 @@ fn optimize_join_group(
         optimize_dp(context, &mut detector, nodes, group)?
     };
     if reordered_node.is_none() {
-        set_hint_warning(
-            context,
-            "no valid join order found, the original join order will be used",
-        );
+        context.set_hint_warning("no valid join order found, the original join order will be used");
     }
     let reordered = reordered_node
         .and_then(|node| node.plan.as_ref().map(|plan| plan.as_ref().clone()))
@@ -2052,10 +2010,7 @@ fn optimize_recursive(
         }
         plan.set_children(optimized);
         if has_user_leading_hint && !leading_hints.is_empty() {
-            set_hint_warning(
-                context,
-                "leading hint is inapplicable, check the join type or the join algorithm hint",
-            );
+            context.set_hint_warning("leading hint is inapplicable, check the join type or the join algorithm hint");
         }
         return Ok(plan);
     }
@@ -2080,12 +2035,6 @@ fn optimize_recursive(
 /// Go `joinorder.Optimize`.
 pub fn optimize(context: &RuleContext<'_>, plan: LogicalPlan) -> Result<LogicalPlan, PlanError> {
     optimize_recursive(context, plan)
-}
-
-fn set_hint_warning(context: &RuleContext<'_>, message: &str) {
-    if let Some(sink) = context.hint_warning_sink {
-        sink.set_hint_warning(message);
-    }
 }
 
 /// Go `SubstituteColsInEqEdges`.

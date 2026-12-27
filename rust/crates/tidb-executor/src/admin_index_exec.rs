@@ -286,7 +286,7 @@ impl RecoverIndexExec {
         let index = table
             .index_list_for_check()
             .into_iter()
-            .find(|index| index.read().name.lowercase() == idx_name && index_writable(index))?;
+            .find(|index| index.read().name.lowercase() == idx_name && index.read().state.is_writable())?;
         let tbl_info = table.read_meta().clone();
         let mut has_gened_col_or_partial_index = index
             .column_offsets
@@ -551,12 +551,6 @@ impl RecoverIndexExec {
         }
         Ok(result)
     }
-}
-
-/// Go `IsIndexWritable`: not on its way in or out.
-fn index_writable(index: &Index) -> bool {
-    let state = index.read().state;
-    state != tidb_model::SchemaState::DELETE_ONLY && state != tidb_model::SchemaState::DELETE_REORGANIZATION
 }
 
 /// Go `CleanupIndexExec`.

@@ -1152,8 +1152,7 @@ fn persisted_errors_keep_the_same_codes_as_direct_ddl() {
         ),
         (
             DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&["db".into(), "t".into()]),
+                tidb_infoschema::err_table_not_exists("db", "t"),
             ),
             1146,
         ),

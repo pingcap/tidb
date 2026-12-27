@@ -1071,10 +1071,7 @@ pub(super) fn get_table_info(txn: &mut JobTxn<'_>, table_id: i64, schema_id: i64
     match meta.table(schema_id, table_id) {
         Ok(Some(table)) => Ok(table),
         Ok(None) => Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                format!("(Schema ID {schema_id})").into(),
-                format!("(Table ID {table_id})").into(),
-            ]),
+            tidb_infoschema::err_table_not_exists(&format!("(Schema ID {schema_id})"), &format!("(Table ID {table_id})")),
         )),
         Err(tidb_meta::MetaError::DatabaseNotExists) => Err(DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
@@ -1592,7 +1589,7 @@ pub(super) fn on_alter_materialized_view_log_purge(
             ])),
         ));
     };
-    if is_revertible_sub_job(&active.job) {
+    if active.job.is_revertible_sub_job() {
         active.job.mark_non_revertible();
         return Ok(super::add_index::action_step(job_only_write(active.job.id, Vec::new())));
     }
@@ -2786,8 +2783,7 @@ pub(crate) fn delete_create_materialized_view_refresh_info(txn: &JobTxn<'_>, mvi
 /// the maintenance-table failpoints' error.
 fn system_table_not_exists(table: &str) -> tidb_terror::MysqlError {
     tidb_terror::MysqlError::from_terror(
-        &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-            .gen_with_stack_by_args(&["mysql".to_owned().into(), table.to_owned().into()]),
+        &tidb_infoschema::err_table_not_exists("mysql", table),
     )
 }
 
@@ -3349,7 +3345,7 @@ fn on_alter_materialized_view(
             ])),
         ));
     };
-    if is_revertible_sub_job(&active.job) {
+    if active.job.is_revertible_sub_job() {
         active.job.mark_non_revertible();
         return Ok(super::add_index::action_step(job_only_write(active.job.id, Vec::new())));
     }

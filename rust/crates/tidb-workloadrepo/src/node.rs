@@ -211,14 +211,8 @@ impl crate::RepositorySession for WorkloadRepositorySession {
         let catalog = self.session.shared_catalog();
         let catalog = catalog.lock().unwrap_or_else(|error| error.into_inner());
         let entry = catalog
-            .table_in(schema, table)
-            .ok_or_else(|| {
-                MysqlError::from_terror(
-                    &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[schema.into(), table.into()]),
-                )
-                .error_string()
-            })?;
+            .table_by_name(schema, table)
+            .map_err(|error| MysqlError::from_terror(&error).error_string())?;
         let columns = match entry {
             tidb_infoschema::TableEntry::Kv(table) => table
                 .visible_columns()

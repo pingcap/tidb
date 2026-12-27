@@ -201,26 +201,15 @@ struct MaskingExec<'a> {
 }
 
 impl MaskingExec<'_> {
-    /// Go `executor.getSchemaAndTableByIdent` over the latest schema.
+    /// The schema and table a masking policy statement names.
     fn masking_policy_schema_and_table(
         &self,
         path: &[tidb_ast::Name],
     ) -> Result<(CiString, TableInfo), MysqlError> {
         let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.current_db)
             .map_err(|error| error.to_mysql_error())?;
-        let catalog = self.catalog;
-        let Some(schema) = catalog.schema_by_name(database) else {
-            return Err(MysqlError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[database.into()]),
-            ));
-        };
-        let Some((_, table)) = catalog.table_info_by_name(database, name) else {
-            return Err(MysqlError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[database.into(), name.into()]),
-            ));
-        };
+        let (schema, table) = crate::executor::get_schema_and_table_by_ident(self.catalog, database, name)
+            .map_err(|error| MysqlError::from_terror(&error))?;
         let schema_name = schema.read().name.clone();
         let table = table.read().clone_like_go();
         Ok((schema_name, table))

@@ -154,10 +154,6 @@ fn rewrite_bit_function(
         .map_err(|error| PlanError::internal(error.to_string()))
 }
 
-fn is_binary_literal(expression: &Expression) -> bool {
-    matches!(expression, Expression::Constant(constant) if matches!(constant.value, Datum::BinaryLiteral(_)))
-}
-
 /// Go `rewriteExpr`.
 fn rewrite_expr(
     ctx: &RuleContext<'_>,
@@ -180,7 +176,7 @@ fn rewrite_expr(
             }
         }
         names::MAX | names::MIN => {
-            if is_binary_literal(&first_argument) {
+            if tidb_expr::builtin::is_binary_literal(&first_argument) {
                 return Ok(None);
             }
             wrap_cast(ctx, first_argument, function.ret_type())?

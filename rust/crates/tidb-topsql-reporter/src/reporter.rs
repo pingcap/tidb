@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, RwLock};
 use tidb_goruntime::proc::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use tidb_goruntime::chan::{bounded, Receiver, Sender, TrySendError};
 use tidb_goruntime::select;
@@ -49,7 +49,7 @@ const REPORT_COLLECTED_DATA_CHAN_SIZE: usize = 2;
 
 /// Go `nowFunc`.
 fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    tidb_goruntime::time::unix_now().unsigned_abs()
 }
 
 /// Go `planBinaryDecodeFunc`, owned for the reporter's lifetime.

@@ -64,8 +64,7 @@ pub fn get_temporary_table_ddl<C: TemporaryTableContext + ?Sized>(
 /// Go `checkLocalTemporaryExistsAndReturn`'s `ErrTableNotExists`.
 fn local_temporary_not_exists(schema: &str, name: &str) -> DriverError {
     DriverError::from(
-        tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-            .gen_with_stack_by_args(&[(&schema).into(), (&name).into()]),
+        tidb_infoschema::err_table_not_exists(&schema, &name),
     )
 }
 

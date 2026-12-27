@@ -23,7 +23,7 @@ use std::sync::Arc;
 use crate::analyze::exec::AnalyzeExec;
 use tidb_stats_handle_storage::json::parse_stats_json;
 use tidb_stats_util::JsonTable;
-use crate::{DriverError, TableCommon, TableEntry};
+use crate::{DriverError, TableCommon};
 
 /// What [`StatsExec::stats_object_tables`] logs of an object that is not there
 /// or empty.
@@ -246,13 +246,7 @@ pub trait StatsExec: AnalyzeExec {
                 ));
             }
             let table =
-                self.with_catalog_mut(|catalog| match catalog.table_in(&database, &name) {
-                    Some(TableEntry::Kv(table)) => Ok(Arc::clone(table)),
-                    _ => Err(DriverError::from(
-                        tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                            .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
-                    )),
-                })?;
+                self.with_catalog_mut(|catalog| Ok(Arc::clone(catalog.base_table_by_name(&database, &name)?)))?;
             tables.push(table);
         }
         let physical_ids = |table: &TableCommon, partitions: &[String]| {

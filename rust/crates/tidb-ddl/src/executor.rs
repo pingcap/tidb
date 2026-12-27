@@ -1917,25 +1917,29 @@ fn throw_err_if_in_mem_or_sys_db(
     )
 }
 
-/// Go `executor.getSchemaAndTableByIdent` over the latest schema, then the
-/// lock statements' refusal of a view or a sequence.
+/// Go `executor.getSchemaAndTableByIdent` over the latest schema.
+pub(crate) fn get_schema_and_table_by_ident(
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    schema: &str,
+    table: &str,
+) -> Result<(tidb_model::GoShared<tidb_model::db::DBInfo>, tidb_model::GoShared<tidb_model::TableInfo>), tidb_terror::TerrorError> {
+    if catalog.schema_by_name(schema).is_none() {
+        return Err(tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
+            .gen_with_stack_by_args(&[schema.into()]));
+    }
+    catalog
+        .table_info_by_name(schema, table)
+        .ok_or_else(|| tidb_infoschema::err_table_not_exists(schema, table))
+}
+
+/// The table a lock statement names; a view or a sequence takes no lock.
 fn lockable_table(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     db: &str,
     name: &str,
 ) -> Result<(i64, tidb_model::GoShared<tidb_model::TableInfo>), MysqlError> {
-    let Some(database) = catalog.schema_by_name(db) else {
-        return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                .gen_with_stack_by_args(&[db.to_owned().into()]),
-        ));
-    };
-    let Some((_, table)) = catalog.table_info_by_name(db, name) else {
-        return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[db.to_owned().into(), name.to_owned().into()]),
-        ));
-    };
+    let (database, table) = get_schema_and_table_by_ident(catalog, db, name)
+        .map_err(|error| MysqlError::from_terror(&error))?;
     if table.read().is_view() || table.read().is_sequence() {
         return Err(tidb_terror::MysqlError::from_terror(
             &tidb_table::table_errors::ERR_UNSUPPORTED_OP.gen_with_stack_by_args(&[]),

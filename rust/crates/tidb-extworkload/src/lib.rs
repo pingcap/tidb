@@ -237,18 +237,10 @@ pub fn new_manager(
         &[
             Field::new("role", Value::Str(cfg.role.0.clone())),
             Field::new("keyspace", Value::Str(keyspace_meta.name.clone())),
-            Field::new("keyspace-id", Value::U64(u64::from(keyspace_id(keyspace_meta)))),
+            Field::new("keyspace-id", Value::U64(u64::from(keyspace_meta.get_id()))),
         ],
     );
     Ok(Some(new_manager_with_client(cli, cfg.role.clone(), keyspace_meta.clone())))
-}
-
-/// Go `keyspaceMeta.GetId()`.
-fn keyspace_id(meta: &KeyspaceMeta) -> u32 {
-    match meta.keyspace {
-        Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(id)) => id,
-        _ => 0,
-    }
 }
 
 /// A Manager over `cli` (Go's `&manager{cli, role, meta}`).
@@ -263,7 +255,7 @@ fn dial_client(
     tls_config: Option<tonic::transport::ClientTlsConfig>,
 ) -> Result<Box<dyn Client>, ClientError> {
     let cli = client::new(&ClientOption {
-        keyspace_id: keyspace_id(keyspace_meta),
+        keyspace_id: keyspace_meta.get_id(),
         keyspace_name: keyspace_meta.name.clone(),
         tidb_pool: cfg.tidb_pool.clone(),
         controller_addr: cfg.controller_addr.clone(),

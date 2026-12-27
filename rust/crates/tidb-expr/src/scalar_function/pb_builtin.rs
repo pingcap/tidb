@@ -2204,7 +2204,7 @@ impl PbBuiltin {
                 }
                 if source == EvalType::String
                     && matches!(target, EvalType::Real | EvalType::Decimal)
-                    && super::is_numeric_binary_literal(&args[0])
+                    && crate::builtin::is_binary_literal(&args[0])
                 {
                     return eval_numeric_row(&args[0], ctx, row, target);
                 }

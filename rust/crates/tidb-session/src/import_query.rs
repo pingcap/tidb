@@ -112,9 +112,7 @@ impl Session {
         Ok(QuerySource {
             read_ts,
             schema_version,
-            encode_timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64),
+            encode_timestamp: tidb_goruntime::time::unix_now(),
             tables,
             session_states: Some(session_states),
             in_mview_maintenance: self.vars.in_mview_maintenance,

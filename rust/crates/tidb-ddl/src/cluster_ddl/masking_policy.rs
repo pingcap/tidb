@@ -142,8 +142,7 @@ fn query_masking_policies_from_sys_table(
 ) -> Result<Vec<MaskingPolicyInfo>, MysqlError> {
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockMissingMaskingPolicySysTable").is_some() {
         return Err(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&["mysql".into(), "tidb_masking_policy".into()]),
+            &tidb_infoschema::err_table_not_exists("mysql", "tidb_masking_policy"),
         ));
     }
     let rows = execute(
@@ -215,10 +214,7 @@ fn validate_masking_policy_target(
     // Go `is.TableByID`.
     let Some(stored) = catalog.table_info_by_id(policy.table_id) else {
         return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                policy.db_name.original().into(),
-                policy.table_name.original().into(),
-            ]),
+            tidb_infoschema::err_table_not_exists(policy.db_name.original(), policy.table_name.original()),
         ));
     };
     let table = stored.read();
@@ -922,10 +918,7 @@ fn validate_masking_policy_expression_of_job(
 ) -> Result<(), DdlPlanError> {
     let Some(stored) = catalog.table_info_by_id(policy.table_id) else {
         return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                policy.db_name.original().into(),
-                policy.table_name.original().into(),
-            ]),
+            tidb_infoschema::err_table_not_exists(policy.db_name.original(), policy.table_name.original()),
         ));
     };
     let table = stored.read().clone_like_go();

@@ -106,8 +106,7 @@ impl tidb_util::misc::SequenceSchema for SequenceSnapshot {
         } else { None };
         let entry = entry.or_else(|| lazy.map(|entry| &entry.table))
             .ok_or_else(|| {
-                crate::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[schema.into(), sequence.into()])
+                crate::err_table_not_exists(schema, &sequence)
             })?;
         match entry.as_ref() {
             TableEntry::Sequence(found) => Ok(found as &dyn tidb_util::misc::SequenceTable),

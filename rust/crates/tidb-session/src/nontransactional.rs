@@ -30,7 +30,6 @@ use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_driver_error::DriverError;
 use tidb_executor::exec_stmt_observation::ExecStmtObservation as _;
 use tidb_log::{Field, Value};
-use tidb_infoschema::TableEntry;
 use tidb_hack::GoCaseCompare;
 
 use crate::{Session, StmtOutput};
@@ -823,13 +822,7 @@ impl Session {
         schema: &str,
         name: &str,
     ) -> Result<std::sync::Arc<tidb_table::tables::TableCommon>, DriverError> {
-        self.with_catalog_mut(|catalog| match catalog.table_in(schema, name) {
-            Some(TableEntry::Kv(kv)) => Ok(std::sync::Arc::clone(kv)),
-            _ => Err(DriverError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[(&schema).into(), (&name).into()]),
-            )),
-        })
+        self.with_catalog_mut(|catalog| Ok(catalog.base_table_by_name(schema, name)?.clone()))
     }
 
     /// `tnW.DBInfo.Name.O`: the database's name as it was created.

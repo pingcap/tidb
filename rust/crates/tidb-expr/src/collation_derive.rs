@@ -483,14 +483,7 @@ fn fix_string_type_for_max_length(
         _ => false,
     };
     if should_change_to_bin {
-        ec.collation = tidb_charset::CharsetName::from(match &*ec.collation {
-            "utf8_general_ci" | "utf8_unicode_ci" => "utf8_bin",
-            "utf8mb4_general_ci" | "utf8mb4_unicode_ci" | "utf8mb4_0900_ai_ci" => "utf8mb4_bin",
-            "gbk_chinese_ci" => "gbk_bin",
-            "gb18030_chinese_ci" => "gb18030_bin",
-            other => other,
-        }
-        );
+        ec.collation = tidb_charset::CharsetName::from(tidb_datatype::binary_collation_name(&ec.collation));
     }
     ec
 }

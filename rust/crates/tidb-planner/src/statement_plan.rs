@@ -700,8 +700,7 @@ pub fn try_fill_view_column_type(
             .cloned()
             .ok_or_else(|| {
                 tidb_planner_core_base::PlanError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .fast_gen_by_args(&[database.into(), view_name.into()]),
+                    tidb_infoschema::err_table_not_exists(database, &view_name),
                 )
             })?;
         let plan = builder.build_data_source_from_view(&view)?;

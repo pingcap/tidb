@@ -129,12 +129,7 @@ pub fn build_load_data(
         [name] => (current_db.to_owned(), name.to_string()),
         _ => return Err(DriverError::unsupported("LOAD DATA names a table path")),
     };
-    let Some(entry) = catalog.table_in(&database, &name) else {
-        return Err(DriverError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
-        ));
-    };
+    let entry = catalog.table_by_name(&database, &name)?;
     // Go master `buildLoadData`: the plan's guard, before its visit infos.
     if let TableEntry::Kv(table) = entry {
         let info = table.meta();
@@ -420,12 +415,7 @@ pub fn load_remote(
     prepared: &PreparedLoadData,
     catalog: &SessionExtendedInfoSchema,
 ) -> Result<tidb_executor_importer::LoadDataController, DriverError> {
-    let Some(TableEntry::Kv(table)) = catalog.table_in(&prepared.database, &prepared.table) else {
-        return Err(DriverError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(&prepared.database).into(), (&prepared.table).into()]),
-        ));
-    };
+    let table = catalog.base_table_by_name(&prepared.database, &prepared.table)?;
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     let plan = tidb_executor_importer::Plan {
         path: prepared.path.clone(),
@@ -583,16 +573,7 @@ pub fn run_load_data(
             "load data statement for _tidb_rowid are not supported",
         ));
     }
-    let TableEntry::Kv(table) = catalog
-        .table_in(&prepared.database, &prepared.table)
-        .ok_or_else(|| {
-            DriverError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(
-                    &[(&prepared.database).into(), (&prepared.table).into()],
-                ),
-            )
-        })?
-    else {
+    let TableEntry::Kv(table) = catalog.table_by_name(&prepared.database, &prepared.table)? else {
         return Err(DriverError::from(
             tidb_plannererrors::ERR_NON_UPDATABLE_TABLE
                 .gen_with_stack_by_args(&[prepared.table.clone().into(), "LOAD".into()]),

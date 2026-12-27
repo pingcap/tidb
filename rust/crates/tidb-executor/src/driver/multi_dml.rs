@@ -181,11 +181,7 @@ pub(crate) fn run_multi_update(
             .get_in(&table.database, &table.table)
             .ok_or_else(|| {
                 DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[
-                            (&table.database).into(),
-                            (&table.table).into(),
-                        ]),
+                    tidb_infoschema::err_table_not_exists(&table.database, &table.table),
                 )
             })?;
         let TableEntry::Kv(kv) = entry else {

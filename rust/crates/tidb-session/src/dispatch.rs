@@ -613,8 +613,7 @@ fn update_schema(
     let (latest_db, latest_table) = renamed.as_ref().map_or((db, table), |(db, table)| (db, table));
     let not_exists = || {
         DriverError::Mysql(tidb_terror::MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .fast_gen_by_args(&[tidb_hack::GoToLower::go_to_lower(&latest_db).into(), latest_table.into()]),
+            &tidb_infoschema::err_table_not_exists(&tidb_hack::GoToLower::go_to_lower(&latest_db), &latest_table),
         ))
     };
     let Some(entry) = latest_is.table_handle_by_name(latest_db, latest_table) else {

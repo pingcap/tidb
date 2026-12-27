@@ -84,8 +84,9 @@ pub use subtask::{
     SUBTASK_STATE_FAILED, SUBTASK_STATE_PAUSED, SUBTASK_STATE_PENDING, SUBTASK_STATE_RUNNING,
     SUBTASK_STATE_SUCCEED,
 };
+pub use tidb_go_time_layout::go_zero_time;
 pub use task::{
-    go_zero_time, get_max_concurrent_task, set_max_concurrent_task, set_max_concurrent_task_for_test,
+    get_max_concurrent_task, set_max_concurrent_task, set_max_concurrent_task_for_test,
     get_task_cleanup_batch_size, set_task_cleanup_batch_size, set_task_cleanup_batch_size_for_test,
     TaskCleanupBatchSizeError, DEFAULT_TASK_CLEANUP_BATCH_SIZE, TASK_CLEANUP_BATCH_SIZE_UPPER_BOUND,
     ExtraParams, MaxConcurrentTaskError, PrepareMode, Task, TaskBase, TaskState, TaskType,

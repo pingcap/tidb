@@ -155,8 +155,7 @@ fn stats_lock_planning_keeps_go_error_identities() {
         ),
         (
             ClusterStatsLockError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&["app".into(), "missing".into()]),
+                tidb_infoschema::err_table_not_exists("app", "missing"),
             ),
             1146,
             *b"42S02",

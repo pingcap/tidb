@@ -593,7 +593,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .and_then(|table| table.table_info.clone());
         let Some(table_info) = table else {
             return Err(PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[tidb_hack::go_to_lower(schema).into(), name.as_str().into()]),
+                tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(schema), &name),
             ));
         };
         Ok(TableNameW { schema, name, table_info })

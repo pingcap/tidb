@@ -67,11 +67,7 @@ pub fn apply_account_policies(
 /// every session's `Uptime` measures from process bootstrap.
 pub fn server_start_unix_timestamp() -> i64 {
     static START: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *START.get_or_init(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs() as i64)
-    })
+    *START.get_or_init(tidb_goruntime::time::unix_now)
 }
 
 /// This node's live account table over `global_vars`, the process's sysvar

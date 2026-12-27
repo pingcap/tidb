@@ -1187,11 +1187,7 @@ pub(crate) fn recover_table_by_job_or_name<S: MetaSnapshot>(
                 .table_at(snapshot_ts, job.schema_id, job.table_id)?
                 .ok_or_else(|| {
                     DdlPlanError::from(
-                        tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                            .gen_with_stack_by_args(&[
-                                format!("(Schema ID {})", job.schema_id).into(),
-                                format!("(Table ID {})", job.table_id).into(),
-                            ]),
+                        tidb_infoschema::err_table_not_exists(&format!("(Schema ID {})", job.schema_id), &format!("(Table ID {})", job.table_id)),
                     )
                 })?;
             (job, table)
@@ -1498,7 +1494,7 @@ pub(crate) fn recover_schema<S: MetaSnapshot>(
 ) -> Result<tidb_ddl_jobsubmit::JobSpec, DdlPlanError> {
     let db_name = if new_name.is_empty() { name } else { new_name };
     // Check the schema name does not exist.
-    if super::find_database(catalog, db_name).is_some() {
+    if catalog.schema_by_name(db_name).is_some() {
         return Err(DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_DATABASE_EXISTS
                 .gen_with_stack_by_args(&[db_name.as_str().into()]),

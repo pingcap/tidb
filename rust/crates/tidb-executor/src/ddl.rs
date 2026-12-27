@@ -90,11 +90,7 @@ pub fn create_table_in_catalog(
                 tidb_infoschema::split_table_path_pub(source, current_db)?;
             let not_exists = || {
                 DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[
-                            (&source_database).into(),
-                            (&source_name).into(),
-                        ]),
+                    tidb_infoschema::err_table_not_exists(&source_database, &source_name),
                 )
             };
             let refer = match catalog.table_in(source_database, source_name) {

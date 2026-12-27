@@ -88,10 +88,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .try_find_table(&target.database, &target.table)?
             .ok_or_else(|| {
                 PlanError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.fast_gen_by_args(&[
-                        tidb_hack::go_to_lower(&target.database).into(),
-                        (&target.table).into(),
-                    ]),
+                    tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&target.database), &target.table),
                 )
             })?
             .clone();
@@ -188,10 +185,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .try_find_table(&target.database, &target.table)?
             .ok_or_else(|| {
                 PlanError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.fast_gen_by_args(&[
-                        tidb_hack::go_to_lower(&target.database).into(),
-                        (&target.table).into(),
-                    ]),
+                    tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&target.database), &target.table),
                 )
             })?
             .clone();
@@ -411,8 +405,7 @@ pub fn resolve_insert_target(
                 return refused("sequence");
             }
             return Err(PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .fast_gen_by_args(&[tidb_hack::go_to_lower(database).into(), name.into()]),
+                tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(database), name),
             ));
         }
     };

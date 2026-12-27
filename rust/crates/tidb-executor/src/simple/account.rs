@@ -1495,8 +1495,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             || (explicit_database && catalog.schema_by_name(&database).is_none())
         {
             return Err(DriverError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[(&database).into(), table.into()]),
+                tidb_infoschema::err_table_not_exists(&database, table),
             ));
         }
         match catalog.table_info_by_name(&database, table) {
@@ -1656,7 +1655,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             return Err(DriverError::from(tidb_terror::MysqlError::unknown("miss DB name for grant privilege")));
         }
         Err(DriverError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[(&database).into(), "".into()]),
+            tidb_infoschema::err_table_not_exists(&database, ""),
         ))
     }
 
@@ -1758,14 +1757,8 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         let catalog = self.lock_catalog()?;
         // Go `getTargetSchemaAndTable`.
         let names = catalog
-            .table_in(database, table)
-            .map(crate::TableEntry::column_names)
-            .ok_or_else(|| {
-                DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[database.into(), table.into()]),
-                )
-            })?;
+            .table_by_name(database, table)
+            .map(crate::TableEntry::column_names)?;
         columns
             .iter()
             .map(|(column, mask)| {

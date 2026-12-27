@@ -916,8 +916,7 @@ pub fn overflow_shard_bits(
 /// column DML writes its value into.
 #[must_use]
 pub(crate) fn is_column_writable(column: &crate::column::Column) -> bool {
-    let state = column.read().state;
-    state != tidb_model::SchemaState::DELETE_ONLY && state != tidb_model::SchemaState::DELETE_REORGANIZATION
+    column.read().state.is_writable()
 }
 
 /// [`TableCommon::columns_mut`]'s view of Go `TableCommon.Columns`; dropping
@@ -997,9 +996,7 @@ impl TableCommon {
                 }
                 public_count += 1;
             }
-            if info.state != tidb_model::SchemaState::DELETE_ONLY
-                && info.state != tidb_model::SchemaState::DELETE_REORGANIZATION
-            {
+            if info.state.is_writable() {
                 writable_offsets.push(offset);
             }
         }
@@ -1813,12 +1810,7 @@ impl TableCommon {
     #[must_use]
     pub fn charset(&self) -> TableCharset {
         let meta = self.meta.read();
-        TableCharset {
-            charset: tidb_charset::Charset::from_name(&meta.charset)
-                .unwrap_or(TableCharset::default().charset),
-            collation: tidb_charset::Collation::from_name(&meta.collate)
-                .unwrap_or(TableCharset::default().collation),
-        }
+        TableCharset::from_names(&meta.charset, &meta.collate)
     }
 
     /// The `_tidb_rowid` allocator (the auto-ID one when they are shared).

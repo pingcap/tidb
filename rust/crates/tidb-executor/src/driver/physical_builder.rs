@@ -932,13 +932,6 @@ pub(crate) fn resolve_expressions(
         .collect()
 }
 
-/// Whether any access condition reads a correlated column.
-fn has_correlated_access(conditions: &[Expression]) -> bool {
-    conditions
-        .iter()
-        .any(|condition| !tidb_expr::simple_expr::extract_cor_columns(condition).is_empty())
-}
-
 /// Go `SubstituteCorCol2Constant` over each access condition, with the
 /// values the Apply bound for the current outer row.
 fn substitute_correlated_access(
@@ -968,7 +961,7 @@ pub(crate) fn correlated_index_range_rebuilder(
     scan: &PhysicalIndexScan,
     ctx: &crate::StmtContext,
 ) -> Option<crate::access_path::RangeRebuilder> {
-    if !has_correlated_access(&scan.access_condition) {
+    if !tidb_planner_core_operator_physicalop::have_cor_col(&scan.access_condition) {
         return None;
     }
     let (access_condition, idx_cols, idx_col_lens) =

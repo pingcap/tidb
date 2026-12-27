@@ -68,3 +68,33 @@ select ft.d, ft.a in (select fl.b from fl full outer join fr on fl.a=fr.a) from 
 => RS 100|1;300|NULL
 select max(x.b), min(x.a) from (select fl.b, fr.a from fl full outer join fr on fl.a=fr.a) x
 => RS 2|2
+## a_rename_without_a_database_is_refused_before_the_table_is_looked_up
+create database rz
+create database gone
+use gone
+drop database gone
+create table rz.t(a int)
+alter table rz.t rename to zz
+=> ERR 1046 No database selected
+alter table rz.nope rename to zz
+=> ERR 1046 No database selected
+alter table rz.nope add column b int, rename to zz
+=> ERR 1046 No database selected
+alter table nodb.nope rename to zz
+=> ERR 1046 No database selected
+alter table information_schema.tables rename to zz
+=> ERR 1046 No database selected
+prepare s from 'alter table rz.nope rename to zz'
+=> ERR 1046 No database selected
+alter table rz.nope rename to rz.zz
+=> ERR 1146 Table 'rz.nope' doesn't exist
+alter table rz.nope add constraint f foreign key (a) references p(a)
+=> ERR 1146 Table 'rz.nope' doesn't exist
+alter table rz.t exchange partition p with table u
+=> ERR 1046 No database selected
+use rz
+alter table nope rename to zz
+=> ERR 1146 Table 'rz.nope' doesn't exist
+alter table t rename to zz
+show tables
+=> RS zz

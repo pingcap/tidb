@@ -35,12 +35,9 @@ pub fn truncate_table_by_name<S: MetaSnapshot>(
     let stored = stored.read();
     // A view or a sequence has no rows to truncate and reads as missing.
     if stored.view.is_some() || stored.is_sequence() {
-        let database = find_database(&catalog, schema).expect("located above");
+        let database = catalog.schema_by_name(schema).expect("located above");
         return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                (database.read().name.original().to_owned()).into(),
-                (stored.name.original().to_owned()).into(),
-            ]),
+            tidb_infoschema::err_table_not_exists(database.read().name.original(), stored.name.original()),
         ));
     }
     // Go master `checkTableMaterializedViewConstraints`.
@@ -130,12 +127,7 @@ pub(super) fn on_truncate_table(
         return Err(cancel_ddl_job(
             active,
             DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(
-                    &[
-                        (schema.clone()).into(),
-                        (info.name.original().to_owned()).into(),
-                    ],
-                ),
+                tidb_infoschema::err_table_not_exists(&schema, info.name.original()),
             ),
         ));
     }

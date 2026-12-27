@@ -190,6 +190,15 @@ pub struct RuleContext<'a> {
     pub access_path_resolver: &'a dyn AccessPathResolver,
 }
 
+impl RuleContext<'_> {
+    /// Go `SessionVars.StmtCtx.SetHintWarning`.
+    pub fn set_hint_warning(&self, message: &str) {
+        if let Some(sink) = self.hint_warning_sink {
+            sink.set_hint_warning(message);
+        }
+    }
+}
+
 /// Go `utilfuncp.GetPossibleAccessPaths` (`core_init.go` registers core's
 /// `getPossibleAccessPaths`): a table's public paths filtered by its index
 /// hints.

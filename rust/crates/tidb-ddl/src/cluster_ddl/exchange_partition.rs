@@ -717,8 +717,7 @@ fn writable_constraint_exprs(table: &TableInfo) -> Vec<String> {
             });
             (valid
                 && constraint.enforced
-                && constraint.state != SchemaState::DELETE_ONLY
-                && constraint.state != SchemaState::DELETE_REORGANIZATION)
+                && constraint.state.is_writable())
                 .then(|| constraint.expr_string.clone())
         })
         .collect()

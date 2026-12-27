@@ -26,6 +26,9 @@ go_answers! { "fix_a16_go.txt":
     a_full_outer_join_answers_null_for_not_null_columns,
     /// A join above it derives `IS NOT NULL` for a key that side declares NOT NULL.
     a_join_above_a_full_outer_join_filters_its_null_keys,
+    /// ALTER TABLE … RENAME to an unqualified name needs a current database
+    /// before the table is looked up or its privileges are checked.
+    a_rename_without_a_database_is_refused_before_the_table_is_looked_up,
 }
 
 /// The configuration's `initialize-sql-file` over a file holding `text`; both

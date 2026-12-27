@@ -63,10 +63,7 @@ pub fn alter_table_mode_by_id<S: MetaSnapshot>(
         // Go `is.TableByID`: the table by its ID alone.
         let Some(stored) = catalog.table_info_by_id(table_id) else {
             return Err(DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                    schema_name.original().into(),
-                    format!("TableID: {table_id}").into(),
-                ]),
+                tidb_infoschema::err_table_not_exists(schema_name.original(), &format!("TableID: {table_id}")),
             ));
         };
         let stored = stored.read();

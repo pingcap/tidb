@@ -276,12 +276,7 @@ impl Database {
     /// server default, as the loader always did.
     fn charset(&self) -> TableCharset {
         let info = self.info.read();
-        TableCharset {
-            charset: tidb_charset::Charset::from_name(&info.charset)
-                .unwrap_or(TableCharset::default().charset),
-            collation: tidb_charset::Collation::from_name(&info.collate)
-                .unwrap_or(TableCharset::default().collation),
-        }
+        TableCharset::from_names(&info.charset, &info.collate)
     }
 
     /// Go `DBInfo.PlacementPolicyRef`.
@@ -1105,6 +1100,12 @@ pub enum TableEntry {
     /// why `SELECT * FROM <sequence>` and `DROP TABLE <sequence>` are
     /// errors rather than name-not-found.
     Sequence(SequenceDef),
+}
+
+/// Go `ErrTableNotExists.FastGenByArgs(schema, table)`.
+#[must_use]
+pub fn err_table_not_exists(schema: &str, table: &str) -> tidb_terror::TerrorError {
+    infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[schema.into(), table.into()])
 }
 
 impl TableEntry {
@@ -2529,6 +2530,30 @@ impl SessionExtendedInfoSchema {
     #[must_use]
     pub fn table_in(&self, database: &str, name: &str) -> Option<&TableEntry> {
         self.get_in(database, name)
+    }
+
+    /// Go `SessionExtendedInfoSchema.TableByName`.
+    ///
+    /// # Errors
+    /// Go `ErrTableNotExists`.
+    pub fn table_by_name(&self, schema: &str, table: &str) -> Result<&TableEntry, tidb_terror::TerrorError> {
+        self.get_in(schema, table).ok_or_else(|| err_table_not_exists(schema, table))
+    }
+
+    /// [`Self::table_by_name`] for a reader of stored rows, to which a view
+    /// or a sequence is no table.
+    ///
+    /// # Errors
+    /// Go `ErrTableNotExists`.
+    pub fn base_table_by_name(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Result<&Arc<crate::TableCommon>, tidb_terror::TerrorError> {
+        match self.get_in(schema, table) {
+            Some(TableEntry::Kv(table)) => Ok(table),
+            _ => Err(err_table_not_exists(schema, table)),
+        }
     }
 
     /// The base table selected by a retained physical access node.

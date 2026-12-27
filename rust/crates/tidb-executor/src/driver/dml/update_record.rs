@@ -84,8 +84,7 @@ impl<'a> UpdateRecords<'a> {
         let on_dup = matches!(generation, GeneratedWrite::OnDuplicate { .. });
         let entry = catalog.get_in(database, name).ok_or_else(|| {
             DriverError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
+                tidb_infoschema::err_table_not_exists(&database, &name),
             )
         })?;
         if equal_datums_as_binary(old, new)? {

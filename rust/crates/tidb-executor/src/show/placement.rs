@@ -175,8 +175,7 @@ pub fn placement_table<'a>(
 ) -> Result<(String, String, &'a TableEntry), DriverError> {
     let missing = || {
         DriverError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(&database).into(), (&table_name).into()]),
+            tidb_infoschema::err_table_not_exists(&database, &table_name),
         )
     };
     let Some(entry) = catalog.table_in(database, table_name) else {

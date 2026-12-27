@@ -297,7 +297,7 @@ pub(super) fn on_drop_index(
         .collect();
     let original_state = indexes[0].read().state;
     // Go: a multi-schema sub-job stops at its revertible point first.
-    if !active.job.is_rollingback() && is_revertible_sub_job(&active.job) {
+    if !active.job.is_rollingback() && active.job.is_revertible_sub_job() {
         active.job.mark_non_revertible();
         active.job.schema_state = original_state;
         let write = update_version_and_table_info(txn, active, database_id, &mut info, false, start_ts)?;

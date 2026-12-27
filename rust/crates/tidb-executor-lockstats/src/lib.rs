@@ -216,8 +216,7 @@ fn user_table<'a>(
 ) -> Result<tidb_model::GoShared<TableInfo>, ClusterStatsLockError> {
     catalog.table_info_by_name(schema, table).map(|(_, table)| table).ok_or_else(|| {
         ClusterStatsLockError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema.into(), table.into()]),
+            tidb_infoschema::err_table_not_exists(schema, table),
         )
     })
 }

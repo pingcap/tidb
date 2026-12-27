@@ -843,7 +843,7 @@ pub(crate) fn alter_table_attributes<S: MetaSnapshot>(
     let mut warnings = Vec::new();
     let mut shared_policy: Option<String> = None;
     let (action, schema, table, args) = {
-        let Some(database) = find_database(catalog, schema) else {
+        let Some(database) = catalog.schema_by_name(schema) else {
             return Err(DdlPlanError::from(
                 tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                     .gen_with_stack_by_args(&[(schema.clone()).into()]),
@@ -896,7 +896,7 @@ pub(crate) fn alter_table_partition_attributes<S: MetaSnapshot>(
     let mut warnings = Vec::new();
     let mut shared_policy: Option<String> = None;
     let (action, schema, table, args) = {
-        let Some(database) = find_database(catalog, schema) else {
+        let Some(database) = catalog.schema_by_name(schema) else {
             return Err(DdlPlanError::from(
                 tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                     .gen_with_stack_by_args(&[(schema.clone()).into()]),
@@ -1613,7 +1613,7 @@ fn rebase_auto_increment_counter<S: MetaSnapshot>(
 fn revertible_point(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Option<PersistedDdlActionStep> {
-    if !is_revertible_sub_job(&active.job) {
+    if !active.job.is_revertible_sub_job() {
         return None;
     }
     active.job.mark_non_revertible();
@@ -1629,7 +1629,7 @@ pub(super) fn revertible_point_with_table(
     with_check: bool,
     start_ts: u64,
 ) -> Result<Option<PersistedDdlActionStep>, DdlPlanError> {
-    if !is_revertible_sub_job(&active.job) {
+    if !active.job.is_revertible_sub_job() {
         return Ok(None);
     }
     active.job.mark_non_revertible();

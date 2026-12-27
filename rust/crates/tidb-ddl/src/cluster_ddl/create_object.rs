@@ -41,7 +41,7 @@ pub fn create_view<S: MetaSnapshot>(
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
     let mut warnings = Vec::new();
     let built = {
-        let Some(database) = find_database(&catalog, schema) else {
+        let Some(database) = catalog.schema_by_name(schema) else {
             return Err(DdlPlanError::from(
                 tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                     .gen_with_stack_by_args(&[(schema.to_owned()).into()]),
@@ -241,7 +241,7 @@ pub(crate) fn create_table_with_info_job<S: MetaSnapshot>(
     warnings: &mut Vec<tidb_context::SqlWarn>,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let on_exist = config.on_exist;
-    let Some(database) = find_database(catalog, schema) else {
+    let Some(database) = catalog.schema_by_name(schema) else {
         return Err(DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                 .gen_with_stack_by_args(&[(schema.to_owned()).into()]),
@@ -494,7 +494,7 @@ fn build_create_table_like_info(
     // consequently reported as a missing table.
     let source = resolve_like_source(catalog, source_schema, source_table)?;
     let source = source.read();
-    let Some(database) = find_database(catalog, schema) else {
+    let Some(database) = catalog.schema_by_name(schema) else {
         return Err(DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                 .gen_with_stack_by_args(&[(schema.to_owned()).into()]),
@@ -559,14 +559,9 @@ pub fn resolve_like_source<'catalog>(
 ) -> Result<GoShared<TableInfo>, DdlPlanError> {
     // Go `is.TableByName`: a missing source database is reported as a
     // missing table.
-    let Some((_, source)) = catalog.table_info_by_name(source_schema, source_table) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                (source_schema.to_owned()).into(),
-                (source_table.to_owned()).into(),
-            ]),
-        ));
-    };
+    let (_, source) = catalog
+        .table_info_by_name(source_schema, source_table)
+        .ok_or_else(|| tidb_infoschema::err_table_not_exists(&source_schema, &source_table))?;
     Ok(source)
 }
 
@@ -827,14 +822,13 @@ fn build_alter_sequence_job(
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     // Go's preprocessor resolves the name before the executor runs, so a
     // missing sequence or database is 1146, IF EXISTS or not.
-    let found = find_database(catalog, schema).and_then(|database| {
+    let found = catalog.schema_by_name(schema).and_then(|database| {
         let stored = find_table(catalog, &database.read(), name)?;
         Some((database, stored))
     });
     let Some((database, stored)) = found else {
         return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema.into(), name.into()]),
+            tidb_infoschema::err_table_not_exists(schema, name),
         ));
     };
     let stored = stored.read();

@@ -337,7 +337,7 @@ impl Default for TaskBase {
             priority: 0,
             required_slots: 0,
             target_scope: String::new(),
-            create_time: go_zero_time(),
+            create_time: tidb_go_time_layout::go_zero_time(),
             max_node_count: 0,
             extra_params: ExtraParams::default(),
             keyspace: String::new(),
@@ -405,13 +405,6 @@ impl fmt::Display for TaskBase {
     }
 }
 
-/// Go's zero `time.Time` (0001-01-01 UTC), which the proto values default
-/// to.
-#[must_use]
-pub fn go_zero_time() -> DateTime<FixedOffset> {
-    DateTime::parse_from_rfc3339("0001-01-01T00:00:00Z").expect("Go's zero time is valid RFC3339")
-}
-
 /// Go `Task`: the task of the distributed framework.
 #[derive(Debug, Clone)]
 pub struct Task {
@@ -440,8 +433,8 @@ impl Default for Task {
         Self {
             base: TaskBase::default(),
             scheduler_id: String::new(),
-            start_time: go_zero_time(),
-            state_update_time: go_zero_time(),
+            start_time: tidb_go_time_layout::go_zero_time(),
+            state_update_time: tidb_go_time_layout::go_zero_time(),
             meta: Vec::new(),
             error: None,
             modify_param: ModifyParam::default(),

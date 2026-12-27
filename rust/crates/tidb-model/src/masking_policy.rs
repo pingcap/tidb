@@ -14,7 +14,7 @@
 
 //! `pkg/meta/model/masking_policy.go`: the masking-policy metadata.
 
-use chrono::{DateTime, FixedOffset, TimeZone};
+use chrono::{DateTime, FixedOffset};
 use tidb_ast::{CiString, MaskingPolicyRestrictOps};
 
 use crate::schema_state::SchemaState;
@@ -170,14 +170,6 @@ impl<'de> serde::Deserialize<'de> for MaskingPolicyType {
     }
 }
 
-fn go_zero_time() -> DateTime<FixedOffset> {
-    FixedOffset::east_opt(0)
-        .expect("UTC offset exists")
-        .with_ymd_and_hms(1, 1, 1, 0, 0, 0)
-        .single()
-        .expect("Go zero time is representable")
-}
-
 fn restrict_ops_is_empty(value: &MaskingPolicyRestrictOps) -> bool {
     value.is_empty()
 }
@@ -239,8 +231,8 @@ impl Default for MaskingPolicyInfo {
             status: MaskingPolicyStatus::default(),
             masking_type: MaskingPolicyType::default(),
             restrict_ops: MaskingPolicyRestrictOps::default(),
-            created_at: go_zero_time(),
-            updated_at: go_zero_time(),
+            created_at: tidb_go_time_layout::go_zero_time(),
+            updated_at: tidb_go_time_layout::go_zero_time(),
             created_by: String::new(),
             updated_by: String::new(),
             state: SchemaState::default(),
@@ -352,6 +344,7 @@ pub fn clone_masking_policy_info(policy: Option<&MaskingPolicyInfo>) -> Option<M
 mod tests {
     use chrono::Timelike as _;
     use super::*;
+    use chrono::TimeZone as _;
     use crate::serde_helpers::to_go_json;
 
     // Go's MaskingPolicyStatus.String() switch, plus the "" default and the
@@ -435,7 +428,7 @@ mod tests {
             status: MaskingPolicyStatus::ENABLED,
             masking_type: MaskingPolicyType::MASK_FULL,
             restrict_ops: MaskingPolicyRestrictOps::from_bits(u64::MAX),
-            created_at: go_zero_time(),
+            created_at: tidb_go_time_layout::go_zero_time(),
             updated_at,
             created_by: "creator".to_owned(),
             updated_by: "updater".to_owned(),

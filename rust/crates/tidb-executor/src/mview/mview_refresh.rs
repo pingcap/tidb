@@ -1035,8 +1035,7 @@ fn check_mv_refresh_out_of_place_mlog_schema<S: MvSession>(
     };
     let not_exists = |table: &str| {
         DriverError::Mysql(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema.to_owned().into(), table.to_owned().into()]),
+            &tidb_infoschema::err_table_not_exists(schema, table),
         ))
     };
     let current = get_table(mview.id)?.ok_or_else(|| not_exists(mview.name.original()))?;
@@ -1077,8 +1076,7 @@ fn check_mv_refresh_complete_in_place_target<S: MvSession>(
         };
         let Some(current) = current else {
             return Err(DriverError::Mysql(MysqlError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[schema.to_owned().into(), name.to_owned().into()]),
+                &tidb_infoschema::err_table_not_exists(schema, name),
             )));
         };
         if current.read().materialized_view_base.as_ref().is_some_and(|base| base.read().mlog_id != 0) {
@@ -1383,12 +1381,9 @@ pub trait MviewRefreshExec: MvSession {
                 &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[schema.into()]),
             )));
         }
-        let Some((_, table)) = catalog.table_info_by_name(&schema, &view) else {
-            return Err(DriverError::Mysql(MysqlError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[schema.into(), view.into()]),
-            )));
-        };
+        let (_, table) = catalog
+            .table_info_by_name(&schema, &view)
+            .ok_or_else(|| tidb_infoschema::err_table_not_exists(&schema, &view))?;
         let table = table.read().clone_like_go();
         let Some(info) = table.materialized_view.as_ref().map(|info| info.read().clone()) else {
             return Err(DriverError::Mysql(MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(

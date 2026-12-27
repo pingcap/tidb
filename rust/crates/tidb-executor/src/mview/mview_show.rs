@@ -59,7 +59,7 @@ fn database_not_exists(schema: &str) -> DriverError {
 /// Go `ShowExec.getTable`'s `ErrTableNotExists`.
 fn table_not_exists(schema: &str, name: &str) -> DriverError {
     DriverError::Mysql(MysqlError::from_terror(
-        &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[schema.to_owned().into(), name.to_owned().into()]),
+        &tidb_infoschema::err_table_not_exists(schema, name),
     ))
 }
 

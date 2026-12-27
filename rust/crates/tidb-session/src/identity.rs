@@ -1989,8 +1989,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
             }
         }
         Err(PlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
+            tidb_infoschema::err_table_not_exists(&database, &name),
         ))
     }
 
@@ -2003,13 +2002,9 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
             .map_err(|_| PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
         let shared = self.lock_catalog().map_err(|error| PlanError::internal(error.to_string()))?;
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
-        match catalog.table_in(database, name) {
-            Some(tidb_infoschema::TableEntry::Kv(table)) => Ok(Some(table.meta())),
-            Some(_) => Ok(None),
-            None => Err(PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[database.into(), name.into()]),
-            )),
+        match catalog.table_by_name(database, name)? {
+            tidb_infoschema::TableEntry::Kv(table) => Ok(Some(table.meta())),
+            _ => Ok(None),
         }
     }
 

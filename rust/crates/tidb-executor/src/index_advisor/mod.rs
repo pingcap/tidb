@@ -193,8 +193,7 @@ impl<S: RecommendIndexExec> SessionOptimizer<'_, S> {
                     .collect()),
                 Some(_) => Ok(Vec::new()),
                 None => Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[(&schema).into(), (&table).into()]),
+                    tidb_infoschema::err_table_not_exists(&schema, &table),
                 )),
             })
     }
@@ -316,17 +315,7 @@ impl<S: RecommendIndexExec> Optimizer for SessionOptimizer<'_, S> {
 
     fn prefix_contain_index(&mut self, index: &Index) -> Result<bool> {
         self.session.with_catalog_mut(|catalog| {
-            let Some(crate::TableEntry::Kv(table)) =
-                catalog.table_in(&index.schema_name, &index.table_name)
-            else {
-                return Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[
-                            (&index.schema_name).into(),
-                            (&index.table_name).into(),
-                        ]),
-                ));
-            };
+            let table = catalog.base_table_by_name(&index.schema_name, &index.table_name)?;
             for stored in table.indexes() {
                 if stored.column_offsets.len() < index.columns.len() {
                     continue;
@@ -389,13 +378,7 @@ impl<S: RecommendIndexExec> Optimizer for SessionOptimizer<'_, S> {
 
     fn index_name_exist(&mut self, schema: &str, table: &str, index_name: &str) -> Result<bool> {
         self.session.with_catalog_mut(|catalog| {
-            let Some(crate::TableEntry::Kv(stored)) = catalog.table_in(schema, table)
-            else {
-                return Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[(&schema).into(), (&table).into()]),
-                ));
-            };
+            let stored = catalog.base_table_by_name(&schema, &table)?;
             Ok(stored
                 .indexes()
                 .iter()
@@ -406,13 +389,7 @@ impl<S: RecommendIndexExec> Optimizer for SessionOptimizer<'_, S> {
     fn est_index_size(&mut self, database: &str, table: &str, columns: &[String]) -> Result<f64> {
         let stats_handle = self.session.stats_handle();
         self.session.with_catalog_mut(|catalog| {
-            let Some(crate::TableEntry::Kv(stored)) = catalog.table_in(database, table)
-            else {
-                return Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[(&database).into(), (&table).into()]),
-                ));
-            };
+            let stored = catalog.base_table_by_name(&database, &table)?;
             let statistics = catalog.table_statistics_in(&stats_handle, stored.table_id());
             let row_count = statistics
                 .as_ref()

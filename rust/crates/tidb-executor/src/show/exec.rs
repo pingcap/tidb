@@ -456,12 +456,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         // temporary table of the same name does not shadow either.
         let include_local = !want_sequence && !want_view;
         let shown = self.with_catalog_scope(include_local, |catalog| {
-            let Some(entry) = catalog.table_in(&database, &table_name) else {
-                return Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&table_name).into()]),
-                ));
-            };
+            let entry = catalog.table_by_name(&tidb_hack::go_to_lower(&database), &table_name)?;
             // Go prints the object's stored name (`TableInfo.Name.O`), not the
             // name as written.
             let wrong_object = match entry {
@@ -544,8 +539,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         let ids = self.with_catalog_mut(|catalog| {
             let Some(entry) = catalog.persistent_table_in(database, table_name) else {
                 return Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&table_name).into()]),
+                    tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&database), &table_name),
                 ));
             };
             // Go gives every table without an integer primary key a row id
@@ -784,15 +778,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 let table_name = contents.table_name.clone().unwrap_or_default();
                 self.require_any_table_privilege(&database, &table_name, tidb_privilege::all_priv_mask())?;
                 self.with_catalog_mut(|catalog| {
-                    let Some(entry) = catalog.table_in(&database, &table_name) else {
-                        return Err(DriverError::from(
-                            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                                .gen_with_stack_by_args(&[
-                                    tidb_hack::go_to_lower(&database).into(),
-                                    (&table_name).into(),
-                                ]),
-                        ));
-                    };
+                    let entry = catalog.table_by_name(&tidb_hack::go_to_lower(&database), &table_name)?;
                     let table = match entry {
                         crate::TableEntry::Kv(table) => table,
                         // A view's `TableInfo` carries no indexes (Go answers
@@ -918,12 +904,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         self.require_any_table_privilege(&database, &table_name, tidb_privilege::all_column_privs_mask())?;
         let ctx = self.statement_context(false);
         let rows = self.with_catalog_mut(|catalog| {
-            let Some(entry) = catalog.table_in(&database, &table_name) else {
-                return Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&table_name).into()]),
-                ));
-            };
+            let entry = catalog.table_by_name(&tidb_hack::go_to_lower(&database), &table_name)?;
             if let crate::TableEntry::View(view) = entry {
                 // Go re-plans the body here (`tryFillViewColumnType`), so the
                 // types reported are the ones the base tables have now, and a
@@ -1738,15 +1719,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     fn show_masking_policies_rows(&mut self, database: &str, table_name: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
         let (table_id, stored_name) = {
             let catalog = self.lock_catalog()?;
-            match catalog.table_in(database, table_name) {
-                Some(crate::TableEntry::Kv(table)) => (table.table_id(), table.name().to_owned()),
-                _ => {
-                    return Err(DriverError::from(
-                        tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                            .gen_with_stack_by_args(&[database.into(), table_name.into()]),
-                    ))
-                }
-            }
+            let table = catalog.base_table_by_name(database, table_name)?;
+            (table.table_id(), table.name().to_owned())
         };
         if let Some((_, user, host)) = self.privilege_context() {
             let privileges = tidb_mysql::InsertPriv.0

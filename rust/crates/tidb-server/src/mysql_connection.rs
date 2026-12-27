@@ -3898,9 +3898,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                 // either, so inventing numbers here would report a fiction the
                 // server cannot back.
                 Command::Statistics => {
-                    let uptime = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |since| since.as_secs() as i64)
+                    let uptime = tidb_goruntime::time::unix_now()
                         .saturating_sub(crate::real_tikv_node::server_start_unix_timestamp())
                         .max(0);
                     let line = format!(

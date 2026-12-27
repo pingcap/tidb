@@ -23,7 +23,7 @@
 
 use tidb_datatype::DatumRow as _;
 use tidb_goruntime::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tidb_ast::CiString;
 use tidb_datatype::Datum;
@@ -323,12 +323,6 @@ fn lookup_registration<'a>(
     )
 }
 
-fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
-
 fn str_arg(s: &str) -> SqlArg<'_> {
     SqlArg::String(s.as_bytes())
 }
@@ -557,7 +551,7 @@ impl Registry {
                     se.exec_restricted_sql(
                         ctx,
                         RESUME_TASK_BY_ID_SQL,
-                        &[SqlArg::Signed(now_unix()), SqlArg::Unsigned(existing)],
+                        &[SqlArg::Signed(tidb_goruntime::time::unix_now()), SqlArg::Unsigned(existing)],
                     )
                     .map_err(|e| errors::annotate(e, "failed to resume paused task"))?;
                     tidb_log::info(
@@ -578,7 +572,7 @@ impl Registry {
                     format!("task with ID {existing} exists but is in unexpected state: {status}"),
                 ));
             }
-            let now = now_unix();
+            let now = tidb_goruntime::time::unix_now();
             let (insert_sql, insert_args) = if info.route_strings.is_empty() {
                 (
                     LEGACY_CREATE_NEW_TASK_SQL,
