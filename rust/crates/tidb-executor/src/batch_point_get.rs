@@ -165,15 +165,28 @@ impl BatchPointGetExec {
     ) -> Result<(Vec<TableHandle>, Vec<Option<tidb_kv::Key>>, Vec<tidb_kv::Key>), ExecError> {
         let zone = self.decode_context.zone().clone();
         if is_common_handle_read(&self.table, index_id) {
-            let handles = index_values
-                .iter()
-                .filter(|values| !values.iter().any(Datum::is_null))
-                .map(|values| {
+            let mut kept_partitions = self
+                .partition_ids
+                .as_ref()
+                .filter(|ids| ids.len() == index_values.len())
+                .map(|_| Vec::with_capacity(index_values.len()));
+            let mut handles = Vec::with_capacity(index_values.len());
+            for (i, values) in index_values.iter().enumerate() {
+                if values.iter().any(Datum::is_null) {
+                    continue;
+                }
+                handles.push(
                     self.table
                         .common_handle_from_values(values, &zone)
-                        .map_err(|error| ExecError::unsupported(format!("common primary key encoding failed: {error:?}")))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+                        .map_err(|error| ExecError::unsupported(format!("common primary key encoding failed: {error:?}")))?,
+                );
+                if let (Some(kept), Some(ids)) = (&mut kept_partitions, &self.partition_ids) {
+                    kept.push(ids[i]);
+                }
+            }
+            if let Some(kept) = kept_partitions {
+                self.partition_ids = Some(kept);
+            }
             return Ok((handles, Vec::new(), Vec::new()));
         }
         let keys = self

@@ -530,3 +530,227 @@ fn a_locking_point_read_leaves_an_index_dropped_during_the_transaction() {
     }
     rows(&mut writer, "set global tidb_enable_metadata_lock = 1");
 }
+
+/// Prepared tuple IN ... FOR UPDATE on a HASH-partitioned clustered common
+/// handle table must route to the target partitions, populate the pessimistic
+/// lock cache, and let subsequent point UPDATEs reuse locked values without
+/// issuing redundant Get/BatchGet RPCs.
+#[test]
+fn prepared_partition_batch_reroutes_locked_common_handles() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 461);
+    for sql in [
+        "set tidb_enable_prepared_plan_cache = 1",
+        "set tidb_partition_prune_mode = 'dynamic'",
+        "create table stock (w int, i int, qty int, primary key (w, i) clustered) partition by hash(w) partitions 4",
+        "insert into stock values (1,10,11), (2,10,22), (3,20,33)",
+        "prepare stmt from 'select w, qty from stock where (w, i) in ((?, ?), (?, ?)) for update'",
+        "set @a = 1, @b = 10, @c = 4, @d = 10",
+        "begin pessimistic",
+    ] {
+        rows(&mut tk, sql);
+    }
+    let id = displayed(rows(&mut tk, "select connection_id()"))[0][0].clone();
+    let execute = "execute stmt using @a, @b, @c, @d";
+    assert_eq!(displayed(rows(&mut tk, execute)), [["1", "11"]]);
+    let plan = displayed(rows(&mut tk, &format!("explain for connection {id}")));
+    assert!(plan[0][0].starts_with("Batch_Point_Get_"), "{plan:?}");
+
+    // Duplicate handle execution hits the cached plan and deduplicates in place
+    // as Go does; the next 2-key execution replans once (`IndexValue length diff`)
+    // and subsequent 2-key executions hit the cache again.
+    rows(&mut tk, "set @c = 1");
+    assert_eq!(displayed(rows(&mut tk, execute)), [["1", "11"]]);
+    assert_eq!(displayed(rows(&mut tk, "select @@last_plan_from_cache")), [["1"]]);
+    rows(&mut tk, "set @c = 4");
+    assert_eq!(displayed(rows(&mut tk, execute)), [["1", "11"]]);
+    assert_eq!(displayed(rows(&mut tk, "select @@last_plan_from_cache")), [["0"]]);
+
+    rows(&mut tk, "set @a = 2, @c = 3, @d = 20");
+    // Match record keys across requests to ignore unrelated metadata reads.
+    #[derive(Default)]
+    struct Requests {
+        locked: std::collections::HashSet<Vec<u8>>,
+        read: std::collections::HashSet<Vec<u8>>,
+    }
+    let requests = Arc::new(tidb_goruntime::sync::Mutex::new(Requests::default()));
+    let sent = Arc::clone(&requests);
+    stack.rpc.set_send_hook(Some(Arc::new(move |request| {
+        use tikv_client::proto::kvrpcpb;
+        let any = request.as_any();
+        let mut sent = sent.lock().unwrap();
+        if let Some(lock) = any.downcast_ref::<kvrpcpb::PessimisticLockRequest>() {
+            if lock.return_values {
+                sent.locked
+                    .extend(lock.mutations.iter().map(|m| logical_rpc_key(&m.key).to_vec()));
+            }
+        } else if let Some(get) = any.downcast_ref::<kvrpcpb::GetRequest>() {
+            sent.read.insert(logical_rpc_key(&get.key).to_vec());
+        } else if let Some(get) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+            sent.read
+                .extend(get.keys.iter().map(|key| logical_rpc_key(key).to_vec()));
+        }
+    })));
+    let mut result = displayed(rows(&mut tk, execute));
+    result.sort();
+    assert_eq!(result, [["2", "22"], ["3", "33"]]);
+    assert_eq!(displayed(rows(&mut tk, "select @@last_plan_from_cache")), [["1"]]);
+    assert_eq!(requests.lock().unwrap().locked.len(), 2);
+    rows(&mut tk, "update stock set qty = qty - 1 where w = 2 and i = 10");
+    rows(&mut tk, "update stock set qty = qty - 1 where w = 3 and i = 20");
+    stack.rpc.set_send_hook(None);
+    {
+        let sent = requests.lock().unwrap();
+        assert!(sent.locked.is_disjoint(&sent.read), "fetched a locked row twice");
+    }
+    rows(&mut tk, "commit");
+    assert_eq!(
+        displayed(rows(&mut tk, "select qty from stock order by w")),
+        [["11"], ["21"], ["32"]]
+    );
+}
+
+/// Prepared single-row `Point_Get ... FOR UPDATE` on a HASH-partitioned
+/// clustered common-handle table must lock the routed physical partition key
+/// (blocking `FOR UPDATE NOWAIT` from another session) and supply the cached
+/// value to a subsequent point `UPDATE` with zero extra `Get` RPCs.
+#[test]
+fn prepared_partition_point_get_locks_and_reuses_common_handle() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 463);
+    let mut contender = session(&stack, 464);
+    for sql in [
+        "set tidb_enable_prepared_plan_cache = 1",
+        "set tidb_partition_prune_mode = 'dynamic'",
+        "create table stock_pt (w int, i int, qty int, primary key (w, i) clustered) partition by hash(w) partitions 4",
+        "insert into stock_pt values (1,10,11), (2,10,22), (3,20,33)",
+        "prepare stmt from 'select w, qty from stock_pt where w = ? and i = ? for update'",
+        "set @w = 1, @i = 10",
+        "begin pessimistic",
+    ] {
+        rows(&mut tk, sql);
+    }
+    let id = displayed(rows(&mut tk, "select connection_id()"))[0][0].clone();
+    let execute = "execute stmt using @w, @i";
+    assert_eq!(displayed(rows(&mut tk, execute)), [["1", "11"]]);
+    let plan = displayed(rows(&mut tk, &format!("explain for connection {id}")));
+    assert!(plan[0][0].starts_with("Point_Get_"), "expected Point_Get plan, got {plan:?}");
+
+    rows(&mut tk, "set @w = 2, @i = 10");
+    #[derive(Default)]
+    struct Requests {
+        locked: std::collections::HashSet<Vec<u8>>,
+        read: std::collections::HashSet<Vec<u8>>,
+    }
+    let requests = Arc::new(tidb_goruntime::sync::Mutex::new(Requests::default()));
+    let sent = Arc::clone(&requests);
+    stack.rpc.set_send_hook(Some(Arc::new(move |request| {
+        use tikv_client::proto::kvrpcpb;
+        let any = request.as_any();
+        let mut sent = sent.lock().unwrap();
+        if let Some(lock) = any.downcast_ref::<kvrpcpb::PessimisticLockRequest>() {
+            if lock.return_values {
+                sent.locked
+                    .extend(lock.mutations.iter().map(|m| logical_rpc_key(&m.key).to_vec()));
+            }
+        } else if let Some(get) = any.downcast_ref::<kvrpcpb::GetRequest>() {
+            sent.read.insert(logical_rpc_key(&get.key).to_vec());
+        } else if let Some(get) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+            sent.read
+                .extend(get.keys.iter().map(|key| logical_rpc_key(key).to_vec()));
+        }
+    })));
+    assert_eq!(displayed(rows(&mut tk, execute)), [["2", "22"]]);
+    assert_eq!(displayed(rows(&mut tk, "select @@last_plan_from_cache")), [["1"]]);
+    assert_eq!(
+        requests.lock().unwrap().locked.len(),
+        1,
+        "Point_Get FOR UPDATE on partitioned common handle must lock the routed record key"
+    );
+    rows(&mut tk, "update stock_pt set qty = qty - 1 where w = 2 and i = 10");
+    stack.rpc.set_send_hook(None);
+    {
+        let sent = requests.lock().unwrap();
+        assert!(sent.locked.is_disjoint(&sent.read), "fetched a locked row twice");
+    }
+
+    // Verify the pessimistic lock on partition key (2, 10) actually blocks another session.
+    rows(&mut contender, "begin pessimistic");
+    let err = match contender
+        .node_conn()
+        .execute("select qty from stock_pt where w = 2 and i = 10 for update nowait")
+    {
+        Ok(mut result) => {
+            use crate::domain::resultset_source::ResultSetSource as _;
+            let source = result.source();
+            let err = source
+                .next_batch(8)
+                .expect_err("contender must observe the pessimistic lock on the routed partition key");
+            let _ = source.close();
+            err
+        }
+        Err(err) => err.into(),
+    };
+    assert_eq!(err.code, 3572, "unexpected error: {err:?}");
+    rows(&mut contender, "rollback");
+
+    rows(&mut tk, "commit");
+    assert_eq!(
+        displayed(rows(&mut tk, "select qty from stock_pt order by w")),
+        [["11"], ["21"], ["33"]]
+    );
+}
+
+#[test]
+fn prepared_partition_batch_prunes_the_current_keys() {
+    for ddl in [
+        "create table t (a int primary key clustered) partition by range(a) \
+         (partition p0 values less than (10), partition p1 values less than (20))",
+        "create table t (a int, unique key idx(a)) partition by list(a) \
+         (partition p0 values in (1, 2), partition p1 values in (11, 12))",
+    ] {
+        let (stack, _users) = cop_backed_stack();
+        let mut tk = session(&stack, 462);
+        for sql in [
+            "set tidb_enable_prepared_plan_cache = 1",
+            "set tidb_partition_prune_mode = 'dynamic'",
+            ddl,
+            "insert into t values (1), (11)",
+            "prepare stmt from 'select a from t where a in (?, ?)'",
+            "set @a = 1, @b = 11",
+        ] {
+            rows(&mut tk, sql);
+        }
+        let id = displayed(rows(&mut tk, "select connection_id()"))[0][0].clone();
+        let execute = "execute stmt using @a, @b";
+        let mut first = displayed(rows(&mut tk, execute));
+        first.sort();
+        assert_eq!(first, [["1"], ["11"]]);
+        let plan = displayed(rows(&mut tk, &format!("explain for connection {id}")));
+        assert!(plan[0][0].starts_with("Batch_Point_Get_"), "{ddl}: {plan:?}");
+
+        // One key pruned out hits the cached 2-key plan and prunes in place.
+        rows(&mut tk, "set @a = 25, @b = 11");
+        assert_eq!(displayed(rows(&mut tk, execute)), [["11"]]);
+        assert_eq!(displayed(rows(&mut tk, "select @@last_plan_from_cache")), [["1"]]);
+
+        // As in Go, the execution immediately following a pruned batch replans
+        // once (`Handles/IndexValue length diff`); an all-pruned execution
+        // leaves the cached 2-key plan intact so the next hit reuses it.
+        rows(&mut tk, "set @a = 1, @b = 11");
+        let mut both = displayed(rows(&mut tk, execute));
+        both.sort();
+        assert_eq!(both, [["1"], ["11"]]);
+        assert_eq!(displayed(rows(&mut tk, "select @@last_plan_from_cache")), [["0"]]);
+
+        rows(&mut tk, "set @a = 25, @b = 26");
+        assert!(rows(&mut tk, execute).is_empty());
+        assert_eq!(displayed(rows(&mut tk, "select @@last_plan_from_cache")), [["1"]]);
+
+        rows(&mut tk, "set @a = 11, @b = 1");
+        let mut reused = displayed(rows(&mut tk, execute));
+        reused.sort();
+        assert_eq!(reused, [["1"], ["11"]]);
+        assert_eq!(displayed(rows(&mut tk, "select @@last_plan_from_cache")), [["1"]]);
+    }
+}
