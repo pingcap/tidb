@@ -43,6 +43,10 @@ Rules for performance work:
 - `ALTER TABLE t ADD FOREIGN KEY ((a + 1)) REFERENCES ...` fails with 1105 "runtime
   error: invalid memory address or nil pointer dereference": `CreateForeignKey` reads
   the column of a key part that has none. Rust answers 1072, as Go does in CREATE TABLE.
+- `ALTER TABLE t PARTITION BY SYSTEM_TIME ...` on a table without partitions warns
+  "treat as normal table" and leaves it as `PARTITION BY NONE ()` with the job's
+  intermediate partition `pFullTable`, a definition no server parses. Rust refuses the
+  statement with 1105.
 
 ## Not ported yet
 

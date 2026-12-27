@@ -122,24 +122,10 @@ fn on_alter_table_storage_class_settings(
         &[Field::new("tableID", LogValue::I64(info.id)), storage_class::settings_field(&settings)],
     );
     storage_class::build_storage_class_for_table(info, &settings);
-    let Some(partition) = info.partition.as_ref().filter(|partition| !partition.read().definitions.is_empty()) else {
-        return Ok(());
-    };
-    let spec = stored_partition_spec(info)?;
-    let partition = partition.read();
-    let stored = partition.definitions.snapshot();
-    let classes = storage_class::build_storage_class_for_partitions(
-        &settings,
-        storage_class::StorageClassPartitionKey { kind: &spec.kind, expr: &partition.expr },
-        &stored.iter().collect::<Vec<_>>(),
-        &tidb_metabuild::Context::new_non_strict_context(),
-    )
-    .map_err(driver_refusal)?;
-    for (ordinal, (tier, transitions)) in classes.into_iter().enumerate() {
-        partition.definitions.update(ordinal, |definition| {
-            definition.storage_class_tier = tier;
-            definition.storage_class_transitions = transitions.into();
-        });
+    if let Some(partition) = &info.partition {
+        let mut definitions = partition.read().definitions.snapshot();
+        storage_class::build_storage_class_for_partitions(&mut definitions, info, &settings).map_err(driver_refusal)?;
+        partition.write().definitions = definitions.into();
     }
     Ok(())
 }

@@ -103,13 +103,11 @@ Steps:
   left is merged at the end of the step. In this order:
   a. (done) INSERT, REPLACE and LOAD DATA: `insert_common.rs`, `insert.rs`,
      `replace.rs`, `batch_checker.rs`;
-  b. DDL: the submitter is `Executor` with one method per Go executor method.
+  b. (done) DDL: the submitter is `Executor` with one method per Go executor method.
      The owner's worker is `job_worker.rs`, with one `run_one_job_step` for jobs and
-     sub-jobs, and its table, column, index, constraint and schema steps are Go's functions in
-     Go's files, over one `update_schema_version`. CREATE TABLE is built by
-     `create_table.rs`, with one `build_index_info` for every index. Left: a partition
-     clause is built and checked in one step (`build_table_partitioning_inner`), where Go
-     checks after the whole table is built (`checkTableInfoValidWithStmt`);
+     sub-jobs, and its steps are Go's functions in Go's files, over one
+     `update_schema_version`. CREATE TABLE is built by `create_table.rs`, partitions
+     are built and checked by `partition.rs`, in Go's order;
   c. plan search: `attach2_task_in` (835), `exhaust_physical_plans` (773),
      `price_uncached` (699);
   d. the connection and SHOW: `serve_connection_inner` (563), `fetch_show`;

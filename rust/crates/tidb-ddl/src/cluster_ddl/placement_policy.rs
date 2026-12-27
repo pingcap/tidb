@@ -714,15 +714,19 @@ pub(super) fn policy_ref_named(name: &str) -> Option<tidb_model::GoShared<tidb_m
 fn remove_table_placement(info: &mut TableInfo) -> bool {
     let mut removed = info.placement_policy_ref.take().is_some();
     if let Some(partition) = info.partition.as_ref() {
-        let mut definitions = partition.read().definitions.clone();
-        definitions.with_visible_mut(|definitions| {
-            for definition in definitions {
-                if definition.placement_policy_ref.take().is_some() {
-                    removed = true;
-                }
-            }
-        });
+        removed |= remove_partition_placement(&partition.read());
     }
+    removed
+}
+
+/// Go `removePartitionPlacement`: whether any partition had a placement.
+pub(super) fn remove_partition_placement(partition: &PartitionInfo) -> bool {
+    let mut removed = false;
+    partition.definitions.clone().with_visible_mut(|definitions| {
+        for definition in definitions {
+            removed |= definition.placement_policy_ref.take().is_some();
+        }
+    });
     removed
 }
 

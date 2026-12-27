@@ -5,12 +5,10 @@ code	tidb-autoid-service::alloc_auto_id tidb-autoid::alloc	44
 code	tidb-copr::build_exceeds_bound_diag_fields tidb-copr::handle_cop_other_error	125
 code	tidb-datatype::default_field_type_for_value tidb-datatype::parser_default_field_type_for_value	370
 code	tidb-ddl-build::add_index_column_flag tidb-ddl::drop_index_column_flag	41
-code	tidb-ddl-build::build_list_columns_values tidb-table::load_list_columns_values	46
 code	tidb-ddl-build::build_table_info_with_like tidb-ddl::on_refresh_materialized_view_complete_out_of_place_cutover	46
 code	tidb-ddl-build::column_def_to_col tidb-ddl-build::process_modify_column_options	102	Go writes columnDefToCol and processModifyColumnOptions apart: the options they refuse and the flags they keep differ
 code	tidb-ddl-build::convert tidb-table::convert_column_value	42
 code	tidb-ddl-build::from_kv tidb-executor::new	44
-code	tidb-ddl-build::new tidb-ddl::stored_partition_spec	43
 code	tidb-ddl::alter_materialized_view_steps tidb-ddl::drop_materialized_view_target	101
 code	tidb-ddl::do_modify_column_index_reorg tidb-ddl::do_modify_column_type_with_data	567
 code	tidb-ddl::index_contains_other_reorg tidb-planner::rebuild_table_scan	43
@@ -181,7 +179,6 @@ idle	tidb-expr::in_column_array	5
 idle	tidb-expr::maketime_row	21
 idle	tidb-expr::pos_from_position_expr	14
 idle	tidb-expr::sec_to_time_row	12
-idle	tidb-expr::with_cast_expr_to	4
 idle	tidb-expression-aggregation::pb_agg_func_mode_to_agg_func_mode	9
 idle	tidb-expropt::get_session_context	10
 idle	tidb-exprstatic::ctx_with_handle_truncate_err_level	16
@@ -642,6 +639,7 @@ near	tidb-codec::append tidb-codec::append_parts	111
 near	tidb-config::store_global_config tidb-config::update_global	63
 near	tidb-datatype::encode_sorted_object_views tidb-datatype::encode_view_array	107
 near	tidb-datatype::fmt tidb-datatype::to_number	109
+near	tidb-ddl-build::set_storage_class_for_table tidb-ddl-build::set_storage_class_tier_for_partition	74	Go writes setStorageClassForTable and setStorageClassTierForPartition apart, each with its own log line
 near	tidb-ddl-ingest::create_ingestor tidb-ddl-ingest::create_local_backend	127	Go CreateIngestor and CreateLocalBackend, written apart in Go too
 near	tidb-ddl::best_effort_update_materialized_schedule_info_next_unix_seconds tidb-ddl::delete_materialized_view_refresh_alert	61
 near	tidb-ddl::check_index_operation_materialized_view_constraints tidb-ddl::check_table_materialized_view_constraints	51
@@ -949,7 +947,6 @@ same	tidb-workloadlearning::extract_table_name_from_children_table_scan tidb-wor
 std	encoding/json null tidb-model	1	a receiver-mutating seed: the value goes into the shared atomic, not a field
 std	encoding/json scanner tidb-goruntime	1	the one copy; it replaced the ones of tidb-model and tidb-datatype
 text	/sys/kernel/mm/transparent_hugepage/enabled	2
-text	ALTER TABLE ... PARTITION BY	2
 text	Art: iterator is finished	2
 text	Auto Capture is not supported	2
 text	Auto analyze job execution failed	2	Go's worker logs it once; Rust's domain also runs one job without the worker
@@ -961,7 +958,6 @@ text	GC API only support storage with PD	2
 text	Get tiflash system tables can only run with tikv compatible storage	2
 text	GetForUpdateTS not supported for stalenessTxnProvider	2
 text	Incorrect arguments to ESCAPE	2
-text	LAST PARTITION of HASH/KEY partitioned table	2
 text	LINES TERMINATED BY is empty	2
 text	LockOnlyIfExists is set for LockKeys but ReturnValues is not set	2
 text	Optimizer hint syntax error at line	2
@@ -1334,14 +1330,10 @@ words	tidb-datatype::parse_time tidb-expr::parse	5
 words	tidb-datatype::remove_leading_zeros@codec.rs tidb-datatype::remove_leading_zeros@mydecimal.rs	4
 words	tidb-datatype::truncated_wrong_value_error tidb-store-driver-error::catalog_error	7
 words	tidb-dbterror::std_err_msg tidb-terror::std_err_msg	8
-words	tidb-ddl-build::build_list_columns_values tidb-ddl-build::build_range_columns_bounds	24
-words	tidb-ddl-build::build_range_bounds tidb-table::build_list_values	21
 words	tidb-ddl-build::check_too_long_identifier tidb-ddl-build::check_too_long_table	9
 words	tidb-ddl-build::convert_in tidb-ddl::convert_to	5
 words	tidb-ddl-build::exec_restricted_sql_with tidb-ddl::gc_delete_range_job_ids	8
 words	tidb-ddl-build::find_column_info tidb-model::find_column_info	3
-words	tidb-ddl-build::get_range_value tidb-table::convert_column_value	11
-words	tidb-ddl-build::range_columns_bound_increases tidb-ddl-build::range_columns_bounds_equal	12
 words	tidb-ddl-ingest::create_dir tidb-disk::create_dir_all_0750	6
 words	tidb-ddl-ingest::create_dir tidb-extsort::create_sort_directory	6
 words	tidb-ddl::check_request@foreign_key.rs tidb-ddl::check_request@modify_column.rs	15

@@ -4,6 +4,7 @@
 //! methods read, `doDDLJob2` and `MultiSchemaInfo` -- with `alterTable`,
 //! which calls one method for each specification, and `multiSchemaChange`.
 
+use tidb_ddl_build::ddl_executor::{PartitionSpec, PartitionSpecType};
 use std::sync::Arc;
 
 use super::*;
@@ -423,12 +424,23 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
     /// The partition specifications of Go `alterTable`'s switch.
     fn alter_table_partition_spec(&mut self, ident: &Ident, action: &AlterPartitionAction) -> ExecutorResult {
         match action {
-            AlterPartitionAction::Add { .. } | AlterPartitionAction::LastPartitionLessThan { .. } => {
-                self.add_table_partitions(ident, action)?;
+            AlterPartitionAction::Add { if_not_exists, spec, .. } => {
+                let (definitions, num) = match spec {
+                    tidb_ast::AddPartitionSpec::Definitions(definitions) => (definitions.as_slice(), 0),
+                    tidb_ast::AddPartitionSpec::Count(count) => (&[][..], *count),
+                };
+                let spec = PartitionSpec { tp: PartitionSpecType::AddPartitions, definitions, num };
+                self.add_table_partitions(ident, &spec, *if_not_exists)?;
+            }
+            AlterPartitionAction::LastPartitionLessThan { expr, .. } => {
+                let spec =
+                    PartitionSpec { tp: PartitionSpecType::AddLastPartition(expr), definitions: &[], num: 0 };
+                self.add_table_partitions(ident, &spec, false)?;
             }
             AlterPartitionAction::Coalesce { count, .. } => self.coalesce_partitions(ident, *count)?,
             AlterPartitionAction::Reorganize { names, definitions, .. } => {
-                self.reorganize_partitions(ident, names, definitions)?;
+                let spec = PartitionSpec { tp: PartitionSpecType::ReorganizePartition, definitions, num: 0 };
+                self.reorganize_partitions(ident, names, &spec)?;
             }
             AlterPartitionAction::MergeFirstPartitionLessThan { .. } => {
                 return Err(tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
@@ -452,8 +464,11 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                 return Err(unsupported.gen_with_stack_by_args(&[]).into());
             }
             AlterPartitionAction::RemovePartitioning => self.remove_partitioning(ident)?,
-            AlterPartitionAction::Drop { .. } | AlterPartitionAction::FirstPartitionLessThan { .. } => {
-                self.drop_table_partition(ident, action)?;
+            AlterPartitionAction::Drop { if_exists, names } => {
+                self.drop_table_partition(ident, names, None, *if_exists)?;
+            }
+            AlterPartitionAction::FirstPartitionLessThan { expr, if_exists } => {
+                self.drop_table_partition(ident, &[], Some(expr), *if_exists)?;
             }
             AlterPartitionAction::Truncate { all, names } => {
                 self.truncate_table_partition(ident, *all, names)?;
@@ -787,15 +802,11 @@ pub(super) fn check_drop_column_with_partition_constraint(
     info: &TableInfo,
     col_name: &str,
 ) -> Result<(), DdlPlanError> {
-    if info.partition.is_none() {
+    let Some(partition) = &info.partition else {
         return Ok(());
-    }
-    let spec = stored_partition_spec(info)?;
-    if spec
-        .dependencies
-        .iter()
-        .any(|name| name.go_to_lower() == col_name)
-    {
+    };
+    let names = tidb_ddl_build::partition::get_partition_column_names(&partition.read(), info)?;
+    if names.iter().any(|name| name.eq_ignore_ascii_case(col_name)) {
         return Err(coded_refusal(
             &tidb_dbterror::ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL,
             format!(
@@ -892,6 +903,15 @@ pub(super) fn check_and_warn_missing_region_split_policy(
     }
 }
 
+/// The job's query: the statement with the clause Go's INTERVAL partitioning
+/// sugar replaces in `QueryString` replaced.
+fn rewritten_query(query: &str, rewrite: Option<&(String, String)>) -> String {
+    match rewrite {
+        Some((original, replacement)) if !original.is_empty() => query.replacen(original.as_str(), replacement, 1),
+        _ => query.to_owned(),
+    }
+}
+
 /// The job fields Go's executor sets on every statement's job literal
 /// (`Version`, `Type`, `BinlogInfo`, `CDCWriteSource`, `SQLMode`) and those
 /// `DoDDLJobWrapper` adds: `TraceInfo` and `setDDLJobQuery`'s query.
@@ -900,7 +920,7 @@ pub(crate) fn session_job(context: &dyn DdlSessionContext, action: ActionType) -
     job.version = get_job_ver_in_use();
     job.type_ = action;
     job.binlog_info = Some(GoShared::new(HistoryInfo::default()));
-    job.query = tidb_ddl_build::partition_interval::rewritten_query(
+    job.query = rewritten_query(
         context.ddl_query(),
         context.ddl_query_rewrite().as_ref(),
     )

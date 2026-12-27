@@ -30,12 +30,6 @@
 //! "an unpartitioned table is a table with one partition whose id is its
 //! own". The routing code therefore has no "is this partitioned" branch
 //! inside it -- the branch is the `Option`, taken once at the key site.
-//!
-//! # NOT MODELLED here (each refused at DDL, see the DDL package's `table_partition`)
-//!
-//! Subpartitioning and every `ALTER TABLE ... PARTITION` action. HASH, KEY,
-//! scalar RANGE, RANGE COLUMNS, scalar LIST, and LIST COLUMNS are routed; the
-//! rest are refused.
 
 /// A storage-class tier and its transitions, the pair Go stores as
 /// `StorageClassTier` and `StorageClassTransitions` on a table and on each
@@ -227,11 +221,11 @@ impl PartitionExpr {
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<usize, RoutingError> {
         match &self.kind {
-            PartitionKind::Key => key_partition_index(row, columns, &self.dependencies, num),
+            PartitionKind::Key => locate_key_partition(row, columns, &self.dependencies, num),
             PartitionKind::RangeColumns {
                 less_than,
                 field_types,
-            } => range_columns_partition_index(
+            } => locate_range_column_partition(
                 row,
                 columns,
                 &self.dependencies,
@@ -244,7 +238,7 @@ impl PartitionExpr {
                 default_partition,
                 field_types,
                 ..
-            } => list_columns_partition_index(
+            } => locate_list_columns_partition_by_row(
                 row,
                 columns,
                 &self.dependencies,
@@ -277,14 +271,14 @@ impl PartitionExpr {
                     PartitionKind::Range {
                         less_than,
                         unsigned,
-                    } => range_partition_index(value, less_than, *unsigned),
+                    } => locate_range_partition(value, less_than, *unsigned),
                     PartitionKind::RangeColumns { .. } => unreachable!("matched above"),
                     PartitionKind::List {
                         values,
                         null_partition,
                         default_partition,
                         unsigned,
-                    } => list_partition_index(
+                    } => locate_list_partition_by_row(
                         value,
                         values,
                         *null_partition,
@@ -330,7 +324,7 @@ impl PartitionExpr {
 /// column order.  This intentionally does not run `convert_to_in`; Go hashes
 /// the row datum after normal table coercion, so converting a second time can
 /// change a collation key or turn a stored value into a warning.
-fn key_partition_index<S: crate::generated_column::GeneratedColumnSlot>(
+fn locate_key_partition<S: crate::generated_column::GeneratedColumnSlot>(
     row: &[Datum],
     columns: &[S],
     names: &[String],
@@ -348,7 +342,7 @@ fn key_partition_index<S: crate::generated_column::GeneratedColumnSlot>(
 }
 
 /// The pure KEY router is shared by write routing and exact point pruning.
-pub fn key_partition_index_for_tuple(
+pub fn locate_key_partition_for_tuple(
     tuple: &[Datum],
     num: u64,
 ) -> Result<usize, RoutingError> {
@@ -380,7 +374,7 @@ fn update_key_partition_hash(
     Ok(())
 }
 
-fn range_columns_partition_index<S: crate::generated_column::GeneratedColumnSlot>(
+fn locate_range_column_partition<S: crate::generated_column::GeneratedColumnSlot>(
     row: &[Datum],
     columns: &[S],
     names: &[String],
@@ -389,7 +383,7 @@ fn range_columns_partition_index<S: crate::generated_column::GeneratedColumnSlot
     ctx: &dyn tidb_exprctx::Columns,
 ) -> Result<usize, RoutingError> {
     let tuple = partition_column_tuple(row, columns, names, field_types, ctx)?;
-    range_columns_partition_index_for_tuple(&tuple, less_than, field_types)
+    locate_range_column_partition_for_tuple(&tuple, less_than, field_types)
 }
 
 /// The one conversion boundary shared by LIST COLUMNS and RANGE COLUMNS.
@@ -432,7 +426,7 @@ fn partition_column_tuple<S: crate::generated_column::GeneratedColumnSlot>(
     Ok(tuple)
 }
 
-pub(crate) fn range_columns_partition_index_for_tuple(
+pub(crate) fn locate_range_column_partition_for_tuple(
     tuple: &[Datum],
     less_than: &[Vec<RangeColumnBound>],
     field_types: &[FieldType],
@@ -482,7 +476,7 @@ pub(crate) fn range_columns_tuple_cmp(
     Ok(Ordering::Equal)
 }
 
-fn list_columns_partition_index<S: crate::generated_column::GeneratedColumnSlot>(
+fn locate_list_columns_partition_by_row<S: crate::generated_column::GeneratedColumnSlot>(
     row: &[Datum],
     columns: &[S],
     names: &[String],
@@ -503,7 +497,7 @@ fn list_columns_partition_index<S: crate::generated_column::GeneratedColumnSlot>
 
 /// Go `ForListPruning.LocatePartition`: an exact folded-value match, then
 /// `NULL`/`DEFAULT`, otherwise 1526.
-fn list_partition_index(
+fn locate_list_partition_by_row(
     value: &Datum,
     values: &[(i64, usize)],
     null_partition: Option<usize>,
@@ -531,7 +525,7 @@ fn list_partition_index(
         // message holds the decimal `10`.
         //
         // RANGE does NOT share this: its bare-column fast path uses
-        // `GetInt64` and never converts, which `range_partition_index`
+        // `GetInt64` and never converts, which `locate_range_partition`
         // reproduces separately.
         Datum::Bit(literal) | Datum::BinaryLiteral(literal) => literal.to_int().value() as i64,
         other => {
@@ -567,7 +561,7 @@ fn list_partition_index(
 /// `MAXVALUE` is greater than every value, so it always terminates the
 /// search; 1481 keeps it in the last position, which is why a bound BELOW it
 /// is never skipped.
-fn range_partition_index(
+fn locate_range_partition(
     value: &Datum,
     less_than: &[RangeBound],
     unsigned: bool,
@@ -762,22 +756,22 @@ mod tests {
         let values = [(5_i64, 0_usize), (7, 1)];
         let bit = |n: u64| Datum::Bit(tidb_datatype::BinaryLiteral::from_uint(n, None));
         assert_eq!(
-            list_partition_index(&bit(5), &values, None, None, false).expect("5 is listed"),
+            locate_list_partition_by_row(&bit(5), &values, None, None, false).expect("5 is listed"),
             0
         );
         assert_eq!(
-            list_partition_index(&bit(7), &values, None, None, false).expect("7 is listed"),
+            locate_list_partition_by_row(&bit(7), &values, None, None, false).expect("7 is listed"),
             1
         );
         // Unlisted, with a DEFAULT partition: the row belongs there.
         assert_eq!(
-            list_partition_index(&bit(9), &values, None, Some(1), false)
+            locate_list_partition_by_row(&bit(9), &values, None, Some(1), false)
                 .expect("the default takes it"),
             1
         );
         // Unlisted with no default is 1526, and the value in the message is
         // the DECIMAL Go prints, not a debug rendering of the literal.
-        let error = list_partition_index(&bit(9), &values, None, None, false)
+        let error = locate_list_partition_by_row(&bit(9), &values, None, None, false)
             .expect_err("no partition accepts 9");
         let RoutingError::NoPartitionForValue(shown) = error else {
             panic!("expected 1526");
@@ -799,12 +793,12 @@ mod tests {
     fn only_null_takes_the_lowest_partition_without_searching() {
         let bounds = [RangeBound::Value(0), RangeBound::Value(10)];
         assert_eq!(
-            range_partition_index(&Datum::Null, &bounds, false).expect("NULL routes"),
+            locate_range_partition(&Datum::Null, &bounds, false).expect("NULL routes"),
             0,
             "NULL is the one datum Go short-circuits"
         );
         assert_eq!(
-            range_partition_index(
+            locate_range_partition(
                 &Datum::Bit(tidb_datatype::BinaryLiteral::from_uint(5, None)),
                 &bounds,
                 false
@@ -815,7 +809,7 @@ mod tests {
         );
         // The ordinary integer path is unchanged.
         assert_eq!(
-            range_partition_index(&Datum::Int(5), &bounds, false).expect("5 routes"),
+            locate_range_partition(&Datum::Int(5), &bounds, false).expect("5 routes"),
             1
         );
     }
@@ -857,7 +851,7 @@ mod tests {
             (vec![a.clone(), b.clone()], vec![b, a.clone()]),
             (vec![a.clone()], vec![Datum::Null, a]),
         ] {
-            let expected = key_partition_index_for_tuple(&tuple, 1019).unwrap();
+            let expected = locate_key_partition_for_tuple(&tuple, 1019).unwrap();
             let routed = spec
                 .locate_partition_common(1019, &row, &columns, &tidb_exprctx::NoColumns)
                 .unwrap();
@@ -991,13 +985,13 @@ mod tests {
             (i64::MAX, 2),
         ] {
             assert_eq!(
-                range_partition_index(&Datum::Int(value), &bounds, false).expect("routed"),
+                locate_range_partition(&Datum::Int(value), &bounds, false).expect("routed"),
                 expected,
                 "range({value}) over 10/20/MAXVALUE"
             );
         }
         assert_eq!(
-            range_partition_index(&Datum::Null, &bounds, false).expect("routed"),
+            locate_range_partition(&Datum::Null, &bounds, false).expect("routed"),
             0,
             "NULL takes the lowest partition"
         );
@@ -1010,15 +1004,15 @@ mod tests {
     fn a_range_table_without_maxvalue_refuses_the_value_it_cannot_place() {
         let bounds = [RangeBound::Value(10), RangeBound::Value(20)];
         assert!(matches!(
-            range_partition_index(&Datum::Int(25), &bounds, false),
+            locate_range_partition(&Datum::Int(25), &bounds, false),
             Err(RoutingError::NoPartitionForValue(ref value)) if value == "25"
         ));
         assert_eq!(
-            range_partition_index(&Datum::Null, &bounds, false).expect("routed"),
+            locate_range_partition(&Datum::Null, &bounds, false).expect("routed"),
             0
         );
         assert_eq!(
-            range_partition_index(&Datum::Int(5), &bounds, false).expect("routed"),
+            locate_range_partition(&Datum::Int(5), &bounds, false).expect("routed"),
             0
         );
     }
@@ -1030,12 +1024,12 @@ mod tests {
     fn an_unsigned_range_compares_its_bounds_unsigned() {
         let bounds = [RangeBound::Value(10), RangeBound::MaxValue];
         assert_eq!(
-            range_partition_index(&Datum::UInt(u64::MAX), &bounds, true).expect("routed"),
+            locate_range_partition(&Datum::UInt(u64::MAX), &bounds, true).expect("routed"),
             1
         );
         // The same 64-bit pattern read as SIGNED is -1, which is below 10.
         assert_eq!(
-            range_partition_index(&Datum::UInt(u64::MAX), &bounds, false).expect("routed"),
+            locate_range_partition(&Datum::UInt(u64::MAX), &bounds, false).expect("routed"),
             0
         );
     }
@@ -1060,7 +1054,7 @@ mod tests {
             ],
         ];
         assert_eq!(
-            range_columns_partition_index_for_tuple(
+            locate_range_column_partition_for_tuple(
                 &[Datum::Int(5), Datum::Null, Datum::Null],
                 &bounds,
                 &types,
@@ -1070,7 +1064,7 @@ mod tests {
             "the first component already places the tuple above p0"
         );
         assert_eq!(
-            range_columns_partition_index_for_tuple(
+            locate_range_column_partition_for_tuple(
                 &[Datum::Int(-10), Datum::Int(0), Datum::Null],
                 &bounds,
                 &types,

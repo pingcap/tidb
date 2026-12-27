@@ -47,7 +47,6 @@ pkg/ddl	ddl_tiflash_api.go	Fatal	TiFlashManagement init failed
 pkg/ddl	ddl_tiflash_api.go	Warn	refreshTiFlashPlacementRules returns error
 pkg/ddl	ddl_workerpool.go	Info	closing workerPool
 pkg/ddl	engine_attribute.go	Info	storage class: get settings from table info
-pkg/ddl	executor.go	Error	Can't find related PARTITION definition in prepare stmt
 pkg/ddl	executor.go	Info	system variable tidb_analyze_version not found, use default value
 pkg/ddl	executor.go	Info	system variable tidb_scatter_region not found, use default value
 pkg/ddl	executor.go	Info	system variable tidb_stats_update_during_ddl not found, use default value
@@ -67,7 +66,6 @@ pkg/ddl	modify_column.go	Warn	run modify column job failed, RemoveDDLReorgHandle
 pkg/ddl	mview_worker.go	Warn	load DDL error count limit failed
 pkg/ddl	owner_mgr.go	Error	close etcd client failed
 pkg/ddl	partition.go	Debug	txn fetches handle info
-pkg/ddl	partition.go	Error	isPartExpr failed parsing expression!
 pkg/ddl	partition.go	Error	update tiflash sync progress cache failed
 pkg/ddl	partition.go	Warn	reorg partition job failed, RemoveDDLReorgHandle failed, can't convert job to rollback
 pkg/ddl	reorg.go	Warn	owner ts mismatch, return timeout error and retry
@@ -78,7 +76,6 @@ pkg/ddl	sanity_check.go	Error	query delete range count failed
 pkg/ddl	schema.go	Warn	drop schema TTL external workload compensation failed
 pkg/ddl	schema_version.go	Warn	get current version failed
 pkg/ddl	schema_version.go	Warn	get global version failed
-pkg/ddl	storage_class.go	Info	storage class: set partition storage class
 pkg/ddl	storage_class_interval_recalc.go	Warn	storage class interval recalculation skipped, information schema is unavailable
 pkg/ddl	storage_class_transition.go	Warn	complete storage class transition failed
 pkg/ddl	storage_class_transition.go	Warn	get session for storage class transition poll failed

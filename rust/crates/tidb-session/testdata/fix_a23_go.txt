@@ -1,0 +1,377 @@
+## a_new_partitioned_table_is_checked_in_gos_order
+create table p1 (a int, b int as (zz) ) partition by range (a) (partition p0 values less than (1), partition p0 values less than (2))
+=> ERR 1054 Unknown column 'zz' in 'generated column function'
+create table p1 (a int, b int as (a+1), c int as (c+1)) partition by hash (a) partitions 0
+=> ERR 1504 Number of partitions = 0 is not an allowed value
+create table p1 (a int, b int as (zz)) partition by hash (yy) partitions 2
+=> ERR 1054 Unknown column 'yy' in 'partition function'
+create table p1 (a int, b int as (zz)) partition by range (a) (partition p0 values less than ('x'))
+=> ERR 1697 VALUES value for partition 'p0' must have type INT
+create table p1 (a int, b double) partition by range (b) (partition p0 values less than (2), partition p1 values less than (1))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+create table p1 (a int, b double) partition by range (b) (partition p0 values less than (2), partition p0 values less than (3))
+=> ERR 1517 Duplicate partition name p0
+create table p1 (a int, b double) partition by list (b) (partition p0 values in (1), partition p1 values in (1))
+=> ERR 1495 Multiple definition of same constant in list partitioning
+create table p1 (a int, b double) partition by hash (b) partitions 0
+=> ERR 1504 Number of partitions = 0 is not an allowed value
+create table p1 (a int, b double) partition by hash (b) partitions 9000
+=> ERR 1499 Too many partitions (including subpartitions) were defined
+create table p1 (a int, b int) partition by hash (p2.a) partitions 2
+=> ERR 1054 Unknown column 'p2.a' in 'expression'
+create table p1 (a int, b int) partition by hash (p2.a) partitions 0
+=> ERR 1504 Number of partitions = 0 is not an allowed value
+create table p1 (a int, b int) partition by range (p2.a) (partition p0 values less than (2), partition p1 values less than (1))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+create table p1 (a int, b int, primary key(b)) partition by hash (p2.a) partitions 2
+=> ERR 1503 A CLUSTERED INDEX must include all columns in the table's partitioning function
+create table p1 (a int, b int, unique key(b)) partition by hash (a) partitions 0
+=> ERR 1504 Number of partitions = 0 is not an allowed value
+create table p1 (a int, b int, primary key(b)) partition by range (a) (partition p0 values less than (2), partition p0 values less than (1))
+=> ERR 1503 A CLUSTERED INDEX must include all columns in the table's partitioning function
+create table p1 (a int, b int, unique key(b) global) partition by range (a) (partition p0 values less than (2), partition p0 values less than (1))
+=> ERR 1517 Duplicate partition name p0
+create table p1 (a int, b int, key k(b) where a > 1) partition by range (a) (partition p0 values less than (2), partition p0 values less than (1))
+=> ERR 8200 Unsupported add partial index: partial index is not supported on partitioned table
+create table p1 (a int, b int, key k(b) where a > 1, unique key (b)) partition by range (a) (partition p0 values less than (2))
+=> ERR 8200 Unsupported add partial index: partial index is not supported on partitioned table
+create table p1 (a int, b int) partition by key () partitions 2
+=> ERR 1105 expression should not be an empty string
+create table p1 (a int, b int) partition by key () partitions 0
+=> ERR 1504 Number of partitions = 0 is not an allowed value
+create table p1 (a int, b int) partition by key (a,a) partitions 2
+=> ERR 1652 Duplicate partition field name 'a'
+create table p1 (a int, b int) partition by key (a,zz) partitions 2
+=> ERR 1488 Field in list of fields for partition function not found in table
+create table p1 (a int, b int) partition by range columns (a,a) (partition p0 values less than (1,1), partition p0 values less than (1,1))
+=> ERR 1517 Duplicate partition name p0
+create table p1 (a int, b int) partition by range columns (a,a) (partition p0 values less than (1,1), partition p1 values less than (1,1))
+=> ERR 1652 Duplicate partition field name 'a'
+create table p1 (a int, b int) partition by range columns (a,b) (partition p0 values less than (1,1), partition p1 values less than (1,1))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+create table p1 (a int, b int) partition by range columns (a,b) (partition p0 values less than (1,null), partition p1 values less than (1,1))
+=> ERR 1566 Not allowed to use NULL value in VALUES LESS THAN
+create table p1 (a int, b int) partition by range columns (a) (partition p0 values less than (maxvalue), partition p1 values less than (maxvalue))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+create table p1 (a int, b int) partition by range columns (a) (partition p0 values less than (maxvalue), partition p1 values less than (3))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+create table p1 (a int, b int) partition by range (a) (partition p0 values less than (maxvalue), partition p1 values less than (3))
+=> ERR 1481 MAXVALUE can only be used in last partition definition
+create table p1 (a int, b int) partition by range (a) (partition p0 values less than (null), partition p1 values less than (3))
+=> ERR 1659 Field 'NULL' is of a not allowed type for this type of partitioning
+create table p1 (a int, b int) partition by range (a) (partition p0 values less than (5), partition p1 values less than (null), partition p2 values less than (1))
+=> ERR 1659 Field 'NULL' is of a not allowed type for this type of partitioning
+create table p1 (a int, b int) partition by range (a) (partition p0 values less than (5), partition p1 values less than (1), partition p2 values less than (null))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+create table p1 (a int, b int) partition by range (a) (partition p0 values less than (18446744073709551615), partition p1 values less than (3))
+create table p1 (a int, b int) partition by range (a) (partition p0 values less than (9223372036854775808))
+=> ERR 1050 Table 'test.p1' already exists
+create table p1 (a bigint unsigned) partition by range (a) (partition p0 values less than (9223372036854775808), partition p1 values less than (18446744073709551615))
+=> ERR 1050 Table 'test.p1' already exists
+show create table p1
+=> RS p1|CREATE TABLE `p1` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE (`a`)\n(PARTITION `p0` VALUES LESS THAN (-1),\n PARTITION `p1` VALUES LESS THAN (3))
+drop table if exists p1
+create table p1 (a bigint unsigned) partition by range (a) (partition p0 values less than (-1))
+=> ERR 1563 Partition constant is out of partition function domain
+create table p1 (a int) partition by range (a) (partition p0 values less than (1+1), partition p1 values less than (year('2020-01-01')), partition p2 values less than (to_days('2020-01-01')+1))
+show create table p1
+=> RS p1|CREATE TABLE `p1` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE (`a`)\n(PARTITION `p0` VALUES LESS THAN (2),\n PARTITION `p1` VALUES LESS THAN (2020),\n PARTITION `p2` VALUES LESS THAN (737791))
+drop table if exists p1
+create table p1 (a int) partition by range (a) (partition p0 values less than (rand()), partition p0 values less than (2))
+=> ERR 1697 VALUES value for partition 'p0' must have type INT
+create table p1 (a int) partition by list (a) (partition p0 values in (1,2), partition p1 values in (2,3), partition p0 values in (4))
+=> ERR 1517 Duplicate partition name p0
+create table p1 (a int) partition by list (a) (partition p0 values in (1,2), partition p1 values in (1+1))
+=> ERR 1495 Multiple definition of same constant in list partitioning
+create table p1 (a int) partition by list (a) (partition p0 values in (1,default), partition p1 values in (default))
+=> ERR 1495 Multiple definition of same constant in list partitioning
+create table p1 (a int) partition by list (a) (partition p0 values in (1,null), partition p1 values in (null))
+=> ERR 1495 Multiple definition of same constant in list partitioning
+create table p1 (a int) partition by list (a) (partition p0 values in (1,maxvalue))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 81 near "maxvalue))" 
+create table p1 (a int) partition by list (a) (partition p0 values in (1,'1'))
+=> ERR 1697 VALUES value for partition 'p0' must have type INT
+create table p1 (a int) partition by list (a) (partition p0 values in (1+1,null,default), partition p1 values in (3))
+show create table p1
+=> RS p1|CREATE TABLE `p1` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST (`a`)\n(PARTITION `p0` VALUES IN (2,NULL,DEFAULT),\n PARTITION `p1` VALUES IN (3))
+drop table if exists p1
+create table p1 (a varchar(10) collate utf8mb4_general_ci, b int) partition by list columns (a) (partition p0 values in ('a'), partition p1 values in ('A'))
+=> ERR 1495 Multiple definition of same constant in list partitioning
+create table p1 (a varchar(10), b int) partition by list columns (a) (partition p0 values in ('a','a '))
+=> ERR 1495 Multiple definition of same constant in list partitioning
+create table p1 (a varchar(10), b int) partition by list columns (a) (partition p0 values in ('default'), partition p1 values in (default))
+show create table p1
+=> RS p1|CREATE TABLE `p1` (\n  `a` varchar(10) DEFAULT NULL,\n  `b` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST COLUMNS(`a`)\n(PARTITION `p0` VALUES IN ('default'),\n PARTITION `p1` DEFAULT)
+drop table if exists p1
+create table p1 (a varchar(10), b int) partition by list columns (a) (partition p0 values in ('maxvalue'))
+show create table p1
+=> RS p1|CREATE TABLE `p1` (\n  `a` varchar(10) DEFAULT NULL,\n  `b` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST COLUMNS(`a`)\n(PARTITION `p0` VALUES IN ('maxvalue'))
+drop table if exists p1
+create table p1 (a varchar(10), b int) partition by range columns (a) (partition p0 values less than ('maxvalue'), partition p1 values less than (maxvalue))
+show create table p1
+=> RS p1|CREATE TABLE `p1` (\n  `a` varchar(10) DEFAULT NULL,\n  `b` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE COLUMNS(`a`)\n(PARTITION `p0` VALUES LESS THAN ('maxvalue'),\n PARTITION `p1` VALUES LESS THAN (MAXVALUE))
+drop table if exists p1
+create table p1 (a datetime, b int) partition by list columns (a,b) (partition p0 values in (('2020-01-01',1),('2020-1-1',1)))
+=> ERR 1495 Multiple definition of same constant in list partitioning
+create table p1 (a datetime, b int) partition by list columns (a,b) (partition p0 values in (('2020-01-01',1),(null,null)),partition p1 values in ((null,null)))
+=> ERR 1495 Multiple definition of same constant in list partitioning
+create table p1 (a float) partition by list columns (a) (partition p0 values in (1.0))
+=> ERR 1659 Field 'a' is of a not allowed type for this type of partitioning
+create table p1 (a decimal(10,2)) partition by range columns (a) (partition p0 values less than (1.0))
+=> ERR 1659 Field 'a' is of a not allowed type for this type of partitioning
+create temporary table p1 (a int) partition by hash (a) partitions 0
+=> ERR 1504 Number of partitions = 0 is not an allowed value
+create global temporary table p1 (a int, b double) partition by hash (b) partitions 2 on commit delete rows
+=> ERR 1562 Cannot create temporary table with partitions
+create global temporary table p1 (a int, b double) on commit delete rows partition by hash (b) partitions 2
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 82 near "partition by hash (b) partitions 2" 
+create table p1 (a int, b double) partition by hash ((b)) partitions 2
+=> ERR 1659 Field 'test.p1.b' is of a not allowed type for this type of partitioning
+create table p1 (a int, b double) partition by hash (b+1) partitions 2
+=> ERR 1491 The PARTITION function returns the wrong type
+create table p1 (A int, B double) partition by hash (B) partitions 2
+=> ERR 1659 Field 'b' is of a not allowed type for this type of partitioning
+create table p1 (a int, b date) partition by range (b) (partition p0 values less than (1))
+=> ERR 1659 Field 'b' is of a not allowed type for this type of partitioning
+create table p1 (a int, b date) partition by range (year(b)) (partition p0 values less than (1), partition p1 values less than (year('0001-01-01')))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+create table p1 (a int, d datetime default current_timestamp) ttl = d + interval 1 day partition by hash(a) partitions 0
+=> ERR 1504 Number of partitions = 0 is not an allowed value
+create table p1 (a int, d int) ttl = d + interval 1 day partition by hash(a) partitions 0
+=> ERR 1504 Number of partitions = 0 is not an allowed value
+set tidb_enable_clustered_index = on
+create table p1 (a varchar(10), b int, primary key(a)) partition by hash(b) partitions 0
+=> ERR 1504 Number of partitions = 0 is not an allowed value
+create table p1 (a int, b int, primary key(a) nonclustered) partition by hash(b) partitions 2
+=> ERR 8264 Global Index is needed for index 'PRIMARY', since the unique index is not including all partitioning columns, and GLOBAL is not given as IndexOption
+create table p1 (a int, b int, primary key(a) nonclustered global) partition by hash(b) partitions 0
+=> ERR 1504 Number of partitions = 0 is not an allowed value
+create table p1 (a int, b int, primary key(a)) partition by hash(b) partitions 2 update indexes (primary global)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 104 near "primary global)" 
+create table p1 (a int, b int, unique key u(a)) partition by hash(b) partitions 0 update indexes (u global)
+=> ERR 1504 Number of partitions = 0 is not an allowed value
+create table p1 (a int, b int, unique key u(a)) partition by hash(b) partitions 2 update indexes (u global, U local)
+=> ERR 1280 Incorrect index name 'U'
+create table p1 (a int, b int, unique key u(a)) partition by hash(b) partitions 2 update indexes (v global)
+=> ERR 1280 Incorrect index name 'v'
+set sql_require_primary_key = on
+create table p1 (a int) partition by range (a) (partition p0 values less than (1), partition p0 values less than (2))
+=> ERR 3750 Unable to create or change a table without a primary key, when the system variable 'sql_require_primary_key' is set. Add a primary key to the table or unset this variable to avoid this message. Note that tables without a primary key can cause performance problems in row-based replication, so please consult your DBA before changing this setting.
+create table p1 (a int) partition by range (zz) (partition p0 values less than (1), partition p0 values less than (2))
+=> ERR 1054 Unknown column 'zz' in 'partition function'
+set sql_require_primary_key = off
+create table p1 (a int) partition by hash(a) partitions 3 (partition x, partition X, partition z)
+=> ERR 1517 Duplicate partition name X
+create table p1 (a int) partition by hash(a) partitions 3 (partition x, partition y)
+=> ERR 1484 Wrong number of partitions defined, mismatch with previous setting
+create table p1 (a int) partition by range (a) interval (10) first partition less than (0) last partition less than (30)
+show create table p1
+=> RS p1|CREATE TABLE `p1` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE (`a`)\n(PARTITION `P_LT_0` VALUES LESS THAN (0),\n PARTITION `P_LT_10` VALUES LESS THAN (10),\n PARTITION `P_LT_20` VALUES LESS THAN (20),\n PARTITION `P_LT_30` VALUES LESS THAN (30))
+drop table if exists p1
+create table p1 (a double) partition by range (a) interval (10) first partition less than (0) last partition less than (30)
+=> ERR 1659 Field 'a' is of a not allowed type for this type of partitioning
+create table p1 (a int) partition by range (a) interval (0) first partition less than (0) last partition less than (30)
+=> ERR 8200 Unsupported INTERVAL, should be a positive number
+create table p1 (a int, b int as (zz)) partition by range (a) interval (0) first partition less than (0) last partition less than (30)
+=> ERR 8200 Unsupported INTERVAL, should be a positive number
+## added_and_reorganized_partitions_are_checked_in_gos_order
+create table p2 (a int, b int) partition by range (a) (partition p0 values less than (10), partition p1 values less than (20))
+alter table p2 add partition (partition p1 values less than (15))
+=> ERR 1517 Duplicate partition name p1
+alter table p2 add partition if not exists (partition p1 values less than (15))
+alter table p2 add partition (partition p2 values less than (15))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+alter table p2 add partition (partition p2 values less than (null))
+=> ERR 1659 Field 'NULL' is of a not allowed type for this type of partitioning
+alter table p2 add partition (partition p2 values less than ('x'), partition p2 values less than (1))
+=> ERR 1697 VALUES value for partition 'p2' must have type INT
+alter table p2 add partition (partition p2 values less than (maxvalue), partition p3 values less than (40))
+=> ERR 1481 MAXVALUE can only be used in last partition definition
+alter table p2 add partition (partition p2 values in (1))
+=> ERR 1480 Only LIST PARTITIONING can use VALUES IN in partition definition
+alter table p2 add partition (partition p2)
+=> ERR 1479 Syntax : RANGE PARTITIONING requires definition of VALUES LESS THAN for each partition
+alter table p2 add partition partitions 2
+=> ERR 1492 For RANGE partitions each partition must be defined
+alter table p2 add partition (partition p2 values less than (10+20), partition p3 values less than (40))
+show create table p2
+=> RS p2|CREATE TABLE `p2` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE (`a`)\n(PARTITION `p0` VALUES LESS THAN (10),\n PARTITION `p1` VALUES LESS THAN (20),\n PARTITION `p2` VALUES LESS THAN (30),\n PARTITION `p3` VALUES LESS THAN (40))
+alter table p2 reorganize partition p0,p2 into (partition p0 values less than (5))
+=> ERR 8200 Unsupported REORGANIZE PARTITION of RANGE; not adjacent partitions
+alter table p2 reorganize partition p1 into (partition p0 values less than (15), partition p1 values less than (20))
+=> ERR 1517 Duplicate partition name p0
+alter table p2 reorganize partition p1 into (partition n values less than (5), partition m values less than (21))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+alter table p2 reorganize partition p1 into (partition n values less than (15), partition m values less than (21))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+alter table p2 reorganize partition p1 into (partition n values less than (15), partition m values less than (20))
+alter table p2 reorganize partition p3 into (partition p3 values less than (45), partition p4 values less than maxvalue)
+show create table p2
+=> RS p2|CREATE TABLE `p2` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE (`a`)\n(PARTITION `p0` VALUES LESS THAN (10),\n PARTITION `n` VALUES LESS THAN (15),\n PARTITION `m` VALUES LESS THAN (20),\n PARTITION `p2` VALUES LESS THAN (30),\n PARTITION `p3` VALUES LESS THAN (45),\n PARTITION `p4` VALUES LESS THAN (MAXVALUE))
+## a_repartitioned_table_is_checked_in_gos_order
+create table p2 (a int, b int) partition by range (a) (partition p0 values less than (10), partition p1 values less than (20))
+alter table p2 partition by range (b) (partition x values less than (1), partition x values less than (2))
+=> ERR 1517 Duplicate partition name x
+alter table p2 partition by range (b) (partition x values less than (3), partition y values less than (2))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+alter table p2 partition by range (zz) (partition x values less than (3), partition y values less than (2))
+=> ERR 1054 Unknown column 'zz' in 'partition function'
+alter table p2 partition by hash (b) partitions 0
+=> ERR 1504 Number of partitions = 0 is not an allowed value
+alter table p2 partition by hash (b) partitions 9000
+=> ERR 1499 Too many partitions (including subpartitions) were defined
+alter table p2 partition by list (b) (partition x values in (1), partition y values in (1))
+=> ERR 1495 Multiple definition of same constant in list partitioning
+alter table p2 partition by range columns (b,b) (partition x values less than (3,3))
+=> ERR 1652 Duplicate partition field name 'b'
+alter table p2 partition by key () partitions 2
+=> ERR 1105 expression should not be an empty string
+alter table p2 partition by hash (p3.b) partitions 2
+create table p3 (a double, b int, unique key (b)) partition by list columns (b) (partition p0 values in (1), partition p1 values in (default))
+alter table p3 add partition (partition p1 values in (1))
+=> ERR 8200 Unsupported ADD List partition, already contains DEFAULT partition. Please use REORGANIZE PARTITION instead
+alter table p3 add partition (partition p2 values in ('x'))
+=> ERR 1654 Partition column values of incorrect type
+alter table p3 reorganize partition p1 into (partition p1 values in (1), partition p2 values in (default))
+=> ERR 1495 Multiple definition of same constant in list partitioning
+alter table p3 reorganize partition p1 into (partition p1 values in (2,2+1), partition p2 values in (default))
+show create table p3
+=> RS p3|CREATE TABLE `p3` (\n  `a` double DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  UNIQUE KEY `b` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST COLUMNS(`b`)\n(PARTITION `p0` VALUES IN (1),\n PARTITION `p1` VALUES IN (2,3),\n PARTITION `p2` DEFAULT)
+alter table p3 partition by hash (a) partitions 2
+=> ERR 8264 Global Index is needed for index 'b', since the unique index is not including all partitioning columns, and GLOBAL is not given as IndexOption
+alter table p3 partition by hash ((a)) partitions 2
+=> ERR 8264 Global Index is needed for index 'b', since the unique index is not including all partitioning columns, and GLOBAL is not given as IndexOption
+alter table p3 partition by hash (a) partitions 0
+=> ERR 1504 Number of partitions = 0 is not an allowed value
+alter table p3 partition by hash (b) partitions 0
+=> ERR 1504 Number of partitions = 0 is not an allowed value
+alter table p3 partition by hash (a) partitions 2 update indexes (b global)
+=> ERR 1659 Field 'test.p3.a' is of a not allowed type for this type of partitioning
+alter table p3 partition by hash (a+1) partitions 2 update indexes (b global)
+=> ERR 1491 The PARTITION function returns the wrong type
+create table p4 (a varchar(10) collate utf8mb4_general_ci) partition by range columns (a) (partition p0 values less than ('b'), partition p1 values less than ('m'))
+alter table p4 add partition (partition p2 values less than ('M'))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+alter table p4 reorganize partition p0 into (partition p0 values less than ('B'))
+show create table p4
+=> RS p4|CREATE TABLE `p4` (\n  `a` varchar(10) COLLATE utf8mb4_general_ci DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE COLUMNS(`a`)\n(PARTITION `p0` VALUES LESS THAN ('B'),\n PARTITION `p1` VALUES LESS THAN ('m'))
+alter table p4 reorganize partition p0 into (partition p0 values less than ('C'))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+create table p5 (a int, b int) partition by range (a) (partition p0 values less than (10))
+alter table p5 last partition less than (100)
+=> ERR 8200 Unsupported LAST PARTITION, does not seem like an INTERVAL partitioned table
+alter table p5 add partition (partition p1 values less than (20))
+alter table p5 last partition less than (100)
+alter table p5 last partition less than (105)
+=> ERR 8200 Unsupported INTERVAL: expr (105) not matching FIRST + n INTERVALs (100 + n * 10)
+alter table p5 last partition less than (5)
+=> ERR 8200 Unsupported INTERVAL: expr (5) not matching FIRST + n INTERVALs (100 + n * 10)
+show create table p5
+=> RS p5|CREATE TABLE `p5` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE (`a`)\n(PARTITION `p0` VALUES LESS THAN (10),\n PARTITION `p1` VALUES LESS THAN (20),\n PARTITION `P_LT_30` VALUES LESS THAN (30),\n PARTITION `P_LT_40` VALUES LESS THAN (40),\n PARTITION `P_LT_50` VALUES LESS THAN (50),\n PARTITION `P_LT_60` VALUES LESS THAN (60),\n PARTITION `P_LT_70` VALUES LESS THAN (70),\n PARTITION `P_LT_80` VALUES LESS THAN (80),\n PARTITION `P_LT_90` VALUES LESS THAN (90),\n PARTITION `P_LT_100` VALUES LESS THAN (100))
+create table p6 (a int, b double)
+alter table p6 partition by range (b) (partition p0 values less than (2), partition p1 values less than (1))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+alter table p6 partition by hash (b) partitions 0
+=> ERR 1504 Number of partitions = 0 is not an allowed value
+alter table p6 partition by list (a) (partition p0 values in (1,null,1))
+=> ERR 1495 Multiple definition of same constant in list partitioning
+alter table p6 partition by none
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 32 near "none" 
+alter table p6 remove partitioning
+=> ERR 1505 Partition management on a not partitioned table is not possible
+alter table p6 partition by range (a) (partition p0 values less than (1+1))
+show create table p6
+=> RS p6|CREATE TABLE `p6` (\n  `a` int DEFAULT NULL,\n  `b` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE (`a`)\n(PARTITION `p0` VALUES LESS THAN (2))
+## partition_values_are_stored_as_go_stores_them
+create table t1 (a varbinary(10)) partition by range columns (a) (partition p0 values less than (x'00ff'), partition p1 values less than ('b'))
+show create table t1
+=> RS t1|CREATE TABLE `t1` (\n  `a` varbinary(10) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE COLUMNS(`a`)\n(PARTITION `p0` VALUES LESS THAN (_binary 0x00ff),\n PARTITION `p1` VALUES LESS THAN (_binary 0x62))
+alter table t1 add partition (partition p2 values less than (x'61'))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+alter table t1 add partition (partition p2 values less than (x'ff'))
+alter table t1 reorganize partition p0 into (partition p0 values less than (x'00ff'))
+alter table t1 reorganize partition p0 into (partition p0 values less than (x'0100'))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+show create table t1
+=> RS t1|CREATE TABLE `t1` (\n  `a` varbinary(10) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE COLUMNS(`a`)\n(PARTITION `p0` VALUES LESS THAN (_binary 0x00ff),\n PARTITION `p1` VALUES LESS THAN (_binary 0x62),\n PARTITION `p2` VALUES LESS THAN (_binary 0xff))
+create table t2 (a datetime(3), b date) partition by range columns (a, b) (partition p0 values less than ('2020-1-1 1:2:3.4567', '2020-1-1'), partition p1 values less than ('2020-01-01 01:02:03.457', '2020-01-01'))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+create table t2 (a datetime(3), b date) partition by range columns (a, b) (partition p0 values less than ('2020-1-1 1:2:3.4567', '2020-1-1'), partition p1 values less than ('2020-01-01 01:02:03.457', maxvalue))
+show create table t2
+=> RS t2|CREATE TABLE `t2` (\n  `a` datetime(3) DEFAULT NULL,\n  `b` date DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE COLUMNS(`a`,`b`)\n(PARTITION `p0` VALUES LESS THAN ('2020-01-01 01:02:03.457','2020-01-01'),\n PARTITION `p1` VALUES LESS THAN ('2020-01-01 01:02:03.457',MAXVALUE))
+alter table t2 add partition (partition p2 values less than ('2020-01-01 01:02:03.457', maxvalue))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+alter table t2 add partition (partition p2 values less than (maxvalue, '2020-01-01'))
+alter table t2 add partition (partition p3 values less than (maxvalue, maxvalue))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+show create table t2
+=> RS t2|CREATE TABLE `t2` (\n  `a` datetime(3) DEFAULT NULL,\n  `b` date DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE COLUMNS(`a`,`b`)\n(PARTITION `p0` VALUES LESS THAN ('2020-01-01 01:02:03.457','2020-01-01'),\n PARTITION `p1` VALUES LESS THAN ('2020-01-01 01:02:03.457',MAXVALUE),\n PARTITION `p2` VALUES LESS THAN (MAXVALUE,'2020-01-01'))
+create table t3 (a varchar(10) collate utf8mb4_general_ci, b int unsigned) partition by list columns (a, b) (partition p0 values in (('a', 1), ('b', 2)), partition p1 values in (('A', 1)))
+=> ERR 1495 Multiple definition of same constant in list partitioning
+create table t3 (a varchar(10) collate utf8mb4_general_ci, b int unsigned) partition by list columns (a, b) (partition p0 values in (('a''b', 1), ('b\\c', 2)), partition p1 values in (('NULL', 1), (null, 1)))
+show create table t3
+=> RS t3|CREATE TABLE `t3` (\n  `a` varchar(10) COLLATE utf8mb4_general_ci DEFAULT NULL,\n  `b` int unsigned DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST COLUMNS(`a`,`b`)\n(PARTITION `p0` VALUES IN (('a''b',1),('b\\c',2)),\n PARTITION `p1` VALUES IN (('NULL',1),(NULL,1)))
+alter table t3 add partition (partition p2 values in (('null', 1)))
+=> ERR 1495 Multiple definition of same constant in list partitioning
+alter table t3 add partition (partition p2 values in (('z', -1)))
+=> ERR 1654 Partition column values of incorrect type
+alter table t3 add partition (partition p2 values in (('z', 1), ('z', null)))
+alter table t3 add partition (partition p3 values in (default))
+alter table t3 add partition (partition p4 values in (('y', 1)))
+=> ERR 8200 Unsupported ADD List partition, already contains DEFAULT partition. Please use REORGANIZE PARTITION instead
+show create table t3
+=> RS t3|CREATE TABLE `t3` (\n  `a` varchar(10) COLLATE utf8mb4_general_ci DEFAULT NULL,\n  `b` int unsigned DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST COLUMNS(`a`,`b`)\n(PARTITION `p0` VALUES IN (('a''b',1),('b\\c',2)),\n PARTITION `p1` VALUES IN (('NULL',1),(NULL,1)),\n PARTITION `p2` VALUES IN (('z',1),('z',NULL)),\n PARTITION `p3` DEFAULT)
+create table t4 (a bigint unsigned) partition by list (a) (partition p0 values in (18446744073709551615, 0), partition p1 values in (-1))
+=> ERR 1563 Partition constant is out of partition function domain
+create table t4 (a bigint unsigned) partition by list (a) (partition p0 values in (18446744073709551615, 0), partition p1 values in (1+1, true))
+show create table t4
+=> RS t4|CREATE TABLE `t4` (\n  `a` bigint unsigned DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST (`a`)\n(PARTITION `p0` VALUES IN (18446744073709551615,0),\n PARTITION `p1` VALUES IN (2,1))
+alter table t4 add partition (partition p2 values in (cast(18446744073709551615 as unsigned)))
+=> ERR 1564 This partition function is not allowed
+alter table t4 add partition (partition p2 values in (1.5))
+=> ERR 1697 VALUES value for partition 'p2' must have type INT
+alter table t4 add partition (partition p2 values in (year('2020-01-01')))
+alter table t4 add partition (partition p2 values in (2020, a))
+=> ERR 1054 Unknown column 'a' in 'expression'
+alter table t4 reorganize partition p2,p1 into (partition p1 values in (2))
+show create table t4
+=> RS t4|CREATE TABLE `t4` (\n  `a` bigint unsigned DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST (`a`)\n(PARTITION `p0` VALUES IN (18446744073709551615,0),\n PARTITION `p1` VALUES IN (2))
+create table t5 (d date) partition by range (to_days(d)) (partition p0 values less than (to_days('2020-01-01')), partition p1 values less than (to_days('2020-02-01')))
+show create table t5
+=> RS t5|CREATE TABLE `t5` (\n  `d` date DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE (TO_DAYS(`d`))\n(PARTITION `p0` VALUES LESS THAN (737790),\n PARTITION `p1` VALUES LESS THAN (737821))
+alter table t5 add partition (partition p2 values less than (to_days('2020-01-15')))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+alter table t5 add partition (partition p2 values less than (to_days('2020-02-30')))
+=> ERR 1292 Incorrect datetime value: '2020-2-30'
+alter table t5 add partition (partition p2 values less than (to_days('2020-02-20')))
+alter table t5 add partition (partition p3 values less than (to_days(d)))
+=> ERR 1054 Unknown column 'd' in 'expression'
+alter table t5 partition by range columns (d) (partition p0 values less than ('2020-02-30'))
+=> ERR 1654 Partition column values of incorrect type
+alter table t5 partition by range columns (d) (partition p0 values less than ('2020-02-20'), partition p1 values less than (20210101))
+=> ERR 1654 Partition column values of incorrect type
+alter table t5 partition by range columns (d) (partition p0 values less than ('2020-2-20') comment 'c', partition p1 values less than (maxvalue))
+show create table t5
+=> RS t5|CREATE TABLE `t5` (\n  `d` date DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE COLUMNS(`d`)\n(PARTITION `p0` VALUES LESS THAN ('2020-02-20') COMMENT 'c',\n PARTITION `p1` VALUES LESS THAN (MAXVALUE))
+create table t6 (a int, b int) partition by hash (a) partitions 2
+alter table t6 add partition partitions 9000
+=> ERR 1499 Too many partitions (including subpartitions) were defined
+alter table t6 add partition (partition p1)
+=> ERR 1517 Duplicate partition name p1
+alter table t6 add partition (partition p7 comment 'x', partition p8)
+show create table t6
+=> RS t6|CREATE TABLE `t6` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY HASH (`a`)\n(PARTITION `p0`,\n PARTITION `p1`,\n PARTITION `p7` COMMENT 'x',\n PARTITION `p8`)
+alter table t6 partition by key (a, a) partitions 2
+=> ERR 1652 Duplicate partition field name 'a'
+alter table t6 partition by key (a) partitions 0
+=> ERR 1504 Number of partitions = 0 is not an allowed value
+create table t7 (a time, b year) partition by range columns (a) (partition p0 values less than ('1:2:3'), partition p1 values less than ('25:00:00'))
+show create table t7
+=> RS t7|CREATE TABLE `t7` (\n  `a` time DEFAULT NULL,\n  `b` year(4) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE COLUMNS(`a`)\n(PARTITION `p0` VALUES LESS THAN ('01:02:03'),\n PARTITION `p1` VALUES LESS THAN ('25:00:00'))
+create table t8 (a time, b year) partition by range (b) (partition p0 values less than (2000), partition p1 values less than (2000))
+=> ERR 1493 VALUES LESS THAN value must be strictly increasing for each partition
+create table t8 (a time, b year) partition by range (b) (partition p0 values less than (2000), partition p1 values less than (0x7d1))
+=> ERR 1697 VALUES value for partition 'p1' must have type INT
+create table t8 (a time, b year) partition by range (b) (partition p0 values less than (2000), partition p1 values less than (true+2000))
+show create table t8
+=> RS t8|CREATE TABLE `t8` (\n  `a` time DEFAULT NULL,\n  `b` year(4) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE (`b`)\n(PARTITION `p0` VALUES LESS THAN (2000),\n PARTITION `p1` VALUES LESS THAN (2001))

@@ -11,7 +11,6 @@ long	tidb-chunk::decode_column_datums	249
 long	tidb-codec::serialize_impl	301
 long	tidb-datatype::convert_to_time_target	208
 long	tidb-datatype::default_field_type_for_value	153
-long	tidb-ddl-build::hash_partition_management	165
 long	tidb-ddl-build::merge_temp_index_batch	171
 long	tidb-ddl-build::update_column_batch	179
 long	tidb-ddl::commit_cluster_ddl_phase	202

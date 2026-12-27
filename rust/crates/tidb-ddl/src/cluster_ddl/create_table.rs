@@ -100,7 +100,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             &mb_ctx,
             &info,
             &schema_name,
-            &statement.columns,
+            statement,
             referred,
         )?;
         tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))?;
@@ -465,7 +465,7 @@ pub fn build_session_temporary_table_info(
         &mb_ctx,
         &info,
         database.name.original(),
-        &create.columns,
+        create,
         false,
     )
     .map_err(DdlPlanError::Admission)?;

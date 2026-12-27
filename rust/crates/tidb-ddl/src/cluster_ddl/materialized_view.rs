@@ -15,6 +15,7 @@
 //! Go master `pkg/ddl/mview_worker.go`: the owner's materialized view log
 //! job steps.
 
+use tidb_ddl_build::ddl_executor::general_unsupported_ddl as unsupported;
 use super::table::job_args;
 use super::*;
 use tidb_ast::AlterTableAction;
@@ -42,10 +43,6 @@ pub(crate) fn err_unsupported_materialized_view_on_partition_table(op: &str) -> 
     DdlPlanError::from(
         tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[format!("{op} on partition table").into()]),
     )
-}
-
-fn unsupported(message: String) -> tidb_terror::MysqlError {
-    tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[message.into()]))
 }
 
 /// Go master `checkProtectedMaterializedViewShadowConstraint` for a statement

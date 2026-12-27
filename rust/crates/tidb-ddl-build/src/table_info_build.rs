@@ -12,57 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/ddl`'s `CREATE TABLE` **metadata** builder: one parsed
-//! `CREATE TABLE` in, the `TableInfo` a real TiDB would persist out.
+//! The parts of Go's `pkg/ddl` that build and check a `TableInfo` and are not
+//! in a file of their own yet: columns (`add_column.go`), table options and
+//! the validity checks (`create_table.go`, `executor.go`), foreign keys. The
+//! CREATE TABLE path itself is `create_table.rs`, partitioning is
+//! `partition.rs`, a declared type's rules are `column_field_type.rs`.
 //!
-//! This is the metadata half of `BuildTableInfoFromAST` only — everything that
-//! decides what bytes land under `DB:<id>` / `Table:<id>`. It is deliberately
-//! NOT the DDL job framework, and it writes no index data: for a brand-new
-//! empty table there is none to write.
-//!
-//! The Go path this transcreates, in order:
-//!
-//! * `BuildTableInfoWithStmt` — resolve the table charset/collation, then
-//!   `buildColumnsAndConstraints`, then `BuildTableInfo`.
-//! * `buildColumnAndConstraint` — resolve each column's charset/collation
-//!   (`getCharsetAndCollateInColumnDef` -> `ResolveCharsetCollation` ->
-//!   `OverwriteCollationWithBinaryFlag`), then `setCharsetCollationFlenDecimal`
-//!   fills in the declared type's default flen/decimal.
-//! * `columnDefToCol` — walk the column options in written order, then
-//!   `processDefaultValue` (`setTimestampDefaultValue`, `setYearDefaultValue`,
-//!   `setNoDefaultValueFlag`) and `processColumnFlags`.
-//! * `setColumnFlagWithConstraint` — a table-level constraint stamps
-//!   `PriKeyFlag`/`UniqueKeyFlag`/`MultipleKeyFlag` on its first column.
-//! * `BuildTableInfo` — allocate column IDs, decide the handle
-//!   (`ShouldBuildClusteredIndex`), then build one `IndexInfo` per surviving
-//!   constraint with `AllocateIndexID`.
-//!
-//! **The declared type -> `FieldType` rule set is NOT owned here.** It lives in
-//! [`crate::column_field_type`] and is SHARED with the
-//! runnable-path `CREATE TABLE` builder (the in-process appliers), because the two
-//! had drifted apart on five rules at once and four of this campaign's
-//! accept-then-discard bugs were the two disagreeing about the same statement.
-//! What stays here is this tier's own end: the charset/collation resolution
-//! over Go's string-named registry, the column OPTIONS walk, and the
-//! constraint/index lowering onto a `TableInfo`.
-//!
-//! **Ground truth.** Every rule here is checked field-for-field against the
-//! `TableInfo`s a real TiDB v8.5 builds for its own `mysql.*` bootstrap DDL,
-//! captured by running Go's own `ddl.BuildTableInfoFromAST` over
-//! `pkg/session`'s `systemTablesOfBaseNextGenVersion` under the exact context
-//! classic bootstrap uses (`mysql.ModeNone`, `ClusteredIndexDefModeIntOnly`).
-//! The capture is `tests/data/mysql_bootstrap_tableinfos.json` and the
-//! comparison is `tests/mysql_bootstrap_tableinfo_source.rs`.
-//! That capture defines the metadata target; it does not authorize a live
-//! session path to reuse `ModeNone`. [`build_table_info`] is the explicit
-//! bootstrap/fixture entrypoint, while live callers pass their statement
-//! context through [`build_table_info_from_ast`].
-//!
-//! **What is refused rather than guessed.** Validity checks Go performs on top
-//! of the metadata (index length limits, too-long identifiers, generated-column
-//! dependency resolution, foreign keys, partitioning, `AUTO_INCREMENT`'s
-//! allocator wiring) are not reproduced; a declaration needing one is refused
-//! by name in [`build_table_info`], before any caller spends a timestamp.
+//! `tests/mysql_bootstrap_tableinfo_source.rs` compares the result field by
+//! field with the `TableInfo`s Go builds for its `mysql.*` tables, under
+//! bootstrap's own context ([`build_table_info`]); live callers pass their
+//! statement context through [`build_table_info_from_ast`].
 
 use std::borrow::Cow;
 use std::fmt;
@@ -236,7 +195,7 @@ pub fn build_table_info_from_ast(
     // checkTableInfoValidWithStmt will do the constant fold the partition
     // expression first, then checkTableInfoValidExtra will pass the
     // tableInfo check successfully.
-    check_table_info_valid_with_stmt(context, &tb_info, &schema, &create.columns, false)?;
+    check_table_info_valid_with_stmt(context, &tb_info, &schema, create, false)?;
     check_table_info_valid_extra(
         &mut |warning| context.append_warning(warning),
         None,
@@ -399,28 +358,44 @@ pub fn set_create_table_split_policies(
 ///
 /// The parsed column definitions retain the qualifiers and functions used in
 /// generated expressions. A CREATE TABLE LIKE statement has no definitions.
-/// Partition checks run while building the partition metadata.
 ///
 /// # Errors
 ///
 /// A generated expression is invalid, a required primary key is absent, or
-/// the TTL definition is invalid. `referred_by_foreign_key` is what Go's
+/// the partitioning or the TTL definition is invalid. `referred_by_foreign_key` is what Go's
 /// `checkTTLInfoValid` reads off `ctx.GetInfoSchema()`: whether another
 /// table's foreign key names this one.
 pub fn check_table_info_valid_with_stmt(
     ctx: &tidb_metabuild::Context,
     tb_info: &TableInfo,
     schema: &str,
-    definitions: &[ColumnDef],
+    create: &CreateTableStmt,
     referred_by_foreign_key: bool,
 ) -> Refusal<()> {
-    check_generated_columns(definitions, schema, tb_info, ctx)?;
+    check_generated_columns(&create.columns, schema, tb_info, ctx)?;
     // Check if table has a primary key if required.
     if ctx.primary_key_required() && tb_info.get_pk_name().original().is_empty() {
         return Err(DdlAdmissionError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_TABLE_WITHOUT_PRIMARY_KEY
                 .gen_with_stack_by_args(&[]),
         ));
+    }
+    if let Some(partition) = &tb_info.partition {
+        crate::partition::check_partition_definition_constraints(ctx, tb_info)?;
+        let mut definitions = partition.read().definitions.snapshot();
+        crate::storage_class::rebuild_storage_class_for_partitions(tb_info, &mut definitions)?;
+        partition.write().definitions = definitions.into();
+        if let Some(partitioning) = &create.partitioning {
+            if let Some(expr) = &partitioning.method.expr {
+                crate::partition::check_partition_func_type(
+                    ctx,
+                    crate::partition::PartitionFuncExpr::Written(expr),
+                    schema,
+                    tb_info,
+                )?;
+            }
+            crate::partition::check_partitioning_keys_constraints(partitioning, tb_info)?;
+        }
     }
     if tb_info.ttl_info.is_some() {
         check_ttl_info_valid(tb_info, referred_by_foreign_key).map_err(default_admission_error)?;
@@ -1000,7 +975,7 @@ fn build_full_text_info_with_check(
         if !seen_columns.insert(name_l.clone()) {
             return refusal(format!("duplicate fulltext index column {name}"));
         }
-        let Some(column) = find_column_by_name(&name_l, table) else {
+        let Some(column) = crate::partition::find_column_by_name(&name_l, table) else {
             return Err(DdlAdmissionError::from_terror(
                 &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
                     .gen_with_stack_by_args(&[name_l.into(), table.name.original().into()]),
@@ -1043,17 +1018,6 @@ fn build_full_text_info_with_check(
         },
         index_fields: Some(index_fields),
     })
-}
-
-/// Go `findColumnByName`.
-fn find_column_by_name(
-    name_l: &str,
-    table: &TableInfo,
-) -> Option<GoShared<tidb_model::column::ColumnInfo>> {
-    table
-        .columns
-        .iter_deref()
-        .find(|column| column.read().name.lowercase() == name_l)
 }
 
 /// What Go's `build{Vector,Inverted,FullText}InfoWithCheck` leave behind: the
@@ -1110,7 +1074,7 @@ fn build_vector_info_with_check(parts: &[IndexPart], table: &TableInfo) -> Refus
         }
         None => return refusal("unsupported function args: <nil>".to_owned()),
     };
-    let Some(column) = find_column_by_name(&tidb_hack::go_to_lower(&column_name), table) else {
+    let Some(column) = crate::partition::find_column_by_name(&tidb_hack::go_to_lower(&column_name), table) else {
         return Err(DdlAdmissionError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
                 .gen_with_stack_by_args(&[column_name.into(), table.name.original().into()]),
@@ -1182,7 +1146,7 @@ fn build_inverted_info_with_check(
     let IndexPart::Column { name, desc, .. } = part else {
         return refusal("unsupported no column");
     };
-    let Some(column) = find_column_by_name(&tidb_hack::go_to_lower(name), table) else {
+    let Some(column) = crate::partition::find_column_by_name(&tidb_hack::go_to_lower(name), table) else {
         return Err(DdlAdmissionError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
                 .gen_with_stack_by_args(&[name.clone().into(), table.name.original().into()]),

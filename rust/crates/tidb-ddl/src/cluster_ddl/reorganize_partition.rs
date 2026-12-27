@@ -25,16 +25,21 @@ use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reo
 use super::index::allocate_index_id;
 use super::partition::{
     alter_table_partition_bundles, apply_add_partition_placement_and_label_rules,
-    check_add_partition_too_many_partitions, configure_add_partition_tiflash_rules,
-    get_partition_ids_from_definitions, remove_partition_indexes, split_partition_definitions,
+    configure_add_partition_tiflash_rules,
+    get_partition_ids_from_definitions, partition_mgmt_on_nonpartitioned, refuse_affinity,
+    remove_partition_indexes, rewrite_partition_query_string, split_partition_definitions,
     update_adding_partition_info, PartitionRules, TIFLASH_CHECK_TIDB_HTTP_API_HALF_INTERVAL,
 };
 use super::table::{job_args, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::executor_alter::{Executor, ExecutorResult};
 use crate::executor::ExecutorStore;
-use tidb_ddl_build::partition_ddl::{
-    get_reorganized_definitions, get_replaced_partition_ids, recheck_reorg_partition, HashPartitionManagement,
-    PartitionReorgPlan, PartitionedTable,
+use tidb_ddl_build::ddl_executor::{
+    build_added_partition_info, check_and_normalize_reorg_partition_definitions, get_reorganized_definitions,
+    get_replaced_partition_ids, PartitionSpec, PartitionSpecType,
+};
+use tidb_ddl_build::partition::{
+    check_add_partition_too_many_partitions, check_columns_partition_type, check_partition_func_type,
+    PartitionFuncExpr,
 };
 use tidb_model::Ident;
 use tidb_ddl_build::session_pool::ReorgSessionVars;
@@ -42,81 +47,6 @@ use super::*;
 use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
 use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
-
-/// The planner's ids at admission: placeholders the job submitter replaces
-/// (Go draws them in `assignGIDsForJobs`, not in the executor).
-pub(super) struct AdmissionReorgHost {
-    next: i64,
-    policies: Vec<tidb_model::PolicyInfo>,
-    /// `tidb_placement_mode = 'IGNORE'`.
-    placement_mode_ignore: bool,
-    /// Go's `handlePartitionPlacement` note, once it removed a reference.
-    placement_ignored: bool,
-}
-
-impl AdmissionReorgHost {
-    pub(super) fn new<S: MetaSnapshot>(
-        snapshot: &mut S,
-        context: &dyn DdlSessionContext,
-    ) -> Result<Self, DdlPlanError> {
-        Ok(Self {
-            next: 0,
-            policies: load_policies(snapshot)?.policies,
-            placement_mode_ignore: context.placement_mode_ignore(),
-            placement_ignored: false,
-        })
-    }
-
-    /// The note `handlePartitionPlacement` appended, if any.
-    pub(super) fn placement_note(&self) -> Option<tidb_context::SqlWarn> {
-        self.placement_ignored.then(placement_ignored_note)
-    }
-}
-
-impl tidb_ddl_build::partition_ddl::ReorgHost for AdmissionReorgHost {
-    fn allocate_table_id(&mut self) -> i64 {
-        self.next -= 1;
-        self.next
-    }
-
-    fn handle_partition_placement(
-        &mut self,
-        definitions: &mut [PartitionDefinition],
-    ) -> Result<(), tidb_terror::MysqlError> {
-        if self.placement_mode_ignore {
-            // `removePartitionPlacement`.
-            for definition in definitions {
-                self.placement_ignored |= definition.placement_policy_ref.take().is_some();
-            }
-            return Ok(());
-        }
-        for definition in definitions {
-            // Go `checkAndNormalizePlacementPolicy`: `default` removes the placement.
-            if definition
-                .placement_policy_ref
-                .as_ref()
-                .is_some_and(|reference| reference.read().name.lowercase() == "default")
-            {
-                definition.placement_policy_ref = None;
-            }
-            if let Some(reference) = definition.placement_policy_ref.as_ref() {
-                let mut reference = reference.write();
-                let Some(found) = self
-                    .policies
-                    .iter()
-                    .find(|policy| policy.name.lowercase() == reference.name.lowercase())
-                else {
-                    return Err(tidb_terror::MysqlError::from_terror(
-                        &tidb_infoschema::infoschema_errors::ERR_PLACEMENT_POLICY_NOT_EXISTS
-                            .gen_with_stack_by_args(&[(reference.name.original()).into()]),
-                    ));
-                };
-                reference.id = found.id;
-            }
-        }
-        Ok(())
-    }
-}
 
 /// Go `getPartitionInfoTypeNone`: the single partition a table that is not
 /// partitioned yet is seen as during ALTER TABLE ... PARTITION BY.
@@ -155,22 +85,40 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 format!("Change system table '{schema}.{table}' to partitioned table")
             })?;
         }
-        let planned = self.plan_reorganization(&stored, |table, ctx, host| {
-            tidb_ddl_build::partition_ddl::plan_table_partitioning(
-                table,
-                ident.schema.original(),
-                partitioning,
-                ctx,
-                host,
-            )
-        })?;
-        let old = partition_info(&stored).unwrap_or_else(partition_info_type_none);
-        let mut part_info = planned.stored.expect("ALTER TABLE ... PARTITION BY leaves a partitioning");
+        let meta = stored.read().clone();
+        refuse_affinity(&meta, "ALTER TABLE PARTITIONING")?;
+        // Go warns "treat as normal table" and runs the job, which leaves the
+        // table as PARTITION BY NONE () (docs/differences-from-go.md).
+        let kind = partitioning.method.kind;
+        if !matches!(
+            kind,
+            tidb_ast::PartitionType::RANGE
+                | tidb_ast::PartitionType::LIST
+                | tidb_ast::PartitionType::HASH
+                | tidb_ast::PartitionType::KEY
+        ) {
+            return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(format!(
+                "ALTER TABLE ... PARTITION BY {} is not supported",
+                kind.sql()
+            )))
+            .into());
+        }
+        let old = meta.get_partition_info().map_or_else(partition_info_type_none, |partition| partition.read().clone());
+        let mut new_meta = meta.clone_like_go();
+        tidb_ddl_build::partition::build_table_partition_info(
+            &self.context.metabuild_context(),
+            Some(partitioning),
+            &mut new_meta,
+        )?;
+        rewrite_partition_query_string(self.context, Some(partitioning), &new_meta)?;
+        tidb_ddl_build::storage_class_interval::check_storage_class_rules_for_new_partition_key(&meta, &new_meta)?;
+        let mut part_info =
+            new_meta.partition.as_ref().expect("the clause leaves a partitioning").read().clone();
+        self.handle_partition_placement(&mut part_info)?;
         part_info.ddl_type = old.partition_type;
         self.reorganize_partition_job(
             ActionType::ACTION_ALTER_TABLE_PARTITIONING,
-            (&schema, &stored),
-            planned.interval_rewrite.as_ref(),
+            (&schema, &meta),
             partition_names(&old),
             part_info,
         )?;
@@ -178,21 +126,20 @@ impl<E: ExecutorStore> Executor<'_, E> {
         Ok(())
     }
 
-    /// Go `executor.ReorganizePartitions` for a RANGE or LIST table.
-    pub(super) fn reorganize_partitions(
-        &mut self,
-        ident: &Ident,
-        names: &[String],
-        definitions: &[tidb_ast::PartitionDefinition],
-    ) -> ExecutorResult {
-        self.do_reorganize_partitions(ident, |table, ctx, host| {
-            tidb_ddl_build::partition_ddl::reorganize_partitions(table, names, definitions, ctx, host)
-        })
-    }
-
     /// Go `executor.CoalescePartitions`.
     pub(super) fn coalesce_partitions(&mut self, ident: &Ident, count: u64) -> ExecutorResult {
-        self.hash_partition_management(ident, HashPartitionManagement::Coalesce(count))
+        let (_, stored) = self.get_schema_and_table_by_ident(ident)?;
+        let meta = stored.read().clone();
+        let Some(partition) = meta.get_partition_info() else {
+            return Err(partition_mgmt_on_nonpartitioned());
+        };
+        let partition = partition.read().clone();
+        refuse_affinity(&meta, "COALESCE PARTITION")?;
+        if !matches!(partition.partition_type, tidb_ast::PartitionType::HASH | tidb_ast::PartitionType::KEY) {
+            return Err(tidb_dbterror::ERR_COALESCE_ONLY_ON_HASH_PARTITION.gen_with_stack_by_args(&[]).into());
+        }
+        let spec = PartitionSpec { tp: PartitionSpecType::CoalescePartitions, definitions: &[], num: count };
+        self.hash_partition_management(ident, &spec, &partition)
     }
 
     /// Go `executor.hashPartitionManagement`: every partition of a HASH or
@@ -200,49 +147,72 @@ impl<E: ExecutorStore> Executor<'_, E> {
     pub(super) fn hash_partition_management(
         &mut self,
         ident: &Ident,
-        change: HashPartitionManagement<'_>,
+        spec: &PartitionSpec<'_>,
+        partition: &PartitionInfo,
     ) -> ExecutorResult {
-        self.do_reorganize_partitions(ident, |table, ctx, host| {
-            tidb_ddl_build::partition_ddl::hash_partition_management(table, change, ctx, host)
-        })
+        use tidb_ast::PartitionDefinitionClause as Clause;
+        for definition in spec.definitions {
+            let (method, clause) = match definition.clause {
+                Clause::None => continue,
+                Clause::In(_) | Clause::Default => ("LIST", "IN"),
+                Clause::LessThan(_) => ("RANGE", "LESS THAN"),
+                Clause::History { .. } => ("SYSTEM_TIME", "HISTORY"),
+            };
+            return Err(tidb_ast::ast_errors::ERR_PARTITION_WRONG_VALUES
+                .fast_gen_by_args(&[method.into(), clause.into()])
+                .into());
+        }
+        let num = spec.num.max(spec.definitions.len() as u64);
+        if matches!(spec.tp, PartitionSpecType::CoalescePartitions) {
+            if num < 1 {
+                return Err(tidb_ast::ast_errors::ERR_COALESCE_PARTITION_NO_PARTITION.gen_with_stack_by_args(&[]).into());
+            }
+            if num >= partition.definitions.len() as u64 {
+                return Err(tidb_dbterror::ERR_DROP_LAST_PARTITION.gen_with_stack_by_args(&[]).into());
+            }
+        }
+        self.reorganize_partitions(ident, &partition_names(partition), &PartitionSpec { num, ..*spec })
     }
 
-    /// The part of Go `ReorganizePartitions` its two kinds of table share:
-    /// the partitions `plan` replaces and the ones it adds, as one job.
-    fn do_reorganize_partitions(
+    /// Go `executor.ReorganizePartitions`: the partitions `names` replaced by
+    /// the ones `spec` adds.
+    pub(super) fn reorganize_partitions(
         &mut self,
         ident: &Ident,
-        plan: impl FnOnce(
-            &PartitionedTable<'_>,
-            &tidb_metabuild::Context,
-            &mut AdmissionReorgHost,
-        ) -> Result<PartitionReorgPlan, tidb_terror::MysqlError>,
+        names: &[String],
+        spec: &PartitionSpec<'_>,
     ) -> ExecutorResult {
         let (schema, stored) = self.get_schema_and_table_by_ident(ident)?;
-        let planned = self.plan_reorganization(&stored, plan)?;
-        let old = partition_info(&stored).expect("a reorganized table is partitioned");
-        let part_names = old
-            .definitions
-            .snapshot()
-            .into_iter()
-            .filter(|definition| planned.source_ids.contains(&definition.id))
-            .map(|definition| definition.name.lowercase().to_owned())
-            .collect();
-        // Only the definitions the job adds, under the table's scheme.
-        let added = planned
-            .stored
-            .expect("a reorganization leaves a partitioning")
-            .definitions;
+        let meta = stored.read().clone();
+        let Some(partition) = meta.get_partition_info() else {
+            return Err(partition_mgmt_on_nonpartitioned());
+        };
+        let partition = partition.read().clone();
+        refuse_affinity(&meta, "REORGANIZE PARTITION")?;
+        match partition.partition_type {
+            tidb_ast::PartitionType::RANGE | tidb_ast::PartitionType::LIST => {}
+            tidb_ast::PartitionType::HASH | tidb_ast::PartitionType::KEY
+                if matches!(spec.tp, PartitionSpecType::CoalescePartitions | PartitionSpecType::AddPartitions) => {}
+            _ => return Err(tidb_dbterror::ERR_UNSUPPORTED_REORGANIZE_PARTITION.gen_with_stack_by_args(&[]).into()),
+        }
+        let part_names = names.iter().map(|name| name.go_to_lower()).collect::<Vec<_>>();
+        let replaced = get_replaced_partition_ids(&part_names, &partition)?;
+        let ctx = self.context.metabuild_context();
+        let mut part_info = build_added_partition_info(&ctx, &meta, spec)?;
+        part_info.definitions = check_and_normalize_reorg_partition_definitions(
+            &ctx,
+            ActionType::ACTION_REORGANIZE_PARTITION,
+            &meta,
+            &part_info,
+            &replaced,
+        )?
+        .into();
+        self.handle_partition_placement(&mut part_info)?;
         let result = self.reorganize_partition_job(
             ActionType::ACTION_REORGANIZE_PARTITION,
-            (&schema, &stored),
-            planned.interval_rewrite.as_ref(),
+            (&schema, &meta),
             part_names,
-            PartitionInfo {
-                num: added.snapshot().len() as u64,
-                definitions: added,
-                ..partition_scheme(&old)
-            },
+            part_info,
         );
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterReorganizePartition", &mut ());
         result?;
@@ -258,50 +228,30 @@ impl<E: ExecutorStore> Executor<'_, E> {
             &stored.read(),
             "ALTER TABLE ... REMOVE PARTITIONING",
         )?;
-        self.plan_reorganization(&stored, |table, _, _| {
-            tidb_ddl_build::partition_ddl::remove_partitioning(table)
-        })?;
-        let old = partition_info(&stored).expect("REMOVE PARTITIONING needs partitioning");
+        let mut meta = stored.read().clone();
+        let Some(partition) = meta.get_partition_info() else {
+            return Err(partition_mgmt_on_nonpartitioned());
+        };
+        let mut partition = partition.read().clone();
+        refuse_affinity(&meta, "REMOVE PARTITIONING")?;
+        let part_names = partition_names(&partition);
+        partition.partition_type = tidb_ast::PartitionType::NONE;
+        meta.partition = Some(GoShared::new(partition));
+        let collapsed = [tidb_ast::PartitionDefinition {
+            name: "CollapsedPartitions".to_owned(),
+            clause: tidb_ast::PartitionDefinitionClause::None,
+            options: Vec::new(),
+            sub_partitions: Vec::new(),
+        }];
+        let spec = PartitionSpec { tp: PartitionSpecType::RemovePartitioning, definitions: &collapsed, num: 0 };
+        let mut part_info = build_added_partition_info(&self.context.metabuild_context(), &meta, &spec)?;
+        self.handle_partition_placement(&mut part_info)?;
         self.reorganize_partition_job(
             ActionType::ACTION_REMOVE_PARTITIONING,
-            (&schema, &stored),
-            None,
-            partition_names(&old),
-            PartitionInfo {
-                partition_type: tidb_ast::PartitionType::NONE,
-                num: 1,
-                definitions: vec![PartitionDefinition {
-                    name: CiString::new("CollapsedPartitions".to_owned()),
-                    ..PartitionDefinition::default()
-                }]
-                .into(),
-                ..partition_scheme(&old)
-            },
+            (&schema, &meta),
+            part_names,
+            part_info,
         )
-    }
-
-    /// Runs `plan` over the stored table, the note of its placement handling
-    /// appended.
-    fn plan_reorganization(
-        &mut self,
-        stored: &GoShared<TableInfo>,
-        plan: impl FnOnce(
-            &PartitionedTable<'_>,
-            &tidb_metabuild::Context,
-            &mut AdmissionReorgHost,
-        ) -> Result<PartitionReorgPlan, tidb_terror::MysqlError>,
-    ) -> ExecutorResult<PartitionReorgPlan> {
-        let context = self.context;
-        let mut host = AdmissionReorgHost::new(self.snapshot()?, context)?;
-        let planned = plan(
-            &PartitionedTable::new(&stored.read())?,
-            &context.metabuild_context(),
-            &mut host,
-        )?;
-        if let Some(note) = host.placement_note() {
-            context.append_sql_warn(note);
-        }
-        Ok(planned)
     }
 
     /// The job every partition reorganization ends in; `assignGIDsForJobs`
@@ -309,24 +259,12 @@ impl<E: ExecutorStore> Executor<'_, E> {
     fn reorganize_partition_job(
         &mut self,
         action: ActionType,
-        (schema, stored): (&GoShared<DBInfo>, &GoShared<TableInfo>),
-        rewrite: Option<&(String, String)>,
+        (schema, meta): (&GoShared<DBInfo>, &TableInfo),
         part_names: Vec<String>,
-        mut part_info: PartitionInfo,
+        part_info: PartitionInfo,
     ) -> ExecutorResult {
-        let mut definitions = part_info.definitions.snapshot();
-        for definition in &mut definitions {
-            definition.id = 0;
-        }
-        part_info.definitions = definitions.into();
-        part_info.new_table_id = 0;
-        let job = {
-            let stored = stored.read();
-            let mut job = self.table_job(action, schema, &stored);
-            job.query = self.rewritten_query(rewrite);
-            self.init_job_reorg_meta_from_variables(&mut job, &stored)?;
-            job
-        };
+        let mut job = self.table_job(action, schema, meta);
+        self.init_job_reorg_meta_from_variables(&mut job, meta)?;
         self.do_ddl_job2(
             job,
             JobArgsValue::TablePartition(Some(GoShared::new(tidb_model::TablePartitionArgs {
@@ -351,11 +289,6 @@ impl<E: ExecutorStore> Executor<'_, E> {
     }
 }
 
-/// Go `GetPartitionInfo().Clone()`.
-fn partition_info(table: &GoShared<TableInfo>) -> Option<PartitionInfo> {
-    Some(table.read().get_partition_info()?.read().clone_like_go())
-}
-
 /// The names of every partition of `partition`.
 fn partition_names(partition: &PartitionInfo) -> Vec<String> {
     partition
@@ -364,18 +297,6 @@ fn partition_names(partition: &PartitionInfo) -> Vec<String> {
         .iter()
         .map(|definition| definition.name.lowercase().to_owned())
         .collect()
-}
-
-/// The table's partitioning without its definitions, as Go
-/// `BuildAddedPartitionInfo` starts from it.
-fn partition_scheme(old: &PartitionInfo) -> PartitionInfo {
-    PartitionInfo {
-        partition_type: old.partition_type,
-        expr: old.expr.clone(),
-        columns: old.columns.clone(),
-        enable: old.enable,
-        ..PartitionInfo::default()
-    }
 }
 
 /// Go `checkReorgPartitionNames`.
@@ -666,18 +587,27 @@ fn validate_reorganize_partition(
         // statement can bring the count below zero, which is too many.
         let part_count =
             (part_info.definitions.len() + current.definitions.len()).wrapping_sub(part_names.len());
-        check_add_partition_too_many_partitions(part_count)?;
+        check_add_partition_too_many_partitions(part_count as u64)?;
         check_reorg_partition_names(&current, part_names, part_info)?;
     }
-    recheck_reorg_partition(
-        info,
-        &schema,
-        job.type_,
-        part_names,
-        part_info,
-        &tidb_metabuild::Context::new([]),
-    )
-    .map_err(DdlPlanError::from_mysql_error)
+    // Recheck the replacement partitions against the current definitions.
+    let replaced = get_replaced_partition_ids(part_names, &partition.read())?;
+    let ctx = tidb_metabuild::Context::new([]);
+    let definitions = check_and_normalize_reorg_partition_definitions(&ctx, job.type_, info, part_info, &replaced)?;
+    part_info.definitions = definitions.into();
+    if job.type_ != ActionType::ACTION_ALTER_TABLE_PARTITIONING {
+        return Ok(());
+    }
+    // PARTITION BY must also satisfy the CREATE TABLE partition type checks.
+    if part_info.columns.is_empty() {
+        check_partition_func_type(&ctx, PartitionFuncExpr::Stored(&part_info.expr), &schema, info)?;
+    } else {
+        // The table's current partition metadata stays.
+        let mut requested = info.clone();
+        requested.partition = Some(GoShared::new(part_info.clone()));
+        check_columns_partition_type(&requested)?;
+    }
+    Ok(())
 }
 
 /// Go `prepareReorganizePartitionIndexes`: every index that is global, or that
@@ -697,7 +627,7 @@ fn prepare_reorganize_partition_indexes(
             continue;
         }
         let includes_all_part_columns =
-            tidb_ddl_build::table_partition::check_partition_keys_constraint(part_info, &index.columns, info)
+            tidb_ddl_build::partition::check_partition_keys_constraint(part_info, &index.columns, info)
                 .map_err(DdlPlanError::from_mysql_error)?;
         // Uniqueness cannot be enforced inside each partition alone.
         if index.unique && !includes_all_part_columns && !target_index_is_global {

@@ -32,9 +32,6 @@ mod hypo_index;
 mod indexes;
 #[cfg(test)]
 mod tests_modify_column_type;
-#[cfg(test)]
-mod tests_table_partition;
-
 pub use hypo_index::set_advisor_hypo_index;
 pub use indexes::{index_backfill_error};
 
@@ -137,7 +134,7 @@ pub fn create_table_in_catalog(
         &mb_ctx,
         &info,
         &database,
-        &create.columns,
+        create,
         false,
     )
     .map_err(refused)?;

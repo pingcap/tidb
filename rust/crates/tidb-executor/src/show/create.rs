@@ -35,7 +35,7 @@ fn push_column_comment(clause: &mut String, column: &tidb_table::column::Column)
 /// An adapter over `escape_identifier`: Go `stringutil.Escape`: double-quoted under `ANSI_QUOTES`, backtick-quoted
 /// otherwise, with the quote character doubled inside.
 pub fn escape_name(name: &str, ansi_quotes: bool) -> String {
-    tidb_ddl_build::table_partition::escape_identifier(name, ansi_quotes)
+    tidb_ddl_build::partition::escape_identifier(name, ansi_quotes)
 }
 
 /// Go `ConstructResultOfShowCreateView`.
@@ -710,7 +710,7 @@ for foreign_key in table.read_meta().foreign_keys.iter_deref() {
     // policy after the comment and BEFORE the cached marker, under the same
     // `/*T![placement] ... */` feature gate a partition's uses -- so a dump
     // carrying placement still loads on a parser that does not know it.
-    out.push_str(&tidb_ddl_build::table_partition::partition_placement_text(
+    out.push_str(&tidb_ddl_build::partition::partition_placement_text(
         table.placement_policy().as_ref(),
         ansi_quotes,
     ));
@@ -723,7 +723,9 @@ for foreign_key in table.read_meta().foreign_keys.iter_deref() {
     if let Some(affinity) = table.affinity() {
         out.push_str(&format!(" /*T![affinity] AFFINITY='{}' */", affinity.level));
     }
-    out.push_str(&partition_clause_text(table, ansi_quotes));
+    if let Some(partition) = table.meta().read().get_partition_info() {
+        out.push_str(&tidb_ddl_build::partition::append_partition_info(&partition.read(), ansi_quotes));
+    }
     // Go `appendRegionSplitPolicies`: "Region split policies follow the
     // partition clause in the CREATE TABLE grammar".
     out.push_str(&region_split_text(table, ansi_quotes));
@@ -832,117 +834,6 @@ fn ttl_clause_text(table: &crate::TableCommon) -> String {
     ));
     text.push_str(&format!(" /*T![ttl] TTL_JOB_INTERVAL='{job_interval}' */"));
     text
-}
-
-/// Go `ddl.AppendPartitionInfo`: the `PARTITION BY ...` tail, or the empty
-/// string for an unpartitioned table.
-///
-/// The tail starts with a NEWLINE and no comma -- it follows the closing
-/// paren's `COLLATE=...`, not the column list. For HASH, Go prints the
-/// partition COUNT rather than the definitions whenever every partition still
-/// carries its default name `p{i}` and no comment or placement policy, which
-/// is the only HASH shape this tier can build. RANGE always prints the
-/// DEFINITION LIST instead, because its bounds ARE the partitioning. Both
-/// captured verbatim:
-///
-/// ```text
-/// PARTITION BY HASH (`a`) PARTITIONS 4
-/// ```
-///
-/// ```text
-/// PARTITION BY RANGE (`a`)
-/// (PARTITION `p0` VALUES LESS THAN (10),
-///  PARTITION `p1` VALUES LESS THAN (20),
-///  PARTITION `pm` VALUES LESS THAN (MAXVALUE))
-/// ```
-/// Go `AppendPartitionInfo`'s `defaultPartitionDefinitions`
-/// (`ddl/partition.go:5147-5159`): whether a HASH/KEY table's partitions are
-/// still exactly the ones `PARTITIONS n` would generate.
-fn hash_definitions_are_default(definitions: &[tidb_model::partition::PartitionDefinition]) -> bool {
-    definitions.iter().enumerate().all(|(ordinal, definition)| {
-        definition.name.original() == format!("p{ordinal}")
-            && definition.comment.is_empty()
-            // Go's third condition: a partition carrying a PLACEMENT POLICY
-            // is not default-shaped either (`AppendPartitionInfo`), so the
-            // compact `PARTITIONS n` form would lose the policy.
-            && definition.placement_policy_ref.is_none()
-    })
-}
-
-fn partition_clause_text(table: &crate::TableCommon, ansi_quotes: bool) -> String {
-    let Some(partition) = table.partition() else {
-        return String::new();
-    };
-    let pi = table
-        .meta()
-        .read()
-        .get_partition_info()
-        .expect("a partitioned table carries its PartitionInfo");
-    let pi = pi.read();
-    let definitions = pi.definitions.snapshot();
-    let head = format!("\nPARTITION BY {} ({})", partition.kind.sql(), pi.expr);
-    let defs = || {
-        tidb_ddl_build::table_partition::append_partition_defs(&definitions, &partition.kind, ansi_quotes)
-    };
-    // Go `writeColumnListToBuffer` escapes each partition column by the
-    // session's sql_mode.
-    let column_list = || {
-        partition
-            .dependencies
-            .iter()
-            .map(|name| escape_name(name, ansi_quotes))
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    match &partition.kind {
-        // Go `AppendPartitionInfo` (`ddl/partition.go:5147-5171`): HASH and
-        // KEY print the COMPACT `PARTITIONS n` form only when every partition
-        // is still the one Go would have generated -- named `p<i>`, with no
-        // comment and no placement ref. As soon as one partition was named or
-        // commented, the whole definition list is printed instead, because the
-        // compact form cannot express it.
-        //
-        // Printing `PARTITIONS n` unconditionally lost the written names and
-        // any comments from `SHOW CREATE TABLE`, so the DDL it produced built
-        // a DIFFERENT table from the one it described.
-        crate::PartitionKind::Hash | crate::PartitionKind::Key => {
-            let head = if matches!(partition.kind, crate::PartitionKind::Key) {
-                // Go `writeColumnListToBuffer` (`ddl/partition.go:5125`)
-                // emits NOTHING when the column list was filled in from the
-                // primary key, so `PARTITION BY KEY ()` reads back as
-                // written and re-creating it resolves the key again.
-                let columns = if pi.is_empty_columns {
-                    String::new()
-                } else {
-                    column_list()
-                };
-                format!("\nPARTITION BY KEY ({columns})")
-            } else {
-                head.clone()
-            };
-            if hash_definitions_are_default(&definitions) {
-                format!("{head} PARTITIONS {}", definitions.len())
-            } else {
-                format!("{head}{}", defs())
-            }
-        }
-        crate::PartitionKind::Range { .. } | crate::PartitionKind::List { .. } => {
-            format!("{head}{}", defs())
-        }
-        // Go prints ` COLUMNS(` for the typed forms, with MySQL's two spaces
-        // after LIST (`ddl/partition.go:5185`).
-        crate::PartitionKind::RangeColumns { .. }
-        | crate::PartitionKind::ListColumns { .. } => format!(
-            "\nPARTITION BY {} COLUMNS({}){}",
-            partition.kind.sql(),
-            column_list(),
-            defs()
-        ),
-        // Go `AppendPartitionInfo` has no NONE special case: `Columns` is
-        // empty, so it takes the `else` branch and prints
-        // `PARTITION BY NONE (<Expr>)` with the definition list.
-        crate::PartitionKind::None => format!("{head}{}", defs()),
-    }
 }
 
 /// The ` CHARACTER SET x COLLATE y` tail a column clause carries when its own

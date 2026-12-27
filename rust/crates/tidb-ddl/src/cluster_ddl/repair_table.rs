@@ -238,7 +238,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             &mb_ctx,
             &info,
             schema,
-            &create.columns,
+            create,
             false,
         )?;
         check_table_info_valid_extra(self.context, &|| self.store.tiflash_store_count(), schema, &mut info)?;

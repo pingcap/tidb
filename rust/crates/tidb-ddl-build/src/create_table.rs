@@ -249,7 +249,7 @@ pub fn build_table_info_with_stmt(
     if tb_info.placement_policy_ref.is_none() && !temporary {
         tb_info.placement_policy_ref = placement_policy_ref.cloned();
     }
-    crate::table_partition::build_table_partition_info(ctx, create, &mut tb_info)?;
+    crate::partition::build_table_partition_info(ctx, create.partitioning.as_ref(), &mut tb_info)?;
     crate::validate_table_affinity(
         temporary,
         tb_info.get_partition_info().is_some(),

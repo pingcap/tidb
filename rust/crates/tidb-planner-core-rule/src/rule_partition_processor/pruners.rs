@@ -169,7 +169,7 @@ fn prune_key_ids(spec: &PartitionExpr, pi: &PartitionInfo, ranges: &[Range]) -> 
     for range in ranges {
         if range.is_point(true) && range.low_val.len() == spec.dependencies.len() {
             let Ok(ordinal) =
-                tidb_table::partition_routing::key_partition_index_for_tuple(&range.low_val, ids.len() as u64)
+                tidb_table::partition_routing::locate_key_partition_for_tuple(&range.low_val, ids.len() as u64)
             else {
                 return None;
             };
@@ -238,7 +238,7 @@ fn mark_short_key_range(range: &Range, partitions: u64, used: &mut [bool]) -> bo
             Datum::Int((low as i64).wrapping_add(offset as i64))
         };
         let Ok(ordinal) =
-            tidb_table::partition_routing::key_partition_index_for_tuple(&[value], partitions)
+            tidb_table::partition_routing::locate_key_partition_for_tuple(&[value], partitions)
         else {
             continue;
         };
@@ -1918,7 +1918,7 @@ use tidb_charset::Collation;
         let expected_for = |values: &[i64]| {
             let mut used = vec![false; spec.definition_ids().len()];
             for value in values {
-                let ordinal = tidb_table::partition_routing::key_partition_index_for_tuple(
+                let ordinal = tidb_table::partition_routing::locate_key_partition_for_tuple(
                     &[Datum::Int(*value)],
                     spec.definition_ids().len() as u64,
                 )

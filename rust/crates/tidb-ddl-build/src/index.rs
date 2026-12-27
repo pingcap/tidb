@@ -1116,7 +1116,7 @@ pub fn check_create_global_index(
     }
     if let Some(partition) = partition.filter(|_| unique) {
         let includes_all =
-            crate::table_partition::check_partition_keys_constraint(&partition.read(), index_columns, table)?;
+            crate::partition::check_partition_keys_constraint(&partition.read(), index_columns, table)?;
         if !includes_all && !global {
             return Err(MysqlError::from_terror(
                 &tidb_dbterror::ERR_GLOBAL_INDEX_NOT_EXPLICITLY_SET.gen_with_stack_by_args(&[index_name.into()]),

@@ -566,15 +566,8 @@ fn check_column_with_index_constraint(
     Ok(())
 }
 
-/// Go `checkPartitionModifiableColumn` (`modify_column.go:1452`) as
-/// `preCheckPartitionModifiableColumn` asks it: a change to a column the
-/// partitioning reads keeps the name, an allowed type, the evaluation type,
-/// the flags, charset and collation, and only the type changes
-/// `checkPartitionColumnTypeChangeAllowlist` lists.
-///
-/// DEFERRED: Go then rebuilds the partition definitions against the new
-/// column (`buildPartitionDefinitionsInfo`) to check every bound still fits;
-/// there is no `TableInfo` builder of partition definitions to ask here.
+/// Go `checkPartitionModifiableColumn`: a change to a column the partitioning
+/// reads must pass [`check_partition_column_modifiable`].
 fn check_partition_modifiable_column(
     info: &TableInfo,
     col: &tidb_model::ColumnInfo,
@@ -583,28 +576,27 @@ fn check_partition_modifiable_column(
     let Some(partition) = info.partition.as_ref() else {
         return Ok(());
     };
-    let (partition_type, columns, expr) = {
-        let partition = partition.read();
-        (
-            partition.partition_type,
-            partition.columns.snapshot(),
-            partition.expr.clone(),
-        )
-    };
-    let is_partition_column = if columns.is_empty() {
-        tidb_ddl_build::table_partition::extract_partition_columns(&expr, info)
-            .map_err(DdlPlanError::from_mysql_error)?
-            .iter()
-            .any(|column| column.read().name.lowercase() == col.name.lowercase())
-    } else {
-        columns
-            .iter()
-            .any(|name| name.lowercase() == col.name.lowercase())
-    };
-    if !is_partition_column {
-        return Ok(());
+    let partition = partition.read();
+    if tidb_ddl_build::partition::get_partition_column_names(&partition, info)?
+        .iter()
+        .any(|name| name == col.name.lowercase())
+    {
+        return check_partition_column_modifiable(info, &partition, col, new_col);
     }
-    // Go `checkPartitionColumnModifiable`.
+    Ok(())
+}
+
+/// Go `checkPartitionColumnModifiable`: the change keeps the name, an allowed
+/// type, the evaluation type, the flags, charset and collation, makes only the
+/// type changes `checkPartitionColumnTypeChangeAllowlist` lists, and every
+/// partition definition still fits the new column.
+fn check_partition_column_modifiable(
+    info: &TableInfo,
+    partition: &PartitionInfo,
+    col: &tidb_model::ColumnInfo,
+    new_col: &tidb_model::ColumnInfo,
+) -> Result<(), DdlPlanError> {
+    let partition_type = partition.partition_type;
     if col.name.lowercase() != new_col.name.lowercase() {
         return Err(coded_refusal(
             &tidb_dbterror::ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL,
@@ -616,7 +608,7 @@ fn check_partition_modifiable_column(
         ));
     }
     let (old, new) = (&col.field_type, &new_col.field_type);
-    if !tidb_ddl_build::table_partition::is_col_type_allowed_as_partitioning_col(partition_type, new) {
+    if !tidb_ddl_build::partition::is_col_type_allowed_as_partitioning_col(partition_type, new) {
         return Err(coded_refusal(
             &tidb_dbterror::ERR_NOT_ALLOWED_TYPE_IN_PARTITION,
             format!(
@@ -632,7 +624,45 @@ fn check_partition_modifiable_column(
     {
         return Err(partition_type_change_not_allowed_err());
     }
-    check_partition_column_type_change_allowlist(partition_type, !columns.is_empty(), &expr, col, new_col)
+    check_partition_column_type_change_allowlist(
+        partition_type,
+        !partition.columns.is_empty(),
+        &partition.expr,
+        col,
+        new_col,
+    )?;
+    // Build the definitions again, from the clause SHOW CREATE TABLE prints,
+    // for the table with the new column.
+    let unparsable = || unsupported_modify_column_text("cannot parse generated PartitionInfo");
+    let clause = tidb_ddl_build::partition::append_partition_info(partition, false);
+    let statement = tidb_parser::parse(&format!("ALTER TABLE t {clause}")).map_err(|_| unparsable())?;
+    let tidb_ast::Stmt::Ddl(ddl) = &statement else { return Err(unparsable()) };
+    let tidb_ast::DdlStmt::AlterTable(alter) = ddl.as_ref() else { return Err(unparsable()) };
+    let [tidb_ast::AlterTableAction::Partition(action)] = alter.actions.as_slice() else {
+        return Err(unparsable());
+    };
+    let tidb_ast::AlterPartitionAction::Repartition(partitioning) = action else {
+        return Err(unparsable());
+    };
+    let mut changed = info.clone();
+    changed.columns = tidb_model::GoSharedPointerSlice::from_handles(
+        info.columns
+            .iter_deref()
+            .map(|column| if column.read().id == col.id { GoShared::new(new_col.clone()) } else { column })
+            .map(Some)
+            .collect(),
+    );
+    // The context refuses a truncated value (Go's `errctx.LevelError`).
+    tidb_ddl_build::partition::build_partition_definitions_info(
+        &tidb_metabuild::Context::new([]),
+        &partitioning.definitions,
+        &changed,
+        partition.definitions.len() as u64,
+    )
+    .map_err(|error| {
+        unsupported_modify_column_text(&format!("New column does not match partition definitions: {}", error.message))
+    })?;
+    Ok(())
 }
 
 /// Go `isAllowedPartitionColumnFlagChange`: only `NoDefaultValueFlag`, and
@@ -1079,6 +1109,12 @@ fn is_masked_column_type_or_charset_changed(old_col: &tidb_model::ColumnInfo, ne
         || !old_col.field_type.collation_name().eq_ignore_ascii_case(new_col.field_type.collation_name())
 }
 
+/// Go `ErrUnsupportedModifyColumn.GenWithStack(text)`: `text` replaces the
+/// error's own template.
+fn unsupported_modify_column_text(text: &str) -> DdlPlanError {
+    coded_refusal(&tidb_dbterror::ERR_UNSUPPORTED_MODIFY_COLUMN, text.to_owned())
+}
+
 pub(super) fn unsupported_modify_column(reason: &str) -> DdlPlanError {
     coded_refusal(
         &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_COLUMN,
@@ -1512,6 +1548,12 @@ fn plan_modify_column_step_with_args(
             active,
             unsupported_modify_column("can't modify column in primary key"),
         ));
+    }
+    if active.job.schema_state == SchemaState::NONE {
+        // Go `reCheckPartitionModifiableColumn`: the table may have been
+        // partitioned since the statement was checked.
+        check_partition_modifiable_column(&target.info, &old, &new)
+            .map_err(|error| cancel_ddl_job(active, error))?;
     }
     if args.modify_column_type == modify_type::INDEX_REORG {
         initialize_changing_indexes(args, &mut target, &new)

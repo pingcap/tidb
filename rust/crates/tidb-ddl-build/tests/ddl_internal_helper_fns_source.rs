@@ -126,7 +126,7 @@ fn merge_continuous_key_ranges_drops_excluded_and_coalesces_rest() {
 #[test]
 fn drop_partition_checks_stored_definitions_when_partitioning_is_disabled() {
     use tidb_ast::{CiString, PartitionType};
-    use tidb_ddl_build::partition_ddl::check_drop_table_partition;
+    use tidb_ddl_build::partition::check_drop_table_partition;
     use tidb_model::{go_runtime::GoShared, TableInfo};
 
     let table = TableInfo {

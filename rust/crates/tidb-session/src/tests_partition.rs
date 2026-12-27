@@ -1330,195 +1330,130 @@ fn an_unpartitioned_create_table_is_untouched() {
     assert!(partition_counts(&mut session, "q").is_empty());
 }
 
-/// The partition definitions real TiDB REJECTS, with the errno and message it
-/// rejects each one under, and whether the RULE behind it is ported.
-///
-/// A `true` row is checked as errno EQUALITY. A `false` row is only checked
-/// for rejection: it is refused, but by something OTHER than the rule -- the
-/// method gate for a method still without routing, or the parser -- and its
-/// errno becomes an assertion when the rule itself is what refuses it. Each
-/// `false` row carries a comment saying which.
-const GO_REJECTED: &[(&str, u16, &str, bool)] = &[
+/// The partition definitions real TiDB rejects, with the errno and message it
+/// rejects each one under.
+const GO_REJECTED: &[(&str, u16, &str)] = &[
     (
         "CREATE TABLE e1 (a varchar(10)) PARTITION BY RANGE(a) (PARTITION p0 VALUES LESS THAN (10))",
         1659,
         "Field 'a' is of a not allowed type for this type of partitioning",
-        true,
     ),
     (
         "CREATE TABLE e14 (a double) PARTITION BY HASH(a) PARTITIONS 2",
         1659,
         "Field 'a' is of a not allowed type for this type of partitioning",
-        true,
     ),
     (
         "CREATE TABLE e2 (a int) PARTITION BY RANGE(b) (PARTITION p0 VALUES LESS THAN (10))",
         1054,
         "Unknown column 'b' in 'partition function'",
-        true,
     ),
     (
         "CREATE TABLE e2h (a int) PARTITION BY HASH(b) PARTITIONS 2",
         1054,
         "Unknown column 'b' in 'partition function'",
-        true,
     ),
     (
         "CREATE TABLE e3 (a int) PARTITION BY RANGE(a) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (5))",
         1493,
         "VALUES LESS THAN value must be strictly increasing for each partition",
-        true,
     ),
     (
         "CREATE TABLE e3c (a int, b int) PARTITION BY RANGE COLUMNS(a,b) (PARTITION p0 VALUES LESS THAN (2,9), PARTITION p1 VALUES LESS THAN (2,8))",
         1493,
         "VALUES LESS THAN value must be strictly increasing for each partition",
-        true,
     ),
     (
         "CREATE TABLE e3d (a int) PARTITION BY RANGE COLUMNS(a,a) (PARTITION p0 VALUES LESS THAN (2,9))",
         1652,
         "Duplicate partition field name 'a'",
-        true,
     ),
     (
         "CREATE TABLE e4 (a int) PARTITION BY RANGE(a) (PARTITION p0 VALUES LESS THAN (10), PARTITION p0 VALUES LESS THAN (20))",
         1517,
         "Duplicate partition name p0",
-        false,
     ),
     (
         "CREATE TABLE e4h (a int) PARTITION BY HASH(a) (PARTITION p0, PARTITION p0)",
         1517,
         "Duplicate partition name p0",
-        true,
     ),
     (
         "CREATE TABLE e5 (a int) PARTITION BY LIST(a) (PARTITION p0 VALUES IN (1), PARTITION p1 VALUES IN (1))",
         1495,
         "Multiple definition of same constant in list partitioning",
-        true,
     ),
     (
         "CREATE TABLE e6 (a int) PARTITION BY HASH(a) PARTITIONS 0",
         1504,
         "Number of partitions = 0 is not an allowed value",
-        true,
     ),
     (
-        // Refused, but by the PARSER (1064) rather than by the DDL rule: this
-        // node's grammar requires a definition list after `PARTITION BY
-        // RANGE`, where Go's admits the empty one and rejects it at build
-        // time with 1492. `build_range_bounds` raises the real 1492 for every
-        // shape that does reach it, and this row becomes an errno equality
-        // when the grammar accepts the statement Go accepts.
         "CREATE TABLE e7 (a int) PARTITION BY RANGE(a)",
         1492,
         "For RANGE partitions each partition must be defined",
-        false,
     ),
     (
         "CREATE TABLE e8 (a int) PARTITION BY LIST(a) (PARTITION p0 VALUES LESS THAN (1))",
         1480,
         "Only RANGE PARTITIONING can use VALUES LESS THAN in partition definition",
-        false,
     ),
     (
         "CREATE TABLE e10 (a int) PARTITION BY HASH(rand()) PARTITIONS 2",
         1564,
         "This partition function is not allowed",
-        true,
     ),
     (
         "CREATE TABLE e11 (a int UNIQUE KEY, b int) PARTITION BY HASH(b) PARTITIONS 2",
         8264,
         "Global Index is needed for index 'a', since the unique index is not including all partitioning columns, and GLOBAL is not given as IndexOption",
-        true,
     ),
-    // The RANGE rules this unit captured and ported with the routing. Each
-    // one is a statement that would have started SILENTLY SUCCEEDING the
-    // moment `PARTITION BY RANGE` was accepted without it.
     (
-        // Refused by the PARSER (1064), which pairs each method with its own
-        // value clause before the DDL builder sees the statement; Go's
-        // grammar accepts the pair and `PartitionDefinitionClause.Validate`
-        // rejects it with 1480. `build_range_bounds` raises the real 1480
-        // for it, so this row becomes an errno equality if the grammar is
-        // ever loosened to Go's.
         "CREATE TABLE e9 (a int) PARTITION BY RANGE(a) (PARTITION p0 VALUES IN (1))",
         1480,
         "Only LIST PARTITIONING can use VALUES IN in partition definition",
-        false,
     ),
     (
         "CREATE TABLE e12 (a int) PARTITION BY RANGE(a) (PARTITION p0 VALUES LESS THAN MAXVALUE, PARTITION p1 VALUES LESS THAN (20))",
         1481,
         "MAXVALUE can only be used in last partition definition",
-        true,
     ),
     (
         "CREATE TABLE e13 (a int) PARTITION BY RANGE(a) (PARTITION p0 VALUES LESS THAN ('abc'))",
         1697,
         "VALUES value for partition 'p0' must have type INT",
-        true,
     ),
     (
         "CREATE TABLE e16 (a int) PARTITION BY RANGE(a) (PARTITION p0 VALUES LESS THAN (1.5))",
         1697,
         "VALUES value for partition 'p0' must have type INT",
-        true,
     ),
     (
         "CREATE TABLE e15 (a int) PARTITION BY RANGE(a) (PARTITION p0 VALUES LESS THAN (NULL))",
         1659,
         "Field 'NULL' is of a not allowed type for this type of partitioning",
-        true,
     ),
     (
         "CREATE TABLE e17 (a int UNIQUE KEY, b int) PARTITION BY RANGE(b) (PARTITION p0 VALUES LESS THAN (10))",
         8264,
         "Global Index is needed for index 'a', since the unique index is not including all partitioning columns, and GLOBAL is not given as IndexOption",
-        true,
     ),
     (
         "CREATE TABLE e18 (a int) PARTITION BY RANGE(rand()) (PARTITION p0 VALUES LESS THAN (10))",
         1564,
         "This partition function is not allowed",
-        true,
     ),
     (
         "CREATE TABLE e3b (a int) PARTITION BY RANGE(a) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (10))",
         1493,
         "VALUES LESS THAN value must be strictly increasing for each partition",
-        true,
     ),
 ];
 
-/// Every definition TiDB rejects, this node rejects too.
-///
-/// The unported rows agree for the WRONG REASON: one blanket method refusal
-/// rather than the rule. That is what keeps this a tripwire -- the moment
-/// RANGE or LIST is accepted, those rows start SUCCEEDING unless the
-/// validation in Go's `buildTablePartitionInfo` is ported with the routing,
-/// and this test is where that shows up.
+/// Go `buildTablePartitionInfo` and `checkPartitionDefinitionConstraints`.
 #[test]
-fn every_definition_tidb_rejects_is_rejected_here_too() {
-    for (sql, errno, message, _) in GO_REJECTED {
-        let mut session = Session::new();
-        assert!(
-            session.run(sql).is_err(),
-            "TiDB rejects this with {errno} ({message}); this node must not accept it: {sql}"
-        );
-    }
-}
-
-/// The rejections whose rule is ported carry TiDB's own errno and message.
-#[test]
-fn the_ported_rejections_carry_tidbs_own_errno() {
-    for (sql, errno, message, ported) in GO_REJECTED {
-        if !ported {
-            continue;
-        }
+fn a_refused_definition_carries_tidbs_own_error() {
+    for (sql, errno, message) in GO_REJECTED {
         let mut session = Session::new();
         let rendered = session.run(sql).expect_err(sql).to_mysql_error();
         assert_eq!(rendered.code, *errno, "{sql}");

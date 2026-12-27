@@ -604,7 +604,7 @@ impl CheckParam {
 
 /// Go `driver.UnwrapFromSingleQuotes` as a parameter.
 fn unquoted(value: &str) -> CheckParam {
-    CheckParam::Text(tidb_ddl_build::table_partition::unwrap_from_single_quotes(value))
+    CheckParam::Text(tidb_ddl_build::partition::unwrap_from_single_quotes(value))
 }
 
 /// Go `TableCommon.WritableConstraint` over `table.LoadCheckConstraint`: the

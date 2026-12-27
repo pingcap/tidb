@@ -824,22 +824,6 @@ impl LabelRuleSteps {
 use tidb_ddl_build::session_pool::ForeignKeyCheck;
 
 
-/// The routing spec of a stored partitioned table, as this node's loader
-/// builds it from Go's `PartitionInfo`.
-fn stored_partition_spec(
-    stored: &TableInfo,
-) -> Result<tidb_table::partition_routing::PartitionExpr, DdlPlanError> {
-    let partition = stored.partition.as_ref().ok_or_else(|| {
-        DdlPlanError::Admission(DdlAdmissionError::from_terror(
-            &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
-                .gen_with_stack_by_args(&[]),
-        ))
-    })?;
-    let columns = stored.columns.iter_deref().collect::<Vec<_>>();
-    tidb_table::table_from_meta::partition_spec_for(stored.name.original(), &columns, &partition.read())
-        .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))
-}
-
 fn read_auto_id<S: MetaSnapshot>(snapshot: &mut S, key: &[u8]) -> Result<i64, DdlPlanError> {
     match snapshot.get(key)? {
         Some(encoded) => value::parse_int_value(&encoded)

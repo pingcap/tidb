@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use tidb_ddl_build::storage_class::{StorageClassPartitionEvaluator, StorageClassPartitionKey};
+use tidb_ddl_build::storage_class::StorageClassPartitionEvaluator;
 use tidb_ddl_jobsubmit::JobSpec;
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 use tidb_model::engine_attribute::{STORAGE_CLASS_TIER_DEFAULT, STORAGE_CLASS_TIER_IA, STORAGE_CLASS_TIER_STANDARD};
@@ -88,20 +88,8 @@ pub(crate) fn eval_storage_class_interval_changes(
     else {
         return Ok(changes);
     };
-    let partition = partition.read().clone();
-    let columns = tbl_info.columns.iter_deref().collect::<Vec<_>>();
-    let spec = tidb_table::table_from_meta::partition_spec_for(tbl_info.name.original(), &columns, &partition)?;
-    let partitions = partition.definitions.snapshot();
-    let partition_refs = partitions.iter().collect::<Vec<_>>();
-    // Go matches under a fresh `exprstatic.NewExprContext()`.
-    let ctx = tidb_metabuild::Context::new([]);
-    let evaluator = StorageClassPartitionEvaluator::new(
-        StorageClassPartitionKey { kind: &spec.kind, expr: &partition.expr },
-        &partition_refs,
-        &settings,
-        now,
-        &ctx,
-    )?;
+    let partitions = partition.read().definitions.snapshot();
+    let evaluator = StorageClassPartitionEvaluator::new(tbl_info, &partitions, &settings, now)?;
     changes.has_interval = evaluator.has_interval();
     if !changes.has_interval {
         return Ok(changes);
@@ -460,25 +448,10 @@ mod tests {
         let defs =
             tidb_ddl_build::storage_class::build_storage_class_settings_from_json(Some(storage_class.as_bytes()))
                 .unwrap();
-        let partition = info.partition.as_ref().unwrap().read().clone();
-        let columns = info.columns.iter_deref().collect::<Vec<_>>();
-        let spec = tidb_table::table_from_meta::partition_spec_for("t", &columns, &partition).unwrap();
-        let definitions = partition.definitions.snapshot();
-        let refs = definitions.iter().collect::<Vec<_>>();
-        let classes = tidb_ddl_build::storage_class::build_storage_class_for_partitions(
-            &defs,
-            StorageClassPartitionKey { kind: &spec.kind, expr: &partition.expr },
-            &refs,
-            &tidb_metabuild::Context::new([]),
-        )
-        .unwrap();
-        let live = info.partition.as_ref().unwrap().read();
-        for (ordinal, (tier, transitions)) in classes.into_iter().enumerate() {
-            live.definitions.update(ordinal, |definition| {
-                definition.storage_class_tier = tier;
-                definition.storage_class_transitions = transitions.into();
-            });
-        }
+        let partition = info.partition.as_ref().unwrap();
+        let mut definitions = partition.read().definitions.snapshot();
+        tidb_ddl_build::storage_class::build_storage_class_for_partitions(&mut definitions, info, &defs).unwrap();
+        partition.write().definitions = definitions.into();
     }
 
     fn partition_tiers(info: &TableInfo) -> Vec<String> {

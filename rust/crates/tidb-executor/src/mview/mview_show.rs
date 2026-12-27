@@ -78,7 +78,7 @@ impl Catalog {
 
 /// Go master `fetchShowCreateTable4MaterializedView`.
 fn show_create_materialized_view(table: &TableInfo, ansi_quotes: bool) -> String {
-    let escape = |name: &str| tidb_ddl_build::table_partition::escape_identifier(name, ansi_quotes);
+    let escape = |name: &str| tidb_ddl_build::partition::escape_identifier(name, ansi_quotes);
     let Some(info) = table.materialized_view.as_ref().map(|info| info.read().clone()) else {
         return String::new();
     };
@@ -123,7 +123,7 @@ fn show_create_materialized_view(table: &TableInfo, ansi_quotes: bool) -> String
 
 /// Go master `fetchShowCreateTable4MaterializedViewLog`.
 fn show_create_materialized_view_log(base: &TableInfo, mlog: &TableInfo, ansi_quotes: bool) -> String {
-    let escape = |name: &str| tidb_ddl_build::table_partition::escape_identifier(name, ansi_quotes);
+    let escape = |name: &str| tidb_ddl_build::partition::escape_identifier(name, ansi_quotes);
     let Some(info) = mlog.materialized_view_log.as_ref().map(|info| info.read().clone()) else {
         return String::new();
     };

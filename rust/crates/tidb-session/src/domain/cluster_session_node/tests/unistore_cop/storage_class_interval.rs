@@ -843,3 +843,20 @@ fn test_storage_class_interval_recalc_skips_tables_not_in_normal_mode() {
     table_meta(Some(tidb_model::TableMode::NORMAL));
     eventually(|| tier(&mut tk, "t", "p202311") == "IA", "p202311 moves to IA");
 }
+
+/// Go `setStorageClassTierForPartition` logs each partition it classes.
+#[test]
+fn each_partitions_storage_class_is_logged() {
+    let _config = enable_storage_class();
+    let logged = super::sql_kit::Logged::new();
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = new_tk(&stack, 2391);
+    tk.must_exec(
+        r#"create table lt (id int) engine_attribute = '{"storage_class": {"tier": "IA", "less_than": "100"}}'
+partition by range (id) (partition P0 values less than (100), partition p1 values less than (200))"#,
+    );
+    let lines = logged.lines("storage class: set partition storage class");
+    for expected in ["[partitionName=p0] [tier=IA] [transitions=null]", "[partitionName=p1] [tier=STANDARD] [transitions=null]"] {
+        assert!(lines.iter().any(|line| line.contains(expected)), "{expected}: {lines:#?}");
+    }
+}
