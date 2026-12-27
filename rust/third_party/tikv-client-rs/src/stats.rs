@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-use crate::util::monotonic::Instant;
+use gostd::time::Instant;
 
 use prometheus::register_int_counter_vec;
 use prometheus::Gauge;

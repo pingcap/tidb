@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 
 use super::context::{Context, ContextError};
 use super::global_controller::log_controller_trace;
-use super::util::{duration_nanos, go_duration_string};
+use super::util::{duration_nanos, format_go_duration};
 use crate::async_util::Cancellation;
 use crate::pd::errs;
 
@@ -429,9 +429,9 @@ impl Limiter {
         drop(state);
         if let Some((tokens, rate, threshold, low_process, burst, notify_times, name)) = refused {
             log::warn!(
-                "need-wait-duration":% = go_duration_string(duration_nanos(wait_duration)),
+                "need-wait-duration":% = format_go_duration(duration_nanos(wait_duration)),
                 "max-wait-duration":% = max_future_reserve
-                    .map(|max| go_duration_string(duration_nanos(max)))
+                    .map(|max| format_go_duration(duration_nanos(max)))
                     .unwrap_or_else(|| "negative".to_owned()),
                 "current-ltb-tokens" = tokens,
                 "current-ltb-rate" = rate,
@@ -633,7 +633,7 @@ pub async fn wait_reservations(
             return (
                 reservation.need_wait_duration,
                 Err(crate::Error::Pd(errs::client_resource_group_throttled(
-                    go_duration_string(duration_nanos(reservation.need_wait_duration)),
+                    format_go_duration(duration_nanos(reservation.need_wait_duration)),
                     reservation.fill_rate,
                     reservation.remaining_tokens,
                 ))),

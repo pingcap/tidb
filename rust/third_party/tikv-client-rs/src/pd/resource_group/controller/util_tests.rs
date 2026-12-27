@@ -2,8 +2,8 @@
 
 //! Go `util_test.go`.
 
-use super::util::{go_duration_string, Duration};
-use crate::util::duration::parse_go_duration;
+use super::util::{format_go_duration, Duration};
+use gostd::time::parse_duration as parse_go_duration;
 
 /// Go's `example` struct: `Interval Duration` tagged `json:"interval"`.
 #[derive(Default, serde_derive::Deserialize, serde_derive::Serialize)]
@@ -53,7 +53,7 @@ fn go_duration_text_round_trips() {
         ("-1.5s", -1_500_000_000),
         ("2562047h47m16.854775807s", i64::MAX),
     ] {
-        assert_eq!(go_duration_string(nanos), text);
+        assert_eq!(format_go_duration(nanos), text);
         assert_eq!(parse_go_duration(text), Ok(nanos), "{text}");
     }
     assert_eq!(parse_go_duration("1.5h"), Ok(5_400_000_000_000));

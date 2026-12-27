@@ -27,7 +27,7 @@ use super::model::{
     equal_ru, RequestInfo, ResponseInfo,
 };
 use super::ru_timeline::{trim_ru_timelines, RU_TIMELINE_REQUEST_BUDGET};
-use super::util::{duration_nanos, go_duration_string};
+use super::util::{duration_nanos, format_go_duration};
 use crate::pd::errs::{self, ClientGetResourceGroupError};
 use crate::pd::metastorage::{self, WatchResponse};
 use crate::pd::opt::{with_prefix, with_prev_kv, with_rev};
@@ -1223,14 +1223,14 @@ impl ResourceGroupsController {
             if let Some(start_time) = notify_msg.start_time {
                 let cost = start_time.elapsed();
                 if cost > SLOW_NOTIFY_FILTER_DURATION {
-                    log::warn!(source:% = source, cost:% = go_duration_string(duration_nanos(cost)); "[resource group controller] slow token bucket request");
+                    log::warn!(source:% = source, cost:% = format_go_duration(duration_nanos(cost)); "[resource group controller] slow token bucket request");
                 }
             }
             log_controller_trace!(
                 now:% = crate::logutil::zap_time(std::time::SystemTime::now()),
                 resp:% = crate::logutil::go_json_protobuf_slice(resp.as_deref()),
                 source = source,
-                latency:% = go_duration_string(duration_nanos(latency));
+                latency:% = format_go_duration(duration_nanos(latency));
                 "[resource group controller] token bucket response"
             );
             let _ = token_response_chan.send(resp).await;

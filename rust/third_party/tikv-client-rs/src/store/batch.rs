@@ -11,7 +11,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, Arc, Mutex};
 use std::time::Duration;
-use crate::util::monotonic::Instant;
+use gostd::time::Instant;
 use std::time::SystemTime;
 
 use crate::proto::tikvpb;

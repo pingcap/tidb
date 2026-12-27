@@ -7,7 +7,8 @@ use std::fmt;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-pub(crate) use crate::util::duration::{duration_nanos, go_duration_string, parse_duration};
+pub(crate) use crate::util::duration::{duration_nanos, parse_duration};
+pub(crate) use gostd::time::format_go_duration;
 
 /// A wrapper of `time.Duration` for TOML and JSON. The text form is Go's
 /// duration syntax, such as `"1h1m1s"`.
@@ -62,7 +63,7 @@ impl Duration {
 
 impl fmt::Display for Duration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&go_duration_string(duration_nanos(self.duration)))
+        f.write_str(&format_go_duration(duration_nanos(self.duration)))
     }
 }
 

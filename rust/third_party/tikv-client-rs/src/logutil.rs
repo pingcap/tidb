@@ -305,7 +305,7 @@ fn go_field_name(json_name: &str) -> String {
 /// zap's `zap.Duration` value as TiDB's logger encodes it (Go
 /// `time.Duration.String()`), for structured log fields.
 pub fn go_duration(duration: std::time::Duration) -> String {
-    crate::util::duration::go_duration_string(crate::util::duration::duration_nanos(duration))
+    gostd::time::format_go_duration(crate::util::duration::duration_nanos(duration))
 }
 
 /// `units.HumanSize` of docker/go-units: four significant digits and a
@@ -406,7 +406,7 @@ fn append_go_json_message(output: &mut String, message: &DynamicMessage) {
                     output.push(',');
                 }
                 wrote = true;
-                append_go_json_string(output, &go_field_name(&lower_camel(oneof.name())));
+                gostd::json::append_go_json_string(output, &go_field_name(&lower_camel(oneof.name())).as_bytes());
                 output.push(':');
                 match oneof
                     .fields()
@@ -417,7 +417,7 @@ fn append_go_json_message(output: &mut String, message: &DynamicMessage) {
                         output.push('{');
                         let value = message.get_field(&active);
                         if !go_json_is_empty(value.as_ref(), false) {
-                            append_go_json_string(output, active.name());
+                            gostd::json::append_go_json_string(output, active.name().as_bytes());
                             output.push(':');
                             append_go_json_value(output, value.as_ref());
                         }
@@ -439,7 +439,7 @@ fn append_go_json_message(output: &mut String, message: &DynamicMessage) {
             output.push(',');
         }
         wrote = true;
-        append_go_json_string(output, field.name());
+        gostd::json::append_go_json_string(output, field.name().as_bytes());
         output.push(':');
         append_go_json_value(output, value.as_ref());
     }
@@ -493,10 +493,10 @@ fn append_go_json_value(output: &mut String, value: &Value) {
         Value::U64(value) => output.push_str(&value.to_string()),
         Value::F32(value) => output.push_str(&go_json_float(f64::from(*value), 32)),
         Value::F64(value) => output.push_str(&go_json_float(*value, 64)),
-        Value::String(value) => append_go_json_string(output, value),
+        Value::String(value) => gostd::json::append_go_json_string(output, value.as_bytes()),
         Value::Bytes(value) => {
             output.push('"');
-            output.push_str(&crate::util::base64::encode_to_string(value));
+            output.push_str(&gostd::base64::encode_to_string(value));
             output.push('"');
         }
         Value::Message(value) => append_go_json_message(output, value),
@@ -522,7 +522,7 @@ fn append_go_json_value(output: &mut String, value: &Value) {
                 if index != 0 {
                     output.push(',');
                 }
-                append_go_json_string(output, &key);
+                gostd::json::append_go_json_string(output, &key.as_bytes());
                 output.push(':');
                 append_go_json_value(output, value);
             }
@@ -573,28 +573,6 @@ fn go_exponent(rust: &str) -> String {
         None => ('+', exponent),
     };
     format!("{mantissa}e{sign}{digits}")
-}
-
-/// encoding/json string escaping, including its default HTML-safe escapes.
-fn append_go_json_string(output: &mut String, value: &str) {
-    output.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
-            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
-                output.push_str(&format!("\\u{:04x}", character as u32))
-            }
-            character if (character as u32) < 0x20 => {
-                output.push_str(&format!("\\u{:04x}", character as u32))
-            }
-            character => output.push(character),
-        }
-    }
-    output.push('"');
 }
 
 /// Go's runtime on a panic that no goroutine recovers: after printing the

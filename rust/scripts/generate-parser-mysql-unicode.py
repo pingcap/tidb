@@ -388,7 +388,7 @@ def main() -> None:
     else:
         category_target.write_text(category_generated)
 
-    print_target = rust_root / "crates/tidb-go-strconv/src/lib.rs"
+    print_target = rust_root / "third_party/tikv-client-rs/gostd/src/strconv.rs"
     print_generated = generate_go_is_print()
     print_current = print_target.read_text()
     print_pattern = re.compile(

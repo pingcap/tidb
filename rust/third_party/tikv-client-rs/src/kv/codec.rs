@@ -2,7 +2,7 @@ use std::io::Write;
 use std::ptr;
 
 use crate::internal_err;
-use crate::util::strconv::quote;
+use gostd::strconv::quote_bytes;
 use crate::Error;
 use crate::Result;
 
@@ -108,7 +108,7 @@ fn decode_order_bytes<'a>(input: &'a [u8], output: &mut Vec<u8>, desc: bool) -> 
         if pad_count > ENC_GROUP_SIZE {
             return Err(codec_error(&format!(
                 "invalid marker byte, group bytes {}",
-                quote(&input[offset..offset + ENC_GROUP_SIZE + 1])
+                quote_bytes(&input[offset..offset + ENC_GROUP_SIZE + 1])
             )));
         }
 
@@ -128,7 +128,7 @@ fn decode_order_bytes<'a>(input: &'a [u8], output: &mut Vec<u8>, desc: bool) -> 
             {
                 return Err(codec_error(&format!(
                     "invalid padding byte, group bytes {}",
-                    quote(&input[offset - ENC_GROUP_SIZE - 1..offset])
+                    quote_bytes(&input[offset - ENC_GROUP_SIZE - 1..offset])
                 )));
             }
             return Ok(&input[offset..]);

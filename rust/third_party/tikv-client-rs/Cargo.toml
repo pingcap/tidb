@@ -31,6 +31,7 @@ name = "tikv_client"
 members = [
     ".",
     "farmhash",
+    "gostd",
     "kvproto",
     "proto-build",
     "unistore",
@@ -65,6 +66,7 @@ rand = "0.10"
 regex = "1"
 crc32fast = "1"
 farmhash = { path = "farmhash", package = "tikv-client-farmhash" }
+gostd = { path = "gostd", package = "tikv-client-gostd" }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2"

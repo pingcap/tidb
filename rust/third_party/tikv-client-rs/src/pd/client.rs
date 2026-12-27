@@ -36,7 +36,7 @@ use crate::store::KvConnect;
 use crate::store::RegionStore;
 use crate::store::TikvConnect;
 use crate::store::{KvClient, Store};
-use crate::util::duration::parse_go_duration;
+use gostd::time::parse_duration as parse_go_duration;
 use crate::BoundRange;
 use crate::Config;
 use crate::Key;
@@ -1400,7 +1400,7 @@ async fn probe_store_liveness(
     target: String,
     timeout: Duration,
 ) -> StoreLiveness {
-    let started = crate::util::monotonic::Instant::now();
+    let started = gostd::time::Instant::now();
     let liveness = invoke_kv_status_api(security_mgr, &target, timeout).await;
     crate::stats::observe_kv_status(&target, liveness == StoreLiveness::Reachable, started.elapsed());
     liveness

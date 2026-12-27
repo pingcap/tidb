@@ -518,13 +518,13 @@ fn is_pd_region_meta_overload(error: &Error) -> bool {
 /// then advanced by the monotonic clock (a counter read; a wall clock read
 /// costs a system clock call on every region lookup).
 fn now_epoch_secs() -> i64 {
-    static BASE: std::sync::OnceLock<(Duration, crate::util::monotonic::Instant)> = std::sync::OnceLock::new();
+    static BASE: std::sync::OnceLock<(Duration, gostd::time::Instant)> = std::sync::OnceLock::new();
     let (wall, at) = BASE.get_or_init(|| {
         (
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .expect("system clock is after the Unix epoch"),
-            crate::util::monotonic::Instant::now(),
+            gostd::time::Instant::now(),
         )
     });
     (*wall + at.elapsed()).as_secs() as i64

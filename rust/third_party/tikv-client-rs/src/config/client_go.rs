@@ -551,37 +551,11 @@ fn parse_url_authority(authority: &str) -> Result<String, ConfigError> {
         .map_or((None, authority), |(userinfo, host)| (Some(userinfo), host));
     let host = parse_url_host(host)?;
     if let Some(userinfo) = userinfo {
-        if !valid_url_userinfo(userinfo) || has_invalid_percent_escape(userinfo.as_bytes()) {
+        if !gostd::url::valid_userinfo(userinfo.as_bytes()) || has_invalid_percent_escape(userinfo.as_bytes()) {
             return Err(ConfigError("net/url: invalid userinfo".to_owned()));
         }
     }
     Ok(host)
-}
-
-fn valid_url_userinfo(userinfo: &str) -> bool {
-    userinfo.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'.'
-                    | b'_'
-                    | b':'
-                    | b'~'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
-                    | b'%'
-                    | b'@'
-            )
-    })
 }
 
 fn parse_url_host(host: &str) -> Result<String, ConfigError> {

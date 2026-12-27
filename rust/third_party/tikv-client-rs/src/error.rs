@@ -978,11 +978,11 @@ fn json_array(values: impl IntoIterator<Item = String>) -> String {
 }
 
 fn json_bytes(value: &[u8]) -> String {
-    json_string(&crate::util::base64::encode_to_string(value))
+    json_string(&gostd::base64::encode_to_string(value))
 }
 
 fn json_string(value: &str) -> String {
-    serde_json::to_string(value).expect("serializing a string cannot fail")
+    gostd::json::go_json_literal(value)
 }
 
 #[cfg(test)]

@@ -15,7 +15,8 @@ use bytes::Bytes;
 use lazy_static::lazy_static;
 
 use crate::proto::kvrpcpb;
-use crate::util::duration::{duration_nanos, go_duration_string};
+use crate::util::duration::duration_nanos;
+use gostd::time::format_go_duration;
 
 /// One source `spanInfo` node reconstructed from TiKV `ExecDetailsV2`.
 ///
@@ -138,7 +139,7 @@ impl fmt::Display for ExecutionDetailSpan {
             formatter.write_str("'")?;
         }
         if !self.duration.is_zero() {
-            write!(formatter, "[{}]", go_duration_string(duration_nanos(self.duration)))?;
+            write!(formatter, "[{}]", format_go_duration(duration_nanos(self.duration)))?;
         }
         if !self.children.is_empty() {
             formatter.write_str("{")?;
@@ -968,7 +969,7 @@ pub fn build_execution_detail_span(
 }
 
 pub(crate) fn trace_exec_details_response(
-    started_at: crate::util::monotonic::Instant,
+    started_at: gostd::time::Instant,
     response: &dyn Any,
 ) {
     let Ok(handler) = EXECUTION_DETAILS_TRACE_HANDLER.try_with(ExecutionDetailsTraceHandler::clone)
@@ -2082,7 +2083,7 @@ mod tests {
             ..Default::default()
         };
         let before = Instant::now();
-        let start = crate::util::monotonic::Instant::now();
+        let start = gostd::time::Instant::now();
         trace_exec_details_response(start, &response);
         assert!(observed.lock().unwrap().is_empty());
 

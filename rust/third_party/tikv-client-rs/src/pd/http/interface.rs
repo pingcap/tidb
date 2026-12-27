@@ -67,7 +67,7 @@ fn validate_affinity_group_id(group_id: &str) -> Result<()> {
     if !valid {
         return Err(Error::StringError(format!(
             "invalid group ID {}: expected 1 to 64 ASCII letters, digits, underscores, or hyphens",
-            crate::util::strconv::quote(group_id.as_bytes())
+            gostd::strconv::quote_bytes(group_id.as_bytes())
         )));
     }
     Ok(())

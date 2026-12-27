@@ -491,16 +491,16 @@ impl SnapshotReadHook {
     pub(crate) fn start(
         &self,
         request: &dyn Request,
-    ) -> Option<(SnapshotRpcCommand, crate::util::monotonic::Instant)> {
+    ) -> Option<(SnapshotRpcCommand, gostd::time::Instant)> {
         self.stats.as_ref()?;
-        snapshot_rpc_command(request).map(|command| (command, crate::util::monotonic::Instant::now()))
+        snapshot_rpc_command(request).map(|command| (command, gostd::time::Instant::now()))
     }
 
     /// After the transport call.
     pub(crate) fn finish(
         &self,
         request: &dyn Request,
-        started: Option<(SnapshotRpcCommand, crate::util::monotonic::Instant)>,
+        started: Option<(SnapshotRpcCommand, gostd::time::Instant)>,
         result: &RpcDispatchResult,
     ) {
         let rpc = started.map(|(command, started)| (command, started.elapsed()));

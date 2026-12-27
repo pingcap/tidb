@@ -13,7 +13,7 @@ pub struct SyntaxError;
 
 impl std::fmt::Display for SyntaxError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(crate::ERR_SYNTAX)
+        f.write_str(super::ERR_SYNTAX)
     }
 }
 

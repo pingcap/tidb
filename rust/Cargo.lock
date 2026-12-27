@@ -6501,6 +6501,7 @@ dependencies = [
  "tidb-jemalloc",
  "tikv-client",
  "tikv-client-farmhash",
+ "tikv-client-gostd",
  "tikv-client-kvproto",
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
@@ -9803,12 +9804,9 @@ dependencies = [
 name = "tidb-go-strconv"
 version = "0.0.0"
 dependencies = [
- "itoa",
- "memchr",
- "simdutf8",
  "tidb-dev-unify",
  "tidb-jemalloc",
- "utf8_iter",
+ "tikv-client-gostd",
 ]
 
 [[package]]
@@ -9842,6 +9840,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-go-strconv",
  "tidb-jemalloc",
+ "tikv-client-gostd",
 ]
 
 [[package]]
@@ -9897,6 +9896,7 @@ dependencies = [
  "tidb-goruntime",
  "tidb-hack",
  "tidb-jemalloc",
+ "tikv-client-gostd",
  "tokio",
 ]
 
@@ -18174,6 +18174,7 @@ dependencies = [
  "take_mut",
  "thiserror 2.0.19",
  "tikv-client-farmhash",
+ "tikv-client-gostd",
  "tikv-client-kvproto",
  "tokio",
  "tonic",
@@ -18185,6 +18186,18 @@ dependencies = [
 [[package]]
 name = "tikv-client-farmhash"
 version = "0.1.0"
+
+[[package]]
+name = "tikv-client-gostd"
+version = "0.1.0"
+dependencies = [
+ "base64-simd",
+ "itoa",
+ "libc",
+ "memchr",
+ "simdutf8",
+ "utf8_iter",
+]
 
 [[package]]
 name = "tikv-client-kvproto"

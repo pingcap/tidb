@@ -760,7 +760,7 @@ pub(crate) fn sleep(wait: std::time::Duration) -> Pin<Box<dyn Future<Output = ()
     }
     match spawner() {
         Some(spawner) => (spawner.sleep)(wait),
-        None => Box::pin(timer::sleep_until(crate::util::monotonic::Instant::now() + wait)),
+        None => Box::pin(timer::sleep_until(gostd::time::Instant::now() + wait)),
     }
 }
 

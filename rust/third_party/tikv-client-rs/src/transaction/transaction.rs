@@ -1244,7 +1244,7 @@ fn send_pessimistic_lock_first_blocking<PdC: PdClient>(
     if dispatch.apply_store(&store).is_err() {
         return FirstLock::NotSent;
     }
-    let started_at = crate::util::monotonic::Instant::now();
+    let started_at = gostd::time::Instant::now();
     // client-go `sender.SendReq(bo, ...)` on the lock's Backoffer ctx.
     let result = dispatch.execute_attempt_blocking(
         &crate::context::Context::background().with_cancellation(crate::async_util::Cancellation::background()),
@@ -1539,7 +1539,7 @@ impl<PdC: PdClient + 'static> DirectGetAttempt<PdC> {
             if dispatch.apply_store(&store).is_err() {
                 return retry(plan);
             }
-            let started_at = crate::util::monotonic::Instant::now();
+            let started_at = gostd::time::Instant::now();
             // client-go `s.client.SendRequest(bo.GetCtx(), ...)` on a fresh
             // Backoffer's ctx.
             let result = dispatch.execute_attempt_blocking(
