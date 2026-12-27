@@ -1312,6 +1312,9 @@ func (e *slowQueryRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Co
 		}()
 	}
 	var logFiles []logFile
+	// Directory entries are joined with filepath.Join, which cleans the result, so
+	// the configured path must be cleaned as well for the prefix match below.
+	logFilePath = filepath.Clean(logFilePath)
 	logDir := filepath.Dir(logFilePath)
 	ext := filepath.Ext(logFilePath)
 	prefix := logFilePath[:len(logFilePath)-len(ext)]
