@@ -18,8 +18,6 @@
 //! Keep these fixtures in one test process so the temporary mode cannot leak
 //! into other session tests.
 
-// Runs on jemalloc, as the server binary does.
-use tidb_jemalloc as _;
 
 use serde_json::Value;
 use tidb_datatype::{new_collation_enabled, set_new_collation_enabled_for_test};
@@ -301,5 +299,3 @@ fn test_like_estimation_from_pattern_length() {
     assert_eq!(est("a not like '%abc%'", &mut session), 70.0);
 }
 
-// Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
-tidb_planner_init::link!();

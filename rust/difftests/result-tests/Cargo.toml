@@ -85,17 +85,5 @@ tidb-unistore = { path = "../../crates/tidb-unistore", features = ["test-util"] 
 # end dev-unify
 
 [[test]]
-name = "expr_diff"
-path = "tests/expr_diff.rs"
-
-[[test]]
-name = "query_diff"
-path = "tests/query_diff.rs"
-
-[[test]]
-name = "table_diff"
-path = "tests/table_diff.rs"
-
-[[test]]
-name = "many_table_join"
-path = "tests/many_table_join.rs"
+name = "all"
+path = "tests/all.rs"

@@ -16,6 +16,11 @@ the items that mention it in turn. A change of a manifest or of the build
 configuration affects everything; a change of any other file affects the tests
 of its crate. Comments affect nothing.
 
+Most tests of the NextGen scope run under both kernels. A change of a function
+that depends on the kernel affects all its tests under both. Another change
+runs all its tests under classic, and under NextGen as many as run each
+kernel-dependent function they reach COVER times.
+
 What this cannot see: a new trait method that callers reach without naming it
 or its type. Every test is run from time to time for that reason.
 """
@@ -26,6 +31,7 @@ import collections
 import concurrent.futures
 import glob
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -34,6 +40,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import tomllib
 import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # rust/
@@ -41,6 +48,7 @@ LLVM = os.environ.get("TIA_LLVM_BIN", "/opt/homebrew/opt/llvm/bin")
 STATE = os.path.join(os.path.expanduser("~"), ".cargo", "tidb-tia")
 DEFAULT_MAP = os.path.join(STATE, "map.sqlite")
 NEXTGEN = ("tidb-session", "tidb-ddl", "tidb-model")  # the gate's NextGen scope
+COVER = 5  # NextGen tests per kernel-dependent function, for a change outside them
 SOURCES = ("crates/", "third_party/", "difftests/")
 
 
@@ -196,8 +204,38 @@ def record(args):
                    ((p, lo, hi, zlib.compress(bytes(ran[i]), 1)) for (p, lo, hi), i in spans.items()))
     db.commit()
     db.close()
+    mark_kernel(fresh)
     os.replace(fresh, args.map)
     print(f"tia record: {args.map} @ {head[:12]}, {os.path.getsize(args.map) >> 20} MB")
+
+
+ASKS = re.compile(r"\b(is_next_gen|is_classic|is_starter|is_premium|is_premium_reserved)\b")
+
+
+def mark_kernel(path):
+    """Stores which functions depend on the kernel: they ask for it, or run in
+    a test under one kernel and not under the other in a third of the cases."""
+    import numpy
+    db = sqlite3.connect(path)
+    commit, = db.execute("select commit_id from meta").fetchone()
+    index = {tuple(t): i for i, *t in db.execute("select * from test order by id")}
+    pairs = [(index["classic", b, n], i) for (kernel, b, n), i in index.items() if kernel == "nextgen" and ("classic", b, n) in index]
+    classic, nextgen = (numpy.array(side) for side in zip(*pairs))
+    texts, marked = {}, []
+    for row, file, lo, hi, tests in db.execute("select rowid, path, lo, hi, tests from span"):
+        ran = numpy.unpackbits(numpy.frombuffer(zlib.decompress(tests), numpy.uint8), bitorder="little")
+        a, b = ran[classic], ran[nextgen]
+        differ, either = int((a != b).sum()), int((a | b).sum())
+        if not either:
+            continue
+        if file not in texts:
+            texts[file] = git("show", f"{commit}:./{file}", ok=(0, 128)).splitlines()
+        if differ * 3 >= either or ASKS.search("\n".join(texts[file][lo - 1:hi])):
+            marked.append((row,))
+    db.execute("create table kernel(span integer primary key)")
+    db.executemany("insert into kernel values (?)", marked)
+    db.commit()
+    db.close()
 
 
 # --- select ---------------------------------------------------------------
@@ -214,9 +252,12 @@ COMMON = 400
 class Selection:
     def __init__(self, path):
         self.db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        if not self.db.execute("select 1 from sqlite_master where name = 'kernel'").fetchone():
+            mark_kernel(path)
         self.commit, = self.db.execute("select commit_id from meta").fetchone()
         self.tests = [t for _, *t in self.db.execute("select * from test order by id")]
         self.hit = 0
+        self.both = 0  # hit through a kernel-dependent function
         self.everything = None
         self.crates, self.why = set(), []
         self.spans, self.text, self.counts = {}, {}, {}
@@ -224,16 +265,23 @@ class Selection:
 
     def spans_of(self, path):
         if path not in self.spans:
-            self.spans[path] = self.db.execute("select lo, hi, tests from span where path = ?", (path,)).fetchall()
+            self.spans[path] = self.db.execute(
+                "select lo, hi, tests, kernel.span from span left join kernel on kernel.span = span.rowid where path = ?", (path,)).fetchall()
         return self.spans[path]
+
+    def take(self, tests, kernel):
+        tests = int.from_bytes(zlib.decompress(tests), "little")
+        self.hit |= tests
+        if kernel is not None:
+            self.both |= tests
 
     def hit_line(self, path, line):
         """The tests of the functions around a line of the map's commit."""
         found = False
-        for lo, hi, tests in self.spans_of(path):
+        for lo, hi, tests, kernel in self.spans_of(path):
             if lo <= line <= hi:
                 found = True
-                self.hit |= int.from_bytes(zlib.decompress(tests), "little")
+                self.take(tests, kernel)
         return found
 
     def lines(self, commit, path):
@@ -318,9 +366,9 @@ class Selection:
         m = IMPL.match(text)
         if m:  # every function of the type's implementations
             end = next((i for i in range(number, len(lines)) if lines[i].startswith(m[1] + "}")), number)
-            for lo, hi, tests in self.spans_of(path):
+            for lo, hi, tests, kernel in self.spans_of(path):
                 if number <= lo and hi <= end + 1:
-                    self.hit |= int.from_bytes(zlib.decompress(tests), "little")
+                    self.take(tests, kernel)
             return
         item = self.item_at(lines, number - 1)
         # A type that contains a changed one behaves as before; what a
@@ -398,8 +446,8 @@ class Selection:
         return self.counts[name]
 
     def follow_file(self, path):
-        for _, _, tests in self.spans_of(path):
-            self.hit |= int.from_bytes(zlib.decompress(tests), "little")
+        for _, _, tests, kernel in self.spans_of(path):
+            self.take(tests, kernel)
 
     def back(self, base, path):
         """Carries a line of `base` to the map's commit."""
@@ -418,7 +466,11 @@ class Selection:
 
     def change(self, base, path):
         name = os.path.basename(path)
-        if name in ("Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml") or path.startswith(".cargo/"):
+        if name in ("Cargo.toml", "Cargo.lock"):
+            if self.manifest(name, self.lines(base, path)) != self.manifest(name, self.lines(None, path)):
+                self.everything = path
+            return
+        if name in ("build.rs", "rust-toolchain.toml") or path.startswith(".cargo/"):
             self.everything = path
             return
         if not path.startswith(SOURCES):
@@ -430,7 +482,9 @@ class Selection:
         old, new = self.lines(base, path), self.lines(None, path)
         # An import counts when it names another thing than before.
         for tree, public in self.imports(old) ^ self.imports(new):
-            self.follow(re.findall(r"\w+|\*", tree)[-1].strip("*"), None if public else path)
+            name = re.findall(r"\w+|\*", tree)[-1]
+            if name != "_":
+                self.follow(name.strip("*"), None if public else path)
         carry = self.back(base, path)
         for a, b, c, d in HUNK.findall(git("diff", "-U0", base, "--", path)):
             a, b, c, d = int(a), int(b or 1), int(c), int(d or 1)
@@ -454,19 +508,61 @@ class Selection:
                     if not SILENT.match(new[line - 1]):
                         self.item(path, new, line - 1)
 
-    def inside(self, path, lines):
-        return any(lo <= line <= hi for lo, hi, _ in self.spans_of(path) for line in lines)
+    @staticmethod
+    def manifest(name, lines):
+        """What of a manifest can change a known test by itself. A dependency
+        on another crate of the workspace cannot: the code that uses it does."""
+        content = tomllib.loads("\n".join(lines))
+        if name == "Cargo.lock":
+            return [p for p in content.get("package", ()) if "source" in p]
+        content.get("workspace", {}).pop("members", None)
+        content.pop("test", None)  # a new test target's tests are unknown and run
+        content.get("package", {}).pop("autotests", None)
+        for kind in ("dependencies", "dev-dependencies"):
+            content[kind] = {d: how for d, how in content.get(kind, {}).items()
+                             if not isinstance(how, dict) or how.keys() != {"path"}}
+        return content
 
-    def selected(self):
+    def inside(self, path, lines):
+        return any(lo <= line <= hi for lo, hi, *_ in self.spans_of(path) for line in lines)
+
+    def selected(self, seconds):
         """The affected tests, or None for every one."""
         if self.everything:
             return None
-        chosen = {tuple(t) for i, t in enumerate(self.tests) if self.hit >> i & 1}
-        return chosen | {tuple(t) for t in self.tests if t[1].split("::")[0] in self.crates}
+        for i, (_, binary, _) in enumerate(self.tests):
+            if binary.split("::")[0] in self.crates:
+                self.both |= 1 << i
+        self.hit |= self.both
+        run = self.hit & ~self.spare(seconds)
+        return {tuple(t) for i, t in enumerate(self.tests) if run >> i & 1}
+
+    def spare(self, seconds):
+        """The NextGen tests that a change outside the kernel-dependent
+        functions can leave out, as bits."""
+        left = {i for i, t in enumerate(self.tests) if t[0] == "nextgen" and (self.hit & ~self.both) >> i & 1}
+        if not left:
+            return 0
+        mask, functions = sum(1 << i for i in left), []
+        reach = collections.Counter()
+        for tests, in self.db.execute("select tests from span join kernel on kernel.span = span.rowid"):
+            bits = bin(int.from_bytes(zlib.decompress(tests), "little") & mask)
+            runs = [len(bits) - 1 - at.start() for at in re.finditer("1", bits)]
+            reach.update(runs)
+            functions.append(runs)
+        # From the rarest function up, the tests that reach most for their time.
+        worth = {i: reach[i] / (seconds.get(" ".join(self.tests[i]), 0.2) + 0.1) for i in left}
+        for runs in sorted(functions, key=len):
+            missing = COVER - sum(i not in left for i in runs)
+            if missing > 0:
+                left.difference_update(heapq.nlargest(missing, (i for i in runs if i in left), worth.get))
+        self.why.insert(0, f"NextGen: {len(left)} tests run under classic alone")
+        return sum(1 << i for i in left)
 
 
-def select(args):
-    """(tests the map knows, affected tests or None for all, notes)"""
+def select(args, seconds={}):
+    """(tests the map knows, tests to run or None for all, notes). `seconds`
+    says how long "KERNEL BINARY NAME" took, to prefer the cheap ones."""
     s = Selection(args.map)
     changed = git("diff", "--name-only", "--relative", args.base, "--", ".").splitlines()
     changed += git("ls-files", "-o", "--exclude-standard", "--", ".").splitlines()
@@ -475,7 +571,7 @@ def select(args):
         if s.everything:
             break
     s.resolve()
-    chosen = s.selected()
+    chosen = s.selected(seconds)
     notes = [f"map @ {s.commit[:12]}, {len(changed)} files changed since {args.base[:12]}"]
     notes += [f"everything: {s.everything}"] if s.everything else s.why
     return {tuple(t) for t in s.tests}, chosen, notes

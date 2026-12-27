@@ -24,8 +24,6 @@
 //!   > rust/difftests/corpus/table/<topic>.golden.txt
 //! ```
 
-// Runs on jemalloc, as the server binary does.
-use tidb_jemalloc as _;
 
 use difftest_result_tests::result_label;
 
@@ -109,5 +107,3 @@ fn table_execution_matches_go_engine() {
     );
 }
 
-// Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
-tidb_planner_init::link!();

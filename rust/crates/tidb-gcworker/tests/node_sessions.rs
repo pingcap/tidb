@@ -15,10 +15,7 @@
 //! The node's GC sessions (Go `session.CreateSession` for the GC worker)
 //! against an embedded store.
 
-#![recursion_limit = "256"]
 
-// Runs on jemalloc, as the server binary does.
-use tidb_jemalloc as _;
 
 use std::sync::Arc;
 
@@ -119,5 +116,3 @@ fn gc_worker_sessions_run_gos_system_table_statements() {
     assert!(session.history_job(1).unwrap().is_none());
 }
 
-// Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
-tidb_planner_init::link!();

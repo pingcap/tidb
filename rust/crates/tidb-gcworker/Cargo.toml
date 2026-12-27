@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Go pkg/store/gcworker: the GC leader that advances safe points, resolves locks and destroys delete ranges."
+autotests = false
 
 [lints]
 workspace = true
@@ -120,3 +121,7 @@ tidb-table = { path = "../tidb-table", features = ["test-util"] }
 tidb-traceevent = { path = "../tidb-traceevent", features = ["intest"] }
 tidb-tracing = { path = "../tidb-tracing", features = ["intest"] }
 # end dev-unify
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
