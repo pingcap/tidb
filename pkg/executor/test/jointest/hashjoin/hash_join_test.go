@@ -1272,6 +1272,14 @@ func TestOrderPreservingHashJoin(t *testing.T) {
 			require.Equal(t, want, tk.MustQuery(q).Rows(), "limit %d", limit)
 		}
 	}
+
+	// Pseudo statistics give both sides the same number of distinct keys, which says
+	// nothing about how the keys overlap, so it must not make an anti join look empty.
+	tk.MustExec("create table pseudo_probe(a int not null, key(a))")
+	tk.MustExec("create table pseudo_build(a int not null)")
+	plan = tk.MustQuery("explain select max(a) from pseudo_probe where a not in (select a from pseudo_build)").String()
+	require.Contains(t, plan, "stats:pseudo")
+	require.Containsf(t, plan, "keep probe order:true", "expected an order-preserving anti join, got:\n%s", plan)
 }
 
 // TestOrderPreservingHashJoinFanOut covers duplicate build keys: every matching probe row

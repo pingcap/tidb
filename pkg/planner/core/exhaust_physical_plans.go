@@ -244,7 +244,8 @@ const keepProbeOrderMaxOutputFraction = 0.5
 // semiJoinRowCountByKeyNDV estimates the output of a semi or anti semi join from the
 // number of distinct join key values on both sides, assuming that the keys of the side
 // with fewer values are contained in the other side's. It returns false when there is
-// nothing to base the estimate on.
+// nothing to base the estimate on, which includes pseudo statistics: their distinct value
+// counts follow from the row counts alone and say nothing about how the keys overlap.
 //
 // The row count of these joins in the logical plan is a fixed fraction of the left side
 // whatever the right side holds, which cannot tell an anti join that keeps most rows from
@@ -254,6 +255,9 @@ func semiJoinRowCountByKeyNDV(p *logicalop.LogicalJoin, leftStats, rightStats *p
 	leftSchema, rightSchema *expression.Schema) (float64, bool) {
 	leftKeys, rightKeys, _, _ := p.GetJoinKeys()
 	if len(leftKeys) == 0 || leftStats == nil || rightStats == nil {
+		return 0, false
+	}
+	if leftStats.StatsVersion == statistics.PseudoVersion || rightStats.StatsVersion == statistics.PseudoVersion {
 		return 0, false
 	}
 	leftNDV, _ := cardinality.EstimateColsNDVWithMatchedLen(p.SCtx(), leftKeys, leftSchema, leftStats)
