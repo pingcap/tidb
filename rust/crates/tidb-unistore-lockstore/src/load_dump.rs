@@ -79,7 +79,7 @@ impl MemStore {
         it.seek_to_first();
         while it.valid() {
             write_item(&mut writer, it.key())?;
-            write_item(&mut writer, it.value())?;
+            write_item(&mut writer, &it.value())?;
             it.next();
         }
         let f = writer

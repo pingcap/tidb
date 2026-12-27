@@ -300,6 +300,11 @@ impl ReadView<'_> {
         }
         Nodes(&self.blocks)
     }
+
+    /// [`Self::nodes`] for a node this view has read already.
+    pub(crate) fn loaded_nodes(&self) -> Nodes<'_> {
+        Nodes(&self.blocks)
+    }
 }
 
 impl MemStore {

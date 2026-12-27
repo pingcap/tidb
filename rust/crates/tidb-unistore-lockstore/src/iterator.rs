@@ -19,14 +19,15 @@ use crate::{MemStore, ReadView};
 
 /// Go `Iterator`: iterates the entries in the [`MemStore`].
 ///
-/// The current key and value are copied out of the arena as the iterator
-/// moves (Go hands out slices of arena memory a later reuse may overwrite).
+/// The current key is copied out of the arena as the iterator moves (Go hands
+/// out slices of arena memory a later reuse may overwrite), and the value when
+/// it is asked for: a range's reader stops at the first key past its end, whose
+/// value can be another transaction's large lock.
 pub struct Iterator<'a> {
     ls: &'a MemStore,
     view: ReadView<'a>,
     current: ArenaAddr,
     key: Vec<u8>,
-    val: Vec<u8>,
 }
 
 impl std::fmt::Debug for Iterator<'_> {
@@ -47,7 +48,6 @@ impl MemStore {
             view: self.read_view(),
             current: NULL_ARENA_ADDR,
             key: Vec::new(),
-            val: Vec::new(),
         }
     }
 }
@@ -65,10 +65,15 @@ impl Iterator<'_> {
         &self.key
     }
 
-    /// Go `Value`: the value at the current position.
+    /// Go `Value`: the value at the current position. The iterator's pin
+    /// keeps the node it stands on from being rewritten.
     #[must_use]
-    pub fn value(&self) -> &[u8] {
-        &self.val
+    pub fn value(&self) -> Vec<u8> {
+        let mut value = Vec::new();
+        if !self.current.is_null() {
+            self.view.loaded_nodes().value(self.current, &mut value);
+        }
+        value
     }
 
     /// Go `Next`: moves to the next entry.
@@ -128,11 +133,8 @@ impl Iterator<'_> {
         self.current = e;
         if e.is_null() {
             self.key.clear();
-            self.val.clear();
         } else {
-            let nodes = self.view.nodes(e);
-            nodes.key(e, &mut self.key);
-            nodes.value(e, &mut self.val);
+            self.view.nodes(e).key(e, &mut self.key);
         }
     }
 }
@@ -221,18 +223,18 @@ mod tests {
 
         let mut it = ls.new_iterator();
         it.next();
-        assert_eq!((it.key(), it.value()), (&b"a"[..], &b"second"[..]));
+        assert_eq!((it.key(), it.value().as_slice()), (&b"a"[..], &b"second"[..]));
         it.seek_to_first();
         assert!(!it.valid());
-        assert_eq!((it.key(), it.value()), (&b""[..], &b"first"[..]));
+        assert_eq!((it.key(), it.value().as_slice()), (&b""[..], &b"first"[..]));
         it.next();
         assert_eq!(it.key(), b"a");
         it.next();
         assert!(it.valid());
-        assert_eq!((it.key(), it.value()), (&b"b"[..], &b""[..]));
+        assert_eq!((it.key(), it.value().as_slice()), (&b"b"[..], &b""[..]));
         it.next();
         assert!(!it.valid());
-        assert_eq!((it.key(), it.value()), (&b""[..], &b""[..]));
+        assert_eq!((it.key(), it.value().as_slice()), (&b""[..], &b""[..]));
         it.next();
         assert_eq!(it.key(), b"a");
     }
@@ -250,5 +252,19 @@ mod tests {
         check_key(&it, 100);
         it.seek_for_exclusive_prev(&num_to_key(10));
         assert!(!it.valid());
+    }
+
+    /// Not a Go test: moving onto an entry copies its key alone. The scan of
+    /// one table's range stops at the next table's lock without its value.
+    #[test]
+    fn a_seek_copies_no_value() {
+        let ls = MemStore::with_seed(1 << 20, 42);
+        ls.put(b"another table", &vec![7; 64 << 10]);
+        let bytes = tidb_jemalloc::thread_allocated_bytes();
+        let mut it = ls.new_iterator();
+        it.seek(b"a table");
+        assert_eq!(it.key(), b"another table");
+        assert!(tidb_jemalloc::thread_allocated_bytes() - bytes < 1 << 10);
+        assert_eq!(it.value(), vec![7; 64 << 10]);
     }
 }
