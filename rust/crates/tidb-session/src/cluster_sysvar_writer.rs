@@ -42,7 +42,6 @@ where
     /// sysvar watches fire promptly. `None` leaves them to their reload tick;
     /// a failed announcement is a warning, never a failed statement.
     notifier: Option<Arc<EtcdClient>>,
-    publication_fence: SysvarPublicationFence,
     _store: std::marker::PhantomData<fn() -> S>,
 }
 
@@ -60,7 +59,6 @@ where
         live: GlobalSysvars,
         timeout: Duration,
         notifier: Option<Arc<EtcdClient>>,
-        publication_fence: SysvarPublicationFence,
         sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     ) -> Self {
         let switch_opener = opener;
@@ -78,7 +76,6 @@ where
         Self {
             live,
             notifier,
-            publication_fence,
             _store: std::marker::PhantomData,
         }
     }
@@ -178,7 +175,6 @@ where
             scratch,
             live: self.live.clone(),
             notifier: self.notifier.clone(),
-            publication_fence: self.publication_fence.clone(),
         }))
     }
 }
@@ -189,7 +185,6 @@ struct RealPendingSysvarChange {
     scratch: GlobalSysvars,
     live: GlobalSysvars,
     notifier: Option<Arc<EtcdClient>>,
-    publication_fence: SysvarPublicationFence,
 }
 
 impl PendingSysvarChange for RealPendingSysvarChange {
@@ -223,8 +218,8 @@ impl PendingSysvarChange for RealPendingSysvarChange {
                 &[],
             )?;
         }
-        let names = changed.into_iter().map(|(variable, _)| variable).collect::<Vec<_>>();
-        self.notify_update_sys_var_cache(&names, pool);
+        self.live.publish_instance_changes_from(&self.scratch);
+        notify_update_sys_var_cache(self.notifier.as_deref(), &self.live);
         Ok(())
     }
 }
@@ -255,29 +250,5 @@ impl RealPendingSysvarChange {
             .map_or_else(|| name.to_ascii_lowercase(), |def| def.name.to_owned());
         changed.push((canonical, stored.to_owned()));
         changed
-    }
-
-    /// Go `NotifyUpdateSysVarCache(true)`: the cache is rebuilt from the
-    /// stored rows, then peers are told. A failed rebuild is logged; the
-    /// rows are durable either way.
-    fn notify_update_sys_var_cache(
-        self: Box<Self>,
-        changed: &[String],
-        pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) {
-        // Go `rebuildSysVarCache(nil)`: the rows through the domain's system
-        // session pool (`fetchTableValues`).
-        let refresh_error = self.publication_fence.publish_local_after_commit_with_read(
-            &self.live,
-            &self.scratch,
-            changed,
-            None,
-            || tidb_domain_core::cluster_sysvar_seam::fetch_table_values(pool),
-        );
-        if let Some(error) = refresh_error {
-            tidb_logutil::bg_logger()
-                .error("rebuilding sysvar cache failed", &[tidb_logutil::zap_error(error)]);
-        }
-        notify_sysvar_update(self.notifier.as_deref(), changed);
     }
 }

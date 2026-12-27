@@ -481,7 +481,6 @@ name	eval_expire_time	2
 name	eval_int	3	Go's EvalInt of three receivers: a function argument, an aggregate's argument, a key constant
 name	expr_from_schema	2
 name	expressions_to_pb_list	2
-name	fetch_table_values	2
 name	find_column_info	2
 name	find_field_name_in	2
 name	find_primary_index	2
@@ -1530,7 +1529,7 @@ words	tidb-ddl::set_analyze_state@analyze.rs tidb-ddl::set_analyze_state@modify_
 words	tidb-disjointset::write tidb-set::hash	9
 words	tidb-disk::create_dir_all_0750 tidb-extsort::create_sort_directory	6
 words	tidb-domain-core::get_non_pseudo_physical_table_stats tidb-stats::stats_healthy	6	one copies fields into the service's row, the other computes the health percentage
-words	tidb-domain-core::load_privilege_in_loop tidb-domain-core::spawn_sys_var_cache_loop	17	Go writes both loops (loadPrivilegeInLoop, LoadSysVarCacheLoop), each with its own failpoint, metric and log level
+words	tidb-domain-core::load_privilege_in_loop tidb-domain-core::load_sys_var_cache_in_loop	17	Go writes both loops (loadPrivilegeInLoop, LoadSysVarCacheLoop), each with its own failpoint, metric and log level
 words	tidb-domain-core::reload_interval tidb-session::async_stats_load_interval	5
 words	tidb-domain-core::with_physical_table_stats tidb-stats-handle::with_physical_table_stats	4
 words	tidb-domain-infosync::new tikv-client-rs::default_resource_group	10

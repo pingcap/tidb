@@ -726,7 +726,6 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     let stats = crate::domain::real_tikv_node::new_node_stats()
         .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
 
-    let sysvar_publication_fence = tidb_domain_core::cluster_sysvar_seam::SysvarPublicationFence::default();
 
     let peer_store = (*tikv_store).clone();
     // Go's CLUSTER_INFO retrievers over the embedded store.
@@ -864,7 +863,6 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             users.global_vars(),
             IN_PROCESS_TIMEOUT,
             None,
-            sysvar_publication_fence.clone(),
             Arc::clone(&ddl_session_pool) as _,
         )),
         catalog,

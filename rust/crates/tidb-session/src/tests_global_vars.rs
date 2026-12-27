@@ -2925,10 +2925,6 @@ fn global_config_notifies_default_and_scratch_writes_but_not_cache_reloads() {
     let scratch =
         tidb_domain::global_sysvars::GlobalSysvars::from_cluster_rows(vec![("tidb_source_id".into(), "4".into())]);
     globals.replace_from(&scratch);
-    globals.publish_global_changes_from(
-        &tidb_domain::global_sysvars::GlobalSysvars::from_cluster_rows(vec![("tidb_source_id".into(), "5".into())]),
-        &["tidb_source_id".into()],
-    );
     session.swap_globals(Some(std::sync::Arc::new(globals)));
     assert!(session.run("SET SESSION tidb_source_id=2").is_err());
     assert!(session

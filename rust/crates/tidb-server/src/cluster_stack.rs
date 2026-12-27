@@ -33,7 +33,6 @@ use tidb_domain_core::cluster_account_seam::RealClusterAccountWriter;
 use tidb_executor::cluster_analyze_seam::RealClusterAnalyze;
 use tidb_domain_core::cluster_session::SkippedTable;
 use tidb_session::cluster_sysvar_writer::RealClusterSysvarWriter;
-use tidb_domain_core::cluster_sysvar_seam::SysvarPublicationFence;
 use tidb_domain_core::node_config::NodeConfig;
 use tidb_session::domain::real_tikv_node::{
     node_accounts, spawn_catalog_reloader, spawn_privilege_watch, RunConfiguredNodeError,
@@ -969,7 +968,6 @@ fn new_cluster_domain(
     // reloader is what makes THIS node notice it -- one tick, or one round
     // trip if the etcd watch fires first. The fallback is capped at Go's
     // 30-second `LoadSysVarCacheLoop` interval even with a longer lease.
-    let sysvar_publication_fence = SysvarPublicationFence::default();
     // The node's coprocessor: base-table scans now carry their predicate,
     // their row cap and their column list to the region, and only the
     // surviving rows come back. The session's own staged writes are merged on
@@ -1275,7 +1273,6 @@ fn new_cluster_domain(
             users.global_vars(),
             TRANSACTION_RPC_TIMEOUT,
             etcd.clone(),
-            sysvar_publication_fence.clone(),
             Arc::clone(&ddl_session_pool) as _,
         )),
         catalog,

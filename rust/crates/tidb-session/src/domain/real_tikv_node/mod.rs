@@ -256,7 +256,7 @@ fn prepare_cluster_sysvar_runtime_with_reads(
     config: &NodeConfig,
     users: &ConfiguredUserStore,
     startup_read: impl FnOnce() -> Result<Vec<(String, String)>, String>,
-    reload_read: tidb_domain_core::cluster_sysvar_seam::SysvarReloadRead,
+    reload_read: Box<dyn FnMut() -> Result<Vec<(String, String)>, String> + Send>,
 ) -> Result<Option<ReloadLoop>, RunConfiguredNodeError> {
     load_cluster_sysvars_with_read(users, startup_read)?;
     spawn_cluster_sysvar_reloader_with_read(config, users, reload_read)
@@ -266,13 +266,15 @@ fn prepare_cluster_sysvar_runtime_with_reads(
 fn spawn_cluster_sysvar_reloader_with_read(
     config: &NodeConfig,
     users: &ConfiguredUserStore,
-    read: tidb_domain_core::cluster_sysvar_seam::SysvarReloadRead,
+    mut read: Box<dyn FnMut() -> Result<Vec<(String, String)>, String> + Send>,
 ) -> Result<Option<ReloadLoop>, RunConfiguredNodeError> {
-    tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop_with_read(
-        users.global_vars(),
+    let live = users.global_vars();
+    tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_in_loop(
         sysvar_reload_interval(config.schema_lease),
-        tidb_domain_core::cluster_sysvar_seam::SysvarPublicationFence::default(),
-        read,
+        Box::new(move || {
+            live.replace_from(&crate::GlobalSysvars::from_cluster_rows(read()?));
+            Ok(true)
+        }),
     )
     .map(Some)
     .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string())))

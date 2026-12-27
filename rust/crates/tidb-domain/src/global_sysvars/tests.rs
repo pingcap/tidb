@@ -1490,18 +1490,4 @@ mod pd_region_batch_tests {
         globals.reset(name).unwrap();
         assert!(!policy.0.load(Ordering::SeqCst));
     }
-
-    #[test]
-    fn pd_region_batch_changed_name_publication_preserves_other_settings() {
-        let globals = GlobalSysvars::default();
-        let policy = Arc::new(Policy(AtomicBool::new(true)));
-        let name = tidb_vardef::tidb_vars::PD_ENABLE_FOLLOWER_HANDLE_REGION;
-        globals.set_pd_region_policy(policy.clone());
-        let scratch = GlobalSysvars::from_cluster_rows([(name.to_owned(), "OFF".to_owned())]);
-        globals.publish_global_changes_from(&scratch, &[name.to_owned()]);
-        assert!(!policy.0.load(Ordering::SeqCst));
-        globals.set("max_connections", "333".to_owned()).unwrap();
-        assert!(!policy.0.load(Ordering::SeqCst));
-        assert_eq!(globals.get("max_connections").unwrap(), "333");
-    }
 }

@@ -1500,74 +1500,22 @@ impl GlobalSysvars {
         let _ = self.rebuild_sys_var_cache();
     }
 
-    /// Publishes only the named GLOBAL variables from `fresh`.
-    ///
-    /// The cluster writer uses this as its post-commit fallback when the
-    /// durable whole-image reread fails. Applying only the statement's own
-    /// changed names cannot erase a disjoint concurrent `SET GLOBAL`, while
-    /// `set`/`reset` retain validation aliases and runtime-setting hooks.
-    pub fn publish_global_changes_from(&self, fresh: &Self, changed: &[String]) {
-        let desired = fresh.overrides();
-        for name in changed {
-            if get_sys_var(name).is_none() {
-                // A newer peer may have stored a sysvar this binary does not
-                // know. The cluster loader deliberately skips such rows; a
-                // post-commit fallback must do the same instead of turning a
-                // confirmed durable change into a process panic.
-                continue;
-            }
-            match desired.get(name).cloned() {
-                Some(value) => {
-                    self.set(name, value)
-                        .expect("the committed scratch table contains validated sysvars");
-                }
-                None => {
-                    self.reset(name)
-                        .expect("the committed plan contains registered sysvars");
-                }
-            }
-        }
-    }
-
     /// Replays the INSTANCE-only part of one committed cluster statement into
     /// this node's live table. Mutations retain source order so repeated
     /// assignments to one name have the same last-assignment-wins behavior as
     /// the statement that produced the scratch table.
-    pub fn publish_instance_changes_from_if(
-        &self,
-        fresh: &Self,
-        mut should_publish: impl FnMut(&str) -> bool,
-    ) -> Vec<String> {
+    pub fn publish_instance_changes_from(&self, fresh: &Self) {
         let Some(mutations) = &fresh.instance_mutations else {
-            return Vec::new();
+            return;
         };
-        let mutations = std::mem::take(
-            &mut *mutations
-                .lock()
-                .expect("instance sysvar mutation lock poisoned"),
-        );
-        let mut published = Vec::new();
+        let mutations = std::mem::take(&mut *mutations.lock().expect("instance sysvar mutation lock poisoned"));
         for mutation in mutations {
-            let name = match &mutation {
-                InstanceMutation::Set(name, _) | InstanceMutation::Reset(name) => name,
-            };
-            if !should_publish(name) {
-                continue;
-            }
             match mutation {
-                InstanceMutation::Set(name, value) => {
-                    self.set_instance(&name, value)
-                        .expect("the committed scratch table contains validated instance sysvars");
-                    published.push(name);
-                }
-                InstanceMutation::Reset(name) => {
-                    self.reset_instance(&name)
-                        .expect("the committed scratch table contains registered instance sysvars");
-                    published.push(name);
-                }
+                InstanceMutation::Set(name, value) => self.set_instance(&name, value),
+                InstanceMutation::Reset(name) => self.reset_instance(&name),
             }
+            .expect("the committed scratch table contains validated instance sysvars");
         }
-        published
     }
 
     fn record_instance_mutation(&self, mutation: InstanceMutation) {
