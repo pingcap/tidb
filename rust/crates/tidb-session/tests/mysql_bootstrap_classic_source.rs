@@ -68,7 +68,7 @@ fn environment() -> BootstrapEnvironment {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct MetaStore {
     pairs: BTreeMap<Vec<u8>, Vec<u8>>,
 }
@@ -104,10 +104,6 @@ fn apply_mutations(store: &mut MetaStore, mutations: &[BufferMutation]) {
     }
 }
 
-fn bootstrapped() -> (MetaStore, BootstrapWrite) {
-    bootstrapped_with(BootstrapLayout::Classic)
-}
-
 fn bootstrapped_with(layout: BootstrapLayout) -> (MetaStore, BootstrapWrite) {
     let mut store = MetaStore::default();
     let write = plan_mysql_bootstrap_with_layout(
@@ -129,9 +125,22 @@ fn int_key(store: &mut MetaStore, raw_key: Vec<u8>) -> i64 {
     tidb_meta::value::parse_int_value(&stored).expect("an integer counter")
 }
 
+/// The classic bootstrap against Go's. Planning it is nearly all of the
+/// time, so one test plans it once for every check.
 #[test]
-fn ids_and_versions_are_the_classic_go_ones() {
-    let (mut store, write) = bootstrapped();
+fn the_classic_bootstrap_is_the_go_one() {
+    let bootstrapped = bootstrapped_with(BootstrapLayout::Classic);
+    ids_and_versions_are_the_classic_go_ones(&bootstrapped);
+    table_infos_are_what_the_classic_go_server_stores(&bootstrapped);
+    history_rows_are_the_classic_go_jobs(&bootstrapped);
+    no_job_state_outlives_the_bootstrap(&bootstrapped);
+    the_first_user_table_is_128(&bootstrapped);
+    a_second_classic_bootstrap_is_refused(&bootstrapped);
+    a_keyspace_is_served_by_name(BootstrapLayout::Classic, bootstrapped.0);
+}
+
+fn ids_and_versions_are_the_classic_go_ones(bootstrapped: &(MetaStore, BootstrapWrite)) {
+    let (mut store, write) = bootstrapped.clone();
     let catalog = load_info_schema(&mut store).expect("the bootstrapped catalog loads");
     let database = |name: &str| {
         catalog
@@ -193,9 +202,8 @@ fn ids_and_versions_are_the_classic_go_ones() {
 /// Every bootstrap table lowers to the `TableInfo` the classic server
 /// stores, but for the creation timestamp and for one residual shared with
 /// every Rust-created view: a view's empty index list is `[]`, not Go's nil.
-#[test]
-fn table_infos_are_what_the_classic_go_server_stores() {
-    let (_, write) = bootstrapped();
+fn table_infos_are_what_the_classic_go_server_stores(bootstrapped: &(MetaStore, BootstrapWrite)) {
+    let (_, write) = bootstrapped.clone();
     let mut go: BTreeMap<String, Value> = serde_json::from_str(GO_TABLE_INFOS).unwrap();
     let mut seen = 0;
     for mutation in &write.mutations {
@@ -229,9 +237,8 @@ fn table_infos_are_what_the_classic_go_server_stores() {
 }
 
 /// One history row per job, carrying the envelope the classic server's does.
-#[test]
-fn history_rows_are_the_classic_go_jobs() {
-    let (mut store, _) = bootstrapped();
+fn history_rows_are_the_classic_go_jobs(bootstrapped: &(MetaStore, BootstrapWrite)) {
+    let (mut store, _) = bootstrapped.clone();
     let jobs = history_jobs(&mut store);
     let go: BTreeMap<String, Value> = serde_json::from_str(GO_JOBS).unwrap();
     assert_eq!(jobs.len(), go.len());
@@ -273,9 +280,8 @@ fn history_rows_are_the_classic_go_jobs() {
 
 /// Go leaves the job queue, the reorganization table, the MDL table and the
 /// notifier empty once the bootstrap's jobs are done.
-#[test]
-fn no_job_state_outlives_the_bootstrap() {
-    let (store, _) = bootstrapped();
+fn no_job_state_outlives_the_bootstrap(bootstrapped: &(MetaStore, BootstrapWrite)) {
+    let (store, _) = bootstrapped.clone();
     for (name, id) in [
         ("tidb_ddl_job", 281_474_976_710_654_i64),
         ("tidb_ddl_reorg", 281_474_976_710_653),
@@ -292,9 +298,8 @@ fn no_job_state_outlives_the_bootstrap() {
 
 /// The first statement after the bootstrap draws the ids Go's does: a table
 /// 128 and its job 129 (Go master 32438d055a8, `./gorun-master`).
-#[test]
-fn the_first_user_table_is_128() {
-    let (mut store, _) = bootstrapped();
+fn the_first_user_table_is_128(bootstrapped: &(MetaStore, BootstrapWrite)) {
+    let (mut store, _) = bootstrapped.clone();
     let sql = "create table test.t1(a int primary key, b varchar(10))";
     let context = tidb_sessionctx::StmtContext::default().with_ddl_query(sql);
     let parsed = tidb_parser::parse(sql).unwrap();
@@ -364,33 +369,33 @@ fn the_first_user_table_is_128() {
 
 /// A node joining a bootstrapped cluster of either layout finds `mysql.*` by
 /// name: the tables the DDL owner and the advisory locks use.
-#[test]
-fn a_keyspace_of_either_layout_is_served_by_name() {
-    for layout in [BootstrapLayout::Classic, BootstrapLayout::NextGen] {
-        let (mut store, _) = bootstrapped_with(layout);
-        let catalog = load_info_schema(&mut store).expect("the catalog loads");
-        catalog.table_info_by_name("mysql", "tidb_ddl_job").expect("mysql.tidb_ddl_job");
-        catalog.table_info_by_name("mysql", "tidb_ddl_history").expect("mysql.tidb_ddl_history");
+fn a_keyspace_is_served_by_name(layout: BootstrapLayout, mut store: MetaStore) {
+    let catalog = load_info_schema(&mut store).expect("the catalog loads");
+    catalog.table_info_by_name("mysql", "tidb_ddl_job").expect("mysql.tidb_ddl_job");
+    catalog.table_info_by_name("mysql", "tidb_ddl_history").expect("mysql.tidb_ddl_history");
 
-        let table = tidb_syssession::advisory_locks::find_system_table(&mut store, "advisory_locks")
-            .unwrap()
-            .expect("mysql.advisory_locks");
-        if layout == BootstrapLayout::Classic {
-            assert_eq!(table.id, 66);
-        } else {
-            assert_eq!(table.id, tidb_metadef::system::ADVISORY_LOCKS_TABLE_ID);
-        }
+    let table = tidb_syssession::advisory_locks::find_system_table(&mut store, "advisory_locks")
+        .unwrap()
+        .expect("mysql.advisory_locks");
+    if layout == BootstrapLayout::Classic {
+        assert_eq!(table.id, 66);
+    } else {
+        assert_eq!(table.id, tidb_metadef::system::ADVISORY_LOCKS_TABLE_ID);
     }
+}
+
+#[test]
+fn a_next_gen_keyspace_is_served_by_name() {
+    a_keyspace_is_served_by_name(BootstrapLayout::NextGen, bootstrapped_with(BootstrapLayout::NextGen).0);
 }
 
 /// A bootstrapped keyspace is refused, and so is one whose `mysql` database
 /// survived a bootstrap that died halfway: found by name, as no id is
 /// reserved for it.
-#[test]
-fn a_second_classic_bootstrap_is_refused() {
+fn a_second_classic_bootstrap_is_refused(bootstrapped: &(MetaStore, BootstrapWrite)) {
     use tidb_session::mysql_bootstrap::BootstrapError;
 
-    let (mut store, _) = bootstrapped();
+    let (mut store, _) = bootstrapped.clone();
     let error =
         plan_mysql_bootstrap_with_layout(&mut store, 1, &environment(), BootstrapLayout::Classic)
             .expect_err("a bootstrapped keyspace is refused");

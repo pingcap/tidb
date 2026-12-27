@@ -44,9 +44,6 @@ pub struct MockStoreDomain {
     users: Arc<ConfiguredUserStore>,
     /// Go testkit's `testKitIDGenerator`.
     next_connection_id: AtomicU64,
-    /// Go `BootstrapSession`'s last step, `dom.InitDistTaskLoop()`, which
-    /// testkit's `CreateMockStore` runs too; it stops with the domain.
-    _dist_task_loop: Option<tidb_domain_core::domain::dist_task::DistTaskLoop>,
 }
 
 /// Go testkit's `CreateMockStoreAndDomain` cleanup, `dom.Close()`: the
@@ -54,6 +51,9 @@ pub struct MockStoreDomain {
 /// DDL loop, owner campaigns and stats workers would outlive the store.
 impl Drop for MockStoreDomain {
     fn drop(&mut self) {
+        // Go `Domain.Close` waits for `distTaskFrameworkLoop` before it closes
+        // the session pools the loop reads its tasks through.
+        self.stack.dist_task_loop.take();
         self.stack.factory.close();
     }
 }
@@ -100,18 +100,16 @@ impl MockStoreDomain {
         config.global_config.keyspace_name=keyspace.to_owned();
         let users=Arc::new(ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n").map_err(|error|format!("configured user store: {error:?}"))?);
         let meta=tikv_client::proto::keyspacepb::KeyspaceMeta {keyspace:Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(id)),name:keyspace.into(),..Default::default()};
-        let stack=super::unistore_node::unistore_cluster_session_stack_from_for_keyspace(&config,&users,None,None,None,0,Some(meta)).map_err(|error|format!("unistore stack: {error:?}"))?;
+        let mut stack=super::unistore_node::unistore_cluster_session_stack_from_for_keyspace(&config,&users,None,None,None,0,Some(meta)).map_err(|error|format!("unistore stack: {error:?}"))?;
         // Go's bootstrap runs `InitDistTaskLoop`. In a user keyspace that
         // only installs the DXF service task manager over the SYSTEM
         // keyspace's pool (`GetKSSessPool(SYSTEM)`, resolved through
         // `kvstore.SetSystemStorage`); this mock store has no system-storage
         // registry to resolve it from, so only SYSTEM starts the loop.
-        let dist_task_loop = if keyspace == "SYSTEM" {
-            Some(stack.factory.init_dist_task_loop()?)
-        } else {
-            None
-        };
-        Ok(Arc::new(Self {stack,#[cfg(test)] users,next_connection_id:AtomicU64::new(1),_dist_task_loop:dist_task_loop}))
+        if keyspace == "SYSTEM" {
+            stack.dist_task_loop = Some(stack.factory.init_dist_task_loop()?);
+        }
+        Ok(Arc::new(Self {stack,#[cfg(test)] users,next_connection_id:AtomicU64::new(1)}))
     }
 
     /// Go `MockStorage`'s underlying target transaction capability.
@@ -175,23 +173,21 @@ impl MockStoreDomain {
         users: Arc<ConfiguredUserStore>,
         mock_tiflash: usize,
     ) -> Result<Arc<Self>, String> {
-        let image = bootstrap_image(&config.cluster_security)?;
         // The fixture's accounts, taken before the node's privilege loop
         // replaces `users`' table with the store's.
         let accounts = tidb_privilege::load::cluster_image_from_registry(&users.accounts());
-        let stack =
-            unistore_cluster_session_stack_from(&config, &users, None, None, image.as_deref(), mock_tiflash)
-            .map_err(|error| format!("unistore stack: {error:?}"))?;
+        let mut stack = unistore_cluster_session_stack_for_test(&config, &users, mock_tiflash)?;
         // A node's accounts are its store's `mysql.user`: the fixture's are
         // made the store's own, as Go's tests run `CREATE USER`.
         super::cluster_session_node::provision_accounts(&stack.factory, &accounts)?;
-        let dist_task_loop = stack.factory.init_dist_task_loop()?;
+        // Go `BootstrapSession`'s last step, which testkit's `CreateMockStore`
+        // runs too.
+        stack.dist_task_loop = Some(stack.factory.init_dist_task_loop()?);
         let domain = Arc::new(Self {
             stack,
             #[cfg(test)]
             users: Arc::clone(&users),
             next_connection_id: AtomicU64::new(1),
-            _dist_task_loop: Some(dist_task_loop),
         });
         remember_accounts_domain(&domain);
         Ok(domain)
@@ -310,11 +306,19 @@ pub(crate) fn bootstrap_image(
         return Ok(Some(Arc::clone(image)));
     }
     let path = bootstrap_image_path();
-    let image = match path
-        .as_ref()
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| BootstrapImage::from_bytes(&bytes).ok())
-    {
+    let read = || {
+        let bytes = std::fs::read(path.as_ref()?).ok()?;
+        BootstrapImage::from_bytes(&bytes).ok()
+    };
+    // The test processes of a fresh build start together: one makes the
+    // image while the others wait for it.
+    let mut making = None;
+    let image = match read().or_else(|| {
+        let lock = std::fs::File::create(path.as_ref()?.with_extension("lock")).ok()?;
+        lock.lock().ok()?;
+        making = Some(lock);
+        read()
+    }) {
         Some(image) => image,
         None => {
             let image = BootstrapImage::make(security)?;
@@ -330,6 +334,19 @@ pub(crate) fn bootstrap_image(
         }
     };
     Ok(Some(Arc::clone(IMAGE.get_or_init(|| Arc::new(image)))))
+}
+
+/// The server's unistore stack over a store that starts from the bootstrap
+/// image, as Go's `testkit.CreateMockStore` does, for tests that build their
+/// node's configuration themselves.
+pub fn unistore_cluster_session_stack_for_test(
+    config: &NodeConfig,
+    users: &Arc<ConfiguredUserStore>,
+    mock_tiflash: usize,
+) -> Result<UnistoreClusterStack, String> {
+    let image = bootstrap_image(&config.cluster_security)?;
+    unistore_cluster_session_stack_from(config, users, None, None, image.as_deref(), mock_tiflash)
+        .map_err(|error| format!("unistore stack: {error:?}"))
 }
 
 /// `<test binary>.<identity>.bootstrap-image`, or `None` when the binary

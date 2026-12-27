@@ -39,7 +39,7 @@ use tidb_domain_core::domain::ddl_notifier::{ClusterNotifierSessionPool, Cluster
 use super::super::{ClusterPriorityQueueSource, Domain, Session};
 use super::node_fixture::{rows, session_context, ABC_HASH};
 use crate::domain::configured_user_store::ConfiguredUserStore;
-use crate::domain::unistore_node::{unistore_cluster_session_stack, UnistoreClusterStack};
+use crate::domain::unistore_node::UnistoreClusterStack;
 
 mod access_path_answers;
 mod admin_alter_ddl_job;
@@ -212,17 +212,8 @@ pub(super) fn cop_backed_stack_with_config(
     // Go testkit's `CreateMockStore` over the bootstrapped image
     // (`tryMakeImage`), as every mock store here starts: the bootstrap's
     // dozens of DDL jobs run once per test binary, not once per test.
-    let image = crate::domain::mock_store::bootstrap_image(&config.cluster_security)
-        .expect("bootstrap image");
-    let mut stack = crate::domain::unistore_node::unistore_cluster_session_stack_from(
-        &config,
-        &users,
-        None,
-        None,
-        image.as_deref(),
-        0,
-    )
-    .expect("unistore stack");
+    let mut stack = crate::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 0)
+        .expect("unistore stack");
     start_dist_task_loop_on_next_gen(&mut stack);
     (stack, users)
 }
@@ -6979,7 +6970,7 @@ fn the_stack_arms_the_set_global_hooks_like_gos_domain() {
             .expect("configured user store")
             .with_global_vars(globals),
     );
-    let stack = unistore_cluster_session_stack(&config, &users, None, None).expect("unistore stack");
+    let stack = crate::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 0).expect("unistore stack");
     let mut session = stack.factory.open_session(session_context(1154)).unwrap();
     for sql in [
         "USE test",

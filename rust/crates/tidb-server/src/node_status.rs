@@ -234,7 +234,7 @@ pub(crate) mod tests {
         ))
         .unwrap());
         let stack =
-            tidb_session::domain::unistore_node::unistore_cluster_session_stack(&config, &users, None, None)
+            tidb_session::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 0)
                 .unwrap();
         let status = serve_status_for_test(&config, &stack.factory);
         (stack, status)
@@ -1014,7 +1014,7 @@ pub(crate) mod tests {
         );
         // Go `mockstore.WithMockTiFlash(2)`.
         let stack =
-            tidb_session::domain::unistore_node::unistore_cluster_session_stack_from(&config, &users, None, None, None, 2)
+            tidb_session::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 2)
                 .unwrap();
         let factory = &stack.factory;
         let handler = crate::node_status::flash_replica_deprecated(factory);

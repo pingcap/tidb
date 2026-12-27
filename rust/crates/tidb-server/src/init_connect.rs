@@ -107,9 +107,7 @@ mod tests {
             ))
             .unwrap(),
         );
-        let stack = tidb_session::domain::unistore_node::unistore_cluster_session_stack(
-            &config, &users, None, None,
-        )
+        let stack = tidb_session::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 0)
         .unwrap();
         let mut root = stack.factory.open_session(session_context(1351)).unwrap();
         root.run("create user ic1").unwrap();

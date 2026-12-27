@@ -25,7 +25,8 @@ use std::sync::Arc;
 use tidb_session::domain::cluster_session_node::DomainTestSessions as _;
 use tidb_session::domain::configured_user_store::ConfiguredUserStore;
 use tidb_domain_core::node_config::{NodeConfig, NodeOptions};
-use tidb_session::domain::unistore_node::{unistore_cluster_session_stack, UnistoreClusterStack};
+use tidb_session::domain::mock_store::unistore_cluster_session_stack_for_test;
+use tidb_session::domain::unistore_node::UnistoreClusterStack;
 use tidb_session::{Session, StmtResult};
 
 
@@ -42,7 +43,7 @@ fn unistore_stack() -> UnistoreClusterStack {
         ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n")
             .expect("configured user store"),
     );
-    unistore_cluster_session_stack(&config, &users, None, None).expect("unistore stack")
+    unistore_cluster_session_stack_for_test(&config, &users, 0).expect("unistore stack")
 }
 
 fn scalar_text(session: &mut Session, sql: &str) -> Option<String> {
