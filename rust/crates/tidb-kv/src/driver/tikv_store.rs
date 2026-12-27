@@ -714,6 +714,42 @@ impl<PdC: PdClient> TikvStore<PdC> {
         })
     }
 
+    /// Go `CompactTableTiFlashExec`'s request: a `tikvrpc.CmdCompact`
+    /// (`StoreTp: tikvrpc.TiFlash`) to the store at `address`, which
+    /// client-go's `setAPICtx` marks with the store's API version and
+    /// keyspace.
+    pub fn compact(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        address: &str,
+        mut request: tikv_client::proto::kvrpcpb::CompactRequest,
+        timeout: Duration,
+    ) -> Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
+        use tikv_client::tikv::Request as _;
+        let keyspace = self.store.keyspace();
+        request.set_api_version(keyspace.api_version());
+        request.set_keyspace_id(keyspace.context_keyspace_id());
+        let send = async {
+            let response = self
+                .store
+                .send_request_with_store_type(
+                    address,
+                    &mut request,
+                    tikv_client::tikv::EndpointType::TiFlash,
+                    timeout,
+                )
+                .await?;
+            response
+                .downcast()
+                .map(|response| *response)
+                .map_err(|_| tikv_client::Error::from(tikv_client::error::ERR_BODY_MISSING))
+        };
+        self.block_on(ctx.under(send)).map_err(|ended| match ended {
+            tidb_gocontext::CtxError::Canceled => tikv_client::Error::ContextCanceled,
+            tidb_gocontext::CtxError::DeadlineExceeded => tikv_client::Error::ContextDeadlineExceeded,
+        })?
+    }
+
     /// Go `domain.setLowResolutionTSOUpdateInterval`:
     /// `store.GetOracle().SetLowResolutionTimestampUpdateInterval`.
     pub fn set_low_resolution_timestamp_update_interval(

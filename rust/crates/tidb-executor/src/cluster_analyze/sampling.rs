@@ -819,7 +819,8 @@ fn build_sampling_collector<R: tidb_distsql::query_runtime::QueryResponse>(
             let merge_result_tx = merge_result_tx.clone();
             let task_canceled = &task_canceled;
             scope.spawn(tidb_cpuprofile::labels::inherit(move || {
-                let merged = crate::analyze::panic_recovery::recover_analyze_panic(|| {
+                let log = |fields: &[tidb_log::Field]| tidb_logutil::bg_logger().warn("analyze worker panicked", fields);
+                let merged = crate::analyze::panic_recovery::recover_analyze_worker_panic(log, || {
                     sub_merge_worker(&merge_task_rx, schema, plan, policy, progress, mem_tracker, index)
                 })
                 .unwrap_or_else(|panic| Err(AnalyzeError::unsupported(panic.rendered_message().to_owned())));

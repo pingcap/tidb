@@ -5816,6 +5816,18 @@ impl StmtContext {
         self.connection_id.unwrap_or(0)
     }
 
+    /// Go `logutil.Logger(ctx)` of the statement: a connection's id and
+    /// session alias travel in its ctx, an internal session has none.
+    #[must_use]
+    pub fn logger(&self) -> tidb_log::Logger {
+        let logger = tidb_logutil::bg_logger();
+        let Some(connection_id) = self.connection_id.filter(|_| !self.in_restricted_sql) else {
+            return logger;
+        };
+        let logger = tidb_logutil::with_conn_id(&logger, connection_id);
+        tidb_logutil::with_session_alias(&logger, &self.ddl_session_alias)
+    }
+
     /// Session alias captured in Go `TraceInfo`.
     #[must_use]
     pub fn ddl_session_alias(&self) -> &str {

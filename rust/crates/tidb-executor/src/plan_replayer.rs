@@ -356,8 +356,13 @@ pub trait PlanReplayerExec: PlanReplayerSession {
                     tidb_sqlescape::SqlArg::String(plan_digest.as_bytes()),
                 ],
             ),
-        )?;
-        self.collect_plan_replayer_task()
+        )
+        .inspect_err(|error| {
+            tidb_logutil::bg_logger()
+                .warn("insert mysql.plan_replayer_status record failed", &[tidb_logutil::zap_error(error)]);
+        })?;
+        self.collect_registered_task();
+        Ok(())
     }
 
     /// Go `PlanReplayerExec.removeCaptureTask`.
@@ -371,8 +376,22 @@ pub trait PlanReplayerExec: PlanReplayerSession {
                     tidb_sqlescape::SqlArg::String(plan_digest.as_bytes()),
                 ],
             ),
-        )?;
-        self.collect_plan_replayer_task()
+        )
+        .inspect_err(|error| {
+            tidb_logutil::bg_logger()
+                .warn("remove mysql.plan_replayer_status record failed", &[tidb_logutil::zap_error(error)]);
+        })?;
+        self.collect_registered_task();
+        Ok(())
+    }
+
+    /// Go `GetPlanReplayerHandle().CollectPlanReplayerTask()` after a change
+    /// of the registered tasks, whose failure is only logged.
+    fn collect_registered_task(&mut self) {
+        if let Err(error) = self.collect_plan_replayer_task() {
+            tidb_logutil::bg_logger().warn("collect task failed", &[tidb_logutil::zap_error(error)]);
+        }
+        tidb_logutil::bg_logger().info("collect plan replayer task success", &[]);
     }
 }
 
@@ -590,6 +609,8 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
             }
             if let Err(error) = outcome {
                 if error.code == tidb_errno::errcode::ErrTableExists {
+                    tidb_logutil::bg_logger()
+                        .debug("plan replayer: skip existing schema item", &[tidb_logutil::zap_error(error)]);
                     continue;
                 }
                 return Err(error);
@@ -601,6 +622,11 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
 
     /// Go `loadSetTiFlashReplica`; every failure is skipped.
     fn load_set_tiflash_replica(&mut self, z: &[(String, Vec<u8>)]) {
+        // Go logs a nil error too, as nothing.
+        let skip = |error: Option<String>| {
+            let fields: Vec<_> = error.map(tidb_logutil::zap_error).into_iter().collect();
+            tidb_logutil::bg_logger().debug("plan replayer: skip error", &fields);
+        };
         for (name, contents) in z {
             if name != PLAN_REPLAYER_TIFLASH_REPLICAS_FILE {
                 continue;
@@ -612,18 +638,19 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
                 }
                 let r: Vec<&str> = row.split('\t').collect();
                 if r.len() < 3 {
+                    skip(Some("setting tiflash replicas failed".to_owned()));
                     continue;
                 }
                 let (db_name, table_name, replica_count) = (r[0], r[1], r[2].trim());
                 let sql = format!("alter table {db_name}.{table_name} set tiflash replica {replica_count}");
-                if let Err(error) = self.execute_nested(&sql) {
-                    // Without TiFlash stores, use one hypothetical replica so
-                    // the optimizer can still reproduce TiFlash access paths.
-                    if error.error_string().contains("total tiflash server count: 0") {
-                        let sql = format!("alter table {db_name}.{table_name} set hypo tiflash replica 1");
-                        let _ = self.execute_nested(&sql);
-                    }
+                let mut outcome = self.execute_nested(&sql).map_err(|error| error.error_string());
+                // Without TiFlash stores, use one hypothetical replica so
+                // the optimizer can still reproduce TiFlash access paths.
+                if outcome.as_ref().is_err_and(|error| error.contains("total tiflash server count: 0")) {
+                    let sql = format!("alter table {db_name}.{table_name} set hypo tiflash replica 1");
+                    outcome = self.execute_nested(&sql).map_err(|error| error.error_string());
                 }
+                skip(outcome.err());
             }
         }
     }

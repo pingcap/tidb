@@ -19,6 +19,13 @@ use std::sync::mpsc::{channel, Receiver};
 
 use super::*;
 
+/// A logger, and what it logged.
+fn logged() -> (Logger, std::sync::Arc<tidb_log::MemorySink>) {
+    let sink = std::sync::Arc::new(tidb_log::MemorySink::default());
+    let config = tidb_log::Config { level: "info".to_owned(), disable_timestamp: true, ..Default::default() };
+    (tidb_log::init_test_logger(sink.clone(), &config).unwrap().0, sink)
+}
+
 /// Go `mockHTTPHandler`: one TiProxy answering `status` and `body`, and the
 /// requests it saw as (method, path, form).
 struct Proxy {
@@ -80,6 +87,7 @@ fn message(error: &DriverError) -> String {
 /// builder drops it.
 #[test]
 fn test_traffic_form() {
+    let (logger, log) = logged();
     let proxy = run_server(200, String::new());
     let addrs = [proxy.addr.clone()];
     let ctx = Context::background();
@@ -96,7 +104,7 @@ fn test_traffic_form() {
         TrafficCaptureOption::EncryptionMethod("aes".into()),
         TrafficCaptureOption::Compress(false),
     ];
-    traffic_capture(&addrs, capture_args("/tmp", &options)).unwrap();
+    traffic_capture(&logger, &addrs, capture_args("/tmp", &options)).unwrap();
     let expected = [("output", "/tmp"), ("duration", "1s"), ("encrypt-method", "aes"), ("compress", "false")];
     check("POST", CAPTURE_PATH, &expected, true);
 
@@ -108,24 +116,30 @@ fn test_traffic_form() {
             TrafficReplayOption::ReadOnly(true),
         ]
     };
-    assert_eq!(traffic_replay(&ctx, &addrs, replay_args("/tmp", &options("1.0")), None).unwrap(), None);
+    assert_eq!(traffic_replay(&ctx, &logger, &addrs, replay_args("/tmp", &options("1.0")), None).unwrap(), None);
     let expected =
         [("input", "/tmp"), ("username", "root"), ("password", "123456"), ("speed", "1.0"), ("readonly", "true")];
     check("POST", REPLAY_PATH, &expected, true);
     assert_eq!(replay_args("/tmp", &options("2")).get("speed"), None);
 
-    traffic_cancel(&addrs, true, true).unwrap();
+    traffic_cancel(&logger, &addrs, true, true).unwrap();
     check("POST", CANCEL_PATH, &[], false);
     // Go `TestTrafficPrivilege`.
-    traffic_cancel(&addrs, true, false).unwrap();
+    traffic_cancel(&logger, &addrs, true, false).unwrap();
     check("POST", CANCEL_PATH, &[("type", "capture")], false);
-    traffic_cancel(&addrs, false, true).unwrap();
+    traffic_cancel(&logger, &addrs, false, true).unwrap();
     check("POST", CANCEL_PATH, &[("type", "replay")], false);
+    let succeeds = |path: &str| format!("[\"traffic request to tiproxy succeeds\"] [addrs=\"[{}]\"] [path={path}]", addrs[0]);
+    let lines = log.string();
+    for (path, count) in [(CAPTURE_PATH, 1), (REPLAY_PATH, 1), (CANCEL_PATH, 3)] {
+        assert_eq!(lines.matches(&succeeds(path)).count(), count, "{lines}");
+    }
 }
 
 /// Go `TestTrafficError`.
 #[test]
 fn test_traffic_error() {
+    let (logger, log) = logged();
     assert!(message(&get_tiproxy_addrs(&[]).unwrap_err()).contains("no tiproxy server found"));
     let server = |server_type: &str| ClusterServer {
         server_type: server_type.to_owned(),
@@ -136,14 +150,20 @@ fn test_traffic_error() {
 
     let args = |dir: &str| capture_args(dir, &[TrafficCaptureOption::Duration("1s".into())]);
     let closed = ["127.0.0.1:0".to_owned()];
-    let error = traffic_capture(&closed, args("test://tmp  ?")).unwrap_err();
+    let error = traffic_capture(&logger, &closed, args("test://tmp  ?")).unwrap_err();
     assert!(message(&error).contains("parse output path failed"), "{error}");
-    let error = traffic_capture(&closed, args("/tmp")).unwrap_err();
+    let error = traffic_capture(&logger, &closed, args("/tmp")).unwrap_err();
     assert!(message(&error).contains("request to tiproxy '127.0.0.1:0' failed"), "{error}");
 
     let proxy = run_server(500, "mock error".to_owned());
-    let error = traffic_capture(&[proxy.addr.clone()], args("/tmp")).unwrap_err();
+    let error = traffic_capture(&logger, &[proxy.addr.clone()], args("/tmp")).unwrap_err();
     assert!(message(&error).contains(&format!("request to tiproxy '{}' failed: mock error", proxy.addr)), "{error}");
+    let line = log.last_line().unwrap();
+    let wanted = format!(
+        "[\"traffic request to tiproxy failed\"] [path={CAPTURE_PATH}] [addr={}] [resp=\"mock error\"] [error=\"mock error\"]",
+        proxy.addr
+    );
+    assert!(line.contains(&wanted), "{line}");
 }
 
 const PREFIX: &str = "s3://bucket/tmp";
@@ -162,9 +182,10 @@ fn sub_path(form: &tidb_go_url::Values, key: &str) -> String {
 /// Go `TestCapturePath`.
 #[test]
 fn test_capture_path() {
+    let (logger, _) = logged();
     let proxies: Vec<Proxy> = (0..3).map(|_| run_server(200, String::new())).collect();
     let addrs: Vec<String> = proxies.iter().map(|proxy| proxy.addr.clone()).collect();
-    traffic_capture(&addrs, capture_args(&format!("{PREFIX}?{SUFFIX}"), &[])).unwrap();
+    traffic_capture(&logger, &addrs, capture_args(&format!("{PREFIX}?{SUFFIX}"), &[])).unwrap();
     for (i, proxy) in proxies.iter().enumerate() {
         assert_eq!(sub_path(&proxy.requests.recv().unwrap().2, "output"), format!("tiproxy-{i}"));
     }
@@ -173,6 +194,7 @@ fn test_capture_path() {
 /// Go `TestReplayPath`.
 #[test]
 fn test_replay_path() {
+    let (logger, log) = logged();
     let proxies: Vec<Proxy> = (0..2).map(|_| run_server(200, String::new())).collect();
     let addrs: Vec<String> = proxies.iter().map(|proxy| proxy.addr.clone()).collect();
     let greater = "tiproxy instances number (2) is greater than input paths number (1), some instances won't replay";
@@ -191,7 +213,7 @@ fn test_replay_path() {
         for path in paths {
             store.write_file(&ctx, path, b"x").unwrap();
         }
-        let replayed = traffic_replay(&ctx, &addrs, replay_args(&format!("{PREFIX}?{SUFFIX}"), &[]), Some(&*store));
+        let replayed = traffic_replay(&ctx, &logger, &addrs, replay_args(&format!("{PREFIX}?{SUFFIX}"), &[]), Some(&*store));
         match error {
             Some(expected) => assert!(message(&replayed.unwrap_err()).contains(expected), "{paths:?}"),
             None => assert_eq!(replayed.unwrap().as_deref(), warning, "{paths:?}"),
@@ -200,6 +222,16 @@ fn test_replay_path() {
             forms.iter().zip(&proxies).map(|(_, proxy)| sub_path(&proxy.requests.recv().unwrap().2, "input")).collect();
         assert_eq!(seen, forms, "{paths:?}");
         assert!(proxies.iter().all(|proxy| proxy.requests.try_recv().is_err()), "{paths:?}");
+        let logs = log.string();
+        for (message, number) in [
+            ("tiproxy instances number is greater than input paths number, some instances won't replay", warning.map(|_| 1)),
+            ("tiproxy instances number is less than input paths number", error.filter(|error| *error == less).map(|_| 3)),
+        ] {
+            if let Some(number) = number {
+                let wanted = format!("[\"{message}\"] [\"tiproxy number\"=2] [\"path number\"={number}]");
+                assert!(logs.contains(&wanted), "{logs}");
+            }
+        }
     }
 }
 
@@ -207,6 +239,7 @@ fn test_replay_path() {
 /// answers `readonly` and `encryption-method`; other spellings are ignored.
 #[test]
 fn test_traffic_show() {
+    let (logger, log) = logged();
     let capture = r#"{"type": "capture", "status": "canceled", "start_time": "2020-01-01T00:00:00Z",
         "end_time": "2020-01-01T02:01:01Z", "progress": "50%", "error": "mock error", "output": "/tmp/traffic",
         "duration": "1m", "compress": true, "encryption_method": "x"}"#;
@@ -217,7 +250,7 @@ fn test_traffic_show() {
     let addrs = [proxies[1].addr.clone(), proxies[0].addr.clone()];
     let show = |capture_priv, replay_priv| -> Vec<String> {
         let mut errors = Vec::new();
-        let rows = traffic_show(&addrs, capture_priv, replay_priv, &mut |error| errors.push(error)).unwrap();
+        let rows = traffic_show(&logger, &addrs, capture_priv, replay_priv, &mut |error| errors.push(error)).unwrap();
         assert_eq!(errors, Vec::<String>::new());
         rows.iter()
             .map(|row| {
@@ -253,6 +286,14 @@ fn test_traffic_show() {
 
     let broken = run_server(200, r#"[{"type": "capture", "start_time": "x"}]"#.to_owned());
     let mut errors = Vec::new();
-    let rows = traffic_show(&[broken.addr.clone()], true, true, &mut |error| errors.push(error)).unwrap();
+    let rows = traffic_show(&logger, &[broken.addr.clone()], true, true, &mut |error| errors.push(error)).unwrap();
     assert_eq!((rows.len(), errors.len()), (1, 1));
+    let line = log.last_line().unwrap();
+    assert!(line.contains("[\"parse time failed\"] [time=x] [error="), "{line}");
+
+    let broken = run_server(200, "no json".to_owned());
+    traffic_show(&logger, &[broken.addr.clone()], true, true, &mut |_| {}).unwrap_err();
+    let line = log.last_line().unwrap();
+    let wanted = format!("[\"unmarshal traffic job failed\"] [addr={}] [jobs=\"no json\"] [error=", broken.addr);
+    assert!(line.contains(&wanted), "{line}");
 }

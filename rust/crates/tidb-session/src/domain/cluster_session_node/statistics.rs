@@ -399,7 +399,7 @@ impl tidb_executor::analyze::exec::AnalyzeService for ClusterAnalyzeService {
             self.instance.clone(),
             self.connection_id,
         );
-        let report = recover_analyze_panic(|| {
+        let report = recover_analyze_panic(|_| {}, || {
             self.analyze.execute(
                 plan,
                 vars,

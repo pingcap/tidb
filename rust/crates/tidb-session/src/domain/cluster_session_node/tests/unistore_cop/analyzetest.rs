@@ -691,6 +691,18 @@ fn global_stats_missing_column_warning_uses_lower_case_names() {
     );
 }
 
+/// Runs `sql`, which fails for a panic, and checks that Go's line names it;
+/// `counted` says the panic counts under `metrics.LabelAnalyze`.
+fn analyze_panics(session: &mut Session, sql: &str, line: &str, recover: &str, counted: bool) {
+    let panics = || tidb_metrics::panic::PANIC_TOTAL.with_label_values(&["analyze"]).get();
+    let (before, logged) = (panics(), super::sql_kit::Logged::new());
+    session.node_conn().execute_write(sql).expect_err(line);
+    let lines = logged.lines(line);
+    assert!(!lines.is_empty(), "{line}: {}", logged.0.string());
+    assert!(lines[0].contains(&format!("[recover={recover}] [stack=")), "{lines:?}");
+    assert_eq!(panics() > before, counted, "{line}");
+}
+
 const PANIC_TABLE: &str = "create table tbl_2 ( col_20 decimal default 84232 , col_21 tinyint not null , col_22 int default 80814394 , col_23 mediumint default -8036687 not null , col_24 smallint default 9185 not null , col_25 tinyint unsigned default 65 , col_26 char(115) default 'ZyfroRODMbNDRZnPNRW' not null , col_27 bigint not null , col_28 tinyint not null , col_29 char(130) default 'UMApsVgzHblmY' , primary key idx_14 ( col_28,col_22 ) , unique key idx_15 ( col_24,col_22 ) , key idx_16 ( col_21,col_20,col_24,col_25,col_27,col_28,col_26,col_29 ) , key idx_17 ( col_24,col_25 ) , unique key idx_18 ( col_25,col_23,col_29,col_27,col_26,col_22 ) , key idx_19 ( col_25,col_22,col_26,col_23 ) , unique key idx_20 ( col_22,col_24,col_28,col_29,col_26,col_20 ) , key idx_21 ( col_25,col_24,col_26,col_29,col_27,col_22,col_28 ) )";
 
 /// Go `TestPanicInHandleResultErrorWithSingleGoroutine` (panictest).
@@ -703,7 +715,8 @@ fn test_panic_in_handle_result_error_with_single_goroutine() {
         "github.com/pingcap/tidb/pkg/executor/handleResultsErrorSingleThreadPanic",
         r#"panic("TestPanicInHandleResultErrorWithSingleGoroutine")"#,
     );
-    session.node_conn().execute_write("analyze table tbl_2;").expect_err("the handler panics");
+    let recover = "\"failpoint panic: TestPanicInHandleResultErrorWithSingleGoroutine\"";
+    analyze_panics(&mut session, "analyze table tbl_2;", "analyze save stats panic", recover, false);
 }
 
 /// Go `TestPanicInHandleAnalyzeWorkerPanic` (panictest).
@@ -728,7 +741,8 @@ fn test_panic_in_handle_analyze_worker_panic() {
         "github.com/pingcap/tidb/pkg/executor/handleAnalyzeWorkerPanic",
         r#"panic("TestPanicInHandleAnalyzeWorkerPanic")"#,
     );
-    session.node_conn().execute_write("analyze table tbl_2;").expect_err("the workers panic");
+    let recover = "\"failpoint panic: TestPanicInHandleAnalyzeWorkerPanic\"";
+    analyze_panics(&mut session, "analyze table tbl_2;", "analyze worker panicked", recover, true);
 }
 
 /// Go `TestAnalyzeSamplingWorkPanic`.
@@ -745,13 +759,14 @@ fn test_analyze_sampling_work_panic() {
             "github.com/pingcap/tidb/pkg/executor/mockAnalyzeSamplingBuildWorkerPanic",
             "return(1)",
         );
-        session.node_conn().execute_write("analyze table t").expect_err("a build worker panics");
+        let recover = "\"failpoint triggered\"";
+        analyze_panics(&mut session, "analyze table t", "analyze subBuildWorker panicked", recover, true);
     }
     let _panic = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/executor/mockAnalyzeSamplingMergeWorkerPanic",
         "return(1)",
     );
-    session.node_conn().execute_write("analyze table t").expect_err("a merge worker panics");
+    analyze_panics(&mut session, "analyze table t", "analyze worker panicked", "\"failpoint triggered\"", true);
 }
 
 /// Go `TestFailedAnalyzeRequestV2`.
@@ -769,8 +784,13 @@ fn test_failed_analyze_request_v2() {
     );
     rows(&mut session, "insert into t values (1, 'abc'), (2, 'abd')");
     let _fail = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/buildStatsFromResult", "return(true)");
+    let logged = super::sql_kit::Logged::new();
     let error = session.node_conn().execute_write("analyze table t index idx_b").expect_err("the index request fails");
     assert_eq!(error.message, "mock buildStatsFromResult error");
+    let lines = logged.lines("receive error when saving analyze results");
+    assert_eq!(lines.len(), 1, "{}", logged.0.string());
+    assert!(lines[0].contains("[error=\"mock buildStatsFromResult error\"]"), "{lines:?}");
+    assert_eq!(logged.lines("save analyze results in single-thread").len(), 1);
 }
 
 /// Go `buildSubIndexJobForSpecialIndex`: an index over a virtual column

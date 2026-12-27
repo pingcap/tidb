@@ -829,6 +829,92 @@ pub fn check_and_insert_one_batch(
     Ok((counts, first_allocated))
 }
 
+/// The table is re-borrowed per use rather than held across the loop,
+/// because REPLACE's row removal runs the PARENT-side referential
+/// operators, and those write the DEPENDENT tables the statement never
+/// named -- reachable only from the catalog, not from this table.
+fn target<'a>(
+    catalog: &'a mut SessionExtendedInfoSchema,
+    database: &str,
+    table_name: &str,
+) -> std::sync::Arc<tidb_table::tables::TableCommon> {
+    // The shared table, as Go's `table.Table`: a row write does not
+    // copy the catalog entry.
+    match catalog.get_in(database, table_name) {
+        Some(TableEntry::Kv(kv)) => std::sync::Arc::clone(kv),
+        _ => unreachable!("INSERT through a view is refused above"),
+    }
+}
+
+/// Go `InsertValues.removeRow`: removes the row a unique entry of the row to
+/// be inserted names, unless both rows are the same (`true`); that one stays,
+/// its keys locked as an unchanged row's.
+#[allow(clippy::too_many_arguments)]
+fn remove_row(
+    catalog: &mut SessionExtendedInfoSchema,
+    database: &str,
+    table_name: &str,
+    removals: &mut DeleteRecords<'_>,
+    conflict: &tidb_table::tables::RowConflict,
+    row: &[Datum],
+    in_replace: bool,
+    ignore: bool,
+    ctx: &crate::StmtContext,
+) -> Result<bool, DriverError> {
+    let handle = &conflict.handle;
+    let table = target(catalog, database, table_name);
+    let existing = table
+        .conflicting_row(crate::statement_store_ref(ctx), conflict, &old_row_decode_context(&table, database, ctx))
+        .map_err(|e| kv_read_error("row read failed", e))
+        .and_then(|row| {
+            row.ok_or_else(|| {
+                DriverError::from(tidb_terror::MysqlError::unknown(format!(
+                    "can not be duplicated row, due to old row not found. handle {handle} not found"
+                )))
+            })
+        })
+        .inspect_err(|_| {
+            tidb_logutil::bg_logger().error(
+                "get old row failed when replace",
+                &[
+                    tidb_log::Field::string("handle", handle.to_string()),
+                    tidb_log::Field::string("toBeInsertedRow", tidb_datatype::datums_to_str_no_err(row)),
+                ],
+            );
+        })?;
+    let identical = update_record::equal_datums_as_binary(&existing, row)?;
+    if identical {
+        let mut key_set = update_record::LOCK_ROW_KEY;
+        if ctx.lock_unchanged_keys() {
+            key_set |= update_record::LOCK_UNIQUE_KEYS;
+        }
+        update_record::add_unchanged_keys_for_lock_by_row(&table, handle, row, key_set, ctx)?;
+    } else {
+        removals.write(catalog, database, table_name, handle, &existing, ignore, ctx)?;
+    }
+    if in_replace {
+        ctx.add_affected_rows(1);
+    }
+    Ok(identical)
+}
+
+/// Go `InsertValues.handleDuplicateKey` of a row that is not replaced: the
+/// duplicate is a warning, and the key joins the pessimistic locks.
+fn handle_duplicate_key(conflict: tidb_table::tables::RowConflict, ctx: &crate::StmtContext) {
+    if ctx.pessimistic_transaction() && ctx.lock_unchanged_keys() {
+        if let Some(keys) = ctx.selected_lock_keys() {
+            keys.insert(conflict.key);
+        }
+    }
+    let warning = kv_write_error(conflict.error).to_mysql_error();
+    ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
+        tidb_context::WarningLevel::Warning,
+        warning.code,
+        warning.message.clone(),
+        warning.identity,
+    ));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_insert_rows(
     insert: &tidb_ast::InsertStmt,
@@ -1683,22 +1769,6 @@ fn run_insert_rows(
                 }
             }
         }
-        // The table is re-borrowed per use rather than held across the loop,
-        // because REPLACE's row removal runs the PARENT-side referential
-        // operators, and those write the DEPENDENT tables the statement never
-        // named -- reachable only from the catalog, not from this table.
-        fn target<'a>(
-            catalog: &'a mut SessionExtendedInfoSchema,
-            database: &str,
-            table_name: &str,
-        ) -> std::sync::Arc<tidb_table::tables::TableCommon> {
-            // The shared table, as Go's `table.Table`: a row write does not
-            // copy the catalog entry.
-            match catalog.get_in(database, table_name) {
-                Some(TableEntry::Kv(kv)) => std::sync::Arc::clone(kv),
-                _ => unreachable!("INSERT through a view is refused above"),
-            }
-        }
         // Go `optimizeDupKeyCheckForNormalInsert` (`pkg/executor/insert.go`):
         // the row write defers its duplicate key check to the pessimistic lock /
         // prewrite constraint check. REPLACE and ON DUPLICATE KEY UPDATE have
@@ -1914,51 +1984,26 @@ fn run_insert_rows(
                     // history names the next handle).
                     'removing: while !conflicts.is_empty() {
                         for conflict in &conflicts {
-                            let handle = &conflict.handle;
-                            let table = target(catalog, &database, &table_name);
-                            let existing = table
-                                .conflicting_row(
-                                    crate::statement_store_ref(ctx),
-                                    conflict,
-                                    &old_row_decode_context(&table, &database, ctx),
-                                )
-                                .map_err(|e| kv_read_error("row read failed", e))?;
-                            if update_record::equal_datums_as_binary(&existing, row)? {
-                                // Go `removeRow`: the identical row stays, its keys
-                                // locked as an unchanged row's.
-                                let mut key_set = update_record::LOCK_ROW_KEY;
-                                if ctx.lock_unchanged_keys() {
-                                    key_set |= update_record::LOCK_UNIQUE_KEYS;
-                                }
-                                update_record::add_unchanged_keys_for_lock_by_row(
-                                    &table, handle, row, key_set, ctx,
-                                )?;
-                                // Go `batchCheckAndInsert`: an identical row behind the
-                                // record key counts as copied, one behind a unique key
-                                // (`removeRow(inReplace=true)`) as affected.
-                                if load_restrictive.is_some() && conflict.on_record_key {
-                                    copied += 1;
-                                } else {
-                                    ctx.add_affected_rows(1);
-                                }
-                                unchanged = true;
-                                break 'removing;
-                            }
-                            removals.write(
+                            // Go's LOAD DATA removes a record-key duplicate with
+                            // `removeRow(inReplace=false)`: an identical row
+                            // counts as copied, another as deleted.
+                            let in_replace = load_restrictive.is_none() || !conflict.on_record_key;
+                            unchanged = remove_row(
                                 catalog,
                                 &database,
                                 &table_name,
-                                &handle,
-                                &existing,
+                                &mut removals,
+                                conflict,
+                                row,
+                                in_replace,
                                 insert.ignore,
                                 ctx,
                             )?;
-                            // Go's LOAD DATA removes a record-key duplicate with
-                            // `removeRow(inReplace=false)`, a deleted row.
-                            if load_restrictive.is_some() && conflict.on_record_key {
-                                load_deleted += 1;
-                            } else {
-                                ctx.add_affected_rows(1);
+                            if !in_replace {
+                                *(if unchanged { &mut copied } else { &mut load_deleted }) += 1;
+                            }
+                            if unchanged {
+                                break 'removing;
                             }
                         }
                         conflicts = crate::with_statement_store_ref(ctx, &target(catalog, &database, &table_name), |table, store| {
@@ -2005,20 +2050,7 @@ fn run_insert_rows(
                     continue;
                 } else if insert.ignore {
                     let conflict = conflicts.into_iter().next().expect("a conflict was found");
-                    // Go `handleDuplicateKey` / `batchCheckAndInsert`: the key
-                    // an IGNOREd row collided on joins the pessimistic locks.
-                    if ctx.pessimistic_transaction() && ctx.lock_unchanged_keys() {
-                        if let Some(keys) = ctx.selected_lock_keys() {
-                            keys.insert(conflict.key);
-                        }
-                    }
-                    let warning = kv_write_error(conflict.error).to_mysql_error();
-                    ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-                tidb_context::WarningLevel::Warning,
-                warning.code,
-                warning.message.clone(),
-                warning.identity,
-            ));
+                    handle_duplicate_key(conflict, ctx);
                     continue;
                 }
             }
@@ -2735,7 +2767,19 @@ fn apply_on_duplicate(
             conflict,
             &old_row_decode_context(table, database, ctx),
         )
-        .map_err(|e| kv_read_error("row read failed", e))?;
+        .map_err(|e| kv_read_error("row read failed", e))?
+        .ok_or_else(|| {
+            // A unique key names the handle, but the handle points to nothing.
+            tidb_logutil::bg_logger().error(
+                "get old row failed when insert on dup",
+                &[
+                    tidb_log::Field::string("uniqueKey", tidb_goruntime::go_hex::encode_to_string(&conflict.key)),
+                    tidb_log::Field::string("handle", handle.to_string()),
+                    tidb_log::Field::string("toBeInsertedRow", tidb_datatype::datums_to_str_no_err(candidate)),
+                ],
+            );
+            DriverError::from(tidb_kv::kv_errors::ERR_NOT_EXIST.clone())
+        })?;
     let field_types: Vec<FieldType> = column_list.iter().map(|(_, ft)| ft.clone()).collect();
     let extra_handle = prepared.extra_handle;
     let sql_row = |row: &[Datum]| {

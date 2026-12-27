@@ -60,16 +60,9 @@ pub(crate) fn err_is_noisy(identity: Option<TerrorIdentity>) -> bool {
 }
 
 impl Session {
-    /// Go `logutil.Logger(ctx)` of a statement: a connection's id and session
-    /// alias travel in its ctx, an internal session has none.
+    /// The running statement's logger, [`tidb_variable::vars::SessionVars::logger`].
     pub(crate) fn logger(&self) -> tidb_log::Logger {
-        let logger = tidb_logutil::bg_logger();
-        let vars = self.vars();
-        let Some(connection_id) = vars.connection_id.filter(|_| !vars.restricted_sql) else {
-            return logger;
-        };
-        let logger = tidb_logutil::with_conn_id(&logger, connection_id);
-        tidb_logutil::with_session_alias(&logger, vars.session_alias())
+        self.vars().logger()
     }
 
     /// Go `session.GetSQLLabel`.
@@ -155,6 +148,22 @@ impl Session {
         } else {
             self.logger().warn("compile SQL failed", &fields);
         }
+    }
+
+    /// Go `handlePessimisticDML`'s log of the transaction it ends.
+    pub(crate) fn log_abort_for_lazy_uniqueness_check(&self, error: &SqlQueryError) {
+        let text = self.statement_observation.as_ref().map_or("", |observation| &observation.source.text);
+        let (start_ts, for_update_ts) = self.txn_start_and_for_update_ts();
+        self.logger().info(
+            "Transaction abort for the safety of lazy uniqueness check. Note this may not be a uniqueness violation.",
+            &[
+                zap_error(error.error_string()),
+                Field::new("statement", Value::Str(tidb_parser::normalize(text, self.redact_mode()))),
+                Field::new("conn", Value::U64(self.vars.connection_id.unwrap_or(0))),
+                Field::new("txnStartTS", Value::U64(start_ts)),
+                Field::new("forUpdateTS", Value::U64(for_update_ts)),
+            ],
+        );
     }
 
     /// Go `ExecuteStmt`'s log of a statement whose run failed. A failure after

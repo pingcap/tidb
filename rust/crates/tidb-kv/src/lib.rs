@@ -27,7 +27,7 @@ mod assertion;
 pub mod pessimistic_lock_cache;
 pub mod tikv_region_store;
 pub mod lock_waits;
-pub mod tiflash_system_table;
+pub mod tiflash_client;
 pub mod kv_errors;
 pub mod region_map;
 pub mod mvcc_json;

@@ -20,6 +20,9 @@ use std::collections::HashMap;
 
 use tidb_datatype::Datum;
 use tidb_planner::common_plans::DistributeTable;
+use tidb_gocontext::Context;
+use tidb_log::{Field, Logger, Value};
+use tidb_kv::region_map::RegionStore;
 use tikv_client::pd_http;
 
 use crate::DriverError;
@@ -34,6 +37,9 @@ fn unknown(message: String) -> DriverError {
 /// Go `DistributeTableExec`.
 pub struct DistributeTableExec {
     p: DistributeTable,
+    /// Go `e.Ctx().GetStore()`.
+    store: std::sync::Arc<dyn RegionStore>,
+    logger: Logger,
     key_ranges: Vec<pd_http::KeyRange>,
 }
 
@@ -43,10 +49,14 @@ impl DistributeTableExec {
     ///
     /// # Errors
     /// A partition the table does not have.
-    pub fn open(mut p: DistributeTable) -> Result<Self, DriverError> {
-        let key_ranges = get_key_ranges(&p)?;
+    pub fn open(
+        mut p: DistributeTable,
+        store: std::sync::Arc<dyn RegionStore>,
+        logger: Logger,
+    ) -> Result<Self, DriverError> {
+        let key_ranges = get_key_ranges(&p, &*store)?;
         p.partition_names.sort_by(|i, j| i.lowercase().cmp(j.lowercase()));
-        Ok(Self { p, key_ranges })
+        Ok(Self { p, store, logger, key_ranges })
     }
 
     /// Go `DistributeTableExec.Next`: creates the scheduler job, then reads
@@ -54,8 +64,8 @@ impl DistributeTableExec {
     /// have seen the config yet). `None` when it was never found.
     ///
     /// # Errors
-    /// PD's refusal of the job.
-    pub fn next(&self) -> Result<Option<u64>, DriverError> {
+    /// PD's refusal of the job, or that `ctx` ended during the wait.
+    pub fn next(&self, ctx: &Context) -> Result<Option<u64>, DriverError> {
         self.distribute_table()?;
         let mut job_id = None;
         for i in 0..3 {
@@ -64,7 +74,9 @@ impl DistributeTableExec {
                 break;
             }
             if i < 2 {
-                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(500));
+                if ctx.sleep(std::time::Duration::from_millis(500)) {
+                    return Err(unknown(ctx.err().map(|ended| ended.to_string()).unwrap_or_default()));
+                }
             }
         }
         Ok(job_id.map(|id| id as u64))
@@ -76,22 +88,22 @@ impl DistributeTableExec {
         let config = match tidb_domain_infosync::region::get_scheduler_config(SCHEDULER_NAME) {
             Ok(config) => config,
             Err(error) => {
-                tidb_logutil::bg_logger().info(
-                    "get scheduler config failed",
-                    &[tidb_logutil::zap_error(error)],
-                );
+                self.logger.info("get scheduler config failed", &[tidb_logutil::zap_error(error)]);
                 return None;
             }
         };
         let Some(configs) = config.as_array() else {
-            tidb_logutil::bg_logger().info("get empty scheduler config", &[]);
+            self.logger.info("get empty scheduler config", &[]);
             return None;
         };
         let alias = self.get_alias();
         let mut job_id = -1.0;
-        for job in configs {
-            let Some(job) = job.as_object() else {
-                tidb_logutil::bg_logger().info("get invalid scheduler config", &[]);
+        for cfg in configs {
+            let Some(job) = cfg.as_object() else {
+                self.logger.info(
+                    "get invalid scheduler config",
+                    &[Field::new("config", Value::Reflect(cfg.to_string()))],
+                );
                 return None;
             };
             let field = |name: &str| job.get(name).and_then(serde_json::Value::as_str);
@@ -128,7 +140,15 @@ impl DistributeTableExec {
             .map_err(unknown)
     }
 
-    /// Go `getAlias`: `{db}.{table}.{partition(p1,p2)}`.
+    /// Go `getAlias`: `{db}.{table}.{partition(p1,p2)}`, in a keyspace
+    /// after `{keyspace_id}:`.
+    ///
+    /// All keyspaces share the same PD balance-range scheduler, and PD rejects
+    /// a new job whose alias equals an uncompleted one, so the keyspace ID
+    /// keeps jobs of different keyspaces apart. The prefix is joined by ':'
+    /// rather than '.' so that the alias still has three '.'-separated parts,
+    /// which older TiDB versions require when they parse the jobs in SHOW
+    /// DISTRIBUTION JOBS.
     fn get_alias(&self) -> String {
         let partition_str = if self.p.partition_names.is_empty() {
             String::new()
@@ -136,12 +156,34 @@ impl DistributeTableExec {
             let names: Vec<&str> = self.p.partition_names.iter().map(|name| name.original()).collect();
             format!("partition({})", names.join(","))
         };
-        [self.p.db_name.as_str(), self.p.table_info.read().name.original(), partition_str.as_str()].join(".")
+        let alias = [self.p.db_name.as_str(), self.p.table_info.read().name.original(), partition_str.as_str()].join(".");
+        match distribution_keyspace_id(&*self.store) {
+            Some(keyspace_id) => format!("{keyspace_id}:{alias}"),
+            None => alias,
+        }
+    }
+}
+
+/// Go `distributionKeyspaceID`: the keyspace ID of the store, `None` if the
+/// store isn't bound to a keyspace.
+fn distribution_keyspace_id(store: &dyn RegionStore) -> Option<u32> {
+    store.keyspace_meta().filter(|meta| !meta.name.is_empty())?;
+    store.keyspace().context_keyspace_id()
+}
+
+/// Go `trimDistributionAliasKeyspace`: a job's alias without its keyspace ID
+/// prefix, `None` for a job of another keyspace. An alias without a numeric
+/// "{keyspace_id}:" prefix was written by an older TiDB or outside keyspace
+/// mode, so it is answered as is and treated as visible for compatibility.
+fn trim_distribution_alias_keyspace(alias: &str, keyspace_id: u32) -> Option<&str> {
+    match alias.split_once(':').map(|(id, rest)| (id.parse::<u32>(), rest)) {
+        Some((Ok(id), rest)) => (id == keyspace_id).then_some(rest),
+        _ => Some(alias),
     }
 }
 
 /// Go `getKeyRanges`: one range per run of consecutive physical IDs.
-fn get_key_ranges(p: &DistributeTable) -> Result<Vec<pd_http::KeyRange>, DriverError> {
+fn get_key_ranges(p: &DistributeTable, store: &dyn RegionStore) -> Result<Vec<pd_http::KeyRange>, DriverError> {
     let info = p.table_info.read();
     let mut physical_ids = Vec::new();
     match info.get_partition_info() {
@@ -167,17 +209,17 @@ fn get_key_ranges(p: &DistributeTable) -> Result<Vec<pd_http::KeyRange>, DriverE
         }
     }
     physical_ids.sort_unstable();
-    let key = |pid: i64| {
-        let mut key = Vec::new();
-        tidb_codec::encode_bytes(&mut key, &tidb_tablecodec::table_key::gen_table_prefix(pid));
-        key
-    };
+    let keyspace = store.keyspace();
     let mut ranges: Vec<pd_http::KeyRange> = Vec::with_capacity(physical_ids.len());
     for (i, pid) in physical_ids.iter().enumerate() {
+        let (start_key, end_key) = keyspace.encode_region_range(
+            &tidb_tablecodec::table_key::gen_table_prefix(*pid),
+            &tidb_tablecodec::table_key::gen_table_prefix(pid + 1),
+        );
         if i == 0 || *pid != physical_ids[i - 1] + 1 {
-            ranges.push(pd_http::KeyRange::new(key(*pid), key(pid + 1)));
+            ranges.push(pd_http::KeyRange::new(start_key, end_key));
         } else if let Some(last) = ranges.last_mut() {
-            last.end_key = key(pid + 1);
+            last.end_key = end_key;
         }
     }
     Ok(ranges)
@@ -192,11 +234,15 @@ pub fn cancel_distribution_job(job_id: u64) -> Result<(), DriverError> {
 }
 
 /// Go `ShowExec.fetchShowDistributionJobs`: every job of the scheduler, or
-/// only `job_id`'s.
+/// only `job_id`'s, that belongs to the store's keyspace.
 ///
 /// # Errors
 /// PD's, or a job PD answered in another shape.
-pub fn fetch_show_distribution_jobs(job_id: Option<i64>) -> Result<Vec<Vec<Datum>>, DriverError> {
+pub fn fetch_show_distribution_jobs(
+    job_id: Option<i64>,
+    store: &dyn RegionStore,
+    logger: &Logger,
+) -> Result<Vec<Vec<Datum>>, DriverError> {
     let config = tidb_domain_infosync::region::get_scheduler_config(SCHEDULER_NAME).map_err(unknown)?;
     let Some(configs) = config.as_array() else {
         // it means that no any jobs
@@ -211,30 +257,39 @@ pub fn fetch_show_distribution_jobs(job_id: Option<i64>) -> Result<Vec<Vec<Datum
         };
         jobs.push(job);
     }
+    if let Some(wanted) = job_id {
+        let id = |job: &serde_json::Map<_, _>| job.get("job-id").and_then(serde_json::Value::as_f64);
+        jobs = jobs.into_iter().find(|job| id(job).is_some_and(|id| wanted == id as i64)).into_iter().collect();
+    }
+    let keyspace_id = distribution_keyspace_id(store);
     let mut rows = Vec::new();
     for job in jobs {
-        if let Some(wanted) = job_id {
-            let id = job.get("job-id").and_then(serde_json::Value::as_f64);
-            if id.is_some_and(|id| wanted == id as i64) {
-                rows.push(fill_distribution_job_to_chunk(job)?);
-                break;
-            }
-        } else {
-            rows.push(fill_distribution_job_to_chunk(job)?);
+        let alias = job.get("alias").and_then(serde_json::Value::as_str).unwrap_or_default();
+        // only show the jobs of the current keyspace.
+        let visible = match keyspace_id {
+            Some(keyspace_id) => trim_distribution_alias_keyspace(alias, keyspace_id),
+            None => Some(alias),
+        };
+        if let Some(job_alias) = visible {
+            logger.info("fillDistributionJobToChunk", &[Field::string("alias", alias)]);
+            rows.push(fill_distribution_job_to_chunk(job, job_alias)?);
         }
     }
     Ok(rows)
 }
 
-/// Go `fillDistributionJobToChunk`.
-fn fill_distribution_job_to_chunk(job: &serde_json::Map<String, serde_json::Value>) -> Result<Vec<Datum>, DriverError> {
+/// Go `fillDistributionJobToChunk`. `job_alias` is
+/// `{db_name}.{table_name}.{partition_name}` without the keyspace ID prefix.
+fn fill_distribution_job_to_chunk(
+    job: &serde_json::Map<String, serde_json::Value>,
+    job_alias: &str,
+) -> Result<Vec<Datum>, DriverError> {
     let text = |name: &str| job.get(name).and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
-    // alias is {db_name}.{table_name}.{partition_name}
-    let alias_text = text("alias");
-    let alias: Vec<&str> = alias_text.split('.').collect();
+    let alias: Vec<&str> = job_alias.split('.').collect();
     if alias.len() != 3 {
         return Err(unknown(format!(
-            "[PD:proto:ErrClientProtoUnmarshal]failed to unmarshal proto, alias:{alias_text} is invalid"
+            "[PD:proto:ErrClientProtoUnmarshal]failed to unmarshal proto, alias:{} is invalid",
+            text("alias")
         )));
     }
     let number = |name: &str| job.get(name).and_then(serde_json::Value::as_f64).unwrap_or_default();

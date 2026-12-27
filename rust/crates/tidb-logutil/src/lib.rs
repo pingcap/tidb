@@ -1623,6 +1623,12 @@ pub fn zap_error(error: impl std::fmt::Display) -> tidb_log::Field {
     tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))
 }
 
+/// Go `terror.Log`: an error nobody else reports.
+#[track_caller]
+pub fn terror_log(error: impl std::fmt::Display) {
+    tidb_log::error("encountered error", &[zap_error(error), zap_stack()]);
+}
+
 /// zap `zap.Stack("stack")`: the current stack trace.
 pub fn zap_stack() -> tidb_log::Field {
     tidb_log::Field::new(

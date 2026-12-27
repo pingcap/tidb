@@ -170,6 +170,8 @@ impl crate::Session {
         });
         if let Some(controller) = &controller {
             controller.close();
+        } else if let Err(error) = &result {
+            self.logger().error("load local data failed", &[tidb_logutil::zap_error(error.error_string())]);
         }
         self.drain_eval_warnings(&ctx);
         self.vars.statement_insert_id = ctx

@@ -152,7 +152,7 @@ pub struct ViewerState {
     /// The lock-wait reader `DATA_LOCK_WAITS` queries.
     pub data_lock_waits: Option<Arc<dyn DataLockWaitsProvider>>,
     /// The store client the TiFlash system tables query TiFlash through.
-    pub tiflash_system_table: Option<Arc<dyn tidb_kv::tiflash_system_table::TiFlashSystemTableClient>>,
+    pub tiflash_client: Option<Arc<dyn tidb_kv::tiflash_client::TiFlashClient>>,
     /// The cluster's discovery and diagnostics clients; absent for a session
     /// no server front end owns, which reads these tables as empty.
     pub cluster_topology: Option<Arc<tidb_domain::cluster_topology::ClusterTopology>>,
@@ -486,7 +486,7 @@ impl MemTableRetriever for InstanceStateRetriever {
                 &read.columns,
                 extractor,
                 &stores,
-                self.viewer.tiflash_system_table.as_deref(),
+                self.viewer.tiflash_client.as_deref(),
                 catalog,
             );
         }

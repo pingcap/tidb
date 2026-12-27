@@ -206,6 +206,7 @@ impl StatementLifecycle<'_> {
         {
             return error;
         }
+        self.session.log_abort_for_lazy_uniqueness_check(&error);
         // Go `SetInTxn(false)`, then `RollbackTxn`: the session half, then
         // the store's.
         self.session.leave_txn_ctx_for_rollback();

@@ -6135,7 +6135,6 @@ dependencies = [
  "tidb-sqlkiller",
  "tidb-tracing",
  "tikv-client",
- "tracing",
 ]
 
 [[package]]
@@ -14480,6 +14479,7 @@ dependencies = [
  "tidb-jemalloc",
  "tidb-kv",
  "tidb-lexer",
+ "tidb-log",
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",

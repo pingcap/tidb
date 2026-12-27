@@ -71,15 +71,25 @@ pub struct ClusterDataLockWaits {
     transactions: Arc<dyn ClusterTransactions>,
 }
 
-/// The node's store client for the TiFlash system tables.
-pub struct ClusterTiFlashSystemTables {
+/// The node's client of the cluster's TiFlash stores.
+pub struct ClusterTiFlashClient {
     /// The node's transactions, which reach TiFlash.
     pub transactions: Arc<dyn ClusterTransactions>,
 }
 
-impl tidb_kv::tiflash_system_table::TiFlashSystemTableClient for ClusterTiFlashSystemTables {
+impl tidb_kv::tiflash_client::TiFlashClient for ClusterTiFlashClient {
     fn get_tiflash_system_table(&self, address: &str, sql: &str, timeout: Duration) -> Result<Vec<u8>, String> {
         self.transactions.get_tiflash_system_table(address, sql, timeout)
+    }
+
+    fn compact(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        address: &str,
+        request: tikv_client::proto::kvrpcpb::CompactRequest,
+        timeout: Duration,
+    ) -> Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
+        self.transactions.compact(ctx, address, request, timeout)
     }
 
     fn keyspace_id(&self) -> u32 {

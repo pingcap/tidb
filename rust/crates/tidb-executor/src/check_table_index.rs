@@ -106,6 +106,8 @@ pub(crate) struct CheckTableExec {
     done: bool,
     /// Go `checkIndex`.
     pub(crate) check_index: bool,
+    /// Go `logutil.Logger(ctx)`.
+    logger: tidb_log::Logger,
 }
 
 impl CheckTableExec {
@@ -116,8 +118,9 @@ impl CheckTableExec {
         index_infos: Vec<GoShared<IndexInfo>>,
         srcs: Vec<IndexLookUpExecutor>,
         check_index: bool,
+        logger: tidb_log::Logger,
     ) -> Self {
-        Self { db_name, table_name, index_infos, srcs, done: false, check_index }
+        Self { db_name, table_name, index_infos, srcs, done: false, check_index, logger }
     }
 
     /// Go `Open`: every lookup opened.
@@ -216,11 +219,14 @@ impl CheckTableExec {
         // the first failure; only a lookup's own failure reaches `retCh`,
         // a multi-valued index's `checkTableRecord` failure stops the
         // workers without one.
+        let log_failure = |error: &DriverError| {
+            self.logger.info("check index handle failed", &[tidb_logutil::zap_error(error.error_string())]);
+        };
         for src in &mut self.srcs {
-            Self::check_index_handle(src)?;
+            Self::check_index_handle(src).inspect_err(log_failure)?;
             if src.index().mv_index {
                 let index = src.index().clone();
-                if session.check_table_record(&index).is_err() {
+                if session.check_table_record(&index).inspect_err(log_failure).is_err() {
                     return Ok(());
                 }
             }

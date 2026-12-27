@@ -718,10 +718,14 @@ use tidb_charset::Collation;
             return Ok(Vec::new());
         };
         let waits = provider.lock_waits().map_err(DriverError::unsupported)?;
+        let logger = ctx.logger();
         let digests: Vec<_> = waits
             .iter()
             .map(|wait| {
                 tidb_resourcegrouptag::decode_resource_group_tag(&wait.resource_group_tag)
+                    .inspect_err(|error| {
+                        logger.warn("failed to decode resource group tag", &[tidb_logutil::zap_error(error.to_string())]);
+                    })
                     .ok()
                     .flatten()
                     .map(|bytes| tidb_goruntime::go_hex::encode_to_string(&bytes))
@@ -737,6 +741,9 @@ use tidb_charset::Collation;
                 .iter()
                 .map(|wait| {
                     tidb_keydecoder::decode_key(&wait.key, catalog)
+                        .inspect_err(|error| {
+                            ctx.logger().warn("decode key failed", &[tidb_logutil::zap_error(error.to_string())]);
+                        })
                         .ok()
                         .and_then(|decoded| serde_json::to_vec(&decoded).ok())
                         .map(Datum::Bytes)
@@ -888,6 +895,9 @@ use tidb_charset::Collation;
                                     &item.key,
                                     catalog.expect("requested key metadata"),
                                 )
+                                .inspect_err(|error| {
+                                    ctx.logger().warn("decode key failed", &[tidb_logutil::zap_error(error.to_string())]);
+                                })
                                 .ok()
                                 .and_then(|decoded| serde_json::to_vec(&decoded).ok())
                                 .map(|json| {

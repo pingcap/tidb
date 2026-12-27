@@ -286,6 +286,42 @@ fn plan_replayer_dump_writes_gos_archive_and_status() {
     std::fs::remove_dir_all(&base).unwrap();
 }
 
+/// Go `removeCaptureTask` and `registerCaptureTask`: the statement succeeds
+/// when only the collection of the registered tasks fails after it.
+#[test]
+fn a_failed_collection_of_capture_tasks_is_only_logged() {
+    let (stack, _users) = cop_backed_stack();
+    crate::domain::cluster_session_node::start_plan_replayer_handle(&stack.factory);
+    let mut session = stack.factory.open_session(session_context(78)).expect("session opens");
+    let mut captured = |sql: &str| assert!(matches!(session.run(sql).unwrap(), crate::StmtResult::Affected(0)), "{sql}");
+    captured("PLAN REPLAYER CAPTURE '12' '34'");
+    captured("PLAN REPLAYER CAPTURE '56' '78'");
+    let status = stack.factory.catalog.get_latest().table_info_by_name("mysql", "plan_replayer_status").unwrap().1.read().id;
+    let logged = super::sql_kit::Logged::new();
+    stack.rpc.set_client_hijacker(Some(Arc::new(move |_, request| {
+        let request = request.as_any().downcast_ref::<tikv_client::proto::coprocessor::Request>()?;
+        let table = tidb_tablecodec::table_key::gen_table_prefix(status);
+        let reads_status = request.ranges.iter().any(|range| range.start.windows(table.len()).any(|part| part == table));
+        reads_status.then(|| {
+            Ok(Box::new(tikv_client::proto::coprocessor::Response {
+                other_error: "the status table is broken".to_owned(),
+                ..Default::default()
+            }) as Box<dyn std::any::Any>)
+        })
+    })));
+    captured("PLAN REPLAYER CAPTURE REMOVE '12' '34'");
+    captured("PLAN REPLAYER CAPTURE 'ab' 'cd'");
+    let failed = logged.lines("collect task failed");
+    assert_eq!(failed.len(), 2, "{}", logged.0.string());
+    assert!(failed[0].contains("the status table is broken"), "{failed:?}");
+    assert_eq!(logged.lines("collect plan replayer task success").len(), 2);
+    stack.rpc.set_client_hijacker(None);
+    assert_eq!(
+        displayed(rows(&mut session, "SELECT sql_digest FROM mysql.plan_replayer_task ORDER BY 1")),
+        [["56"], ["ab"]]
+    );
+}
+
 /// Go `TestIssue46197`: `PLAN REPLAYER DUMP EXPLAIN 'file'` asks the client
 /// for the file, then `DumpSQLsFromFile` dumps each `;`-separated statement
 /// and keeps the token; an empty file dumps nothing, a statement that does

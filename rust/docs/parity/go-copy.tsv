@@ -210,7 +210,6 @@ idle	tidb-executor-join::set_next_row_address	5
 idle	tidb-executor-sortexec::greater_row	4
 idle	tidb-executor-sortexec::spill_to_disk	9
 idle	tidb-executor::get_mem_rows_iter	15
-idle	tidb-executor::is_analyze_worker_panic	6
 idle	tidb-executor::table_kv_ranges	24
 idle	tidb-expr::columns_by_indices	6
 idle	tidb-expr::extract_all_columns_from_expressions	13
@@ -245,7 +244,6 @@ idle	tidb-ingestor-ingestctrl::estimate_compaction_threshold2	4
 idle	tidb-ingestor-ingestctrl::split_local_dup_task_by_keys	23
 idle	tidb-ingestor-simplesst::set_prop_keys_distance	4
 idle	tidb-ingestor-simplesst::set_prop_size_distance	4
-idle	tidb-intest::assert_func	8
 idle	tidb-intest::assert_no_error	5
 idle	tidb-intest::assert_not_nil	5
 idle	tidb-keyspace::build_api_context	7
@@ -366,7 +364,6 @@ idle	tidb-stringutil::trim_utf8_string	16
 idle	tidb-structure::h_get_len	8
 idle	tidb-structure::iterate_hash_with_bounded_key	17
 idle	tidb-structure::lindex	17
-idle	tidb-syssession::with_force_block_gc_session	21
 idle	tidb-table-router::fetch_extend_column	21
 idle	tidb-table::get_add_record_opt	8
 idle	tidb-table::get_add_record_opt_keep_record_id	8
@@ -663,7 +660,6 @@ name	table_handle	2
 name	table_ids	2
 name	table_partition_args	2
 name	table_size	2
-name	terror_log	2
 name	throw_err_if_in_mem_or_sys_db	2
 name	tidb_opt_int	2
 name	time_datum	3
@@ -763,7 +759,6 @@ near	tidb-dxf-scheduler::on_cancelling tidb-dxf-scheduler::on_paused	57
 near	tidb-dxf-scheduler::on_cancelling tidb-dxf-scheduler::schedule_task	53
 near	tidb-dxf-scheduler::on_paused tidb-dxf-scheduler::schedule_task	53
 near	tidb-dxf-storage::get_first_subtask_in_states tidb-dxf-storage::get_subtasks_by_exec_id_and_step_and_states	90
-near	tidb-dxf-testutil::get_rand_node_ids tidb-dxf-testutil::update_live_exec_ids	44
 near	tidb-dxf-testutil::insert_subtask tidb-dxf-testutil::insert_subtask_with_summary	106
 near	tidb-encrypt::aes_decrypt_with_cfb tidb-encrypt::aes_encrypt_with_cfb	83
 near	tidb-errno::increment_error tidb-errno::increment_warning	114

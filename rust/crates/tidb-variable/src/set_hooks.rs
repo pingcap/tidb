@@ -102,7 +102,15 @@ impl SessionVars {
     /// restored value's own warnings.
     pub fn validate_restored_system_var(&mut self, name: &str) {
         if let Ok(value) = self.get_system(name) {
-            let _ = self.run_set_closures(name, &value, crate::sysvar::SCOPE_SESSION);
+            if self.run_set_closures(name, &value, crate::sysvar::SCOPE_SESSION).is_err() {
+                tidb_logutil::bg_logger().warn(
+                    "Failed to restore the variable after SET_VAR hint",
+                    &[
+                        tidb_log::Field::string("variable name", name),
+                        tidb_log::Field::string("expected value", value),
+                    ],
+                );
+            }
         }
     }
 

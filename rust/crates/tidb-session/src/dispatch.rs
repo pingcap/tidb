@@ -4021,6 +4021,16 @@ impl tidb_executor::builder::BuildSession for Session {
         }
     }
 
+    fn get_store_server_info(&self) -> Result<Vec<tidb_domain::cluster_topology::ClusterServer>, String> {
+        self.cluster_topology
+            .as_deref()
+            .map_or_else(|| Err("pd unavailable".to_owned()), |topology| topology.get_store_server_info())
+    }
+
+    fn tiflash_client(&self) -> Option<std::sync::Arc<dyn tidb_kv::tiflash_client::TiFlashClient>> {
+        self.tiflash_client.clone()
+    }
+
     fn cluster_config_client(&self) -> Result<std::sync::Arc<tidb_executor::cluster_config::ClusterConfigClient>, String> {
         match &self.cluster_config {
             Some(client) => Ok(std::sync::Arc::clone(client)),

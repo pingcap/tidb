@@ -13,7 +13,7 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 tikv-client.workspace = true
 tidb-resourcegrouptag = { path = "../tidb-resourcegrouptag" }
 tidb-datatype = { path = "../tidb-datatype" }
-tracing = "0.1"
+tidb-logutil = { path = "../tidb-logutil" }
 
 [lints]
 workspace = true

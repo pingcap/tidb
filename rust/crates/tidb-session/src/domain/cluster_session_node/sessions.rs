@@ -431,8 +431,8 @@ impl DomainSessions for Domain {
         session.set_stats_collector(self.stats_usage.new_session_stats_item());
         session.attach_pushdown_blacklists(self.pushdown_blacklists.clone());
         session.set_data_lock_waits_provider(self.data_lock_waits.clone());
-        session.set_tiflash_system_table_client(Arc::new(
-            tidb_domain_core::domain::ClusterTiFlashSystemTables {
+        session.set_tiflash_client(Arc::new(
+            tidb_domain_core::domain::ClusterTiFlashClient {
                 transactions: Arc::clone(&self.transactions),
             },
         ));

@@ -830,7 +830,10 @@ impl<'a> AnalyzeRun<'a> {
                 let (task_rx, built, failure, build) = (task_rx.clone(), &built, &failure, &build);
                 scope.spawn(tidb_cpuprofile::labels::inherit(move || {
                     // Go `subBuildWorker`.
-                    let outcome = panic_recovery::recover_analyze_panic(|| {
+                    let log = |fields: &[tidb_log::Field]| {
+                        tidb_logutil::bg_logger().warn("analyze subBuildWorker panicked", fields);
+                    };
+                    let outcome = panic_recovery::recover_analyze_worker_panic(log, || {
                         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockAnalyzeSamplingBuildWorkerPanic")
                             .is_some()
                         {

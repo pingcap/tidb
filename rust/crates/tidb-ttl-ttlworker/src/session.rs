@@ -56,7 +56,7 @@ impl<C: SysSessionContext + ?Sized + 'static> SessionPool for SysSessionPool<C> 
                 let result = f(se);
                 // Go `defer terror.Call(restore)`.
                 if let Err(err) = restore(se) {
-                    terror_log(&err);
+                    tidb_logutil::terror_log(&err);
                 }
                 Ok(result)
             });
@@ -84,11 +84,6 @@ pub fn with_session(pool: &dyn SessionPool, f: &mut dyn FnMut(&Session) -> Resul
 
 fn exec(ctx: &tidb_gocontext::Context, se: &Session, sql: &str, args: &[Datum]) -> Result<Vec<Row>> {
     se.execute_sql(ctx, sql, args).map_err(|err| err.to_string())
-}
-
-/// Go `terror.Log(err)`.
-fn terror_log(err: &str) {
-    bg_logger().warn("encountered error", &[Field::new("error", Value::Str(err.to_owned()))]);
 }
 
 type Restore = Box<dyn FnOnce(&Session) -> Result<()>>;
@@ -284,7 +279,7 @@ pub fn new_scan_session<'a>(
         )
         .err();
         if let Some(err) = &err {
-            terror_log(err);
+            tidb_logutil::terror_log(err);
             se.avoid_reuse();
         }
         if let Err(tmp_err) = exec(&tidb_gocontext::Context::background(), se, "set @@tidb_enable_paging=%?", &[Datum::new_int(i64::from(orig_paging))]) {
@@ -300,7 +295,7 @@ pub fn new_scan_session<'a>(
     // Set the distsql scan concurrency to 1 to reduce the number of cop tasks in TTL scan.
     if let Err(err) = exec(ctx, se, "set @@tidb_distsql_scan_concurrency=1", &[]) {
         if let Err(restore_err) = restore(se) {
-            terror_log(&restore_err);
+            tidb_logutil::terror_log(&restore_err);
         }
         // The SET may have taken effect before returning an error. Even if the
         // best-effort restore succeeds, do not return this session to the pool.
@@ -314,7 +309,7 @@ pub fn new_scan_session<'a>(
     // Disable it to make the scan more efficient.
     if let Err(err) = exec(ctx, se, "set @@tidb_enable_paging=OFF", &[]) {
         if let Err(restore_err) = restore(se) {
-            terror_log(&restore_err);
+            tidb_logutil::terror_log(&restore_err);
         }
         se.avoid_reuse();
         return Err(err);

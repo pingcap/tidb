@@ -38,6 +38,7 @@ use tidb_kv::TransportRequest;
 use tidb_proto::tipb;
 
 use tidb_kv::storage::StorageError;
+use tidb_log::{Field, Value};
 use crate::statement_request::StatementRequest;
 use crate::{DriverError, ExecError, StmtContext};
 
@@ -67,7 +68,17 @@ struct ChecksumTask {
     /// Position of the owning table in [`ChecksumTableExec::tables`], the
     /// stand-in for Go's `tableID` map key.
     table: usize,
+    physical_table_id: i64,
+    index_id: i64,
     request: TransportRequest,
+}
+
+/// Go `checksumResult`.
+struct ChecksumResult {
+    table: usize,
+    physical_table_id: i64,
+    index_id: i64,
+    response: Result<tipb::ChecksumResponse, DriverError>,
 }
 
 /// The session state Go's request builders read for every request.
@@ -85,6 +96,7 @@ pub struct ChecksumTableExec {
     tables: Vec<ChecksumContext>,
     client: Option<Arc<dyn tidb_kv::Client>>,
     settings: RequestSettings,
+    logger: tidb_log::Logger,
 }
 
 impl ChecksumContext {
@@ -146,11 +158,15 @@ impl ChecksumContext {
     ) -> Result<(), DriverError> {
         tasks.push(ChecksumTask {
             table,
+            physical_table_id,
+            index_id: -1,
             request: self.build_table_request(physical_table_id, settings)?,
         });
         for index_id in &self.public_index_ids {
             tasks.push(ChecksumTask {
                 table,
+                physical_table_id,
+                index_id: *index_id,
                 request: build_index_request(physical_table_id, *index_id, settings)?,
             });
         }
@@ -283,6 +299,7 @@ impl ChecksumTableExec {
         Self {
             tables: distinct,
             client,
+            logger: ctx.logger(),
             settings: RequestSettings {
                 start_ts,
                 dist_sql_scan_concurrency: ctx.dist_sql_scan_concurrency(),
@@ -314,10 +331,27 @@ impl ChecksumTableExec {
         });
         drop(result_tx);
         let mut error = None;
-        for (table, result) in result_rx.iter().take(task_count) {
-            match result {
-                Ok(response) => self.tables[table].handle_response(&response),
-                Err(err) => error = Some(err),
+        for result in result_rx.iter().take(task_count) {
+            let table = &mut self.tables[result.table];
+            match result.response {
+                Ok(response) => {
+                    self.logger.info(
+                        "got one checksum result",
+                        &[
+                            Field::new("tableID", Value::I64(table.table_id)),
+                            Field::new("physicalTableID", Value::I64(result.physical_table_id)),
+                            Field::new("indexID", Value::I64(result.index_id)),
+                            Field::new("checksum", Value::U64(response.checksum())),
+                            Field::new("totalKvs", Value::U64(response.total_kvs())),
+                            Field::new("totalBytes", Value::U64(response.total_bytes())),
+                        ],
+                    );
+                    table.handle_response(&response);
+                }
+                Err(err) => {
+                    self.logger.warn("checksum failed", &[tidb_logutil::zap_error(err.error_string())]);
+                    error = Some(err);
+                }
             }
         }
         match error {
@@ -339,7 +373,7 @@ impl ChecksumTableExec {
     fn checksum_worker(
         &self,
         queue: &Mutex<VecDeque<ChecksumTask>>,
-        results: &tidb_goruntime::chan::Sender<(usize, Result<tipb::ChecksumResponse, DriverError>)>,
+        results: &tidb_goruntime::chan::Sender<ChecksumResult>,
     ) {
         loop {
             let task = queue
@@ -349,8 +383,13 @@ impl ChecksumTableExec {
             let Some(task) = task else {
                 return;
             };
-            let result = self.handle_checksum_request(&task.request);
-            if results.send((task.table, result)).is_err() {
+            let result = ChecksumResult {
+                table: task.table,
+                physical_table_id: task.physical_table_id,
+                index_id: task.index_id,
+                response: self.handle_checksum_request(&task.request),
+            };
+            if results.send(result).is_err() {
                 return;
             }
         }
@@ -622,6 +661,7 @@ mod tests {
             tables,
             client,
             settings: settings(),
+            logger: tidb_logutil::bg_logger(),
         }
     }
 

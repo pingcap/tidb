@@ -59,6 +59,22 @@ impl CteTableReaderExec {
     }
 }
 
+/// Go `setFirstErr`: every error is logged, the first is the caller's.
+fn set_first_err(first_error: &mut Result<(), ExecError>, new_error: Result<(), ExecError>, message: &str) {
+    if let Err(error) = &new_error {
+        tidb_logutil::bg_logger().error(
+            "cte got error",
+            &[
+                tidb_log::Field::new("err", tidb_log::Value::Str(error.error_string())),
+                tidb_log::Field::string("extra msg", message),
+            ],
+        );
+        if first_error.is_ok() {
+            *first_error = new_error;
+        }
+    }
+}
+
 impl Executor for CteTableReaderExec {
     fn open(&mut self) -> Result<(), ExecError> {
         self.reset();
@@ -276,30 +292,20 @@ impl CteProducer {
             // identification in recovery work.
             std::panic::panic_any(tidb_exeerrors::ERR_MEMORY_EXCEED_FOR_QUERY.clone());
         }
-        let mut first_error = self.seed.close().err();
+        let mut first_error = Ok(());
+        set_first_err(&mut first_error, self.seed.close(), "close seedExec err");
         if let Some(recursive) = self.recursive.as_mut() {
-            if let Err(error) = recursive.close() {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-            }
+            set_first_err(&mut first_error, recursive.close(), "close recursiveExec err");
         }
         if let Some(mut iter_out) = self.iter_out.take() {
-            if let Err(error) = iter_out.deref_and_close() {
-                first_error.get_or_insert(error);
-            }
+            set_first_err(&mut first_error, iter_out.deref_and_close(), "deref iterOutTbl err");
         }
         self.executor_opened = false;
         if !self.has_result() {
             // The result was never generated, so the next reader starts over.
-            if let Err(error) = self.reset() {
-                first_error.get_or_insert(error);
-            }
+            set_first_err(&mut first_error, self.reset(), "close cte producer error");
         }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        first_error
     }
 
     fn limit_done(&self, storage: &CteStorage) -> bool {

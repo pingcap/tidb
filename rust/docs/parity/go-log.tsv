@@ -320,104 +320,50 @@ pkg/executor	adapter.go	Error	close recordSet error
 pkg/executor	adapter.go	Error	got error when reset cte storage, should check if the spill disk file deleted or not
 pkg/executor	adapter.go	Error	invalid executor type, not PointGetExecutor for point get path
 pkg/executor	adapter.go	Error	log audit log failure
-pkg/executor	adapter.go	Info	Transaction abort for the safety of lazy uniqueness check. 
 pkg/executor	adapter.go	Warn	execute sql panic
 pkg/executor	adapter.go	Warn	fail to find prepared ast for dumping plan replayer
 pkg/executor	adapter.go	Warn	fail to generate plan info
 pkg/executor	adapter.go	Warn	kill, this SQL might be stuck in the network stack while writing packets to the client.
-pkg/executor	admin.go	Info	clean up dangling index
-pkg/executor	analyze.go	Error	receive error when saving analyze results
-pkg/executor	analyze.go	Info	save analyze results concurrently
-pkg/executor	analyze.go	Info	save analyze results in single-thread
 pkg/executor	analyze.go	Warn	Unknown partition ID in analyze task
 pkg/executor	analyze.go	Warn	Unknown table ID in analyze task
-pkg/executor	analyze.go	Warn	analyze worker exits because the whole analyze task is aborted
 pkg/executor	analyze_col_sampling.go	Warn	analyze ndv for special index panicked
-pkg/executor	analyze_col_sampling.go	Warn	analyze subBuildWorker panicked
 pkg/executor	analyze_idx.go	Warn	nil CMS in response
 pkg/executor	analyze_utils.go	Warn	Information about TiKV store status can be gotten only when the storage is TiKV
 pkg/executor	batch_checker.go	Warn	get key string failed
-pkg/executor	brie.go	Info	BRIE job canceled.
 pkg/executor	check_table_index.go	Error	close record set failed
-pkg/executor	check_table_index.go	Info	check index handle failed
-pkg/executor	checksum.go	Info	got one checksum result
-pkg/executor	compact_table.go	Info	Begin compacting table in a store
-pkg/executor	compact_table.go	Info	Compact physical table skipped
-pkg/executor	compact_table.go	Info	Compact table finished in a store
-pkg/executor	compact_table.go	Info	Compact table in progress
-pkg/executor	compact_table.go	Warn	Compact table failed
 pkg/executor	compiler.go	Error	compile SQL panic
 pkg/executor	coprocessor.go	Debug	handle coprocessor stream request
-pkg/executor	cte.go	Error	cte got error
 pkg/executor	delete.go	Error	schema columns and fields mismatch
-pkg/executor	distsql.go	Error	build table reader failed
-pkg/executor	distsql.go	Error	build table reader from handles failed
-pkg/executor	distsql.go	Error	close Select result failed
-pkg/executor	distsql.go	Warn	table reader fetch next chunk failed
-pkg/executor	grant.go	Error	rollback error occur at grant privilege
 pkg/executor	import_into.go	Error	close importer failed
 pkg/executor	import_into.go	Error	flush stats failed
 pkg/executor	import_into.go	Info	get job importer
 pkg/executor	index_merge_reader.go	Debug	intersectionProcessWorker build tasks
 pkg/executor	index_merge_reader.go	Debug	intersectionProcessWorker handle tasks
 pkg/executor	index_merge_reader.go	Debug	worker finish without panic
-pkg/executor	index_merge_reader.go	Error	IndexMergeReaderExecutor.syncErr
-pkg/executor	index_merge_reader.go	Error	build table reader failed
-pkg/executor	index_merge_reader.go	Error	build table reader from handles failed
-pkg/executor	index_merge_reader.go	Error	close Select result failed
-pkg/executor	index_merge_reader.go	Error	close Select result failed:
-pkg/executor	index_merge_reader.go	Error	open Select result failed:
-pkg/executor	index_merge_reader.go	Warn	table reader fetch next chunk failed
-pkg/executor	infoschema_reader.go	Warn	check table-rule failed
-pkg/executor	infoschema_reader.go	Warn	decode key failed
-pkg/executor	infoschema_reader.go	Warn	decode table ID from rule failed
-pkg/executor	infoschema_reader.go	Warn	failed to decode resource group tag
-pkg/executor	infoschema_reader.go	Warn	get remaining duration failed
 pkg/executor	infoschema_reader.go	Warn	marshal decoded key info to JSON failed
-pkg/executor	insert.go	Error	get old row failed when insert on dup
 pkg/executor	insert_common.go	Debug	time truncated error
 pkg/executor	insert_common.go	Debug	truncated/wrong value error
-pkg/executor	insert_common.go	Error	get old row failed when replace
 pkg/executor	load_data.go	Error	LOAD DATA get charset failed
 pkg/executor	load_data.go	Error	close local reader failed
-pkg/executor	load_data.go	Error	commit error CheckAndInsert
 pkg/executor	load_data.go	Error	commitWork panicked
 pkg/executor	load_data.go	Error	failed to get row
-pkg/executor	load_data.go	Error	load local data failed
 pkg/executor	load_data.go	Error	process routine panicked
-pkg/executor	load_data.go	Info	batch limit hit when inserting rows
-pkg/executor	load_data.go	Info	commit one task success
 pkg/executor	load_data.go	Info	load data query interrupted quit data processing
 pkg/executor	mv_refresh_observability.go	Warn	dry run refresh materialized view: failed to restore materialized view enablement
 pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to apply tidb_mv_maintain_isolation_read_engines to tidb_isolation_read_engines, fallback to current session value
 pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to apply tidb_mv_maintain_mem_quota to tidb_mem_quota_query, fallback to current session value
 pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to restore tidb_isolation_read_engines after maintenance
 pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to restore tidb_mem_quota_query after using tidb_mv_maintain_mem_quota
-pkg/executor	plan_replayer.go	Debug	plan replayer: skip error
-pkg/executor	plan_replayer.go	Debug	plan replayer: skip existing schema item
-pkg/executor	plan_replayer.go	Warn	collect task failed
-pkg/executor	plan_replayer.go	Warn	remove mysql.plan_replayer_status record failed
 pkg/executor	prepared.go	Warn	rebuild plan in EXECUTE statement failed
-pkg/executor	revoke.go	Error	rollback error occur at grant privilege
-pkg/executor	select.go	Info	limit executor close takes a long time
-pkg/executor	select.go	Warn	Failed to restore the variable after SET_VAR hint
 pkg/executor	select.go	Warn	ResetContextOfStmt panicked
 pkg/executor	set.go	Info	load snapshot info schema
 pkg/executor	set.go	Warn	failed to load effective external workload GC life time
 pkg/executor	set.go	Warn	failed to parse effective external workload GC life time
 pkg/executor	set.go	Warn	failed to update external workload GC life time
-pkg/executor	show.go	Info	fillDistributionJobToChunk
 pkg/executor	simple.go	Error	Failed to format flush stats delta statement
 pkg/executor	simple.go	Error	Failed to format refresh stats statement
 pkg/executor	slow_query.go	Error	close slow log file failed.
-pkg/executor	slow_query.go	Error	decode plan in slow log failed
-pkg/executor	slow_query.go	Warn	slow query parse slow log error
 pkg/executor	trace.go	Error	run trace close result with error
-pkg/executor	traffic.go	Error	parse time failed
-pkg/executor	traffic.go	Error	tiproxy instances number is less than input paths number
-pkg/executor	traffic.go	Error	unmarshal traffic job failed
-pkg/executor	traffic.go	Info	traffic request to tiproxy succeeds
-pkg/executor	traffic.go	Warn	tiproxy instances number is greater than input paths number, some instances won't replay
 pkg/executor/aggfuncs	builder.go	Error	Error happened when buildApproxPercentile
 pkg/executor/aggregate	agg_hash_executor.go	Warn	Memory tracker's counter is invalid
 pkg/executor/aggregate	agg_util.go	Warn	panic in Open(), close base executor and throw exception again
@@ -1114,7 +1060,6 @@ pkg/util/dbutil	common.go	Info	create connection with snapshot
 pkg/util/dbutil	common.go	Warn	exe sql failed, will try again
 pkg/util/dbutil	common.go	Warn	get empty checksum
 pkg/util/dbutil	common.go	Warn	ignore execute sql error
-pkg/util/deadlockhistory	deadlock_history.go	Warn	decoding resource group tag encounters error
 pkg/util/disk	tempDir.go	Error	Failed to acquire exclusive lock on the temporary storage dir.
 pkg/util/disk	tempDir.go	Error	The current temporary storage dir has been occupied by another instance, 
 pkg/util/globalconn	globalconn.go	Info	global_kill_test is enabled

@@ -904,6 +904,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             plan.index_infos,
             srcs,
             plan.check_index,
+            ctx.logger(),
         );
         exec.open()?;
         let snapshot = self.snapshot_ts(ctx);
@@ -1062,13 +1063,14 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         // Go `hasTrafficPriv`.
         let capture_priv = self.has_dynamic_privilege("TRAFFIC_CAPTURE_ADMIN", false);
         let replay_priv = self.has_dynamic_privilege("TRAFFIC_REPLAY_ADMIN", false);
+        let logger = self.session_vars().logger();
         match stmt {
             tidb_ast::TrafficStmt::Capture { dir, options } => {
-                traffic::traffic_capture(&addrs, traffic::capture_args(dir, options))?;
+                traffic::traffic_capture(&logger, &addrs, traffic::capture_args(dir, options))?;
             }
             tidb_ast::TrafficStmt::Replay { dir, options } => {
                 let ctx = tidb_gocontext::Context::background();
-                if let Some(warning) = traffic::traffic_replay(&ctx, &addrs, traffic::replay_args(dir, options), None)? {
+                if let Some(warning) = traffic::traffic_replay(&ctx, &logger, &addrs, traffic::replay_args(dir, options), None)? {
                     self.append_sql_warning(tidb_context::SqlWarn::with_code(
                         tidb_context::WarningLevel::Warning,
                         tidb_errno::errcode::ErrUnknown,
@@ -1076,9 +1078,9 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                     ));
                 }
             }
-            tidb_ast::TrafficStmt::CancelJobs => traffic::traffic_cancel(&addrs, capture_priv, replay_priv)?,
+            tidb_ast::TrafficStmt::CancelJobs => traffic::traffic_cancel(&logger, &addrs, capture_priv, replay_priv)?,
             tidb_ast::TrafficStmt::ShowJobs => {
-                let rows = traffic::traffic_show(&addrs, capture_priv, replay_priv, &mut |error| {
+                let rows = traffic::traffic_show(&logger, &addrs, capture_priv, replay_priv, &mut |error| {
                     self.append_sql_warning(tidb_context::SqlWarn::with_code(
                         tidb_context::WarningLevel::Error,
                         tidb_errno::errcode::ErrUnknown,

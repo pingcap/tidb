@@ -1342,11 +1342,23 @@ pub fn set_data_for_attributes(
     })?;
     let mut rows = Vec::with_capacity(rules.len());
     for rule in rules {
-        let Ok((db_name, table_name, partition_name)) = check_label_rule(&rule) else {
-            continue;
+        let skipped = |message: &str, error: String| {
+            tidb_logutil::bg_logger()
+                .warn(message, &[tidb_log::Field::string("ID", &rule.id), tidb_logutil::zap_error(error)]);
         };
-        let Some(table_id) = decode_table_id_from_rule(&rule) else {
-            continue;
+        let (db_name, table_name, partition_name) = match check_label_rule(&rule) {
+            Ok(names) => names,
+            Err(error) => {
+                skipped("check table-rule failed", error);
+                continue;
+            }
+        };
+        let table_id = match decode_table_id_from_rule(&rule) {
+            Ok(table_id) => table_id,
+            Err(error) => {
+                skipped("decode table ID from rule failed", error);
+                continue;
+            }
         };
         if !skip_validate_table
             && table_or_partition_not_exist(catalog, &db_name, &table_name, &partition_name, table_id)
@@ -1466,33 +1478,23 @@ fn check_label_rule(
 }
 
 /// Go `decodeTableIDFromRule`: the table ID the first key range's start key
-/// encodes, or `None` (Go's error) when there is none.
-fn decode_table_id_from_rule(rule: &tidb_ddl_label::Rule) -> Option<i64> {
-    let data = rule.data.as_ref()?;
-    let data = data.read();
-    let first = data.as_array()?.first()?.as_object()?;
-    let mut key = go_hex_decode_string(&go_sprint_any(first.get("start_key")))?;
+/// encodes.
+fn decode_table_id_from_rule(rule: &tidb_ddl_label::Rule) -> Result<i64, String> {
+    let data = rule.data.as_ref().map(tidb_model::GoShared::read);
+    let Some(first) = data.as_ref().and_then(|data| data.as_array()?.first()) else {
+        return Err(format!("there is no data in rule {}", rule.id));
+    };
+    let first = first.as_object().ok_or_else(|| format!("get the label rules {} failed", rule.id))?;
+    let start_key = go_sprint_any(first.get("start_key"));
+    let mut key = tidb_goruntime::go_hex::decode_string(&start_key)
+        .map_err(|_| format!("decode key from start_key {start_key} in rule {} failed", rule.id))?;
     if let Ok((_, decoded)) = tidb_codec::decode_bytes(&key) {
         key = decoded;
     }
     match tidb_tablecodec::table_key::decode_table_id(&key) {
-        0 => None,
-        table_id => Some(table_id),
+        0 => Err(format!("decode tableID from key {} in rule {} failed", String::from_utf8_lossy(&key), rule.id)),
+        table_id => Ok(table_id),
     }
-}
-
-/// Go `hex.DecodeString`, `None` for its errors (an odd length or a byte
-/// that is not a hex digit).
-fn go_hex_decode_string(text: &str) -> Option<Vec<u8>> {
-    let digits = text.as_bytes();
-    if digits.len() % 2 != 0 {
-        return None;
-    }
-    let nibble = |digit: u8| char::from(digit).to_digit(16).map(|value| value as u8);
-    digits
-        .chunks_exact(2)
-        .map(|pair| Some(nibble(pair[0])? << 4 | nibble(pair[1])?))
-        .collect()
 }
 
 /// Go `tableOrPartitionNotExist`.
@@ -2616,7 +2618,7 @@ pub(crate) fn tiflash_system_table_rows(
     output_columns: &[String],
     extractor: &tidb_planner::memtable_predicate_extractor::TiFlashSystemTableExtractor,
     stores: &[tidb_domain::cluster_topology::ClusterServer],
-    client: Option<&dyn tidb_kv::tiflash_system_table::TiFlashSystemTableClient>,
+    client: Option<&dyn tidb_kv::tiflash_client::TiFlashClient>,
     catalog: &SessionExtendedInfoSchema,
 ) -> Result<Vec<Vec<Datum>>, crate::DriverError> {
     const MAX_COUNT: usize = 1024;
@@ -2955,10 +2957,20 @@ mod tiflash_system_table_tests {
         answer: Box<dyn Fn(&str, &str) -> serde_json::Value + Send + Sync>,
     }
 
-    impl tidb_kv::tiflash_system_table::TiFlashSystemTableClient for FakeTiFlash {
+    impl tidb_kv::tiflash_client::TiFlashClient for FakeTiFlash {
         fn get_tiflash_system_table(&self, address: &str, sql: &str, _timeout: std::time::Duration) -> Result<Vec<u8>, String> {
             self.sent.lock().unwrap().push((address.to_owned(), sql.to_owned()));
             Ok(serde_json::to_vec(&(self.answer)(address, sql)).unwrap())
+        }
+
+        fn compact(
+            &self,
+            _ctx: &tidb_gocontext::Context,
+            _address: &str,
+            _request: tikv_client::proto::kvrpcpb::CompactRequest,
+            _timeout: std::time::Duration,
+        ) -> Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
+            unreachable!("a system table reads")
         }
 
         fn keyspace_id(&self) -> u32 {

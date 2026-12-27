@@ -45,7 +45,8 @@ impl<'a, R> AnalyzeSaveStatsWorker<'a, R> {
         finish: impl Fn(&R, Option<&str>),
     ) {
         let mut err_reported = false;
-        let outcome = crate::analyze::panic_recovery::recover_analyze_panic(|| {
+        let log = |fields: &[tidb_log::Field]| tidb_logutil::bg_logger().error("analyze save stats worker panicked", fields);
+        let outcome = crate::analyze::panic_recovery::recover_analyze_panic(log, || {
             let mut drain_err: Option<String> = None;
             for results in self.results.iter() {
                 if let Some(error) = &drain_err {
@@ -87,7 +88,6 @@ impl<'a, R> AnalyzeSaveStatsWorker<'a, R> {
             }
         });
         if let Err(panic) = outcome {
-            tidb_logutil::bg_logger().error("analyze save stats worker panicked", &[]);
             if !err_reported {
                 let _ = self.err.send(panic.rendered_message().to_owned());
             }

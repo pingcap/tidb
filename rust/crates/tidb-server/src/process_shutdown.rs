@@ -76,10 +76,7 @@ fn emit_process_shutdown_events(result: &Result<(), ReadProcessShutdownError>) {
     // Go `closeDDLOwnerMgrDomainAndStorage`: `terror.Log(storage.Close())`
     // logs a failed close only.
     if let Err(ReadProcessShutdownError::StoreClose(message)) = result {
-        tidb_log::error(
-            "encountered error",
-            &[tidb_logutil::zap_error(message), tidb_logutil::zap_stack()],
-        );
+        tidb_logutil::terror_log(message);
     }
 }
 

@@ -94,13 +94,7 @@ fn run_emulator<S>(
         }
         // Go `terror.Log(errors.Trace(err))`.
         if let Err(error) = do_del_range_work(opener, sess_pool) {
-            tidb_log::error(
-                "encountered error",
-                &[
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                    tidb_logutil::zap_stack(),
-                ],
-            );
+            tidb_logutil::terror_log(error);
         }
     }
 }

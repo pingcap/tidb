@@ -3151,24 +3151,20 @@ impl TableCommon {
     }
 
     /// Go `getOldRow`: the stored row `conflict` names, read from its own
-    /// partition.
+    /// partition; `None` (Go's `kv.ErrNotExist`) when the key names no row.
     ///
     /// # Errors
     ///
-    /// The key names no stored row.
+    /// The row cannot be read or decoded.
     pub fn conflicting_row(
         &self,
         store: &dyn TableStorage,
         conflict: &RowConflict,
         context: &RowDecodeContext,
-    ) -> Result<Vec<Datum>, KvTableError> {
-        match read_stored_record_one(store, conflict.physical_id, &conflict.handle)? {
-            Some((_, entry)) => self.decode_row_entry(&conflict.handle, &entry, context),
-            None => Err(KvTableError::Decode(format!(
-                "can not be duplicated row, due to old row not found. handle {:?} not found",
-                conflict.handle
-            ))),
-        }
+    ) -> Result<Option<Vec<Datum>>, KvTableError> {
+        read_stored_record_one(store, conflict.physical_id, &conflict.handle)?
+            .map(|(_, entry)| self.decode_row_entry(&conflict.handle, &entry, context))
+            .transpose()
     }
 
     fn row_conflicts_reported_as(

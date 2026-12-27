@@ -62,6 +62,14 @@ impl From<tidb_terror::TerrorError> for DriverError {
     }
 }
 
+impl ExecError {
+    /// Go `err.Error()`: the error's text, its class and code included.
+    #[must_use]
+    pub fn error_string(&self) -> String {
+        DriverError::Exec(self.clone()).error_string()
+    }
+}
+
 impl From<ExecError> for DriverError {
     #[cold]
     fn from(err: ExecError) -> Self {

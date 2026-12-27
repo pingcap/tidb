@@ -242,6 +242,21 @@ pub trait ClusterTransactions: Send + Sync {
         Err("Get tiflash system tables can only run with tikv compatible storage".to_owned())
     }
 
+    /// Go `CompactTableTiFlashExec`'s `CmdCompact` request to the TiFlash
+    /// store at `address`; a store that is not TiKV-compatible refuses it
+    /// with Go's error.
+    fn compact(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        _address: &str,
+        _request: tikv_client::proto::kvrpcpb::CompactRequest,
+        _timeout: std::time::Duration,
+    ) -> Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
+        Err(tikv_client::Error::StringError(
+            tidb_kv::tiflash_client::COMPACT_NEEDS_TIKV.to_owned(),
+        ))
+    }
+
     /// Starts preparing one ordinary autocommit snapshot without waiting for
     /// its timestamp. The first read consumes the returned future.
     /// `low_resolution` is Go `newOracleFuture`'s `UseLowResolutionTSO`: the
@@ -1056,6 +1071,16 @@ where
         timeout: std::time::Duration,
     ) -> Result<Vec<u8>, String> {
         self.opener.store().get_tiflash_system_table(address, sql, timeout)
+    }
+
+    fn compact(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        address: &str,
+        request: tikv_client::proto::kvrpcpb::CompactRequest,
+        timeout: std::time::Duration,
+    ) -> Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
+        self.opener.store().compact(ctx, address, request, timeout)
     }
 
     fn get_gc_state(&self) -> Result<tidb_kv::driver::tikv_store::GcState, String> {

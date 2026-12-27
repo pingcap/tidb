@@ -90,6 +90,7 @@ mod fix_a15;
 mod duplicate_ports;
 mod warning_answers;
 mod fix_a16;
+mod executor_logs;
 mod forbidden_ddl_next_gen;
 mod fts_resolve_index;
 mod go_executor_protocol;
@@ -2952,7 +2953,14 @@ fn lazy_uniqueness_duplicate_found_by_a_later_lock_is_named_and_aborts() {
     rows(&mut session, "SET tidb_constraint_check_in_place_pessimistic=OFF");
     session.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
     rows(&mut session, "INSERT INTO t4 VALUES (1, 2), (2, 2)");
+    let logged = sql_kit::Logged::new();
     let error = session.node_conn().execute_write("DELETE FROM t4 WHERE id = 1").unwrap_err();
+    let aborted = logged.lines(
+        "Transaction abort for the safety of lazy uniqueness check. Note this may not be a uniqueness violation.",
+    );
+    assert_eq!(aborted.len(), 1, "{}", logged.0.string());
+    assert!(aborted[0].contains("[error=\"[kv:1062]Duplicate entry '1' for key 't4.PRIMARY'\"]"), "{aborted:?}");
+    assert!(aborted[0].contains("[conn=943] [txnStartTS=") && aborted[0].contains(" [forUpdateTS="), "{aborted:?}");
     assert_eq!(
         error.message,
         "transaction aborted because lazy uniqueness check is enabled and an error occurred: \

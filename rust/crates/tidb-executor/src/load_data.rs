@@ -28,6 +28,7 @@ use std::io::Read;
 
 use tidb_ast::{ColumnOrUserVar, LoadDataOnDuplicate, LoadDataStmt};
 use tidb_datatype::Datum;
+use tidb_log::{Field, Value};
 
 use crate::{SessionExtendedInfoSchema, DriverError, TableEntry};
 use tidb_lightning_mydump::{parse_compression_on_file_extension, Compression};
@@ -507,6 +508,47 @@ fn create_col_assign_exprs(
     Ok((assignment_exprs, ctx.split_off_warnings(warnings_before)))
 }
 
+/// Go `LoadDataController.GetParser` and `HandleSkipNRows`.
+fn get_parser(prepared: &PreparedLoadData, source: Box<dyn tidb_lightning_mydump::ReadSeek>) -> Result<CsvParser, DriverError> {
+    let convertor = match &prepared.charset {
+        Some(charset) => Some(CharsetConvertor::new(charset, "\u{FFFD}").map_err(wrong_format_config)?),
+        None => None,
+    };
+    let mut parser = CsvParser::from_reader(&prepared.csv, source, convertor)
+        .map_err(|error| wrong_format_config(error.to_string()))?;
+    for _ in 0..prepared.ignore_lines {
+        match parser.read_until_terminator() {
+            Ok(_) => {}
+            Err(CsvError::Eof) => break,
+            Err(error) => return Err(plain_error(error.to_string())),
+        }
+    }
+    Ok(parser)
+}
+
+/// Go `LoadDataWorker.setResult`: the assignment expressions' build warnings
+/// count once for each row processed.
+fn set_result(
+    totals: &crate::driver::LoadDataCounts,
+    col_assign_expr_warnings: &[tidb_context::SqlWarn],
+    ctx: &crate::StmtContext,
+) {
+    let warnings = (ctx.warning_count() as u64)
+        .saturating_add(totals.records.saturating_mul(col_assign_expr_warnings.len() as u64))
+        .min(u64::from(u16::MAX));
+    if !col_assign_expr_warnings.is_empty() {
+        let room = (warnings as usize).saturating_sub(ctx.warning_count());
+        ctx.extend_warnings(col_assign_expr_warnings.iter().cycle().take(room).cloned().collect());
+    }
+    ctx.set_message(format!(
+        "Records: {}  Deleted: {}  Skipped: {}  Warnings: {}",
+        totals.records,
+        totals.deleted,
+        totals.records.saturating_sub(totals.copied),
+        warnings
+    ));
+}
+
 /// Go `LoadDataExec.Open` and `Next`: decodes each file, encodes every
 /// row and writes it through the INSERT executor, then sets Go's
 /// `Records: ...  Deleted: ...  Skipped: ...  Warnings: ...` message.
@@ -598,27 +640,12 @@ pub fn run_load_data(
     };
     let mut totals = crate::driver::LoadDataCounts::default();
     let mut first_allocated = None;
+    let logger = ctx.logger();
+    let mut task_cnt = 0;
     // Go `processOneStream` / `commitWork`: batches of `maxRowsInBatch`.
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/BeforeCommitWork", |_| {});
     for open in readers {
-        // Go `GetParser` / `newLoadDataParser`.
-        let source = open()?;
-        let convertor = match &prepared.charset {
-            Some(charset) => {
-                Some(CharsetConvertor::new(charset, "\u{FFFD}").map_err(wrong_format_config)?)
-            }
-            None => None,
-        };
-        let mut parser = CsvParser::from_reader(&prepared.csv, source, convertor)
-            .map_err(|error| wrong_format_config(error.to_string()))?;
-        // Go `HandleSkipNRows`.
-        for _ in 0..prepared.ignore_lines {
-            match parser.read_until_terminator() {
-                Ok(_) => {}
-                Err(CsvError::Eof) => break,
-                Err(error) => return Err(plain_error(error.to_string())),
-            }
-        }
+        let mut parser = get_parser(prepared, open()?)?;
 
         let mut at_eof = false;
         // Go `encodeWorker.parserData2TableData` for the next file row.
@@ -730,13 +757,24 @@ pub fn run_load_data(
             }
             let first_row = row_count;
             let mut in_batch = 0;
+            let mut row_failed = false;
+            let start = std::time::Instant::now();
             let mut next_row = || -> Result<Option<Vec<Datum>>, DriverError> {
                 if in_batch == MAX_ROWS_IN_BATCH {
                     return Ok(None);
                 }
-                match encode_next(&mut row_count)? {
+                match encode_next(&mut row_count).inspect_err(|_| row_failed = true)? {
                     Some(row) => {
                         in_batch += 1;
+                        if in_batch == MAX_ROWS_IN_BATCH {
+                            logger.info(
+                                "batch limit hit when inserting rows",
+                                &[
+                                    Field::new("maxBatchRows", Value::I64(ctx.executor_chunk_sizes().1 as i64)),
+                                    Field::new("totalRows", Value::U64(first_row as u64 + in_batch as u64)),
+                                ],
+                            );
+                        }
                         Ok(Some(row))
                     }
                     None => {
@@ -755,7 +793,13 @@ pub fn run_load_data(
                 catalog,
                 &prepared.database,
                 ctx,
-            )?;
+            )
+            .inspect_err(|error| {
+                // A row that cannot be read fails Go's encode worker instead.
+                if !row_failed {
+                    logger.error("commit error CheckAndInsert", &[tidb_logutil::zap_error(error.error_string())]);
+                }
+            })?;
             // Go `commitOneTask`, after `checkAndInsertOneBatch`.
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/commitOneTaskErr").is_some() {
                 return Err(plain_error("mock commit one task error"));
@@ -767,25 +811,19 @@ pub fn run_load_data(
             if counts.records == 0 {
                 break;
             }
+            task_cnt += 1;
+            logger.info(
+                "commit one task success",
+                &[
+                    Field::duration("commit time usage", start.elapsed()),
+                    Field::new("keys processed", Value::U64(in_batch as u64)),
+                    Field::new("taskCnt processed", Value::U64(task_cnt)),
+                ],
+            );
         }
     }
 
-    // Go `LoadDataWorker.setResult`: the assignment expressions' build
-    // warnings count once for each row processed.
-    let warnings = (ctx.warning_count() as u64)
-        .saturating_add(totals.records.saturating_mul(col_assign_expr_warnings.len() as u64))
-        .min(u64::from(u16::MAX));
-    if !col_assign_expr_warnings.is_empty() {
-        let room = (warnings as usize).saturating_sub(ctx.warning_count());
-        ctx.extend_warnings(col_assign_expr_warnings.iter().cycle().take(room).cloned().collect());
-    }
-    ctx.set_message(format!(
-        "Records: {}  Deleted: {}  Skipped: {}  Warnings: {}",
-        totals.records,
-        totals.deleted,
-        totals.records.saturating_sub(totals.copied),
-        warnings
-    ));
+    set_result(&totals, &col_assign_expr_warnings, ctx);
     let _ = prepared.local;
     // Go: the statement's `AffectedRows`, every batch's writes.
     Ok((ctx.affected_rows(), first_allocated))

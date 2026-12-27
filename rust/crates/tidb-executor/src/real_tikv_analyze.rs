@@ -1108,7 +1108,10 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                 self.finish(task, Some(&interrupted().to_string()));
                 return;
             }
-            let outcome = crate::analyze::panic_recovery::recover_analyze_panic(|| {
+            let log = |fields: &[tidb_log::Field]| {
+                tidb_stats_handle_logutil::stats_logger().warn("analyze worker panicked", fields);
+            };
+            let outcome = crate::analyze::panic_recovery::recover_analyze_worker_panic(log, || {
                 tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/handleAnalyzeWorkerPanic");
                 self.handles[task].start(self.jobs);
                 self.analyze_task(task)
@@ -1116,7 +1119,6 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
             let (result, exit) = match outcome {
                 Ok(result) => (result, false),
                 Err(panic) => {
-                    tidb_stats_handle_logutil::stats_logger().warn("analyze worker panicked", &[]);
                     let table_id = self.tasks[task].table_id;
                     (
                         AnalyzeResults {
@@ -1132,10 +1134,11 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                     )
                 }
             };
-            self.try_send_analyze_result(results_tx, err_exit_rx, result);
             if exit {
+                self.send_panicked_worker_result(results_tx, err_exit_rx, result);
                 return;
             }
+            self.try_send_analyze_result(results_tx, err_exit_rx, result);
         }
     }
 
@@ -1152,6 +1155,23 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         }
     }
 
+    /// Go `analyzeWorker`'s deferred send: a panicked worker's result, which
+    /// an aborted statement no longer waits for.
+    fn send_panicked_worker_result(
+        &self,
+        results_tx: &tidb_goruntime::chan::Sender<AnalyzeResults>,
+        err_exit_rx: &tidb_goruntime::chan::Receiver<()>,
+        result: AnalyzeResults,
+    ) {
+        if let Some((task, failure)) = send_or_finish_analyze_result(results_tx, err_exit_rx, self.killer, result) {
+            tidb_stats_handle_logutil::stats_err_verbose_logger().warn(
+                "analyze worker exits because the whole analyze task is aborted",
+                &[tidb_logutil::zap_error(&failure)],
+            );
+            self.finish(task, Some(&failure));
+        }
+    }
+
     /// Go `handleResultsError`.
     fn handle_results_error(
         &self,
@@ -1163,8 +1183,17 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         // The concurrency of saving partition-level stats does not exceed the
         // number of tasks.
         let save_stats_concurrency = session.analyze_partition_concurrency.clamp(1, self.tasks.len());
-        crate::analyze::panic_recovery::recover_analyze_panic(|| {
-            if save_stats_concurrency <= 1 {
+        let logger = tidb_stats_handle_logutil::stats_logger();
+        crate::analyze::panic_recovery::recover_analyze_panic(|fields| logger.error("analyze save stats panic", fields), || {
+            let concurrency = |name, value| tidb_log::Field::new(name, tidb_log::Value::U64(value as u64));
+            let fields = [
+                concurrency("buildStatsConcurrency", build_stats_concurrency),
+                concurrency("saveStatsConcurrency", save_stats_concurrency),
+            ];
+            if save_stats_concurrency > 1 {
+                logger.info("save analyze results concurrently", &fields);
+            } else {
+                logger.info("save analyze results in single-thread", &fields);
                 tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/handleResultsErrorSingleThreadPanic");
             }
             self.handle_results_error_with_concurrency(
@@ -1176,7 +1205,6 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
             )
         })
         .unwrap_or_else(|panic| {
-            tidb_stats_handle_logutil::stats_logger().error("analyze save stats panic", &[]);
             Err(ClusterAnalyzeError::Other(panic.rendered_message().to_owned()))
         })
     }
@@ -1220,6 +1248,12 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                     break;
                 };
                 if let Some(error) = results.err.take() {
+                    if !crate::analyze::panic_recovery::is_analyze_worker_panic(&error.to_string()) {
+                        tidb_stats_handle_logutil::stats_err_verbose_logger().error(
+                            "receive error when saving analyze results",
+                            &[tidb_logutil::zap_error(&error)],
+                        );
+                    }
                     self.finish(results.task, Some(&error.to_string()));
                     err = Some(error);
                     continue;

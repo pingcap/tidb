@@ -210,6 +210,8 @@ impl BrieQueue {
         };
         item.cancel.cancel();
         item.progress.close();
+        drop(tasks);
+        tidb_logutil::bg_logger().info("BRIE job canceled.", &[tidb_log::Field::new("ID", tidb_log::Value::U64(id))]);
         true
     }
     /// Go `brieQueue.clearTask`.

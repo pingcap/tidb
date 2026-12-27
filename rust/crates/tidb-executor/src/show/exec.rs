@@ -738,9 +738,11 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             // table and partitions are checked, then PD's error answers.
             T::Distributions => {
                 let table_name = contents.table_name.clone().unwrap_or_default();
+                let keyspace = self.region_store().keyspace();
                 self.with_catalog_mut(|catalog| {
                     crate::show_regions::show_table_distributions(
                         catalog,
+                        &keyspace,
                         &contents.db_name,
                         &table_name,
                         &contents.table_partitions,
@@ -748,7 +750,11 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 })?
             }
             // Go `fetchShowDistributionJobs`.
-            T::DistributionJobs => crate::distribute::fetch_show_distribution_jobs(contents.distribution_job_id)?,
+            T::DistributionJobs => crate::distribute::fetch_show_distribution_jobs(
+                contents.distribution_job_id,
+                &*self.region_store(),
+                &self.session_vars().logger(),
+            )?,
             T::StatsTopN => self.stats_topn_rows()?,
             T::StatsBuckets => self.stats_buckets_rows()?,
             T::StatsHistograms => self.stats_histograms_rows()?,

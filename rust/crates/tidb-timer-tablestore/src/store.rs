@@ -25,8 +25,6 @@
 use std::sync::Arc;
 
 use chrono::{Datelike, NaiveDateTime, Timelike};
-use tidb_log::{Field, Value};
-use tidb_logutil::bg_logger;
 use tidb_timeutil::{parse_time_zone, system_location, TimeZone};
 
 use tidb_timer::error::{Result, TimerError};
@@ -545,7 +543,7 @@ impl<C: SessionContext + ?Sized + 'static> Drop for RestoreGuard<'_, C> {
         // Though `pool.WithSession` will discard a not committed transaction,
         // we still rollback here so the assertion in `Pool.Put` passes.
         if let Err(err) = execute_sql(self.session, "ROLLBACK", &[]) {
-            terror_log(&err);
+            tidb_logutil::terror_log(&err);
             self.session.avoid_reuse();
             return;
         }
@@ -555,20 +553,10 @@ impl<C: SessionContext + ?Sized + 'static> Drop for RestoreGuard<'_, C> {
             "SET @@time_zone=%?",
             &[SqlArg::str(&self.original_time_zone)],
         ) {
-            terror_log(&err);
+            tidb_logutil::terror_log(&err);
             self.session.avoid_reuse();
         }
     }
-}
-
-/// `boundary:` Go `pkg/parser/terror.Log`, which logs an error and swallows it.
-/// `tidb-error`'s port is not a `tidb-timer` dependency, so the one behavior
-/// this file needs is spelled directly against the workspace logger.
-fn terror_log(err: &TimerError) {
-    bg_logger().warn(
-        "encountered error",
-        &[Field::new("error", Value::Str(err.to_string()))],
-    );
 }
 
 /// Go `runInTxn`.
@@ -581,7 +569,7 @@ pub fn run_in_txn(
     let result = body().and_then(|()| execute_sql(exec, "COMMIT", &[]).map(|_| ()));
     if result.is_err() {
         if let Err(err) = execute_sql(exec, "ROLLBACK", &[]) {
-            terror_log(&err);
+            tidb_logutil::terror_log(&err);
         }
     }
     result

@@ -183,6 +183,19 @@ pub enum TableHandle {
     Common(Vec<u8>),
 }
 
+/// Go `kv.Handle.String()`.
+impl std::fmt::Display for TableHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Int(value) => write!(f, "{value}"),
+            Self::Common(encoded) => match tidb_kv::CommonHandle::new(encoded.clone()) {
+                Ok(handle) => handle.fmt(f),
+                Err(error) => write!(f, "{error}"),
+            },
+        }
+    }
+}
+
 impl TableHandle {
     /// The record-key component this handle contributes.
     pub fn record_handle(&self) -> RecordHandle {

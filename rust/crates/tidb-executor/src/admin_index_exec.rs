@@ -570,6 +570,8 @@ pub(crate) struct CleanupIndexExec {
     handle_cols: HandleCols,
     /// Go `idxValues`: each handle's index values, in scan order.
     idx_values: Vec<(TableHandle, i64, Vec<Vec<Datum>>)>,
+    /// Where in `idx_values` each handle is.
+    idx_values_at: HashMap<(i64, TableHandle), usize>,
     batch_size: u64,
     last_idx_key: Vec<u8>,
     scan_row_cnt: u64,
@@ -598,6 +600,7 @@ impl CleanupIndexExec {
             columns,
             handle_cols,
             idx_values: Vec::new(),
+            idx_values_at: HashMap::new(),
             batch_size: 20000,
             last_idx_key: Vec::new(),
             scan_row_cnt: 0,
@@ -609,9 +612,14 @@ impl CleanupIndexExec {
         self.columns.iter().map(|c| c.read().field_type.array_type()).collect()
     }
 
+    fn clear_idx_values(&mut self) {
+        self.idx_values.clear();
+        self.idx_values_at.clear();
+    }
+
     /// Go `init`: the scan starts after the index's least key.
     fn init(&mut self) -> Result<(), ExecError> {
-        self.idx_values.clear();
+        self.clear_idx_values();
         self.last_idx_key = self
             .table
             .split_index_key(&self.index, vec![Datum::Null], self.physical_id, &tidb_exprctx::Columns::time_zone(&self.admin.ctx))
@@ -673,7 +681,7 @@ impl CleanupIndexExec {
                 break;
             }
             self.scan_row_cnt = 0;
-            self.idx_values.clear();
+            self.clear_idx_values();
         }
         Ok(())
     }
@@ -752,10 +760,11 @@ impl CleanupIndexExec {
                 };
                 let handle = self.handle_cols.build_handle(&self.table, handle_row, &zone)?;
                 let idx_vals: Vec<Datum> = values[..idx_col_len].to_vec();
-                match self.idx_values.iter_mut().find(|(h, id, _)| *h == handle && *id == physical_id) {
-                    Some((_, _, group)) => group.push(idx_vals.clone()),
-                    None => self.idx_values.push((handle.clone(), physical_id, vec![idx_vals.clone()])),
-                }
+                let at = *self.idx_values_at.entry((physical_id, handle.clone())).or_insert_with(|| {
+                    self.idx_values.push((handle.clone(), physical_id, Vec::new()));
+                    self.idx_values.len() - 1
+                });
+                self.idx_values[at].2.push(idx_vals.clone());
                 let (idx_key, _) = self
                     .table
                     .gen_index_key(self.index.read().id, idx_vals, Some(&handle), physical_id, &zone)
@@ -799,6 +808,16 @@ impl CleanupIndexExec {
                     .map_err(kv_error)?;
                 store.delete(Key::from_bytes(idx_key)).map_err(storage_error)?;
                 self.remove_cnt += 1;
+                if self.remove_cnt % self.batch_size == 0 {
+                    tidb_logutil::bg_logger().info(
+                        "clean up dangling index",
+                        &[
+                            tidb_log::Field::string("table", self.table.read_meta().name.original()),
+                            tidb_log::Field::string("index", self.index.read().name.original()),
+                            tidb_log::Field::new("count", tidb_log::Value::U64(self.remove_cnt)),
+                        ],
+                    );
+                }
             }
         }
         Ok(())

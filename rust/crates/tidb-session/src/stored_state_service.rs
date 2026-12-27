@@ -136,8 +136,22 @@ impl Session {
         let output = match applied {
             Ok(output) => output,
             Err(error) => {
-                // Go `defer` rolls the internal transaction back on any error.
-                let _ = system.execute("ROLLBACK");
+                // Any error rolls the internal transaction back. When that
+                // fails too, GRANT and REVOKE log it, the others answer it.
+                let Err(rollback) = system.execute("ROLLBACK") else {
+                    return Err(error);
+                };
+                if !matches!(
+                    stmt,
+                    tidb_ast::Stmt::Admin(admin)
+                        if matches!(admin.as_ref(), tidb_ast::AdminStmt::Grant(_) | tidb_ast::AdminStmt::Revoke(_))
+                ) {
+                    return Err(rollback.into());
+                }
+                tidb_logutil::bg_logger().error(
+                    "rollback error occur at grant privilege",
+                    &[tidb_logutil::zap_error(DriverError::from(rollback).error_string())],
+                );
                 return Err(error);
             }
         };

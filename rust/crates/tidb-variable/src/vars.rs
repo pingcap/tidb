@@ -1819,6 +1819,18 @@ impl SessionVars {
         self.tiflash_replica_read
     }
 
+    /// Go `logutil.Logger(ctx)` of a statement: a connection's id and session
+    /// alias travel in its ctx, an internal session has none.
+    #[must_use]
+    pub fn logger(&self) -> tidb_log::Logger {
+        let logger = tidb_logutil::bg_logger();
+        let Some(connection_id) = self.connection_id.filter(|_| !self.restricted_sql) else {
+            return logger;
+        };
+        let logger = tidb_logutil::with_conn_id(&logger, connection_id);
+        tidb_logutil::with_session_alias(&logger, self.session_alias())
+    }
+
     /// Go `SessionVars.SessionAlias`.
     #[must_use]
     pub fn session_alias(&self) -> &str {

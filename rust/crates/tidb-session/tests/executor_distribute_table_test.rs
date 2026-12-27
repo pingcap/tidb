@@ -101,10 +101,31 @@ fn install(cli: &Arc<MockDistributePdCli>) -> impl FnOnce() {
     tidb_domain_infosync::region::set_pd_http_cli_for_test(Arc::clone(cli) as Arc<dyn tidb_domain_infosync::region::PdHttpClient>)
 }
 
+/// The ID of the keyspace the mock store is in, if any.
+fn keyspace_id() -> Option<u32> {
+    tidb_config_kerneltype::is_next_gen().then_some(0x00ff_fffe)
+}
+
+/// The region key of a table's prefix, built by hand as Go's test does: the
+/// keyspace prefix ('x' + 3-byte keyspace ID) comes before the memcomparable
+/// encoding, else it can't match the region keys on the keyspace cluster.
 fn table_key(pid: i64) -> Vec<u8> {
+    let prefix = keyspace_id().map_or_else(Vec::new, |id| (id | u32::from(b'x') << 24).to_be_bytes().to_vec());
+    encoded_table_key(prefix, pid)
+}
+
+/// The memcomparable encoding of `prefix` and a table's prefix.
+fn encoded_table_key(mut prefix: Vec<u8>, pid: i64) -> Vec<u8> {
+    prefix.extend(tidb_tablecodec::table_key::gen_table_prefix(pid));
     let mut key = Vec::new();
-    tidb_codec::encode_bytes(&mut key, &tidb_tablecodec::table_key::gen_table_prefix(pid));
+    tidb_codec::encode_bytes(&mut key, &prefix);
     key
+}
+
+/// A job's alias: in keyspace mode, prefixed with the keyspace ID.
+fn job_alias(parts: [&str; 3]) -> String {
+    let prefix = keyspace_id().map(|id| format!("{id}:")).unwrap_or_default();
+    prefix + &parts.join(".")
 }
 
 /// The physical IDs of `table` (its partitions, `partitions` when named).
@@ -203,7 +224,7 @@ fn test_distribute_table() {
     let mut partition = "";
 
     let mut config: HashMap<String, Value> = HashMap::from([
-        ("alias".to_owned(), json!([database, table, partition].join("."))),
+        ("alias".to_owned(), json!(job_alias([database, table, partition]))),
         ("engine".to_owned(), json!("tikv")),
         ("rule".to_owned(), json!("leader-scatter")),
     ]);
@@ -221,7 +242,7 @@ fn test_distribute_table() {
     assert_eq!(last_created(&cli), expected(&mut tk, table, &config, &[]));
     // test for multi partitions
     partition = "partition(p1,p2)";
-    config.insert("alias".to_owned(), json!([database, table, partition].join(".")));
+    config.insert("alias".to_owned(), json!(job_alias([database, table, partition])));
     tk.must_query(&format!("distribute table {table} partition (p1,p2) rule='leader-scatter' engine='tikv'"))
         .check(["2"]);
     assert_eq!(last_created(&cli), expected(&mut tk, table, &config, &["p1", "p2"]));
@@ -232,7 +253,7 @@ fn test_distribute_table() {
 
     // test for timeout
     partition = "partition(p0)";
-    config.insert("alias".to_owned(), json!([database, table, partition].join(".")));
+    config.insert("alias".to_owned(), json!(job_alias([database, table, partition])));
     config.insert("timeout".to_owned(), json!("30m"));
     tk.must_query(&format!(
         "distribute table {table} partition(p0) rule='leader-scatter' engine='tikv' timeout='30m'"
@@ -241,7 +262,7 @@ fn test_distribute_table() {
     assert_eq!(last_created(&cli), expected(&mut tk, table, &config, &["p0"]));
 
     partition = "partition(p0,p2)";
-    config.insert("alias".to_owned(), json!([database, table, partition].join(".")));
+    config.insert("alias".to_owned(), json!(job_alias([database, table, partition])));
     config.insert("timeout".to_owned(), json!("30m"));
     tk.must_query(&format!(
         "distribute table {table} partition(p0,p2) rule='leader-scatter' engine='tikv' timeout='30m'"
@@ -262,6 +283,46 @@ fn test_distribute_table() {
         &format!("distribute table {table} rule='witness' engine='tikv'"),
         "[planner:1210]Incorrect arguments to rule must be leader-scatter, peer-scatter or learner-scatter",
     );
+    recover_cli();
+}
+
+/// Go `TestDistributeTableWithKeyspace`; its ranges and alias are checked by
+/// the tests above and below, which run in a keyspace under NextGen.
+#[test]
+fn test_distribute_table_with_keyspace() {
+    let mut tk = TestKit::new();
+    let cli = Arc::new(MockDistributePdCli::default());
+    let recover_cli = install(&cli);
+    // SHOW DISTRIBUTION JOBS only shows the jobs of the current keyspace and
+    // the jobs whose alias has no keyspace ID prefix (written by an older
+    // TiDB).
+    let new_job = |id: f64, alias: String| {
+        json!({
+            "job-id": id, "alias": alias, "engine": "tikv", "rule": "leader-scatter", "status": "pending",
+            "timeout": 30 * 60 * 1_000_000_000_i64,
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    };
+    cli.state.lock().unwrap().jobs = vec![
+        new_job(1.0, job_alias(["test", "t1", ""])),
+        new_job(2.0, "3:test.t1.".to_owned()),
+        new_job(3.0, "test.t2.partition(p0)".to_owned()),
+        new_job(4.0, "x:y.t3.".to_owned()),
+    ];
+    let own = "1 test t1 <nil> tikv leader-scatter pending 30m0s <nil> <nil> <nil>";
+    let old = "3 test t2 partition(p0) tikv leader-scatter pending 30m0s <nil> <nil> <nil>";
+    let no_number = "4 x:y t3 <nil> tikv leader-scatter pending 30m0s <nil> <nil> <nil>";
+    // A store in no keyspace shows every job as it is.
+    let other = "2 3:test t1 <nil> tikv leader-scatter pending 30m0s <nil> <nil> <nil>";
+    if keyspace_id().is_some() {
+        tk.must_query("show distribution jobs").check([own, old, no_number]);
+        assert!(tk.must_query("show distribution job 2").rows().is_empty());
+    } else {
+        tk.must_query("show distribution jobs").check([own, other, old, no_number]);
+        tk.must_query("show distribution job 2").check([other]);
+    }
     recover_cli();
 }
 
@@ -392,7 +453,8 @@ fn show_placement_asks_pd_for_the_schedule_state() {
     );
     let partition = physical_ids(&mut tk, "tp", &["p1"])[0];
     let recover_cli = tidb_domain_infosync::region::set_pd_http_cli_for_test(Arc::new(MockReplicatedPdCli(
-        [(table_key(partition), "INPROGRESS")].into_iter().collect(),
+        // Go `fetchScheduleState` asks without the keyspace.
+        [(encoded_table_key(Vec::new(), partition), "INPROGRESS")].into_iter().collect(),
     )));
     tk.must_query("show placement for table t1").check(["TABLE test.t1 FOLLOWERS=2 SCHEDULED"]);
     tk.must_query("show placement for table tp").check(["TABLE test.tp FOLLOWERS=2 INPROGRESS"]);

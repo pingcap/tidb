@@ -2547,10 +2547,7 @@ impl<S: QuerySession> CommandConnection<S> {
                     protocol_41,
                 ) {
                     // Go `terror.Log(cc.writeError(...))`.
-                    tidb_log::error(
-                        "encountered error",
-                        &[crate::zap_error(error), crate::zap_stack()],
-                    );
+                    tidb_logutil::terror_log(error);
                 }
                 Err(MysqlConnectionError::Panicked(message))
             }

@@ -429,6 +429,7 @@ pub fn show_table_regions(
 /// not have. The statement still validates the table and partitions first.
 pub fn show_table_distributions(
     catalog: &SessionExtendedInfoSchema,
+    keyspace: &tikv_client::request::Keyspace,
     database: &str,
     table_name: &str,
     partitions: &[String],
@@ -450,10 +451,10 @@ pub fn show_table_distributions(
     };
     let mut rows = Vec::new();
     for (pid, partition_name) in physical_ids.into_iter().zip(partition_names) {
-        let mut start_key = Vec::new();
-        tidb_codec::encode_bytes(&mut start_key, &tidb_tablecodec::table_key::gen_table_prefix(pid));
-        let mut end_key = Vec::new();
-        tidb_codec::encode_bytes(&mut end_key, &tidb_tablecodec::table_key::gen_table_prefix(pid + 1));
+        let (start_key, end_key) = keyspace.encode_region_range(
+            &tidb_tablecodec::table_key::gen_table_prefix(pid),
+            &tidb_tablecodec::table_key::gen_table_prefix(pid + 1),
+        );
         // todo: support engine type
         let resp = tidb_domain_infosync::region::get_region_distribution_by_key_range(&start_key, &end_key, "")
             .map_err(|error| DriverError::Mysql(MysqlError::unknown(error)))?;
