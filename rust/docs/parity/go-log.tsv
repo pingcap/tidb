@@ -388,24 +388,11 @@ pkg/executor	load_data.go	Error	process routine panicked
 pkg/executor	load_data.go	Info	batch limit hit when inserting rows
 pkg/executor	load_data.go	Info	commit one task success
 pkg/executor	load_data.go	Info	load data query interrupted quit data processing
-pkg/executor	mlog_purge.go	Warn	mv maintenance: failed to restore TiFlash thread limit
-pkg/executor	mlog_purge.go	Warn	mv maintenance: failed to restore isolation read engines
-pkg/executor	mlog_purge.go	Warn	mv maintenance: failed to restore materialized view enablement
-pkg/executor	mlog_purge.go	Warn	mv maintenance: failed to restore memory quota
-pkg/executor	mlog_purge.go	Warn	purge materialized view log: failed to finalize purge history after retry
-pkg/executor	mlog_purge.go	Warn	purge materialized view log: failed to restore session variable
 pkg/executor	mv_refresh_observability.go	Warn	dry run refresh materialized view: failed to restore materialized view enablement
-pkg/executor	mview_refresh.go	Error	Materialized_view_refresh_failed
-pkg/executor	mview_refresh.go	Error	refresh materialized view advisory lock cleanup invariant violated
-pkg/executor	mview_refresh.go	Error	refresh materialized view: automatic refresh schedule disabled because NEXT expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL
-pkg/executor	mview_refresh.go	Info	refresh materialized view complete out-of-place is slow
-pkg/executor	mview_refresh.go	Info	refresh materialized view is slow
 pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to apply tidb_mv_maintain_isolation_read_engines to tidb_isolation_read_engines, fallback to current session value
 pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to apply tidb_mv_maintain_mem_quota to tidb_mem_quota_query, fallback to current session value
 pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to restore tidb_isolation_read_engines after maintenance
 pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to restore tidb_mem_quota_query after using tidb_mv_maintain_mem_quota
-pkg/executor	mview_refresh.go	Warn	refresh materialized view: failed to finalize refresh history after retry
-pkg/executor	mview_refresh.go	Warn	refresh materialized view: failed to mark refresh_failed alert
 pkg/executor	plan_replayer.go	Debug	plan replayer: skip error
 pkg/executor	plan_replayer.go	Debug	plan replayer: skip existing schema item
 pkg/executor	plan_replayer.go	Warn	collect task failed
