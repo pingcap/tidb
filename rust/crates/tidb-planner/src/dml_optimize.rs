@@ -27,14 +27,13 @@ use tidb_planner_core_base::ColumnIdAllocator;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_sessionctx::StmtContext;
 
-use crate::catalog_ctx::PlannerCatalogContext as _;
+use crate::catalog_ctx::statement_catalog;
 use crate::from_scope::single_table_name;
 use crate::optimize::{
     BuildVisits, BuilderParts, QueryBuild, ScalarSubqueryPlan, ScalarSubqueryRegistry,
 };
 use crate::plan_builder::PlanBuilder;
 use crate::point_get_plan::{PointPlanKind, handed_point_plan};
-use crate::stmt_ctx::PlannerStmtCtx as _;
 use tidb_infoschema::TableEntry;
 use tidb_planner_core_base::PlanIdAllocator;
 use tidb_planner_core_operator_physicalop::FkTriggerNode;
@@ -1109,6 +1108,22 @@ pub enum MultiDmlRef<'a> {
     Delete(&'a tidb_ast::DeleteStmt),
 }
 
+/// Runs `resolve` with a builder that only resolves the statement's names.
+fn resolve_names<T>(
+    catalog: &SessionExtendedInfoSchema,
+    current_database: &str,
+    ctx: &StmtContext,
+    resolve: impl FnOnce(&mut PlanBuilder<'_, tidb_infoschema::PlannerCatalog, StmtContext>) -> T,
+) -> T {
+    let source = statement_catalog(catalog, current_database, ctx);
+    let plan_ids = PlanIdAllocator::new();
+    let column_ids = ColumnIdAllocator::new();
+    resolve(
+        &mut PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, ctx.session_zone())
+            .for_name_resolution(),
+    )
+}
+
 /// Go `buildUpdate`'s assignment targets resolved to their columns.
 ///
 /// # Errors
@@ -1120,17 +1135,7 @@ pub fn update_target_columns(
     current_db: &str,
     ctx: &StmtContext,
 ) -> Result<Vec<(String, String, String)>, DriverError> {
-    let source = catalog
-        .planner_catalog(current_db, ctx.latest_index_schema())
-        .with_statement_hypo_state(ctx)
-        .with_statement_dirty_tables(ctx)
-        .with_statement_privilege_verifier(ctx)
-        .with_statement_related_tables_for_mdl(ctx);
-    let plan_ids = PlanIdAllocator::new();
-    let column_ids = ColumnIdAllocator::new();
-    let targets = PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, ctx.session_zone())
-        .for_name_resolution()
-        .resolve_update_targets(update)
+    let targets = resolve_names(catalog, current_db, ctx, |builder| builder.resolve_update_targets(update))
         .map_err(crate::optimize::planner_error_to_driver)?;
     Ok(targets
         .into_iter()
@@ -1181,16 +1186,7 @@ pub fn single_update_assignments(
     Vec<crate::plan_builder::single_update::SingleUpdateAssignment>,
     tidb_planner_core_base::PlanError,
 > {
-    let source = catalog
-        .planner_catalog(current_database, ctx.latest_index_schema())
-        .with_statement_hypo_state(ctx)
-        .with_statement_dirty_tables(ctx)
-        .with_statement_privilege_verifier(ctx);
-    let plan_ids = PlanIdAllocator::new();
-    let column_ids = ColumnIdAllocator::new();
-    PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, ctx.session_zone())
-        .for_name_resolution()
-        .resolve_single_update_assignments(update, ctx.allow_write_row_id())
+    resolve_names(catalog, current_database, ctx, |builder| builder.resolve_single_update_assignments(update, ctx.allow_write_row_id()))
 }
 
 /// The shared DML-source build, following Go's allocation order:
@@ -1441,12 +1437,7 @@ pub fn point_update_ordered_list(
     plan_ids: &PlanIdAllocator,
     column_ids: &ColumnIdAllocator,
 ) -> Result<Vec<Option<Expression>>, tidb_planner_core_base::PlanError> {
-    let source = catalog
-        .planner_catalog(current_database, ctx.latest_index_schema())
-        .with_statement_hypo_state(ctx)
-        .with_statement_dirty_tables(ctx)
-        .with_statement_privilege_verifier(ctx)
-        .with_statement_related_tables_for_mdl(ctx);
+    let source = statement_catalog(catalog, current_database, ctx);
     let defaults = |database: &str, table: &str, column: &str| {
         hooks.field_default(ctx, database, table, column)
     };
@@ -1472,17 +1463,7 @@ pub fn delete_targets(
     ctx: &StmtContext,
 ) -> Result<Vec<crate::plan_builder::delete_pruning::DeleteTarget>, tidb_planner_core_base::PlanError>
 {
-    let source = catalog
-        .planner_catalog(current_database, ctx.latest_index_schema())
-        .with_statement_hypo_state(ctx)
-        .with_statement_dirty_tables(ctx)
-        .with_statement_privilege_verifier(ctx)
-        .with_statement_related_tables_for_mdl(ctx);
-    let plan_ids = PlanIdAllocator::new();
-    let column_ids = ColumnIdAllocator::new();
-    PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, ctx.session_zone())
-        .for_name_resolution()
-        .resolve_delete_targets(delete)
+    resolve_names(catalog, current_database, ctx, |builder| builder.resolve_delete_targets(delete))
 }
 
 /// Every `(schema, table, foreign key)` of Go

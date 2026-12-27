@@ -57,14 +57,6 @@ fn string_datum(function: &ScalarFunction, bytes: Vec<u8>) -> Datum {
     }
 }
 
-fn int_arg(value: &Datum) -> Option<i64> {
-    match value {
-        Datum::Int(value) => Some(*value),
-        Datum::UInt(value) => Some(*value as i64),
-        _ => None,
-    }
-}
-
 /// Go `maskFullFunctionClass`.
 pub(crate) struct MaskFullFunctionClass {
     pub(crate) func_name: &'static str,
@@ -178,8 +170,8 @@ impl FunctionClass for MaskPartialFunctionClass {
 /// `builtinMaskPartialUTF8Sig` (by runes).
 fn mask_partial(function: &ScalarFunction, values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
     let Some(input) = string_arg(&values[0])? else { return Ok(Datum::Null) };
-    let Some(preserve_left) = int_arg(&values[1]) else { return Ok(Datum::Null) };
-    let Some(preserve_right) = int_arg(&values[2]) else { return Ok(Datum::Null) };
+    let Some(preserve_left) = values[1].int_bits() else { return Ok(Datum::Null) };
+    let Some(preserve_right) = values[2].int_bits() else { return Ok(Datum::Null) };
     let Some(pad) = string_arg(&values[3])? else { return Ok(Datum::Null) };
     if preserve_left < 0 || preserve_right < 0 {
         return Err(incorrect_args("mask_partial"));

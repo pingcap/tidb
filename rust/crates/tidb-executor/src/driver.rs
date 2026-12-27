@@ -98,7 +98,6 @@ pub(crate) mod write_cast;
 // `driver::…` exactly as before the split.
 pub(crate) use access::*;
 use tidb_infoschema::*;
-pub(crate) use tidb_planner::catalog_ctx::PlannerCatalogContext;
 pub use dml::*;
 pub(crate) use from::*;
 pub use tidb_planner::plan_cache::*;

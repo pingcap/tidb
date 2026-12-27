@@ -686,19 +686,14 @@ fn load_delete_ranges_from_table(
         LOAD_DELETE_RANGE_SQL,
         &[SqlArg::from(table), SqlArg::Unsigned(safe_point)],
     )?;
-    let int = |datum: &Datum| match datum {
-        Datum::Int(value) => *value,
-        Datum::UInt(value) => *value as i64,
-        _ => 0,
-    };
     let key = |datum: &Datum| {
         tidb_goruntime::go_hex::decode_string(datum.go_bytes()).map_err(tidb_terror::MysqlError::unknown)
     };
     rows.iter()
         .map(|row| {
             Ok(DelRangeTask {
-                job_id: int(&row[0]),
-                element_id: int(&row[1]),
+                job_id: row[0].get_int64(),
+                element_id: row[1].get_int64(),
                 start_key: key(&row[2])?,
                 end_key: key(&row[3])?,
             })

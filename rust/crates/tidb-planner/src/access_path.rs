@@ -31,6 +31,26 @@ pub(crate) mod ordinary;
 /// `isolation-read.engines` when the session names none.
 const DEFAULT_ENGINES: &str = "tikv,tiflash,tidb";
 
+/// The plan error of building an access path's ranges.
+fn range_error(error: tidb_ranger::points::PointBuilderError) -> tidb_planner_core_base::PlanError {
+    use tidb_ranger::points::PointBuilderError;
+    let internal = |detail: String| {
+        tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[detail.into()]).into()
+    };
+    match error {
+        PointBuilderError::Eval(error) => error.into(),
+        PointBuilderError::Value(error) => internal(error.to_string()),
+        PointBuilderError::Unsupported(message) => {
+            tidb_plannererrors::ERR_UNSUPPORTED_TYPE.gen_with_stack(message).into()
+        }
+        // Go returns `ConvertTo`'s typed error as it is.
+        PointBuilderError::Terror(error) => error.into(),
+        // Go's `errInvalidTimestampRange` never leaves the ranger: it becomes
+        // a range fallback there.
+        error @ PointBuilderError::InvalidTimestampRange => internal(error.to_string()),
+    }
+}
+
 /// Which of TiKV, TiFlash and TiDB `value` names, in that order.
 fn engines(value: &str) -> [bool; 3] {
     let mut named = [false; 3];

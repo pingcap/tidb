@@ -29,7 +29,7 @@ use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_sessionctx::StmtContext;
 
-use crate::catalog_ctx::PlannerCatalogContext as _;
+use crate::catalog_ctx::statement_catalog;
 use crate::optimize::{
     BuildVisits, BuilderParts, DiscardedSubquery, QueryBuild, ScalarSubqueryPlan,
     ScalarSubqueryRegistry, driver_error_to_plan, subquery_output_width,
@@ -835,12 +835,7 @@ fn query_visit_info_inner(
     current_database: &str,
     ctx: &StmtContext,
 ) -> Result<Vec<crate::plan_builder::visit_info::VisitInfo>, DriverError> {
-    let source = catalog
-        .planner_catalog(current_database, ctx.latest_index_schema())
-        .with_statement_hypo_state(ctx)
-        .with_statement_dirty_tables(ctx)
-        .with_statement_privilege_verifier(ctx)
-        .with_statement_related_tables_for_mdl(ctx);
+    let source = statement_catalog(catalog, current_database, ctx);
     let session_zone = ctx.session_zone();
     let plan_ids = PlanIdAllocator::new();
     let column_ids = ColumnIdAllocator::new();
@@ -1033,11 +1028,7 @@ pub fn insert_target(
     current_database: &str,
     ctx: &StmtContext,
 ) -> Result<crate::plan_builder::insert_values::InsertTarget, tidb_planner_core_base::PlanError> {
-    let source = catalog
-        .planner_catalog(current_database, ctx.latest_index_schema())
-        .with_statement_hypo_state(ctx)
-        .with_statement_dirty_tables(ctx)
-        .with_statement_privilege_verifier(ctx);
+    let source = statement_catalog(catalog, current_database, ctx);
     crate::plan_builder::insert_values::resolve_insert_target(&source, ctx, insert)
 }
 

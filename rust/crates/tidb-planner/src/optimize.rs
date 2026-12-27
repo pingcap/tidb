@@ -356,10 +356,9 @@ use std::rc::Rc;
 use tidb_expr::expression::Expression;
 use tidb_planner_core_base::{ColumnIdAllocator, PlanIdAllocator};
 
-use crate::catalog_ctx::PlannerCatalogContext as _;
+use crate::catalog_ctx::statement_catalog;
 use crate::plan_builder::visit_info::VisitInfo;
 use crate::plan_builder::{EvaluatedSubquery, PlanBuilder, SubqueryKind};
-use crate::stmt_ctx::PlannerStmtCtx as _;
 
 /// What Go's executor gives the planner for one statement's planning.
 pub trait PlanningHooks {
@@ -463,12 +462,7 @@ impl BuilderParts<'_> {
         ) -> Result<R, PlanError>,
     ) -> Result<R, PlanError> {
         let (catalog, current_database, ctx) = (self.catalog, self.current_database, self.ctx);
-        let source = catalog
-            .planner_catalog(current_database, ctx.latest_index_schema())
-            .with_statement_hypo_state(ctx)
-            .with_statement_dirty_tables(ctx)
-            .with_statement_privilege_verifier(ctx)
-            .with_statement_related_tables_for_mdl(ctx);
+        let source = statement_catalog(catalog, current_database, ctx);
         let session_zone = ctx.session_zone();
         let hooks = self.hooks;
         let evaluator = |inner: &LogicalPlan, kind: SubqueryKind, opt_flag: u64, evaluate: bool| {

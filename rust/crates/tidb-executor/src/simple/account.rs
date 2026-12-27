@@ -492,75 +492,41 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             .map_err(password_validation_error)
     }
 
-    /// `CREATE USER [IF NOT EXISTS] <account> [IDENTIFIED BY '<password>']`.
-    /// Go `simple.go`'s `executeCreateUser`, minus resource limits and
-    /// account annotations, which this tier has no storage for and therefore
-    /// refuses rather than silently drops.
-    ///
-    /// `IDENTIFIED BY` stores the account's
-    /// `mysql.user.authentication_string` (see
-    /// [`tidb_privilege::encode_password`]), which is the same row the wire front
-    /// end verifies a login against -- so an account created here can
-    /// immediately log in with that password.
-    /// Go's `executeCreateUser` gate (`executor/simple.go` around line 1051):
-    /// `INSERT` on `mysql.user`, else the global `CREATE USER` privilege.
-    ///
-    /// The role form accepts `CreateRolePriv` as well (`simple.go` line
-    /// 1060), and it is a real `mysql.user` column (`Create_role_priv`), so
-    /// it is a privilege here like any other. Measured: an account holding
-    /// only `GRANT CREATE ROLE ON *.*` creates a ROLE and is refused
-    /// `CREATE USER` with `CREATE User`.
-    ///
-    /// The privilege text is Go's own argument VERBATIM, capitalization
-    /// quirk included: `CREATE USER` reports `CREATE User`.
+    /// Go `executeCreateUser`'s gate: `INSERT` on `mysql.user`, else the
+    /// global `CREATE USER` privilege, or `CREATE ROLE` for a role. The texts
+    /// are Go's own, `CREATE User` included.
     fn require_create_user_privilege(&self, is_role: bool) -> Result<(), DriverError> {
-        if self.has_scoped_privilege(
-            tidb_mysql::consts::SystemDB,
-            tidb_mysql::consts::UserTable,
-            tidb_mysql::InsertPriv,
-        ) || self.has_scoped_privilege("", "", tidb_mysql::CreateUserPriv)
-            || (is_role && self.has_scoped_privilege("", "", tidb_mysql::CreateRolePriv))
-        {
-            return Ok(());
-        }
-        Err(DriverError::from(
-            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&[
-                (if is_role {
-                    "CREATE ROLE or CREATE USER"
-                } else {
-                    "CREATE User"
-                }
-                .to_owned())
-                .into(),
-            ]),
-        ))
+        let role = is_role.then_some((tidb_mysql::CreateRolePriv, "CREATE ROLE or CREATE USER"));
+        self.require_user_table_privilege(tidb_mysql::InsertPriv, role, "CREATE User")
     }
 
-    /// Go's `executeDropUser` gate (`executor/simple.go` around line 2519):
-    /// `DELETE` on `mysql.user`, else the global `CREATE USER` privilege, and
-    /// for the role form `DROP ROLE` as well (measured: an account holding
-    /// only `GRANT DROP ROLE ON *.*` drops a role and is refused
-    /// `DROP USER`).
+    /// Go `executeDropUser`'s gate: `DELETE` on `mysql.user`, else the global
+    /// `CREATE USER` privilege, or `DROP ROLE` for a role.
     fn require_drop_user_privilege(&self, is_role: bool) -> Result<(), DriverError> {
+        let role = is_role.then_some((tidb_mysql::DropRolePriv, "DROP ROLE or CREATE USER"));
+        self.require_user_table_privilege(tidb_mysql::DeletePriv, role, "CREATE USER")
+    }
+
+    /// The privilege on `mysql.user` itself, `CREATE USER`, or a role's own.
+    fn require_user_table_privilege(
+        &self,
+        on_user_table: tidb_mysql::PrivilegeType,
+        role: Option<(tidb_mysql::PrivilegeType, &'static str)>,
+        user_text: &'static str,
+    ) -> Result<(), DriverError> {
         if self.has_scoped_privilege(
             tidb_mysql::consts::SystemDB,
             tidb_mysql::consts::UserTable,
-            tidb_mysql::DeletePriv,
+            on_user_table,
         ) || self.has_scoped_privilege("", "", tidb_mysql::CreateUserPriv)
-            || (is_role && self.has_scoped_privilege("", "", tidb_mysql::DropRolePriv))
+            || role.is_some_and(|(privilege, _)| self.has_scoped_privilege("", "", privilege))
         {
             return Ok(());
         }
+        let denied = role.map_or(user_text, |(_, text)| text);
         Err(DriverError::from(
-            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&[
-                (if is_role {
-                    "DROP ROLE or CREATE USER"
-                } else {
-                    "CREATE USER"
-                }
-                .to_owned())
-                .into(),
-            ]),
+            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
+                .gen_with_stack_by_args(&[denied.to_owned().into()]),
         ))
     }
 

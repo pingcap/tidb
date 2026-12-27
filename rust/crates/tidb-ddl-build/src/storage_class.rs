@@ -930,7 +930,7 @@ fn get_range_value(text: &str, unsigned: bool, ctx: &tidb_metabuild::Context) ->
     }
     // Go `EvalInt`: a NULL result is not a range value.
     let zone = ctx.get_expr_ctx().get_eval_ctx().time_zone();
-    match value
+    value
         .convert_to_in_context(
             &target,
             &tidb_datatype::ConversionContext::new(
@@ -943,11 +943,7 @@ fn get_range_value(text: &str, unsigned: bool, ctx: &tidb_metabuild::Context) ->
         .ok()
         .filter(|converted| converted.error.is_none())?
         .value
-    {
-        Datum::Int(value) => Some(value),
-        Datum::UInt(value) => Some(value as i64),
-        _ => None,
-    }
+        .int_bits()
 }
 
 #[cfg(test)]

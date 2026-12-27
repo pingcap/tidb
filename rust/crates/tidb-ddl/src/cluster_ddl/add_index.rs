@@ -1894,16 +1894,11 @@ fn check_columnar_index_process_once(
         Ok(_) => return Ok((false, 0, 0)),
     };
     // Get and process info from multiple TiFlash nodes.
-    let int = |datum: &tidb_datatype::Datum| match datum {
-        tidb_datatype::Datum::Int(value) => *value,
-        tidb_datatype::Datum::UInt(value) => *value as i64,
-        _ => 0,
-    };
     let mut not_added_index_cnt = 0;
     let mut added_index_cnt = 0;
     for row in &rows {
-        not_added_index_cnt += int(&row[0]);
-        added_index_cnt += int(&row[1]);
+        not_added_index_cnt += row[0].get_int64();
+        added_index_cnt += row[1].get_int64();
         let err_msg = String::from_utf8_lossy(row[2].go_bytes()).into_owned();
         if !err_msg.is_empty() {
             return Err(DdlPlanError::from(

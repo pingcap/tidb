@@ -29,7 +29,7 @@ pub(crate) mod extract;
 pub(crate) mod session_tz;
 pub(crate) mod time_diff;
 
-use self::calendar::{civil_from_days, days_from_civil, week_core};
+use self::calendar::{civil_from_days, week_core};
 use crate::{Columns, Datum, EvalError};
 
 /// `TIDB_CURRENT_TSO()`: the active transaction's start timestamp, or zero
@@ -501,47 +501,33 @@ pub(crate) fn day_of_month(vals: &[Datum]) -> Result<Datum, EvalError> {
 /// `builtinDayOfWeekSig.evalInt`: Sunday is 1 through Saturday 7; an
 /// invalid zero date warns and is NULL.
 pub(crate) fn day_of_week(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalError> {
-    let [value] = vals else {
-        return Err(EvalError::Unsupported("bad function arity"));
-    };
-    Ok(
-        checked_date_arg(value, cols, tidb_datatype::Time::invalid_zero)?.map_or(
-            Datum::Null,
-            |time| {
-                let (year, month, day) = date_fields(time);
-                Datum::Int((days_from_civil(year, month, day) + 4).rem_euclid(7) + 1)
-            },
-        ),
-    )
+    checked_date_part(vals, cols, tidb_datatype::Time::invalid_zero, |date| date.weekday().sunday_index() + 1)
 }
 
 /// `builtinDayOfYearSig.evalInt`: one-based day within the calendar year;
 /// an invalid zero date warns and is NULL.
 pub(crate) fn day_of_year(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalError> {
-    let [value] = vals else {
-        return Err(EvalError::Unsupported("bad function arity"));
-    };
-    Ok(
-        checked_date_arg(value, cols, tidb_datatype::Time::invalid_zero)?.map_or(
-            Datum::Null,
-            // Go `builtinDayOfYearSig`: `arg.YearDay()`.
-            |time| Datum::Int(i64::from(time.core_time().year_day())),
-        ),
-    )
+    checked_date_part(vals, cols, tidb_datatype::Time::invalid_zero, tidb_datatype::CoreTime::year_day)
 }
 
 /// `builtinWeekDaySig.evalInt`: Monday is 0 through Sunday 6; a zero or
 /// invalid zero date warns and is NULL.
 pub(crate) fn weekday(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalError> {
+    checked_date_part(vals, cols, zero_or_invalid_zero, |date| (date.weekday().sunday_index() + 6) % 7)
+}
+
+/// `part` of the one argument, NULL where [`checked_date_arg`] is.
+fn checked_date_part<T: Into<i64>>(
+    vals: &[Datum],
+    cols: &dyn Columns,
+    rejects: impl FnOnce(tidb_datatype::Time) -> bool,
+    part: impl FnOnce(tidb_datatype::CoreTime) -> T,
+) -> Result<Datum, EvalError> {
     let [value] = vals else {
         return Err(EvalError::Unsupported("bad function arity"));
     };
-    Ok(
-        checked_date_arg(value, cols, zero_or_invalid_zero)?.map_or(Datum::Null, |time| {
-            let (year, month, day) = date_fields(time);
-            Datum::Int((days_from_civil(year, month, day) + 3).rem_euclid(7))
-        }),
-    )
+    Ok(checked_date_arg(value, cols, rejects)?
+        .map_or(Datum::Null, |time| Datum::Int(part(time.core_time()).into())))
 }
 
 /// `builtinQuarterSig.evalInt` = `(date.Month() + 2) / 3`, returning 1-4 for
@@ -755,9 +741,9 @@ pub(crate) fn dayname(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalE
         return Err(EvalError::Unsupported("bad function arity"));
     };
     let time = checked_date_arg(value, cols, tidb_datatype::Time::invalid_zero)?;
-    Ok(time.map(date_fields).map_or(Datum::Null, |(y, m, d)| {
+    Ok(time.map_or(Datum::Null, |time| {
         Datum::new_string_datum(
-            WEEKDAY_NAMES[(days_from_civil(y, m, d) + 4).rem_euclid(7) as usize].to_string(),
+            WEEKDAY_NAMES[time.core_time().weekday().sunday_index() as usize].to_string(),
         )
     }))
 }

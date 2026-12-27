@@ -702,6 +702,15 @@ impl Datum {
         }
     }
 
+    /// [`Self::get_int64`] of an integer, `None` for every other kind.
+    pub const fn int_bits(&self) -> Option<i64> {
+        match self {
+            Self::Int(value) => Some(*value),
+            Self::UInt(value) => Some(*value as i64),
+            _ => None,
+        }
+    }
+
     /// Go `Datum.GetUint64`: the same carrier, unsigned.
     pub fn get_uint64(&self) -> u64 {
         self.get_int64() as u64

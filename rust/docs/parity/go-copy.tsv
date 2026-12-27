@@ -43,7 +43,6 @@ code	tidb-executor-join::close tidb-executor-join::close	136
 code	tidb-executor-join::drain_probe_chunk tidb-executor-join::naaj_residual_matches	144
 code	tidb-executor-join::try_to_match_outers tidb-executor-join::try_to_match_outers	105
 code	tidb-executor::add_function tidb-planner-core-operator-physicalop::with_heavy_cost_function_for_tiflash_prefetch	51
-code	tidb-executor::admin_check_table_plan tidb-planner::delete_targets	40
 code	tidb-executor::build_batch_point_get tidb-executor::build_point_get	132
 code	tidb-executor::build_mem_index_lookup_reader tidb-executor::build_mem_index_merge_reader	119
 code	tidb-executor::build_mem_index_lookup_reader tidb-executor::build_mem_index_reader	152
@@ -73,7 +72,6 @@ code	tidb-planner-core-operator-physicalop::append_extra_handle_col tidb-planner
 code	tidb-planner-core-operator-physicalop::partition_table_scan_to_pb_for_flash tidb-planner-core-operator-physicalop::to_pb	127
 code	tidb-planner::build_compare_materialized_view tidb-planner::build_ddl	177
 code	tidb-planner::build_complete_diff_handle_cols tidb-planner::build_mv_table_pk_handle_cols	103
-code	tidb-planner::build_partial_path_for_mv_index tidb-planner::fill_index_path	102
 code	tidb-planner::get_full_analyze_columns_info tidb-stats-handle-autoanalyze-priorityqueue::current_index_names	50
 code	tidb-planner::index_join_normalized_info tidb-planner::physical_operator_own_info	210
 code	tidb-planner::inject_proj_below_sort tidb-planner::turn_nominal_sort_into_proj	262
@@ -616,7 +614,6 @@ name	throw_err_if_in_mem_or_sys_db	2
 name	tidb_opt_int	2
 name	time_datum	3
 name	time_unit	2
-name	timestamp_diff	2
 name	to_json	2
 name	to_pb_field_type_with_check	2
 name	trace_event	2
@@ -707,13 +704,11 @@ near	tidb-executor::open tidb-executor::open_self	55
 near	tidb-executor::plan_columns tidb-executor::show_next_row_id_exec	54
 near	tidb-executor::remove_record tidb-executor::update_record	81
 near	tidb-expr::cast_arg_as_string_type tidb-expr::wrap_with_cast_as_string	88
-near	tidb-expr::cast_as_json_typed tidb-expr::cast_as_json_value_typed	78
 near	tidb-expr::cast_as_vector_float32 tidb-expr::vector	54
 near	tidb-expr::err_regexp tidb-expr::err_regexp_wrapping_error	47
 near	tidb-expr::json_keys tidb-expr::json_length	87
 near	tidb-expr::log10 tidb-expr::log2	64
 near	tidb-expr::radix_string_bits_bytes tidb-expr::radix_truncated	60
-near	tidb-expr::to_days tidb-expr::to_seconds	113
 near	tidb-expression-aggregation::type_infer_4_avg tidb-expression-aggregation::type_infer_4_sum	138
 near	tidb-funcdep::closure_of_strict tidb-funcdep::in_closure	105
 near	tidb-gocontext::value tikv-client-rs::value	65
@@ -769,10 +764,6 @@ near	tidb-planner-coretestsdk::mock_state_none_column_table tidb-planner-coretes
 near	tidb-planner-costusage::div_cost_ver2 tidb-planner-costusage::mul_cost_ver2	69
 near	tidb-planner-util::build_handle_from_index_row tidb-planner-util::build_partition_handle_from_index_row	74
 near	tidb-planner::check_view_for_found_rows tidb-planner::revalidate_sql_calc_found_rows	88
-near	tidb-planner::delete_targets tidb-planner::single_update_assignments	68
-near	tidb-planner::delete_targets tidb-planner::update_target_columns	62
-near	tidb-planner::remove_locks tidb-planner::remove_union_scans	77
-near	tidb-planner::single_update_assignments tidb-planner::update_target_columns	57
 near	tidb-protocol::write_logical_payload tidb-protocol::write_packet	80
 near	tidb-ranger::points_2_ranges tidb-ranger::points_2_table_ranges	121
 near	tidb-redact::azure_blob_storage_fields tidb-redact::gcs_fields	53
@@ -889,7 +880,6 @@ same	tidb-executor::admits@mem_reader.rs tidb-executor::admits@mem_reader.rs	57
 same	tidb-executor::compare_float64 tidb-expr::compare_real	30
 same	tidb-executor::get_mem_rows_iter@mem_reader.rs tidb-executor::get_mem_rows_iter@mem_reader.rs	73
 same	tidb-executor::new_chunk@record_set.rs tidb-executor::new_chunk@staticrecordset.rs	74
-same	tidb-executor::require_create_user_privilege tidb-executor::require_drop_user_privilege	87
 same	tidb-executor::role_identity@account.rs tidb-executor::role_identity@simple.rs	42
 same	tidb-expr::get_function@builtin_cast.rs tidb-expr::get_function@builtin_cast.rs	73
 same	tidb-expr::get_function@builtin_ilike.rs tidb-expr::get_function@builtin_like.rs	51
@@ -1146,7 +1136,6 @@ tiny	tidb-datatype::to_vec tidb-set::to_list	15
 tiny	tidb-ddl-label::fmt tikv-client-rs::fmt	16
 tiny	tidb-ddl::drop tidb-dxf-importinto::drop	28
 tiny	tidb-deadlockhistory::lock tidb-session::state	21
-tiny	tidb-distsql::int_bits tidb-expr::int_arg	37
 tiny	tidb-domain-serverinfo::session tidb-schemaver::load_session	25	a getter of each type's own locked session
 tiny	tidb-domain::create_file tidb-session::create_file	27
 tiny	tidb-domain::exec_restricted_stmt tidb-session::exec_restricted_stmt	25
@@ -1211,8 +1200,6 @@ type	tidb-datatype::DatumKind tidb-planner::PreparedParameterType	18
 type	tidb-datatype::DecimalError tidb-datatype::DecimalParseError	4
 type	tidb-datatype::MyDecimal tidb-datatype::MyDecimalWords	4
 type	tidb-datatype::PackedTimeParts tidb-datatype::ParsedTime	7
-type	tidb-datatype::PackedTimeParts tidb-expr::TimestampDiffDateTime	7
-type	tidb-datatype::ParsedTime tidb-expr::TimestampDiffDateTime	7
 type	tidb-datatype::ScalarStringValue tidb-executor-aggfuncs::MaxMinKind	11
 type	tidb-datatype::TimezoneParts tidb-datatype::TimezoneSuffix	5
 type	tidb-ddl-label::RegionLabel tikv-client-rs::RegionLabel	4
@@ -1368,7 +1355,6 @@ words	tidb-datatype::decimal_conversion_error tidb-expr::constant_decimal_error	
 words	tidb-datatype::extract_duration_num_with_error tidb-expr::composite_spec	16
 words	tidb-datatype::fix_word_cnt_error@codec.rs tidb-datatype::fix_word_cnt_error@mydecimal.rs	4
 words	tidb-datatype::from_date_checked tidb-datatype::from_parts	9
-words	tidb-datatype::get_int64 tidb-ranger::go_datum_int64_field	8
 words	tidb-datatype::memory_usage tidb-planner-core-operator-physicalop::ci_str_memory_usage	3
 words	tidb-datatype::offset_now tidb-timeutil::zone	10
 words	tidb-datatype::parse_time tidb-expr::parse	5
@@ -1546,7 +1532,6 @@ words	tidb-planner-core-operator-physicalop::point_avg_row_size tidb-planner::sc
 words	tidb-planner-core-operator-physicalop::scale_three_stage_multi_distinct_stats tidb-planner::set_skip_scan_rows	19
 words	tidb-planner-property::hash64 tidb-planner::compute_hash_u64	4
 words	tidb-planner::append_hint_warnings tidb-tblctx::append_error_warning	7
-words	tidb-planner::build tidb-planner::query_visit_info_inner	21
 words	tidb-planner::explain_info_for_encode tidb-planner::render_operator	21
 words	tidb-planner::filter_selectivity tidb-planner::probe_selectivity	11
 words	tidb-planner::finish_cop_task tidb-planner::get_best_index_join_inner_task_by_prop	8

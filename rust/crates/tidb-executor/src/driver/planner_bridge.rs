@@ -24,7 +24,6 @@ pub(crate) use tidb_planner::dml_optimize::update_target_columns;
 pub(crate) use tidb_planner::statement_plan::*;
 use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 
-use super::PlannerCatalogContext;
 use tidb_expr::expr_util::RealFunctionBuilder;
 use tidb_expr::expression::Expression;
 use tidb_hack::{GoCaseCompare, GoToLower};
@@ -91,12 +90,7 @@ pub(crate) fn admin_check_table_plan(
     table_name: &str,
     index: Option<&str>,
 ) -> Result<tidb_planner::plan_builder::admin_check::CheckTable, super::DriverError> {
-    let source = catalog
-        .planner_catalog(current_db, ctx.latest_index_schema())
-        .with_statement_hypo_state(ctx)
-        .with_statement_dirty_tables(ctx)
-        .with_statement_privilege_verifier(ctx)
-        .with_statement_related_tables_for_mdl(ctx);
+    let source = tidb_planner::catalog_ctx::statement_catalog(catalog, current_db, ctx);
     let plan_ids = PlanIdAllocator::new();
     let column_ids = ColumnIdAllocator::new();
     PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, ctx.session_zone())
@@ -337,12 +331,7 @@ pub(crate) fn statistics_usage_before_and_after_logical_optimization(
 > {
     let plan_ids = PlanIdAllocator::new();
     let column_ids = ColumnIdAllocator::new();
-    let source = catalog
-        .planner_catalog(current_database, ctx.latest_index_schema())
-        .with_statement_hypo_state(ctx)
-        .with_statement_dirty_tables(ctx)
-        .with_statement_privilege_verifier(ctx)
-        .with_statement_related_tables_for_mdl(ctx);
+    let source = tidb_planner::catalog_ctx::statement_catalog(catalog, current_database, ctx);
     let session_zone = ctx.session_zone();
     let prune_fallback = |table_id: i64, table_name: &str| {
         tidb_planner::optimize::dynamic_prune_fallback(catalog, ctx, table_id, table_name)

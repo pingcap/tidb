@@ -770,10 +770,8 @@ fn adjust_year_in_place(side: &mut Expression) {
     let Expression::Constant(constant) = side else {
         return;
     };
-    let value = match &constant.value {
-        Datum::Int(value) => *value,
-        Datum::UInt(value) => *value as i64,
-        _ => return,
+    let Some(value) = constant.value.int_bits() else {
+        return;
     };
     if let Ok(adjusted) = tidb_datatype::adjust_year(value, false) {
         constant.value = Datum::Int(adjusted);

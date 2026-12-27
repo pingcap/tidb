@@ -22,28 +22,13 @@ use tidb_planner_core_operator_physicalop::*;
 /// Replaces every `PhysicalUnionScan` by its child (the reader below already
 /// merges the transaction's own rows, and a temporary table's).
 #[must_use]
-pub fn remove_union_scans(mut plan: PhysicalPlan) -> PhysicalPlan {
-    while let PhysicalPlan::UnionScan(_) = &plan {
-        let mut children = std::mem::take(plan.base_mut().children_mut());
-        let Some(child) = children.pop() else {
-            return plan;
-        };
-        plan = child;
-    }
-    let children = std::mem::take(plan.base_mut().children_mut());
-    plan.base_mut()
-        .set_children(children.into_iter().map(remove_union_scans).collect());
-    if let PhysicalPlan::Dml(root) = &mut plan {
-        if let Some(select) = root.select_plan.take() {
-            root.select_plan = Some(remove_union_scans(select));
-        }
-    }
-    plan
+pub fn remove_union_scans(plan: PhysicalPlan) -> PhysicalPlan {
+    remove_operators(plan, |plan| matches!(plan, PhysicalPlan::UnionScan(_)))
 }
 
-/// Replaces every `PhysicalLock` by its child.
-pub(crate) fn remove_locks(mut plan: PhysicalPlan) -> PhysicalPlan {
-    while let PhysicalPlan::Lock(_) = &plan {
+/// Replaces every operator `removed` names by its child.
+fn remove_operators(mut plan: PhysicalPlan, removed: fn(&PhysicalPlan) -> bool) -> PhysicalPlan {
+    while removed(&plan) {
         let mut children = std::mem::take(plan.base_mut().children_mut());
         let Some(child) = children.pop() else {
             return plan;
@@ -52,7 +37,12 @@ pub(crate) fn remove_locks(mut plan: PhysicalPlan) -> PhysicalPlan {
     }
     let children = std::mem::take(plan.base_mut().children_mut());
     plan.base_mut()
-        .set_children(children.into_iter().map(remove_locks).collect());
+        .set_children(children.into_iter().map(|child| remove_operators(child, removed)).collect());
+    if let PhysicalPlan::Dml(root) = &mut plan {
+        if let Some(select) = root.select_plan.take() {
+            root.select_plan = Some(remove_operators(select, removed));
+        }
+    }
     plan
 }
 
@@ -112,7 +102,7 @@ pub fn eliminate_union_scan_and_lock(plan: PhysicalPlan, lock_eligible: bool) ->
     }) {
         set_point_get_lock(&mut plan, lock);
     }
-    remove_locks(remove_union_scans(plan))
+    remove_operators(plan, |plan| matches!(plan, PhysicalPlan::UnionScan(_) | PhysicalPlan::Lock(_)))
 }
 
 /// Go `avoidColumnEvaluatorForProjBelowUnion` (`optimizer.go`, run by

@@ -681,12 +681,12 @@ pub fn table_ranges_to_kv_ranges(
             let low = range
                 .low_val
                 .first()
-                .and_then(int_bits)
+                .and_then(Datum::int_bits)
                 .ok_or(KvRequestBuildError::RangeEncoding)?;
             let high = range
                 .high_val
                 .first()
-                .and_then(int_bits)
+                .and_then(Datum::int_bits)
                 .ok_or(KvRequestBuildError::RangeEncoding)?;
             Ok(encode_handle_key(
                 table_id,
@@ -987,14 +987,6 @@ fn append_ranges(
         );
     }
     Ok(output)
-}
-
-fn int_bits(value: &Datum) -> Option<i64> {
-    match value {
-        Datum::Int(value) => Some(*value),
-        Datum::UInt(value) => Some(*value as i64),
-        _ => None,
-    }
 }
 
 /// Go `SplitRangesAcrossInt64Boundary`

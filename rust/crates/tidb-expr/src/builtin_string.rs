@@ -1005,11 +1005,7 @@ string_class!(
             let Expression::Constant(c2) = &args[2] else {
                 return Err(incorrect_type(text(&args[1])));
             };
-            length = match c2.value {
-                Datum::Int(value) => value,
-                Datum::UInt(value) => value as i64,
-                _ => 0,
-            };
+            length = c2.value.get_int64();
             if length == 0 {
                 return Err(incorrect_type(text(&args[2])));
             }
