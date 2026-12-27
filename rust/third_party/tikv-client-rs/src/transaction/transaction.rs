@@ -132,6 +132,49 @@ fn commit_ts_expired_gap_is_too_large(expired: &kvrpcpb::CommitTsExpired) -> boo
         > MAX_COMMIT_TS_EXPIRED_GAP
 }
 
+/// client-go `actionCommit.handleSingleBatch` over a rejected commit
+/// timestamp: only the primary key's commit is retried with a newer one.
+fn check_commit_ts_rejection(
+    start_ts: u64,
+    keyspace: Keyspace,
+    primary: &Key,
+    batch_is_primary: bool,
+    rejected: &kvrpcpb::CommitTsExpired,
+) -> Result<()> {
+    log::info!(
+        txnStartTS = start_ts,
+        info:% = crate::logutil::hex(rejected);
+        "2PC commitTS rejected by TiKV, retry with a newer commitTS"
+    );
+    // Go codecV2 has already decoded the response key.
+    let primary = primary.clone().truncate_keyspace(keyspace);
+    let primary = <&[u8]>::from(&primary);
+    if batch_is_primary && rejected.key == primary {
+        return Ok(());
+    }
+    log::error!(
+        txnStartTS = start_ts,
+        "key":% = crate::redact::key(&rejected.key),
+        primary:% = crate::redact::key(primary),
+        batchIsPrimary = batch_is_primary;
+        "2PC commitTS rejected by TiKV, but the key is not the primary key"
+    );
+    Err(Error::StringError(
+        "2PC commitTS rejected by TiKV, but the key is not the primary key".to_owned(),
+    ))
+}
+
+/// "Do not retry for a txn which has a too large MinCommitTs".
+fn check_min_commit_ts_gap(rejected: &kvrpcpb::CommitTsExpired) -> Result<()> {
+    if commit_ts_expired_gap_is_too_large(rejected) {
+        return Err(Error::StringError(format!(
+            "2PC MinCommitTS is too large, we got MinCommitTS: {}, and AttemptedCommitTS: {}",
+            rejected.min_commit_ts, rejected.attempted_commit_ts
+        )));
+    }
+    Ok(())
+}
+
 fn prewrite_min_commit_ts(start_ts: u64, for_update_ts: u64, managed_min_commit_ts: u64) -> u64 {
     if for_update_ts > 0 && for_update_ts >= managed_min_commit_ts {
         for_update_ts.wrapping_add(1)
@@ -10806,35 +10849,12 @@ impl<PdC: PdClient> Committer<PdC> {
                 return Ok(false);
             };
             if let Some(expired) = key_error.commit_ts_expired.as_ref() {
-                log::info!(
-                    txnStartTS = self.start_version.version(),
-                    info:% = crate::logutil::hex(expired);
-                    "2PC commitTS rejected by TiKV, retry with a newer commitTS"
-                );
                 let primary = self.primary_key.as_ref().ok_or(Error::NoPrimaryKey)?;
-                let logical_primary = primary.clone().truncate_keyspace(self.keyspace);
-                if !batch.is_primary || expired.key.as_slice() != <&[u8]>::from(&logical_primary) {
-                    log::error!(
-                        txnStartTS = self.start_version.version(),
-                        "key":% = crate::redact::key(&expired.key),
-                        primary:% = crate::redact::key(<&[u8]>::from(&logical_primary)),
-                        batchIsPrimary = batch.is_primary;
-                        "2PC commitTS rejected by TiKV, but the key is not the primary key"
-                    );
-                    return Err(Error::StringError(
-                        "2PC commitTS rejected by TiKV, but the key is not the primary key"
-                            .to_owned(),
-                    ));
-                }
+                check_commit_ts_rejection(self.start_version.version(), self.keyspace, primary, batch.is_primary, expired)?;
                 // The primary lock still exists, so earlier commit attempts did not succeed.
                 self.undetermined = false;
                 send_failed.store(false, atomic::Ordering::SeqCst);
-                if commit_ts_expired_gap_is_too_large(expired) {
-                    return Err(Error::StringError(format!(
-                        "2PC MinCommitTS is too large, we got MinCommitTS: {}, and AttemptedCommitTS: {}",
-                        expired.min_commit_ts, expired.attempted_commit_ts
-                    )));
-                }
+                check_min_commit_ts_gap(expired)?;
                 let commit_timestamp = match self.prepare_txn_file_commit_timestamp().await {
                     Ok(commit_timestamp) => commit_timestamp,
                     Err(error) => {
@@ -11854,56 +11874,27 @@ impl<PdC: PdClient> Committer<PdC> {
             ) {
                 Ok(commit_version) => return Ok(commit_version),
                 Err(Error::ExtractedErrors(mut errors)) => match errors.pop() {
-                    Some(Error::KeyError(key_err)) => {
-                        if let Some(expired) = key_err.commit_ts_expired {
-                            // Ref: https://github.com/tikv/client-go/blob/tidb-8.5/txnkv/transaction/commit.go
-                            log::info!(
-                                txnStartTS = self.start_version.version(),
-                                info:% = crate::logutil::hex(&expired);
-                                "2PC commitTS rejected by TiKV, retry with a newer commitTS"
-                            );
-
-                            let primary_key = self.primary_key.as_ref().unwrap();
-                            // Go codecV2 has already decoded the response key.
-                            let logical_primary = primary_key.clone().truncate_keyspace(self.keyspace);
-                            if <&[u8]>::from(&logical_primary) != expired.key.as_slice() {
-                                log::error!(
-                                    txnStartTS = self.start_version.version(),
-                                    key:% = crate::redact::key(&expired.key),
-                                    primary:% = crate::redact::key(primary_key),
-                                    batchIsPrimary = true;
-                                    "2PC commitTS rejected by TiKV, but the key is not the primary key"
-                                );
-                                return Err(Error::StringError("2PC commitTS rejected by TiKV, but the key is not the primary key".to_string()));
+                    Some(Error::CommitTsExpired(expired)) => {
+                        let primary_key = self.primary_key.as_ref().ok_or(Error::NoPrimaryKey)?;
+                        check_commit_ts_rejection(self.start_version.version(), self.keyspace, primary_key, true, &expired)?;
+                        // The primary lock proves that earlier commit
+                        // attempts did not succeed.
+                        self.undetermined = false;
+                        check_min_commit_ts_gap(&expired)?;
+                        // client-go's actionCommit retry allocates a fresh
+                        // timestamp and updates CommitVersion in place. The
+                        // initial schema, lifetime, and upper-bound checks
+                        // are deliberately not repeated at this boundary.
+                        // client-go `actionCommit` retries on its batch
+                        // Backoffer, whose ctx the commit's sends set.
+                        commit_version = match &source_retry_owner {
+                            Some(owner) => self.get_timestamp_for_commit_with_bo_blocking(&mut *crate::go::block_on(owner.lock()))?,
+                            None => {
+                                let max_sleep = COMMIT_MAX_BACKOFF.load(atomic::Ordering::Relaxed);
+                                self.get_timestamp_for_commit_with_bo_blocking(&mut self.new_txn_backoffer(bo, max_sleep))?
                             }
-                            // The primary lock proves that earlier commit
-                            // attempts did not succeed.
-                            self.undetermined = false;
-
-                            // Do not retry for a txn which has a too large min_commit_ts.
-                            // 3600000 << 18 = 943718400000
-                            if commit_ts_expired_gap_is_too_large(&expired) {
-                                let msg = format!("2PC min_commit_ts is too large, we got min_commit_ts: {}, and attempted_commit_ts: {}",
-                                                     expired.min_commit_ts, expired.attempted_commit_ts);
-                                return Err(Error::StringError(msg));
-                            }
-                            // client-go's actionCommit retry allocates a fresh
-                            // timestamp and updates CommitVersion in place. The
-                            // initial schema, lifetime, and upper-bound checks
-                            // are deliberately not repeated at this boundary.
-                            // client-go `actionCommit` retries on its batch
-                            // Backoffer, whose ctx the commit's sends set.
-                            commit_version = match &source_retry_owner {
-                                Some(owner) => self.get_timestamp_for_commit_with_bo_blocking(&mut *crate::go::block_on(owner.lock()))?,
-                                None => {
-                                    let max_sleep = COMMIT_MAX_BACKOFF.load(atomic::Ordering::Relaxed);
-                                    self.get_timestamp_for_commit_with_bo_blocking(&mut self.new_txn_backoffer(bo, max_sleep))?
-                                }
-                            };
-                            continue;
-                        } else {
-                            return Err(Error::KeyError(key_err));
-                        }
+                        };
+                        continue;
                     }
                     Some(err) => return Err(err),
                     None => unreachable!(),
@@ -11959,6 +11950,8 @@ impl<PdC: PdClient> Committer<PdC> {
         }
 
         let start_version = self.start_version.clone();
+        let start_ts = start_version.version();
+        let keyspace = self.keyspace;
         let mutations_len = self.mutations.len();
         let primary_batch = std::mem::take(&mut self.primary_commit_batch);
         let primary_only = mutations_len <= primary_batch.len().max(1);
@@ -12050,7 +12043,7 @@ impl<PdC: PdClient> Committer<PdC> {
                 self.keyspace,
                 lock_resolver_context,
             );
-        if let Some(owner) = source_retry_owner {
+        let committed = if let Some(owner) = source_retry_owner {
             plan.source_retry_owner(Arc::clone(&owner))
                 .retry_multi_region_with_source_retry_owner(
                     self.options.retry_options.region_backoff,
@@ -12058,14 +12051,19 @@ impl<PdC: PdClient> Committer<PdC> {
                 )
                 .extract_error()
                 .plan()
-                .execute_once_blocking()?;
+                .execute_once_blocking()
         } else {
             plan.retry_multi_region(self.options.retry_options.region_backoff)
                 .extract_error()
                 .plan()
-                .execute_once_blocking()?;
+                .execute_once_blocking()
+        };
+        if let Err(Error::ExtractedErrors(errors)) = &committed {
+            if let Some(Error::CommitTsExpired(rejected)) = errors.last() {
+                check_commit_ts_rejection(start_ts, keyspace, &primary_key, false, rejected)?;
+            }
         }
-        Ok(())
+        committed.map(drop)
     }
 
 
@@ -25619,6 +25617,60 @@ mod tests {
         assert_eq!(tagger_calls.load(Ordering::SeqCst), 1);
         assert_eq!(schema_checks.load(Ordering::SeqCst), 1);
         assert_eq!(upper_bound_checks.load(Ordering::SeqCst), 1);
+    }
+
+    /// Go `actionCommit.handleSingleBatch` compares the key TiKV sent before
+    /// `ExtractKeyErr` redacts it, so a pushed primary lock is retried under
+    /// `tidb_redact_log` too (its default), and another key's is not.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn source_commit_ts_expired_is_retried_with_redaction_enabled() {
+        struct DisableRedaction;
+        impl Drop for DisableRedaction {
+            fn drop(&mut self) {
+                crate::redact::set_redact_log_enabled(false);
+            }
+        }
+        let _disable = DisableRedaction;
+        crate::redact::set_redact_log_enabled(true);
+        for (rejected, sent) in [("k", 2), ("other", 1)] {
+            let requests = Arc::new(AtomicUsize::new(0));
+            let captured = Arc::clone(&requests);
+            let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(move |request| {
+                let request = request
+                    .downcast_ref::<kvrpcpb::CommitRequest>()
+                    .expect("primary commit sends Commit");
+                let error = (captured.fetch_add(1, Ordering::SeqCst) == 0).then(|| {
+                    Box::new(kvrpcpb::KeyError {
+                        commit_ts_expired: Some(kvrpcpb::CommitTsExpired {
+                            start_ts: 1,
+                            attempted_commit_ts: request.commit_version,
+                            key: rejected.into(),
+                            min_commit_ts: request.commit_version + 1,
+                        }),
+                        ..Default::default()
+                    })
+                });
+                Ok(Box::new(kvrpcpb::CommitResponse { error, ..Default::default() }) as Box<dyn Any>)
+            })));
+            rpc.set_timestamp(Timestamp::from_version(9));
+            let mut committer = source_test_committer(
+                rpc,
+                Some(Key::from(b"k".to_vec())),
+                vec![source_test_mutation("k", kvrpcpb::Op::Put)],
+                TransactionOptions::new_optimistic(),
+                CommitSettings::default(),
+            );
+            let committed = committer.commit_primary_with_retry().await;
+            assert_eq!(requests.load(Ordering::SeqCst), sent, "{committed:?}");
+            match committed {
+                Ok(version) => assert_eq!((version.version(), rejected), (9, "k")),
+                Err(error) => assert_eq!(
+                    error.to_string(),
+                    "2PC commitTS rejected by TiKV, but the key is not the primary key"
+                ),
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
