@@ -2381,6 +2381,13 @@ func (e *SimpleExec) executeGrantRole(ctx context.Context, s *ast.GrantRoleStmt)
 // Should cover same internal mysql.* tables as DROP USER, so this function is very similar
 func (e *SimpleExec) executeRenameUser(s *ast.RenameUserStmt) error {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
+	checker := privilege.GetPrivilegeManager(e.Ctx())
+	if checker == nil {
+		return errors.New("could not load privilege checker")
+	}
+	activeRoles := e.Ctx().GetSessionVars().ActiveRoles
+	hasSystemUserPriv := checker.RequestDynamicVerification(activeRoles, "SYSTEM_USER", false)
+	hasRestrictedUserPriv := checker.RequestDynamicVerification(activeRoles, "RESTRICTED_USER_ADMIN", false)
 	var failedUser string
 	sysSession, err := e.GetSysSession()
 	defer e.ReleaseSysSession(ctx, sysSession)
@@ -2410,6 +2417,15 @@ func (e *SimpleExec) executeRenameUser(s *ast.RenameUserStmt) error {
 		if !exists {
 			failedUser = oldUser.String() + " TO " + newUser.String() + " old did not exist"
 			break
+		}
+
+		// Same as ALTER USER and DROP USER: an account with SYSTEM_USER (or SUPER) can only be renamed by
+		// a user who has SYSTEM_USER or SUPER. RESTRICTED_USER_ADMIN also counts for simplicity.
+		if !(hasSystemUserPriv || hasRestrictedUserPriv) && checker.RequestDynamicVerificationWithUser(ctx, "SYSTEM_USER", false, oldUser) {
+			return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SYSTEM_USER or SUPER")
+		}
+		if sem.IsEnabled() && !hasRestrictedUserPriv && checker.RequestDynamicVerificationWithUser(ctx, "RESTRICTED_USER_ADMIN", false, oldUser) {
+			return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_USER_ADMIN")
 		}
 
 		exists, _, _, err = userExistsInternal(ctx, sqlExecutor, newUser.Username, newUser.Hostname)

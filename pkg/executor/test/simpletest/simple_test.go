@@ -527,6 +527,39 @@ func TestUser(t *testing.T) {
 
 	tk.MustQuery("select user from mysql.user where user='engineering' and host = 'india'").Check(testkit.Rows())
 	tk.MustQuery("select user from mysql.user where user='engineering' and host = 'us'").Check(testkit.Rows())
+
+	// An account with SYSTEM_USER or SUPER can only be modified by a user who has one of them.
+	tk.MustExec("create user user_admin, sys_admin, normal_u, sys_u, super_u@localhost, role_u")
+	tk.MustExec("create role super_role")
+	tk.MustExec("grant create user on *.* to user_admin, sys_admin")
+	tk.MustExec("grant system_user on *.* to sys_admin, sys_u")
+	tk.MustExec("grant super on *.* to super_u@localhost, super_role")
+	tk.MustExec("grant super_role to role_u")
+	tk.MustExec("set default role all to role_u")
+	userAdmin := testkit.NewTestKit(t, store)
+	require.NoError(t, userAdmin.Session().Auth(&auth.UserIdentity{Username: "user_admin", Hostname: "localhost"}, nil, nil, nil))
+	allAccounts := tk.MustQuery("select user, host, authentication_string from mysql.user order by user, host").Rows()
+	for _, sql := range []string{
+		"rename user root to new_u",
+		"rename user sys_u to new_u",
+		"rename user super_u@localhost to new_u",
+		"rename user super_u@LOCALHOST to new_u",
+		"rename user role_u to new_u",
+		"rename user super_role to new_u",
+		// Nothing is renamed if one of the accounts is not allowed.
+		"rename user normal_u to normal_u2, root to new_u",
+	} {
+		userAdmin.MustContainErrMsg(sql, "[planner:1227]Access denied; you need (at least one of) the SYSTEM_USER or SUPER privilege(s) for this operation")
+	}
+	tk.MustQuery("select user, host, authentication_string from mysql.user order by user, host").Check(allAccounts)
+	userAdmin.MustGetErrCode("rename user not_exist to new_u", mysql.ErrCannotUser)
+	userAdmin.MustExec("rename user normal_u to normal_u2")
+
+	sysAdmin := testkit.NewTestKit(t, store)
+	require.NoError(t, sysAdmin.Session().Auth(&auth.UserIdentity{Username: "sys_admin", Hostname: "localhost"}, nil, nil, nil))
+	sysAdmin.MustExec("rename user sys_u to sys_u2, super_u@localhost to super_u2@localhost")
+	tk.MustQuery("select user from mysql.user where user in ('normal_u2', 'sys_u2', 'super_u2') order by user").
+		Check(testkit.Rows("normal_u2", "super_u2", "sys_u2"))
 }
 
 func TestAlterUserPreservesRequire(t *testing.T) {
