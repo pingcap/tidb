@@ -726,7 +726,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
 
     /// What Go's admin index executors reach through `sctx`: the
     /// statement, its store's coprocessor client and `GetStore()`.
-    fn admin_index_context(&mut self) -> Result<crate::admin_index_exec::AdminIndexContext, DriverError> {
+    fn admin_index_context(&mut self, database: String) -> Result<crate::admin_index_exec::AdminIndexContext, DriverError> {
         let ctx = self.statement_context(true);
         let store = crate::statement_store(&ctx);
         let client = store
@@ -736,7 +736,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             .kv_storage()
             .ok_or_else(|| DriverError::unsupported("the store begins no new transaction"))?;
         let (init_cap, max_chunk_size) = ctx.executor_chunk_sizes();
-        Ok(crate::admin_index_exec::AdminIndexContext { ctx, client, kv_storage, init_cap, max_chunk_size })
+        Ok(crate::admin_index_exec::AdminIndexContext { ctx, database, client, kv_storage, init_cap, max_chunk_size })
     }
 
     /// Go `RecoverIndexExec`: `ADDED_COUNT` and `SCAN_COUNT` for the rows
@@ -750,7 +750,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         let table =
             self.with_catalog_mut(|catalog| Ok(admin_index_table_mut(catalog, &database, &name, &index)?.clone()))?;
         let table_name = table.name().to_owned();
-        let admin = self.admin_index_context()?;
+        let admin = self.admin_index_context(database)?;
         let mut exec = crate::admin_index_exec::RecoverIndexExec::build(admin, table, &index)
             .ok_or_else(|| secondary_index_not_found(&index, &table_name))?;
         let (added, scanned) = exec.next().map_err(DriverError::from)?;
@@ -790,7 +790,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             Ok((table.clone(), table_name))
         })?;
         let (table, table_name) = removed;
-        let admin = self.admin_index_context()?;
+        let admin = self.admin_index_context(database)?;
         let mut exec = crate::admin_index_exec::CleanupIndexExec::build(admin, table, &index)
             .ok_or_else(|| secondary_index_not_found(&index, &table_name))?;
         let removed = exec.next().map_err(DriverError::from)?;

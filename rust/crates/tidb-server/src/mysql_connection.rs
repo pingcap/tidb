@@ -3532,7 +3532,11 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         Some(SqlQueryError::from(
                             tidb_sqlkiller::memory_exceed_for_query(engine.connection_id()),
                         ))
-                    } else if statement.bound_params_too_large {
+                    } else if statement.bound_params_too_large || {
+                        // The session's limit may be lower than when the data came.
+                        let limit = engine.max_allowed_packet().unwrap_or(DEFAULT_MAX_ALLOWED_PACKET);
+                        statement.bound_params.iter().flatten().any(|bound| bound.len() > limit)
+                    } {
                         Some(SqlQueryError::from(
                             tidb_terror::MysqlError::from_terror(
                                 &tidb_server_err::servererr_errors::ERR_NET_PACKET_TOO_LARGE

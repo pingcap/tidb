@@ -1916,6 +1916,10 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         self.session.ddl_preserves_transaction(stmt)
     }
 
+    fn check_local_temporary_ddl(&self, stmt: &Stmt) -> Result<(), tidb_driver_error::DriverError> {
+        self.session.check_local_temporary_ddl(stmt)
+    }
+
     fn exec_statement_parsed(
         &mut self,
         stmt: Stmt,

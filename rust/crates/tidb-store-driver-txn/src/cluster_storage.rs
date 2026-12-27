@@ -1389,6 +1389,10 @@ impl ClusterSnapshot for SwappableSnapshot {
     fn start_ts(&self) -> u64 {
         self.bound().map_or(0, |snapshot| snapshot.start_ts())
     }
+
+    fn activate(&self) -> Result<(), StorageError> {
+        self.bound().map_or(Ok(()), |snapshot| snapshot.activate())
+    }
 }
 
 /// Go `KVTxn.GetSnapshot()` / `GetSnapshotWithStmtReadTS`: a snapshot whose
@@ -1481,6 +1485,10 @@ impl ClusterSnapshot for CommittedOnlySnapshot {
 
     fn start_ts(&self) -> u64 {
         self.inner().start_ts()
+    }
+
+    fn activate(&self) -> Result<(), StorageError> {
+        self.inner().activate()
     }
 }
 
@@ -1582,6 +1590,10 @@ impl ClusterSnapshot for CacheTableSnapshot {
 
     fn start_ts(&self) -> u64 {
         self.snapshot.start_ts()
+    }
+
+    fn activate(&self) -> Result<(), StorageError> {
+        self.snapshot.activate()
     }
 }
 

@@ -1307,6 +1307,8 @@ pub struct ResolvedTables {
     /// Every name is an ordinary stored table (Go
     /// `planCacheSnapshotVersions`' condition).
     all_stored: bool,
+    /// One of the tables' databases is read-only.
+    read_only_schema: bool,
 }
 
 impl ResolvedTables {
@@ -1329,6 +1331,9 @@ impl ResolvedTables {
                 .collect(),
             has_temporary: false,
             all_stored: !tables.is_empty() && tables.len() == statement.table_keys.len(),
+            read_only_schema: statement.table_keys.iter().any(|key| {
+                catalog.schema_by_name(tidb_infoschema::CatalogTableKeyRef::database_key(key)).is_some_and(|database| database.read().read_only)
+            }),
             tables,
         };
         for entry in &resolved.tables {
@@ -1429,6 +1434,9 @@ pub struct PlanCacheStmt {
     pub contains_sequence_functions: bool,
     /// Go `IsReadOnly(stmt.PreparedAst.Stmt, vars)`.
     pub read_only: bool,
+    /// Go `PlanCacheStmt.schemaReadOnlyTarget`: "A statement that neither
+    /// writes nor locks has no target to recheck".
+    pub schema_read_only_target: bool,
     /// Go `PlanCacheStmt.exactDecimalParamOffsets`: the parameters whose
     /// DECIMAL precision and scale a cached plan requires exactly.
     pub exact_decimal_param_offsets: Vec<usize>,
@@ -1498,6 +1506,7 @@ impl PlanCacheStmt {
             table_names,
             contains_sequence_functions: crate::plan_cache_utils::statement_contains_sequence_functions(stmt),
             read_only: stmt.is_read_only(true),
+            schema_read_only_target: crate::preprocess::stmt_may_have_schema_read_only_target(stmt),
             exact_decimal_param_offsets: Vec::new(),
         }
     }
@@ -1522,6 +1531,13 @@ impl PlanCacheStmt {
                 tables
             }
         }
+    }
+
+    /// Whether the statement writes or locks, and one of its tables is in a
+    /// read-only database.
+    #[must_use]
+    pub fn may_write_read_only_schema(&self, catalog: &SessionExtendedInfoSchema) -> bool {
+        self.schema_read_only_target && self.resolve_tables(catalog).read_only_schema
     }
 
     /// Go `planCachePreprocess`'s `stmt.snapshotVersion` (40c5806c3f6): a

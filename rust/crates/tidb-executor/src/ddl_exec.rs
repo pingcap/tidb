@@ -153,6 +153,8 @@ pub trait DdlExec {
     fn validate_snapshot_write(&self, stmt: &Stmt) -> Result<(), DriverError>;
     /// Whether Go `DDLExec.Next` returns before `NewTxnInStmt`.
     fn ddl_preserves_transaction(&self, stmt: &Stmt) -> bool;
+    /// See [`TemporaryTableDdlExec::check_local_temporary_ddl`].
+    fn check_local_temporary_ddl(&self, stmt: &Stmt) -> Result<(), DriverError>;
     /// Go `ExecStmt.Exec` for a DDL the session answers itself.
     fn exec_statement_parsed(&mut self, stmt: Stmt, sql: &str) -> Result<StmtOutput, DriverError>;
     /// The auto-increment id the statement generated.
@@ -376,6 +378,7 @@ pub trait DdlExec {
         // at a fresh timestamp and unbinding afterwards.
         let resolved = self.probe_cluster_view(stmt)?;
         if let Some((database, or_replace, info)) = resolved {
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/afterCreateViewPreprocess", &mut ());
             // Go `executeCreateView` starts an empty transaction for the job.
             self.record_new_txn_in_stmt();
             self.run_create_view(sql, stmt, &database, info.name.original(), or_replace, &info)
@@ -477,6 +480,7 @@ pub trait DdlExec {
         // Go `DDLExec.is`: the information schema the statement was built
         // against.
         let stmt_schema_ver = self.published_catalog().schema_meta_version();
+        self.check_local_temporary_ddl(parsed).map_err(map_error)?;
         // Go `DDLExec.Next`'s `NewTxnInStmt` (`executor/ddl.go:151`).
         self.new_txn_in_stmt()?;
         self.record_new_txn_in_stmt();
@@ -673,6 +677,7 @@ pub trait DdlExec {
         // Session::run then owns the session-local table operation and
         // observation, its compile taking the node's plan.
         self.validate_snapshot_write(parsed).map_err(map_error)?;
+        self.check_local_temporary_ddl(parsed).map_err(map_error)?;
         if !self.ddl_preserves_transaction(parsed) {
             self.new_txn_in_stmt()?;
         }
@@ -705,6 +710,13 @@ pub trait TemporaryTableDdlExec:
     /// Whether `schema`.`name` is one of the session's LOCAL temporary
     /// tables (Go `SessionTables.TableByName`).
     fn has_local_temporary_table(&self, schema: &str, name: &str) -> bool;
+
+    /// Go `checkLatestSchemaReadOnly(sctx, database)`.
+    ///
+    /// # Errors
+    ///
+    /// `ErrSchemaInReadOnlyMode`.
+    fn check_latest_schema_read_only(&self, database: &str) -> Result<(), DriverError>;
 
     /// The session's infoschema (Go `sctx.GetInfoSchema()`).
     fn session_info_schema(
@@ -778,6 +790,31 @@ pub trait TemporaryTableDdlExec:
             return DdlExecNext::Job;
         }
         DdlExecNext::DropTableJob { persistent, local }
+    }
+
+    /// What Go `DDLExec.Next` checks before `NewTxnInStmt`: the latest
+    /// schema of each LOCAL temporary table `stmt` creates, drops ("Validate
+    /// all local targets before dropping any of them.") or truncates.
+    ///
+    /// # Errors
+    ///
+    /// `ErrSchemaInReadOnlyMode`.
+    fn check_local_temporary_ddl(&self, stmt: &Stmt) -> Result<(), DriverError> {
+        let Stmt::Ddl(ddl) = stmt else {
+            return Ok(());
+        };
+        let check = |path: &[tidb_ast::Name]| {
+            let (schema, _) = tidb_infoschema::split_table_path_pub(path, &self.session_vars().current_db)?;
+            self.check_latest_schema_read_only(schema)
+        };
+        match &**ddl {
+            DdlStmt::CreateTable(create) if create.temporary == tidb_ast::CreateTableTemporary::Local => check(&create.name),
+            DdlStmt::DropTable(drop) => {
+                drop.names.iter().filter(|path| self.local_temporary_path(path)).try_for_each(|path| check(path))
+            }
+            DdlStmt::TruncateTable(path) if self.local_temporary_path(path) => check(path),
+            _ => Ok(()),
+        }
     }
 
     /// Whether Go `DDLExec.Next` returns before `sessiontxn.NewTxnInStmt`

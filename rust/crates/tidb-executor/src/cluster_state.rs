@@ -578,8 +578,15 @@ use tidb_charset::Collation;
         let login_username = self.user.as_deref().map(|user| user.username.as_str());
         let has_process = self.has_process;
         let own_connection = self.own_process_id;
-        let transactions: Vec<_> = registry
-            .transaction_snapshot()
+        let mut transactions = registry.transaction_snapshot();
+        // Go: "Internal SQL requests have no authenticated user, including on
+        // remote TiDB coprocessors. Only these requests need internal write
+        // transactions for database read-only draining; preserve
+        // client-visible TIDB_TRX rows."
+        if login_username.is_none() {
+            transactions.extend(registry.internal_transaction_snapshot());
+        }
+        let transactions: Vec<_> = transactions
             .into_iter()
             .map(|mut transaction| {
                 // Go `ExecuteStmt` returns the record set before any row is

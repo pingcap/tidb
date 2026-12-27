@@ -192,6 +192,8 @@ fn limit_pb(count: u64) -> tipb::Executor {
 /// and the storage new transactions begin on.
 pub struct AdminIndexContext {
     pub(crate) ctx: crate::StmtContext,
+    /// The table's database.
+    pub(crate) database: String,
     pub(crate) client: Arc<dyn tidb_kv::Client>,
     pub(crate) kv_storage: Arc<dyn KvStorage>,
     pub(crate) init_cap: usize,
@@ -199,6 +201,12 @@ pub struct AdminIndexContext {
 }
 
 impl AdminIndexContext {
+    /// Go `activateSchemaReadOnlyWrite(sctx, table)`. The executors ask once
+    /// for all partitions of the table, which share its ID.
+    fn activate_schema_read_only_write(&self, table: &TableCommon) -> Result<(), ExecError> {
+        self.ctx.activate_schema_read_only_write(table.read_meta().id, &self.database).map_err(ExecError::Mysql)
+    }
+
     /// One DAG request over `key_ranges` at `start_ts`, kept in order
     /// (`distsql.Select`).
     fn select(
@@ -348,6 +356,7 @@ impl RecoverIndexExec {
             .get_partition_info()
             .map(|pi| pi.read().definitions.snapshot().iter().map(|def| def.id).collect())
             .unwrap_or_default();
+        self.admin.activate_schema_read_only_write(&self.table)?;
         if partitions.is_empty() {
             return self.backfill_index();
         }
@@ -622,6 +631,7 @@ impl CleanupIndexExec {
             .get_partition_info()
             .map(|pi| pi.read().definitions.snapshot().iter().map(|def| def.id).collect())
             .unwrap_or_default();
+        self.admin.activate_schema_read_only_write(&self.table)?;
         if !partitions.is_empty() && !self.index.read().global {
             for id in partitions {
                 self.physical_id = id;

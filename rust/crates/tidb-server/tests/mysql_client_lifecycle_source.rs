@@ -2204,7 +2204,7 @@ struct LongDataSession {
     bound: Arc<Mutex<Vec<Vec<BoundValue>>>>,
     long_data_quota: Option<i64>,
     long_data_consumed: Option<Arc<Mutex<i64>>>,
-    max_allowed_packet: Option<usize>,
+    max_allowed_packet: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl QuerySession for LongDataSession {
@@ -2264,7 +2264,7 @@ impl QuerySession for LongDataSession {
     }
 
     fn max_allowed_packet(&self) -> Option<usize> {
-        self.max_allowed_packet
+        self.max_allowed_packet.as_ref().map(|limit| limit.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     fn connection_id(&self) -> u64 {
@@ -2276,7 +2276,7 @@ struct LongDataFactory {
     bound: Arc<Mutex<Vec<Vec<BoundValue>>>>,
     long_data_quota: Option<i64>,
     long_data_consumed: Option<Arc<Mutex<i64>>>,
-    max_allowed_packet: Option<usize>,
+    max_allowed_packet: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl QuerySessionFactory for LongDataFactory {
@@ -2287,7 +2287,7 @@ impl QuerySessionFactory for LongDataFactory {
             bound: Arc::clone(&self.bound),
             long_data_quota: self.long_data_quota,
             long_data_consumed: self.long_data_consumed.as_ref().map(Arc::clone),
-            max_allowed_packet: self.max_allowed_packet,
+            max_allowed_packet: self.max_allowed_packet.clone(),
         })
     }
 }
@@ -2853,6 +2853,8 @@ fn test_stmt_send_long_data_max_allowed_packet() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let bound = Arc::new(Mutex::new(Vec::new()));
+    let limit = Arc::new(std::sync::atomic::AtomicUsize::new(1024));
+    let worker_limit = Arc::clone(&limit);
     let tracker = Arc::new(ConnectionTracker::default());
     let worker_bound = Arc::clone(&bound);
     let worker_tracker = Arc::clone(&tracker);
@@ -2862,7 +2864,7 @@ fn test_stmt_send_long_data_max_allowed_packet() {
             bound: worker_bound,
             long_data_quota: None,
             long_data_consumed: None,
-            max_allowed_packet: Some(1024),
+            max_allowed_packet: Some(worker_limit),
         };
         serve_mysql_connection(
             stream,
@@ -2913,6 +2915,18 @@ fn test_stmt_send_long_data_max_allowed_packet() {
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0, "EXECUTE after RESET succeeds");
     assert_eq!(bound.lock().unwrap().len(), 1);
+
+    // Go `CheckLongDataSize`: EXECUTE measures what is bound against the
+    // limit in force now, which may be lower than when the data came.
+    write_packet(&mut client, 0, &send_long_data_command(statement_id, 1, &vec![b'e'; 1000]));
+    assert_no_pending_packet(&timeout_side, &mut reader, "after a chunk within the limit");
+    limit.store(999, std::sync::atomic::Ordering::SeqCst);
+    write_packet(&mut client, 0, &execute);
+    reader.set_sequence(1);
+    let error = reader.read_packet().unwrap();
+    assert_eq!(error[0], 0xff, "EXECUTE must return an ERR packet");
+    assert_eq!(u16::from_le_bytes([error[1], error[2]]), 1153);
+    assert_eq!(bound.lock().unwrap().len(), 1, "the oversized parameter skips the write");
     write_packet(&mut client, 0, &[COM_QUIT]);
     worker.join().unwrap();
 }

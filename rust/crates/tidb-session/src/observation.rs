@@ -438,6 +438,7 @@ impl Session {
             .map(|spent| (spent.cop_stats, spent.phases))
             .unwrap_or_default();
         self.statement_handles.compile_failed = false;
+        self.statement_handles.ends_by_rollback = false;
         self.statement_handles.extra_warnings.clear();
         self.statement_observation = Some(StatementObservation {
             source,

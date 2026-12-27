@@ -80,6 +80,34 @@ pub trait SessionContext: Send + Sync {
     fn contains_internal_session(&self) -> bool;
     /// Attempts to register the context, returning whether it is registered.
     fn store_internal_session(&self) -> bool;
+    /// Go `ctx.SetValue(schemaReadOnlyBypassKey{}, databases)`, answering
+    /// the previous value (see [`SchemaReadOnlyBypass`]).
+    fn swap_schema_read_only_bypass(&self, databases: Vec<String>) -> Vec<String> {
+        databases
+    }
+}
+
+/// Go `privilege.WithInternalSchemaReadOnlyBypass` (bf712cf67f6):
+/// "authorizes a trusted internal operation for the specified databases. The
+/// caller must authorize the parent operation and restore the previous value
+/// before returning a pooled session" — dropping this restores it.
+#[must_use = "dropping it ends the authorization"]
+pub struct SchemaReadOnlyBypass<'a, C: SessionContext + ?Sized> {
+    context: &'a C,
+    previous: Vec<String>,
+}
+
+impl<'a, C: SessionContext + ?Sized> SchemaReadOnlyBypass<'a, C> {
+    /// Authorizes `context` for `databases`, lower-case names.
+    pub fn new(context: &'a C, databases: Vec<String>) -> Self {
+        Self { context, previous: context.swap_schema_read_only_bypass(databases) }
+    }
+}
+
+impl<C: SessionContext + ?Sized> Drop for SchemaReadOnlyBypass<'_, C> {
+    fn drop(&mut self) {
+        self.context.swap_schema_read_only_bypass(std::mem::take(&mut self.previous));
+    }
 }
 
 trait OwnerHook<C: SessionContext + ?Sized>: Send + Sync {

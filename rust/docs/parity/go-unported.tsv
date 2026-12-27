@@ -23,7 +23,7 @@ func	pkg/dxf/importinto/taskinfo	3
 func	pkg/dxf/operator	1
 func	pkg/errctx	1
 func	pkg/errno	1
-func	pkg/executor	273
+func	pkg/executor	272
 func	pkg/executor/aggfuncs	59
 func	pkg/executor/aggregate	4
 func	pkg/executor/importer	8
@@ -111,7 +111,7 @@ func	pkg/resourcemanager	1
 func	pkg/resourcemanager/pool/spool	1
 func	pkg/resourcemanager/pool/workerpool	1
 func	pkg/resourcemanager/util	1
-func	pkg/server	28
+func	pkg/server	26
 func	pkg/server/handler/optimizor	2
 func	pkg/server/handler/tikvhandler	10
 func	pkg/server/internal/packetio	9
@@ -124,7 +124,7 @@ func	pkg/session/txninfo	4
 func	pkg/sessionctx/slowlogrule	1
 func	pkg/sessionctx/stmtctx	10
 func	pkg/sessionctx/vardef	1
-func	pkg/sessionctx/variable	22
+func	pkg/sessionctx/variable	21
 func	pkg/sessiontxn	1
 func	pkg/sessiontxn/internal	1
 func	pkg/sessiontxn/isolation	9
@@ -222,7 +222,7 @@ test	pkg/config/configtypes	1
 test	pkg/config/deploymode	3
 test	pkg/config/diagnosticmode	4
 test	pkg/config/kerneltype	2
-test	pkg/ddl	482
+test	pkg/ddl	479
 test	pkg/ddl/ingest	2
 test	pkg/ddl/jobsubmit	6
 test	pkg/ddl/notifier	12
@@ -250,7 +250,7 @@ test	pkg/dxf/importinto/conflictedkv	2
 test	pkg/dxf/importinto/taskinfo	6
 test	pkg/dxf/operator	1
 test	pkg/errno	3
-test	pkg/executor	363
+test	pkg/executor	361
 test	pkg/executor/aggfuncs	44
 test	pkg/executor/importer	26
 test	pkg/executor/internal/applycache	1

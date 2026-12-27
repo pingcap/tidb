@@ -38,8 +38,8 @@ impl LoadDataExec for crate::Session {
     ) -> Result<tidb_executor::load_data::PreparedLoadData, DriverError> {
         // Go `Compile`'s preprocessor refuses a read-only target
         // (bf712cf67f6) before `buildLoadData` checks the input.
-        let mut statement = Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::LoadData(Box::new(load.clone()))));
-        tidb_planner::preprocess::schema_read_only_checker(&mut statement, &*self)
+        let statement = Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::LoadData(Box::new(load.clone()))));
+        tidb_planner::preprocess::schema_read_only_checker(&statement, &*self)
             .map_err(tidb_executor::driver::planner_error_to_driver)?;
         // LOCAL paths name client files and must not be interpreted as
         // storage URLs.

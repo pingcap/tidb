@@ -269,7 +269,8 @@ impl StatementLifecycle<'_> {
                 .with_lock_in_execution(transaction.is_pessimistic())
             }));
         let mut retried: u32 = 0;
-        // Go `doCommitWithRetry` reads the failed transaction's
+        // Go `doCommitWithRetry` replays a statement whose commit failed, not
+        // one that failed itself. It reads the failed transaction's
         // `TxnCtx.CouldRetry` once; `s.retry` then replays within its budget
         // although each replay's transaction is pessimistic.
         let mut could_retry = None;
@@ -298,7 +299,8 @@ impl StatementLifecycle<'_> {
                     if self.txn.explicit().is_none() {
                         self.session.clear_txn_writes();
                     }
-                    let could_retry = *could_retry.get_or_insert_with(|| self.txn.could_retry());
+                    let could_retry = *could_retry
+                        .get_or_insert_with(|| self.txn.failed_commit_start_ts().is_some() && self.txn.could_retry());
                     if retried > 0 {
                         self.log_transaction_association(original_start_ts);
                     } else {
@@ -959,6 +961,25 @@ impl StatementLifecycle<'_> {
         self.txn.rollback(self.session)
     }
 
+    /// Go `autoCommitAfterStmt`'s `RollbackTxn` after a materialized view
+    /// refresh, whether the statement succeeded or not.
+    fn rollback_txn_after_stmt(&mut self) -> bool {
+        if !std::mem::take(&mut self.session.statement_handles.ends_by_rollback) {
+            return false;
+        }
+        if self.txn.explicit().is_some() {
+            self.session.leave_txn_ctx_for_rollback();
+            let _ = self.discard_explicit();
+        } else {
+            let start_ts = self.session.txn_ctx_start_ts();
+            self.session.trace_txn_rollback();
+            self.txn.rollback_implicit();
+            self.txn.buffer().reset();
+            self.txn.on_txn_end(self.session, start_ts);
+        }
+        true
+    }
+
     /// Go `autoCommitAfterStmt`'s record of a statement that failed outside a
     /// transaction.
     fn record_autocommit_abort(&self) {
@@ -1253,6 +1274,9 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         if self.txn.current().and_then(|txn| txn.start_ts_if_active()).is_some() {
             self.txn.events_mut().on_stmt_commit();
         }
+        if self.rollback_txn_after_stmt() {
+            return Ok(());
+        }
         self.commit_if_session_left_transaction().and_then(|()| {
             // Go `finishStmt` -> `autoCommitAfterStmt`: outside a
             // transaction, `session.CommitTxn` -> `session.doCommitWithRetry`.
@@ -1274,6 +1298,9 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         // Go `finishStmt`: `StmtRollback` of a valid transaction.
         if self.txn.current().and_then(|txn| txn.start_ts_if_active()).is_some() {
             self.txn.events_mut().on_stmt_rollback();
+        }
+        if self.rollback_txn_after_stmt() {
+            return;
         }
         let rollback_txn = !committing && self.txn.explicit().is_none() && !self.session.in_transaction();
         let _rollback_txn = rollback_txn.then(|| tidb_tracing::start_thread_region_ex("session.RollbackTxn"));

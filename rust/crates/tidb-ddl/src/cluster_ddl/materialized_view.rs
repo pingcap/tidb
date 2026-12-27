@@ -1652,6 +1652,10 @@ pub struct MViewBuild {
     pub error_count: i64,
 }
 
+/// Go `mviewBuildReadOnlySchemaKey`: the job variable naming the read-only
+/// database the submitter may write, for the build session.
+pub(crate) const MVIEW_BUILD_READ_ONLY_SCHEMA_KEY: &str = "__tidb_mview_build_read_only_schema";
+
 /// Go `mviewBuildElementType`: the `mysql.tidb_ddl_reorg` element type of a
 /// materialized view's persisted build result.
 const MVIEW_BUILD_ELEMENT_TYPE: &str = "_mvb_";
@@ -2149,11 +2153,14 @@ pub fn m_view_execution_session_vars_from_job(
 pub struct CreateMViewBuildSessionRestore {
     execution: tidb_variable::mview_execution::MViewExecutionSessionVarsRestore,
     mview: MViewSessionRestore,
+    /// The databases the session might write while read-only before.
+    schema_read_only_bypass: Vec<String>,
 }
 
 impl CreateMViewBuildSessionRestore {
     /// Runs the restore closure.
     pub fn restore(self, vars: &mut tidb_variable::SessionVars) {
+        vars.schema_read_only_bypass = self.schema_read_only_bypass;
         self.mview.restore(vars);
         self.execution.restore(vars);
     }
@@ -2179,6 +2186,15 @@ pub fn init_create_materialized_view_build_session(
         .ok_or_else(|| invalid_ddl_job("create materialized view: invalid materialized view metadata"))?
         .read()
         .clone();
+    let authorized_schema = build
+        .job_session_vars
+        .iter()
+        .find(|(name, _)| name == MVIEW_BUILD_READ_ONLY_SCHEMA_KEY)
+        .map(|(_, schema)| schema.as_str())
+        .filter(|schema| !schema.is_empty());
+    if authorized_schema.is_some_and(|schema| schema != build.schema_name) {
+        return Err(invalid_ddl_job("create materialized view: read-only authorization does not match job schema"));
+    }
     let target = m_view_execution_session_vars_from_job(&build.job_session_vars, vars)?;
     let execution = apply_m_view_execution_session_vars(vars, &target)?;
     let mview = match init_m_view_session(vars, &info, current_db, &build.resource_group) {
@@ -2187,6 +2203,10 @@ pub fn init_create_materialized_view_build_session(
             execution.restore(vars);
             return Err(error);
         }
+    };
+    let schema_read_only_bypass = match authorized_schema {
+        Some(schema) => std::mem::replace(&mut vars.schema_read_only_bypass, vec![schema.to_owned()]),
+        None => vars.schema_read_only_bypass.clone(),
     };
     let applied = tidb_variable::mview_execution::capture_applied_m_view_execution_session_vars(vars);
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/createMaterializedViewBuildMaintainMemQuotaApplied", &mut applied.maintain_mem_quota.clone());
@@ -2208,7 +2228,7 @@ pub fn init_create_materialized_view_build_session(
         "github.com/pingcap/tidb/pkg/ddl/createMaterializedViewBuildImportSessionVarsApplied",
         &mut (applied.import_threads, applied.import_disk_quota.clone()),
     );
-    Ok(CreateMViewBuildSessionRestore { execution, mview })
+    Ok(CreateMViewBuildSessionRestore { execution, mview, schema_read_only_bypass })
 }
 
 /// Go `TimeZoneLocation.GetLocation` as a `time_zone` value: a fixed offset,
@@ -4157,6 +4177,50 @@ mod mview_worker_tests {
         let restore = super::init_create_materialized_view_build_session(&mut sess_vars, &build, "test").unwrap();
         assert_eq!("9", sess_vars.get_system("div_precision_increment").unwrap());
         restore.restore(&mut sess_vars);
+    }
+
+    /// Go `TestInitCreateMaterializedViewBuildSessionReadOnlyAuthorization`
+    /// (the legacy-owner cases check that the job variables survive an old
+    /// owner's codec, which carries them as Go's does).
+    #[test]
+    fn test_init_create_materialized_view_build_session_read_only_authorization() {
+        for (authorized, time_zone, want_error) in [
+            (Some("test"), "UTC", None),
+            (None, "UTC", None),
+            (Some("other"), "UTC", Some("read-only authorization does not match job schema")),
+            (Some("test"), "invalid", Some("invalid definition timezone")),
+        ] {
+            let mut vars = tidb_variable::SessionVars::new();
+            vars.schema_read_only_bypass = vec!["previous".to_owned()];
+            let build = super::MViewBuild {
+                job_id: 1,
+                schema_name: "test".to_owned(),
+                mview: Box::new(tidb_model::TableInfo {
+                    materialized_view: Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewInfo {
+                        definition_div_precision_increment: 4,
+                        definition_time_zone: tidb_model::TimeZoneLocation::new(time_zone, 0),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }),
+                job_session_vars: authorized
+                    .map(|schema| (super::MVIEW_BUILD_READ_ONLY_SCHEMA_KEY.to_owned(), schema.to_owned()))
+                    .into_iter()
+                    .collect(),
+                resource_group: String::new(),
+                error_count: 0,
+            };
+            match (super::init_create_materialized_view_build_session(&mut vars, &build, "test"), want_error) {
+                (Ok(restore), None) => {
+                    assert_eq!(vars.schema_read_only_bypass, [authorized.unwrap_or("previous")]);
+                    restore.restore(&mut vars);
+                }
+                (Err(error), Some(want)) => assert!(error.error_string().contains(want), "{error}"),
+                (Ok(_), Some(want)) => panic!("no error: {want}"),
+                (Err(error), None) => panic!("{error}"),
+            }
+            assert_eq!(vars.schema_read_only_bypass, ["previous"], "{authorized:?} {time_zone}");
+        }
     }
 
     #[test]

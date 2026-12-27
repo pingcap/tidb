@@ -938,6 +938,10 @@ fn admin_schemas(admin: &tidb_ast::AdminStmt, current_db: &str) -> Vec<String> {
             vec![schema(&recover.table)]
         }
         tidb_ast::AdminStmt::RefreshMaterializedView(refresh) => vec![schema(&refresh.view_name)],
+        // Go walks the statement the internal one implements.
+        tidb_ast::AdminStmt::RefreshMaterializedViewImplement(implement) => {
+            vec![schema(&implement.refresh_stmt.view_name)]
+        }
         tidb_ast::AdminStmt::PurgeMaterializedViewLog(purge) => vec![schema(&purge.table)],
         _ => Vec::new(),
     }
@@ -1225,13 +1229,13 @@ impl Preprocessor<'_> {
 ///
 /// `ErrSchemaInReadOnlyMode` for the first read-only database the statement
 /// writes.
-pub fn schema_read_only_checker(stmt: &mut tidb_ast::Stmt, ctx: &dyn PreprocessContext) -> Result<(), PlanError> {
+pub fn schema_read_only_checker(stmt: &tidb_ast::Stmt, ctx: &dyn PreprocessContext) -> Result<(), PlanError> {
     struct Checker<'a>(Preprocessor<'a>);
-    impl Visitor for Checker<'_> {
-        fn enter(&mut self, _node: &mut dyn Any) -> bool {
+    impl tidb_ast::VisitorRef for Checker<'_> {
+        fn enter(&mut self, _node: &dyn Any) -> bool {
             false
         }
-        fn leave(&mut self, node: &mut dyn Any) -> bool {
+        fn leave(&mut self, node: &dyn Any) -> bool {
             self.0.check_schema_read_only_in_stmt(node);
             self.0.err.is_none()
         }
@@ -1245,11 +1249,39 @@ pub fn schema_read_only_checker(stmt: &mut tidb_ast::Stmt, ctx: &dyn PreprocessC
         result: PreprocessorReturn::default(),
         err: None,
     });
-    stmt.accept(&mut checker);
+    stmt.accept_ref(&mut checker);
     match checker.0.err {
         Some(err) => Err(err),
         None => Ok(()),
     }
+}
+
+/// Go `stmtMayHaveSchemaReadOnlyTarget`: whether any node of the statement
+/// may need a database read-only check. Whether a lock clause writes depends
+/// on its type and on the session.
+#[must_use]
+pub fn stmt_may_have_schema_read_only_target(stmt: &tidb_ast::Stmt) -> bool {
+    struct Finder(bool);
+    impl tidb_ast::VisitorRef for Finder {
+        fn enter(&mut self, node: &dyn Any) -> bool {
+            self.0 |= match node.downcast_ref::<tidb_ast::SelectStmt>() {
+                Some(select) => select.lock.is_some(),
+                None => {
+                    node.is::<tidb_ast::DmlStmt>()
+                        || node.is::<tidb_ast::DdlStmt>()
+                        || node.is::<tidb_ast::AdminStmt>()
+                        || node.is::<tidb_ast::ImportIntoStmt>()
+                }
+            };
+            self.0
+        }
+        fn leave(&mut self, _node: &dyn Any) -> bool {
+            !self.0
+        }
+    }
+    let mut finder = Finder(false);
+    stmt.accept_ref(&mut finder);
+    finder.0
 }
 
 /// The base tables of a FROM, outer join sources only (Go

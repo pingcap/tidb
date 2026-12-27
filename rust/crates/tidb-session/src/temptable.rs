@@ -265,6 +265,10 @@ impl tidb_executor::ddl_exec::TemporaryTableDdlExec for Session {
         Session::is_local_temporary_table(self, schema, name)
     }
 
+    fn check_latest_schema_read_only(&self, database: &str) -> Result<(), DriverError> {
+        Session::check_latest_schema_read_only(self, database)
+    }
+
     fn session_info_schema(
         &self,
     ) -> Option<std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>> {

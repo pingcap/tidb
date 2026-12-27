@@ -1103,6 +1103,7 @@ pub trait MviewRefreshExec: MvSession {
         s: &RefreshMaterializedViewStmt,
         sql: &str,
     ) -> Result<StmtOutput, DriverError> {
+        self.end_txn_after_stmt();
         // Go master `isInternalSQL`: the MV service runs its refreshes as
         // restricted SQL.
         let method = validate_refresh_materialized_view_stmt(s, self.vars().restricted_sql)?;
@@ -1118,6 +1119,9 @@ pub trait MviewRefreshExec: MvSession {
         };
         let refresh_start = chrono::Local::now();
         let (schema, info) = self.resolve_refresh_materialized_view_target(s)?;
+        if s.mode != tidb_ast::RefreshMaterializedViewMode::CompleteOutOfPlace {
+            self.ddl_statement_context().activate_schema_read_only_write(info.id, &schema).map_err(DriverError::Mysql)?;
+        }
         let mview = info.materialized_view.as_ref().expect("resolved as a view").read().clone();
         self.check_refresh_materialized_view_base_table_select(&self.refresh_latest_info_schema(), &mview)?;
         let name = info.name.original().to_owned();
@@ -1299,7 +1303,7 @@ pub trait MviewRefreshExec: MvSession {
         let name = info.name.original().to_owned();
         let mview_id = info.id;
         check_mv_refresh_mdl(tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()))?;
-        let mut refresh = self.open_refresh_system_session()?;
+        let mut refresh = self.open_system_session_writing(schema)?;
         if self.mv_refresh_observer().is_some() {
             // Go master `setMVRefreshObserveRedaction`: plans follow the
             // caller's redaction.
@@ -1880,7 +1884,7 @@ pub trait MviewRefreshExec: MvSession {
         let name = info.name.original().to_owned();
         controller.err()?;
         // Go `domain.GetDomain(e.Ctx()).InfoSchema()`: the domain's latest.
-        let mut build = self.open_refresh_system_session()?;
+        let mut build = self.open_system_session_writing(schema)?;
         if self.mv_refresh_observer().is_some() {
             build.vars_mut().set_enable_redact_log(self.vars().enable_redact_log().to_owned());
         }

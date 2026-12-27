@@ -1582,7 +1582,7 @@ pub trait MlogPurgeExec: MvSession {
         let release_advisory_lock = |purge: &mut Self| {
             let _ = sys_sql(purge, "SELECT RELEASE_LOCK(%?)", &[SqlArg::String(advisory_lock_name.as_bytes())]);
         };
-        let mut delete = match self.open_refresh_system_session() {
+        let mut delete = match self.open_system_session_writing(&target.schema) {
             Ok(delete) => delete,
             Err(error) => {
                 release_advisory_lock(&mut purge);

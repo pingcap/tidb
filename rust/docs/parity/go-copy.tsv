@@ -737,7 +737,6 @@ near	tidb-ddl::create_sequence tidb-ddl::create_table	128
 near	tidb-ddl::delete_create_materialized_view_refresh_info tidb-ddl::delete_materialized_view_log_purge_info	80
 near	tidb-ddl::finish_masking_policy_job tidb-ddl::group_step	89
 near	tidb-ddl::group_step tidb-ddl::policy_step	104
-near	tidb-ddl::init_create_materialized_view_build_session tidb-executor::inject_tiflash_session_vars_applied	49
 near	tidb-ddl::insert_masking_policy_into_sys_table tidb-ddl::update_masking_policy_in_sys_table	150
 near	tidb-ddl::insert_masking_policy_into_sys_table tidb-ddl::update_masking_policy_names_in_sys_table	64
 near	tidb-ddl::masking_policy_job tidb-ddl::resource_group_job	90
@@ -911,7 +910,6 @@ near	tidb-session::get tidb-session::open_sql_session	53
 near	tidb-session::get_store tidb-session::store_keyspace	45
 near	tidb-session::implicit_statement_options tidb-session::statement_transaction_options	61
 near	tidb-session::info_schema tidb-session::refresh_latest_info_schema	39
-near	tidb-session::latest_read_only_schema tidb-session::read_only_schema	52
 near	tidb-session::refuse_if_present tidb-syssession::find_system_table	88
 near	tidb-session::setup_extract_handle tidb-session::start_plan_replayer_handle	62
 near	tidb-sli::small_txn_write_duration tidb-sli::txn_write_throughput	53

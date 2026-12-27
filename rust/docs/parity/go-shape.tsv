@@ -138,7 +138,7 @@ long	tidb-server::serve_connection_inner	550
 long	tidb-session::decode_states	151
 long	tidb-session::execute_general	393
 long	tidb-session::on_extension_stmt_end	166
-long	tidb-session::open_storage_session_over	278
+long	tidb-session::open_storage_session_over	276
 long	tidb-session::plan_with_executor	172
 long	tidb-session::unbootstrapped	245
 long	tidb-session::unistore_cluster_session_stack_from_for_keyspace	369

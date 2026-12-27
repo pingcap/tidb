@@ -380,7 +380,7 @@ pub trait ImportIntoExec: ImportIntoSession {
         let cpu = get_target_node_cpu_cnt(ctx, plan.select_plan.is_some(), &plan.path, self.enable_dist_task())?;
         let cluster_id = tidb_dxf_importinto::import_store().ok().and_then(|s| s.cluster_id());
         let cloud_uri = tidb_dxf_importinto::job::get_cloud_storage_uri(cluster_id);
-        Ok(ImportPlan::new_import_plan_from_input(
+        let mut import_plan = ImportPlan::new_import_plan_from_input(
             stmt,
             &db_name,
             db_id,
@@ -388,7 +388,10 @@ pub trait ImportIntoExec: ImportIntoSession {
             &self.import_session_info(),
             cpu,
             &cloud_uri,
-        )?)
+        )?;
+        import_plan.schema_read_only_bypass =
+            self.import_statement_context().can_write_read_only_schema(Some(&db_name));
+        Ok(import_plan)
     }
 
     /// Go `ImportIntoExec.prepareQuery`: captures the SELECT for the query

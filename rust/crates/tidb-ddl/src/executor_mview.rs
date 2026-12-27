@@ -1417,6 +1417,10 @@ pub(crate) fn create_materialized_view_job(
     for (name, value) in vars.mview_execution.job_system_vars() {
         session_vars.insert(name.to_owned(), value.into());
     }
+    if context.can_write_read_only_schema(&schema_l) {
+        session_vars
+            .insert(crate::cluster_ddl::materialized_view::MVIEW_BUILD_READ_ONLY_SCHEMA_KEY.to_owned(), schema_l.clone().into());
+    }
     job.session_vars = Some(GoShared::new(session_vars));
     let args = tidb_model::CreateMaterializedViewArgs {
         table_info: Some(GoShared::new(info)),

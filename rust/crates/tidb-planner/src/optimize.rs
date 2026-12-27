@@ -1470,7 +1470,7 @@ impl std::ops::Deref for PlanCacheCatalog<'_> {
 /// Go `getPlanFromNonPreparedPlanCache` and `NonPreparedPlanCacheableWithCtx` over the session.
 /// What Go `GetPlanFromPlanCache` and `getPlanFromNonPreparedPlanCache` read
 /// and write on `sctx`.
-pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
+pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + crate::preprocess::PreprocessContext {
     /// Go `SessionVars`' non-prepared plan cache.
     fn non_prepared_plan_cache_mut(&mut self) -> &mut NonPreparedPlanCache;
     /// Go `sctx.Value(core.PointPlanKey)`: the point plan a multi-statement
@@ -1484,6 +1484,12 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         stmt: &Stmt,
         current_database: &str,
     ) -> tidb_hint::StmtHints;
+    /// [`crate::preprocess::schema_read_only_checker`] under this session.
+    ///
+    /// # Errors
+    ///
+    /// `ErrSchemaInReadOnlyMode`.
+    fn check_schema_read_only(&self, statement: &Stmt) -> Result<(), tidb_planner_core_base::PlanError>;
     /// Sizes the session plan cache from its variables.
     fn configure_session_plan_cache(&self);
     /// Go `tidb_session_plan_cache_size`.
@@ -1627,6 +1633,19 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         self.configure_session_plan_cache();
         if let Some(binding) = binding {
             binding.restart();
+        }
+        // Go `planCachePreprocess`: "A privilege revocation or SET ROLE does
+        // not change the schema version. Recheck the resolved targets on
+        // every execution, including cache misses."
+        if plan.schema_read_only_target
+            && self.plan_cache_catalog().is_ok_and(|catalog| plan.may_write_read_only_schema(&catalog))
+        {
+            if let Err(error) = self.check_schema_read_only(statement) {
+                return Err(crate::plan_cache::GenerateNewPlanError {
+                    error: planner_error_to_driver(error),
+                    warnings: Vec::new(),
+                });
+            }
         }
         let lookup_start = tidb_goruntime::time::Instant::now();
         {

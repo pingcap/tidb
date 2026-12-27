@@ -55,7 +55,7 @@ pub type HistoricalReadProvider =
 /// A server's Go `sessionctx.Context.Txn(true)` for the running statement:
 /// opens the statement's (lazily activated) transaction, which publishes its
 /// start timestamp to the session's `CurrentTso`.
-pub type StatementTxnActivator = dyn Fn() + Send + Sync;
+pub type StatementTxnActivator = dyn Fn() -> Result<(), tidb_kv::storage::StorageError> + Send + Sync;
 
 /// Go `kv.Storage.GetMinSafeTS(txnScope)`.
 pub type MinSafeTsProvider = dyn Fn(&str) -> u64 + Send + Sync;
@@ -817,7 +817,8 @@ impl Session {
     /// statement transaction to activate.
     pub(crate) fn activate_statement_txn(&self) {
         if let Some(activate) = &self.statement_txn_activator {
-            activate();
+            // The read of the timestamp reports the failure.
+            let _ = activate();
         }
     }
 

@@ -73,6 +73,16 @@ impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
         std::sync::Arc::new(tidb_domain_core::domain::sqlsvr::DomainSqlServer(domain))
     }
 
+    fn alter_table_mode(&self, target: &tidb_model::AlterTableModeTarget) -> Result<()> {
+        let vars = tidb_domain_core::sys_session::DomainSysSession::ddl_statement_context(self).map_err(StorageError::Other)?;
+        let ddl = self
+            .with_session(|session| Ok(std::sync::Arc::clone(&session.node.domain().ddl)))
+            .map_err(|error| StorageError::Other(error.to_string()))?;
+        ddl.alter_table_mode(target.target_mode, target.schema_id, target.table_id, &vars)
+            .map(|_| ())
+            .map_err(|error| StorageError::Other(error.message))
+    }
+
     fn set_system_var(&self, name: &str, value: &str) -> Result<()> {
         self.with_session(|session| {
             session

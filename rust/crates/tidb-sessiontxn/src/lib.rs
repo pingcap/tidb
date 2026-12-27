@@ -378,7 +378,7 @@ pub trait TxnContextProvider: Send {
     ///
     /// The transaction could not be activated.
     fn activate_txn(&mut self) -> Result<&dyn OpenClusterTransaction, SqlQueryError> {
-        self.txn().activate().map_err(SqlQueryError::unknown)?;
+        self.txn().activate().map_err(|error| error.to_mysql_error())?;
         Ok(self.txn())
     }
 }

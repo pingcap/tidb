@@ -1753,13 +1753,14 @@ pub struct StmtSessionHandles {
     /// view and sequence it resolves (`tryLockMDLAndUpdateSchemaIfNecessary`'s
     /// deferred record); `None` records nothing.
     pub related_table_ids: Option<MdlRelatedTableRecorder>,
-    /// Go `sequenceOperator.checkReadOnly`'s session half (bf712cf67f6),
-    /// asked before each sequence write with the sequence, its database and
-    /// whether the session may write a read-only database: registers the
-    /// sequence with the statement's transaction and opens that transaction,
-    /// so a read-only DDL waits for it, and then reads the LATEST schema's
-    /// flag.
-    pub sequence_write_access: Option<SequenceWriteAccess>,
+    /// Go `activateSchemaReadOnlyWrite`'s and
+    /// `sequenceOperator.checkReadOnly`'s session half (bf712cf67f6), asked
+    /// before a write outside the statement's own with the table, its
+    /// database and whether the session may write a read-only database:
+    /// registers the table with the statement's transaction and opens that
+    /// transaction, so a read-only DDL waits for it, and then reads the
+    /// LATEST schema's flag.
+    pub schema_read_only_activation: Option<SchemaReadOnlyActivation>,
     /// Go `SessionVars.Rng`: the SESSION-scoped generator unseeded `RAND()`
     /// advances, shared across every statement of one session. `None` is a
     /// context with no session behind it (a test, a DEFAULT expression
@@ -1843,7 +1844,7 @@ impl Default for StmtSessionHandles {
             global_sysvars: None,
             advisory_locks: Default::default(),
             related_table_ids: None,
-            sequence_write_access: None,
+            schema_read_only_activation: None,
             rand_session: None,
             builtin_function_usage_inc: None,
             last_insert_id: Arc::default(),
@@ -1873,9 +1874,9 @@ pub type DynamicPrivilegeCheck = Arc<dyn Fn(&str, bool) -> bool + Send + Sync>;
 /// See [`StmtContextSessionState::schema_read_only_write`].
 pub type SchemaReadOnlyWriteCheck = Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
 
-/// See [`StmtSessionHandles::sequence_write_access`].
-pub type SequenceWriteAccess =
-    Arc<dyn Fn(i64, &str, &dyn Fn(&str) -> bool) -> Result<(), tidb_terror::TerrorError> + Send + Sync>;
+/// See [`StmtSessionHandles::schema_read_only_activation`].
+pub type SchemaReadOnlyActivation =
+    Arc<dyn Fn(i64, &str, &dyn Fn(&str) -> bool) -> Result<(), tidb_terror::MysqlError> + Send + Sync>;
 
 /// Go `kv.Storage` as `sessionexpr` hands it to expressions: the session's
 /// store, a `helper.Storage` over its regions.
@@ -2161,7 +2162,7 @@ impl tidb_sessionexpr::PropSessionContext for StmtContext {
     }
 
     fn check_sequence_read_only(&self, sequence_id: i64, db: &str) -> Result<(), tidb_terror::TerrorError> {
-        StmtContext::check_sequence_read_only(self, sequence_id, db)
+        self.activate_schema_read_only_write(sequence_id, db).map_err(|error| error.to_terror())
     }
 
     fn has_optional_prop(&self, key: tidb_exprctx::OptionalEvalPropKey) -> bool {
@@ -6480,16 +6481,18 @@ impl StmtContext {
             .is_some_and(|check| check(database))
     }
 
-    /// Go `sequenceOperator.checkReadOnly` (bf712cf67f6), over
-    /// [`StmtSessionHandles::sequence_write_access`].
+    /// Go `activateSchemaReadOnlyWrite` (bf712cf67f6): "makes specialized
+    /// writes visible to database draining before checking the latest flag.
+    /// Either the transition observes the transaction, or this check
+    /// observes its published flag."
     ///
     /// # Errors
     ///
     /// `ErrSchemaInReadOnlyMode` for a read-only database the session may
-    /// not write.
-    pub fn check_sequence_read_only(&self, sequence_id: i64, database: &str) -> Result<(), tidb_terror::TerrorError> {
-        self.handles.sequence_write_access.as_ref().map_or(Ok(()), |access| {
-            access(sequence_id, database, &|name| self.can_write_read_only_schema(Some(name)))
+    /// not write, or the transaction's activation error.
+    pub fn activate_schema_read_only_write(&self, table_id: i64, database: &str) -> Result<(), tidb_terror::MysqlError> {
+        self.handles.schema_read_only_activation.as_ref().map_or(Ok(()), |activate| {
+            activate(table_id, database, &|name| self.can_write_read_only_schema(Some(name)))
         })
     }
 

@@ -381,7 +381,7 @@ pub trait OpenClusterTransaction: Send {
     /// Go `baseTxnContextProvider.ActivateTxn`: waits the transaction's
     /// timestamp and makes it valid. An eagerly opened transaction is
     /// active already; a pending one (`lazy_transaction`) opens here.
-    fn activate(&self) -> Result<(), String> {
+    fn activate(&self) -> Result<(), tidb_kv::storage::StorageError> {
         Ok(())
     }
 

@@ -1636,6 +1636,11 @@ pub trait LatestInfoSchema: Send + Sync {
     /// Go `GetLatestISWithoutSessExt`.
     fn latest(&self) -> Arc<SessionExtendedInfoSchema>;
 
+    /// The latest schema's version.
+    fn schema_meta_version(&self) -> i64 {
+        self.latest().schema_meta_version()
+    }
+
     /// The latest schema's version while its names resolve as in `image`.
     fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64> {
         self.latest().version_of_image(image)
@@ -1985,11 +1990,23 @@ impl Session {
         self.latest_info_schema
             .as_ref()
             .filter(|_| tidb_vardef::is_mdl_enabled(false))
-            .filter(|_| self.snapshot_schema.is_none() && !self.is_staleness_txn())
+            .filter(|_| self.reads_current_schema())
     }
 
-    /// What [`Session::sequence_write_access`] closes over, by identity.
-    pub(crate) fn sequence_write_access_key(&self) -> [usize; 3] {
+    /// Go's `SnapshotInfoschema == nil && !TxnCtx.IsStaleness`.
+    pub(crate) fn reads_current_schema(&self) -> bool {
+        self.snapshot_schema.is_none() && !self.is_staleness_txn()
+    }
+
+    /// The new transaction's `GetRelatedTableForReadOnly`, empty.
+    pub(crate) fn enter_related_table_for_read_only(&self) -> Arc<lazy_transaction::RelatedTableForReadOnly> {
+        let related = &self.statement_handles.related_table_for_read_only;
+        related.enter(self.connection_id());
+        Arc::clone(related)
+    }
+
+    /// What [`Session::schema_read_only_activation`] closes over, by identity.
+    pub(crate) fn schema_read_only_activation_key(&self) -> [usize; 3] {
         fn addr<T: ?Sized>(handle: &std::sync::Arc<T>) -> usize {
             std::sync::Arc::as_ptr(handle) as *const () as usize
         }
@@ -2072,6 +2089,7 @@ impl Session {
     /// Binds the node's latest published schema, which a transaction reads a
     /// table changed since it began from (see [`LatestInfoSchema`]).
     pub fn set_latest_info_schema(&mut self, source: std::sync::Arc<dyn LatestInfoSchema>) {
+        self.statement_handles.related_table_for_read_only.set_latest(Arc::clone(&source));
         self.latest_info_schema = Some(source);
     }
 
@@ -4530,6 +4548,8 @@ pub(crate) struct StatementHandles {
     /// The table IDs the session's statements named for MDL, valid while
     /// the catalog image they were resolved in is unchanged.
     pub(crate) mdl_name_ids: std::cell::RefCell<MdlNameIds>,
+    /// Go `SessionVars.GetRelatedTableForReadOnly`, for the activation.
+    pub(crate) related_table_for_read_only: Arc<lazy_transaction::RelatedTableForReadOnly>,
     /// The tables the bodies of recently read views name.
     pub(crate) view_tables: std::cell::RefCell<ViewTables>,
     /// The resource group and goroutine priority the statement last
@@ -4541,6 +4561,9 @@ pub(crate) struct StatementHandles {
     /// Whether the last observed statement failed in Go's `Compile`, before
     /// `ExecStmt.Exec` sets `StmtCtx.StmtType`.
     compile_failed: bool,
+    /// The running statement ends its transaction by rolling it back, as Go
+    /// `autoCommitAfterStmt` does for a materialized view refresh.
+    ends_by_rollback: bool,
     /// Go `SessionVars.DurationCompile` of the running statement, whose
     /// compile may end before its observation begins.
     duration_compile: std::time::Duration,
@@ -4634,8 +4657,8 @@ pub(crate) struct StatementHandles {
     /// mode and the identities of what it records into.
     pub(crate) mdl_recorder:
         std::cell::RefCell<Option<(MdlStatementLocks, [usize; 6], tidb_variable::MdlRelatedTableRecorder)>>,
-    /// [`Session::sequence_write_access`], with the handles it was built from.
-    pub(crate) sequence_write_access: std::cell::RefCell<Option<([usize; 3], tidb_sessionctx::SequenceWriteAccess)>>,
+    /// [`Session::schema_read_only_activation`], with the handles it was built from.
+    pub(crate) schema_read_only_activation: std::cell::RefCell<Option<([usize; 3], tidb_sessionctx::SchemaReadOnlyActivation)>>,
     /// The statement contexts' shared session handles, with the identities
     /// of the session handles they were built from.
     pub(crate) session_handles:
@@ -4653,6 +4676,8 @@ pub(crate) struct StatementHandles {
 pub(crate) struct MdlNameIds {
     key: Option<(tidb_infoschema::CatalogImage, usize, usize)>,
     entries: Vec<(Box<str>, Box<str>, MdlName)>,
+    /// The databases' read-only states; `None` for one the image lacks.
+    read_only: Vec<(Box<str>, Option<bool>)>,
 }
 
 /// What a table name a statement writes stands for.
@@ -4712,6 +4737,32 @@ impl MdlNameIds {
         self.resolve_name(catalog, database, table).related
     }
 
+    /// Forgets the answers another image gave.
+    fn follow(&mut self, catalog: &tidb_infoschema::SessionExtendedInfoSchema) {
+        if !self.key.as_ref().is_some_and(|key| catalog.has_name_lookup_key(key)) {
+            self.key = Some(catalog.name_lookup_key());
+            self.entries.clear();
+            self.read_only.clear();
+        }
+    }
+
+    /// Go `is.SchemaByName(db).ReadOnly`, looked up once per name.
+    pub(crate) fn schema_read_only(
+        &mut self,
+        catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+        database: &str,
+    ) -> Option<bool> {
+        self.follow(catalog);
+        if let Some((_, known)) = self.read_only.iter().find(|(db, _)| **db == *database) {
+            return *known;
+        }
+        let read_only = catalog.schema_by_name(database).map(|db| db.read().read_only);
+        if self.read_only.len() < 16 {
+            self.read_only.push((database.into(), read_only));
+        }
+        read_only
+    }
+
     /// [`Self::resolve`] and whether the name is a view's.
     pub(crate) fn resolve_name(
         &mut self,
@@ -4719,10 +4770,7 @@ impl MdlNameIds {
         database: &str,
         table: &str,
     ) -> MdlName {
-        if !self.key.as_ref().is_some_and(|key| catalog.has_name_lookup_key(key)) {
-            self.key = Some(catalog.name_lookup_key());
-            self.entries.clear();
-        }
+        self.follow(catalog);
         if let Some((_, _, known)) = self.entries.iter().find(|(db, name, _)| **db == *database && **name == *table) {
             return *known;
         }
@@ -4774,10 +4822,12 @@ impl Default for StatementHandles {
         Self {
             recent_digests: Default::default(),
             mdl_name_ids: Default::default(),
+            related_table_for_read_only: Default::default(),
             view_tables: Default::default(),
             published_resource_group: std::cell::RefCell::new((String::new(), tidb_goruntime::proc::Priority::Normal)),
             resource_group_queries: std::cell::RefCell::new(None),
             compile_failed: false,
+            ends_by_rollback: false,
             compile_observed: false,
             preprocessed: false,
             txn_options_from_vars: Default::default(),
@@ -4800,7 +4850,7 @@ impl Default for StatementHandles {
             column_stats_usage: std::sync::OnceLock::new(),
             tiflash_cluster: std::sync::OnceLock::new(),
             current_db: std::cell::RefCell::new(None),
-            sequence_write_access: std::cell::RefCell::new(None),
+            schema_read_only_activation: std::cell::RefCell::new(None),
             session_handles: std::cell::RefCell::new(None),
             statement_chunk_pool_allocator: std::cell::RefCell::default(),
             mdl_recorder: std::cell::RefCell::new(None),

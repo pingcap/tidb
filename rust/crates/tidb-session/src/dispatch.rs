@@ -377,15 +377,36 @@ impl MdlTableLocks<'_> {
     ) -> Result<Option<bool>, DriverError> {
         // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s internal-session skips
         // (fd418040e3b).
+        let mut skipped_read_only = false;
         if self.session.mdl_statement_locks.skips_lock(
             || crate::is_ddl_system_table(&tidb_hack::go_to_lower_cow(db), &tidb_hack::go_to_lower_cow(table)),
             || self.sink.related_table(table_id).is_some(),
-            |read_only| self.sink.record_skipped(table_id, read_only),
+            |read_only| {
+                skipped_read_only = read_only;
+                self.sink.record_skipped(table_id, read_only);
+            },
         ) {
+            if skipped_read_only {
+                self.first_access_for_read_only(catalog, db, table_id)?;
+            }
             return Ok(None);
         }
         if !self.session.mdl_statement_tables.write().insert(table_id) {
             return Ok(None);
+        }
+        if self.latest.is_some() {
+            // Go publishes the access before it reads the latest schema:
+            // "Either the DDL sees this transaction, or this access sees its
+            // published flag."
+            self.publish_for_read_only(table_id);
+            self.store_for_read_only(catalog, db);
+        } else {
+            // Go's branch without MDL.
+            self.first_access_for_read_only(catalog, db, table_id)?;
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/planner/core/afterCheckSchemaReadOnlyWithoutMDL",
+                &mut tidb_hack::go_to_lower(db),
+            );
         }
         let bound = self.sink.reserve_table(table_id);
         let (table_id, version, changed) = match self.latest {
@@ -399,10 +420,51 @@ impl MdlTableLocks<'_> {
         if bound.is_none() {
             self.sink.record_table(table_id, version);
         }
-        if let Some(process) = &self.session.process {
-            process.transaction_related_table(table_id);
+        if changed {
+            self.publish_for_read_only(table_id);
         }
         Ok(Some(changed))
+    }
+
+    /// `TIDB_TRX`'s `RELATED_TABLE_IDS`, which the read-only drain scans.
+    /// Returns whether the transaction had not bound the table yet.
+    fn publish_for_read_only(&self, table_id: i64) -> bool {
+        self.session.process.as_ref().is_none_or(|process| process.transaction_related_table(table_id))
+    }
+
+    /// Go `GetRelatedTableForReadOnly().Store(tableID, dbName)` for the
+    /// activation's check.
+    fn store_for_read_only(&self, catalog: &tidb_infoschema::SessionExtendedInfoSchema, db: &str) {
+        if self.session.reads_current_schema() {
+            let handles = &self.session.statement_handles;
+            handles.related_table_for_read_only.store(db, self.version, || {
+                handles.mdl_name_ids.borrow_mut().schema_read_only(catalog, db)
+            });
+        }
+    }
+
+    /// Go `GetRelatedTableForReadOnly().LoadOrStore(tableID, dbName)` where no
+    /// metadata lock protects the table: its first access is refused when the
+    /// database's state changed since the transaction's schema.
+    fn first_access_for_read_only(
+        &self,
+        catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+        db: &str,
+        table_id: i64,
+    ) -> Result<(), DriverError> {
+        let first = self.publish_for_read_only(table_id);
+        if let Some(latest) = self.session.latest_info_schema.as_ref().filter(|_| first && self.session.reads_current_schema()) {
+            let read_only = self.session.statement_handles.mdl_name_ids.borrow_mut().schema_read_only(catalog, db);
+            crate::lazy_transaction::check_read_only_state(db, read_only, &latest.latest())
+                .inspect_err(|_| {
+                    if let Some(process) = &self.session.process {
+                        process.forget_transaction_related_table(table_id);
+                    }
+                })
+                .map_err(DriverError::Mysql)?;
+        }
+        self.store_for_read_only(catalog, db);
+        Ok(())
     }
 
     /// The tables `buildDataSource` reaches through the bodies of `views`,
@@ -562,10 +624,7 @@ fn update_schema(
         schema.schema_by_name(db).map(|db| db.read().read_only)
     };
     if read_only(catalog, db) != read_only(&latest_is, latest_db) {
-        return Err(DriverError::from(tidb_domain::domain_errors::ERR_INFO_SCHEMA_CHANGED.gen_with_stack(format!(
-            "public schema {} read only state has changed",
-            tidb_hack::GoToLower::go_to_lower(&latest_db)
-        ))));
+        return Err(DriverError::Mysql(crate::lazy_transaction::read_only_state_changed(latest_db)));
     }
     // The transaction's own name for the table; a LOCAL temporary table of
     // that name is not it.
@@ -813,6 +872,7 @@ impl Session {
         });
         self.statement_kv_context.update(|kv_context| kv_context.max_execution_deadline = max_execution_deadline);
         tidb_executor::adapter::check_no_delay_snapshot_writes(self, stmt)?;
+        self.check_local_temporary_ddl(stmt)?;
         if matches!(stmt, Stmt::Ddl(_)) && !self.ddl_preserves_transaction(stmt) {
             // Go commits the open transaction before ordinary DDL
             // (`session.ExecuteStmt`, which calls `sessiontxn`'s

@@ -2801,8 +2801,8 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `kv.Storage.GetMinSafeTS` of the session's store, which the
     /// statement's `GetStmtMinSafeTime` reads; `None` without a store.
     fn min_safe_ts_provider(&self) -> Option<tidb_sessionctx::MinSafeTsProvider>;
-    /// See [`tidb_sessionctx::StmtSessionHandles::sequence_write_access`].
-    fn sequence_write_access(&self) -> Option<tidb_sessionctx::SequenceWriteAccess> {
+    /// See [`tidb_sessionctx::StmtSessionHandles::schema_read_only_activation`].
+    fn schema_read_only_activation(&self) -> Option<tidb_sessionctx::SchemaReadOnlyActivation> {
         None
     }
     /// The statement's privilege checks, built over one reading of the
@@ -2887,7 +2887,7 @@ pub fn build_statement_session_handles<S: StmtCtxSession>(session: &S) -> tidb_s
         global_sysvars: Some(session.session_vars().global_sysvar_accessor()),
         advisory_locks: session.advisory_locks_ref().clone(),
         related_table_ids: session.related_table_ids_recorder(),
-        sequence_write_access: session.sequence_write_access(),
+        schema_read_only_activation: session.schema_read_only_activation(),
         rand_session: Some(Arc::clone(session.rand_ref())),
         builtin_function_usage_inc: Some(session.builtin_function_usage_inc_fn()),
         last_insert_id: Arc::clone(session.published_last_insert_id_ref()),

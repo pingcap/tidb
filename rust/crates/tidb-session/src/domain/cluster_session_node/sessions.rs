@@ -315,11 +315,7 @@ impl DomainSessions for Domain {
             // timestamp is its activation, which publishes the statement's
             // start ts (`StatementReadTs`).
             let activation_slot = Arc::clone(&slot);
-            session.set_statement_txn_activator(Arc::new(move || {
-                activation_slot
-
-                    .start_ts();
-            }));
+            session.set_statement_txn_activator(Arc::new(move || activation_slot.activate()));
         }
         {
             let transactions = Arc::clone(&self.transactions);
@@ -1000,6 +996,11 @@ impl ClusterStatsSessionContext {
 }
 
 impl tidb_syssession::SessionContext for ClusterStatsSessionContext {
+    fn swap_schema_read_only_bypass(&self, databases: Vec<String>) -> Vec<String> {
+        self.with_session(|session| Ok(std::mem::replace(&mut session.session.vars.schema_read_only_bypass, databases)))
+            .unwrap_or_default()
+    }
+
     fn close(&self) {
         <Self as tidb_syssession::SessionContext>::unregister_internal_session(self);
         self.state
@@ -1779,6 +1780,10 @@ struct NodeLatestInfoSchema {
 impl crate::LatestInfoSchema for NodeLatestInfoSchema {
     fn latest(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
         self.catalog.get_latest()
+    }
+
+    fn schema_meta_version(&self) -> i64 {
+        self.catalog.latest_schema_meta_version()
     }
 
     fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64> {

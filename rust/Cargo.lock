@@ -7953,6 +7953,7 @@ dependencies = [
  "tidb-mathutil",
  "tidb-memory",
  "tidb-meta",
+ "tidb-model",
  "tidb-plancodec",
  "tidb-printer",
  "tidb-redact",

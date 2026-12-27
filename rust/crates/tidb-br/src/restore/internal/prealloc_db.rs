@@ -203,7 +203,22 @@ impl DB {
                 return Err(err);
             }
         }
+        let databases = ddl_job
+            .get_involving_schema_info()
+            .snapshot()
+            .iter()
+            .filter(|target| {
+                let database = target.database.to_string();
+                target.mode == tidb_model::InvolvingSchemaInfoMode::EXCLUSIVE
+                    && database != tidb_model::job::INVOLVING_NONE
+                    && database != tidb_model::job::INVOLVING_ALL
+            })
+            .map(|target| CiString::new(target.database.to_string()).lowercase().to_owned())
+            .collect();
+        // Go `defer privilege.WithInternalSchemaReadOnlyBypass(...)()`.
+        let previous = se.swap_schema_read_only_bypass(databases);
         let res = se.execute(ctx, &query);
+        se.swap_schema_read_only_bypass(previous);
         if let Err(err) = &res {
             let version = ddl_job
                 .binlog_info
@@ -283,7 +298,12 @@ impl DB {
 
 impl DB {
     fn execute_logged(&self, ctx: &Context, sql: &str, table: &metautil::Table) -> Result<()> {
-        let res = self.se.lock().unwrap().execute(ctx, sql);
+        let se = self.se.lock().unwrap();
+        // Go `CreateTablePostRestore`'s `WithInternalSchemaReadOnlyBypass`.
+        let previous = se.swap_schema_read_only_bypass(vec![table.db.name.lowercase().to_owned()]);
+        let res = se.execute(ctx, sql);
+        se.swap_schema_read_only_bypass(previous);
+        drop(se);
         if let Err(err) = &res {
             tidb_log::error(
                 "restore meta sql failed",

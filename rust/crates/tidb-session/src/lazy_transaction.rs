@@ -95,6 +95,126 @@ enum Opener {
     Constant(ConstantFuture, u64),
 }
 
+/// Go `SessionVars.GetRelatedTableForReadOnly` as `ActivateTxn` reads it: the
+/// databases the statements of a transaction bound tables of before it was
+/// active. `ALTER DATABASE ... READ ONLY` waits for the transactions
+/// `TIDB_TRX` lists, where one still to activate is missing, so the
+/// activation checks whether the state changed since.
+///
+/// One per session, reused by each of its transactions.
+#[derive(Default)]
+pub struct RelatedTableForReadOnly(Mutex<RelatedDatabases>);
+
+#[derive(Default)]
+struct RelatedDatabases {
+    latest: Option<Arc<dyn crate::LatestInfoSchema>>,
+    connection_id: u64,
+    /// A transaction is entered and not active yet: an active one is waited
+    /// for, so what it binds then needs no check.
+    pending: bool,
+    /// The latest schema version at which each database was seen in the state
+    /// it has in the transaction's schema.
+    version: i64,
+    /// The databases' names and read-only states in the transaction's schema;
+    /// the first `used` are this transaction's, the rest keep their buffers.
+    databases: Vec<(String, bool)>,
+    used: usize,
+}
+
+impl RelatedTableForReadOnly {
+    fn state(&self) -> MutexGuard<'_, RelatedDatabases> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Go `GetLatestISWithoutSessExt` for the check.
+    pub(crate) fn set_latest(&self, latest: Arc<dyn crate::LatestInfoSchema>) {
+        self.state().latest = Some(latest);
+    }
+
+    /// A transaction with no table bound yet is entered.
+    pub(crate) fn enter(&self, connection_id: u64) {
+        let mut state = self.state();
+        state.connection_id = connection_id;
+        state.pending = true;
+        state.used = 0;
+    }
+
+    /// A table of `db`, whose state in the transaction's schema is
+    /// `read_only()`, is bound; the latest schema at `version` agreed.
+    pub(crate) fn store(&self, db: &str, version: i64, read_only: impl FnOnce() -> Option<bool>) {
+        let mut state = self.state();
+        let RelatedDatabases { pending: true, version: seen, databases, used, .. } = &mut *state else {
+            return;
+        };
+        if databases[..*used].iter().any(|(name, _)| name == db) {
+            return;
+        }
+        // Go: a database missing from the transaction's schema is not checked.
+        let Some(read_only) = read_only() else {
+            return;
+        };
+        *seen = if *used == 0 { version } else { (*seen).min(version) };
+        if let Some((name, state)) = databases.get_mut(*used) {
+            db.clone_into(name);
+            *state = read_only;
+        } else {
+            databases.push((db.to_owned(), read_only));
+        }
+        *used += 1;
+    }
+
+    /// Go `InjectCall("beforeActivateTxnForSchemaReadOnly", p.sctx)`; the
+    /// session is named by its connection.
+    pub(crate) fn before_activate(&self) {
+        let mut connection_id = self.state().connection_id;
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/sessiontxn/isolation/beforeActivateTxnForSchemaReadOnly",
+            &mut connection_id,
+        );
+    }
+
+    /// Go `ActivateTxn`: "Once it becomes visible, recheck the published flag
+    /// so a transition cannot miss both its scan and this transaction."
+    pub(crate) fn check_activated(&self) -> Result<(), StorageError> {
+        let mut state = self.state();
+        state.pending = false;
+        let Some(latest) = state.latest.as_ref().filter(|latest| {
+            state.used > 0 && latest.schema_meta_version() != state.version
+        }) else {
+            return Ok(());
+        };
+        let latest = latest.latest();
+        for (db, read_only) in &state.databases[..state.used] {
+            check_read_only_state(db, Some(*read_only), &latest).map_err(StorageError::Sql)?;
+        }
+        Ok(())
+    }
+}
+
+/// Go `ErrInfoSchemaChanged` when `db`, `read_only` in the transaction's
+/// schema, is in the other state in `latest`; a database either lacks is
+/// not checked.
+pub(crate) fn check_read_only_state(
+    db: &str,
+    read_only: Option<bool>,
+    latest: &tidb_infoschema::SessionExtendedInfoSchema,
+) -> Result<(), tidb_terror::MysqlError> {
+    let latest = latest.schema_by_name(db).map(|db| db.read().read_only);
+    if read_only.zip(latest).is_some_and(|(own, latest)| own != latest) {
+        return Err(read_only_state_changed(db));
+    }
+    Ok(())
+}
+
+/// Go `ErrInfoSchemaChanged.GenWithStack("public schema %s read only state
+/// has changed", dbName.L)`.
+pub(crate) fn read_only_state_changed(db: &str) -> tidb_terror::MysqlError {
+    tidb_terror::MysqlError::from_terror(&tidb_domain::domain_errors::ERR_INFO_SCHEMA_CHANGED.gen_with_stack(format!(
+        "public schema {} read only state has changed",
+        tidb_hack::go_to_lower(db)
+    )))
+}
+
 struct Pending {
     /// The prepared future (Go `isTxnPrepared`); `None` until `prepareTxn`
     /// or `forcePrepareConstStartTS` for a transaction entered unprepared.
@@ -116,7 +236,9 @@ struct Pending {
     fair_locking_on_valid: Option<bool>,
     /// The activation's own failure, reported by every later call that needs
     /// the transaction.
-    failed: Option<String>,
+    failed: Option<StorageError>,
+    /// The databases to check once the transaction is active.
+    related: Option<Arc<RelatedTableForReadOnly>>,
     open: Option<Box<dyn OpenClusterTransaction>>,
 }
 
@@ -134,6 +256,7 @@ impl Pending {
             checker: None,
             fair_locking_on_valid: None,
             failed: None,
+            related: None,
             open: None,
         }
     }
@@ -155,17 +278,21 @@ impl Shared {
 
     /// Go `ActivateTxn`: opens the store transaction the first time it is
     /// needed and replays what the session set while it was pending.
-    fn activate_in(state: &mut Pending) -> Result<(), String> {
+    fn activate_in(state: &mut Pending) -> Result<(), StorageError> {
         if state.open.is_some() {
             return Ok(());
         }
         if let Some(error) = &state.failed {
             return Err(error.clone());
         }
+        let related = state.related.take();
+        if let Some(related) = &related {
+            related.before_activate();
+        }
         // Go `ActivateTxn` -> `prepareTxn`.
         Self::prepare_in(state, &mut || None);
         let Some(opener) = state.opener.take() else {
-            return Err("the pending transaction was already consumed".to_owned());
+            return Err(StorageError::Backend("the pending transaction was already consumed".to_owned()));
         };
         // Go `ActivateTxn`: "Inject delay before TSO wait for testing
         // maxExecutionTime".
@@ -176,6 +303,16 @@ impl Shared {
             Opener::Future(opener) => opener(&state.options),
             Opener::Constant(constant, ts) => Ok(constant.open(ts)),
         };
+        let opened = opened.map_err(StorageError::Backend).and_then(|transaction| {
+            let checked = related.map_or(Ok(()), |related| related.check_activated());
+            match checked {
+                Ok(()) => Ok(transaction),
+                Err(error) => {
+                    let _ = transaction.rollback();
+                    Err(error)
+                }
+            }
+        });
         match opened {
             Ok(transaction) => {
                 if let Some(buffer) = &state.buffer {
@@ -187,11 +324,11 @@ impl Shared {
                 if let Some(checker) = &state.checker {
                     let mut transaction = transaction;
                     transaction.set_schema_lease_checker(Arc::clone(checker));
-                    Self::replay_statement_settings(state, transaction.as_ref())?;
+                    Self::replay_statement_settings(state, transaction.as_ref()).map_err(StorageError::Backend)?;
                     state.open = Some(transaction);
                     return Ok(());
                 }
-                Self::replay_statement_settings(state, transaction.as_ref())?;
+                Self::replay_statement_settings(state, transaction.as_ref()).map_err(StorageError::Backend)?;
                 state.open = Some(transaction);
                 Ok(())
             }
@@ -240,14 +377,14 @@ impl Shared {
     fn with_open<T>(
         &self,
         use_open: impl FnOnce(&dyn OpenClusterTransaction) -> Result<T, String>,
-    ) -> Result<T, String> {
+    ) -> Result<T, StorageError> {
         let mut state = self.state();
         if let Err(error) = Self::activate_in(&mut state) {
             drop(state);
             tidb_logutil::bg_logger().warn("active transaction fail", &[tidb_logutil::zap_error(&error)]);
             return Err(error);
         }
-        use_open(state.open.as_deref().expect("just activated"))
+        use_open(state.open.as_deref().expect("just activated")).map_err(StorageError::Backend)
     }
 }
 
@@ -331,10 +468,16 @@ impl LazyClusterTransaction {
         buffer: MutationBuffer,
         oracle: OracleFuture,
         constant: Option<ConstantFuture>,
+        related: Arc<RelatedTableForReadOnly>,
     ) -> Self {
         Self::entered(
             pessimistic,
-            Pending { oracle_future: Some(oracle), constant_future: constant, ..Pending::new(options, Some(buffer)) },
+            Pending {
+                oracle_future: Some(oracle),
+                constant_future: constant,
+                related: Some(related),
+                ..Pending::new(options, Some(buffer))
+            },
         )
     }
 
@@ -347,8 +490,9 @@ impl LazyClusterTransaction {
         options: SessionTransactionOptions,
         buffer: MutationBuffer,
         oracle: OracleFuture,
+        related: Arc<RelatedTableForReadOnly>,
     ) -> Self {
-        Self::new_unprepared_implicit(pessimistic, options, buffer, oracle, None)
+        Self::new_unprepared_implicit(pessimistic, options, buffer, oracle, None, related)
     }
 
     /// A snapshot that opens the transaction at its first read and is then
@@ -361,7 +505,7 @@ impl LazyClusterTransaction {
     ) -> Result<Box<dyn ClusterSnapshot>, String> {
         let already_open = self.shared.state().open.is_some();
         if already_open {
-            return self.shared.with_open(|transaction| make(transaction));
+            return self.shared.with_open(|transaction| make(transaction)).map_err(|error| error.to_string());
         }
         Ok(Box::new(LazySnapshot {
             opened: std::sync::OnceLock::new(),
@@ -425,7 +569,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
             .is_none_or(|transaction| transaction.is_read_only())
     }
 
-    fn activate(&self) -> Result<(), String> {
+    fn activate(&self) -> Result<(), StorageError> {
         self.shared.with_open(|_| Ok(()))
     }
 
@@ -538,7 +682,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         }
         let transaction = {
             let mut state = self.shared.state();
-            Shared::activate_in(&mut state).map_err(SqlQueryError::unknown)?;
+            Shared::activate_in(&mut state).map_err(|error| error.to_mysql_error())?;
             state.open.take().expect("just activated")
         };
         transaction.commit(buffer)
@@ -574,7 +718,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
 
     fn set_for_update_ts(&self, timestamp: u64) -> Result<(), String> {
         let mut state = self.shared.state();
-        Shared::activate_in(&mut state)?;
+        Shared::activate_in(&mut state).map_err(|error| error.to_string())?;
         state.open.as_ref().expect("just activated").set_for_update_ts(timestamp)
     }
 
@@ -636,7 +780,11 @@ impl OpenClusterTransaction for LazyClusterTransaction {
     ) -> Result<LockKeysOutcome, String> {
         // Go `LazyTxn.LockKeysFunc`.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/beforeLockKeys");
-        self.shared.with_open(|transaction| transaction.lock_keys(lock_ctx, keys, duplicate_hints))
+        match self.shared.with_open(|transaction| transaction.lock_keys(lock_ctx, keys, duplicate_hints)) {
+            // The activation's own SQL error.
+            Err(StorageError::Sql(error)) => Ok(LockKeysOutcome::TransactionError(error.into())),
+            locked => locked.map_err(|error| error.to_string()),
+        }
     }
 
     fn txn_future_preparer(&self) -> Option<Arc<dyn TxnFuturePreparer>> {
@@ -695,8 +843,7 @@ impl LazySnapshot {
         })?;
         let snapshot = pending
             .shared
-            .with_open(|transaction| make(transaction))
-            .map_err(StorageError::Backend)?;
+            .with_open(|transaction| make(transaction))?;
         // Read once, here: the snapshot opens once (`make` is consumed).
         if let Some(options) = pending.read_options.take() {
             snapshot.set_snapshot_read_options(options);
@@ -818,5 +965,9 @@ impl ClusterSnapshot for LazySnapshot {
 
     fn start_ts(&self) -> u64 {
         self.open().map_or(0, |opened| opened.start_ts())
+    }
+
+    fn activate(&self) -> Result<(), StorageError> {
+        self.open().map(|_| ())
     }
 }

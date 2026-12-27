@@ -40,6 +40,14 @@ impl tidb_executor::mview::MvSession for Session {
         domain.open_system_session().map_err(crate::domain::cluster_session_node::sql_query_error_to_driver)
     }
 
+    fn can_write_read_only_schema(&self, database: &str) -> bool {
+        Session::can_write_read_only_schema(self, database)
+    }
+
+    fn end_txn_after_stmt(&mut self) {
+        self.statement_handles.ends_by_rollback = true;
+    }
+
     fn vars(&self) -> &tidb_variable::SessionVars {
         &self.vars
     }

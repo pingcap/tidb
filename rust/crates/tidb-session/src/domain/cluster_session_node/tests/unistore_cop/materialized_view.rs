@@ -1471,6 +1471,53 @@ fn next_compare_timestamp(session: &mut Session) -> String {
     serde_json::from_str::<Vec<Vec<String>>>(now.strip_prefix("RS:").expect("now(6) answers rows")).unwrap()[0][0].clone()
 }
 
+/// Go `TestCompareMaterializedView/OutputReadOnlyTransition`: each batch of
+/// the OUTPUT table checks its database, whose write authorization is the
+/// comparing session's.
+#[test]
+fn test_compare_materialized_view_output_read_only_transition() {
+    for switch_at in [1, 2, 0] {
+        let (stack, _users, mut tk) = go_master_mview_stack();
+        must_exec_all(&mut tk, &[
+            "set tidb_mview_enable = on",
+            "use test",
+            "create database output_db",
+            "create table compare_source(a int not null)",
+            "insert into compare_source values (1), (2)",
+            "create materialized view log on compare_source(a)",
+            "create materialized view compare_mv(a,cnt) as select a,count(1) from compare_source group by a",
+        ]);
+        assert_eq!(exec_refresh_internal(&mut tk, "delete from compare_mv"), "OK");
+        let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return(true)");
+        if switch_at == 0 {
+            must_exec_all(&mut tk, &["alter database output_db read only = 1"]);
+            tk.vars.schema_read_only_bypass = vec!["output_db".to_owned()];
+        }
+        let _batch = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/compareOutputBatchSize", "return(1)");
+        let alter = std::sync::Mutex::new((0, stack.factory.open_session(session_context(1452)).unwrap()));
+        let _write = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/executor/beforeCompareOutputWriteTxn", move |_| {
+            let mut alter = alter.lock().unwrap();
+            alter.0 += 1;
+            if alter.0 == switch_at {
+                must_exec_all(&mut alter.1, &["alter database output_db read only = 1"]);
+            }
+        });
+        let sql = format!(
+            "compare materialized view compare_mv as of timestamp '{}' output into table output_db.diff",
+            next_compare_timestamp(&mut tk)
+        );
+        let written = if switch_at == 0 {
+            rows(&mut tk, &sql);
+            2
+        } else {
+            let (_, message) = query_error(&mut tk, &sql);
+            assert!(message.contains("read only mode"), "{switch_at}: {message}");
+            switch_at - 1
+        };
+        assert_eq!(displayed(rows(&mut tk, "select count(*) from output_db.diff")), [[written.to_string()]], "{switch_at}");
+    }
+}
+
 /// The single `compare result` row of a COMPARE.
 fn compare_summary(session: &mut Session, sql: &str) -> String {
     let answered = answer(session, sql);

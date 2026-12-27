@@ -519,6 +519,20 @@ impl BrSession {
             })
             .map_err(|e: tidb_syssession::SysSessionError| errorf(e.to_string()))
     }
+
+    /// [`Self::ddl_vars`] of a statement that recreates tables of `databases`.
+    /// Go `BRIECreateTable`: "Trusted restore may recreate objects in a
+    /// database whose source ReadOnly flag has already been restored."
+    fn restore_ddl_vars(&self, databases: Vec<String>) -> Result<tidb_sessionctx::StmtContext> {
+        self.session
+            .with_session_context(|context| {
+                let _bypass = tidb_syssession::SchemaReadOnlyBypass::new(context, databases);
+                context
+                    .ddl_statement_context()
+                    .map_err(tidb_syssession::SysSessionError::new)
+            })
+            .map_err(|e: tidb_syssession::SysSessionError| errorf(e.to_string()))
+    }
 }
 
 impl Drop for BrSession {
@@ -566,7 +580,7 @@ impl tidb_br::glue::Session for BrSession {
         // `BRIECreateTable` always ignores an existing table.
         tidb_executor::brie_utils::brie_create_table(
             self.domain.ddl.as_ref(),
-            self.ddl_vars()?,
+            self.restore_ddl_vars(vec![tidb_hack::go_to_lower(db_name)])?,
             db_name,
             table.clone(),
             "",
@@ -581,7 +595,8 @@ impl tidb_br::glue::Session for BrSession {
         tables: &[(String, Vec<tidb_model::TableInfo>)],
         cfg: tidb_br::glue::CreateTableConfig,
     ) -> Option<Result<()>> {
-        Some(self.ddl_vars().and_then(|vars| {
+        let databases = tables.iter().map(|(db, _)| tidb_hack::go_to_lower(db)).collect();
+        Some(self.restore_ddl_vars(databases).and_then(|vars| {
             tidb_executor::brie_utils::brie_create_tables(
                 self.domain.ddl.as_ref(),
                 vars,
@@ -658,6 +673,12 @@ impl tidb_br::glue::Session for BrSession {
         .map_err(sql_error)
     }
 
+    fn swap_schema_read_only_bypass(&self, databases: Vec<String>) -> Vec<String> {
+        self.session
+            .with_session_context(|context| Ok(context.swap_schema_read_only_bypass(databases)))
+            .unwrap_or_else(|_: tidb_syssession::SysSessionError| Vec::new())
+    }
+
     /// Go `ExecRestrictedSQL` with `ExecOptionUseCurSession`: on this
     /// session, as the registry's transactions need.
     fn exec_restricted_sql(
@@ -667,5 +688,122 @@ impl tidb_br::glue::Session for BrSession {
         args: &[tidb_sqlescape::SqlArg<'_>],
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>> {
         self.exec(sql, args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tidb_br::glue::Session as _;
+    use tidb_session::testkit::TestKit;
+
+    const READ_ONLY_REFUSAL: &str = "read only mode";
+
+    fn restore_session(tk: &mut TestKit) -> BrSession {
+        let root = tidb_parser::auth::UserIdentity::authenticated("root", "%", "root", "%");
+        tk.session().set_user(root);
+        let store = tidb_session::domain::mock_store::domain_of(tk.session()).expect("the kit's store");
+        BrSession::new(store.factory()).expect("a restore session")
+    }
+
+    fn create_database(se: &BrSession, name: &str, read_only: bool) {
+        let schema = tidb_model::DBInfo { name: name.into(), read_only, ..Default::default() };
+        se.create_database_on_exist_error(&tidb_gocontext::Context::background(), &schema).unwrap();
+    }
+
+    fn sequence(name: &str, cycle: bool) -> tidb_model::TableInfo {
+        tidb_model::TableInfo {
+            name: name.into(),
+            state: tidb_model::SchemaState::PUBLIC,
+            sequence: Some(tidb_model::GoShared::new(tidb_model::table::SequenceInfo {
+                start: 1,
+                min_value: 1,
+                max_value: 1000,
+                increment: 1,
+                cycle,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn create_sequence(se: &BrSession, database: &str, table: &tidb_model::TableInfo, batch: bool) {
+        let ctx = tidb_gocontext::Context::background();
+        let cfg = tidb_br::glue::CreateTableConfig::default();
+        if batch {
+            se.create_tables(&ctx, &[(database.to_owned(), vec![table.clone()])], cfg).expect("a batch session").unwrap();
+        } else {
+            se.create_table(&ctx, database, table, cfg).unwrap();
+        }
+    }
+
+    fn refused(se: &BrSession, sql: &str) {
+        let error = se.execute(&tidb_gocontext::Context::background(), sql).unwrap_err().to_string();
+        assert!(error.contains(READ_ONLY_REFUSAL), "{sql}: {error}");
+    }
+
+    /// Go `TestBRIEGlueSessionReadOnlySequence`.
+    #[test]
+    fn test_brie_glue_session_read_only_sequence() {
+        let ctx = tidb_gocontext::Context::background();
+        let _fp = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL",
+            "return(true)",
+        );
+        for cycle in [false, true] {
+            let mut tk = TestKit::new();
+            let se = restore_session(&mut tk);
+            for name in ["restore_ro", "other_ro"] {
+                create_database(&se, name, true);
+                create_sequence(&se, name, &sequence("s", cycle), false);
+            }
+            let previous = se.swap_schema_read_only_bypass(vec!["restore_ro".to_owned()]);
+            if cycle {
+                // `restoreSequence`'s cycle-round initialization.
+                se.execute(&ctx, "do setval(restore_ro.s, 1000)").unwrap();
+                se.execute(&ctx, "do nextval(restore_ro.s)").unwrap();
+            }
+            se.execute(&ctx, "do setval(restore_ro.s, 41)").unwrap();
+            refused(&se, "do setval(other_ro.s, 99)");
+            refused(&se, "do nextval(other_ro.s)");
+            // A failed statement keeps the enclosing authorization.
+            se.execute(&ctx, "do setval(restore_ro.s, 41)").unwrap();
+            assert_eq!(se.swap_schema_read_only_bypass(previous), ["restore_ro"]);
+
+            for name in ["restore_ro", "other_ro"] {
+                refused(&se, &format!("do setval({name}.s, 99)"));
+                tk.must_contain_err_msg(&format!("select nextval({name}.s)"), READ_ONLY_REFUSAL);
+                tk.must_contain_err_msg(&format!("select setval({name}.s, 99)"), READ_ONLY_REFUSAL);
+            }
+            tk.must_query("select options from information_schema.schemata_extensions where schema_name = 'restore_ro'")
+                .check(&["READ ONLY=1"]);
+            tk.must_exec("alter database restore_ro read only = 0");
+            tk.must_query("select nextval(restore_ro.s) > 41").check(&["1"]);
+        }
+    }
+
+    /// Go `TestBRIEGlueSessionAutocommit`.
+    #[test]
+    fn test_brie_glue_session_autocommit() {
+        let ctx = tidb_gocontext::Context::background();
+        for batch in [false, true] {
+            for read_only in [false, true] {
+                let mut tk = TestKit::new();
+                tk.must_exec("set global autocommit = 0");
+                let se = restore_session(&mut tk);
+                // Restore's initialization, which loads global session defaults.
+                se.execute(&ctx, "set @@sql_mode = ''").unwrap();
+                create_database(&se, "restore_autocommit", read_only);
+                for name in ["s1", "s2"] {
+                    create_sequence(&se, "restore_autocommit", &sequence(name, false), batch);
+                    let previous = se.swap_schema_read_only_bypass(vec!["restore_autocommit".to_owned()]);
+                    // A stale transaction schema would miss the new sequence.
+                    se.execute(&ctx, &format!("do setval(restore_autocommit.{name}, 41)")).unwrap();
+                    se.swap_schema_read_only_bypass(previous);
+                }
+                let ended = se.exec("select @@autocommit = 1 and @@tidb_current_ts = 0", &[]).unwrap();
+                assert_eq!(ended[0][0].get_int64(), 1);
+            }
+        }
     }
 }

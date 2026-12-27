@@ -40,6 +40,7 @@ tidb-kv = { path = "../tidb-kv" }
 tidb-vardef = { path = "../tidb-vardef" }
 tracing = "0.1"
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
+tidb-model = { path = "../tidb-model" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

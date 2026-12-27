@@ -465,6 +465,10 @@ pub struct SessionVars {
     /// transaction, planner-cache, process-list, and wire-status consumers
     /// read this field exactly as Go reads `SessionVars.status`.
     autocommit: bool,
+    /// Go `ctx.Value(schemaReadOnlyBypassKey{})` (bf712cf67f6): the
+    /// databases a trusted internal operation may write while they are
+    /// read-only (`privilege.WithInternalSchemaReadOnlyBypass`), lower-case.
+    pub schema_read_only_bypass: Vec<String>,
     /// Go `SessionVars.EnableDDLAnalyzeExecOpt` is a internal flag to notify
     /// internal session whether we do ddl analyze: such an ANALYZE also
     /// covers the indexes still in write-reorganization.
@@ -1136,6 +1140,7 @@ pub struct SnapshotState {
 impl Default for SessionVars {
     fn default() -> Self {
         Self {
+            schema_read_only_bypass: Vec::new(),
             stmt_warnings: Vec::new(),
             last_txn_info: LastTxnInfo::default(),
             last_commit_ts: 0,

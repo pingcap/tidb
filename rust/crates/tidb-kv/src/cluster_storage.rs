@@ -183,6 +183,15 @@ pub trait ClusterSnapshot: fmt::Debug + Send + Sync {
     fn start_ts(&self) -> u64 {
         0
     }
+
+    /// Go `sctx.Txn(true)`: opens the transaction the snapshot belongs to.
+    ///
+    /// # Errors
+    ///
+    /// The transaction cannot be activated.
+    fn activate(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
 }
 
 /// SQL identity retained by the table layer for a deferred duplicate error.

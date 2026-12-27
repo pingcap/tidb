@@ -367,7 +367,7 @@ impl TxnManager {
 
     /// Go `OnTxnEnd`'s events for the transaction that started at
     /// `start_ts` (Go `TxnCtx.StartTS`).
-    fn on_txn_end(&mut self, session: &Session, start_ts: u64) {
+    pub(crate) fn on_txn_end(&mut self, session: &Session, start_ts: u64) {
         let vars = session.vars();
         let (duration, slow) =
             self.events.on_txn_end(vars.slow_txn_threshold(), vars.connection_id.unwrap_or(0), start_ts);
@@ -557,6 +557,7 @@ impl TxnManager {
                     Arc::clone(session.tso_counters()),
                     Arc::clone(&session.last_commit_ts_cell),
                     session.vars().restricted_sql,
+                    session.enter_related_table_for_read_only(),
                 );
                 Ok(())
             }
@@ -618,6 +619,7 @@ impl TxnManager {
         tso_counters: Arc<tidb_sessiontxn::failpoint::TsoCounters>,
         last_commit_ts: Arc<std::sync::atomic::AtomicU64>,
         internal: bool,
+        related: Arc<crate::lazy_transaction::RelatedTableForReadOnly>,
     ) {
         let owned_group = tidb_kv::resource_group_name_cow;
         let oracle: OracleFuture = {
@@ -652,6 +654,7 @@ impl TxnManager {
             self.buffer.clone(),
             oracle,
             constant,
+            related,
         ));
         debug_assert!(self.txn.is_none(), "a transaction entered over another");
         self.txn = Some(EnteredTxn {
@@ -873,6 +876,7 @@ impl TxnManager {
             Self::statement_transaction_options(session),
             self.buffer.clone(),
             oracle,
+            session.enter_related_table_for_read_only(),
         )), pessimistic, &isolation);
         self.pin_schema(session, schema_version);
     }
@@ -914,6 +918,8 @@ impl TxnManager {
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
             session.tso_counters().tso_request_count_inc();
         }
+        let related = session.enter_related_table_for_read_only();
+        related.before_activate();
         let begin = tidb_goruntime::time::Instant::now();
         let transaction = self.transactions.begin(
             pessimistic,
@@ -931,6 +937,7 @@ impl TxnManager {
         if let Some(observer) = session.transaction_observer() {
             observer.activated(transaction.start_ts());
         }
+        related.check_activated().map_err(|error| error.to_mysql_error())?;
         self.set_explicit(transaction, pessimistic, &session.isolation_for_provider());
         self.pin_schema(session, schema_version);
         Ok(())
@@ -951,7 +958,7 @@ impl TxnManager {
         let Some(transaction) = self.explicit() else {
             return Ok(None);
         };
-        transaction.activate().map_err(SqlQueryError::unknown)?;
+        transaction.activate().map_err(|error| error.to_mysql_error())?;
         Ok(Some(self.buffer.checkpoint()))
     }
 

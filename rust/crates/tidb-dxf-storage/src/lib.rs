@@ -219,6 +219,15 @@ pub trait SessionContext: tidb_syssession::SessionContext + std::any::Any {
     fn get_store(&self) -> Arc<dyn tidb_meta::MetaStore>;
     /// Go `GetSQLServer()`.
     fn sql_server(&self) -> Arc<dyn tidb_domain_sqlsvrapi::Server<dyn SessionContext>>;
+    /// Go `ddl.AlterTableMode(domain.GetDomain(se).DDLExecutor(), se, mode,
+    /// schemaID, tableID)`: the job is submitted under this session.
+    ///
+    /// # Errors
+    /// The DDL failed.
+    fn alter_table_mode(&self, target: &tidb_model::AlterTableModeTarget) -> Result<()> {
+        let _ = target;
+        Err(StorageError::Other("the session has no DDL executor".to_owned()))
+    }
 }
 
 /// Go `Manager`: the task manager's methods the application side uses,

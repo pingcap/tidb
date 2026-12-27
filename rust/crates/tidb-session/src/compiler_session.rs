@@ -260,6 +260,10 @@ impl tidb_planner::plan_cache_utils::PlanCacheSessionContext for Session {
 }
 
 impl tidb_planner::optimize::PlanCacheContext for Session {
+    fn check_schema_read_only(&self, statement: &tidb_ast::Stmt) -> Result<(), tidb_planner_core_base::PlanError> {
+        tidb_planner::preprocess::schema_read_only_checker(statement, self)
+    }
+
     fn non_prepared_plan_cache_mut(&mut self) -> &mut tidb_planner::optimize::NonPreparedPlanCache {
         &mut self.non_prepared_plan_cache
     }

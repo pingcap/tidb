@@ -160,6 +160,9 @@ impl<S: MvSession> CompareOutputWriter<S> {
         if self.pending.is_empty() {
             return Ok(());
         }
+        // Go `ensureTxn`; the INSERT below opens the batch's transaction and
+        // checks the OUTPUT table's database (`activateSchemaReadOnlyWrite`).
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/beforeCompareOutputWriteTxn", &mut ());
         let prefix = tidb_sqlescape::escape_sql_text(
             "INSERT INTO %n.%n VALUES ",
             &[SqlArg::String(self.schema.as_bytes()), SqlArg::String(self.table.as_bytes())],
@@ -187,7 +190,9 @@ impl<S: MvSession> CompareOutputWriter<S> {
         let tuple = format!("({})", literals.join(", "));
         self.pending_bytes += tuple.len();
         self.pending.push(tuple);
-        if self.pending.len() >= OUTPUT_WRITER_BATCH_SIZE || self.pending_bytes >= self.batch_bytes {
+        let batch_size = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/compareOutputBatchSize")
+            .map_or(OUTPUT_WRITER_BATCH_SIZE, |value| value.int() as usize);
+        if self.pending.len() >= batch_size || self.pending_bytes >= self.batch_bytes {
             return self.flush_batch();
         }
         Ok(())
@@ -620,10 +625,10 @@ pub trait MviewCompareExec: MvSession {
         visible: &[ColumnInfo],
     ) -> Result<CompareOutputWriter<Self>, DriverError> {
         let diff_type_column = choose_compare_materialized_view_differ_type_column_name(visible);
-        let mut ddl = self.open_refresh_system_session()?;
+        let mut ddl = self.open_system_session_writing(output_schema)?;
         let create = build_compare_materialized_view_output_create_table_sql(&ddl, output_schema, output_table, info, visible, &diff_type_column)?;
         sys_sql(&mut ddl, &create, &[])?;
-        let mut session = match self.open_refresh_system_session() {
+        let mut session = match self.open_system_session_writing(output_schema) {
             Ok(session) => session,
             Err(error) => {
                 drop_compare_materialized_view_output_table(&mut ddl, output_schema, output_table);
@@ -655,7 +660,7 @@ pub trait MviewCompareExec: MvSession {
     /// (`cleanupCompareMaterializedViewOutputTable`).
     fn rollback_compare_materialized_view_output_writer(&self, writer: CompareOutputWriter<Self>) {
         drop(writer.session);
-        match self.open_refresh_system_session() {
+        match self.open_system_session_writing(&writer.schema) {
             Ok(mut ddl) => drop_compare_materialized_view_output_table(&mut ddl, &writer.schema, &writer.table),
             Err(error) => warn_output_cleanup(&writer.schema, &writer.table, &error),
         }

@@ -193,18 +193,36 @@ impl BatchTxn for Session {
     }
 
     fn check_latest_schema_read_only(&mut self, database: &str) -> Result<(), DriverError> {
-        let read_only = match self.domain_handle() {
-            Some(domain) => domain.catalog.get_latest().read_only_stored_schemas(),
-            None => return Ok(()),
-        };
-        let database = tidb_hack::go_to_lower(database);
-        match read_only.get(&database) {
-            Some(name) if !self.schema_read_only_write_check().is_some_and(|can_write| can_write(Some(&database))) => {
-                Err(DriverError::from(
-                    tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[name.clone().into()]),
-                ))
-            }
-            _ => Ok(()),
-        }
+        Session::check_latest_schema_read_only(self, database)
     }
+}
+
+impl Session {
+    /// Go `checkLatestSchemaReadOnly(sctx, database)`.
+    pub(crate) fn check_latest_schema_read_only(&self, database: &str) -> Result<(), DriverError> {
+        let Some(latest) = &self.latest_info_schema else {
+            return Ok(());
+        };
+        check_latest_schema_read_only(&latest.latest(), database, &|database| self.can_write_read_only_schema(database))
+            .map_err(DriverError::Mysql)
+    }
+}
+
+/// Go `checkLatestSchemaReadOnly`: `ErrSchemaInReadOnlyMode` when `database`
+/// is read-only in the latest schema and `can_write` does not allow it.
+pub(crate) fn check_latest_schema_read_only(
+    latest: &tidb_infoschema::SessionExtendedInfoSchema,
+    database: &str,
+    can_write: &dyn Fn(&str) -> bool,
+) -> Result<(), tidb_terror::MysqlError> {
+    let Some(database) = latest.schema_by_name(database) else {
+        return Ok(());
+    };
+    let info = database.read();
+    if !info.read_only || can_write(info.name.lowercase()) {
+        return Ok(());
+    }
+    Err(tidb_terror::MysqlError::from_terror(
+        &tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[info.name.original().into()]),
+    ))
 }

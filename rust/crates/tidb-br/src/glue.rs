@@ -384,6 +384,12 @@ pub trait Session: Send {
     /// # Errors
     /// The DDL error.
     fn alter_table_mode(&self, ctx: &Context, schema_id: i64, table_id: i64, mode: tidb_model::TableMode) -> Result<()>;
+    /// Go `privilege.WithInternalSchemaReadOnlyBypass(se.GetSessionCtx(),
+    /// databases...)`, answering the previous databases; a session without a
+    /// session context (Go `GetSessionCtx() == nil`) has none.
+    fn swap_schema_read_only_bypass(&self, databases: Vec<String>) -> Vec<String> {
+        databases
+    }
     /// Go `GetSessionCtx().GetRestrictedSQLExecutor().ExecRestrictedSQL`:
     /// the rows of `sql` with `%?` / `%n` arguments, under
     /// `kv.InternalTxnBR`.
