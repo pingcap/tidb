@@ -108,8 +108,9 @@ impl From<Error> for std::io::Error {
     fn from(error: Error) -> Self {
         let kind = match error.kind {
             ErrorKind::NotFound => std::io::ErrorKind::NotFound,
-            ErrorKind::Canceled => std::io::ErrorKind::Interrupted,
-            ErrorKind::Other => std::io::ErrorKind::Other,
+            // Not `Interrupted`: std's and our readers read again after that,
+            // which would never end.
+            ErrorKind::Canceled | ErrorKind::Other => std::io::ErrorKind::Other,
         };
         std::io::Error::new(kind, error.message)
     }
