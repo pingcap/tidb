@@ -23,7 +23,9 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/server/err"
 	"github.com/pingcap/tidb/pkg/server/internal/dump"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/geocodec"
 	"github.com/pingcap/tidb/pkg/util/hack"
 )
 
@@ -169,8 +171,11 @@ func DumpTextRow(buffer []byte, columns []*Info, row chunk.Row, d *textrow.Resul
 			continue
 		}
 		val, err1 := textrow.FormatValueText(row, i, col.toTextRow(), d)
-		if err1 != nil {
+		if err1 == textrow.ErrInvalidType {
 			return nil, err.ErrInvalidType.GenWithStack("invalid type %v", col.Type)
+		}
+		if err1 != nil {
+			return nil, err1
 		}
 		buffer = dump.LengthEncodedString(buffer, val)
 	}
@@ -229,6 +234,12 @@ func DumpBinaryRow(buffer []byte, columns []*Info, row chunk.Row, d *textrow.Res
 			// To compatible with MySQL, here we treat it as utf-8.
 			d.UpdateDataEncoding(mysql.DefaultCollationID)
 			buffer = dump.LengthEncodedString(buffer, d.EncodeData(hack.Slice(row.GetJSON(i).String())))
+		case mysql.TypeGeometry:
+			bare, err1 := geocodec.StoredToBare(row.GetBytes(i))
+			if err1 != nil {
+				return nil, types.ErrCantCreateGeometryObject.GenWithStackByArgs()
+			}
+			buffer = dump.LengthEncodedString(buffer, bare)
 		case mysql.TypeTiDBVectorFloat32:
 			d.UpdateDataEncoding(mysql.DefaultCollationID)
 			buffer = dump.LengthEncodedString(buffer, d.EncodeData(hack.Slice(row.GetVectorFloat32(i).String())))

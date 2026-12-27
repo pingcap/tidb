@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
+	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -224,6 +225,86 @@ func TestVectorTypeBinaryProtocol(t *testing.T) {
 
 		require.False(t, rows.Next())
 		require.NoError(t, rows.Close())
+	})
+}
+
+func TestGeometryTypeTextAndBinaryProtocol(t *testing.T) {
+	// A client sends and receives a geometry as its bare value on both protocols, so bytes
+	// read from a bare SELECT insert back unchanged.
+	ts := servertestkit.CreateTidbTestSuite(t)
+	ts.RunTests(t, nil, func(dbt *testkit.DBTestKit) {
+		// POINT(1 2) at SRID 0, and at 4326 with latitude 1 and longitude 2, as MySQL 9.7.2
+		// returns them; POINT Z (1 2 3) at SRID 0, which MySQL cannot hold.
+		point0 := []byte("\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40")
+		point4326 := []byte("\xe6\x10\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\xf0\x3f")
+		pointZ := []byte("\x00\x00\x00\x00\x01\x01\x00\x00\x80\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x08\x40")
+		dbt.MustExec("DROP TABLE IF EXISTS test")
+		dbt.MustExec("CREATE TABLE test (id INT PRIMARY KEY, g GEOMETRY, p POINT SRID 4326)")
+		dbt.MustExec(fmt.Sprintf("INSERT INTO test VALUES (1, 0x%X, 0x%X), (2, NULL, NULL), (4, 0x%X, NULL)", point0, point4326, pointZ))
+		// A parameter of the binary protocol.
+		dbt.MustExec("INSERT INTO test VALUES (?, ?, ?)", 3, point4326, point4326)
+
+		check := func(rows *sql.Rows) {
+			columnTypes, err := rows.ColumnTypes()
+			require.NoError(t, err)
+			require.Len(t, columnTypes, 3)
+			require.Equal(t, "GEOMETRY", columnTypes[1].DatabaseTypeName())
+			require.Equal(t, "GEOMETRY", columnTypes[2].DatabaseTypeName())
+			require.Equal(t, reflect.TypeOf(sql.RawBytes{}), columnTypes[1].ScanType())
+			var got [][]any
+			for rows.Next() {
+				var id int
+				var g, p []byte
+				require.NoError(t, rows.Scan(&id, &g, &p))
+				got = append(got, []any{id, g, p})
+			}
+			require.NoError(t, rows.Err())
+			require.NoError(t, rows.Close())
+			require.Equal(t, [][]any{
+				{1, point0, point4326}, {2, []byte(nil), []byte(nil)}, {3, point4326, point4326}, {4, pointZ, []byte(nil)},
+			}, got)
+		}
+		// The text protocol, then the binary protocol.
+		check(dbt.MustQuery("SELECT id, g, p FROM test ORDER BY id"))
+		stmt := dbt.MustPrepare("SELECT id, g, p FROM test WHERE id > ? ORDER BY id")
+		check(dbt.MustQueryPrepared(stmt, 0))
+		require.NoError(t, stmt.Close())
+
+		// The bytes a bare SELECT returns go back in unchanged, as a parameter and as a
+		// literal, and read back the same; so do those of HEX(g).
+		for _, id := range []int{1, 4} {
+			var g []byte
+			require.NoError(t, dbt.GetDB().QueryRow("SELECT g FROM test WHERE id = ?", id).Scan(&g))
+			dbt.MustExec("UPDATE test SET g = ? WHERE id = 2", g)
+			dbt.MustExec(fmt.Sprintf("UPDATE test SET g = 0x%X WHERE id = 3", g))
+			rows := dbt.MustQuery("SELECT COUNT(*) FROM test WHERE g = (SELECT g FROM test WHERE id = ?)", id)
+			require.True(t, rows.Next())
+			var n int
+			require.NoError(t, rows.Scan(&n))
+			require.Equal(t, 3, n)
+			require.NoError(t, rows.Close())
+		}
+		var hexG string
+		require.NoError(t, dbt.GetDB().QueryRow("SELECT HEX(p) FROM test WHERE id = 1").Scan(&hexG))
+		require.Equal(t, fmt.Sprintf("%X", point4326), hexG)
+		dbt.MustExec("UPDATE test SET p = UNHEX(?) WHERE id = 2", hexG)
+		var p2 []byte
+		require.NoError(t, dbt.GetDB().QueryRow("SELECT p FROM test WHERE id = 2").Scan(&p2))
+		require.Equal(t, point4326, p2)
+
+		// Bytes that are no geometry of the column are ERROR 1416 on both protocols, and a
+		// geometry of another SRID than the column's is ERROR 3643.
+		for _, c := range []struct {
+			val  []byte
+			code uint16
+		}{{[]byte{0, 1}, errno.ErrCantCreateGeometryObject}, {point0, errno.ErrWrongSRIDForColumn}} {
+			_, err := dbt.GetDB().Exec("UPDATE test SET p = ? WHERE id = 1", c.val)
+			require.Error(t, err)
+			require.Equal(t, c.code, err.(*mysql.MySQLError).Number)
+			_, err = dbt.GetDB().Exec(fmt.Sprintf("UPDATE test SET p = 0x%X WHERE id = 1", c.val))
+			require.Error(t, err)
+			require.Equal(t, c.code, err.(*mysql.MySQLError).Number)
+		}
 	})
 }
 

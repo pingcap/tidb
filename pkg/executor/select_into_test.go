@@ -112,6 +112,39 @@ func TestSelectIntoOutfileTypes(t *testing.T) {
 `, outfile, t)
 }
 
+func TestSelectIntoOutfileGeometry(t *testing.T) {
+	outfile := randomSelectFilePath("TestSelectIntoOutfileGeometry")
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("CREATE TABLE t (id INT PRIMARY KEY, g GEOMETRY, p POINT SRID 4326)")
+	tk.MustExec("INSERT INTO t VALUES " +
+		"(1, 0x000000000101000000000000000000F03F0000000000000040, 0xE610000001010000000000000000000040000000000000F03F), " +
+		"(2, NULL, NULL), (3, 0x00000000010700000000000000, NULL), " +
+		"(4, 0x0000000001020000000200000000000000000000000000000000000000000000000000F03F000000000000F03F, NULL)")
+	// A geometry is written as its bare value, escaped as a binary string: the files are
+	// byte for byte what MySQL 9.7.2 writes for the same rows.
+	tk.MustExec(fmt.Sprintf("SELECT id, g, p FROM t ORDER BY id INTO OUTFILE %q", outfile))
+	cmpAndRm("1\t\\0\\0\\0\\0\x01\x01\\0\\0\\0\\0\\0\\0\\0\\0\\0\xf0?\\0\\0\\0\\0\\0\\0\\0@\t"+
+		"\xe6\x10\\0\\0\x01\x01\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0@\\0\\0\\0\\0\\0\\0\xf0?\n"+
+		"2\t\\N\t\\N\n"+
+		"3\t\\0\\0\\0\\0\x01\x07\\0\\0\\0\\0\\0\\0\\0\t\\N\n"+
+		"4\t\\0\\0\\0\\0\x01\x02\\0\\0\\0\x02\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0"+
+		"\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\xf0?\\0\\0\\0\\0\\0\\0\xf0?\t\\N\n", outfile, t)
+	tk.MustExec(fmt.Sprintf("SELECT g, p FROM t ORDER BY id INTO OUTFILE %q FIELDS TERMINATED BY ',' ENCLOSED BY '\"'", outfile))
+	cmpAndRm("\"\\0\\0\\0\\0\x01\x01\\0\\0\\0\\0\\0\\0\\0\\0\\0\xf0?\\0\\0\\0\\0\\0\\0\\0@\","+
+		"\"\xe6\x10\\0\\0\x01\x01\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0@\\0\\0\\0\\0\\0\\0\xf0?\"\n"+
+		"\\N,\\N\n"+
+		"\"\\0\\0\\0\\0\x01\x07\\0\\0\\0\\0\\0\\0\\0\",\\N\n"+
+		"\"\\0\\0\\0\\0\x01\x02\\0\\0\\0\x02\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0"+
+		"\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\xf0?\\0\\0\\0\\0\\0\\0\xf0?\",\\N\n", outfile, t)
+
+	// POINT Z (1 2 3), which MySQL cannot hold, is written as its bare value too.
+	tk.MustExec("INSERT INTO t (id, g) VALUES (5, 0x000000000101000080000000000000F03F00000000000000400000000000000840)")
+	tk.MustExec(fmt.Sprintf("SELECT g FROM t WHERE id = 5 INTO OUTFILE %q", outfile))
+	cmpAndRm("\\0\\0\\0\\0\x01\x01\\0\\0\x80\\0\\0\\0\\0\\0\\0\xf0?\\0\\0\\0\\0\\0\\0\\0@\\0\\0\\0\\0\\0\\0\x08@\n", outfile, t)
+}
+
 func TestSelectIntoOutfileVector(t *testing.T) {
 	enclosedFile := randomSelectFilePath("TestSelectIntoOutfileVectorEnclosed")
 	escapedFile := randomSelectFilePath("TestSelectIntoOutfileVectorEscaped")

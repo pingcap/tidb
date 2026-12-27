@@ -289,7 +289,7 @@ func (s *kvSizeSampler) getKVEncoder(
 		Table:  encTable,
 		Logger: log.Logger{Logger: logger.With(zap.String("path", chunk.Path))},
 	}
-	return newTableKVEncoderInner(cfg, s, s.fieldMappings, s.insertColumns)
+	return newTableKVEncoderInner(cfg, s, s.fieldMappings, nil, s.insertColumns)
 }
 
 func (s *kvSizeSampler) sample(

@@ -146,6 +146,28 @@ func (s *mockGCSSuite) TestImportFromSelectColumnList() {
 	}
 }
 
+func (s *mockGCSSuite) TestImportFromSelectGeometry() {
+	s.prepareImportFromSelect()
+	// A geometry column holds stored values and a BLOB a bare value; both import into a
+	// geometry column as the stored value, and a geometry into a BLOB as the bare value.
+	s.tk.MustExec("create table src(id int, g geometry, b blob)")
+	s.tk.MustExec("create table dst(id int, g geometry, p point srid 4326)")
+	s.tk.MustExec("create table dstb(id int, b blob)")
+	s.tk.MustExec("insert into src values " +
+		"(1, 0x000000000101000000000000000000F03F0000000000000040, 0xE610000001010000000000000000000040000000000000F03F), " +
+		"(2, 0xE610000001010000000000000000000040000000000000F03F, NULL)")
+	s.tk.MustExec("import into dst FROM select id, g, b from src")
+	s.tk.MustQuery("select count(*) from dst join src on dst.id = src.id and dst.g = src.g").Check(testkit.Rows("2"))
+	rows := s.tk.MustQuery("select p from dst where id = 1").Rows()
+	s.Equal(fmt.Sprintf("%X", rows[0][0]), "01E610000001010000000000000000000040000000000000F03F")
+	s.tk.MustExec("import into dstb FROM select id, g from src")
+	s.tk.MustQuery("select count(*) from dstb join src on dstb.id = src.id and dstb.b = src.g").Check(testkit.Rows("2"))
+
+	s.tk.MustExec("truncate table dst")
+	s.ErrorContains(s.tk.ExecToErr("import into dst FROM select 3, 0x0001, NULL"), "[types:1416]")
+	s.ErrorContains(s.tk.ExecToErr("import into dst FROM select id, NULL, g from src where id = 1"), "[types:3643]")
+}
+
 func (s *mockGCSSuite) TestWriteAfterImportFromSelect() {
 	s.prepareImportFromSelect()
 	s.tk.MustExec("create table dt(id int, v varchar(64))")

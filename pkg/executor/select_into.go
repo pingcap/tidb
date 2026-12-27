@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/geocodec"
 )
 
 // SelectIntoExec represents a SelectInto executor.
@@ -212,6 +213,12 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 			case mysql.TypeString, mysql.TypeVarString, mysql.TypeVarchar,
 				mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeBlob:
 				s.fieldBuf = append(s.fieldBuf, row.GetBytes(j)...)
+			case mysql.TypeGeometry:
+				bare, err := geocodec.StoredToBare(row.GetBytes(j))
+				if err != nil {
+					return types.ErrCantCreateGeometryObject.GenWithStackByArgs()
+				}
+				s.fieldBuf = append(s.fieldBuf, bare...)
 			case mysql.TypeBit:
 				s.fieldBuf = append(s.fieldBuf, row.GetBytes(j)...)
 			case mysql.TypeDate, mysql.TypeDatetime, mysql.TypeTimestamp:

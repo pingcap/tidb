@@ -18,7 +18,9 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -491,6 +493,75 @@ func TestEncodeExpressionColumn(t *testing.T) {
 	require.Equal(t, types.KindString, actualDatum2.Kind())
 	require.Len(t, actualDatum2.GetString(), 36)
 	require.NotEqual(t, actualDatum.GetString(), actualDatum2.GetString()) // check different uuid
+}
+
+func TestEncodeGeometry(t *testing.T) {
+	tblInfo := mockTableInfo(t, "create table t (id int primary key, g geometry, p point srid 4326)")
+	tbl, err := tables.TableFromMeta(lkv.NewPanickingAllocators(tblInfo.SepAutoInc()), tblInfo)
+	require.NoError(t, err)
+	encoder, err := lkv.NewTableKVEncoder(&encode.EncodingConfig{
+		Table: tbl,
+		SessionOptions: encode.SessionOptions{
+			SQLMode: mysql.ModeStrictAllTables,
+			SysVars: map[string]string{"tidb_row_format_version": "2"},
+		},
+		Logger: log.L(),
+	}, nil)
+	require.NoError(t, err)
+
+	// A source file holds a geometry as its bare value, as a bare SELECT returns it: POINT(1 2)
+	// at SRID 0 and at 4326, and POINT Z (1 2 3), which MySQL cannot hold. It is stored with
+	// the version byte.
+	point0 := []byte("\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40")
+	point4326 := []byte("\xe6\x10\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\xf0\x3f")
+	pointZ := []byte("\x00\x00\x00\x00\x01\x01\x00\x00\x80\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x08\x40")
+	stored0 := append([]byte{1}, point0...)
+	cols := tbl.Cols()
+	for _, g := range [][]byte{point0, pointZ} {
+		rows, err := encoder.Encode([]types.Datum{types.NewIntDatum(1), types.NewBytesDatum(g), types.NewBytesDatum(point4326)}, 1, []int{0, 1, 2, -1}, 1234)
+		require.NoError(t, err)
+		pairs := rows.(*lkv.Pairs).Pairs
+		require.Len(t, pairs, 1)
+		row, err := tablecodec.DecodeRowToDatumMap(pairs[0].Val, map[int64]*types.FieldType{
+			cols[1].ID: &cols[1].FieldType,
+			cols[2].ID: &cols[2].FieldType,
+		}, time.UTC)
+		require.NoError(t, err)
+		gotG, gotP := row[cols[1].ID], row[cols[2].ID]
+		require.Equal(t, append([]byte{1}, g...), gotG.GetBytes())
+		require.Equal(t, append([]byte{1}, point4326...), gotP.GetBytes())
+	}
+
+	// A value that is no geometry, or one of another SRID than the column's, fails.
+	_, err = encoder.Encode([]types.Datum{types.NewIntDatum(2), types.NewStringDatum("POINT(1 2)"), types.NewDatum(nil)}, 2, []int{0, 1, 2, -1}, 1234)
+	require.ErrorContains(t, err, "Value conversion failed for column 'g'")
+	require.ErrorContains(t, err, "[types:1416]")
+	_, err = encoder.Encode([]types.Datum{types.NewIntDatum(2), types.NewDatum(nil), types.NewBytesDatum(point0)}, 2, []int{0, 1, 2, -1}, 1234)
+	require.ErrorContains(t, err, "Value conversion failed for column 'p'")
+	require.ErrorContains(t, err, "[types:3643]")
+	// The stored format is no bare value.
+	_, err = encoder.Encode([]types.Datum{types.NewIntDatum(2), types.NewBytesDatum(stored0), types.NewDatum(nil)}, 2, []int{0, 1, 2, -1}, 1234)
+	require.ErrorContains(t, err, "[types:1416]")
+	// A linestring of one point, as MySQL 9.7.2 rejects it.
+	line := []byte("\x00\x00\x00\x00\x01\x02\x00\x00\x00\x01\x00\x00\x00" + strings.Repeat("\x00", 16))
+	_, err = encoder.Encode([]types.Datum{types.NewIntDatum(2), types.NewBytesDatum(line), types.NewDatum(nil)}, 2, []int{0, 1, 2, -1}, 1234)
+	require.ErrorContains(t, err, "[types:1416]")
+
+	// A geometry column has no zero value, so NULL or no value for a NOT NULL one fails
+	// whatever the SQL mode, here Lightning's default, which is not strict.
+	nnInfo := mockTableInfo(t, "create table nn (id int primary key, g geometry not null)")
+	nn, err := tables.TableFromMeta(lkv.NewPanickingAllocators(nnInfo.SepAutoInc()), nnInfo)
+	require.NoError(t, err)
+	nnEncoder, err := lkv.NewTableKVEncoder(&encode.EncodingConfig{
+		Table:          nn,
+		SessionOptions: encode.SessionOptions{SQLMode: mysql.ModeNone},
+		Logger:         log.L(),
+	}, nil)
+	require.NoError(t, err)
+	_, err = nnEncoder.Encode([]types.Datum{types.NewIntDatum(1), types.NewDatum(nil)}, 1, []int{0, 1, -1}, 1234)
+	require.ErrorContains(t, err, "[table:3673]")
+	_, err = nnEncoder.Encode([]types.Datum{types.NewIntDatum(1)}, 1, []int{0, -1, -1}, 1234)
+	require.ErrorContains(t, err, "[table:1364]")
 }
 
 func mockTableInfo(t *testing.T, createSQL string) *model.TableInfo {
