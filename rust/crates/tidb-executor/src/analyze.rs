@@ -190,17 +190,7 @@ impl AnalyzeEvalContext {
         builder: &mut tidb_distsql::RequestBuilder,
         cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
     ) -> Result<tidb_kv::TransportRequest, String> {
-        let kv_context = self.statement_kv_context().map(|cell| cell.get()).unwrap_or_default();
-        if let Some(tagger) = &kv_context.resource_group_tagger {
-            builder.set_resource_group_tagger(tagger.tag_builder());
-        }
-        Ok(builder
-            .set_explicit_request_source_type(self.request_source().explicit_source_type.clone())
-            .build_transport_request(cancellation)
-            .map_err(|error| format!("{error:?}"))?
-            .with_variables(std::sync::Arc::clone(&self.kv_vars().0))
-            .with_rpc_interceptor(self.rpc_interceptor())
-            .with_kv_context(kv_context))
+        crate::statement_request::StatementRequest::of(self).build(builder, cancellation)
     }
 }
 

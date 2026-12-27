@@ -38,6 +38,7 @@ use tidb_kv::TransportRequest;
 use tidb_proto::tipb;
 
 use tidb_kv::storage::StorageError;
+use crate::statement_request::StatementRequest;
 use crate::{DriverError, ExecError, StmtContext};
 
 /// Go `checksumContext`: one table of the statement, with the metadata its
@@ -75,14 +76,8 @@ struct RequestSettings {
     start_ts: u64,
     dist_sql_scan_concurrency: u64,
     resource_group_name: String,
-    explicit_request_source_type: String,
     statement: crate::StatementMemory,
-    rpc_interceptor: tidb_kv::RpcInterceptorOption,
-    /// The statement ctx's values the requests carry: its `RUDetails`, which
-    /// the sends charge, and its `StmtCtx.GetResourceGroupTagger`.
-    kv_context: tidb_kv::StatementKvContext,
-    /// Go `SessionVars.KVVars`.
-    kv_vars: tidb_kv::KvVars,
+    request: StatementRequest,
 }
 
 /// Go `ChecksumTableExec`.
@@ -232,22 +227,13 @@ fn finish_request(
         .set_paging(false)
         .set_start_ts(settings.start_ts)
         .set_concurrency(settings.dist_sql_scan_concurrency)
-        .set_resource_group_name(settings.resource_group_name.clone())
-        .set_explicit_request_source_type(settings.explicit_request_source_type.clone());
-    if let Some(tagger) = &settings.kv_context.resource_group_tagger {
-        builder.set_resource_group_tagger(tagger.tag_builder());
-    }
-    let request = builder
-        .build_transport_request(settings.statement.coprocessor_request_cancellation())
-        .map_err(|error| {
-            DriverError::Exec(ExecError::Internal(
-                format!("checksum request: {error:?}").into(),
-            ))
-        })?;
-    Ok(request
-        .with_rpc_interceptor(settings.rpc_interceptor.clone())
-        .with_kv_context(settings.kv_context.clone())
-        .with_variables(Arc::clone(&settings.kv_vars.0)))
+        .set_resource_group_name(settings.resource_group_name.clone());
+    let cancellation = settings.statement.coprocessor_request_cancellation();
+    settings
+        .request
+        .clone()
+        .build(&mut builder, cancellation)
+        .map_err(|error| DriverError::Exec(ExecError::Internal(format!("checksum request: {error}").into())))
 }
 
 /// Go `updateChecksumResponse`.
@@ -285,6 +271,15 @@ impl ChecksumTableExec {
                 None => distinct.push(table),
             }
         }
+        let request = StatementRequest::of(ctx);
+        // Go `handleChecksumRequest` sends under `context.TODO()`: the
+        // statement is charged neither request units nor KV waits.
+        let kv_context = tidb_kv::StatementKvContext {
+            caller_context: None,
+            ru_details: None,
+            exec_details: None,
+            ..request.kv_context.clone()
+        };
         Self {
             tables: distinct,
             client,
@@ -292,18 +287,8 @@ impl ChecksumTableExec {
                 start_ts,
                 dist_sql_scan_concurrency: ctx.dist_sql_scan_concurrency(),
                 resource_group_name: ctx.resource_group_name().to_owned(),
-                explicit_request_source_type,
                 statement: ctx.statement_memory(),
-                rpc_interceptor: ctx.rpc_interceptor(),
-                // Go `handleChecksumRequest` sends under `context.TODO()`: the
-                // statement is charged neither request units nor KV waits.
-                kv_context: tidb_kv::StatementKvContext {
-                    caller_context: None,
-                    ru_details: None,
-                    exec_details: None,
-                    ..ctx.statement_kv_context().map(|context| context.get()).unwrap_or_default()
-                },
-                kv_vars: ctx.kv_vars().clone(),
+                request: StatementRequest { explicit_request_source_type, kv_context, ..request },
             },
         }
     }
@@ -429,11 +414,11 @@ mod tests {
             start_ts: 42,
             dist_sql_scan_concurrency: 15,
             resource_group_name: "default".to_owned(),
-            explicit_request_source_type: "lightning".to_owned(),
             statement: crate::StatementMemory::default(),
-            rpc_interceptor: Default::default(),
-            kv_context: Default::default(),
-            kv_vars: Default::default(),
+            request: StatementRequest {
+                explicit_request_source_type: "lightning".to_owned(),
+                ..StatementRequest::default()
+            },
         }
     }
 

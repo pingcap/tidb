@@ -372,8 +372,8 @@ impl AdminStmt {
             Self::CompareMaterializedView(statement) => statement.restore_into(out, context),
             Self::AdminCheck(check) => check.restore_into(out, context),
             Self::AdminChecksum(checksum) => checksum.restore_into(out, context),
-            Self::AdminRecoverIndex(recover) => recover.restore_into(out, context),
-            Self::AdminCleanupIndex(cleanup) => cleanup.restore_cleanup_into(out, context),
+            Self::AdminRecoverIndex(recover) => recover.restore_into("RECOVER", out, context),
+            Self::AdminCleanupIndex(cleanup) => cleanup.restore_into("CLEANUP", out, context),
             Self::Plugins { enable, plugins } => {
                 out.push_str(if *enable {
                     "ADMIN PLUGINS ENABLE"

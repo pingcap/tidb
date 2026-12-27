@@ -141,15 +141,12 @@ impl CleanupTableLockStmt {
 }
 
 impl AdminRecoverIndexStmt {
-    pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
-        out.push_str("ADMIN RECOVER INDEX ");
-        crate::select::restore_table_name(&self.table, out, context);
-        out.push(' ');
-        out.push_str(&self.index);
-    }
-
-    pub(crate) fn restore_cleanup_into(&self, out: &mut String, context: &crate::RestoreContext) {
-        out.push_str("ADMIN CLEANUP INDEX ");
+    /// Restores `ADMIN RECOVER INDEX` or `ADMIN CLEANUP INDEX`, which `verb`
+    /// names.
+    pub(crate) fn restore_into(&self, verb: &str, out: &mut String, context: &crate::RestoreContext) {
+        out.push_str("ADMIN ");
+        out.push_str(verb);
+        out.push_str(" INDEX ");
         crate::select::restore_table_name(&self.table, out, context);
         out.push(' ');
         out.push_str(&self.index);

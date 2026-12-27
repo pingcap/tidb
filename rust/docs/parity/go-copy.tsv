@@ -1614,6 +1614,7 @@ words	tidb-dxf-importinto::serialize tidb-model::go_int_key_map	12
 words	tidb-dxf-importinto::serialize tidb-stats-handle-autoanalyze-priorityqueue::serialize_partition_index_ids	11
 words	tidb-dxf-storage::get_local_time tidb-dxf-testutil::local_time	6
 words	tidb-dxf-testutil::local_time tidb-meta-masking::get_utc_time	6
+words	tidb-dxf-testutil::reduce_check_interval_for_test tidb-session::shorten_waits_for_test	8	one overrides intervals and restores them for one test, the other shortens untouched defaults for every mock store
 words	tidb-execdetails::merge_scan_detail tikv-client-rs::merge	14
 words	tidb-executor-aggfuncs::append_final@func_avg.rs tidb-executor-aggfuncs::append_final@func_sum.rs	8
 words	tidb-executor-aggfuncs::bad_number tidb-executor-join::bad_number	3

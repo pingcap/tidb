@@ -8,10 +8,6 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
-# Nothing here is used by name: the dependencies carry the features.
-[lints.cargo]
-unused_dependencies = "allow"
-
 [target.'cfg(target_os = "macos")'.dependencies]
 addr2line = { version = "=0.27.1", default-features = false }
 adler2 = { version = "=2.0.1", default-features = false }
