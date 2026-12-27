@@ -423,7 +423,6 @@ pub fn exec_rows_with_ctx<C: StatsSessionContext + ?Sized>(
     sql: &str,
     arguments: &[SqlArg<'_>],
 ) -> Result<(Vec<Vec<Datum>>, Vec<ResultFieldRef>), SqlExecError> {
-    #[cfg(feature = "failpoints")]
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/util/ExecRowsTimeout").is_some() {
         return Err(error("inject timeout error"));
     }
@@ -505,7 +504,6 @@ mod tests {
     use tidb_datatype::{Datum, UNSPECIFIED_LENGTH};
     use tidb_model::{ColumnInfo, GoSharedPointerSlice, IndexColumn, IndexInfo, TableInfo};
     use tidb_resolve::ResultFieldRef;
-    #[cfg(feature = "intest")]
     use tidb_sqlexec::{exec_option, BackgroundContext};
     use tidb_sqlexec::{
         ExecutionContext, OptionFuncAlias, RecordSet, RestrictedSqlExecutor, SqlExecutor,
@@ -982,7 +980,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "intest")]
     fn restricted_mock_path_uses_stats_context_and_current_session_option() {
         let context = MockContext::new();
         let mock = Arc::new(MockRestrictedSqlExecutor::new());
@@ -1309,7 +1306,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "failpoints")]
     fn exec_rows_timeout_failpoint_returns_source_error() {
         tidb_failpoint::enable("github.com/pingcap/tidb/pkg/statistics/handle/util/ExecRowsTimeout", "return").unwrap();
         let returned = exec_rows(&MockContext::new(), "select 1", &[]).unwrap_err();

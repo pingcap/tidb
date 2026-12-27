@@ -3578,6 +3578,11 @@ fn a_stream_agg_takes_its_child_chunk_from_the_pool_when_it_opens_like_go() {
 /// allocator per statement as `clientConn` does.
 #[test]
 fn a_connections_statements_reuse_each_others_chunks_like_go() {
+    // The recorded figures are the classic kernel's: a NextGen request's keys
+    // carry their keyspace.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let tracker = Arc::new(ConnectionTracker::default());
@@ -3714,6 +3719,7 @@ impl UnistoreServerProcess {
                 .args(["--store", "unistore", "--path", base.to_str().unwrap()])
                 .args(["--host", "127.0.0.1", "-P", &port.to_string(), "--socket", ""])
                 .args(["--status-host", "127.0.0.1", "--status", &status_port.to_string()])
+                .args(crate::kernel_args())
                 .stdout(output.try_clone().unwrap())
                 .stderr(output)
                 .spawn()

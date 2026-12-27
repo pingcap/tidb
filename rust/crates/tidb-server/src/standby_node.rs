@@ -694,9 +694,11 @@ mod tests {
     /// config file) passes the kernel check: the parsed configuration is
     /// installed before the check reads it. Before this ordering, the check
     /// saw the default empty keyspace and the node exited at startup.
-    #[cfg(feature = "nextgen")]
     #[test]
     fn nextgen_kernel_check_reads_the_parsed_keyspace() {
+        if !tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
         // It installs the process-wide config and reads it back: another
         // test's config must not land in between.
         if crate::isolate_process_globals() {
@@ -708,9 +710,11 @@ mod tests {
     }
 
     /// Go: a nextgen node with neither a keyspace nor standby mode is refused.
-    #[cfg(feature = "nextgen")]
     #[test]
     fn nextgen_kernel_check_requires_a_keyspace() {
+        if !tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
         if crate::isolate_process_globals() {
             return;
         }

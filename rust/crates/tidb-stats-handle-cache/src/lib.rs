@@ -378,15 +378,7 @@ impl StatsCacheImpl {
     }
 
     fn get_returns_nil() -> bool {
-        #[cfg(feature = "failpoints")]
-        {
-            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/cache/StatsCacheGetNil")
-                .is_some()
-        }
-        #[cfg(not(feature = "failpoints"))]
-        {
-            false
-        }
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/cache/StatsCacheGetNil").is_some()
     }
 
     /// Go `Put`.
@@ -658,7 +650,6 @@ mod tests {
         assert_eq!(cache.get(1).expect("table").version, 2);
     }
 
-    #[cfg(feature = "failpoints")]
     #[test]
     fn source_stats_cache_get_nil_failpoint_forces_a_miss() {
         let cache =

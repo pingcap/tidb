@@ -359,7 +359,6 @@ impl NotifyBeginTxnChannel {
 pub static TEST_NOTIFY_BEGIN_TXN_CHANNEL: LazyLock<NotifyBeginTxnChannel> =
     LazyLock::new(NotifyBeginTxnChannel::default);
 
-#[cfg(feature = "failpoints")]
 fn notify_begin_txn_failpoint() {
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/session/NotifyBeginTxnCh", |value| {
         let value = value.int();
@@ -371,11 +370,6 @@ fn notify_begin_txn_failpoint() {
             MOCK_DDL_ONCE.store(0, Ordering::SeqCst);
         }
     });
-}
-
-#[cfg(not(feature = "failpoints"))]
-fn notify_begin_txn_failpoint() {
-    let _ = MOCK_DDL_ONCE.load(Ordering::Relaxed);
 }
 
 /// The branches distinguished by Go's destroy type switch.

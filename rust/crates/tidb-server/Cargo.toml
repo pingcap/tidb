@@ -302,7 +302,5 @@ failpoints = [
     "tidb-ddl-serverstate/failpoints",
     "tidb-dxf-storage/failpoints",
     "tidb-resourcemanager/failpoints",
-    "tidb-resourcemanager-pool-workerpool/failpoints",
-    "tidb-stats-handle-cache/failpoints",
     "tidb-build-tags/failpoints",
 ]

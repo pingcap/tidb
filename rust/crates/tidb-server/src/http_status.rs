@@ -555,7 +555,6 @@ pub(crate) fn ddl_hook_answer(path: &str, request: &str) -> Option<Result<String
 /// Go's `enableTestAPI`-failpoint `TestHandler` at `/test/{mod}/{op}`:
 /// module `gc`'s `resolvelock?safepoint={uint64}` resolves every lock
 /// before the safe point, one GC at a time.
-#[cfg(feature = "failpoints")]
 fn test_handler_answer(path: &str, request: &str, routes: &StatusRoutes) -> Option<Result<String, String>> {
     // Go `TestHandler.gcIsRunning`.
     static GC_IS_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -594,28 +593,16 @@ fn test_handler_answer(path: &str, request: &str, routes: &StatusRoutes) -> Opti
     Some(answer)
 }
 
-#[cfg(not(feature = "failpoints"))]
-fn test_handler_answer(_path: &str, _request: &str, _routes: &StatusRoutes) -> Option<Result<String, String>> {
-    None
-}
-
 /// Go's `enableTestAPI`-failpoint `DeleteKeyHandler` routes.
-#[cfg(feature = "failpoints")]
 fn delete_key_answer(path: &str, request: &str, routes: &StatusRoutes) -> Option<Result<String, String>> {
     let (schema, transactions) = routes.schema.as_ref().zip(routes.transactions.as_ref())?;
     crate::mvcc_routes::delete_key_response(path, request, schema.as_ref(), transactions)
-}
-
-#[cfg(not(feature = "failpoints"))]
-fn delete_key_answer(_path: &str, _request: &str, _routes: &StatusRoutes) -> Option<Result<String, String>> {
-    None
 }
 
 /// Go's `enableTestAPI`-failpoint route `/fail/{name}` over
 /// `failpoint.HttpHandler`: PUT enables the named failpoint with the body's
 /// terms, GET reads one (or, at `/fail/`, every enabled one) and DELETE
 /// disables it.
-#[cfg(feature = "failpoints")]
 fn failpoint_response(path: &str, request: &str) -> Option<axum::response::Response> {
     let route = &*url_path(path);
     if !route.starts_with("/fail/") || tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/enableTestAPI").is_none() {
@@ -1396,7 +1383,6 @@ fn route_response_with_context(
     {
         return response;
     }
-    #[cfg(feature = "failpoints")]
     if let Some(response) = failpoint_response(path, request) {
         return response;
     }
@@ -1603,7 +1589,6 @@ mod tests {
     /// Go `failpoint.HttpHandler` behind `enableTestAPI`: PUT enables a
     /// failpoint, GET reads it and the enabled list, DELETE disables it;
     /// without `enableTestAPI` the route does not exist.
-    #[cfg(feature = "failpoints")]
     #[test]
     fn failpoint_routes_follow_the_test_api() {
         let call = |method: &str, path: &str, body: &str| {
@@ -3122,7 +3107,6 @@ mod schema_route_tests {
     /// Go `TestHandler` behind `enableTestAPI`: `/test/gc/resolvelock`
     /// resolves locks before the form's safe point, one GC at a time, and
     /// refuses another module or operation.
-    #[cfg(feature = "failpoints")]
     #[test]
     fn test_handler_resolves_locks_like_go() {
         let resolved = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));

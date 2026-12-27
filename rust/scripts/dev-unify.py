@@ -120,6 +120,7 @@ def main():
     write_unify(packages, members, target_features, host_features, check, problems)
     write_members(metadata, packages, members, target_features, check, problems)
     check_untested_libs(packages, members, problems)
+    check_hidden_tests(graph, packages, members, problems)
     if problems:
         print("\n".join(problems))
         sys.exit(1)
@@ -336,6 +337,39 @@ def check_untested_libs(packages, members, problems):
                             f"{os.path.relpath(path, ROOT)}: a test in `{packages[pid]['name']}`, whose [lib] says "
                             "test = false; remove that line so the test runs"
                         )
+
+
+ATTRIBUTES = re.compile(r"(?:^[ \t]*#\[[^\n]*\]\n)+[ \t]*(?:pub )?(?:async )?(?:fn|mod) \w+", re.M)
+GATE = re.compile(r'(not\()?feature = "([^"]+)"')
+
+
+def check_hidden_tests(graph, packages, members, problems):
+    """No test may sit behind a feature that its crate's test build leaves
+    off: it would never compile or run, and nothing would say so. A test of
+    one kernel asks `tidb_config_kerneltype::is_next_gen()`; a failpoint
+    needs no gate (`tidb-failpoint` compiles out by itself)."""
+    features = {}
+    for unit in graph["units"]:
+        if unit["mode"] == "test" and unit["pkg_id"] in members:
+            features.setdefault(unit["pkg_id"], set()).update(unit["features"])
+    for pid, enabled in features.items():
+        crate = os.path.dirname(packages[pid]["manifest_path"])
+        for root, dirs, files in os.walk(crate):
+            dirs[:] = [name for name in dirs if name != "target"]
+            for name in files:
+                if not name.endswith(".rs"):
+                    continue
+                path = os.path.join(root, name)
+                for item in ATTRIBUTES.finditer(open(path, errors="ignore").read()):
+                    text = item.group()
+                    if "#[test]" not in text and "cfg(test" not in text and "(test," not in text:
+                        continue
+                    for negated, feature in GATE.findall(text):
+                        if not negated and feature not in enabled:
+                            what = text.rsplit(" ", 1)[1]
+                            problems.append(
+                                f"{os.path.relpath(path, ROOT)}: test `{what}` needs the feature `{feature}`, which the "
+                                "test build leaves off; ask for it at run time so the test runs")
 
 
 def write_file(path, text, check, problems):

@@ -1261,7 +1261,6 @@ pub(crate) mod tests {
     /// Go `TestDeleteKeyHandler`: behind `enableTestAPI`, POST deletes an
     /// index entry or a row's record key, which `ADMIN CHECK` then reports
     /// as an inconsistency.
-    #[cfg(feature = "failpoints")]
     #[test]
     fn delete_key_routes_answer_like_go() {
         let stack = stack();
@@ -1467,7 +1466,6 @@ pub(crate) mod tests {
     /// Go `DDLHookHandler`: `ctc_hook` holds each reorganizing state of a
     /// `MODIFY COLUMN` job half a second (`beforeRunOneJobStep`), so the
     /// three states take at least 1.5s; `default_hook` removes it.
-    #[cfg(feature = "failpoints")]
     #[test]
     fn ddl_hook_route_holds_column_type_changes_like_go() {
         let stack = stack();
@@ -1499,6 +1497,11 @@ pub(crate) mod tests {
     /// by its primary key's values, a partition's index, and `decode`.
     #[test]
     fn mvcc_index_and_clustered_key_routes_answer_like_go() {
+        // NextGen's ADD INDEX runs on the distributed task framework, which
+        // this stack does not start.
+        if tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
         let stack = stack();
         let factory = &stack.factory;
         // Go `prepareData`.

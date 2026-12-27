@@ -47,7 +47,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # rust/
 LLVM = os.environ.get("TIA_LLVM_BIN", "/opt/homebrew/opt/llvm/bin")
 STATE = os.path.join(os.path.expanduser("~"), ".cargo", "tidb-tia")
 DEFAULT_MAP = os.path.join(STATE, "map.sqlite")
-NEXTGEN = ("tidb-session", "tidb-ddl", "tidb-model")  # the gate's NextGen scope
+# The gate's NextGen scope: every test of these crates, and in the others the
+# tests that ask for the kernel (`kernel_tests`).
+NEXTGEN = ("tidb-session", "tidb-ddl", "tidb-model")
 COVER = 5  # NextGen tests per kernel-dependent function, for a change outside them
 SOURCES = ("crates/", "third_party/", "difftests/")
 
@@ -210,6 +212,18 @@ def record(args):
 
 
 ASKS = re.compile(r"\b(is_next_gen|is_classic|is_starter|is_premium|is_premium_reserved)\b")
+
+
+TEST = re.compile(r"^([ \t]*)#\[test\]\n(?:\1#\[[^\n]*\n)*\1(?:pub )?fn (\w+)\(.*?^\1\}", re.M | re.S)
+
+
+def kernel_tests():
+    """{(crate, test function)} outside NEXTGEN whose own body asks for the
+    kernel: under classic alone, half of what they check would never run."""
+    files = git("grep", "-lE", r"is_next_gen|is_classic|is_starter|is_premium", "--", "crates/*.rs").split()
+    return {(path.split("/")[1], test[2])
+            for path in files if path.split("/")[1] not in NEXTGEN
+            for test in TEST.finditer(open(os.path.join(ROOT, path)).read()) if ASKS.search(test[0])}
 
 
 def mark_kernel(path):
