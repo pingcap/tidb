@@ -267,6 +267,25 @@ fn init_global_var_from_system_db_loads_the_collation_switch() {
     assert!(tidb_datatype::new_collation_enabled());
 }
 
+/// Go `systemDBFilter`: the domain that reads the startup variables loads the
+/// `mysql` schema, not the cluster's other schemas.
+#[test]
+fn the_startup_variables_domain_loads_the_system_schema_alone() {
+    let (stack, _users) = cop_backed_stack();
+    let mut se = stack.factory.open_session(session_context(94)).expect("session opens");
+    rows(&mut se, "create table test.t (a int)");
+    let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_global_var_init(
+        stack.opener.clone(),
+        std::time::Duration::from_secs(10),
+    )
+    .expect("the domain starts");
+    let domain = pool.store_domain().expect("the pool owns its domain");
+    let loaded = domain.catalog.get_latest();
+    assert!(loaded.table_info_by_name("mysql", "tidb").is_some());
+    assert!(!loaded.schema_exists("test"));
+    domain.close();
+}
+
 #[test]
 fn upgrade_to_ver242_writes_the_cluster_id_like_go() {
     // Go skips upgrades below version 250 on NextGen: "the schema version of

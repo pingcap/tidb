@@ -76,7 +76,7 @@ impl NodeDdlSessionPool {
         mock_storage: bool,
         schema_lease: std::time::Duration,
     ) -> Result<Arc<Self>, String> {
-        Self::for_store_with_mode(opener, timeout, row_ids, mock_storage, schema_lease, false)
+        Self::for_store_with_mode(opener, timeout, row_ids, mock_storage, schema_lease, false, &|_| false)
     }
 
     /// Go `Domain.Start(ddl.Bootstrap)`: the bootstrap owns the ordinary
@@ -91,15 +91,15 @@ impl NodeDdlSessionPool {
         let row_ids = Arc::new(tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone(), timeout));
         Self::for_store_with_mode(
             opener, timeout, row_ids, false,
-            lease, true,
+            lease, true, &|_| false,
         )
     }
 
     /// Go `initGlobalVarFromSystemDB`'s `domap.GetOrCreateWithFilter(store,
     /// systemDBFilter{})`: a separate domain over the store, neither started
     /// nor campaigning for DDL, whose sessions read `mysql.tidb` before the
-    /// serving domain exists. (Go's filter loads only the system schemas;
-    /// this one loads the whole catalog.)
+    /// serving domain exists. The filter loads the `mysql` schema alone, not
+    /// a large cluster's whole catalog.
     pub(crate) fn for_global_var_init<S: tidb_store_driver_txn::transaction::StoreClient>(
         opener: tidb_store_driver_txn::transaction::TikvStorage<S>,
         timeout: std::time::Duration,
@@ -108,7 +108,8 @@ impl NodeDdlSessionPool {
             &tidb_config::config_tree::config::get_global_config().lease,
         ).map_err(|error| error.to_string())?;
         let row_ids = Arc::new(tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone(), timeout));
-        Self::for_store_with_mode(opener, timeout, row_ids, false, lease, false)
+        let system_db_filter = |db: &tidb_model::db::DBInfo| !tidb_metadef::db::is_system_db(db.name.lowercase());
+        Self::for_store_with_mode(opener, timeout, row_ids, false, lease, false, &system_db_filter)
     }
 
     fn for_store_with_mode<S: tidb_store_driver_txn::transaction::StoreClient>(
@@ -118,13 +119,14 @@ impl NodeDdlSessionPool {
         mock_storage: bool,
         schema_lease: std::time::Duration,
         bootstrap: bool,
+        skip_load_schema: &dyn Fn(&tidb_model::db::DBInfo) -> bool,
     ) -> Result<Arc<Self>, String> {
-        use tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at;
+        use tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_with_filter_at;
         use tidb_domain_core::cluster_transactions::RealClusterTransactions;
         // Go `NewDomain` / `Domain.Init`: the domain owns one validator,
         // grants its initial lease on reload, and shares it with DDL and
         // sessions. A DDL barrier's zero wait is not a domain schema lease.
-        let (startup, at) = load_catalog_from_cluster_at(&opener, timeout)
+        let (startup, at) = load_catalog_with_filter_at(&opener, timeout, skip_load_schema)
             .map_err(|e| e.to_string())?;
         let (catalog, reloader, schema_validator) =
             crate::domain::real_tikv_node::spawn_catalog_reloader(

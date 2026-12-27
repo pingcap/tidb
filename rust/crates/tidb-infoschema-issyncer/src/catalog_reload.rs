@@ -1201,11 +1201,22 @@ pub fn load_info_schema<S: MetaSnapshot + ?Sized>(
     load_info_schema_for_mode(snapshot, false)
 }
 
-/// Go `Loader.fetchAllSchemasWithTables` with the selected V1/V2 mode.
+/// Every schema, with the selected V1/V2 mode.
 pub fn load_info_schema_for_mode<S: MetaSnapshot + ?Sized>(snapshot: &mut S, use_v2: bool) -> Result<SessionExtendedInfoSchema, ClusterCatalogError> {
+    load_info_schema_with_filter(snapshot, use_v2, &|_| false)
+}
+
+/// Go `Loader.fetchAllSchemasWithTables` with the loader's filter: a schema
+/// for which `skip_load_schema` (Go `Filter.SkipLoadSchema`) answers true is
+/// left out.
+pub fn load_info_schema_with_filter<S: MetaSnapshot + ?Sized>(
+    snapshot: &mut S,
+    use_v2: bool,
+    skip_load_schema: &dyn Fn(&tidb_model::db::DBInfo) -> bool,
+) -> Result<SessionExtendedInfoSchema, ClusterCatalogError> {
     use tidb_domainutil::REPAIR_INFO;
     let start = std::time::Instant::now();
-    let loaded = tidb_infoschema::cluster_catalog::load_info_schema_for_mode(snapshot, &mut |di, tbl| {
+    let loaded = tidb_infoschema::cluster_catalog::load_info_schema_for_mode(snapshot, skip_load_schema, &mut |di, tbl| {
         !(REPAIR_INFO.in_repair_mode()
             && REPAIR_INFO.check_and_fetch_repaired_table(di, tbl)
             && tbl.read().state != tidb_model::schema_state::SchemaState::PUBLIC)
