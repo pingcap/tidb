@@ -18,7 +18,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tidb_goruntime::time::Instant;
 
@@ -43,6 +43,8 @@ struct Shared<T> {
     receivers: Mutex<Receivers<T>>,
     closed: watch::Receiver<bool>,
     close_once: Mutex<Option<watch::Sender<bool>>>,
+    /// The merge worker's deferred wakes, once it runs.
+    worker: OnceLock<proc::DeferredWakes>,
 }
 
 /// Go `GlobalCollector` and `globalCollector`.
@@ -68,6 +70,7 @@ impl<T: Send + 'static> GlobalCollector<T> {
                 receivers: Mutex::new(Receivers { normal: normal_rx, high_priority: high_priority_rx }),
                 closed,
                 close_once: Mutex::new(Some(close)),
+                worker: OnceLock::new(),
             }),
             merge: Arc::new(merge),
             workers: Mutex::new(Vec::new()),
@@ -92,7 +95,7 @@ impl<T: Send + 'static> GlobalCollector<T> {
             // Every statement's session sends a delta: in Go the send readies
             // this goroutine on the sender's P; here it would wake this
             // worker's thread through the kernel each time.
-            proc::defer_remote_wakes();
+            let _ = shared.worker.set(proc::defer_remote_wakes());
             let mut closed = shared.closed.clone();
             let mut receivers = shared.receivers.lock().expect("collector receivers lock");
             let Receivers { normal, high_priority } = &mut *receivers;
@@ -181,7 +184,14 @@ impl<T: Send + 'static> SessionCollector<T> {
         // Pinned Go `SpawnSession` leaves `sessionCollector.closeCh` nil, so
         // this synchronous path cannot observe `GlobalCollector.Close` and
         // still enqueues while the high-priority channel has capacity.
-        proc::block_on(self.shared.high_priority.send(data)).unwrap_or_else(|_| panic!("retained receiver"));
+        if let Err(full) = self.shared.high_priority.try_send(data) {
+            // This sender waits for the worker, whose wakes are deferred.
+            if let Some(worker) = self.shared.worker.get() {
+                worker.wake();
+            }
+            proc::block_on(self.shared.high_priority.send(full.into_inner()))
+                .unwrap_or_else(|_| panic!("retained receiver"));
+        }
         self.last_update = Instant::now();
         true
     }

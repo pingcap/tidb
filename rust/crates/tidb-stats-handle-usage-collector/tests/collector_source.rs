@@ -19,9 +19,12 @@ use tidb_jemalloc as _;
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
-use std::thread;
 
+use tidb_goruntime::proc;
 use tidb_stats_handle_usage_collector::GlobalCollector;
+
+/// A sender's stack (Go's tests send from goroutines).
+const SENDER_STACK_BYTES: usize = 64 << 10;
 
 #[test]
 fn session_send_delta() {
@@ -55,13 +58,13 @@ fn session_parallel_send_delta() {
     for _ in 0..256 {
         let mut session = collector.spawn_session();
         let expected = Arc::clone(&expected);
-        workers.push(thread::spawn(move || {
+        workers.push(proc::spawn(SENDER_STACK_BYTES, move || {
             for _ in 0..256 {
                 if session.send_delta(1) {
                     expected.fetch_add(1, Ordering::Relaxed);
                 }
             }
-        }));
+        }).expect("sender goroutine"));
     }
     for worker in workers {
         worker.join().expect("sender panicked");
@@ -81,20 +84,24 @@ fn session_parallel_send_delta_sync() {
         merged_by_worker.fetch_add(delta, Ordering::Relaxed);
     }));
     collector.start_worker();
+    let started = std::time::Instant::now();
     let mut workers = Vec::new();
     for _ in 0..256 {
         let mut session = collector.spawn_session();
-        workers.push(thread::spawn(move || {
+        workers.push(proc::spawn(SENDER_STACK_BYTES, move || {
             for _ in 0..256 {
                 session.send_delta_sync(1);
             }
-        }));
+        }).expect("sender goroutine"));
     }
     for worker in workers {
         worker.join().expect("sender panicked");
     }
     collector.close();
     assert_eq!(merged.load(Ordering::Relaxed), 256 * 256);
+    // A full queue wakes the merge worker at once: at the runtime's 10ms
+    // tick instead, these sends take 18s.
+    assert!(started.elapsed() < std::time::Duration::from_secs(9), "{:?}", started.elapsed());
 }
 
 #[test]

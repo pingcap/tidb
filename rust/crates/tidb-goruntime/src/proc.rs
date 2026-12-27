@@ -2941,16 +2941,33 @@ fn deferred_wakes_held() -> bool {
 /// worker (a usage collector's merge loop): Go readies such a goroutine on
 /// the sender's P at no cost, while here it stays on its worker and every
 /// send would wake that thread through the kernel. A no-op off a goroutine.
-pub fn defer_remote_wakes() {
+/// A sender that has to wait for the goroutine wakes it by the answer.
+pub fn defer_remote_wakes() -> DeferredWakes {
     let running = running();
     if running.is_null() {
-        return;
+        return DeferredWakes(None);
     }
     // SAFETY: the running goroutine's state and entry outlive this call.
     let g = unsafe { (*running).g.get() };
     if !g.is_null() {
         // SAFETY: as above.
-        unsafe { &*g }.deferred.store(true, Ordering::Relaxed);
+        let g = unsafe { &*g };
+        g.deferred.store(true, Ordering::Relaxed);
+        return DeferredWakes(Some(Arc::clone(&g.shared)));
+    }
+    DeferredWakes(None)
+}
+
+/// The deferred wakes of a goroutine ([`defer_remote_wakes`]).
+pub struct DeferredWakes(Option<Arc<Shared>>);
+
+impl DeferredWakes {
+    /// Runs the goroutine now if a wake of it waits for its worker's next
+    /// turn.
+    pub fn wake(&self) {
+        if let Some(worker) = &self.0 {
+            worker.wake_worker();
+        }
     }
 }
 
@@ -4078,7 +4095,7 @@ mod tests {
         spawn(STACK, || {
             spawn_local(STACK, || {
                 set_priority(Priority::Low);
-                defer_remote_wakes();
+                let _ = defer_remote_wakes();
             })
             .unwrap()
             .join()
@@ -4730,17 +4747,27 @@ mod tests {
     #[test]
     fn a_deferred_remote_wake_leaves_the_parked_worker_to_sysmon() {
         let (sent, received) = tokio::sync::oneshot::channel::<()>();
+        let (again, received_again) = tokio::sync::oneshot::channel::<()>();
+        let (deferred_tx, deferred_rx) = std::sync::mpsc::channel();
         let ran = Arc::new(AtomicBool::new(false));
         let goroutine = {
             let ran = Arc::clone(&ran);
             spawn(STACK, move || {
-                defer_remote_wakes();
+                deferred_tx.send(defer_remote_wakes()).unwrap();
+                block_on(received_again).unwrap();
+                deferred_tx.send(DeferredWakes(None)).unwrap();
                 block_on(received).unwrap();
                 ran.store(true, Ordering::SeqCst);
             })
             .unwrap()
         };
+        let deferred = deferred_rx.recv().unwrap();
         HOLD_DEFERRED_WAKES.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(30));
+        // A sender that waits for the goroutine wakes it.
+        again.send(()).unwrap();
+        deferred.wake();
+        deferred_rx.recv_timeout(Duration::from_secs(10)).expect("the waiting sender's wake runs the goroutine");
         std::thread::sleep(Duration::from_millis(30));
         sent.send(()).unwrap();
         std::thread::sleep(Duration::from_millis(30));
