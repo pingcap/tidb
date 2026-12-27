@@ -1383,7 +1383,7 @@ impl<'s> ClusterServerSession<'s> {
         let traced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             tidb_executor::trace::trace_exec_next(&mut self.reborrow(), trace)
         }));
-        self.session.forget_traced_plan();
+        self.session.forget_traced_statement();
         self.session.finish_routed_statement_observation_with_error(matches!(&traced, Ok(Ok(_))), 0, None);
         self.session.nested_chunk_alloc = nested;
         self.session.connection_writes_results = writes;
@@ -1609,14 +1609,14 @@ impl<'s> ClusterServerSession<'s> {
     /// autocommit `CommitTxn` that ends the statement records it as
     /// `@@tidb_last_txn_info` (start only: nothing was written through it).
     /// `@@tidb_current_ts` is 0 again by the next statement, as in Go.
-    pub(super) fn record_new_txn_in_stmt(&mut self) {
+    pub(super) fn record_new_txn_in_stmt(&mut self) -> Option<u64> {
         // Go `NewTxn` commits the transaction still open, which ran nothing.
         if let Some(created) = self.node.new_txn_in_stmt.replace(std::time::Instant::now()) {
             crate::txn_manager::record_new_txn_in_stmt_commit(&self.session, 0, created);
         }
-        if let Ok(start_ts) = self.node.transactions.fresh_timestamp() {
-            self.session.record_started_txn_info(start_ts);
-        }
+        let start_ts = self.node.transactions.fresh_timestamp().ok()?;
+        self.session.record_started_txn_info(start_ts);
+        Some(start_ts)
     }
 
     /// Go `autoCommitAfterStmt` of a statement that writes through no session

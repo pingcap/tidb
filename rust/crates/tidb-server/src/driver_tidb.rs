@@ -221,6 +221,10 @@ impl QuerySession for Session {
         Session::release_deferred_drops(self);
     }
 
+    fn commit_wait_group(&self) -> Option<&Arc<tidb_goruntime::wait_group::WaitGroup>> {
+        Some(Session::commit_wait_group(self))
+    }
+
     /// This session's own `@@max_allowed_packet`; see the trait's own doc for
     /// why Go rebinds the packet reader from it on every packet.
     fn max_allowed_packet(&self) -> Option<usize> {

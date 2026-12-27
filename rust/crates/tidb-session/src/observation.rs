@@ -162,8 +162,10 @@ impl Session {
 
     /// Go `ExecStmt.FinishExecuteStmt` of a TRACE reports the `Trace` plan,
     /// which renders nothing, while the process info keeps the plan of the
-    /// statement it ran.
-    pub(crate) fn forget_traced_plan(&self) {
+    /// statement it ran. With autocommit that statement's transaction context
+    /// is gone too, and with it the start timestamp.
+    pub(crate) fn forget_traced_statement(&mut self) {
+        self.statement_txn_start_ts = 0;
         let mut cell = self.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         cell.stmt_plan = None;
         cell.plan_source = None;

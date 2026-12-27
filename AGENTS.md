@@ -20,6 +20,7 @@ Guidance for agents working in this repository. MUST is required, SHOULD is the 
 - Use one build setting for everything, `CARGO_INCREMENTAL=1` and the `gate` profile: another setting rebuilds every workspace crate.
 - Write an implementation once: look for it before adding a helper (`rust/scripts/go-copy-audit.py GO_MASTER_TREE --list` shows copies; the pre-gate refuses a new one) and move a shared one to the lowest crate its callers use.
 - MUST NOT repeat work whose result is already recorded: a benchmark, profile, build, gate or test run of an unchanged commit. Record each result with its commit and settings, run only what is new, and compare with the stored result. A benchmark measures the new build alone, not the old one (or Go) beside it. Repeat a run only when its own result is invalid (a disturbed environment, a crash) or the setup changed, and say so.
+- `python3 -I rust/scripts/tia.py select --base <commit>` lists the tests that a change can affect; run those instead of whole suites when the map (`~/.cargo/tidb-tia/map.sqlite`) exists.
 - Before a commit, run the suites of the crates whose behavior changed. Workspace-wide runs and the integration-corpus replay (`cargo test -p tidb-server --lib integration_corpus_matches_recordings -- --ignored`) are milestone checks.
 - A pure move or rename needs only `cargo check --tests`; batch several before a test run.
 - A test that also fails on the unchanged tip is not yours: confirm that once and move on.

@@ -1,0 +1,87 @@
+## create table t (a int primary key, b int, c varchar(20), key ib(b))
+plan=0 plan_digest=0 rows=0 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## insert into t values (1,1,'x'),(2,2,'y'),(3,3,'z')
+plan=1 plan_digest=0 rows=0 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## analyze table t
+plan=1 plan_digest=0 rows=0 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## select * from t where b > 1 order by c limit 1
+plan=1 plan_digest=1 rows=1 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## select * from t where a = 1
+plan=1 plan_digest=1 rows=1 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## explain select * from t
+plan=1 plan_digest=1 rows=0 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## explain analyze select * from t where b = 2
+plan=1 plan_digest=1 rows=0 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## explain format = 'brief' update t set b = 5
+plan=1 plan_digest=1 rows=0 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## show tables
+plan=1 plan_digest=1 rows=1 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## show warnings
+plan=1 plan_digest=1 rows=0 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## show variables like 'autocommit'
+plan=1 plan_digest=1 rows=1 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## do sleep(0)
+plan=1 plan_digest=1 rows=1 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## trace select * from t
+plan=0 plan_digest=0 rows=0 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## select found_rows()
+plan=1 plan_digest=1 rows=1 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## admin show ddl
+plan=0 plan_digest=0 rows=0 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## admin show ddl jobs 1
+plan=1 plan_digest=1 rows=1 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## admin checksum table t
+plan=0 plan_digest=0 rows=0 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## create global binding for select * from t where b = 1 using select * from t use index(ib) where b = 1
+plan=0 plan_digest=0 rows=0 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## select * from t where b = 1
+plan=1 plan_digest=1 rows=1 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=true IsExplicitTxn=false
+## select @@last_plan_from_binding
+plan=1 plan_digest=1 rows=1 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## drop global binding for select * from t where b = 1
+plan=0 plan_digest=0 rows=0 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## prepare s from 'select * from t where b > ?'
+plan=0 plan_digest=0 rows=0 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## set @p = 1
+plan=0 plan_digest=0 rows=0 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## execute s using @p
+plan=1 plan_digest=1 rows=2 start_ts=1 Succ=true Prepared=true Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## execute s using @p
+plan=1 plan_digest=1 rows=2 start_ts=1 Succ=true Prepared=true Plan_from_cache=true Plan_from_binding=false IsExplicitTxn=false
+## select @@last_plan_from_cache
+plan=1 plan_digest=1 rows=1 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## begin
+plan=0 plan_digest=0 rows=0 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=true
+## select @@last_plan_from_cache
+plan=1 plan_digest=1 rows=1 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=true
+## select * from t for update
+plan=1 plan_digest=1 rows=3 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=true
+## trace select * from t
+plan=0 plan_digest=0 rows=0 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=true
+## update t set c = 'w' where a = 1
+plan=1 plan_digest=1 rows=0 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=true
+## analyze table t
+plan=1 plan_digest=0 rows=0 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=true
+## commit
+plan=0 plan_digest=0 rows=0 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=true
+## select nope from t
+## insert into t values (1,1,'q')
+plan=1 plan_digest=0 rows=0 start_ts=1 Succ=false Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## set @x = (select max(a) from t)
+plan=0 plan_digest=0 rows=0 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## set autocommit = 0
+plan=0 plan_digest=0 rows=0 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## analyze table t
+plan=1 plan_digest=0 rows=0 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=true
+## select a from t
+plan=1 plan_digest=1 rows=3 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=true
+## commit
+plan=0 plan_digest=0 rows=0 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=true
+## set autocommit = 1
+plan=0 plan_digest=0 rows=0 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## create table pt (a int, b int) partition by hash(a) partitions 4
+plan=0 plan_digest=0 rows=0 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## select * from pt where a = 1
+plan=1 plan_digest=1 rows=0 start_ts=1 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false
+## drop table t, pt
+plan=0 plan_digest=0 rows=0 start_ts=0 Succ=true Prepared=false Plan_from_cache=false Plan_from_binding=false IsExplicitTxn=false

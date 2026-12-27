@@ -80,6 +80,12 @@ impl WaitGroup {
         woken.into_iter().for_each(Waker::wake);
     }
 
+    /// Whether [`Self::wait`] would return at once.
+    #[must_use]
+    pub fn is_done(&self) -> bool {
+        self.count.load(Ordering::SeqCst) == 0
+    }
+
     /// Go `Wait`.
     #[track_caller]
     pub fn wait(&self) {

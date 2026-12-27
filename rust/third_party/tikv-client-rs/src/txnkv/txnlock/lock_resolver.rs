@@ -277,6 +277,18 @@ impl AsyncResolveTaskPool {
     }
 }
 
+/// A background task the store waits for when it closes (client-go
+/// `KVStore.WaitGroup`).
+pub(crate) struct StoreTask(Arc<AsyncResolveTaskPoolInner>);
+
+impl Drop for StoreTask {
+    fn drop(&mut self) {
+        let previous = self.0.active.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous > 0, "store task count underflow");
+        self.0.idle.notify_waiters();
+    }
+}
+
 struct AsyncResolveTaskCompletion {
     inner: Arc<AsyncResolveTaskPoolInner>,
     task_kind: &'static str,
@@ -1986,6 +1998,14 @@ impl ResolveLocksContext {
     /// it afterwards).
     pub(crate) fn set_store_oracle(&mut self, store_oracle: crate::oracle::StoreOracle) {
         Arc::make_mut(&mut self.shared).store_oracle = store_oracle;
+    }
+
+    /// client-go `store.WaitGroup().Add(1)`: [`Self::close`] waits until the
+    /// answer is dropped.
+    pub(crate) fn begin_store_task(&self) -> StoreTask {
+        let inner = Arc::clone(&self.shared.async_resolve_pool.inner);
+        inner.active.fetch_add(1, Ordering::AcqRel);
+        StoreTask(inner)
     }
 
     // The client closes this shared owner before retiring its transport.

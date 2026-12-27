@@ -2749,7 +2749,7 @@ fn run_connection_commands<S: QuerySession>(
             if !in_txn && registration.in_shutdown_mode() {
                 return Ok(server_closed);
             }
-            registration.begin_reading(in_txn);
+            registration.begin_reading(in_txn, engine.commit_wait_group());
         }
         // The previous response is flushed: what its statement evicted is
         // released while the client reads it.

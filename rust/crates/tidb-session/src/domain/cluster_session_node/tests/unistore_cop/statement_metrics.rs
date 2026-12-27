@@ -69,3 +69,51 @@ fn a_statement_is_counted_as_in_go() {
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
+
+/// Go `LogSlowQuery`: which statements carry a plan, its digest, a result
+/// size, a start timestamp and the plan's origin. Recorded from a Go master
+/// server; the first line of each section is the statement.
+#[test]
+fn the_slow_log_describes_each_statement_as_go_does() {
+    use crate::tests_slow_log::{field, install_loggers, log_dir, read};
+    let dir = log_dir("statement-facts");
+    let (slow, _) = install_loggers(&dir);
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(2161)).unwrap();
+    for sql in ["use test", "set tidb_slow_log_threshold = 0"] {
+        rows(&mut session, sql);
+    }
+    let mut read_to = read(&slow).len();
+    let mut differences = Vec::new();
+    for case in include_str!("../../../../../testdata/slow_log_facts_go.txt").split("## ").skip(1) {
+        let (sql, expected) = case.split_once('\n').expect("the statement, then its facts");
+        // Two of the statements fail, as they do in Go.
+        answer(&mut session, sql);
+        let log = read(&slow);
+        let facts: Vec<String> = log[read_to..]
+            .split("# Time: ")
+            .skip(1)
+            .filter(|entry| field(entry, "Is_internal") == Some("false"))
+            .map(|entry| {
+                let is_set = |key| i32::from(field(entry, key).is_some_and(|value| !value.is_empty()));
+                let mut facts = vec![
+                    format!("plan={}", is_set("Plan")),
+                    format!("plan_digest={}", is_set("Plan_digest")),
+                    format!("rows={}", field(entry, "Result_rows").unwrap_or("-")),
+                    format!("start_ts={}", i32::from(field(entry, "Txn_start_ts") != Some("0"))),
+                ];
+                for key in ["Succ", "Prepared", "Plan_from_cache", "Plan_from_binding", "IsExplicitTxn"] {
+                    facts.push(format!("{key}={}", field(entry, key).unwrap_or("-")));
+                }
+                facts.join(" ")
+            })
+            .collect();
+        read_to = log.len();
+        let expected: Vec<&str> = expected.lines().collect();
+        if facts != expected {
+            differences.push(format!("{sql}\n  here {facts:?}\n  Go   {expected:?}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}

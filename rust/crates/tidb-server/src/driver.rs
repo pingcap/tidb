@@ -286,6 +286,12 @@ pub trait QuerySession {
     /// are flushed (Go's collector frees them off the request path).
     fn release_deferred_drops(&mut self) {}
 
+    /// Go `Session.GetCommitWaitGroup`: the session's background commits and
+    /// lock cleanups, which a draining server waits for.
+    fn commit_wait_group(&self) -> Option<&Arc<tidb_goruntime::wait_group::WaitGroup>> {
+        None
+    }
+
     /// Maximum idle time while waiting for the next command packet.
     ///
     /// Go refreshes `PacketIO` from this session's `@@wait_timeout` before

@@ -197,7 +197,11 @@ impl<'s> ClusterServerSession<'s> {
         // statement's read timestamp, which activates its transaction: with
         // autocommit it ends with the statement, without it stays open.
         if self.runs_in_own_transaction() {
-            self.record_new_txn_in_stmt();
+            // The statement's own `TxnCtx` starts here, which its slow log
+            // names; a DDL's `NewTxnInStmt` replaces that context.
+            if let Some(start_ts) = self.record_new_txn_in_stmt() {
+                self.session.record_statement_txn_start_ts(start_ts);
+            }
         } else if !self.session.in_transaction() {
             let resource_group = self.session.current_resource_group().to_owned();
             self.prepare_statement_context(&resource_group, false)?;

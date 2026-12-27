@@ -16,6 +16,11 @@ cargo nextest run --locked -p tidb-executor -E 'test(window_executor_source)'
 
 `cargo build --locked -p tidb-server` builds the server executable.
 
+`python3 -I scripts/tia.py select --base COMMIT` lists the tests that a change
+can affect, from a map of the functions each test executes; `tia.py record`
+makes the map (`~/.cargo/tidb-tia/map.sqlite`). Its docstring says what it
+cannot see: run every test from time to time.
+
 Integration suites use their crate's `tests/all.rs` aggregate (for example
 `tidb-planner` and `tidb-kv` keep their primitive translations under
 `primitives::`). Register a new suite there; intentional isolated targets
