@@ -301,6 +301,8 @@ func (d *SchemaTracker) CreateView(ctx sessionctx.Context, s *ast.CreateViewStmt
 	onExist := ddl.OnExistError
 	if s.OrReplace {
 		onExist = ddl.OnExistReplace
+	} else if s.IfNotExists {
+		onExist = ddl.OnExistIgnore
 	}
 
 	return d.CreateTableWithInfo(ctx, s.ViewName.Schema, tbInfo, nil, ddl.WithOnExist(onExist))

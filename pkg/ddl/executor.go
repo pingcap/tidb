@@ -1698,6 +1698,8 @@ func (e *executor) CreateView(ctx sessionctx.Context, s *ast.CreateViewStmt) (er
 	onExist := OnExistError
 	if s.OrReplace {
 		onExist = OnExistReplace
+	} else if s.IfNotExists {
+		onExist = OnExistIgnore
 	}
 
 	return e.CreateTableWithInfo(ctx, s.ViewName.Schema, tbInfo, nil, WithOnExist(onExist))

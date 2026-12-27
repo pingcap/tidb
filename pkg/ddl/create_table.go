@@ -478,7 +478,7 @@ func onCreateView(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	metaMut := jobCtx.metaMut
 	oldTableID, err := findTableIDByName(jobCtx.infoCache, metaMut, schemaID, tbInfo.Name.L)
 	if err == nil && oldTableID > 0 {
-		err = infoschema.ErrTableExists
+		err = infoschema.ErrTableExists.GenWithStackByArgs(ast.Ident{Schema: ast.NewCIStr(job.SchemaName), Name: tbInfo.Name})
 	}
 	if infoschema.ErrTableNotExists.Equal(err) {
 		err = nil
