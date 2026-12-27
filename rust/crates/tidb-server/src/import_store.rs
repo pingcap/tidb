@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use tikv_client::PdClient as _;
 
 use tidb_domain_core::domain::Domain;
 use tidb_lightning_backend_kv::AllocatorType;
@@ -201,8 +200,7 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
     }
 
     fn max_node_count_by_stores(&self) -> usize {
-        let pd = self.store().store().pd_client();
-        match self.store().block_on(async move { pd.get_all_stores().await }) {
+        match self.store().get_all_stores(false) {
             Ok(stores) => (stores.len() / 3).max(3),
             Err(error) => {
                 tidb_logutil::bg_logger().warn(

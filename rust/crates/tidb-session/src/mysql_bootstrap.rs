@@ -59,7 +59,6 @@ use tidb_kv::transaction::{BufferMutation, MutationSetError};
 
 use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaSnapshot};
 use tidb_ddl::pre_split::BootstrapSplits;
-use tidb_syssession::advisory_locks::SystemTableLookupError;
 use tidb_syssession::mysql_system_tables::SYSTEM_DB;
 use tidb_ddl_build::table_info_build::{build_table_info_from_ast, DdlAdmissionError};
 
@@ -149,15 +148,6 @@ impl std::error::Error for BootstrapError {}
 impl From<ClusterCatalogError> for BootstrapError {
     fn from(error: ClusterCatalogError) -> Self {
         Self::Snapshot(error)
-    }
-}
-
-impl From<SystemTableLookupError> for BootstrapError {
-    fn from(error: SystemTableLookupError) -> Self {
-        match error {
-            SystemTableLookupError::Snapshot(error) => Self::Snapshot(error),
-            SystemTableLookupError::Encode(detail) => Self::Encode(detail),
-        }
     }
 }
 

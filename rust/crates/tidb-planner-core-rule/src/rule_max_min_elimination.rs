@@ -360,6 +360,7 @@ impl LogicalOptRule for MaxMinEliminator {
 
 #[cfg(test)]
 mod tests {
+    use tidb_planner_core_base::PlanTree;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
     use tidb_expr::column::Column;

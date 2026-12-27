@@ -1310,7 +1310,8 @@ impl DataSource {
     /// Go `UnMutableHandleCols` of an integer handle: the integer primary key
     /// or the row id the source was built with, which pruning forgets in
     /// `handle_cols`.
-    fn un_mutable_int_handle(&self) -> Option<&Column> {
+    #[must_use]
+    pub fn un_mutable_int_handle(&self) -> Option<&Column> {
         let pk_is_handle = self.pk_is_handle();
         self.table_columns.iter().find(|column| {
             if pk_is_handle {
@@ -1404,10 +1405,8 @@ impl DataSource {
         if !self.pk_is_handle() {
             return;
         }
-        if let Some(position) = self.columns.iter().position(|column| column.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)) {
-            if let Some(column) = self_schema.columns.get(position) {
-                self_schema.pk_or_uk.push(vec![column.clone()]);
-            }
+        if let Some(column) = self.get_pk_is_handle_col(self_schema).cloned() {
+            self_schema.pk_or_uk.push(vec![column]);
         }
     }
 }

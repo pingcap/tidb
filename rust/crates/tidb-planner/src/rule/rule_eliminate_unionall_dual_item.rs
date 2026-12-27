@@ -35,6 +35,7 @@
 //! though it embeds a `LogicalUnionAll`. So [`tidb_planner_core_operator_logicalop::LogicalPlan::UnionAll`]
 //! alone is matched.
 
+use tidb_planner_core_base::PlanTree;
 use tidb_planner_core_base::PlanError;
 
 use tidb_planner_core_operator_logicalop::fold::{fold_owned, Descend, OwnedRewrite};

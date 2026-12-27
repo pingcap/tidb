@@ -21,6 +21,7 @@
 //! get/set, the base accessors, schema and stats propagation, and the
 //! recursion depth the module header measures.
 
+use tidb_planner_core_base::PlanTree;
 use tidb_model::TableInfoHolder;
 use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_expr::column::Column;

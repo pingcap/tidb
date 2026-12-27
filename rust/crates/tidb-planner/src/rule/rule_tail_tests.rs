@@ -23,6 +23,7 @@
 //! the shape it recognises, what it REFUSES to touch, and that it survives a
 //! tree far deeper than a recursive walk would.
 
+use tidb_planner_core_base::PlanTree;
 use tidb_model::TableInfoHolder;
 use tidb_planner_property::ColumnSortItem;
 

@@ -22,6 +22,7 @@
 //! decisions directly on hand-built plans: which node ends up where, which
 //! predicate travels how far, which column survives.
 
+use tidb_planner_core_base::PlanTree;
 use tidb_model::TableInfoHolder;
 use tidb_planner_core_base::PlanCacheMarker;
 use std::cell::RefCell;

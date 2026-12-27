@@ -92,14 +92,7 @@ impl ClusterDiscovery for PdClusterDiscovery {
     }
 
     fn stores(&self) -> Result<Vec<ClusterStore>, String> {
-        let pd = self.store.store().pd_client();
-        Ok(self
-            .store
-            .block_on(async move { tikv_client::PdClient::get_all_stores(pd.as_ref()).await })
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .filter_map(project_store)
-            .collect())
+        get_store_server_info(&self.store)
     }
 
     fn microservice_servers(
@@ -161,14 +154,7 @@ impl<PdC: tikv_client::PdClient> ClusterDiscovery for EmbeddedStoreDiscovery<PdC
     }
 
     fn stores(&self) -> Result<Vec<ClusterStore>, String> {
-        let pd = self.store.store().pd_client();
-        Ok(self
-            .store
-            .block_on(async move { tikv_client::PdClient::get_all_stores(pd.as_ref()).await })
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .filter_map(project_store)
-            .collect())
+        get_store_server_info(&self.store)
     }
 
     fn microservice_servers(
@@ -178,6 +164,12 @@ impl<PdC: tikv_client::PdClient> ClusterDiscovery for EmbeddedStoreDiscovery<PdC
     ) -> Result<Vec<ClusterServer>, String> {
         Ok(Vec::new())
     }
+}
+
+/// Go `GetStoreServerInfo`, up to its failpoint for the whole answer.
+fn get_store_server_info<PdC: tikv_client::PdClient>(store: &TikvStore<PdC>) -> Result<Vec<ClusterStore>, String> {
+    let stores = store.get_all_stores(false).map_err(|error| error.to_string())?;
+    Ok(stores.into_iter().filter_map(project_store).collect())
 }
 
 fn project_store(mut store: metapb::Store) -> Option<ClusterStore> {

@@ -34,6 +34,7 @@
 //! [`tidb_planner_core_operator_logicalop::LogicalPlan::prune_columns`] (the owned rewrite
 //! whose `TopN` arm mirrors `logical_top_n.go:79` arm by arm).
 
+use tidb_planner_core_base::PlanTree;
 use std::sync::Arc;
 use tidb_goruntime::sync::RwLock;
 

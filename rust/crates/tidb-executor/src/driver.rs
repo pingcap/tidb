@@ -28,6 +28,7 @@
 //! [`MemTableSourceExec`] remains the source for catalog-backed in-memory
 //! tables.
 
+use tidb_planner_core_base::PlanTree;
 use tidb_executor_internal_exec::Executor;
 use tidb_driver_error::ExecError;
 use tidb_table::tables::TableHandle;

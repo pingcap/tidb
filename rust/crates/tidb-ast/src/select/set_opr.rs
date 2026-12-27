@@ -55,7 +55,7 @@ impl SetOprStmt {
         for term in &self.terms {
             if let Some(op) = &term.op {
                 out.push(' ');
-                out.push_str(op.restore());
+                out.push_str(op.string());
                 out.push(' ');
             }
             if term.in_braces {
@@ -164,7 +164,9 @@ pub enum SetOp {
 }
 
 impl SetOp {
-    fn restore(&self) -> &'static str {
+    /// Go `SetOprType.String()`.
+    #[must_use]
+    pub const fn string(self) -> &'static str {
         match self {
             SetOp::Union { all: false } => "UNION",
             SetOp::Union { all: true } => "UNION ALL",

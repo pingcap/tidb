@@ -47,6 +47,9 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+mod plan_tree;
+pub use plan_tree::PlanTree;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;

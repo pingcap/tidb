@@ -1479,90 +1479,23 @@ impl LogicalPlan {
             Self::ShowDDLJobs(op) => Self::ShowDDLJobs(Box::new(op.clone_shallow())),
         }
     }
+}
 
-    /// A deep copy of this subtree, built without recursion.
-    ///
-    /// The DERIVED [`Clone`] recurses through the child vector and overflows
-    /// at the same order of depth as `Drop` — measurably around 2,000 levels
-    /// in an unoptimised build. Use this whenever the depth is not known to
-    /// be small.
-    #[must_use]
-    pub fn deep_clone(&self) -> Self {
-        enum Step<'a> {
-            Enter(&'a LogicalPlan),
-            Exit(&'a LogicalPlan),
-        }
-        let mut work = vec![Step::Enter(self)];
-        let mut done: Vec<Self> = Vec::new();
-        while let Some(step) = work.pop() {
-            match step {
-                Step::Enter(node) => {
-                    work.push(Step::Exit(node));
-                    for child in node.children().iter().rev() {
-                        work.push(Step::Enter(child));
-                    }
-                }
-                Step::Exit(node) => {
-                    let cloned_children = done.split_off(done.len() - node.children().len());
-                    let mut copy = node.clone_shallow();
-                    copy.set_children(cloned_children);
-                    done.push(copy);
-                }
-            }
-        }
-        done.pop().unwrap_or_else(|| self.clone_shallow())
+impl tidb_planner_core_base::PlanTree for LogicalPlan {
+    fn children(&self) -> &[Self] {
+        self.children()
     }
 
-    /// Visits every node in pre-order using an explicit stack.
-    pub fn walk_preorder(&self, visitor: &mut impl FnMut(&Self)) {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            visitor(node);
-            for child in node.children().iter().rev() {
-                stack.push(child);
-            }
-        }
+    fn take_children(&mut self) -> Vec<Self> {
+        self.base_mut().take_children()
     }
 
-    /// The number of nodes in this subtree, counted without recursion.
-    #[must_use]
-    pub fn plan_count(&self) -> usize {
-        let mut count = 0;
-        self.walk_preorder(&mut |_| count += 1);
-        count
+    fn set_children(&mut self, children: Vec<Self>) {
+        self.set_children(children);
     }
 
-    /// The longest root-to-leaf path length, counted without recursion.
-    #[must_use]
-    pub fn max_depth(&self) -> usize {
-        let mut stack = vec![(self, 1_usize)];
-        let mut deepest = 0;
-        while let Some((node, depth)) = stack.pop() {
-            deepest = deepest.max(depth);
-            for child in node.children() {
-                stack.push((child, depth + 1));
-            }
-        }
-        deepest
-    }
-
-    /// Tears the subtree down iteratively.
-    ///
-    /// Rust's derived `Drop` glue recurses, and a chain deeper than roughly
-    /// 20,000 overflows a 2 MiB stack. Callers holding a tree of untrusted
-    /// depth should end its life here rather than by letting it fall out of
-    /// scope. A manual `Drop` impl would fix this globally but would forbid
-    /// moving a base out of a variant, which the by-value rule signatures
-    /// depend on.
-    pub fn dismantle(mut self) {
-        let mut stack = Vec::new();
-        loop {
-            stack.append(&mut self.base_mut().take_children());
-            match stack.pop() {
-                Some(next) => self = next,
-                None => break,
-            }
-        }
+    fn clone_shallow(&self) -> Self {
+        self.clone_shallow()
     }
 }
 

@@ -563,10 +563,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
     }
 
     fn pd_get_all_stores(&self) -> Result<Vec<crate::region_map::PdStoreMeta>, String> {
-        let pd = self.store.store().pd_client();
-        let stores = self
-            .block_on(async move { pd.get_all_stores().await })
-            .map_err(|error| error.to_string())?;
+        let stores = self.store.get_all_stores(false).map_err(|error| error.to_string())?;
         Ok(stores
             .into_iter()
             .map(|store| crate::region_map::PdStoreMeta {

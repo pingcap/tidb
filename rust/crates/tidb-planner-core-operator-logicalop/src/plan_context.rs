@@ -19,6 +19,7 @@
 //! `logicalop.AddSelection` / `Conds2TableDual`. The rule list and the rules
 //! themselves are the planner's `rule` module (Go `core` and `core/rule`).
 
+use tidb_planner_core_base::PlanTree;
 use tidb_planner_core_base::PlanCacheMarker;
 use tidb_expr::expr_util::builder::FunctionBuilder;
 use tidb_expr::expr_util::predicates::{is_const_null, maybe_over_optimized_4_plan_cache};

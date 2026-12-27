@@ -25,6 +25,7 @@
 //! (`CTEClass.SeedPartLogicalPlan` / `RecursivePartLogicalPlan`) is another.
 //! The caches are keyed by plan ID and column unique ID, as Go keys them.
 
+use tidb_planner_core_base::PlanTree;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tidb_goruntime::sync::RwLock;

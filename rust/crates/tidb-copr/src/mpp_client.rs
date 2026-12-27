@@ -291,13 +291,8 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
     fn get_mpp_store_count(&self) -> Result<usize, String> {
         self.mpp_store_cnt.get_mpp_store_count(
             || {
-                let pd = self.store.store().pd_client();
-                // `get_all_stores` answers tombstones too; Go asks PD to
-                // leave them out (`opt.WithExcludeTombstone()`).
-                let tombstone = tikv_client::proto::metapb::StoreState::Tombstone as i32;
                 self.store
-                    .block_on(async move { pd.get_all_stores().await })
-                    .map(|stores| stores.into_iter().filter(|store| store.state != tombstone).collect())
+                    .get_all_stores(true)
                     .map_err(|error| error.to_string())
             },
             MPP_STORE_COUNT_TTL,

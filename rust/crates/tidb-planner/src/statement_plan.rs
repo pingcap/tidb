@@ -18,6 +18,7 @@
 //! CREATE VIEW and a view's column types, INSERT, and the visit infos a
 //! discarded build collects.
 
+use tidb_planner_core_base::PlanTree;
 use std::cell::RefCell;
 use std::rc::Rc;
 

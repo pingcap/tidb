@@ -17,6 +17,7 @@
 //!
 //! What each group proves is named on the group.
 
+use tidb_planner_core_base::PlanTree;
 use tidb_model::TableInfoHolder;
 use std::collections::BTreeMap;
 

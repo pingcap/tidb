@@ -15,6 +15,7 @@
 //! Go `pkg/planner/util/coreusage/correlated_misc.go`: the correlated columns
 //! of a logical plan's whole subtree.
 
+use tidb_planner_core_base::PlanTree;
 use tidb_expr::expression::{CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
 

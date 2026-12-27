@@ -101,6 +101,7 @@
 //! * `addAliasName` (`:4141`) and the other `canExpandAST` AST writes are in
 //!   [`super::create_view`].
 
+use tidb_planner_core_base::PlanTree;
 use std::collections::BTreeMap;
 
 use tidb_ast::{Expr, GroupByItem, OrderItem, SelectStmt};

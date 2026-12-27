@@ -111,6 +111,7 @@
 //!   [`tidb_planner_core_operator_logicalop::cte::CteClass::is_in_apply`] therefore stays `false`;
 //!   it is named here because 6b's header pointed at this batch for it.
 
+use tidb_planner_core_base::PlanTree;
 use std::any::Any;
 use std::sync::Arc;
 use tidb_goruntime::sync::RwLock;
@@ -377,18 +378,6 @@ fn err_view_wrong_list() -> PlanError {
 /// defined for; Go writes `*afterOpr != ast.Union && *afterOpr != ast.UnionAll`.
 const fn is_union_operator(op: SetOp) -> bool {
     matches!(op, SetOp::Union { .. })
-}
-
-/// Go `ast.SetOprType.String()` for the message the two refusals interpolate.
-const fn set_op_name(op: SetOp) -> &'static str {
-    match op {
-        SetOp::Union { all: false } => "UNION",
-        SetOp::Union { all: true } => "UNION ALL",
-        SetOp::Except { all: false } => "EXCEPT",
-        SetOp::Except { all: true } => "EXCEPT ALL",
-        SetOp::Intersect { all: false } => "INTERSECT",
-        SetOp::Intersect { all: true } => "INTERSECT ALL",
-    }
 }
 
 impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
@@ -671,7 +660,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         if !is_union_operator(op) {
                             return Err(err_not_supported_yet(&format!(
                                 "{} between seed part and recursive part, hint: The operator between seed part and recursive part must bu UNION[DISTINCT] or UNION ALL",
-                                set_op_name(op)
+                                op.string()
                             )));
                         }
                         self.outer_ctes[index].is_distinct = op == SetOp::Union { all: false };
@@ -720,7 +709,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     if !is_union_operator(op) {
                         return Err(err_not_supported_yet(&format!(
                             "{} between recursive part's selects, hint: The operator between recursive part's selects must bu UNION[DISTINCT] or UNION ALL",
-                            set_op_name(op)
+                            op.string()
                         )));
                     }
                 }

@@ -1867,6 +1867,27 @@ impl PhysicalTableDual {
         Self { base, row_count }
     }
 
+    /// Go `PhysicalTableDual{RowCount: row_count}.Init(ctx, stats, offset)`
+    /// followed by `SetSchema`.
+    #[must_use]
+    pub fn init(
+        allocator: &PlanIdAllocator,
+        row_count: usize,
+        stats: Option<tidb_hack::shared::Shared<StatsInfo>>,
+        offset: i32,
+        schema: Option<std::sync::Arc<tidb_expr::schema::Schema>>,
+    ) -> Self {
+        let mut base = BasePhysicalPlan::init(
+            allocator,
+            tidb_planner_core_operator_logicalop::LogicalTableDual::TYPE,
+            offset,
+            stats,
+            Vec::new(),
+        );
+        base.base.set_schema_shared(schema);
+        Self { base, row_count }
+    }
+
     /// Go `plancodec.TypeDual` stored by `PhysicalTableDual.Init`.
     #[must_use]
     pub fn plan_type(&self) -> &str {
@@ -1918,26 +1939,21 @@ pub fn find_best_task_4_logical_table_dual(
     if prop.index_join_prop.is_some() || (!prop.is_sort_item_empty() && p.row_count > 1) {
         return Task::invalid_task();
     }
-    let mut base = BasePhysicalPlan::init(
-        allocator,
-        tidb_planner_core_operator_logicalop::LogicalTableDual::TYPE,
-        p.base.base.query_block_offset(),
-        p.base.base.stats_shared().cloned(),
-        Vec::new(),
-    );
     // Go's TableDual always carries a non-nil (possibly empty) schema once
     // the logical build derives one; the Rust logical dual's `None` means
     // the same empty schema, and projection elimination derefs the child's
     // schema, so the physical copy materialises the empty default.
-    base.base
-        .set_schema_shared(Some(p.base.base.schema_shared().cloned().unwrap_or_default()));
-    base.base
+    let mut dual = PhysicalTableDual::init(
+        allocator,
+        p.row_count,
+        p.base.base.stats_shared().cloned(),
+        p.base.base.query_block_offset(),
+        Some(p.base.base.schema_shared().cloned().unwrap_or_default()),
+    );
+    dual.base
+        .base
         .set_output_names_shared(p.base.base.output_names_shared().cloned());
-    let dual = PhysicalPlan::TableDual(crate::PlanBox::new(PhysicalTableDual {
-        base,
-        row_count: p.row_count,
-    }));
-    Task::root(dual)
+    Task::root(PhysicalPlan::TableDual(crate::PlanBox::new(dual)))
 }
 
 /// Go `physicalop.PhysicalMaxOneRow` (`physical_max_one_row.go`, whole
@@ -6643,67 +6659,31 @@ impl PhysicalPlan {
         std::sync::Arc::get_mut(plan).expect("a fresh copy is unique")
     }
 
-    /// A deep copy of this subtree, built without recursion; see
-    /// [`tidb_planner_core_operator_logicalop::LogicalPlan::deep_clone`]. This is what
+    /// [`tidb_planner_core_base::PlanTree::deep_clone`], counted. This is what
     /// [`Self::clone_plan`] (Go `Clone`) should be reached through when the
     /// depth is not known to be small.
     #[must_use]
     pub fn deep_clone(&self) -> Self {
         DEEP_CLONES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        enum Step<'a> {
-            Enter(&'a PhysicalPlan),
-            Exit(&'a PhysicalPlan),
-        }
-        let mut work = vec![Step::Enter(self)];
-        let mut done: Vec<Self> = Vec::new();
-        while let Some(step) = work.pop() {
-            match step {
-                Step::Enter(node) => {
-                    work.push(Step::Exit(node));
-                    for child in node.children().iter().rev() {
-                        work.push(Step::Enter(child));
-                    }
-                }
-                Step::Exit(node) => {
-                    let cloned_children = done.split_off(done.len() - node.children().len());
-                    let mut copy = node.clone_shallow();
-                    copy.set_children(cloned_children);
-                    done.push(copy);
-                }
-            }
-        }
-        done.pop().unwrap_or_else(|| self.clone_shallow())
+        tidb_planner_core_base::PlanTree::deep_clone(self)
+    }
+}
+
+impl tidb_planner_core_base::PlanTree for PhysicalPlan {
+    fn children(&self) -> &[Self] {
+        self.children()
     }
 
-    /// Visits every node in pre-order using an explicit stack.
-    pub fn walk_preorder(&self, visitor: &mut impl FnMut(&Self)) {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            visitor(node);
-            for child in node.children().iter().rev() {
-                stack.push(child);
-            }
-        }
+    fn take_children(&mut self) -> Vec<Self> {
+        self.base_mut().take_children()
     }
 
-    /// The number of nodes in this subtree, counted without recursion.
-    #[must_use]
-    pub fn plan_count(&self) -> usize {
-        let mut count = 0;
-        self.walk_preorder(&mut |_| count += 1);
-        count
+    fn set_children(&mut self, children: Vec<Self>) {
+        self.set_children(children);
     }
 
-    /// Tears the subtree down iteratively; see [`tidb_planner_core_operator_logicalop::LogicalPlan::dismantle`].
-    pub fn dismantle(mut self) {
-        let mut stack = Vec::new();
-        loop {
-            stack.append(&mut self.base_mut().take_children());
-            match stack.pop() {
-                Some(next) => self = next,
-                None => break,
-            }
-        }
+    fn clone_shallow(&self) -> Self {
+        self.clone_shallow()
     }
 }
 

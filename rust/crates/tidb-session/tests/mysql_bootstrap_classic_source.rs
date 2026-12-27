@@ -374,9 +374,8 @@ fn a_keyspace_is_served_by_name(layout: BootstrapLayout, mut store: MetaStore) {
     catalog.table_info_by_name("mysql", "tidb_ddl_job").expect("mysql.tidb_ddl_job");
     catalog.table_info_by_name("mysql", "tidb_ddl_history").expect("mysql.tidb_ddl_history");
 
-    let table = tidb_syssession::advisory_locks::find_system_table(&mut store, "advisory_locks")
-        .unwrap()
-        .expect("mysql.advisory_locks");
+    let (_, table) = catalog.table_info_by_name("mysql", "advisory_locks").expect("mysql.advisory_locks");
+    let table = table.read();
     if layout == BootstrapLayout::Classic {
         assert_eq!(table.id, 66);
     } else {

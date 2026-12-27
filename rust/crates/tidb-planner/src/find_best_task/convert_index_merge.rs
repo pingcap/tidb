@@ -554,12 +554,7 @@ fn partial_handle_columns(
         return Ok(ds.common_handle_cols.clone());
     }
     if ds.pk_is_handle() {
-        if let Some(column) = ds.table_columns.iter().find(|column| {
-            column
-                .ret_type
-                .as_deref()
-                .is_some_and(|ty| ty.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
-        }) {
+        if let Some(column) = ds.un_mutable_int_handle() {
             return Ok(vec![column.clone()]);
         }
         return Err(PlanError::internal(

@@ -23,6 +23,7 @@
 //! DEALLOCATE and `DO` are answered by the session before it compiles, as
 //! Go's `session.ExecuteStmt` answers them around `Compile`.
 
+use tidb_planner_core_base::PlanTree;
 use tidb_ast::{AdminStmt, DdlStmt, SessionStmt, Stmt};
 use tidb_exprctx::Columns;
 use tidb_hack::go_to_lower;

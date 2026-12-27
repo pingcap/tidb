@@ -1593,6 +1593,5 @@ mod tests {
     }
 }
 
-pub mod advisory_locks;
 pub mod mysql_system_tables;
 pub mod stats_table_rows;
