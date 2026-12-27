@@ -16,10 +16,8 @@
 #                     with it as the PD (pushes to the branch and manual runs)
 #   report            one summary of all shards: passed, failed, why
 #
-# Report-only: failing cases never fail the run (they are listed in the
-# summary and counted in a notice). A job fails only when the setup breaks:
-# the build, the cluster, a tidb-server that does not start or exits mid-run.
-# Nothing on the rust-pd side fails the run.
+# A case that fails, or gives no result, fails its shard and the run; the summary
+# lists the failed cases. Nothing on the rust-pd side fails the run.
 #
 # PD, TiKV and tikv-worker come from PingCAP's public OCI registry (anonymous,
 # no secret, so pull requests from forks run this too). The newest next-gen
@@ -534,6 +532,14 @@ jobs:
                   out.write(f"{case}\t{status}\t{secs}\t{err}\n")
           ok = sum(1 for r in rows.values() if r[0] == "ok")
           print(f"shard {os.environ['SHARD']}: {ok} passed, {len(rows) - ok} failed")
+          failed = sorted(c for c, r in rows.items() if r[0] != "ok")
+          planned = f"{os.environ.get('IT_CASES', '')} {os.environ.get('IT_LAST', '')}".split()
+          missing = sorted(set(planned) - rows.keys())
+          with open(os.path.join(tmp, "verdict"), "w") as out:
+              if failed:
+                  out.write(f"::error title=Failed cases::{len(failed)} of {len(planned)}: {' '.join(failed)}\n")
+              if missing:
+                  out.write(f"::error title=Cases without a result::{len(missing)} of {len(planned)}: {' '.join(missing)}\n")
           PY
           mkdir -p "$RUNNER_TEMP/logs"
           cp "$RUNNER_TEMP"/*.out "$RUNNER_TEMP/rustfs.log" tests/integrationtest/*.log "$RUNNER_TEMP/logs/" 2>/dev/null || true
@@ -558,6 +564,11 @@ jobs:
           name: nextgen-it-logs-${{ matrix.pd }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/logs
           retention-days: 7
+      - name: Every case passed
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/verdict"
+          [ ! -s "$RUNNER_TEMP/verdict" ]
 
   report:
     needs: [build, rust-pd, integrationtest]
@@ -594,7 +605,7 @@ jobs:
               ok = len(rows) - len(bad)
               s += [f"### integrationtest on next-gen with {label}: {ok} of {len(rows)} cases passed",
                     "",
-                    f"TiKV `{env['TIKV_TAG']}`, test files of pingcap/tidb `{env['CORPUS']}`. Report-only.",
+                    f"TiKV `{env['TIKV_TAG']}`, test files of pingcap/tidb `{env['CORPUS']}`.",
                     "",
                     "| shard | cases | seconds |", "|---|---|---|"]
               s += [f"| {n} | {c} | {t} |" for n, c, t in shards]
@@ -608,7 +619,7 @@ jobs:
                   s += ["", "</details>"]
               s += [""]
               name = "Go PD" if pd == "go" else "rust-pd"
-              print(f"::notice title=next-gen integrationtest with {name}::{ok} of {len(rows)} cases passed ({len(bad)} failed, report-only)")
+              print(f"::notice title=next-gen integrationtest with {name}::{ok} of {len(rows)} cases passed ({len(bad)} failed)")
           if "rust" in pds:
               both = sorted(result["go"].keys() & result["rust"].keys())
               diff = [(c, result["go"][c], result["rust"][c]) for c in both if result["go"][c][1] != result["rust"][c][1]]
