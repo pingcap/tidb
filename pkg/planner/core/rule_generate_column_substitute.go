@@ -82,16 +82,20 @@ func collectGenerateColumn(lp base.LogicalPlan, exprToColumn ExprColumnMap) {
 				s := ds.Schema().Columns
 				col := expression.ColInfo2Col(s, colInfo)
 				// The column can replace its expression when the two always have the
-				// same value. Exact type equality guarantees that; so does a string
+				// same value. Exact type equality guarantees that, except for a
+				// TEXT/BLOB type over LOWER/UPPER, whose value can outgrow the type
+				// (SameTypePreservesVirtualExprValue); so does a string
 				// column that is at least as long as its expression with the same
 				// charset and collation (VirtualExprPreservesValue), e.g. a TEXT
-				// column defined as lower(text_col). tidb_enable_unsafe_substitute
+				// column defined as lower(varchar_col). tidb_enable_unsafe_substitute
 				// additionally accepts string columns shorter than the expression,
 				// which can truncate and so is off by default.
 				// TiFlash plans turn the column back into its expression
 				// (MaterializeVirtualColumnsInTiFlashScan), so this substitution only
 				// matters for TiKV index paths.
-				if col != nil && (col.GetType(ectx).PartialEqual(col.VirtualExpr.GetType(ectx), lp.SCtx().GetSessionVars().EnableUnsafeSubstitute) ||
+				unsafeSubstitute := lp.SCtx().GetSessionVars().EnableUnsafeSubstitute
+				if col != nil && ((col.GetType(ectx).PartialEqual(col.VirtualExpr.GetType(ectx), unsafeSubstitute) &&
+					(unsafeSubstitute || physicalop.SameTypePreservesVirtualExprValue(col))) ||
 					physicalop.VirtualExprPreservesValue(ectx, col)) {
 					// Replacing a literal with a generated column that is itself a pure constant is not
 					// semantically neutral across outer joins, because null-augmentation can turn the

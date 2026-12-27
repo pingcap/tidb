@@ -272,6 +272,7 @@ func TestVirtualColumnFilterPushedDownAsExpression(t *testing.T) {
   n_half decimal(10,1) generated always as (n / 2) virtual,
   txt_lower_lower text generated always as (lower(txt_lower)) virtual,
   body_lower text generated always as (lower(body)) virtual,
+  body_ifnull text generated always as (ifnull(lower(body), body)) virtual,
   primary key (k, id) clustered,
   key ix_label (k, label),
   key ix_lower (k, typ, txt_lower(10)))`)
@@ -302,6 +303,8 @@ func TestVirtualColumnFilterPushedDownAsExpression(t *testing.T) {
 	}{
 		{"txt_lower_short = 'acm'", []string{"1", "2", "3"}},
 		{"body_lower = 'acmecorp'", []string{"1", "2"}},
+		// The same type as the column, TEXT, but lower() still decides the value.
+		{"body_ifnull = 'acmecorp'", []string{"1", "2"}},
 		{"txt_lower_lower = 'acmecorp'", []string{"1", "2"}},
 		{"label_lower_char = 'eta'", []string{"7"}},
 		{"n_half = 2.5", []string{"5"}},
@@ -374,6 +377,8 @@ func TestGeneratedColumnIndexForValuePreservingExpr(t *testing.T) {
   txt_left_tiny tinytext generated always as (left(txt, 100)) virtual,
   txt_cast_tiny tinytext generated always as (cast(txt as char(100))) virtual,
   s12k varchar(12000), s12k_lower text generated always as (lower(s12k)) virtual,
+  txt_ifnull text generated always as (ifnull(lower(txt), txt)) virtual,
+  v_ifnull text generated always as (ifnull(lower(v), v)) virtual,
   primary key (k, id) clustered,
   key ix_txt (k, typ, txt_lower(10)),
   key ix_v (k, typ, v_lower(10)),
@@ -384,7 +389,9 @@ func TestGeneratedColumnIndexForValuePreservingExpr(t *testing.T) {
   key ix_tiny10 (k, s10_lower_tiny(20)),
   key ix_left (k, txt_left_tiny(20)),
   key ix_cast (k, txt_cast_tiny(20)),
-  key ix_12k (k, s12k_lower(20)))`)
+  key ix_12k (k, s12k_lower(20)),
+  key ix_ifnull (k, typ, txt_ifnull(10)),
+  key ix_v_ifnull (k, typ, v_ifnull(10)))`)
 	tk.MustExec("set @@sql_mode = ''")
 	tk.MustExec(`insert into t (k, id, typ, txt, label, v) values ('t1', 1, 'a', 'AcmeCorp', 'Alpha', 'AcmeCorp'), ('t1', 2, 'a', 'Beijing', 'BETA', 'Beijing'),
   ('t1', 3, 'b', 'acmecorp', 'alpha', 'acmecorp'), ('t1', 4, 'a', NULL, 'Gamma', NULL)`)
@@ -461,4 +468,15 @@ func TestGeneratedColumnIndexForValuePreservingExpr(t *testing.T) {
 	sql = "select /*+ use_index(t, ix_12k) */ id from t where k = 't1' and lower(s12k) = 'abc'"
 	require.Contains(t, rangeOf(sql), `index:ix_12k(k, s12k_lower) range:["t1" "abc","t1" "abc"]`)
 	tk.MustQuery(sql).Check(testkit.Rows("7"))
+	// ifnull(lower(text), text) has the type of txt_ifnull itself, TEXT, but its
+	// value is the one of lower(text), which TEXT may not hold: the same type is
+	// not enough when the length is in bytes and the expression maps case.
+	sql = "select /*+ use_index(t, ix_ifnull) */ id from t where k = 't1' and typ = 'a' and ifnull(lower(txt), txt) = 'x'"
+	require.NotContains(t, rangeOf(sql), `"x"`)
+	tk.MustQuery(sql).Check(testkit.Rows())
+	tk.MustQuery("select id from t where k = 't1' and typ = 'a' and txt_ifnull = 'x'").Check(testkit.Rows("6"))
+	// Over a VARCHAR(255) column the same expression is at most 1020 bytes.
+	sql = "select /*+ use_index(t, ix_v_ifnull) */ id from t where k = 't1' and typ = 'a' and ifnull(lower(v), v) = 'acmecorp'"
+	require.Contains(t, rangeOf(sql), `index:ix_v_ifnull(k, typ, v_ifnull) range:["t1" "a" "acmecorp","t1" "a" "acmecorp"]`)
+	tk.MustQuery(sql).Check(testkit.Rows("1"))
 }

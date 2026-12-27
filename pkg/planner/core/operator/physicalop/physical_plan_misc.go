@@ -335,7 +335,8 @@ func substituteVirtualColumns(sctx base.PlanContext, expr expression.Expression)
 // column's type, so the two can differ when that cast changes the value
 // (numeric precision, CHAR padding, truncation to a shorter length, a
 // different charset/collation, or NOT NULL coercing a NULL). Accept identical
-// types, and string expressions whose charset and collation match a
+// types, unless a TEXT/BLOB type's length in bytes is not a bound for the
+// expression's value, and string expressions whose charset and collation match a
 // VARCHAR/TEXT/BLOB column that is long enough for any value of the
 // expression, compared in bytes for TEXT/BLOB and allowing for case mapping
 // growing a value in bytes; in both cases a NOT NULL column needs a NOT NULL
@@ -353,7 +354,11 @@ func VirtualExprPreservesValue(ctx expression.EvalContext, col *expression.Colum
 	if mysql.HasNotNullFlag(colTp.GetFlag()) && !mysql.HasNotNullFlag(exprTp.GetFlag()) {
 		return false
 	}
-	if exprTp.Equal(colTp) {
+	// The same type means the same value, except for a TEXT/BLOB type over
+	// LOWER/UPPER: the length is in bytes there and case mapping can grow a value
+	// past it, e.g. ifnull(lower(text), text) is TEXT like its arguments. Such an
+	// expression goes through the byte bound below.
+	if exprTp.Equal(colTp) && SameTypePreservesVirtualExprValue(col) {
 		return true
 	}
 	if exprTp.EvalType() != types.ETString || colTp.EvalType() != types.ETString {
@@ -415,6 +420,14 @@ func VirtualExprPreservesValue(ctx expression.EvalContext, col *expression.Colum
 		}
 	}
 	return exprBytes <= colLen
+}
+
+// SameTypePreservesVirtualExprValue reports whether a virtual column whose type
+// is the type of its generation expression always has the value of that
+// expression. It doesn't when the type is TEXT/BLOB and the expression calls
+// LOWER/UPPER, as the length of the type is not a bound for the value then.
+func SameTypePreservesVirtualExprValue(col *expression.Column) bool {
+	return !(types.IsTypeBlob(col.RetType.GetType()) && containsCaseMapping(col.VirtualExpr))
 }
 
 // containsCaseMapping reports whether expr calls LOWER or UPPER.
