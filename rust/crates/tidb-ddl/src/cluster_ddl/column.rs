@@ -14,7 +14,7 @@
 
 //! Go `ddl/column.go`: the owner step of a column's default value.
 
-use super::table::{job_args, job_table, revertible_point_with_table, update_table_and_finish_job};
+use super::table::{job_args, revertible_point_with_table, update_table_and_finish_job};
 use super::*;
 use tidb_ddl_build::table_info_build::{
     check_column_default_value_in_reorg_context, check_default_value_in_reorg_context,
@@ -25,12 +25,11 @@ use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 pub(super) fn on_set_default_value(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_set_default_value_args)?;
     let new_col = job_args(active, |_| Ok(args.read().column.get()))?;
     let new_col = new_col.read().clone_like_go();
-    update_column_default_value(txn, active, &new_col, new_col.name.lowercase(), start_ts)
+    update_column_default_value(txn, active, &new_col, new_col.name.lowercase())
 }
 
 /// Go `updateColumnDefaultValue`.
@@ -39,10 +38,9 @@ fn update_column_default_value(
     active: &mut ActiveDdlJob,
     new_col: &tidb_model::ColumnInfo,
     old_col_name: &str,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let mut info = job_table(txn, active)?;
-    if let Some(step) = revertible_point_with_table(txn, active, &mut info, true, start_ts)? {
+    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
+    if let Some(step) = revertible_point_with_table(txn, active, &mut info, true)? {
         return Ok(step);
     }
     let Some(old_col) = tidb_model::column::find_column_info(&info.columns, old_col_name)
@@ -82,7 +80,7 @@ fn update_column_default_value(
                 .map_err(|error| cancel_ddl_job(active, DdlPlanError::Admission(error)))?;
         }
     }
-    update_table_and_finish_job(txn, active, info, start_ts).map_err(|error| cancel_ddl_job(active, error))
+    update_table_and_finish_job(txn, active, info).map_err(|error| cancel_ddl_job(active, error))
 }
 
 /// Go `LocateOffsetToMove` (`ddl/column.go:516`): where a column at

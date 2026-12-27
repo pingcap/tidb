@@ -249,7 +249,6 @@ impl<E: ExecutorStore> Executor<'_, E> {
 pub(super) fn on_repair_table(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let schema_id = active.job.schema_id;
     // Invalid arguments, cancel this job.
@@ -263,39 +262,30 @@ pub(super) fn on_repair_table(
     table.write().state = SchemaState::NONE;
 
     // Check the old DB and old table exist.
-    checked_job_table(txn, active, true)?;
+    get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
 
     // When in repair mode, the repaired table in a server is not access to
     // user, the table after repairing will be removed from repair list.
     // Other server left behind alive may need to restart to get the latest
     // schema version.
-    let meta = txn.meta();
-    let diff = SchemaDiff {
-        action_type: active.job.type_,
-        schema_id,
-        table_id: active.job.table_id,
-        ..SchemaDiff::default()
-    };
-    let (schema_version, diff) = update_schema_version(&meta, active, diff)?;
+    let write = update_schema_version(txn, active, &[])?;
     // none -> public
     {
         let mut info = table.write();
         info.state = SchemaState::PUBLIC;
-        info.update_ts = start_ts;
         // Go `repairTableOrViewWithCheck`.
         if let Err(error) = check_table_info_valid(&mut info) {
             drop(info);
             return Err(cancel_ddl_job(active, error));
         }
-        meta.update_table(schema_id, &mut info)
-            .map_err(|error| job_meta_error(&meta, error))?;
+        update_table(txn, schema_id, &mut info, true)?;
     }
     // Finish this job.
     active.job.finish_table_job(
         JobState::DONE,
         SchemaState::PUBLIC,
-        schema_version,
+        write.schema_version,
         Some(table),
     );
-    Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)))
+    Ok(action_step(write))
 }

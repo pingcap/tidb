@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	parsertypes "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/session"
@@ -51,6 +53,58 @@ func answer(tk *testkit.TestKit, sql string) string {
 	return kind + strings.ReplaceAll(strings.Join(out, ";"), "\n", "\\n")
 }
 
+// diffs prints the schema diffs stored since the last call, each object id as
+// the order it was first seen in, for the statement `schema diffs`.
+type diffs struct {
+	version int64
+	ids     map[int64]int
+}
+
+func (d *diffs) id(id int64) string {
+	if id <= 0 {
+		return fmt.Sprint(id)
+	}
+	if _, ok := d.ids[id]; !ok {
+		d.ids[id] = len(d.ids) + 1
+	}
+	return fmt.Sprintf("#%d", d.ids[id])
+}
+
+func (d *diffs) next(t *testing.T, store kv.Storage) string {
+	reader := meta.NewReader(store.GetSnapshot(kv.MaxVersion))
+	version, err := reader.GetSchemaVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := []string{}
+	for d.version < version {
+		d.version++
+		diff, err := reader.GetSchemaDiff(d.version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff == nil {
+			out = append(out, "none")
+			continue
+		}
+		s := fmt.Sprintf("%d %s/%s from %s/%s", diff.Type, d.id(diff.SchemaID), d.id(diff.TableID), d.id(diff.OldSchemaID), d.id(diff.OldTableID))
+		if len(diff.SubActionTypes) > 0 {
+			s += fmt.Sprintf(" sub %d", diff.SubActionTypes)
+		}
+		if diff.RegenerateSchemaMap {
+			s += " regenerate"
+		}
+		if diff.ReadTableFromMeta {
+			s += " from-meta"
+		}
+		for _, a := range diff.AffectedOpts {
+			s += fmt.Sprintf(" + %s/%s from %s/%s", d.id(a.SchemaID), d.id(a.TableID), d.id(a.OldSchemaID), d.id(a.OldTableID))
+		}
+		out = append(out, s)
+	}
+	return "=> ROWS " + strings.Join(out, ";")
+}
+
 func TestRecord(t *testing.T) {
 	// A real server sets this from deprecate-integer-display-length (default true) in setGlobalVars.
 	if os.Getenv("LOOSE_WIDTH") == "" {
@@ -67,8 +121,15 @@ func TestRecord(t *testing.T) {
 			tk := testkit.NewTestKit(t, store)
 			tk.MustExec("use test")
 			fmt.Println("REC ## " + lines[0])
+			seen := &diffs{ids: map[int64]int{}}
+			seen.next(t, store)
+			seen.ids = map[int64]int{}
 			for _, sql := range lines[1:] {
 				fmt.Println("REC " + sql)
+				if sql == "schema diffs" {
+					fmt.Println("REC " + seen.next(t, store))
+					continue
+				}
 				if a := answer(tk, sql); a != "" {
 					fmt.Println("REC " + a)
 				}

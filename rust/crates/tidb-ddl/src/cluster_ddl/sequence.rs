@@ -132,7 +132,7 @@ pub(super) fn on_create_sequence(
     check_table_not_exists(catalog, active.job.schema_id, info.name.lowercase())
         .map_err(|error| cancel_ddl_job(active, error))?;
     create_sequence_with_check(txn, active, &mut info, start_ts)?;
-    let step = publish_new_object(txn, active, &info, 0)?;
+    let step = publish_new_object(txn, active, &info)?;
     *handle.write() = info;
     Ok(step)
 }
@@ -141,7 +141,6 @@ pub(super) fn on_create_sequence(
 pub(super) fn on_alter_sequence(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_alter_sequence_args)?;
     let (ident, options) = {
@@ -153,7 +152,7 @@ pub(super) fn on_alter_sequence(
             .collect();
         (args.ident.clone(), options)
     };
-    let mut info = checked_job_table(txn, active, false)?.read().clone();
+    let mut info = check_table_exist_and_cancel_non_exist_job(txn, active.job.schema_id, active)?;
     let database_id = active.job.schema_id;
     let Some(old) = info.sequence.as_ref().map(|shared| shared.read().clone()) else {
         return Err(cancel_ddl_job(
@@ -191,7 +190,7 @@ pub(super) fn on_alter_sequence(
             value::encode_int_value(sequence_base_for(increment, value)),
         )?);
     }
-    let mut write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+    let mut write = update_version_and_table_info(txn, active, &mut info, true)?;
     write.mutations.extend(restart_write);
     Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
 }

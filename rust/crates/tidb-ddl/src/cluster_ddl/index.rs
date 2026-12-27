@@ -16,7 +16,7 @@
 //! checks the executor and the owner share.
 
 use super::table::{
-    finish_table_job, job_args, job_table, revertible_point_with_table, update_table_and_finish_job,
+    finish_table_job, job_args, revertible_point_with_table, update_table_and_finish_job,
     update_version_and_table_info_with_check,
 };
 use super::*;
@@ -73,7 +73,7 @@ pub(super) fn check_rename_index(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
 ) -> Result<Option<(TableInfo, CiString, CiString)>, DdlPlanError> {
-    let info = job_table(txn, active)?;
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let args = job_args(active, tidb_model::get_modify_index_args)?;
     let (from, to) = {
         let args = args.read();
@@ -90,7 +90,6 @@ pub(super) fn check_rename_index(
 pub(super) fn on_rename_index(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let Some((mut info, from, to)) = check_rename_index(txn, active)? else {
         // The executor submits no such job. Go leaves one running and would
@@ -99,12 +98,12 @@ pub(super) fn on_rename_index(
         return Ok(job_control_step(&active.job));
     };
     check_rename_index_cache(&info)?;
-    if let Some(step) = revertible_point_with_table(txn, active, &mut info, true, start_ts)? {
+    if let Some(step) = revertible_point_with_table(txn, active, &mut info, true)? {
         return Ok(step);
     }
     rename_indexes(&info, &from, &to);
     rename_hidden_columns(&info, &from, &to);
-    update_table_and_finish_job(txn, active, info, start_ts).map_err(|error| cancel_ddl_job(active, error))
+    update_table_and_finish_job(txn, active, info).map_err(|error| cancel_ddl_job(active, error))
 }
 
 /// Go `renameIndexes`: every index of that name, and the temporary index a
@@ -207,7 +206,7 @@ fn check_alter_index_visibility(
     catalog: &SessionExtendedInfoSchema,
     active: &mut ActiveDdlJob,
 ) -> Result<Option<(TableInfo, CiString, bool)>, DdlPlanError> {
-    let info = job_table(txn, active)?;
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let args = job_args(active, tidb_model::get_alter_index_visibility_args)?;
     let (index_name, invisible) = {
         let args = args.read();
@@ -239,18 +238,16 @@ pub(super) fn on_alter_index_visibility(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let Some((mut info, from, invisible)) = check_alter_index_visibility(txn, catalog, active)? else {
         active.job.state = JobState::DONE;
         return Ok(job_control_step(&active.job));
     };
-    if let Some(step) = revertible_point_with_table(txn, active, &mut info, false, start_ts)? {
+    if let Some(step) = revertible_point_with_table(txn, active, &mut info, false)? {
         return Ok(step);
     }
     set_index_visibility(&info, &from, invisible);
-    let schema_id = active.job.schema_id;
-    let write = update_version_and_table_info_with_check(txn, active, schema_id, &mut info, true, start_ts)
+    let write = update_version_and_table_info_with_check(txn, active, &mut info, &mut [], true)
         .map_err(|error| cancel_ddl_job(active, error))?;
     Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
 }

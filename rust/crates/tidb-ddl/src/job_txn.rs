@@ -116,6 +116,30 @@ impl<'a> JobTxn<'a> {
         self.session.sess(self.start_ts)
     }
 
+    /// The transaction's start timestamp.
+    #[must_use]
+    pub fn start_ts(&self) -> u64 {
+        self.start_ts
+    }
+
+    /// Go `jobCtx.jobArgs = args`.
+    pub(crate) fn set_job_args<T: tidb_model::JobArgs>(&self, args: &tidb_model::GoShared<T>) {
+        *self.session.step_ctx.job_args.lock().unwrap() = Some(T::into_job_args_value(Some(args.clone())));
+    }
+
+    /// Go `jobCtx.jobArgs.(*T)`.
+    pub(crate) fn job_args<T: tidb_model::JobArgs>(
+        &self,
+    ) -> Result<tidb_model::GoShared<T>, tidb_ddl_build::plan_error::DdlPlanError> {
+        let args = self.session.step_ctx.job_args.lock().unwrap();
+        args.as_ref().and_then(T::from_job_args_value).flatten().ok_or_else(|| {
+            tidb_ddl_build::plan_error::DdlPlanError::Encode(format!(
+                "the step recorded no {}",
+                std::any::type_name::<T>()
+            ))
+        })
+    }
+
     /// Go `updateVersionAndTableInfo`'s `if jobCtx.multiSchemaDiff != nil {
     /// SetSchemaDiffForMultiInfos(jobCtx.multiSchemaDiff, multiInfos...) }`.
     pub fn record_multi_schema_infos(&self, infos: &[(i64, i64)]) {
@@ -232,6 +256,9 @@ pub struct JobStepContext {
     /// Go `jobCtx.stepOutcome` (2098c6222d2): the outcome a handler chose
     /// for the step; `None` lets the transit resolve it from the result.
     pub(crate) step_outcome: tidb_goruntime::sync::Mutex<Option<crate::cluster_ddl::step_savepoint::StepOutcome>>,
+    /// Go `jobCtx.jobArgs`: the arguments a handler hands to
+    /// `updateSchemaVersion`.
+    job_args: tidb_goruntime::sync::Mutex<Option<tidb_model::JobArgsValue>>,
 }
 
 /// A shared [`JobStepContext`].

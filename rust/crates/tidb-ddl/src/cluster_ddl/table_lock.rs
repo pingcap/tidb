@@ -289,7 +289,6 @@ fn unlock_tables(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     args: &mut tidb_model::LockTablesArgs,
-    start_ts: u64,
 ) -> Result<DdlWrite, DdlPlanError> {
     let Some(target) = usize::try_from(args.index_of_unlock)
         .ok()
@@ -314,7 +313,7 @@ fn unlock_tables(
                 Some(next) => {
                     let mut info = stored.clone();
                     info.lock = next.map(GoShared::new);
-                    update_version_and_table_info(txn, active, target.schema_id, &mut info, true, start_ts)?
+                    update_version_and_table_info(txn, active, &mut info, true)?
                 }
             }
         }
@@ -330,10 +329,10 @@ fn job_table(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     target: &tidb_model::TableLockTpInfo,
-) -> Result<GoShared<TableInfo>, DdlPlanError> {
+) -> Result<TableInfo, DdlPlanError> {
     active.job.schema_id = target.schema_id;
     active.job.table_id = target.table_id;
-    checked_job_table(txn, active, true)
+    get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)
 }
 
 /// Go `onLockTables`.
@@ -345,13 +344,12 @@ pub(super) fn on_lock_tables(
     let mut args = lock_tables_args(active)?;
     // The session's earlier locks go first.
     if (args.index_of_unlock as usize) < args.unlock_tables.len() {
-        return unlock_tables(txn, active, &mut args, start_ts).map(action_step);
+        return unlock_tables(txn, active, &mut args).map(action_step);
     }
     // Another session's lock is checked once, before the first lock.
     if args.index_of_lock == 0 {
         for target in &args.lock_tables {
             let info = job_table(txn, active, target)?;
-            let info = info.read();
             let current = info.lock.as_ref().map(|lock| lock.read().clone());
             tidb_ddl_build::table_lock::check_table_locked(
                 info.name.lowercase(),
@@ -369,7 +367,7 @@ pub(super) fn on_lock_tables(
     else {
         return Ok(action_step(no_table_write(active)));
     };
-    let mut info = job_table(txn, active, &target)?.read().clone();
+    let mut info = job_table(txn, active, &target)?;
     let current = info.lock.as_ref().map(|lock| lock.read().clone());
     let mut lock = tidb_ddl_build::table_lock::lock_table(
         info.name.lowercase(),
@@ -408,7 +406,7 @@ pub(super) fn on_lock_tables(
     };
     lock.ts = start_ts;
     info.lock = Some(GoShared::new(lock));
-    let write = update_version_and_table_info(txn, active, target.schema_id, &mut info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, &mut info, true)?;
     if finished {
         args.index_of_lock += 1;
         active.job.fill_args(Some(GoShared::new(args.clone())));
@@ -428,10 +426,9 @@ pub(super) fn on_lock_tables(
 pub(super) fn on_unlock_tables(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let mut args = lock_tables_args(active)?;
-    let write = unlock_tables(txn, active, &mut args, start_ts)?;
+    let write = unlock_tables(txn, active, &mut args)?;
     if args.index_of_unlock as usize == args.unlock_tables.len() {
         active.job.finish_table_job(
             JobState::DONE,

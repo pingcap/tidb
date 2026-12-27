@@ -1142,7 +1142,7 @@ fn get_modify_column_info(
 ) -> Result<ModifyTarget, DdlPlanError> {
     let database = check_schema_exist_and_cancel_not_exist_job(txn, active)?;
     let schema = database.read().name.original().to_owned();
-    let info = checked_job_table(txn, active, true)?.read().clone();
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let old = if args.old_column_id > 0 {
         tidb_model::column::find_column_info_by_id(&info.columns, args.old_column_id)
     } else {
@@ -1333,19 +1333,11 @@ pub(super) fn on_modify_column(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
     outcome: Option<&ReorgOutcome>,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     // The AUTO_RANDOM counters the step bumped commit with it.
     let mut counter_writes = Vec::new();
-    let mut step = plan_modify_column_step(
-        txn,
-        catalog,
-        active,
-        start_ts,
-        outcome,
-        &mut counter_writes,
-    )?;
+    let mut step = plan_modify_column_step(txn, catalog, active, outcome, &mut counter_writes)?;
     step.write.mutations.extend(counter_writes);
     Ok(step)
 }
@@ -1354,13 +1346,12 @@ fn plan_modify_column_step(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
     outcome: Option<&ReorgOutcome>,
     counter_writes: &mut Vec<BufferMutation>,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_modify_column_args)?;
     let mut args = args.read().clone();
-    let step = plan_modify_column_step_with_args(txn, catalog, active, start_ts, outcome, counter_writes, &mut args);
+    let step = plan_modify_column_step_with_args(txn, catalog, active, outcome, counter_writes, &mut args);
     // Go's deferred `failpoint.InjectCall("getModifyColumnType",
     // args.ModifyColumnType)`: the kind the step decided.
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/getModifyColumnType", &mut args.modify_column_type.clone());
@@ -1372,7 +1363,6 @@ fn plan_modify_column_step_with_args(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
     outcome: Option<&ReorgOutcome>,
     counter_writes: &mut Vec<BufferMutation>,
     args: &mut tidb_model::ModifyColumnArgs,
@@ -1453,22 +1443,10 @@ fn plan_modify_column_step_with_args(
     if active.job.is_rollingback() {
         let step = match args.modify_column_type {
             modify_type::PRECHECK | modify_type::NO_REORG | modify_type::NO_REORG_WITH_CHECK => {
-                rollback_modify_column_job(txn, active, &mut target, &new, start_ts)?
+                rollback_modify_column_job(txn, active, &mut target, &new)?
             }
-            modify_type::REORG => rollback_modify_column_job_with_reorg(
-                txn,
-                active,
-                &mut target,
-                args,
-                start_ts,
-            )?,
-            modify_type::INDEX_REORG => rollback_modify_column_job_with_index_reorg(
-                txn,
-                active,
-                &mut target,
-                args,
-                start_ts,
-            )?,
+            modify_type::REORG => rollback_modify_column_job_with_reorg(txn, active, &mut target, args)?,
+            modify_type::INDEX_REORG => rollback_modify_column_job_with_index_reorg(txn, active, &mut target, args)?,
             _ => {
                 return Err(DdlPlanError::Encode(format!(
                     "unexpected modify column type {}",
@@ -1546,38 +1524,13 @@ fn plan_modify_column_step_with_args(
 
     match args.modify_column_type {
         modify_type::PRECHECK => {
-            return precheck_for_varchar_to_char(
-                txn,
-                active,
-                &mut target,
-                args,
-                &new,
-                outcome,
-                start_ts,
-            );
+            return precheck_for_varchar_to_char(txn, active, &mut target, args, &new, outcome);
         }
         modify_type::NO_REORG_WITH_CHECK => {
-            return do_modify_column_with_check(
-                txn,
-                catalog,
-                active,
-                &mut target,
-                &args,
-                &new,
-                outcome,
-                start_ts,
-            );
+            return do_modify_column_with_check(txn, catalog, active, &mut target, &args, &new, outcome);
         }
         modify_type::NO_REORG => {
-            return do_modify_column_no_check(
-                txn,
-                catalog,
-                active,
-                &mut target,
-                &args,
-                &new,
-                start_ts,
-            );
+            return do_modify_column_no_check(txn, catalog, active, &mut target, &args, &new);
         }
         _ => {}
     }
@@ -1603,26 +1556,11 @@ fn plan_modify_column_step_with_args(
     if args.modify_column_type == modify_type::INDEX_REORG {
         initialize_changing_indexes(args, &mut target, &new)
             .map_err(|error| cancel_ddl_job(active, error))?;
-        return do_modify_column_index_reorg(
-            txn,
-            active,
-            &mut target,
-            args,
-            outcome,
-            start_ts,
-        );
+        return do_modify_column_index_reorg(txn, active, &mut target, args, outcome);
     }
     let changing = get_changing_col(args, &mut target, &new)
         .map_err(|error| cancel_ddl_job(active, error))?;
-    do_modify_column_type_with_data(
-        txn,
-        active,
-        &mut target,
-        args,
-        changing,
-        outcome,
-        start_ts,
-    )
+    do_modify_column_type_with_data(txn, active, &mut target, args, changing, outcome)
 }
 
 /// A `validateModifyColumn` refusal, as the job's error.
@@ -1663,14 +1601,12 @@ fn rollback_modify_column_job(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     target: &mut ModifyTarget,
     new: &tidb_model::ColumnInfo,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let database_id = active.job.schema_id;
     let mut version = 0;
     let mut write = job_only_write(active.job.id, Vec::new());
     if target.old.read().id == new.id {
         clear_modify_flag(&target.old);
-        write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
+        write = update_version_and_table_info(txn, active, &mut target.info, true)?;
         version = write.schema_version;
     }
     active.job.finish_table_job(
@@ -1692,9 +1628,7 @@ fn rollback_modify_column_job_with_reorg(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     target: &mut ModifyTarget,
     args: &mut tidb_model::ModifyColumnArgs,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let database_id = active.job.schema_id;
     clear_modify_flag(&target.old);
     let mut changing_index_ids = Vec::new();
     if let Some(changing) = &args.changing_column {
@@ -1714,7 +1648,7 @@ fn rollback_modify_column_job_with_reorg(
         }
         remove_changing_col_and_idxs(&mut target.info, changing_id);
     }
-    let write = update_version_and_table_info_with_check(txn, active, database_id, &mut target.info, true, start_ts)?;
+    let write = update_version_and_table_info_with_check(txn, active, &mut target.info, &mut [], true)?;
     active.job.finish_table_job(
         JobState::ROLLBACK_DONE,
         SchemaState::NONE,
@@ -1735,9 +1669,7 @@ fn rollback_modify_column_job_with_index_reorg(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     target: &mut ModifyTarget,
     args: &mut tidb_model::ModifyColumnArgs,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let database_id = active.job.schema_id;
     clear_modify_flag(&target.old);
     let old_name = target.old.read().name.lowercase().to_owned();
     let changing: Vec<GoShared<IndexInfo>> = related_indexes(&target.info, target.old.read().id)
@@ -1755,7 +1687,7 @@ fn rollback_modify_column_job_with_index_reorg(
     args.index_ids
         .extend(ingest_temp_index_ids(&active.job, &changing));
     remove_old_indexes(&mut target.info, &changing);
-    let write = update_version_and_table_info_with_check(txn, active, database_id, &mut target.info, true, start_ts)?;
+    let write = update_version_and_table_info_with_check(txn, active, &mut target.info, &mut [], true)?;
     active.job.finish_table_job(
         JobState::ROLLBACK_DONE,
         SchemaState::NONE,
@@ -2019,9 +1951,7 @@ fn finish_modify_column_without_reorg(
     target: &mut ModifyTarget,
     args: &tidb_model::ModifyColumnArgs,
     new: &tidb_model::ColumnInfo,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let database_id = active.job.schema_id;
     let old = target.old.read().clone_like_go();
     let position = args
         .position
@@ -2077,16 +2007,7 @@ fn finish_modify_column_without_reorg(
         .try_for_each(check_table_info_valid);
     let write = checked
         .and_then(|()| {
-            super::table::update_version_and_table_infos(
-                txn,
-                active,
-                database_id,
-                &mut target.info,
-                &mut children,
-                true,
-                start_ts,
-                |_| {},
-            )
+            super::table::update_version_and_table_infos(txn, active, &mut target.info, &mut children, true)
         })
         .map_err(|error| {
             active.job.state = JobState::ROLLINGBACK;
@@ -2125,17 +2046,16 @@ fn do_modify_column_no_check(
     target: &mut ModifyTarget,
     args: &tidb_model::ModifyColumnArgs,
     new: &tidb_model::ColumnInfo,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let old = target.old.read().clone_like_go();
     if old.id != new.id {
         active.job.state = JobState::ROLLINGBACK;
         return Err(column_in_change(&old, new.id));
     }
-    if let Some(step) = revertible_point(txn, active, target, args, start_ts)? {
+    if let Some(step) = revertible_point(txn, active, target, args)? {
         return Ok(step);
     }
-    let step = finish_modify_column_without_reorg(txn, catalog, active, target, args, new, start_ts)?;
+    let step = finish_modify_column_without_reorg(txn, catalog, active, target, args, new)?;
     Ok(step)
 }
 
@@ -2146,9 +2066,8 @@ fn revertible_point(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     target: &mut ModifyTarget,
     args: &tidb_model::ModifyColumnArgs,
-    start_ts: u64,
 ) -> Result<Option<PersistedDdlActionStep>, DdlPlanError> {
-    let step = revertible_point_with_table(txn, active, &mut target.info, true, start_ts)?;
+    let step = revertible_point_with_table(txn, active, &mut target.info, true)?;
     Ok(step.map(|step| with_args(active, args, step)))
 }
 
@@ -2161,9 +2080,7 @@ fn mark_modifying(
     target: &mut ModifyTarget,
     args: &tidb_model::ModifyColumnArgs,
     new: &tidb_model::ColumnInfo,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let database_id = active.job.schema_id;
     let meta_only = {
         let old = target.old.read();
         tidb_ddl_build::modify_column_change::is_meta_only_change(&target.info, &old, new)
@@ -2177,7 +2094,7 @@ fn mark_modifying(
             old.changing_field_type = Some(GoShared::new(new.field_type.clone()));
         }
     }
-    let write = update_version_and_table_info_with_check(txn, active, database_id, &mut target.info, true, start_ts)?;
+    let write = update_version_and_table_info_with_check(txn, active, &mut target.info, &mut [], true)?;
     Ok(with_args(active, args, action_step(write)))
 }
 
@@ -2191,7 +2108,6 @@ fn do_modify_column_with_check(
     args: &tidb_model::ModifyColumnArgs,
     new: &tidb_model::ColumnInfo,
     outcome: Option<&ReorgOutcome>,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let old = target.old.read().clone_like_go();
     if old.id != new.id {
@@ -2202,7 +2118,7 @@ fn do_modify_column_with_check(
     // existing data in the next round.
     if !has_modify_flag(&old) {
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeDoModifyColumnSkipReorgCheck", &mut ());
-        return mark_modifying(txn, active, target, args, new, start_ts);
+        return mark_modifying(txn, active, target, args, new);
     }
     match ReorgOutcome::checked(outcome, active.job.id) {
         None => {
@@ -2219,10 +2135,10 @@ fn do_modify_column_with_check(
         }
         Some(None) => {
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterDoModifyColumnSkipReorgCheck", &mut ());
-            if let Some(step) = revertible_point(txn, active, target, args, start_ts)? {
+            if let Some(step) = revertible_point(txn, active, target, args)? {
                 return Ok(step);
             }
-            finish_modify_column_without_reorg(txn, catalog, active, target, args, new, start_ts)
+            finish_modify_column_without_reorg(txn, catalog, active, target, args, new)
         }
     }
 }
@@ -2237,7 +2153,6 @@ fn precheck_for_varchar_to_char(
     args: &mut tidb_model::ModifyColumnArgs,
     new: &tidb_model::ColumnInfo,
     outcome: Option<&ReorgOutcome>,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let old = target.old.read().clone_like_go();
     if old.id != new.id {
@@ -2245,7 +2160,7 @@ fn precheck_for_varchar_to_char(
         return Err(column_in_change(&old, new.id));
     }
     if !has_modify_flag(&old) {
-        return mark_modifying(txn, active, target, args, new, start_ts);
+        return mark_modifying(txn, active, target, args, new);
     }
     match ReorgOutcome::checked(outcome, active.job.id) {
         None => {
@@ -2286,8 +2201,7 @@ fn precheck_for_varchar_to_char(
                 old.del_flag(u64::from(FieldTypeFlags::PREVENT_NULL_INSERT));
                 old.changing_field_type = None;
             }
-            let database_id = active.job.schema_id;
-            let write = update_version_and_table_info_with_check(txn, active, database_id, &mut target.info, true, start_ts)?;
+            let write = update_version_and_table_info_with_check(txn, active, &mut target.info, &mut [], true)?;
             args.modify_column_type = modify_type::REORG;
             tidb_ddl_logutil::ddl_logger().info(
                 "precheck done, fallback to normal reorg",
@@ -2751,9 +2665,7 @@ fn do_modify_column_index_reorg(
     target: &mut ModifyTarget,
     args: &mut tidb_model::ModifyColumnArgs,
     outcome: Option<&ReorgOutcome>,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let database_id = active.job.schema_id;
     let new = args
         .column
         .as_ref()
@@ -2789,7 +2701,7 @@ fn do_modify_column_index_reorg(
             old.changing_field_type = None;
             old.del_flag(u64::from(FieldTypeFlags::PREVENT_NULL_INSERT));
         }
-        let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
+        let write = update_version_and_table_info(txn, active, &mut target.info, true)?;
         active.job.finish_table_job(
             JobState::DONE,
             SchemaState::PUBLIC,
@@ -2822,7 +2734,7 @@ fn do_modify_column_index_reorg(
                 active.job.state = JobState::ROLLINGBACK;
                 return Err(error);
             }
-            let write = update_version_and_table_info_with_check(txn, active, database_id, &mut target.info, true, start_ts)?;
+            let write = update_version_and_table_info_with_check(txn, active, &mut target.info, &mut [], true)?;
             active.job.schema_state = SchemaState::DELETE_ONLY;
             args.changing_idxs = changing_indexes
                 .iter()
@@ -2846,7 +2758,7 @@ fn do_modify_column_index_reorg(
             }
             Some(None) => {
                 update_object_state(None, &changing_indexes, SchemaState::WRITE_ONLY);
-                let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
+                let write = update_version_and_table_info(txn, active, &mut target.info, true)?;
                 active.job.schema_state = SchemaState::WRITE_ONLY;
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterModifyColumnStateDeleteOnly", &mut active.job.id.clone());
                 Ok(with_args(active, args, action_step(write)))
@@ -2854,7 +2766,7 @@ fn do_modify_column_index_reorg(
         },
         SchemaState::WRITE_ONLY => {
             update_object_state(None, &changing_indexes, SchemaState::WRITE_REORGANIZATION);
-            let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut target.info, true)?;
             active.job.snapshot_version = 0;
             active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
             Ok(with_args(active, args, action_step(write)))
@@ -2876,14 +2788,7 @@ fn do_modify_column_index_reorg(
                     ));
                 }
                 if stage == tidb_model::reorg::ReorgStage::MODIFY_COLUMN_RECREATE_INDEX {
-                    match do_reorg_work_for_create_index(
-                        txn,
-                        active,
-                        &mut target.info,
-                        &changing_indexes,
-                        outcome,
-                        start_ts,
-                    )? {
+                    match do_reorg_work_for_create_index(txn, active, &mut target.info, &changing_indexes, outcome)? {
                         CreateIndexReorg::Step(step) => return Ok(with_args(active, args, step)),
                         CreateIndexReorg::Failed(error) => {
                             active.job.state = JobState::ROLLINGBACK;
@@ -2895,13 +2800,7 @@ fn do_modify_column_index_reorg(
                                 &active.job,
                                 tidb_model::reorg::ReorgStage::MODIFY_COLUMN_COMPLETED,
                             );
-                            let write = update_version_and_table_info(txn,
-                                active,
-                                database_id,
-                                &mut target.info,
-                                true,
-                                start_ts,
-                            )?;
+                            let write = update_version_and_table_info(txn, active, &mut target.info, true)?;
                             return Ok(with_args(active, args, action_step(write)));
                         }
                     }
@@ -2992,7 +2891,7 @@ fn do_modify_column_index_reorg(
                 }
             }
             active.job.schema_state = SchemaState::PUBLIC;
-            let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut target.info, true)?;
             Ok(with_args(active, args, action_step(write)))
         }
         SchemaState::PUBLIC => {
@@ -3004,7 +2903,7 @@ fn do_modify_column_index_reorg(
                 SchemaState::WRITE_ONLY => {
                     update_object_state(None, &old_indexes, SchemaState::DELETE_ONLY);
                     let write =
-                        update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
+                        update_version_and_table_info(txn, active, &mut target.info, true)?;
                     Ok(with_args(active, args, action_step(write)))
                 }
                 SchemaState::DELETE_ONLY => finish(txn, active, target, args, &changing_indexes),
@@ -3031,9 +2930,7 @@ fn do_modify_column_type_with_data(
     args: &mut tidb_model::ModifyColumnArgs,
     changing: GoShared<tidb_model::ColumnInfo>,
     outcome: Option<&ReorgOutcome>,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let database_id = active.job.schema_id;
     let new = args
         .column
         .as_ref()
@@ -3104,7 +3001,7 @@ fn do_modify_column_type_with_data(
                     return Err(DdlPlanError::plain_refusal(error.to_string()));
                 }
             }
-            let write = update_version_and_table_info_with_check(txn, active, database_id, &mut target.info, true, start_ts)?;
+            let write = update_version_and_table_info_with_check(txn, active, &mut target.info, &mut [], true)?;
             active.job.schema_state = SchemaState::DELETE_ONLY;
             args.changing_column = Some(GoShared::new(changing.read().clone_like_go()));
             args.changing_idxs = changing_indexes
@@ -3135,7 +3032,7 @@ fn do_modify_column_type_with_data(
                 }
             }
             update_object_state(Some(&changing), &changing_indexes, SchemaState::WRITE_ONLY);
-            let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut target.info, true)?;
             active.job.schema_state = SchemaState::WRITE_ONLY;
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterModifyColumnStateDeleteOnly", &mut active.job.id.clone());
             Ok(with_args(active, args, action_step(write)))
@@ -3146,7 +3043,7 @@ fn do_modify_column_type_with_data(
                 &changing_indexes,
                 SchemaState::WRITE_REORGANIZATION,
             );
-            let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut target.info, true)?;
             active.job.snapshot_version = 0;
             active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
             Ok(with_args(active, args, action_step(write)))
@@ -3210,14 +3107,7 @@ fn do_modify_column_type_with_data(
                     }
                 }
                 if stage == tidb_model::reorg::ReorgStage::MODIFY_COLUMN_RECREATE_INDEX {
-                    match do_reorg_work_for_create_index(
-                        txn,
-                        active,
-                        &mut target.info,
-                        &changing_indexes,
-                        outcome,
-                        start_ts,
-                    )? {
+                    match do_reorg_work_for_create_index(txn, active, &mut target.info, &changing_indexes, outcome)? {
                         CreateIndexReorg::Step(step) => return Ok(with_args(active, args, step)),
                         CreateIndexReorg::Failed(error) => {
                             active.job.state = JobState::ROLLINGBACK;
@@ -3229,13 +3119,7 @@ fn do_modify_column_type_with_data(
                                 &active.job,
                                 tidb_model::reorg::ReorgStage::MODIFY_COLUMN_COMPLETED,
                             );
-                            let write = update_version_and_table_info(txn,
-                                active,
-                                database_id,
-                                &mut target.info,
-                                true,
-                                start_ts,
-                            )?;
+                            let write = update_version_and_table_info(txn, active, &mut target.info, true)?;
                             return Ok(with_args(active, args, action_step(write)));
                         }
                     }
@@ -3304,7 +3188,7 @@ fn do_modify_column_type_with_data(
             );
             update_modifying_cols(&target.old, &changing);
             active.job.schema_state = SchemaState::PUBLIC;
-            let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut target.info, true)?;
             Ok(with_args(active, args, action_step(write)))
         }
         SchemaState::PUBLIC => {
@@ -3315,7 +3199,7 @@ fn do_modify_column_type_with_data(
                     update_object_state(Some(&target.old), &old_indexes, SchemaState::DELETE_ONLY);
                     move_old_column_to_back(&mut target.info, &target.old);
                     let write =
-                        update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
+                        update_version_and_table_info(txn, active, &mut target.info, true)?;
                     return Ok(with_args(active, args, action_step(write)));
                 }
                 SchemaState::DELETE_ONLY => {}
@@ -3327,7 +3211,7 @@ fn do_modify_column_type_with_data(
             }
             let mut removed = remove_old_objects(&mut target.info, &target.old, &old_indexes);
             removed.extend(ingest_temp_index_ids(&active.job, &changing_indexes));
-            let write = update_version_and_table_info(txn, active, database_id, &mut target.info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut target.info, true)?;
             // Go `asyncNotifyEvent(NewModifyColumnEvent(...))`.
             let analyzed = analyze_state(&active.job) == tidb_model::reorg::analyze_state::DONE;
             async_notify_event(

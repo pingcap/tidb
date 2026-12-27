@@ -576,23 +576,6 @@ fn get_flashback_key_ranges(
     Ok(key_ranges)
 }
 
-/// Go `updateSchemaVersion`'s flashback form, with `SetSchemaDiffForFlashbackCluster`.
-fn flashback_schema_version_step(
-    txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    mutations: Vec<BufferMutation>,
-) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let diff = SchemaDiff {
-        action_type: active.job.type_,
-        schema_id: active.job.schema_id,
-        table_id: -1,
-        // The final flashback step writes its diff before moving to public.
-        regenerate_schema_map: active.job.schema_state == SchemaState::WRITE_REORGANIZATION,
-        ..SchemaDiff::default()
-    };
-    schema_version_write(txn, active, diff, mutations).map(action_step)
-}
-
 /// Go `onFlashbackCluster`.
 ///
 /// 1. before lock flashbackClusterJobID, check the PD schedule, GC and the
@@ -670,15 +653,15 @@ pub(super) fn on_flashback_cluster(
             }
             active.job.fill_args(Some(args.clone()));
             active.job.schema_state = SchemaState::WRITE_ONLY;
-            flashback_schema_version_step(txn, active, Vec::new())
+            update_schema_version(txn, active, &[]).map(action_step)
         }
         // Stage 3, lock related key ranges.
         SchemaState::WRITE_ONLY => {
             // TODO: Support flashback in unistore.
             if in_flashback_test {
-                let step = flashback_schema_version_step(txn, active, Vec::new())?;
+                let write = update_schema_version(txn, active, &[])?;
                 active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
-                return Ok(step);
+                return Ok(action_step(write));
             }
             let (flashback_ts, start_ts, key_ranges) = flashback_rpc_args(&args.read());
             // Split region by keyRanges, make sure no unrelated key ranges be locked.
@@ -705,13 +688,12 @@ pub(super) fn on_flashback_cluster(
         }
         // Stage 4, get key ranges and send flashback RPC.
         SchemaState::WRITE_REORGANIZATION => {
-            let mutations = Vec::new();
             // TODO: Support flashback in unistore.
             if in_flashback_test {
                 async_notify_event(txn, SchemaChangeEvent::flashback_cluster(), &active.job, NO_SUB_JOB)?;
                 active.job.state = JobState::DONE;
                 active.job.schema_state = SchemaState::PUBLIC;
-                return Ok(action_step(job_only_write(active.job.id, mutations)));
+                return Ok(action_step(job_only_write(active.job.id, Vec::new())));
             }
             let (flashback_ts, start_ts, key_ranges) = flashback_rpc_args(&args.read());
             let (commit_ts, locked_regions) = {
@@ -737,10 +719,10 @@ pub(super) fn on_flashback_cluster(
                     .map_err(flashback_failed)?;
             }
             async_notify_event(txn, SchemaChangeEvent::flashback_cluster(), &active.job, NO_SUB_JOB)?;
-            let step = flashback_schema_version_step(txn, active, mutations)?;
+            let write = update_schema_version(txn, active, &[])?;
             active.job.state = JobState::DONE;
             active.job.schema_state = SchemaState::PUBLIC;
-            Ok(step)
+            Ok(action_step(write))
         }
         _ => Ok(action_step(job_only_write(active.job.id, Vec::new()))),
     }

@@ -18,7 +18,7 @@ use super::add_index::action_step;
 use super::executor_alter::{Executor, ExecutorResult};
 use super::rollingback::{rolling_back_add_constraint, rolling_back_alter_constraint};
 use super::table::{
-    finish_table_job, finish_without_version, job_args, job_table, update_table_and_finish_job,
+    finish_table_job, finish_without_version, job_args, update_table_and_finish_job,
     update_version_and_table_info, update_version_and_table_info_with_check,
 };
 use super::*;
@@ -130,11 +130,10 @@ impl<E: ExecutorStore> Executor<'_, E> {
 pub(super) fn on_add_check_constraint(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     // Handle the rolling back job.
     if active.job.is_rollingback() {
-        return rolling_back_add_constraint(txn, active, start_ts);
+        return rolling_back_add_constraint(txn, active);
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/errorBeforeDecodeArgs").is_some_and(|val| val.bool()) {
         return Err(DdlPlanError::plain_refusal("occur an error before decode args"));
@@ -173,20 +172,20 @@ pub(super) fn on_add_check_constraint(
     // If not enforced, add it directly.
     if !constraint.read().enforced {
         constraint.write().state = SchemaState::PUBLIC;
-        return update_table_and_finish_job(txn, active, info, start_ts);
+        return update_table_and_finish_job(txn, active, info);
     }
     let state = constraint.read().state;
     match state {
         SchemaState::NONE => {
-            step_to(txn, active, info, &constraint, SchemaState::WRITE_ONLY, start_ts)
+            step_to(txn, active, info, &constraint, SchemaState::WRITE_ONLY)
         }
         SchemaState::WRITE_ONLY => {
-            step_to(txn, active, info, &constraint, SchemaState::WRITE_REORGANIZATION, start_ts)
+            step_to(txn, active, info, &constraint, SchemaState::WRITE_REORGANIZATION)
         }
         SchemaState::WRITE_REORGANIZATION => {
             verify_or_roll_back(txn, active, &info, &constraint)?;
             constraint.write().state = SchemaState::PUBLIC;
-            update_table_and_finish_job(txn, active, info, start_ts)
+            update_table_and_finish_job(txn, active, info)
         }
         state => Err(tidb_dbterror::ERR_INVALID_DDL_STATE
             .gen_with_stack_by_args(&["constraint".into(), schema_state_arg(state)])
@@ -200,7 +199,7 @@ pub(super) fn check_add_check_constraint(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
 ) -> Result<(TableInfo, Option<Constraint>, Constraint), DdlPlanError> {
-    let info = job_table(txn, active)?;
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let args = job_args(active, tidb_model::get_add_check_constraint_args)?;
     let in_job = args
         .read()
@@ -225,20 +224,18 @@ pub(super) fn check_add_check_constraint(
 pub(super) fn on_drop_check_constraint(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let (mut info, constraint) = check_drop_check_constraint(txn, active)?;
     let state = constraint.read().state;
     match state {
-        SchemaState::PUBLIC => step_to(txn, active, info, &constraint, SchemaState::WRITE_ONLY, start_ts),
+        SchemaState::PUBLIC => step_to(txn, active, info, &constraint, SchemaState::WRITE_ONLY),
         SchemaState::WRITE_ONLY => {
             // A write-only constraint still checks the newly inserted data, so
             // the dependent column shouldn't be dropped even in this
             // intermediate state.
             constraint.write().state = SchemaState::NONE;
             remove_constraint(&mut info, &constraint);
-            let schema_id = active.job.schema_id;
-            let write = update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut info, true)?;
             Ok(finish_table_job(active, JobState::DONE, SchemaState::NONE, write, info))
         }
         _ => Err(tidb_dbterror::ERR_INVALID_DDL_JOB
@@ -260,10 +257,9 @@ pub(super) fn check_drop_check_constraint(
 pub(super) fn on_alter_check_constraint(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     if active.job.is_rollingback() {
-        return rolling_back_alter_constraint(txn, active, start_ts);
+        return rolling_back_alter_constraint(txn, active);
     }
     let (mut info, constraint, enforced) = check_alter_check_constraint(txn, active)?;
     let state = constraint.read().state;
@@ -276,10 +272,10 @@ pub(super) fn on_alter_check_constraint(
         match state {
             SchemaState::PUBLIC => {
                 constraint.write().enforced = enforced;
-                return step_to(txn, active, info, &constraint, SchemaState::WRITE_REORGANIZATION, start_ts);
+                return step_to(txn, active, info, &constraint, SchemaState::WRITE_REORGANIZATION);
             }
             SchemaState::WRITE_REORGANIZATION => {
-                return step_to(txn, active, info, &constraint, SchemaState::WRITE_ONLY, start_ts);
+                return step_to(txn, active, info, &constraint, SchemaState::WRITE_ONLY);
             }
             SchemaState::WRITE_ONLY => {
                 verify_or_roll_back(txn, active, &info, &constraint)?;
@@ -291,8 +287,7 @@ pub(super) fn on_alter_check_constraint(
     } else {
         constraint.write().enforced = enforced;
     }
-    let schema_id = active.job.schema_id;
-    let write = update_version_and_table_info_with_check(txn, active, schema_id, &mut info, true, start_ts)?;
+    let write = update_version_and_table_info_with_check(txn, active, &mut info, &mut [], true)?;
     Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
 }
 
@@ -302,7 +297,7 @@ pub(super) fn check_alter_check_constraint(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
 ) -> Result<(TableInfo, Constraint, bool), DdlPlanError> {
-    let info = job_table(txn, active)?;
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let args = job_args(active, tidb_model::get_check_constraint_args)?;
     let args = args.read();
     let name = args.constraint_name.get();
@@ -321,12 +316,10 @@ fn step_to(
     mut info: TableInfo,
     constraint: &Constraint,
     state: SchemaState,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     active.job.schema_state = state;
     constraint.write().state = state;
-    let schema_id = active.job.schema_id;
-    update_version_and_table_info_with_check(txn, active, schema_id, &mut info, true, start_ts).map(action_step)
+    update_version_and_table_info_with_check(txn, active, &mut info, &mut [], true).map(action_step)
 }
 
 /// Takes `constraint` out of the table's.

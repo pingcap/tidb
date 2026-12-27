@@ -20,9 +20,13 @@
 //! requires.
 
 use super::executor_alter::{Executor, ExecutorResult};
-use super::table::job_args;
+use super::add_index::action_step;
+use super::table::{
+    finish_table_job, get_table_info, get_table_info_and_cancel_fault_job, is_not_exists, job_args, update_table,
+};
 use super::*;
 use crate::executor::ExecutorStore;
+use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 use tidb_model::Ident;
 
 /// Go `ExtractTblInfos` over the `tables` map that carries earlier pairs'
@@ -209,635 +213,401 @@ impl<E: ExecutorStore> Executor<'_, E> {
     }
 }
 
-/// The tables as the job's earlier moves left them, keyed by id, with Go's
-/// meta writes in the order the job made them.
-struct EvolvingTables {
-    tables: BTreeMap<i64, (i64, TableInfo)>,
-    writes: Vec<TableWrite>,
-}
-
-/// One of Go's meta writes of a renamed table or a foreign-key child.
-enum TableWrite {
-    /// `DropTableOrView(schemaID, tableID)`.
-    Drop(i64, i64),
-    /// `CreateTableOrView(schemaID, tblInfo)`.
-    Create(i64, TableInfo),
-    /// `UpdateTable(schemaID, tblInfo)`, which advances the revision it
-    /// stores.
-    Update(i64, TableInfo),
-}
-
-impl EvolvingTables {
-    fn new() -> Self {
-        Self {
-            tables: BTreeMap::new(),
-            writes: Vec::new(),
-        }
-    }
-
-    /// Go `meta.GetTable(schemaID, tableID)`.
-    fn get(
-        &mut self,
-        txn: &mut JobTxn<'_>,
-        schema_id: i64,
-        table_id: i64,
-    ) -> Result<Option<TableInfo>, DdlPlanError> {
-        if let Some((schema, table)) = self.tables.get(&table_id) {
-            return Ok((*schema == schema_id).then(|| table.clone()));
-        }
-        let Some(table) = stored_table_by_ids(txn, schema_id, table_id)? else {
-            return Ok(None);
-        };
-        let table = table.read().clone();
-        self.tables
-            .insert(table_id, (schema_id, table.clone()));
-        Ok(Some(table))
-    }
-
-    /// Go `DropTableOrView`.
-    fn drop_table(&mut self, schema_id: i64, table_id: i64) {
-        self.tables.remove(&table_id);
-        self.writes.push(TableWrite::Drop(schema_id, table_id));
-    }
-
-    /// Go `CreateTableOrView`.
-    fn create(&mut self, schema_id: i64, table: TableInfo) {
-        self.writes.push(TableWrite::Create(schema_id, table.clone()));
-        self.tables.insert(table.id, (schema_id, table));
-    }
-
-    /// A change to a table Go holds by pointer (the foreign-key helper's
-    /// loaded tables) and writes later with `UpdateTable`.
-    fn put(&mut self, schema_id: i64, table: TableInfo) {
-        self.tables.insert(table.id, (schema_id, table));
-    }
-
-    /// Go `UpdateTable`: what it stores, and a later `GetTable` reads, has
-    /// the revision advanced.
-    fn update(&mut self, schema_id: i64, mut table: TableInfo) {
-        self.writes.push(TableWrite::Update(schema_id, table.clone()));
-        table.revision = table.revision.wrapping_add(1);
-        self.tables.insert(table.id, (schema_id, table));
-    }
-
-    /// Go's writes, replayed in order on the job's transaction.
-    fn write(&self, txn: &mut JobTxn<'_>) -> Result<(), DdlPlanError> {
-        let meta = txn.meta();
-        let meta_error = |error| job_meta_error(&meta, error);
-        for write in &self.writes {
-            match write {
-                TableWrite::Drop(schema_id, table_id) => {
-                    meta.drop_table_or_view(*schema_id, *table_id).map_err(meta_error)?;
-                }
-                TableWrite::Create(schema_id, table) => {
-                    meta.create_table_or_view(*schema_id, table).map_err(meta_error)?;
-                }
-                TableWrite::Update(schema_id, table) => {
-                    meta.update_table(*schema_id, &mut table.clone()).map_err(meta_error)?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Go `foreignKeyHelper`: the tables the rename's foreign-key adjustment
-/// loaded, keyed by `schema.table` (Go `schemaAndTable`), each its schema id
-/// and table id in [`EvolvingTables`]; `updateSchemaVersion` lists them as
-/// affected.
+/// Go `foreignKeyHelper`: the tables a foreign key change loaded, by the
+/// schema and table name they were found under.
 #[derive(Default)]
 struct ForeignKeyHelper {
-    loaded: Vec<(String, i64, i64)>,
+    loaded: Vec<((String, String), i64, GoShared<TableInfo>)>,
 }
 
 impl ForeignKeyHelper {
     /// Go `addLoadedTable`.
-    fn add_loaded_table(&mut self, schema_name: &str, table_name: &str, schema_id: i64, table_id: i64) {
-        let key = format!("{schema_name}.{table_name}");
-        match self.loaded.iter_mut().find(|(loaded, ..)| *loaded == key) {
-            Some(entry) => *entry = (key, schema_id, table_id),
-            None => self.loaded.push((key, schema_id, table_id)),
-        }
+    fn add_loaded_table(&mut self, schema: &str, table: &str, schema_id: i64, info: GoShared<TableInfo>) {
+        self.loaded.retain(|((loaded_schema, loaded_table), ..)| loaded_schema != schema || loaded_table != table);
+        self.loaded.push(((schema.to_owned(), table.to_owned()), schema_id, info));
     }
 
-    /// Go `getTableFromStorage`: a loaded table, else the catalog's (the
-    /// names before the statement); `None` is Go's table- or
-    /// database-not-exists error, which the caller skips.
+    /// Go `getLoadedTables`, each as `updateSchemaVersion` takes it.
+    fn get_loaded_tables(&self) -> Vec<(i64, i64)> {
+        self.loaded.iter().map(|(_, schema_id, info)| (*schema_id, info.read().id)).collect()
+    }
+
+    /// Go `getTableFromStorage`; `None` is its table- or database-not-exists
+    /// error, which the caller skips.
     fn get_table_from_storage(
         &mut self,
         catalog: &SessionExtendedInfoSchema,
-        schema: &str,
-        table: &str,
-    ) -> Option<(i64, i64)> {
-        let key = format!("{schema}.{table}");
-        if let Some((_, schema_id, table_id)) = self.loaded.iter().find(|(loaded, ..)| *loaded == key) {
-            return Some((*schema_id, *table_id));
+        txn: &mut JobTxn<'_>,
+        schema: &CiString,
+        table: &CiString,
+    ) -> Result<Option<GoShared<TableInfo>>, DdlPlanError> {
+        let (schema, table) = (schema.lowercase(), table.lowercase());
+        if let Some((.., info)) = self.loaded.iter().find(|((name, of), ..)| name == schema && of == table) {
+            return Ok(Some(info.clone()));
         }
-        let (database, info) = catalog.table_info_by_name(schema, table)?;
-        let ids = (database.read().id, info.read().id);
-        self.loaded.push((key, ids.0, ids.1));
-        Some(ids)
+        let Some((database, info)) = catalog.table_info_by_name(schema, table) else {
+            return Ok(None);
+        };
+        let (schema_id, table_id) = (database.read().id, info.read().id);
+        let info = match get_table_info(txn, table_id, schema_id) {
+            Ok(info) => GoShared::new(info),
+            Err(error) if is_not_exists(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        self.add_loaded_table(schema, table, schema_id, info.clone());
+        Ok(Some(info))
     }
 }
 
-/// Go `GetTableReferredForeignKeys` over the catalog the job started from.
-fn referred_foreign_keys(
-    catalog: &SessionExtendedInfoSchema,
-    schema: &str,
-    table: &str,
-) -> Vec<(String, String, String)> {
-    catalog.get_table_referred_foreign_keys(schema, table)
-        .into_iter()
-        .map(|referred| {
-            (
-                referred.child_schema.lowercase().to_owned(),
-                referred.child_table.lowercase().to_owned(),
-                referred.child_fk_name.lowercase().to_owned(),
-            )
-        })
-        .collect()
+/// Go `infoschema.ErrDatabaseNotExists.GenWithStackByArgs("schema-ID: %v")`.
+fn err_no_schema_id(schema_id: i64) -> DdlPlanError {
+    tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
+        .gen_with_stack_by_args(&[format!("schema-ID: {schema_id}").into()])
+        .into()
 }
 
-/// Go `GetTableInfoAndCancelFaultJob` and `checkAndRenameTables` for one
-/// entry: the table's stored name before this move.
-#[allow(clippy::too_many_arguments)]
-fn rename_one(
-    catalog: &SessionExtendedInfoSchema,
+/// Go `onRenameTable`.
+pub(super) fn on_rename_table(
     txn: &mut JobTxn<'_>,
-    tables: &mut EvolvingTables,
-    label_rules: &mut LabelRuleSteps,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    info: &tidb_model::RenameTableArgs,
-    new_schema_id: i64,
-) -> Result<CiString, DdlPlanError> {
-    let not_exists = || {
-        DdlPlanError::from(
-            tidb_dbterror::CLASS_SCHEMA
-                .new_std(tidb_errno::errcode::ErrNoSuchTable)
-                .generate(format!(
-                    "Table '{}.{}' doesn't exist",
-                    info.old_schema_name.original(),
-                    info.old_table_name.original()
-                )),
-        )
-    };
-    // Go `GetTableInfoAndCancelFaultJob(t, job, oldSchemaID)` by the job's
-    // table id.
-    let Some(mut table) = tables.get(txn, info.old_schema_id, active.job.table_id)? else {
-        return Err(cancel_ddl_job(active, not_exists()));
-    };
-    if table.state != SchemaState::PUBLIC {
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(
-                tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
-                    FormatArg::from("table"),
-                    schema_state_arg(table.state),
-                ]),
-            ),
-        ));
+    catalog: &SessionExtendedInfoSchema,
+    active: &mut ActiveDdlJob,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let args = job_args(active, tidb_model::get_rename_table_args)?;
+    txn.set_job_args(&args);
+    if active.job.schema_state == SchemaState::PUBLIC {
+        return finish_job_rename_table(txn, active, &args);
     }
-    tables.drop_table(info.old_schema_id, table.id);
+    let args = args.read();
+    let new_schema_id = active.job.schema_id;
+    super::table::check_table_not_exists(catalog, new_schema_id, args.new_table_name.lowercase())
+        .map_err(|error| cancel_ddl_job(active, error))?;
+
+    let mut info = get_table_info_and_cancel_fault_job(txn, args.old_schema_id, active)?;
+    let old_table_name = info.name.clone();
+    let mut label_rules = LabelRuleSteps::new(txn.keyspace());
+    check_and_rename_tables(txn, active, &mut info, &args, &mut label_rules)?;
+    let table_id = info.id;
+    let mut fkh = ForeignKeyHelper::default();
+    adjust_foreign_key_child_table_info_after_rename_table(
+        catalog,
+        txn,
+        active,
+        &mut fkh,
+        GoShared::new(info),
+        &args,
+        &old_table_name,
+        new_schema_id,
+    )?;
+    update_masking_policy_names(txn, catalog, active, table_id, new_schema_id, &args.new_table_name)?;
+    publish_rename(txn, active, &fkh, label_rules)
+}
+
+/// Go `onRenameTables`.
+pub(super) fn on_rename_tables(
+    txn: &mut JobTxn<'_>,
+    catalog: &SessionExtendedInfoSchema,
+    active: &mut ActiveDdlJob,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let args = job_args(active, tidb_model::get_rename_tables_args)?;
+    txn.set_job_args(&args);
+    let infos: Vec<_> = args.read().rename_table_infos.get().iter_deref().collect();
+    if active.job.schema_state == SchemaState::PUBLIC {
+        return finish_job_rename_tables(txn, active, &infos);
+    }
+
+    let mut label_rules = LabelRuleSteps::new(txn.keyspace());
+    let mut renamed: Vec<RenamedTable> = Vec::new();
+    for rename in infos {
+        let args = rename.read();
+        active.job.table_id = args.table_id;
+        active.job.table_name = args.old_table_name.lowercase().to_owned().into();
+        let mut info = get_table_info_and_cancel_fault_job(txn, args.old_schema_id, active)?;
+        check_and_rename_tables(txn, active, &mut info, &args, &mut label_rules)?;
+        let info = GoShared::new(info);
+        match renamed.iter_mut().find(|table| table.first_rename.read().table_id == args.table_id) {
+            Some(table) => (table.final_rename, table.info) = (rename.clone(), info),
+            None => renamed.push(RenamedTable {
+                first_rename: rename.clone(),
+                final_rename: rename.clone(),
+                info,
+            }),
+        }
+    }
+    let mut fkh = ForeignKeyHelper::default();
+    adjust_foreign_key_child_table_info_after_rename_tables(catalog, txn, &mut fkh, &renamed)?;
+    // A table can be renamed more than once in one statement. Policy rows are
+    // keyed by table ID, so each table's final schema and table name is
+    // written once.
+    for table in &renamed {
+        let rename = table.final_rename.read();
+        update_masking_policy_names(txn, catalog, active, rename.table_id, rename.new_schema_id, &rename.new_table_name)?;
+    }
+    publish_rename(txn, active, &fkh, label_rules)
+}
+
+/// Go `onRenameTables`' `firstRenameByTableID`, `finalRenameByTableID` and
+/// `renamedTableByID` for one table.
+struct RenamedTable {
+    first_rename: GoShared<tidb_model::RenameTableArgs>,
+    final_rename: GoShared<tidb_model::RenameTableArgs>,
+    info: GoShared<TableInfo>,
+}
+
+/// How both first steps end: the version with the foreign key helper's
+/// tables, and a second step to finish the job.
+fn publish_rename(
+    txn: &mut JobTxn<'_>,
+    active: &mut ActiveDdlJob,
+    fkh: &ForeignKeyHelper,
+    label_rules: LabelRuleSteps,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let mut write = update_schema_version(txn, active, &fkh.get_loaded_tables())?;
+    active.job.schema_state = SchemaState::PUBLIC;
+    write.label_rules = label_rules.steps;
+    Ok(action_step(write))
+}
+
+/// Go `updateMaskingPolicyNamesAfterRename` as both handlers call it.
+fn update_masking_policy_names(
+    txn: &mut JobTxn<'_>,
+    catalog: &SessionExtendedInfoSchema,
+    active: &mut ActiveDdlJob,
+    table_id: i64,
+    new_schema_id: i64,
+    new_table_name: &CiString,
+) -> Result<(), DdlPlanError> {
+    let new_database = catalog
+        .schema_by_id(new_schema_id)
+        .ok_or_else(|| cancel_ddl_job(active, err_no_schema_id(new_schema_id)))?;
+    let new_schema_name = new_database.read().name.clone();
+    super::masking_policy::update_masking_policy_names_after_rename(txn, table_id, &new_schema_name, new_table_name)
+        // Go `errors.Wrapf`: a coded error keeps its own text in the job.
+        .map_err(|error| match error.identity() {
+            Some(_) => error,
+            None => DdlPlanError::plain_refusal(format!(
+                "failed to update masking policy names after table rename: {error}"
+            )),
+        })
+}
+
+/// Go `checkAndRenameTables`.
+fn check_and_rename_tables(
+    txn: &mut JobTxn<'_>,
+    active: &mut ActiveDdlJob,
+    info: &mut TableInfo,
+    args: &tidb_model::RenameTableArgs,
+    label_rules: &mut LabelRuleSteps,
+) -> Result<(), DdlPlanError> {
+    let meta = txn.meta();
+    meta.drop_table_or_view(args.old_schema_id, info.id)
+        .map_err(|error| cancel_ddl_job(active, job_meta_error(&meta, error)))?;
     if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/renameTableErr") {
-        if val.as_string().is_some_and(|name| info.new_table_name.lowercase() == name) {
+        if val.as_string().is_some_and(|name| args.new_table_name.lowercase() == name) {
             return Err(cancel_ddl_job(active, DdlPlanError::plain_refusal("occur an error after renaming table")));
         }
     }
-    let old_table_name = table.name.clone();
+
     let old_rules = label_rules::get_old_label_rules(
         &label_rules.codec,
         label_rules.manager(),
-        &LabelRuleTable::from_table_info(&table),
-        info.old_schema_name.lowercase(),
-        old_table_name.lowercase(),
+        &LabelRuleTable::from_table_info(info),
+        args.old_schema_name.lowercase(),
+        info.name.lowercase(),
     )
-    .map_err(|error| {
-        cancel_ddl_job(
-            active,
-            pd_step_error(Some("failed to get old label rules from PD"), error),
-        )
-    })?;
-    if table.auto_id_schema_id == 0 && new_schema_id != info.old_schema_id {
-        table.auto_id_schema_id = info.old_schema_id;
+    .map_err(|error| cancel_ddl_job(active, pd_step_error(Some("failed to get old label rules from PD"), error)))?;
+
+    if info.auto_id_schema_id == 0 && args.new_schema_id != args.old_schema_id {
+        // The auto id is referenced by a schema id + table id. The table ID
+        // is not changed between renames, but the schema id can change. To
+        // allow concurrent use of the auto id during rename, keep the auto id
+        // by always referencing it with the schema id it was originally
+        // created in.
+        info.auto_id_schema_id = args.old_schema_id;
     }
-    if new_schema_id == table.auto_id_schema_id {
-        table.auto_id_schema_id = 0;
+    if args.new_schema_id == info.auto_id_schema_id {
+        // Back to the original schema id, no longer needed.
+        info.auto_id_schema_id = 0;
     }
-    table.name = info.new_table_name.clone();
-    // Go master #73233: "Renaming preserves the table ID, so advance its
-    // revision to invalidate cached plans that depend on the previous
-    // name-to-ID binding."
-    table.revision += 1;
-    let Some(new_database) = catalog
-        .schema_by_id(new_schema_id)
-    else {
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(
-                tidb_dbterror::CLASS_SCHEMA
-                    .new_std(tidb_errno::errcode::ErrBadDB)
-                    .generate(format!("Unknown database '(Schema ID {new_schema_id})'")),
-            ),
-        ));
-    };
+
+    info.name = args.new_table_name.clone();
+    // Renaming preserves the table ID, so advance its revision to invalidate
+    // cached plans that depend on the previous name-to-ID binding.
+    info.revision += 1;
+    let new_database = meta
+        .create_table_or_view(args.new_schema_id, info)
+        .and_then(|()| meta.database(args.new_schema_id))
+        .map_err(|error| cancel_ddl_job(active, job_meta_error(&meta, error)))?
+        .ok_or_else(|| cancel_ddl_job(active, err_no_schema_id(args.new_schema_id)))?;
     label_rules
         .push(
             label_rules::update_label_rules(
                 &label_rules.codec,
-                new_database.read().name.lowercase(),
-                &LabelRuleTable::from_table_info(&table),
+                new_database.name.lowercase(),
+                &LabelRuleTable::from_table_info(info),
                 &old_rules,
                 old_rules.old_rule_ids(),
-                table.id,
+                info.id,
             ),
             Some("failed to update the label rule to PD"),
         )
-        .map_err(|error| cancel_ddl_job(active, error))?;
-    tables.create(new_schema_id, table.clone());
-    Ok(old_table_name)
+        .map_err(|error| cancel_ddl_job(active, error))
 }
 
-/// Go `adjustForeignKeyChildTableInfoAfterRenameTable` (`RENAME TABLE`).
+/// Go `adjustForeignKeyChildTableInfoAfterRenameTable`.
 #[allow(clippy::too_many_arguments)]
 fn adjust_foreign_key_child_table_info_after_rename_table(
     catalog: &SessionExtendedInfoSchema,
     txn: &mut JobTxn<'_>,
-    tables: &mut EvolvingTables,
-    helper: &mut ForeignKeyHelper,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    info: &tidb_model::RenameTableArgs,
+    active: &mut ActiveDdlJob,
+    fkh: &mut ForeignKeyHelper,
+    info: GoShared<TableInfo>,
+    args: &tidb_model::RenameTableArgs,
     old_table_name: &CiString,
     new_schema_id: i64,
 ) -> Result<(), DdlPlanError> {
-    // A rename into another database changes the reference too, whatever the
-    // table's name (f9b84cb9289).
     if !tidb_vardef::ENABLE_FOREIGN_KEY.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
-    let Some(new_database) = catalog.schema_by_id(new_schema_id) else {
-        return Err(cancel_ddl_job(active, unknown_schema_id(new_schema_id)));
-    };
-    let referred = referred_foreign_keys(catalog, info.old_schema_name.lowercase(), old_table_name.lowercase());
+    let new_database = catalog
+        .schema_by_id(new_schema_id)
+        .ok_or_else(|| cancel_ddl_job(active, err_no_schema_id(new_schema_id)))?;
+    let (old_schema, old_table) = (args.old_schema_name.lowercase(), old_table_name.lowercase());
+    let referred = catalog.get_table_referred_foreign_keys(old_schema, old_table);
     if referred.is_empty() {
         return Ok(());
     }
-    let new_database_id = new_database.read().id;
-    helper.add_loaded_table(
-        info.old_schema_name.lowercase(),
-        old_table_name.lowercase(),
-        new_database_id,
-        info.table_id,
-    );
-    let new_schema_name = new_database.read().name.clone();
-    adjust_referred_foreign_keys_after_rename(
-        catalog,
-        txn,
-        tables,
-        helper,
-        &referred,
-        &new_schema_name,
-        &info.new_table_name,
-    )?;
-    update_loaded_foreign_key_tables(txn, tables, helper)
+    let (new_database_id, new_schema_name) = {
+        let database = new_database.read();
+        (database.id, database.name.clone())
+    };
+    fkh.add_loaded_table(old_schema, old_table, new_database_id, info);
+    adjust_referred_foreign_keys_after_rename(catalog, txn, fkh, &referred, &new_schema_name, &args.new_table_name)?;
+    update_loaded_foreign_key_tables(txn, fkh)
 }
 
-/// Go `adjustForeignKeyChildTableInfoAfterRenameTables` (3a025027921): the
-/// catalog's referred-FK map names tables as they were before the
-/// statement, so each renamed table is registered under its first old name
-/// but at its final location, and its children are pointed at its final
-/// name -- a child renamed earlier in the same statement is updated in
-/// place.
+/// Go `adjustForeignKeyChildTableInfoAfterRenameTables`.
 fn adjust_foreign_key_child_table_info_after_rename_tables(
     catalog: &SessionExtendedInfoSchema,
     txn: &mut JobTxn<'_>,
-    tables: &mut EvolvingTables,
-    helper: &mut ForeignKeyHelper,
-    first_rename_by_table_id: &[(i64, &tidb_model::RenameTableArgs)],
-    final_rename_by_table_id: &BTreeMap<i64, &tidb_model::RenameTableArgs>,
+    fkh: &mut ForeignKeyHelper,
+    renamed: &[RenamedTable],
 ) -> Result<(), DdlPlanError> {
     if !tidb_vardef::ENABLE_FOREIGN_KEY.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
-    for (table_id, first_rename) in first_rename_by_table_id {
-        let final_rename = final_rename_by_table_id[table_id];
-        helper.add_loaded_table(
-            first_rename.old_schema_name.lowercase(),
-            first_rename.old_table_name.lowercase(),
-            final_rename.new_schema_id,
-            *table_id,
+    // The infoschema's referred-FK map describes table names before the
+    // statement. Register each renamed object under its original name, but
+    // point to the table at its final location, so child tables renamed
+    // earlier in the same statement are updated in place.
+    for table in renamed {
+        let first = table.first_rename.read();
+        fkh.add_loaded_table(
+            first.old_schema_name.lowercase(),
+            first.old_table_name.lowercase(),
+            table.final_rename.read().new_schema_id,
+            table.info.clone(),
         );
     }
-    for (table_id, first_rename) in first_rename_by_table_id {
-        let referred = referred_foreign_keys(
-            catalog,
-            first_rename.old_schema_name.lowercase(),
-            first_rename.old_table_name.lowercase(),
-        );
+    for table in renamed {
+        let first = table.first_rename.read();
+        let referred =
+            catalog.get_table_referred_foreign_keys(first.old_schema_name.lowercase(), first.old_table_name.lowercase());
         if referred.is_empty() {
             continue;
         }
-        let final_rename = final_rename_by_table_id[table_id];
-        let Some(new_database) = catalog.schema_by_id(final_rename.new_schema_id) else {
-            return Err(unknown_schema_id(final_rename.new_schema_id));
-        };
+        let last = table.final_rename.read();
+        let new_database =
+            catalog.schema_by_id(last.new_schema_id).ok_or_else(|| err_no_schema_id(last.new_schema_id))?;
         let new_schema_name = new_database.read().name.clone();
-        adjust_referred_foreign_keys_after_rename(
-            catalog,
-            txn,
-            tables,
-            helper,
-            &referred,
-            &new_schema_name,
-            &final_rename.new_table_name,
-        )?;
+        adjust_referred_foreign_keys_after_rename(catalog, txn, fkh, &referred, &new_schema_name, &last.new_table_name)?;
     }
-    update_loaded_foreign_key_tables(txn, tables, helper)
+    update_loaded_foreign_key_tables(txn, fkh)
 }
 
-/// Go `adjustReferredForeignKeysAfterRename`: each child's foreign key now
-/// references `new_schema_name.new_table_name`, in memory until
-/// [`update_loaded_foreign_key_tables`] writes it.
+/// Go `adjustReferredForeignKeysAfterRename`.
 fn adjust_referred_foreign_keys_after_rename(
     catalog: &SessionExtendedInfoSchema,
     txn: &mut JobTxn<'_>,
-    tables: &mut EvolvingTables,
-    helper: &mut ForeignKeyHelper,
-    referred: &[(String, String, String)],
+    fkh: &mut ForeignKeyHelper,
+    referred: &[tidb_model::table::ReferredFKInfo],
     new_schema_name: &CiString,
     new_table_name: &CiString,
 ) -> Result<(), DdlPlanError> {
-    for (child_schema, child_table, child_fk) in referred {
-        let Some((schema_id, table_id)) = helper.get_table_from_storage(catalog, child_schema, child_table) else {
-            continue;
-        };
-        let Some(child) = tables.get(txn, schema_id, table_id)? else {
-            continue;
-        };
-        let Some(fk) = child
-            .foreign_keys
-            .iter_deref()
-            .find(|fk| fk.read().name.lowercase() == child_fk)
+    for referred in referred {
+        let Some(child) = fkh.get_table_from_storage(catalog, txn, &referred.child_schema, &referred.child_table)?
         else {
             continue;
         };
-        {
+        let child = child.read();
+        let name = referred.child_fk_name.lowercase();
+        if let Some(fk) = child.foreign_keys.iter_deref().find(|fk| fk.read().name.lowercase() == name) {
             let mut fk = fk.write();
             fk.ref_schema = new_schema_name.clone();
             fk.ref_table = new_table_name.clone();
         }
-        tables.put(schema_id, child);
     }
     Ok(())
 }
 
-/// Go `updateLoadedForeignKeyTables`: `updateTable` for every loaded table.
-fn update_loaded_foreign_key_tables(
-    txn: &mut JobTxn<'_>,
-    tables: &mut EvolvingTables,
-    helper: &ForeignKeyHelper,
-) -> Result<(), DdlPlanError> {
-    for (_, schema_id, table_id) in &helper.loaded {
-        if let Some(table) = tables.get(txn, *schema_id, *table_id)? {
-            tables.update(*schema_id, table);
-        }
+/// Go `updateLoadedForeignKeyTables`.
+fn update_loaded_foreign_key_tables(txn: &mut JobTxn<'_>, fkh: &ForeignKeyHelper) -> Result<(), DdlPlanError> {
+    for (_, schema_id, info) in &fkh.loaded {
+        update_table(txn, *schema_id, &mut info.write(), false)?;
     }
     Ok(())
 }
 
-/// Go `infoschema.ErrDatabaseNotExists.GenWithStackByArgs("schema-ID: %v")`.
-fn unknown_schema_id(schema_id: i64) -> DdlPlanError {
-    DdlPlanError::from(
-        tidb_dbterror::CLASS_SCHEMA
-            .new_std(tidb_errno::errcode::ErrBadDB)
-            .generate(format!("Unknown database '(Schema ID {schema_id})'")),
-    )
-}
-
-/// Go `onRenameTable` / `onRenameTables` and their finishing steps.
-pub(super) fn on_rename_table(
+/// Go `finishJobRenameTable`. Renaming a table is two steps: the rename under
+/// a new schema version, then the job's state. TiCDC requires this: it takes
+/// the job's state for the end of the DDL, and cannot handle DMLs on the old
+/// schema that commit after it.
+fn finish_job_rename_table(
     txn: &mut JobTxn<'_>,
-    catalog: &SessionExtendedInfoSchema,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    _start_ts: u64,
+    active: &mut ActiveDdlJob,
+    args: &GoShared<tidb_model::RenameTableArgs>,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let single = active.job.type_ == ActionType::ACTION_RENAME_TABLE;
-    let infos: Vec<tidb_model::RenameTableArgs> = if single {
-        let args = job_args(active, tidb_model::get_rename_table_args)?;
-        let mut info = args.read().clone();
-        info.new_schema_id = active.job.schema_id;
-        info.table_id = active.job.table_id;
-        vec![info]
-    } else {
-        let args = job_args(active, tidb_model::get_rename_tables_args)?;
-        let infos = args.read().rename_table_infos.get();
-        infos.iter_deref().map(|info| info.read().clone()).collect()
-    };
-    // Go `updateSchemaVersion`'s `setSchemaVersion`; its `SetSchemaDiff` is
-    // `push_version` once the diff is complete.
-    let schema_version = super::set_schema_version(&txn.session(), active.job.id)?;
-    let mut diff = SchemaDiff {
-        version: schema_version,
-        action_type: active.job.type_,
-        schema_id: active.job.schema_id,
-        ..SchemaDiff::default()
-    };
-    let mutations = Vec::new();
-    let mut label_rules = LabelRuleSteps::new(txn.keyspace());
-    if active.job.schema_state == SchemaState::PUBLIC {
-        // Go `finishJobRenameTable(s)`: the old schema ids pinned to the new
-        // ones, a second version, done.
-        // Go `tblSchemaIDs`: a table renamed more than once in one
-        // statement is read from its final schema.
-        let table_schema_ids: BTreeMap<i64, i64> = infos
-            .iter()
-            .map(|info| (info.table_id, info.new_schema_id))
-            .collect();
-        let mut finished = Vec::with_capacity(infos.len());
-        for info in &infos {
-            let table = stored_table_by_ids(txn, table_schema_ids[&info.table_id], info.table_id)?;
-            let Some(table) = table else {
-                return Err(cancel_ddl_job(
-                    active,
-                    DdlPlanError::from(
-                        tidb_dbterror::CLASS_SCHEMA
-                            .new_std(tidb_errno::errcode::ErrNoSuchTable)
-                            .generate(format!(
-                                "Table '{}' doesn't exist",
-                                info.new_table_name.original()
-                            )),
-                    ),
-                ));
-            };
-            finished.push(table.read().clone());
-        }
-        set_rename_diff(&mut diff, single, &infos, |info| info.new_schema_id, active);
-        push_version(txn, &diff)?;
-        active.job.last_schema_version = schema_version;
-        if single {
-            active.job.finish_table_job(
-                JobState::DONE,
-                SchemaState::PUBLIC,
-                schema_version,
-                Some(GoShared::new(finished.remove(0))),
-            );
-        } else {
-            active.job.finish_multiple_table_job(
-                JobState::DONE,
-                SchemaState::PUBLIC,
-                schema_version,
-                &GoSharedPointerSlice::from(finished),
-            );
-        }
-        let write = versioned_write(active.job.id, mutations, schema_version, diff);
-        return Ok(PersistedDdlActionStep {
-            write,
-            update_raw_args: true,
-            run_error: None,
-            reorg: None,
-        });
-    }
-    if single {
-        super::table::check_table_not_exists(catalog, infos[0].new_schema_id, infos[0].new_table_name.lowercase())
-            .map_err(|error| cancel_ddl_job(active, error))?;
-    }
-    let mut tables = EvolvingTables::new();
-    let mut helper = ForeignKeyHelper::default();
-    let mut first_rename_by_table_id: Vec<(i64, &tidb_model::RenameTableArgs)> = Vec::new();
-    let mut final_rename_by_table_id: BTreeMap<i64, &tidb_model::RenameTableArgs> = BTreeMap::new();
-    for info in &infos {
-        if !single {
-            active.job.table_id = info.table_id;
-            active.job.table_name = info.old_table_name.lowercase().to_owned().into();
-        }
-        let old_table_name = rename_one(
-            catalog,
-            txn,
-            &mut tables,
-            &mut label_rules,
-            active,
-            info,
-            info.new_schema_id,
-        )?;
-        if single {
-            adjust_foreign_key_child_table_info_after_rename_table(
-                catalog,
-                txn,
-                &mut tables,
-                &mut helper,
-                active,
-                info,
-                &old_table_name,
-                info.new_schema_id,
-            )?;
-        } else {
-            if !first_rename_by_table_id.iter().any(|(table_id, _)| *table_id == info.table_id) {
-                first_rename_by_table_id.push((info.table_id, info));
-            }
-            final_rename_by_table_id.insert(info.table_id, info);
-        }
-    }
-    if !single {
-        adjust_foreign_key_child_table_info_after_rename_tables(
-            catalog,
-            txn,
-            &mut tables,
-            &mut helper,
-            &first_rename_by_table_id,
-            &final_rename_by_table_id,
-        )?;
-    }
-    // Go `updateMaskingPolicyNamesAfterRename`. A table can be renamed more
-    // than once in one statement; policy rows are keyed by table ID, so each
-    // table's final schema and table name is written once. `rename_one`
-    // already cancelled the job over a missing target database.
-    let final_renames: Vec<&tidb_model::RenameTableArgs> =
-        if single { vec![&infos[0]] } else { final_rename_by_table_id.values().copied().collect() };
-    for info in final_renames {
-        if let Some(new_database) = catalog.schema_by_id(info.new_schema_id) {
-            super::masking_policy::update_masking_policy_names_after_rename(
-                txn,
-                info.table_id,
-                &new_database.read().name,
-                &info.new_table_name,
-            )?;
-        }
-    }
-    tables.write(txn)?;
-    set_rename_diff(&mut diff, single, &infos, |info| info.old_schema_id, active);
-    // Go `SetSchemaDiffForMultiInfos` over the foreign-key helper's tables.
-    let mut seen: Vec<i64> = std::iter::once(diff.table_id)
-        .chain(
-            diff.affected_options
-                .iter_deref()
-                .map(|affected| affected.read().table_id),
-        )
-        .collect();
-    let mut affected: Vec<AffectedOption> = diff
-        .affected_options
-        .iter_deref()
-        .map(|affected| affected.read().clone())
-        .collect();
-    for (_, schema_id, table_id) in &helper.loaded {
-        if seen.contains(table_id) {
-            continue;
-        }
-        seen.push(*table_id);
-        affected.push(AffectedOption {
-            schema_id: *schema_id,
-            old_schema_id: *schema_id,
-            table_id: *table_id,
-            old_table_id: *table_id,
-            ..AffectedOption::default()
-        });
-    }
-    diff.affected_options = GoSharedPointerSlice::from(affected);
-    push_version(txn, &diff)?;
-    active.job.last_schema_version = schema_version;
-    active.job.schema_state = SchemaState::PUBLIC;
-    let mut write = versioned_write(active.job.id, mutations, schema_version, diff);
-    write.label_rules = label_rules.steps;
-    Ok(PersistedDdlActionStep {
-        write,
-        update_raw_args: true,
-        run_error: None,
-        reorg: None,
-    })
+    let (table_id, schema_id) = (active.job.table_id, active.job.schema_id);
+    let info = get_table_info(txn, table_id, schema_id).map_err(|error| cancel_ddl_job(active, error))?;
+    // Before updating the schema version, the old schema ID is reset to the
+    // new one, so that `ApplyDiff` can drop the table info normally: renaming
+    // a table takes two schema versions.
+    args.write().old_schema_id_for_schema_diff = schema_id;
+    let write = update_schema_version(txn, active, &[])?;
+    Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
 }
 
-/// Go `SetSchemaDiffForRenameTable(s)`, with `old_schema` giving each
-/// entry's adjusted old schema id.
-fn set_rename_diff(
-    diff: &mut SchemaDiff,
-    single: bool,
-    infos: &[tidb_model::RenameTableArgs],
-    old_schema: impl Fn(&tidb_model::RenameTableArgs) -> i64,
-    active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-) {
-    if single {
-        diff.old_schema_id = old_schema(&infos[0]);
-        diff.table_id = active.job.table_id;
-        return;
-    }
-    let affected: Vec<AffectedOption> = infos
+/// Go `finishJobRenameTables`.
+fn finish_job_rename_tables(
+    txn: &mut JobTxn<'_>,
+    active: &mut ActiveDdlJob,
+    infos: &[GoShared<tidb_model::RenameTableArgs>],
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let table_schema_ids: BTreeMap<i64, i64> = infos
         .iter()
-        .skip(1)
-        .map(|info| AffectedOption {
-            schema_id: info.new_schema_id,
-            table_id: info.table_id,
-            old_table_id: info.table_id,
-            old_schema_id: old_schema(info),
-            ..AffectedOption::default()
+        .map(|info| {
+            let info = info.read();
+            (info.table_id, info.new_schema_id)
         })
         .collect();
-    diff.table_id = infos[0].table_id;
-    diff.schema_id = infos[0].new_schema_id;
-    diff.old_schema_id = old_schema(&infos[0]);
-    diff.affected_options = GoSharedPointerSlice::from(affected);
-}
-
-/// Go `updateSchemaVersion`'s `SetSchemaDiff`.
-fn push_version(txn: &mut JobTxn<'_>, diff: &SchemaDiff) -> Result<(), DdlPlanError> {
-    let meta = txn.meta();
-    meta.set_schema_diff(diff)
-        .map_err(|error| job_meta_error(&meta, error))
+    let mut tables = Vec::with_capacity(infos.len());
+    for info in infos {
+        let table_id = info.read().table_id;
+        tables.push(
+            get_table_info(txn, table_id, table_schema_ids[&table_id])
+                .map_err(|error| cancel_ddl_job(active, error))?,
+        );
+    }
+    // See `finish_job_rename_table`.
+    for info in infos {
+        let mut info = info.write();
+        info.old_schema_id_for_schema_diff = info.new_schema_id;
+    }
+    let write = update_schema_version(txn, active, &[])?;
+    active.job.finish_multiple_table_job(
+        JobState::DONE,
+        SchemaState::PUBLIC,
+        write.schema_version,
+        &GoSharedPointerSlice::from(tables),
+    );
+    Ok(action_step(write))
 }

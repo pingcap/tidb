@@ -1229,16 +1229,13 @@ pub(super) fn on_create_index(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     sessions: &super::DdlStepWorker,
-    start_ts: u64,
     outcome: Option<&ReorgOutcome>,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     if active.job.is_rollingback() {
-        return plan_rollback_add_index(txn, active, start_ts);
+        return plan_rollback_add_index(txn, active);
     }
     let is_pk = active.job.type_ == ActionType::ACTION_ADD_PRIMARY_KEY;
-    let stored = checked_job_table(txn, active, true)?;
-    let stored = stored.read();
-    let database_id = active.job.schema_id;
+    let stored = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     if stored.table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE {
         return Err(cancel_ddl_job(
             active,
@@ -1345,7 +1342,7 @@ pub(super) fn on_create_index(
                 index.state = SchemaState::DELETE_ONLY;
             }
             active.job.schema_state = SchemaState::DELETE_ONLY;
-            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut info, true)?;
             Ok(action_step(write))
         }
         SchemaState::DELETE_ONLY | SchemaState::WRITE_ONLY => {
@@ -1358,7 +1355,7 @@ pub(super) fn on_create_index(
                 index.write().state = next;
             }
             if is_pk {
-                if let Some(rollback) = check_primary_key_not_null(txn, active, sessions, &mut info, &indexes, start_ts)? {
+                if let Some(rollback) = check_primary_key_not_null(txn, active, sessions, &mut info, &indexes)? {
                     return Ok(rollback);
                 }
             }
@@ -1366,18 +1363,10 @@ pub(super) fn on_create_index(
                 active.job.snapshot_version = 0;
             }
             active.job.schema_state = next;
-            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut info, true)?;
             Ok(action_step(write))
         }
-        SchemaState::WRITE_REORGANIZATION => plan_write_reorganization(
-            txn,
-            active,
-            info,
-            indexes,
-            outcome,
-            start_ts,
-            is_pk,
-        ),
+        SchemaState::WRITE_REORGANIZATION => plan_write_reorganization(txn, active, info, indexes, outcome, is_pk),
         state => Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("index"),
@@ -1398,12 +1387,10 @@ pub(super) fn on_create_columnar_index(
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     // Handle the rolling back job.
     if active.job.is_rollingback() {
-        return plan_rollback_add_index(txn, active, start_ts);
+        return plan_rollback_add_index(txn, active);
     }
     // Handle normal job.
-    let stored = checked_job_table(txn, active, true)?;
-    let stored = stored.read();
-    let database_id = active.job.schema_id;
+    let stored = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     tidb_ddl_build::table_info_build::check_table_type_for_columnar_index(&stored)?;
     let args = job_args(active, tidb_model::get_modify_index_args)?;
     let arg = args
@@ -1440,7 +1427,7 @@ pub(super) fn on_create_columnar_index(
                 active.job.snapshot_version = 0;
             }
             active.job.schema_state = next;
-            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut info, true)?;
             Ok(action_step(write))
         }
         SchemaState::WRITE_REORGANIZATION => {
@@ -1451,7 +1438,7 @@ pub(super) fn on_create_columnar_index(
                     tidb_dbterror::ERR_CANCELLED_DDL_JOB
                         .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
                 );
-                return rollback_add_index_step(txn, active, &mut info, &indexes, error, start_ts);
+                return rollback_add_index_step(txn, active, &mut info, &indexes, error);
             }
             // Send sync schema notification to TiFlash.
             if active.job.snapshot_version == 0 {
@@ -1481,13 +1468,13 @@ pub(super) fn on_create_columnar_index(
                                 tidb_logutil::zap_error(&error),
                             ],
                         );
-                        return rollback_add_index_step(txn, active, &mut info, &indexes, error, start_ts);
+                        return rollback_add_index_step(txn, active, &mut info, &indexes, error);
                     }
                     return Err(error);
                 }
             }
             indexes[0].write().state = SchemaState::PUBLIC;
-            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut info, true)?;
             let index_args = vec![tidb_model::IndexArg { index_id, ..tidb_model::IndexArg::default() }];
             tidb_ddl_logutil::ddl_logger().info(
                 "[ddl] run add columnar index job done",
@@ -1537,9 +1524,8 @@ fn rollback_add_index_step(
     info: &mut TableInfo,
     indexes: &[GoShared<IndexInfo>],
     error: DdlPlanError,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let (write, error) = convert_add_index_to_rollback(txn, active, info, indexes, error, start_ts)?;
+    let (write, error) = convert_add_index_to_rollback(txn, active, info, indexes, error)?;
     Ok(PersistedDdlActionStep {
         write,
         update_raw_args: true,
@@ -1712,7 +1698,6 @@ fn check_primary_key_not_null(
     sessions: &super::DdlStepWorker,
     info: &mut TableInfo,
     indexes: &[GoShared<IndexInfo>],
-    start_ts: u64,
 ) -> Result<Option<PersistedDdlActionStep>, DdlPlanError> {
     let index = indexes[0].read().clone_like_go();
     if !index.primary {
@@ -1743,7 +1728,7 @@ fn check_primary_key_not_null(
         return Ok(None);
     }
     let error = coded_refusal(&tidb_dbterror::ERR_INVALID_USE_OF_NULL, "Invalid use of NULL value");
-    rollback_add_index_step(txn, active, info, &indexes[..1], error, start_ts).map(Some)
+    rollback_add_index_step(txn, active, info, &indexes[..1], error).map(Some)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1753,10 +1738,8 @@ fn plan_write_reorganization(
     mut info: TableInfo,
     indexes: Vec<GoShared<IndexInfo>>,
     outcome: Option<&ReorgOutcome>,
-    start_ts: u64,
     is_pk: bool,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let database_id = active.job.schema_id;
     let analyze_state = active
         .job
         .reorg_meta
@@ -1765,19 +1748,12 @@ fn plan_write_reorganization(
             meta.read().analyze_state
         });
     if analyze_state == tidb_model::reorg::analyze_state::NONE {
-        match do_reorg_work_for_create_index(
-            txn,
-            active,
-            &mut info,
-            &indexes,
-            outcome,
-            start_ts,
-        )? {
+        match do_reorg_work_for_create_index(txn, active, &mut info, &indexes, outcome)? {
             CreateIndexReorg::Step(step) => return Ok(step),
             CreateIndexReorg::Failed(error) => {
                 // Go `runReorgJobAndHandleErr` turns a non-retryable failure
                 // into a rollback.
-                return rollback_add_index_step(txn, active, &mut info, &indexes, error, start_ts);
+                return rollback_add_index_step(txn, active, &mut info, &indexes, error);
             }
             CreateIndexReorg::Done => {}
         }
@@ -1792,7 +1768,7 @@ fn plan_write_reorganization(
             }
             check_and_mark_non_revertible(&mut active.job);
         }
-        let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+        let write = update_version_and_table_info(txn, active, &mut info, true)?;
         return Ok(action_step(write));
     }
     if analyze_state == tidb_model::reorg::analyze_state::RUNNING {
@@ -1815,7 +1791,7 @@ fn plan_write_reorganization(
         stuck = stuck_until_sig_file(&val);
     });
     stuck?;
-    let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, &mut info, true)?;
     // Go `asyncNotifyEvent(NewAddIndexEvent(...))`, skipped for the memory
     // and system databases.
     let analyzed = active.job.reorg_meta.as_ref().is_some_and(|meta| {
@@ -1877,9 +1853,7 @@ pub(super) fn do_reorg_work_for_create_index(
     info: &mut TableInfo,
     indexes: &[GoShared<IndexInfo>],
     outcome: Option<&ReorgOutcome>,
-    start_ts: u64,
 ) -> Result<CreateIndexReorg, DdlPlanError> {
-    let database_id = active.job.schema_id;
     let reorg_type = pick_backfill_type(&active.job)?;
     let backfill_state = indexes[0].read().backfill_state;
     let merging =
@@ -1900,7 +1874,7 @@ pub(super) fn do_reorg_work_for_create_index(
             index.write().backfill_state = tidb_model::BackfillState::MERGING;
         }
         active.job.snapshot_version = 0;
-        let write = update_version_and_table_info(txn, active, database_id, info, true, start_ts)?;
+        let write = update_version_and_table_info(txn, active, info, true)?;
         return Ok(CreateIndexReorg::Step(action_step(write)));
     }
     let request =
@@ -2020,7 +1994,7 @@ pub(super) fn do_reorg_work_for_create_index(
             for index in indexes {
                 index.write().backfill_state = tidb_model::BackfillState::READY_TO_MERGE;
             }
-            let write = update_version_and_table_info(txn, active, database_id, info, true, start_ts);
+            let write = update_version_and_table_info(txn, active, info, true);
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterBackfillStateRunningDone", &mut active.job);
             return Ok(CreateIndexReorg::Step(action_step(write?)));
         }
@@ -2113,7 +2087,6 @@ fn convert_add_index_to_rollback(
     info: &mut TableInfo,
     indexes: &[GoShared<IndexInfo>],
     error: DdlPlanError,
-    start_ts: u64,
 ) -> Result<(DdlWrite, DdlPlanError), DdlPlanError> {
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockConvertAddIdxJob2RollbackJobError").is_some_and(|val| val.bool()) {
         return Err(DdlPlanError::plain_refusal("mock convert add index job to rollback job error"));
@@ -2152,15 +2125,7 @@ fn convert_add_index_to_rollback(
     active.job.schema_state = SchemaState::DELETE_ONLY;
     // Go `updateVersionAndTableInfo(..., originalState != StateDeleteOnly)`,
     // then the job rolls back.
-    let database_id = active.job.schema_id;
-    let write = update_version_and_table_info(
-        txn,
-        active,
-        database_id,
-        info,
-        original_state != SchemaState::DELETE_ONLY,
-        start_ts,
-    )?;
+    let write = update_version_and_table_info(txn, active, info, original_state != SchemaState::DELETE_ONLY)?;
     active.job.state = JobState::ROLLINGBACK;
     super::step_savepoint::keep_rollback_transition(txn, write.schema_version);
     // TODO(tangenta): get duplicate column and match index.
@@ -2182,11 +2147,8 @@ fn complete_err(error: DdlPlanError, index: &IndexInfo) -> DdlPlanError {
 fn plan_rollback_add_index(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let stored = checked_job_table(txn, active, true)?;
-    let stored = stored.read();
-    let database_id = active.job.schema_id;
+    let stored = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let mut info = stored.clone_like_go();
     let args = tidb_model::get_finished_modify_index_args(&mut active.job)
         .map_err(|error| DdlPlanError::Encode(error.to_string()))?
@@ -2223,11 +2185,11 @@ fn plan_rollback_add_index(
                 index.write().state = next;
             }
             active.job.schema_state = next;
-            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut info, true)?;
             Ok(action_step(write))
         }
         SchemaState::DELETE_REORGANIZATION => {
-            let (write, index_ids) = super::drop_index::drop_index_infos(txn, active, &mut info, &indexes, start_ts)?;
+            let (write, index_ids) = super::drop_index::drop_index_infos(txn, active, &mut info, &indexes)?;
             let finished = GoShared::new(tidb_model::ModifyIndexArgs {
                 partition_ids: args.read().partition_ids.clone(),
                 op_type: tidb_model::IndexOp::ADD_INDEX,
@@ -2373,8 +2335,7 @@ pub(super) fn rollingback_add_index(
     if active.job.schema_state == SchemaState::NONE {
         return Err(cancelled_ddl_job(active));
     }
-    let stored = checked_job_table(txn, active, true)?;
-    let stored = stored.read();
+    let stored = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let mut info = stored.clone_like_go();
     let args = tidb_model::get_modify_index_args(&mut active.job)
         .map_err(|error| DdlPlanError::Encode(error.to_string()))?;
@@ -2399,7 +2360,7 @@ pub(super) fn rollingback_add_index(
         tidb_dbterror::ERR_CANCELLED_DDL_JOB
             .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
     );
-    rollback_add_index_step(txn, active, &mut info, &indexes, error, start_ts)
+    rollback_add_index_step(txn, active, &mut info, &indexes, error)
 }
 
 /// Go `getReorgInfo`'s `rh.GetDDLReorgHandle`: the job's

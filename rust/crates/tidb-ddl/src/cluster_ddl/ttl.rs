@@ -14,7 +14,7 @@
 
 //! Go `ddl/ttl.go`: the owner steps of a table's TTL.
 
-use super::table::{job_args, job_table, update_table_and_finish_job};
+use super::table::{job_args, update_table_and_finish_job};
 use super::*;
 use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 
@@ -22,18 +22,16 @@ use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 pub(super) fn on_ttl_info_remove(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let mut info = job_table(txn, active)?;
+    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     info.ttl_info = None;
-    update_table_and_finish_job(txn, active, info, start_ts)
+    update_table_and_finish_job(txn, active, info)
 }
 
 /// Go `onTTLInfoChange`.
 pub(super) fn on_ttl_info_change(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     // At least one of them is set.
     let args = job_args(active, tidb_model::get_alter_ttl_info_args)?;
@@ -41,7 +39,7 @@ pub(super) fn on_ttl_info_change(
         let args = args.read();
         (args.ttl_info.clone(), args.ttl_enable, args.ttl_cron_job_schedule.clone())
     };
-    let mut info = job_table(txn, active)?;
+    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
 
     if let Some(ttl_info) = ttl_info {
         // An option that is not set explicitly keeps its original value.
@@ -70,7 +68,7 @@ pub(super) fn on_ttl_info_change(
     if let Some(job_interval) = ttl_info_job_interval {
         table_ttl("TTL_JOB_INTERVAL")?.write().job_interval = job_interval;
     }
-    update_table_and_finish_job(txn, active, info, start_ts)
+    update_table_and_finish_job(txn, active, info)
 }
 
 /// Go `checkDropColumnWithTTLConfig` (`pkg/ddl/ttl.go`).

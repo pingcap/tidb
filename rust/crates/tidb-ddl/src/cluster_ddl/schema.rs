@@ -350,13 +350,12 @@ pub(super) fn on_create_schema(
     if db_info.read().read_only {
         check_schema_read_only_compatibility().map_err(|error| cancel_ddl_job(active, error))?;
     }
-    let (schema_version, diff) = update_database_version(txn, active)?;
+    let mut write = update_schema_version(txn, active, &[])?;
     // none -> public
     db_info.write().state = SchemaState::PUBLIC;
     let meta = txn.meta();
     meta.create_database(&db_info.read()).map_err(|error| job_meta_error(&meta, error))?;
-    active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, schema_version, Some(db_info));
-    let mut write = versioned_write(active.job.id, Vec::new(), schema_version, diff);
+    active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, write.schema_version, Some(db_info));
     write.created_id = Some(active.job.schema_id);
     Ok(action_step(write))
 }
@@ -370,16 +369,6 @@ fn check_schema_not_exists(catalog: &SessionExtendedInfoSchema, db_info: &DBInfo
         return Err(ERR_DATABASE_EXISTS.gen_with_stack_by_args(&[name.into()]).into());
     }
     Ok(())
-}
-
-/// Go `updateSchemaVersion` for a job on a whole database.
-fn update_database_version(txn: &mut JobTxn<'_>, active: &mut ActiveDdlJob) -> Result<(i64, SchemaDiff), DdlPlanError> {
-    let diff = SchemaDiff {
-        action_type: active.job.type_,
-        schema_id: active.job.schema_id,
-        ..SchemaDiff::default()
-    };
-    update_schema_version(&txn.meta(), active, diff)
 }
 
 /// Go `onModifySchemaCharsetAndCollate` / `onModifySchemaDefaultPlacement`.
@@ -428,23 +417,14 @@ pub(super) fn on_modify_schema_charset_and_collate(
     let meta = txn.meta();
     meta.update_database(&info)
         .map_err(|error| job_meta_error(&meta, error))?;
-    let action_type = active.job.type_;
-    let (schema_version, diff) = update_schema_version(
-        &meta,
-        active,
-        SchemaDiff {
-            action_type,
-            schema_id: info.id,
-            ..SchemaDiff::default()
-        },
-    )?;
+    let write = update_schema_version(txn, active, &[])?;
     active.job.finish_db_job(
         JobState::DONE,
         SchemaState::PUBLIC,
-        schema_version,
+        write.schema_version,
         Some(GoShared::new(info)),
     );
-    Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)))
+    Ok(action_step(write))
 }
 
 /// Go `ModifySchemaSetTiFlashReplica`'s checks before its job loop, over the
@@ -640,29 +620,18 @@ pub(super) fn on_modify_schema_read_only(
     if active.job.schema_state == SchemaState::PENDING_READ_ONLY && info.read_only != read_only {
         active.job.schema_state = SchemaState::NONE;
     }
-    let publish = |txn: &mut JobTxn<'_>,
-                   active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-                   info: &tidb_model::DBInfo|
-     -> Result<(i64, SchemaDiff), DdlPlanError> {
+    // Go `UpdateDatabase`, then `updateSchemaVersion`.
+    let publish = |txn: &mut JobTxn<'_>, active: &mut ActiveDdlJob, info: &tidb_model::DBInfo| {
         let meta = txn.meta();
         meta.update_database(info).map_err(|error| job_meta_error(&meta, error))?;
-        let action_type = active.job.type_;
-        update_schema_version(
-            &meta,
-            active,
-            SchemaDiff {
-                action_type,
-                schema_id: info.id,
-                ..SchemaDiff::default()
-            },
-        )
+        update_schema_version(txn, active, &[])
     };
     // If the database is set to read-write from read-only, no middle state.
     if info.read_only && !read_only {
         // Record progress before any metadata mutation.
         active.job.schema_state = SchemaState::PENDING_READ_ONLY;
         info.read_only = read_only;
-        let (schema_version, diff) = publish(txn, active, &info)?;
+        let write = publish(txn, active, &info)?;
         let mut injected = Ok(());
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockErrorOnModifySchemaReadOnly2ReadWrite", |_| {
             injected = Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
@@ -670,8 +639,8 @@ pub(super) fn on_modify_schema_read_only(
             )));
         });
         injected?;
-        active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, schema_version, Some(GoShared::new(info)));
-        return Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)));
+        active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, write.schema_version, Some(GoShared::new(info)));
+        return Ok(action_step(write));
     }
     let mut trx_table_name = "CLUSTER_TIDB_TRX";
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", |_| {
@@ -689,10 +658,7 @@ pub(super) fn on_modify_schema_read_only(
             // because all mutations follow this assignment.
             active.job.schema_state = SchemaState::PENDING_READ_ONLY;
             info.read_only = read_only;
-            let (schema_version, diff) = match publish(txn, active, &info) {
-                Ok(published) => published,
-                Err(error) => return Err(cancel_ddl_job(active, error)),
-            };
+            let write = publish(txn, active, &info).map_err(|error| cancel_ddl_job(active, error))?;
             let mut injected = Ok(());
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockErrorOnModifySchemaReadOnlyStateNone", |_| {
                 injected = Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
@@ -700,7 +666,7 @@ pub(super) fn on_modify_schema_read_only(
                 )));
             });
             injected?;
-            Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)))
+            Ok(action_step(write))
         }
         SchemaState::PENDING_READ_ONLY => {
             let pool = sessions.sess_pool.as_ref();
@@ -750,9 +716,9 @@ pub(super) fn on_modify_schema_read_only(
                 }
                 Ok::<_, DdlPlanError>(())
             })?;
-            let (schema_version, diff) = publish(txn, active, &info)?;
-            active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, schema_version, Some(GoShared::new(info)));
-            Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)))
+            let write = publish(txn, active, &info)?;
+            active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, write.schema_version, Some(GoShared::new(info)));
+            Ok(action_step(write))
         }
         _ => Ok(action_step(job_only_write(active.job.id, Vec::new()))),
     }
@@ -780,16 +746,7 @@ pub(super) fn rollback_modify_schema_read_only(
     let mut info = database.unwrap_or_default();
     info.read_only = !args.read().read_only.get();
     meta.update_database(&info).map_err(|error| job_meta_error(&meta, error))?;
-    let action_type = active.job.type_;
-    let (schema_version, diff) = update_schema_version(
-        &meta,
-        active,
-        SchemaDiff {
-            action_type,
-            schema_id: info.id,
-            ..SchemaDiff::default()
-        },
-    )?;
+    let write = update_schema_version(txn, active, &[])?;
     active.job.state = JobState::ROLLBACK_DONE;
     active.job.schema_state = SchemaState::NONE;
     if active.job.error.is_none() {
@@ -797,7 +754,7 @@ pub(super) fn rollback_modify_schema_read_only(
             tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
         ));
     }
-    Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)))
+    Ok(action_step(write))
 }
 
 /// Go `checkSchemaReadOnlyBeforeJob` (bf712cf67f6): closes the gap between
@@ -905,8 +862,7 @@ pub(super) fn on_drop_schema(
     if db_info.state == SchemaState::PUBLIC {
         super::foreign_key::check_database_has_foreign_key_referred_in_owner(catalog, active)?;
     }
-    let (schema_version, diff) = update_database_version(txn, active)?;
-    let mut write = versioned_write(active.job.id, Vec::new(), schema_version, diff);
+    let mut write = update_schema_version(txn, active, &[])?;
     match db_info.state {
         SchemaState::PUBLIC => {
             // public -> write only
@@ -935,7 +891,7 @@ pub(super) fn on_drop_schema(
             active.job.finish_db_job(
                 JobState::DONE,
                 SchemaState::NONE,
-                schema_version,
+                write.schema_version,
                 Some(GoShared::new(db_info.clone())),
             );
         }

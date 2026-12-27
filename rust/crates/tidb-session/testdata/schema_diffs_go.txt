@@ -1,0 +1,347 @@
+## the_schema_diffs_of_tables
+create table t (a int primary key, b int, c int)
+schema diffs
+=> ROWS 3 #1/#2 from 0/0
+create table p (a int, b int, index ib(b)) partition by range (a) (partition p0 values less than (10), partition p1 values less than (20))
+schema diffs
+=> ROWS 3 #1/#3 from 0/0
+insert into t values (1, 1, 1), (2, 2, 2)
+alter table t add column d int default 5
+schema diffs
+=> ROWS 5 #1/#2 from 0/0;5 #1/#2 from 0/0;5 #1/#2 from 0/0;5 #1/#2 from 0/0
+alter table t add index i(b)
+schema diffs
+=> ROWS 7 #1/#2 from 0/0;7 #1/#2 from 0/0;7 #1/#2 from 0/0;7 #1/#2 from 0/0;7 #1/#2 from 0/0;7 #1/#2 from 0/0;7 #1/#2 from 0/0
+alter table t modify column c varchar(10)
+schema diffs
+=> ROWS 12 #1/#2 from 0/0;12 #1/#2 from 0/0;12 #1/#2 from 0/0;12 #1/#2 from 0/0;12 #1/#2 from 0/0;12 #1/#2 from 0/0
+alter table t rename index i to j
+schema diffs
+=> ROWS 18 #1/#2 from 0/0
+alter table t drop index j
+schema diffs
+=> ROWS 8 #1/#2 from 0/0;8 #1/#2 from 0/0;8 #1/#2 from 0/0;8 #1/#2 from 0/0
+alter table t drop column d
+schema diffs
+=> ROWS 6 #1/#2 from 0/0;6 #1/#2 from 0/0;6 #1/#2 from 0/0;6 #1/#2 from 0/0
+alter table t add column e int, add index k(b), comment = 'x'
+schema diffs
+=> ROWS 5 #1/#2 from 0/0;5 #1/#2 from 0/0;5 #1/#2 from 0/0;7 #1/#2 from 0/0;7 #1/#2 from 0/0;7 #1/#2 from 0/0;7 #1/#2 from 0/0;7 #1/#2 from 0/0;7 #1/#2 from 0/0;61 #1/#2 from 0/0;61 #1/#2 from 0/0 sub [5 7 17]
+alter table t comment = 'y'
+schema diffs
+=> ROWS 17 #1/#2 from 0/0
+alter table t auto_increment = 100
+schema diffs
+=> ROWS 13 #1/#2 from 0/0
+alter table t cache
+schema diffs
+=> ROWS 57 #1/#2 from 0/0;57 #1/#2 from 0/0
+alter table t nocache
+schema diffs
+=> ROWS 59 #1/#2 from 0/0;59 #1/#2 from 0/0
+alter table t alter index k invisible
+schema diffs
+=> ROWS 41 #1/#2 from 0/0
+truncate table t
+schema diffs
+=> ROWS 11 #1/#4 from 0/#2
+truncate table p
+schema diffs
+=> ROWS 11 #1/#5 from 0/#3
+rename table t to t2
+schema diffs
+=> ROWS 14 #1/#4 from #1/0;14 #1/#4 from #1/0
+create database d2
+schema diffs
+=> ROWS 1 #6/0 from 0/0
+rename table t2 to d2.t2, p to p2
+schema diffs
+=> ROWS 47 #6/#4 from #1/0 + #1/#5 from #1/#5;47 #6/#4 from #6/0 + #1/#5 from #1/#5
+alter table d2.t2 rename to test.t
+schema diffs
+=> ROWS 14 #1/#4 from #6/0;14 #1/#4 from #1/0
+create table l like t
+schema diffs
+=> ROWS 3 #1/#7 from 0/0
+drop table l, p2
+schema diffs
+=> ROWS 4 #1/#7 from 0/0;4 #1/#7 from 0/0;4 #1/#7 from 0/0;4 #1/#5 from 0/0;4 #1/#5 from 0/0;4 #1/#5 from 0/0 + 0/#8 from 0/#8 + 0/#9 from 0/#9
+drop table t
+schema diffs
+=> ROWS 4 #1/#4 from 0/0;4 #1/#4 from 0/0;4 #1/#4 from 0/0
+## the_schema_diffs_of_views_and_sequences
+create table t (a int)
+create view v as select a from t
+schema diffs
+=> ROWS 3 #1/#2 from 0/0;21 #1/#3 from 0/0
+create or replace view v as select a + 1 as a from t
+schema diffs
+=> ROWS 21 #1/#4 from 0/#3
+drop view v
+schema diffs
+=> ROWS 24 #1/#4 from 0/0;24 #1/#4 from 0/0;24 #1/#4 from 0/0
+create sequence s
+schema diffs
+=> ROWS 34 #1/#5 from 0/0
+alter sequence s increment by 2
+schema diffs
+=> ROWS 35 #1/#5 from 0/0
+drop sequence s
+schema diffs
+=> ROWS 36 #1/#5 from 0/0;36 #1/#5 from 0/0;36 #1/#5 from 0/0
+## the_schema_diffs_of_databases
+create database d3 default charset utf8mb4
+schema diffs
+=> ROWS 1 #1/0 from 0/0
+alter database d3 charset latin1
+schema diffs
+=> ROWS 26 #1/0 from 0/0
+create table d3.t (a int)
+create table d3.p (a int) partition by hash (a) partitions 2
+schema diffs
+=> ROWS 3 #1/#2 from 0/0;3 #1/#3 from 0/0
+drop database d3
+schema diffs
+=> ROWS 2 #1/0 from 0/0;2 #1/0 from 0/0;2 #1/0 from 0/0
+## the_schema_diffs_of_partitions
+create table t (a int, b int, index ib(b)) partition by range (a) (partition p0 values less than (10), partition p1 values less than (20), partition p2 values less than (30))
+create table n (a int, b int, index ib(b))
+insert into t values (1, 1), (11, 11), (21, 21)
+insert into n values (12, 12)
+schema diffs
+=> ROWS 3 #1/#2 from 0/0;3 #1/#3 from 0/0
+alter table t add partition (partition p3 values less than (40))
+schema diffs
+=> ROWS 19 #1/#2 from 0/0;19 #1/#2 from 0/0
+alter table t exchange partition p1 with table n
+schema diffs
+=> ROWS 42 #1/#3 from #1/#3 + #1/#2 from 0/0;42 #1/#4 from #1/#3 + #1/#2 from 0/0
+alter table t reorganize partition p0, p1 into (partition p01 values less than (20))
+schema diffs
+=> ROWS 64 #1/#2 from 0/0;64 #1/#2 from 0/0;64 #1/#2 from 0/0;64 #1/#2 from 0/0;64 #1/#2 from 0/0;64 #1/#2 from 0/0 + 0/#5 from 0/#6 + 0/0 from 0/#3
+alter table t reorganize partition p01 into (partition p0 values less than (5), partition p1 values less than (20))
+schema diffs
+=> ROWS 64 #1/#2 from 0/0;64 #1/#2 from 0/0;64 #1/#2 from 0/0;64 #1/#2 from 0/0;64 #1/#2 from 0/0;64 #1/#2 from 0/0 + 0/#7 from 0/#5 + 0/#8 from 0/0
+alter table t truncate partition p0
+schema diffs
+=> ROWS 23 #1/#2 from 0/0;23 #1/#2 from 0/0;23 #1/#2 from 0/0;23 #1/#2 from 0/0 + 0/#9 from 0/#7
+alter table t drop partition p3
+schema diffs
+=> ROWS 20 #1/#2 from 0/0;20 #1/#2 from 0/0;20 #1/#2 from 0/0;20 #1/#2 from 0/0 + 0/#10 from 0/#10
+alter table t partition by hash (a) partitions 3
+schema diffs
+=> ROWS 71 #1/#2 from 0/#2;71 #1/#2 from 0/#2;71 #1/#2 from 0/#2;71 #1/#2 from 0/#2;71 #1/#2 from 0/#2;71 #1/#11 from 0/#2 + 0/#12 from 0/#9 + 0/#13 from 0/#8 + 0/#14 from 0/#15 + 0/0 from 0/#2
+alter table t add partition partitions 1
+schema diffs
+=> ROWS 64 #1/#11 from 0/0;64 #1/#11 from 0/0;64 #1/#11 from 0/0;64 #1/#11 from 0/0;64 #1/#11 from 0/0;64 #1/#11 from 0/0 + 0/#16 from 0/#12 + 0/#17 from 0/#13 + 0/#18 from 0/#14 + 0/#19 from 0/0
+alter table t coalesce partition 1
+schema diffs
+=> ROWS 64 #1/#11 from 0/0;64 #1/#11 from 0/0;64 #1/#11 from 0/0;64 #1/#11 from 0/0;64 #1/#11 from 0/0;64 #1/#11 from 0/0 + 0/#20 from 0/#16 + 0/#21 from 0/#17 + 0/#22 from 0/#18 + 0/0 from 0/#19
+alter table t remove partitioning
+schema diffs
+=> ROWS 72 #1/#11 from 0/#11;72 #1/#11 from 0/#11;72 #1/#11 from 0/#11;72 #1/#11 from 0/#11;72 #1/#11 from 0/#11;72 #1/#23 from 0/#11 + 0/#23 from 0/#20 + 0/0 from 0/#21 + 0/0 from 0/#22 + 0/0 from 0/#11
+alter table t partition by range (a) (partition q0 values less than (5))
+=> ERR 1526 Table has no partition for value 21
+schema diffs
+=> ROWS 71 #1/#23 from 0/#23;71 #1/#23 from 0/#23;71 #1/#23 from 0/#23;71 #1/#23 from 0/#23;71 #1/#23 from 0/#23
+insert into n values (100, 100)
+alter table t partition by range (a) (partition q0 values less than (50))
+schema diffs
+=> ROWS 71 #1/#23 from 0/#23;71 #1/#23 from 0/#23;71 #1/#23 from 0/#23;71 #1/#23 from 0/#23;71 #1/#23 from 0/#23;71 #1/#24 from 0/#23 + 0/#25 from 0/#23
+alter table t exchange partition q0 with table n
+=> ERR 1737 Found a row that does not match the partition
+schema diffs
+=> ROWS 42 #1/#4 from #1/#4 + #1/#24 from 0/0;42 #1/#4 from #1/#4 + #1/#24 from 0/0
+alter table t partition by range (a) (partition q0 values less than (2))
+=> ERR 1526 Table has no partition for value 21
+schema diffs
+=> ROWS 71 #1/#24 from 0/#24;71 #1/#24 from 0/#24;71 #1/#24 from 0/#24;71 #1/#24 from 0/#24;71 #1/#24 from 0/#24
+alter table t reorganize partition q0 into (partition q0 values less than (2))
+=> ERR 1526 Table has no partition for value 21
+schema diffs
+=> ROWS 64 #1/#24 from 0/0;64 #1/#24 from 0/0;64 #1/#24 from 0/0;64 #1/#24 from 0/0;64 #1/#24 from 0/0
+## the_schema_diffs_of_partitions_with_global_indexes
+create table t (a int, b int, unique index ub(b) global) partition by range (a) (partition p0 values less than (10), partition p1 values less than (20), partition p2 values less than (30))
+insert into t values (1, 1), (11, 11), (21, 21)
+schema diffs
+=> ROWS 3 #1/#2 from 0/0
+alter table t truncate partition p0, p1
+schema diffs
+=> ROWS 23 #1/#2 from 0/0;23 #1/#2 from 0/0;23 #1/#2 from 0/0;23 #1/#2 from 0/0 + 0/#3 from 0/#4 + 0/#5 from 0/#6
+alter table t drop partition p0
+schema diffs
+=> ROWS 20 #1/#2 from 0/0;20 #1/#2 from 0/0;20 #1/#2 from 0/0;20 #1/#2 from 0/0 + 0/#3 from 0/#3
+alter table t reorganize partition p1, p2 into (partition p2 values less than (30))
+schema diffs
+=> ROWS 64 #1/#2 from 0/0;64 #1/#2 from 0/0;64 #1/#2 from 0/0;64 #1/#2 from 0/0;64 #1/#2 from 0/0;64 #1/#2 from 0/0 + 0/#7 from 0/#5 + 0/0 from 0/#8
+alter table t remove partitioning
+schema diffs
+=> ROWS 72 #1/#2 from 0/#2;72 #1/#2 from 0/#2;72 #1/#2 from 0/#2;72 #1/#2 from 0/#2;72 #1/#2 from 0/#2;72 #1/#9 from 0/#2 + 0/#9 from 0/#7 + 0/0 from 0/#2
+## the_schema_diffs_of_placement
+create placement policy x followers=2
+schema diffs
+=> ROWS 51 #1/0 from 0/0
+create placement policy y followers=1
+create table t (a int) placement policy x
+create table p (a int) placement policy y partition by range (a) (partition p0 values less than (10) placement policy x, partition p1 values less than (20))
+schema diffs
+=> ROWS 51 #2/0 from 0/0;3 #3/#4 from 0/0;3 #3/#5 from 0/0
+alter placement policy x followers=3
+schema diffs
+=> ROWS 52 #1/0 from 0/0
+create or replace placement policy x followers=1
+schema diffs
+=> ROWS 51 #1/0 from 0/0
+alter table t placement policy y
+schema diffs
+=> ROWS 56 #3/#4 from 0/0
+alter table p partition p1 placement policy x
+schema diffs
+=> ROWS 54 #3/#5 from 0/0
+truncate table p
+schema diffs
+=> ROWS 11 #3/#6 from 0/#5 + 0/#7 from 0/#8 + 0/#9 from 0/#10
+truncate table t
+schema diffs
+=> ROWS 11 #3/#11 from 0/#4
+alter table p truncate partition p0
+schema diffs
+=> ROWS 23 #3/#6 from 0/0;23 #3/#6 from 0/0;23 #3/#6 from 0/0;23 #3/#6 from 0/0 + 0/#12 from 0/#7
+alter database test placement policy y
+schema diffs
+=> ROWS 55 #3/0 from 0/0
+drop table p, t
+schema diffs
+=> ROWS 4 #3/#6 from 0/0;4 #3/#6 from 0/0;4 #3/#6 from 0/0 + 0/#12 from 0/#12 + 0/#9 from 0/#9;4 #3/#11 from 0/0;4 #3/#11 from 0/0;4 #3/#11 from 0/0
+alter database test placement policy default
+drop placement policy x
+schema diffs
+=> ROWS 55 #3/0 from 0/0;53 #1/0 from 0/0;53 #1/0 from 0/0;53 #1/0 from 0/0
+## the_schema_diffs_of_foreign_keys
+create table a (id int primary key, v int)
+create table b (id int primary key, a_id int, constraint fk1 foreign key (a_id) references a (id))
+schema diffs
+=> ROWS 3 #1/#2 from 0/0;3 #1/#3 from 0/0;3 #1/#3 from 0/#3
+alter table b drop foreign key fk1
+schema diffs
+=> ROWS 10 #1/#3 from 0/0
+alter table b add constraint fk2 foreign key (a_id) references a (id)
+schema diffs
+=> ROWS 9 #1/#3 from 0/0;9 #1/#3 from 0/0;9 #1/#3 from 0/0
+rename table a to a2
+schema diffs
+=> ROWS 14 #1/#2 from #1/0 + #1/#3 from #1/#3;14 #1/#2 from #1/0
+rename table a2 to a3, b to b2
+schema diffs
+=> ROWS 47 #1/#2 from #1/0 + #1/#3 from #1/#3;47 #1/#2 from #1/0 + #1/#3 from #1/#3
+rename table b2 to c, a3 to b2
+schema diffs
+=> ROWS 47 #1/#3 from #1/0 + #1/#2 from #1/#2;47 #1/#3 from #1/0 + #1/#2 from #1/#2
+create database d4
+rename table b2 to d4.a
+schema diffs
+=> ROWS 1 #4/0 from 0/0;14 #4/#2 from #1/0 + #1/#3 from #1/#3;14 #4/#2 from #4/0
+drop table c
+schema diffs
+=> ROWS 4 #1/#3 from 0/0;4 #1/#3 from 0/0;4 #1/#3 from 0/0
+## the_schema_diffs_of_recovery
+insert into mysql.tidb values ('tikv_gc_safe_point', '20160102-15:04:05 -0700', 'x') on duplicate key update variable_value = '20160102-15:04:05 -0700'
+create table t (a int)
+create table p (a int) partition by hash (a) partitions 2
+drop table t
+drop table p
+schema diffs
+=> ROWS 3 #1/#2 from 0/0;3 #1/#3 from 0/0;4 #1/#2 from 0/0;4 #1/#2 from 0/0;4 #1/#2 from 0/0;4 #1/#3 from 0/0;4 #1/#3 from 0/0;4 #1/#3 from 0/0 + 0/#4 from 0/#4 + 0/#5 from 0/#5
+recover table t
+schema diffs
+=> ROWS 25 #1/#2 from 0/0 + 0/#2 from 0/#2
+flashback table p to p9
+schema diffs
+=> ROWS 25 #1/#3 from 0/0 + 0/#4 from 0/#4 + 0/#5 from 0/#5 + 0/#3 from 0/#3
+create database d5
+create table d5.x (a int)
+create table d5.y (a int) partition by hash (a) partitions 2
+drop database d5
+schema diffs
+=> ROWS 1 #6/0 from 0/0;3 #6/#7 from 0/0;3 #6/#8 from 0/0;2 #6/0 from 0/0;2 #6/0 from 0/0;2 #6/0 from 0/0
+flashback database d5 to d6
+schema diffs
+=> ROWS 63 #6/0 from 0/0 from-meta
+## the_schema_diffs_of_materialized_views
+set tidb_mview_enable = on
+create table t (a int not null, b int not null)
+insert into t values (1, 1), (2, 2)
+create materialized view log on t (a, b)
+schema diffs
+=> ROWS 3 #1/#2 from 0/0;85 #1/#3 from 0/0 + #1/#2 from #1/#2
+create materialized view mv (a, s, c) refresh fast as select a, sum(b), count(1) from t group by a
+schema diffs
+=> ROWS 86 #1/#4 from 0/0 + #1/#2 from #1/#2 + #1/#3 from #1/#3;86 #1/#4 from 0/#4
+alter materialized view log on t purge next now() + interval 1 hour
+schema diffs
+=> ROWS 90 #1/#3 from 0/0
+alter materialized view mv refresh next now() + interval 1 hour
+schema diffs
+=> ROWS 89 #1/#4 from 0/0
+refresh materialized view mv complete out of place
+schema diffs
+=> ROWS 93 #1/#5 from 0/0;92 #1/#5 from 0/#4 + #1/#2 from #1/#2 + #1/#3 from #1/#3
+drop materialized view mv
+schema diffs
+=> ROWS 88 #1/#5 from 0/0;88 #1/#5 from 0/0;88 #1/#5 from 0/0 + #1/#2 from #1/#2 + #1/#3 from #1/#3
+drop materialized view log on t
+schema diffs
+=> ROWS 87 #1/#3 from 0/0;87 #1/#3 from 0/0;87 #1/#3 from 0/0 + #1/#2 from #1/#2
+## the_schema_diffs_of_other_objects
+create table t (a int, b varchar(10), c datetime) ttl = c + interval 1 day
+schema diffs
+=> ROWS 3 #1/#2 from 0/0
+alter table t ttl_enable = 'off'
+schema diffs
+=> ROWS 65 #1/#2 from 0/0
+alter table t remove ttl
+schema diffs
+=> ROWS 67 #1/#2 from 0/0
+create resource group rg ru_per_sec = 100
+schema diffs
+=> ROWS 68 #3/0 from 0/0
+alter resource group rg ru_per_sec = 200
+schema diffs
+=> ROWS 69 #3/0 from 0/0
+drop resource group rg
+schema diffs
+=> ROWS 70 #3/0 from 0/0
+create masking policy mp on t(b) as mask_full(b)
+schema diffs
+=> ROWS 81 #4/#2 from 0/0
+alter table t disable masking policy mp
+schema diffs
+=> ROWS 82 #4/#2 from 0/0
+alter table t drop masking policy mp
+schema diffs
+=> ROWS 83 #4/#2 from 0/0
+alter table t set tiflash replica 0
+schema diffs
+=> ROWS 30 #1/#2 from 0/0
+alter table t attributes = 'merge_option=allow'
+schema diffs
+=> ROWS 49 #1/#2 from 0/0
+alter table t shard_row_id_bits = 2
+schema diffs
+=> ROWS 16 #1/#2 from 0/0
+alter table t charset = utf8mb4 collate = utf8mb4_bin
+schema diffs
+=> ROWS 
+set global tidb_enable_check_constraint = 1
+alter table t add constraint chk check (a > 0)
+schema diffs
+=> ROWS 43 #1/#2 from 0/0;43 #1/#2 from 0/0;43 #1/#2 from 0/0
+alter table t alter constraint chk not enforced
+schema diffs
+=> ROWS 45 #1/#2 from 0/0
+alter table t alter constraint chk enforced
+schema diffs
+=> ROWS 45 #1/#2 from 0/0;45 #1/#2 from 0/0;45 #1/#2 from 0/0
+alter table t drop constraint chk
+schema diffs
+=> ROWS 44 #1/#2 from 0/0;44 #1/#2 from 0/0

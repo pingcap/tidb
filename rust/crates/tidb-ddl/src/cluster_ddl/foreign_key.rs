@@ -21,7 +21,7 @@
 //! `dropForeignKey`.
 
 use super::add_index::{action_step, AddIndexReorg, ReorgOutcome, ReorgStageRequest};
-use super::table::{finish_table_job, job_args, job_table, update_version_and_table_info};
+use super::table::{finish_table_job, job_args, update_version_and_table_info};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
 use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
@@ -153,11 +153,9 @@ pub(super) fn on_create_foreign_key(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
     outcome: Option<&ReorgOutcome>,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let database_id = active.job.schema_id;
-    let mut info = checked_job_table(txn, active, true)?.read().clone();
+    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let args = job_args(active, tidb_model::get_add_foreign_key_args)?;
     let (fk, fk_check) = {
         let args = args.read();
@@ -169,7 +167,7 @@ pub(super) fn on_create_foreign_key(
     };
     if active.job.is_rollingback() {
         let name = fk.read().name.clone();
-        return drop_foreign_key(txn, active, info, &name, start_ts);
+        return drop_foreign_key(txn, active, info, &name);
     }
     let schema = active.job.schema_name.to_string();
     let last = |info: &TableInfo| info.foreign_keys.len().checked_sub(1);
@@ -187,7 +185,7 @@ pub(super) fn on_create_foreign_key(
                 fk.id = info.max_foreign_key_id;
             }
             info.foreign_keys.push_go(fk.read().clone_like_go());
-            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut info, true)?;
             active.job.schema_state = SchemaState::WRITE_ONLY;
             Ok(action_step(write))
         }
@@ -216,7 +214,7 @@ pub(super) fn on_create_foreign_key(
                 info.foreign_keys.get(last).expect("in range").write().state =
                     SchemaState::WRITE_REORGANIZATION;
             }
-            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut info, true)?;
             active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
             Ok(action_step(write))
         }
@@ -224,7 +222,7 @@ pub(super) fn on_create_foreign_key(
             if let Some(last) = last(&info) {
                 info.foreign_keys.get(last).expect("in range").write().state = SchemaState::PUBLIC;
             }
-            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut info, true)?;
             active.job.schema_state = SchemaState::PUBLIC;
             Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
         }
@@ -337,12 +335,11 @@ fn check_request(
 pub(super) fn on_drop_foreign_key(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let info = job_table(txn, active)?;
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let args = job_args(active, tidb_model::get_drop_foreign_key_args)?;
     let fk_name = args.read().foreign_key_name.get();
-    drop_foreign_key(txn, active, info, &fk_name, start_ts)
+    drop_foreign_key(txn, active, info, &fk_name)
 }
 
 /// Go `dropForeignKey`, for DROP FOREIGN KEY and an ADD FOREIGN KEY rolling
@@ -352,7 +349,6 @@ fn drop_foreign_key(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     mut info: TableInfo,
     fk_name: &CiString,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let kept = info
         .foreign_keys
@@ -365,8 +361,7 @@ fn drop_foreign_key(
         return Err(cancel_ddl_job(active, error.gen_with_stack_by_args(&[fk_name.original().into()])));
     }
     info.foreign_keys = kept.into();
-    let schema_id = active.job.schema_id;
-    let write = update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, &mut info, true)?;
     let state = if active.job.is_rollingback() { JobState::ROLLBACK_DONE } else { JobState::DONE };
     Ok(finish_table_job(active, state, SchemaState::NONE, write, info))
 }

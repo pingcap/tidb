@@ -57,8 +57,8 @@ pub(super) fn rollingback_drop_table_or_view(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let table = checked_job_table(txn, active, false)?;
-    let cancel = table.read().state == SchemaState::PUBLIC;
+    let table = check_table_exist_and_cancel_non_exist_job(txn, active.job.schema_id, active)?;
+    let cancel = table.state == SchemaState::PUBLIC;
     cancel_or_go_on(active, cancel)
 }
 
@@ -67,7 +67,7 @@ pub(super) fn rollingback_truncate_table(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    checked_job_table(txn, active, true)?;
+    get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     cancel_only_not_handled_job(active, SchemaState::NONE)
 }
 
@@ -317,7 +317,6 @@ pub(crate) fn update_cols_null_2_not_null(info: &tidb_model::TableInfo, index: &
 pub(super) fn rolling_back_add_constraint(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let (mut info, in_meta, _) = super::constraint::check_add_check_constraint(txn, active)?;
     let Some(constraint) = in_meta else {
@@ -329,8 +328,7 @@ pub(super) fn rolling_back_add_constraint(
     if active.job.is_rollingback() {
         active.job.state = JobState::ROLLBACK_DONE;
     }
-    let schema_id = active.job.schema_id;
-    super::table::update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts).map(action_step)
+    super::table::update_version_and_table_info(txn, active, &mut info, true).map(action_step)
 }
 
 /// Go `rollingBackDropConstraint`.
@@ -353,7 +351,6 @@ pub(super) fn rolling_back_drop_constraint(
 pub(super) fn rolling_back_alter_constraint(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let (mut info, constraint, enforced) = super::constraint::check_alter_check_constraint(txn, active)?;
     // StatePublic means when the job is not running yet.
@@ -369,7 +366,6 @@ pub(super) fn rolling_back_alter_constraint(
     if active.job.is_rollingback() {
         active.job.state = JobState::ROLLBACK_DONE;
     }
-    let schema_id = active.job.schema_id;
-    super::table::update_version_and_table_info_with_check(txn, active, schema_id, &mut info, true, start_ts)
+    super::table::update_version_and_table_info_with_check(txn, active, &mut info, &mut [], true)
         .map(action_step)
 }

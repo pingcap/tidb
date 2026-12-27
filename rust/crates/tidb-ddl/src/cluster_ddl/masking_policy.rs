@@ -789,13 +789,7 @@ fn finish_masking_policy_job(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     finished_state: SchemaState,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let diff = SchemaDiff {
-        action_type: active.job.type_,
-        schema_id: active.job.schema_id,
-        table_id: active.job.table_id,
-        ..SchemaDiff::default()
-    };
-    let write = schema_version_write(txn, active, diff, Vec::new())?;
+    let write = update_schema_version(txn, active, &[])?;
     active
         .job
         .finish_db_job(JobState::DONE, finished_state, write.schema_version, None);

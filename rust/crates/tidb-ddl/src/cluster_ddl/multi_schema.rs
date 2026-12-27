@@ -924,11 +924,10 @@ pub(super) fn on_multi_schema_change(
         }
 
         // Save the table and the sub-jobs for rolling back.
-        let mut saved_info = checked_job_table(txn, active, true)?.read().clone();
+        let mut saved_info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
         let finished = super::analyze::do_analyze_without_reorg(txn, &active.job, &saved_info);
         if !finished {
-            let schema_id = active.job.schema_id;
-            let write = update_version_and_table_info(txn, active, schema_id, &mut saved_info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut saved_info, true)?;
             return Ok(action_step(write));
         }
         // "Save every sub-job, including finished no-ops, before running the
@@ -1170,7 +1169,7 @@ fn finish_multi_schema_job(
         .map(|sub| sub.read().schema_version)
         .max()
         .unwrap_or(0);
-    let info = checked_job_table(txn, active, false)?.read().clone();
+    let info = check_table_exist_and_cancel_non_exist_job(txn, active.job.schema_id, active)?;
     active.job.finish_table_job(
         JobState::DONE,
         SchemaState::NONE,

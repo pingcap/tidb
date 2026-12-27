@@ -96,7 +96,8 @@ pub(super) fn on_truncate_table(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_truncate_table_args)?;
-    let mut info = checked_job_table(txn, active, false)?.read().clone();
+    txn.set_job_args(&args);
+    let mut info = check_table_exist_and_cancel_non_exist_job(txn, active.job.schema_id, active)?;
     let schema = active.job.schema_name.to_string();
     if info.view.is_some() || info.is_sequence() {
         return Err(cancel_ddl_job(
@@ -187,17 +188,17 @@ pub(super) fn on_truncate_table(
         // old ones and can no longer be accessed.
         new_partition_ids = truncate_table_by_reassign_partition_ids(txn, &info, new_partition_ids)?;
     }
-    // Go `OldPartIDsWithPolicy` / `NewPartIDsWithPolicy`: the schema diff's
-    // placement affects for the partitions with a placement policy.
-    let (mut old_part_ids_with_policy, mut new_part_ids_with_policy) = (Vec::new(), Vec::new());
     if let Some(partition) = info.get_partition_info() {
         let definitions = partition.read().definitions.snapshot();
-        for (old_id, definition) in old_partition_ids.iter().zip(&definitions) {
-            if definition.placement_policy_ref.is_some() {
-                old_part_ids_with_policy.push(*old_id);
-                new_part_ids_with_policy.push(definition.id);
-            }
-        }
+        let (old_ids, new_ids) = old_partition_ids
+            .iter()
+            .zip(&definitions)
+            .filter(|(_, definition)| definition.placement_policy_ref.is_some())
+            .map(|(old_id, definition)| (*old_id, definition.id))
+            .unzip();
+        let args = args.write();
+        args.old_part_ids_with_policy.set(GoSharedSlice::from_vec(old_ids));
+        args.new_part_ids_with_policy.set(GoSharedSlice::from_vec(new_ids));
     }
     // Go `getOldLabelRules` and `updateLabelRules`: the rules named for the
     // table and its partitions re-range over the new ids.
@@ -300,24 +301,7 @@ pub(super) fn on_truncate_table(
         crate::ddl_affinity::create_replacement_affinity_groups_in_pd(txn.keyspace(), &info, &inherit_policy_from, &[])
             .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
     }
-    let (schema_version, diff) = update_schema_version(
-        &txn.meta(),
-        active,
-        SchemaDiff {
-            action_type: ActionType::ACTION_TRUNCATE_TABLE,
-            schema_id: database_id,
-            table_id: new_table_id,
-            old_table_id,
-            // Go `SetSchemaDiffForTruncateTable`: the affects update the
-            // placement rule cache.
-            affected_options: if old_part_ids_with_policy.is_empty() {
-                Default::default()
-            } else {
-                super::partition::build_placement_affects(&old_part_ids_with_policy, &new_part_ids_with_policy).into()
-            },
-            ..SchemaDiff::default()
-        },
-    )?;
+    let mut write = update_schema_version(txn, active, &[])?;
     async_notify_event(
         txn,
         SchemaChangeEvent::truncate_table(info.clone_like_go(), stored.clone_like_go()),
@@ -327,7 +311,7 @@ pub(super) fn on_truncate_table(
     active.job.finish_table_job(
         JobState::DONE,
         SchemaState::PUBLIC,
-        schema_version,
+        write.schema_version,
         Some(GoShared::new(info.clone())),
     );
     // See `truncate_table_by_reassign_partition_ids` for why they might
@@ -340,7 +324,6 @@ pub(super) fn on_truncate_table(
             .set(GoSharedSlice::from_vec(new_partition_ids));
     }
     active.job.fill_finished_args(Some(args));
-    let mut write = versioned_write(active.job.id, Vec::new(), schema_version, diff);
     write.created_id = Some(new_table_id);
     write.placement_bundles = placement_bundles;
     write.label_rules = label_rules.steps;

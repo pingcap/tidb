@@ -109,7 +109,7 @@ fn check_drop_column_in_owner(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<Result<DropColumnTarget, (bool, DdlPlanError)>, DdlPlanError> {
-    let stored = checked_job_table(txn, active, true)?.read().clone();
+    let stored = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let args = job_args(active, tidb_model::get_table_column_args)?;
     let (name, if_exists) = {
         let args = args.read();
@@ -174,7 +174,6 @@ pub(super) fn on_drop_column(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let DropColumnTarget {
         mut info,
@@ -198,13 +197,12 @@ pub(super) fn on_drop_column(
         }
         Err((false, error)) => return Err(error),
     };
-    let database_id = active.job.schema_id;
     let original_state = column.read().state;
     // Go: a multi-schema sub-job stops at its revertible point first.
     if !active.job.is_rollingback() && active.job.is_revertible_sub_job() {
         active.job.mark_non_revertible();
         active.job.schema_state = original_state;
-        let write = update_version_and_table_info_with_check(txn, active, database_id, &mut info, false, start_ts)?;
+        let write = update_version_and_table_info_with_check(txn, active, &mut info, &mut [], false)?;
         return Ok(action_step(write));
     }
     let move_to_back = |info: &mut TableInfo| {
@@ -264,13 +262,7 @@ pub(super) fn on_drop_column(
         }
     }
     let new_state = column.read().state;
-    let write = update_version_and_table_info(txn,
-        active,
-        database_id,
-        &mut info,
-        original_state != new_state,
-        start_ts,
-    )?;
+    let write = update_version_and_table_info(txn, active, &mut info, original_state != new_state)?;
     if finished && !active.job.is_rollingback() {
         // Go `onDropColumn`'s `dropMaskingPoliciesOnColumn`.
         super::masking_policy::drop_masking_policies_on_column(txn, info.id, column.read().id)?;

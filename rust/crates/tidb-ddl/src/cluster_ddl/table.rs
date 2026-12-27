@@ -25,54 +25,26 @@ use super::alter_table::{
 use super::*;
 use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 
-/// Go `updateVersionAndTableInfo`: when the state moved, the version bump
-/// with its diff (`updateSchemaVersion`), then the table write
-/// (`updateTable` -> `Mutator.UpdateTable`), both through the step's
-/// transaction.
+/// Go `updateVersionAndTableInfo`: the version bump with its diff
+/// (`updateSchemaVersion`) when the state moved, then the table write
+/// (`updateTable`).
 pub(super) fn update_version_and_table_info(
     txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    database_id: i64,
+    active: &mut ActiveDdlJob,
     info: &mut TableInfo,
     should_update_version: bool,
-    start_ts: u64,
 ) -> Result<DdlWrite, DdlPlanError> {
-    table_step_with_diff(
-        txn,
-        active,
-        database_id,
-        info,
-        should_update_version,
-        start_ts,
-        |_| {},
-    )
+    update_version_and_table_infos(txn, active, info, &mut [], should_update_version)
 }
 
-/// [`update_version_and_table_info`] whose diff `fill` completes, as Go's `updateSchemaVersion`
-/// does per action (the affected physical tables of a partition job).
-pub(super) fn table_step_with_diff(
-    txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    database_id: i64,
-    info: &mut TableInfo,
-    should_update_version: bool,
-    start_ts: u64,
-    fill: impl FnOnce(&mut SchemaDiff),
-) -> Result<DdlWrite, DdlPlanError> {
-    update_version_and_table_infos(txn, active, database_id, info, &mut [], should_update_version, start_ts, fill)
-}
-
-/// [`table_step_with_diff`] with Go's `multiInfos`: the other tables, each
-/// under its schema, that the same version changes.
+/// [`update_version_and_table_info`] with Go's `multiInfos`: the other
+/// tables, each under its schema, that the same version changes.
 pub(super) fn update_version_and_table_infos(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    database_id: i64,
     info: &mut TableInfo,
     multi_infos: &mut [(i64, TableInfo)],
     should_update_version: bool,
-    start_ts: u64,
-    fill: impl FnOnce(&mut SchemaDiff),
 ) -> Result<DdlWrite, DdlPlanError> {
     if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr") {
         match value.int() {
@@ -94,22 +66,12 @@ pub(super) fn update_version_and_table_infos(
         }
     }
     let multi_ids: Vec<(i64, i64)> = multi_infos.iter().map(|(schema_id, info)| (*schema_id, info.id)).collect();
-    let meta = txn.meta();
     // Go: one multi-schema step publishes one version, the sub-jobs after the
     // first skipping theirs.
-    let should_update_version = should_update_version && !skips_version(&active.job);
-    let (schema_version, diff) = if should_update_version {
-        let mut diff = SchemaDiff {
-            action_type: active.job.type_,
-            schema_id: database_id,
-            table_id: info.id,
-            ..SchemaDiff::default()
-        };
-        fill(&mut diff);
-        set_schema_diff_for_multi_infos(&mut diff, &multi_ids);
-        update_schema_version(&meta, active, diff)?
+    let write = if should_update_version && !skips_version(&active.job) {
+        update_schema_version(txn, active, &multi_ids)?
     } else {
-        (0, SchemaDiff::default())
+        job_only_write(active.job.id, Vec::new())
     };
     // Go `updateTable`'s `needUpdateTs`: a public table's `UpdateTS` moves,
     // except under the jobs that keep the table's identity in place.
@@ -122,18 +84,29 @@ pub(super) fn update_version_and_table_infos(
                 | ActionType::ACTION_RENAME_TABLES
                 | ActionType::ACTION_EXCHANGE_TABLE_PARTITION
         );
-    // Go `updateTable` stores the handler's table itself, whose new `UpdateTS`
-    // and `Revision` the job's history then shows.
+    let schema_id = active.job.schema_id;
     let others = multi_infos.iter_mut().map(|(schema_id, info)| (*schema_id, info));
-    for (schema_id, info) in std::iter::once((database_id, info)).chain(others) {
-        if need_update_ts {
-            info.update_ts = start_ts;
-        }
-        meta.update_table(schema_id, info).map_err(|error| job_meta_error(&meta, error))?;
+    for (schema_id, info) in std::iter::once((schema_id, info)).chain(others) {
+        update_table(txn, schema_id, info, need_update_ts)?;
     }
     txn.record_multi_schema_infos(&multi_ids);
     // The step's meta writes are its transaction's.
-    Ok(versioned_write(active.job.id, Vec::new(), schema_version, diff))
+    Ok(write)
+}
+
+/// Go `updateTable`. The job's history shows the table's new `UpdateTS` and
+/// `Revision`.
+pub(super) fn update_table(
+    txn: &mut JobTxn<'_>,
+    schema_id: i64,
+    info: &mut TableInfo,
+    need_update_ts: bool,
+) -> Result<(), DdlPlanError> {
+    if need_update_ts {
+        info.update_ts = txn.start_ts();
+    }
+    let meta = txn.meta();
+    meta.update_table(schema_id, info).map_err(|error| job_meta_error(&meta, error))
 }
 
 /// Go `updateVersionAndTableInfoWithCheck`: a table that fails
@@ -142,13 +115,14 @@ pub(super) fn update_version_and_table_infos(
 pub(super) fn update_version_and_table_info_with_check(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    database_id: i64,
     info: &mut TableInfo,
+    multi_infos: &mut [(i64, TableInfo)],
     should_update_version: bool,
-    start_ts: u64,
 ) -> Result<DdlWrite, DdlPlanError> {
-    check_table_info_or_cancel(active, info)?;
-    update_version_and_table_info(txn, active, database_id, info, should_update_version, start_ts)
+    for info in std::iter::once(&mut *info).chain(multi_infos.iter_mut().map(|(_, info)| info)) {
+        check_table_info_or_cancel(active, info)?;
+    }
+    update_version_and_table_infos(txn, active, info, multi_infos, should_update_version)
 }
 
 /// Go `job.FinishTableJob(state, schemaState, ver, tblInfo)`.
@@ -171,10 +145,8 @@ pub(super) fn update_table_and_finish_job(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
     mut info: TableInfo,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let schema_id = active.job.schema_id;
-    let write = update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, &mut info, true)?;
     Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
 }
 
@@ -208,21 +180,17 @@ pub(super) fn revertible_point_with_table(
     active: &mut ActiveDdlJob,
     info: &mut TableInfo,
     with_check: bool,
-    start_ts: u64,
 ) -> Result<Option<PersistedDdlActionStep>, DdlPlanError> {
     if !active.job.is_revertible_sub_job() {
         return Ok(None);
     }
     active.job.mark_non_revertible();
-    let schema_id = active.job.schema_id;
-    let update = if with_check { update_version_and_table_info_with_check } else { update_version_and_table_info };
-    Ok(Some(action_step(update(txn, active, schema_id, info, false, start_ts)?)))
-}
-
-/// Go `GetTableInfoAndCancelFaultJob`, the table a step changes its own copy
-/// of.
-pub(super) fn job_table(txn: &mut JobTxn<'_>, active: &mut ActiveDdlJob) -> Result<TableInfo, DdlPlanError> {
-    Ok(checked_job_table(txn, active, true)?.read().clone())
+    let write = if with_check {
+        update_version_and_table_info_with_check(txn, active, info, &mut [], false)?
+    } else {
+        update_version_and_table_info(txn, active, info, false)?
+    };
+    Ok(Some(action_step(write)))
 }
 
 /// The table's fields of a log line.
@@ -234,18 +202,16 @@ fn table_id_field(info: &TableInfo) -> tidb_log::Field {
 pub(super) fn on_rebase_auto_increment_id_type(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    on_rebase_auto_id(txn, active, AutoIdKind::Increment, start_ts)
+    on_rebase_auto_id(txn, active, AutoIdKind::Increment)
 }
 
 /// Go `onRebaseAutoRandomType`.
 pub(super) fn on_rebase_auto_random_type(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    on_rebase_auto_id(txn, active, AutoIdKind::Random, start_ts)
+    on_rebase_auto_id(txn, active, AutoIdKind::Random)
 }
 
 /// Go `onRebaseAutoID`.
@@ -253,7 +219,6 @@ fn on_rebase_auto_id(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
     tp: AutoIdKind,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_rebase_auto_id_args)?;
     let (mut new_base, force) = {
@@ -263,7 +228,8 @@ fn on_rebase_auto_id(
     if let Some(step) = revertible_point(active) {
         return Ok(step);
     }
-    let mut info = job_table(txn, active).map_err(|error| cancel_ddl_job(active, error))?;
+    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)
+        .map_err(|error| cancel_ddl_job(active, error))?;
     let schema_id = active.job.schema_id;
     if !force {
         let adjusted = adjust_new_base_to_next_global_id(txn, tp, schema_id, &info, new_base)?;
@@ -283,7 +249,7 @@ fn on_rebase_auto_id(
     let mut counter_writes = Vec::new();
     rebase_auto_increment_counter(txn, tp, schema_id, &info, new_base, force, &mut counter_writes)
         .map_err(|error| cancel_ddl_job(active, error))?;
-    let mut step = update_table_and_finish_job(txn, active, info, start_ts)?;
+    let mut step = update_table_and_finish_job(txn, active, info)?;
     step.write.mutations.extend(counter_writes);
     Ok(step)
 }
@@ -292,12 +258,11 @@ fn on_rebase_auto_id(
 pub(super) fn on_modify_table_auto_id_cache(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_modify_table_auto_id_cache_args)?;
-    let mut info = job_table(txn, active)?;
+    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     info.auto_id_cache = args.read().new_cache.get();
-    update_table_and_finish_job(txn, active, info, start_ts)
+    update_table_and_finish_job(txn, active, info)
 }
 
 /// Go `verifyNoOverflowShardBits`: the row-id allocator's next global id
@@ -345,11 +310,11 @@ pub(super) fn verify_no_overflow_shard_bits<S: MetaSnapshot>(
 pub(super) fn on_shard_row_id(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_shard_row_id_args)?;
     let shard_row_id_bits = args.read().shard_row_id_bits.get();
-    let mut info = job_table(txn, active).map_err(|error| cancel_ddl_job(active, error))?;
+    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)
+        .map_err(|error| cancel_ddl_job(active, error))?;
     if shard_row_id_bits >= info.shard_row_id_bits {
         let schema_id = active.job.schema_id;
         verify_no_overflow_shard_bits(txn, schema_id, &info, shard_row_id_bits)
@@ -358,22 +323,21 @@ pub(super) fn on_shard_row_id(
         info.max_shard_row_id_bits = shard_row_id_bits;
     }
     info.shard_row_id_bits = shard_row_id_bits;
-    update_table_and_finish_job(txn, active, info, start_ts).map_err(|error| cancel_ddl_job(active, error))
+    update_table_and_finish_job(txn, active, info).map_err(|error| cancel_ddl_job(active, error))
 }
 
 /// Go `onModifyTableComment`.
 pub(super) fn on_modify_table_comment(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_modify_table_comment_args)?;
-    let mut info = job_table(txn, active)?;
+    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     if let Some(step) = revertible_point(active) {
         return Ok(step);
     }
     info.comment = args.read().comment.get().to_string();
-    update_table_and_finish_job(txn, active, info, start_ts)
+    update_table_and_finish_job(txn, active, info)
 }
 
 /// Go `isColumnAffectedByCharsetConversion`.
@@ -401,7 +365,6 @@ pub(super) fn set_column_charset(column: &mut tidb_model::ColumnInfo, to_charset
 pub(super) fn on_modify_table_charset_and_collate(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_modify_table_charset_and_collate_args)?;
     let (to_charset, to_collate, needs_overwrite_cols) = {
@@ -413,7 +376,7 @@ pub(super) fn on_modify_table_charset_and_collate(
         )
     };
     let database = check_schema_exist_and_cancel_not_exist_job(txn, active)?;
-    let mut info = job_table(txn, active)?;
+    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     // Double check.
     check_alter_table_charset(&info, &database.read(), &to_charset, &to_collate, needs_overwrite_cols)
         .map_err(|error| cancel_ddl_job(active, error))?;
@@ -446,14 +409,13 @@ pub(super) fn on_modify_table_charset_and_collate(
     }
     info.charset = to_charset;
     info.collate = to_collate;
-    update_table_and_finish_job(txn, active, info, start_ts)
+    update_table_and_finish_job(txn, active, info)
 }
 
 /// Go `onSetTableFlashReplica`.
 pub(super) fn on_set_table_flash_replica(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_set_tiflash_replica_args)?;
     tidb_failpoint::inject(
@@ -464,7 +426,7 @@ pub(super) fn on_set_table_flash_replica(
         let args = args.read();
         (args.tiflash_replica.clone(), args.reset_available, args.skip_columnar_storage_gate)
     };
-    let mut info = job_table(txn, active)?;
+    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     // Ban setting replica count for tables in system database.
     if tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string().go_to_lower()) {
         return Err(DdlPlanError::from(
@@ -522,21 +484,20 @@ pub(super) fn on_set_table_flash_replica(
         }
         None
     };
-    update_table_and_finish_job(txn, active, info, start_ts)
+    update_table_and_finish_job(txn, active, info)
 }
 
 /// Go `onUpdateTiFlashReplicaStatus`.
 pub(super) fn on_update_ti_flash_replica_status(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_update_tiflash_replica_status_args)?;
     let (available, physical_id) = {
         let args = args.read();
         (args.available, args.physical_id)
     };
-    let info = job_table(txn, active)?;
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let outdated = info.tiflash_replica.clone().filter(|replica| {
         let replica = replica.read();
         let current =
@@ -589,7 +550,7 @@ pub(super) fn on_update_ti_flash_replica_status(
     if replica.read().available {
         tidb_ddl_logutil::ddl_logger().info("TiFlash replica available", &[table_id_field(&info)]);
     }
-    update_table_and_finish_job(txn, active, info, start_ts)
+    update_table_and_finish_job(txn, active, info)
 }
 
 /// The write of a persisted label rule, which the worker sends once the step's
@@ -618,12 +579,11 @@ fn label_rule_step(
 pub(super) fn on_alter_table_attributes(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_alter_table_attributes_args)?;
-    let info = job_table(txn, active)?;
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let rule = label_rule_step(active, args.read().label_rule.clone())?;
-    let mut step = update_table_and_finish_job(txn, active, info, start_ts)?;
+    let mut step = update_table_and_finish_job(txn, active, info)?;
     step.write.label_rules = vec![rule];
     Ok(step)
 }
@@ -632,19 +592,18 @@ pub(super) fn on_alter_table_attributes(
 pub(super) fn on_alter_table_partition_attributes(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_alter_table_partition_args)?;
     let (partition_id, rule) = {
         let args = args.read();
         (args.partition_id.get(), args.label_rule.get())
     };
-    let info = job_table(txn, active)?;
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     if partition_definition(&info, partition_id).is_none() {
         return Err(cancel_ddl_job(active, unknown_partition(&info)));
     }
     let rule = label_rule_step(active, rule)?;
-    let mut step = update_table_and_finish_job(txn, active, info, start_ts)?;
+    let mut step = update_table_and_finish_job(txn, active, info)?;
     step.write.label_rules = vec![rule];
     Ok(step)
 }
@@ -669,14 +628,13 @@ fn partition_definition(info: &TableInfo, partition_id: i64) -> Option<usize> {
 pub(super) fn on_alter_table_partition_placement(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_alter_table_partition_args)?;
     let (partition_id, policy_ref_info) = {
         let args = args.read();
         (args.partition_id.get(), args.policy_ref_info.get())
     };
-    let info = job_table(txn, active)?;
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let Some(position) = partition_definition(&info, partition_id) else {
         return Err(cancel_ddl_job(active, unknown_partition(&info)));
     };
@@ -690,7 +648,7 @@ pub(super) fn on_alter_table_partition_placement(
         });
     }
     let partition_def = partition_def.expect("the partition was found above");
-    let mut step = update_table_and_finish_job(txn, active, info, start_ts)?;
+    let mut step = update_table_and_finish_job(txn, active, info)?;
     placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(txn, active, &policy_ref_info)?;
     let bundle = tidb_placement::new_partition_bundle(&load_policies(txn)?, &partition_def)
         .map_err(|error| cancel_ddl_job(active, DdlPlanError::plain_refusal(error.to_string())))?
@@ -703,18 +661,17 @@ pub(super) fn on_alter_table_partition_placement(
 pub(super) fn on_alter_table_placement(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_alter_table_placement_args)?;
     let policy_ref_info = args.read().placement_policy_ref.clone();
-    let mut info = job_table(txn, active)?;
+    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(txn, active, &policy_ref_info)?;
     let old_table_enables_placement = info.placement_policy_ref.is_some();
     info.placement_policy_ref = policy_ref_info;
     let bundle = tidb_placement::new_table_bundle(&load_policies(txn)?, &info)
         .map_err(|error| cancel_ddl_job(active, DdlPlanError::plain_refusal(error.to_string())))?
         .or_else(|| old_table_enables_placement.then(|| tidb_placement::new_bundle(info.id)));
-    let mut step = update_table_and_finish_job(txn, active, info, start_ts)?;
+    let mut step = update_table_and_finish_job(txn, active, info)?;
     step.write.placement_bundles.extend(bundle);
     Ok(step)
 }
@@ -728,7 +685,6 @@ fn switch_table_cache_status(
     from: tidb_model::TableCacheStatusType,
     target: tidb_model::TableCacheStatusType,
     operation: &str,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let switching = tidb_model::TableCacheStatusType::SWITCHING;
     let status = info.table_cache_status_type;
@@ -741,8 +697,7 @@ fn switch_table_cache_status(
         ));
     }
     info.table_cache_status_type = if status == from { switching } else { target };
-    let schema_id = active.job.schema_id;
-    let write = update_version_and_table_info_with_check(txn, active, schema_id, &mut info, true, start_ts)?;
+    let write = update_version_and_table_info_with_check(txn, active, &mut info, &mut [], true)?;
     if status == from {
         return Ok(action_step(write));
     }
@@ -761,9 +716,8 @@ pub(super) fn finish_without_version(active: &mut ActiveDdlJob, info: TableInfo)
 pub(super) fn on_alter_cache_table(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let info = job_table(txn, active)?;
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     // If the table is already in the cache state.
     if info.table_cache_status_type == tidb_model::TableCacheStatusType::ENABLE {
         return Ok(finish_without_version(active, info));
@@ -781,7 +735,6 @@ pub(super) fn on_alter_cache_table(
         tidb_model::TableCacheStatusType::DISABLE,
         tidb_model::TableCacheStatusType::ENABLE,
         "alter table cache",
-        start_ts,
     )
 }
 
@@ -789,9 +742,8 @@ pub(super) fn on_alter_cache_table(
 pub(super) fn on_alter_no_cache_table(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let info = job_table(txn, active)?;
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     // If the table is not in the cache state.
     if info.table_cache_status_type == tidb_model::TableCacheStatusType::DISABLE {
         return Ok(finish_without_version(active, info));
@@ -803,7 +755,6 @@ pub(super) fn on_alter_no_cache_table(
         tidb_model::TableCacheStatusType::ENABLE,
         tidb_model::TableCacheStatusType::DISABLE,
         "alter table no cache",
-        start_ts,
     )
 }
 
@@ -821,11 +772,10 @@ fn affinity_policy_error(active: &mut ActiveDdlJob, error: crate::ddl_affinity::
 pub(super) fn on_alter_table_affinity(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_alter_table_affinity_args)?;
     let affinity = args.read().affinity.as_ref().map(|affinity| affinity.read().clone());
-    let mut info = job_table(txn, active)?;
+    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let old_affinity = info.affinity.clone();
     tidb_ddl_build::validate_table_affinity(
         info.temp_table_type != tidb_model::TempTableType::NONE,
@@ -855,7 +805,7 @@ pub(super) fn on_alter_table_affinity(
             }
         }
     }
-    let step = update_table_and_finish_job(txn, active, info, start_ts)?;
+    let step = update_table_and_finish_job(txn, active, info)?;
     // The groups of the old level stay until the job commits, because a later
     // failure in this step can still cancel the job and keep the old affinity.
     // `cleanup_alter_table_affinity_groups_after_commit` deletes them
@@ -872,14 +822,13 @@ pub(super) fn on_alter_table_affinity(
 pub(super) fn on_alter_table_affinity_policy(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_alter_table_affinity_policy_args)?;
     let (policy, partition_names) = {
         let args = args.read();
         (args.policy.clone(), args.partition_names.clone())
     };
-    let info = job_table(txn, active)?;
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     // Resolve the groups from the current metadata, which jobs queued before
     // this one, such as TRUNCATE or ALTER TABLE ... AFFINITY, may have
     // changed.
@@ -889,14 +838,13 @@ pub(super) fn on_alter_table_affinity_policy(
         .map_err(|error| affinity_policy_error(active, error))?;
     // Bump the schema version and table UpdateTS to complete the DDL job,
     // while keeping the affinity table options unchanged.
-    update_table_and_finish_job(txn, active, info, start_ts)
+    update_table_and_finish_job(txn, active, info)
 }
 
 /// Go `onAlterTableSetRegionSplitPolicy`.
 pub(super) fn on_alter_table_set_region_split_policy(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_alter_table_set_region_split_policy_args)?;
     let (index_name, policy) = {
@@ -906,7 +854,7 @@ pub(super) fn on_alter_table_set_region_split_policy(
             args.policy.as_ref().map(|policy| policy.read().clone()).unwrap_or_default(),
         )
     };
-    let mut info = job_table(txn, active)?;
+    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     if !index_name.is_empty() && find_index(&info, &index_name).is_none() {
         return Err(cancel_ddl_job(
             active,
@@ -917,8 +865,7 @@ pub(super) fn on_alter_table_set_region_split_policy(
         ));
     }
     tidb_ddl_build::table_info_build::set_region_split_policy(&mut info, &index_name, policy);
-    let schema_id = active.job.schema_id;
-    let write = update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, &mut info, true)?;
     // Go `preSplitAndScatterTable` with the job's scatter scope (`ScatterOff`
     // when unset).
     crate::pre_split::pre_split_and_scatter_by_job(txn.region_store().as_ref(), &active.job, &info, None);
@@ -990,10 +937,10 @@ pub(super) fn on_drop_table_or_view(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_drop_table_args)?;
-    let mut info = checked_job_table(txn, active, false)?.read().clone();
+    txn.set_job_args(&args);
+    let mut info = check_table_exist_and_cancel_non_exist_job(txn, active.job.schema_id, active)?;
     let action = active.job.type_;
     if action == ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW && info.materialized_view_shadow.is_none() {
         let error = tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
@@ -1004,7 +951,6 @@ pub(super) fn on_drop_table_or_view(
         return Err(cancel_ddl_job(active, error));
     }
 
-    let schema_id = active.job.schema_id;
     let original_state = active.job.schema_state;
     let write = match info.state {
         SchemaState::PUBLIC => {
@@ -1027,12 +973,12 @@ pub(super) fn on_drop_table_or_view(
                 materialized_view::check_drop_materialized_view_log_has_no_dependent_mvs(txn, active, &info)?;
             }
             info.state = SchemaState::WRITE_ONLY;
-            update_version_and_table_info(txn, active, schema_id, &mut info, original_state != SchemaState::WRITE_ONLY, start_ts)?
+            update_version_and_table_info(txn, active, &mut info, original_state != SchemaState::WRITE_ONLY)?
         }
         SchemaState::WRITE_ONLY => {
             // write only -> delete only
             info.state = SchemaState::DELETE_ONLY;
-            update_version_and_table_info(txn, active, schema_id, &mut info, original_state != SchemaState::DELETE_ONLY, start_ts)?
+            update_version_and_table_info(txn, active, &mut info, original_state != SchemaState::DELETE_ONLY)?
         }
         SchemaState::DELETE_ONLY => {
             info.state = SchemaState::NONE;
@@ -1042,22 +988,10 @@ pub(super) fn on_drop_table_or_view(
                 &active.job.schema_name.to_string(),
                 &[LabelRuleTable::from_table_info(&info)],
             );
+            args.write().old_partition_ids = old_partition_ids.clone();
             let mut extra_infos = materialized_view::update_materialized_view_base_info_on_drop(txn, &active.job, &info)?;
-            let write = update_version_and_table_infos(
-                txn,
-                active,
-                schema_id,
-                &mut info,
-                &mut extra_infos,
-                original_state != SchemaState::NONE,
-                start_ts,
-                // Go `SetSchemaDiffForDropTable`: the affected options update
-                // the placement rule cache.
-                |diff| {
-                    diff.affected_options =
-                        super::partition::build_placement_affects(&old_partition_ids, &old_partition_ids).into();
-                },
-            )?;
+            let should_update_version = original_state != SchemaState::NONE;
+            let write = update_version_and_table_infos(txn, active, &mut info, &mut extra_infos, should_update_version)?;
             drop_table_meta(txn, active, &info)?;
             // Finish this job.
             active.job.finish_table_job(
@@ -1137,72 +1071,77 @@ pub(super) fn check_table_info_or_cancel(
     check_table_info_valid(info).map_err(|error| cancel_ddl_job(active, error))
 }
 
-pub(super) fn checked_job_table(
-    txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    require_public: bool,
-) -> Result<GoShared<TableInfo>, DdlPlanError> {
+/// Go `getTableInfo` over the job's mutator: the table, or Go's
+/// database / table not-exists error.
+pub(super) fn get_table_info(txn: &mut JobTxn<'_>, table_id: i64, schema_id: i64) -> Result<TableInfo, DdlPlanError> {
     let meta = txn.meta();
-    let table = match meta.table(active.job.schema_id, active.job.table_id) {
-        Ok(table) => table,
-        Err(tidb_meta::MetaError::DatabaseNotExists) => {
-            return Err(cancel_ddl_job(
-                active,
-                DdlPlanError::from(
-                    tidb_dbterror::CLASS_SCHEMA
-                        .new_std(tidb_errno::errcode::ErrBadDB)
-                        .generate(format!(
-                            "Unknown database '(Schema ID {})'",
-                            active.job.schema_id
-                        )),
-                ),
-            ));
+    match meta.table(schema_id, table_id) {
+        Ok(Some(table)) => Ok(table),
+        Ok(None) => Err(DdlPlanError::from(
+            tidb_infoschema::err_table_not_exists(&format!("(Schema ID {schema_id})"), &format!("(Table ID {table_id})")),
+        )),
+        Err(tidb_meta::MetaError::DatabaseNotExists) => Err(DdlPlanError::from(
+            tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
+                .gen_with_stack_by_args(&[format!("(Schema ID {schema_id})").into()]),
+        )),
+        Err(error) => Err(job_meta_error(&meta, error)),
+    }
+}
+
+/// Go `getTableInfoAndCancelNonExistJob`: the table, or Go's not-exists
+/// error with the job cancelled.
+pub(super) fn get_table_info_and_cancel_non_exist_job(
+    txn: &mut JobTxn<'_>,
+    job: &mut Job,
+    table_id: i64,
+    schema_id: i64,
+) -> Result<TableInfo, DdlPlanError> {
+    get_table_info(txn, table_id, schema_id).inspect_err(|error| {
+        if is_not_exists(error) {
+            job.state = JobState::CANCELLED;
         }
-        Err(error) => return Err(job_meta_error(&meta, error)),
-    };
-    let table = table.map(GoShared::new).ok_or_else(|| {
-        cancel_ddl_job(
-            active,
-            DdlPlanError::from(
-                tidb_dbterror::CLASS_SCHEMA
-                    .new_std(tidb_errno::errcode::ErrNoSuchTable)
-                    .generate(format!(
-                        "Table '(Schema ID {}).(Table ID {})' doesn't exist",
-                        active.job.schema_id, active.job.table_id
-                    )),
-            ),
-        )
-    })?;
-    let shared = table;
-    let table = shared.read();
+    })
+}
+
+pub(super) fn is_not_exists(error: &DdlPlanError) -> bool {
+    error.equal(&tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS)
+        || error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS)
+}
+
+/// Go `GetTableInfoAndCancelFaultJob`: the job's table, which must be public.
+pub(super) fn get_table_info_and_cancel_fault_job(
+    txn: &mut JobTxn<'_>,
+    schema_id: i64,
+    active: &mut ActiveDdlJob,
+) -> Result<TableInfo, DdlPlanError> {
+    let table = check_table_exist_and_cancel_non_exist_job(txn, schema_id, active)?;
+    if table.state != SchemaState::PUBLIC {
+        let message = format!("table {} is not in public, but {}", table.name, table.state);
+        return Err(cancel_ddl_job(active, tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack(message)));
+    }
+    Ok(table)
+}
+
+/// Go `checkTableExistAndCancelNonExistJob`.
+pub(super) fn check_table_exist_and_cancel_non_exist_job(
+    txn: &mut JobTxn<'_>,
+    schema_id: i64,
+    active: &mut ActiveDdlJob,
+) -> Result<TableInfo, DdlPlanError> {
+    let table_id = active.job.table_id;
+    let table = get_table_info_and_cancel_non_exist_job(txn, &mut active.job, table_id, schema_id)?;
     // Check if table name is renamed.
     if !active.job.table_name.is_empty()
         && table.name.lowercase() != active.job.table_name.to_string()
         && active.job.type_ != ActionType::ACTION_REPAIR_TABLE
     {
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(
-                tidb_dbterror::CLASS_SCHEMA
-                    .new_std(tidb_errno::errcode::ErrNoSuchTable)
-                    .generate(format!(
-                        "Table '{}.{}' doesn't exist",
-                        active.job.schema_name, active.job.table_name
-                    )),
-            ),
-        ));
+        let error = tidb_infoschema::err_table_not_exists(
+            &active.job.schema_name.to_string(),
+            &active.job.table_name.to_string(),
+        );
+        return Err(cancel_ddl_job(active, error));
     }
-    if require_public && table.state != SchemaState::PUBLIC {
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_STATE.generate(format!(
-                "table {} is not in public, but {}",
-                table.name, table.state
-            ))),
-        ));
-    }
-    drop(table);
-    Ok(shared)
+    Ok(table)
 }
 
 /// Go `getTableInfo` over `jobCtx.metaMut`, a missing schema or table

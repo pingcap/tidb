@@ -114,15 +114,13 @@ impl<E: ExecutorStore> Executor<'_, E> {
 pub(super) fn on_alter_table_mode(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     // Go leaves the job running when its arguments do not decode.
     let args = tidb_model::get_alter_table_mode_args(&mut active.job)
         .map_err(|error| DdlPlanError::Encode(error.to_string()))?
         .ok_or_else(|| DdlPlanError::Encode("alter table mode job has nil args".to_owned()))?;
     let target = args.read().table_mode.get();
-    let mut info = checked_job_table(txn, active, false)?.read().clone();
-    let schema_id = active.job.schema_id;
+    let mut info = check_table_exist_and_cancel_non_exist_job(txn, active.job.schema_id, active)?;
     match info.mode {
         tidb_model::TableMode::NORMAL
         | tidb_model::TableMode::IMPORT
@@ -140,7 +138,7 @@ pub(super) fn on_alter_table_mode(
             }
             info.mode = target;
             let write =
-                update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
+                update_version_and_table_info(txn, active, &mut info, true)?;
             Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
         }
         mode => Err(cancel_ddl_job(
@@ -157,13 +155,7 @@ pub(super) fn on_refresh_meta(
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     tidb_model::get_refresh_meta_args(&mut active.job)
         .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?;
-    let diff = SchemaDiff {
-        action_type: active.job.type_,
-        schema_id: active.job.schema_id,
-        table_id: active.job.table_id,
-        ..SchemaDiff::default()
-    };
-    let write = schema_version_write(txn, active, diff, Vec::new())?;
+    let write = update_schema_version(txn, active, &[])?;
     active.job.state = JobState::DONE;
     active.job.schema_state = SchemaState::PUBLIC;
     Ok(action_step(write))

@@ -16,7 +16,7 @@
 //! `ENGINE_ATTRIBUTE`, which names its storage class.
 
 use super::alter_table::driver_refusal;
-use super::table::{finish_without_version, job_args, job_table, revertible_point, update_table_and_finish_job};
+use super::table::{finish_without_version, job_args, revertible_point, update_table_and_finish_job};
 use super::*;
 use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 use tidb_ddl_build::storage_class_interval::{
@@ -31,14 +31,13 @@ use tidb_log::{Field, Value as LogValue};
 pub(super) fn on_modify_table_engine_attribute(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_modify_table_engine_attribute_args)?;
     let engine_attribute = args.read().engine_attribute.get().to_string();
     let interval_recalculation = active.job.type_ == ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL;
     let attribute = tidb_model::parse_engine_attribute_from_string(&engine_attribute)
         .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error)))?;
-    let mut info = job_table(txn, active)?;
+    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let table_fields = [
         Field::new("tableID", LogValue::I64(info.id)),
         Field::string("table", info.name.original()),
@@ -106,7 +105,7 @@ pub(super) fn on_modify_table_engine_attribute(
         on_alter_table_storage_class_settings(attribute.storage_class.as_ref(), &mut info)
             .map_err(|error| cancel_ddl_job(active, error))?;
     }
-    update_table_and_finish_job(txn, active, info, start_ts)
+    update_table_and_finish_job(txn, active, info)
 }
 
 /// Go `onAlterTableStorageClassSettings`.

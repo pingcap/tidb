@@ -141,7 +141,7 @@ fn check_drop_index(
     ),
     DdlPlanError,
 > {
-    let stored = checked_job_table(txn, active, false)?.read().clone();
+    let stored = check_table_exist_and_cancel_non_exist_job(txn, active.job.schema_id, active)?;
     let args = job_args(active, tidb_model::get_drop_index_args)?;
     let schema = active.job.schema_name.to_string();
     let mut indexes = Vec::new();
@@ -222,7 +222,6 @@ pub(super) fn drop_index_infos(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     info: &mut TableInfo,
     indexes: &[GoShared<IndexInfo>],
-    start_ts: u64,
 ) -> Result<(super::DdlWrite, Vec<i64>), DdlPlanError> {
     let index_ids: Vec<i64> = indexes.iter().map(|index| index.read().id).collect();
     for index_id in &index_ids {
@@ -231,7 +230,7 @@ pub(super) fn drop_index_infos(
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockExceedErrorLimit").is_some_and(|val| val.bool()) {
         panic!("panic test in cancelling add index");
     }
-    let write = update_version_and_table_info(txn, active, active.job.schema_id, info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, info, true)?;
     if indexes[0].read().is_columnar_index() {
         sync_dropped_columnar_index(info.id);
     }
@@ -243,7 +242,6 @@ pub(super) fn on_drop_index(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let (stored, checked) = check_drop_index(catalog, txn, active)?;
     let indexes = match checked {
@@ -267,7 +265,6 @@ pub(super) fn on_drop_index(
             .gen_with_stack_by_args(&["Drop Index".into()])
             .into());
     }
-    let database_id = active.job.schema_id;
     let mut info = stored.clone_like_go();
     let indexes: Vec<GoShared<IndexInfo>> = indexes
         .iter()
@@ -278,7 +275,7 @@ pub(super) fn on_drop_index(
     if !active.job.is_rollingback() && active.job.is_revertible_sub_job() {
         active.job.mark_non_revertible();
         active.job.schema_state = original_state;
-        let write = update_version_and_table_info(txn, active, database_id, &mut info, false, start_ts)?;
+        let write = update_version_and_table_info(txn, active, &mut info, false)?;
         return Ok(action_step(write));
     }
     let next = match original_state {
@@ -300,12 +297,12 @@ pub(super) fn on_drop_index(
             index.write().state = next;
         }
         active.job.schema_state = next;
-        let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+        let write = update_version_and_table_info(txn, active, &mut info, true)?;
         return Ok(action_step(write));
     }
     // Delete-reorganization -> absent.
     let first = indexes[0].read().clone_like_go();
-    let (write, index_ids) = drop_index_infos(txn, active, &mut info, &indexes, start_ts)?;
+    let (write, index_ids) = drop_index_infos(txn, active, &mut info, &indexes)?;
     active.job.finish_table_job(
         JobState::DONE,
         SchemaState::NONE,

@@ -369,12 +369,7 @@ pub(super) fn versioned_object_write(
 ) -> Result<DdlWrite, DdlPlanError> {
     let meta = txn.meta();
     write(&meta).map_err(|error| job_meta_error(&meta, error))?;
-    let diff = SchemaDiff {
-        action_type: active.job.type_,
-        schema_id: active.job.schema_id,
-        ..SchemaDiff::default()
-    };
-    schema_version_write(txn, active, diff, Vec::new())
+    update_schema_version(txn, active, &[])
 }
 
 /// Go `updateExistPlacementPolicy`'s bundles: those of every object naming

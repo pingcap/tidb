@@ -339,7 +339,7 @@ pub mod truncate;
 mod ttl;
 mod rollingback;
 pub use job_worker::transit_one_job_step;
-use schema_version::{set_schema_diff_for_multi_infos, set_schema_version, update_schema_version};
+use schema_version::{set_schema_diff_for_multi_infos, update_schema_version};
 pub(crate) mod recover_table;
 pub use recover_table::{
     get_drop_or_truncate_table_info_from_jobs_by_store, get_gc_safe_point, get_recover_snapshot_ts, DdlStepWorker,
@@ -528,28 +528,6 @@ pub fn job_only_write(ddl_job_id: i64, mutations: Vec<BufferMutation>) -> DdlWri
         placement_bundles: Vec::new(),
         resource_group_update: None,
     }
-}
-
-/// The write of a step that published `diff` under `schema_version` (the
-/// answer of `update_schema_version`).
-fn versioned_write(ddl_job_id: i64, mutations: Vec<BufferMutation>, schema_version: i64, diff: SchemaDiff) -> DdlWrite {
-    DdlWrite {
-        schema_version,
-        diff,
-        ..job_only_write(ddl_job_id, mutations)
-    }
-}
-
-/// Go `updateSchemaVersion` as a step's whole write: `diff` under a new
-/// version, beside `mutations`.
-fn schema_version_write(
-    txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    diff: SchemaDiff,
-    mutations: Vec<BufferMutation>,
-) -> Result<DdlWrite, DdlPlanError> {
-    let (schema_version, diff) = update_schema_version(&txn.meta(), active, diff)?;
-    Ok(versioned_write(active.job.id, mutations, schema_version, diff))
 }
 
 fn job_control_step(job: &Job) -> PersistedDdlActionStep {
@@ -1101,6 +1079,10 @@ use placement_policy::{
 pub(crate) use placement_policy::placement_ignored_note;
 pub use schema::database_charset_collation;
 use schema::{check_schema_exist_and_cancel_not_exist_job, job_schema};
-use table::{check_table_info_or_cancel, checked_job_table, stored_table_by_ids};
+use table::{
+    check_table_exist_and_cancel_non_exist_job, check_table_info_or_cancel, get_table_info,
+    get_table_info_and_cancel_fault_job, get_table_info_and_cancel_non_exist_job, is_not_exists, stored_table_by_ids,
+    update_table, update_version_and_table_info_with_check, update_version_and_table_infos,
+};
 use ttl::check_drop_column_with_ttl_config;
 pub(crate) use executor_alter::Executor;

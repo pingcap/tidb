@@ -115,7 +115,7 @@ fn check_add_column(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<Result<AddColumnTarget, (bool, DdlPlanError)>, DdlPlanError> {
-    let info = checked_job_table(txn, active, true)?.read().clone();
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let args = job_args(active, tidb_model::get_table_column_args)?;
     let (name, if_not_exists, position) = {
         let args = args.read();
@@ -234,7 +234,7 @@ fn acquire_mlog_base_mv_refresh_lock(
         return Ok(());
     };
     let base_id = log.read().base_table_id;
-    let base = super::materialized_view::get_table_info(txn, base_id, active.job.schema_id)?;
+    let base = get_table_info(txn, base_id, active.job.schema_id)?;
     if base.materialized_view.is_none() {
         return Ok(());
     }
@@ -283,11 +283,10 @@ pub(super) fn on_add_column(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
     worker: &DdlStepWorker,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     if active.job.is_rollingback() {
-        return drop_column::on_drop_column(txn, catalog, active, start_ts);
+        return drop_column::on_drop_column(txn, catalog, active);
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/errorBeforeDecodeArgs").is_some_and(|val| val.bool()) {
         return Err(DdlPlanError::plain_refusal("occur an error before decode args"));
@@ -360,7 +359,6 @@ pub(super) fn on_add_column(
             added
         }
     };
-    let database_id = active.job.schema_id;
     let original_state = column.read().state;
     let next = match original_state {
         SchemaState::NONE => SchemaState::DELETE_ONLY,
@@ -391,7 +389,7 @@ pub(super) fn on_add_column(
     if matches!(next, SchemaState::DELETE_ONLY | SchemaState::PUBLIC) {
         check_table_info_or_cancel(active, &mut info)?;
     }
-    let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, &mut info, true)?;
     if next != SchemaState::PUBLIC {
         active.job.schema_state = next;
         if next == SchemaState::WRITE_REORGANIZATION {
@@ -416,7 +414,6 @@ pub(super) fn on_add_column(
 pub(super) fn rollingback_add_column(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let AddColumnTarget { mut info, column, .. } =
         check_add_column(txn, active)?.map_err(|(_, error)| error)?;
@@ -437,14 +434,7 @@ pub(super) fn rollingback_add_column(
             ..tidb_model::TableColumnArgs::default()
         },
     );
-    let database_id = active.job.schema_id;
-    let write = update_version_and_table_info(txn,
-        active,
-        database_id,
-        &mut info,
-        original_state != SchemaState::DELETE_ONLY,
-        start_ts,
-    )?;
+    let write = update_version_and_table_info(txn, active, &mut info, original_state != SchemaState::DELETE_ONLY)?;
     active.job.state = JobState::ROLLINGBACK;
     Ok(PersistedDdlActionStep {
         write,

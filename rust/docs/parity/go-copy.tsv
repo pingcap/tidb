@@ -12,14 +12,9 @@ code	tidb-ddl-build::convert tidb-table::convert_column_value	42
 code	tidb-ddl-build::from_kv tidb-executor::new	44
 code	tidb-ddl-build::new tidb-ddl::stored_partition_spec	43
 code	tidb-ddl::alter_materialized_view_steps tidb-ddl::drop_materialized_view_target	101
-code	tidb-ddl::check_and_build_index_info tidb-planner::update_assignment_targets_table	41
 code	tidb-ddl::do_modify_column_index_reorg tidb-ddl::do_modify_column_type_with_data	635
-code	tidb-ddl::get_modifiable_column_job tidb-planner::update_assignment_targets_table	42
 code	tidb-ddl::index_contains_other_reorg tidb-planner::rebuild_table_scan	43
-code	tidb-ddl::on_create_materialized_view tidb-ddl::on_create_materialized_view_log	155	Go writes onCreateMaterializedView and onCreateMaterializedViewLog out as two steps with different checks
-code	tidb-ddl::on_recover_schema tidb-ddl::on_recover_table	240
-code	tidb-ddl::on_reorganize_partition tidb-ddl::rollback_like_drop_partition	101
-code	tidb-ddl::plan_persisted_check_constraint_job_step tidb-planner::update_assignment_targets_table	41
+code	tidb-ddl::on_recover_schema tidb-ddl::on_recover_table	199
 code	tidb-ddl::prepare_executor_job tidb-infoschema::table_info_by_id	42
 code	tidb-ddl::split_subtask_meta_for_one_kv_meta_group tidb-dxf-importinto::split_for_one_subtask	99
 code	tidb-ddl::stage tidb-session::apply	77
@@ -406,7 +401,6 @@ name	configure_tiflash_pd_for_table	2
 name	convert_handle	2
 name	convert_kill_flag	2
 name	cpu_quota_to_gomaxprocs	2
-name	create_table_args	2
 name	ctx_error	2
 name	datum_equals	2
 name	datum_i64	2
@@ -1027,7 +1021,6 @@ text	grpc-connection-count should be greater than 0	2
 text	grpc-keepalive-timeout should be at least 0.05, but got	2
 text	has already been registered	2
 text	ignore_plan_cache hint used in SQL query	2
-text	in 'generated column function	2
 text	infoSyncer is not initialized	2
 text	ingest parameter metadata is unavailable from this storage owner	2
 text	invalid bytes to decode value	2	client-go keeps its own util/codec beside pkg/util/codec
@@ -1359,10 +1352,11 @@ words	tidb-ddl-build::validate_global_index_with_generated_columns tidb-ddl-buil
 words	tidb-ddl-ingest::create_dir tidb-disk::create_dir_all_0750	6
 words	tidb-ddl-ingest::create_dir tidb-extsort::create_sort_directory	6
 words	tidb-ddl::check_request@foreign_key.rs tidb-ddl::check_request@modify_column.rs	15
+words	tidb-ddl::drop_table_meta tidb-ddl::rollback_create_materialized_view	30	Go writes the two sequences apart: onDropTableOrView's last step and rollbackCreateMaterializedView, with their own log lines
 words	tidb-ddl::expr_contains_column_ref tidb-session::has_stale_read	9
 words	tidb-ddl::internal_ddl_context tidb-ddl::split_context	2
 words	tidb-ddl::masking_policy_type_from_expr tidb-model::new	9
-words	tidb-ddl::on_drop_index tidb-ddl::plan_rollback_add_index	47
+words	tidb-ddl::on_drop_index tidb-ddl::plan_rollback_add_index	46
 words	tidb-ddl::set_analyze_state@analyze.rs tidb-ddl::set_analyze_state@modify_column.rs	4
 words	tidb-disjointset::write tidb-set::hash	9
 words	tidb-disk::create_dir_all_0750 tidb-extsort::create_sort_directory	6

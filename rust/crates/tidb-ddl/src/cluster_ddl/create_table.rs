@@ -583,16 +583,8 @@ pub(super) fn publish_new_object(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
     info: &TableInfo,
-    old_table_id: i64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let diff = SchemaDiff {
-        action_type: active.job.type_,
-        schema_id: active.job.schema_id,
-        table_id: info.id,
-        old_table_id,
-        ..SchemaDiff::default()
-    };
-    let mut write = schema_version_write(txn, active, diff, Vec::new())?;
+    let mut write = update_schema_version(txn, active, &[])?;
     write.created_id = Some(info.id);
     Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info.clone()))
 }
@@ -608,6 +600,7 @@ pub(super) fn on_create_table(
         return Err(DdlPlanError::plain_refusal("mock do job error"));
     }
     let args = job_args(active, tidb_model::get_create_table_args)?;
+    txn.set_job_args(&args);
     let (handle, fk_check) = {
         let args = args.read();
         (args_table(&args)?, args.fk_check.get())
@@ -617,10 +610,10 @@ pub(super) fn on_create_table(
         return create_table_with_foreign_keys(txn, catalog, active, &handle, fk_check, start_ts);
     }
     let bundles = create_table(txn, catalog, active, &mut info, fk_check, start_ts)?;
-    let mut step = publish_new_object(txn, active, &info, 0)?;
+    *handle.write() = info.clone();
+    let mut step = publish_new_object(txn, active, &info)?;
     step.write.placement_bundles = bundles;
     async_notify_event(txn, SchemaChangeEvent::create_table(info.clone_like_go()), &active.job, NO_SUB_JOB)?;
-    *handle.write() = info;
     Ok(step)
 }
 
@@ -634,14 +627,14 @@ fn create_table_with_foreign_keys(
     fk_check: bool,
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let schema_id = active.job.schema_id;
     let mut info = handle.read().clone();
     let mut step = match info.state {
         // When BR restores a table, its state is public.
         SchemaState::NONE | SchemaState::PUBLIC => {
             let bundles = create_table(txn, catalog, active, &mut info, fk_check, start_ts)?;
             info.state = SchemaState::DELETE_ONLY;
-            let mut write = update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
+            handle.write().state = info.state;
+            let mut write = update_version_and_table_info(txn, active, &mut info, true)?;
             write.placement_bundles = bundles;
             active.job.schema_state = SchemaState::DELETE_ONLY;
             action_step(write)
@@ -649,7 +642,8 @@ fn create_table_with_foreign_keys(
         // `WriteOnly` is the state older versions left mid-job.
         SchemaState::DELETE_ONLY | SchemaState::WRITE_ONLY => {
             info.state = SchemaState::PUBLIC;
-            let write = update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
+            handle.write().state = info.state;
+            let write = update_version_and_table_info(txn, active, &mut info, true)?;
             async_notify_event(txn, SchemaChangeEvent::create_table(info.clone_like_go()), &active.job, NO_SUB_JOB)?;
             finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info.clone())
         }
@@ -674,7 +668,6 @@ pub(super) fn on_create_tables(
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_batch_create_table_args)?;
-    let schema_id = active.job.schema_id;
     let batch: Vec<_> = args.read().tables.get().iter_deref().collect();
     let mut placement_bundles = Vec::new();
     let mut table_infos = Vec::with_capacity(batch.len());
@@ -694,26 +687,7 @@ pub(super) fn on_create_tables(
         *handle.write() = info.clone();
         table_infos.push(info);
     }
-    // Go `SetSchemaDiffForCreateTables`: one `AffectedOption` per created
-    // table, through which every peer's infoschema applies the batch.
-    let affected_options: Vec<_> = table_infos
-        .iter()
-        .map(|info| AffectedOption {
-            schema_id,
-            old_schema_id: schema_id,
-            table_id: info.id,
-            old_table_id: info.id,
-            ..AffectedOption::default()
-        })
-        .collect();
-    let diff = SchemaDiff {
-        action_type: active.job.type_,
-        schema_id,
-        table_id: active.job.table_id,
-        affected_options: affected_options.into(),
-        ..SchemaDiff::default()
-    };
-    let mut write = schema_version_write(txn, active, diff, Vec::new())?;
+    let mut write = update_schema_version(txn, active, &[])?;
     write.placement_bundles = placement_bundles;
     for (position, info) in table_infos.iter().enumerate() {
         async_notify_event(txn, SchemaChangeEvent::create_table(info.clone_like_go()), &active.job, position as i64)?;
@@ -740,9 +714,9 @@ pub(super) fn on_create_view(
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let schema_id = active.job.schema_id;
     let args = job_args(active, tidb_model::get_create_table_args)?;
-    let (handle, or_replace, old_view_id) = {
+    let (handle, or_replace) = {
         let args = args.read();
-        (args_table(&args)?, args.on_exist_replace.get(), args.old_view_table_id.get())
+        (args_table(&args)?, args.on_exist_replace.get())
     };
     let mut info = handle.read().clone();
     let old_table_id = find_table_id_by_name(catalog, schema_id, info.name.lowercase());
@@ -760,11 +734,8 @@ pub(super) fn on_create_view(
     info.state = SchemaState::PUBLIC;
     info.update_ts = start_ts;
     create_table_or_view_with_check(txn, active, &mut info).map_err(|error| cancel_ddl_job(active, error))?;
-    // Go `SetSchemaDiffForCreateView`.
-    let replaced = if or_replace && old_view_id > 0 { old_view_id } else { 0 };
-    let step = publish_new_object(txn, active, &info, replaced)?;
-    *handle.write() = info;
-    Ok(step)
+    *handle.write() = info.clone();
+    publish_new_object(txn, active, &info)
 }
 
 /// Go `findTableIDByName`: the step's schema is always at the version its
