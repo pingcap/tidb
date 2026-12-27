@@ -1306,7 +1306,7 @@ where
         let mut se: Option<(Arc<tidb_ddl_session::DynPool>, Arc<dyn tidb_ddl_session::SessionContext>)> =
             None;
         let trace_ctx = tidb_traceevent::recorded_context(&tikv_client::trace::TraceContext::new());
-        while !stop.load(Ordering::Acquire) {
+        let schedule = || while !stop.load(Ordering::Acquire) {
             // The wake generation is read BEFORE the jobs are loaded: a job
             // submitted while this pass runs bumps it, and the wait below then
             // returns at once instead of sleeping a whole interval with the
@@ -1365,6 +1365,10 @@ where
                 Ok(jobs) => {
                     for (reorg_job, job_w) in jobs {
                         let job = job_w.job.as_ref().expect("loaded job").read().clone();
+                        tidb_intest::assert_with_message(
+                            job.version > tidb_model::JobVersion::default(),
+                            "job version should be greater than 0",
+                        );
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
@@ -1555,6 +1559,12 @@ where
                     break;
                 }
             }
+        };
+        // Go `s.wg.RunWithLog(s.scheduleLoop)`: a panic ends the loop alone;
+        // the rest runs until `close`.
+        tidb_logutil::run_with_log(schedule);
+        if !stop.load(Ordering::Acquire) {
+            let _ = stopped.recv();
         }
         if let Some((pool, sess_ctx)) = se {
             pool.put(sess_ctx);
