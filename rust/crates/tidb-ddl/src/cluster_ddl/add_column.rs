@@ -456,3 +456,115 @@ pub(super) fn rollingback_add_column(
         reorg: None,
     })
 }
+
+/// Go `checkAndCreateNewColumn` and `CheckAfterPositionExists`. `None` when
+/// the column exists and `if_not_exists` notes so.
+#[allow(clippy::too_many_arguments)]
+fn check_and_create_new_column(
+    info: &TableInfo,
+    ident: &tidb_model::Ident,
+    column: &tidb_ast::ColumnDef,
+    built_type: Option<&tidb_datatype::FieldType>,
+    position: &tidb_ast::ColumnPosition,
+    if_not_exists: bool,
+    context: &dyn DdlSessionContext,
+) -> Result<Option<tidb_model::ColumnInfo>, DdlPlanError> {
+    let schema = ident.schema.original();
+    check_unsupported_column_constraint(column, schema, ident.name.original())?;
+    // Go `table.FindCol`: `strings.EqualFold(col.Name.O, name)`, so `s`
+    // finds an existing `ſ` here although CREATE TABLE keys by `.L`.
+    if info.columns.iter_deref().any(|candidate| {
+        tidb_hack::GoCaseCompare::go_equal_fold(candidate.read().name.original(), &column.name)
+    }) {
+        let error = tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
+            .gen_with_stack_by_args(&[column.name.clone().into()]);
+        if if_not_exists {
+            context.append_sql_warn(crate::real_tikv_ddl::ddl_note(error));
+            return Ok(None);
+        }
+        return Err(error.into());
+    }
+    tidb_ddl_build::check_too_long_identifier(&column.name)
+        .map_err(DdlPlanError::from_mysql_error)?;
+    // An admission refusal already carries Go's own error number (8200 for
+    // `ErrUnsupportedDDLOperation`); wrapping it as an encode failure both
+    // flattened that to the generic 1105 and prefixed the client's message
+    // with "catalog encode failed", which names an internal step the
+    // statement never reached.
+    let appended = info.columns.len();
+    let destination = locate_offset_to_move(appended, position, info)?;
+    // Go `checkDependedColExist`: a generated column reads only visible
+    // columns.
+    let generated_namespace = info
+        .columns
+        .iter_deref()
+        .map(|column| column.read().clone_like_go())
+        .filter(|column| !column.hidden)
+        .collect::<Vec<_>>();
+    let added = tidb_ddl_build::table_info_build::build_added_column(
+        schema,
+        info.name.original(),
+        column,
+        built_type,
+        &info.charset,
+        &info.collate,
+        &context.metabuild_context(),
+        context.enable_check_constraint(),
+        &generated_namespace,
+    )
+    .map_err(DdlPlanError::Admission)?;
+    // Go `verifyColumnGenerationSingle`: a generated column it reads must
+    // come before the new column's position.
+    if added.is_generated()
+        && info.columns.iter_deref().any(|existing| {
+            let existing = existing.read();
+            existing.is_generated()
+                && usize::try_from(existing.offset).is_ok_and(|offset| offset >= destination)
+                && added.dependences.contains(existing.name.lowercase())
+        })
+    {
+        return Err(coded_refusal(
+            &tidb_dbterror::ERR_GENERATED_COLUMN_NON_PRIOR,
+            "Generated column can refer only to generated columns defined prior to it.",
+        ));
+    }
+    add_column::check_unsupported_charset_for_tiflash(info, &added)?;
+    Ok(Some(added))
+}
+
+/// Go `checkUnsupportedColumnConstraint`: the column options ADD COLUMN
+/// refuses, checked before the column's name.
+fn check_unsupported_column_constraint(
+    column: &tidb_ast::ColumnDef,
+    schema: &str,
+    table: &str,
+) -> Result<(), DdlPlanError> {
+    for option in &column.options {
+        let constraint = match option {
+            tidb_ast::ColumnOption::AutoIncrement => "AUTO_INCREMENT",
+            tidb_ast::ColumnOption::InlineKey(key) => match key.kind {
+                tidb_ast::InlineKeyKind::Primary { .. } => "PRIMARY KEY",
+                tidb_ast::InlineKeyKind::Unique => "UNIQUE KEY",
+            },
+            tidb_ast::ColumnOption::AutoRandom(_) => {
+                // `ErrInvalidAutoRandom.GenWithStackByArgs(AutoRandomAlterAddColumn)`.
+                return Err(coded_refusal(
+                    &tidb_dbterror::ERR_INVALID_AUTO_RANDOM,
+                    format!(
+                        "Invalid auto random: unsupported add column '{}' constraint AUTO_RANDOM when altering '{schema}.{table}'",
+                        column.name
+                    ),
+                ));
+            }
+            _ => continue,
+        };
+        return Err(coded_refusal(
+            &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMN,
+            format!(
+                "unsupported add column '{}' constraint {constraint} when altering '{schema}.{table}'",
+                column.name
+            ),
+        ));
+    }
+    Ok(())
+}

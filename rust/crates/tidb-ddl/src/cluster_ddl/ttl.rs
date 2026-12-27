@@ -72,3 +72,16 @@ pub(super) fn on_ttl_info_change(
     }
     update_table_and_finish_job(txn, active, info, start_ts)
 }
+
+/// Go `checkDropColumnWithTTLConfig` (`pkg/ddl/ttl.go`).
+pub(super) fn check_drop_column_with_ttl_config(info: &TableInfo, col_name: &str) -> Result<(), DdlPlanError> {
+    if let Some(ttl) = &info.ttl_info {
+        if ttl.read().column_name.lowercase() == col_name {
+            return Err(coded_refusal(
+                &tidb_dbterror::ERR_TTL_COLUMN_CANNOT_DROP,
+                format!("Cannot drop column '{col_name}': needed in TTL config"),
+            ));
+        }
+    }
+    Ok(())
+}

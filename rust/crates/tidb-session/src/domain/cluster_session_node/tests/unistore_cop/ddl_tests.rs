@@ -3262,12 +3262,15 @@ fn label_rule_ddl_writes_the_nodes_label_manager() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1018)).unwrap();
     session.node_conn().execute_write("USE test").unwrap();
-    // Go `label.NewRuleID`: a keyspace's rules carry its id.
-    let keyspace = stack.opener.store().store().keyspace().context_keyspace_id();
-    let rule = |object: &str| match keyspace.filter(|_| tidb_config_kerneltype::is_next_gen()) {
-        Some(id) => format!("keyspace/{id}/schema/{object}"),
-        None => format!("schema/{object}"),
+    // The stored rule's ID names the store's keyspace; the reader shows it
+    // without (Go `label.RestoreRuleID`).
+    let codec = stack.opener.store().store().keyspace();
+    let manager = tidb_domain_infosync::label_manager::label_rule_manager();
+    let stored = |table: &str, partition: &str| {
+        let id = tidb_ddl_label::new_rule_id(&codec, "test", table, partition);
+        manager.get_label_rules(&[id.clone()]).unwrap().remove(&id)
     };
+    let rule = |object: &str| format!("schema/{object}");
     session
         .node_conn()
         .execute_write(
@@ -3296,6 +3299,12 @@ fn label_rule_ddl_writes_the_nodes_label_manager() {
             [rule("test/t1/p0"), "key-range".to_owned(), "\"k2=v2\"".to_owned()],
         ]
     );
+    // Another keyspace's rule of a table of the same name and ID is not shown.
+    let mut other = stored("t1", "").expect("the table's rule");
+    assert!(stored("t1", "p0").is_some());
+    other.id = "keyspace/7/schema/test/t1".to_owned();
+    manager.put_label_rule(&other).unwrap();
+    assert_eq!(attributes(&mut session).len(), 2);
     session
         .node_conn()
         .execute_write("RENAME TABLE t1 TO t2")
@@ -3311,6 +3320,7 @@ fn label_rule_ddl_writes_the_nodes_label_manager() {
             [rule("test/t2/p0"), "key-range".to_owned(), "\"k2=v2\"".to_owned()],
         ]
     );
+    assert!(stored("t1", "").is_none() && stored("t2", "").is_some());
     session
         .node_conn()
         .execute_write("ALTER TABLE t2 ATTRIBUTES=DEFAULT")
@@ -3352,8 +3362,8 @@ fn label_rule_ddl_writes_the_nodes_label_manager() {
         .execute_write("DROP DATABASE d2")
         .unwrap();
     assert_eq!(
-        tidb_domain_infosync::label_manager::label_rule_manager()
-            .get_label_rules(&[rule("d2/x")])
+        manager
+            .get_label_rules(&[tidb_ddl_label::new_rule_id(&codec, "d2", "x", "")])
             .unwrap()
             .len(),
         0
@@ -7370,13 +7380,9 @@ fn test_drop_schema_deletes_only_existing_label_rules() {
     rows(&mut tk, "alter table t1 attributes=\"merge_option=allow\"");
     rows(&mut tk, "alter table t1 partition p0 attributes=\"merge_option=deny\"");
     rows(&mut tk, "alter table t3 attributes=\"merge_option=deny\"");
-    let rule_id = |table: &str, partition: &str| {
-        if partition.is_empty() {
-            format!("schema/drop_db/{table}")
-        } else {
-            format!("schema/drop_db/{table}/{partition}")
-        }
-    };
+    // The IDs of the rules in PD depend on the keyspace of the store.
+    let codec = stack.opener.store().store().keyspace();
+    let rule_id = |table: &str, partition: &str| tidb_ddl_label::new_rule_id(&codec, "drop_db", table, partition);
     let mut expected = vec![rule_id("t1", ""), rule_id("t1", "p0"), rule_id("t3", "")];
     // The existing rules are looked up in batches of 10000 tables and
     // partitions, so use enough partitions for two batches, with rules at the

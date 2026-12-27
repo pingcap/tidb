@@ -154,11 +154,7 @@ pub(super) fn on_add_check_constraint(
             {
                 let constraint = in_job.read();
                 for dependency in &constraint.constraint_cols {
-                    let public = info.columns.iter_deref().any(|column| {
-                        let column = column.read();
-                        column.state == SchemaState::PUBLIC && column.name.lowercase() == dependency.lowercase()
-                    });
-                    if !public {
+                    if info.find_public_column_by_name(dependency.lowercase()).is_none() {
                         // The table constraint depended on a non-existed column.
                         return Err(tidb_dbterror::ERR_TABLE_CHECK_CONSTRAINT_REFER_UNKNOWN
                             .gen_with_stack_by_args(&[

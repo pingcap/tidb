@@ -1026,6 +1026,101 @@ fn drop_database(txn: &mut JobTxn<'_>, active: &mut ActiveDdlJob, db_info: &DBIn
     Ok(())
 }
 
+/// Go `executor.CreateSchema`: the pair the options name, the last one of a
+/// kind winning, over `@@character_set_server` and `@@collation_server`. When
+/// the collation is not of the charset, the one the statement did not name
+/// gives way.
+pub fn database_charset_collation(
+    options: &[DatabaseOption],
+    context: &dyn DdlSessionContext,
+) -> Result<(String, String), DdlAdmissionError> {
+    let vars = context.ddl_reorg_vars();
+    let default_utf8mb4 = context.default_collation_for_utf8mb4();
+    let mut charset = vars.server_charset.as_str();
+    let mut collate = vars.server_collation.as_str();
+    let mut explicit_charset = false;
+    let mut explicit_collation = false;
+    for option in options {
+        match option {
+            DatabaseOption::CharacterSet(value) => {
+                charset = value;
+                explicit_charset = true;
+            }
+            DatabaseOption::Collate(value) => {
+                collate = value;
+                explicit_collation = true;
+            }
+            // Resolved when the statement is planned.
+            DatabaseOption::PlacementPolicy(_) => {}
+            // Go's loop has no case for them.
+            DatabaseOption::Encryption(_)
+            | DatabaseOption::SetTiFlashReplica { .. }
+            | DatabaseOption::ReadOnly(_) => {}
+        }
+    }
+    // The parser keeps the charset as written; Go's gives its registered name.
+    let canonical = tidb_charset::charset::charset_names(charset).map(|(name, _)| name);
+    if let Ok(name) = &canonical {
+        charset = name;
+    }
+    if !collate.is_empty() {
+        let owner = tidb_ddl_build::column_types::get_collation_by_name(collate)
+            .map_err(DdlAdmissionError::from_mysql_error)?
+            .charset_name;
+        if owner != charset {
+            if explicit_collation && !explicit_charset {
+                charset = "";
+            }
+            if !explicit_collation && explicit_charset {
+                collate = "";
+            }
+        }
+    }
+    if !explicit_collation && explicit_charset {
+        let default =
+            tidb_ddl_build::column_types::get_default_collation_for_utf8mb4(charset, default_utf8mb4);
+        if !default.is_empty() {
+            collate = default;
+        }
+    }
+    resolve_charset_collation(&[(charset, collate)], default_utf8mb4)
+        .map_err(DdlAdmissionError::from_mysql_error)
+}
+
 #[cfg(test)]
 #[path = "schema_internal_tests.rs"]
 mod schema_internal_tests;
+
+/// Go `meta.Mutator.ListTables` over `jobCtx.metaMut`.
+fn job_schema_tables(
+    txn: &mut JobTxn<'_>,
+    schema_id: i64,
+) -> Result<Vec<TableInfo>, DdlPlanError> {
+    let meta = txn.meta();
+    meta.tables(schema_id)
+        .map_err(|error| job_meta_error(&meta, error))
+}
+
+/// Go `meta.Mutator.GetDatabase` over `jobCtx.metaMut`.
+pub(super) fn job_schema(
+    txn: &mut JobTxn<'_>,
+    schema_id: i64,
+) -> Result<Option<GoShared<DBInfo>>, DdlPlanError> {
+    let meta = txn.meta();
+    meta.database(schema_id)
+        .map(|database| database.map(GoShared::new))
+        .map_err(|error| job_meta_error(&meta, error))
+}
+
+/// Go `checkSchemaExistAndCancelNotExistJob`.
+pub(super) fn check_schema_exist_and_cancel_not_exist_job(
+    txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+) -> Result<GoShared<DBInfo>, DdlPlanError> {
+    job_schema(txn, active.job.schema_id)?.ok_or_else(|| {
+        cancel_ddl_job(
+            active,
+            tidb_infoschema::infoschema_errors::ERR_DATABASE_DROP_EXISTS.gen_with_stack_by_args(&["".into()]),
+        )
+    })
+}

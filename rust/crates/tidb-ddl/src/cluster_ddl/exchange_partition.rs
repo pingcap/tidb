@@ -1050,3 +1050,208 @@ fn build_check_sql_condition_for_list_columns_partition(
     }
     buf.push(')');
 }
+
+fn exchange_refusal(proto: &'static TerrorError, message: impl Into<String>) -> DdlPlanError {
+    DdlPlanError::Admission(DdlAdmissionError::from_terror(
+        &proto.gen_with_stack(message.into()),
+    ))
+}
+
+/// Pinned Go `checkFieldTypeCompatible`.
+fn exchange_field_type_compatible(left: &FieldType, right: &FieldType) -> bool {
+    const COMPARED_FLAGS: u32 = FieldTypeFlags::UNSIGNED
+        | FieldTypeFlags::AUTO_INCREMENT
+        | FieldTypeFlags::NOT_NULL
+        | FieldTypeFlags::ZEROFILL
+        | FieldTypeFlags::BINARY
+        | FieldTypeFlags::PRI_KEY;
+    // Integer display widths may differ; a BIT length may not, even when both
+    // lengths take the same number of bytes.
+    let length_compatible = left.flen() == right.flen()
+        || (left.code() != tidb_datatype::FieldTypeCode::Bit && left.storage_length() != tidb_datatype::VAR_STORAGE_LEN);
+    left.code() == right.code()
+        && left.decimal() == right.decimal()
+        && left.charset_name() == right.charset_name()
+        && left.collation_name() == right.collation_name()
+        && length_compatible
+        && left.flags() & COMPARED_FLAGS == right.flags() & COMPARED_FLAGS
+        && left.elems_snapshot() == right.elems_snapshot()
+}
+
+fn exchange_tiflash_compatible(left: &TableInfo, right: &TableInfo) -> bool {
+    match (&left.tiflash_replica, &right.tiflash_replica) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            let left = left.read();
+            let right = right.read();
+            left.count == right.count
+                && left.available == right.available
+                && left.location_labels == right.location_labels
+        }
+        _ => false,
+    }
+}
+
+/// Go `checkExchangePartition`.
+fn check_exchange_partition(
+    partitioned: &TableInfo,
+    standalone: &TableInfo,
+) -> Result<(), DdlPlanError> {
+    if standalone.is_view() || standalone.is_sequence() {
+        return Err(exchange_refusal(
+            &tidb_dbterror::ERR_CHECK_NO_SUCH_TABLE,
+            "Can't open table",
+        ));
+    }
+    if partitioned.partition.is_none() {
+        return Err(exchange_refusal(
+            &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED,
+            "Partition management on a not partitioned table is not possible",
+        ));
+    }
+    if standalone.partition.is_some() {
+        return Err(exchange_refusal(
+            &tidb_dbterror::ERR_PARTITION_EXCHANGE_PART_TABLE,
+            format!(
+                "Table to exchange with partition is partitioned: '{}'",
+                standalone.name
+            ),
+        ));
+    }
+    if standalone.affinity.is_some() || partitioned.affinity.is_some() {
+        return Err(exchange_refusal(
+            &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL,
+            "Unsupported EXCHANGE PARTITION of a table with AFFINITY option",
+        ));
+    }
+    if !standalone.foreign_keys.is_empty() {
+        return Err(exchange_refusal(
+            &tidb_dbterror::ERR_PARTITION_EXCHANGE_FOREIGN_KEY,
+            format!(
+                "Table to exchange with partition has foreign key references: '{}'",
+                standalone.name
+            ),
+        ));
+    }
+    materialized_view::check_exchange_partition_materialized_view_constraints(partitioned, "partitioned table")
+        .and_then(|()| {
+            materialized_view::check_exchange_partition_materialized_view_constraints(standalone, "non-partitioned table")
+        })
+        .map_err(DdlPlanError::from_mysql_error)
+}
+
+/// Go `checkExchangePartitionTableDefCompatible`: whether a partitioned table
+/// and a table without partitions can exchange a partition.
+fn check_exchange_partition_table_def_compatible(partitioned: &TableInfo, standalone: &TableInfo) -> Result<(), DdlPlanError> {
+    if standalone.temp_table_type != tidb_model::TempTableType::NONE {
+        return Err(exchange_refusal(
+            &tidb_dbterror::ERR_PARTITION_EXCHANGE_TEMP_TABLE,
+            format!(
+                "Table to exchange with partition is temporary: '{}'",
+                standalone.name
+            ),
+        ));
+    }
+    let different_metadata = || exchange_refusal(
+        &tidb_dbterror::ERR_TABLES_DIFFERENT_METADATA,
+        "Tables have different definitions",
+    );
+    if partitioned.auto_random_bits != standalone.auto_random_bits
+        || partitioned.auto_random_range_bits != standalone.auto_random_range_bits
+        || partitioned.charset != standalone.charset
+        || partitioned.collate != standalone.collate
+        || partitioned.shard_row_id_bits != standalone.shard_row_id_bits
+        || partitioned.max_shard_row_id_bits != standalone.max_shard_row_id_bits
+        || partitioned.pk_is_handle != standalone.pk_is_handle
+        || partitioned.is_common_handle != standalone.is_common_handle
+        || !exchange_tiflash_compatible(partitioned, standalone)
+        || partitioned.cols().len() != standalone.cols().len()
+    {
+        return Err(different_metadata());
+    }
+    for (source, target) in partitioned
+        .cols()
+        .iter_deref()
+        .zip(standalone.cols().iter_deref())
+    {
+        let source = source.read();
+        let target = target.read();
+        if source.is_virtual_generated() != target.is_virtual_generated() {
+            return Err(exchange_refusal(
+                &tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN,
+                "'Exchanging partitions for non-generated columns' is not supported for generated columns.",
+            ));
+        }
+        if source.name.lowercase() != target.name.lowercase()
+            || source.hidden != target.hidden
+            || !exchange_field_type_compatible(&source.field_type, &target.field_type)
+            || source.generated_expr_string != target.generated_expr_string
+            || source.state != SchemaState::PUBLIC
+            || target.state != SchemaState::PUBLIC
+        {
+            return Err(different_metadata());
+        }
+        if source.id != target.id {
+            return Err(exchange_refusal(
+                &tidb_dbterror::ERR_PARTITION_EXCHANGE_DIFFERENT_OPTION,
+                format!(
+                    "Non matching attribute 'column: {}' between partition and table",
+                    source.name
+                ),
+            ));
+        }
+    }
+    if partitioned.indices.len() != standalone.indices.len() {
+        return Err(different_metadata());
+    }
+    for source in partitioned.indices.iter_deref() {
+        let source = source.read();
+        if source.global {
+            return Err(exchange_refusal(
+                &tidb_dbterror::ERR_PARTITION_EXCHANGE_DIFFERENT_OPTION,
+                format!(
+                    "Non matching attribute 'global index: {}' between partition and table",
+                    source.name
+                ),
+            ));
+        }
+        let Some(target) = standalone
+            .indices
+            .iter_deref()
+            .find(|candidate| candidate.read().name.lowercase() == source.name.lowercase())
+        else {
+            return Err(different_metadata());
+        };
+        let target = target.read();
+        if source.tp != target.tp
+            || source.unique != target.unique
+            || source.primary != target.primary
+            // A partitioned table has no partial index.
+            || target.has_condition()
+            || source.columns.len() != target.columns.len()
+        {
+            return Err(different_metadata());
+        }
+        for (source_column, target_column) in
+            source.columns.iter_deref().zip(target.columns.iter_deref())
+        {
+            let source_column = source_column.read();
+            let target_column = target_column.read();
+            if source_column.length != target_column.length
+                || source_column.name.lowercase() != target_column.name.lowercase()
+            {
+                return Err(different_metadata());
+            }
+        }
+        if source.id != target.id {
+            return Err(exchange_refusal(
+                &tidb_dbterror::ERR_PARTITION_EXCHANGE_DIFFERENT_OPTION,
+                format!(
+                    "Non matching attribute 'index: {}' between partition and table",
+                    source.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}

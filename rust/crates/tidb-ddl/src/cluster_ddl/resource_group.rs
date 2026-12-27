@@ -208,3 +208,35 @@ pub(super) fn on_drop_resource_group(
         SchemaState::NONE,
     )
 }
+
+/// Go `resourcegroup.NewGroupFromOptions(groupInfo.Name.L, settings)`: the
+/// group as the resource manager takes it, refusing invalid settings.
+fn resource_group_proto(
+    group: &tidb_model::ResourceGroupInfo,
+) -> Result<tidb_proto::resource_manager::ResourceGroup, DdlPlanError> {
+    tidb_ddl_resourcegroup::new_group_from_options(
+        group.name.lowercase(),
+        group.settings.as_deref(),
+    )
+    .map_err(|error| {
+        DdlPlanError::Admission(DdlAdmissionError::plain(
+            error.to_string(),
+        ))
+    })
+}
+
+/// Go `checkResourceGroupExist`: the stored group of the job's ID.
+fn stored_resource_group(
+    catalog: &SessionExtendedInfoSchema,
+    group_id: i64,
+) -> Result<&tidb_model::ResourceGroupInfo, DdlPlanError> {
+    catalog
+        .resource_groups()
+        .find(|group| group.id == group_id)
+        .ok_or_else(|| {
+            coded_refusal(
+                &tidb_infoschema::infoschema_errors::ERR_RESOURCE_GROUP_NOT_EXISTS,
+                format!("Unknown resource group '(Group ID {group_id})'"),
+            )
+        })
+}

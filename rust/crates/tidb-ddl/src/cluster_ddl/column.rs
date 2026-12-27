@@ -84,3 +84,144 @@ fn update_column_default_value(
     }
     update_table_and_finish_job(txn, active, info, start_ts).map_err(|error| cancel_ddl_job(active, error))
 }
+
+/// Go `LocateOffsetToMove` (`ddl/column.go:516`): where a column at
+/// `current_offset` must end up for this position clause.
+///
+/// `AFTER` names a column that must EXIST and be public; Go answers
+/// `ErrColumnNotExists` otherwise. The `current_offset <= c.Offset` arm is
+/// Go's: a column already left of its anchor lands ON the anchor's offset,
+/// because removing it first shifts the anchor down by one.
+pub(super) fn locate_offset_to_move(
+    current_offset: usize,
+    position: &tidb_ast::ColumnPosition,
+    info: &TableInfo,
+) -> Result<usize, DdlPlanError> {
+    match position {
+        tidb_ast::ColumnPosition::Default => Ok(current_offset),
+        tidb_ast::ColumnPosition::First => Ok(0),
+        tidb_ast::ColumnPosition::After(name) => {
+            let wanted = name.last().map(|name| name.go_to_lower()).unwrap_or_default();
+            let mut anchor = None;
+            for column in info.columns.iter_deref() {
+                let column = column.read();
+                if column.name.lowercase() == wanted
+                    && column.state == tidb_model::SchemaState::PUBLIC
+                {
+                    anchor = Some(column.offset);
+                    break;
+                }
+            }
+            let anchor = anchor.ok_or_else(|| {
+                // Go `ast.ColumnName.String`: the lower-cased path.
+                let name = name.iter().map(|name| name.go_to_lower()).collect::<Vec<_>>().join(".");
+                // Go `infoschema.ErrColumnNotExists` (1054).
+                DdlPlanError::from(
+                    tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
+                        .gen_with_stack_by_args(&[
+                            name.into(),
+                            (info.name.original().to_owned()).into(),
+                        ]),
+                )
+            })?;
+            let anchor = usize::try_from(anchor).unwrap_or(0);
+            if current_offset <= anchor {
+                Ok(anchor)
+            } else {
+                Ok(anchor + 1)
+            }
+        }
+    }
+}
+
+/// Go `isDroppableColumn` (`pkg/ddl/column.go`).
+///
+/// `column_count` is Go's `len(tblInfo.Columns)` at the check, which inside a
+/// multi-schema change counts columns other sub-jobs are still adding.
+pub(super) fn is_droppable_column(
+    info: &TableInfo,
+    column: &str,
+    column_count: usize,
+) -> Result<(), DdlPlanError> {
+    let col_name = column.go_to_lower();
+    // Go `hasDependentByGeneratedColumn`, whose `dep` is `colName.L`.
+    if let Some(dependent) = info
+        .columns
+        .iter_deref()
+        .find(|candidate| candidate.read().dependences.contains(&col_name))
+    {
+        return Err(if dependent.read().hidden {
+            coded_refusal(
+                &tidb_dbterror::ERR_DEPENDENT_BY_FUNCTIONAL_INDEX,
+                format!(
+                    "Column '{col_name}' has an expression index dependency and cannot be \
+                     dropped or renamed"
+                ),
+            )
+        } else {
+            coded_refusal(
+                &tidb_dbterror::ERR_DEPENDENT_BY_GENERATED_COLUMN,
+                format!("Column '{col_name}' has a generated column dependency."),
+            )
+        });
+    }
+    if column_count == 1 {
+        return Err(coded_refusal(
+            &tidb_dbterror::ERR_CANT_REMOVE_ALL_FIELDS,
+            format!(
+                "can't drop only column {column} in table {}",
+                info.name.original()
+            ),
+        ));
+    }
+    // Go `isColumnCanDropWithIndex`: `ErrCantDropColWithIndex`.
+    for index in info.indices.iter_deref() {
+        let index = index.read();
+        if !(index.primary || index.columns.len() > 1 || index.is_columnar_index()) {
+            continue;
+        }
+        if index
+            .columns
+            .iter_deref()
+            .any(|indexed| indexed.read().name.lowercase() == col_name)
+        {
+            let covered = if index.is_columnar_index() {
+                "with Columnar Index covered now"
+            } else {
+                "with composite index covered or Primary Key covered now"
+            };
+            return Err(coded_refusal(
+                &tidb_dbterror::ERR_CANT_DROP_COL_WITH_INDEX,
+                format!("can't drop column {col_name} {covered}"),
+            ));
+        }
+    }
+    // Go `IsColumnDroppableWithCheckConstraint`: a CHECK that also names
+    // another column cannot survive this DROP (3959). A single-column CHECK
+    // is allowed; `table.LoadCheckConstraint` removes that now-invalid
+    // metadata lazily when the post-DDL table is loaded.
+    if let Some(constraint) = info.constraints.iter_deref().find(|constraint| {
+        let constraint = constraint.read();
+        constraint.constraint_cols.len() > 1
+            && tidb_ddl_build::check_constraint::uses_column(&constraint, column)
+    }) {
+        let constraint = constraint.read();
+        let error = tidb_ddl_build::check_constraint::err_cant_drop_col_with_check_constraint(
+            constraint.name.original(),
+            column,
+        );
+        return Err(DdlPlanError::from_mysql_error(error));
+    }
+    check_column_referenced_by_partial_condition(info, column)
+}
+
+/// Go `checkAddColumnTooManyColumns` (`ddl/column.go`).
+pub(super) fn check_add_column_too_many_columns(col_num: usize) -> Result<(), DdlPlanError> {
+    if col_num > table_column_count_limit() {
+        return Err(coded_refusal(
+            &tidb_dbterror::ERR_TOO_MANY_FIELDS,
+            "Too many columns",
+        ));
+    }
+    Ok(())
+}

@@ -675,3 +675,309 @@ fn unsupported_alter_table_spec() -> ExecutorError {
         .gen_with_stack_by_args(&[])
         .into()
 }
+
+/// Go `ResolveAlterTableSpec`: drops the ignorable LOCK / ALGORITHM specs,
+/// splits a grouped `ADD COLUMN (...)` (`resolveAlterTableAddColumns`: one
+/// ADD COLUMN spec per column, then one ADD CONSTRAINT spec per table
+/// constraint), and resolves the last ALGORITHM against every remaining
+/// spec before any of them runs.
+pub fn resolve_alter_table_spec(
+    alter: &AlterTableStmt,
+    context: &dyn DdlSessionContext,
+) -> Result<AlterTableStmt, DdlAdmissionError> {
+    use tidb_ast::{AlterTableAction, AlterTableAlgorithm};
+    let mut algorithm = AlterTableAlgorithm::Default;
+    let mut valid_specs = Vec::with_capacity(alter.actions.len());
+    for action in &alter.actions {
+        match action {
+            AlterTableAction::Algorithm(specified) => algorithm = *specified,
+            AlterTableAction::Lock(_) => {}
+            AlterTableAction::AddColumns {
+                if_not_exists,
+                columns,
+                constraints,
+            } => {
+                valid_specs.extend(columns.iter().map(|column| AlterTableAction::AddColumn {
+                    if_not_exists: *if_not_exists,
+                    column: column.clone(),
+                    position: tidb_ast::ColumnPosition::Default,
+                }));
+                valid_specs.extend(constraints.iter().map(|constraint| match constraint {
+                    tidb_ast::TableConstraint::Index(index) => {
+                        AlterTableAction::AddIndexConstraint(index.clone())
+                    }
+                    tidb_ast::TableConstraint::Check(check) => {
+                        AlterTableAction::AddCheck(check.clone())
+                    }
+                    tidb_ast::TableConstraint::ForeignKey(foreign_key) => {
+                        AlterTableAction::AddForeignKey(foreign_key.clone())
+                    }
+                }));
+            }
+            other => valid_specs.push(other.clone()),
+        }
+    }
+    for spec in &valid_specs {
+        resolve_alter_algorithm(spec, algorithm, context)?;
+    }
+    let mut resolved = alter.clone();
+    resolved.actions = valid_specs;
+    Ok(resolved)
+}
+
+/// Go `checkIsDroppableColumn` (`pkg/ddl/executor.go`): one DROP COLUMN as
+/// its submitter checks it against the table as it stands. `Ok(false)` is
+/// IF EXISTS over a column that is not there, which Go skips with a 1091
+/// note.
+pub(super) fn check_is_droppable_column(
+    catalog: &SessionExtendedInfoSchema,
+    schema: &str,
+    info: &TableInfo,
+    column: &str,
+    if_exists: bool,
+    context: &dyn DdlSessionContext,
+) -> Result<bool, DdlPlanError> {
+    let col_name = column.go_to_lower();
+    // Go `table.FindCol(t.VisibleCols(), colName.L)`: a hidden
+    // expression-index column cannot be named.
+    let Some(col) = info
+        .columns
+        .iter_deref()
+        .map(|candidate| candidate.read().clone_like_go())
+        .find(|candidate| !candidate.hidden && candidate.name.lowercase() == col_name)
+    else {
+        let error = tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY.gen_with_stack_by_args(&[column.into()]);
+        if if_exists {
+            context.append_sql_warn(crate::real_tikv_ddl::ddl_note(error));
+            return Ok(false);
+        }
+        return Err(error.into());
+    };
+    is_droppable_column(info, column, info.columns.len())?;
+    check_drop_column_with_partition_constraint(info, &col_name)?;
+    crate::foreign_key_build::check_drop_column_with_foreign_key_constraint(
+        catalog, schema, info, &col_name,
+    )
+    .map_err(DdlPlanError::Admission)?;
+    check_drop_column_with_ttl_config(info, &col_name)?;
+    // Go `ErrUnsupportedPKHandle`.
+    if col.is_pk_handle_column(info) {
+        return Err(coded_refusal(
+            &tidb_dbterror::ERR_UNSUPPORTED_PK_HANDLE,
+            "Unsupported drop integer primary key",
+        ));
+    }
+    // Go `ErrCantDropColWithAutoInc`.
+    if col.get_flag() & u64::from(tidb_datatype::FieldTypeFlags::AUTO_INCREMENT) != 0
+        && !context.allow_remove_auto_inc()
+    {
+        return Err(coded_refusal(
+            &tidb_dbterror::ERR_CANT_DROP_COL_WITH_AUTO_INC,
+            "Unsupported can't remove column with auto_increment when \
+             @@tidb_allow_remove_auto_inc disabled",
+        ));
+    }
+    check_column_referenced_by_partial_condition(info, col.name.original())?;
+    Ok(true)
+}
+
+/// Go `checkDropColumnWithPartitionConstraint` (`pkg/ddl/executor.go`): a
+/// column the partitioning reads (`GetPartitionColumnNames`) cannot go.
+pub(super) fn check_drop_column_with_partition_constraint(
+    info: &TableInfo,
+    col_name: &str,
+) -> Result<(), DdlPlanError> {
+    if info.partition.is_none() {
+        return Ok(());
+    }
+    let spec = stored_partition_spec(info)?;
+    if spec
+        .dependencies
+        .iter()
+        .any(|name| name.go_to_lower() == col_name)
+    {
+        return Err(coded_refusal(
+            &tidb_dbterror::ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL,
+            format!(
+                "Column '{col_name}' has a partitioning function dependency and cannot be \
+                 dropped or renamed"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Go `checkColumnReferencedByPartialCondition` (`pkg/ddl/executor.go`).
+pub(super) fn check_column_referenced_by_partial_condition(
+    info: &TableInfo,
+    column: &str,
+) -> Result<(), DdlPlanError> {
+    let col_name = column.go_to_lower();
+    for index in info.indices.iter_deref() {
+        let index = index.read();
+        if index
+            .affect_column
+            .iter_deref()
+            .any(|affected| affected.read().name.lowercase() == col_name)
+        {
+            return Err(coded_refusal(
+                &tidb_dbterror::ERR_MODIFY_COLUMN_REFERENCED_BY_PARTIAL_CONDITION,
+                format!(
+                    "Cannot drop, change or modify column '{column}': it is referenced in \
+                     partial index '{}'",
+                    index.name.original()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Go `checkVisibleColumnCnt` (`pkg/ddl/executor.go`).
+pub(super) fn check_visible_column_cnt(
+    info: &TableInfo,
+    add_cnt: usize,
+    drop_cnt: usize,
+) -> Result<(), DdlPlanError> {
+    let visible_column_cnt = info
+        .columns
+        .iter_deref()
+        .filter(|column| !column.read().hidden)
+        .count();
+    if visible_column_cnt + add_cnt > drop_cnt {
+        return Ok(());
+    }
+    if info.columns.len() > visible_column_cnt {
+        // There are only invisible columns.
+        return Err(coded_refusal(
+            &tidb_dbterror::ERR_TABLE_MUST_HAVE_COLUMNS,
+            "A table must have at least 1 column",
+        ));
+    }
+    Err(coded_refusal(
+        &tidb_dbterror::ERR_CANT_REMOVE_ALL_FIELDS,
+        "You can't delete all columns with ALTER TABLE; use DROP TABLE instead",
+    ))
+}
+
+/// The rest of Go `createIndex` for one added index named `name`, planned
+/// against `info`, through the checks the in-process builder runs too:
+/// `checkTooLongIndex`; `BuildHiddenColumnInfo` for each expression part, its
+/// column appended to `info` with a fresh id as the job worker's
+/// `createColumnInfoWithPosition` does, and `checkExpressionIndexAutoIncrement`;
+/// `buildIndexColumns`, which resolves and validates every key part;
+/// `checkCreateGlobalIndex`; and `validateCommentLength`. Returns the index,
+/// complete except for its id.
+/// Go `checkAndWarnMissingRegionSplitPolicy`: a new index on a table whose
+/// indexes carry a region split policy draws a warning, read against the
+/// table as the statement found it.
+pub(super) fn check_and_warn_missing_region_split_policy(
+    stored: &TableInfo,
+    new_index_name: &CiString,
+    context: &dyn DdlSessionContext,
+) {
+    if stored
+        .indices
+        .iter_deref()
+        .any(|index| index.read().region_split_policy.is_some())
+    {
+        context.append_warning_parts(
+            tidb_errno::errcode::ErrUnknown,
+            &format!(
+                "It is recommended to add a region split strategy to the new index \
+                 '{}' to avoid write hotspots",
+                new_index_name.original()
+            ),
+        );
+    }
+}
+
+/// The job fields Go's executor sets on every statement's job literal
+/// (`Version`, `Type`, `BinlogInfo`, `CDCWriteSource`, `SQLMode`) and those
+/// `DoDDLJobWrapper` adds: `TraceInfo` and `setDDLJobQuery`'s query.
+pub(crate) fn session_job(context: &dyn DdlSessionContext, action: ActionType) -> Job {
+    let mut job = Job::default();
+    job.version = get_job_ver_in_use();
+    job.type_ = action;
+    job.binlog_info = Some(GoShared::new(HistoryInfo::default()));
+    job.query = tidb_ddl_build::partition_interval::rewritten_query(
+        context.ddl_query(),
+        context.ddl_query_rewrite().as_ref(),
+    )
+    .into();
+    job.sql_mode = context.ddl_sql_mode();
+    job.cdc_write_source = context.ddl_cdc_write_source();
+    job.trace_info = Some(GoShared::new(TraceInfo {
+        session_alias: context.ddl_session_alias().into(),
+        trace_id: context.ddl_trace_id().into(),
+        connection_id: context.ddl_connection_id(),
+    }));
+    job.session_vars = Some(GoShared::default());
+    job
+}
+
+/// The whole database `schema`, and the placement policy it refers to, as a
+/// job's `InvolvingSchemaInfo`.
+pub(super) fn involving_schema(
+    schema: &str,
+    policy: Option<&GoShared<tidb_model::PolicyRefInfo>>,
+) -> GoSharedSlice<tidb_model::InvolvingSchemaInfo> {
+    let mut involving = vec![tidb_model::InvolvingSchemaInfo {
+        database: schema.into(),
+        table: tidb_model::job::INVOLVING_ALL.into(),
+        ..tidb_model::InvolvingSchemaInfo::default()
+    }];
+    involving.extend(policy.map(|policy| tidb_model::InvolvingSchemaInfo {
+        policy: policy.read().name.lowercase().into(),
+        mode: tidb_model::InvolvingSchemaInfoMode::SHARED,
+        ..tidb_model::InvolvingSchemaInfo::default()
+    }));
+    GoSharedSlice::from_vec(involving)
+}
+
+/// Go's `len(t.Cols())`.
+pub(super) fn public_column_count(table: &TableInfo) -> usize {
+    table
+        .columns
+        .iter_deref()
+        .filter(|column| column.read().state == SchemaState::PUBLIC)
+        .count()
+}
+
+/// Go's `job.AddSystemVars(vardef.TiDBScatterRegion,
+/// getScatterScopeFromSessionctx(ctx))`.
+pub(crate) fn add_scatter_region(job: &mut Job, context: &dyn DdlSessionContext) {
+    job.add_system_var(
+        tidb_vardef::tidb_vars::TIDB_SCATTER_REGION,
+        context.ddl_reorg_vars().scatter_region.clone(),
+    );
+}
+
+/// The `job.AddSystemVars` of a job whose owner may analyze the table: the
+/// session's `tidb_enable_ddl_analyze`, `tidb_analyze_version` and
+/// `tidb_distsql_scan_concurrency`.
+pub(super) fn add_ddl_analyze_vars(job: &mut Job, context: &dyn DdlSessionContext) {
+    let vars = context.ddl_reorg_vars();
+    job.add_system_var(tidb_vardef::tidb_vars::TIDB_ENABLE_DDL_ANALYZE, vars.enable_ddl_analyze.clone());
+    job.add_system_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION, vars.analyze_version.clone());
+    job.add_system_var(
+        tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY,
+        vars.dist_sql_scan_concurrency.to_string(),
+    );
+}
+
+/// [`session_job`] for a statement on one stored table.
+pub(crate) fn table_job(
+    context: &dyn DdlSessionContext,
+    action: ActionType,
+    schema_id: i64,
+    schema: &str,
+    table: &TableInfo,
+) -> Job {
+    let mut job = session_job(context, action);
+    job.schema_id = schema_id;
+    job.table_id = table.id;
+    job.schema_name = schema.go_to_lower().into();
+    job.table_name = table.name.lowercase().to_owned().into();
+    job
+}

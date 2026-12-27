@@ -21,8 +21,9 @@ use std::time::Duration;
 use tidb_datatype::Datum;
 use tidb_ddl_notifier::{
     DdlNotifier, Handler, ListResult, NotifierError, NotifierSession, SchemaChange, SessionPool,
-    Store, PRIORITY_QUEUE_HANDLER_ID, STATS_META_HANDLER_ID,
+    Store, PRIORITY_QUEUE_HANDLER_ID, STATS_META_HANDLER_ID, TABLE_STORE_INSERT,
 };
+use tidb_sqlescape::SqlArg;
 
 use super::Domain;
 use crate::sys_session::DomainSysSession;
@@ -56,11 +57,11 @@ impl ClusterNotifierSession {
             .map_err(notifier_error)
     }
 
-    fn write(&self, sql: &str) -> Result<u64, NotifierError> {
+    fn write(&self, sql: &str, args: &[SqlArg<'_>]) -> Result<u64, NotifierError> {
         // Go `sess.Execute(ctx, sql, "ddl_notifier")`, then
         // `GetSessionVars().StmtCtx.AffectedRows()`.
         self.with_context(|context| {
-            crate::sys_session::exec_sql(context, tidb_kv::INTERNAL_DDL_NOTIFIER, sql, &[])
+            crate::sys_session::exec_sql(context, tidb_kv::INTERNAL_DDL_NOTIFIER, sql, args)
                 .map(|_| tidb_stats_handle_util::StatsSessionContext::affected_rows(context))
         })
     }
@@ -140,10 +141,6 @@ fn cluster_session(
         .as_any_mut()
         .downcast_mut::<ClusterNotifierSession>()
         .ok_or_else(|| NotifierError::Message("wrong notifier session implementation".to_owned()))
-}
-
-fn bytes_literal(bytes: &[u8]) -> String {
-    format!("X'{}'", tidb_goruntime::go_hex::encode_uppercase_to_string(bytes))
 }
 
 fn run_auto_analyze(global_vars: &tidb_domain::global_sysvars::GlobalSysvars) -> bool {
@@ -383,14 +380,10 @@ impl Store for ClusterNotifierTableStore {
     ) -> Result<(), NotifierError> {
         let event = serde_json::to_vec(&change.event).map_err(notifier_error)?;
         cluster_session(session)?
-            .write(&format!(
-                "INSERT INTO mysql.tidb_ddl_notifier \
-                 (ddl_job_id, sub_job_id, schema_change, processed_by_flag) \
-                 VALUES ({}, {}, {}, 0)",
-                change.ddl_job_id,
-                change.sub_job_id,
-                bytes_literal(&event)
-            ))
+            .write(
+                TABLE_STORE_INSERT,
+                &[SqlArg::Signed(change.ddl_job_id), SqlArg::Signed(change.sub_job_id), SqlArg::Bytes(Some(&event))],
+            )
             .map(|_| ())
     }
 
@@ -406,7 +399,7 @@ impl Store for ClusterNotifierTableStore {
             "UPDATE mysql.tidb_ddl_notifier SET processed_by_flag = {new_processed_by} \
              WHERE ddl_job_id = {ddl_job_id} AND sub_job_id = {sub_job_id} \
              AND processed_by_flag = {old_processed_by}"
-        ))?;
+        ), &[])?;
         if affected == 0 {
             return Err(NotifierError::Message(format!(
                 "failed to update processed_by_flag, maybe the row has been updated by other owner. \
@@ -423,15 +416,15 @@ impl Store for ClusterNotifierTableStore {
         sub_job_id: i64,
     ) -> Result<(), NotifierError> {
         let session = cluster_session(session)?;
-        session.write("BEGIN")?;
+        session.write("BEGIN", &[])?;
         let result = session.write(&format!(
             "DELETE FROM mysql.tidb_ddl_notifier \
              WHERE ddl_job_id = {ddl_job_id} AND sub_job_id = {sub_job_id}"
-        ));
+        ), &[]);
         match result {
-            Ok(_) => session.write("COMMIT").map(|_| ()),
+            Ok(_) => session.write("COMMIT", &[]).map(|_| ()),
             Err(error) => {
-                let _ = session.write("ROLLBACK");
+                let _ = session.write("ROLLBACK", &[]);
                 Err(error)
             }
         }
@@ -463,7 +456,7 @@ impl ListResult for ClusterNotifierListResult {
     ) -> Result<Vec<SchemaChange>, NotifierError> {
         let session = cluster_session(session)?;
         if !self.started {
-            session.write("BEGIN")?;
+            session.write("BEGIN", &[])?;
             self.started = true;
         }
         let rows = session.query(&format!(
@@ -515,7 +508,7 @@ impl ListResult for ClusterNotifierListResult {
 
     fn close(self: Box<Self>, session: &mut dyn NotifierSession) {
         if let Ok(session) = cluster_session(session) {
-            let _ = session.write("ROLLBACK");
+            let _ = session.write("ROLLBACK", &[]);
         }
     }
 }

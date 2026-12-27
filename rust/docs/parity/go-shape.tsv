@@ -18,11 +18,9 @@ long	tidb-ddl-build::build_table_info_with_column_types	358
 long	tidb-ddl-build::hash_partition_management	165
 long	tidb-ddl-build::merge_temp_index_batch	171
 long	tidb-ddl-build::update_column_batch	179
-long	tidb-ddl::check_modify_generated_column	176
 long	tidb-ddl::commit_cluster_ddl_phase	202
-long	tidb-ddl::on_rename_table	205
-long	tidb-ddl::on_reorganize_partition	515
-long	tidb-ddl::plan_persisted_check_constraint_job_step	368
+long	tidb-ddl::on_rename_table	178
+long	tidb-ddl::on_reorganize_partition	513
 long	tidb-ddl::poll_once	171
 long	tidb-ddl::recover_table_by_job_or_name	164
 long	tidb-ddl::reorg_add_index	181
@@ -150,8 +148,7 @@ long	tidb-variable::default	219
 merged	tidb-ddl-build::backfill_index_batch	4
 merged	tidb-ddl-build::build_column	5
 merged	tidb-ddl::alter_table_masking_policy	4
-merged	tidb-ddl::check_modify_generated_column	5
-merged	tidb-ddl::on_refresh_materialized_view_complete_out_of_place_cutover	5
+merged	tidb-ddl::on_refresh_materialized_view_complete_out_of_place_cutover	4
 merged	tidb-executor-join::build_table	4
 merged	tidb-executor::admin_next	7
 merged	tidb-executor::alter_user_stmt	4
@@ -194,7 +191,6 @@ twice	checktableinfovalidextra	2
 twice	collecttablename	2
 twice	constructbinaryopfunction	2
 twice	constructmpptasks	2
-twice	createforeignkey	2
 twice	createmaskingpolicywithinfo	2
 twice	createsessionmanager	2
 twice	dedupstatsobjects	2

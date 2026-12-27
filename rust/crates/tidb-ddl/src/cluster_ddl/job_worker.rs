@@ -762,7 +762,7 @@ impl<S: MetaSnapshot> Worker<'_, S> {
         job.sequence_number = session.seq_allocator.fetch_add(1, Ordering::SeqCst) + 1;
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterFinishDDLJob", job);
         let mut mutations = Vec::new();
-        add_history_ddl_job(session, start_ts, job, update_raw_args, &mut mutations)?;
+        crate::ddl_history::add_history_ddl_job(session, start_ts, job, update_raw_args, &mut mutations)?;
         Ok(PersistedDdlJobPlan::Step(PersistedDdlJobStep {
             job: Box::new(job.clone()),
             write: job_only_write(job.id, mutations),

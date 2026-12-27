@@ -1206,6 +1206,66 @@ pub(super) fn rolling_back_multi_schema_change(
     ))
 }
 
+/// Go `fillMultiSchemaInfo`'s default arm:
+/// `dbterror.ErrRunMultiSchemaChanges.FastGenByArgs(job.Type.String())`.
+pub(super) fn go_unsupported_multi_schema_change(job: &str) -> DdlAdmissionError {
+    DdlAdmissionError::from_terror(
+        &tidb_dbterror::ERR_RUN_MULTI_SCHEMA_CHANGES
+            .gen_with_stack_by_args(&[job.into()]),
+    )
+}
+
+/// Go `checkOperateDropIndexUseByForeignKey` (`multi_schema_change.go`): an
+/// index this ALTER drops cannot be the only one covering a key it adds.
+fn check_operate_drop_index_use_by_foreign_key(
+    tb_info: &TableInfo,
+    drop_indexes: &[CiString],
+    add_foreign_keys: &[Vec<CiString>],
+) -> Result<(), DdlPlanError> {
+    let (dropping_indexes, remain_indexes): (Vec<_>, Vec<_>) =
+        tb_info.indices.iter_handles().partition(|index| {
+            let index = index.as_ref().expect("nil *IndexInfo in TableInfo.Indices");
+            let name = index.read().name.lowercase().to_owned();
+            drop_indexes
+                .iter()
+                .any(|dropped| dropped.lowercase() == name)
+        });
+    let dropping_indexes = tidb_model::GoSharedPointerSlice::from_handles(dropping_indexes);
+    let remain_indexes = tidb_model::GoSharedPointerSlice::from_handles(remain_indexes);
+    for cols in add_foreign_keys {
+        if let Some(dropping_idx) = tidb_model::index::find_index_by_columns_for_foreign_key(
+            tb_info,
+            &dropping_indexes,
+            cols,
+        ) {
+            if tidb_model::index::find_index_by_columns_for_foreign_key(
+                tb_info,
+                &remain_indexes,
+                cols,
+            )
+            .is_none()
+            {
+                return Err(coded_refusal(
+                    &tidb_dbterror::ERR_DROP_INDEX_NEEDED_IN_FOREIGN_KEY,
+                    format!(
+                        "Cannot drop index '{}': needed in a foreign key constraint",
+                        dropping_idx.read().name
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Go `MultiSchemaInfo.SkipVersion`: a sub-job stepped after the one that
+/// published this step's schema version.
+pub(super) fn skips_version(job: &Job) -> bool {
+    job.multi_schema_info
+        .as_ref()
+        .is_some_and(|info| info.read().skip_version)
+}
+
 #[cfg(test)]
 mod promote_proxy_kv_disk_full_pause_tests {
     use super::*;

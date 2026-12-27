@@ -176,7 +176,8 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 .iter_deref()
                 .any(|fk| fk.read().name.lowercase() == fk_name.lowercase())
             {
-                return Err(foreign_key_not_exists(fk_name.original()).into());
+                let error = &tidb_infoschema::infoschema_errors::ERR_FOREIGN_KEY_NOT_EXISTS;
+                return Err(error.gen_with_stack_by_args(&[fk_name.original().into()]).into());
             }
             self.table_job(ActionType::ACTION_DROP_FOREIGN_KEY, &schema, &table)
         };

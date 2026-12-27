@@ -361,7 +361,8 @@ fn drop_foreign_key(
         .map(|fk| fk.read().clone())
         .collect::<Vec<_>>();
     if kept.len() == info.foreign_keys.len() {
-        return Err(cancel_ddl_job(active, foreign_key_not_exists(fk_name.original())));
+        let error = &tidb_infoschema::infoschema_errors::ERR_FOREIGN_KEY_NOT_EXISTS;
+        return Err(cancel_ddl_job(active, error.gen_with_stack_by_args(&[fk_name.original().into()])));
     }
     info.foreign_keys = kept.into();
     let schema_id = active.job.schema_id;
@@ -461,4 +462,83 @@ pub(super) fn check_drop_table_has_foreign_key_referred_in_owner(
     );
     let error = tidb_dbterror::ERR_TRUNCATE_ILLEGAL_FOREIGN_KEY.gen_with_stack_by_args(&[message.into()]);
     Err(cancel_ddl_job(active, error))
+}
+
+/// Go `CreateForeignKey` (`executor.go`) for one ADD FOREIGN KEY, as its
+/// submitter checks it against the original table.
+struct CreatedForeignKey {
+    fk: tidb_model::table::FKInfo,
+    /// No index covers the key's columns, so `CreateForeignKey` queues a
+    /// `createIndex` named after the key ahead of the key's own job.
+    needs_index: bool,
+}
+
+/// The checks of Go `CreateForeignKey`: `name` is already settled, as `AlterTable` names
+/// an anonymous key `fk_{MaxForeignKeyID+n}` before any spec runs.
+fn create_foreign_key(
+    catalog: &SessionExtendedInfoSchema,
+    schema: &str,
+    stored: &TableInfo,
+    name: &str,
+    definition: &tidb_ast::ForeignKeyConstraintDefinition,
+    context: &dyn DdlSessionContext,
+) -> Result<CreatedForeignKey, DdlPlanError> {
+    let admission = DdlPlanError::Admission;
+    // A temporary table takes no foreign key.
+    if stored.temp_table_type != tidb_model::TempTableType::NONE {
+        return Err(coded_refusal(
+            &tidb_infoschema::infoschema_errors::ERR_CANNOT_ADD_FOREIGN,
+            "Cannot add foreign key constraint",
+        ));
+    }
+    // Go `checkFKDupName`.
+    if stored
+        .foreign_keys
+        .iter_deref()
+        .any(|fk| fk.read().name.lowercase() == name.go_to_lower())
+    {
+        return Err(coded_refusal(
+            &tidb_dbterror::ERR_FK_DUP_NAME,
+            format!("Duplicate foreign key constraint name '{name}'"),
+        ));
+    }
+    let ref_schema = match definition.reference.table.as_deref() {
+        Some([ref_schema, _]) => ref_schema.to_string(),
+        _ => schema.to_owned(),
+    };
+    let fk = tidb_ddl_build::foreign_key::build_fk_info(
+        name,
+        &definition.parts,
+        &definition.reference,
+        &ref_schema,
+        stored,
+    )
+    .map_err(admission)?;
+    // Go `checkAddForeignKeyValid`.
+    crate::foreign_key_build::check_table_foreign_key_valid(
+        catalog,
+        schema,
+        stored,
+        &fk,
+        context.foreign_key_checks(),
+        false,
+    )
+    .map_err(admission)?;
+    let needs_index = tidb_model::index::find_index_by_columns_for_foreign_key(
+        stored,
+        &stored.indices,
+        &fk.cols.snapshot(),
+    )
+    .is_none();
+    // Go `createIndex`'s duplicate-name check for the key's index.
+    if needs_index && find_index(stored, fk.name.original()).is_some() {
+        return Err(DdlPlanError::from(
+            tidb_dbterror::ERR_DUP_KEY_NAME.gen_with_stack_by_args(&[(fk
+                .name
+                .original()
+                .to_owned())
+            .into()]),
+        ));
+    }
+    Ok(CreatedForeignKey { fk, needs_index })
 }

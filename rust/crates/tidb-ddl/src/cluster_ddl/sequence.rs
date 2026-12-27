@@ -195,3 +195,36 @@ pub(super) fn on_alter_sequence(
     write.mutations.extend(restart_write);
     Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
 }
+
+/// Go `CreateSequence`'s `BuildTableInfo(ctx, name, nil, nil, "", "")` with
+/// `Sequence` set: a column-less `TableInfo` of the current version.
+pub(crate) fn build_sequence_table_info(
+    name: &str,
+    info: tidb_model::table::SequenceInfo,
+    comment: String,
+) -> TableInfo {
+    TableInfo {
+        name: CiString::new(name.to_owned()),
+        version: tidb_model::table_info::CURR_LATEST_TABLE_INFO_VERSION,
+        sequence: Some(GoShared::new(tidb_model::table::SequenceInfo {
+            comment,
+            ..info
+        })),
+        ..TableInfo::default()
+    }
+}
+
+/// Go `Mutator.sequenceKey` in the database hash: the sequence's counter.
+fn sequence_value_kv_key(db_id: i64, sequence_id: i64) -> Vec<u8> {
+    tidb_tablecodec::table_key::encode_meta_key(&key::db_key(db_id), &key::sequence_key(sequence_id))
+}
+
+/// Go `createSequenceWithCheck` / `restartSequenceValue`: the counter sits one
+/// step outside `value`, so the next congruence seek returns `value` itself.
+fn sequence_base_for(increment: i64, value: i64) -> i64 {
+    if increment >= 0 {
+        value - 1
+    } else {
+        value + 1
+    }
+}

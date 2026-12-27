@@ -780,3 +780,76 @@ fn find_table_id_by_name(
         .table_info_by_name(schema.name.original(), table_name)
         .map(|(_, table)| table.read().id))
 }
+
+/// Go `config.TableColumnCountLimit`.
+pub(super) fn table_column_count_limit() -> usize {
+    tidb_config::config_tree::config::get_global_config().table_column_count_limit as usize
+}
+
+/// Go `checkTableInfoValidExtra`, its `ec` warnings the statement's.
+pub(super) fn check_table_info_valid_extra(
+    context: &dyn DdlSessionContext,
+    tiflash_stores: &dyn Fn() -> Result<u64, String>,
+    db_name: &str,
+    info: &mut TableInfo,
+) -> Result<(), DdlPlanError> {
+    tidb_ddl_build::table_info_build::check_table_info_valid_extra(
+        &mut |warning| {
+            context.append_sql_warn(tidb_context::SqlWarn::new(WarningLevel::Warning, warning));
+        },
+        Some(tiflash_stores),
+        db_name,
+        info,
+    )?;
+    Ok(())
+}
+
+/// Go `checkTableInfoValid` (see [`tidb_ddl_build::table_info_build::check_table_info_valid`]).
+pub(super) fn check_table_info_valid(info: &mut TableInfo) -> Result<(), DdlPlanError> {
+    Ok(tidb_ddl_build::table_info_build::check_table_info_valid(info)?)
+}
+
+/// Go `handleAutoIncID`: each allocator `NewAllocatorsFromTblInfo` gives the
+/// table is rebased, without allocating, to the first id the table option
+/// asks for; a rebase only moves a counter forward.
+pub(crate) fn handle_auto_inc_id<T: tidb_meta::transaction::MetaTransaction>(
+    meta: &tidb_meta::transaction::Mutator<T>,
+    db_id: i64,
+    info: &TableInfo,
+) -> Result<(), tidb_meta::MetaError> {
+    let has_row_id = !info.pk_is_handle && !info.is_common_handle;
+    let has_auto_inc_id = info.get_auto_increment_col_info().is_some();
+    let sep_auto_inc = info.sep_auto_inc();
+    let auto_ids = meta.auto_ids(db_id, info.id);
+    let row_id = (has_row_id || (has_auto_inc_id && !sep_auto_inc)).then(|| auto_ids.row_id());
+    let increment = (has_auto_inc_id && sep_auto_inc).then(|| auto_ids.increment_id(info.version));
+    let random = info.contains_auto_random_bits().then(|| auto_ids.random_id());
+    let auto_inc_unsigned = info.is_auto_inc_col_unsigned();
+    let mut rebases = Vec::new();
+    if info.auto_inc_id > 1 {
+        let allocator = if sep_auto_inc { &increment } else { &row_id };
+        rebases.push((allocator, info.auto_inc_id - 1, auto_inc_unsigned));
+    }
+    if info.auto_inc_id_extra != 0 {
+        rebases.push((&row_id, info.auto_inc_id_extra - 1, auto_inc_unsigned));
+    }
+    if info.auto_rand_id > 1 {
+        rebases.push((&random, info.auto_rand_id - 1, info.is_auto_random_bit_col_unsigned()));
+    }
+    for (allocator, end, unsigned) in rebases {
+        let Some(allocator) = allocator else {
+            continue;
+        };
+        let current = allocator.get()?;
+        let behind = if unsigned {
+            (current as u64) < (end as u64)
+        } else {
+            current < end
+        };
+        if behind {
+            allocator.put(end)?;
+        }
+    }
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/handleAutoIncID", &mut ());
+    Ok(())
+}

@@ -3712,6 +3712,127 @@ fn build_check_range_for_integer_types(
 
 /// Go `index_full_text_test.go`'s
 /// `TestCheckIndexInModifiableColumnsUsesFullTextAnalyzer` (dcce6845eaa).
+
+/// Prepare one column job against its original table, shared by single and
+/// bundled ALTER. The prepared column is never published during admission.
+fn prepare_rename_column(
+    stored: &TableInfo,
+    table: &str,
+    from: &str,
+    to: &str,
+) -> Result<Option<tidb_model::ColumnInfo>, DdlPlanError> {
+    let wanted = from.go_to_lower();
+    // Go `table.FindCol(tbl.VisibleCols(), oldColName.L)`.
+    let Some(position) = stored.columns.iter_deref().position(|candidate| {
+        let candidate = candidate.read();
+        !candidate.hidden && candidate.name.lowercase() == wanted
+    }) else {
+        return Err(DdlPlanError::from(
+            tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS.gen_with_stack_by_args(&[
+                (from.to_owned()).into(),
+                (table.to_owned()).into(),
+            ]),
+        ));
+    };
+    // Go asks `IsColumnRenameableWithCheckConstraint` before the
+    // same-name early return and before the duplicate-name check.
+    if let Some(constraint) = stored.constraints.iter_deref().find(|constraint| {
+        tidb_ddl_build::check_constraint::uses_column(&constraint.read(), from)
+    }) {
+        let constraint = constraint.read();
+        let error = tidb_ddl_build::check_constraint::err_cant_drop_col_with_check_constraint(
+            constraint.name.original(),
+            from,
+        );
+        return Err(DdlPlanError::from_mysql_error(error));
+    }
+    if wanted == to.go_to_lower() {
+        return Ok(None);
+    }
+    let new_name = to.go_to_lower();
+    if new_name == "_tidb_rowid" {
+        return Err(coded_refusal(
+            &tidb_dbterror::ERR_WRONG_COLUMN_NAME,
+            format!("Incorrect column name '{new_name}'"),
+        ));
+    }
+    if stored
+        .columns
+        .iter_deref()
+        .any(|candidate| candidate.read().name.lowercase() == new_name)
+    {
+        return Err(DdlPlanError::from(
+            tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
+                .gen_with_stack_by_args(&[(to.to_owned()).into()]),
+        ));
+    }
+    // Go `checkModifyColumnWithGeneratedColumnsConstraint`.
+    if let Some(dependent) = stored.columns.iter_deref().find(|candidate| {
+        let candidate = candidate.read();
+        candidate.is_generated() && candidate.dependences.contains(&wanted)
+    }) {
+        return Err(if dependent.read().hidden {
+            coded_refusal(
+                &tidb_dbterror::ERR_DEPENDENT_BY_FUNCTIONAL_INDEX,
+                format!(
+                    "Column '{from}' has an expression index dependency and cannot be dropped \
+                     or renamed"
+                ),
+            )
+        } else {
+            coded_refusal(
+                &tidb_dbterror::ERR_DEPENDENT_BY_GENERATED_COLUMN,
+                format!("Column '{from}' has a generated column dependency."),
+            )
+        });
+    }
+    check_drop_column_with_partition_constraint(stored, &wanted)?;
+    let mut column = stored
+        .columns
+        .get(position)
+        .expect("original column is present")
+        .read()
+        .clone_like_go();
+    column.name = CiString::new(to.to_owned());
+    Ok(Some(column))
+}
+
+/// Go `checkModifyColumnWithGeneratedColumnsConstraint`: the error a change
+/// of `wanted` owes when a generated column (or an expression index's hidden
+/// column) reads it, named as written.
+fn check_modify_column_with_generated_columns_constraint(
+    stored: &TableInfo,
+    wanted: &str,
+    written: &str,
+) -> Option<(&'static TerrorError, String)> {
+    let dependent = stored.columns.iter_deref().find(|candidate| {
+        let candidate = candidate.read();
+        candidate.is_generated() && candidate.dependences.contains(wanted)
+    })?;
+    let hidden = dependent.read().hidden;
+    Some(if hidden {
+        (
+            &*tidb_dbterror::ERR_DEPENDENT_BY_FUNCTIONAL_INDEX,
+            format!(
+                "Column '{written}' has an expression index dependency and cannot be dropped or \
+                 renamed"
+            ),
+        )
+    } else {
+        (
+            &*tidb_dbterror::ERR_DEPENDENT_BY_GENERATED_COLUMN,
+            format!("Column '{written}' has a generated column dependency."),
+        )
+    })
+}
+
+/// Go `checkAndMarkNonRevertible`.
+pub(super) fn check_and_mark_non_revertible(job: &mut Job) {
+    if job.is_revertible_sub_job() {
+        job.mark_non_revertible();
+    }
+}
+
 #[cfg(test)]
 mod full_text_tests {
     use super::*;

@@ -565,3 +565,250 @@ pub(super) fn on_drop_placement_policy(
     }
     Ok(action_step(write))
 }
+
+/// Admits the `ALTER TABLE` spelling of an index change.
+///
+/// Go lowers these actions to add/drop-index jobs and folds multi-action ALTER
+/// sub-jobs over one evolving table. Reusing the same lowered representation
+/// keeps catalog changes and ordered backfills in one transaction.
+/// Go `SetDirectPlacementOpt` (`ddl/placement_policy.go:530`): folds the
+/// source-ordered options into one settings record, a later option of the
+/// same kind overwriting an earlier one.
+/// Go `updateExistPlacementPolicy`'s bundle rebuild
+/// (`ddl/placement_policy.go:296-317`).
+///
+/// ONE bundle is built from the new settings and then cloned and re-pointed
+/// per referencing object, which is what makes every object share the altered
+/// policy's rules rather than a snapshot of them.
+///
+/// A TABLE's bundle covers its own id AND every partition id, because the
+/// table's rules are what a partition naming no policy of its own falls under
+/// -- that is the same reason Go does not copy an inherited policy down onto
+/// a partition. A partition that DOES name the policy gets its own bundle at
+/// the partition rule index, which overrides the table's for its range.
+///
+/// Go additionally resets the `global` and `meta` RANGE bundles when a range
+/// names the policy. `ALTER RANGE` is not served here, so no range can name
+/// one, and that arm has nothing to walk.
+fn rebuilt_bundles_for_policy(
+    catalog: &SessionExtendedInfoSchema,
+    policy: &CiString,
+    settings: &tidb_model::PlacementSettings,
+) -> Result<Vec<tidb_placement::Bundle>, DdlPlanError> {
+    let bundle = tidb_placement::new_bundle_from_options(Some(settings)).map_err(|error| {
+        DdlPlanError::Admission(DdlAdmissionError::plain(
+            error.to_string(),
+        ))
+    })?;
+    let names = |reference: &Option<tidb_model::GoShared<tidb_model::PolicyRefInfo>>| {
+        reference
+            .as_ref()
+            .is_some_and(|reference| reference.read().name.lowercase() == policy.lowercase())
+    };
+    let mut bundles = Vec::new();
+    for (_, tables) in catalog.list_tables_with_special_attribute(placement_policy_attribute) {
+        for table in tables {
+            let table = table.read();
+            let definitions = table
+                .partition
+                .as_ref()
+                .map(|partition| partition.read().definitions.snapshot())
+                .unwrap_or_default();
+            if names(&table.placement_policy_ref) {
+                let mut ids = vec![table.id];
+                ids.extend(definitions.iter().map(|definition| definition.id));
+                let mut copy = bundle.clone_bundle();
+                copy.reset(tidb_placement::RULE_INDEX_TABLE, &ids);
+                bundles.push(copy);
+            }
+            for definition in &definitions {
+                if names(&definition.placement_policy_ref) {
+                    let mut copy = bundle.clone_bundle();
+                    copy.reset(tidb_placement::RULE_INDEX_PARTITION, &[definition.id]);
+                    bundles.push(copy);
+                }
+            }
+        }
+    }
+    Ok(bundles)
+}
+
+/// Go's `PolicyGetter` over the policies this statement already read.
+///
+/// Bundles resolve a reference BY ID, so the getter is keyed by id. The
+/// policies are collected once from the same snapshot the statement plans
+/// against, rather than re-read per lookup, so a bundle set cannot be built
+/// half from one view of the catalog and half from another.
+pub(super) struct SnapshotPolicies {
+    pub(super) policies: Vec<tidb_model::PolicyInfo>,
+}
+
+impl tidb_placement::PolicyGetter for SnapshotPolicies {
+    fn get_policy(
+        &self,
+        policy_id: i64,
+    ) -> Result<tidb_model::PolicyInfo, tidb_placement::PlacementError> {
+        // A reference is stamped from a policy that existed when the
+        // statement resolved it, so a miss here means the catalog and the
+        // reference disagree -- an internal inconsistency, not user error.
+        self.policies
+            .iter()
+            .find(|policy| policy.id == policy_id)
+            .cloned()
+            .ok_or_else(|| {
+                tidb_placement::PlacementError::wrap(
+                    tidb_placement::PlacementErrorKind::InvalidBundleId,
+                    format!("no placement policy with id {policy_id}"),
+                )
+            })
+    }
+}
+
+/// Every stored policy, read from the statement's own snapshot.
+pub(super) fn load_policies<S: MetaSnapshot>(snapshot: &mut S) -> Result<SnapshotPolicies, DdlPlanError> {
+    let mut policies = Vec::new();
+    for (_, encoded) in snapshot.scan_prefix(&key::policies_kv_prefix())? {
+        policies.push(
+            value::parse_policy_info(&encoded)
+                .map_err(|error| DdlPlanError::Encode(error.to_string()))?,
+        );
+    }
+    Ok(SnapshotPolicies { policies })
+}
+
+/// Go `checkAndNormalizePlacementPolicy`: `default` removes the placement,
+/// any other name must be a policy, whose id the reference takes.
+///
+/// Go reads policies out of the infoschema; this reads them from the same
+/// snapshot the rest of the statement plans against, so a policy created by
+/// a concurrent DDL is either visible to the whole statement or to none of
+/// it.
+pub(super) fn check_and_normalize_placement_policy<S: MetaSnapshot>(
+    snapshot: &mut S,
+    placement_policy_ref: Option<tidb_model::GoShared<tidb_model::PolicyRefInfo>>,
+) -> Result<Option<tidb_model::GoShared<tidb_model::PolicyRefInfo>>, DdlPlanError> {
+    let Some(placement_policy_ref) = placement_policy_ref else {
+        return Ok(None);
+    };
+    let name = placement_policy_ref.read().name.clone();
+    if name.lowercase() == "default" {
+        // When policy name is 'default', it means to remove the placement settings.
+        return Ok(None);
+    }
+    let Some(policy) = find_policy(snapshot, name.original())? else {
+        return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
+            &tidb_infoschema::infoschema_errors::ERR_PLACEMENT_POLICY_NOT_EXISTS
+                .gen_with_stack_by_args(&[name.original().into()]),
+        )));
+    };
+    // A fresh copy: the reference may be shared with the cached metadata of the
+    // table that a CREATE TABLE ... LIKE copies.
+    Ok(Some(tidb_model::GoShared::new(tidb_model::PolicyRefInfo { id: policy.id, name })))
+}
+
+/// The statement's `PLACEMENT POLICY = name` option as Go's
+/// `&model.PolicyRefInfo{Name: ast.NewCIStr(name)}`.
+pub(super) fn policy_ref_named(name: &str) -> Option<tidb_model::GoShared<tidb_model::PolicyRefInfo>> {
+    Some(tidb_model::GoShared::new(tidb_model::PolicyRefInfo {
+        id: 0,
+        name: CiString::new(name),
+    }))
+}
+
+/// Go `removeTablePlacement`: whether there was any.
+fn remove_table_placement(info: &mut TableInfo) -> bool {
+    let mut removed = info.placement_policy_ref.take().is_some();
+    if let Some(partition) = info.partition.as_ref() {
+        let mut definitions = partition.read().definitions.clone();
+        definitions.with_visible_mut(|definitions| {
+            for definition in definitions {
+                if definition.placement_policy_ref.take().is_some() {
+                    removed = true;
+                }
+            }
+        });
+    }
+    removed
+}
+
+fn find_policy<S: MetaSnapshot>(
+    snapshot: &mut S,
+    name: &str,
+) -> Result<Option<tidb_model::PolicyInfo>, DdlPlanError> {
+    let folded = CiString::new(name.to_owned());
+    for (_, encoded) in snapshot.scan_prefix(&key::policies_kv_prefix())? {
+        let policy = value::parse_policy_info(&encoded)
+            .map_err(|error| DdlPlanError::Encode(error.to_string()))?;
+        if policy.name.lowercase() == folded.lowercase() {
+            return Ok(Some(policy));
+        }
+    }
+    Ok(None)
+}
+
+/// Go `infoschemacontext.PlacementPolicyAttribute`: the table or one of its
+/// partitions names a placement policy.
+pub(super) fn placement_policy_attribute(table: &TableInfo) -> bool {
+    table.placement_policy_ref.is_some()
+        || table.partition.as_ref().is_some_and(|partition| {
+            let partition = partition.read();
+            partition.enable && partition_has_placement(&partition)
+        })
+}
+
+pub(super) fn partition_has_placement(partition: &PartitionInfo) -> bool {
+    partition.definitions.with_visible(|definitions| {
+        definitions
+            .iter()
+            .any(|definition| definition.placement_policy_ref.is_some())
+    })
+}
+
+pub(crate) fn placement_settings_from_options(
+    options: &[tidb_ast::PlacementOption],
+) -> Result<tidb_model::PlacementSettings, DdlAdmissionError> {
+    let mut settings = tidb_model::PlacementSettings::default();
+    for option in options {
+        match option {
+            tidb_ast::PlacementOption::PrimaryRegion(v) => settings.primary_region = v.clone(),
+            tidb_ast::PlacementOption::Regions(v) => settings.regions = v.clone(),
+            tidb_ast::PlacementOption::Followers(v) => settings.followers = *v,
+            tidb_ast::PlacementOption::Voters(v) => settings.voters = *v,
+            tidb_ast::PlacementOption::Learners(v) => settings.learners = *v,
+            tidb_ast::PlacementOption::Schedule(v) => settings.schedule = v.clone(),
+            tidb_ast::PlacementOption::Constraints(v) => settings.constraints = v.clone(),
+            tidb_ast::PlacementOption::LeaderConstraints(v) => {
+                settings.leader_constraints = v.clone();
+            }
+            tidb_ast::PlacementOption::FollowerConstraints(v) => {
+                settings.follower_constraints = v.clone();
+            }
+            tidb_ast::PlacementOption::VoterConstraints(v) => {
+                settings.voter_constraints = v.clone();
+            }
+            tidb_ast::PlacementOption::LearnerConstraints(v) => {
+                settings.learner_constraints = v.clone();
+            }
+            tidb_ast::PlacementOption::SurvivalPreferences(v) => {
+                settings.survival_preferences = v.clone();
+            }
+            // Go's `SetDirectPlacementOpt` has no arm for `PLACEMENT POLICY =
+            // name`: that spelling is a table option or `ALTER RANGE`, not a
+            // setting of a policy itself, and its `default` refuses it.
+            tidb_ast::PlacementOption::Policy(_) => {
+                return Err(DdlAdmissionError::unsupported(
+                    "PLACEMENT POLICY = <name> is not a setting of a policy itself",
+                ));
+            }
+        }
+    }
+    Ok(settings)
+}
+
+pub(crate) fn placement_ignored_note() -> tidb_context::SqlWarn {
+    tidb_context::SqlWarn::with_code(
+        WarningLevel::Note,
+        tidb_errno::errcode::ErrUnknown,
+        PLACEMENT_IGNORED,
+    )
+}

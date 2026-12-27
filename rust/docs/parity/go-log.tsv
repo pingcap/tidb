@@ -38,7 +38,6 @@ pkg/ddl	cluster.go	Warn	prepare flashback miss resp body
 pkg/ddl	column.go	Debug	txn fetches handle info
 pkg/ddl	column.go	Error	Element type for updateColumnWorker incorrect
 pkg/ddl	create_table.go	Warn	failed to roll back TTL table registration in external workload controller
-pkg/ddl	ddl.go	Error	Error publish schema change event
 pkg/ddl	ddl_history.go	Info	failpoint history-ddl-jobs-limit
 pkg/ddl	ddl_tiflash_api.go	Error	failed to get session for pollTiFlashReplicaStatus
 pkg/ddl	ddl_tiflash_api.go	Error	failed to get sessionPool for refreshTiFlashTicker

@@ -539,24 +539,22 @@ fn enum_set_binary_literal_members_decode_in_the_column_charset() {
 /// table prefix, up to the next ID's).
 #[test]
 fn attributes_label_rules_follow_go() {
-    fn key_range(id: i64) -> String {
-        let prefix = |id: i64| {
-            let mut encoded = Vec::new();
-            tidb_codec::encode_bytes(&mut encoded, &tidb_tablecodec::table_key::gen_table_prefix(id));
-            encoded
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
+    // Go `Rule.Reset`: a keyspace's ranges are region ranges of the store's
+    // codec, others the encoded table prefixes.
+    fn key_range(codec: &tikv_client::request::Keyspace, id: i64) -> String {
+        let prefix = tidb_tablecodec::table_key::gen_table_prefix;
+        let (start, end) = if tidb_ddl_label::use_keyspace_aware_rules(codec) {
+            codec.encode_region_range(&prefix(id), &prefix(id + 1))
+        } else {
+            let encoded = |id| {
+                let mut encoded = Vec::new();
+                tidb_codec::encode_bytes(&mut encoded, &prefix(id));
+                encoded
+            };
+            (encoded(id), encoded(id + 1))
         };
-        format!("[{}, {}]", prefix(id), prefix(id + 1))
-    }
-    fn ranges(ids: &[i64]) -> String {
-        let mut ids = ids.to_vec();
-        ids.sort_unstable();
-        ids.iter()
-            .map(|id| key_range(*id))
-            .collect::<Vec<_>>()
-            .join(", ")
+        let hex = tidb_goruntime::go_hex::encode_to_string;
+        format!("[{}, {}]", hex(&start), hex(&end))
     }
     fn attributes(session: &mut Session) -> Vec<Vec<String>> {
         row_text(session.run("select * from information_schema.attributes order by id"))
@@ -577,16 +575,15 @@ fn attributes_label_rules_follow_go() {
         .map(|row| (row[0].clone(), row[1].parse().unwrap()))
         .collect()
     }
-    fn row(id: &str, labels: &str, ids: &[i64]) -> Vec<String> {
-        vec![
-            id.to_owned(),
-            "key-range".to_owned(),
-            labels.to_owned(),
-            ranges(ids),
-        ]
-    }
 
     let mut session = Session::new();
+    let codec = session.region_store().keyspace();
+    let row = |id: &str, labels: &str, ids: &[i64]| {
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        let ranges = ids.iter().map(|id| key_range(&codec, *id)).collect::<Vec<_>>().join(", ");
+        vec![id.to_owned(), "key-range".to_owned(), labels.to_owned(), ranges]
+    };
     session.run("use test").unwrap();
     session
         .run(

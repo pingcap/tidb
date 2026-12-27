@@ -1358,10 +1358,7 @@ fn update_assignment_targets_table(info: &tidb_model::TableInfo, column: &str) -
     if column == "_tidb_rowid" {
         return !info.pk_is_handle && !info.is_common_handle;
     }
-    info.columns.iter_deref().any(|candidate| {
-        let candidate = candidate.read();
-        candidate.state == tidb_model::SchemaState::PUBLIC && candidate.name.lowercase() == column
-    })
+    info.find_public_column_by_name(column).is_some()
 }
 
 /// The name a statement table is visible under: its alias, else its name.

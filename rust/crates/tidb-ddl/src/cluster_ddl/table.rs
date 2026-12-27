@@ -1127,3 +1127,95 @@ fn drop_table_meta(txn: &mut JobTxn<'_>, active: &ActiveDdlJob, info: &TableInfo
     }
     Ok(())
 }
+
+/// The check of Go `updateVersionAndTableInfoWithCheck`: a table that fails it
+/// cancels the job, which would otherwise retry the same metadata for ever.
+pub(super) fn check_table_info_or_cancel(
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    info: &mut TableInfo,
+) -> Result<(), DdlPlanError> {
+    check_table_info_valid(info).map_err(|error| cancel_ddl_job(active, error))
+}
+
+pub(super) fn checked_job_table(
+    txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    require_public: bool,
+) -> Result<GoShared<TableInfo>, DdlPlanError> {
+    let meta = txn.meta();
+    let table = match meta.table(active.job.schema_id, active.job.table_id) {
+        Ok(table) => table,
+        Err(tidb_meta::MetaError::DatabaseNotExists) => {
+            return Err(cancel_ddl_job(
+                active,
+                DdlPlanError::from(
+                    tidb_dbterror::CLASS_SCHEMA
+                        .new_std(tidb_errno::errcode::ErrBadDB)
+                        .generate(format!(
+                            "Unknown database '(Schema ID {})'",
+                            active.job.schema_id
+                        )),
+                ),
+            ));
+        }
+        Err(error) => return Err(job_meta_error(&meta, error)),
+    };
+    let table = table.map(GoShared::new).ok_or_else(|| {
+        cancel_ddl_job(
+            active,
+            DdlPlanError::from(
+                tidb_dbterror::CLASS_SCHEMA
+                    .new_std(tidb_errno::errcode::ErrNoSuchTable)
+                    .generate(format!(
+                        "Table '(Schema ID {}).(Table ID {})' doesn't exist",
+                        active.job.schema_id, active.job.table_id
+                    )),
+            ),
+        )
+    })?;
+    let shared = table;
+    let table = shared.read();
+    // Check if table name is renamed.
+    if !active.job.table_name.is_empty()
+        && table.name.lowercase() != active.job.table_name.to_string()
+        && active.job.type_ != ActionType::ACTION_REPAIR_TABLE
+    {
+        return Err(cancel_ddl_job(
+            active,
+            DdlPlanError::from(
+                tidb_dbterror::CLASS_SCHEMA
+                    .new_std(tidb_errno::errcode::ErrNoSuchTable)
+                    .generate(format!(
+                        "Table '{}.{}' doesn't exist",
+                        active.job.schema_name, active.job.table_name
+                    )),
+            ),
+        ));
+    }
+    if require_public && table.state != SchemaState::PUBLIC {
+        return Err(cancel_ddl_job(
+            active,
+            DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_STATE.generate(format!(
+                "table {} is not in public, but {}",
+                table.name, table.state
+            ))),
+        ));
+    }
+    drop(table);
+    Ok(shared)
+}
+
+/// Go `getTableInfo` over `jobCtx.metaMut`, a missing schema or table
+/// answered `None`.
+pub(super) fn stored_table_by_ids(
+    txn: &mut JobTxn<'_>,
+    schema_id: i64,
+    table_id: i64,
+) -> Result<Option<GoShared<TableInfo>>, DdlPlanError> {
+    let meta = txn.meta();
+    match meta.table(schema_id, table_id) {
+        Ok(table) => Ok(table.map(GoShared::new)),
+        Err(tidb_meta::MetaError::DatabaseNotExists) => Ok(None),
+        Err(error) => Err(job_meta_error(&meta, error)),
+    }
+}
