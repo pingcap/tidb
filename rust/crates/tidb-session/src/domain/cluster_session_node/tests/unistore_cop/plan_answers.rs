@@ -109,9 +109,14 @@ fn pseudo_estimates_are_counted() {
         ("set tidb_partition_prune_mode='static'", 0),
         ("select * from p where a>1", 3),
     ] {
-        let before = counter.get();
-        answer(&mut tk, sql);
-        assert_eq!(counter.get() - before, planned as f64, "{sql}");
+        // A background session's query at the same moment only adds to the
+        // count: the least of a few runs is the statement's own.
+        let counted = (0..5).map(|_| {
+            let before = counter.get();
+            answer(&mut tk, sql);
+            counter.get() - before
+        });
+        assert_eq!(counted.fold(f64::INFINITY, f64::min), planned as f64, "{sql}");
     }
 }
 

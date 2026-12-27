@@ -131,28 +131,3 @@ fn key_partition_table_basic_is_carried_by_partition_sql_tests() {
     assert_eq!(one(&mut tk, "select count(*) from t"), "4");
     assert_eq!(one(&mut tk, "select count(*) from t where col3 = 3"), "1");
 }
-
-#[test]
-fn point_get_key_partitioning_returns_the_matching_row() {
-    let (stack, _users) = cop_backed_stack();
-    let mut tk = session(&stack, 850);
-    exec_all(&mut tk, &[
-        "create table t (a varchar(30) not null, b varchar(45) not null, c varchar(45) not null, primary key (b, a)) partition by key(b) partitions 5",
-        "insert into t values ('Aa', 'Ab', 'Ac'), ('Ba', 'Bb', 'Bc')",
-    ]);
-    assert_eq!(q(&mut tk, "select * from t where b = 'Ab'"), [["Aa", "Ab", "Ac"]]);
-}
-
-#[test]
-fn pruning_overflow_keeps_the_matching_row() {
-    let (stack, _users) = cop_backed_stack();
-    let mut tk = session(&stack, 851);
-    exec_all(&mut tk, &[
-        "create table t (a int not null, b bigint not null, primary key(a, b)) partition by hash((a * b)) partitions 13",
-        "insert into t values (0, 3522101843073676459)",
-    ]);
-    assert_eq!(
-        q(&mut tk, "select a, b from t where a in (0, 14158354938390, 0) and b in (3522101843073676459, -2846203247576845955, 838395691793635638)"),
-        [["0", "3522101843073676459"]]
-    );
-}

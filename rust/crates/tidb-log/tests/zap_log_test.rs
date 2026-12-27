@@ -399,11 +399,12 @@ fn test_rotate_log_with_compress() {
     let mut files: Vec<_> = Vec::new();
     wait_until(Duration::from_secs(30), || {
         files = fs::read_dir(&dir).unwrap().map(Result::unwrap).collect();
+        // Two files are also the log and its backup before the compression.
         files.len() == 2
+            && files
+                .iter()
+                .any(|file| file.path().extension().is_some_and(|ext| ext == "gz"))
     });
-    assert!(files
-        .iter()
-        .any(|file| file.path().extension().is_some_and(|ext| ext == "gz")));
     assert!(files
         .iter()
         .all(|file| file.metadata().unwrap().len() < 512 * 1024));

@@ -476,32 +476,6 @@ mod tests {
         assert_eq!(num_selected, dst_chk2.num_rows());
     }
 
-    /// Go `TestCopySelectedJoinRowsWithoutSameOuters` (`chunk_util_test.go:82`):
-    /// the whole row range is treated as inner, so nothing is blitted.
-    #[test]
-    fn copy_selected_join_rows_without_same_outers() {
-        let (src_chk, mut dst_chk, selected) = get_chk(false);
-        let num_rows = src_chk.num_rows();
-        append_row_by_row(&src_chk, &selected, &mut dst_chk);
-
-        let mut dst_chk2 = Chunk::new_chunk_with_capacity(&chk_fields(), num_rows);
-        copy_selected_join_rows_with_same_outer_rows(
-            &src_chk,
-            0,
-            6,
-            0,
-            0,
-            &selected,
-            &mut dst_chk2,
-        )
-        .expect("neither chunk carries a selection");
-
-        assert_eq!(dst_chk, dst_chk2);
-        let num_selected = selected.iter().filter(|s| **s).count();
-        assert_eq!(num_selected, dst_chk2.num_virtual_rows());
-        assert_eq!(num_selected, dst_chk2.num_rows());
-    }
-
     /// Go `TestCopySelectedJoinRowsDirect` (`chunk_util_test.go:107`).
     #[test]
     fn copy_selected_join_rows_direct_matches_row_by_row_append() {

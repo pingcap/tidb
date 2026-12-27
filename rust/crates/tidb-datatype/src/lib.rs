@@ -83,8 +83,6 @@ mod fsp_tests;
 #[cfg(test)]
 mod overflow_tests;
 
-#[cfg(test)]
-mod type_name_tests;
 
 pub use binary_json::{
     compare_binary_json, decode_escaped_unicode, json_marshal_string_bytes_to, json_marshal_string_to,

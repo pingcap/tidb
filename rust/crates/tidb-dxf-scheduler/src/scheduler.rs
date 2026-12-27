@@ -1058,4 +1058,4 @@ pub fn is_cancelled_err(err: Option<&(dyn std::error::Error + 'static)>) -> bool
 
 #[cfg(test)]
 #[path = "scheduler_nokit_tests.rs"]
-mod nokit_tests;
+pub(crate) mod nokit_tests;

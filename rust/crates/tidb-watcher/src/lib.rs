@@ -627,6 +627,14 @@ mod tests {
         }
     }
 
+    /// Renames between two polls: Go's test may rename while a poll lists, and
+    /// a list that read one directory before and the other after shows a new
+    /// file, not a moved one.
+    fn rename(w: &Watcher, from: &Path, to: &Path) {
+        let _polls_wait = w.state.lock().unwrap();
+        std::fs::rename(from, to).unwrap();
+    }
+
     #[test]
     fn test_watcher() {
         let dir = tempfile::tempdir().unwrap();
@@ -655,7 +663,7 @@ mod tests {
         chmod(&old_path);
         assert_event(&w, &old_path, op::CHMOD);
 
-        std::fs::rename(&old_path, &new_path).unwrap();
+        rename(&w, &old_path, &new_path);
         assert_event(&w, &old_path, op::RENAME);
 
         std::fs::remove_file(&new_path).unwrap();
@@ -667,7 +675,7 @@ mod tests {
         let dir2 = tempfile::tempdir().unwrap();
         let old_path2 = dir2.path().join(old_name);
         w.add(dir2.path()).unwrap();
-        std::fs::rename(&old_path, &old_path2).unwrap();
+        rename(&w, &old_path, &old_path2);
         assert_event(&w, &old_path, op::MOVE);
 
         w.close();

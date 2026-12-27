@@ -1879,7 +1879,8 @@ mod tests {
             for part in raw.chunks(3) {
                 socket.write_all(part).unwrap();
             }
-            socket.shutdown(std::net::Shutdown::Write).unwrap();
+            // The server may have answered the whole request and closed already.
+            let _ = socket.shutdown(std::net::Shutdown::Write);
             let mut response = String::new();
             socket.read_to_string(&mut response).unwrap();
             response

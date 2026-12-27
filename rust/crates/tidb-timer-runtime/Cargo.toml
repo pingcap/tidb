@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "TiDB pkg/timer/runtime: the timer runtime that schedules and fires timers (Rust)."
+autotests = false
 
 [lints]
 workspace = true

@@ -1061,8 +1061,15 @@ fn test_tiflash_partition_not_available() {
     let meta = table_meta(&tk, "test", "ddltiflash");
     let p0 = meta.partition.as_ref().unwrap().read().definitions.snapshot()[0].id;
 
+    // The mock has the partition synced as soon as its rule is set: a poll
+    // before the reset would make the replica available for good.
+    let unavailable = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/PollTiFlashReplicaStatusReplaceCurAvailableValue",
+        "return(false)",
+    );
     tk.must_exec("alter table ddltiflash set tiflash replica 1");
     tiflash.reset_sync_status(p0, false);
+    drop(unavailable);
     wait_table_replica_state_with_table_name(&tk, "test", "ddltiflash", false, transition_timeout);
 
     tiflash.reset_sync_status(p0, true);
