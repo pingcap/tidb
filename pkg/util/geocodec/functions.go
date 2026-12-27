@@ -43,3 +43,32 @@ func ToEWKB(bare []byte) ([]byte, error) {
 	ewkb = binary.LittleEndian.AppendUint32(ewkb, srid)
 	return append(ewkb, bare[sridSize+5:]...), nil
 }
+
+// FromWKB converts WKB, as ST_GeomFromWKB takes it, into the stored format at srid, with
+// convertInput's and ParseColumnValue's rules and MySQL's: no empty geometry except
+// GEOMETRYCOLLECTION EMPTY. check sees each position after swapXY; its first error is
+// returned only for an otherwise valid value, as is.
+func FromWKB(wkb []byte, srid uint32, swapXY bool, check func(x, y float64) error) ([]byte, error) {
+	c := converter{noEmpty: true, swapXY: swapXY, check: check}
+	stored, err := c.toStored(wkb)
+	if err != nil {
+		return nil, err
+	}
+	binary.LittleEndian.PutUint32(stored[1:], srid)
+	bare, _, _, err := ParseColumnValue(stored[1:])
+	if err != nil {
+		return nil, err
+	}
+	if c.checkErr != nil {
+		return nil, c.checkErr
+	}
+	return append(stored[:1], bare...), nil
+}
+
+// ToWKB writes a bare value that ParseColumnValue accepted as ST_AsBinary returns it: no
+// SRID, Z and M as ISO type codes, X and Y swapped if swapXY. An empty geometry other than
+// GEOMETRYCOLLECTION EMPTY is ErrInvalid.
+func ToWKB(bare []byte, swapXY bool) ([]byte, error) {
+	c := converter{noEmpty: true, isoOut: true, swapXY: swapXY}
+	return c.convert(make([]byte, 0, len(bare)-sridSize), bare[sridSize:])
+}
