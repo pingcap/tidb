@@ -49,7 +49,17 @@ fn a_reorganization_error_ends_each_job_as_in_go() {
     }
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 1802);
-    exec_all(&mut tk, &["use test", "set @@global.tidb_ddl_enable_fast_reorg = off", "set @@global.tidb_enable_dist_task = off"]);
+    exec_all(
+        &mut tk,
+        &[
+            "use test",
+            "set @@global.tidb_ddl_enable_fast_reorg = off",
+            "set @@global.tidb_enable_dist_task = off",
+            // `mockBackfillRunErr` fails worker 0 only; another worker that
+            // takes the task uses up its one shot.
+            "set @@tidb_ddl_reorg_worker_cnt = 1",
+        ],
+    );
     let modify = "alter table t modify column b varchar(16)";
     let reorganize = "alter table t reorganize partition p1 into (partition p1 values less than (50), partition p2 values less than (100))";
     let add_index = "alter table t add index ib(b)";

@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
+use tidb_goruntime::wait_group::WaitGroup;
 use std::time::{Duration, Instant};
 
 use tidb_goruntime::chan::bounded;
@@ -477,9 +478,12 @@ pub(super) fn write_physical_table_record(
     // Go `txnBackfillExecutor.expectedWorkerSize`.
     let expected_worker_size = |concurrency: usize| concurrency.clamp(1, MAX_BACKFILL_WORKER_SIZE);
     let stop = AtomicBool::new(false);
-    let generated = AtomicBool::new(false);
-    // The workers still running (Go `txnBackfillExecutor.wg`).
-    let live = AtomicUsize::new(0);
+    // Go `txnBackfillExecutor.wg`: the workers still running.
+    let wg = WaitGroup::new();
+    let (result_tx, result_rx) = bounded::<BackfillResult>(BACKFILL_TASK_CHAN_SIZE);
+    // Go `resultCh`, for the workers; `exec.close(false)` closes it after
+    // the workers' `wg`.
+    let result_ch = Mutex::new(Some(result_tx.clone()));
     // Go `backfillCtx.batchCnt`, which each worker takes up per task.
     let batch_cnt = AtomicUsize::new(exec.batch_size.max(1));
     let generate_error: Mutex<Option<ClusterDdlError>> = Mutex::new(None);
@@ -489,23 +493,22 @@ pub(super) fn write_physical_table_record(
     let mut all_done = true;
     tidb_goruntime::thread::scope(|scope| {
         let (task_tx, task_rx) = bounded::<ReorgBackfillTask>(BACKFILL_TASK_CHAN_SIZE);
-        let (result_tx, result_rx) = bounded::<BackfillResult>(BACKFILL_TASK_CHAN_SIZE);
-        let (stop, generated, batch_cnt, live) = (&stop, &generated, &batch_cnt, &live);
+        let (stop, batch_cnt, wg, result_ch) = (&stop, &batch_cnt, &wg, &result_ch);
         // Go `backfillWorker.run`; a worker `adjustWorkerSize` closes leaves
         // after its task.
         let spawn_worker = |id: usize, result_tx: tidb_goruntime::chan::Sender<BackfillResult>| {
             let task_rx = task_rx.clone();
             let closed = Arc::new(AtomicBool::new(false));
             let worker_closed = Arc::clone(&closed);
-            live.fetch_add(1, Ordering::SeqCst);
+            wg.add(1);
             scope.spawn(tidb_cpuprofile::labels::inherit(move || {
-                struct Done<'a>(&'a AtomicUsize);
+                struct Done<'a>(&'a WaitGroup);
                 impl Drop for Done<'_> {
                     fn drop(&mut self) {
-                        self.0.fetch_sub(1, Ordering::SeqCst);
+                        self.0.done();
                     }
                 }
-                let _done = Done(live);
+                let _done = Done(wg);
                 let logger = tidb_ddl_logutil::ddl_logger().with_fields(&[
                     tidb_log::Field::string("worker", format!("backfill-worker {id}, tp {}", exec.worker_type)),
                     tidb_log::Field::new("jobID", tidb_log::Value::I64(exec.job_id)),
@@ -592,10 +595,7 @@ pub(super) fn write_physical_table_record(
         let mut workers: Vec<Arc<AtomicBool>> = (0..expected_worker_size(exec.concurrency))
             .map(|id| spawn_worker(id, result_tx.clone()))
             .collect();
-        // The sender new workers get, held until the workers have run every
-        // task (Go's `doneCh`, closed after `exec.close(false)` waits for
-        // them, ends the worker-count goroutine).
-        let mut spawn_tx = Some(result_tx);
+        drop(result_tx);
         // Go's generate task goroutine.
         let generate_error = &generate_error;
         let worker_cnt = workers.len();
@@ -657,34 +657,34 @@ pub(super) fn write_physical_table_record(
                     break;
                 }
             }
-            // Go `exec.close(false)`: the workers finish the queued tasks.
+            // Go `exec.close(false)`: the workers finish the queued tasks,
+            // then the result channel closes.
             drop(task_tx);
-            generated.store(true, Ordering::SeqCst);
+            wg.wait();
+            result_ch.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         }));
         // Go's process result goroutine, with the worker-count goroutine's
         // ticker.
         let mut cnt = 0;
         let mut last_config = Instant::now();
         loop {
-            if spawn_tx.is_some() && generated.load(Ordering::SeqCst) && live.load(Ordering::SeqCst) == 0 {
-                spawn_tx = None;
-            }
-            if spawn_tx.is_some() && last_config.elapsed() >= UPDATE_DDL_JOB_REORG_CFG_INTERVAL {
+            if last_config.elapsed() >= UPDATE_DDL_JOB_REORG_CFG_INTERVAL {
                 last_config = Instant::now();
                 if let Some((concurrency, batch_size)) = (exec.reload_config)() {
                     batch_cnt.store(batch_size.max(1), Ordering::SeqCst);
                     // Go `adjustWorkerSize`.
                     let target = expected_worker_size(concurrency);
                     while workers.len() < target {
-                        let result_tx = spawn_tx.clone().expect("held while tasks are generated");
-                        workers.push(spawn_worker(workers.len(), result_tx));
+                        let result_ch = result_ch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let Some(result_tx) = result_ch.as_ref() else { break };
+                        workers.push(spawn_worker(workers.len(), result_tx.clone()));
                     }
                     while workers.len() > target {
                         workers.pop().expect("more workers than the target").store(true, Ordering::SeqCst);
                     }
                 }
             }
-            let result = match result_rx.recv_timeout(UPDATE_DDL_JOB_REORG_CFG_INTERVAL / 4) {
+            let result = match result_rx.recv_timeout(UPDATE_DDL_JOB_REORG_CFG_INTERVAL.saturating_sub(last_config.elapsed())) {
                 Ok(result) => result,
                 Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => continue,
                 Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => break,
@@ -885,6 +885,24 @@ mod tests {
             "every task ran under the job's SQL digest"
         );
         tidb_topsql_state::disable_top_sql();
+        // Go closes `resultCh` once the workers are done: a backfill whose
+        // workers get no task ends with them, not at a tick. The shortest of
+        // three runs, as the machine may be busy.
+        let shortest = {
+            let _error = tidb_failpoint::enable_for_test(
+                "github.com/pingcap/tidb/pkg/ddl/loadTableRangesFromPDErr",
+                "return(\"boom\")",
+            );
+            (0..3)
+                .map(|_| {
+                    let begun = Instant::now();
+                    write_physical_table_record(&exec, b"a", b"z", &AtomicI64::new(0), &mut Vec::new()).err().expect("boom");
+                    begun.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        assert!(shortest < UPDATE_DDL_JOB_REORG_CFG_INTERVAL / 4, "{shortest:?}");
 
         let failing = BackfillExecutor { shrink_end_key: true, concurrency: 1, ..exec };
         ran.lock().unwrap().clear();
