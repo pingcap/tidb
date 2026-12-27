@@ -24,6 +24,13 @@ Rules for performance work:
 | A session's statement contexts are a free list; Go alternates between two. | `CachedStmtCtxPool` | A context the process list still reads made every later statement build its own. | Prepared point read: 119 to 106 allocations. | `c4ce25a9f4` |
 | The server defines C's `bcmp`, which every `==` of strings calls, and answers length 0 itself. Go's runtime compares strings in its own assembly. | `tidb-jemalloc/src/lib.rs` | glibc's AVX-512 `memcmp` reads its arguments even at length 0; an empty Rust string points at address 1, and the suppressed fault is slow. | An empty comparison on a Xeon 8573C: 109 to 1.4 ns. | `41a79f5b89` |
 
+## Go defects not followed
+
+- Slow log: Go logs an autocommit prepared point get as `Prepared: false`, and
+  as `Storage_from_kv: false` when its plan is reused. Rust logs what happened.
+- Statement summary: Go names no table for a fast batch point get (an `IN` list
+  over the primary or a unique key), and has no row for `SHOW TABLE STATUS`.
+
 ## Not ported yet
 
 These do change what a user sees. Remove a row when it is ported.
