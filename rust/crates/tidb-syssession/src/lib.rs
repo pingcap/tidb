@@ -21,9 +21,10 @@ use tidb_jemalloc as _;
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
+use tidb_log::{Field, Value};
 
 use tidb_ast::Stmt;
 use tidb_datatype::Datum;
@@ -141,6 +142,14 @@ impl<C: SessionContext + ?Sized> Clone for Owner<C> {
     }
 }
 
+/// Go `objectStr`, `%T(%p)`: this crate's owners have a number instead of an
+/// address.
+impl<C: SessionContext + ?Sized> fmt::Display for Owner<C> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Owner({})", self.id)
+    }
+}
+
 impl<C: SessionContext + ?Sized> Owner<C> {
     fn same(&self, other: &Self) -> bool {
         self.id == other.id
@@ -156,13 +165,73 @@ fn owner<C: SessionContext + ?Sized>(hook: Arc<dyn OwnerHook<C>>) -> Owner<C> {
     }
 }
 
+/// Go `suppressAssertInTest`.
+static SUPPRESS_ASSERT_IN_TEST: AtomicBool = AtomicBool::new(false);
+
+/// Go `intest.Assert(suppressAssertInTest, msg)`: a state that must not occur
+/// fails a test. A panic that is already unwinding goes on instead.
+fn assert_unexpected(message: &str) {
+    if !std::thread::panicking() {
+        tidb_intest::assert_with_message(SUPPRESS_ASSERT_IN_TEST.load(Ordering::Relaxed), message);
+    }
+}
+
+/// What Go `reportErrorWithoutLock` logs, kept until the state is unlocked:
+/// writing a log line may park the goroutine.
+struct Report {
+    message: String,
+    fields: Vec<Field>,
+}
+
+impl Report {
+    fn new(message: impl Into<String>, owner: String, numbers: &[(&'static str, u64)]) -> Self {
+        let mut fields: Vec<_> = numbers.iter().map(|(name, value)| Field::new(*name, Value::U64(*value))).collect();
+        fields.push(Field::new("owner", Value::Str(owner)));
+        Self { message: message.into(), fields }
+    }
+
+    fn with(mut self, field: Field) -> Self {
+        self.fields.insert(0, field);
+        self
+    }
+
+    fn with_caller<C: SessionContext + ?Sized>(mut self, caller: &Owner<C>) -> Self {
+        self.fields.insert(self.fields.len() - 1, Field::new("caller", Value::Str(caller.to_string())));
+        self
+    }
+}
+
 struct InternalState<C: SessionContext + ?Sized> {
     owner: Option<Owner<C>>,
     sequence: u64,
     in_use: u64,
     unsafe_count: u64,
     avoid_reuse: bool,
-    close_owner: Option<Owner<C>>,
+}
+
+impl<C: SessionContext + ?Sized> InternalState<C> {
+    /// Go `seqIncWithoutLock`.
+    fn next_sequence(&mut self) -> u64 {
+        self.sequence += 1;
+        self.sequence
+    }
+
+    fn owner_str(&self) -> String {
+        self.owner.as_ref().map_or_else(|| "<nil>".to_owned(), ToString::to_string)
+    }
+
+    fn owned_by(&self, caller: &Owner<C>) -> bool {
+        self.owner.as_ref().is_some_and(|current| current.same(caller))
+    }
+
+    /// Go `checkOwnerWithoutLock`.
+    fn check_owner(&self, caller: &Owner<C>, prefix: &str) -> Result<()> {
+        if self.owned_by(caller) {
+            return Ok(());
+        }
+        let message = if self.owner.is_none() { "session is closed" } else { "caller is not the owner" };
+        Err(SysSessionError::new(format!("{prefix}{message}, caller: {caller}, owner: {}", self.owner_str())))
+    }
 }
 
 struct InternalSession<C: SessionContext + ?Sized> {
@@ -181,7 +250,6 @@ impl<C: SessionContext + ?Sized + 'static> InternalSession<C> {
                 in_use: 0,
                 unsafe_count: 0,
                 avoid_reuse: false,
-                close_owner: None,
             }),
         }))
     }
@@ -195,186 +263,161 @@ impl<C: SessionContext + ?Sized + 'static> InternalSession<C> {
         )
     }
 
+    fn state(&self) -> tidb_goruntime::sync::MutexGuard<'_, InternalState<C>> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Go `zap.String("sctx", objectStr(s.sctx))`.
+    fn context_field(&self) -> Field {
+        let context = self.context();
+        let address = Arc::as_ptr(&context).cast::<()>();
+        Field::new("sctx", Value::Str(format!("{}({address:p})", std::any::type_name::<C>())))
+    }
+
+    fn log(&self, report: &Report) {
+        let mut fields = report.fields.clone();
+        fields.insert(fields.len() - 1, self.context_field());
+        fields.push(tidb_logutil::zap_stack());
+        tidb_logutil::bg_logger().error(&report.message, &fields);
+    }
+
+    /// Go `reportErrorWithoutLock`, once the state is unlocked: "does not
+    /// return an error to the caller, it logs some message and stack
+    /// information instead. However, it will panic in the test environment to
+    /// make the test fail."
+    fn report(&self, reports: impl IntoIterator<Item = Report>) {
+        let mut first = None;
+        for report in reports {
+            self.log(&report);
+            first.get_or_insert(report.message);
+        }
+        if let Some(message) = first {
+            assert_unexpected(&message);
+        }
+    }
+
     fn owner_is(&self, caller: &Owner<C>) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .owner
-            .as_ref()
-            .is_some_and(|current| current.same(caller))
+        self.state().owned_by(caller)
     }
 
     fn is_closed(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .owner
-            .is_none()
+        self.state().owner.is_none()
     }
 
     fn is_avoid_reuse(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .avoid_reuse
+        self.state().avoid_reuse
     }
 
     fn transfer_owner(&self, from: &Owner<C>, to: Owner<C>) -> Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.sequence += 1;
-        let prefix = format!("TransferOwner error, opSeq: {}, ", state.sequence);
-        // Go appends `objectStr` identities (`%T(%p)`) for both sides; the
-        // owner id is this crate's identity analog.
-        let Some(current) = state.owner.as_ref() else {
-            return Err(SysSessionError::new(format!(
-                "{prefix}session is closed, caller: Owner({}), owner: <nil>",
-                from.id
-            )));
-        };
-        if !current.same(from) {
-            return Err(SysSessionError::new(format!(
-                "{prefix}caller is not the owner, caller: Owner({}), owner: Owner({})",
-                from.id, current.id
-            )));
-        }
-        if current.same(&to) {
+        let mut state = self.state();
+        let sequence = state.next_sequence();
+        let prefix = format!("TransferOwner error, opSeq: {sequence}, ");
+        state.check_owner(from, &prefix)?;
+        if from.same(&to) {
             return Ok(());
         }
         if state.in_use > 0 {
-            return Err(SysSessionError::new(format!(
-                "{prefix}session is still inUse: {}",
-                state.in_use
-            )));
+            return Err(SysSessionError::new(format!("{prefix}session is still inUse: {}", state.in_use)));
         }
 
-        let previous = current.clone();
+        // A noop owner holds the session meanwhile, so that a failure below
+        // can close it without resigning twice.
         state.owner = Some(Owner {
             id: 0,
             hook: Arc::new(NoopOwner),
         });
         let context = self.context();
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            previous.hook.on_resign_owner(context.as_ref())
-        })) {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                let temporary = state.owner.clone();
-                self.close_locked(&mut state, temporary);
-                return Err(error);
-            }
-            Err(payload) => {
-                let temporary = state.owner.clone();
-                self.close_locked(&mut state, temporary);
-                std::panic::resume_unwind(payload);
-            }
-        }
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let transferred = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            from.hook.on_resign_owner(context.as_ref())?;
             to.hook.on_became_owner(context.as_ref())
-        })) {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                let temporary = state.owner.clone();
-                self.close_locked(&mut state, temporary);
-                return Err(error);
-            }
-            Err(payload) => {
-                let temporary = state.owner.clone();
-                self.close_locked(&mut state, temporary);
-                std::panic::resume_unwind(payload);
-            }
+        }));
+        if matches!(transferred, Ok(Ok(()))) {
+            state.owner = Some(to);
+            return Ok(());
         }
-        state.owner = Some(to);
-        Ok(())
+        let report = self.close_locked(&mut state, sequence);
+        drop(state);
+        self.report(report);
+        transferred.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
     }
 
-    fn enter(self: &Arc<Self>, caller: &Owner<C>, thread_safe: bool) -> Result<OperationGuard<C>> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.sequence += 1;
-        let Some(current) = state.owner.as_ref() else {
-            return Err(SysSessionError::new(format!(
-                "EnterOperation error: session is closed, caller: Owner({}), owner: <nil>",
-                caller.id
-            )));
-        };
-        if !current.same(caller) {
-            return Err(SysSessionError::new(format!(
-                "EnterOperation error: caller is not the owner, caller: Owner({}), owner: Owner({})",
-                caller.id, current.id
-            )));
+    /// Go `EnterOperation`.
+    fn enter(self: &Arc<Self>, caller: &Owner<C>, thread_safe: bool) -> Result<Operation<C>> {
+        let mut state = self.state();
+        let sequence_start = state.next_sequence();
+        if let Err(error) = state.check_owner(caller, "EnterOperation error: ") {
+            let report = Report::new(error.to_string(), state.owner_str(), &[("seqStart", sequence_start)]);
+            drop(state);
+            self.report([report.with_caller(caller)]);
+            return Err(error);
         }
         if !thread_safe {
             state.unsafe_count += 1;
             if state.unsafe_count > 1 {
-                return Err(SysSessionError::new(
-                    "EnterOperation error: race detected for concurrent thread-unsafe operations",
-                ));
+                let message = "EnterOperation error: race detected for concurrent thread-unsafe operations";
+                let numbers = [("seqStart", sequence_start), ("unsafeCnt", state.unsafe_count)];
+                let report = Report::new(message, state.owner_str(), &numbers);
+                drop(state);
+                self.report([report.with_caller(caller)]);
+                return Err(SysSessionError::new(message));
             }
         }
         state.in_use += 1;
-        Ok(OperationGuard {
+        drop(state);
+        Ok(Operation {
             internal: Arc::clone(self),
             caller: caller.clone(),
             thread_safe,
-            running: false,
+            sequence_start,
         })
     }
 
+    /// Go `OwnerMarkAvoidReuse`.
     fn mark_avoid_reuse(&self, caller: &Owner<C>) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state
-            .owner
-            .as_ref()
-            .is_some_and(|current| current.same(caller))
-        {
+        let mut state = self.state();
+        if state.owned_by(caller) {
             state.avoid_reuse = true;
         }
     }
 
     fn owner_close(&self, caller: &Owner<C>) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state
-            .owner
-            .as_ref()
-            .is_some_and(|current| current.same(caller))
-        {
-            let previous = state.owner.clone();
-            self.close_locked(&mut state, previous);
+        let mut state = self.state();
+        if state.owned_by(caller) {
+            let sequence = state.next_sequence();
+            let report = self.close_locked(&mut state, sequence);
+            drop(state);
+            self.report(report);
         }
     }
 
     fn close(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = state.owner.clone();
-        self.close_locked(&mut state, previous);
+        let mut state = self.state();
+        let sequence = state.next_sequence();
+        let report = self.close_locked(&mut state, sequence);
+        drop(state);
+        self.report(report);
     }
 
-    fn close_locked(&self, state: &mut InternalState<C>, previous: Option<Owner<C>>) {
-        let Some(previous) = previous else {
-            return;
-        };
-        state.owner = None;
+    /// Go `doCloseWithoutLock`.
+    fn close_locked(&self, state: &mut InternalState<C>, sequence: u64) -> Option<Report> {
+        let owner_str = state.owner_str();
+        let owner = state.owner.take()?;
         if state.in_use > 0 {
-            state.close_owner = Some(previous);
-            return;
+            // The last running operation closes the context.
+            let numbers = [("inUse", state.in_use), ("seq", sequence)];
+            return Some(Report::new("session owner is still in use when closing", owner_str, &numbers));
         }
+        let error = self.resign_owner_and_close(&owner).err()?;
+        let message = "error occurs when close context and resigning the owner";
+        Some(Report::new(message, owner_str, &[("seq", sequence)]).with(tidb_logutil::zap_error(&error)))
+    }
+
+    /// Go `resignOwnerAndCloseSctx`.
+    fn resign_owner_and_close(&self, owner: &Owner<C>) -> Result<()> {
         let context = self.context();
-        let _ = previous.hook.on_resign_owner(context.as_ref());
+        let resigned = owner.hook.on_resign_owner(context.as_ref());
         context.close();
+        resigned
     }
 
     fn check_no_pending_txn(&self) -> Result<()> {
@@ -395,51 +438,76 @@ impl<C: SessionContext + ?Sized + 'static> InternalSession<C> {
     }
 }
 
-struct OperationGuard<C: SessionContext + ?Sized + 'static> {
+/// A running operation: [`Operation::run`] is Go's deferred `exit()`.
+#[must_use]
+struct Operation<C: SessionContext + ?Sized + 'static> {
     internal: Arc<InternalSession<C>>,
     caller: Owner<C>,
     thread_safe: bool,
-    running: bool,
+    sequence_start: u64,
 }
 
-impl<C: SessionContext + ?Sized + 'static> OperationGuard<C> {
-    fn run<T>(mut self, work: impl FnOnce() -> T) -> T {
-        // Another session may suspend during panic cleanup on this worker.
-        // Only an unwind through our own operation should prevent reuse.
-        self.running = true;
-        let result = work();
-        self.running = false;
-        result
-    }
-}
-
-impl<C: SessionContext + ?Sized + 'static> Drop for OperationGuard<C> {
-    fn drop(&mut self) {
-        if self.running {
-            self.internal.mark_avoid_reuse(&self.caller);
-        }
-        let close_owner = {
-            let mut state = self
-                .internal
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.sequence += 1;
-            state.in_use -= 1;
-            if !self.thread_safe {
-                state.unsafe_count = 0;
+impl<C: SessionContext + ?Sized + 'static> Operation<C> {
+    fn run<T>(self, work: impl FnOnce() -> T) -> T {
+        let payload = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+            Ok(result) => {
+                self.exit();
+                return result;
             }
-            if state.owner.is_none() && state.in_use == 0 {
-                state.close_owner.take()
-            } else {
-                None
-            }
+            Err(payload) => payload,
         };
-        if let Some(owner) = close_owner {
-            let context = self.internal.context();
-            let _ = owner.hook.on_resign_owner(context.as_ref());
-            context.close();
+        self.internal.mark_avoid_reuse(&self.caller);
+        // "The panic from internal operation has higher priority to throw
+        // than the one from the assertions."
+        let (sequence_end, reports) = self.leave();
+        reports.iter().for_each(|report| self.internal.log(report));
+        let numbers = [("seqStart", self.sequence_start), ("seqEnd", sequence_end)];
+        let owner = self.internal.state().owner_str();
+        let message = "EnterOperation error: panic occurs, avoid to use session again";
+        let report = Report::new(message, owner, &numbers).with_caller(&self.caller);
+        self.internal.log(&report.with(tidb_logutil::panic_field("panic", payload.as_ref())));
+        std::panic::resume_unwind(payload)
+    }
+
+    fn exit(self) {
+        let (_, reports) = self.leave();
+        self.internal.report(reports);
+    }
+
+    fn leave(&self) -> (u64, Vec<Report>) {
+        let mut state = self.internal.state();
+        let sequence_end = state.next_sequence();
+        state.in_use -= 1;
+        let unsafe_count = if self.thread_safe { 0 } else { std::mem::take(&mut state.unsafe_count) };
+        // Closed meanwhile: the last operation closes the context.
+        let close = state.owner.is_none() && state.in_use == 0;
+        let transferred = !state.owned_by(&self.caller);
+        let owner = state.owner_str();
+        drop(state);
+
+        let mut reports = Vec::new();
+        let mut report = |message: &str, number: Option<(&'static str, u64)>, error: Option<SysSessionError>| {
+            let mut numbers = vec![("seqStart", self.sequence_start), ("seqEnd", sequence_end)];
+            numbers.extend(number);
+            let report = Report::new(message, owner.clone(), &numbers).with_caller(&self.caller);
+            reports.push(match error {
+                Some(error) => report.with(tidb_logutil::zap_error(&error)),
+                None => report,
+            });
+        };
+        if close {
+            if let Err(error) = self.internal.resign_owner_and_close(&self.caller) {
+                report("ExitOperation error: error occurs when close context and resigning the owner", None, Some(error));
+            }
         }
+        if transferred {
+            report("ExitOperation error: session owner transferred when executing operation", None, None);
+        }
+        if unsafe_count > 1 {
+            let message = "ExitOperation error: race detected for concurrent thread-unsafe operations";
+            report(message, Some(("unsafeCnt", unsafe_count)), None);
+        }
+        (sequence_end, reports)
     }
 }
 
@@ -674,6 +742,7 @@ impl<C: SessionContext + ?Sized + 'static> AdvancedSessionPool<C> {
         factory: impl Fn() -> Result<Arc<C>> + Send + Sync + 'static,
     ) -> Self {
         let capacity = if capacity <= 0 || capacity > POOL_MAX_SIZE as i64 {
+            assert_unexpected(&format!("invalid capacity: {capacity}"));
             POOL_MAX_SIZE
         } else {
             capacity as usize
@@ -721,7 +790,12 @@ impl<C: SessionContext + ?Sized + 'static> AdvancedSessionPool<C> {
                 }
             }
         };
+        tidb_intest::assert_func(Some(|| self.can_lend(&internal)));
         Session::from_pool(internal, &self.owner)
+    }
+
+    fn can_lend(&self, internal: &InternalSession<C>) -> bool {
+        internal.owner_is(&self.owner) && !internal.is_avoid_reuse()
     }
 
     /// Puts a clean, reusable session back into the pool.
@@ -729,69 +803,91 @@ impl<C: SessionContext + ?Sized + 'static> AdvancedSessionPool<C> {
         if !session.is_owner() {
             return;
         }
-        if session
-            .internal
-            .transfer_owner(&session.owner, self.owner.clone())
-            .is_err()
-        {
+        let internal = &session.internal;
+        // Go `zap.Error(err), zap.Stack("stack")` beside the session.
+        let undetermined = |message: &str, error: &SysSessionError| {
+            let fields = [internal.context_field(), tidb_logutil::zap_error(error), tidb_logutil::zap_stack()];
+            tidb_logutil::bg_logger().error(message, &fields);
+        };
+        if let Err(error) = internal.transfer_owner(&session.owner, self.owner.clone()) {
+            let message = "TransferOwner failed when put back a session";
+            undetermined(message, &error);
+            // Only its owner closes it: another `put` of the same proxy may
+            // have returned it, and `get` handed it out again.
             session.close();
+            assert_unexpected(message);
             return;
         }
         let mut cleanup = CloseUnlessReturned {
-            internal: Some(Arc::clone(&session.internal)),
+            internal: Some(Arc::clone(internal)),
         };
-        if session.internal.is_avoid_reuse() || session.internal.check_no_pending_txn().is_err() {
-            session.internal.close();
+        if internal.is_avoid_reuse() {
+            tidb_logutil::bg_logger().info(
+                "the Session is marked as avoid-reusing when put back, close it instead",
+                &[internal.context_field()],
+            );
             return;
         }
-        let background = tidb_sqlexec::BackgroundContext;
-        let context = session.internal.context();
-        let reset = session
-            .internal
+        if let Err(error) = internal.check_no_pending_txn() {
+            let message = "pending txn found when put back, close it instead to avoid undetermined state";
+            undetermined(message, &error);
+            assert_unexpected(message);
+            return;
+        }
+        let context = internal.context();
+        let reset = internal
             .enter(&self.owner, false)
-            .map(|operation| operation.run(|| context.rollback_txn(&background)));
-        if reset.is_err() {
-            session.internal.close();
+            .map(|operation| operation.run(|| context.rollback_txn(&tidb_sqlexec::BackgroundContext)));
+        if let Err(error) = reset {
+            let message = "OwnerResetState failed when put back, close it instead to avoid undetermined state";
+            undetermined(message, &error);
+            assert_unexpected(message);
             return;
         }
+        tidb_intest::assert_func(Some(|| self.can_lend(internal)));
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.closed || state.sessions.len() == self.capacity {
+        if state.closed {
             drop(state);
-            session.internal.close();
+            tidb_logutil::bg_logger().info("session pool closed, close the session directly", &[]);
             return;
         }
-        state.sessions.push_back(Arc::clone(&session.internal));
-        cleanup.internal = None;
+        if state.sessions.len() < self.capacity {
+            state.sessions.push_back(Arc::clone(internal));
+            cleanup.internal = None;
+        }
     }
 
     /// Runs a callback and returns only a successful, clean session.
     pub fn with_session<T>(&self, callback: impl FnOnce(&Session<C>) -> Result<T>) -> Result<T> {
+        self.run_with_session(callback)
+    }
+
+    /// Go `WithSession`.
+    fn run_with_session<T, E: From<SysSessionError>>(
+        &self,
+        callback: impl FnOnce(&Session<C>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
         let session = self.get()?;
         let mut lease = CheckedOutSession {
             session: &session,
             returned: false,
         };
-        let result = match callback(&session) {
-            Ok(value) => {
-                self.put(&session);
-                lease.returned = true;
-                Ok(value)
-            }
-            Err(error) => Err(error),
-        };
-        result
+        let value = callback(&session)?;
+        self.put(&session);
+        lease.returned = true;
+        Ok(value)
     }
 
     /// Go `WithForceBlockGCSession`.
-    pub fn with_force_block_gc_session<T>(
+    pub fn with_force_block_gc_session<T, E: From<SysSessionError>>(
         &self,
         cancelled: &dyn Fn() -> bool,
-        callback: impl FnOnce(&Session<C>) -> Result<T>,
-    ) -> Result<T> {
-        self.with_session(|session| {
+        callback: impl FnOnce(&Session<C>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        self.run_with_session(|session| {
             let context = session.internal.context();
             if !context.contains_internal_session() {
                 while !context.store_internal_session() {
@@ -804,7 +900,7 @@ impl<C: SessionContext + ?Sized + 'static> AdvancedSessionPool<C> {
                         break;
                     }
                     if cancelled() {
-                        return Err(SysSessionError::new("context canceled"));
+                        return Err(SysSessionError::new("context canceled").into());
                     }
                     tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
                 }
@@ -892,17 +988,7 @@ impl<C: SessionContext + ?Sized + 'static> Pool<C> for AdvancedSessionPool<C> {
         &self,
         callback: &mut dyn FnMut(&Session<C>) -> tidb_sqlexec::Result<()>,
     ) -> tidb_sqlexec::Result<()> {
-        let session = self
-            .get()
-            .map_err(|error| Box::new(error) as tidb_sqlexec::SqlExecError)?;
-        let mut lease = CheckedOutSession {
-            session: &session,
-            returned: false,
-        };
-        callback(&session)?;
-        self.put(&session);
-        lease.returned = true;
-        Ok(())
+        self.run_with_session(callback)
     }
 
     fn with_force_block_gc_session(
@@ -910,23 +996,7 @@ impl<C: SessionContext + ?Sized + 'static> Pool<C> for AdvancedSessionPool<C> {
         cancelled: &dyn Fn() -> bool,
         callback: &mut dyn FnMut(&Session<C>) -> tidb_sqlexec::Result<()>,
     ) -> tidb_sqlexec::Result<()> {
-        <Self as Pool<C>>::with_session(self, &mut |session: &Session<C>| {
-            let context = session.internal.context();
-            if !context.contains_internal_session() {
-                while !context.store_internal_session() {
-                    // As in `AdvancedSessionPool::with_force_block_gc_session`.
-                    if tidb_intest::in_test() && !force_block_gc_in_test() {
-                        break;
-                    }
-                    if cancelled() {
-                        return Err(Box::new(SysSessionError::new("context canceled"))
-                            as tidb_sqlexec::SqlExecError);
-                    }
-                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
-                }
-            }
-            callback(session)
-        })
+        AdvancedSessionPool::with_force_block_gc_session(self, cancelled, callback)
     }
 
     fn close(&self) {
@@ -956,6 +1026,125 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use tidb_sqlexec::BackgroundContext;
+
+    /// Go `WithSuppressAssert`, until it drops.
+    struct SuppressAssert {
+        _one: tidb_goruntime::sync::MutexGuard<'static, ()>,
+    }
+
+    impl SuppressAssert {
+        fn new() -> Self {
+            static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+            let one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            SUPPRESS_ASSERT_IN_TEST.store(true, Ordering::SeqCst);
+            Self { _one: one }
+        }
+    }
+
+    impl Drop for SuppressAssert {
+        fn drop(&mut self) {
+            SUPPRESS_ASSERT_IN_TEST.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Go logs each state a session must not be in, with who asked and who
+    /// owns it, and fails the test that brought it about.
+    #[test]
+    fn an_unexpected_state_is_logged_and_fails_the_test() {
+        let _serial = tidb_logutil::global_logger_test_guard();
+        let sink = Arc::new(tidb_log::MemorySink::default());
+        let config = tidb_log::Config { level: "info".into(), disable_timestamp: true, ..Default::default() };
+        let (logger, _) = tidb_log::init_test_logger(sink.clone(), &config).unwrap();
+        let _restore = tidb_log::replace_globals(logger);
+        let new = || Session::new_for_test(Arc::new(MockContext::new())).unwrap();
+        // `work` logs `messages` in this order, and panics in a test build
+        // unless the assertion is suppressed.
+        let logged = |messages: &[&str], work: &dyn Fn()| {
+            {
+                let _suppressed = SuppressAssert::new();
+                let before = sink.string().len();
+                work();
+                let text = sink.string().split_off(before);
+                let lines: Vec<_> = text.lines().filter(|line| line.contains("[ERROR]")).collect();
+                assert_eq!(lines.len(), messages.len(), "{text}");
+                for (line, message) in lines.iter().zip(messages) {
+                    assert!(line.contains(message) && line.contains("[sctx=") && line.contains("[stack="), "{line}");
+                }
+            }
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            assert!(panicked.is_err(), "{messages:?} passes a test");
+        };
+
+        logged(&["EnterOperation error: session is closed, caller: Owner("], &|| {
+            let session = new();
+            session.close();
+            assert!(session.with_session_context(|_| Result::Ok(())).is_err());
+        });
+        let raced = "race detected for concurrent thread-unsafe operations";
+        logged(&[&format!("EnterOperation error: {raced}"), &format!("ExitOperation error: {raced}")], &|| {
+            let session = new();
+            let first = session.internal.enter(&session.owner, false).unwrap();
+            assert!(session.internal.enter(&session.owner, false).is_err());
+            first.exit();
+        });
+        logged(
+            &[
+                "session owner is still in use when closing",
+                "ExitOperation error: session owner transferred when executing operation",
+            ],
+            &|| {
+                let session = new();
+                let _ = session.with_session_context(|_| {
+                    session.close();
+                    Result::Ok(())
+                });
+            },
+        );
+        for (state, message) in [
+            ("pending", "pending txn found when put back, close it instead to avoid undetermined state"),
+            ("in use", "TransferOwner failed when put back a session"),
+        ] {
+            let _suppressed = SuppressAssert::new();
+            let context = Arc::new(MockContext::new());
+            context.pending.store(state == "pending", Ordering::SeqCst);
+            let pool = AdvancedSessionPool::new(1, move || Ok(context.clone()));
+            let session = pool.get().unwrap();
+            if state == "in use" {
+                let operation = session.internal.enter(&session.owner, true).unwrap();
+                pool.put(&session);
+                operation.exit();
+            } else {
+                pool.put(&session);
+            }
+            assert!(session.is_internal_closed());
+            assert_eq!(sink.string().matches(message).count(), 1, "{message}");
+        }
+
+        // An operation's own panic is the one raised.
+        let session = new();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<()> = session.with_session_context(|_| panic!("panicTest"));
+        }));
+        assert_eq!(panicked.unwrap_err().downcast_ref::<&str>(), Some(&"panicTest"));
+        let text = sink.string();
+        let line = text.lines().rfind(|line| line.contains("panic occurs, avoid to use session again")).unwrap();
+        assert!(line.contains("[panic=panicTest] [seqStart=1] [seqEnd=2] [caller=Owner("), "{line}");
+
+        // What is not a fault is logged and passes.
+        let pool = AdvancedSessionPool::new(1, || Ok(Arc::new(MockContext::new())));
+        let session = pool.get().unwrap();
+        session.avoid_reuse();
+        pool.put(&session);
+        let session = pool.get().unwrap();
+        pool.close();
+        pool.put(&session);
+        for message in [
+            "the Session is marked as avoid-reusing when put back, close it instead",
+            "session pool closed, close the session directly",
+        ] {
+            assert_eq!(sink.string().matches(message).count(), 1, "{message}");
+        }
+    }
 
     #[derive(Default)]
     struct NoopExecutor {
@@ -1130,7 +1319,7 @@ mod tests {
             context.store_refusals.store(refusals, Ordering::SeqCst);
             let factory_context = Arc::clone(&context);
             let pool = AdvancedSessionPool::new(1, move || Ok(Arc::clone(&factory_context) as Arc<dyn SessionContext>));
-            pool.with_force_block_gc_session(&|| false, |_| Ok(())).unwrap();
+            pool.with_force_block_gc_session(&|| false, |_| Result::Ok(())).unwrap();
             context.store_calls.load(Ordering::SeqCst)
         };
         assert_eq!(run(2), 1);
@@ -1145,6 +1334,7 @@ mod tests {
     fn new_pool_normalizes_capacity() {
         let factory = || Ok(Arc::new(MockContext::new()) as Arc<dyn SessionContext>);
         assert_eq!(AdvancedSessionPool::new(128, factory).capacity(), 128);
+        let _suppressed = SuppressAssert::new();
         assert_eq!(
             AdvancedSessionPool::new(0, || Ok(Arc::new(MockContext::new()))).capacity(),
             POOL_MAX_SIZE
@@ -1218,10 +1408,11 @@ mod tests {
         let context = Arc::new(MockContext::new());
         let session = Session::new_for_test(context.clone()).unwrap();
         let operation = session.internal.enter(&session.owner, true).unwrap();
+        let _suppressed = SuppressAssert::new();
         session.close();
         assert!(session.is_internal_closed());
         assert_eq!(context.closed.load(Ordering::SeqCst), 0);
-        drop(operation);
+        operation.exit();
         assert_eq!(context.closed.load(Ordering::SeqCst), 1);
     }
 
@@ -1243,6 +1434,7 @@ mod tests {
         let context = Arc::new(MockContext::new());
         let session = Session::new_for_test(context).unwrap();
         let first = session.internal.enter(&session.owner, false).unwrap();
+        let _suppressed = SuppressAssert::new();
         let error = match session.internal.enter(&session.owner, false) {
             Ok(_) => panic!("second thread-unsafe operation unexpectedly entered"),
             Err(error) => error,
@@ -1251,8 +1443,8 @@ mod tests {
             error.to_string(),
             "EnterOperation error: race detected for concurrent thread-unsafe operations"
         );
-        drop(first);
-        assert!(session.internal.enter(&session.owner, false).is_ok());
+        first.exit();
+        session.internal.enter(&session.owner, false).unwrap().exit();
     }
 
     #[test]
@@ -1303,6 +1495,7 @@ mod tests {
 
     #[test]
     fn pending_or_valid_transaction_prevents_pool_reuse() {
+        let _suppressed = SuppressAssert::new();
         let pending = Arc::new(MockContext::new());
         pending.pending.store(true, Ordering::SeqCst);
         let pending_factory = Arc::clone(&pending);
