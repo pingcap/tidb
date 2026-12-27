@@ -806,12 +806,13 @@ pub fn get_job_check_interval(action: ActionType, i: usize) -> (Duration, bool) 
         | ActionType::ACTION_MODIFY_COLUMN
         | ActionType::ACTION_REORGANIZE_PARTITION
         | ActionType::ACTION_REMOVE_PARTITIONING
-        | ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
+        | ActionType::ACTION_ALTER_TABLE_PARTITIONING
+        | ActionType::ACTION_CREATE_MATERIALIZED_VIEW => {
             get_interval_from_policy(SLOW_DDL_INTERVAL_POLICY, i)
         }
-        ActionType::ACTION_CREATE_TABLE | ActionType::ACTION_CREATE_SCHEMA => {
-            get_interval_from_policy(FAST_DDL_INTERVAL_POLICY, i)
-        }
+        ActionType::ACTION_CREATE_TABLE
+        | ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW
+        | ActionType::ACTION_CREATE_SCHEMA => get_interval_from_policy(FAST_DDL_INTERVAL_POLICY, i),
         _ => get_interval_from_policy(NORMAL_DDL_INTERVAL_POLICY, i),
     }
 }
@@ -2122,6 +2123,18 @@ pub fn notify_schema_version(notifier: Option<&dyn SchemaVersionNotifier>, versi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `TestGetJobCheckIntervalForCreateMaterializedView`.
+    #[test]
+    fn test_get_job_check_interval_for_create_materialized_view() {
+        for (action, policy) in [
+            (ActionType::ACTION_CREATE_MATERIALIZED_VIEW, SLOW_DDL_INTERVAL_POLICY),
+            (ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW, FAST_DDL_INTERVAL_POLICY),
+        ] {
+            assert_eq!(get_job_check_interval(action, 0), (policy[0], true));
+            assert_eq!(get_job_check_interval(action, policy.len()), (policy[policy.len() - 1], false));
+        }
+    }
 
     #[test]
     fn committed_action_retry_matches_go_classification_and_budget() {

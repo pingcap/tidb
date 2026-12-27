@@ -51,6 +51,16 @@ pub struct TestKit {
     prepared: Vec<Option<crate::domain::session_api::PreparedGeneral>>,
 }
 
+/// Go `require.Eventually(cond, 5*time.Second, 10*time.Millisecond)`.
+#[track_caller]
+pub fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !condition() {
+        assert!(std::time::Instant::now() < deadline, "condition never satisfied: {what}");
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 impl TestKit {
     /// Go `testkit.CreateMockStore(t)` + `testkit.NewTestKit(t, store)` +
     /// `tk.MustExec("use test")`, the prologue nearly every Go test opens
@@ -332,6 +342,16 @@ impl TestKit {
             Ok(_) => TkResult::new(sql, &[]),
             Err(error) => panic!("sql: {sql}, error: {}", error.error_string()),
         }
+    }
+
+    /// Go `tk.EventuallyMustQueryAndCheck`: asks until the rows match, for at
+    /// most five seconds.
+    #[track_caller]
+    pub fn eventually_must_query_and_check(&mut self, sql: &str, expected: &[&str]) {
+        eventually(sql, || {
+            let got: Vec<String> = self.must_query(sql).rows.iter().map(|row| row.join(" ")).collect();
+            got == expected
+        });
     }
 
     /// Go `tk.MustQueryWithContext(ctx, sql)` with a ctx carrying

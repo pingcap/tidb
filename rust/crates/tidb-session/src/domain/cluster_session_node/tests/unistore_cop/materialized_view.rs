@@ -6081,12 +6081,10 @@ fn test_create_materialized_view_retry_uses_build_result() {
         );
         drop(guards);
         let job = job_id.load(Ordering::SeqCst);
-        assert_eq!(
-            answer(&mut session, &format!("select count(*) from mysql.tidb_ddl_reorg where job_id = {job}")),
-            r#"RS:[["0"]]"#,
-            "{}: the build result is cleaned up",
-            tc.name
-        );
+        // The job is in history before its reorg row is deleted.
+        crate::testkit::eventually(&format!("{}: the build result is cleaned up", tc.name), || {
+            answer(&mut session, &format!("select count(*) from mysql.tidb_ddl_reorg where job_id = {job}")) == r#"RS:[["0"]]"#
+        });
         assert_eq!(builds.load(Ordering::SeqCst), 1, "{}", tc.name);
         assert!(!changed_ts.load(Ordering::SeqCst), "{}: read TSO changed between result-write attempts", tc.name);
         if tc.cancel_retry || !tc.want_err.is_empty() {
