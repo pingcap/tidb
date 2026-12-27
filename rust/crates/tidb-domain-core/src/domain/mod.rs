@@ -1135,10 +1135,9 @@ impl Domain {
             kv_client: None,
             server_info: None,
             server_identity: None,
-            connection_ids: crate::connection_ids::new_connection_id_allocator(
-                &tidb_config::config_tree::Config::default(),
-                None,
-            ),
+            // A node installs its own (`with_connection_ids`), whose pool of
+            // 32-bit IDs takes 8 MB.
+            connection_ids: Arc::new(tidb_globalconn::SimpleAllocator::new()),
             cluster_topology: None,
             session_services: std::sync::OnceLock::new(),
             global_vars,
