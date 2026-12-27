@@ -300,13 +300,12 @@ mod tests {
     // configured the name is empty and no log field is produced.
     #[test]
     fn an_unset_keyspace_name_is_empty() {
+        tidb_config::config_tree::config::update_global(|config| config.keyspace_name.clear());
         let name = get_keyspace_name_by_settings();
         assert!(is_keyspace_name_empty(&name));
         assert!(keyspace_name_log_field().is_none());
         // On a classic kernel the bytes are Go's nil slice.
-        if !kerneltype::is_next_gen() {
-            assert!(get_keyspace_name_bytes_by_settings().is_none());
-        }
+        assert_eq!(get_keyspace_name_bytes_by_settings(), kerneltype::is_next_gen().then_some(&[][..]));
     }
 
     // Go `BuildAPIContext`.

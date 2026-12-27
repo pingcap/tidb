@@ -1518,8 +1518,8 @@ fn route_response_with_context(
             crate::mvcc_routes::mvcc_response(path, store.as_ref(), schema.as_ref())
         })
         .or_else(|| delete_key_answer(path, request, routes))
-        .or_else(|| ddl_hook_answer(path, request))
         .or_else(|| test_handler_answer(path, request, routes))
+        .or_else(|| ddl_hook_answer(path, request))
     {
         match answer {
             Ok(body) => (200, "application/json", write_data(&body)),
@@ -3126,9 +3126,10 @@ mod schema_route_tests {
         let routes = routes.lock().unwrap().clone();
         let text = |(code, _, body): (u16, String, Vec<u8>)| (code, String::from_utf8(body).unwrap());
 
-        for path in ["/test/gc/resolvelock?safepoint=5", "/test/ddl/hook"] {
-            assert_eq!(text(routed(path, &routes)).0, 404, "{path}: no test API without enableTestAPI");
-        }
+        assert_eq!(text(routed("/test/gc/resolvelock?safepoint=5", &routes)).0, 404, "no test API without enableTestAPI");
+        // Go routes `/test/ddl/hook` always, but `/test/{mod}/{op}` first
+        // once the test API is on.
+        assert_eq!(text(routed("/test/ddl/hook", &routes)), (400, "This api only support POST method".to_owned()));
         tidb_failpoint::enable("github.com/pingcap/tidb/pkg/server/enableTestAPI", "return").unwrap();
         assert_eq!(text(routed("/test/gc/resolvelock?safepoint=5", &routes)), (200, String::new()));
         assert_eq!(text(routed("/test/GC/ResolveLock?safepoint=6", &routes)), (200, String::new()));
@@ -3136,7 +3137,7 @@ mod schema_route_tests {
         assert_eq!(text(routed("/test/gc/resolvelock?safepoint=x", &routes)), (400, "parse safePoint(x) failed".to_owned()));
         assert_eq!(text(routed("/test/gc/resolvelock", &routes)), (400, "parse safePoint() failed".to_owned()));
         assert_eq!(text(routed("/test/gc/other", &routes)), (400, "operation(other) not supported".to_owned()));
-        assert_eq!(text(routed("/test/ddl/hook", &routes)), (400, "This api only support POST method".to_owned()));
+        assert_eq!(text(routed("/test/ddl/hook", &routes)), (400, "module(ddl) not supported".to_owned()));
         assert_eq!(text(routed("/test/ddl/other", &routes)), (400, "module(ddl) not supported".to_owned()));
         assert_eq!(
             text(routed("/test/gc/resolvelock?safepoint=7", &routes)),
