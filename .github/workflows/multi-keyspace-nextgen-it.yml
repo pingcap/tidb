@@ -580,7 +580,7 @@ jobs:
                   s += ["", "</details>"]
               s += [""]
               name = "Go PD" if pd == "go" else "rust-pd"
-              print(f"::notice title=next-gen integrationtest, {name}::{ok} of {len(rows)} cases passed ({len(bad)} failed, report-only)")
+              print(f"::notice title=next-gen integrationtest with {name}::{ok} of {len(rows)} cases passed ({len(bad)} failed, report-only)")
           if "rust" in pds:
               both = sorted(result["go"].keys() & result["rust"].keys())
               diff = [(c, result["go"][c], result["rust"][c]) for c in both if result["go"][c][1] != result["rust"][c][1]]
