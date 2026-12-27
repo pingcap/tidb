@@ -28,7 +28,6 @@ import (
 	"fmt"
 	"iter"
 	"maps"
-	"math"
 	"math/rand"
 	"regexp"
 	"runtime/pprof"
@@ -3499,6 +3498,15 @@ type inCloseSession struct{}
 // Close function does some clean work when session end.
 // Close should release the table locks which hold by the session.
 func (s *session) Close() {
+	s.close(true)
+}
+
+// CloseForReset leaves the memory pool available to the session using the same connection ID.
+func (s *session) CloseForReset() {
+	s.close(false)
+}
+
+func (s *session) close(removeMemPool bool) {
 	// TODO: do clean table locks when session exited without execute Close.
 	// TODO: do clean table locks when tidb-server was `kill -9`.
 	if s.HasLockedTables() && config.TableLockEnabled() {
@@ -3533,7 +3541,7 @@ func (s *session) Close() {
 	if s.sessionPlanCache != nil {
 		s.sessionPlanCache.Close()
 	}
-	if s.sessionVars.ConnectionID != 0 {
+	if removeMemPool && s.sessionVars.ConnectionID != 0 {
 		memory.RemovePoolFromGlobalMemArbitrator(s.sessionVars.ConnectionID)
 	}
 	// Detach session trackers during session cleanup.
@@ -3884,51 +3892,25 @@ func authSuccessClearCount(s *session, user string, host string) error {
 }
 
 func verifyAccountAutoLock(s *session, user, host string) (bool, error) {
-	pm := privilege.GetPrivilegeManager(s)
-	// Use the cache to determine whether to unlock the account.
-	// If the account needs to be unlocked, read the database information to determine whether
-	// the account needs to be unlocked. Otherwise, an error message is displayed.
-	lockStatusInMemory, err := pm.VerifyAccountAutoLockInMemory(user, host)
-	if err != nil {
+	// Only an expired lock in the cache needs to be rechecked for unlocking.
+	// authSuccessClearCount handles locks missing from the cache.
+	locked, err := privilege.GetPrivilegeManager(s).VerifyAccountAutoLockInMemory(user, host)
+	if err != nil || !locked {
 		return false, err
 	}
-	// If the lock status in the cache is Unlock, the automatic unlock is skipped.
-	// If memory synchronization is slow and there is a lock in the database, it will be processed upon successful login.
-	if !lockStatusInMemory {
-		return false, nil
-	}
-	lockStatusChanged := false
-	var plJSON string
-	// After checking the cache, obtain the latest data from the database and determine
-	// whether to automatically unlock the database to prevent repeated unlock errors.
+	// Recheck under the mysql.user row lock. Another login may have already
+	// unlocked the account or triggered a new lock since the last cache update.
 	pl, err := getFailedLoginUserAttributes(s, user, host)
 	if err != nil {
 		return false, err
 	}
-	if pl.AutoAccountLocked {
-		// If it is locked, need to check whether it can be automatically unlocked.
-		lockTimeDay := pl.PasswordLockTimeDays
-		if lockTimeDay == -1 {
-			return false, privileges.GenerateAccountAutoLockErr(pl.FailedLoginAttempts, user, host, "unlimited", "unlimited")
-		}
-		lastChanged := pl.AutoLockedLastChanged
-		d := time.Now().Unix() - lastChanged
-		if d <= lockTimeDay*24*60*60 {
-			lds := strconv.FormatInt(lockTimeDay, 10)
-			rds := strconv.FormatInt(int64(math.Ceil(float64(lockTimeDay)-float64(d)/(24*60*60))), 10)
-			return false, privileges.GenerateAccountAutoLockErr(pl.FailedLoginAttempts, user, host, lds, rds)
-		}
-		// Generate unlock json string.
-		plJSON = privileges.BuildPasswordLockingJSON(pl.FailedLoginAttempts,
-			pl.PasswordLockTimeDays, "N", 0, time.Now().Format(time.UnixDate))
+	locked, err = pl.CheckAutoLock(user, host)
+	if err != nil || !locked {
+		return false, err
 	}
-	if plJSON != "" {
-		lockStatusChanged = true
-		if err = s.passwordLocking(user, host, plJSON); err != nil {
-			return false, err
-		}
-	}
-	return lockStatusChanged, nil
+	attrs := privileges.BuildSuccessPasswordLockingJSON(pl.FailedLoginAttempts, pl.PasswordLockTimeDays)
+	err = s.passwordLocking(user, host, attrs)
+	return err == nil, err
 }
 
 func authFailedTracking(s *session, user string, host string) (bool, *privileges.PasswordLocking, error) {
@@ -4082,21 +4064,46 @@ func (s *session) MatchIdentity(ctx context.Context, username, remoteHost string
 	return nil, errors.Wrapf(sessionapi.ErrIdentityNotFound, "could not find matching user in MatchIdentity: %s, %s", username, remoteHost)
 }
 
-// AuthWithoutVerification is required by the ResetConnection RPC
-func (s *session) AuthWithoutVerification(ctx context.Context, user *auth.UserIdentity) bool {
-	pm := privilege.GetPrivilegeManager(s)
-	authUser, err := s.MatchIdentity(ctx, user.Username, user.Hostname)
+// ResetConnection restores the authenticated account and saved database on a fresh session.
+// Matching the client host again could select a different account without a password check.
+func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, dbName string) error {
+	user := *old.GetSessionVars().User
+	pm := privilege.GetPrivilegeManager(old)
+	info, err := pm.VerifyResetConnectionAccount(ctx, s, &user)
 	if err != nil {
-		return false
+		// A timestamp parse error includes the raw value from mysql.user.
+		var parseErr *time.ParseError
+		if stderrs.As(err, &parseErr) {
+			err = errors.New("invalid password lock timestamp in mysql.user")
+		}
+		logutil.Logger(ctx).Warn("account verification failed during connection reset",
+			zap.String("user", user.AuthUsername), zap.String("host", user.AuthHostname), zap.Error(err))
+		return errors.New("Could not reset connection")
 	}
-	if pm.GetAuthWithoutVerification(authUser.Username, authUser.Hostname) {
-		user.AuthUsername = authUser.Username
-		user.AuthHostname = authUser.Hostname
-		s.sessionVars.User = user
-		s.sessionVars.ActiveRoles = pm.GetDefaultRoles(ctx, user.AuthUsername, user.AuthHostname)
-		return true
+	// Reuse the authenticated manager so the login plugin checks even the
+	// internal USE. Active roles still reset to the account's current defaults.
+	privilege.BindPrivilegeManager(s, pm)
+	s.sessionVars.User = &user
+	s.sessionVars.ActiveRoles = pm.GetDefaultRoles(ctx, user.AuthUsername, user.AuthHostname)
+
+	// Restore the saved database before entering password sandbox mode. The
+	// executor still checks access, and the sandbox blocks subsequent client USE.
+	if dbName != "" {
+		if _, err := s.ExecuteStmt(ctx, &ast.UseStmt{DBName: dbName}); err != nil {
+			return err
+		}
 	}
-	return false
+	if info.InSandBoxMode {
+		s.EnableSandBoxMode()
+	}
+	// USE can rebind a dropped group and move its gauge. Bind only after USE,
+	// leaving the server to move the gauge when it installs this session.
+	if group := info.ResourceGroupName; group != "" && vardef.EnableResourceControl.Load() {
+		if _, ok := s.infoCache.GetLatest().ResourceGroupByName(ast.NewCIStr(group)); ok {
+			s.sessionVars.ResourceGroupName = group
+		}
+	}
+	return nil
 }
 
 // SetSessionStatesHandler implements the Session.SetSessionStatesHandler interface.
