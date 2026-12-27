@@ -3037,7 +3037,7 @@ impl Session {
     ) -> Result<crate::domain::session_api::PreparedGeneral, DriverError> {
         self.node_conn()
             .prepare_general(sql)
-            .map_err(crate::txn::driver_error_of)
+            .map_err(DriverError::from)
     }
 
     /// Go `session.ExecutePreparedStmt`: one execution of a prepared
@@ -3646,7 +3646,7 @@ impl Session {
     /// statement's entries go — captured: after a failing `mid()` the next
     /// failed parse reports ONLY its own 1064) and the syntax error is
     /// appended into it, so `SHOW WARNINGS` after a failed parse reports the
-    /// error row. Evaluation-origin errors never reach here.
+    /// error row.
     /// go `ResetContextOfStmt` opens every statement with a fresh warning
     /// context: the previous statement's entries go unless this statement
     /// reports them itself. Front-end doors that bypass the session's own
@@ -3716,7 +3716,7 @@ impl Session {
         &mut self,
     ) -> Result<
         Option<crate::txn_manager::CachedTableRenewLease>,
-        tidb_store_driver_error::sql_query_error::SqlQueryError,
+        tidb_terror::MysqlError,
     > {
         let now = tidb_goruntime::time::Instant::now();
         let renew = crate::txn_manager::CachedTableRenewLease::start(&self.txn_cached_tables)?;

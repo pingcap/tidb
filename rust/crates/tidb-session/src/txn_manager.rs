@@ -38,7 +38,7 @@ use tidb_sessiontxn::{EnterNewTxnRequest, EnterNewTxnType, TxnContext, TxnContex
 use std::sync::Arc;
 
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 use crate::session_traceevent::CommitTrace;
 use tidb_store_driver_txn::cluster_storage::{BufferCheckpoint, MutationBuffer};
@@ -94,7 +94,7 @@ pub trait CommitHooks {
     }
     /// Names the tables of a write-conflict error from the transaction's
     /// infoschema.
-    fn rewrite_write_conflict(&self, error: SqlQueryError) -> SqlQueryError;
+    fn rewrite_write_conflict(&self, error: MysqlError) -> MysqlError;
 }
 
 /// Go `session.CommitTxn` and, over a valid transaction, the
@@ -278,8 +278,8 @@ impl TxnContext for SessionTxnContext<'_> {
         })
     }
 
-    fn current_version(&self) -> Result<u64, SqlQueryError> {
-        self.transactions.fresh_timestamp().map_err(SqlQueryError::unknown)
+    fn current_version(&self) -> Result<u64, MysqlError> {
+        self.transactions.fresh_timestamp().map_err(MysqlError::unknown)
     }
 
     fn lock_wait_start_time(&self) -> std::time::SystemTime {
@@ -511,7 +511,7 @@ impl TxnManager {
         session: &Session,
         request: &EnterNewTxnRequest,
         inputs: EnterNewTxnInputs<'_>,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         self.enter_new_provider(session, request, inputs)?;
         session.trace_txn_enter(request.tp);
         // Go `EnterNewTxn`: `resetEvents`, `recordEvent("enter txn")`.
@@ -524,7 +524,7 @@ impl TxnManager {
         session: &Session,
         request: &EnterNewTxnRequest,
         inputs: EnterNewTxnInputs<'_>,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         let pessimistic = match request.txn_mode {
             TxnMode::Pessimistic => true,
             TxnMode::Optimistic => false,
@@ -760,7 +760,7 @@ impl TxnManager {
     }
 
     /// Go `ActivateTxn` of the entered transaction.
-    pub(crate) fn activate_current(&mut self) -> Result<(), SqlQueryError> {
+    pub(crate) fn activate_current(&mut self) -> Result<(), MysqlError> {
         match self.txn.as_mut() {
             Some(entered) => entered.provider.activate_txn().map(|_| ()),
             None => Ok(()),
@@ -900,7 +900,7 @@ impl TxnManager {
         stale_read_ts: u64,
         resource_group: &str,
         schema_version: i64,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         if stale_read_ts != 0 {
             let ts = stale_read_ts;
             session.current_tso().publish(ts);
@@ -930,8 +930,8 @@ impl TxnManager {
         // Go `txnFuture.wait`.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
         session.phase_durations().set_duration_wait_ts(begin.elapsed());
-        let transaction = transaction.map_err(SqlQueryError::unknown)?;
-        check_start_ts(transaction.start_ts(), &session.last_commit_ts_cell).map_err(SqlQueryError::unknown)?;
+        let transaction = transaction.map_err(MysqlError::unknown)?;
+        check_start_ts(transaction.start_ts(), &session.last_commit_ts_cell).map_err(MysqlError::unknown)?;
         transaction.bind_mutation_buffer(&self.buffer);
         session.current_tso().publish(transaction.start_ts());
         if let Some(observer) = session.transaction_observer() {
@@ -953,7 +953,7 @@ impl TxnManager {
         session: &Session,
         resource_group: &str,
         schema_version: i64,
-    ) -> Result<Option<BufferCheckpoint>, SqlQueryError> {
+    ) -> Result<Option<BufferCheckpoint>, MysqlError> {
         self.enter_if_autocommit_off(session, resource_group, schema_version);
         let Some(transaction) = self.explicit() else {
             return Ok(None);
@@ -976,8 +976,8 @@ impl TxnManager {
         transaction: Box<dyn OpenClusterTransaction>,
         buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
         has_temporary_data: bool,
-    ) -> Result<u64, SqlQueryError> {
-        let retryable = || -> SqlQueryError { tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE).into() };
+    ) -> Result<u64, MysqlError> {
+        let retryable = || -> MysqlError { tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE) };
         let mut fail = false;
         // Go `doCommit`: "mockCommitError and mockGetTSErrorInRetry use to
         // test PR #8743."
@@ -1031,7 +1031,7 @@ impl TxnManager {
     /// Go `doCommitWithRetry`: a commit timestamp before the session's last
     /// one fails the commit ("lastCommitTS could be the same, e.g. when the
     /// txn is considered readonly").
-    fn record_commit_ts(session: &mut Session, commit_ts: u64) -> Result<(), SqlQueryError> {
+    fn record_commit_ts(session: &mut Session, commit_ts: u64) -> Result<(), MysqlError> {
         if commit_ts != 0 {
             if commit_ts < session.vars.last_commit_ts {
                 tidb_logutil::bg_logger().error(
@@ -1042,7 +1042,7 @@ impl TxnManager {
                         tidb_log::Field::new("sql", tidb_log::Value::Str(session.sql_for_log())),
                     ],
                 );
-                return Err(SqlQueryError::unknown(format!(
+                return Err(MysqlError::unknown(format!(
                     "txn commit_ts:{commit_ts} is before session last_commit_ts:{}",
                     session.vars.last_commit_ts
                 )));
@@ -1089,7 +1089,7 @@ impl TxnManager {
         &mut self,
         session: &mut Session,
         hooks: &CommitHooksSource<'_>,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         if self.explicit().is_some() || session.in_transaction() {
             return Ok(());
         }
@@ -1135,7 +1135,7 @@ impl TxnManager {
 
     /// [`log_can_not_retry_txn`] of the autocommit transaction whose commit
     /// failed.
-    pub(crate) fn log_can_not_retry(&self, session: &Session, error: &SqlQueryError) {
+    pub(crate) fn log_can_not_retry(&self, session: &Session, error: &MysqlError) {
         if let Some(ended) = self.failed_commit {
             session.log_assertion_failure(error);
             log_can_not_retry_txn(session, error, ended.pessimistic);
@@ -1144,7 +1144,7 @@ impl TxnManager {
 
     /// The end of Go `doCommitWithRetry` for an autocommit transaction that
     /// failed to commit and is not replayed (any more).
-    pub(crate) fn finish_failed_commit(&mut self, session: &Session, error: &SqlQueryError, replayed: bool) {
+    pub(crate) fn finish_failed_commit(&mut self, session: &Session, error: &MysqlError, replayed: bool) {
         if let Some(ended) = self.failed_commit.take() {
             let statements = if replayed { 0 } else { session.txn_ctx_statement_count() };
             record_on_transaction_execution(session, true, statements, ended);
@@ -1169,7 +1169,7 @@ impl TxnManager {
         session: &mut Session,
         hooks: &CommitHooksSource<'_>,
         commit_trace: &mut Option<CommitTrace>,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         // Go `doCommitWithRetry` returns for `!txn.Valid()`, a transaction
         // no statement activated.
         let transaction = self
@@ -1221,8 +1221,7 @@ impl TxnManager {
                 observer.finished();
             }
             return Err(
-                tidb_terror::MysqlError::from_terror(&tidb_plannererrors::ERR_SQLIN_READ_ONLY_MODE)
-                    .into(),
+                tidb_terror::MysqlError::from_terror(&tidb_plannererrors::ERR_SQLIN_READ_ONLY_MODE),
             );
         }
         let pipelined = self.buffer.is_pipelined();
@@ -1252,7 +1251,7 @@ impl TxnManager {
         }
         let temporary = session
             .stage_temporary_data_commit(&self.buffer)
-            .map_err(|error| SqlQueryError::unknown(format!("{error:?}")))?;
+            .map_err(|error| MysqlError::unknown(format!("{error:?}")))?;
         let committed = Self::commit_lazy_txn(transaction, &self.buffer, temporary.is_some());
         drop(renew);
         Session::finish_temporary_data_commit(temporary, committed.is_ok());
@@ -1282,29 +1281,29 @@ impl TxnManager {
     /// Go `SetOptionsBeforeCommit`'s `kv.TxnSource`: a session TiCDC writes
     /// through marks its transactions, which TiCDC then does not replicate
     /// back.
-    fn txn_source(session: &Session) -> Result<u64, SqlQueryError> {
+    fn txn_source(session: &Session) -> Result<u64, MysqlError> {
         let mut source = 0;
         tidb_kv::set_cdc_write_source(&mut source, session.vars().cdc_write_source())
-            .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
+            .map_err(|error| MysqlError::unknown(error.to_string()))?;
         Ok(source)
     }
 
     /// Go `SetOptionsBeforeCommit`'s checks of a pipelined transaction.
     #[inline(never)] // seldom run: kept out of its hot caller
-    fn check_pipelined_before_commit(session: &Session, commit_ts_checker: bool) -> Result<(), SqlQueryError> {
+    fn check_pipelined_before_commit(session: &Session, commit_ts_checker: bool) -> Result<(), MysqlError> {
         if !tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
-            return Err(SqlQueryError::unknown(
+            return Err(MysqlError::unknown(
                 "cannot commit pipelined transaction without Metadata Lock: MDL is OFF",
             ));
         }
         if !session.txn_temporary_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
-            return Err(SqlQueryError::unknown("pipelined dml with temporary tables is not allowed"));
+            return Err(MysqlError::unknown("pipelined dml with temporary tables is not allowed"));
         }
         if session.vars().cdc_write_source() != 0 {
-            return Err(SqlQueryError::unknown("pipelined dml with CDC source is not allowed"));
+            return Err(MysqlError::unknown("pipelined dml with CDC source is not allowed"));
         }
         if commit_ts_checker {
-            return Err(SqlQueryError::unknown("pipelined dml with commitTS checker is not allowed"));
+            return Err(MysqlError::unknown("pipelined dml with commitTS checker is not allowed"));
         }
         Ok(())
     }
@@ -1318,7 +1317,7 @@ impl TxnManager {
         &mut self,
         session: &mut Session,
         hooks: &dyn CommitHooks,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         // Go `CommitTxn` counts them whether the commit succeeds or not.
         TTL_INSERT_ROWS_COUNT.inc_by(session.txn_writes.take_insert_ttl_rows_count() as f64);
         let start_ts = session.txn_ctx_start_ts();
@@ -1352,13 +1351,13 @@ impl TxnManager {
             Option<(tidb_variable::temporary_table_data::SessionData, tidb_kv::storage::StagingHandle)>,
             u64,
         ),
-        SqlQueryError,
+        MysqlError,
     > {
         let txn_source = Self::txn_source(session)?;
         let renew = session.start_cached_table_renew_lease()?;
         let temporary = session
             .stage_temporary_data_commit(&self.buffer)
-            .map_err(|error| SqlQueryError::unknown(format!("{error:?}")))?;
+            .map_err(|error| MysqlError::unknown(format!("{error:?}")))?;
         Ok((renew, temporary, txn_source))
     }
 
@@ -1367,7 +1366,7 @@ impl TxnManager {
         session: &mut Session,
         hooks: &dyn CommitHooks,
         commit_trace: &mut Option<CommitTrace>,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         // Go `session.CommitTxn` (`pkg/session/session.go:544-554`): prevent a
         // non-read-only explicit transaction from committing after read-only
         // mode is enabled.
@@ -1377,8 +1376,7 @@ impl TxnManager {
         {
             let _ = self.rollback_explicit(session);
             return Err(
-                tidb_terror::MysqlError::from_terror(&tidb_plannererrors::ERR_SQLIN_READ_ONLY_MODE)
-                    .into(),
+                tidb_terror::MysqlError::from_terror(&tidb_plannererrors::ERR_SQLIN_READ_ONLY_MODE),
             );
         }
         // What can refuse the commit before it starts runs while the manager
@@ -1483,7 +1481,7 @@ impl TxnManager {
 
     /// Drops the explicit transaction without publishing anything, along with
     /// every write it staged (Go `RollbackTxn`).
-    pub fn rollback(&mut self, session: &mut Session) -> Result<(), SqlQueryError> {
+    pub fn rollback(&mut self, session: &mut Session) -> Result<(), MysqlError> {
         // Go `RollbackTxn`'s `OnTxnEnd`, at its end.
         let start_ts = session.txn_ctx_start_ts();
         session.trace_txn_rollback();
@@ -1492,7 +1490,7 @@ impl TxnManager {
         result
     }
 
-    fn rollback_explicit(&mut self, session: &mut Session) -> Result<(), SqlQueryError> {
+    fn rollback_explicit(&mut self, session: &mut Session) -> Result<(), MysqlError> {
         session.reset_txn_fair_locking();
         session.clear_txn_writes();
         session.current_tso().clear();
@@ -1518,7 +1516,7 @@ impl TxnManager {
                 if let Some(observer) = session.transaction_observer() {
                     observer.finished();
                 }
-                result.map_err(SqlQueryError::unknown)
+                result.map_err(MysqlError::unknown)
             }
             None => {
                 self.end_stale();
@@ -1547,7 +1545,7 @@ impl CachedTableRenewLease {
     /// Go `start`: waits until every table's `LockForWrite` returned.
     pub(crate) fn start(
         tables: &tidb_tblctx::temporary_table::CachedTables,
-    ) -> Result<Option<Self>, SqlQueryError> {
+    ) -> Result<Option<Self>, MysqlError> {
         let tables: Vec<_> = tables
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1565,7 +1563,7 @@ impl CachedTableRenewLease {
         for raw in tables {
             let table = raw
                 .downcast::<tidb_table::tables::cache::CachedTable>()
-                .map_err(|_| SqlQueryError::unknown("a cached table handle is not a cached table"))?;
+                .map_err(|_| MysqlError::unknown("a cached table handle is not a cached table"))?;
             let lease = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let (exit, exit_rx) = tidb_goruntime::chan::unbounded();
             let (thread_lease, thread_wg) = (std::sync::Arc::clone(&lease), wg.clone());
@@ -1583,7 +1581,7 @@ impl CachedTableRenewLease {
             }
         }
         match failure {
-            Some(error) => Err(SqlQueryError::unknown(error.to_string())),
+            Some(error) => Err(MysqlError::unknown(error.to_string())),
             None => Ok(Some(renew)),
         }
     }
@@ -1886,7 +1884,7 @@ impl TxnEvents {
 }
 
 /// Go `doCommitWithRetry`'s log of a failed commit it does not retry.
-fn log_can_not_retry_txn(session: &Session, error: &SqlQueryError, pessimistic: bool) {
+fn log_can_not_retry_txn(session: &Session, error: &MysqlError, pessimistic: bool) {
     if crate::session_log::err_is_noisy(error.identity) {
         return;
     }
@@ -1908,7 +1906,7 @@ fn log_can_not_retry_txn(session: &Session, error: &SqlQueryError, pessimistic: 
 
 /// Go `doCommitWithRetry`'s last log; the transaction is over, so its
 /// `GoString` is the invalid one.
-fn log_commit_failed(session: &Session, error: &SqlQueryError) {
+fn log_commit_failed(session: &Session, error: &MysqlError) {
     if crate::session_log::err_is_noisy(error.identity) {
         return;
     }

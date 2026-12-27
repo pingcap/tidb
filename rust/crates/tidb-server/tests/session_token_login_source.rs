@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use tidb_protocol::{PacketReader, PacketWriter, DEFAULT_MAX_ALLOWED_PACKET};
 use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
 
@@ -40,7 +40,7 @@ const NATIVE: &str = "mysql_native_password";
 struct Session;
 
 impl QuerySession for Session {
-    fn parse_statement(&mut self, _sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, _sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         unreachable!("no statement is issued by these tests")
     }
 
@@ -48,7 +48,7 @@ impl QuerySession for Session {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         unreachable!("no statement is issued by these tests")
     }
 }
@@ -58,7 +58,7 @@ struct Factory;
 impl QuerySessionFactory for Factory {
     type Session = Session;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(Session)
     }
 }

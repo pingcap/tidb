@@ -31,7 +31,7 @@ pub fn create_cross_ks_session(
     current_keyspace: &str,
     target: Arc<CrossKsSessionResources>,
     connection_id: u64,
-) -> Result<Session, SqlQueryError> {
+) -> Result<Session, MysqlError> {
     let transactions = target.transactions.clone();
     create_cross_ks_session_over(
         current_keyspace,
@@ -50,9 +50,9 @@ pub(crate) fn create_cross_ks_session_over(
     connection_id: u64,
     transactions: Arc<dyn ClusterTransactions>,
     buffer: MutationBuffer,
-) -> Result<Session, SqlQueryError> {
+) -> Result<Session, MysqlError> {
     if current_keyspace == target.keyspace {
-        return Err(SqlQueryError::unknown(
+        return Err(MysqlError::unknown(
             "cannot create session for the same keyspace",
         ));
     }

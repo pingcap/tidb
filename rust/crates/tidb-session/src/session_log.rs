@@ -19,7 +19,7 @@ use tidb_driver_error::DriverError;
 use tidb_executor::exec_stmt_observation::ExecStmtObservation as _;
 use tidb_log::{Field, Value};
 use tidb_logutil::zap_error;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_terror::TerrorIdentity;
 
 use crate::Session;
@@ -39,8 +39,8 @@ pub struct StatementFailure {
     pub after_execute_stmt: bool,
 }
 
-impl From<&SqlQueryError> for StatementFailure {
-    fn from(error: &SqlQueryError) -> Self {
+impl From<&MysqlError> for StatementFailure {
+    fn from(error: &MysqlError) -> Self {
         Self { text: error.error_string(), identity: error.identity, after_execute_stmt: false }
     }
 }
@@ -151,7 +151,7 @@ impl Session {
     }
 
     /// Go `handlePessimisticDML`'s log of the transaction it ends.
-    pub(crate) fn log_abort_for_lazy_uniqueness_check(&self, error: &SqlQueryError) {
+    pub(crate) fn log_abort_for_lazy_uniqueness_check(&self, error: &MysqlError) {
         let text = self.statement_observation.as_ref().map_or("", |observation| &observation.source.text);
         let (start_ts, for_update_ts) = self.txn_start_and_for_update_ts();
         self.logger().info(
@@ -184,7 +184,7 @@ impl Session {
 
     /// Go `handleAssertionFailure`'s log: the key a commit found in a state its
     /// statement had ruled out, with the key's history in the store.
-    pub(crate) fn log_assertion_failure(&self, error: &SqlQueryError) {
+    pub(crate) fn log_assertion_failure(&self, error: &MysqlError) {
         let Some(failed) = error.cause_of::<tikv_client::proto::kvrpcpb::AssertionFailed>() else {
             return;
         };

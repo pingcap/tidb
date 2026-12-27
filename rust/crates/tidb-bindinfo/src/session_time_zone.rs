@@ -33,10 +33,10 @@ impl RealTiKvSessionTimeZone {
 #[cfg(test)]
 pub fn time_zone_sql_error(
     error: tidb_terror::TerrorError,
-) -> tidb_store_driver_error::sql_query_error::SqlQueryError {
-    tidb_store_driver_error::sql_query_error::SqlQueryError::from(tidb_terror::MysqlError::from_terror(
+) -> tidb_terror::MysqlError {
+    tidb_terror::MysqlError::from_terror(
         &error,
-    ))
+    )
 }
 
 #[cfg(test)]

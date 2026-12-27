@@ -31,7 +31,7 @@ use tidb_server::command::COM_QUIT;
 use tidb_server::command::COM_STMT_PREPARE;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{ConcurrentSqlNode, ConfiguredUserStore, NodeConfig, PreparedGeneral, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
 const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
@@ -55,7 +55,7 @@ impl Drop for PanickingSession {
 
 impl QuerySession for PanickingSession {
     /// The fixture's commands are not all SQL; any statement stands for them.
-    fn parse_statement(&mut self, _sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, _sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         Ok(tidb_parser::parse("SELECT 1").expect("a statement"))
     }
 
@@ -63,10 +63,10 @@ impl QuerySession for PanickingSession {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         // Setup must finish before the test injects a command-loop failure.
         if sql.starts_with("SET NAMES ") {
-            return Err(SqlQueryError::unknown("fixture does not execute setup SQL"));
+            return Err(MysqlError::unknown("fixture does not execute setup SQL"));
         }
         if sql == "stream" {
             return Ok(Some(QueryResult::new(Box::new(PanickingRows { pulls: 0 }))));
@@ -81,7 +81,7 @@ impl QuerySession for PanickingSession {
         panic!("injected command panic")
     }
 
-    fn prepare_general(&mut self, _: &str) -> Result<PreparedGeneral, SqlQueryError> {
+    fn prepare_general(&mut self, _: &str) -> Result<PreparedGeneral, MysqlError> {
         panic!("injected command panic")
     }
 
@@ -92,7 +92,7 @@ impl QuerySession for PanickingSession {
     fn finish_local_infile(
         &mut self,
         file: std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         let data = tidb_executor::load_data::get_data_from_path(&*file, "fixture.data").expect("the client's file");
         assert_eq!(data, b"fixture contents");
         panic!("injected command panic")
@@ -156,7 +156,7 @@ struct PanickingFactory {
 impl QuerySessionFactory for PanickingFactory {
     type Session = PanickingSession;
 
-    fn open_session(&self, context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, context: SessionContext) -> Result<Self::Session, MysqlError> {
         // Deliberately retain raw close handles outside the command owner. EOF
         // must come from ordered transport cleanup, not the last socket Drop.
         self.contexts.lock().unwrap().push(context.clone());

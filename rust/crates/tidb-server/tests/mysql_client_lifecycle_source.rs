@@ -38,7 +38,7 @@ use tidb_format_textrow::TYPE_LONGLONG;
 use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, GeneralExecuteOutcome, PreparedGeneral, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
 use tidb_variable::wire_status::WireStatus;
 use tidb_variable::wire_status::SERVER_STATUS_IN_TRANS;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_executor::ddl_exec::WriteOutcome;
 use tidb_executor::stmt_ctx_build::ResultMaterializationAuthority;
 use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
@@ -142,7 +142,7 @@ struct Session {
 }
 
 impl QuerySession for Session {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -153,7 +153,7 @@ impl QuerySession for Session {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         self.queries.lock().unwrap().push(sql.to_owned());
         Ok(Some(QueryResult::new(Box::new(Rows {
             rows: [
@@ -174,7 +174,7 @@ struct Factory {
 impl QuerySessionFactory for Factory {
     type Session = Session;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(Session {
             queries: Arc::clone(&self.queries),
             lifecycle: Arc::clone(&self.lifecycle),
@@ -327,7 +327,7 @@ struct LocalInfileSession {
 }
 
 impl QuerySession for LocalInfileSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -338,10 +338,10 @@ impl QuerySession for LocalInfileSession {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         // Go `LoadStatsExec` parks the client path; no result set.
         if sql != "LOAD STATS 'client/stats.json'" {
-            return Err(SqlQueryError::unknown(
+            return Err(MysqlError::unknown(
                 "only LOAD STATS is part of this test",
             ));
         }
@@ -356,7 +356,7 @@ impl QuerySession for LocalInfileSession {
     fn finish_local_infile(
         &mut self,
         file: std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         let path = self.parked.take().expect("a parked request");
         let mut file = file.build(&path).expect("the request is sent");
         let mut buf = [0; 1024];
@@ -378,7 +378,7 @@ struct LocalInfileFactory {
 impl QuerySessionFactory for LocalInfileFactory {
     type Session = LocalInfileSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(LocalInfileSession {
             received: Arc::clone(&self.received),
             parked: None,
@@ -569,7 +569,7 @@ struct PreparedSession {
 }
 
 impl QuerySession for PreparedSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -580,8 +580,8 @@ impl QuerySession for PreparedSession {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
-        Err(SqlQueryError::unknown(
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
+        Err(MysqlError::unknown(
             "text execution is not part of this test",
         ))
     }
@@ -589,7 +589,7 @@ impl QuerySession for PreparedSession {
     // Every prepared statement runs through the session's general path, the
     // one Go has (`ExecutePreparedStmt`); this fake answers it without a
     // planner so the test owns the wire contract rather than storage behavior.
-    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
+    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
         let markers = sql.matches('?').count();
         let columns = if sql.trim_start().to_ascii_uppercase().starts_with("SELECT") {
             vec![prepared_balance_column()]
@@ -603,11 +603,11 @@ impl QuerySession for PreparedSession {
         &'a mut self,
         statement: &PreparedGeneral,
         values: &[tidb_param::PreparedValue],
-    ) -> Result<GeneralExecuteOutcome<'a>, SqlQueryError> {
+    ) -> Result<GeneralExecuteOutcome<'a>, MysqlError> {
         let mut integers = Vec::with_capacity(values.len());
         for value in values {
             let tidb_param::PreparedValue::SignedLongLong(value) = value else {
-                return Err(SqlQueryError::unknown("expected signed integer parameters"));
+                return Err(MysqlError::unknown("expected signed integer parameters"));
             };
             integers.push(*value);
         }
@@ -622,7 +622,7 @@ impl QuerySession for PreparedSession {
             }));
         }
         let [value] = integers.as_slice() else {
-            return Err(SqlQueryError::unknown("expected one prepared value"));
+            return Err(MysqlError::unknown("expected one prepared value"));
         };
         let authority = ResultMaterializationAuthority::new(
             StatementMemory::new(-1, OomAction::Cancel, 1).with_tmp_storage_on_oom(false),
@@ -655,7 +655,7 @@ struct PreparedFactory {
 impl QuerySessionFactory for PreparedFactory {
     type Session = PreparedSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(PreparedSession {
             executed_parameters: Arc::clone(&self.executed_parameters),
             lifecycle: Arc::clone(&self.lifecycle),
@@ -707,7 +707,7 @@ struct CursorEncodingSession {
 }
 
 impl QuerySession for CursorEncodingSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -718,13 +718,13 @@ impl QuerySession for CursorEncodingSession {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
-        Err(SqlQueryError::unknown(
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
+        Err(MysqlError::unknown(
             "text execution is not part of this test",
         ))
     }
 
-    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
+    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
         Ok(PreparedGeneral::new(
             sql.to_owned(),
             0,
@@ -736,7 +736,7 @@ impl QuerySession for CursorEncodingSession {
         &'a mut self,
         _statement: &PreparedGeneral,
         _values: &[tidb_param::PreparedValue],
-    ) -> Result<GeneralExecuteOutcome<'a>, SqlQueryError> {
+    ) -> Result<GeneralExecuteOutcome<'a>, MysqlError> {
         let field = FieldType::new(FieldTypeCode::Varchar);
         let authority = ResultMaterializationAuthority::new(
             StatementMemory::new(-1, OomAction::Cancel, 1).with_tmp_storage_on_oom(false),
@@ -760,7 +760,7 @@ struct CursorEncodingFactory {
 impl QuerySessionFactory for CursorEncodingFactory {
     type Session = CursorEncodingSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(CursorEncodingSession {
             lifecycle: Arc::clone(&self.lifecycle),
         })
@@ -913,7 +913,7 @@ struct CursorReaderFailureSession {
 }
 
 impl QuerySession for CursorReaderFailureSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -924,13 +924,13 @@ impl QuerySession for CursorReaderFailureSession {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
-        Err(SqlQueryError::unknown(
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
+        Err(MysqlError::unknown(
             "text execution is not part of this test",
         ))
     }
 
-    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
+    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
         Ok(PreparedGeneral::new(
             sql.to_owned(),
             0,
@@ -956,7 +956,7 @@ impl QuerySession for CursorReaderFailureSession {
         &'a mut self,
         _statement: &PreparedGeneral,
         _values: &[tidb_param::PreparedValue],
-    ) -> Result<GeneralExecuteOutcome<'a>, SqlQueryError> {
+    ) -> Result<GeneralExecuteOutcome<'a>, MysqlError> {
         let field = FieldType::new(FieldTypeCode::Varchar).with_flen(4096);
         let memory = StatementMemory::new(1, OomAction::Cancel, 9)
             .with_spill_storage(Arc::clone(&self.storage))
@@ -985,7 +985,7 @@ struct CursorReaderFailureFactory {
 impl QuerySessionFactory for CursorReaderFailureFactory {
     type Session = CursorReaderFailureSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(CursorReaderFailureSession {
             lifecycle: Arc::clone(&self.lifecycle),
             storage: Arc::clone(&self.storage),
@@ -1790,7 +1790,7 @@ fn real_tcp_malformed_prepared_execute_counts_command_without_success() {
 struct RejectingSession;
 
 impl QuerySession for RejectingSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -1801,8 +1801,8 @@ impl QuerySession for RejectingSession {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
-        Err(SqlQueryError::new(1142, *b"42000", "read denied"))
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
+        Err(MysqlError::new(1142, *b"42000", "read denied"))
     }
 }
 
@@ -1811,7 +1811,7 @@ struct RejectingFactory;
 impl QuerySessionFactory for RejectingFactory {
     type Session = RejectingSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(RejectingSession)
     }
 }
@@ -1885,7 +1885,7 @@ impl QuerySession for TransactionSession {
         WireStatus::autocommit_session(self.transaction_open)
     }
 
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -1896,7 +1896,7 @@ impl QuerySession for TransactionSession {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         self.affected_rows = 0;
         if self.control_transaction(sql)?.is_some() {
             return Ok(None);
@@ -1906,11 +1906,11 @@ impl QuerySession for TransactionSession {
             return Ok(None);
         }
         if self.transaction_open {
-            return Err(SqlQueryError::unknown(
+            return Err(MysqlError::unknown(
                 "this test session runs no statement inside a transaction",
             ));
         }
-        Err(SqlQueryError::unknown(
+        Err(MysqlError::unknown(
             "text execution is not part of this test",
         ))
     }
@@ -1924,7 +1924,7 @@ impl TransactionSession {
     /// One DML, answered with an OK packet the way MySQL answers a text-protocol
     /// write. It exists so the status word that OK packet carries can be pinned
     /// while a transaction this session really owns is open.
-    fn execute_write(&mut self, sql: &str) -> Result<Option<WriteOutcome>, SqlQueryError> {
+    fn execute_write(&mut self, sql: &str) -> Result<Option<WriteOutcome>, MysqlError> {
         if !sql.to_ascii_uppercase().starts_with("INSERT") {
             return Ok(None);
         }
@@ -1934,7 +1934,7 @@ impl TransactionSession {
         }))
     }
 
-    fn control_transaction(&mut self, sql: &str) -> Result<Option<bool>, SqlQueryError> {
+    fn control_transaction(&mut self, sql: &str) -> Result<Option<bool>, MysqlError> {
         match classify_transaction_control(sql) {
             None => Ok(None),
             Some(TransactionControl::Begin { .. }) => {
@@ -1950,10 +1950,10 @@ impl TransactionSession {
                 TransactionControl::Savepoint(_)
                 | TransactionControl::RollbackToSavepoint(_)
                 | TransactionControl::ReleaseSavepoint(_),
-            ) => Err(SqlQueryError::unknown(
+            ) => Err(MysqlError::unknown(
                 "savepoints are not part of this test",
             )),
-            Some(TransactionControl::Unsupported(feature)) => Err(SqlQueryError::unknown(format!(
+            Some(TransactionControl::Unsupported(feature)) => Err(MysqlError::unknown(format!(
                 "{feature} is not supported by the read-only Rust SQL node"
             ))),
         }
@@ -1966,7 +1966,7 @@ struct TransactionFactory;
 impl QuerySessionFactory for TransactionFactory {
     type Session = TransactionSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(TransactionSession::default())
     }
 }
@@ -2208,7 +2208,7 @@ struct LongDataSession {
 }
 
 impl QuerySession for LongDataSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -2219,13 +2219,13 @@ impl QuerySession for LongDataSession {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
-        Err(SqlQueryError::unknown(
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
+        Err(MysqlError::unknown(
             "text execution is not part of this test",
         ))
     }
 
-    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
+    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
         Ok(PreparedGeneral::new(sql.to_owned(), sql.matches('?').count(), Vec::new()))
     }
 
@@ -2233,7 +2233,7 @@ impl QuerySession for LongDataSession {
         &'a mut self,
         _statement: &PreparedGeneral,
         values: &[tidb_param::PreparedValue],
-    ) -> Result<GeneralExecuteOutcome<'a>, SqlQueryError> {
+    ) -> Result<GeneralExecuteOutcome<'a>, MysqlError> {
         self.bound
             .lock()
             .unwrap()
@@ -2282,7 +2282,7 @@ struct LongDataFactory {
 impl QuerySessionFactory for LongDataFactory {
     type Session = LongDataSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(LongDataSession {
             bound: Arc::clone(&self.bound),
             long_data_quota: self.long_data_quota,
@@ -2698,7 +2698,7 @@ struct MessageFactory;
 impl QuerySessionFactory for MessageFactory {
     type Session = MessageSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(MessageSession)
     }
 }
@@ -2708,7 +2708,7 @@ impl QuerySessionFactory for MessageFactory {
 struct MessageSession;
 
 impl QuerySession for MessageSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -2719,9 +2719,9 @@ impl QuerySession for MessageSession {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         if !sql.to_ascii_uppercase().starts_with("REPLACE") {
-            return Err(SqlQueryError::unknown(
+            return Err(MysqlError::unknown(
                 "only the REPLACE is part of this test",
             ));
         }
@@ -2746,15 +2746,15 @@ impl QuerySession for MessageSession {
 struct LastStatementSession;
 
 impl QuerySession for LastStatementSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
-        tidb_parser::parse(sql).map_err(|error| SqlQueryError::unknown(format!("{error:?}")))
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
+        tidb_parser::parse(sql).map_err(|error| MysqlError::unknown(format!("{error:?}")))
     }
 
     fn execute_stmt<'a>(
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         Ok(None)
     }
 
@@ -2772,8 +2772,8 @@ impl QuerySession for LastStatementSession {
 
     /// A text that parses to no statement splits into none (Go
     /// `handleQuery`'s `len(stmts) == 0`).
-    fn split_statements(&mut self, sql: &str, _client_multi_statements: bool) -> Result<Vec<String>, SqlQueryError> {
-        let statements = tidb_parser::parse_multi(sql).map_err(|error| SqlQueryError::unknown(format!("{error:?}")))?;
+    fn split_statements(&mut self, sql: &str, _client_multi_statements: bool) -> Result<Vec<String>, MysqlError> {
+        let statements = tidb_parser::parse_multi(sql).map_err(|error| MysqlError::unknown(format!("{error:?}")))?;
         Ok(if statements.is_empty() { Vec::new() } else { vec![sql.to_owned()] })
     }
 }
@@ -2783,7 +2783,7 @@ struct LastStatementFactory;
 impl QuerySessionFactory for LastStatementFactory {
     type Session = LastStatementSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(LastStatementSession)
     }
 }
@@ -2963,7 +2963,7 @@ impl ResultSetSource for FailingBeforeBytesRows {
 struct MultiStatementStreamErrorSession;
 
 impl QuerySession for MultiStatementStreamErrorSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         Ok(tidb_parser::parse(sql)
             .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
     }
@@ -2972,7 +2972,7 @@ impl QuerySession for MultiStatementStreamErrorSession {
         &mut self,
         sql: &str,
         _client_multi_statements: bool,
-    ) -> Result<Vec<String>, SqlQueryError> {
+    ) -> Result<Vec<String>, MysqlError> {
         Ok(sql
             .split(';')
             .map(str::trim)
@@ -2985,7 +2985,7 @@ impl QuerySession for MultiStatementStreamErrorSession {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         if sql.starts_with("SELECT") {
             Ok(Some(QueryResult::new(Box::new(FailingBeforeBytesRows))))
         } else {
@@ -2999,7 +2999,7 @@ struct MultiStatementStreamErrorFactory;
 impl QuerySessionFactory for MultiStatementStreamErrorFactory {
     type Session = MultiStatementStreamErrorSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(MultiStatementStreamErrorSession)
     }
 }
@@ -3049,7 +3049,7 @@ fn multi_statement_result_set_error_preserves_packet_sequence() {
 struct EndingSession;
 
 impl QuerySession for EndingSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         Ok(tidb_parser::parse(sql).expect("a statement"))
     }
 
@@ -3057,7 +3057,7 @@ impl QuerySession for EndingSession {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         Ok(None)
     }
 
@@ -3068,13 +3068,13 @@ impl QuerySession for EndingSession {
 
 /// Refuses its sessions with `refusal`, if there is one.
 struct EndingFactory {
-    refusal: Option<SqlQueryError>,
+    refusal: Option<MysqlError>,
 }
 
 impl QuerySessionFactory for EndingFactory {
     type Session = EndingSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         self.refusal.clone().map_or(Ok(EndingSession), Err)
     }
 }
@@ -3154,7 +3154,7 @@ fn a_connections_end_is_logged_and_counted_as_in_go() {
         [tidb_metrics::server::HANDSHAKE_ERROR_TOTAL.get(), ended("ok"), ended("error"), ended("undetermined")]
     };
     let unknown_database = || {
-        SqlQueryError::new(1049, *b"42000", "Unknown database 'no_such_db'")
+        MysqlError::new(1049, *b"42000", "Unknown database 'no_such_db'")
             .with_identity(Some(tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.identity()))
     };
     let denied = "[server:1045]Access denied for user 'alice'@'127.0.0.1' (using password: YES)";

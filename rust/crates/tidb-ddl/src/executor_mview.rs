@@ -419,23 +419,6 @@ pub(crate) const MVIEW_REFRESH_INFO_UPDATE_SPEC: ScheduleInfoUpdateSpec = Schedu
 /// Go `alterMaterializedScheduleInfoUpdateLockWaitTimeoutSec`.
 const SCHEDULE_INFO_UPDATE_LOCK_WAIT_TIMEOUT_SEC: i64 = 10;
 
-/// Go's `error` value as `ErrX.Equal(err)` reads it: the cause's class and
-/// code when it has them, else a plain error with its message.
-pub(crate) fn cause_mysql_error(error: &(dyn std::error::Error + 'static)) -> MysqlError {
-    let mut cause = error;
-    loop {
-        // A statement's error is the one its client reads, whatever raised it.
-        if let Some(error) = cause.downcast_ref::<tidb_store_driver_error::sql_query_error::SqlQueryError>() {
-            return MysqlError::from(error.clone());
-        }
-        match cause.source() {
-            Some(source) => cause = source,
-            None => break,
-        }
-    }
-    MysqlError::of_cause(error)
-}
-
 /// Go `isAlterMaterializedScheduleInfoUpdateLockContentionErr`.
 fn is_schedule_info_update_lock_contention_err(error: &MysqlError) -> bool {
     error.equal(&tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT)
@@ -483,7 +466,7 @@ fn update_schedule_info_row<C: tidb_ddl_session::SessionContext + ?Sized>(
     warnings: &mut Vec<tidb_context::SqlWarn>,
 ) -> Result<bool, MysqlError> {
     let context = tidb_sqlexec::BackgroundContext;
-    session.begin_pessimistic(&context).map_err(|error| cause_mysql_error(&error))?;
+    session.begin_pessimistic(&context).map_err(|error| tidb_terror::MysqlError::of_cause(&error))?;
     let table_not_exists = |error: MysqlError| {
         if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) {
             MysqlError::unknown(spec.table_not_exists_err)
@@ -505,7 +488,7 @@ fn update_schedule_info_row<C: tidb_ddl_session::SessionContext + ?Sized>(
         ) {
             Ok(rows) => rows.unwrap_or_default(),
             Err(error) => {
-                let error = cause_mysql_error(error.as_ref());
+                let error = tidb_terror::MysqlError::of_cause(error.as_ref());
                 if is_schedule_info_update_lock_contention_err(&error) {
                     warnings.push(schedule_info_update_warning(spec));
                     return Ok(false);
@@ -525,7 +508,7 @@ fn update_schedule_info_row<C: tidb_ddl_session::SessionContext + ?Sized>(
             &format!("{}-update-schedule-unix-seconds", spec.operation),
             &[next_arg, tidb_sqlescape::SqlArg::Signed(object_id)],
         ) {
-            let error = cause_mysql_error(error.as_ref());
+            let error = tidb_terror::MysqlError::of_cause(error.as_ref());
             if is_schedule_info_update_lock_contention_err(&error) {
                 warnings.push(schedule_info_update_warning(spec));
                 return Ok(false);
@@ -533,7 +516,7 @@ fn update_schedule_info_row<C: tidb_ddl_session::SessionContext + ?Sized>(
             return Err(table_not_exists(error));
         }
         if let Err(error) = session.commit(&context) {
-            let error = cause_mysql_error(&error);
+            let error = tidb_terror::MysqlError::of_cause(&error);
             if is_schedule_info_update_lock_contention_err(&error) {
                 warnings.push(schedule_info_update_warning(spec));
                 return Ok(false);
@@ -1461,14 +1444,14 @@ fn query_output_types_on(
     let exec_context = tidb_sqlexec::BackgroundContext;
     let source = tidb_ddl_session::INTERNAL_TXN_DDL;
     let run = |sql: &str, args: &[tidb_sqlescape::SqlArg<'_>]| {
-        session.execute_internal(&exec_context, source, sql, args).map_err(|error| cause_mysql_error(error.as_ref()))
+        session.execute_internal(&exec_context, source, sql, args).map_err(|error| tidb_terror::MysqlError::of_cause(error.as_ref()))
     };
     let read_vars = |record_set: Option<Box<dyn tidb_sqlexec::RecordSet>>| -> Result<Vec<String>, MysqlError> {
         let Some(mut record_set) = record_set else {
             return Ok(Vec::new());
         };
         let rows = tidb_sqlexec::drain_record_set(&exec_context, record_set.as_mut(), 1)
-            .map_err(|error| cause_mysql_error(error.as_ref()))?;
+            .map_err(|error| tidb_terror::MysqlError::of_cause(error.as_ref()))?;
         Ok(rows.first().map(|row| row.iter().map(|datum| tidb_datatype::datum_text::sysvar_datum_text(datum).unwrap_or_default()).collect()).unwrap_or_default())
     };
     // Go's `ExecOptionWithSessionVarsSetup`: the definition's settings for
@@ -1586,7 +1569,7 @@ pub(crate) fn delete_materialized_view_refresh_alert(
             &id,
         )
         .map(|_| ())
-        .map_err(|error| cause_mysql_error(error.as_ref()));
+        .map_err(|error| tidb_terror::MysqlError::of_cause(error.as_ref()));
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockDeleteMaterializedViewRefreshAlertTableNotExists")
         .is_some_and(|value| value.bool())
     {
@@ -1605,7 +1588,7 @@ pub(crate) fn delete_materialized_view_refresh_alert(
                     &id,
                 )
                 .map(|_| ())
-                .map_err(|error| cause_mysql_error(error.as_ref()))
+                .map_err(|error| tidb_terror::MysqlError::of_cause(error.as_ref()))
         })
         .map_err(|error| {
             if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) {

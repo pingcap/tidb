@@ -80,7 +80,7 @@ pub(crate) fn serve(
         let executed = session
             .parse_at_statement_boundary(&sql)
             .map_err(|error| {
-                tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(error.to_string())
+                tidb_terror::MysqlError::unknown(error.to_string())
             })
             .and_then(|stmt| session.node_conn().execute_stmt(&sql, &stmt));
         let mut result =

@@ -21,7 +21,6 @@ code	tidb-ddl::create_placement_policy_with_info tidb-ddl::drop_placement_policy
 code	tidb-ddl::do_modify_column_index_reorg tidb-ddl::do_modify_column_type_with_data	635
 code	tidb-ddl::get_modifiable_column_job tidb-planner::update_assignment_targets_table	42
 code	tidb-ddl::index_contains_other_reorg tidb-planner::rebuild_table_scan	43
-code	tidb-ddl::modify_column_with_info tidb-ddl::rename_column	135
 code	tidb-ddl::modify_schema_charset_and_collate tidb-ddl::modify_schema_default_placement	183
 code	tidb-ddl::on_alter_materialized_view tidb-ddl::on_alter_materialized_view_log_purge	148
 code	tidb-ddl::on_create_materialized_view tidb-ddl::on_create_materialized_view_log	172	Go writes onCreateMaterializedView and onCreateMaterializedViewLog out as two steps with different checks
@@ -196,7 +195,6 @@ idle	tidb-dxf-operator::new_async_operator_with_transform	20
 idle	tidb-dxf-testutil::collect_subtask	4
 idle	tidb-dxf-testutil::get_task_ks	6
 idle	tidb-dxf-testutil::new_test_dxf_context	5
-idle	tidb-dxf::get_task_disk_resource	5
 idle	tidb-errctx::with_err_group_levels	6
 idle	tidb-execdetails::merge_exec_details	11
 idle	tidb-executor-join::append_build_row_to_cached_build_rows_v1	21
@@ -726,10 +724,9 @@ near	tidb-ddl-build::build_partition_expression tidb-table::build_stored_express
 near	tidb-ddl-build::list_columns_type_allowed tidb-ddl::is_col_type_allowed_as_partitioning_col	29
 near	tidb-ddl-build::partition_comment_text tidb-parser-format::output_format	71
 near	tidb-ddl-ingest::create_ingestor tidb-ddl-ingest::create_local_backend	127	Go CreateIngestor and CreateLocalBackend, written apart in Go too
-near	tidb-ddl::alter_placement_policy tidb-ddl::create_placement_policy	75
+near	tidb-ddl::alter_placement_policy tidb-ddl::create_placement_policy	72
 near	tidb-ddl::best_effort_update_materialized_schedule_info_next_unix_seconds tidb-ddl::delete_materialized_view_refresh_alert	61
 near	tidb-ddl::check_index_operation_materialized_view_constraints tidb-ddl::check_table_materialized_view_constraints	51
-near	tidb-ddl::create_sequence tidb-ddl::create_table	128
 near	tidb-ddl::delete_create_materialized_view_refresh_info tidb-ddl::delete_materialized_view_log_purge_info	80
 near	tidb-ddl::finish_masking_policy_job tidb-ddl::group_step	89
 near	tidb-ddl::group_step tidb-ddl::policy_step	104
@@ -898,10 +895,10 @@ near	tidb-session::admit_alter_resource_group tidb-session::admit_create_resourc
 near	tidb-session::admit_alter_resource_group tidb-session::admit_drop_resource_group	88
 near	tidb-session::alter_ddl_job tidb-session::command_ddl_jobs	63
 near	tidb-session::broadcast_query_runner tidb-session::http_global_setter	194
-near	tidb-session::call_with_sctx tidb-session::execute	97
+near	tidb-session::call_with_sctx tidb-session::execute	71
 near	tidb-session::close tidb-session::drop	101
 near	tidb-session::execute_internal tidb-session::parse	52
-near	tidb-session::get tidb-session::open_sql_session	53
+near	tidb-session::get tidb-session::open_sql_session	48
 near	tidb-session::get_store tidb-session::store_keyspace	45
 near	tidb-session::implicit_statement_options tidb-session::statement_transaction_options	61
 near	tidb-session::info_schema tidb-session::refresh_latest_info_schema	39
@@ -913,7 +910,6 @@ near	tidb-stats::set_col tidb-stats::set_idx	45
 near	tidb-stmtsummary::as_f64 tidb-stmtsummary::as_i64	60
 near	tidb-stmtsummary::as_f64 tidb-stmtsummary::as_u64	60
 near	tidb-stmtsummary::as_i64 tidb-stmtsummary::as_u64	61
-near	tidb-store-driver-error::cause_error_string tidb-terror::cause_error_string	61
 near	tidb-store-driver-txn::batch_get tidb-store-driver-txn::batch_get_committed	58
 near	tidb-store-driver-txn::first tidb-store-driver-txn::snapshot_first	58
 near	tidb-store-driver-txn::presume_not_exists_keys tidb-store-driver-txn::take_presume_not_exists	63
@@ -1111,7 +1107,6 @@ same	tidb-stats-handle-syncload::shutdown@stats_watch.rs tidb-stats-handle-syncl
 same	tidb-stats::copy@column.rs tidb-stats::copy@index.rs	56
 same	tidb-stats::drop_unnecessary_data@column.rs tidb-stats::drop_unnecessary_data@index.rs	47
 same	tidb-stats::total_row_count@column.rs tidb-stats::total_row_count@index.rs	44
-same	tidb-store-driver-error::annotate tidb-terror::annotate	41
 same	tidb-syssession::i64 tidb-syssession::u64	95
 same	tidb-table-router::add_rule tidb-table-router::update_rule	81
 same	tidb-topsql-reporter::register@datamodel.rs tidb-topsql-reporter::register@datamodel.rs	94
@@ -1324,7 +1319,6 @@ tiny	tidb-executor::close tidb-kv::close	16
 tiny	tidb-executor::has_correlated_access tidb-planner-core-operator-physicalop::have_cor_col	23
 tiny	tidb-executor::index_writable tidb-table::is_column_writable	23
 tiny	tidb-executor::is_columnar_index tidb-model::is_columnar_index	27
-tiny	tidb-executor::map_error tidb-session::sql_query_error	24
 tiny	tidb-expensivequery::set_session_manager tidb-memoryusagealarm::set_session_manager	22
 tiny	tidb-expr::is_binary_literal tidb-planner::is_binary_literal	23
 tiny	tidb-expr::is_numeric_binary_literal tidb-planner::is_binary_literal	23
@@ -1369,7 +1363,6 @@ tiny	tidb-planner-util::index_path tidb-session::new	17	two one-field constructo
 tiny	tidb-resourcemanager-pool-workerpool::last_tuner_ts tidb-resourcemanager-pool::last_tuner_ts	15
 tiny	tidb-resourcemanager-util::new tidb-stats-asyncload::new	20
 tiny	tidb-schemaver::lock tidb-topsql-stmtstats::lock	21
-tiny	tidb-store-driver-error::error_string tidb-terror::error_string	35
 tiny	tidb-sysutil::parse_float tidb-variable::parse_float	22
 tiny	tidb-sysutil::parse_uint tidb-variable::parse_uint	26
 tiny	tidb-table-rule-selector::read tidb-variable::read	21
@@ -1621,7 +1614,6 @@ words	tidb-executor-join::run_tasks@index_lookup_hash_join.rs tidb-executor-join
 words	tidb-executor-join::scan_row_table@lib.rs tidb-executor-join::scan_row_table@semi_probe.rs	19
 words	tidb-executor-sortexec::close@lib.rs tidb-executor-sortexec::close@topn.rs	13
 words	tidb-executor-windows::append_frame_results tidb-executor-windows::produce	15
-words	tidb-executor::append_warning tidb-executor::handle_partition_write_error	8
 words	tidb-executor::append_warning tidb-executor::ignored_write_error	8
 words	tidb-executor::append_warning tidb-tblctx::append_error_warning	7
 words	tidb-executor::build_dml_visit_info tidb-planner::cached_dml_physical_plan	16
@@ -1776,9 +1768,7 @@ words	tidb-server::poll_readable tidb-server::thread_io	17
 words	tidb-server::response tidb-server::write_data	4
 words	tidb-session::apply_login_policy tidb-session::http_global_setter	19
 words	tidb-session::binding_now_timestamp tidb-session::binding_timestamp	10
-words	tidb-session::driver_error tidb-session::into_driver_error	7
 words	tidb-session::enter_if_autocommit_off tidb-session::enter_implicit_provider	8
-words	tidb-session::get_sys_session tidb-session::open_refresh_system_session	7
 words	tidb-session::location tidb-session::read_system	8
 words	tidb-session::log_commit_failed tidb-session::log_retried_commit	8
 words	tidb-session::read_system tidb-session::system_var	8

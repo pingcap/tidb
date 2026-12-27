@@ -18,7 +18,7 @@ use tidb_executor::analyze::panic_recovery::recover_analyze_panic;
 use tidb_executor::stats_exec::StatsExec as _;
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_executor::ddl_exec::WriteOutcome;
 
 use super::ClusterServerSession;
@@ -32,14 +32,6 @@ const NO_ROWS: WriteOutcome = WriteOutcome {
 /// A cluster seam's error as the session's.
 /// A statistics session's error as the statement's own: Go returns the
 /// statement's error unchanged.
-use tidb_domain_core::sys_session::stats_session_sql_error;
-
-fn into_driver_error(error: SqlQueryError) -> tidb_driver_error::DriverError {
-    tidb_driver_error::DriverError::Mysql(
-        tidb_terror::MysqlError::from_parts(error.code, error.state, error.message)
-            .with_identity_opt(error.identity),
-    )
-}
 
 /// The failure and the success line of each way a statistics statement runs.
 struct StatsStatementLogs {
@@ -80,12 +72,12 @@ impl<'s> ClusterServerSession<'s> {
     }
 
     /// Applies client-transferred LOAD STATS bytes through the cluster handle.
-    pub(super) fn run_load_stats(&mut self, data: &[u8]) -> Result<WriteOutcome, SqlQueryError> {
+    pub(super) fn run_load_stats(&mut self, data: &[u8]) -> Result<WriteOutcome, MysqlError> {
         let service = self.stats_statement_service();
         self
             .session
             .run_load_stats(data, service.as_ref())
-            .map_err(super::map_error)?;
+            .map_err(MysqlError::from)?;
         Ok(NO_ROWS)
     }
 
@@ -95,7 +87,7 @@ impl<'s> ClusterServerSession<'s> {
         objects: &[tidb_ast::StatsObject],
         cluster: bool,
         sql: &str,
-    ) -> Result<WriteOutcome, SqlQueryError> {
+    ) -> Result<WriteOutcome, MysqlError> {
         self.run_on_instances(cluster, sql, &FLUSH_STATS_DELTA_LOGS, |node, service| {
             node.session.run_flush_stats_delta(objects, service)
         })
@@ -106,7 +98,7 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         refresh: &tidb_ast::RefreshStatsStmt,
         sql: &str,
-    ) -> Result<WriteOutcome, SqlQueryError> {
+    ) -> Result<WriteOutcome, MysqlError> {
         self.run_on_instances(refresh.cluster_wide, sql, &REFRESH_STATS_LOGS, |node, service| {
             node.session.run_refresh_stats(refresh, service)
         })
@@ -125,7 +117,7 @@ impl<'s> ClusterServerSession<'s> {
             &mut Self,
             &dyn tidb_executor::stats_exec::StatsStatementService,
         ) -> Result<(), tidb_driver_error::DriverError>,
-    ) -> Result<WriteOutcome, SqlQueryError> {
+    ) -> Result<WriteOutcome, MysqlError> {
         let from_remote = self.session.is_from_remote();
         let broadcast = cluster && !from_remote;
         let result = if broadcast {
@@ -146,7 +138,7 @@ impl<'s> ClusterServerSession<'s> {
             Ok(()) if broadcast => tidb_logutil::bg_logger().info(succeeded, &[statement]),
             Ok(()) => tidb_stats_handle_logutil::stats_logger().info(succeeded, &[statement]),
             Err(error) => {
-                let error = super::map_error(error);
+                let error = MysqlError::from(error);
                 tidb_stats_handle_logutil::stats_err_verbose_logger()
                     .error(failed, &[statement, tidb_logutil::zap_error(&error)]);
                 return Err(error);
@@ -156,32 +148,32 @@ impl<'s> ClusterServerSession<'s> {
     }
 
     /// Go `broadcast`.
-    pub(super) fn run_broadcast(&mut self, query: &str) -> Result<WriteOutcome, SqlQueryError> {
-        self.session.broadcast(query).map_err(super::map_error)?;
+    pub(super) fn run_broadcast(&mut self, query: &str) -> Result<WriteOutcome, MysqlError> {
+        self.session.broadcast(query).map_err(MysqlError::from)?;
         Ok(NO_ROWS)
     }
 
     pub(super) fn run_drop_stats(
         &mut self,
         physical_ids: &[i64],
-    ) -> Result<WriteOutcome, SqlQueryError> {
+    ) -> Result<WriteOutcome, MysqlError> {
         let service = self.stats_statement_service();
         self
             .session
             .run_drop_stats(physical_ids, service.as_ref())
-            .map_err(super::map_error)?;
+            .map_err(MysqlError::from)?;
         Ok(NO_ROWS)
     }
 
     pub(super) fn run_stats_lock(
         &mut self,
         statement: &ClusterStatsLockStatement,
-    ) -> Result<WriteOutcome, SqlQueryError> {
+    ) -> Result<WriteOutcome, MysqlError> {
         let service = self.stats_statement_service();
         self
             .session
             .run_stats_lock(statement, service.as_ref())
-            .map_err(super::map_error)?;
+            .map_err(MysqlError::from)?;
         Ok(NO_ROWS)
     }
 
@@ -190,7 +182,7 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         plan: &tidb_planner::plan_builder::analyze::Analyze,
         build_ctx: Option<&tidb_sessionctx::StmtContext>,
-    ) -> Result<WriteOutcome, SqlQueryError> {
+    ) -> Result<WriteOutcome, MysqlError> {
         // Go `AnalyzeExec.Next` (`pkg/executor/analyze.go:300`) has no
         // `NewTxnInStmt`: the statistics are written by internal sessions and
         // the user's transaction stays open. `buildAnalyze` asks for the
@@ -206,7 +198,7 @@ impl<'s> ClusterServerSession<'s> {
             let resource_group = self.session.current_resource_group().to_owned();
             self.prepare_statement_context(&resource_group, false)?;
             self.node.txn.activate_current()?;
-            self.session.begin_implicit_transaction().map_err(super::map_error)?;
+            self.session.begin_implicit_transaction().map_err(MysqlError::from)?;
         }
         let analyze = Arc::clone(&self.domain_services().analyze);
         let service = analyze(&self.session);
@@ -218,7 +210,7 @@ impl<'s> ClusterServerSession<'s> {
         let analyzed = self
             .session
             .run_analyze_statements(plan, build_ctx, service.as_ref())
-            .map_err(super::map_error);
+            .map_err(MysqlError::from);
         crate::temptable::finish_temporary_read_snapshot(&self.node.slot, bound_here);
         analyzed?;
         // Go answers `ANALYZE TABLE` with an OK packet carrying no rows.
@@ -259,11 +251,7 @@ impl crate::domain_services::AnalyzePlanService for ClusterAnalyzePlanService {
             },
             &[tidb_stats_handle_util::FLAG_WRAP_TXN],
         )
-        .map_err(|error| {
-            tidb_driver_error::DriverError::Mysql(
-                tidb_terror::MysqlError::from_parts(error.code, error.state, error.message).with_identity_opt(error.identity),
-            )
-        })?;
+        .map_err(tidb_driver_error::DriverError::from)?;
         Ok(columns)
     }
 
@@ -412,14 +400,9 @@ impl tidb_executor::analyze::exec::AnalyzeService for ClusterAnalyzeService {
                 },
             )
         })
-        .map_err(|error| SqlQueryError::unknown(error.rendered_message()))
+        .map_err(|error| MysqlError::unknown(error.rendered_message()))
         .and_then(|result| result)
-        .map_err(|error| {
-            tidb_driver_error::DriverError::Mysql(
-                tidb_terror::MysqlError::from_parts(error.code, error.state, error.message)
-                    .with_identity_opt(error.identity),
-            )
-        })?;
+        .map_err(tidb_driver_error::DriverError::from)?;
         Ok(report)
     }
 
@@ -436,7 +419,7 @@ impl tidb_executor::analyze::exec::AnalyzeService for ClusterAnalyzeService {
                     session_pool: self.session_pool.as_ref(),
                 },
             )
-            .map_err(into_driver_error)
+            .map_err(tidb_driver_error::DriverError::from)
     }
 }
 
@@ -567,7 +550,7 @@ impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementS
                     session_pool: self.session_pool.as_ref(),
                 },
             )
-            .map_err(into_driver_error)
+            .map_err(tidb_driver_error::DriverError::from)
     }
 
     fn lock_stats(
@@ -577,7 +560,7 @@ impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementS
         // Go `LockExec.Next`: the tables resolve against the domain's latest
         // schema (`do.InfoSchema()`) before the handle's transaction.
         let request = statement.resolve(&self.catalog.get_latest()).map_err(|error| {
-            into_driver_error(
+            tidb_driver_error::DriverError::from(
                 tidb_stats_handle_lockstats::cluster_stats_lock::cluster_stats_lock_error(error),
             )
         })?;
@@ -588,7 +571,7 @@ impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementS
             session_pool.as_ref(),
             &request,
         )
-        .map_err(|error| into_driver_error(stats_session_sql_error(error)))
+        .map_err(|error| tidb_driver_error::DriverError::from(MysqlError::of_cause(&*error)))
     }
 
     fn load_stats(&self, json: &tidb_stats_util::JsonTable) -> Result<(), tidb_driver_error::DriverError> {
@@ -600,7 +583,7 @@ impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementS
                     session_pool: self.session_pool.as_ref(),
                 },
             )
-            .map_err(into_driver_error)?;
+            .map_err(tidb_driver_error::DriverError::from)?;
         Ok(())
     }
 }

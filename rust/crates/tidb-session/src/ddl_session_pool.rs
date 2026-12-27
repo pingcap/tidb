@@ -361,7 +361,7 @@ impl tidb_ddl_build::session_pool::AutoPreSplitStatsProvider for NodeStatsProvid
             },
             &[],
         )
-        .map_err(|error| sql_to_mysql(tidb_domain_core::sys_session::stats_session_sql_error(error)))?;
+        .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))?;
         Ok(column)
     }
 }
@@ -427,7 +427,7 @@ impl DdlSessionPool for NodeDdlSessionPool {
             .get()
             .and_then(Weak::upgrade)
             .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
-        let mut session = domain.open_system_session().map_err(sql_to_mysql)?;
+        let mut session = domain.open_system_session()?;
         set_up_ddl_session(&mut session);
         Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(session)))
     }
@@ -465,7 +465,7 @@ impl DdlSessionPool for NodeDdlSessionPool {
         domain
             .ddl
             .tiflash_store_count()
-            .map_err(|error| MysqlError::from_parts(error.code, error.state, error.message))
+
     }
 
     fn get_global_var(&self, name: &str) -> Option<String> {
@@ -479,7 +479,7 @@ impl DdlSessionPool for NodeDdlSessionPool {
             .get()
             .and_then(Weak::upgrade)
             .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
-        let mut session = domain.open_system_session().map_err(sql_to_mysql)?;
+        let mut session = domain.open_system_session()?;
         set_up_ddl_session(&mut session);
         Ok(ddl_session(session, domain.global_vars.clone()))
     }
@@ -500,14 +500,12 @@ impl DdlSessionPool for NodeDdlSessionPool {
             binding: buffer.native_binding(),
         });
         let mut session = domain
-            .open_system_session_over(transactions, buffer.clone())
-            .map_err(sql_to_mysql)?;
+            .open_system_session_over(transactions, buffer.clone())?;
         // Go `sess.Begin`: `sessiontxn.NewTxn` enters an optimistic
         // transaction.
         session
             .node_conn()
-            .new_txn(tidb_ast::TransactionMode::Optimistic)
-            .map_err(sql_to_mysql)?;
+            .new_txn(tidb_ast::TransactionMode::Optimistic)?;
         Ok(step_session(session, domain.global_vars.clone()))
     }
 }
@@ -556,8 +554,7 @@ impl CrossKsDdlResourcePool {
             NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             transactions,
             buffer,
-        )
-        .map_err(sql_to_mysql)?;
+        )?;
         set_up_ddl_session(&mut session);
         Ok(session)
     }
@@ -690,14 +687,9 @@ impl DdlSessionPool for CrossKsDdlSessionPool {
         // Go `sess.Begin`: `sessiontxn.NewTxn` enters an optimistic transaction.
         session
             .node_conn()
-            .new_txn(tidb_ast::TransactionMode::Optimistic)
-            .map_err(sql_to_mysql)?;
+            .new_txn(tidb_ast::TransactionMode::Optimistic)?;
         Ok(step_session(session, self.resources.target.global_vars.clone()))
     }
-}
-
-fn sql_to_mysql(error: tidb_store_driver_error::sql_query_error::SqlQueryError) -> MysqlError {
-    MysqlError::from_parts(error.code, error.state, error.message).with_identity_opt(error.identity)
 }
 
 /// Go `sess.NewSession(se)` over a pooled system session.
@@ -802,8 +794,8 @@ impl ClusterTransactions for StepTransactions {
         _read_ts: u64,
         _resource_group: &str,
         _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
-        Err(tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(outside_the_step()))
+    ) -> Result<(), tidb_terror::MysqlError> {
+        Err(tidb_terror::MysqlError::unknown(outside_the_step()))
     }
 
     fn begin(
@@ -872,7 +864,7 @@ impl tidb_domain_core::cluster_transactions::OpenClusterTransaction for StepTran
     fn commit(
         self: Box<Self>,
         _buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
-    ) -> Result<u64, tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<u64, tidb_terror::MysqlError> {
         Ok(0)
     }
 

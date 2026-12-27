@@ -38,7 +38,7 @@ use tidb_planner::plan_builder::analyze::{
 };
 use tidb_stats_handle_storage::save::{AnalyzeResults as AnalyzeResults_, STATS_VERSION_2};
 use tidb_stats_handle_storage::stats_read_writer::{self, StatsSessionPool};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_sqlescape::SqlArg;
 pub use crate::analyze::sample_rate_reason;
 use tidb_pdhelper::ApproximateTableCountProvider;
@@ -539,7 +539,7 @@ pub fn save_analyze_options(
     stats_pool: &dyn StatsSessionPool,
     vars: &AnalyzeStatement,
     options_map: &std::collections::BTreeMap<i64, tidb_planner::plan_builder::analyze::V2AnalyzeOptions>,
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     if !vars.persist_options || options_map.is_empty() {
         return Ok(());
     }
@@ -619,7 +619,7 @@ fn reset_analyze_options_for_partitions(
     stats_pool: &dyn StatsSessionPool,
     resets: &AnalyzeResets,
     partition_ids: &[i64],
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     let columns = [
         (AnalyzeOptionType::NumSamples, "sample_num=DEFAULT"),
         (AnalyzeOptionType::SampleRate, "sample_rate=DEFAULT"),
@@ -654,7 +654,7 @@ pub enum ClusterAnalyzeError {
     /// The commit may have landed, so the server must not report failure.
     Undetermined(String),
     /// A determinate commit failure with its driver error code and SQLSTATE.
-    Commit(SqlQueryError),
+    Commit(MysqlError),
     /// A statement kill retaining its MySQL error identity.
     Killed(SqlError),
     /// A determinate failure with its existing diagnostic.
@@ -665,7 +665,7 @@ pub enum ClusterAnalyzeError {
     /// `ErrPartitionColumnStatsMissing` that ANALYZE demotes to a warning.
     Mysql(tidb_terror::MysqlError),
     /// A statistics-session statement's error, as the statement raised it.
-    Sql(SqlQueryError),
+    Sql(MysqlError),
     /// A statement error inside a statistics-session callback, returned
     /// through the callback so the pool keeps its MySQL code.
     StatsRead(Box<dyn std::error::Error + Send + Sync>),
@@ -1472,24 +1472,24 @@ fn stats_meta_count_and_modify_count(
 }
 
 /// The session-visible error of a cluster ANALYZE.
-pub fn cluster_analyze_error(error: ClusterAnalyzeError) -> tidb_store_driver_error::sql_query_error::SqlQueryError {
+pub fn cluster_analyze_error(error: ClusterAnalyzeError) -> tidb_terror::MysqlError {
     match error {
         ClusterAnalyzeError::Analyze(error) => {
             let error = crate::DriverError::from(error).to_mysql_error();
-            tidb_store_driver_error::sql_query_error::SqlQueryError::from(error)
+            error
         }
-        ClusterAnalyzeError::Undetermined(_) => tidb_store_driver_error::sql_query_error::SqlQueryError::result_undetermined(),
+        ClusterAnalyzeError::Undetermined(_) => tidb_terror::MysqlError::result_undetermined(),
         ClusterAnalyzeError::Commit(error) => error,
         ClusterAnalyzeError::Killed(error) => {
-            tidb_store_driver_error::sql_query_error::SqlQueryError::from(tidb_terror::MysqlError::from_sql_error(error))
+            tidb_terror::MysqlError::from_sql_error(error)
         }
-        ClusterAnalyzeError::Other(detail) => tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(detail),
-        ClusterAnalyzeError::Mysql(error) => tidb_store_driver_error::sql_query_error::SqlQueryError::from(error),
+        ClusterAnalyzeError::Other(detail) => tidb_terror::MysqlError::unknown(detail),
+        ClusterAnalyzeError::Mysql(error) => error,
         ClusterAnalyzeError::Sql(error) => error,
         // Returned through its callback before it gets here; the pool's own
         // conversion of an error it does not recognize.
         ClusterAnalyzeError::StatsRead(error) => {
-            tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(error.to_string())
+            tidb_terror::MysqlError::unknown(error.to_string())
         }
     }
 }

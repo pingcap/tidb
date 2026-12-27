@@ -20,7 +20,7 @@ pub mod repeatable_read;
 pub mod serializable;
 
 use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 /// The `*variable.SessionVars` fields Go's providers read.
 pub trait ProviderSessionVars {
@@ -75,8 +75,8 @@ pub(crate) fn wait_ts(
 pub(crate) fn on_pessimistic_stmt_end(
     txn: &dyn OpenClusterTransaction,
     is_successful: bool,
-) -> Result<(), SqlQueryError> {
-    txn.finish_pessimistic_statement(is_successful).map_err(SqlQueryError::unknown)?;
+) -> Result<(), MysqlError> {
+    txn.finish_pessimistic_statement(is_successful).map_err(MysqlError::unknown)?;
     if let Some(cache) = txn.pessimistic_lock_cache() {
         if is_successful {
             cache.flush_stmt_pessimistic_lock_cache();
@@ -96,7 +96,7 @@ pub(crate) fn on_stmt_retry(txn: &dyn OpenClusterTransaction) {
 }
 
 /// Go `baseTxnContextProvider.getTxnStartTS`: activates the transaction.
-pub(crate) fn txn_start_ts(txn: &dyn OpenClusterTransaction) -> Result<u64, SqlQueryError> {
+pub(crate) fn txn_start_ts(txn: &dyn OpenClusterTransaction) -> Result<u64, MysqlError> {
     txn.activate().map_err(|error| error.to_mysql_error())?;
     Ok(txn.start_ts())
 }

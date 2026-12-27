@@ -19,38 +19,31 @@
 //! later job's lookup met the earlier jobs' unpublished rows, and one failed
 //! job discarded every job's writes.
 
-use super::{map_error, ClusterServerSession, QueryResult};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use super::{ClusterServerSession, QueryResult};
+use tidb_terror::MysqlError;
 use tidb_driver_error::DriverError;
 use crate::StmtOutput;
-
-fn driver_error(error: SqlQueryError) -> DriverError {
-    DriverError::Mysql(
-        tidb_terror::MysqlError::from_parts(error.code, error.state, error.message)
-            .with_identity_opt(error.identity),
-    )
-}
 
 impl<'s> ClusterServerSession<'s> {
     pub(super) fn run_non_transactional_dml(
         mut self,
         batch: &tidb_ast::BatchDmlStmt,
-    ) -> Result<QueryResult<'s>, SqlQueryError> {
+    ) -> Result<QueryResult<'s>, MysqlError> {
         let outcome = crate::nontransactional::handle_non_transactional_dml(
             &mut self,
             batch,
             |node| &mut node.session,
             // The rows, read through the node's own statement path.
-            |node, sql| node.execute_internal(sql).map_err(driver_error),
+            |node, sql| node.execute_internal(sql).map_err(DriverError::from),
             // Published on success when the session is auto-committing.
             |node, sql, job| {
                 node.session.reset_context_of_parsed_stmt(sql, &job)?;
-                node.execute_internal_stmt(sql, &job, |_, _| ()).map(|_| ()).map_err(driver_error)
+                node.execute_internal_stmt(sql, &job, |_, _| ()).map(|_| ()).map_err(DriverError::from)
             },
         );
         // Go `TiDBContext.ExecuteStmt` files what `HandleNonTransactionalDML`
         // answered with the statement run last.
-        let outcome = outcome.map_err(map_error).inspect_err(|error| {
+        let outcome = outcome.map_err(MysqlError::from).inspect_err(|error| {
             self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
         })?;
         let (columns, rows) = match outcome {

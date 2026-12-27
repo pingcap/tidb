@@ -20,7 +20,7 @@ use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_error::pessimistic_lock_error::ERR_WRITE_CONFLICT;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -97,7 +97,7 @@ impl PessimisticRCTxnContextProvider {
 
     /// Go `GetSnapshotWithStmtReadTS` and `GetSnapshotWithStmtForUpdateTS`
     /// both read at `getStmtTS`.
-    fn stmt_snapshot(&self, cx: &dyn TxnContext) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError> {
+    fn stmt_snapshot(&self, cx: &dyn TxnContext) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
         let locking = cx.locking_read();
         if let Some(ts) = self.retry_ts {
             self.txn.snapshot_at_for(ts, locking)
@@ -133,7 +133,7 @@ impl PessimisticRCTxnContextProvider {
             });
             self.txn.deferred_statement_snapshot(locking, source)
         }
-        .map_err(SqlQueryError::unknown)
+        .map_err(MysqlError::unknown)
     }
 }
 
@@ -147,7 +147,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
     }
 
     // Go `basePessimisticTxnContextProvider.OnPessimisticStmtStart`.
-    fn on_pessimistic_stmt_start(&mut self, cx: &mut dyn TxnContext) -> Result<(), SqlQueryError> {
+    fn on_pessimistic_stmt_start(&mut self, cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
         self.txn.set_fair_locking(cx.pessimistic_fair_locking());
         Ok(())
     }
@@ -156,16 +156,16 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         &mut self,
         _cx: &mut dyn TxnContext,
         is_successful: bool,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         super::on_pessimistic_stmt_end(&*self.txn, is_successful)
     }
 
-    fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, SqlQueryError> {
+    fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
         txn_start_ts(&*self.txn)?;
         Ok(self.txn.for_update_ts())
     }
 
-    fn get_stmt_for_update_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, SqlQueryError> {
+    fn get_stmt_for_update_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
         txn_start_ts(&*self.txn)?;
         Ok(self.txn.for_update_ts())
     }
@@ -173,14 +173,14 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError> {
+    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
         self.stmt_snapshot(cx)
     }
 
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError> {
+    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
         self.stmt_snapshot(cx)
     }
 
@@ -209,7 +209,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         &mut self,
         cx: &mut dyn TxnContext,
         node: Option<&tidb_ast::Stmt>,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         if node.is_some_and(|node| cx.need_set_rc_check_ts_flag(node)) {
             cx.set_rc_check_ts();
         }
@@ -233,7 +233,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
     // Go RC `OnStmtRetry`: a fresh statement timestamp (`prepareStmt`), the
     // one a lock error's `updateForUpdateTS` fetched when there is one, and
     // fair locking retries.
-    fn on_stmt_retry(&mut self, cx: &mut dyn TxnContext) -> Result<(), SqlQueryError> {
+    fn on_stmt_retry(&mut self, cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
         super::on_stmt_retry(&*self.txn);
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/CallOnStmtRetry").is_some() {
             cx.tso_counters().on_stmt_retry_count_inc();
@@ -246,7 +246,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         self.txn.reset_statement_reads();
         // Go `prepareStmt(false)`.
         *self.stmt_ts.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.txn.retry_fair_locking().map_err(SqlQueryError::unknown)
+        self.txn.retry_fair_locking().map_err(MysqlError::unknown)
     }
 
     /// Go `handleAfterPessimisticLockError`: a write conflict within the
@@ -256,8 +256,8 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         &mut self,
         cx: &mut dyn TxnContext,
         point: StmtErrorHandlePoint,
-        error: SqlQueryError,
-    ) -> Result<StmtErrorAction, SqlQueryError> {
+        error: MysqlError,
+    ) -> Result<StmtErrorAction, MysqlError> {
         match point {
             StmtErrorHandlePoint::AfterPessimisticLock => {
                 let retryable = super::repeatable_read::deadlock_of(&error)

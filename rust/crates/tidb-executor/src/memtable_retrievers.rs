@@ -186,9 +186,7 @@ pub fn metrics_summary_rows(
 
 /// Go `memtableRetriever.dataForTiKVStoreStatus`: one row per store PD
 /// lists. Without PD, Go's `TryGetPDHTTPClient` fails the statement with
-/// 1105 'pd http client unavailable' (oracle-captured); the Eval wrap marks
-/// that error evaluation-origin, which the statement completion door treats
-/// as buffer-invisible.
+/// 1105 'pd http client unavailable' (oracle-captured).
 pub fn data_for_tikv_store_status(
     store: &dyn RegionStore,
     sem_redacts: bool,

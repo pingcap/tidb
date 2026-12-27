@@ -165,7 +165,7 @@ pub fn exec<R: InternalSqlRunner + ?Sized>(
     args: &[SqlArg<'_>],
 ) -> Result<u64, DriverError> {
     tidb_sqlexec::exec_sql(&bind_info_ctx(), sctx.get_sql_executor(), sql, args)
-        .map_err(sql_exec_error)?;
+        .map_err(tidb_driver_error::sql_exec_driver_error)?;
     Ok(sctx.affected_rows())
 }
 
@@ -189,11 +189,7 @@ pub fn exec_rows<R: InternalSqlRunner + ?Sized>(
             args,
         )
         .map(|(rows, _)| rows)
-        .map_err(sql_exec_error)
-}
-
-fn sql_exec_error(error: tidb_sqlexec::SqlExecError) -> DriverError {
-    DriverError::Mysql(tidb_store_driver_error::sql_query_error::mysql_error_of(error))
+        .map_err(tidb_driver_error::sql_exec_driver_error)
 }
 
 /// Go `callWithSCtx` (lines 41-71), minus the session pool.

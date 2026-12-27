@@ -30,7 +30,6 @@ tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-stats-handle-logutil = { path = "../tidb-stats-handle-logutil" }
 tidb-stats-handle-storage = { path = "../tidb-stats-handle-storage" }
 tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
-tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-terror = { path = "../tidb-terror" }
 
 [[bench]]

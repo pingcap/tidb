@@ -50,7 +50,6 @@ tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 tidb-domain-globalconfigsync = { path = "../tidb-domain-globalconfigsync" }
 tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
-tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-sessmgr = { path = "../tidb-sessmgr" }
 tidb-fastrand = { path = "../tidb-fastrand" }
 tidb-globalconn = { path = "../tidb-globalconn" }

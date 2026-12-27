@@ -28,7 +28,7 @@ impl ClusterAnalyze for UndeterminedAnalyze {
         _: &tidb_sqlkiller::SqlKiller,
         _: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
         _: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_store_driver_error::sql_query_error::SqlQueryError>
+    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {
         Err(tidb_executor::real_tikv_analyze::cluster_analyze_error(
             tidb_executor::real_tikv_analyze::ClusterAnalyzeError::Undetermined(
@@ -50,7 +50,7 @@ impl ClusterAnalyze for PanickingAnalyze {
         _: &tidb_sqlkiller::SqlKiller,
         _: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
         _: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_store_driver_error::sql_query_error::SqlQueryError>
+    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {
         panic!("{}", self.0)
     }

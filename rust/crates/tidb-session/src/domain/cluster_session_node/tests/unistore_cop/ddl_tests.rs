@@ -2524,7 +2524,7 @@ fn cluster_bdr_role_lives_in_meta_and_refuses_denied_ddl() {
     fn run(
         session: &mut Session,
         sql: &str,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         if session.node_conn().execute_write(sql)?.is_some() {
             return Ok(());
         }

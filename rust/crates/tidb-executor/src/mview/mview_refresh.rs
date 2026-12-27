@@ -125,10 +125,7 @@ fn sys_sql_under<S: MvSession>(
         .map_err(|error| plain(error.to_string()))?;
     session.execute_internal_under(context, &sql)
         .map(|(rows, _)| rows)
-        .map_err(|error| match error.downcast::<tidb_store_driver_error::sql_query_error::SqlQueryError>() {
-            Ok(error) => DriverError::Mysql((*error).into()),
-            Err(error) => plain(error.to_string()),
-        })
+        .map_err(tidb_driver_error::sql_exec_driver_error)
 }
 
 /// Go master `refreshInfoSnapshot`.
@@ -1762,7 +1759,7 @@ pub trait MviewRefreshExec: MvSession {
                 // that was never parsed has no text.
                 let (affected_rows, _) = self.observe_mv_refresh_step(step, || {
                     refresh.run_ordinary_write("", &implement)
-                        .map_err(|error| DriverError::Mysql(error.into()))
+                        .map_err(|error| DriverError::Mysql(error))
                 })?;
                 self.emit_mv_refresh_step_plan_rows(step, refresh);
                 // Go `collectFastRefreshMLogScanRows`, from the statement's plan.

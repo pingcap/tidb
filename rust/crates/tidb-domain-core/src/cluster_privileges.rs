@@ -496,7 +496,7 @@ where
             Ok(result) => result,
             Err(error)
                 if error
-                    .downcast_ref::<tidb_store_driver_error::sql_query_error::SqlQueryError>()
+                    .downcast_ref::<tidb_terror::MysqlError>()
                     .is_some_and(|error| error.code == tidb_mysql::errors::errcode::ErrNoSuchTable) =>
             {
                 return Ok(None)

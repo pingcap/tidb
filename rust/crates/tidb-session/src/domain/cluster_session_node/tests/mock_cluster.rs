@@ -25,7 +25,7 @@ fn on_committed(
     hook: Option<&CommitHook>,
     start_ts: u64,
     result: Result<u64, Box<dyn std::error::Error + Send + Sync>>,
-) -> Result<u64, SqlQueryError> {
+) -> Result<u64, MysqlError> {
     if let Some(hook) = hook {
         let info = tikv_client::transaction::TxnInfo {
             txn_scope: "global".to_owned(),
@@ -42,7 +42,7 @@ fn on_committed(
 
 /// The session's conversion of a commit's client-go error: `tikvTxn.Commit`'s
 /// `extractKeyErr`, then `ToSQLError`.
-fn commit_error(error: Box<dyn std::error::Error + Send + Sync>) -> SqlQueryError {
+fn commit_error(error: Box<dyn std::error::Error + Send + Sync>) -> MysqlError {
     let error = tidb_store_driver_txn::txn_error::extract_key_err(error);
     tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error)
 }
@@ -149,7 +149,7 @@ pub(super) struct MockCluster {
 impl MockCluster {
     /// The one-shot region failures a commit is told to report, whichever
     /// transaction commits.
-    fn injected_commit_failure(&self) -> Option<SqlQueryError> {
+    fn injected_commit_failure(&self) -> Option<MysqlError> {
         let error: tikv_client::Error = if self.fail_next_region_commit.swap(false, Ordering::AcqRel) {
             // client-go's backoffer returns `BoRegionMiss`'s sentinel.
             tikv_client::Error::Static(tikv_client::error::StaticError::RegionUnavailable)
@@ -427,7 +427,7 @@ impl MockTransactions {
         read_ts: Option<u64>,
         resource_group: &str,
         commit_hook: Option<&CommitHook>,
-    ) -> Result<u64, SqlQueryError> {
+    ) -> Result<u64, MysqlError> {
         self.0.record_resource_group(resource_group);
         let staged = buffer.snapshot();
         if staged.is_empty() {
@@ -442,7 +442,7 @@ impl MockTransactions {
         let start_ts = match read_ts {
             Some(u64::MAX) => {
                 buffer.reset();
-                return Err(SqlQueryError::unknown(
+                return Err(MysqlError::unknown(
                     "refusing to publish at the max-ts read marker".to_owned(),
                 ));
             }
@@ -573,9 +573,9 @@ impl ClusterTransactions for MockTransactions {
         read_ts: u64,
         resource_group: &str,
         options: SessionTransactionOptions,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         let buffer = tidb_store_driver_txn::cluster_table_storage::mutation_buffer_from_mutations(mutations)
-            .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
+            .map_err(|error| MysqlError::unknown(error.to_string()))?;
         self.publish(&buffer, Some(read_ts), resource_group, options.commit_hook.as_ref()).map(|_| ())
     }
 
@@ -666,7 +666,7 @@ impl OpenClusterTransaction for MockSessionTransaction {
     fn commit(
         self: Box<Self>,
         buffer: &MutationBuffer,
-    ) -> Result<u64, SqlQueryError> {
+    ) -> Result<u64, MysqlError> {
         let staged = buffer.snapshot();
         if staged.is_empty() {
             return Ok(0);
@@ -679,7 +679,7 @@ impl OpenClusterTransaction for MockSessionTransaction {
             if self.data.contains_key(&key) {
                 let hint = buffer.duplicate_key_hint_for(&key);
                 buffer.reset();
-                return Err(SqlQueryError::new(
+                return Err(MysqlError::new(
                     1062,
                     *b"23000",
                     format!("Duplicate entry '{}' for key '{}'", hint.value, hint.key),

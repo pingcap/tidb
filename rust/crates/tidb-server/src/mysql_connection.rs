@@ -64,7 +64,7 @@ use tidb_ast::{DmlStmt, Stmt};
 
 use crate::driver::{QuerySession, QuerySessionFactory};
 use crate::sql_node::{ConnectionCancellation, ConnectionClose, ConnectionTracker, GeneralExecuteOutcome, PreparedGeneral, QueryResult, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_variable::wire_status::{WireStatus, SERVER_STATUS_CURSOR_EXISTS, SERVER_STATUS_LAST_ROW_SEND};
 
 /// Carries one client SQL payload's bytes for `@@character_set_client`.
@@ -84,7 +84,7 @@ fn decode_client_sql(bytes: &[u8], charset: &str) -> String {
 }
 
 enum PreparedCursorOpenError {
-    Query(SqlQueryError),
+    Query(MysqlError),
     Transport(MysqlConnectionError),
 }
 
@@ -225,7 +225,7 @@ pub(crate) const ER_UNKNOWN_ERROR: u16 = 1105;
 /// for a command byte with no owner. This is deliberately distinct from
 /// `ER_UNKNOWN_COM_ERROR` (1047), which is Go's errno for a *known* command
 /// such as `COM_FIELD_LIST` that this node has not implemented.
-fn unknown_command_error(code: u8) -> SqlQueryError {
+fn unknown_command_error(code: u8) -> MysqlError {
     plain_mysql_error(&tidb_mysql::errors::SqlError::new_f(
         ER_UNKNOWN_ERROR,
         "command %d not supported now",
@@ -323,7 +323,7 @@ impl PreparedStatementRegistry {
         &mut self,
         engine: &mut S,
         stmt: &Stmt,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         let effective = engine
             .migration_session()
             .and_then(|session| session.session_migration_statement(stmt).cloned());
@@ -341,7 +341,7 @@ impl PreparedStatementRegistry {
         &mut self,
         engine: &mut S,
         stmt: &Stmt,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         use tidb_session::session_states::ProtocolSessionStates;
         use tidb_sessionstates::PreparedStmtInfo;
         let is_show = matches!(stmt, Stmt::Admin(admin) if matches!(&**admin, tidb_ast::AdminStmt::Show(show) if show.tp == tidb_ast::ShowStmtType::SessionStates));
@@ -392,7 +392,7 @@ impl PreparedStatementRegistry {
         let state = tidb_session::session_states::parse_session_states(&set.session_states)
             .map_err(|error| {
                 let error = error.to_mysql_error();
-                SqlQueryError::from(error)
+                error
             })?;
         for (id, info) in state.prepared_stmts {
             if !info.name.is_empty() {
@@ -400,7 +400,7 @@ impl PreparedStatementRegistry {
             }
             let types = info.param_types;
             if types.len() % 2 != 0 {
-                return Err(SqlQueryError::unknown(
+                return Err(MysqlError::unknown(
                     "invalid prepared parameter type state",
                 ));
             }
@@ -416,7 +416,7 @@ impl PreparedStatementRegistry {
             }
             let statement = result?;
             if !types.is_empty() && types.len() != statement.parameter_count() * 2 {
-                return Err(SqlQueryError::unknown(
+                return Err(MysqlError::unknown(
                     "invalid prepared parameter type count",
                 ));
             }
@@ -428,7 +428,7 @@ impl PreparedStatementRegistry {
             self.next_id = Some(id);
             let result = self.insert(statement);
             self.next_id = old_next;
-            result.map_err(SqlQueryError::unknown)?;
+            result.map_err(MysqlError::unknown)?;
             let statement = self
                 .statements
                 .get_mut(&id)
@@ -762,9 +762,9 @@ enum StmtRetry {
     Retry,
     /// A TiFlash server timeout under `tidb_allow_fallback_to_tikv`: re-run
     /// without TiFlash, the timeout reported as a warning.
-    TiFlashFallback(SqlQueryError),
+    TiFlashFallback(MysqlError),
     /// The error the client sees.
-    Answer(SqlQueryError),
+    Answer(MysqlError),
 }
 
 /// Go `runStmtWithRetry` after an attempt failed with `error`. Only the
@@ -773,7 +773,7 @@ enum StmtRetry {
 /// already happened, and a classification error replaces the statement's.
 fn stmt_retry_after_error<S: QuerySession + ?Sized>(
     engine: &mut S,
-    error: SqlQueryError,
+    error: MysqlError,
     safe: bool,
     retried: bool,
 ) -> StmtRetry {
@@ -1240,7 +1240,7 @@ fn match_identity_with_variants(
     policy: &tidb_keyspace::UsernamePolicy,
     user: &mut String,
     host: &str,
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     let log = |name: &str, value: &str| tidb_log::Field::new(name, tidb_log::Value::Str(value.to_owned()));
     for variant in policy.get_username_variants(user) {
         if users.match_identity_account(&variant, host).is_some() {
@@ -1257,7 +1257,7 @@ fn match_identity_with_variants(
             "username variants mismatch",
             &[log("user", user), log("assigned-keyspace", &tidb_keyspace::get_keyspace_name_by_settings())],
         );
-        return Err(tidb_terror::MysqlError::from_terror(&tidb_server_err::ERR_USER_PREFIX_MISMATCH).into());
+        return Err(tidb_terror::MysqlError::from_terror(&tidb_server_err::ERR_USER_PREFIX_MISMATCH));
     }
     Ok(())
 }
@@ -1341,11 +1341,11 @@ fn gateway_tls_state(attr_value: &str) -> Option<tidb_variable::vars::TlsConnect
 
 /// The error of a refused login. The unknown errors, such as `Unknown auth
 /// plugin` and `malform packet error`, are plain ones without a class.
-fn login_error(code: u16, state: [u8; 5], message: impl Into<String>) -> SqlQueryError {
+fn login_error(code: u16, state: [u8; 5], message: impl Into<String>) -> MysqlError {
     let identity = (code != ER_UNKNOWN_ERROR).then(|| {
         tidb_terror::TerrorIdentity::new(tidb_terror::TerrorClass::Server, tidb_terror::TerrorCode::new(code as isize))
     });
-    SqlQueryError::new(code, state, message).with_identity(identity)
+    MysqlError::new(code, state, message).with_identity(identity)
 }
 
 /// Go `TiDBDriver.OpenCtx` runs `session.SetCollation`
@@ -1359,7 +1359,7 @@ fn open_session_with_collation<F: QuerySessionFactory>(
     factory: &F,
     context: SessionContext,
     collation: u8,
-) -> Result<F::Session, SqlQueryError> {
+) -> Result<F::Session, MysqlError> {
     let mut session = factory.open_session(context)?;
     match session.set_collation(collation) {
         Ok(()) => Ok(session),
@@ -1377,7 +1377,7 @@ fn refuse_connection<O: ConnectionPacketOutput + ?Sized>(
     events: &mut ConnectionExtensions,
     output: &mut O,
     sequence: u8,
-    error: &SqlQueryError,
+    error: &MysqlError,
     protocol_41: bool,
     connection_id: u64,
     commands: ConnectionCommandCounts,
@@ -1393,7 +1393,7 @@ fn rejected_login<O: ConnectionPacketOutput + ?Sized>(
     events: &mut ConnectionExtensions,
     output: &mut O,
     sequence: u8,
-    error: &SqlQueryError,
+    error: &MysqlError,
     protocol_41: bool,
     connection_id: u64,
     commands: ConnectionCommandCounts,
@@ -1966,7 +1966,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     let reset_session = |engine: &mut F::Session,
                          prepared: &mut PreparedStatementRegistry,
                          db: &str|
-     -> Result<(), SqlQueryError> {
+     -> Result<(), MysqlError> {
         let mut context = session_context.clone();
         {
             // Go closes the session first and goes on, once refused, with one
@@ -1975,7 +1975,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
             let (user, identity) = &mut *current_user.borrow_mut();
             *identity = users
                 .match_again(identity, user, &session_context.peer_addr.host())
-                .ok_or_else(|| SqlQueryError::unknown("Could not reset connection"))?;
+                .ok_or_else(|| MysqlError::unknown("Could not reset connection"))?;
             context.identity = identity.clone();
         }
         engine.close_for_reset();
@@ -2035,7 +2035,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
             return write_query_error_at(output, sequence, &error, protocol_41).map(|()| None);
         }
         if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/ChangeUserAuthSwitch") {
-            let error = SqlQueryError::unknown(val.string());
+            let error = MysqlError::unknown(val.string());
             return write_query_error_at(output, sequence, &error, protocol_41).map(|()| None);
         }
         let facts = AuthFacts {
@@ -2295,7 +2295,7 @@ type ChangeUser<'a, S> = dyn Fn(
 
 /// Go `handleResetConnection`: a new session for the same user, on the
 /// database in the last argument (Go's `cc.dbname`).
-type ResetSession<'a, S> = dyn Fn(&mut S, &mut PreparedStatementRegistry, &str) -> Result<(), SqlQueryError> + 'a;
+type ResetSession<'a, S> = dyn Fn(&mut S, &mut PreparedStatementRegistry, &str) -> Result<(), MysqlError> + 'a;
 
 struct CommandContext<'a, S: QuerySession> {
     events: &'a mut ConnectionExtensions,
@@ -2403,7 +2403,7 @@ fn log_dispatch_failure<S: QuerySession>(
     conn_info: &ConnInfo,
     payload: &[u8],
     prepared: &PreparedStatementRegistry,
-    error: &SqlQueryError,
+    error: &MysqlError,
 ) {
     // Go `logutil.Logger(ctx)`.
     let logger = tidb_logutil::with_session_alias(
@@ -2638,7 +2638,7 @@ fn finish_local_infile_over_connection<S: QuerySession>(
     reader: &mut PacketIo,
     output: &mut PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
     mut sequence: u8,
-) -> Result<(Result<(), SqlQueryError>, u8), MysqlConnectionError> {
+) -> Result<(Result<(), MysqlError>, u8), MysqlConnectionError> {
     tidb_goruntime::thread::scope(|scope| {
         let (requests, asked) = tidb_goruntime::chan::unbounded::<FileRequest>();
         let files = scope.spawn(move || -> Result<u8, MysqlConnectionError> {
@@ -2755,9 +2755,9 @@ fn handle_read_packet_error(
         // A packet over `max_allowed_packet` is answered before the
         // connection ends.
         PacketError::PacketTooLarge { .. } => {
-            let refused = SqlQueryError::from(tidb_terror::MysqlError::from_terror(
+            let refused = tidb_terror::MysqlError::from_terror(
                 &tidb_server_err::servererr_errors::ERR_NET_PACKET_TOO_LARGE.gen_with_stack_by_args(&[]),
-            ));
+            );
             output.set_sequence(reader.sequence());
             if let Some(sequence) = reader.compressed_sequence() {
                 output.set_compressed_sequence(sequence);
@@ -2938,7 +2938,7 @@ fn run_connection_commands<S: QuerySession>(
             let command = match decode_command(&payload) {
                 Ok(command) => command,
                 Err(error) => {
-                    let error = SqlQueryError::new(ER_UNKNOWN_COM_ERROR, ER_UNKNOWN_COM_ERROR_STATE, error.to_string());
+                    let error = MysqlError::new(ER_UNKNOWN_COM_ERROR, ER_UNKNOWN_COM_ERROR_STATE, error.to_string());
                     write_query_error(output, &error, protocol_41)?;
                     return Ok(None);
                 }
@@ -3301,12 +3301,10 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                     }
                                     if engine.take_local_infile_request().is_some() {
                                         if capabilities & CLIENT_LOCAL_FILES == 0 {
-                                            let refused = engine.refuse_local_infile(SqlQueryError::from(
-                                                tidb_terror::MysqlError::from_terror(
+                                            let refused = engine.refuse_local_infile(tidb_terror::MysqlError::from_terror(
                                                     &tidb_server_err::servererr_errors::ERR_NOT_ALLOWED_COMMAND
                                                         .gen_with_stack_by_args(&[]),
-                                                ),
-                                            ));
+                                                ));
                                             let StmtRetry::Answer(error) =
                                                 stmt_retry_after_error(engine, refused, false, retried)
                                             else {
@@ -3417,7 +3415,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                 // place of the final EOF, but never retried.
                                 let error = match stmt_retry_after_error(
                                     engine,
-                                    SqlQueryError::from(error.cause),
+                                    error.cause,
                                     error.retryable,
                                     retried,
                                 ) {
@@ -3514,7 +3512,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     ) {
                         Ok(packet) => packet,
                         Err(error) => {
-                            write_query_error(output, &SqlQueryError::from(&error), protocol_41)?;
+                            write_query_error(output, &MysqlError::from(&error), protocol_41)?;
                             return Ok(None);
                         }
                     };
@@ -3526,7 +3524,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     // error path too (`pkg/server/conn_stmt.go:212-217`), so a
                     // rejected execute still consumes the long data.
                     let long_data_error = if statement.bound_params_mem_quota_exceeded {
-                        Some(SqlQueryError::from(
+                        Some(MysqlError::from(
                             tidb_sqlkiller::memory_exceed_for_query(engine.connection_id()),
                         ))
                     } else if statement.bound_params_too_large || {
@@ -3534,12 +3532,10 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         let limit = engine.max_allowed_packet().unwrap_or(DEFAULT_MAX_ALLOWED_PACKET);
                         statement.bound_params.iter().flatten().any(|bound| bound.len() > limit)
                     } {
-                        Some(SqlQueryError::from(
-                            tidb_terror::MysqlError::from_terror(
+                        Some(tidb_terror::MysqlError::from_terror(
                                 &tidb_server_err::servererr_errors::ERR_NET_PACKET_TOO_LARGE
                                     .gen_with_stack_by_args(&[]),
-                            ),
-                        ))
+                            ))
                     } else {
                         None
                     };
@@ -3570,7 +3566,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     {
                         Ok(execute) => execute,
                         Err(error) => {
-                            let answer = SqlQueryError::from(&error);
+                            let answer = MysqlError::from(&error);
                             // Go `ExecBinaryParam` runs inside the statement,
                             // whose error a later OK packet still counts.
                             if error == crate::prepared_statement::PreparedStatementError::MalformPacket {
@@ -3627,7 +3623,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     // has classified it, and whether a re-run may answer
                     // instead (Go `stmtRetrySafe`; a cursor or a written row
                     // makes the attempt unsafe).
-                    let mut unanswered: Option<(SqlQueryError, bool)> = None;
+                    let mut unanswered: Option<(MysqlError, bool)> = None;
                     let mut answer_sequence = 1;
                     // Go's read-only cursor: the execute materializes the
                     // rows, holds them on the statement, and answers with
@@ -3670,7 +3666,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                     // dirty, and the error is the answer.
                                     TryDetach::Failed(error) => {
                                         drop(result);
-                                        detached = Some(Err(SqlQueryError::from(error)));
+                                        detached = Some(Err(error));
                                     }
                                     // Go `avoidEagerCursorFetch`: the eager
                                     // cursor is refused.
@@ -3679,7 +3675,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                             .is_some() =>
                                     {
                                         drop(result);
-                                        detached = Some(Err(SqlQueryError::unknown("failpoint avoids eager cursor fetch")));
+                                        detached = Some(Err(MysqlError::unknown("failpoint avoids eager cursor fetch")));
                                     }
                                     // Go `(false, nil)`: the same result set
                                     // takes the eager cursor.
@@ -3793,7 +3789,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                 Err(error) => {
                                     answer_sequence = next_sequence;
                                     unanswered = Some((
-                                        SqlQueryError::from(error.cause),
+                                        error.cause,
                                         error.retryable,
                                     ));
                                 }
@@ -3965,7 +3961,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         let error = tidb_terror::MysqlError::from_terror(
                             &tidb_server_err::servererr_errors::ERR_SERVER_SHUTDOWN.gen_with_stack_by_args(&[]),
                         );
-                        write_query_error(output, &error.into(), protocol_41)?;
+                        write_query_error(output, &error, protocol_41)?;
                     } else {
                         write_ok(output, 1, &*engine, protocol_41)?;
                     }
@@ -4008,7 +4004,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     let statement_id = match prepared.insert(statement) {
                         Ok(statement_id) => statement_id,
                         Err(message) => {
-                            write_query_error(output, &SqlQueryError::unknown(message), protocol_41)?;
+                            write_query_error(output, &MysqlError::unknown(message), protocol_41)?;
                             return Ok(None);
                         }
                     };
@@ -4030,7 +4026,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         Ok(packets) => packets,
                         Err(error) => {
                             drop(prepared.remove(statement_id, engine));
-                            write_query_error(output, &SqlQueryError::from(&error), protocol_41)?;
+                            write_query_error(output, &MysqlError::from(&error), protocol_41)?;
                             return Ok(None);
                         }
                     };
@@ -4167,7 +4163,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                             commands.stmt_fetch_successes += 1;
                         }
                         Err(CursorFetchError::Execution { error, sequence }) => {
-                            write_query_error_at(output, sequence, &SqlQueryError::from(error), protocol_41)?;
+                            write_query_error_at(output, sequence, &error, protocol_41)?;
                         }
                         Err(CursorFetchError::Transport(error)) => return Err(error),
                     }
@@ -4352,7 +4348,7 @@ mod client_error_recording_output_tests {
 
 #[cfg(test)]
 mod undetermined_tests {
-    use tidb_store_driver_error::sql_query_error::SqlQueryError;
+    use tidb_terror::MysqlError;
     use tidb_terror::ERR_RESULT_UNDETERMINED;
 
     /// Go `pkg/server/conn.go:1288-1291` returns from the command loop for an
@@ -4361,18 +4357,18 @@ mod undetermined_tests {
     /// landed.
     #[test]
     fn an_undetermined_result_is_never_answered_with_an_err_packet() {
-        let undetermined = SqlQueryError::result_undetermined();
+        let undetermined = MysqlError::result_undetermined();
         assert!(undetermined.is_result_undetermined());
         assert_eq!(undetermined.message, ERR_RESULT_UNDETERMINED.message());
 
         // Every ordinary failure still gets its ERR packet; only this one does
         // not, and the refusal lives in the single shared writer so no answer
         // path can forget it.
-        let ordinary = SqlQueryError::unknown("configured write did not commit: RolledBack");
+        let ordinary = MysqlError::unknown("configured write did not commit: RolledBack");
         assert!(!ordinary.is_result_undetermined());
-        let same_code_different_text = SqlQueryError::unknown("execution result undetermine");
+        let same_code_different_text = MysqlError::unknown("execution result undetermine");
         assert!(!same_code_different_text.is_result_undetermined());
-        let different_code = SqlQueryError::new(1062, *b"23000", ERR_RESULT_UNDETERMINED.message());
+        let different_code = MysqlError::new(1062, *b"23000", ERR_RESULT_UNDETERMINED.message());
         assert!(!different_code.is_result_undetermined());
     }
 }
@@ -4458,7 +4454,7 @@ mod dispatch_failure_log_tests {
     struct NoSession;
 
     impl QuerySession for NoSession {
-        fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+        fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
             // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -4469,7 +4465,7 @@ mod dispatch_failure_log_tests {
             &'a mut self,
             _sql: &str,
             _stmt: &tidb_ast::Stmt,
-        ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+        ) -> Result<Option<QueryResult<'a>>, MysqlError> {
             panic!("the log reads no statement")
         }
     }
@@ -4482,7 +4478,7 @@ mod dispatch_failure_log_tests {
             Some(Arc::clone(&self.0))
         }
 
-        fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+        fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
             NoSession.parse_statement(sql)
         }
 
@@ -4490,7 +4486,7 @@ mod dispatch_failure_log_tests {
             &'a mut self,
             _sql: &str,
             _stmt: &tidb_ast::Stmt,
-        ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+        ) -> Result<Option<QueryResult<'a>>, MysqlError> {
             panic!("the labels read no statement")
         }
     }
@@ -4593,7 +4589,7 @@ mod dispatch_failure_log_tests {
         let restore = tidb_log::replace_globals(logger);
 
         let duplicate =
-            SqlQueryError::new(1062, *b"23000", "Duplicate entry '1' for key 't.PRIMARY'")
+            MysqlError::new(1062, *b"23000", "Duplicate entry '1' for key 't.PRIMARY'")
                 .with_identity(Some(tidb_kv::kv_errors::ERR_KEY_EXISTS.identity()));
         let mut payload = vec![tidb_mysql::consts::ComQuery];
         payload.extend_from_slice(b"insert into t values (1)");
@@ -4616,7 +4612,7 @@ mod dispatch_failure_log_tests {
         assert!(line.contains("id:7, addr:127.0.0.1:50000"), "{line}");
         assert!(line.contains("user:root"), "{line}");
 
-        let nowait = SqlQueryError::new(3572, *b"HY000", "NOWAIT").with_identity(Some(
+        let nowait = MysqlError::new(3572, *b"HY000", "NOWAIT").with_identity(Some(
             tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.identity(),
         ));
         let before = sink.string().len();
@@ -5082,9 +5078,9 @@ struct AuthFacts<'a> {
 /// The error Go's authentication answers a refused login with.
 enum AuthRefusal {
     /// A server error.
-    Login(SqlQueryError),
+    Login(MysqlError),
     /// The account store's own failure; an undetermined result writes nothing.
-    Storage(SqlQueryError),
+    Storage(MysqlError),
     /// The connection failed mid-exchange: nothing more is written.
     Io(MysqlConnectionError),
 }
@@ -5391,7 +5387,7 @@ struct ConnectionExtensions {
 }
 impl ConnectionExtensions {
     /// Keeps the error that ends the handshake.
-    fn refuse(&mut self, error: &SqlQueryError) {
+    fn refuse(&mut self, error: &MysqlError) {
         self.refusal = error.code;
         self.info.error = Some(error.error_string());
     }

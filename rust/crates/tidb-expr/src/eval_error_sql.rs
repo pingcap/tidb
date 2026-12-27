@@ -292,24 +292,9 @@ impl EvalErrorSql for EvalError {
     }
 
     /// The statement error an evaluation failure reaches the client as: the
-    /// [`Self::to_sql_error`] triple with its Go identity, marked as raised by
-    /// expression evaluation -- the class go's statement warning buffer never
-    /// records as its own row (`driver_tidb.go` `StmtCtx.AppendError` sees
-    /// parse/plan/executor failures only).
-    ///
-    /// One exception keeps the statement-level shape: go's
-    /// `charFunctionClass.getFunction` BUILD failure (`Unknown charset ...`)
-    /// is a build error, not an evaluation event, so the warning buffer
-    /// records its 1105 row beside the argument casts' truncation warnings
-    /// (oracle: `CHAR('中文测试', 'ünïcödé')`). Every json-class error is
-    /// evaluation-origin whatever its text.
+    /// [`Self::to_sql_error`] triple with its Go identity.
     fn to_mysql_error(&self) -> MysqlError {
-        let error = MysqlError::from_sql_error(self.to_sql_error());
-        if !matches!(self, EvalError::Json(_)) && error.message.starts_with("Unknown charset ") {
-            error
-        } else {
-            error.from_evaluation()
-        }
+        MysqlError::from_sql_error(self.to_sql_error())
     }
 }
 
@@ -372,10 +357,9 @@ mod mysql_error_tests {
     use super::*;
     use crate::JsonError;
 
-    /// `to_mysql_error` is the `to_sql_error` triple and identity, flagged as
-    /// evaluation-origin; only the `Unknown charset` build failure is not.
+    /// `to_mysql_error` is the `to_sql_error` triple and identity.
     #[test]
-    fn to_mysql_error_keeps_the_sql_error_and_flags_evaluation() {
+    fn to_mysql_error_keeps_the_sql_error() {
         for error in [
             EvalError::IntOverflow,
             EvalError::DivisionByZero,
@@ -389,11 +373,9 @@ mod mysql_error_tests {
             assert_eq!(&mysql.state, sql.state.as_bytes(), "{error:?}");
             assert_eq!(mysql.message, sql.message, "{error:?}");
             assert_eq!(mysql.identity, sql.identity, "{error:?}");
-            assert!(mysql.is_from_evaluation(), "{error:?}");
         }
         let charset = EvalError::Unsupported("Unknown charset ünïcödé");
         let mysql = charset.to_mysql_error();
         assert_eq!(mysql, MysqlError::unknown("Unknown charset ünïcödé"));
-        assert!(!mysql.is_from_evaluation());
     }
 }

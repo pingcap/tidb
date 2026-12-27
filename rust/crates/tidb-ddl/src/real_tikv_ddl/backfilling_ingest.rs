@@ -10,7 +10,7 @@ use tidb_ddl_ingest::backend_mgr::{BackendCtxBuilder, create_local_backend};
 #[derive(Debug)]
 pub enum PipelineError {
     /// A SQL failure of the reorganization (a duplicate entry, a bad value).
-    Sql(SqlQueryError),
+    Sql(MysqlError),
     /// A storage or owner failure of the step.
     Storage(ClusterDdlError),
     /// A backend or engine failure.
@@ -257,7 +257,7 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
         Err(PipelineError::Sql(error)) => Ok(sql_failure(&error, rows)),
         Err(PipelineError::Storage(error)) => Err(error),
         Err(PipelineError::Ingest(tidb_ddl_ingest::Error::Database(error))) => Ok(sql_failure(
-            &SqlQueryError::from(tidb_terror::MysqlError::from_terror(&error)),
+            &tidb_terror::MysqlError::from_terror(&error),
             rows,
         )),
         Err(PipelineError::Ingest(error)) => Err(ClusterDdlError::backfill(&error)),

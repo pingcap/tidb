@@ -40,7 +40,7 @@ use tidb_protocol::PacketWriter;
 use tidb_server::command::COM_QUIT;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{serve_mysql_connection_with_tls, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, MysqlServerTls, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_privilege::encode_password;
 use tidb_privilege::loaded::LoadedUser;
 use tidb_domain::global_sysvars::GlobalSysvars;
@@ -65,7 +65,7 @@ impl QuerySession for Session {
         Some(Arc::clone(&self.killer))
     }
 
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -76,7 +76,7 @@ impl QuerySession for Session {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         let seconds: u64 = sql
             .to_ascii_uppercase()
             .strip_prefix("SELECT SLEEP(")
@@ -87,7 +87,7 @@ impl QuerySession for Session {
         while started.elapsed() < std::time::Duration::from_secs(seconds) {
             if let Some(error) = self.killer.handle_signal() {
                 self.interrupted.store(true, std::sync::atomic::Ordering::SeqCst);
-                return Err(tidb_terror::MysqlError::from_terror(&error).into());
+                return Err(tidb_terror::MysqlError::from_terror(&error));
             }
             tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
         }
@@ -103,7 +103,7 @@ struct Factory {
 impl QuerySessionFactory for Factory {
     type Session = Session;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(Session {
             killer: Arc::default(),
             interrupted: Arc::clone(&self.interrupted),

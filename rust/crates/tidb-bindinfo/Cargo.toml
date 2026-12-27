@@ -15,7 +15,6 @@ tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tikv-client.workspace = true
 tidb-terror = { path = "../tidb-terror" }
-tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-timeutil = { path = "../tidb-timeutil" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-log = { path = "../tidb-log" }

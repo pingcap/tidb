@@ -1811,7 +1811,7 @@ pub(crate) fn finish_create_materialized_view_build(
                     return (false, Err(error));
                 }
                 let result = (|| -> Result<(), tidb_terror::MysqlError> {
-                    se.begin_pessimistic(&background).map_err(sql_exec_error)?;
+                    se.begin_pessimistic(&background).map_err(tidb_ddl_build::session_pool::session_error)?;
                     let mut txn_finished = false;
                     let result = (|| {
                         // Serialize with terminal job removal, so an old
@@ -1853,7 +1853,7 @@ pub(crate) fn finish_create_materialized_view_build(
                         if let Some(error) = call.2 {
                             return Err(error);
                         }
-                        let committed = se.commit(&background).map_err(sql_exec_error);
+                        let committed = se.commit(&background).map_err(tidb_ddl_build::session_pool::session_error);
                         // CommitTxn ends the session transaction even on an
                         // uncertain result.
                         txn_finished = true;
@@ -1912,12 +1912,12 @@ pub(crate) fn finish_create_materialized_view_build(
                         retry_error_count,
                         limit,
                     ) {
-                        return Err(tidb_terror::MysqlError::from_parts(
+                        return Err(tidb_terror::MysqlError::new(
                             error.code,
                             error.state,
                             format!("create materialized view: build result persistence retries exhausted: {}", error.message),
                         )
-                        .with_identity_opt(error.identity));
+                        .with_identity(error.identity));
                     }
                     retry_error_count += 1;
                 }
@@ -1932,11 +1932,6 @@ pub(crate) fn finish_create_materialized_view_build(
     pool.put(se_ctx);
     outcome?;
     is_reorg_runnable()
-}
-
-/// A DDL session error as the MySQL error it carries.
-fn sql_exec_error(error: tidb_ddl_session::Error) -> tidb_terror::MysqlError {
-    crate::worker::executor_mview::cause_mysql_error(error.source_error())
 }
 
 fn ddl_session_sql<C: tidb_ddl_session::SessionContext + ?Sized>(
@@ -1956,10 +1951,10 @@ fn ddl_session_sql_ctx<C: tidb_ddl_session::SessionContext + ?Sized>(
 ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
     let record_set = session
         .execute_internal(context, tidb_ddl_session::INTERNAL_TXN_DDL, sql, args)
-        .map_err(|error| crate::worker::executor_mview::cause_mysql_error(error.as_ref()))?;
+        .map_err(|error| tidb_terror::MysqlError::of_cause(error.as_ref()))?;
     match record_set {
         Some(mut record_set) => tidb_sqlexec::drain_record_set(context, record_set.as_mut(), 8)
-            .map_err(|error| crate::worker::executor_mview::cause_mysql_error(error.as_ref())),
+            .map_err(|error| tidb_terror::MysqlError::of_cause(error.as_ref())),
         None => Ok(Vec::new()),
     }
 }
@@ -2757,7 +2752,7 @@ fn job_sql_exec<'t, 's>(
     move |sql, args| {
         let se = txn.sess()?;
         tidb_sqlexec::exec_sql(&tidb_sqlexec::BackgroundContext, se.session().get_sql_executor(), sql, args)
-            .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
+            .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
     }
 }
 

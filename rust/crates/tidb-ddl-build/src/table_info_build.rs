@@ -173,8 +173,8 @@ impl DdlAdmissionError {
     /// [`Self::from_mysql_error`].
     #[must_use]
     pub fn to_mysql_error(&self) -> MysqlError {
-        MysqlError::from_parts(self.code, self.sql_state(), self.reason.clone())
-            .with_identity_opt(self.identity)
+        MysqlError::new(self.code, self.sql_state(), self.reason.clone())
+            .with_identity(self.identity)
     }
 
     /// The SQLSTATE paired with [`Self::code`] by Go's MySQL error catalog.

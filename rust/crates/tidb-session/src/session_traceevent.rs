@@ -295,7 +295,7 @@ impl CommitTrace {
     }
 
     /// `txn.commit.finish`.
-    pub(crate) fn finish(self, session: &Session, result: &Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>) {
+    pub(crate) fn finish(self, session: &Session, result: &Result<(), tidb_terror::MysqlError>) {
         let Self { ctx, mut fields, last_commit_ts } = self;
         let commit_ts = session.vars.last_commit_ts;
         if commit_ts != last_commit_ts {

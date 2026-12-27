@@ -502,10 +502,7 @@ pub trait MviewCompareExec: MvSession {
         let _restore_definition_session = init.map_err(DriverError::Mysql)?;
         let context = tidb_sqlexec::BackgroundContext;
         let (rows, fields) = sys.execute_internal_under(&context, sql)
-            .map_err(|error| match error.downcast::<tidb_store_driver_error::sql_query_error::SqlQueryError>() {
-                Ok(error) => DriverError::Mysql((*error).into()),
-                Err(error) => plain(error.to_string()),
-            })?;
+            .map_err(tidb_driver_error::sql_exec_driver_error)?;
         if fields.is_empty() {
             return Err(plain("compare materialized view: query returned empty schema"));
         }

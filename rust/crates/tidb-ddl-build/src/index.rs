@@ -1527,7 +1527,7 @@ pub fn resolve_index_columns(
         &specs,
         tidb_model::index::ColumnarIndexType::NA,
     )
-    .map_err(|error| DdlAdmissionError::from_mysql_error(error.into()))?;
+    .map_err(|error| DdlAdmissionError::from_mysql_error(error))?;
     added.mv_index = mv_index;
     for (part, built) in added.columns.iter_deref().zip(&index_columns) {
         let mut part = part.write();

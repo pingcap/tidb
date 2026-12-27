@@ -28,12 +28,12 @@ long	tidb-ddl::plan_persisted_add_index_job_step	158
 long	tidb-ddl::plan_persisted_alter_table_job_step	795
 long	tidb-ddl::plan_persisted_check_constraint_job_step	374
 long	tidb-ddl::plan_persisted_ddl_job_with	305
-long	tidb-ddl::poll_once	172
+long	tidb-ddl::poll_once	171
 long	tidb-ddl::recover_table_by_job_or_name	168
-long	tidb-ddl::reorg_add_index	182
-long	tidb-ddl::reorganize_partitions_job	215
-long	tidb-ddl::run_local_reorg	253
-long	tidb-ddl::transit_one_job_step_and_wait_sync	158
+long	tidb-ddl::reorg_add_index	181
+long	tidb-ddl::reorganize_partitions_job	214
+long	tidb-ddl::run_local_reorg	234
+long	tidb-ddl::transit_one_job_step_and_wait_sync	155
 long	tidb-domain-core::new	154
 long	tidb-execdetails::fmt	183
 long	tidb-executor-join::build_table	178
@@ -128,7 +128,7 @@ long	tidb-planner::try_batch_point_get_stmt	236
 long	tidb-planner::try_point_get	167
 long	tidb-privilege::load_tables	215
 long	tidb-server::cluster_session_stack	267
-long	tidb-server::handle_com_query	337
+long	tidb-server::handle_com_query	335
 long	tidb-server::handle_other_command	352
 long	tidb-server::handle_stmt_execute	324
 long	tidb-server::new_cluster_domain	370
@@ -164,9 +164,6 @@ merged	tidb-ddl::on_refresh_materialized_view_complete_out_of_place_cutover	5
 merged	tidb-ddl::plan_persisted_alter_table_job_step	15
 merged	tidb-ddl::plan_persisted_create_tables_job_step	4
 merged	tidb-ddl::plan_persisted_ddl_job_with	7
-merged	tidb-ddl::run_add_index_reorg	4
-merged	tidb-ddl::run_local_reorg	5
-merged	tidb-ddl::write_physical_table_record	4
 merged	tidb-executor-join::build_table	4
 merged	tidb-executor::admin_next	7
 merged	tidb-executor::alter_user_stmt	4

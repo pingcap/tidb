@@ -731,7 +731,7 @@ fn rc_read_check_ts_repeated_reads_see_every_peer_commit() {
     // The connection's loop (Go `handleStmt` over `StmtActionRetryReady`).
     fn read(reader: &mut Session, sql: &str) -> Vec<Vec<String>> {
         for _ in 0..3 {
-            let answer = reader.node_conn().execute(sql).map_err(tidb_store_driver_error::sql_query_error::SqlQueryError::from).and_then(|mut result| {
+            let answer = reader.node_conn().execute(sql).and_then(|mut result| {
                 let mut rows = Vec::new();
                 loop {
                     let batch = crate::domain::resultset_source::ResultSetSource::next_batch(result.source(), 8)?;
@@ -746,7 +746,7 @@ fn rc_read_check_ts_repeated_reads_see_every_peer_commit() {
             match answer {
                 Ok(rows) => return displayed(rows),
                 Err(error) => {
-                    let error = tidb_store_driver_error::sql_query_error::SqlQueryError::from(error);
+                    let error = error;
                     assert_eq!(error.code, 9007, "{sql}: {}", error.message);
                     assert_eq!(reader.retry_after_query_error(&error), Ok(true), "{sql}");
                     reader.set_retrying(true);
@@ -821,7 +821,7 @@ fn rc_read_check_ts_reads_at_the_latest_timestamp_and_conflicts_on_newer_data() 
             .expect_err("the newer row conflicts with the latest timestamp")
         };
         assert_eq!(error.code, 9007, "{read}");
-        let error = tidb_store_driver_error::sql_query_error::SqlQueryError::from(error);
+        let error = error;
         assert_eq!(reader.retry_after_query_error(&error), Ok(true), "{read}: StmtActionRetryReady");
         reader.set_retrying(true);
         let now = displayed(rows(&mut reader, read));
@@ -1021,7 +1021,7 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for ObservedSystemAnaly
         killer: &tidb_sqlkiller::SqlKiller,
         jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_store_driver_error::sql_query_error::SqlQueryError>
+    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {
         let process = self
             .processes
@@ -1060,7 +1060,7 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for ObservedSystemAnaly
         physical_ids: Vec<i64>,
         local_temporary_tables: &[tidb_model::GoShared<tidb_model::TableInfo>],
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         self.inner.update_stats_cache(physical_ids, local_temporary_tables, stats_pool)
     }
 }
@@ -1084,7 +1084,7 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for KillingSystemAnalyz
         killer: &tidb_sqlkiller::SqlKiller,
         jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_store_driver_error::sql_query_error::SqlQueryError>
+    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {
         let process_id = self
             .processes
@@ -1117,7 +1117,7 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for KillingSystemAnalyz
         physical_ids: Vec<i64>,
         local_temporary_tables: &[tidb_model::GoShared<tidb_model::TableInfo>],
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         self.inner.update_stats_cache(physical_ids, local_temporary_tables, stats_pool)
     }
 }
@@ -3781,7 +3781,7 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for FailingStatsCacheUp
         killer: &tidb_sqlkiller::SqlKiller,
         jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_store_driver_error::sql_query_error::SqlQueryError>
+    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {
         self.inner.execute(
             plan,
@@ -3799,9 +3799,9 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for FailingStatsCacheUp
         physical_ids: Vec<i64>,
         _local_temporary_tables: &[tidb_model::GoShared<tidb_model::TableInfo>],
         _stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         self.updated.lock().unwrap().extend(physical_ids);
-        Err(tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(
+        Err(tidb_terror::MysqlError::unknown(
             "statistics cache update failed",
         ))
     }
@@ -4868,7 +4868,7 @@ fn run_load_data_cases(cases: &[(&str, &str, &[u8], &str, &str)], connection_id:
         }
     };
     let error_text =
-        |error: tidb_store_driver_error::sql_query_error::SqlQueryError| format!("ERR [{}]{}", error.code, error.message);
+        |error: tidb_terror::MysqlError| format!("ERR [{}]{}", error.code, error.message);
     rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
     rows(&mut session, "USE test");
     let mut failures = Vec::new();

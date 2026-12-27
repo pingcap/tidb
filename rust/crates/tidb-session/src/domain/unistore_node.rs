@@ -44,7 +44,7 @@ use tidb_ddl::embedded_store::{
 #[cfg(test)]
 use tidb_pd_client::ClusterSecurity;
 
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 
 /// The transport an in-process session reads through: Go's coprocessor over
@@ -643,7 +643,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         &crate::bootstrap::TxnUpgradeStore::new(&opener, IN_PROCESS_TIMEOUT),
         false,
     )
-    .map_err(|error| engine(SqlQueryError::unknown(error)))?;
+    .map_err(|error| engine(MysqlError::unknown(error)))?;
     let (schema_version, bootstrap_splits) = match image {
         None => {
             let bootstrap_started = std::time::Instant::now();
@@ -653,31 +653,31 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
                 &crate::bootstrap::TxnUpgradeStore::new(&opener, IN_PROCESS_TIMEOUT),
                 true,
             )
-            .map_err(|error| engine(SqlQueryError::unknown(error)))?;
+            .map_err(|error| engine(MysqlError::unknown(error)))?;
             let (_, schema_version, bootstrap_splits) =
                 crate::bootstrap_publish::publish_bootstrap_with_splits(
                     &opener,
                     IN_PROCESS_TIMEOUT,
                 )
-                .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
+                .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
             let schema_version = crate::bootstrap_publish::notify_committed_bootstrap(
                 schema_version,
                 None,
             )
-            .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
+            .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
             crate::bootstrap_publish::log_bootstrap_successful(bootstrap_started);
             crate::upgrade_run::finish_bootstrap(&crate::bootstrap::TxnUpgradeStore::new(
                 &opener,
                 IN_PROCESS_TIMEOUT,
             ))
-            .map_err(|error| engine(SqlQueryError::unknown(error)))?;
+            .map_err(|error| engine(MysqlError::unknown(error)))?;
             (schema_version, bootstrap_splits)
         }
         Some(image) => {
             if let Some(update) = &image.resource_group_update {
                 update
                     .apply()
-                    .map_err(|error| engine(SqlQueryError::unknown(error)))?;
+                    .map_err(|error| engine(MysqlError::unknown(error)))?;
             }
             (image.schema_version, image.splits.clone())
         }
@@ -691,7 +691,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
 
     let (startup, startup_lease_grant_ts) =
         tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(&opener, IN_PROCESS_TIMEOUT)
-            .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
+            .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
 
     // The bootstrap persisted the system time zone and the global-variable
     // rows this instant; reading them back through the same seam is the
@@ -722,9 +722,9 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             config.schema_lease,
             Arc::clone(&node_auto_ids),
         )
-        .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
+        .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
     let stats = crate::domain::real_tikv_node::new_node_stats()
-        .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
+        .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
 
     let sysvar_publication_fence = tidb_domain_core::cluster_sysvar_seam::SysvarPublicationFence::default();
 
@@ -745,7 +745,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     let copr_cache = tidb_copr::copr_cache::CoprCache::from_config(
         &tidb_config::tikvcfg::get_global_config().tikv_client.copr_cache,
     )
-    .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
+    .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
     let transport_factory = Arc::new(InProcessReadSessionFactory { tikv_store, copr_cache });
     // This node's own server-info record: the id Go mints with `uuid.New()`
     // for its DDL owner, and the address/ports/labels a peer would read.
@@ -787,7 +787,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         server_info.get_local_server_info().static_info.id,
         Arc::clone(&server_info),
     )
-    .map_err(|error| engine(SqlQueryError::unknown(error)))?;
+    .map_err(|error| engine(MysqlError::unknown(error)))?;
     let start_mdl_check_loop = {
         let (catalog, pins, refresher, validator) = (
             Arc::clone(&catalog),
@@ -808,7 +808,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
                 stats,
                 tidb_ddl::schema_sync::mdl_check_look_duration(),
             )
-            .map_err(|error| engine(SqlQueryError::unknown(error)))
+            .map_err(|error| engine(MysqlError::unknown(error)))
         }
     };
     let cluster_ddl = Arc::new(
@@ -916,11 +916,11 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     )))
     .with_cluster_config_client(Arc::new(
         tidb_executor::cluster_config::ClusterConfigClient::new(&config.cluster_security)
-            .map_err(|error| engine(SqlQueryError::unknown(error)))?,
+            .map_err(|error| engine(MysqlError::unknown(error)))?,
     ))
     .with_cluster_diagnostics_client(Arc::new(
         tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(&config.cluster_security)
-            .map_err(|error| engine(SqlQueryError::unknown(error)))?,
+            .map_err(|error| engine(MysqlError::unknown(error)))?,
     ))
     .bind(&factory);
     // The pool's sessions are the node's, so it is bound once the node's
@@ -931,7 +931,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     cluster_ddl
         .new_del_range_manager()
         .and_then(|()| cluster_ddl.start(tidb_ddl::StartMode::Bootstrap, config.run_ddl))
-        .map_err(|error| engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error| engine(MysqlError::unknown(error)))?;
     let schema_sync_ack = start_mdl_check_loop(schema_sync_ack)?;
     crate::domain::real_tikv_node::new_privilege_handle(&users, factory.advanced_sys_session_pool());
     // Go `LoadPrivilegeLoop`, before `LoadSysVarCacheLoop` (`bootstrapSessionImpl`).
@@ -943,7 +943,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         crate::domain::real_tikv_node::sysvar_reload_interval(config.schema_lease),
         sysvar_publication_fence.clone(),
     )
-    .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
+    .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
     // Go `InitBindingHandle`, after the sysvar cache.
     let binding_reloader = crate::domain::cluster_session_node::init_binding_handle(
         &factory,
@@ -954,10 +954,10 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             "/tidb/bindinfo/owner",
         )),
     )
-    .map_err(|error| engine(SqlQueryError::unknown(error)))?;
+    .map_err(|error| engine(MysqlError::unknown(error)))?;
     // Go `BootstrapSession`: extension bootstrap follows InitBindingHandle.
     crate::extensionimpl::bootstrap::bootstrap(Arc::new(tidb_sqlexec::BackgroundContext), &factory)
-        .map_err(|error| engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error| engine(MysqlError::unknown(error)))?;
     // Go `UpdateTableStatsLoop`, after the binding handle.
     let (stats_reloader, async_stats_loader) = crate::domain::real_tikv_node::spawn_node_stats(
         Arc::clone(&stats),
@@ -965,13 +965,13 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         config.stats_lease,
         factory.advanced_sys_session_pool(),
     )
-    .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
+    .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
     // Go `UpdateTableStatsLoop`: the statistics owner, whose listener is the
     // DDL notifier that delivers DDL events to the stats handle, campaigns
     // when `tidb_enable_stats_owner` is on -- in every domain, testkit's too.
     factory
         .start_stats_owner(config.stats_lease)
-        .map_err(|error| engine(SqlQueryError::unknown(format!("campaign stats owner failed: {error}"))))?;
+        .map_err(|error| engine(MysqlError::unknown(format!("campaign stats owner failed: {error}"))))?;
     factory.attach_login_storage(&users);
     let stack_opener = opener.clone();
     factory.install_bdr_role_store(
@@ -991,7 +991,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             config.schema_lease,
             async_stats_loader.initialization(),
         )
-        .map_err(|error| engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error| engine(MysqlError::unknown(error)))?;
 
     let tiflash_replica_poll =
         tidb_ddl::tiflash_replica_manager::TiFlashReplicaManager::new(tiflash_catalog, tiflash_replica_control)

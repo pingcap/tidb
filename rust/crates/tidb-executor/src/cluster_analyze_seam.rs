@@ -66,7 +66,7 @@ use tidb_sqlkiller::SqlKiller;
 
 use crate::real_tikv_analyze::cluster_analyze_error;
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 /// This node's one route to the cluster's stored statistics.
 ///
@@ -86,7 +86,7 @@ pub trait ClusterAnalyze: Send + Sync {
         killer: &SqlKiller,
         jobs: &dyn AnalyzeJobLifecycle,
         stats_pool: &dyn StatsSessionPool,
-    ) -> Result<AnalyzeExecReport, SqlQueryError>;
+    ) -> Result<AnalyzeExecReport, MysqlError>;
 
     /// Go `statsHandle.UpdateStatsCache` after an ANALYZE: reloads the analyzed
     /// tables' statistics into the cache. The default does nothing.
@@ -95,7 +95,7 @@ pub trait ClusterAnalyze: Send + Sync {
         _physical_ids: Vec<i64>,
         _local_temporary_tables: &[tidb_model::GoShared<tidb_model::TableInfo>],
         _stats_pool: &dyn StatsSessionPool,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         Ok(())
     }
 
@@ -104,8 +104,8 @@ pub trait ClusterAnalyze: Send + Sync {
         &self,
         _json: &tidb_stats_util::JsonTable,
         _stats_pool: &dyn StatsSessionPool,
-    ) -> Result<ClusterLoadStatsReport, SqlQueryError> {
-        Err(SqlQueryError::unknown(
+    ) -> Result<ClusterLoadStatsReport, MysqlError> {
+        Err(MysqlError::unknown(
             "this statistics writer does not support LOAD STATS",
         ))
     }
@@ -116,8 +116,8 @@ pub trait ClusterAnalyze: Send + Sync {
         &self,
         _physical_ids: &[i64],
         _stats_pool: &dyn StatsSessionPool,
-    ) -> Result<(), SqlQueryError> {
-        Err(SqlQueryError::unknown(
+    ) -> Result<(), MysqlError> {
+        Err(MysqlError::unknown(
             "this statistics writer does not support DROP STATS",
         ))
     }
@@ -230,7 +230,7 @@ where
         killer: &SqlKiller,
         jobs: &dyn AnalyzeJobLifecycle,
         stats_pool: &dyn StatsSessionPool,
-    ) -> Result<AnalyzeExecReport, SqlQueryError> {
+    ) -> Result<AnalyzeExecReport, MysqlError> {
         analyze_exec_next(
             &self.opener,
             plan,
@@ -252,16 +252,16 @@ where
         physical_ids: Vec<i64>,
         local_temporary_tables: &[tidb_model::GoShared<tidb_model::TableInfo>],
         stats_pool: &dyn StatsSessionPool,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         self.refresh_stats(physical_ids, local_temporary_tables, stats_pool)
-            .map_err(SqlQueryError::unknown)
+            .map_err(MysqlError::unknown)
     }
 
     fn load_stats(
         &self,
         json: &tidb_stats_util::JsonTable,
         stats_pool: &dyn StatsSessionPool,
-    ) -> Result<ClusterLoadStatsReport, SqlQueryError> {
+    ) -> Result<ClusterLoadStatsReport, MysqlError> {
         let report = commit_cluster_load_stats(
             &self.opener,
             stats_pool,
@@ -275,7 +275,7 @@ where
         // from `LoadStatsFromJSON`; durable writes do not turn this into a
         // warning.
         self.refresh_stats(report.physical_ids().to_vec(), &[], stats_pool)
-            .map_err(SqlQueryError::unknown)?;
+            .map_err(MysqlError::unknown)?;
         Ok(report)
     }
 
@@ -283,7 +283,7 @@ where
         &self,
         physical_ids: &[i64],
         stats_pool: &dyn StatsSessionPool,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         tidb_stats_handle_storage::stats_read_writer::delete_table_stats_from_kv(
             stats_pool,
             physical_ids,
@@ -292,13 +292,13 @@ where
         // Go `executeDropStats` ends in `StatsHandle.Update`, and returns its
         // failure: the rows are durable either way.
         self.refresh_stats(physical_ids.to_vec(), &[], stats_pool)
-            .map_err(SqlQueryError::unknown)
+            .map_err(MysqlError::unknown)
     }
 }
 
-fn cluster_load_stats_error(error: ClusterLoadStatsCommitError) -> SqlQueryError {
+fn cluster_load_stats_error(error: ClusterLoadStatsCommitError) -> MysqlError {
     match error {
-        ClusterLoadStatsCommitError::Other(detail) => SqlQueryError::unknown(detail),
+        ClusterLoadStatsCommitError::Other(detail) => MysqlError::unknown(detail),
         ClusterLoadStatsCommitError::Sql(error) => error,
     }
 }

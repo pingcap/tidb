@@ -14,7 +14,7 @@ use tidb_sessionctx::StmtContext;
 use tidb_ast::{DdlStmt, Stmt};
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_log::{Field, Value};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 use crate::{DriverError, StmtOutput};
 
@@ -29,8 +29,8 @@ pub struct WriteOutcome {
 }
 
 /// A DDL shape this node does not plan.
-fn unplanned_ddl() -> SqlQueryError {
-    SqlQueryError::unknown(
+fn unplanned_ddl() -> MysqlError {
+    MysqlError::unknown(
         "this node changes the cluster's catalog for CREATE TABLE, DROP TABLE, \
          CREATE DATABASE, DROP DATABASE, CREATE/DROP VIEW, placement policy \
          changes, index changes, and single-action ALTER INDEX changes only; \
@@ -38,18 +38,11 @@ fn unplanned_ddl() -> SqlQueryError {
     )
 }
 
-/// A session failure as the connection answers it, keeping the typed
-/// error as its cause.
-pub fn map_error(error: DriverError) -> SqlQueryError {
-    let mapped = error.clone().to_mysql_error();
-    SqlQueryError::from(mapped).with_cause(error)
-}
-
 /// Go `convertKillFlag`: a killed batch answers ErrQueryInterrupted; the
 /// failpoint-only abort answers nothing.
-fn convert_kill_flag(killed: u32) -> Result<(), SqlQueryError> {
+fn convert_kill_flag(killed: u32) -> Result<(), MysqlError> {
     tidb_ddl_build::ddl_executor::convert_kill_flag(killed)
-        .map_err(|error| SqlQueryError::from(crate::MysqlError::from_terror(&error)))
+        .map_err(|error| crate::MysqlError::from_terror(&error))
 }
 
 /// A DDL planning refusal as Go's executor raises it.
@@ -70,7 +63,7 @@ pub trait DdlExec {
     /// job to the job queue" -- then `toErr` answers `ErrInfoSchemaChanged`
     /// when the statement's schema (`stmt_schema_ver`) is outdated. A
     /// connection without a schema validator answers the error as it is.
-    fn ddl_to_err(&mut self, error: SqlQueryError, _start_ts: StartTsFuture, _stmt_schema_ver: i64) -> SqlQueryError {
+    fn ddl_to_err(&mut self, error: MysqlError, _start_ts: StartTsFuture, _stmt_schema_ver: i64) -> MysqlError {
         error
     }
 
@@ -161,7 +154,7 @@ pub trait DdlExec {
     /// The auto-increment id the statement generated.
     fn statement_insert_id(&self) -> u64;
     /// Go `sessiontxn.NewTxnInStmt`: commits the open transaction.
-    fn new_txn_in_stmt(&mut self) -> Result<(), SqlQueryError>;
+    fn new_txn_in_stmt(&mut self) -> Result<(), MysqlError>;
     /// The start timestamp of the transaction `NewTxnInStmt` opened.
     fn new_txn_start_ts(&mut self) -> StartTsFuture;
     /// Records the transaction `NewTxnInStmt` opened as `@@tidb_last_txn_info`.
@@ -172,7 +165,7 @@ pub trait DdlExec {
         &mut self,
         ddl: &tidb_ast::DdlStmt,
         sql: &str,
-    ) -> Result<Option<tidb_ddl::JobWrapper>, SqlQueryError>;
+    ) -> Result<Option<tidb_ddl::JobWrapper>, MysqlError>;
     /// Go `DDLExec.executeFlashBackCluster` and `executor.FlashbackCluster`
     /// up to the job: the `TO TSO` value or the `TO TIMESTAMP` expression's
     /// timestamp, and the warning for a local clock away from PD's.
@@ -180,13 +173,13 @@ pub trait DdlExec {
         &mut self,
         stmt: &tidb_ast::FlashbackToTimestampStmt,
         sql: &str,
-    ) -> Result<tidb_ddl::JobWrapper, SqlQueryError>;
+    ) -> Result<tidb_ddl::JobWrapper, MysqlError>;
     /// Go `executeCreateView`'s preprocess of the body, over a statement
     /// snapshot: the database, `OR REPLACE` and the view's metadata.
     fn probe_cluster_view(
         &mut self,
         stmt: &Stmt,
-    ) -> Result<Option<(String, bool, tidb_model::TableInfo)>, SqlQueryError>;
+    ) -> Result<Option<(String, bool, tidb_model::TableInfo)>, MysqlError>;
     /// The catalog the node publishes (Go's latest infoschema).
     fn published_catalog(&self) -> Arc<SessionExtendedInfoSchema>;
 
@@ -205,15 +198,15 @@ pub trait DdlExec {
     /// the DDL executor's checks against this node's catalog and the
     /// statement lowered to the job(s) the cluster runs. Every refusal here
     /// comes after the implicit commit, as Go's do.
-    fn execute_ddl(&mut self, sql: &str, stmt: &Stmt) -> Result<(), SqlQueryError> {
+    fn execute_ddl(&mut self, sql: &str, stmt: &Stmt) -> Result<(), MysqlError> {
         // Go `DDLExec.executeCleanupTableLock` after the planner's
         // SUPER check: the `IsCleanup` unlock job, none when no named
         // table is locked.
         if let Stmt::Ddl(ddl) = stmt {
             if let tidb_ast::DdlStmt::CleanupTableLock(cleanup) = ddl.as_ref() {
                 self.refuse_local_temporary_lock_targets(&cleanup.tables, "ADMIN CLEANUP TABLE LOCK")
-                    .map_err(map_error)?;
-                self.run_executor_statement(sql, stmt).map_err(map_error)?;
+                    .map_err(MysqlError::from)?;
+                self.run_executor_statement(sql, stmt).map_err(MysqlError::from)?;
                 return Ok(());
             }
         }
@@ -226,17 +219,17 @@ pub trait DdlExec {
                     Box::new(persistent),
                 )));
                 self.run_executor_statement(sql, &persistent)
-                    .map_err(map_error)?;
-                return self.drop_local_temporary_tables(&local).map_err(map_error);
+                    .map_err(MysqlError::from)?;
+                return self.drop_local_temporary_tables(&local).map_err(MysqlError::from);
             }
         }
         // The DDL executor's target checks; the ALTER spec walk's own
         // refusals are the lowering's (`cluster_ddl`).
-        self.ddl_target_checks(stmt).map_err(map_error)?;
+        self.ddl_target_checks(stmt).map_err(MysqlError::from)?;
         if matches!(stmt, Stmt::Ddl(ddl) if matches!(&**ddl, DdlStmt::RecoverTable(..) | DdlStmt::FlashbackTable(..) | DdlStmt::FlashbackDatabase(..) | DdlStmt::CreateIndex(..) | DdlStmt::DropIndex(..) | DdlStmt::CreatePlacementPolicy(..) | DdlStmt::AlterPlacementPolicy(..) | DdlStmt::DropPlacementPolicy(..) | DdlStmt::CreateDatabase { .. } | DdlStmt::DropDatabase { .. } | DdlStmt::DropView { .. } | DdlStmt::DropTable(..) | DdlStmt::DropSequence(..) | DdlStmt::RenameTable(..) | DdlStmt::CreateTable(..) | DdlStmt::CreateSequence(..) | DdlStmt::AlterSequence(..) | DdlStmt::RepairTable(..) | DdlStmt::TruncateTable(..)))
         {
             self.begin_routed_statement_warnings();
-            let created = self.run_executor_statement(sql, stmt).map_err(map_error)?;
+            let created = self.run_executor_statement(sql, stmt).map_err(MysqlError::from)?;
             // Go `createTableWithInfoPost`; a TRUNCATE's new table is split
             // by the owner's `onTruncateTable` step.
             if matches!(stmt, Stmt::Ddl(ddl) if matches!(&**ddl, DdlStmt::CreateTable(_))) {
@@ -249,13 +242,13 @@ pub trait DdlExec {
         if let Stmt::Ddl(ddl) = stmt {
             if let tidb_ast::DdlStmt::FlashbackToTimestamp(flashback) = &**ddl {
                 let unsupported = |message: &str| {
-                    map_error(DriverError::from(
+                    MysqlError::from(DriverError::from(
                         tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(message),
                     ))
                 };
                 // Go's preprocessor resolves the named tables first.
                 for table in &flashback.tables {
-                    self.require_table_exists(table).map_err(map_error)?;
+                    self.require_table_exists(table).map_err(MysqlError::from)?;
                 }
                 if !flashback.tables.is_empty() {
                     return Err(unsupported("Unsupported FLASHBACK table TO TIMESTAMP"));
@@ -265,7 +258,7 @@ pub trait DdlExec {
                 }
                 let job = self.flashback_cluster_job(flashback, sql)?;
                 self.run_ddl_job_wrapper(sql, stmt, job)
-                    .map_err(map_error)?;
+                    .map_err(MysqlError::from)?;
                 return Ok(());
             }
         }
@@ -280,12 +273,12 @@ pub trait DdlExec {
                         let tables: Vec<tidb_ast::NamePath> =
                             locks.iter().map(|lock| lock.table.clone()).collect();
                         self.refuse_local_temporary_lock_targets(&tables, "LOCK TABLES")
-                            .map_err(map_error)?;
-                        self.run_executor_statement(sql, stmt).map_err(map_error)?;
+                            .map_err(MysqlError::from)?;
+                        self.run_executor_statement(sql, stmt).map_err(MysqlError::from)?;
                         return Ok(());
                     }
                     tidb_ast::DdlStmt::UnlockTables => {
-                        self.run_executor_statement(sql, stmt).map_err(map_error)?;
+                        self.run_executor_statement(sql, stmt).map_err(MysqlError::from)?;
                         return Ok(());
                     }
                     _ => {}
@@ -304,7 +297,7 @@ pub trait DdlExec {
                 // missing one is 1146 and no current database 1046.
                 tidb_ast::DdlStmt::LockTables(locks) => {
                     for lock in locks.iter() {
-                        self.require_table_exists(&lock.table).map_err(map_error)?;
+                        self.require_table_exists(&lock.table).map_err(MysqlError::from)?;
                     }
                     Some((
                         String::new(),
@@ -344,7 +337,7 @@ pub trait DdlExec {
                 // admission reads through a statement snapshot.
                 if let Some(job) = self.probe_resource_group_job(ddl, sql)? {
                     self.run_ddl_job_wrapper(sql, stmt, job)
-                        .map_err(map_error)?;
+                        .map_err(MysqlError::from)?;
                 }
                 return Ok(());
             }
@@ -364,7 +357,7 @@ pub trait DdlExec {
                     | DdlStmt::AlterMaterializedView(_)
             ) {
                 self.begin_routed_statement_warnings();
-                self.run_executor_statement(sql, stmt).map_err(map_error)?;
+                self.run_executor_statement(sql, stmt).map_err(MysqlError::from)?;
                 return Ok(());
             }
         }
@@ -383,7 +376,7 @@ pub trait DdlExec {
             // Go `executeCreateView` starts an empty transaction for the job.
             self.record_new_txn_in_stmt();
             self.run_create_view(sql, stmt, &database, info.name.original(), or_replace, &info)
-                .map_err(map_error)?;
+                .map_err(MysqlError::from)?;
             return Ok(());
         }
         if let Stmt::Ddl(ddl) = stmt {
@@ -391,7 +384,7 @@ pub trait DdlExec {
                 let context = self.ddl_statement_context();
                 let resolved =
                     tidb_ddl::cluster_ddl::alter_schema::resolve_schema_options(options, &context)
-                        .map_err(|e| map_error(ddl_error(&e)))?;
+                        .map_err(|e| MysqlError::from(ddl_error(&e)))?;
                 self.begin_routed_statement_warnings();
                 // Each completed Go `ModifySchema*` job updates the session even if
                 // a later job fails; validation above precedes all these calls.
@@ -413,7 +406,7 @@ pub trait DdlExec {
                         name: name.clone(),
                         options,
                     }));
-                    self.run_executor_statement(sql, &part).map_err(map_error)?;
+                    self.run_executor_statement(sql, &part).map_err(MysqlError::from)?;
                 }
                 if let Some((count, labels)) = resolved.tiflash_replica {
                     let name = name
@@ -430,7 +423,7 @@ pub trait DdlExec {
                             if read_only { "1" } else { "0" }.to_owned(),
                         )],
                     }));
-                    self.run_executor_statement(sql, &part).map_err(map_error)?;
+                    self.run_executor_statement(sql, &part).map_err(MysqlError::from)?;
                 }
                 return Ok(());
             }
@@ -442,12 +435,11 @@ pub trait DdlExec {
                 let resolved = tidb_ddl::cluster_ddl::resolve_alter_table_spec(alter, &ddl_context);
                 self.begin_routed_statement_warnings();
                 self.drain_context_warnings(&context);
-                let resolved = resolved.map_err(|e| SqlQueryError::from(e.to_mysql_error()))?;
+                let resolved = resolved.map_err(|e| e.to_mysql_error())?;
                 let parts = match tidb_ddl::cluster_ddl::split_table_option_alter(&resolved) {
                     Some(parts) => {
                         if let [tidb_ast::AlterTableAction::SetTableOptions { options }] = resolved.actions.as_slice() {
-                            tidb_ddl::cluster_ddl::check_alter_table_options(options)
-                                .map_err(SqlQueryError::from)?;
+                            tidb_ddl::cluster_ddl::check_alter_table_options(options)?;
                         }
                         parts
                     }
@@ -456,7 +448,7 @@ pub trait DdlExec {
                 for part in parts {
                     let part =
                         Stmt::Ddl(tidb_ast::NodeBox::new(DdlStmt::AlterTable(Box::new(part))));
-                    self.run_executor_statement(sql, &part).map_err(map_error)?;
+                    self.run_executor_statement(sql, &part).map_err(MysqlError::from)?;
                 }
                 return Ok(());
             }
@@ -465,8 +457,7 @@ pub trait DdlExec {
             &self.published_catalog(),
             self.current_database(),
             stmt,
-        )
-        .map_err(SqlQueryError::from)?;
+        )?;
         Err(unplanned_ddl())
     }
 
@@ -476,12 +467,12 @@ pub trait DdlExec {
     /// it, and only then does the DDL executor check the statement against
     /// the catalog, lower it and run its job(s) -- a refusal from here on
     /// leaves the earlier writes committed, as Go's does.
-    fn run_ddl_exec(&mut self, sql: &str, parsed: &Stmt) -> Result<WriteOutcome, SqlQueryError> {
-        self.begin_ddl_statement(parsed).map_err(map_error)?;
+    fn run_ddl_exec(&mut self, sql: &str, parsed: &Stmt) -> Result<WriteOutcome, MysqlError> {
+        self.begin_ddl_statement(parsed).map_err(MysqlError::from)?;
         // Go `DDLExec.is`: the information schema the statement was built
         // against.
         let stmt_schema_ver = self.published_catalog().schema_meta_version();
-        self.check_local_temporary_ddl(parsed).map_err(map_error)?;
+        self.check_local_temporary_ddl(parsed).map_err(MysqlError::from)?;
         // Go `DDLExec.Next`'s `NewTxnInStmt` (`executor/ddl.go:151`).
         self.new_txn_in_stmt()?;
         self.record_new_txn_in_stmt();
@@ -495,7 +486,7 @@ pub trait DdlExec {
             self.execute_ddl(sql, parsed)
         })) {
             Ok(executed) => executed.map_err(|error| self.ddl_to_err(error, start_ts, stmt_schema_ver)),
-            Err(payload) => Err(map_error(DriverError::from(
+            Err(payload) => Err(MysqlError::from(DriverError::from(
                 tidb_driver_error::panic_recovery::get_recover_error(payload.as_ref()),
             ))),
         };
@@ -524,12 +515,12 @@ pub trait DdlExec {
         name: &str,
         count: u64,
         labels: &[String],
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         const CHECK_PENDING_TABLES_LIMIT: usize = 100;
         let catalog = self.published_catalog();
         let (database, tables) =
             tidb_ddl::cluster_ddl::alter_schema::schema_tiflash_replica_tables(&catalog, name)
-                .map_err(|error| map_error(ddl_error(&error)))?;
+                .map_err(|error| MysqlError::from(ddl_error(&error)))?;
         let (database_id, schema) = {
             let database = database.read();
             (database.id, database.name.original().to_owned())
@@ -537,7 +528,7 @@ pub trait DdlExec {
         tidb_ddl::cluster_ddl::alter_table::check_tiflash_replica_count(count, &|| {
             self.tiflash_store_count()
         })
-        .map_err(|error| map_error(ddl_error(&error)))?;
+        .map_err(|error| MysqlError::from(ddl_error(&error)))?;
         let total = tables.len();
         let (mut succeeded, mut failed, mut skipped, mut one_fail) =
             (0_usize, 0_usize, 0_usize, 0_i64);
@@ -605,7 +596,7 @@ pub trait DdlExec {
                 tidb_ddl::cluster_ddl::alter_table::check_columnar_storage_enabled(&|name| {
                     globals.get_global_sysvar(name)
                 })
-                .map_err(|error| map_error(ddl_error(&error)))?;
+                .map_err(|error| MysqlError::from(ddl_error(&error)))?;
                 columnar_gate_checked = true;
             }
             if (succeeded + failed) % CHECK_PENDING_TABLES_LIMIT == 0 || force_check {
@@ -642,7 +633,7 @@ pub trait DdlExec {
                     if code == tidb_errno::errcode::ErrCancelledDDLJob
                         || code == tidb_errno::errcode::ErrQueryInterrupted
                     {
-                        return Err(map_error(error));
+                        return Err(MysqlError::from(error));
                     }
                     one_fail = table.id;
                     failed += 1;
@@ -725,20 +716,20 @@ pub trait DdlExec {
         &mut self,
         sql: &str,
         parsed: &tidb_ast::Stmt,
-    ) -> Result<WriteOutcome, SqlQueryError> {
+    ) -> Result<WriteOutcome, MysqlError> {
         // Go returns before NewTxnInStmt for local CREATE and local-only DROP.
         // Check before committing the cluster transaction (the staleness
         // check preceded `Compile`, which checked its privileges);
         // Session::run then owns the session-local table operation and
         // observation, its compile taking the node's plan.
-        self.validate_snapshot_write(parsed).map_err(map_error)?;
-        self.check_local_temporary_ddl(parsed).map_err(map_error)?;
+        self.validate_snapshot_write(parsed).map_err(MysqlError::from)?;
+        self.check_local_temporary_ddl(parsed).map_err(MysqlError::from)?;
         if !self.ddl_preserves_transaction(parsed) {
             self.new_txn_in_stmt()?;
         }
         match self
             .exec_statement_parsed(parsed.clone(), sql)
-            .map_err(map_error)?
+            .map_err(MysqlError::from)?
         {
             StmtOutput::Affected(affected_rows) => Ok(WriteOutcome {
                 affected_rows,
@@ -748,7 +739,7 @@ pub trait DdlExec {
                 affected_rows: 0,
                 last_insert_id: 0,
             }),
-            StmtOutput::Rows { .. } => Err(SqlQueryError::unknown(
+            StmtOutput::Rows { .. } => Err(MysqlError::unknown(
                 "LOCAL temporary-table DDL unexpectedly returned rows",
             )),
         }

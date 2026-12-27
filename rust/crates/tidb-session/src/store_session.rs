@@ -17,23 +17,12 @@
 //! `TxnManagerOps` view of the transaction manager, snapshot slot and catalog
 //! follower the cluster connection holds alongside its [`Session`].
 
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_store_driver_txn::cluster_storage::BufferCheckpoint;
 use tidb_driver_error::DriverError;
 
 use crate::statement_lifecycle::{finish_snapshot, CatalogFollowing, SnapshotSlot};
-use crate::txn::driver_error_of;
 use crate::txn_manager::{CommitHooks, CommitTxnRegions, TxnManager};
 use crate::{Session, TxnManagerOps};
-
-/// A driver error as the client sees it: Go's code, SQLSTATE and message, with
-/// the error's own identity and its typed cause (Go `errors.Cause`) carried
-/// across.
-#[must_use]
-pub fn sql_query_error(error: tidb_driver_error::DriverError) -> SqlQueryError {
-    let mapped = error.clone().to_mysql_error();
-    SqlQueryError::from(mapped).with_cause(error)
-}
 
 /// Builds what a commit reads off the server, for the schema version the
 /// statement planned against.
@@ -52,15 +41,15 @@ pub(crate) struct StoreTxnOps<'a, F: CatalogFollowing> {
 impl<F: CatalogFollowing> TxnManagerOps for StoreTxnOps<'_, F> {
     fn commit_txn(&mut self, session: &mut Session) -> Result<(), DriverError> {
         let _commit_txn = CommitTxnRegions::begin(true);
-        finish_snapshot(self.slot).map_err(driver_error_of)?;
+        finish_snapshot(self.slot).map_err(DriverError::from)?;
         self.txn
             .commit(session, self.hooks.as_ref())
-            .map_err(driver_error_of)
+            .map_err(DriverError::from)
     }
 
     fn rollback_txn(&mut self, session: &mut Session) -> Result<(), DriverError> {
-        finish_snapshot(self.slot).map_err(driver_error_of)?;
-        self.txn.rollback(session).map_err(driver_error_of)
+        finish_snapshot(self.slot).map_err(DriverError::from)?;
+        self.txn.rollback(session).map_err(DriverError::from)
     }
 
     fn valid_txn(&self) -> Option<(bool, std::time::Instant)> {
@@ -89,7 +78,7 @@ impl<F: CatalogFollowing> TxnManagerOps for StoreTxnOps<'_, F> {
         };
         self.txn
             .enter_new_txn(session, &request, inputs)
-            .map_err(driver_error_of)?;
+            .map_err(DriverError::from)?;
         session.warn_pipelined_dml_at_begin();
         Ok(())
     }
@@ -101,7 +90,7 @@ impl<F: CatalogFollowing> TxnManagerOps for StoreTxnOps<'_, F> {
         let resource_group = session.current_resource_group().to_owned();
         self.txn
             .savepoint_checkpoint(session, &resource_group, self.follower.schema_version())
-            .map_err(driver_error_of)
+            .map_err(DriverError::from)
     }
 
     fn rollback_to_checkpoint(&mut self, checkpoint: &BufferCheckpoint) {

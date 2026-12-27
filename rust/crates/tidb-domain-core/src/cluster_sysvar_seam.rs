@@ -75,7 +75,7 @@ pub trait PendingSysvarChange {
         name: &str,
         stored: &str,
         pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    ) -> Result<(), tidb_terror::MysqlError>;
 }
 
 /// Orders publications into one node's live sysvar table.

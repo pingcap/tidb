@@ -20,7 +20,7 @@ use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_error::pessimistic_lock_error::{lock_error_to_sql_error, ERR_WRITE_CONFLICT};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tidb_log::{Field, Level, Value};
@@ -55,8 +55,8 @@ impl PessimisticRRTxnContextProvider {
         }
     }
 
-    fn retry_snapshot(&self, locking: bool) -> Option<Result<Box<dyn ClusterSnapshot>, SqlQueryError>> {
-        self.retry_ts.map(|ts| self.txn.snapshot_at_for(ts, locking).map_err(SqlQueryError::unknown))
+    fn retry_snapshot(&self, locking: bool) -> Option<Result<Box<dyn ClusterSnapshot>, MysqlError>> {
+        self.retry_ts.map(|ts| self.txn.snapshot_at_for(ts, locking).map_err(MysqlError::unknown))
     }
 }
 
@@ -70,7 +70,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
     }
 
     // Go `basePessimisticTxnContextProvider.OnPessimisticStmtStart`.
-    fn on_pessimistic_stmt_start(&mut self, cx: &mut dyn TxnContext) -> Result<(), SqlQueryError> {
+    fn on_pessimistic_stmt_start(&mut self, cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
         self.txn.set_fair_locking(cx.pessimistic_fair_locking());
         Ok(())
     }
@@ -79,15 +79,15 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
         &mut self,
         _cx: &mut dyn TxnContext,
         is_successful: bool,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         super::on_pessimistic_stmt_end(&*self.txn, is_successful)
     }
 
-    fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, SqlQueryError> {
+    fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
         txn_start_ts(&*self.txn)
     }
 
-    fn get_stmt_for_update_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, SqlQueryError> {
+    fn get_stmt_for_update_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
         txn_start_ts(&*self.txn)?;
         Ok(self.txn.for_update_ts())
     }
@@ -100,17 +100,17 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError> {
+    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
         let locking = cx.locking_read();
         self.retry_snapshot(locking).unwrap_or_else(|| {
-            self.txn.snapshot_for(locking).map_err(SqlQueryError::unknown)
+            self.txn.snapshot_for(locking).map_err(MysqlError::unknown)
         })
     }
 
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError> {
+    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
         let locking = cx.locking_read();
         self.retry_snapshot(locking).unwrap_or_else(|| {
             let source = super::for_update_ts_source(
@@ -120,7 +120,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
             );
             self.txn
                 .deferred_statement_snapshot(locking, source)
-                .map_err(SqlQueryError::unknown)
+                .map_err(MysqlError::unknown)
         })
     }
 
@@ -140,7 +140,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
         &mut self,
         _cx: &mut dyn TxnContext,
         _node: Option<&tidb_ast::Stmt>,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         self.retry_ts = None;
         self.latest_for_update_ts = None;
         self.optimize_for_not_fetching_latest_ts.store(false, Ordering::Release);
@@ -153,11 +153,11 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
     // With no lock error's timestamp, Go resets `forUpdateTS` to 0 and the
     // retry fetches a fresh one when it next reads (here, the deferred
     // snapshot's first read).
-    fn on_stmt_retry(&mut self, _cx: &mut dyn TxnContext) -> Result<(), SqlQueryError> {
+    fn on_stmt_retry(&mut self, _cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
         super::on_stmt_retry(&*self.txn);
         self.retry_ts = self.latest_for_update_ts;
         self.optimize_for_not_fetching_latest_ts.store(false, Ordering::Release);
-        self.txn.retry_fair_locking().map_err(SqlQueryError::unknown)
+        self.txn.retry_fair_locking().map_err(MysqlError::unknown)
     }
 
     /// Go `handleAfterPessimisticLockError`: a write conflict within the
@@ -170,8 +170,8 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
         &mut self,
         cx: &mut dyn TxnContext,
         point: StmtErrorHandlePoint,
-        error: SqlQueryError,
-    ) -> Result<StmtErrorAction, SqlQueryError> {
+        error: MysqlError,
+    ) -> Result<StmtErrorAction, MysqlError> {
         match point {
             StmtErrorHandlePoint::AfterPessimisticLock => {
                 let deadlock = deadlock_of(&error);
@@ -198,8 +198,8 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
 }
 
 /// Go `errors.Cause(lockErr).(*tikverr.ErrDeadlock)`.
-pub(crate) fn deadlock_of(lock_err: &SqlQueryError) -> Option<&DeadlockError> {
-    lock_err.cause.as_ref().and_then(|cause| cause.0.downcast_ref())
+pub(crate) fn deadlock_of(lock_err: &MysqlError) -> Option<&DeadlockError> {
+    lock_err.cause_of()
 }
 
 /// Go `handleAfterPessimisticLockError` of both pessimistic providers, up to
@@ -211,8 +211,8 @@ pub(crate) fn deadlock_of(lock_err: &SqlQueryError) -> Option<&DeadlockError> {
 pub(crate) fn prepare_lock_error_retry(
     txn: &dyn OpenClusterTransaction,
     cx: &dyn TxnContext,
-    lock_err: &SqlQueryError,
-) -> Result<(), SqlQueryError> {
+    lock_err: &MysqlError,
+) -> Result<(), MysqlError> {
     let start_ts = Field::new("txn", Value::U64(txn.start_ts()));
     if let Some(deadlock) = deadlock_of(lock_err) {
         let deadlock = &deadlock.deadlock;
@@ -226,7 +226,7 @@ pub(crate) fn prepare_lock_error_retry(
                 Field::new("deadlockKeyHash", Value::U64(deadlock.deadlock_key_hash)),
             ],
         );
-        return txn.cancel_fair_locking().map_err(SqlQueryError::unknown);
+        return txn.cancel_fair_locking().map_err(MysqlError::unknown);
     }
     if lock_err.code == ERR_WRITE_CONFLICT {
         let wait_time = cx.lock_wait_start_time().elapsed().unwrap_or_default();
@@ -255,13 +255,13 @@ pub(crate) fn update_for_update_ts(
     txn: &dyn OpenClusterTransaction,
     cx: &dyn TxnContext,
     latest: &mut Option<u64>,
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     txn_start_ts(txn)?;
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/RequestTsoFromPD").is_some() {
         cx.tso_counters().tso_request_count_inc();
     }
     let version = cx.current_version()?;
-    txn.set_for_update_ts(version).map_err(SqlQueryError::unknown)?;
+    txn.set_for_update_ts(version).map_err(MysqlError::unknown)?;
     *latest = Some(version);
     Ok(())
 }
@@ -348,7 +348,7 @@ mod tests {
         fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {
             Err("unused".to_owned())
         }
-        fn commit(self: Box<Self>, _buffer: &MutationBuffer) -> Result<u64, SqlQueryError> {
+        fn commit(self: Box<Self>, _buffer: &MutationBuffer) -> Result<u64, MysqlError> {
             Ok(0)
         }
         fn rollback(self: Box<Self>) -> Result<(), String> {
@@ -419,9 +419,9 @@ mod tests {
         fn oracle(&self) -> crate::Oracle {
             Arc::new(|| Box::new(|| Ok(42)))
         }
-        fn current_version(&self) -> Result<u64, SqlQueryError> {
+        fn current_version(&self) -> Result<u64, MysqlError> {
             if self.no_version {
-                return Err(SqlQueryError::unknown("PD is gone"));
+                return Err(MysqlError::unknown("PD is gone"));
             }
             Ok(42)
         }
@@ -445,8 +445,8 @@ mod tests {
         }
     }
 
-    fn write_conflict() -> SqlQueryError {
-        SqlQueryError { code: ERR_WRITE_CONFLICT, ..SqlQueryError::unknown("write conflict") }
+    fn write_conflict() -> MysqlError {
+        MysqlError::new(ERR_WRITE_CONFLICT, *b"HY000", "write conflict")
     }
 
     fn deadlock(is_retryable: bool) -> tikv_client::Error {

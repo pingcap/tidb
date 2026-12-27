@@ -194,7 +194,7 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
         &mut self,
         sql: &str,
         stmt: &tidb_ast::Stmt,
-    ) -> Result<(u64, u64), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    ) -> Result<(u64, u64), tidb_terror::MysqlError>;
     /// Go `domain.GetDomain(sctx).InfoSchema()`.
     fn refresh_latest_info_schema(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>;
     /// Go `staleread.GetSessionSnapshotInfoSchema` at `ts`.

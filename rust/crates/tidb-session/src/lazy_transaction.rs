@@ -48,7 +48,7 @@ use tidb_kv::transaction::SchemaLeaseChecker;
 use tidb_kv::Key;
 
 use tidb_domain_core::cluster_transactions::{OpenClusterTransaction, TxnFuturePreparer};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 /// Opens the store transaction from the options in force at the activation
 /// (Go `SetOptionsOnTxnActive`), and publishes its start timestamp.
@@ -673,7 +673,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
     fn commit(
         self: Box<Self>,
         buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
-    ) -> Result<u64, SqlQueryError> {
+    ) -> Result<u64, MysqlError> {
         let activated = self.shared.state().open.is_some();
         // Go commits a transaction that never became valid by doing
         // nothing (`doCommitWithRetry` returns for `!txn.Valid()`). A buffer
@@ -785,7 +785,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/beforeLockKeys");
         match self.shared.with_open(|transaction| transaction.lock_keys(lock_ctx, keys, duplicate_hints)) {
             // The activation's own SQL error.
-            Err(StorageError::Sql(error)) => Ok(LockKeysOutcome::TransactionError(error.into())),
+            Err(StorageError::Sql(error)) => Ok(LockKeysOutcome::TransactionError(error)),
             locked => locked.map_err(|error| error.to_string()),
         }
     }

@@ -404,12 +404,12 @@ fn temp_index_range(physical_id: i64, index_id: i64) -> (Vec<u8>, Vec<u8>) {
     (start, end)
 }
 
-fn sql_failure(error: &SqlQueryError, rows: i64) -> ReorgResult {
+fn sql_failure(error: &MysqlError, rows: i64) -> ReorgResult {
     ReorgResult::Failed { error: reorg_sql_error(error), rows }
 }
 
 /// A SQL failure as the job's error, with the Go identity it was raised with.
-pub(super) fn reorg_sql_error(error: &SqlQueryError) -> DdlPlanError {
+pub(super) fn reorg_sql_error(error: &MysqlError) -> DdlPlanError {
     crate::cluster_ddl::reorg_failure(error.code, &error.message, error.identity)
 }
 
@@ -444,7 +444,7 @@ fn table_range(
     physical_id: i64,
     snapshot: Arc<dyn ClusterSnapshot>,
     buffer: &MutationBuffer,
-) -> Result<Result<Option<(Vec<u8>, Vec<u8>)>, SqlQueryError>, ClusterDdlError> {
+) -> Result<Result<Option<(Vec<u8>, Vec<u8>)>, MysqlError>, ClusterDdlError> {
     Ok(
         match backfiller.reorg_add_index(
             reorg,
@@ -1163,7 +1163,7 @@ where
                 let error = tidb_terror::MysqlError::from_terror(
                     &tidb_dbterror::ERR_CANCELLED_DDL_JOB.gen_with_stack_by_args(&[]),
                 );
-                return Ok(sql_failure(&error.into(), total.load(Ordering::SeqCst)));
+                return Ok(sql_failure(&error, total.load(Ordering::SeqCst)));
             }
             run_local_reorg(
                 &opener,
@@ -1186,7 +1186,7 @@ where
             let error = tidb_terror::MysqlError::from_terror(
                 &tidb_dbterror::ERR_CANCELLED_DDL_JOB.gen_with_stack(reorg_panic_message(&reorg)),
             );
-            Ok(sql_failure(&error.into(), total.load(Ordering::SeqCst)))
+            Ok(sql_failure(&error, total.load(Ordering::SeqCst)))
         })
     })
 }

@@ -3731,8 +3731,8 @@ impl Session {
     /// whether it is `StmtActionRetryReady`, or the classification's error.
     pub fn retry_after_query_error(
         &mut self,
-        error: &tidb_store_driver_error::sql_query_error::SqlQueryError,
-    ) -> Result<bool, tidb_store_driver_error::sql_query_error::SqlQueryError> {
+        error: &tidb_terror::MysqlError,
+    ) -> Result<bool, tidb_terror::MysqlError> {
         if self.node.is_none() {
             return Ok(false);
         }

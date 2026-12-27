@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use tidb_datatype::Datum;
 use tidb_sqlescape::SqlArg;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
@@ -39,7 +39,7 @@ pub type UpgradeResult = Result<(), String>;
 pub trait UpgradeSession {
     /// Go `ExecuteInternal` of one statement with no arguments: the rows of a
     /// result set, none otherwise.
-    fn execute_internal(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>, SqlQueryError>;
+    fn execute_internal(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>, MysqlError>;
     /// Go `GetSessionVars().GlobalVarsAccessor.SetGlobalSysVar`.
     fn set_global_sys_var(&mut self, name: &str, value: &str) -> Result<(), String>;
     /// Go `GetStore()`.
@@ -47,12 +47,12 @@ pub trait UpgradeSession {
     /// Go `domain.GetDomain(s).DDL().StateSyncer()`.
     fn state_syncer(&self) -> &dyn tidb_ddl_serverstate::Syncer;
     /// Go `Parse`: the statements of `sql` under the session's sql_mode.
-    fn parse(&mut self, sql: &str) -> Result<Vec<tidb_ast::Stmt>, SqlQueryError>;
+    fn parse(&mut self, sql: &str) -> Result<Vec<tidb_ast::Stmt>, MysqlError>;
     /// Go `AffectedRows`: the last statement's count.
-    fn affected_rows(&mut self) -> Result<u64, SqlQueryError>;
+    fn affected_rows(&mut self) -> Result<u64, MysqlError>;
     /// Go `GetSessionVars().InRestrictedSQL = restricted`: answers the
     /// previous value.
-    fn set_in_restricted_sql(&mut self, restricted: bool) -> Result<bool, SqlQueryError>;
+    fn set_in_restricted_sql(&mut self, restricted: bool) -> Result<bool, MysqlError>;
 }
 
 /// Go `kv.Storage` as the bootstrap and upgrade reach it: each method is one
@@ -281,9 +281,9 @@ pub(crate) fn execute_internal(
     s: &mut dyn UpgradeSession,
     sql: &str,
     args: &[SqlArg<'_>],
-) -> Result<Vec<Vec<Datum>>, SqlQueryError> {
+) -> Result<Vec<Vec<Datum>>, MysqlError> {
     let sql = tidb_sqlexec::sql_with_params(sql, args)
-        .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
+        .map_err(|error| MysqlError::unknown(error.to_string()))?;
     s.execute_internal(&sql)
 }
 
@@ -431,7 +431,7 @@ pub fn do_dml_works(s: &mut dyn UpgradeSession) -> UpgradeResult {
 pub(crate) fn get_tidb_var(
     s: &mut dyn UpgradeSession,
     name: &str,
-) -> Result<Option<String>, SqlQueryError> {
+) -> Result<Option<String>, MysqlError> {
     let rows = execute_internal(
         s,
         "SELECT HIGH_PRIORITY VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME= %?",

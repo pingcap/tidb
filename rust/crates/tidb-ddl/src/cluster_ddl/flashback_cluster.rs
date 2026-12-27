@@ -435,7 +435,7 @@ fn check_flashback_materialized_views(pool: &dyn DdlSessionPool, snapshot_ts: u6
                 ],
             )
             .map(|(rows, _)| rows)
-            .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
+            .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
         {
             Err(error) if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) => continue,
             Err(error) => {

@@ -2214,7 +2214,7 @@ fn pipeline_error(error: super::ingest::PipelineError) -> tidb_dxf_execute::Erro
         super::ingest::PipelineError::Ingest(e) => Box::new(e),
         super::ingest::PipelineError::Storage(e) => Box::new(e),
         super::ingest::PipelineError::Sql(e) => {
-            Box::new(tidb_terror::MysqlError::sql_error(e.code, e.message).with_identity_opt(e.identity))
+            Box::new(tidb_terror::MysqlError::sql_error(e.code, e.message).with_identity(e.identity))
         }
         super::ingest::PipelineError::Interrupted => Box::new(tidb_gocontext::CtxError::Canceled),
         super::ingest::PipelineError::Operator(e) => Box::new(e),
@@ -2529,7 +2529,7 @@ fn wait_dist_task<S: StoreClient>(
                             }
                             if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
                                 let error = tidb_terror::MysqlError::from_terror(error);
-                                return Ok(sql_failure(&error.into(), rows));
+                                return Ok(sql_failure(&error, rows));
                             }
                             return Err(ClusterDdlError::backfill(error.as_ref()));
                         }
@@ -2543,10 +2543,10 @@ fn wait_dist_task<S: StoreClient>(
                     }
                     if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
                         let error = tidb_terror::MysqlError::from_terror(error);
-                        return Ok(sql_failure(&error.into(), rows));
+                        return Ok(sql_failure(&error, rows));
                     }
                     if let Some(error) = cause.downcast_ref::<tidb_terror::MysqlError>() {
-                        return Ok(sql_failure(&error.clone().into(), rows));
+                        return Ok(sql_failure(&error.clone(), rows));
                     }
                     return Err(ClusterDdlError::backfill(&error));
                 }

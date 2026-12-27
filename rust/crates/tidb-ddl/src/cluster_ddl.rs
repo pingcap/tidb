@@ -6524,7 +6524,7 @@ fn build_index_info(
     name: &str,
 ) -> Result<IndexInfo, DdlPlanError> {
     tidb_ddl_build::check_too_long_identifier(name)
-        .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error.into())))?;
+        .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))?;
     let mut added = template.clone_like_go();
     added.name = CiString::new(name.to_owned());
     tidb_ddl_build::index::resolve_index_columns(info, &mut added, None)

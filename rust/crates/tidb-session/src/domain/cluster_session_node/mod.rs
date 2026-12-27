@@ -168,7 +168,7 @@
 use tidb_planner::optimize::PlanCacheContext as _;
 use tidb_executor::ddl_exec::TemporaryTableDdlExec;
 use crate::statement_lifecycle::CatalogFollowing as _;
-use crate::store_session::{sql_query_error, StoreTxnOps};
+use crate::store_session::StoreTxnOps;
 use std::sync::{Arc, Weak};
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
@@ -205,9 +205,8 @@ use tidb_domain_core::cluster_session::{cluster_session_catalog_with_templates, 
 use tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter;
 use crate::domain::pipeline_session::MaterializedResultSetSource;
 use crate::domain::session_api::{ConnectionKillTarget, GeneralExecuteOutcome, PreparedGeneral, QueryResult, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_executor::ddl_exec::WriteOutcome;
-use tidb_executor::ddl_exec::map_error;
 
 /// The PD/TiKV control-plane deadline this node's boot and statements use.
 pub const CONTROL_PLANE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -755,8 +754,8 @@ impl CommitHooks for NodeCommitHooks {
     /// (`pkg/session/session.go:862`), against the transaction's infoschema
     /// (`GetTxnInfoSchema`): the connection's catalog, which is not rebuilt
     /// while a transaction is open.
-    fn rewrite_write_conflict(&self, error: SqlQueryError) -> SqlQueryError {
-        if error.write_conflict.is_none() {
+    fn rewrite_write_conflict(&self, error: MysqlError) -> MysqlError {
+        if error.cause_of::<tidb_kv::driver::transaction_error::WriteConflictArgs>().is_none() {
             return error;
         }
         let catalog = self
@@ -791,7 +790,7 @@ impl<'s> ClusterServerSession<'s> {
     }
 
     /// See [`StatementLifecycle::retry_after_query_error`].
-    pub fn retry_after_query_error(&mut self, error: &SqlQueryError) -> Result<bool, SqlQueryError> {
+    pub fn retry_after_query_error(&mut self, error: &MysqlError) -> Result<bool, MysqlError> {
         self.lifecycle().retry_after_query_error(error)
     }
 
@@ -815,7 +814,7 @@ impl<'s> ClusterServerSession<'s> {
     /// `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT`) over this session's
     /// transaction manager: [`tidb_executor::simple::txn_control::TxnControlExec`] with the
     /// store half through [`StoreTxnOps`].
-    pub fn control_transaction_stmt(&mut self, stmt: &Stmt) -> Result<Option<bool>, SqlQueryError> {
+    pub fn control_transaction_stmt(&mut self, stmt: &Stmt) -> Result<Option<bool>, MysqlError> {
         let hooks = self.commit_hooks();
         let node = &mut *self.node;
         let mut ops = StoreTxnOps {
@@ -825,7 +824,7 @@ impl<'s> ClusterServerSession<'s> {
             hooks,
         };
         tidb_executor::simple::txn_control::TxnControlExec::control_transaction_stmt(&mut *self.session, stmt, &mut ops)
-            .map_err(sql_query_error)
+            .map_err(MysqlError::from)
     }
 
     /// Go `sessiontxn.NewTxn` (`pkg/ddl/session.Session.Begin`, `mode`
@@ -833,7 +832,7 @@ impl<'s> ClusterServerSession<'s> {
     /// transaction a `BEGIN` of `mode` opens, entered through the session's
     /// API rather than a statement, so nothing reaches the statement
     /// observers (slow log, statement summary), as nothing does in Go.
-    pub fn new_txn(&mut self, mode: tidb_ast::TransactionMode) -> Result<(), SqlQueryError> {
+    pub fn new_txn(&mut self, mode: tidb_ast::TransactionMode) -> Result<(), MysqlError> {
         let begin = Stmt::Session(tidb_ast::NodeBox::new(tidb_ast::SessionStmt::Begin(Box::new(
             tidb_ast::BeginStmt {
                 mode,
@@ -855,7 +854,7 @@ impl<'s> ClusterServerSession<'s> {
     }
 
     /// Go `StmtCommit` + `CommitTxn` (`pkg/ddl/session.Session.Commit`).
-    pub fn commit_txn(&mut self) -> Result<(), SqlQueryError> {
+    pub fn commit_txn(&mut self) -> Result<(), MysqlError> {
         let commit = Stmt::Session(tidb_ast::NodeBox::new(tidb_ast::SessionStmt::Commit(
             tidb_ast::CompletionType::Default,
         )));
@@ -865,7 +864,7 @@ impl<'s> ClusterServerSession<'s> {
     }
 
     /// Go `RollbackTxn` (`pkg/ddl/session.Session.Rollback`).
-    pub fn rollback_txn(&mut self) -> Result<(), SqlQueryError> {
+    pub fn rollback_txn(&mut self) -> Result<(), MysqlError> {
         let rollback = Stmt::Session(tidb_ast::NodeBox::new(tidb_ast::SessionStmt::Rollback {
             savepoint: None,
             completion: tidb_ast::CompletionType::Default,
@@ -876,7 +875,7 @@ impl<'s> ClusterServerSession<'s> {
 
     /// The transaction half of a `BEGIN`/`COMMIT`/`ROLLBACK`; a failure that
     /// ended the session's transaction leaves no store transaction behind.
-    fn end_or_enter_txn(&mut self, stmt: &Stmt) -> Result<(), SqlQueryError> {
+    fn end_or_enter_txn(&mut self, stmt: &Stmt) -> Result<(), MysqlError> {
         if let Err(error) = self.control_transaction_stmt(stmt) {
             if self.node.txn.explicit().is_some() && !self.session.in_transaction() {
                 self.discard_explicit()?;
@@ -890,7 +889,7 @@ impl<'s> ClusterServerSession<'s> {
     /// Go `sessiontxn.NewTxnInStmt` for the executor of the running
     /// statement: [`Session::new_txn_in_stmt`] over this session's
     /// transaction manager, when a transaction is open.
-    pub fn new_txn_in_stmt(&mut self) -> Result<(), SqlQueryError> {
+    pub fn new_txn_in_stmt(&mut self) -> Result<(), MysqlError> {
         if self.node.txn.explicit().is_none() && !self.session.in_transaction() {
             return Ok(());
         }
@@ -904,7 +903,7 @@ impl<'s> ClusterServerSession<'s> {
         };
         self.session
             .new_txn_in_stmt(&mut ops)
-            .map_err(sql_query_error)
+            .map_err(MysqlError::from)
     }
 
     /// Rebinds the session's tables to the latest catalog, unless a
@@ -921,14 +920,14 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         resource_group: &str,
         read_only: bool,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         self.session.reset_statement_retargets_txn_resource_group();
         // Go `executeStmtImpl`: `PrepareTxnCtx`, then
         // `loadCommonGlobalVariablesIfNeeded` (a no-op once the statement's
         // parse took the copy).
         self.session
             .load_common_global_variables_if_needed()
-            .map_err(map_error)?;
+            .map_err(MysqlError::from)?;
         self.rebuild_catalog_if_stale();
         if read_only && self.node.txn.explicit().is_none() && !self.session.in_transaction() {
             let vars = self.session.vars();
@@ -961,8 +960,8 @@ impl<'s> ClusterServerSession<'s> {
         shape: StatementReadShape,
         resource_group: &str,
         is_dml: bool,
-        run: impl FnMut(&mut Session) -> Result<T, SqlQueryError>,
-    ) -> Result<T, SqlQueryError> {
+        run: impl FnMut(&mut Session) -> Result<T, MysqlError>,
+    ) -> Result<T, MysqlError> {
         self.prepare_statement_context(
             resource_group,
             shape != StatementReadShape::Write,
@@ -987,8 +986,8 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         shape: StatementReadShape,
         resource_group: &str,
-        run: impl FnMut(&mut Session) -> Result<T, SqlQueryError>,
-    ) -> Result<T, SqlQueryError> {
+        run: impl FnMut(&mut Session) -> Result<T, MysqlError>,
+    ) -> Result<T, MysqlError> {
         self.rebuild_catalog_if_stale();
         self.lifecycle()
             .with_bound_statement(shape, resource_group, false, false, run)
@@ -1001,7 +1000,7 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         sql: &str,
         stmt: &Stmt,
-    ) -> Result<(u64, u64), SqlQueryError> {
+    ) -> Result<(u64, u64), MysqlError> {
         let owned = sql.to_owned();
         let resource_group = self.session.statement_resource_group(stmt).into_owned();
         // Go's pessimistic point write folds its row read INTO its lock inside
@@ -1040,11 +1039,11 @@ impl<'s> ClusterServerSession<'s> {
                 }
                 _ => session.exec_statement_parsed(stmt.clone(), &owned),
             }
-            .map_err(sql_query_error)?
+            .map_err(MysqlError::from)?
             {
                 StmtOutput::Affected(count) => Ok(count),
                 StmtOutput::Done(_) => Ok(0),
-                StmtOutput::Rows { .. } => Err(SqlQueryError::unknown(
+                StmtOutput::Rows { .. } => Err(MysqlError::unknown(
                     "a write statement unexpectedly produced rows",
                 )),
             },
@@ -1065,8 +1064,8 @@ impl<'s> ClusterServerSession<'s> {
         resource_group: &str,
         notify_executor_breakpoint: bool,
         is_dml: bool,
-        run: impl FnMut(&mut Session) -> Result<T, SqlQueryError>,
-    ) -> Result<T, SqlQueryError> {
+        run: impl FnMut(&mut Session) -> Result<T, MysqlError>,
+    ) -> Result<T, MysqlError> {
         self.lifecycle().with_bound_statement(
             shape,
             resource_group,
@@ -1080,7 +1079,7 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         shape: StatementReadShape,
         resource_group: &str,
-    ) -> Result<ReadStatement, SqlQueryError> {
+    ) -> Result<ReadStatement, MysqlError> {
         self.lifecycle().begin_read_statement(shape, resource_group)
     }
 
@@ -1088,13 +1087,13 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         statement: ReadStatement,
         success: bool,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         self.lifecycle().end_read_statement(statement, success)
     }
 
     /// Ends the explicit transaction by publishing its buffer; see
     /// [`StatementLifecycle::commit_explicit`].
-    fn commit_explicit(&mut self) -> Result<(), SqlQueryError> {
+    fn commit_explicit(&mut self) -> Result<(), MysqlError> {
         // Go: the statement that ends a transaction which read a masked
         // column starts with `SetRedactTxnDiagnostics()`, and its execution
         // error (the commit's) is `RedactExecError`'s. The flag is read
@@ -1112,19 +1111,19 @@ impl<'s> ClusterServerSession<'s> {
     /// [`StatementLifecycle::may_retry_autocommit_statement`], for the tests
     /// that pin Go's retryable-error allowlist.
     #[cfg(test)]
-    fn may_retry_autocommit_statement(&mut self, error: &SqlQueryError, retried: u32, could_retry: bool) -> bool {
+    fn may_retry_autocommit_statement(&mut self, error: &MysqlError, retried: u32, could_retry: bool) -> bool {
         self.lifecycle().may_retry_autocommit_statement(error, retried, could_retry)
     }
 
     /// Drops the explicit transaction without publishing anything; see
     /// [`StatementLifecycle::discard_explicit`].
-    fn discard_explicit(&mut self) -> Result<(), SqlQueryError> {
+    fn discard_explicit(&mut self) -> Result<(), MysqlError> {
         self.lifecycle().discard_explicit()
     }
 
     /// Publishes the transaction a statement ended from the INSIDE (`SET
     /// autocommit = 1`); see [`StatementLifecycle::commit_if_session_left_transaction`].
-    fn commit_if_session_left_transaction(&mut self) -> Result<(), SqlQueryError> {
+    fn commit_if_session_left_transaction(&mut self) -> Result<(), MysqlError> {
         self.lifecycle().commit_if_session_left_transaction()
     }
 
@@ -1139,7 +1138,7 @@ impl<'s> ClusterServerSession<'s> {
     /// the door for the steps this node runs outside it (COMMIT's prewrite,
     /// the locking read's lock). A row the session already filed for the
     /// same error is not filed twice.
-    fn record_statement_failure(&mut self, error: SqlQueryError) -> SqlQueryError {
+    fn record_statement_failure(&mut self, error: MysqlError) -> MysqlError {
         self.session.close_context_of_prepared_stmt();
         self.session
             .record_ddl_failure(error.code, error.message.clone(), error.identity);
@@ -1148,7 +1147,7 @@ impl<'s> ClusterServerSession<'s> {
 
     /// The prepared BEGIN, COMMIT or ROLLBACK an EXECUTE runs: Go runs its
     /// `SimpleExec` (`isEndTxnStmt` resolves it the same way).
-    fn executed_transaction_control(&mut self, stmt: &Stmt) -> Result<Option<(String, Stmt)>, SqlQueryError> {
+    fn executed_transaction_control(&mut self, stmt: &Stmt) -> Result<Option<(String, Stmt)>, MysqlError> {
         let Stmt::Session(statement) = stmt else {
             return Ok(None);
         };
@@ -1167,7 +1166,7 @@ impl<'s> ClusterServerSession<'s> {
         // Read-only mode asks about the EXECUTE, not what it runs.
         self.session
             .validate_statement_read_only_mode(stmt)
-            .map_err(map_error)?;
+            .map_err(MysqlError::from)?;
         if let Some(reason) = self.session.executed_uncacheable_reason(stmt) {
             self.session.warn_skip_prepared_plan_cache(&reason);
         }
@@ -1178,7 +1177,7 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         sql: &str,
         stmt: &Stmt,
-    ) -> Result<Option<bool>, SqlQueryError> {
+    ) -> Result<Option<bool>, MysqlError> {
         let control = match stmt {
             Stmt::Session(statement) => match statement.as_ref() {
                 tidb_ast::SessionStmt::Begin(begin) if begin.as_of.is_some() => {
@@ -1194,10 +1193,10 @@ impl<'s> ClusterServerSession<'s> {
             self
                 .session
                 .check_sandbox_mode(sql)
-                .map_err(map_error)?;
+                .map_err(MysqlError::from)?;
             self.session
                 .validate_statement_read_only_mode(stmt)
-                .map_err(map_error)?;
+                .map_err(MysqlError::from)?;
             self.session.restore_statement_variables();
         }
         // Go `ExecStmt.handleNoDelayExecutor` -> `SimpleExec.Next`: the
@@ -1213,7 +1212,7 @@ impl<'s> ClusterServerSession<'s> {
         // without a conflict check. The read-only node already refuses here
         // (`real_tikv_node`); this one used to fall through an empty arm.
         if let Some(TransactionControl::Unsupported(feature)) = control {
-            return Err(SqlQueryError::unknown(format!(
+            return Err(MysqlError::unknown(format!(
                 "{feature} is not supported yet"
             )));
         }
@@ -1232,7 +1231,7 @@ impl<'s> ClusterServerSession<'s> {
             .txn_ctx
             .as_ref()
             .is_some_and(|txn| txn.redact_diagnostics.load(std::sync::atomic::Ordering::Acquire));
-        let redact = move |error: SqlQueryError| if txn_redacts { redact_query_error(error) } else { error };
+        let redact = move |error: MysqlError| if txn_redacts { redact_query_error(error) } else { error };
         if matches!(
             control,
             Some(TransactionControl::Commit | TransactionControl::Rollback { .. })
@@ -1284,8 +1283,7 @@ impl<'s> ClusterServerSession<'s> {
                     let _ = self.discard_explicit();
                     self.session.refresh_process_status();
                     return Err(
-                        tidb_terror::MysqlError::from_terror(&tidb_plannererrors::ERR_SQLIN_READ_ONLY_MODE)
-                            .into(),
+                        tidb_terror::MysqlError::from_terror(&tidb_plannererrors::ERR_SQLIN_READ_ONLY_MODE),
                     );
                 }
                 // Go `executeCommit` only leaves the transaction; `finishStmt`
@@ -1322,7 +1320,7 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         sql: &str,
         stmt: &Stmt,
-    ) -> Result<WriteOutcome, SqlQueryError> {
+    ) -> Result<WriteOutcome, MysqlError> {
         let (affected_rows, last_insert_id) = self.run_ordinary_write(sql, stmt)?;
         Ok(WriteOutcome {
             affected_rows,
@@ -1335,8 +1333,8 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         sql: &str,
         stmt: &Stmt,
-        execute: impl FnOnce(&mut Self) -> Result<WriteOutcome, SqlQueryError>,
-    ) -> Result<WriteOutcome, SqlQueryError> {
+        execute: impl FnOnce(&mut Self) -> Result<WriteOutcome, MysqlError>,
+    ) -> Result<WriteOutcome, MysqlError> {
         self.observe_routed_statement(sql, stmt, false, execute)
     }
 
@@ -1347,8 +1345,8 @@ impl<'s> ClusterServerSession<'s> {
         sql: &str,
         stmt: &Stmt,
         file_transfer: bool,
-        execute: impl FnOnce(&mut Self) -> Result<WriteOutcome, SqlQueryError>,
-    ) -> Result<WriteOutcome, SqlQueryError> {
+        execute: impl FnOnce(&mut Self) -> Result<WriteOutcome, MysqlError>,
+    ) -> Result<WriteOutcome, MysqlError> {
         self.session.begin_routed_statement_observation(sql, stmt);
         self.session.observe_precompiled_privilege_tables();
         let result = execute(self);
@@ -1376,23 +1374,23 @@ impl<'s> ClusterServerSession<'s> {
         mut self,
         sql: &str,
         stmt: &Stmt,
-    ) -> Result<QueryResult<'s>, SqlQueryError> {
+    ) -> Result<QueryResult<'s>, MysqlError> {
         let trace = trace_of(stmt);
         // Go `Compile`'s errors, which `TiDBContext.ExecuteStmt` files.
         if let Err(error) = tidb_executor::trace::check(trace, &*self.session) {
-            let error = map_error(error);
+            let error = MysqlError::from(error);
             self.session.log_compile_failure(sql, &(&error).into());
             self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
             return Err(error);
         }
-        tidb_executor::trace::refuse_trace_plan(trace).map_err(SqlQueryError::unknown)?;
+        tidb_executor::trace::refuse_trace_plan(trace).map_err(MysqlError::unknown)?;
         // Go writeChunks allocates the TraceExec record set's chunk before
         // Next calls executeChild. The materialized row builder must reserve
         // those columns before any of the child's executors can take them.
         self.session.reset_chunk_allocator();
         let _ = self.session.statement_context(false);
         let columns = tidb_executor::trace::result_columns(&trace.format)
-            .map_err(SqlQueryError::unknown)?;
+            .map_err(MysqlError::unknown)?;
         let field_types: Vec<_> = columns.iter().map(|(_, field)| field.clone()).collect();
         let chunk = self.session.result_write_chunk_for(&field_types);
         let nested = std::mem::replace(&mut self.session.nested_chunk_alloc, true);
@@ -1411,7 +1409,7 @@ impl<'s> ClusterServerSession<'s> {
         // A child error becomes a trace event, not a failed client command.
         self.session.chunk_alloc_failed = alloc_failed;
         let (columns, result_rows) = match traced {
-            Ok(rendered) => rendered.map_err(SqlQueryError::unknown)?,
+            Ok(rendered) => rendered.map_err(MysqlError::unknown)?,
             Err(panic) => std::panic::resume_unwind(panic),
         };
         let columns = crate::domain::pipeline_session::select_fields(&columns);
@@ -1431,7 +1429,7 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         stmt: &tidb_ast::Stmt,
         executor: &CompiledExecutor,
-    ) -> Result<StatementRoute, SqlQueryError> {
+    ) -> Result<StatementRoute, MysqlError> {
         // The BDR role lives in the cluster's meta key; the session answers
         // from the store this node installed. Without one, answering from
         // the node's own catalog would report or set a role no other node
@@ -1443,7 +1441,7 @@ impl<'s> ClusterServerSession<'s> {
                 | tidb_ast::AdminStmt::ShowBdrRole
         )) && !self.session.has_bdr_role_store()
         {
-            return Err(SqlQueryError::unknown(
+            return Err(MysqlError::unknown(
                 "ADMIN SET/UNSET/SHOW BDR ROLE needs this node's TiKV meta store",
             ));
         }
@@ -1468,7 +1466,7 @@ impl<'s> ClusterServerSession<'s> {
                     }
                 }
                 if let Some(physical_ids) =
-                    self.session.drop_stats_ids(stmt).map_err(map_error)?
+                    self.session.drop_stats_ids(stmt).map_err(MysqlError::from)?
                 {
                     return Ok(StatementRoute::DropStats(physical_ids));
                 }
@@ -1481,7 +1479,7 @@ impl<'s> ClusterServerSession<'s> {
                 if let Stmt::Admin(admin) = stmt {
                     if let tidb_ast::AdminStmt::LockStats(lock) | tidb_ast::AdminStmt::UnlockStats(lock) = &**admin {
                         for table in &lock.tables {
-                            self.session.require_table_exists(&table.name).map_err(map_error)?;
+                            self.session.require_table_exists(&table.name).map_err(MysqlError::from)?;
                         }
                     }
                 }
@@ -1490,7 +1488,7 @@ impl<'s> ClusterServerSession<'s> {
                     self.session.current_database(),
                 ) {
                     Ok(Some(statement)) => Ok(StatementRoute::StatsLock(statement)),
-                    Ok(None) => Err(SqlQueryError::unknown(
+                    Ok(None) => Err(MysqlError::unknown(
                         "this node could not lower the statistics lock statement",
                     )),
                     Err(refusal) => Err(
@@ -1533,14 +1531,14 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         sql: &str,
         stmt: &Stmt,
-    ) -> Result<WriteOutcome, SqlQueryError> {
+    ) -> Result<WriteOutcome, MysqlError> {
         if Session::simple_exec_new_txn_in_stmt(stmt) {
             // `GrantExec` checks its table first: a GRANT refused there does
             // not commit the open transaction.
             if let Stmt::Admin(admin) = stmt {
                 if let tidb_ast::AdminStmt::Grant(grant) = &**admin {
                     tidb_executor::simple::account::AccountExec::check_grant_table_level(&*self.session, grant)
-                        .map_err(map_error)?;
+                        .map_err(MysqlError::from)?;
                 }
             }
             self.new_txn_in_stmt()?;
@@ -1549,7 +1547,7 @@ impl<'s> ClusterServerSession<'s> {
         self
             .session
             .exec_statement_parsed(stmt.clone(), sql)
-            .map_err(map_error)?;
+            .map_err(MysqlError::from)?;
         // Go answers an account statement with an OK packet carrying no rows,
         // whether it changed anything or was an `IF [NOT] EXISTS` no-op.
         Ok(WriteOutcome {
@@ -1568,7 +1566,7 @@ impl<'s> ClusterServerSession<'s> {
         route: StatementRoute,
         sql: &str,
         stmt: &Stmt,
-    ) -> Result<Option<WriteOutcome>, SqlQueryError> {
+    ) -> Result<Option<WriteOutcome>, MysqlError> {
         let outcome = match route {
             // Go's DDL returns once this domain has loaded the new schema,
             // so the issuing session sees it at once, not at its next
@@ -1599,7 +1597,7 @@ impl<'s> ClusterServerSession<'s> {
                     .map(|statement| statement.path)
                     .unwrap_or_default();
                 self.observe_routed_statement(sql, stmt, true, |node| {
-                    let data = node.session.read_client_local_file(&path).map_err(map_error)?;
+                    let data = node.session.read_client_local_file(&path).map_err(MysqlError::from)?;
                     node.run_load_stats(&data)
                 })
             }
@@ -1653,8 +1651,8 @@ impl<'s> ClusterServerSession<'s> {
     /// `NewTxnInStmt` opened commits, or is rolled back with the failure.
     fn auto_commit_after_stmt<T>(
         &mut self,
-        run: impl FnOnce(&mut Self) -> Result<T, SqlQueryError>,
-    ) -> Result<T, SqlQueryError> {
+        run: impl FnOnce(&mut Self) -> Result<T, MysqlError>,
+    ) -> Result<T, MysqlError> {
         let created = std::time::Instant::now();
         self.node.new_txn_in_stmt = None;
         let result = run(self);
@@ -1748,7 +1746,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
     }
 
     /// Go `DDLExec.toErr` over `DDLExec.Next`'s error path.
-    fn ddl_to_err(&mut self, error: SqlQueryError, start_ts: tidb_executor::ddl_exec::StartTsFuture, stmt_schema_ver: i64) -> SqlQueryError {
+    fn ddl_to_err(&mut self, error: MysqlError, start_ts: tidb_executor::ddl_exec::StartTsFuture, stmt_schema_ver: i64) -> MysqlError {
         let in_queue = self
             .session
             .process_plan_info
@@ -1774,7 +1772,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
             return error;
         };
         match checker.check_schema_ver(start_ts, stmt_schema_ver) {
-            Err(schema_info_err) => SqlQueryError::from(tidb_terror::MysqlError::from_terror(&schema_info_err.error)),
+            Err(schema_info_err) => tidb_terror::MysqlError::from_terror(&schema_info_err.error),
             Ok(()) => error,
         }
     }
@@ -1932,7 +1930,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         self.session.statement_insert_id()
     }
 
-    fn new_txn_in_stmt(&mut self) -> Result<(), SqlQueryError> {
+    fn new_txn_in_stmt(&mut self) -> Result<(), MysqlError> {
         ClusterServerSession::new_txn_in_stmt(self)
     }
 
@@ -1948,13 +1946,13 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         &mut self,
         ddl: &tidb_ast::DdlStmt,
         sql: &str,
-    ) -> Result<Option<tidb_ddl::JobWrapper>, SqlQueryError> {
+    ) -> Result<Option<tidb_ddl::JobWrapper>, MysqlError> {
         let context = self.session.ddl_statement_context().with_ddl_query(sql);
         let resource_group = self.session.current_resource_group().to_owned();
         self.probe_statement(StatementReadShape::Unknown, &resource_group, |session| {
             session
                 .cluster_resource_group_job(ddl, &context)
-                .map_err(map_error)
+                .map_err(MysqlError::from)
         })
     }
 
@@ -1962,7 +1960,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         &mut self,
         stmt: &tidb_ast::FlashbackToTimestampStmt,
         sql: &str,
-    ) -> Result<tidb_ddl::JobWrapper, SqlQueryError> {
+    ) -> Result<tidb_ddl::JobWrapper, MysqlError> {
         self.session
             .process_plan_info
             .lock()
@@ -1971,10 +1969,10 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         // Go `executeFlashBackCluster` and `executor.FlashbackCluster`
         // (Go master 872f496b83): refused before any job is submitted.
         if tidb_config_kerneltype::is_next_gen() {
-            return Err(SqlQueryError::from(tidb_terror::MysqlError::from_terror(
+            return Err(tidb_terror::MysqlError::from_terror(
                 &tidb_variable::variable_errors::ERR_NOT_SUPPORTED_IN_NEXT_GEN
                     .gen_with_stack_by_args(&["FLASHBACK CLUSTER".into()]),
-            )));
+            ));
         }
         // Check `TO TSO` clause, then the `TO TIMESTAMP` clause.
         let flashback_ts = if stmt.flashback_tso > 0 {
@@ -1986,14 +1984,14 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
                 .expect("FLASHBACK ... TO TIMESTAMP carries its expression");
             self.session
                 .calculate_as_of_ts_expr(expr)
-                .map_err(map_error)?
+                .map_err(MysqlError::from)?
         };
         // Go `executor.FlashbackCluster`.
         let now_ts = self
             .node
             .transactions
             .fresh_timestamp()
-            .map_err(SqlQueryError::unknown)?;
+            .map_err(MysqlError::unknown)?;
         let now_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos() as i64);
@@ -2019,10 +2017,10 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
     fn probe_cluster_view(
         &mut self,
         stmt: &Stmt,
-    ) -> Result<Option<(String, bool, tidb_model::TableInfo)>, SqlQueryError> {
+    ) -> Result<Option<(String, bool, tidb_model::TableInfo)>, MysqlError> {
         let resource_group = self.session.current_resource_group().to_owned();
         self.probe_statement(StatementReadShape::Unknown, &resource_group, |session| {
-            session.resolve_cluster_view(stmt).map_err(map_error)
+            session.resolve_cluster_view(stmt).map_err(MysqlError::from)
         })
     }
 
@@ -2057,7 +2055,7 @@ impl<'s> ClusterServerSession<'s> {
         mut self,
         sql: &str,
         stmt: &Stmt,
-    ) -> Result<Option<QueryResult<'s>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'s>>, MysqlError> {
         let executed = self.run_statement(sql, stmt, true)?;
         // Go `Explain.renderResultForExplore`'s
         // `LoadPlanReplayerForExplainExplore`, which runs once `Compile` has
@@ -2092,10 +2090,10 @@ impl<'s> ClusterServerSession<'s> {
         sql: &str,
         stmt: &Stmt,
         record_failure: bool,
-    ) -> Result<Executed, SqlQueryError> {
+    ) -> Result<Executed, MysqlError> {
         // Go `PlanBuilder.Build` rejects DDL before reaching a Domain.
         if self.node.domain.is_none() && matches!(stmt, Stmt::Ddl(_)) {
-            return Err(SqlQueryError::unknown("DDL is not supported in cross keyspace session"));
+            return Err(MysqlError::unknown("DDL is not supported in cross keyspace session"));
         }
         // Go builds a fresh statement context per statement: the previous
         // statement's counts and any file exchange it left unfinished end here.
@@ -2112,10 +2110,10 @@ impl<'s> ClusterServerSession<'s> {
             // refuses the LOAD DATA before its executor asks for the file.
             self.session
                 .validate_statement_read_only_in_staleness(stmt)
-                .map_err(map_error)?;
+                .map_err(MysqlError::from)?;
             self.session
                 .validate_statement_read_only_mode(stmt)
-                .map_err(map_error)?;
+                .map_err(MysqlError::from)?;
             self.accept_local_infile_parsed(sql, stmt)?;
             self.node.parked_local_infile = Some(ParkedLocalInfile {
                 sql: sql.to_owned(),
@@ -2269,9 +2267,9 @@ impl<'s> ClusterServerSession<'s> {
     pub fn finish_local_infile(
         &mut self,
         file: std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         let parked = self.node.parked_local_infile.take().ok_or_else(|| {
-            SqlQueryError::unknown("statement did not request a client-local file")
+            MysqlError::unknown("statement did not request a client-local file")
         })?;
         self.node.ok_packet = self.execute_local_infile_parsed(&parked.sql, &parked.stmt, &parked.path, &file)?;
         Ok(())
@@ -2279,7 +2277,7 @@ impl<'s> ClusterServerSession<'s> {
 
     /// Go `handleFileTransInConn` for a client that cannot send files: the
     /// parked statement ends with `error` (`ExecStmt.FinishExecuteStmt`).
-    pub fn refuse_local_infile(&mut self, error: SqlQueryError) -> SqlQueryError {
+    pub fn refuse_local_infile(&mut self, error: MysqlError) -> MysqlError {
         let Some(parked) = self.node.parked_local_infile.take() else {
             return error;
         };
@@ -2288,14 +2286,14 @@ impl<'s> ClusterServerSession<'s> {
     }
 
     /// Go `QueryCtx.SetCurrentDB` (`COM_INIT_DB`).
-    pub fn select_database(&mut self, name: &str) -> Result<(), SqlQueryError> {
+    pub fn select_database(&mut self, name: &str) -> Result<(), MysqlError> {
         self.rebuild_catalog_if_stale();
-        self.session.select_database(name).map_err(map_error)
+        self.session.select_database(name).map_err(MysqlError::from)
     }
 
 
     /// Go `QueryCtx.Prepare` for any statement the binary protocol prepares.
-    pub fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
+    pub fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
         // Go's PREPARE reports no warning its plan raises; EXECUTE does.
         let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
         // Transaction control carries no markers and answers with no columns,
@@ -2306,8 +2304,8 @@ impl<'s> ClusterServerSession<'s> {
         // Go `PrepareStmt`'s `loadCommonGlobalVariablesIfNeeded`.
         self.session
             .load_common_global_variables_if_needed()
-            .map_err(map_error)?;
-        let parsed = self.session.parse_and_reset_context_to_prepare(sql).map_err(map_error)?;
+            .map_err(MysqlError::from)?;
+        let parsed = self.session.parse_and_reset_context_to_prepare(sql).map_err(MysqlError::from)?;
         if classify_transaction_control_stmt(&parsed).is_some() {
             if self.session.vars().enable_prepared_plan_cache() {
                 self.session.warn_skip_prepared_plan_cache(tidb_planner::plan_cacheable_checker::NOT_CACHEABLE_STATEMENT);
@@ -2327,7 +2325,7 @@ impl<'s> ClusterServerSession<'s> {
             self.probe_statement(StatementReadShape::Unknown, &resource_group, |session| {
                 session
                     .prepare_ast_parsed(sql, parsed.clone())
-                    .map_err(map_error)
+                    .map_err(MysqlError::from)
             })?;
         let parameter_count = prepared_ast.parameter_count();
         let kind = self.session.statement_kind_parsed(prepared_ast.statement());
@@ -2344,7 +2342,7 @@ impl<'s> ClusterServerSession<'s> {
             let executor = self
                 .session
                 .compile_statement_for_prepare(prepared_ast.statement())
-                .map_err(map_error)?;
+                .map_err(MysqlError::from)?;
             self.route_for(prepared_ast.statement(), &executor)?;
             self.session.truncate_warnings(warnings_before);
             // Keep ordinary DML's parsed tree as well.  The MySQL binary
@@ -2368,7 +2366,7 @@ impl<'s> ClusterServerSession<'s> {
         // plan-only path does not open or drain an executor.
         let probe: Vec<tidb_datatype::Datum> =
             std::iter::repeat_n(tidb_datatype::Datum::Null, parameter_count).collect();
-        let bound_probe = prepared_ast.bind(&probe).map_err(map_error)?;
+        let bound_probe = prepared_ast.bind(&probe).map_err(MysqlError::from)?;
         let result_columns = match self.session.plan_bound_prepared_columns(bound_probe) {
             Ok(fields) => fields,
             // A variable error (Go's `variable` package) is the statement's
@@ -2378,7 +2376,7 @@ impl<'s> ClusterServerSession<'s> {
                     identity.class() == tidb_terror::TerrorClass::Variable
                 }) =>
             {
-                return Err(map_error(error))
+                return Err(MysqlError::from(error))
             }
             // A query whose metadata cannot be resolved without real values
             // reports none at prepare time, matching the existing wire
@@ -2398,7 +2396,7 @@ impl<'s> ClusterServerSession<'s> {
         mut self,
         statement: &PreparedGeneral,
         values: &[tidb_param::PreparedValue],
-    ) -> Result<GeneralExecuteOutcome<'s>, SqlQueryError> {
+    ) -> Result<GeneralExecuteOutcome<'s>, MysqlError> {
         // Go builds a fresh statement context per statement, so the previous
         // statement's counts (`session.AffectedRows`) end here.
         self.node.ok_packet = WriteOutcome::default();
@@ -2478,7 +2476,7 @@ impl<'s> ClusterServerSession<'s> {
         let schema_version = self
             .session
             .lock_catalog()
-            .map_err(map_error)?
+            .map_err(MysqlError::from)?
             .schema_version();
         // Bind and classify against the catalog and transaction that this
         // execution will use, not the state preceding the statement refresh.
@@ -2508,7 +2506,7 @@ impl<'s> ClusterServerSession<'s> {
             None => self
                 .session
                 .statement_resource_group_sql(statement.sql())
-                .map_err(map_error)?,
+                .map_err(MysqlError::from)?,
         };
         let mut stmt_node_count = effective.and_then(|template| {
             // An EXECUTE counts its prepared statement, whose group is its own.
@@ -2523,7 +2521,7 @@ impl<'s> ClusterServerSession<'s> {
         // before `Compile`'s plan-cache lookup.
         let is_write = match effective {
             Some(template) => self.session.statement_kind_parsed(template) == StmtKind::Write,
-            None => self.session.statement_kind(&sql).map_err(map_error)? == StmtKind::Write,
+            None => self.session.statement_kind(&sql).map_err(MysqlError::from)? == StmtKind::Write,
         };
         if let Some(template) = effective {
             if matches!(template, Stmt::Query(_)) {
@@ -2562,7 +2560,7 @@ impl<'s> ClusterServerSession<'s> {
                 .map(crate::PreparedAst::table_names);
             self.session
                 .update_prepared_tables_for_plan_cache(template, kept)
-                .map_err(map_error)?;
+                .map_err(MysqlError::from)?;
         }
         // Go `ExecuteStmt`'s `ExecBinaryParam`, under the statement context
         // reset above. Its error is the statement's, reported inside the
@@ -2738,7 +2736,7 @@ impl<'s> ClusterServerSession<'s> {
                     session.close_context_of_prepared_stmt();
                 }
                 opened.map_err(|error| {
-                    map_error(prepared_ast.map_or_else(
+                    MysqlError::from(prepared_ast.map_or_else(
                         || error.clone(),
                         |prepared| prepared.schema_change_error(schema_version, error.clone()),
                     ))
@@ -2772,7 +2770,7 @@ impl<'s> ClusterServerSession<'s> {
                         failure.clone(),
                         prepared,
                     )
-                    .map_err(map_error);
+                    .map_err(MysqlError::from);
             }
             if let Some(plan) = &dml_candidate {
                 let template = effective.expect("cacheable prepared DML retains a statement");
@@ -2780,28 +2778,28 @@ impl<'s> ClusterServerSession<'s> {
                     .expect("direct prepared DML has its retained definition");
                 match session.get_plan_from_plan_cache(plan, &params, template, binding.as_ref()) {
                     Ok(Some(cached)) => {
-                        return session.execute_cached_prepared_dml_for(&cached, prepared).map_err(map_error);
+                        return session.execute_cached_prepared_dml_for(&cached, prepared).map_err(MysqlError::from);
                     }
                     // Go `generateNewPlan`'s error is the statement's.
                     Err(failure) => {
                         return session
                             .run_failed_generate_new_plan_for(template, &params, failure, prepared)
-                            .map_err(map_error);
+                            .map_err(MysqlError::from);
                     }
                     // Not cacheable here: the statement compiles as a bound one.
                     Ok(None) => {
                         let bound = tidb_executor::bind_statement(template.clone(), &params)
-                            .map_err(|error| map_error(error.into()))?;
+                            .map_err(|error| MysqlError::from(crate::DriverError::from(error)))?;
                         if let Some(retained) = retained {
-                            session.hand_over_prepared_binding(binding.as_ref(), retained, &params).map_err(map_error)?;
+                            session.hand_over_prepared_binding(binding.as_ref(), retained, &params).map_err(MysqlError::from)?;
                         }
-                        return session.run_parsed_bound_owned_for(bound, prepared).map_err(map_error);
+                        return session.run_parsed_bound_owned_for(bound, prepared).map_err(MysqlError::from);
                     }
                 }
             }
             if let Some(bound) = bound_template.as_ref().cloned() {
                 if let Some(retained) = retained {
-                    session.hand_over_prepared_binding(binding.as_ref(), retained, &params).map_err(map_error)?;
+                    session.hand_over_prepared_binding(binding.as_ref(), retained, &params).map_err(MysqlError::from)?;
                 }
                 session
                     .run_parsed_bound_owned_for(
@@ -2809,14 +2807,14 @@ impl<'s> ClusterServerSession<'s> {
                         prepared_ast
                             .expect("a retained template has its prepared definition"),
                     )
-                    .map_err(map_error)
+                    .map_err(MysqlError::from)
             } else {
                 let prepared = statement
                     .routed_ast()
                     .expect("a statement without a template is a routed one");
                 let bound = tidb_executor::bind_statement(prepared.statement().clone(), &params)
-                    .map_err(|error| map_error(error.into()))?;
-                session.run_parsed_bound_owned_for(bound, prepared).map_err(map_error)
+                    .map_err(|error| MysqlError::from(crate::DriverError::from(error)))?;
+                session.run_parsed_bound_owned_for(bound, prepared).map_err(MysqlError::from)
             }
         });
         let attempt = attempt.map_err(|error| match prepared_ast {
@@ -2881,7 +2879,7 @@ impl<'s> ClusterServerSession<'s> {
     /// `planner.Optimize` -> `allowInReadOnlyMode` (plan-cache hits included).
     #[cold]
     #[inline(never)]
-    fn check_prepared_read_only(&self, statement: &PreparedGeneral) -> Result<(), SqlQueryError> {
+    fn check_prepared_read_only(&self, statement: &PreparedGeneral) -> Result<(), MysqlError> {
         let parsed;
         let prepared = match statement.template().or_else(|| statement.transaction_control()) {
             Some(retained) => Some(retained),
@@ -2892,12 +2890,12 @@ impl<'s> ClusterServerSession<'s> {
         };
         self.session
             .validate_execute_read_only_in_staleness(prepared)
-            .map_err(map_error)?;
+            .map_err(MysqlError::from)?;
         match prepared {
             Some(prepared) => self
                 .session
                 .validate_statement_read_only_mode(prepared)
-                .map_err(map_error),
+                .map_err(MysqlError::from),
             None => Ok(()),
         }
     }
@@ -2927,14 +2925,11 @@ impl<'s> ClusterServerSession<'s> {
 /// schema has moved on since its PREPARE.
 #[cold]
 #[inline(never)]
-fn prepared_schema_change_error(prepared: &crate::PreparedAst, schema_version: u64, error: SqlQueryError) -> SqlQueryError {
-    let driver_error = crate::DriverError::Mysql(
-        tidb_terror::MysqlError::from_parts(error.code, error.state, error.message.clone())
-            .with_identity_opt(error.identity),
-    );
+fn prepared_schema_change_error(prepared: &crate::PreparedAst, schema_version: u64, error: MysqlError) -> MysqlError {
+    let driver_error = tidb_driver_error::DriverError::from(error.clone());
     let mapped = prepared.schema_change_error(schema_version, driver_error);
     if mapped.clone().to_mysql_error().code != error.code {
-        return map_error(mapped);
+        return MysqlError::from(mapped);
     }
     error
 }
@@ -2947,7 +2942,7 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         _sql: &str,
         stmt: &Stmt,
-    ) -> Result<Option<String>, SqlQueryError> {
+    ) -> Result<Option<String>, MysqlError> {
         // Go `LoadDataExec.Open` asks the client for a LOCAL load's file.
         if let Stmt::Dml(dml) = stmt {
             if let tidb_ast::DmlStmt::LoadData(load) = dml.as_ref() {
@@ -2967,7 +2962,7 @@ impl<'s> ClusterServerSession<'s> {
             return Ok(None);
         };
         if statement.path.is_empty() {
-            return Err(SqlQueryError::unknown("Load Stats: file path is empty"));
+            return Err(MysqlError::unknown("Load Stats: file path is empty"));
         }
         Ok(Some(statement.path))
     }
@@ -2976,17 +2971,17 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         _sql: &str,
         stmt: &Stmt,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         // The executor is built against the current schema, as the write
         // door builds every statement.
         self.rebuild_catalog_if_stale();
         if let Stmt::Admin(admin) = stmt {
             if let tidb_ast::AdminStmt::PlanReplayer(replayer) = admin.as_ref() {
                 // Go `PlanReplayerExec.Next` up to `prepare`.
-                return tidb_executor::plan_replayer::PlanReplayerExec::plan_replayer_stmt(&mut *self.session, replayer).map(drop).map_err(map_error);
+                return tidb_executor::plan_replayer::PlanReplayerExec::plan_replayer_stmt(&mut *self.session, replayer).map(drop).map_err(MysqlError::from);
             }
         }
-        self.session.preprocess_load_data_local(stmt).map_err(map_error)
+        self.session.preprocess_load_data_local(stmt).map_err(MysqlError::from)
     }
 
     pub(crate) fn execute_local_infile_parsed(
@@ -2995,7 +2990,7 @@ impl<'s> ClusterServerSession<'s> {
         stmt: &Stmt,
         path: &str,
         file: &std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
-    ) -> Result<WriteOutcome, SqlQueryError> {
+    ) -> Result<WriteOutcome, MysqlError> {
         self.session.clear_statement_message();
         if matches!(stmt, Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::LoadData(_)))
         {
@@ -3017,24 +3012,24 @@ impl<'s> ClusterServerSession<'s> {
         stmt: &Stmt,
         path: &str,
         file: &std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
-    ) -> Result<WriteOutcome, SqlQueryError> {
+    ) -> Result<WriteOutcome, MysqlError> {
         // Go `getDataFromPath`.
         let data = &tidb_executor::load_data::get_data_from_path(&**file, path)
-            .map_err(|error| SqlQueryError::unknown(error.to_string()))?[..];
+            .map_err(|error| MysqlError::unknown(error.to_string()))?[..];
         if plan_replayer_dump_file(stmt).is_some() {
-            tidb_executor::plan_replayer::PlanReplayerExec::handle_plan_replayer_dump(&mut *self.session, data).map_err(map_error)?;
+            tidb_executor::plan_replayer::PlanReplayerExec::handle_plan_replayer_dump(&mut *self.session, data).map_err(MysqlError::from)?;
             return Ok(WriteOutcome::default());
         }
         if plan_replayer_load_file(stmt).is_some() {
             // Go `handlePlanReplayerLoad`.
-            tidb_executor::plan_replayer::PlanReplayerExec::take_plan_replayer_load_info(&mut *self.session).map_err(map_error)?;
+            tidb_executor::plan_replayer::PlanReplayerExec::take_plan_replayer_load_info(&mut *self.session).map_err(MysqlError::from)?;
             if !data.is_empty() {
                 tidb_executor::plan_replayer::PlanReplayerLoad::plan_replayer_load_update(self, data)?;
             }
             return Ok(WriteOutcome::default());
         }
         if prepare_cluster_load_stats_parsed(stmt).is_none() {
-            return Err(SqlQueryError::unknown(
+            return Err(MysqlError::unknown(
                 "statement did not request a client-local file",
             ));
         }
@@ -3046,8 +3041,8 @@ impl<'s> ClusterServerSession<'s> {
     /// The driver session owns the *state* (so `in_transaction` and the
     /// statement's OK-packet status flag agree with the in-process tier); this
     /// adds what the state means for cluster storage.
-    pub(crate) fn control_transaction(&mut self, sql: &str) -> Result<Option<bool>, SqlQueryError> {
-        let stmt = (*self.session).parse_statement(sql).map_err(map_error)?;
+    pub(crate) fn control_transaction(&mut self, sql: &str) -> Result<Option<bool>, MysqlError> {
+        let stmt = (*self.session).parse_statement(sql).map_err(MysqlError::from)?;
         self.control_transaction_parsed(sql, &stmt)
     }
 
@@ -3055,11 +3050,11 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         sql: &str,
         stmt: &Stmt,
-    ) -> Result<Option<bool>, SqlQueryError> {
+    ) -> Result<Option<bool>, MysqlError> {
         // Go `executeStmtImpl`'s `loadCommonGlobalVariablesIfNeeded`.
         self.session
             .load_common_global_variables_if_needed()
-            .map_err(map_error)?;
+            .map_err(MysqlError::from)?;
         // An EXECUTE of a prepared BEGIN, COMMIT or ROLLBACK is that statement.
         let executed = self
             .executed_transaction_control(stmt)
@@ -3094,10 +3089,10 @@ impl<'s> ClusterServerSession<'s> {
     pub(crate) fn execute_write(
         &mut self,
         sql: &str,
-    ) -> Result<Option<WriteOutcome>, SqlQueryError> {
+    ) -> Result<Option<WriteOutcome>, MysqlError> {
         let stmt = (*self.session).parse_statement(sql).map_err(|error| {
             self.session.record_parse_failure(&error);
-            map_error(error)
+            MysqlError::from(error)
         })?;
         self.execute_write_parsed(sql, &stmt)
     }
@@ -3112,7 +3107,7 @@ impl<'s> ClusterServerSession<'s> {
     pub fn execute_internal(
         &mut self,
         sql: &str,
-    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, SqlQueryError> {
+    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, MysqlError> {
         Ok(self.execute_internal_fields(sql)?.0)
     }
 
@@ -3126,7 +3121,7 @@ impl<'s> ClusterServerSession<'s> {
             Vec<Vec<tidb_datatype::Datum>>,
             Vec<tidb_executor::adapter::ResultFieldMetadata>,
         ),
-        SqlQueryError,
+        MysqlError,
     > {
         self.execute_internal_fields_under(None, sql, |fields, _| fields)
     }
@@ -3138,12 +3133,12 @@ impl<'s> ClusterServerSession<'s> {
         context: Option<&tikv_client::trace::TraceContext>,
         sql: &str,
         fields_of: impl FnOnce(Vec<tidb_executor::adapter::ResultFieldMetadata>, &[tidb_datatype::FieldType]) -> F,
-    ) -> Result<(Vec<Vec<tidb_datatype::Datum>>, F), SqlQueryError> {
+    ) -> Result<(Vec<Vec<tidb_datatype::Datum>>, F), MysqlError> {
         crate::session_traceevent::with_internal_trace(context, sql, || {
             let stmt = self
                 .session
                 .parse_at_statement_boundary(sql)
-                .map_err(map_error)?;
+                .map_err(MysqlError::from)?;
             self.execute_internal_stmt(sql, &stmt, fields_of)
         })
     }
@@ -3157,7 +3152,7 @@ impl<'s> ClusterServerSession<'s> {
         sql: &str,
         stmt: &Stmt,
         fields_of: impl FnOnce(Vec<tidb_executor::adapter::ResultFieldMetadata>, &[tidb_datatype::FieldType]) -> F,
-    ) -> Result<(Vec<Vec<tidb_datatype::Datum>>, F), SqlQueryError> {
+    ) -> Result<(Vec<Vec<tidb_datatype::Datum>>, F), MysqlError> {
         // Go `ExecuteInternalStmt` defers SetGoroutineLabels(ctx), including
         // errors and panics. Internal system-table SQL must not replace the
         // enclosing DDL job's profiling identity after it returns.
@@ -3171,7 +3166,7 @@ impl<'s> ClusterServerSession<'s> {
         let Some(mut result) = self.reborrow().execute_stmt(sql, stmt)? else {
             return Ok((Vec::new(), F::default()));
         };
-        let to_sql_error = |error: tidb_terror::MysqlError| SqlQueryError::from(error);
+        let to_sql_error = |error: tidb_terror::MysqlError| error;
         let source = result.source();
         let fields = fields_of(source.fields().map_err(to_sql_error)?, source.field_types());
         let mut rows = Vec::new();
@@ -3193,7 +3188,7 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         sql: &str,
         stmt: &Stmt,
-    ) -> Result<Option<WriteOutcome>, SqlQueryError> {
+    ) -> Result<Option<WriteOutcome>, MysqlError> {
         Ok(match self.run_statement(sql, stmt, false)? {
             Executed::Done(outcome) => Some(outcome),
             Executed::Query(_) | Executed::Trace => None,
@@ -3227,7 +3222,7 @@ impl<'s> ClusterServerSession<'s> {
     /// `ExecuteStmt`'s `validateStatementReadOnlyInStaleness`
     /// (`session.go:2485`), and starts with `checkSEMStmt`, as Go's
     /// `PlanBuilder.Build` does for every statement.
-    fn compile(&mut self, sql: &str, stmt: &Stmt) -> Result<CompiledStatement, SqlQueryError> {
+    fn compile(&mut self, sql: &str, stmt: &Stmt) -> Result<CompiledStatement, MysqlError> {
         // Go `validateStatementInTxn` asks `vars.InTxn()`: a BEGIN, or an
         // autocommit-off transaction once it activated -- not one a
         // statement that read nothing left pending.
@@ -3235,25 +3230,25 @@ impl<'s> ClusterServerSession<'s> {
         self
             .session
             .validate_statement_in_txn(stmt, in_txn)
-            .map_err(map_error)?;
+            .map_err(MysqlError::from)?;
         self
             .session
             .validate_statement_read_only_in_staleness(stmt)
-            .map_err(map_error)?;
+            .map_err(MysqlError::from)?;
         self.compile_validated(sql, stmt)
             .inspect_err(|error| self.session.log_compile_failure(sql, &error.into()))
     }
 
     /// Go `Compiler.Compile` and the executor its plan builds.
-    fn compile_validated(&mut self, sql: &str, stmt: &Stmt) -> Result<CompiledStatement, SqlQueryError> {
+    fn compile_validated(&mut self, sql: &str, stmt: &Stmt) -> Result<CompiledStatement, MysqlError> {
         self
             .session
             .validate_statement_read_only_mode(stmt)
-            .map_err(map_error)?;
+            .map_err(MysqlError::from)?;
         self
             .session
             .check_sem_stmt(sql, stmt)
-            .map_err(map_error)?;
+            .map_err(MysqlError::from)?;
         self.session.restore_statement_variables();
         // Go `buildDDL` builds a CREATE VIEW body, whose non-correlated
         // subqueries `Build` evaluates (`EvalSubqueryFirstRow`), so that one
@@ -3262,13 +3257,13 @@ impl<'s> ClusterServerSession<'s> {
         {
             let resource_group = self.session.current_resource_group().to_owned();
             self.probe_statement(StatementReadShape::Unknown, &resource_group, |session| {
-                session.compile_statement(stmt).map_err(map_error)
+                session.compile_statement(stmt).map_err(MysqlError::from)
             })?
         } else {
             self
                 .session
                 .compile_statement(stmt)
-                .map_err(map_error)?
+                .map_err(MysqlError::from)?
         };
         // An account statement's `SimpleExec` commits the user's transaction
         // after `Compile` ([`Self::run_account_executor`]).
@@ -3316,7 +3311,7 @@ impl<'s> ClusterServerSession<'s> {
         compiled: CompiledStatement,
         sql: &str,
         stmt: &Stmt,
-    ) -> Result<WriteOutcome, SqlQueryError> {
+    ) -> Result<WriteOutcome, MysqlError> {
         match compiled {
             CompiledStatement::StoredState(route) => self.auto_commit_after_stmt(|node| {
                 Ok(node
@@ -3346,10 +3341,10 @@ impl<'s> ClusterServerSession<'s> {
         }
     }
 
-    pub(crate) fn execute(self, sql: &str) -> Result<QueryResult<'s>, SqlQueryError> {
+    pub(crate) fn execute(self, sql: &str) -> Result<QueryResult<'s>, MysqlError> {
         let stmt = (*self.session).parse_statement(sql).map_err(|error| {
             self.session.record_parse_failure(&error);
-            map_error(error)
+            MysqlError::from(error)
         })?;
         self.execute_parsed(sql, &stmt)
     }
@@ -3360,7 +3355,7 @@ impl<'s> ClusterServerSession<'s> {
         mut self,
         sql: &str,
         stmt: &Stmt,
-    ) -> Result<QueryResult<'s>, SqlQueryError> {
+    ) -> Result<QueryResult<'s>, MysqlError> {
         match self.run_statement(sql, stmt, false)? {
             Executed::Done(outcome) => Ok(QueryResult::new(Box::new(
                 crate::domain::pipeline_session::affected_rows_source(outcome.affected_rows),
@@ -3371,7 +3366,7 @@ impl<'s> ClusterServerSession<'s> {
     }
 
     /// Go's `runStmt` for a statement that answers a result set.
-    fn open_query(mut self, sql: &str, stmt: &Stmt) -> Result<QueryResult<'s>, SqlQueryError> {
+    fn open_query(mut self, sql: &str, stmt: &Stmt) -> Result<QueryResult<'s>, MysqlError> {
         if let Stmt::Dml(dml) = stmt {
             if let tidb_ast::DmlStmt::Batch(batch) = dml.as_ref() {
                 return self.run_non_transactional_dml(batch);
@@ -3405,7 +3400,7 @@ impl<'s> ClusterServerSession<'s> {
                 }
                 _ => session.open_record_set_parsed(stmt.clone(), sql),
             }
-            .map_err(map_error)
+            .map_err(MysqlError::from)
         });
         // Go `runStmt`'s `updateTelemetryMetric` after `Exec` opened the
         // record set (once, whatever retries it took), and `ExecuteStmt`'s
@@ -3450,7 +3445,7 @@ impl crate::stored_state_service::AccountService for ClusterAccountService {
         })?;
         let mut session = factory
             .open_system_session()
-            .map_err(sql_query_error_to_driver)?;
+            .map_err(tidb_driver_error::DriverError::from)?;
         // Go's privilege SQL runs under `kv.InternalTxnPrivilege`.
         session.set_internal_request_source(tidb_kv::INTERNAL_TXN_PRIVILEGE);
         Ok(Box::new(AccountSystemSession(session)))
@@ -3507,7 +3502,7 @@ impl NodeRestrictedSql {
         let factory = self.factory.upgrade().ok_or_else(|| {
             tidb_domain_core::sys_session::stats_session_error("cluster session factory is stopped")
         })?;
-        let mut session = factory.open_system_session().map_err(boxed_sql_query_error)?;
+        let mut session = factory.open_system_session().map_err(tidb_sqlexec::SqlExecError::from)?;
         // Go's internal session is a `sysSessionPool` session that
         // `rebuildSysVarCache` ran every GLOBAL `SetGlobal` hook on, so it
         // carries the value `tidb_redact_log`'s hook last stored
@@ -3782,7 +3777,7 @@ fn with_exec_option_of<H, T>(
     let set = |session: &mut Session, name: &str, value: String| {
         session
             .set_session_sys_var(name, value)
-            .map_err(|error| -> tidb_sqlexec::SqlExecError { Box::new(SqlQueryError::from(error.to_mysql_error())) })
+            .map_err(|error| -> tidb_sqlexec::SqlExecError { Box::new(error.to_mysql_error()) })
     };
     let previous = |session: &Session, name: &str| session.vars.get_system(name).unwrap_or_default();
     let original_snapshot = (option.use_cur_session && option.snapshot_ts != 0)
@@ -3888,7 +3883,7 @@ pub(crate) fn execute_internal_under(
     let restricted = std::mem::replace(&mut session.vars.restricted_sql, true);
     let result = session.node_conn().execute_internal_fields_under(sessions::context_trace(context), sql, sessions::stats_result_fields);
     session.vars.restricted_sql = restricted;
-    result.map_err(boxed_sql_query_error)
+    result.map_err(tidb_sqlexec::SqlExecError::from)
 }
 
 /// [`tidb_sqlexec::sql_with_params`] as a SQL executor's result.
@@ -3897,12 +3892,6 @@ pub(crate) fn sql_with_params<'a>(
     arguments: &[tidb_sqlescape::SqlArg<'_>],
 ) -> Result<std::borrow::Cow<'a, str>, tidb_sqlexec::SqlExecError> {
     Ok(tidb_sqlexec::sql_with_params(sql, arguments)?)
-}
-
-/// A statement's failure as a SQL executor's error, which
-/// [`tidb_driver_error::sql_exec_driver_error`] unboxes.
-pub(crate) fn boxed_sql_query_error(error: SqlQueryError) -> tidb_sqlexec::SqlExecError {
-    Box::new(error)
 }
 
 impl crate::user_table::AccountSqlSession for AccountSystemSession {
@@ -3917,7 +3906,7 @@ impl crate::user_table::AccountSqlSession for AccountSystemSession {
         self.0
             .node_conn()
             .execute_internal(sql)
-            .map_err(sql_query_error_to_driver)
+            .map_err(tidb_driver_error::DriverError::from)
     }
 }
 
@@ -3969,12 +3958,8 @@ impl crate::stored_state_service::PendingSysvarChange for ClusterPendingSysvarCh
                     session_pool: pool.as_ref(),
                 },
             )
-            .map_err(sql_query_error_to_driver)
+            .map_err(tidb_driver_error::DriverError::from)
     }
-}
-
-pub(crate) fn sql_query_error_to_driver(error: SqlQueryError) -> tidb_driver_error::DriverError {
-    tidb_driver_error::DriverError::Mysql(error.into())
 }
 
 struct ClusterDdlService {
@@ -4004,7 +3989,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
                 false,
                 &(Arc::new(context.clone()) as tidb_ddl::cluster_ddl::DdlContext),
             )
-            .map_err(sql_query_error_to_driver)
+            .map_err(tidb_driver_error::DriverError::from)
     }
 
     fn create_view(
@@ -4017,7 +4002,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
     ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, tidb_driver_error::DriverError> {
         self.ddl
             .create_view(schema, name, or_replace, info, context)
-            .map_err(sql_query_error_to_driver)
+            .map_err(tidb_driver_error::DriverError::from)
     }
 
     fn do_ddl_job_wrapper(
@@ -4027,7 +4012,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
     ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, tidb_driver_error::DriverError> {
         self.ddl
             .do_ddl_job_wrapper(context, job)
-            .map_err(sql_query_error_to_driver)
+            .map_err(tidb_driver_error::DriverError::from)
     }
 
     fn store_name(&self) -> &'static str {
@@ -4043,7 +4028,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
     ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, tidb_driver_error::DriverError> {
         self.ddl
             .create_materialized_view_shadow_table(schema_id, schema_name, shadow, context)
-            .map_err(sql_query_error_to_driver)
+            .map_err(tidb_driver_error::DriverError::from)
     }
 
     fn drop_materialized_view_shadow_table(
@@ -4054,7 +4039,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
     ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, tidb_driver_error::DriverError> {
         self.ddl
             .drop_materialized_view_shadow_table(schema_name, shadow_name, context)
-            .map_err(sql_query_error_to_driver)
+            .map_err(tidb_driver_error::DriverError::from)
     }
 
     fn refresh_materialized_view_complete_out_of_place_cutover(
@@ -4067,7 +4052,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
     ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, tidb_driver_error::DriverError> {
         self.ddl
             .refresh_materialized_view_complete_out_of_place_cutover(schema_id, schema_name, view_name, args, context)
-            .map_err(sql_query_error_to_driver)
+            .map_err(tidb_driver_error::DriverError::from)
     }
 
     fn execute_ddl(
@@ -4079,7 +4064,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
         let context: tidb_ddl::cluster_ddl::DdlContext = Arc::new(context.clone());
         self.ddl
             .execute_ddl(statement, current_db, &context)
-            .map_err(sql_query_error_to_driver)
+            .map_err(tidb_driver_error::DriverError::from)
     }
 
     fn alter_ddl_job(
@@ -4091,7 +4076,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
         })?;
         let mut session = domain
             .open_system_session()
-            .map_err(sql_query_error_to_driver)?;
+            .map_err(tidb_driver_error::DriverError::from)?;
         // Go `AlterDDLJobExec.Open` releases its system session under
         // `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)`.
         session.set_internal_request_source(tidb_kv::INTERNAL_TXN_DDL);
@@ -4115,7 +4100,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
         })?;
         let mut session = domain
             .open_system_session()
-            .map_err(sql_query_error_to_driver)?;
+            .map_err(tidb_driver_error::DriverError::from)?;
         // Go `CommandDDLJobsExec`'s system session runs under
         // `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)`.
         session.set_internal_request_source(tidb_kv::INTERNAL_TXN_DDL);
@@ -4212,7 +4197,7 @@ impl tidb_executor::trace::TraceExecSession for ClusterServerSession<'_> {
         sql: &str,
         stmt: &Stmt,
     ) -> Result<tidb_executor::trace::TraceChild<'_>, tidb_executor::trace::TraceChildError> {
-        let child_error = |failure: SqlQueryError| tidb_executor::trace::TraceChildError {
+        let child_error = |failure: MysqlError| tidb_executor::trace::TraceChildError {
             code: failure.code,
             message: failure.message,
         };
@@ -4232,7 +4217,7 @@ impl tidb_executor::trace::TraceExecSession for ClusterServerSession<'_> {
 
 /// Go `StatementContext.RedactExecError` of a statement that redacts its
 /// diagnostics, over the error the session reports.
-fn redact_query_error(error: SqlQueryError) -> SqlQueryError {
+fn redact_query_error(mut error: MysqlError) -> MysqlError {
     use tidb_stmtctx::masking_diagnostics::{redact_masking_diagnostic, Redacted, MASKING_DIAGNOSTIC_HIDDEN};
     let code = error
         .identity
@@ -4240,8 +4225,11 @@ fn redact_query_error(error: SqlQueryError) -> SqlQueryError {
         .or((error.code != 1105).then_some(error.code));
     match redact_masking_diagnostic(code, &error.message, true) {
         Redacted::Keep => error,
-        Redacted::Message(message) => SqlQueryError { message, ..error },
-        Redacted::Hidden => SqlQueryError::unknown(MASKING_DIAGNOSTIC_HIDDEN),
+        Redacted::Message(message) => {
+            error.message = message;
+            error
+        }
+        Redacted::Hidden => MysqlError::unknown(MASKING_DIAGNOSTIC_HIDDEN),
     }
 }
 

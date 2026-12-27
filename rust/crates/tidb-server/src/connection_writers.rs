@@ -33,7 +33,6 @@ use crate::resultset::ResultSetOptions;
 use crate::mysql_connection::MysqlConnectionError;
 use crate::mysql_tls::ClientStream;
 use crate::resultset_writer::ResultSetSink;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_terror::MysqlError;
 use tidb_variable::wire_status::WireStatus;
 
@@ -93,14 +92,14 @@ pub(crate) fn write_malformed_packet<O: ConnectionPacketOutput + ?Sized>(
     output: &mut O,
     protocol_41: bool,
 ) -> Result<(), MysqlConnectionError> {
-    write_query_error(output, &SqlQueryError::unknown(tidb_mysql::errors::ERR_MALFORM_PACKET), protocol_41)
+    write_query_error(output, &MysqlError::unknown(tidb_mysql::errors::ERR_MALFORM_PACKET), protocol_41)
 }
 
 /// An error of Go's `mysql.NewErr` / `mysql.NewErrf` as `clientConn.writeError`
 /// answers it: only a `*terror.Error` keeps its code there, so the client
 /// reads 1105 and the error's whole `Error()` text, code and state included.
-pub(crate) fn plain_mysql_error(error: &tidb_mysql::errors::SqlError) -> SqlQueryError {
-    SqlQueryError::unknown(error.to_string())
+pub(crate) fn plain_mysql_error(error: &tidb_mysql::errors::SqlError) -> MysqlError {
+    MysqlError::unknown(error.to_string())
 }
 
 /// Go `TiDBContext.Prepare`: every parameter is described by
@@ -250,22 +249,22 @@ tidb_goruntime::goroutine_local! {
     /// connection is a goroutine, so the slot is the connection's; the
     /// command loop takes it for Go's `command dispatched failed` log once
     /// the command ends.
-    static QUERY_FAILURE: std::cell::RefCell<Option<SqlQueryError>> =
+    static QUERY_FAILURE: std::cell::RefCell<Option<MysqlError>> =
         const { std::cell::RefCell::new(None) };
 }
 
-fn record_query_failure(error: &SqlQueryError) {
+fn record_query_failure(error: &MysqlError) {
     QUERY_FAILURE.with(|slot| *slot.borrow_mut() = Some(error.clone()));
 }
 
 /// Takes the failure the current command wrote, if any.
-pub(crate) fn take_query_failure() -> Option<SqlQueryError> {
+pub(crate) fn take_query_failure() -> Option<MysqlError> {
     QUERY_FAILURE.with(|slot| slot.borrow_mut().take())
 }
 
 pub(crate) fn write_query_error<O: ConnectionPacketOutput + ?Sized>(
     output: &mut O,
-    error: &SqlQueryError,
+    error: &MysqlError,
     protocol_41: bool,
 ) -> Result<(), MysqlConnectionError> {
     write_query_error_at(output, 1, error, protocol_41)
@@ -274,7 +273,7 @@ pub(crate) fn write_query_error<O: ConnectionPacketOutput + ?Sized>(
 pub(crate) fn write_query_error_at<O: ConnectionPacketOutput + ?Sized>(
     output: &mut O,
     sequence: u8,
-    error: &SqlQueryError,
+    error: &MysqlError,
     protocol_41: bool,
 ) -> Result<(), MysqlConnectionError> {
     if !error.is_result_undetermined() {
@@ -287,7 +286,7 @@ pub(crate) fn write_query_error_at<O: ConnectionPacketOutput + ?Sized>(
 pub(crate) fn write_sql_error<O: ConnectionPacketOutput + ?Sized>(
     output: &mut O,
     sequence: u8,
-    error: &SqlQueryError,
+    error: &MysqlError,
     protocol_41: bool,
 ) -> Result<(), MysqlConnectionError> {
     // The undetermined verdict is refused here rather than at each call site,
@@ -312,7 +311,7 @@ pub(crate) fn write_sql_error<O: ConnectionPacketOutput + ?Sized>(
 #[cfg(test)]
 mod query_failure_tests {
     use super::{record_query_failure, take_query_failure};
-    use tidb_store_driver_error::sql_query_error::SqlQueryError;
+    use tidb_terror::MysqlError;
 
     /// Connections share worker threads: a failure one writes while another
     /// waits for its client is the first one's alone.
@@ -321,7 +320,7 @@ mod query_failure_tests {
         let connections: Vec<_> = (0..64_u16)
             .map(|code| {
                 tidb_goruntime::go::spawn(move || {
-                    record_query_failure(&SqlQueryError::new(code, *b"HY000", "refused"));
+                    record_query_failure(&MysqlError::new(code, *b"HY000", "refused"));
                     tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
                     take_query_failure().map(|error| error.code)
                 })

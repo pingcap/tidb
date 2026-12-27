@@ -695,7 +695,7 @@ fn an_explicit_transaction_that_lost_the_race_fails_at_commit() {
 
 /// The `Error` row `SHOW WARNINGS` / `SHOW ERRORS` report after a failure,
 /// followed by the counts `@@warning_count` / `@@error_count` read back.
-fn assert_failure_filed(session: &mut Session, error: &SqlQueryError) {
+fn assert_failure_filed(session: &mut Session, error: &MysqlError) {
     // Go `buildShowWarningsSchema`: `Code` is an UNSIGNED column.
     let row = vec![
         Datum::new_string_datum("Error"),

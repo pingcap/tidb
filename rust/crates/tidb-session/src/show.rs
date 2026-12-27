@@ -383,7 +383,7 @@ impl tidb_executor::admin::AdminExec for Session {
             .ok_or_else(|| DriverError::unsupported("the session has no domain to take a system session from"))?;
         let session = domain
             .open_system_session()
-            .map_err(crate::domain::cluster_session_node::sql_query_error_to_driver)?;
+            .map_err(tidb_driver_error::DriverError::from)?;
         Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(session)))
     }
 

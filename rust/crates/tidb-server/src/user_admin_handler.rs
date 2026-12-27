@@ -150,26 +150,26 @@ struct AdminSession(tidb_session::Session);
 impl AdminSession {
     fn open(domain: Option<&std::sync::Arc<Domain>>) -> Result<Self, String> {
         let domain = domain.ok_or_else(|| "the status server has no domain".to_owned())?;
-        domain.open_system_session().map(Self).map_err(|error| MysqlError::from(error).error_string())
+        domain.open_system_session().map(Self).map_err(|error| error.error_string())
     }
 
     /// Go `ExecuteInternal(ctx, sql, args...)`: the statement's rows.
     fn execute(&mut self, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<tidb_datatype::Datum>>, MysqlError> {
         let sql = tidb_sqlescape::escape_sql_text(sql, args).map_err(|error| MysqlError::unknown(error.to_string()))?;
         let stmt = self.0.parse_at_statement_boundary(&sql).map_err(|error| MysqlError::unknown(error.to_string()))?;
-        let result = self.0.node_conn().execute_stmt(&sql, &stmt).map_err(MysqlError::from)?;
+        let result = self.0.node_conn().execute_stmt(&sql, &stmt)?;
         let mut rows = Vec::new();
         if let Some(mut result) = result {
             let source = result.source();
             loop {
-                let batch = source.next_batch(1024).map_err(MysqlError::from)?;
+                let batch = source.next_batch(1024)?;
                 if batch.is_empty() {
                     break;
                 }
                 rows.extend(batch);
             }
-            source.finish().map_err(MysqlError::from)?;
-            source.close().map_err(MysqlError::from)?;
+            source.finish()?;
+            source.close()?;
         }
         Ok(rows)
     }

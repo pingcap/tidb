@@ -32,7 +32,6 @@ tidb-dxf-execute = { path = "../tidb-dxf-execute" }
 tidb-keyspace = { path = "../tidb-keyspace" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
-tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-stringutil = { path = "../tidb-stringutil" }
 tidb-syssession = { path = "../tidb-syssession" }
 tidb-terror = { path = "../tidb-terror" }

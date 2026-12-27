@@ -44,7 +44,7 @@ impl PendingSysvarChange for UndeterminedSysvarChange {
         _name: &str,
         _stored: &str,
         _pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         Err(undetermined_cluster_commit_error("sysvar change"))
     }
 }
@@ -71,7 +71,7 @@ impl PendingSysvarChange for BackoffSysvarChange {
         _name: &str,
         _stored: &str,
         _pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         // client-go's `BoMaxTsNotSynced` sentinel once its budget runs out.
         Err(commit_error_of(tikv_client::Error::Static(
             tikv_client::error::StaticError::TiKvMaxTimestampNotSynced,

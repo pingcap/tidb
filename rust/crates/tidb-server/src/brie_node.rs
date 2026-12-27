@@ -414,7 +414,7 @@ impl BrDomain {
 
 /// A server error as BR sees it: its code kept (Go's `terror` identity, so
 /// the restore can tell `ErrInvalidDDLJob`).
-fn sql_error(e: tidb_store_driver_error::sql_query_error::SqlQueryError) -> tidb_br::errors::Error {
+fn sql_error(e: tidb_terror::MysqlError) -> tidb_br::errors::Error {
     Arc::new(tidb_terror::TerrorError::compatible(
         tidb_terror::TerrorCode::new(e.code as isize),
         e.message,

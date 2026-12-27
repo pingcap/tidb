@@ -14,7 +14,7 @@ use super::mock_seams::*;
 use crate::domain::configured_user_store::ConfiguredUserStore;
 use crate::domain::resultset_source::ResultSetSource;
 use crate::domain::session_api::{ConnectionCancellation, ConnectionClose};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use sha1::{Digest, Sha1};
 use std::net::SocketAddr;
 use tidb_ast::CiString;
@@ -35,7 +35,7 @@ pub(super) const AUTO_INCREMENT_FLAG: u32 = 1 << 9;
 
 /// The verdict the MySQL front end turns into "close without a packet":
 /// `write_query_error` refuses an undetermined error before writing anything.
-pub(super) fn assert_undetermined_closes_without_packet(query_error: &SqlQueryError) {
+pub(super) fn assert_undetermined_closes_without_packet(query_error: &MysqlError) {
     assert!(
         query_error.is_result_undetermined(),
         "an unknown commit verdict must close the connection"
@@ -49,7 +49,7 @@ pub(super) fn assert_undetermined_closes_without_packet(query_error: &SqlQueryEr
 /// The determinate error the front end writes as one protocol-41 ERR packet:
 /// its code, `#HY000` and the message.
 pub(super) fn assert_query_error_packet(
-    query_error: &SqlQueryError,
+    query_error: &MysqlError,
     expected_code: u16,
     expected_message: &str,
 ) {
@@ -68,13 +68,13 @@ pub(super) fn assert_query_error_packet(
 
 /// The session's error for a commit that failed with client-go's `error`:
 /// `tikvTxn.Commit`'s `extractKeyErr`, then `ToSQLError`.
-pub(super) fn commit_error_of(error: tikv_client::Error) -> SqlQueryError {
+pub(super) fn commit_error_of(error: tikv_client::Error) -> MysqlError {
     let error = tidb_store_driver_txn::txn_error::extract_key_err(Box::new(error));
     tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error)
 }
 
 /// A commit whose response was lost: Go's `ErrResultUndetermined`.
-pub(super) fn undetermined_cluster_commit_error(_subject: &str) -> SqlQueryError {
+pub(super) fn undetermined_cluster_commit_error(_subject: &str) -> MysqlError {
     commit_error_of(tikv_client::Error::UndeterminedError(Box::new(
         tikv_client::Error::StringError("commit response lost".to_owned()),
     )))

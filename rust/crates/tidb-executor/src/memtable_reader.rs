@@ -1012,7 +1012,7 @@ mod restricted_sql_tests {
 
     /// Answers the request source its context carries, or fails with the
     /// statement error it holds.
-    struct SourceEcho(Option<tidb_store_driver_error::sql_query_error::SqlQueryError>);
+    struct SourceEcho(Option<tidb_terror::MysqlError>);
 
     impl tidb_sqlexec::RestrictedSqlExecutor for SourceEcho {
         fn parse_with_params(
@@ -1083,7 +1083,7 @@ mod restricted_sql_tests {
             ]]
         );
 
-        let missing = tidb_store_driver_error::sql_query_error::SqlQueryError::new(
+        let missing = tidb_terror::MysqlError::new(
             1146,
             *b"42S02",
             "Table 'mysql.tidb' doesn't exist",

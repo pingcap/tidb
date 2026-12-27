@@ -205,7 +205,7 @@ impl std::fmt::Display for PreparedStatementError {
 impl std::error::Error for PreparedStatementError {}
 
 /// The error as Go's handlers return it to `clientConn.writeError`.
-impl From<&PreparedStatementError> for tidb_store_driver_error::sql_query_error::SqlQueryError {
+impl From<&PreparedStatementError> for tidb_terror::MysqlError {
     fn from(error: &PreparedStatementError) -> Self {
         use crate::binary_params::BinaryParamError;
         match error {

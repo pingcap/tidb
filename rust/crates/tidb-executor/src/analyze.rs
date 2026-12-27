@@ -1101,8 +1101,7 @@ mod tests {
         let original = crate::MysqlError::from_terror(
             &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL
                 .gen_with_stack("Truncated incorrect date value: '0000-00-00'"),
-        )
-            .from_evaluation();
+        );
         for error in [
             tidb_table::tables::KvTableError::Mysql(original.clone()),
             tidb_table::tables::KvTableError::Storage(tidb_kv::storage::StorageError::Sql(
@@ -1113,7 +1112,6 @@ mod tests {
             assert_eq!(error.to_string(), original.message);
             let delivered = crate::DriverError::from(error).to_mysql_error();
             assert_eq!(delivered, original);
-            assert!(delivered.is_from_evaluation());
         }
         for error in [
             AnalyzeError::Unsupported("unsupported table shape".to_owned()),

@@ -26,7 +26,7 @@ use tidb_meta::transaction::Mutator;
 use tidb_pd_client::EtcdClient;
 use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
 use tidb_sqlescape::SqlArg;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 /// Go `SetGlobalSysVar`'s writer on a TiKV cluster: persists a global
@@ -202,7 +202,7 @@ impl PendingSysvarChange for RealPendingSysvarChange {
         name: &str,
         stored: &str,
         pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         let changed = self.changed_globals(name, stored);
         for (variable, value) in &changed {
             // Go `replaceGlobalVariablesTableValue`.

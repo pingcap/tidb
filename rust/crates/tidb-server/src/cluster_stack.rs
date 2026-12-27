@@ -47,7 +47,7 @@ use tidb_session::domain::real_tikv_node::{
 /// deadlines (tens of seconds), and a request queued past ITS deadline failed
 /// with `timeout_ms: 0` -- the admission-time zero the old constant produced.
 pub(crate) const TRANSACTION_RPC_TIMEOUT: Duration = Duration::from_secs(60);
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 use tidb_session::domain::cluster_session_node::{RealClusterDdl, RealClusterTransactions, CONTROL_PLANE_TIMEOUT};
 use tidb_domain_core::domain::Domain;
@@ -100,7 +100,7 @@ impl ClusterStack {
 /// Go `createStoreDDLOwnerMgrAndDomain`: PD runs the kernel type of this
 /// binary, asked before anything is written to its cluster.
 fn check_kernel_type(pd_http_client: Option<tikv_client::pd_http::Client>) -> Result<(), RunConfiguredNodeError> {
-    let refused = |error: String| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error));
+    let refused = |error: String| RunConfiguredNodeError::Engine(MysqlError::unknown(error));
     let Some(client) = pd_http_client else {
         return Ok(());
     };
@@ -139,7 +139,7 @@ pub fn cluster_session_stack(
         &config.cluster_security,
         &config.global_config.keyspace_name,
     )
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     check_kernel_type(tikv_store.pd_http_client())?;
     // Go `InfoSyncer.initResourceManagerClient(pdCli)`, which
     // `domain.Init` runs before `BootstrapSession` reaches `bootstrap`: the
@@ -159,7 +159,7 @@ pub fn cluster_session_stack(
     // manager shares.
     let etcd_addrs = tikv_store
         .etcd_addrs()
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     let unprefixed_etcd =
         tidb_session::domain::real_tikv_node::connect_etcd_client(config, &etcd_addrs);
     // Go `Domain.Init`: KV, transactions and watches use the opened store's
@@ -177,7 +177,7 @@ pub fn cluster_session_stack(
     tidb_ddl::owner_mgr::start_owner_manager(&keyspace, || {
         tidb_store::new_etcd_cli(&tikv_store, &config.cluster_security)
     })
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     let ddl_owner = tidb_ddl::owner_mgr::get_owner_manager(&keyspace)
         .expect("the DDL owner manager was just started");
     let owner_manager_guard = OwnerManagerGuard(keyspace);
@@ -193,7 +193,7 @@ pub fn cluster_session_stack(
         tikv_store,
         |_| Ok(()),
     )
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;
+    .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string())))?;
     let users = node_accounts(config, global_vars);
     // Go `domain_sysvars.go`: the TSO and follower sysvars tune the store's
     // PD client (`store.GetPDClient().UpdateOption`).
@@ -260,7 +260,7 @@ pub fn cluster_session_stack(
         tidb_session::domain::real_tikv_node::sysvar_reload_interval(config.schema_lease),
         sysvar_publication_fence.clone(),
     )
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;
+    .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string())))?;
     let sysvar_watcher =
         tidb_session::domain::real_tikv_node::spawn_sysvar_watch(etcd.as_deref(), Some(&sysvar_reloader));
     // The reloader's tick is what makes a peer's `GRANT` reach this node at
@@ -291,7 +291,7 @@ pub fn cluster_session_stack(
             )),
         },
     )
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     {
         let config = tidb_config::config_tree::config::get_global_config();
         if config.disaggregated_tiflash && !config.use_auto_scaler {
@@ -314,7 +314,7 @@ pub fn cluster_session_stack(
         Arc::new(tidb_sqlexec::BackgroundContext),
         &factory,
     )
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     // Go `UpdateTableStatsLoop`, after the binding handle: the cache refresh
     // runs on the domain's sessions.
     let (stats_reloader, async_stats_loader) =
@@ -324,7 +324,7 @@ pub fn cluster_session_stack(
         config.stats_lease,
         factory.advanced_sys_session_pool(),
     )
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;
+    .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string())))?;
     factory.attach_login_storage(&users);
     if let Some(runner) = &mut server_info_runner {
         let processes = factory.processes();
@@ -353,11 +353,11 @@ pub fn cluster_session_stack(
                     &tidb_kv::GLOBAL_INNER_TXN_START_TS,
                 ))
             })
-            .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+            .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     }
 
     factory.start_stats_owner(config.stats_lease).map_err(|error| {
-        RunConfiguredNodeError::Engine(SqlQueryError::unknown(format!("campaign stats owner failed: {error}")))
+        RunConfiguredNodeError::Engine(MysqlError::unknown(format!("campaign stats owner failed: {error}")))
     })?;
     factory.start_stats_usage_workers(config.stats_lease);
     let stats_maintenance = tidb_domain_core::domain::stats_maintenance::StatsMaintenanceWorker::start(
@@ -366,13 +366,13 @@ pub fn cluster_session_stack(
         config.schema_lease,
         async_stats_loader.initialization(),
     )
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     factory.start_auto_analyze_worker(config.stats_lease);
     factory.start_analyze_jobs_cleanup_worker(config.stats_lease);
     // Go `BootstrapSession`: the expression push-down and optimizer rule
     // blacklists load before telemetry starts.
     tidb_session::domain::cluster_session_node::load_pushdown_blacklists(&factory)
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     // Go `BootstrapSession`: there is no way to turn telemetry on with the
     // global variable when the configuration disables it.
     if tidb_config::config_tree::config::get_global_config().enable_telemetry {
@@ -417,13 +417,13 @@ pub fn cluster_session_stack(
     // Go `Domain.Start`: load SYSTEM only after normal user-keyspace startup;
     // the serving domain starts in normal mode.
     if tidb_config_kerneltype::is_next_gen() && factory.store_keyspace()!=tidb_keyspace::SYSTEM {
-        factory.load_sys_ks_info_schema().map_err(|error|RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        factory.load_sys_ks_info_schema().map_err(|error|RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     }
     let ttl_job_manager = factory.start_ttl_job_manager();
     // Go master `BootstrapSession`'s `dom.StartMVService()` (outside tests).
     let mv_service = factory
         .start_mv_service()
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     let skipped = render_skipped(factory.boot_skipped_tables());
     let stats_receipt = stats.receipt();
     // The controller stops in the closure, before the authority closes the
@@ -550,7 +550,7 @@ impl ClusterDomain {
 }
 
 fn engine_error(error: impl std::fmt::Display) -> RunConfiguredNodeError {
-    RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string()))
+    RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string()))
 }
 
 /// Go `EnableSplitTableRegion` (config `split-table`): the bootstrap's tables
@@ -926,7 +926,7 @@ fn new_cluster_domain(
             .map_err(engine_error)?;
     let schema_version = startup.schema_meta_version();
     let auto_id_etcd = etcd.clone().ok_or_else(|| {
-        RunConfiguredNodeError::Engine(SqlQueryError::unknown(
+        RunConfiguredNodeError::Engine(MysqlError::unknown(
             "cluster AutoID discovery requires its configured etcd client",
         ))
     })?;
@@ -941,7 +941,7 @@ fn new_cluster_domain(
                 .context_keyspace_id()
                 .unwrap_or(tikv_client::tikv::NULLSPACE_ID),
         )
-        .map_err(|e| RunConfiguredNodeError::Engine(SqlQueryError::unknown(e.to_string())))?,
+        .map_err(|e| RunConfiguredNodeError::Engine(MysqlError::unknown(e.to_string())))?,
     );
     // One registry for the whole domain, so every connection inserting into
     // a table allocates from the one range this node reserved -- Go's
@@ -961,12 +961,12 @@ fn new_cluster_domain(
         config.schema_lease,
         Arc::clone(&node_auto_ids),
     )
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;
+    .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string())))?;
     // Statistics always resolve targets from this published catalog, so the
     // reload loop follows DDL-added tables and changed column types instead of
     // freezing the boot image.
     let stats = tidb_session::domain::real_tikv_node::new_node_stats()
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string())))?;
     // The sysvar half of the same division: a Go peer's `SET GLOBAL` is
     // durable in `mysql.global_variables` the instant it commits, and this
     // reloader is what makes THIS node notice it -- one tick, or one round
@@ -1001,7 +1001,7 @@ fn new_cluster_domain(
     });
     // A failed cluster connection is not a standalone deployment.
     if config.global_config.enable_global_kill && server_etcd.is_none() {
-        return Err(RunConfiguredNodeError::Engine(SqlQueryError::unknown(
+        return Err(RunConfiguredNodeError::Engine(MysqlError::unknown(
             "cluster server identity requires its configured etcd client",
         )));
     }
@@ -1047,7 +1047,7 @@ fn new_cluster_domain(
         Err(error) => {
             // Go GlobalInfoSyncerInit fails startup if initial leased
             // publication fails; serving invisibly also hides GC protection.
-            return Err(RunConfiguredNodeError::Engine(SqlQueryError::unknown(
+            return Err(RunConfiguredNodeError::Engine(MysqlError::unknown(
                 error,
             )));
         }
@@ -1062,7 +1062,7 @@ fn new_cluster_domain(
             )
         })
         .transpose()
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     // Go `initResourceGroupsController`, after the server ID is fetched.
     let resource_groups_controller = tidb_session::domain::resource_groups_controller::init_resource_groups_controller(
         authority.tikv_store(),
@@ -1079,7 +1079,7 @@ fn new_cluster_domain(
         })
     })
     .transpose()
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     let cluster_topology = Arc::new(tidb_domain::cluster_topology::ClusterTopology::new(
         Arc::clone(&server_info),
         discovery,
@@ -1088,13 +1088,13 @@ fn new_cluster_domain(
         Arc::clone(&cluster_topology),
         users.global_vars(),
     )
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;
+    .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string())))?;
     // Go `Domain.Start`: the log backup advancer, outside BR mode.
     let log_backup_advancer = if start_mode == tidb_ddl::StartMode::Br {
         None
     } else {
         crate::log_backup::init_log_backup(authority.tikv_store(), etcd.clone(), &config.cluster_security)
-            .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?
+            .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?
     };
     let stats_owner: Arc<dyn tidb_owner::Manager> = match etcd.clone() {
         Some(client) => Arc::new(tidb_owner::OwnerManager::new(
@@ -1132,7 +1132,7 @@ fn new_cluster_domain(
         Arc::clone(&server_info),
     )
     .map_err(|error| {
-        RunConfiguredNodeError::Engine(SqlQueryError::unknown(format!(
+        RunConfiguredNodeError::Engine(MysqlError::unknown(format!(
             "initialize schema-version syncer failed: {error}"
         )))
     })?;
@@ -1157,7 +1157,7 @@ fn new_cluster_domain(
                 tidb_ddl::schema_sync::mdl_check_look_duration(),
             )
             .map_err(|error| {
-                RunConfiguredNodeError::Engine(SqlQueryError::unknown(format!(
+                RunConfiguredNodeError::Engine(MysqlError::unknown(format!(
                     "start the MDL check loop failed: {error}"
                 )))
             })
@@ -1241,7 +1241,7 @@ fn new_cluster_domain(
     let global_config_keeper =
         tidb_session::domain::global_config_sync::GlobalConfigKeeper::start(Some(authority.tikv_store().clone()))
             .map_err(|error| {
-                RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string()))
+                RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string()))
             })?;
     let analyze: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze> = Arc::new(
         RealClusterAnalyze::new(
@@ -1316,18 +1316,18 @@ fn new_cluster_domain(
     factory.set_stats_lease(config.stats_lease.slow_save_interval());
     let factory = factory.shared();
     tidb_session::domain::cross_ks::install_cross_ks_runtime_factory(&factory,config)
-        .map_err(|error|RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error|RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     tidb_session::domain::cluster_session_node::NodeServices::new(analyze)
     .with_cluster_peer_client(Arc::new(tidb_executor::cluster_peer::ClusterPeerClient::new(
         authority.tikv_store().clone(),
     )))
     .with_cluster_config_client(Arc::new(
         tidb_executor::cluster_config::ClusterConfigClient::new(&config.cluster_security)
-            .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?,
+            .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?,
     ))
     .with_cluster_diagnostics_client(Arc::new(
         tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(&config.cluster_security)
-            .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?,
+            .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?,
     ))
     .bind(&factory);
     // The pool's sessions are the node's, so it is bound once the node's
@@ -1335,7 +1335,7 @@ fn new_cluster_domain(
     ddl_session_pool.bind(&factory);
     cluster_ddl
         .start(start_mode, config.run_ddl)
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     let schema_sync_ack = start_mdl_check_loop(schema_sync_ack)?;
     tidb_session::domain::real_tikv_node::new_privilege_handle(&users, factory.advanced_sys_session_pool());
     Ok(ClusterDomain {

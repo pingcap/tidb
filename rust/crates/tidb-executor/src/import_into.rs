@@ -17,13 +17,7 @@ use tidb_driver_error::DriverError;
 
 /// A failure of `tidb_dxf_importinto`, as the statement's error.
 fn import_error(error: &tidb_dxf_importinto::Error) -> DriverError {
-    if let Some(terror) = error.downcast_ref::<tidb_terror::TerrorError>() {
-        return DriverError::from(terror.clone());
-    }
-    if let Some(mysql) = error.downcast_ref::<tidb_terror::MysqlError>() {
-        return DriverError::from(mysql.clone());
-    }
-    DriverError::from(tidb_terror::MysqlError::unknown(error.to_string()))
+    DriverError::from(tidb_terror::MysqlError::of_cause(&**error))
 }
 
 fn other(error: impl std::fmt::Display) -> DriverError {

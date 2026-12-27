@@ -37,7 +37,7 @@ impl tidb_executor::mview::MvSession for Session {
         let domain = self
             .domain_handle()
             .ok_or_else(|| DriverError::unsupported("the session has no domain to take a system session from"))?;
-        domain.open_system_session().map_err(crate::domain::cluster_session_node::sql_query_error_to_driver)
+        domain.open_system_session().map_err(tidb_driver_error::DriverError::from)
     }
 
     fn can_write_read_only_schema(&self, database: &str) -> bool {
@@ -199,7 +199,7 @@ impl tidb_executor::mview::MvSession for Session {
         &mut self,
         sql: &str,
         stmt: &tidb_ast::Stmt,
-    ) -> Result<(u64, u64), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(u64, u64), tidb_terror::MysqlError> {
         self.node_conn().run_ordinary_write(sql, stmt)
     }
 

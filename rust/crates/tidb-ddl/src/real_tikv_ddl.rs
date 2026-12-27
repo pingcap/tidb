@@ -46,7 +46,7 @@ use tidb_ddl_build::plan_error::DdlPlanError;
 
 use tidb_store_driver_txn::cluster_table_storage::{LockKeysOutcome, SessionTransaction};
 use tidb_ddl_jobsubmit::finish_insert_attempt;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 
 pub(crate) mod add_index_reorg;
@@ -199,11 +199,11 @@ pub enum ClusterDdlError {
         /// The version this statement planned to produce.
         planned_version: i64,
         /// The conflict, as the store reported it.
-        error: SqlQueryError,
+        error: MysqlError,
     },
     /// A determinate commit failure with the exact driver error identity Go
     /// exposes through `ToTiDBErr`.
-    Commit(SqlQueryError),
+    Commit(MysqlError),
     /// Publication reached a terminal state that is not a commit, so the
     /// catalog change cannot be reported as done.
     NotCommitted(String),
@@ -217,7 +217,7 @@ pub enum ClusterDdlError {
     /// built, so the change was abandoned before anything was published.
     Backfill(DdlPlanError),
     /// An index value failed evaluation or violated a SQL constraint.
-    IndexBackfill(SqlQueryError),
+    IndexBackfill(MysqlError),
     /// A CHECK schema phase is durable but not yet acknowledged by every
     /// registered node, so advancing would violate the two-version invariant.
     SchemaSync(String),
@@ -443,7 +443,7 @@ pub trait IndexBackfiller: Sync {
         _plan: &tidb_ddl_build::session_pool::ForeignKeyCheck,
         _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         Err(foreign_key_check_unavailable())
     }
 
@@ -455,10 +455,10 @@ pub trait IndexBackfiller: Sync {
         _plan: &ExchangePartitionValidation,
         _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
-    ) -> Result<(), SqlQueryError> {
-        Err(SqlQueryError::from(tidb_terror::MysqlError::unknown(
+    ) -> Result<(), MysqlError> {
+        Err(tidb_terror::MysqlError::unknown(
             "this path cannot validate an exchanged partition's rows",
-        )))
+        ))
     }
 
     /// Go `checkCacheTableSize` for an `ALTER TABLE ... CACHE`: the table's
@@ -468,7 +468,7 @@ pub trait IndexBackfiller: Sync {
         _table: &tidb_model::TableInfo,
         _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         Err(cache_table_check_unavailable())
     }
 
@@ -482,10 +482,10 @@ pub trait IndexBackfiller: Sync {
         _schema: &str,
         _table: &tidb_model::TableInfo,
         _column_id: i64,
-    ) -> Result<bool, SqlQueryError> {
-        Err(SqlQueryError::from(tidb_terror::MysqlError::unknown(
+    ) -> Result<bool, MysqlError> {
+        Err(tidb_terror::MysqlError::unknown(
             "this path cannot read a table's rows",
-        )))
+        ))
     }
 
     /// Runs one ADD INDEX reorganization step over `snapshot`, staging the
@@ -496,10 +496,10 @@ pub trait IndexBackfiller: Sync {
         _work: AddIndexReorgWork<'_>,
         _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
-    ) -> Result<AddIndexReorgAnswer, SqlQueryError> {
-        Err(SqlQueryError::from(tidb_terror::MysqlError::unknown(
+    ) -> Result<AddIndexReorgAnswer, MysqlError> {
+        Err(tidb_terror::MysqlError::unknown(
             "this path cannot reorganize an index",
-        )))
+        ))
     }
 
     /// Go `indexIngestWorker`'s table and index condition checkers, which
@@ -508,10 +508,10 @@ pub trait IndexBackfiller: Sync {
         &self,
         _reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
         _cop_ctx: Arc<tidb_ddl_copr::CopContext>,
-    ) -> Result<Box<dyn IngestChunkEncoder>, SqlQueryError> {
-        Err(SqlQueryError::from(tidb_terror::MysqlError::unknown(
+    ) -> Result<Box<dyn IngestChunkEncoder>, MysqlError> {
+        Err(tidb_terror::MysqlError::unknown(
             "this path cannot encode index entries",
-        )))
+        ))
     }
 
     /// The node's live row-ID allocators, for the `mysql.*` rows the owner
@@ -617,7 +617,7 @@ pub trait IngestChunkEncoder: Send {
         physical_id: i64,
         chunk: &tidb_chunk::chunk::Chunk,
         skip_conditions: bool,
-    ) -> Result<Vec<tidb_ddl_build::table_backfill::IndexKV>, SqlQueryError>;
+    ) -> Result<Vec<tidb_ddl_build::table_backfill::IndexKV>, MysqlError>;
 }
 
 /// See [`IndexBackfiller::reorg_add_index`].
@@ -627,23 +627,23 @@ pub enum AddIndexReorgAnswer {
     /// What a batch did.
     Batch(tidb_ddl_build::backfilling::ReorgBatch),
     /// What a column check found: `None` when every row fits.
-    Checked(Option<SqlQueryError>),
+    Checked(Option<MysqlError>),
     /// A task's actual end key.
     EndKey(Vec<u8>),
 }
 
 /// The default for a backfiller that cannot read a table's stored bytes.
-fn cache_table_check_unavailable() -> SqlQueryError {
-    SqlQueryError::from(tidb_terror::MysqlError::unknown(
+fn cache_table_check_unavailable() -> MysqlError {
+    tidb_terror::MysqlError::unknown(
         "this path cannot measure a table for ALTER TABLE ... CACHE",
-    ))
+    )
 }
 
 /// The default for a backfiller that cannot read a child and its parent.
-fn foreign_key_check_unavailable() -> SqlQueryError {
-    SqlQueryError::from(tidb_terror::MysqlError::unknown(
+fn foreign_key_check_unavailable() -> MysqlError {
+    tidb_terror::MysqlError::unknown(
         "this path cannot check a foreign key's existing rows",
-    ))
+    )
 }
 
 
@@ -2088,7 +2088,7 @@ fn end_step_session(slot: &crate::job_txn::StepSqlSlot) {
 #[must_use]
 pub fn classify_session_ddl_commit_error(
     planned_version: i64,
-    error: SqlQueryError,
+    error: MysqlError,
 ) -> ClusterDdlError {
     if error.is_result_undetermined() {
         return ClusterDdlError::Undetermined(
@@ -2219,10 +2219,10 @@ mod tests {
 
     #[test]
     fn session_ddl_commit_classification_preserves_determinate_errors() {
-        let conflict = SqlQueryError::from(tidb_terror::MysqlError::from_terror(
+        let conflict = tidb_terror::MysqlError::from_terror(
             &tidb_kv::kv_errors::ERR_WRITE_CONFLICT
                 .gen_with_stack("write conflict at schema version key"),
-        ));
+        );
         assert!(matches!(
             classify_session_ddl_commit_error(61, conflict),
             ClusterDdlError::ConcurrentSchemaChange {
@@ -2233,16 +2233,16 @@ mod tests {
 
         // Go `kv.IsTxnRetryableError`: not only a write conflict.
         for proto in [&tidb_kv::kv_errors::ERR_TXN_RETRYABLE, &tidb_kv::kv_errors::ERR_WRITE_CONFLICT_IN_TI_DB] {
-            let retryable = SqlQueryError::from(tidb_terror::MysqlError::from_terror(&proto.gen_with_stack("retry")));
+            let retryable = tidb_terror::MysqlError::from_terror(&proto.gen_with_stack("retry"));
             assert!(matches!(
                 classify_session_ddl_commit_error(61, retryable),
                 ClusterDdlError::ConcurrentSchemaChange { planned_version: 61, .. }
             ));
         }
 
-        let ordinary = SqlQueryError::from(tidb_terror::MysqlError::unknown(
+        let ordinary = tidb_terror::MysqlError::unknown(
             "prewrite transport failed definitively",
-        ));
+        );
         assert!(matches!(
             classify_session_ddl_commit_error(61, ordinary),
             ClusterDdlError::Commit(error)
@@ -2286,18 +2286,16 @@ mod tests {
 
 /// Preserves the one DDL outcome that is not a failure verdict while mapping
 /// every determinate catalog error to its ordinary client diagnostic.
-pub fn cluster_ddl_error(error: ClusterDdlError) -> tidb_store_driver_error::sql_query_error::SqlQueryError {
+pub fn cluster_ddl_error(error: ClusterDdlError) -> tidb_terror::MysqlError {
     match error {
-        ClusterDdlError::Undetermined(_) => tidb_store_driver_error::sql_query_error::SqlQueryError::result_undetermined(),
+        ClusterDdlError::Undetermined(_) => tidb_terror::MysqlError::result_undetermined(),
         ClusterDdlError::Commit(error) => error,
         ClusterDdlError::IndexBackfill(error) => error,
         // The wire triple of the persisted job error, labelled with the Go
         // identity only when the refusal was a Go error (a plain one has none).
-        ClusterDdlError::Plan(error) => tidb_store_driver_error::sql_query_error::SqlQueryError::from(
-            tidb_terror::MysqlError::from_sql_error(error.to_sql_error()),
-        )
+        ClusterDdlError::Plan(error) => tidb_terror::MysqlError::from_sql_error(error.to_sql_error())
         .with_identity(error.identity()),
-        other => tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(other.to_string()),
+        other => tidb_terror::MysqlError::unknown(other.to_string()),
     }
 }
 

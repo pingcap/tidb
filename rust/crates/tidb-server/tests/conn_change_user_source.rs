@@ -24,7 +24,7 @@ use tidb_server::{
     serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation,
     ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext,
 };
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
 const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
@@ -52,7 +52,7 @@ struct Session {
 }
 
 impl QuerySession for Session {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         Ok(tidb_parser::parse(sql).unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
     }
 
@@ -60,7 +60,7 @@ impl QuerySession for Session {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         self.db = sql.strip_prefix("use ").expect("only USE is issued by these tests").to_owned();
         Ok(None)
     }
@@ -69,9 +69,9 @@ impl QuerySession for Session {
         &self.db
     }
 
-    fn select_database(&mut self, name: &str) -> Result<(), SqlQueryError> {
+    fn select_database(&mut self, name: &str) -> Result<(), MysqlError> {
         if self.shared.dropped.lock().unwrap().iter().any(|db| db == name) {
-            return Err(SqlQueryError::unknown(format!("Unknown database '{name}'")));
+            return Err(MysqlError::unknown(format!("Unknown database '{name}'")));
         }
         self.db = name.to_owned();
         self.shared.log.lock().unwrap().push(format!("session {} on {name}", self.id));
@@ -104,7 +104,7 @@ struct RecordingFactory {
 impl QuerySessionFactory for RecordingFactory {
     type Session = Session;
 
-    fn open_session(&self, context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, context: SessionContext) -> Result<Self::Session, MysqlError> {
         let mut contexts = self.contexts.lock().unwrap();
         contexts.push(context);
         Ok(Session { id: contexts.len(), db: String::new(), shared: Arc::clone(&self.shared) })

@@ -463,7 +463,7 @@ fn a_serializable_pessimistic_transaction_reads_and_locks_at_its_start_timestamp
     ] {
         reader.node_conn().execute_write(sql).expect("setup");
     }
-    let conflict = |result: Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>| {
+    let conflict = |result: Result<(), tidb_terror::MysqlError>| {
         let error = result.err().expect("the lock meets a newer commit");
         assert_eq!(error.code, 9007, "{}", error.message);
         assert!(error.message.starts_with("Write conflict, txnStartTS="), "{}", error.message);
@@ -476,7 +476,7 @@ fn a_serializable_pessimistic_transaction_reads_and_locks_at_its_start_timestamp
     conflict(reader.node_conn().execute("SELECT v FROM test.ser WHERE id = 1 FOR UPDATE").and_then(|mut result| {
         crate::domain::resultset_source::ResultSetSource::next_batch(result.source(), 8)
             .map(|_| ())
-            .map_err(|error| tidb_store_driver_error::sql_query_error::SqlQueryError::new(error.code, *b"HY000", &error.message))
+            .map_err(|error| tidb_terror::MysqlError::new(error.code, *b"HY000", &error.message))
     }));
     conflict(reader.node_conn().execute_write("UPDATE test.ser SET v = v + 10 WHERE id = 1").map(|_| ()));
     assert_eq!(displayed(rows(&mut reader, read)), vec![vec!["1"]]);

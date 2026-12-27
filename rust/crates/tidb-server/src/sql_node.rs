@@ -195,7 +195,7 @@ impl ServerClients {
     /// connection opens its session (`SET GLOBAL max_connections` applies).
     pub(crate) fn check_connection_count(
         &self,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         let max_connections = tidb_config::config_tree::config::get_global_config().instance.max_connections;
         // When the value of Instance.MaxConnections is 0, the number of
         // connections is unlimited.
@@ -211,7 +211,7 @@ impl ServerClients {
                     tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
                 ],
             );
-            return Err(tidb_terror::MysqlError::from_terror(&error).into());
+            return Err(tidb_terror::MysqlError::from_terror(&error));
         }
         Ok(())
     }
@@ -1575,7 +1575,7 @@ mod tests {
     use crate::node_config::MemoryArbitratorConfig;
     use std::io::Read;
     use std::net::{IpAddr, Ipv4Addr};
-    use tidb_store_driver_error::sql_query_error::SqlQueryError;
+    use tidb_terror::MysqlError;
 
     #[test]
     fn cluster_lifecycle_batch_disabled_global_kill_uses_simple_ids() {
@@ -1614,7 +1614,7 @@ mod tests {
         struct LostFactory(Arc<tidb_domain::server_id::ServerIdAuthority>);
         impl QuerySessionFactory for LostFactory {
             type Session = UnusedSession;
-            fn open_session(&self, _: SessionContext) -> Result<Self::Session, SqlQueryError> {
+            fn open_session(&self, _: SessionContext) -> Result<Self::Session, MysqlError> {
                 panic!("unclaimed identity must not authenticate a session")
             }
             fn server_identity(&self) -> Option<Arc<tidb_domain::server_id::ServerIdAuthority>> {
@@ -1655,7 +1655,7 @@ mod tests {
     struct UnusedSession;
 
     impl QuerySession for UnusedSession {
-        fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+        fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
             // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -1666,7 +1666,7 @@ mod tests {
             &'a mut self,
             _sql: &str,
             _stmt: &tidb_ast::Stmt,
-        ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+        ) -> Result<Option<QueryResult<'a>>, MysqlError> {
             panic!("the drain regression never completes authentication")
         }
     }
@@ -1676,7 +1676,7 @@ mod tests {
     impl QuerySessionFactory for UnusedFactory {
         type Session = UnusedSession;
 
-        fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+        fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
             panic!("the drain regression never completes authentication")
         }
     }

@@ -17,9 +17,9 @@
 
 use tidb_context::WarningLevel;
 use tidb_executor::sessionctx::SessionContext as _;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
-use super::{map_error, ClusterServerSession};
+use super::{ClusterServerSession};
 
 /// Go `errors.New` / `errors.NewNoStackErrorf` through `AppendWarning`.
 const ER_UNKNOWN_ERROR: u16 = 1105;
@@ -37,16 +37,16 @@ impl tidb_executor::plan_replayer::PlanReplayerLoadSession for ClusterServerSess
         self.session.append_warning(WarningLevel::Warning, ER_UNKNOWN_ERROR, message);
     }
 
-    fn set_load_global_sys_var(&mut self, name: &str, value: String) -> Result<(), SqlQueryError> {
-        self.session.set_global_sys_var(name, value).map_err(map_error)
+    fn set_load_global_sys_var(&mut self, name: &str, value: String) -> Result<(), MysqlError> {
+        self.session.set_global_sys_var(name, value).map_err(MysqlError::from)
     }
 
-    fn execute_nested(&mut self, sql: &str) -> Result<(), SqlQueryError> {
-        let stmt = self.session.parse_at_statement_boundary(sql).map_err(map_error)?;
+    fn execute_nested(&mut self, sql: &str) -> Result<(), MysqlError> {
+        let stmt = self.session.parse_at_statement_boundary(sql).map_err(MysqlError::from)?;
         self.reborrow().execute_stmt(sql, &stmt).map(drop)
     }
 
-    fn load_stats_json(&mut self, json: &tidb_stats_util::JsonTable) -> Result<(), SqlQueryError> {
-        self.stats_statement_service().load_stats(json).map_err(map_error)
+    fn load_stats_json(&mut self, json: &tidb_stats_util::JsonTable) -> Result<(), MysqlError> {
+        self.stats_statement_service().load_stats(json).map_err(MysqlError::from)
     }
 }

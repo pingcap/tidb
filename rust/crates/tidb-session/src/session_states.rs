@@ -371,7 +371,7 @@ impl Session {
                         &[
                             tidb_log::Field::new("name", tidb_log::Value::Str(name.clone())),
                             tidb_log::Field::new("value", tidb_log::Value::Str(value.to_owned())),
-                            tidb_logutil::zap_error(tidb_terror::MysqlError::from(error).error_string()),
+                            tidb_logutil::zap_error(error.error_string()),
                         ],
                     );
                 }

@@ -25,12 +25,10 @@ use crate::domain::cluster_session_node::DomainSessions as _;
 use std::sync::Arc;
 
 use tidb_ast::Stmt;
-use tidb_executor::ddl_exec::map_error;
 
 use super::{ClusterServerSession, Domain};
 use crate::domain::resultset_source::ResultSetSource;
-use crate::txn::driver_error_of;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use crate::{Session, StmtOutput};
 
 /// The domain's test-session hooks (Go `CreateSession4Test` and its siblings).
@@ -47,14 +45,14 @@ pub trait DomainTestSessions {
         &self,
         physical_id: i64,
         available: bool,
-    ) -> Result<(), SqlQueryError>;
+    ) -> Result<(), MysqlError>;
 
     /// Go `session.CreateSession4Test`: a session over this node that no
     /// client logged in. Go's testkit never calls `Auth`, so
     /// `SessionVars.User` stays nil and every privilege request passes; the
     /// session still enters the process list, as testkit registers it with
     /// its mock session manager.
-    fn create_session_4_test(&self, connection_id: u64) -> Result<Session, SqlQueryError>;
+    fn create_session_4_test(&self, connection_id: u64) -> Result<Session, MysqlError>;
 }
 
 impl DomainTestSessions for Domain {
@@ -62,7 +60,7 @@ impl DomainTestSessions for Domain {
         &self,
         physical_id: i64,
         available: bool,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         self.ddl
             .update_table_replica_info(
                 physical_id,
@@ -72,7 +70,7 @@ impl DomainTestSessions for Domain {
             .map(drop)
     }
 
-    fn create_session_4_test(&self, connection_id: u64) -> Result<Session, SqlQueryError> {
+    fn create_session_4_test(&self, connection_id: u64) -> Result<Session, MysqlError> {
         let mut opened = self.open_storage_session(connection_id)?;
         opened.set_restricted_sql(false);
         let guard = self.processes.register(
@@ -136,7 +134,7 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         sql: &str,
     ) -> Result<Option<bool>, tidb_driver_error::DriverError> {
-        self.control_transaction(sql).map_err(driver_error_of)
+        self.control_transaction(sql).map_err(crate::DriverError::from)
     }
 
     /// Go `clientConn.handleQuery` for one statement, read back as the rows a
@@ -146,7 +144,7 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         sql: &str,
     ) -> Result<StmtOutput, tidb_driver_error::DriverError> {
-        let stmt = match self.session.parse_at_statement_boundary(sql).map_err(map_error) {
+        let stmt = match self.session.parse_at_statement_boundary(sql).map_err(MysqlError::from) {
             Ok(stmt) => stmt,
             Err(error) => {
                 self.session.record_parse_failure_coded(
@@ -154,7 +152,7 @@ impl<'s> ClusterServerSession<'s> {
                     error.message.clone(),
                     error.identity,
                 );
-                return Err(driver_error_of(error));
+                return Err(crate::DriverError::from(error));
             }
         };
         self.run_parsed_statement_output(sql, stmt)
@@ -165,7 +163,7 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         sql: &str,
     ) -> Result<(Vec<tidb_executor::adapter::ResultFieldMetadata>, StmtOutput), tidb_driver_error::DriverError> {
-        let stmt = match self.session.parse_at_statement_boundary(sql).map_err(map_error) {
+        let stmt = match self.session.parse_at_statement_boundary(sql).map_err(MysqlError::from) {
             Ok(stmt) => stmt,
             Err(error) => {
                 self.session.record_parse_failure_coded(
@@ -173,7 +171,7 @@ impl<'s> ClusterServerSession<'s> {
                     error.message.clone(),
                     error.identity,
                 );
-                return Err(driver_error_of(error));
+                return Err(crate::DriverError::from(error));
             }
         };
         self.run_parsed_statement_fields(sql, stmt)
@@ -212,7 +210,7 @@ impl<'s> ClusterServerSession<'s> {
         statement: &crate::domain::session_api::PreparedGeneral,
         values: &[tidb_param::PreparedValue],
     ) -> Result<StmtOutput, tidb_driver_error::DriverError> {
-        match self.execute_general(statement, values).map_err(driver_error_of)? {
+        match self.execute_general(statement, values).map_err(crate::DriverError::from)? {
             crate::domain::session_api::GeneralExecuteOutcome::Rows(mut result) => {
                 drain_result(result.source()).map_err(tidb_driver_error::DriverError::Mysql)
             }
@@ -244,7 +242,7 @@ impl<'s> ClusterServerSession<'s> {
         let executed = self
             .reborrow()
             .execute_stmt(sql, &stmt)
-            .map_err(driver_error_of)?
+            .map_err(crate::DriverError::from)?
             .map(|mut result| {
                 drain_result_with_fields(result.source()).map_err(tidb_driver_error::DriverError::Mysql)
             });
@@ -266,7 +264,7 @@ impl<'s> ClusterServerSession<'s> {
             .map(|parked| parked.path.clone());
         if let Some(path) = parked {
             let data = self.session.read_client_local_file(&path)?;
-            self.finish_local_infile(std::sync::Arc::new(data.clone())).map_err(driver_error_of)?;
+            self.finish_local_infile(std::sync::Arc::new(data.clone())).map_err(crate::DriverError::from)?;
         }
         // The outputs the session's own DDL arms give: CREATE TABLE reports
         // whether it created the table (an IF NOT EXISTS that found it leaves
@@ -305,7 +303,7 @@ impl super::NodeConn {
                     session_pool: Some(&pool),
                 },
             )
-            .map_err(driver_error_of)
+            .map_err(crate::DriverError::from)
     }
 
     /// Go testkit's `dom.StatsHandle().UpdateStatsCache(statstypes.CacheUpdate{

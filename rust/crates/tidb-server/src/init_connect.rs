@@ -16,7 +16,7 @@
 //! statements a new connection runs before it is told that it is ready.
 
 use tidb_session::domain::resultset_source::ResultSetSource as _;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 use crate::driver::QuerySession;
 
@@ -30,7 +30,7 @@ pub(crate) fn init_connect<S: QuerySession>(
     connection_id: u64,
     user: &str,
     peer_host: &str,
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     let logger = tidb_logutil::with_conn_id(&tidb_logutil::bg_logger(), connection_id);
     run_init_connect(engine, &logger).map_err(|error| {
         logger.warn(
@@ -49,18 +49,16 @@ pub(crate) fn init_connect<S: QuerySession>(
                 "init_connect command failed".into(),
             ]),
         )
-        .into()
     })
 }
 
-fn run_init_connect<S: QuerySession>(engine: &mut S, logger: &tidb_log::Logger) -> Result<(), SqlQueryError> {
+fn run_init_connect<S: QuerySession>(engine: &mut S, logger: &tidb_log::Logger) -> Result<(), MysqlError> {
     let Some(session) = engine.migration_session() else {
         return Ok(());
     };
     let statements = session
         .vars()
-        .get_global("init_connect")
-        .map_err(tidb_terror::MysqlError::from)?;
+        .get_global("init_connect")?;
     // Go `skipInitConnect`.
     if statements.is_empty() || session.has_dynamic_privilege("CONNECTION_ADMIN", false) {
         return Ok(());

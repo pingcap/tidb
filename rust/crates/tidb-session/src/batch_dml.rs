@@ -30,7 +30,7 @@ use tidb_executor::adapter::HandlePessimisticDml as _;
 use tidb_executor::driver::batch_dml::{BatchDml, BatchDmlVars, BatchTxn};
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_sessiontxn::EnterNewTxnType;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 use crate::statement_lifecycle::{CatalogFollowing, SnapshotSlot, StatementLifecycle};
 use crate::store_session::CommitHooksFactory;
@@ -65,7 +65,7 @@ impl LentTxn {
     /// commits the statement's transaction (`CommitBeforeEnterNewTxn`) and
     /// enters an optimistic one over the latest schema, active; then the
     /// provider's `OnStmtStart`.
-    fn new_txn_in_stmt(&mut self, session: &mut Session) -> Result<(), SqlQueryError> {
+    fn new_txn_in_stmt(&mut self, session: &mut Session) -> Result<(), MysqlError> {
         let latest = session.domain_handle().map(|domain| domain.catalog.latest_schema_meta_version());
         let read_ts = self.read_ts.clone();
         let mut lifecycle = StatementLifecycle {
@@ -105,10 +105,10 @@ impl StatementLifecycle<'_> {
     /// commit in batches (Go `!sessVars.InTxn() && vardef.EnableBatchDML`).
     pub(crate) fn run_lending_txn<T>(
         &mut self,
-        run: &mut impl FnMut(&mut Session) -> Result<T, SqlQueryError>,
+        run: &mut impl FnMut(&mut Session) -> Result<T, MysqlError>,
         resource_group: &str,
         read_ts: &StatementReadTs,
-    ) -> Result<T, SqlQueryError> {
+    ) -> Result<T, MysqlError> {
         if self.txn.explicit().is_some() || self.session.batch_dml_vars().is_none() {
             return run(self.session);
         }
@@ -135,7 +135,7 @@ impl StatementLifecycle<'_> {
         &mut self,
         resource_group: &str,
         read_ts: &StatementReadTs,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         self.attach_txn_footprint();
         self.begin_autocommit_statement_locks(false);
         self.enter_implicit_provider(true, false, resource_group, read_ts);
@@ -189,7 +189,7 @@ impl BatchTxn for Session {
         let mut lent = self.lent_txn.take().expect("a batching statement holds its transaction");
         let entered = lent.new_txn_in_stmt(self);
         self.lent_txn = Some(lent);
-        entered.map_err(|error| DriverError::Mysql(error.into()))
+        entered.map_err(|error| DriverError::Mysql(error))
     }
 
     fn check_latest_schema_read_only(&mut self, database: &str) -> Result<(), DriverError> {

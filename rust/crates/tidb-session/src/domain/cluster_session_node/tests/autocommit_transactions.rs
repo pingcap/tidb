@@ -506,9 +506,9 @@ fn an_autocommit_update_that_loses_the_race_is_retried_at_a_new_read() {
 #[test]
 fn txn_retryable_error_matrix_matches_the_reachable_go_allowlist() {
     let (mut session, _) = open_session();
-    let conflict = SqlQueryError::new(ERR_WRITE_CONFLICT, *b"HY000", "Write conflict");
+    let conflict = MysqlError::new(ERR_WRITE_CONFLICT, *b"HY000", "Write conflict");
     let unavailable =
-        SqlQueryError::new(ERR_REGION_UNAVAILABLE, *b"HY000", "Region is unavailable");
+        MysqlError::new(ERR_REGION_UNAVAILABLE, *b"HY000", "Region is unavailable");
 
     assert!(session
         .node_conn()
@@ -522,7 +522,7 @@ fn txn_retryable_error_matrix_matches_the_reachable_go_allowlist() {
     // Go `isTxnRetryableError`'s other three: `kv.ErrTxnRetryable`,
     // `kv.ErrWriteConflictInTiDB` and `domain.ErrInfoSchemaChanged`.
     for code in [8022, 8005, 8028] {
-        let retryable = SqlQueryError::new(code, *b"HY000", "retryable");
+        let retryable = MysqlError::new(code, *b"HY000", "retryable");
         assert!(session.node_conn().may_retry_autocommit_statement(&retryable, 0, true), "{code}");
     }
     // Go `doCommitWithRetry`: `commitRetryLimit = 0` unless the failed

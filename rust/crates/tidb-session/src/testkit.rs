@@ -250,7 +250,7 @@ impl TestKit {
                 *slot = None;
                 None
             }
-            _ => Some(MysqlError::from_parts(8113, *b"HY000", format!("statement not found, id: {stmt_id}"))),
+            _ => Some(MysqlError::new(8113, *b"HY000", format!("statement not found, id: {stmt_id}"))),
         }
     }
 

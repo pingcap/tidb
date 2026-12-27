@@ -48,9 +48,9 @@ impl AdvisoryLock {
         &mut self,
         sql: &str,
         args: &[tidb_sqlescape::SqlArg<'_>],
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         let escaped = tidb_sqlexec::sql_with_params(sql, args).map_err(|error| {
-            tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(error.to_string())
+            tidb_terror::MysqlError::unknown(error.to_string())
         })?;
         self.session.node_conn().execute_internal(&escaped).map(|_| ())
     }
@@ -73,7 +73,7 @@ impl AdvisoryLock {
         &mut self,
         lock_name: &str,
         timeout_secs: u64,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         use tidb_sqlescape::SqlArg;
         self.execute(
             "SET innodb_lock_wait_timeout = %?",

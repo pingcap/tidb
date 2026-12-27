@@ -459,7 +459,7 @@ fn execute_read_only_txn_query(
     let rows = session
         .execute(ctx, sql, label, &[])
         .map(Option::unwrap_or_default)
-        .map_err(|error| DdlPlanError::from_mysql_error(tidb_store_driver_error::sql_query_error::mysql_error_of(error)))?;
+        .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::of_cause(&*error)))?;
     let mut scan = ReadOnlyTxnScan { sql: sql.to_owned(), rows, warnings: session.session().statement_warnings() };
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterReadOnlyTxnQuery", &mut scan);
     match scan.warnings.first() {

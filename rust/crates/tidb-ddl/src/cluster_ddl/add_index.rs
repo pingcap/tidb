@@ -190,7 +190,7 @@ impl ReorgOutcome {
     pub(super) fn checked(
         outcome: Option<&Self>,
         job_id: i64,
-    ) -> Option<Option<tidb_store_driver_error::sql_query_error::SqlQueryError>> {
+    ) -> Option<Option<tidb_terror::MysqlError>> {
         match outcome {
             Some(Self { job_id: checked, result: ReorgResult::Checked(found), .. }) if *checked == job_id => {
                 Some(found.clone())
@@ -236,7 +236,7 @@ pub enum ReorgResult {
     Interrupted,
     /// A column check ran: `None` when every row fits, else the error Go's
     /// `checkModifyColumnData` answers (`checked == true`).
-    Checked(Option<tidb_store_driver_error::sql_query_error::SqlQueryError>),
+    Checked(Option<tidb_terror::MysqlError>),
     /// Go `getReorgInfo` failed: the next step's own error, which
     /// `countForError` counts and nothing turns into a rollback.
     StepError(DdlPlanError),
@@ -1398,7 +1398,7 @@ fn check_and_build_index_info(
     // Go `checkTooManyIndexes(tblInfo.Indices)` once the new index is
     // appended, counted before the table is touched.
     tidb_ddl_build::table_info_build::check_too_many_indexes(info.indices.len() + 1).map_err(|error| {
-        DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error.into()))
+        DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error))
     })?;
     added.state = SchemaState::NONE;
     allocate_added_index(info, &mut added);

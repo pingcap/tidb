@@ -390,7 +390,7 @@ impl Session {
     /// fallback's error at the Error level -- behind its own.
     pub fn reopen_statement_boundary(
         &mut self,
-        fallback_error: Option<&tidb_store_driver_error::sql_query_error::SqlQueryError>,
+        fallback_error: Option<&tidb_terror::MysqlError>,
     ) {
         let mut carried = self.statement_parse_warnings.clone();
         carried.extend(fallback_error.map(|error| {
@@ -403,7 +403,7 @@ impl Session {
 
     /// Go `StatementContext.AppendError(prevErr)`: the binary protocol's TiFlash
     /// fallback files the timeout after its re-run.
-    pub fn append_statement_error(&mut self, error: &tidb_store_driver_error::sql_query_error::SqlQueryError) {
+    pub fn append_statement_error(&mut self, error: &tidb_terror::MysqlError) {
         self.append_sql_warning(SqlWarn::from_error(
             WarningLevel::Error,
             error.code,

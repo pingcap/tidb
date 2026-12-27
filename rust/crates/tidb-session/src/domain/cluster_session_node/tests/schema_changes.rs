@@ -7,7 +7,7 @@ use super::super::*;
 use super::node_fixture::*;
 use crate::domain::configured_user_store::ConfiguredUserStore;
 use tidb_ddl::real_tikv_ddl::cluster_ddl_error;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_datatype::Datum;
 use tidb_ddl::real_tikv_ddl::classify_session_ddl_commit_error;
 
@@ -34,8 +34,8 @@ impl ClusterDdl for ReportDdl {
         _: tidb_model::DBInfo,
         _: tidb_ddl::OnExist,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute persisted jobs"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute persisted jobs"))
     }
 
     fn create_table_with_info(
@@ -45,8 +45,8 @@ impl ClusterDdl for ReportDdl {
         _: &[tidb_model::InvolvingSchemaInfo],
         _: tidb_ddl::CreateTableConfig,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute persisted jobs"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute persisted jobs"))
     }
 
     fn batch_create_table_with_info(
@@ -55,8 +55,8 @@ impl ClusterDdl for ReportDdl {
         _: Vec<tidb_model::TableInfo>,
         _: tidb_ddl::CreateTableConfig,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute persisted jobs"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute persisted jobs"))
     }
 
     fn create_placement_policy_with_info(
@@ -64,8 +64,8 @@ impl ClusterDdl for ReportDdl {
         _: tidb_model::PolicyInfo,
         _: tidb_ddl::OnExist,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute persisted jobs"))
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown("the mock catalog writer does not execute persisted jobs"))
     }
 
     fn update_table_replica_info(
@@ -73,7 +73,7 @@ impl ClusterDdl for ReportDdl {
         _: i64,
         _: bool,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -82,7 +82,7 @@ impl ClusterDdl for ReportDdl {
         statement: &tidb_ast::AlterTableStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let Expected::AlterTable(expected) = &self.expected else {
             panic!("unexpected ALTER TABLE: {statement:?}");
         };
@@ -96,7 +96,7 @@ impl ClusterDdl for ReportDdl {
         _: &str,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -108,7 +108,7 @@ impl ClusterDdl for ReportDdl {
         _: bool,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -117,7 +117,7 @@ impl ClusterDdl for ReportDdl {
         _: &tidb_ast::DropIndexStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -126,7 +126,7 @@ impl ClusterDdl for ReportDdl {
         _: &tidb_ast::CreateIndexStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -139,7 +139,7 @@ impl ClusterDdl for ReportDdl {
         _: bool,
         _: bool,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -148,7 +148,7 @@ impl ClusterDdl for ReportDdl {
         _: &str,
         _: &[tidb_ast::DatabaseOption],
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -156,7 +156,7 @@ impl ClusterDdl for ReportDdl {
         &self,
         _: &tidb_ast::DropPlacementPolicyStmt,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -164,7 +164,7 @@ impl ClusterDdl for ReportDdl {
         &self,
         _: &tidb_ast::AlterPlacementPolicyStmt,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -172,7 +172,7 @@ impl ClusterDdl for ReportDdl {
         &self,
         _: &tidb_ast::CreatePlacementPolicyStmt,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -183,7 +183,7 @@ impl ClusterDdl for ReportDdl {
         _: &str,
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -193,7 +193,7 @@ impl ClusterDdl for ReportDdl {
         _: i64,
         _: i64,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -202,7 +202,7 @@ impl ClusterDdl for ReportDdl {
         _: &[tidb_ast::TableLock],
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests take no table lock")
     }
 
@@ -210,7 +210,7 @@ impl ClusterDdl for ReportDdl {
         &self,
         unlock_tables: Vec<tidb_model::TableLockTpInfo>,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         assert!(unlock_tables.is_empty(), "these tests take no table lock");
         Ok(ClusterDdlReport::AlreadySatisfied { detail: "no table is locked".into(), warnings: Vec::new() })
     }
@@ -220,7 +220,7 @@ impl ClusterDdl for ReportDdl {
         _: &[tidb_ast::NamePath],
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests take no table lock")
     }
 
@@ -229,7 +229,7 @@ impl ClusterDdl for ReportDdl {
         _: &tidb_ast::CreateMaskingPolicyStmt,
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests create no masking policy")
     }
 
@@ -238,7 +238,7 @@ impl ClusterDdl for ReportDdl {
         _: &tidb_ast::CreateMaterializedViewLogStmt,
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests create no materialized view log")
     }
 
@@ -247,7 +247,7 @@ impl ClusterDdl for ReportDdl {
         _: &tidb_ast::AlterMaterializedViewStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests alter no materialized view")
     }
 
@@ -256,7 +256,7 @@ impl ClusterDdl for ReportDdl {
         _: &tidb_ast::DropMaterializedViewStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests drop no materialized view")
     }
 
@@ -265,7 +265,7 @@ impl ClusterDdl for ReportDdl {
         _: &tidb_ast::CreateMaterializedViewStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests create no materialized view")
     }
 
@@ -274,7 +274,7 @@ impl ClusterDdl for ReportDdl {
         _: &tidb_ast::AlterMaterializedViewLogStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests alter no materialized view log")
     }
 
@@ -283,7 +283,7 @@ impl ClusterDdl for ReportDdl {
         _: &tidb_ast::DropMaterializedViewLogStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests drop no materialized view log")
     }
 
@@ -294,7 +294,7 @@ impl ClusterDdl for ReportDdl {
         _: bool,
         _: &tidb_model::TableInfo,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -302,8 +302,8 @@ impl ClusterDdl for ReportDdl {
         &self,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
         _: tidb_ddl::JobWrapper,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown(
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        Err(MysqlError::unknown(
             "the mock catalog writer does not execute persisted jobs",
         ))
     }
@@ -313,7 +313,7 @@ impl ClusterDdl for ReportDdl {
         statement: &tidb_ast::DropTableStmt,
         current_db: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let Expected::DropTables(expected) = &self.expected else {
             panic!("unexpected DROP TABLE: {statement:?}");
         };
@@ -335,7 +335,7 @@ impl ClusterDdl for ReportDdl {
         _: &tidb_ast::DropSequenceStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -344,7 +344,7 @@ impl ClusterDdl for ReportDdl {
         _: &tidb_ast::RenameTableStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -354,7 +354,7 @@ impl ClusterDdl for ReportDdl {
         _: bool,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -363,7 +363,7 @@ impl ClusterDdl for ReportDdl {
         _: &str,
         _: bool,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
@@ -372,7 +372,7 @@ impl ClusterDdl for ReportDdl {
         statement: &tidb_ast::CreateTableStmt,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, current_db, context);
         panic!("this fixture reports DROP statements only")
     }
@@ -382,7 +382,7 @@ impl ClusterDdl for ReportDdl {
         statement: &tidb_ast::CreateSequenceStmt,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, current_db, context);
         panic!("this fixture reports DROP statements only")
     }
@@ -392,7 +392,7 @@ impl ClusterDdl for ReportDdl {
         statement: &tidb_ast::AlterSequenceStmt,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, current_db, context);
         panic!("this fixture reports DROP statements only")
     }
@@ -402,7 +402,7 @@ impl ClusterDdl for ReportDdl {
         statement: &tidb_ast::RepairTableStmt,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, current_db, context);
         panic!("this fixture reports DROP statements only")
     }
@@ -412,7 +412,7 @@ impl ClusterDdl for ReportDdl {
         statement: &[tidb_ast::Name],
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, current_db, context);
         panic!("this fixture reports DROP statements only")
     }
@@ -423,13 +423,13 @@ impl ClusterDdl for ReportDdl {
         if_not_exists: bool,
         options: &[tidb_ast::DatabaseOption],
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (name, if_not_exists, options, context);
         panic!("this fixture reports DROP statements only")
     }
 
     // A cluster without TiFlash stores.
-    fn tiflash_store_count(&self) -> Result<u64, SqlQueryError> {
+    fn tiflash_store_count(&self) -> Result<u64, MysqlError> {
         Ok(0)
     }
 }
@@ -522,7 +522,7 @@ fn ddl_reports_preserve_warning_order_levels_and_statement_lifetime() {
     assert_eq!(node.catalog.get_latest().schema_meta_version(), 11);
 }
 
-struct UndeterminedDdl(SqlQueryError);
+struct UndeterminedDdl(MysqlError);
 
 impl ClusterDdl for UndeterminedDdl {
     fn create_schema_with_info(
@@ -530,7 +530,7 @@ impl ClusterDdl for UndeterminedDdl {
         _: tidb_model::DBInfo,
         _: tidb_ddl::OnExist,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         Err(self.0.clone())
     }
 
@@ -541,7 +541,7 @@ impl ClusterDdl for UndeterminedDdl {
         _: &[tidb_model::InvolvingSchemaInfo],
         _: tidb_ddl::CreateTableConfig,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         Err(self.0.clone())
     }
 
@@ -551,7 +551,7 @@ impl ClusterDdl for UndeterminedDdl {
         _: Vec<tidb_model::TableInfo>,
         _: tidb_ddl::CreateTableConfig,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         Err(self.0.clone())
     }
 
@@ -560,7 +560,7 @@ impl ClusterDdl for UndeterminedDdl {
         _: tidb_model::PolicyInfo,
         _: tidb_ddl::OnExist,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         Err(self.0.clone())
     }
 
@@ -569,7 +569,7 @@ impl ClusterDdl for UndeterminedDdl {
         _: i64,
         _: bool,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         Err(self.0.clone())
     }
 
@@ -578,7 +578,7 @@ impl ClusterDdl for UndeterminedDdl {
         statement: &tidb_ast::AlterTableStmt,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, current_db, context);
         Err(self.0.clone())
     }
@@ -589,7 +589,7 @@ impl ClusterDdl for UndeterminedDdl {
         new_name: &str,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (name, new_name, current_db, context);
         Err(self.0.clone())
     }
@@ -602,7 +602,7 @@ impl ClusterDdl for UndeterminedDdl {
         flashback: bool,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (table, job_id, new_name, flashback, current_db, context);
         Err(self.0.clone())
     }
@@ -612,7 +612,7 @@ impl ClusterDdl for UndeterminedDdl {
         statement: &tidb_ast::DropIndexStmt,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, current_db, context);
         Err(self.0.clone())
     }
@@ -622,7 +622,7 @@ impl ClusterDdl for UndeterminedDdl {
         statement: &tidb_ast::CreateIndexStmt,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, current_db, context);
         Err(self.0.clone())
     }
@@ -636,7 +636,7 @@ impl ClusterDdl for UndeterminedDdl {
         reset_available: bool,
         hypo: bool,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (schema, table, count, labels, reset_available, hypo, context);
         Err(self.0.clone())
     }
@@ -646,7 +646,7 @@ impl ClusterDdl for UndeterminedDdl {
         name: &str,
         options: &[tidb_ast::DatabaseOption],
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (name, options, context);
         Err(self.0.clone())
     }
@@ -655,7 +655,7 @@ impl ClusterDdl for UndeterminedDdl {
         &self,
         statement: &tidb_ast::DropPlacementPolicyStmt,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, context);
         Err(self.0.clone())
     }
@@ -664,7 +664,7 @@ impl ClusterDdl for UndeterminedDdl {
         &self,
         statement: &tidb_ast::AlterPlacementPolicyStmt,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, context);
         Err(self.0.clone())
     }
@@ -673,7 +673,7 @@ impl ClusterDdl for UndeterminedDdl {
         &self,
         statement: &tidb_ast::CreatePlacementPolicyStmt,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, context);
         Err(self.0.clone())
     }
@@ -685,7 +685,7 @@ impl ClusterDdl for UndeterminedDdl {
         involved_db: &str,
         involved_table: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (schema_id, table_id, involved_db, involved_table, context);
         Err(self.0.clone())
     }
@@ -696,7 +696,7 @@ impl ClusterDdl for UndeterminedDdl {
         schema_id: i64,
         table_id: i64,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (table_mode, schema_id, table_id, context);
         Err(self.0.clone())
     }
@@ -706,7 +706,7 @@ impl ClusterDdl for UndeterminedDdl {
         _: &[tidb_ast::TableLock],
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests take no table lock")
     }
 
@@ -714,7 +714,7 @@ impl ClusterDdl for UndeterminedDdl {
         &self,
         unlock_tables: Vec<tidb_model::TableLockTpInfo>,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         assert!(unlock_tables.is_empty(), "these tests take no table lock");
         Ok(ClusterDdlReport::AlreadySatisfied { detail: "no table is locked".into(), warnings: Vec::new() })
     }
@@ -724,7 +724,7 @@ impl ClusterDdl for UndeterminedDdl {
         _: &[tidb_ast::NamePath],
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests take no table lock")
     }
 
@@ -733,7 +733,7 @@ impl ClusterDdl for UndeterminedDdl {
         _: &tidb_ast::CreateMaskingPolicyStmt,
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests create no masking policy")
     }
 
@@ -742,7 +742,7 @@ impl ClusterDdl for UndeterminedDdl {
         _: &tidb_ast::CreateMaterializedViewLogStmt,
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests create no materialized view log")
     }
 
@@ -751,7 +751,7 @@ impl ClusterDdl for UndeterminedDdl {
         _: &tidb_ast::AlterMaterializedViewStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests alter no materialized view")
     }
 
@@ -760,7 +760,7 @@ impl ClusterDdl for UndeterminedDdl {
         _: &tidb_ast::DropMaterializedViewStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests drop no materialized view")
     }
 
@@ -769,7 +769,7 @@ impl ClusterDdl for UndeterminedDdl {
         _: &tidb_ast::CreateMaterializedViewStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests create no materialized view")
     }
 
@@ -778,7 +778,7 @@ impl ClusterDdl for UndeterminedDdl {
         _: &tidb_ast::AlterMaterializedViewLogStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests alter no materialized view log")
     }
 
@@ -787,7 +787,7 @@ impl ClusterDdl for UndeterminedDdl {
         _: &tidb_ast::DropMaterializedViewLogStmt,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests drop no materialized view log")
     }
 
@@ -798,7 +798,7 @@ impl ClusterDdl for UndeterminedDdl {
         or_replace: bool,
         info: &tidb_model::TableInfo,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (schema, name, or_replace, info, context);
         Err(self.0.clone())
     }
@@ -807,7 +807,7 @@ impl ClusterDdl for UndeterminedDdl {
         &self,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
         _: tidb_ddl::JobWrapper,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         Err(self.0.clone())
     }
 
@@ -816,7 +816,7 @@ impl ClusterDdl for UndeterminedDdl {
         statement: &tidb_ast::DropTableStmt,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, current_db, context);
         Err(self.0.clone())
     }
@@ -825,7 +825,7 @@ impl ClusterDdl for UndeterminedDdl {
         statement: &tidb_ast::DropSequenceStmt,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, current_db, context);
         Err(self.0.clone())
     }
@@ -834,7 +834,7 @@ impl ClusterDdl for UndeterminedDdl {
         statement: &tidb_ast::RenameTableStmt,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, current_db, context);
         Err(self.0.clone())
     }
@@ -844,7 +844,7 @@ impl ClusterDdl for UndeterminedDdl {
         if_exists: bool,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (names, if_exists, current_db, context);
         Err(self.0.clone())
     }
@@ -853,7 +853,7 @@ impl ClusterDdl for UndeterminedDdl {
         name: &str,
         if_exists: bool,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (name, if_exists, context);
         Err(self.0.clone())
     }
@@ -863,7 +863,7 @@ impl ClusterDdl for UndeterminedDdl {
         statement: &tidb_ast::CreateTableStmt,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, current_db, context);
         Err(self.0.clone())
     }
@@ -873,7 +873,7 @@ impl ClusterDdl for UndeterminedDdl {
         statement: &tidb_ast::CreateSequenceStmt,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, current_db, context);
         Err(self.0.clone())
     }
@@ -883,7 +883,7 @@ impl ClusterDdl for UndeterminedDdl {
         statement: &tidb_ast::AlterSequenceStmt,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, current_db, context);
         Err(self.0.clone())
     }
@@ -893,7 +893,7 @@ impl ClusterDdl for UndeterminedDdl {
         statement: &tidb_ast::RepairTableStmt,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, current_db, context);
         Err(self.0.clone())
     }
@@ -903,7 +903,7 @@ impl ClusterDdl for UndeterminedDdl {
         statement: &[tidb_ast::Name],
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, current_db, context);
         Err(self.0.clone())
     }
@@ -914,13 +914,13 @@ impl ClusterDdl for UndeterminedDdl {
         if_not_exists: bool,
         options: &[tidb_ast::DatabaseOption],
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
-    ) -> Result<ClusterDdlReport, SqlQueryError> {
+    ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (name, if_not_exists, options, context);
         Err(self.0.clone())
     }
 
     // A cluster without TiFlash stores.
-    fn tiflash_store_count(&self) -> Result<u64, SqlQueryError> {
+    fn tiflash_store_count(&self) -> Result<u64, MysqlError> {
         Ok(0)
     }
 }

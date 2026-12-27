@@ -27,7 +27,7 @@ impl ClusterServerSession<'_> {
     ///
     /// A read of the prefetched keys failed, or the lock wait was
     /// interrupted; any other lock failure is only logged, as Go's.
-    pub fn prefetch_point_plan_keys(&mut self, statements: &[String], sqls: &str) -> Result<(), SqlQueryError> {
+    pub fn prefetch_point_plan_keys(&mut self, statements: &[String], sqls: &str) -> Result<(), MysqlError> {
         self.session.prefetched_point_plans.clear();
         let Some(transaction) = self.node.txn.explicit() else {
             return Ok(());
@@ -74,7 +74,7 @@ impl ClusterServerSession<'_> {
                 .with_planning_catalog(|catalog| {
                     tidb_executor::driver::prefetch_point_plan_keys(&stmt, catalog, &current_db, &ctx)
                 })
-                .map_err(sql_query_error)?;
+                .map_err(MysqlError::from)?;
             point_plans.push(std::sync::Arc::new(point_plan));
             if let Some((idx, row)) = keys {
                 idx_keys.extend(idx);
@@ -88,15 +88,15 @@ impl ClusterServerSession<'_> {
             return Ok(());
         }
         let transaction = self.node.txn.explicit().expect("checked above");
-        let mut snapshot = transaction.snapshot().map_err(SqlQueryError::unknown)?;
+        let mut snapshot = transaction.snapshot().map_err(MysqlError::unknown)?;
         set_resource_group_tagger_for_multi_stmt_prefetch(snapshot.as_mut(), sqls);
         let to_keys = |keys: &[Vec<u8>]| keys.iter().cloned().map(tidb_kv::Key::from_bytes).collect::<Vec<_>>();
         let idx_vals = snapshot
             .batch_get(&to_keys(&idx_keys))
-            .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
+            .map_err(|error| MysqlError::unknown(error.to_string()))?;
         for (idx_key, idx_val) in idx_vals {
             let handle = tidb_tablecodec::decode_handle_in_index_value(&idx_val)
-                .map_err(|error| SqlQueryError::unknown(format!("{error:?}")))?;
+                .map_err(|error| MysqlError::unknown(format!("{error:?}")))?;
             let Some(handle) = handle else {
                 continue;
             };
@@ -117,7 +117,7 @@ impl ClusterServerSession<'_> {
             if let Err(error) = locked {
                 if matches!(&error, tidb_kv::storage::StorageError::Sql(error) if error.code == tidb_errno::errcode::ErrQueryInterrupted)
                 {
-                    return Err(SqlQueryError::unknown(error.to_string()));
+                    return Err(MysqlError::unknown(error.to_string()));
                 }
                 // Suppress the lock error, we are not going to handle it
                 // here for simplicity.
@@ -129,7 +129,7 @@ impl ClusterServerSession<'_> {
         } else {
             snapshot
                 .batch_get(&to_keys(&row_keys))
-                .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
+                .map_err(|error| MysqlError::unknown(error.to_string()))?;
         }
         Ok(())
     }

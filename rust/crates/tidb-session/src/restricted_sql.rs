@@ -223,9 +223,7 @@ impl Session {
                     self.execute_statement(sql)
                         .map_err(|error| -> tidb_sqlexec::SqlExecError {
                             Box::new(
-                                tidb_store_driver_error::sql_query_error::SqlQueryError::from(
-                                    error.to_mysql_error(),
-                                ),
+                                error.to_mysql_error(),
                             )
                         })?;
                 let crate::StmtOutput::Rows { columns, rows } = output else {
@@ -270,7 +268,7 @@ impl RestrictedSqlExecutor for SessionRestrictedSql<'_> {
             session.parse_statement(&sql)
         };
         statement.map_err(|error| -> tidb_sqlexec::SqlExecError {
-            Box::new(tidb_store_driver_error::sql_query_error::SqlQueryError::from(error.to_mysql_error()))
+            Box::new(error.to_mysql_error())
         })
     }
 

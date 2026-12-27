@@ -33,7 +33,7 @@ use tidb_kv::region_map::RegionStore;
 use tidb_ddl_build::plan_error::DdlPlanError;
 
 use super::add_index_reorg::{reorg_fn_error, reorg_sql_error};
-use super::{ClusterDdlError, SqlQueryError};
+use super::{ClusterDdlError, MysqlError};
 
 /// Go `backfillTaskChanSize`.
 pub(super) const BACKFILL_TASK_CHAN_SIZE: usize = 128;
@@ -63,7 +63,7 @@ pub(super) enum BatchStep {
     /// The job is no longer runnable (Go `isReorgRunnable`).
     Interrupted,
     /// The reorganization's own SQL failure.
-    Failed(SqlQueryError),
+    Failed(MysqlError),
 }
 
 /// How a physical table's backfill ended.
@@ -834,7 +834,7 @@ mod tests {
             );
             tidb_goruntime::proc::sleep(Duration::from_millis(20));
             if start == b"f" && end == b"j" {
-                return Ok(BatchStep::Failed(SqlQueryError::from(tidb_terror::MysqlError::unknown("dup"))));
+                return Ok(BatchStep::Failed(tidb_terror::MysqlError::unknown("dup")));
             }
             Ok(BatchStep::Advanced { next_key: end.to_vec(), done: true, scanned: 1, added: 1, row_count: 1, batch_warnings: Vec::new() })
         };

@@ -71,7 +71,7 @@ use tidb_store_driver_txn::cluster_table_storage::{
     LockKeysOutcome, MaxTsSnapshot,
     PreparedStatementSnapshot, SessionTransaction, StatementSnapshot,
 };
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::ClusterSnapshot;
@@ -94,18 +94,17 @@ use tidb_kv::transaction::SchemaLeaseChecker;
 /// strings, so no table is named, but the new error still redacts its
 /// arguments again, as Go's `FastGenByArgs` does.
 pub fn try_replace_write_conflict_error(
-    mut error: SqlQueryError,
+    mut error: MysqlError,
     redaction: Redaction,
     table_by_id: impl Fn(i64) -> Option<(Option<String>, String)>,
-) -> SqlQueryError {
-    let Some(args) = error.write_conflict.take() else {
+) -> MysqlError {
+    let Some(args) = error.cause_of::<tidb_kv::driver::transaction_error::WriteConflictArgs>() else {
         return error;
     };
     if redaction == Redaction::Enabled {
-        error.write_conflict = Some(args);
         return error;
     }
-    let mut args = *args;
+    let mut args = args.clone();
     if let Some(field) = add_table_name_in_table_id_field(&args.key_table_id, &table_by_id) {
         args.key_table_id = RedactArg::Str(field);
     }
@@ -114,8 +113,7 @@ pub fn try_replace_write_conflict_error(
     }
     let args = args.fast_gen_by_args(redaction);
     error.message = args.message();
-    error.write_conflict = Some(Box::new(args));
-    error
+    error.with_cause(args)
 }
 
 /// Go `addTableNameInTableIDField` (`pkg/session/session.go:944`): appends
@@ -338,7 +336,7 @@ pub trait ClusterTransactions: Send + Sync {
         read_ts: u64,
         resource_group: &str,
         options: SessionTransactionOptions,
-    ) -> Result<(), SqlQueryError>;
+    ) -> Result<(), MysqlError>;
 
     /// Opens the one transaction an explicit `BEGIN` holds until `COMMIT` or
     /// `ROLLBACK`. `pessimistic` is the session's `tidb_txn_mode` verdict at
@@ -489,7 +487,7 @@ pub trait OpenClusterTransaction: Send {
     /// The error is the client-visible one: a transaction whose prewrite lost
     /// the race against a newer commit reports 9007, as Go's does. The value
     /// is Go `CommitTS()`: 0 when the commit wrote nothing.
-    fn commit(self: Box<Self>, buffer: &MutationBuffer) -> Result<u64, SqlQueryError>;
+    fn commit(self: Box<Self>, buffer: &MutationBuffer) -> Result<u64, MysqlError>;
 
     /// Ends the transaction without publishing anything.
     fn rollback(self: Box<Self>) -> Result<(), String>;
@@ -703,7 +701,7 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
         true
     }
 
-    fn commit(self: Box<Self>, _buffer: &MutationBuffer) -> Result<u64, SqlQueryError> {
+    fn commit(self: Box<Self>, _buffer: &MutationBuffer) -> Result<u64, MysqlError> {
         Ok(0)
     }
 
@@ -1218,14 +1216,14 @@ where
         read_ts: u64,
         resource_group: &str,
         options: SessionTransactionOptions,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         if mutations.is_empty() {
             return Ok(());
         }
         let mut transaction = self
             .opener_for_resource_group(resource_group)
             .begin_at(read_ts)
-            .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
+            .map_err(|error| MysqlError::unknown(error.to_string()))?;
         options.apply(&mut transaction);
         // The statement's writes go into the MemBuffer, then Go `Commit`.
         let committed = match transaction.stage_mutations(mutations) {
@@ -1336,7 +1334,7 @@ where
         SessionTransaction::snapshot_for(self, locking).map_err(|error| error.to_string())
     }
 
-    fn commit(self: Box<Self>, buffer: &MutationBuffer) -> Result<u64, SqlQueryError> {
+    fn commit(self: Box<Self>, buffer: &MutationBuffer) -> Result<u64, MysqlError> {
         SessionTransaction::commit(*self, buffer)
     }
 
@@ -1422,10 +1420,10 @@ mod write_conflict_rewrite_tests {
     use tidb_kv::driver::transaction_error::{RedactArg, Redaction, WriteConflict};
 
     use super::try_replace_write_conflict_error;
-    use tidb_store_driver_error::sql_query_error::SqlQueryError;
+    use tidb_terror::MysqlError;
 
     /// The commit error `sql_error` hands the session for one conflict.
-    fn commit_error(key: &[u8], primary: &[u8], redaction: Redaction) -> SqlQueryError {
+    fn commit_error(key: &[u8], primary: &[u8], redaction: Redaction) -> MysqlError {
         let args = new_write_conflict_args(
             &WriteConflict {
                 start_ts: 10,
@@ -1437,12 +1435,7 @@ mod write_conflict_rewrite_tests {
             },
             redaction,
         );
-        SqlQueryError {
-            write_conflict: Some(Box::new(args.clone())),
-            ..SqlQueryError::from(tidb_terror::MysqlError::from_terror(
-                &tidb_kv::kv_errors::ERR_WRITE_CONFLICT.gen_with_stack(args.message()),
-            ))
-        }
+        MysqlError::from_terror(&tidb_kv::kv_errors::ERR_WRITE_CONFLICT.gen_with_stack(args.message())).with_cause(args)
     }
 
     /// Table 28 is `acc2.t`, table 29 has lost its schema, and nothing else
@@ -1483,7 +1476,7 @@ mod write_conflict_rewrite_tests {
             )
         );
         let args = error
-            .write_conflict
+            .cause_of::<tidb_kv::driver::transaction_error::WriteConflictArgs>()
             .expect("the arguments stay with the error");
         assert_eq!(
             args.key_table_id,
@@ -1568,7 +1561,7 @@ mod write_conflict_rewrite_tests {
 
     #[test]
     fn errors_without_conflict_arguments_pass_through() {
-        let error = SqlQueryError::new(9007, *b"HY000", "Write conflict");
+        let error = MysqlError::new(9007, *b"HY000", "Write conflict");
         assert_eq!(
             try_replace_write_conflict_error(error.clone(), Redaction::Disabled, tables),
             error
@@ -1698,7 +1691,7 @@ impl tidb_kv::NewTxnTransaction for ClusterWriteTxn {
         transaction
             .commit(&self.storage.buffer())
             .map(|_| ())
-            .map_err(|error| ClusterWriteTxnError(StorageError::Sql(error.into())))
+            .map_err(|error| ClusterWriteTxnError(StorageError::Sql(error)))
     }
 }
 
@@ -1765,7 +1758,7 @@ impl ClusterNewTxn {
     /// The mutation's refusal of `key`.
     pub fn delete(&mut self, key: Vec<u8>) -> Result<(), ClusterNewTxnError> {
         let mutation = tidb_kv::transaction::BufferMutation::delete(key)
-            .map_err(|error| ClusterNewTxnError(SqlQueryError::unknown(error.to_string())))?;
+            .map_err(|error| ClusterNewTxnError(MysqlError::unknown(error.to_string())))?;
         self.mutations.push(mutation);
         Ok(())
     }
@@ -1773,7 +1766,7 @@ impl ClusterNewTxn {
 
 /// A `ClusterNewTxnStorage` attempt's failure.
 #[derive(Debug)]
-pub struct ClusterNewTxnError(pub SqlQueryError);
+pub struct ClusterNewTxnError(pub MysqlError);
 
 impl fmt::Display for ClusterNewTxnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1792,11 +1785,11 @@ impl tidb_kv::NewTxnError for ClusterNewTxnError {
     }
 
     fn txn_retryable() -> Self {
-        Self(SqlQueryError::from(tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE)))
+        Self(tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE))
     }
 
     fn new_error(message: &str) -> Self {
-        Self(SqlQueryError::unknown(message))
+        Self(MysqlError::unknown(message))
     }
 }
 
@@ -1854,7 +1847,7 @@ impl tidb_kv::NewTxnStorage for ClusterNewTxnStorage {
         let snapshot = self
             .0
             .open_snapshot("default")
-            .map_err(|error| ClusterNewTxnError(SqlQueryError::unknown(error)))?;
+            .map_err(|error| ClusterNewTxnError(MysqlError::unknown(error)))?;
         Ok(ClusterNewTxn {
             transactions: Arc::clone(&self.0),
             start_ts: snapshot.start_ts(),
@@ -1874,7 +1867,7 @@ mod cluster_new_txn_tests {
     /// transaction error, the write conflicts and nothing else.
     #[test]
     fn cluster_new_txn_retries_gos_retryable_errors() {
-        let error = |code| ClusterNewTxnError(SqlQueryError::new(code, *b"HY000", "e"));
+        let error = |code| ClusterNewTxnError(MysqlError::new(code, *b"HY000", "e"));
         assert!(error(tidb_errno::errcode::ErrTxnRetryable).is_retryable());
         assert!(error(tidb_errno::errcode::ErrWriteConflict).is_retryable());
         assert!(error(tidb_errno::errcode::ErrWriteConflictInTiDB).is_retryable());

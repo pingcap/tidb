@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use tidb_datatype::Datum;
 use tidb_domain_core::sys_session::{stats_session_error, DomainSysSession};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 use super::sessions::{cluster_stats_session, DomainSessions};
 use super::Domain;
@@ -34,7 +34,7 @@ struct BootstrapSession<'a> {
 }
 
 impl UpgradeSession for BootstrapSession<'_> {
-    fn execute_internal(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>, SqlQueryError> {
+    fn execute_internal(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>, MysqlError> {
         let mut result = None;
         cluster_stats_session(&*self.context)
             .with_session(|session| {
@@ -45,7 +45,7 @@ impl UpgradeSession for BootstrapSession<'_> {
                 tidb_context::ValueStoreContext::clear_value(&mut *session.session, tidb_sessionctx::INITING);
                 Ok(())
             })
-            .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
+            .map_err(|error| MysqlError::unknown(error.to_string()))?;
         result.expect("the session ran the statement")
     }
 
@@ -70,27 +70,27 @@ impl UpgradeSession for BootstrapSession<'_> {
         self.state_syncer
     }
 
-    fn parse(&mut self, sql: &str) -> Result<Vec<tidb_ast::Stmt>, SqlQueryError> {
+    fn parse(&mut self, sql: &str) -> Result<Vec<tidb_ast::Stmt>, MysqlError> {
         let mut result = None;
         cluster_stats_session(&*self.context)
             .with_session(|session| {
-                result = Some(session.session.parse_statements(sql).map_err(crate::store_session::sql_query_error));
+                result = Some(session.session.parse_statements(sql).map_err(MysqlError::from));
                 Ok(())
             })
-            .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
+            .map_err(|error| MysqlError::unknown(error.to_string()))?;
         result.expect("the session parsed the statement")
     }
 
-    fn affected_rows(&mut self) -> Result<u64, SqlQueryError> {
+    fn affected_rows(&mut self) -> Result<u64, MysqlError> {
         cluster_stats_session(&*self.context)
             .with_session(|session| Ok(session.node.ok_packet.affected_rows))
-            .map_err(|error| SqlQueryError::unknown(error.to_string()))
+            .map_err(|error| MysqlError::unknown(error.to_string()))
     }
 
-    fn set_in_restricted_sql(&mut self, restricted: bool) -> Result<bool, SqlQueryError> {
+    fn set_in_restricted_sql(&mut self, restricted: bool) -> Result<bool, MysqlError> {
         cluster_stats_session(&*self.context)
             .with_session(|session| Ok(std::mem::replace(&mut session.session.vars.restricted_sql, restricted)))
-            .map_err(|error| SqlQueryError::unknown(error.to_string()))
+            .map_err(|error| MysqlError::unknown(error.to_string()))
     }
 }
 
@@ -248,7 +248,7 @@ pub fn do_bootstrap_sql_file(domain: &Arc<Domain>) -> Result<(), (&'static str, 
             let stmts = session
                 .session
                 .parse_statements(&text)
-                .map_err(|error| stats_session_error(crate::store_session::sql_query_error(error).error_string()))?;
+                .map_err(|error| stats_session_error(MysqlError::from(error).error_string()))?;
             for stmt in &stmts {
                 if let Err(error) = session.execute_internal(&String::from_utf8_lossy(stmt.original_text())) {
                     tidb_logutil::bg_logger().warn(

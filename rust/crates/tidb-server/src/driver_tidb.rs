@@ -23,11 +23,10 @@ use tidb_ast::Stmt;
 use tidb_execdetails::exec_details::ExecDetails;
 use tidb_metrics::metricsutil::DbNames;
 use tidb_executor::compiler::prepared::PrepareExec as _;
-use tidb_executor::ddl_exec::map_error;
 use tidb_session::domain::cluster_session_node::DomainSessions;
 use tidb_domain_core::domain::Domain;
 use tidb_session::domain::session_api::{ActiveQueryCancellation, GeneralExecuteOutcome, PreparedGeneral, QueryResult, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_variable::wire_status::WireStatus;
 use tidb_session::Session;
 use tidb_globalconn::Allocator;
@@ -37,7 +36,7 @@ use crate::driver::{should_install_connection_alive, QuerySession, QuerySessionF
 impl QuerySessionFactory for Domain {
     type Session = Session;
 
-    fn open_session(&self, context: SessionContext) -> Result<Session, SqlQueryError> {
+    fn open_session(&self, context: SessionContext) -> Result<Session, MysqlError> {
         DomainSessions::open_session(self, context)
     }
 
@@ -108,7 +107,7 @@ impl QuerySession for Session {
         Some(self)
     }
 
-    fn retry_after_query_error(&mut self, error: &SqlQueryError) -> Result<bool, SqlQueryError> {
+    fn retry_after_query_error(&mut self, error: &MysqlError) -> Result<bool, MysqlError> {
         Session::retry_after_query_error(self, error)
     }
 
@@ -132,15 +131,15 @@ impl QuerySession for Session {
         Session::set_tiflash_fallback(self, on);
     }
 
-    fn reopen_statement_boundary(&mut self, fallback_error: Option<&SqlQueryError>) {
+    fn reopen_statement_boundary(&mut self, fallback_error: Option<&MysqlError>) {
         Session::reopen_statement_boundary(self, fallback_error);
     }
 
-    fn append_statement_error(&mut self, error: &SqlQueryError) {
+    fn append_statement_error(&mut self, error: &MysqlError) {
         Session::append_statement_error(self, error);
     }
 
-    fn record_parse_failure(&mut self, error: &SqlQueryError) {
+    fn record_parse_failure(&mut self, error: &MysqlError) {
         self.record_parse_failure_coded(error.code, error.message.clone(), error.identity);
     }
 
@@ -167,8 +166,8 @@ impl QuerySession for Session {
     }
 
     /// Go `TiDBContext.Parse`.
-    fn parse_statement(&mut self, sql: &str) -> Result<Stmt, SqlQueryError> {
-        self.parse_at_statement_boundary(sql).map_err(map_error)
+    fn parse_statement(&mut self, sql: &str) -> Result<Stmt, MysqlError> {
+        self.parse_at_statement_boundary(sql).map_err(MysqlError::from)
     }
 
     fn affected_rows(&self) -> u64 {
@@ -247,15 +246,15 @@ impl QuerySession for Session {
         &mut self,
         sql: &str,
         client_multi_statements: bool,
-    ) -> Result<Vec<String>, SqlQueryError> {
-        Session::split_statements(self, sql, client_multi_statements).map_err(map_error)
+    ) -> Result<Vec<String>, MysqlError> {
+        Session::split_statements(self, sql, client_multi_statements).map_err(MysqlError::from)
     }
 
     fn in_multi_stmts(&self) -> bool {
         self.vars().in_multi_stmts
     }
 
-    fn prefetch_point_plan_keys(&mut self, statements: &[String], sql: &str) -> Result<(), SqlQueryError> {
+    fn prefetch_point_plan_keys(&mut self, statements: &[String], sql: &str) -> Result<(), MysqlError> {
         self.node_conn().prefetch_point_plan_keys(statements, sql)
     }
 
@@ -267,9 +266,9 @@ impl QuerySession for Session {
         Session::finish_multi_statements(self);
     }
 
-    fn field_list(&mut self, table: &str) -> Result<Vec<tidb_server_internal_column::ColumnInfo>, SqlQueryError> {
+    fn field_list(&mut self, table: &str) -> Result<Vec<tidb_server_internal_column::ColumnInfo>, MysqlError> {
         self.node_conn().rebuild_catalog_if_stale();
-        let fields = Session::field_list(self, table).map_err(map_error)?;
+        let fields = Session::field_list(self, table).map_err(MysqlError::from)?;
         Ok(fields
             .into_iter()
             .map(|(field, column)| crate::column_convert::convert_field_list_column(field, &column.read()))
@@ -316,8 +315,8 @@ impl QuerySession for Session {
         Session::deselect_database(self);
     }
 
-    fn set_collation(&mut self, collation_id: u8) -> Result<(), SqlQueryError> {
-        Session::set_collation(self, i32::from(collation_id)).map_err(SqlQueryError::unknown)
+    fn set_collation(&mut self, collation_id: u8) -> Result<(), MysqlError> {
+        Session::set_collation(self, i32::from(collation_id)).map_err(MysqlError::unknown)
     }
 
     fn close_prepared(&mut self, statement: &PreparedGeneral) {
@@ -331,21 +330,21 @@ impl QuerySession for Session {
         &'a mut self,
         sql: &str,
         stmt: &Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         self.node_conn().execute_stmt(sql, stmt)
     }
     fn finish_local_infile(
         &mut self,
         file: std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         self.node_conn().finish_local_infile(file)
     }
-    fn refuse_local_infile(&mut self, error: SqlQueryError) -> SqlQueryError {
+    fn refuse_local_infile(&mut self, error: MysqlError) -> MysqlError {
         self.node_conn().refuse_local_infile(error)
     }
     /// Go `clientConn.useDB`: the first statement of ``use `name` ``, run as
     /// any other statement.
-    fn select_database(&mut self, name: &str) -> Result<(), SqlQueryError> {
+    fn select_database(&mut self, name: &str) -> Result<(), MysqlError> {
         let sql = format!("use `{name}`");
         Session::finish_multi_statements(self);
         let first = match self.parse_statements(&sql) {
@@ -354,7 +353,7 @@ impl QuerySession for Session {
                 None => sql,
             },
             Err(error) => {
-                let error = map_error(error);
+                let error = MysqlError::from(error);
                 QuerySession::record_parse_failure(self, &error);
                 return Err(error);
             }
@@ -362,19 +361,19 @@ impl QuerySession for Session {
         let stmt = QuerySession::parse_statement(self, &first)?;
         QuerySession::execute_stmt(self, &first, &stmt).map(drop)
     }
-    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
+    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
         let prepared = self.node_conn().prepare_general(sql)?;
         // Go `PrepareExec`'s `vars.AddPreparedStmt`.
         tidb_executor::sessionctx::SessionContext::session_vars_mut(self)
             .add_prepared_stmt()
-            .map_err(|error| tidb_executor::ddl_exec::map_error(error.into()))?;
+            .map_err(|error| MysqlError::from(tidb_driver_error::DriverError::from(error)))?;
         Ok(prepared)
     }
     fn execute_general<'a>(
         &'a mut self,
         statement: &PreparedGeneral,
         values: &[tidb_param::PreparedValue],
-    ) -> Result<GeneralExecuteOutcome<'a>, SqlQueryError> {
+    ) -> Result<GeneralExecuteOutcome<'a>, MysqlError> {
         self.node_conn().execute_general(statement, values)
     }
 }

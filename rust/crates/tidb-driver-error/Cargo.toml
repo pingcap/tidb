@@ -11,7 +11,6 @@ description = "TiDB SQL-layer errors: DriverError / ExecError and their MySQL wi
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
-tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-traceevent = { path = "../tidb-traceevent" }
 tidb-exeerrors = { path = "../tidb-exeerrors" }

@@ -30,7 +30,7 @@ use tidb_protocol::PacketWriter;
 use tidb_server::command::COM_QUIT;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionReport, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_session::domain::peer_address::PeerAddress;
 use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
@@ -43,7 +43,7 @@ const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 struct Session;
 
 impl QuerySession for Session {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         Ok(tidb_parser::parse(sql)
             .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
     }
@@ -52,7 +52,7 @@ impl QuerySession for Session {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         unreachable!("no statement is issued by these tests")
     }
 }
@@ -65,7 +65,7 @@ struct RecordingFactory {
 impl QuerySessionFactory for RecordingFactory {
     type Session = Session;
 
-    fn open_session(&self, context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, context: SessionContext) -> Result<Self::Session, MysqlError> {
         self.contexts.lock().unwrap().push(context);
         Ok(Session)
     }

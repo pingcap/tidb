@@ -15,7 +15,6 @@ tidb-util-regionsplit = { path = "../tidb-util-regionsplit" }
 tidb-ddl-notifier = { path = "../tidb-ddl-notifier" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
-tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tikv-client.workspace = true
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-ddl-jobsubmit = { path = "../tidb-ddl-jobsubmit" }

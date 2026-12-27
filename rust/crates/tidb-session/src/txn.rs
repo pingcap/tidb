@@ -27,7 +27,6 @@ use tidb_goruntime::sync::MutexGuard;
 
 use tidb_ast::{SessionStmt, Stmt};
 use tidb_datatype::Datum;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_store_driver_txn::cluster_storage::BufferCheckpoint;
 use tidb_driver_error::DriverError;
 use tidb_executor::exec_stmt_observation::ExecStmtObservation as _;
@@ -136,28 +135,6 @@ pub trait TxnManagerOps {
     /// Go `txn.Valid()` in `executeRollback`: whether the open transaction
     /// is active, whether it is pessimistic and when it was created.
     fn valid_txn(&self) -> Option<(bool, std::time::Instant)>;
-}
-
-/// The driver error `error` was rendered from, when its client-visible code
-/// and message are still that error's own (a caller that reworded the
-/// message has made the cause stale).
-pub(crate) fn driver_cause(error: &SqlQueryError) -> Option<&DriverError> {
-    let cause = error.cause_of::<DriverError>()?;
-    let rendered = cause.clone().to_mysql_error();
-    (rendered.code == error.code && rendered.message == error.message).then_some(cause)
-}
-
-/// A store-session error as a driver error, its typed cause (Go
-/// `errors.Cause`) kept when it has one.
-pub(crate) fn driver_error_of(error: SqlQueryError) -> DriverError {
-    if let Some(cause) = driver_cause(&error) {
-        // The carrier keeps every annotation, the cause's own included.
-        return match cause.clone() {
-            DriverError::Mysql(mysql) => DriverError::Mysql(mysql.with_annotation(error.annotation)),
-            cause => cause,
-        };
-    }
-    DriverError::Mysql(error.into())
 }
 
 /// One entry of a transaction's savepoint stack: Go `SavepointRecord`.

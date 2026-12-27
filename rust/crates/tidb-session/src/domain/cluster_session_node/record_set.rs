@@ -44,8 +44,8 @@ impl<'s> ClusterServerSession<'s> {
         shape: StatementReadShape,
         resource_group: &str,
         buffers_rows: bool,
-        run: &mut dyn FnMut(&mut Session) -> Result<OpenedStatement, SqlQueryError>,
-    ) -> Result<OpenedStatement, SqlQueryError> {
+        run: &mut dyn FnMut(&mut Session) -> Result<OpenedStatement, MysqlError>,
+    ) -> Result<OpenedStatement, MysqlError> {
         // The drained record set of the latest attempt stays here, outside
         // the attempt loop, until the statement's outcome is known: a step
         // after the drain (the pessimistic lock) can still fail the
@@ -59,7 +59,7 @@ impl<'s> ClusterServerSession<'s> {
                 OpenedStatement::Rows(mut state) => {
                     if let Err(error) = state.retain_chunks(session) {
                         let _ = state.close(session);
-                        return Err(map_error(error));
+                        return Err(MysqlError::from(error));
                     }
                     drained = Some(state);
                     Ok(None)
@@ -82,14 +82,7 @@ impl<'s> ClusterServerSession<'s> {
             // `TiDBContext.ExecuteStmt` appends it.
             Err(error) if buffers_rows => {
                 if let Some(mut state) = drained.take() {
-                    state.record_error(tidb_driver_error::DriverError::Mysql(
-                        tidb_terror::MysqlError::from_parts(
-                            error.code,
-                            error.state,
-                            error.message.clone(),
-                        )
-                        .with_identity_opt(error.identity),
-                    ));
+                    state.record_error(tidb_driver_error::DriverError::from(error.clone()));
                     let _ = state.close(&mut *self.session);
                 }
                 Err(self.record_statement_failure(error))
@@ -99,7 +92,7 @@ impl<'s> ClusterServerSession<'s> {
             Err(error) if self.session.take_pending_explain_analyze().is_some() => {
                 let _ = self
                     .session
-                    .finish_statement_execution(Err(sql_query_error_to_driver(error.clone())));
+                    .finish_statement_execution(Err(tidb_driver_error::DriverError::from(error.clone())));
                 Err(self.record_statement_failure(error))
             }
             Err(error) => Err(error),
@@ -112,7 +105,7 @@ impl<'s> ClusterServerSession<'s> {
         mut self,
         output: StmtOutput,
         snapshot: Option<ReadStatement>,
-    ) -> Result<QueryResult<'s>, SqlQueryError> {
+    ) -> Result<QueryResult<'s>, MysqlError> {
         // Go `runStmt` commits an autocommit `IsExplainAnalyzeDML`
         // statement before its `ExplainExec` record set renders.
         let analyzed = self.session.take_pending_explain_analyze();
@@ -125,7 +118,7 @@ impl<'s> ClusterServerSession<'s> {
             // read, then closed into `FinishExecuteStmt`).
             Some(write) => {
                 let rendered = committed
-                    .map_err(sql_query_error_to_driver)
+                    .map_err(tidb_driver_error::DriverError::from)
                     .and_then(|()| {
                         let commit_details = self
                             .session
@@ -139,7 +132,7 @@ impl<'s> ClusterServerSession<'s> {
                 self.session.drain_eval_warnings(write.statement_context());
                 self.session
                     .finish_statement_execution(rendered)
-                    .map_err(|error| self.record_statement_failure(sql_query_error(error)))?
+                    .map_err(|error| self.record_statement_failure(MysqlError::from(error)))?
             }
             None => {
                 committed?;
@@ -168,8 +161,8 @@ impl<'s> ClusterServerSession<'s> {
         mut self,
         shape: StatementReadShape,
         resource_group: &str,
-        mut run: impl FnMut(&mut Session) -> Result<OpenedStatement, SqlQueryError>,
-    ) -> Result<QueryResult<'s>, SqlQueryError> {
+        mut run: impl FnMut(&mut Session) -> Result<OpenedStatement, MysqlError>,
+    ) -> Result<QueryResult<'s>, MysqlError> {
         // Only a replayable locking/write statement drains before returning.
         // Its retained chunks escape after the existing lock/retry loop succeeds.
         // Go `TiDBContext.ExecuteStmt` (`pkg/server/driver_tidb.go:376`)
@@ -274,10 +267,6 @@ impl ResultSetSource for ClusterRecordSet<'_> {
         let ended = self.snapshot.take().map_or(Ok(()), |snapshot| {
             self.owner
                 .end_read_statement(snapshot, !self.failed)
-                .map_err(|error| {
-                    tidb_terror::MysqlError::from_parts(error.code, error.state, error.message)
-                        .with_identity_opt(error.identity)
-                })
         });
         if let Err(error) = &ended {
             self.state

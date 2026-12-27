@@ -19,7 +19,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 use crate::domain::real_tikv_node::RunConfiguredNodeError;
 
@@ -65,7 +65,7 @@ pub fn start_resource_groups_controller_over<PdC: tikv_client::PdClient>(
             )],
         ))
         .map_err(|error| {
-            RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string()))
+            RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string()))
         })?;
     {
         let _runtime = tidb_goruntime::proc::enter(store.runtime().handle());

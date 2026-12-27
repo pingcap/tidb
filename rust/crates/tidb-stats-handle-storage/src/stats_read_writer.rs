@@ -28,7 +28,7 @@ use tidb_stats_handle_usage_predicatecolumn::cluster_predicate_column::ColStatsT
 use tidb_stats_handle_usage_predicatecolumn::predicate_column::save_column_stats_usage_for_table;
 use tidb_stats_handle_util::{StatsSessionContext, FLAG_WRAP_TXN};
 use tidb_stats_util::JsonPredicateColumn;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 use crate::cluster_stats_load::ClusterStatsItem;
 use crate::gc;
@@ -44,14 +44,14 @@ pub trait StatsSessionPool: Send + Sync {
         &self,
         f: &mut dyn FnMut(&dyn StatsSessionContext) -> Result<(), SqlExecError>,
         flags: &[i32],
-    ) -> Result<(), SqlQueryError>;
+    ) -> Result<(), MysqlError>;
 }
 
 /// One `util.CallWithSCtx(..., util.FlagWrapTxn)` returning `f`'s version.
 fn wrap_txn(
     pool: &dyn StatsSessionPool,
     mut f: impl FnMut(&dyn StatsSessionContext) -> Result<u64, SqlExecError>,
-) -> Result<u64, SqlQueryError> {
+) -> Result<u64, MysqlError> {
     let mut stats_ver = 0;
     pool.call_with_sctx(
         &mut |sctx| {
@@ -72,7 +72,7 @@ pub fn save_analyze_result_to_storage(
     lease: Duration,
     results: &AnalyzeResults<'_>,
     analyze_snapshot: bool,
-) -> Result<u64, SqlQueryError> {
+) -> Result<u64, MysqlError> {
     let start = Instant::now();
     let stats_ver = wrap_txn(pool, |sctx| {
         save::save_analyze_result_to_storage(sctx, results, analyze_snapshot)
@@ -95,7 +95,7 @@ pub fn save_col_or_idx_stats_to_storage(
     item: &ClusterStatsItem,
     stats_version: i64,
     update_analyze_time: bool,
-) -> Result<u64, SqlQueryError> {
+) -> Result<u64, MysqlError> {
     let start = Instant::now();
     let stats_ver = wrap_txn(pool, |sctx| {
         save::save_col_or_idx_stats_to_storage(
@@ -123,7 +123,7 @@ pub fn save_col_or_idx_stats_to_storage(
 fn update_stats_meta_ver_and_last_hist_update_ver(
     pool: &dyn StatsSessionPool,
     physical_id: i64,
-) -> Result<u64, SqlQueryError> {
+) -> Result<u64, MysqlError> {
     wrap_txn(pool, |sctx| {
         let mut result = update::update_stats_meta_ver_and_last_hist_update_ver(sctx, physical_id);
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/storage/failToSaveStats", |value| {
@@ -154,7 +154,7 @@ pub fn handle_slow_stats_saving(
     lease: Duration,
     table_id: i64,
     start: Instant,
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     let elapsed = start.elapsed();
     let mut is_load_interval_exceeded = is_stats_meta_write_too_slow(lease, elapsed);
     // Use failpoint to simulate slow saving.
@@ -205,7 +205,7 @@ pub fn delete_table_stats_from_kv(
     pool: &dyn StatsSessionPool,
     stats_ids: &[i64],
     soft: bool,
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     wrap_txn(pool, |sctx| {
         gc::delete_table_stats_from_kv(sctx, stats_ids, soft)?;
         Ok(0)
@@ -218,7 +218,7 @@ pub fn save_meta_to_storage(
     pool: &dyn StatsSessionPool,
     refresh_last_hist_ver: bool,
     meta_updates: &[MetaUpdate],
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     wrap_txn(pool, |sctx| {
         save::save_meta_to_storage(sctx, refresh_last_hist_ver, meta_updates)?;
         Ok(0)
@@ -231,7 +231,7 @@ pub fn save_column_stats_usage_to_storage(
     pool: &dyn StatsSessionPool,
     physical_id: i64,
     predicate_columns: &[Option<JsonPredicateColumn>],
-) -> Result<(), SqlQueryError> {
+) -> Result<(), MysqlError> {
     wrap_txn(pool, |sctx| {
         let mut col_stats_usage = HashMap::with_capacity(predicate_columns.len());
         for column in predicate_columns.iter().flatten() {
@@ -272,7 +272,7 @@ mod tests {
     use super::{handle_slow_stats_saving, is_stats_meta_write_too_slow, StatsSessionPool};
     use tidb_sqlexec::SqlExecError;
     use tidb_stats_handle_util::StatsSessionContext;
-    use tidb_store_driver_error::sql_query_error::SqlQueryError;
+    use tidb_terror::MysqlError;
 
     /// A pool whose every call fails, counting the calls.
     struct FailingPool(AtomicUsize);
@@ -282,9 +282,9 @@ mod tests {
             &self,
             _: &mut dyn FnMut(&dyn StatsSessionContext) -> Result<(), SqlExecError>,
             _: &[i32],
-        ) -> Result<(), SqlQueryError> {
+        ) -> Result<(), MysqlError> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Err(SqlQueryError::unknown("injected refresh failure"))
+            Err(MysqlError::unknown("injected refresh failure"))
         }
     }
 

@@ -152,7 +152,7 @@ pub(super) fn gc_error(error: tidb_gcutil::Error<tidb_terror::MysqlError>) -> Dd
     match error {
         tidb_gcutil::Error::Context(error) => DdlPlanError::from_mysql_error(error),
         tidb_gcutil::Error::Sql(error) => DdlPlanError::from_mysql_error(
-            tidb_store_driver_error::sql_query_error::mysql_error_of(error),
+            tidb_terror::MysqlError::of_cause(&*error),
         ),
         tidb_gcutil::Error::SnapshotTooOld { safe_point_time } => DdlPlanError::from(
             tidb_variable::variable_errors::ERR_SNAPSHOT_TOO_OLD
@@ -790,7 +790,7 @@ fn recover_schema_materialized_view_infos(
             let rows = read_ctx
                 .exec_restricted_sql(&ctx, &read_opts, &query, &read_args)
                 .map(|(rows, _)| rows)
-                .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
+                .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
                 .map_err(|error| {
                     unknown(format!("flashback database: read mysql.{table_name} at TSO {snapshot_ts}: {error}"))
                 })?;
@@ -952,7 +952,7 @@ fn recover_table(
                 read_ctx
                     .exec_restricted_sql(&ctx, &read_opts, query, args)
                     .map(|(rows, _)| rows)
-                    .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
+                    .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
             },
         )?;
     }

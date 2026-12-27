@@ -348,7 +348,7 @@ pub enum PessimisticStep {
     /// A lock failed.
     Failed {
         /// Go's `lockErr`, for the provider's decision.
-        lock_error: tidb_store_driver_error::sql_query_error::SqlQueryError,
+        lock_error: tidb_terror::MysqlError,
     },
 }
 
@@ -426,7 +426,7 @@ pub trait PessimisticDmlSession {
     fn lock_pessimistic_statement_keys(
         &mut self,
         savepoint: &tidb_store_driver_txn::cluster_storage::BufferCheckpoint,
-    ) -> Result<PessimisticStep, tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<PessimisticStep, tidb_terror::MysqlError> {
         let Some(pessimistic) = self.statement_txn_pessimistic() else {
             return Ok(PessimisticStep::Done);
         };
@@ -520,7 +520,7 @@ pub trait PessimisticDmlSession {
         wait: tidb_kv::transaction::LockWaitTime,
         shared: bool,
         locking: &mut LockStepDurations,
-    ) -> Result<PessimisticStep, tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<PessimisticStep, tidb_terror::MysqlError> {
         use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;
         // Go `tryLockKeys`' `filterTemporaryTableKeys`: a temporary table's
         // rows are never locked in the store.
@@ -556,7 +556,7 @@ pub trait PessimisticDmlSession {
             Some(Ok(outcome)) => outcome,
             Some(Err(error)) => {
                 self.statement_buffer().restore(*savepoint);
-                return Err(tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(error));
+                return Err(tidb_terror::MysqlError::unknown(error));
             }
         };
         match outcome {
@@ -581,7 +581,7 @@ pub trait PessimisticDmlSession {
 /// Go `handlePessimisticDML`'s `StatementDeadlockDetectDuration` of a deadlock
 /// error, since `start`.
 fn observe_deadlock_detect_duration(
-    error: &tidb_store_driver_error::sql_query_error::SqlQueryError,
+    error: &tidb_terror::MysqlError,
     elapsed: std::time::Duration,
 ) {
     if error.code == tidb_errno::errcode::ErrLockDeadlock {
@@ -610,14 +610,14 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     fn set_explicit_txn_statement_options(
         &mut self,
         resource_group: &str,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    ) -> Result<(), tidb_terror::MysqlError>;
     /// Go `OnStmtStart`, or `OnStmtRetry` when `retry`, on the transaction's
     /// provider.
     ///
     /// # Errors
     ///
     /// The provider's.
-    fn provider_stmt_event(&mut self, retry: bool) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    fn provider_stmt_event(&mut self, retry: bool) -> Result<(), tidb_terror::MysqlError>;
     /// The attempt's fresh lock state: the selected rows and an explicit
     /// transaction's statement lock failure belong to this attempt only.
     fn begin_execution_attempt(&mut self);
@@ -640,7 +640,7 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
         pessimistic: bool,
         resource_group: &str,
         read_ts: &Self::ReadTs,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    ) -> Result<(), tidb_terror::MysqlError>;
     /// The statement's snapshot (`GetSnapshotWithStmtReadTS` /
     /// `GetSnapshotWithStmtForUpdateTS`), bound and prepared; a failed
     /// preparation finishes it.
@@ -652,19 +652,19 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
         &mut self,
         shape: crate::access_path::StatementReadShape,
         is_dml: bool,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    ) -> Result<(), tidb_terror::MysqlError>;
     /// Unbinds the statement's snapshot.
     ///
     /// # Errors
     ///
     /// Finishing the snapshot's read side failed.
-    fn finish_statement_snapshot(&self) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    fn finish_statement_snapshot(&self) -> Result<(), tidb_terror::MysqlError>;
     /// Go `OnPessimisticStmtStart` on the transaction's provider.
     ///
     /// # Errors
     ///
     /// The provider's.
-    fn provider_pessimistic_stmt_start(&mut self) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    fn provider_pessimistic_stmt_start(&mut self) -> Result<(), tidb_terror::MysqlError>;
     /// Go `OnPessimisticStmtEnd` on the transaction's provider.
     ///
     /// # Errors
@@ -673,7 +673,7 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     fn provider_pessimistic_stmt_end(
         &mut self,
         is_successful: bool,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    ) -> Result<(), tidb_terror::MysqlError>;
     /// Go `handleNoDelayExecutor`'s run of the statement's executor, which
     /// may end the statement's transaction and enter another (batch DML).
     ///
@@ -682,10 +682,10 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     /// The executor's.
     fn run_execution<T>(
         &mut self,
-        run: &mut impl FnMut(&mut Self::Sctx) -> Result<T, tidb_store_driver_error::sql_query_error::SqlQueryError>,
+        run: &mut impl FnMut(&mut Self::Sctx) -> Result<T, tidb_terror::MysqlError>,
         resource_group: &str,
         read_ts: &Self::ReadTs,
-    ) -> Result<T, tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    ) -> Result<T, tidb_terror::MysqlError>;
     /// What a run leaves the session: an autocommit statement's activated
     /// transaction's start (`setLastTxnInfoBeforeTxnEnd`), an explicit one's
     /// `TxnCtx.GetForUpdateTS`, and the end of an autocommit write's locking
@@ -700,8 +700,8 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     /// The error the statement fails with.
     fn provider_retry_lock_error(
         &mut self,
-        lock_error: tidb_store_driver_error::sql_query_error::SqlQueryError,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+        lock_error: tidb_terror::MysqlError,
+    ) -> Result<(), tidb_terror::MysqlError>;
     /// Whether the failed run got as far as Go's `handlePessimisticDML` /
     /// `handlePessimisticSelectForUpdate`: the statement compiled, and its
     /// transaction is active (`txn.Valid()`).
@@ -725,7 +725,7 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     /// (`handlePendingSQLKillerSignal`): a pending `MaxExecTimeExceeded` is
     /// honored even when the execution did not see it yet, and any signal
     /// after the connection check a long statement makes.
-    fn pending_sql_killer_error(&self) -> Option<tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    fn pending_sql_killer_error(&self) -> Option<tidb_terror::MysqlError> {
         None
     }
     /// Go `finishStmt`: the statement's commit outside a transaction
@@ -734,7 +734,7 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     /// # Errors
     ///
     /// The commit's.
-    fn finish_stmt(&mut self) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    fn finish_stmt(&mut self) -> Result<(), tidb_terror::MysqlError>;
     /// Go `autoCommitAfterStmt` / `StmtRollback` after the statement failed
     /// (`committing`: in its commit).
     fn rollback_failed_statement(
@@ -755,11 +755,11 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     /// The statement's failure when it is not retried.
     fn handle_pessimistic_lock_error(
         &mut self,
-        lock_error: tidb_store_driver_error::sql_query_error::SqlQueryError,
+        lock_error: tidb_terror::MysqlError,
         retries: &mut tidb_store_driver_error::pessimistic_lock_error::PessimisticStatementRetry,
         savepoint: tidb_store_driver_txn::cluster_storage::BufferCheckpoint,
         is_dml: bool,
-    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         self.provider_retry_lock_error(lock_error.clone())?;
         // LOAD DATA LOCAL INFILE reads a one-shot file stream from the
         // client connection; re-running it would send another
@@ -799,9 +799,9 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
         resource_group: &str,
         retrying: bool,
         is_dml: bool,
-        run: &mut impl FnMut(&mut Self::Sctx) -> Result<T, tidb_store_driver_error::sql_query_error::SqlQueryError>,
+        run: &mut impl FnMut(&mut Self::Sctx) -> Result<T, tidb_terror::MysqlError>,
         read_ts: &Self::ReadTs,
-    ) -> Result<T, tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    ) -> Result<T, tidb_terror::MysqlError> {
         use tidb_store_driver_txn::cluster_table_storage::StatementLockFailure;
         if self.explicit_txn_open() {
             self.set_explicit_txn_statement_options(resource_group)?;

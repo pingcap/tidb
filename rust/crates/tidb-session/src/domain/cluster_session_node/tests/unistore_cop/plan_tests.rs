@@ -3314,7 +3314,7 @@ fn a_tiflash_fallback_rerun_reads_tikv_and_carries_the_timeout() {
         use crate::domain::resultset_source::ResultSetSource;
         let stmt = session.parse_at_statement_boundary(sql).expect("parses");
         if reopen {
-            let timeout = tidb_store_driver_error::sql_query_error::SqlQueryError::new(
+            let timeout = tidb_terror::MysqlError::new(
                 tidb_errno::errcode::ErrTiFlashServerTimeout,
                 *b"HY000",
                 "TiFlash server timeout",
@@ -3365,7 +3365,7 @@ fn a_tiflash_fallback_rerun_reads_tikv_and_carries_the_timeout() {
         source.finish().expect("finish");
         source.close().expect("close");
     }
-    session.append_statement_error(&tidb_store_driver_error::sql_query_error::SqlQueryError::new(
+    session.append_statement_error(&tidb_terror::MysqlError::new(
         tidb_errno::errcode::ErrTiFlashServerTimeout,
         *b"HY000",
         "TiFlash server timeout",

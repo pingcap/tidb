@@ -19,7 +19,7 @@
 //!
 //! Go's `kv.Transaction` is [`OpenClusterTransaction`] (the session's one
 //! `LazyTxn`, X12), `kv.Snapshot` is [`ClusterSnapshot`], and an error is
-//! [`SqlQueryError`].
+//! [`MysqlError`].
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
@@ -31,7 +31,7 @@ pub mod staleread;
 
 use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
 use tidb_kv::cluster_storage::ClusterSnapshot;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 /// Go `EnterNewTxnType`: how a new transaction is entered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,19 +103,19 @@ pub enum StmtErrorAction {
 /// # Errors
 ///
 /// Always `error`, as Go's pair `(StmtActionError, err)`.
-pub fn error_action(error: SqlQueryError) -> Result<StmtErrorAction, SqlQueryError> {
+pub fn error_action(error: MysqlError) -> Result<StmtErrorAction, MysqlError> {
     Err(error)
 }
 
 /// Go `RetryReady`.
 #[must_use]
-pub fn retry_ready() -> Result<StmtErrorAction, SqlQueryError> {
+pub fn retry_ready() -> Result<StmtErrorAction, MysqlError> {
     Ok(StmtErrorAction::RetryReady)
 }
 
 /// Go `NoIdea`.
 #[must_use]
-pub fn no_idea() -> Result<StmtErrorAction, SqlQueryError> {
+pub fn no_idea() -> Result<StmtErrorAction, MysqlError> {
     Ok(StmtErrorAction::NoIdea)
 }
 
@@ -126,7 +126,7 @@ pub trait TxnAdvisable {
     /// # Errors
     ///
     /// The warm-up failed.
-    fn advise_warmup(&mut self, cx: &mut dyn TxnContext) -> Result<(), SqlQueryError>;
+    fn advise_warmup(&mut self, cx: &mut dyn TxnContext) -> Result<(), MysqlError>;
     /// Go `AdviseOptimizeWithPlan`: optimize the transaction for the plan
     /// (the point get that reads the latest version without a timestamp).
     ///
@@ -137,7 +137,7 @@ pub trait TxnAdvisable {
         &mut self,
         cx: &mut dyn TxnContext,
         plan: &dyn std::any::Any,
-    ) -> Result<(), SqlQueryError>;
+    ) -> Result<(), MysqlError>;
 }
 
 /// Go's `sctx` as a provider reads it. Go stores the session in the
@@ -166,7 +166,7 @@ pub trait TxnContext: isolation::ProviderSessionVars {
     /// # Errors
     ///
     /// The timestamp could not be fetched.
-    fn current_version(&self) -> Result<u64, SqlQueryError>;
+    fn current_version(&self) -> Result<u64, MysqlError>;
     /// Go `StmtCtx.GetLockWaitStartTime()`.
     fn lock_wait_start_time(&self) -> std::time::SystemTime;
     /// Go `SessionVars.LockWaitTimeout`, in milliseconds.
@@ -262,14 +262,14 @@ pub trait TxnContextProvider: Send {
     /// # Errors
     ///
     /// The transaction could not be activated.
-    fn get_stmt_read_ts(&mut self, cx: &mut dyn TxnContext) -> Result<u64, SqlQueryError>;
+    fn get_stmt_read_ts(&mut self, cx: &mut dyn TxnContext) -> Result<u64, MysqlError>;
     /// Go `GetStmtForUpdateTS`: the timestamp of an INSERT / UPDATE /
     /// DELETE or a SELECT ... FOR UPDATE.
     ///
     /// # Errors
     ///
     /// The transaction could not be activated.
-    fn get_stmt_for_update_ts(&mut self, cx: &mut dyn TxnContext) -> Result<u64, SqlQueryError>;
+    fn get_stmt_for_update_ts(&mut self, cx: &mut dyn TxnContext) -> Result<u64, MysqlError>;
     /// Go `GetSnapshotWithStmtReadTS`.
     ///
     /// # Errors
@@ -278,7 +278,7 @@ pub trait TxnContextProvider: Send {
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError>;
+    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError>;
     /// Go `GetSnapshotWithStmtForUpdateTS`.
     ///
     /// # Errors
@@ -287,7 +287,7 @@ pub trait TxnContextProvider: Send {
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError>;
+    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError>;
     /// Whether one statement's `GetStmtReadTS` can lie below its
     /// `GetStmtForUpdateTS`, so Go `executorBuilder.getSnapshotTS` gives a
     /// locking statement's readers outside `SelectLock` a snapshot of their
@@ -306,7 +306,7 @@ pub trait TxnContextProvider: Send {
         &mut self,
         _cx: &mut dyn TxnContext,
         _node: Option<&tidb_ast::Stmt>,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         Ok(())
     }
     /// Go `OnPessimisticStmtStart` (base: nothing). A pessimistic provider
@@ -315,7 +315,7 @@ pub trait TxnContextProvider: Send {
     /// # Errors
     ///
     /// Fair locking could not start.
-    fn on_pessimistic_stmt_start(&mut self, _cx: &mut dyn TxnContext) -> Result<(), SqlQueryError> {
+    fn on_pessimistic_stmt_start(&mut self, _cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
         Ok(())
     }
     /// Go `OnPessimisticStmtEnd` (base: nothing). A pessimistic provider
@@ -329,7 +329,7 @@ pub trait TxnContextProvider: Send {
         &mut self,
         _cx: &mut dyn TxnContext,
         _is_successful: bool,
-    ) -> Result<(), SqlQueryError> {
+    ) -> Result<(), MysqlError> {
         Ok(())
     }
     /// Go `OnStmtRetry`: the statement re-executes. A pessimistic provider
@@ -339,7 +339,7 @@ pub trait TxnContextProvider: Send {
     /// # Errors
     ///
     /// The retry could not be prepared.
-    fn on_stmt_retry(&mut self, _cx: &mut dyn TxnContext) -> Result<(), SqlQueryError> {
+    fn on_stmt_retry(&mut self, _cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
         Ok(())
     }
     /// Go `OnStmtErrorForNextAction` (base: an error after the pessimistic
@@ -352,8 +352,8 @@ pub trait TxnContextProvider: Send {
         &mut self,
         _cx: &mut dyn TxnContext,
         point: StmtErrorHandlePoint,
-        error: SqlQueryError,
-    ) -> Result<StmtErrorAction, SqlQueryError> {
+        error: MysqlError,
+    ) -> Result<StmtErrorAction, MysqlError> {
         match point {
             StmtErrorHandlePoint::AfterPessimisticLock => error_action(error),
             _ => no_idea(),
@@ -377,7 +377,7 @@ pub trait TxnContextProvider: Send {
     /// # Errors
     ///
     /// The transaction could not be activated.
-    fn activate_txn(&mut self) -> Result<&dyn OpenClusterTransaction, SqlQueryError> {
+    fn activate_txn(&mut self) -> Result<&dyn OpenClusterTransaction, MysqlError> {
         self.txn().activate().map_err(|error| error.to_mysql_error())?;
         Ok(self.txn())
     }
@@ -390,7 +390,7 @@ mod tests {
     /// Go `ErrorAction` / `RetryReady` / `NoIdea`.
     #[test]
     fn error_action_helpers_answer_as_go() {
-        let error = SqlQueryError::unknown("boom".to_owned());
+        let error = MysqlError::unknown("boom".to_owned());
         assert_eq!(error_action(error.clone()).unwrap_err().message, error.message);
         assert_eq!(retry_ready().unwrap(), StmtErrorAction::RetryReady);
         assert_eq!(no_idea().unwrap(), StmtErrorAction::NoIdea);

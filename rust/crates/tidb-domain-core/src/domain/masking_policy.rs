@@ -53,11 +53,7 @@ impl MaskingPolicySession for Session {
         self.0
             .exec_restricted_sql(&context, &options, sql, &args)
             .map(|(rows, _)| rows)
-            .map_err(|error| {
-                let error = crate::sys_session::stats_session_sql_error(error);
-                MysqlError::from_parts(error.code, error.state, error.message)
-                    .with_identity_opt(error.identity)
-            })
+            .map_err(|error| MysqlError::of_cause(&*error))
     }
 }
 

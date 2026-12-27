@@ -599,7 +599,7 @@ impl DelRangeExecWrapper for SessionDelRangeExecWrapper<'_> {
             .session()
             .get_sql_executor()
             .execute_internal(&ctx, sql, &args)
-            .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
+            .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
             .map_err(DdlPlanError::from_mysql_error)?;
         Ok(())
     }
@@ -641,7 +641,7 @@ fn execute_internal(
     args: &[tidb_sqlescape::SqlArg<'_>],
 ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
     tidb_sqlexec::exec_sql(ctx, sctx, sql, args)
-        .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
+        .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
 }
 
 /// Go `util.LoadDeleteRanges` loads delete range tasks from gc_delete_range

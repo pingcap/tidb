@@ -45,7 +45,7 @@ use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 use tidb_infoschema_isvalidator::SchemaValidator;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_table::table_from_meta::TableAutoIds;
 use tidb_ddl::worker::ClusterDdl;
 use tidb_domain::global_sysvars::GlobalSysvars;
@@ -3000,17 +3000,17 @@ impl GlobalIdGenerator for ClusterGlobalIds {
             source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_CACHE_TABLE),
             ..Default::default()
         };
-        let allocate_once = || -> Result<i64, SqlQueryError> {
+        let allocate_once = || -> Result<i64, MysqlError> {
             let snapshot = self
                 .transactions
                 .open_snapshot("default")
-                .map_err(SqlQueryError::unknown)?;
+                .map_err(MysqlError::unknown)?;
             snapshot.set_request_source(&source);
             let read_ts = snapshot.start_ts();
             let (id, mutation) = tidb_ddl_jobsubmit::reserve_global_id(
                 &mut SnapshotMetaSnapshot::new(snapshot),
             )
-            .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
+            .map_err(|error| MysqlError::unknown(error.to_string()))?;
             self.transactions.commit_optimistic_mutations(
                 vec![mutation],
                 read_ts,
@@ -3030,16 +3030,7 @@ impl GlobalIdGenerator for ClusterGlobalIds {
                     attempt += 1;
                 }
                 result => {
-                    return result.map_err(|error| {
-                        tidb_driver_error::DriverError::Mysql(
-                            tidb_terror::MysqlError::from_parts(
-                                error.code,
-                                error.state,
-                                error.message,
-                            )
-                            .with_identity_opt(error.identity),
-                        )
-                    })
+                    return result.map_err(tidb_driver_error::DriverError::from)
                 }
             }
         }

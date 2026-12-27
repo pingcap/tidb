@@ -80,7 +80,7 @@ impl ScanContext {
         reorg: Arc<AddIndexReorg>,
         physical_id: i64,
     ) -> Result<Arc<Self>, PipelineError> {
-        let sql_error = |error| PipelineError::Sql(SqlQueryError::from(error));
+        let sql_error = |error| PipelineError::Sql(error);
         let table = reorg.table.clone_like_go();
         let indexes = reorg
             .index_ids
@@ -673,7 +673,7 @@ impl TableScanWorker {
 
 /// A failure of the scan that carries a SQL error.
 fn sql_failure(error: tidb_terror::MysqlError) -> OperatorError {
-    operator_error(PipelineError::Sql(SqlQueryError::from(error)))
+    operator_error(PipelineError::Sql(error))
 }
 
 /// Go hands `w.ctx` to the scan's requests: a request scope that ends with
@@ -1630,7 +1630,7 @@ pub fn new_add_index_ingest_pipeline(
     let mut injected_err: Option<tidb_terror::MysqlError> = None;
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/mockNewAddIndexIngestPipelineError", &mut injected_err);
     if let Some(error) = injected_err {
-        return Err(PipelineError::Sql(SqlQueryError::from(error)));
+        return Err(PipelineError::Sql(error));
     }
     let use_cloud_storage = reorg_meta.as_ref().is_some_and(|meta| meta.read().use_cloud_storage);
     let (reader_cnt, writer_cnt) = expected_ingest_worker_cnt(concurrency, avg_row_size, use_cloud_storage);

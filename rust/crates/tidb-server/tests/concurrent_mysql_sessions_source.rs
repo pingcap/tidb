@@ -24,7 +24,7 @@ use tidb_server::command::COM_QUERY;
 use tidb_server::command::COM_QUIT;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{ActiveQueryCancellation, ConcurrentSqlNode, ConfiguredUserStore, ConnectionCancellation, NodeConfig, QueryCancellationLease, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_globalconn::{parse_conn_id, Gcid};
 
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
@@ -36,7 +36,7 @@ const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 struct Session;
 
 impl QuerySession for Session {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -47,11 +47,11 @@ impl QuerySession for Session {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         unreachable!("these sessions only log in; Go's login issues no statement")
     }
 
-    fn set_collation(&mut self, collation_id: u8) -> Result<(), SqlQueryError> {
+    fn set_collation(&mut self, collation_id: u8) -> Result<(), MysqlError> {
         // Go TiDBDriver.OpenCtx installs the handshake collation (46,
         // utf8mb4_bin) directly, before commands.
         assert_eq!(collation_id, 46);
@@ -69,7 +69,7 @@ struct BarrierFactory {
 impl QuerySessionFactory for BarrierFactory {
     type Session = Session;
 
-    fn open_session(&self, context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, context: SessionContext) -> Result<Self::Session, MysqlError> {
         self.contexts.lock().unwrap().push(context);
         let opening = self.opening.fetch_add(1, Ordering::AcqRel) + 1;
         self.max_opening.fetch_max(opening, Ordering::AcqRel);
@@ -283,7 +283,7 @@ struct BlockingQuerySession {
 }
 
 impl QuerySession for BlockingQuerySession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -294,7 +294,7 @@ impl QuerySession for BlockingQuerySession {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         let cancellation = Arc::new(BlockingCancellation {
             state: Arc::clone(&self.state),
         });
@@ -411,14 +411,14 @@ struct CommandFailureSession;
 impl QuerySessionFactory for CommandFailureFactory {
     type Session = CommandFailureSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(CommandFailureSession)
     }
 }
 
 impl QuerySession for CommandFailureSession {
     /// The injected commands are not SQL; any statement stands for them.
-    fn parse_statement(&mut self, _sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, _sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         Ok(tidb_parser::parse("SELECT 1").expect("a statement"))
     }
 
@@ -426,9 +426,9 @@ impl QuerySession for CommandFailureSession {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         assert_ne!(sql, "panic", "injected command panic");
-        Err(SqlQueryError::unknown("injected command error"))
+        Err(MysqlError::unknown("injected command error"))
     }
 }
 
@@ -519,7 +519,7 @@ fn command_token_releases_on_error_no_response_quit_protocol_failure_and_panic()
 impl QuerySessionFactory for BlockingQueryFactory {
     type Session = BlockingQuerySession;
 
-    fn open_session(&self, context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(BlockingQuerySession {
             cancellation: context.cancellation,
             state: Arc::clone(&self.state),
@@ -738,7 +738,7 @@ struct MetricsSession {
 struct MetricsFactory;
 impl QuerySessionFactory for MetricsFactory {
     type Session = MetricsSession;
-    fn open_session(&self, _: SessionContext) -> Result<MetricsSession, SqlQueryError> {
+    fn open_session(&self, _: SessionContext) -> Result<MetricsSession, MysqlError> {
         Ok(MetricsSession {
             group: "metrics-before",
         })
@@ -751,7 +751,7 @@ impl QuerySession for MetricsSession {
     fn metrics_statement_resource_group(&self) -> &str {
         "metrics-statement-hint"
     }
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
         Ok(tidb_parser::parse(sql)
@@ -761,7 +761,7 @@ impl QuerySession for MetricsSession {
         &'a mut self,
         sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         if sql == "BEGIN" || sql.starts_with("CREATE") {
             return Ok(None);
         }
@@ -769,21 +769,21 @@ impl QuerySession for MetricsSession {
             self.group = "metrics-after";
             return Ok(None);
         }
-        Err(SqlQueryError::unknown("metrics fixture execution error"))
+        Err(MysqlError::unknown("metrics fixture execution error"))
     }
     fn prepare_general(
         &mut self,
         sql: &str,
-    ) -> Result<tidb_server::PreparedGeneral, SqlQueryError> {
+    ) -> Result<tidb_server::PreparedGeneral, MysqlError> {
         Ok(tidb_server::PreparedGeneral::new(sql.to_owned(), 0, Vec::new()))
     }
     fn execute_general<'a>(
         &'a mut self,
         statement: &tidb_server::PreparedGeneral,
         _values: &[tidb_param::PreparedValue],
-    ) -> Result<tidb_server::GeneralExecuteOutcome<'a>, SqlQueryError> {
+    ) -> Result<tidb_server::GeneralExecuteOutcome<'a>, MysqlError> {
         if &**statement.sql() != "BEGIN" {
-            return Err(SqlQueryError::unknown("only a prepared BEGIN is part of this fixture"));
+            return Err(MysqlError::unknown("only a prepared BEGIN is part of this fixture"));
         }
         Ok(tidb_server::GeneralExecuteOutcome::Write(tidb_executor::ddl_exec::WriteOutcome::default()))
     }
@@ -1014,7 +1014,7 @@ struct RetrySession {
 impl QuerySessionFactory for RetryFactory {
     type Session = RetrySession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(RetrySession {
             log: Arc::clone(&self.0),
             retrying: false,
@@ -1023,7 +1023,7 @@ impl QuerySessionFactory for RetryFactory {
 }
 
 impl QuerySession for RetrySession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         Ok(tidb_parser::parse(sql).expect("a statement"))
     }
 
@@ -1033,7 +1033,7 @@ impl QuerySession for RetrySession {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         self.log
             .0
             .lock()
@@ -1042,14 +1042,14 @@ impl QuerySession for RetrySession {
         if self.retrying {
             Ok(None)
         } else {
-            Err(SqlQueryError::new(9007, *b"HY000", "write conflict"))
+            Err(MysqlError::new(9007, *b"HY000", "write conflict"))
         }
     }
 
     fn prepare_general(
         &mut self,
         sql: &str,
-    ) -> Result<tidb_server::PreparedGeneral, SqlQueryError> {
+    ) -> Result<tidb_server::PreparedGeneral, MysqlError> {
         Ok(tidb_server::PreparedGeneral::new(sql.to_owned(), 0, Vec::new()))
     }
 
@@ -1058,7 +1058,7 @@ impl QuerySession for RetrySession {
         &'a mut self,
         _statement: &tidb_server::PreparedGeneral,
         _values: &[tidb_param::PreparedValue],
-    ) -> Result<tidb_server::GeneralExecuteOutcome<'a>, SqlQueryError> {
+    ) -> Result<tidb_server::GeneralExecuteOutcome<'a>, MysqlError> {
         self.log
             .0
             .lock()
@@ -1069,11 +1069,11 @@ impl QuerySession for RetrySession {
                 tidb_executor::ddl_exec::WriteOutcome::default(),
             ))
         } else {
-            Err(SqlQueryError::new(9007, *b"HY000", "write conflict"))
+            Err(MysqlError::new(9007, *b"HY000", "write conflict"))
         }
     }
 
-    fn retry_after_query_error(&mut self, error: &SqlQueryError) -> Result<bool, SqlQueryError> {
+    fn retry_after_query_error(&mut self, error: &MysqlError) -> Result<bool, MysqlError> {
         Ok(error.code == 9007)
     }
 
@@ -1085,7 +1085,7 @@ impl QuerySession for RetrySession {
         self.retrying = retrying;
     }
 
-    fn reopen_statement_boundary(&mut self, fallback_error: Option<&SqlQueryError>) {
+    fn reopen_statement_boundary(&mut self, fallback_error: Option<&MysqlError>) {
         self.log
             .0
             .lock()
@@ -1148,7 +1148,7 @@ struct ClassifySession {
 impl QuerySessionFactory for ClassifyFactory {
     type Session = ClassifySession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(ClassifySession {
             log: Arc::clone(&self.log),
             retrying: self.retrying,
@@ -1165,7 +1165,7 @@ impl ClassifySession {
 }
 
 impl QuerySession for ClassifySession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         Ok(tidb_parser::parse(sql).expect("a statement"))
     }
 
@@ -1173,20 +1173,20 @@ impl QuerySession for ClassifySession {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         self.executions += 1;
         self.push(format!("execute {}", self.executions));
         if self.executions == 1 {
-            Err(SqlQueryError::new(9007, *b"HY000", "write conflict"))
+            Err(MysqlError::new(9007, *b"HY000", "write conflict"))
         } else {
             Ok(None)
         }
     }
 
-    fn retry_after_query_error(&mut self, error: &SqlQueryError) -> Result<bool, SqlQueryError> {
+    fn retry_after_query_error(&mut self, error: &MysqlError) -> Result<bool, MysqlError> {
         self.push(format!("classify {}", error.code));
         if self.classify_error {
-            Err(SqlQueryError::new(1105, *b"HY000", "classification failed"))
+            Err(MysqlError::new(1105, *b"HY000", "classification failed"))
         } else {
             Ok(error.code == 9007)
         }
@@ -1274,7 +1274,7 @@ struct FallbackSession {
 impl QuerySessionFactory for FallbackFactory {
     type Session = FallbackSession;
 
-    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         Ok(FallbackSession {
             log: Arc::clone(&self.0),
             fallback: false,
@@ -1283,7 +1283,7 @@ impl QuerySessionFactory for FallbackFactory {
 }
 
 impl QuerySession for FallbackSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         Ok(tidb_parser::parse(sql).expect("a statement"))
     }
 
@@ -1292,7 +1292,7 @@ impl QuerySession for FallbackSession {
         &'a mut self,
         _sql: &str,
         _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
         self.log
             .0
             .lock()
@@ -1301,14 +1301,14 @@ impl QuerySession for FallbackSession {
         if self.fallback {
             Ok(None)
         } else {
-            Err(SqlQueryError::new(9012, *b"HY000", "TiFlash server timeout"))
+            Err(MysqlError::new(9012, *b"HY000", "TiFlash server timeout"))
         }
     }
 
     fn prepare_general(
         &mut self,
         sql: &str,
-    ) -> Result<tidb_server::PreparedGeneral, SqlQueryError> {
+    ) -> Result<tidb_server::PreparedGeneral, MysqlError> {
         Ok(tidb_server::PreparedGeneral::new(sql.to_owned(), 0, Vec::new()))
     }
 
@@ -1317,7 +1317,7 @@ impl QuerySession for FallbackSession {
         &'a mut self,
         _statement: &tidb_server::PreparedGeneral,
         _values: &[tidb_param::PreparedValue],
-    ) -> Result<tidb_server::GeneralExecuteOutcome<'a>, SqlQueryError> {
+    ) -> Result<tidb_server::GeneralExecuteOutcome<'a>, MysqlError> {
         self.log
             .0
             .lock()
@@ -1328,11 +1328,11 @@ impl QuerySession for FallbackSession {
                 tidb_executor::ddl_exec::WriteOutcome::default(),
             ))
         } else {
-            Err(SqlQueryError::new(9012, *b"HY000", "TiFlash server timeout"))
+            Err(MysqlError::new(9012, *b"HY000", "TiFlash server timeout"))
         }
     }
 
-    fn append_statement_error(&mut self, error: &SqlQueryError) {
+    fn append_statement_error(&mut self, error: &MysqlError) {
         self.log
             .0
             .lock()
@@ -1348,7 +1348,7 @@ impl QuerySession for FallbackSession {
         self.fallback = on;
     }
 
-    fn reopen_statement_boundary(&mut self, fallback_error: Option<&SqlQueryError>) {
+    fn reopen_statement_boundary(&mut self, fallback_error: Option<&MysqlError>) {
         self.log
             .0
             .lock()

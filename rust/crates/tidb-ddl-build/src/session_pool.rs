@@ -209,7 +209,7 @@ pub trait DdlSessionPool: Send + Sync {
         self.restricted_sql_executor()
             .exec_restricted_sql(&ctx, &[], sql, args)
             .map(|(rows, _)| rows)
-            .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
+            .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
     }
 
     /// Go `ddl/util.LoadGlobalVars` on a pool session: the stored GLOBAL
@@ -336,20 +336,13 @@ pub fn execute(
 ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
     se.execute(&tidb_sqlexec::BackgroundContext, sql, label, args)
         .map(Option::unwrap_or_default)
-        .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
+        .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
 }
 
 /// Go `Session.Begin`, `Commit` and `BeginPessimistic`'s error as a MySQL
 /// error.
 pub fn session_error(error: tidb_ddl_session::Error) -> tidb_terror::MysqlError {
-    let source = error.source_error();
-    if let Some(error) = source.downcast_ref::<tidb_terror::MysqlError>() {
-        return error.clone();
-    }
-    match source.downcast_ref::<tidb_store_driver_error::sql_query_error::SqlQueryError>() {
-        Some(error) => error.clone().into(),
-        None => tidb_terror::MysqlError::unknown(error.to_string()),
-    }
+    tidb_terror::MysqlError::of_cause(error.source_error())
 }
 
 /// A MySQL error as the error of a `Session.RunInTxn` callback.

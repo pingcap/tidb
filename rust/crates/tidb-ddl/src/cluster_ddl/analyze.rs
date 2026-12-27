@@ -217,7 +217,7 @@ fn analyze_table_inner(
                         &[tidb_sqlescape::SqlArg::from("ddl analyze table")],
                     )
                     .map(drop)
-                    .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
+                    .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
             });
             let mut err = result.err();
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterAnalyzeTable", &mut err);

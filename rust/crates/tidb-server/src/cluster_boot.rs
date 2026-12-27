@@ -24,7 +24,7 @@ use tidb_domain_core::node_config::NodeConfig;
 use crate::process_shutdown::run_with_process_shutdown;
 use tidb_session::domain::real_tikv_node::RunConfiguredNodeError;
 
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 
 /// Starts the convergence node: wide SQL over cluster storage and cluster
 /// accounts, served on the MySQL port.
@@ -57,7 +57,7 @@ pub fn realtikv_test_stack(
     let dist_task_loop = stack
         .factory
         .init_dist_task_loop()
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     stack.workers.insert(0, Box::new(dist_task_loop));
     Ok((stack, authority))
 }
@@ -156,7 +156,7 @@ pub(crate) fn run_cluster_session_node_with_spill(
         Arc::new(authority.transaction_opener()),
     )
     .map_err(|error| {
-        RunConfiguredNodeError::Engine(SqlQueryError::unknown(format!(
+        RunConfiguredNodeError::Engine(MysqlError::unknown(format!(
             "start gc worker failed: {error}"
         )))
     })?;
@@ -175,7 +175,7 @@ pub(crate) fn run_cluster_session_node_with_spill(
     let dist_task_loop = stack
         .factory
         .init_dist_task_loop()
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     stack.workers.insert(1, Box::new(dist_task_loop));
     // Go `TestHandler`'s `gcworker.RunResolveLocks(ctx, h.Store,
     // h.RegionCache.PDClient(), safePoint, "testGCWorker", 3)`.

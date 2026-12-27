@@ -807,7 +807,7 @@ fn gc_delete_range_job_ids(
     let (rows, _) = pool
         .restricted_sql_executor()
         .exec_restricted_sql(&ctx, &opts, "select distinct job_id from mysql.gc_delete_range", &[])
-        .map_err(|error| DdlPlanError::from_mysql_error(tidb_store_driver_error::sql_query_error::mysql_error_of(error)))?;
+        .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::of_cause(&*error)))?;
     Ok(rows
         .iter()
         .map(|row| row.first().map_or(0, tidb_datatype::Datum::get_int64))
