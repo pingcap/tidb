@@ -14,3 +14,4 @@ workstreams/integration-receipt.json
 # copy. Never committed; third_party/tikv-client-rs/ itself (plain files, no
 # nested .git) is tracked normally.
 third_party/.scratch/
+*.profraw
