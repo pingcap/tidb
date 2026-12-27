@@ -14,21 +14,17 @@
 
 //! The table's `AUTO_INCREMENT` machinery, split out of `kv_table.rs`.
 //!
-//! Everything about where a row's auto-increment id comes from lives here:
-//! the shared allocator handle a node keeps across catalog rebuilds
-//! ([`TableAutoId`]), the three origins Go distinguishes ([`AutoIncrement`]),
-//! and the [`TableCommon`] methods that mark the column, rebase the counter, draw
-//! an id for a row, and refuse an id the column's own width cannot hold.
+//! The shared allocator handle a node keeps across catalog rebuilds
+//! ([`TableAutoId`]) and the [`TableCommon`] methods that mark the column,
+//! rebase the counter and allocate ids for the rows an executor builds.
 //!
 //! The counting itself is one level down in [`super::auto_id`]; this module
 //! is the seam between that counter and a table's columns.
 
-use tidb_autoid::{self as auto_id, exceeds, AutoIdAllocator, AutoIdError, AutoIdStore, AutoIdStoreError};
+use tidb_autoid::{self as auto_id, AutoIdAllocator, AutoIdError, AutoIdStore, AutoIdStoreError};
 use super::TableCommon;
 use std::sync::Arc;
-use tidb_datatype::{
-    integer_signed_upper_bound, integer_unsigned_upper_bound, type_str, Datum, FieldTypeCode,
-};
+use tidb_datatype::Datum;
 
 /// One table's live auto-increment allocator, held by whoever owns the
 /// table's lifetime rather than by the table itself.
@@ -80,50 +76,12 @@ impl TableAutoId {
     }
 }
 
-/// Where a row's `AUTO_INCREMENT` value came from.
-///
-/// Go splits the same three ways and treats them differently, so collapsing
-/// any pair loses a rule. `Given` is the arm that `continue`s before the retry
-/// cursor (`insert_common.go:894-903`) and never touches `lastInsertID`;
-/// `Reused` is the consume loop (`insert_common.go:909-921`), which likewise
-/// leaves `lastInsertID` alone so a replay cannot move the value a client
-/// already read; only `Allocated` -- the `AllocBatchAutoIncrementValue` arm --
-/// sets it (`insert_common.go:936-938`).
-///
-/// All three still get RECORDED for the next attempt, which is the one rule
-/// that is uniform, and so the recording is unconditional at the call site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AutoIncrement {
-    /// The table has no `AUTO_INCREMENT` column; nothing was placed.
-    Absent,
-    /// The row supplied its own non-zero id, carried as its 64-bit pattern.
-    /// The counter was rebased past it.
-    Given(u64),
-    /// The id came back from the losing attempt's list rather than the counter.
-    Reused(i64),
-    /// The id was drawn from the counter.
-    Allocated(i64),
-}
-
-impl AutoIncrement {
-    /// The id placed in the row, or `None` when there was no column to place
-    /// one in. Every placed id is recorded for the next attempt, whichever arm
-    /// produced it.
-    #[must_use]
-    pub fn placed(self) -> Option<u64> {
-        match self {
-            Self::Absent => None,
-            Self::Given(id) => Some(id),
-            Self::Reused(id) | Self::Allocated(id) => Some(id.max(0) as u64),
-        }
-    }
-}
-
 /// Go `getAutoRecordID`: the id an AUTO_INCREMENT value rebases the
 /// allocator to, as its 64-bit pattern (`rebase4Unsigned` reads it back as
 /// `uint64` for an unsigned column). A FLOAT/DOUBLE value rounds half away
 /// from zero on INSERT and truncates on UPDATE (`int64(f)`).
-pub(crate) fn get_auto_record_id(value: &Datum, is_insert: bool) -> u64 {
+#[must_use]
+pub fn get_auto_record_id(value: &Datum, is_insert: bool) -> u64 {
     match value {
         Datum::Int(value) => *value as u64,
         Datum::UInt(value) => *value,
@@ -306,69 +264,38 @@ impl TableCommon {
         Ok(())
     }
 
-    /// Go `adjustAutoIncrementDatum`: fills the auto-increment column.
+    /// Go `t.Allocators(ctx).Get(autoid.AutoIncrementType).Rebase(ctx, id,
+    /// true)`: a written id moves the counter past it, and the store crossing
+    /// reserves a window, so an ascending run of written ids pays the
+    /// counter's home once per window. `id` is the value's 64-bit pattern,
+    /// read in the column's own domain.
     ///
-    /// An omitted, NULL or zero value takes the next allocated id; an explicit
-    /// non-zero value is kept and REBASES the allocator so later rows exceed
-    /// it. Returns the id allocated for this row, which the statement reports
-    /// as `LAST_INSERT_ID` for the first such row. Fails with Go's
-    /// `ErrAutoincReadFailed` (1467) once the column's domain is exhausted.
+    /// # Errors
     ///
-    /// The explicit value is carried as its 64-bit PATTERN rather than as an
-    /// `i64`, so a `BIGINT UNSIGNED` id above `i64::MAX` rebases the allocator
-    /// in its own domain. Reading it as a signed integer made it negative, the
-    /// rebase then ignored it, and the allocator went on to hand out ids the
-    /// table already held (captured: `INSERT ... VALUES
-    /// (18446744073709551615)` leaves the next insert with no id at all,
-    /// `[autoid:1467]`, never with a duplicate).
-    ///
-    /// The INSERT path does not call this for a supplied zero when
-    /// `NO_AUTO_VALUE_ON_ZERO` is set; every row that reaches this helper
-    /// follows the normal allocation-or-rebase rules.
-    ///
-    /// `reuse` is Go's `RetryInfo` arm: a statement being RUN AGAIN after a
-    /// write conflict is handed the id its losing attempt already assigned to
-    /// this row, so `LAST_INSERT_ID()` and the stored row still agree. It
-    /// enters HERE rather than at the call site so the reused id goes through
-    /// the same domain check and the same column-typed placement an allocated
-    /// one does -- a reused id that no longer fits its column must fail the way
-    /// a fresh one would, not slip past untested.
-    ///
-    /// It is a CLOSURE because the cursor it reads must advance only on the
-    /// rows that actually take an id from it. Go's batch arm
-    /// (`lazyAdjustAutoIncrementDatum`, `insert_common.go:894-903`) hits
-    /// `continue` on an explicitly-supplied id and so never reaches the
-    /// consume loop below it (`insert_common.go:909-921`); a call site that
-    /// drew from the cursor unconditionally shifted every later row's id by
-    /// one per explicit id in the batch. Measured against TiDB -- see the
-    /// receipt on `RetryAutoIds`.
-    pub fn adjust_auto_increment_datum(
-        &mut self,
-        row: &mut [Datum],
-        step: (u64, u64),
-        reuse: impl FnOnce() -> Option<u64>,
-    ) -> Result<AutoIncrement, AutoIdError> {
-        self.apply_auto_increment_in(
-            row,
-            step,
-            reuse,
-            None,
-            &super::AutoIdCall::with_timeout(std::time::Duration::from_secs(30)),
-            None,
-        )
+    /// The allocator's.
+    pub fn rebase_auto_increment_value(
+        &self,
+        id: u64,
+        call: &super::AutoIdCall,
+        ctx: Option<&dyn tidb_tblctx::MutateContext>,
+    ) -> Result<(), AutoIdStoreError> {
+        self.auto_id_allocator_in(ctx).rebase_allocating_in(call, id)
     }
 
-    /// Go `InsertValues.isAutoNull`: the row's auto-increment value asks for
-    /// an id (NULL, or 0 unless `NO_AUTO_VALUE_ON_ZERO` made it explicit).
-    #[must_use]
-    pub fn row_takes_auto_increment_id(&self, row: &[Datum], zero_is_explicit: bool) -> bool {
-        let Some(offset) = self.auto_increment_offset else {
-            return false;
-        };
-        row.get(offset).is_none_or(|value| {
-            matches!(value, Datum::Null)
-                || (!zero_is_explicit && get_auto_record_id(value, true) == 0)
-        })
+    /// Go `table.AllocAutoIncrementValue`: the next id for one row.
+    ///
+    /// # Errors
+    ///
+    /// The allocator's.
+    pub fn alloc_auto_increment_value(
+        &self,
+        step: (u64, u64),
+        call: &super::AutoIdCall,
+        ctx: Option<&dyn tidb_tblctx::MutateContext>,
+    ) -> Result<u64, AutoIdError> {
+        let _region = tidb_tracing::start_thread_region_ex("table.AllocAutoIncrementValue");
+        let (increment, offset) = auto_id::get_increment_and_offset(step.0, step.1);
+        self.auto_id_allocator_in(ctx).alloc_in(call, increment, offset)
     }
 
     /// Go `table.AllocBatchAutoIncrementValue`: `n` consecutive ids for the
@@ -392,155 +319,12 @@ impl TableCommon {
         Ok((tidb_autoid::seek_to_first_auto_id_unsigned(min, increment, offset), increment))
     }
 
-    /// The statement's cancellation scope accompanies service RPCs and backoff.
-    /// `preallocated` is an id of a run allocated at once
-    /// ([`Self::alloc_batch_auto_increment_value`]): it is placed as an
-    /// allocated one without drawing again.
-    pub fn apply_auto_increment_in(
-        &self,
-        row: &mut [Datum],
-        step: (u64, u64),
-        reuse: impl FnOnce() -> Option<u64>,
-        preallocated: Option<u64>,
-        call: &super::AutoIdCall,
-        ctx: Option<&dyn tidb_tblctx::MutateContext>,
-    ) -> Result<AutoIncrement, AutoIdError> {
-        let Some(offset) = self.auto_increment_offset else {
-            return Ok(AutoIncrement::Absent);
-        };
-        let allocator = self.auto_id_allocator_in(ctx);
-        let current = row
-            .get(offset)
-            .map_or(0, |value| get_auto_record_id(value, true));
-        if current != 0 {
-            // Go rebases so the next allocation is past the explicit value,
-            // and a value the counter is already past changes nothing. The
-            // insert arms pass allocIDs=true (`lazyAdjustAutoIncrementDatum`,
-            // `insert_common.go:897`; `adjustAutoIncrementDatum`, `:993`), so
-            // the store crossing reserves a fresh window: an ascending run of
-            // explicit ids pays the counter's home once per window, not per row.
-            allocator
-                .rebase_allocating_in(call, current)
-                .map_err(AutoIdError::Store)?;
-            return Ok(AutoIncrement::Given(current));
-        }
-        let (increment, step_offset) = auto_id::get_increment_and_offset(step.0, step.1);
-        // A replay does not draw from the counter at all: the id it is
-        // rewriting was already drawn, and drawing again is exactly the gap
-        // that moves `LAST_INSERT_ID()` off the row it names.
-        let (id, reused) = match (preallocated, reuse()) {
-            (_, Some(id)) => (id, true),
-            (Some(id), None) => (id, false),
-            (None, None) => (allocator.alloc_in(call, increment, step_offset)?, false),
-        };
-        self.check_auto_increment_fits(offset, id)?;
-        // The allocated id skips the per-column cast the written values went
-        // through, so it is placed in the column's own domain here: Go
-        // `setDatumAutoIDAndCast` casts it to a FLOAT/DOUBLE column's type.
-        let unsigned = allocator.unsigned;
-        drop(allocator);
-        let integer = if unsigned {
-            id as f64
-        } else {
-            id as i64 as f64
-        };
-        row[offset] = match self
-            .public_columns
-            .get(offset)
-            .map(|column| column.read().field_type.code())
-        {
-            Some(FieldTypeCode::Float) => Datum::Float32(f64::from(integer as f32)),
-            Some(FieldTypeCode::Double) => Datum::Real(integer),
-            _ if unsigned => Datum::UInt(id),
-            _ => Datum::Int(id as i64),
-        };
-        Ok(if reused {
-            AutoIncrement::Reused(id as i64)
-        } else {
-            AutoIncrement::Allocated(id as i64)
-        })
-    }
-
-    /// Go `setDatumAutoIDAndCast`: the id the allocator handed out is CAST to
-    /// the column's own type before it is written, so a column narrower than
-    /// `BIGINT` refuses the id that does not fit it.
-    ///
-    /// The allocator counts in the full 64-bit domain -- Go's `autoid`
-    /// package knows only signedness, never the column's width -- so a
-    /// `TINYINT AUTO_INCREMENT` sitting at `127` still gets `128` handed to
-    /// it, and it is this cast that turns that into `[types:1690]constant 128
-    /// overflows tinyint`. Without it the row is written with a value the
-    /// column cannot hold. Captured across every width and both
-    /// signednesses: the id AT the type's maximum is accepted (`127`, `255`,
-    /// `32767`, `65535`, `8388607`, `16777215`, `2147483647`, `4294967295`)
-    /// and the next one is refused.
-    ///
-    /// The bound is carried as a 64-bit PATTERN read in the column's domain,
-    /// which is what keeps `BIGINT UNSIGNED` correct: its maximum is above
-    /// `i64::MAX`, so a bound computed as a signed integer would truncate and
-    /// refuse ids the column holds perfectly well. At `BIGINT` width the
-    /// bound IS the domain end, so this check can never fire there and the
-    /// allocator's own exhaustion rule (`1467`, one id earlier) stays the
-    /// only limit -- the two rules do not overlap.
-    /// Go `CastValue`'s clamp of an out-of-range auto id: the column's own
-    /// upper bound, written in its domain, which `setDatumAutoIDAndCast` keeps
-    /// when an ON DUPLICATE KEY UPDATE may go on with it.
-    pub fn set_datum_auto_id_and_cast(&self, row: &mut [Datum]) {
-        let Some(offset) = self.auto_increment_offset else {
-            return;
-        };
-        let Some(column) = self.public_columns.get(offset) else {
-            return;
-        };
-        let code = column.read().field_type.code();
-        row[offset] = if self.auto_id.unsigned {
-            Datum::UInt(integer_unsigned_upper_bound(code))
-        } else {
-            Datum::Int(integer_signed_upper_bound(code))
-        };
-    }
-
-    fn check_auto_increment_fits(&self, offset: usize, allocated: u64) -> Result<(), AutoIdError> {
-        let Some(column) = self.public_columns.get(offset) else {
-            return Ok(());
-        };
-        let code = column.read().field_type.code();
-        let unsigned = self.auto_id.unsigned;
-        // Go allows AUTO_INCREMENT on FLOAT/DOUBLE too, whose cast is not an
-        // integer range check; only the integer widths are bounded here.
-        let limit = match code {
-            FieldTypeCode::Tiny
-            | FieldTypeCode::Short
-            | FieldTypeCode::Int24
-            | FieldTypeCode::Long
-            | FieldTypeCode::LongLong => {
-                if unsigned {
-                    integer_unsigned_upper_bound(code)
-                } else {
-                    integer_signed_upper_bound(code) as u64
-                }
-            }
-            _ => return Ok(()),
-        };
-        if exceeds(allocated, limit, unsigned) {
-            let value = if unsigned {
-                allocated.to_string()
-            } else {
-                (allocated as i64).to_string()
-            };
-            return Err(AutoIdError::OutOfRange {
-                value,
-                type_name: type_str(code).to_owned(),
-            });
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_datatype::FieldType;
+    use tidb_datatype::{FieldType, FieldTypeCode};
 
     fn long() -> FieldType {
         FieldType::new(FieldTypeCode::LongLong)
@@ -568,6 +352,18 @@ mod tests {
         table
     }
 
+    fn call() -> super::super::AutoIdCall {
+        super::super::AutoIdCall::with_timeout(std::time::Duration::from_secs(30))
+    }
+
+    fn rebase(table: &TableCommon, id: u64) {
+        table.rebase_auto_increment_value(id, &call(), None).unwrap();
+    }
+
+    fn alloc(table: &TableCommon) -> Result<u64, AutoIdError> {
+        table.alloc_auto_increment_value((1, 1), &call(), None)
+    }
+
     /// An explicit id at the domain's end leaves the allocator with nothing to
     /// hand out, and it says so instead of wrapping or repeating.
     ///
@@ -583,18 +379,10 @@ mod tests {
             (true, Datum::UInt(u64::MAX), u64::MAX),
             (true, Datum::UInt(u64::MAX - 1), u64::MAX - 1),
         ] {
-            let mut table = auto_increment_table(unsigned);
-            let mut row = [explicit];
-            assert_eq!(
-                table.adjust_auto_increment_datum(&mut row, (1, 1), || None),
-                Ok(AutoIncrement::Given(pattern))
-            );
-            let mut row = [Datum::Null];
-            assert_eq!(
-                table.adjust_auto_increment_datum(&mut row, (1, 1), || None),
-                Err(AutoIdError::Exhausted),
-                "unsigned={unsigned}"
-            );
+            let table = auto_increment_table(unsigned);
+            assert_eq!(get_auto_record_id(&explicit, true), pattern);
+            rebase(&table, pattern);
+            assert_eq!(alloc(&table), Err(AutoIdError::Exhausted), "unsigned={unsigned}");
         }
     }
 
@@ -604,17 +392,9 @@ mod tests {
     /// top of the row just written.
     #[test]
     fn an_unsigned_explicit_id_rebases_in_the_unsigned_domain() {
-        let mut table = auto_increment_table(true);
-        let mut row = [Datum::UInt(1 << 63)];
-        assert_eq!(
-            table.adjust_auto_increment_datum(&mut row, (1, 1), || None),
-            Ok(AutoIncrement::Given(1 << 63))
-        );
-        let mut row = [Datum::Null];
-        table
-            .adjust_auto_increment_datum(&mut row, (1, 1), || None)
-            .unwrap();
-        assert_eq!(row[0], Datum::UInt((1 << 63) + 1));
+        let table = auto_increment_table(true);
+        rebase(&table, 1 << 63);
+        assert_eq!(alloc(&table), Ok((1 << 63) + 1));
     }
 
     /// The same explicit id on a SIGNED column is a value the counter is
@@ -622,16 +402,8 @@ mod tests {
     /// from where it was.
     #[test]
     fn a_signed_explicit_id_below_the_counter_does_not_move_it() {
-        let mut table = auto_increment_table(false);
-        let mut row = [Datum::Int(-5)];
-        assert_eq!(
-            table.adjust_auto_increment_datum(&mut row, (1, 1), || None),
-            Ok(AutoIncrement::Given(-5_i64 as u64))
-        );
-        let mut row = [Datum::Null];
-        table
-            .adjust_auto_increment_datum(&mut row, (1, 1), || None)
-            .unwrap();
-        assert_eq!(row[0], Datum::Int(1));
+        let table = auto_increment_table(false);
+        rebase(&table, -5_i64 as u64);
+        assert_eq!(alloc(&table), Ok(1));
     }
 }

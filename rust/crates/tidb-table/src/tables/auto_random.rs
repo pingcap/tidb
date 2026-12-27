@@ -38,35 +38,9 @@ impl AutoRandomSpec {
     }
 }
 
-/// Where an `AUTO_RANDOM` value came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AutoRandom {
-    /// The table has no `AUTO_RANDOM` column.
-    Absent,
-    /// The row supplied a non-zero value.
-    Given(u64),
-    /// A retry reused the value from the previous attempt.
-    Reused(u64),
-    /// The value was freshly allocated.
-    Allocated(u64),
-}
-
-impl AutoRandom {
-    /// The value written into the row, if this table has an auto-random column.
-    #[must_use]
-    pub const fn placed(self) -> Option<u64> {
-        match self {
-            Self::Absent => None,
-            Self::Given(id) | Self::Reused(id) | Self::Allocated(id) => Some(id),
-        }
-    }
-}
-
-/// An `AUTO_RANDOM` value could not be produced.
+/// An `AUTO_RANDOM` counter could not be rebased or redefined.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AutoRandomError {
-    /// A non-zero explicit value was supplied while the session gate was off.
-    ExplicitInsertDisabled,
     /// A rebase was requested for a table without AUTO_RANDOM.
     NotApplicable,
     /// The requested base does not fit the increasing portion.
@@ -111,68 +85,42 @@ impl TableCommon {
             .transpose()
     }
 
-    /// Applies Go's explicit-value, rebase, retry, allocation, and composition
-    /// rules to `value`, a row's auto-random column.
-    pub fn apply_auto_random(
+    /// Go `InsertValues.allocAutoRandomID`: a new id, whose incremental bits
+    /// come from the counter and whose shard bits from `shard`, asked once an
+    /// id was allocated. [`AutoIdError::Exhausted`] when the incremental bits
+    /// are used up (Go `ErrAutoRandReadFailed`).
+    ///
+    /// # Errors
+    ///
+    /// The allocator's.
+    pub fn alloc_auto_random_id(
         &self,
-        value: &mut Datum,
         step: (u64, u64),
-        explicit_allowed: bool,
-        reuse: impl FnOnce() -> Option<u64>,
-        shard: u64,
-    ) -> Result<AutoRandom, AutoRandomError> {
-        let Some(spec) = self.auto_random else {
-            return Ok(AutoRandom::Absent);
-        };
-        // Go consumes a retry ID before it inspects this attempt's datum. A
-        // replay must write the losing attempt's complete, already-composed
-        // ID even when the expression would now produce something else.
-        if let Some(id) = reuse() {
-            *value = if spec.unsigned {
-                Datum::UInt(id)
-            } else {
-                Datum::Int(id as i64)
-            };
-            return Ok(AutoRandom::Reused(id));
+        shard: impl FnOnce() -> u64,
+    ) -> Result<u64, AutoIdError> {
+        let format = self.auto_random.ok_or(AutoIdError::Exhausted)?.format();
+        // Go passes the session's increment and offset as they are: only
+        // AUTO_INCREMENT's `getIncrementAndOffset` ignores an offset larger
+        // than the increment.
+        let incremental = self.auto_random_id.alloc(step.0, step.1)?;
+        if incremental > format.incremental_mask() as u64 {
+            return Err(AutoIdError::Exhausted);
         }
-        let current = match &*value {
-            Datum::Int(value) => *value as u64,
-            Datum::UInt(value) => *value,
-            _ => 0,
-        };
-        if current != 0 {
-            if !explicit_allowed {
-                return Err(AutoRandomError::ExplicitInsertDisabled);
-            }
-            let negative = matches!(&*value, Datum::Int(value) if *value < 0);
-            if !negative {
-                // The insert arm (`insert_common.go:1141`) rebases with
-                // allocIDs=true, reserving a window on the store crossing.
-                self.auto_random_id
-                    .rebase_allocating(current & spec.format().incremental_mask() as u64)
-                    .map_err(|error| AutoRandomError::AutoId(AutoIdError::Store(error)))?;
-            }
-            return Ok(AutoRandom::Given(current));
-        }
+        Ok(format.compose(shard() as i64, incremental as i64) as u64)
+    }
 
-        // Go `allocAutoRandomID` passes the session's increment and offset
-        // as they are: only AUTO_INCREMENT's `getIncrementAndOffset` ignores
-        // an offset larger than the increment.
-        let (increment, offset) = step;
-        let incremental = self
-            .auto_random_id
-            .alloc(increment, offset)
-            .map_err(AutoRandomError::AutoId)?;
-        if incremental > spec.format().incremental_mask() as u64 {
-            return Err(AutoRandomError::AutoId(AutoIdError::Exhausted));
-        }
-        let id = spec.format().compose(shard as i64, incremental as i64) as u64;
-        *value = if spec.unsigned {
-            Datum::UInt(id)
-        } else {
-            Datum::Int(id as i64)
+    /// Go `InsertValues.rebaseAutoRandomID`: a written id moves the counter
+    /// past its incremental bits, a negative one does not. The store crossing
+    /// reserves a window.
+    ///
+    /// # Errors
+    ///
+    /// The allocator's.
+    pub fn rebase_auto_random_id(&self, id: u64) -> Result<(), AutoIdStoreError> {
+        let Some(spec) = self.auto_random.filter(|_| id as i64 >= 0) else {
+            return Ok(());
         };
-        Ok(AutoRandom::Allocated(id))
+        self.auto_random_id.rebase_allocating(id & spec.format().incremental_mask() as u64)
     }
 
     /// Rebases the distinct increasing counter after an UPDATE writes the
@@ -184,15 +132,8 @@ impl TableCommon {
         let Some(spec) = self.auto_random else {
             return Ok(());
         };
-        let value = match row.get(spec.offset) {
-            Some(Datum::Int(value)) if *value >= 0 => *value as u64,
-            Some(Datum::UInt(value)) => *value,
-            _ => return Ok(()),
-        };
-        // A write arm in Go (`updateRecord` through `Rebase(..., true)`):
-        // reserve a window on the one store crossing.
-        self.auto_random_id
-            .rebase_allocating(value & spec.format().incremental_mask() as u64)
+        let id = row.get(spec.offset).map_or(0, |value| super::auto_increment::get_auto_record_id(value, false));
+        self.rebase_auto_random_id(id)
             .map_err(|error| super::KvTableError::Mysql(error.into()))
     }
 }

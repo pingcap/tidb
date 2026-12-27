@@ -148,12 +148,6 @@ pub fn rebase_error(error: AutoRandomError) -> MysqlError {
             )).to_string().into()])),
         AutoRandomError::InvalidDefinition(reason) => tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[reason.to_string().into()])),
         AutoRandomError::AutoId(AutoIdError::Exhausted) => tidb_terror::MysqlError::from_terror(&tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED.gen_with_stack_by_args(&[])),
-        AutoRandomError::AutoId(AutoIdError::OutOfRange { value, type_name }) => {
-            tidb_terror::MysqlError::from_terror(&tidb_datatype::types_errors::ERR_OVERFLOW.gen_with_stack(format!("constant {} overflows {}", (value), (type_name))))
-        }
         AutoRandomError::AutoId(AutoIdError::Store(error)) => error.into(),
-        AutoRandomError::ExplicitInsertDisabled => {
-            unreachable!("a rebase does not inspect row values")
-        }
     }
 }

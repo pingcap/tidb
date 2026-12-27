@@ -311,12 +311,7 @@ fn ignored_write_error(
 ) -> Result<UpdateOutcome, DriverError> {
     if ignore && error.equal(&tidb_kv::kv_errors::ERR_KEY_EXISTS) {
         let warning = error.to_mysql_error();
-        ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            warning.code,
-            warning.message.clone(),
-            warning.identity,
-        ));
+        ctx.append_mysql_error(tidb_context::WarningLevel::Warning, &warning);
     } else {
         handle_partition_write_error(error, ignore, ctx)?;
     }

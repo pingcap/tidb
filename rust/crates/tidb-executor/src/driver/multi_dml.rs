@@ -114,41 +114,6 @@ struct UpdatedTable {
     selected_partitions: Option<Vec<i64>>,
 }
 
-/// Go's `PARTITION (...)` selection on one reference: the names are resolved
-/// once, against the table, and an unknown one is `ErrUnknownPartition`; a
-/// clause on a table without partitions is its own error.
-fn selected_partition_ids(
-    partitions: &[String],
-    entry: &TableEntry,
-    name: &str,
-) -> Result<Option<Vec<i64>>, DriverError> {
-    let Some(first) = partitions.first() else {
-        return Ok(None);
-    };
-    let TableEntry::Kv(kv) = entry else {
-        return Err(DriverError::from(
-            tidb_table::table_errors::ERR_UNKNOWN_PARTITION
-                .gen_with_stack_by_args(&[first.clone().into(), name.to_owned().into()]),
-        ));
-    };
-    let Some(_) = kv.partition() else {
-        return Err(DriverError::from(
-            tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED
-                .gen_with_stack_by_args(&[]),
-        ));
-    };
-    tidb_planner_core_rule::rule_partition_processor::pruners::ids_for_selected_partitions(
-                    &kv.read_meta().get_partition_info().expect("partitioned").read(),
-                    partitions)
-        .map(Some)
-        .map_err(|partition| {
-            DriverError::from(
-                tidb_table::table_errors::ERR_UNKNOWN_PARTITION
-                    .gen_with_stack_by_args(&[partition.into(), name.to_owned().into()]),
-            )
-        })
-}
-
 /// Runs a multi-table `UPDATE`, returning MySQL's affected-row count. The
 /// read, its row layout and every assignment's expression are the planner's
 /// (Go `buildUpdate`).
@@ -172,7 +137,7 @@ pub(crate) fn run_multi_update(
             "a multi-table UPDATE plan carries no table layout",
         ));
     }
-    let collect_stats = super::dml::CollectUpdateStats::install(ctx, dml.update_stats());
+    let mut collect_stats = super::dml::CollectUpdateStats::install(ctx, dml.update_stats());
     let plan = physical_plan
         .ok_or_else(|| DriverError::unsupported("a multi-table write has no read plan"))?;
     let mut updated = Vec::with_capacity(tables.len());
@@ -206,11 +171,7 @@ pub(crate) fn run_multi_update(
                 .filter_map(|(offset, column)| column.generated.is_some().then_some(offset))
                 .collect(),
             partitioned_heap: heap && kv.partition().is_some(),
-            selected_partitions: selected_partition_ids(
-                &table.partitions,
-                entry,
-                &table.table,
-            )?,
+            selected_partitions: crate::insert_common::selected_partition_ids(&table.partitions, kv, &table.table)?,
         });
     }
     check_update_list(tables, assigns, &updated, catalog)?;

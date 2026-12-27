@@ -153,6 +153,9 @@ use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 mod tests_generated_column_ddl;
 use tidb_distsql::split_ranges_across_int64_boundary;
 pub mod import_into;
+pub(crate) mod insert;
+pub(crate) mod insert_common;
+pub(crate) mod replace;
 pub mod mview;
 pub mod index_merge_reader;
 #[cfg(test)]
@@ -331,7 +334,7 @@ pub use mem_table::MemTableSourceExec;
 pub use mpp_query::MppQueryInfo;
 pub use projection::ProjectionExec;
 pub use selection::SelectionExec;
-use tidb_sessionctx::{scanner_sql_mode, SessionPrivilegeCheck, LockedTables, RetryAutoIds, RowIdShardGenerator, StatementClass, StmtContext, StmtContextSessionState};
+use tidb_sessionctx::{scanner_sql_mode, SessionPrivilegeCheck, LockedTables, RetryInfo, RowIdShardGenerator, StatementClass, StmtContext, StmtContextSessionState};
 use tidb_stmtctx::{PlanSource, ProcessPlanInfo, StoredPlan};
 use tidb_variable::session_vars::DdlReorgVars;
 use tidb_variable::MdlRelatedTableRecorder;

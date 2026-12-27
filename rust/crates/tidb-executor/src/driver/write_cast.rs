@@ -34,9 +34,14 @@ use tidb_table::generated_column::GenerationError;
 /// The source statement caller that completes generated-column errors.
 #[derive(Clone, Copy)]
 pub(crate) enum GeneratedWrite {
+    /// Go `InsertValues.fillRow`.
     Insert {
         row_index: usize,
         null_level: crate::bad_null::NullLevel,
+        /// `InsertValues.handleErr` turns an error into a warning.
+        lenient: bool,
+        /// Go `rowCntInLoadData`: the file row a `LOAD DATA` fills.
+        load_row: Option<usize>,
     },
     Update {
         row_index: usize,
@@ -143,14 +148,24 @@ fn generate_columns(
         };
         let value = evaluated;
         let mut value = match policy {
-            GeneratedWrite::Insert { row_index, .. } => cast_value_for_column(
-                value,
-                &column.read().field_type,
-                column.read().name.original(),
-                row_index,
-                ctx,
-                ctx.ignore_err(),
-            ),
+            GeneratedWrite::Insert { row_index, lenient, load_row, .. } => {
+                // `completeLoadErr` names an error that fails the LOAD DATA;
+                // a warning is completed as an INSERT's.
+                let shape = match load_row {
+                    Some(_) if !lenient => CastShape::LoadDataRow,
+                    _ => CastShape::InsertRow,
+                };
+                let cast = cast_value_shaped(
+                    value,
+                    &column.read().field_type,
+                    column.read().name.original(),
+                    row_index,
+                    ctx,
+                    shape,
+                    lenient,
+                );
+                handle_cast_err(cast, lenient, ctx)
+            }
             GeneratedWrite::Update { row_index } => handle_update_error(
                 value,
                 &column.read().field_type,
@@ -182,14 +197,20 @@ fn generate_columns(
         completed_warnings = ctx.warning_count();
         // fillRow substitutes bad NULL before the next generated expression;
         // updateRecord completes all expressions before its row-wide NULL pass.
-        if let GeneratedWrite::Insert { null_level, .. } = policy {
-            crate::bad_null::handle_bad_null(
-                &mut value,
-                &column.read().field_type,
-                column.read().name.original(),
-                null_level,
-                ctx,
-            )?;
+        if let GeneratedWrite::Insert { null_level, load_row, .. } = policy {
+            let column = column.read();
+            let name = column.name.original();
+            match load_row {
+                Some(row) => crate::bad_null::handle_bad_null_in_load_data(
+                    &mut value,
+                    &column.field_type,
+                    name,
+                    null_level,
+                    row,
+                    ctx,
+                ),
+                None => crate::bad_null::handle_bad_null(&mut value, &column.field_type, name, null_level, ctx),
+            }?;
         }
         Ok(value)
     };
@@ -307,7 +328,7 @@ fn mysql_to_sql_error(error: &MysqlError) -> tidb_mysql::errors::SqlError {
 /// Go's loop over `StmtCtx.TruncateWarnings(warnCnt)`: `completeInsertErr` of
 /// every warning a column's expression and cast raised, naming `source`, the
 /// column and the row. A warning already completed stays as it is.
-pub(super) fn complete_new_warnings(
+pub(crate) fn complete_new_warnings(
     ctx: &crate::StmtContext,
     start: usize,
     source: &Datum,
@@ -431,72 +452,37 @@ use tidb_table::column::*;
 // `pkg/executor/update.go` `handleUpdateError`, `pkg/executor/insert.go`
 // `doDupRowUpdate`): the cast itself is `tidb_table::column`.
 
-/// Go `table.CastValue` + `completeInsertErr`: converts one written value into
-/// the column's own type, and names the failure the way the insert path does.
-///
-/// The strict SQL mode makes a bad value fail the statement; without it the
-/// converted (clamped or truncated) value is stored and the same message is a
-/// warning, which is what `sql_mode = ''` produces in TiDB.
-///
-/// [`cast_value_for_column`] for a row an INSERT ... SELECT produced (Go
-/// `InsertValues.getRow`), whose cast warnings stay as `CastValue` raised them.
-pub fn cast_selected_value_for_column(
-    value: Datum,
-    field_type: &FieldType,
-    column: &str,
-    row_index: usize,
-    ctx: &dyn tidb_tblctx::MutateContext,
-    force_ignore_truncate: bool,
+/// The end of Go `InsertValues.handleErr` for a cast: `ErrCtx` files its
+/// error under the duplicate-key group, a warning beside the value the failed
+/// conversion returned when the statement is `lenient`.
+pub(crate) fn handle_cast_err(
+    cast: Result<Datum, CastError>,
+    lenient: bool,
+    ctx: &crate::StmtContext,
 ) -> Result<Datum, CastError> {
-    cast_value_shaped(
-        value,
-        field_type,
-        column,
-        row_index,
-        ctx,
-        CastShape::InsertSelectRow,
-        force_ignore_truncate,
-    )
+    match cast {
+        Err(error) if lenient => {
+            let (rendered, value) = error.into_error_and_value();
+            ctx.append_mysql_error(tidb_context::WarningLevel::Warning, &rendered);
+            Ok(value)
+        }
+        cast => cast,
+    }
 }
 
-/// [`cast_selected_value_for_column`] for a `LOAD DATA` row
-/// ([`CastShape::LoadDataRow`]).
-pub fn cast_load_data_value_for_column(
-    value: Datum,
+/// Go `completeInsertErr` / `completeLoadErr` of an error that no cast
+/// raised: the types package's errors name the column and the row.
+pub(crate) fn complete_insert_err(
+    error: &MysqlError,
+    source: &Datum,
     field_type: &FieldType,
     column: &str,
     row_index: usize,
-    ctx: &dyn tidb_tblctx::MutateContext,
-    force_ignore_truncate: bool,
-) -> Result<Datum, CastError> {
-    cast_value_shaped(
-        value,
-        field_type,
-        column,
-        row_index,
-        ctx,
-        CastShape::LoadDataRow,
-        force_ignore_truncate,
-    )
-}
-
-pub fn cast_value_for_column(
-    value: Datum,
-    field_type: &FieldType,
-    column: &str,
-    row_index: usize,
-    ctx: &dyn tidb_tblctx::MutateContext,
-    force_ignore_truncate: bool,
-) -> Result<Datum, CastError> {
-    cast_value_shaped(
-        value,
-        field_type,
-        column,
-        row_index,
-        ctx,
-        CastShape::InsertRow,
-        force_ignore_truncate,
-    )
+    shape: CastShape,
+) -> Option<MysqlError> {
+    let types_error = error.identity.is_some_and(|identity| identity.class() == tidb_terror::TerrorClass::Types);
+    types_error
+        .then(|| complete_typed_cast(mysql_to_sql_error(error), source, field_type, column, row_index, shape))
 }
 
 /// Which source call site names the failure of one cast.
@@ -510,8 +496,8 @@ pub enum CastShape {
     /// `InsertValues.getRow` for INSERT ... SELECT: the statement fails with
     /// `CastValue`'s own error, and the warnings it appended stay raw too
     /// (`constant -1 overflows bigint`), since only `evalRow` re-completes
-    /// them. Only an error that IGNORE turns into a warning is completed, one
-    /// row late, because the row is already counted.
+    /// them. Only an error that IGNORE turns into a warning is completed. The
+    /// row is Go's `rowCount`, which has counted the row already.
     InsertSelectRow,
     /// `handleUpdateError`: `table.CastValue`'s own error, except for
     /// `ErrDataTooLong` and `ErrOverflow`, which keep the decorated form.
@@ -522,7 +508,8 @@ pub enum CastShape {
     GeneratedOnDuplicate,
     /// `InsertValues.getRow` under `LOAD DATA`: warnings stay as `CastValue`
     /// raised them, and an error goes through `completeLoadErr`, which only
-    /// retitles `ErrDataTooLong` as `Data truncated for column ... at row N`.
+    /// retitles `ErrDataTooLong` as `Data truncated for column ... at row N`
+    /// with the row as it is given.
     LoadDataRow,
 }
 
@@ -594,12 +581,7 @@ impl CastCompletion for CastShape {
         row_index: usize,
     ) -> MysqlError {
         let shape = if *self == Self::InsertSelectRow { Self::InsertRow } else { *self };
-        complete_typed_cast(error, source, field_type, column, self.handled_row(row_index), shape)
-    }
-
-    fn handled_row(&self, row_index: usize) -> usize {
-        // `getRow` passes `e.rowCount`, which counts the row already.
-        row_index + usize::from(*self == Self::InsertSelectRow)
+        complete_typed_cast(error, source, field_type, column, row_index, shape)
     }
 
     fn returns_handled_error(&self) -> bool {
@@ -625,12 +607,12 @@ fn complete_typed_cast(
     source: &Datum,
     field: &FieldType,
     column: &str,
-    row: usize,
+    row_index: usize,
     shape: CastShape,
 ) -> MysqlError {
     let insert = shape == CastShape::InsertRow;
     let update = shape == CastShape::UpdateAssignment;
-    let row = row + 1;
+    let row = row_index + 1;
     match error.code {
         1690 if insert || update => MysqlError::from_terror(
             &tidb_datatype::types_errors::ERR_WARN_DATA_OUT_OF_RANGE
@@ -648,10 +630,9 @@ fn complete_typed_cast(
             &tidb_datatype::types_errors::ERR_TRUNCATED
                 .gen_with_stack_by_args(&[column.into(), row.into()]),
         ),
-        // Go `completeLoadErr`.
         1406 if shape == CastShape::LoadDataRow => MysqlError::from_terror(
             &tidb_datatype::types_errors::ERR_TRUNCATED
-                .gen_with_stack_by_args(&[column.into(), row.into()]),
+                .gen_with_stack_by_args(&[column.into(), row_index.into()]),
         ),
         1292 if insert
             && matches!(
@@ -891,13 +872,13 @@ use tidb_charset::Collation;
             );
         }
         let ctx = crate::StmtContext::for_dml(false, true, false);
-        let error = cast_value_for_column(
+        let error = cast_value_shaped(
             Datum::Json(tidb_datatype::BinaryJSON::parse("{}").unwrap()),
             &FieldType::new(FieldTypeCode::Double),
             "a",
             4,
-            &ctx,
-            false,
+            &ctx, CastShape::InsertRow,
+            false
         )
         .unwrap_err()
         .to_mysql_error();
@@ -1072,7 +1053,7 @@ use tidb_charset::Collation;
         );
         assert_eq!(converted.value, expected, "{input:?} -> {field_type:?}");
 
-        let write = cast_value_for_column(input, field_type, "", 0, &ctx, false);
+        let write = cast_value_shaped(input, field_type, "", 0, &ctx, CastShape::InsertRow, false);
         assert_eq!(write.is_err(), should_fail, "{field_type:?}");
         if !should_fail {
             assert_eq!(write.unwrap(), expected, "{field_type:?}");
@@ -1157,7 +1138,7 @@ use tidb_charset::Collation;
         let input = Datum::new_string_datum("2018-03-11 02:00:16");
 
         let lenient = crate::StmtContext::for_dml(false, false, false).with_time_zone(zone.clone());
-        let stored = cast_value_for_column(input.clone(), &field_type, "ts", 0, &lenient, false)
+        let stored = cast_value_shaped(input.clone(), &field_type, "ts", 0, &lenient, CastShape::InsertRow, false)
             .expect("non-strict writes store Go's adjusted timestamp");
         assert_eq!(datum_error_text(&stored), "2018-03-11 03:00:00");
         let warnings = lenient.take_warnings();
@@ -1173,7 +1154,7 @@ use tidb_charset::Collation;
         );
 
         let strict = crate::StmtContext::for_dml(false, true, false).with_time_zone(zone);
-        let error = cast_value_for_column(input, &field_type, "ts", 0, &strict, false)
+        let error = cast_value_shaped(input, &field_type, "ts", 0, &strict, CastShape::InsertRow, false)
             .expect_err("strict inserts surface Go's completed insert diagnostic");
         let reported = error.to_mysql_error();
         assert_eq!(reported.code, 1292);

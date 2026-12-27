@@ -3767,6 +3767,9 @@ pub struct OnDuplicateAssign {
 pub struct InsertExpressions {
     /// Go `Insert.Lists`, in insert-column order.
     pub lists: Vec<Vec<Option<Expression>>>,
+    /// Go `Insert.AllAssignmentsAreConstant`: every written value of the
+    /// lists is a constant.
+    pub all_assignments_are_constant: bool,
     /// Go `Insert.OnDuplicate`, over Schema4OnDuplicate.
     pub on_duplicate: Vec<OnDuplicateAssign>,
     /// Go `Insert.GenCols`, in stored-column order.

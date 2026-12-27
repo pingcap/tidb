@@ -57,9 +57,8 @@ long	tidb-executor::execute_ddl	207
 long	tidb-executor::optimizer_cost_env	222
 long	tidb-executor::point_prune_partitions	173
 long	tidb-executor::refresh_complete_in_place_locked	307
-long	tidb-executor::run_insert_rows	990
-long	tidb-executor::run_load_data	248
-long	tidb-executor::run_multi_update	329
+long	tidb-executor::run_load_data	243
+long	tidb-executor::run_multi_update	325
 long	tidb-executor::run_mview_complete_delta_apply	183
 long	tidb-executor::run_update_with_physical	174
 long	tidb-executor::session_statement_context_over	290
@@ -140,7 +139,7 @@ long	tidb-session::execute_general	393
 long	tidb-session::on_extension_stmt_end	166
 long	tidb-session::open_storage_session_over	276
 long	tidb-session::plan_with_executor	172
-long	tidb-session::unbootstrapped	245
+long	tidb-session::unbootstrapped	244
 long	tidb-session::unistore_cluster_session_stack_from_for_keyspace	366
 long	tidb-stmtsummary::add_fast	220
 long	tidb-stmtsummary::apply_record_field	213
@@ -176,7 +175,6 @@ merged	tidb-executor::execute_ddl	5
 merged	tidb-executor::execute_table_task	4
 merged	tidb-executor::fetch_show	12
 merged	tidb-executor::refresh_complete_in_place_locked	8
-merged	tidb-executor::run_insert_rows	14
 merged	tidb-executor::run_mview_complete_delta_apply	4
 merged	tidb-infoschema-issyncer::apply_schema_diff	12
 merged	tidb-planner::apply_table_index_hints	5

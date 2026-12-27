@@ -2596,10 +2596,10 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn builtin_function_usage_inc_fn(&self) -> Arc<dyn Fn(&'static str) + Send + Sync>;
     /// Go `SessionVars` / `StmtCtx` state `rand`, mutably.
     fn rand_mut(&mut self) -> &mut Arc<MysqlRng>;
-    /// Go `SessionVars` / `StmtCtx` state `retry_auto_ids`, read.
-    fn retry_auto_ids_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<crate::RetryAutoIds>>;
-    /// Go `SessionVars` / `StmtCtx` state `retry_auto_ids`, mutably.
-    fn retry_auto_ids_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<crate::RetryAutoIds>>;
+    /// Go `SessionVars` / `StmtCtx` state `retry_info`, read.
+    fn retry_info_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<crate::RetryInfo>>;
+    /// Go `SessionVars` / `StmtCtx` state `retry_info`, mutably.
+    fn retry_info_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<crate::RetryInfo>>;
     /// Go `SessionVars` / `StmtCtx` state `row_id_shards`, read.
     fn row_id_shards_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<crate::RowIdShardGenerator>>;
     /// Go `SessionVars` / `StmtCtx` state `row_id_shards`, mutably.
@@ -2889,7 +2889,7 @@ pub fn build_statement_session_handles<S: StmtCtxSession>(session: &S) -> tidb_s
         rand_session: Some(Arc::clone(session.rand_ref())),
         builtin_function_usage_inc: Some(session.builtin_function_usage_inc_fn()),
         last_insert_id: Arc::clone(session.published_last_insert_id_ref()),
-        retry_auto_ids: Arc::clone(session.retry_auto_ids_ref()),
+        retry_info: Arc::clone(session.retry_info_ref()),
         row_id_shards: Arc::clone(session.row_id_shards_ref()),
         planned_apply: Arc::clone(session.planned_apply_ref()),
         phase_durations: session.phase_durations_ref().clone(),

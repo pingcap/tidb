@@ -3621,7 +3621,7 @@ impl Session {
                 .system_value(tidb_vardef::tidb_vars::TIDB_RC_READ_CHECK_TS)
                 .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
             && self.in_transaction()
-            && !self.retrying
+            && !self.retrying()
             && stmt.is_read_only(true)
     }
 
@@ -3701,7 +3701,7 @@ impl Session {
         // Go `IsAutoCommitTxn`.
         let auto_commit_txn = self.is_autocommit() && !self.in_transaction();
         self.stmt_txn_plan_advisor = (self.historical_read_ts().is_none() && !self.txn_is_stale_read())
-            .then(|| provider.plan_advisor(self.retrying, self.vars.rc_write_check_ts(), auto_commit_txn))
+            .then(|| provider.plan_advisor(self.retrying(), self.vars.rc_write_check_ts(), auto_commit_txn))
             .flatten();
     }
 
@@ -3715,7 +3715,7 @@ impl Session {
     /// Go `RetryInfo.Retrying`, set around a statement the connection
     /// re-runs.
     pub fn set_retrying(&mut self, retrying: bool) {
-        self.retrying = retrying;
+        self.retry_info.write().retrying = retrying;
     }
 
     /// Go `OnStmtErrorForNextAction(StmtErrAfterQuery)` on the transaction's
@@ -3734,7 +3734,7 @@ impl Session {
     /// Go `RetryInfo.Retrying`.
     #[must_use]
     pub fn retrying(&self) -> bool {
-        self.retrying
+        self.retry_info.read().retrying
     }
 
     pub(crate) fn external_timestamp_read_enabled(&self) -> bool {

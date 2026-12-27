@@ -147,13 +147,7 @@ impl<R: ColumnResolver> BuildContext for ResolverBuildContext<'_, R> {
     /// of the build is kept where the fold's are, to be reported after the
     /// statement ran.
     fn append_warning(&self, error: &TerrorError) {
-        let error = error.to_sql_error();
-        tidb_context::fold_warnings::record_fold_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            error.code,
-            error.message,
-            error.identity,
-        ));
+        tidb_context::fold_warnings::record_fold_error(error.to_sql_error());
     }
 
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone { self.0.time_zone() }

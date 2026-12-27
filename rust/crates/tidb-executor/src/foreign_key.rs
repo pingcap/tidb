@@ -849,7 +849,7 @@ impl FKCheckExec {
             if let Some(ignore) = self.check_rows_cache.get(&cache_key) {
                 if *ignore {
                     rows[index].ignored = true;
-                    append_warning(self.failed_err(), ctx);
+                    ctx.append_mysql_error(tidb_context::WarningLevel::Warning, &self.failed_err().to_mysql_error());
                 }
                 continue;
             }
@@ -861,7 +861,7 @@ impl FKCheckExec {
             let failed = result.is_err();
             if failed {
                 rows[index].ignored = true;
-                append_warning(self.failed_err(), ctx);
+                ctx.append_mysql_error(tidb_context::WarningLevel::Warning, &self.failed_err().to_mysql_error());
             }
             self.check_rows_cache.insert(cache_key, failed);
             if let Some(stats) = &mut self.stats {
@@ -870,17 +870,6 @@ impl FKCheckExec {
         }
         Ok(())
     }
-}
-
-/// `sc.AppendWarning(err)`.
-fn append_warning(error: DriverError, ctx: &crate::StmtContext) {
-    let warning = error.to_mysql_error();
-    ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-        tidb_context::WarningLevel::Warning,
-        warning.code,
-        warning.message.clone(),
-        warning.identity,
-    ));
 }
 
 /// Go `prefetchKeys`: one `BatchGet` over the keys, whose answers the

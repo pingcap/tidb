@@ -32,7 +32,6 @@ use tidb_planner_core_base::PlanTree;
 use tidb_executor_internal_exec::Executor;
 use tidb_driver_error::ExecError;
 use tidb_table::tables::TableHandle;
-use tidb_variable::mem_quota;
 use std::sync::Arc;
 use tidb_ast::{QueryStmt, Stmt};
 use tidb_datatype::{Datum, FieldType};
@@ -56,7 +55,9 @@ pub(crate) use table_resolver::TableResolver;
 pub mod batch_dml;
 mod dml;
 #[cfg(any(test, feature = "test-util"))]
-pub use dml::{insert_target_layout_builds, update_table_meta_builds};
+pub use crate::insert_common::insert_target_layout_builds;
+#[cfg(any(test, feature = "test-util"))]
+pub use dml::update_table_meta_builds;
 pub(crate) use tidb_planner::from_scope as from;
 mod multi_dml;
 pub(crate) mod mview_cast;

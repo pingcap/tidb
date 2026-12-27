@@ -90,6 +90,7 @@ mod fix_a15;
 mod duplicate_ports;
 mod warning_answers;
 mod fix_a16;
+mod fix_a17;
 mod ddl_reorg_errors;
 mod executor_logs;
 mod forbidden_ddl_next_gen;

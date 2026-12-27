@@ -22,6 +22,7 @@
 use tidb_hack::collect::CollectResults;
 use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 use crate::mem_table_retrieval::StmtMemTableRetrieval as _;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -175,7 +176,7 @@ pub(crate) struct DmlExec {
     plan_id: i64,
     /// Go `InsertValues.stats` of an `InsertExec` / `ReplaceExec` whose
     /// runtime stats are collected (`collectRuntimeStatsEnabled`).
-    insert: Option<Mutex<super::dml::InsertRuntimeStat>>,
+    insert: Option<RefCell<crate::insert_common::InsertRuntimeStat>>,
     /// Go `UpdateExec.stats`, likewise.
     update: Option<super::dml::UpdateRuntimeStats>,
     /// Go `writeStats` (`InsertValues` / `UpdateExec` / `DeleteExec`):
@@ -259,7 +260,7 @@ impl DmlExec {
         let mut dml = Self::new(plan, ctx);
         // Go `collectRuntimeStatsEnabled`: the statement collects runtime stats.
         if dml.runtime_stats.is_some() {
-            dml.insert = Some(Mutex::new(super::dml::InsertRuntimeStat::default()));
+            dml.insert = Some(RefCell::new(crate::insert_common::InsertRuntimeStat::default()));
         }
         dml
     }
@@ -284,7 +285,7 @@ impl DmlExec {
     }
 
     /// The `InsertRuntimeStat` this executor's runtime stats carry.
-    pub(crate) fn insert_stats(&self) -> Option<&Mutex<super::dml::InsertRuntimeStat>> {
+    pub(crate) fn insert_stats(&self) -> Option<&RefCell<crate::insert_common::InsertRuntimeStat>> {
         self.insert.as_ref()
     }
 
@@ -339,8 +340,8 @@ impl DmlExec {
         if let Some(insert) = self.insert.take() {
             source.register_stats(
                 self.plan_id,
-                Box::new(super::dml::RegisteredInsertRuntimeStat {
-                    stat: insert,
+                Box::new(crate::insert_common::RegisteredInsertRuntimeStat {
+                    stat: Mutex::new(insert.into_inner()),
                     basic_time: calls.open + calls.next + calls.close,
                 }),
             );

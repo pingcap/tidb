@@ -932,16 +932,11 @@ pub struct Session {
     /// [`tidb_sessionctx::StmtContext`] the statement builds, so an allocating
     /// INSERT and `LAST_INSERT_ID(expr)` write one place, not two.
     published_last_insert_id: Arc<tidb_hack::go_plain::GoPlain<Option<u64>>>,
-    /// Go `SessionVars.RetryInfo`'s auto-increment half: the ids the statement
-    /// running now has assigned, kept across a write-conflict replay so the
-    /// replay writes the ids the losing attempt picked. It lives on the
-    /// session because the retry loop is above the statement -- each attempt
-    /// builds its own `StmtContext`, and this is the one thing that has to
-    /// cross between them. See `tidb_sessionctx::RetryAutoIds`.
-    retry_auto_ids: Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RetryAutoIds>>,
-    /// Go `SessionVars.RetryInfo.Retrying`: the connection is re-running a
-    /// statement its transaction asked to retry (`StmtErrAfterQuery`).
-    retrying: bool,
+    /// Go `SessionVars.RetryInfo`: whether a statement is being run again and
+    /// the ids its attempts gave their rows. The retry loop is above the
+    /// statement: each attempt builds its own `StmtContext`, and this crosses
+    /// between them.
+    retry_info: Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RetryInfo>>,
     /// The running statement is being re-executed (Go
     /// `handlePessimisticLockError`, `session.retry`): its next entry is
     /// `StmtCtx.ResetForRetry`, not `ResetContextOfStmt`.
@@ -1363,8 +1358,7 @@ impl Session {
             cost_env_cache: std::cell::RefCell::new(None),
             prepared_plan_cache_environment_cache: std::cell::RefCell::new(None),
             published_last_insert_id: Arc::default(),
-            retry_auto_ids: Arc::default(),
-            retrying: false,
+            retry_info: Arc::default(),
             retrying_statement: false,
             stmt_rc_check_ts: false,
             stmt_txn_plan_advisor: None,
@@ -2542,13 +2536,10 @@ impl Session {
         self.vars.last_insert_id
     }
 
-    /// The auto-increment ids the running statement has assigned, which a
-    /// caller that RUNS THE STATEMENT AGAIN rewinds between attempts and
-    /// clears when the statement is finally over. See
-    /// `tidb_sessionctx::RetryAutoIds`.
+    /// Go `SessionVars.RetryInfo`.
     #[must_use]
-    pub fn retry_auto_ids(&self) -> &Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RetryAutoIds>> {
-        &self.retry_auto_ids
+    pub fn retry_info(&self) -> &Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RetryInfo>> {
+        &self.retry_info
     }
 
     /// The id the last statement allocated, which the OK packet reports and

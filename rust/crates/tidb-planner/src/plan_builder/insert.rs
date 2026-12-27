@@ -151,6 +151,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let on_duplicate = self.resolve_on_duplicate(insert, target, select)?;
         let generated = self.resolve_generated_columns(target)?;
         Ok(InsertExpressions {
+            all_assignments_are_constant: insert.source.is_none()
+                && values.lists.iter().flatten().flatten().all(|expr| matches!(expr, tidb_expr::expression::Expression::Constant(_))),
             lists: values.lists,
             on_duplicate,
             generated,

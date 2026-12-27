@@ -1290,7 +1290,6 @@ type	tidb-session::QueryResult tidb-session::StatementStatus	5
 type	tidb-session::StatementLifecycle tidb-session::StoreTxnOps	4
 type	tidb-sessionctx::PendingStatisticsLoad tidb-stats-handle::PendingStatisticsLoad	4
 type	tidb-store-driver-txn::UnionIter tikv-client-rs::UnionIterator	7
-type	tidb-table::AutoIncrement tidb-table::AutoRandom	4
 type	tidb-timer-tablestore::Datum tidb-timer-tablestore::SqlArg	6
 type	tidb-timer-tablestore::SqlArg tidb-ttl::SqlArg	3
 type	tidb-unistore-lockwaiter::WaitForEntry tikv-client-rs::WaitForEntry	3
@@ -1428,8 +1427,6 @@ words	tidb-executor-join::run_tasks@index_lookup_hash_join.rs tidb-executor-join
 words	tidb-executor-join::scan_row_table@lib.rs tidb-executor-join::scan_row_table@semi_probe.rs	19
 words	tidb-executor-sortexec::close@lib.rs tidb-executor-sortexec::close@topn.rs	13
 words	tidb-executor-windows::append_frame_results tidb-executor-windows::produce	15
-words	tidb-executor::append_warning tidb-executor::ignored_write_error	8
-words	tidb-executor::append_warning tidb-tblctx::append_error_warning	7
 words	tidb-executor::build_dml_visit_info tidb-planner::cached_dml_physical_plan	16
 words	tidb-executor::column_row tidb-executor::new_col_desc	29
 words	tidb-executor::datum_i64 tidb-mvservice::datum_i64	6
@@ -1600,7 +1597,6 @@ words	tidb-store-driver-txn::update_current tikv-client-rs::update_current	13
 words	tidb-sys-linux::go_arch tidb-sysutil::goarch	13
 words	tidb-table::add_partition_copy tidb-table::primary_duplicate_hint	9
 words	tidb-table::decode tidb-table::decode_record	30
-words	tidb-table::placed@auto_increment.rs tidb-table::placed@auto_random.rs	6
 words	tidb-timer-tablestore::wall_clock_go_time tidb-ttl-ttlworker::mysql_time_to_go	8
 words	tidb-unistore-cophandler::region_contains_key tidb-unistore-tikv::region_contains_key	4
 words	tidb-unistore-tikv::mvcc_info_to_proto tikv-client-rs::proto_mvcc_info	15

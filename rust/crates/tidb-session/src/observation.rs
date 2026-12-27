@@ -190,6 +190,7 @@ impl Session {
     pub fn record_statement_retry(&mut self) {
         self.retrying_statement = true;
         self.pessimistic_retry = true;
+        self.retry_info.write().reset_offset();
         if let Some(observation) = &self.statement_observation {
             let mut phases = observation
                 .phases

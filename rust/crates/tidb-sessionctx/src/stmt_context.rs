@@ -113,144 +113,93 @@ pub enum StatementClass {
     LoadData,
 }
 
-/// Go `variable.RetryInfo`'s `autoIncrementIDs`
-/// (`pkg/sessionctx/variable/session.go:110-117`): the AUTO_INCREMENT ids a
-/// statement assigned, kept so that a statement RUN AGAIN after a write
-/// conflict writes the ids it already picked instead of fresh ones.
-///
-/// The gap a fresh allocation would leave is not the problem -- TiDB leaves
-/// auto-increment gaps of its own and they are legal. `LAST_INSERT_ID()` is:
-/// a client that inserts a row and then reads `LAST_INSERT_ID()` to key a
-/// child row would be handed a value naming a row that was never written,
-/// silently, and only under contention.
-///
-/// Go carries ONE list plus a cursor it rewinds per attempt
-/// (`pkg/session/session.go:1197`), consuming from the front and appending
-/// whatever it had to allocate beyond the end
-/// (`pkg/executor/insert_common.go:968-1021`). Two lists say the same thing
-/// without the flag Go needs to tell "record" from "replay" apart -- and
-/// without Go's one incoherent case, where a replay that assigns FEWER ids
-/// than the attempt before leaves a stale id stranded mid-list and shifts
-/// every later row's id on the attempt after that.
-///
-/// # Which ids go in, and which come back out
-///
-/// Every id a row is given is RECORDED, including one the row supplied
-/// itself; but only a row that needs an id CONSUMES from the cursor. The two
-/// rules are not symmetric and it is tempting to make them so -- both
-/// symmetric readings are wrong, and each is wrong by exactly one id per
-/// explicit id in the batch. Go's `INSERT ... VALUES` arm is
-/// `lazyAdjustAutoIncrementDatum` (`insertRows` sets `lazyFillAutoID`
-/// unconditionally, `insert_common.go:237`); it records in the explicit arm at
-/// `:902` and in the allocating arm at `:946`, but `continue`s past the
-/// explicit arm at `:894-903` without ever reaching the consume loop at
-/// `:909-921`.
-///
-/// Measured on TiDB over `mockstore`, with `mockCommitRetryForAutoIncID`
-/// failing the first commit of an autocommit statement:
-///
-/// ```text
-/// create table t (id int primary key auto_increment, v int)
-///
-/// -- mixed batch: the explicit id is recorded but not consumed, so the
-/// -- NULL row's cursor read returns the EXPLICIT id, not the allocated one
-/// insert into t (v) values (10)                  -> rows=[[1 10]] last_insert_id=1
-/// insert into t (id, v) values (1,11),(NULL,20)
-///   on duplicate key update v = 11               -> rows=[[1 11]] last_insert_id=2
-///
-/// -- control, no explicit id in the batch: exact reuse, no drift
-/// insert into t2 values (NULL,11),(NULL,20)      -> rows=[[1 11] [2 20]] last_insert_id=1
-/// ```
-///
-/// The control is what keeps the rule honest: a port that consumed the cursor
-/// for explicit ids too passes it and still drifts on the mixed batch, and a
-/// port that recorded only allocated ids passes it as well.
+/// Go `retryInfoAutoIDs`: the ids the statement's attempts gave their rows,
+/// in order, and how far the running attempt has read them.
 #[derive(Debug, Default)]
-struct RetryIdQueue {
-    previous: Vec<u64>,
-    taken: usize,
-    current: Vec<u64>,
+struct RetryInfoAutoIds {
+    current_offset: usize,
+    auto_ids: Vec<u64>,
 }
 
-impl RetryIdQueue {
-    fn begin_attempt(&mut self) {
-        self.previous = std::mem::take(&mut self.current);
-        self.taken = 0;
+impl RetryInfoAutoIds {
+    fn reset_offset(&mut self) {
+        self.current_offset = 0;
     }
 
     fn clean(&mut self) {
-        self.previous.clear();
-        self.current.clear();
-        self.taken = 0;
+        self.current_offset = 0;
+        self.auto_ids.clear();
     }
 
-    fn reuse(&mut self) -> Option<u64> {
-        let id = self.previous.get(self.taken).copied()?;
-        self.taken += 1;
+    fn get_current(&mut self) -> Option<u64> {
+        let id = self.auto_ids.get(self.current_offset).copied()?;
+        self.current_offset += 1;
         Some(id)
     }
-
-    fn pending(&self) -> bool {
-        self.taken < self.previous.len()
-    }
-
-    fn record(&mut self, id: u64) {
-        self.current.push(id);
-    }
 }
 
+/// Go `variable.RetryInfo`: whether a statement is being run again, and the
+/// AUTO_INCREMENT and AUTO_RANDOM ids its attempts gave their rows, so that a
+/// replay writes the ids the losing attempt picked (and `LAST_INSERT_ID()`
+/// names a row that exists).
+///
+/// There is one list per kind. Every id a row is given is added, also one the
+/// row supplied itself; a row that needs an id takes the next one of the list
+/// while [`Self::retrying`]. Go's list therefore shifts when a statement
+/// mixes given and allocated ids. Measured on TiDB, with the first commit of
+/// each statement failing (`create table t (id int primary key
+/// auto_increment, v int)`):
+///
+/// ```text
+/// insert into t (v) values (10)                  -> rows=[[1 10]] last_insert_id=1
+/// insert into t (id, v) values (1,11),(NULL,20)
+///   on duplicate key update v = 11               -> rows=[[1 11]] last_insert_id=2
+/// insert into t2 values (NULL,11),(NULL,20)      -> rows=[[1 11] [2 20]] last_insert_id=1
+/// ```
 #[derive(Debug, Default)]
-/// Session retry state for AUTO_INCREMENT and AUTO_RANDOM assignments.
-pub struct RetryAutoIds {
-    increment: RetryIdQueue,
-    random: RetryIdQueue,
+pub struct RetryInfo {
+    /// Go `Retrying`: the running statement was run before.
+    pub retrying: bool,
+    auto_increment_ids: RetryInfoAutoIds,
+    auto_random_ids: RetryInfoAutoIds,
 }
 
-impl RetryAutoIds {
-    /// Go's `RetryInfo.ResetOffset` (`pkg/session/session.go:1197`), called
-    /// once per replay pass: the attempt that is starting inherits the ids the
-    /// attempt that just failed assigned.
-    pub fn begin_attempt(&mut self) {
-        self.increment.begin_attempt();
-        self.random.begin_attempt();
+impl RetryInfo {
+    /// Go `RetryInfo.ResetOffset` (`pkg/session/session.go:1197`), called
+    /// once per replay pass: the attempt that is starting reads the ids from
+    /// the first one again.
+    pub fn reset_offset(&mut self) {
+        self.auto_increment_ids.reset_offset();
+        self.auto_random_ids.reset_offset();
     }
 
-    /// Go's `RetryInfo.Clean`, called when the statement is over however it
+    /// Go `RetryInfo.Clean`, called when the statement is over however it
     /// ended. Ids must never outlive their statement: the next statement's
     /// rows are not these rows.
     pub fn clean(&mut self) {
-        self.increment.clean();
-        self.random.clean();
+        self.auto_increment_ids.clean();
+        self.auto_random_ids.clean();
     }
 
-    /// Go's `GetCurrAutoIncrementID`: the id the previous attempt gave the
-    /// next row, if it got that far. `None` means allocate -- which covers
-    /// both the first attempt and a replay that needs MORE ids than the
-    /// attempt before it did.
-    pub fn reuse(&mut self) -> Option<u64> {
-        self.increment.reuse()
+    /// Go `AddAutoIncrementID`.
+    pub fn add_auto_increment_id(&mut self, id: u64) {
+        self.auto_increment_ids.auto_ids.push(id);
     }
 
-    /// Whether the previous attempt still has an id for the next row (Go
-    /// `RetryInfo.Retrying` with `GetCurrAutoIncrementID` answering).
-    #[must_use]
-    pub fn pending(&self) -> bool {
-        self.increment.pending()
+    /// Go `GetCurrAutoIncrementID`: the next id of the statement's list;
+    /// `None` when a replay needs more ids than were assigned before.
+    pub fn get_curr_auto_increment_id(&mut self) -> Option<u64> {
+        self.auto_increment_ids.get_current()
     }
 
-    /// Go's `AddAutoIncrementID`: records the id a row was actually given.
-    pub fn record(&mut self, id: u64) {
-        self.increment.record(id);
-    }
-
-    /// Go `GetCurrAutoRandomID` for the next auto-random row.
-    pub fn get_curr_auto_random_id(&mut self) -> Option<u64> {
-        self.random.reuse()
-    }
-
-    /// Go `AddAutoRandomID` for one completed row assignment.
+    /// Go `AddAutoRandomID`.
     pub fn add_auto_random_id(&mut self, id: u64) {
-        self.random.record(id);
+        self.auto_random_ids.auto_ids.push(id);
+    }
+
+    /// Go `GetCurrAutoRandomID`.
+    pub fn get_curr_auto_random_id(&mut self) -> Option<u64> {
+        self.auto_random_ids.get_current()
     }
 }
 
@@ -1780,12 +1729,12 @@ pub struct StmtSessionHandles {
     /// channel for exactly that case.
     pub last_insert_id: Arc<tidb_hack::go_plain::GoPlain<Option<u64>>>,
     /// The ids a previous attempt at this same statement already assigned; see
-    /// [`RetryAutoIds`]. It is a session-lived handle rather than statement
+    /// [`RetryInfo`]. It is a session-lived handle rather than statement
     /// state because the retry loop that rewinds it sits ABOVE the statement:
     /// each attempt builds its own context, and the ids are the one thing that
     /// must cross between them. Timestamps must not -- a replay re-reads at a
     /// new one, which is what keeps the lost update closed.
-    pub retry_auto_ids: Arc<tidb_hack::go_plain::GoPlain<RetryAutoIds>>,
+    pub retry_info: Arc<tidb_hack::go_plain::GoPlain<RetryInfo>>,
     /// Go `TxnCtx.shardRand`'s shard generator for `SHARD_ROW_ID_BITS` row IDs.
     pub row_id_shards: Arc<tidb_hack::go_plain::GoPlain<RowIdShardGenerator>>,
     /// Whether planning this statement built an Apply -- Go
@@ -1848,7 +1797,7 @@ impl Default for StmtSessionHandles {
             rand_session: None,
             builtin_function_usage_inc: None,
             last_insert_id: Arc::default(),
-            retry_auto_ids: Arc::default(),
+            retry_info: Arc::default(),
             row_id_shards: Arc::default(),
             planned_apply: Arc::default(),
             phase_durations: Default::default(),
@@ -8597,44 +8546,34 @@ impl StmtContext {
             .read()
     }
 
-    /// The id a previous attempt at this statement gave the next
-    /// AUTO_INCREMENT row, or `None` if there was no previous attempt or it
-    /// did not reach this row. See [`RetryAutoIds::reuse`].
-    /// See [`RetryAutoIds::pending`].
-    pub fn auto_increment_retry_pending(&self) -> bool {
-        self.handles.retry_auto_ids
-            .read()
-            .pending()
+    /// Go `RetryInfo.GetCurrAutoIncrementID`, asked only while the statement
+    /// is retried (`RetryInfo.Retrying`).
+    pub fn get_curr_auto_increment_id(&self) -> Option<u64> {
+        let mut retry_info = self.handles.retry_info.write();
+        if !retry_info.retrying {
+            return None;
+        }
+        retry_info.get_curr_auto_increment_id()
     }
 
-    /// An auto-increment ID a retried statement allocated before, to reuse.
-    pub fn reuse_auto_increment_id(&self) -> Option<u64> {
-        self.handles.retry_auto_ids
-            .write()
-            .reuse()
+    /// Go `RetryInfo.AddAutoIncrementID`.
+    pub fn add_auto_increment_id(&self, id: u64) {
+        self.handles.retry_info.write().add_auto_increment_id(id);
     }
 
-    /// Records the id a row was given, reused or freshly allocated, so a
-    /// replay of this statement writes the same one.
-    pub fn record_auto_increment_id(&self, id: u64) {
-        self.handles.retry_auto_ids
-            .write()
-            .record(id);
+    /// Go `RetryInfo.GetCurrAutoRandomID`, asked only while the statement is
+    /// retried.
+    pub fn get_curr_auto_random_id(&self) -> Option<u64> {
+        let mut retry_info = self.handles.retry_info.write();
+        if !retry_info.retrying {
+            return None;
+        }
+        retry_info.get_curr_auto_random_id()
     }
 
-    /// The complete AUTO_RANDOM id assigned to this row by the previous
-    /// retry attempt, if that attempt reached the row.
-    pub fn reuse_auto_random_id(&self) -> Option<u64> {
-        self.handles.retry_auto_ids
-            .write()
-            .get_curr_auto_random_id()
-    }
-
-    /// Records one complete AUTO_RANDOM id for a possible statement replay.
-    pub fn record_auto_random_id(&self, id: u64) {
-        self.handles.retry_auto_ids
-            .write()
-            .add_auto_random_id(id);
+    /// Go `RetryInfo.AddAutoRandomID`.
+    pub fn add_auto_random_id(&self, id: u64) {
+        self.handles.retry_info.write().add_auto_random_id(id);
     }
 
     /// Go `GetRowIDShardGenerator().GetCurrentShard(count)`: the shard
@@ -9294,7 +9233,6 @@ fn redact_masking_warning(warning: SqlWarn, evaluated: bool) -> SqlWarn {
     SqlWarn { level: warning.level, err }
 }
 
-/// The `(code, message)` pair `SHOW WARNINGS` reports for one warning.
 /// The warning Go's `StmtCtx` keeps for `error`.
 pub fn sql_warn_of(level: WarningLevel, error: &tidb_terror::MysqlError) -> SqlWarn {
     SqlWarn::from_error(level, error.code, error.message.clone(), error.identity)

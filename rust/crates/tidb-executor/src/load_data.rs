@@ -718,12 +718,7 @@ pub fn run_load_data(
                             return Err(error);
                         }
                         let rendered = error.to_mysql_error();
-                        ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-                tidb_context::WarningLevel::Warning,
-                rendered.code,
-                rendered.message.clone(),
-                rendered.identity,
-            ));
+                        ctx.append_mysql_error(tidb_context::WarningLevel::Warning, &rendered);
                         row.push(Datum::Null);
                     }
                 }

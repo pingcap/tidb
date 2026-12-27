@@ -60,8 +60,8 @@ use tidb_autoid::{
 };
 
 use tidb_autoid::AutoIdCall;
-pub use auto_increment::{AutoIncrement, TableAutoId};
-pub use auto_random::{AutoRandom, AutoRandomError, AutoRandomSpec};
+pub use auto_increment::TableAutoId;
+pub use auto_random::{AutoRandomError, AutoRandomSpec};
 
 pub use row_decoder::{
     DecodedRow, GeneratedColumnSelection, RowDecoder,
@@ -3601,12 +3601,6 @@ impl TableCommon {
             let source = source.go_to_lower();
             self.mv_key_part_sources.insert(index.read().id, source);
         }
-    }
-
-    /// The AUTO_INCREMENT column's offset in a row, if the table has one.
-    #[must_use]
-    pub fn auto_increment_column_offset(&self) -> Option<usize> {
-        self.auto_increment_offset
     }
 
     /// Go `NextGlobalAutoID`, which SHOW CREATE TABLE prints: the shared

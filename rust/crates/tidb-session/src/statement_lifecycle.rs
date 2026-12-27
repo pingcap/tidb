@@ -222,15 +222,13 @@ impl StatementLifecycle<'_> {
     fn enter_replay(&mut self, retried: u32) {
         // Go `session.retry`: `StmtCtx.ResetForRetry`.
         self.session.set_retrying_statement(true);
-        // The ids the losing attempt assigned carry into the
-        // replay -- Go's `RetryInfo.ResetOffset`
-        // (`pkg/session/session.go:1197`). The IDS cross between
-        // attempts; the timestamp must not, which is why this
-        // rewinds a list and touches nothing about the snapshot.
-        self.session
-            .retry_auto_ids()
-            .write()
-            .begin_attempt();
+        // The ids the losing attempt gave its rows carry into the replay;
+        // its timestamp must not.
+        {
+            let mut retry_info = self.session.retry_info().write();
+            retry_info.retrying = true;
+            retry_info.reset_offset();
+        }
         // Go's replay calls `RebuildPlan` per attempt
         // (`pkg/session/session.go:1207`), so a schema that moved
         // under the conflict is picked up before the next try.
@@ -330,6 +328,9 @@ impl StatementLifecycle<'_> {
             self.session.observe_txn_retries(retried);
         }
         self.session.set_retrying_statement(false);
+        if retried > 0 {
+            self.session.set_retrying(false);
+        }
         self.session.end_external_mpp_query_scope(outcome.is_err());
         if outcome.is_ok()
             && self.txn.explicit().is_some()
@@ -345,7 +346,7 @@ impl StatementLifecycle<'_> {
         // rows, and reusing an id across statements would write the same id
         // twice.
         self.session
-            .retry_auto_ids()
+            .retry_info()
             .write()
             .clean();
         self.publish_buffer_metrics();
@@ -876,7 +877,7 @@ impl StatementLifecycle<'_> {
         });
         self.session.set_selected_lock_keys(None);
         self.session
-            .retry_auto_ids()
+            .retry_info()
             .write()
             .clean();
         self.publish_buffer_metrics();

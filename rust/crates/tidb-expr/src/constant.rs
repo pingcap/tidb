@@ -293,10 +293,13 @@ impl Constant {
     /// A stored value comes back as it is; only the typed `EvalDecimal` gives a
     /// decimal its result type's scale.
     pub fn eval_in(&self, ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
-        self.eval_lazy_in(ctx, |expression| {
-            crate::eval_expression_once(expression, ctx)
-        })
-        .map_err(|(_, error)| error)
+        self.eval_in_with_error_value(ctx).map_err(|(_, error)| error)
+    }
+
+    /// Go `Constant.Eval` with both of its results: a failed evaluation keeps
+    /// the value it stopped at, which an ignored error leaves in the row.
+    pub fn eval_in_with_error_value(&self, ctx: &dyn crate::Columns) -> Result<Datum, (Datum, EvalError)> {
+        self.eval_lazy_in(ctx, |expression| crate::eval_expression_once(expression, ctx))
     }
 
     /// Go Constant.Eval returns a saved or unconverted Datum alongside an error.

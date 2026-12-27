@@ -1131,12 +1131,7 @@ impl Columns for FoldWarningContext {
     }
 
     fn append_error_warning(&self, error: &tidb_mysql::errors::SqlError) {
-        tidb_context::fold_warnings::record_fold_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            error.code,
-            error.message.clone(),
-            error.identity,
-        ));
+        tidb_context::fold_warnings::record_fold_error(error.clone());
     }
 
     fn warning_count(&self) -> usize {

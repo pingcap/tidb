@@ -271,12 +271,12 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.vars.rng
     }
 
-    fn retry_auto_ids_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RetryAutoIds>> {
-        &self.retry_auto_ids
+    fn retry_info_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RetryInfo>> {
+        &self.retry_info
     }
 
-    fn retry_auto_ids_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RetryAutoIds>> {
-        &mut self.retry_auto_ids
+    fn retry_info_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RetryInfo>> {
+        &mut self.retry_info
     }
 
     fn row_id_shards_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RowIdShardGenerator>> {
@@ -441,7 +441,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
             addr(&self.vars.rng),
             addr(&self.builtin_function_usage),
             addr(&self.published_last_insert_id),
-            addr(&self.retry_auto_ids),
+            addr(&self.retry_info),
             addr(&self.row_id_shards),
             addr(&self.planned_apply),
             self.phase_durations.identity(),
@@ -824,7 +824,7 @@ fn differing_session_handles(
         ("rand_session", same(&kept.rand_session, &fresh.rand_session)),
         ("builtin_function_usage_inc", same(&kept.builtin_function_usage_inc, &fresh.builtin_function_usage_inc)),
         ("last_insert_id", std::sync::Arc::ptr_eq(&kept.last_insert_id, &fresh.last_insert_id)),
-        ("retry_auto_ids", std::sync::Arc::ptr_eq(&kept.retry_auto_ids, &fresh.retry_auto_ids)),
+        ("retry_info", std::sync::Arc::ptr_eq(&kept.retry_info, &fresh.retry_info)),
         ("row_id_shards", std::sync::Arc::ptr_eq(&kept.row_id_shards, &fresh.row_id_shards)),
         ("planned_apply", std::sync::Arc::ptr_eq(&kept.planned_apply, &fresh.planned_apply)),
         ("phase_durations", kept.phase_durations.identity() == fresh.phase_durations.identity()),
