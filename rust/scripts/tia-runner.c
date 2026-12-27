@@ -92,7 +92,16 @@ int main(int argc, char **argv) {
   fcntl(fd, F_SETFD, FD_CLOEXEC);
   snprintf(pipe_path, sizeof pipe_path, "/dev/fd/%d", sink);
   pid_t child = fork();
-  if (!child) { setenv("LLVM_PROFILE_FILE", pipe_path, 1); execv(argv[1], argv + 1); _exit(127); }
+  if (!child) {
+    // A test under nextest closes every pipe it inherits (tidb-jemalloc), this
+    // one too: close the strays here and let it believe it runs alone.
+    for (int i = 3; i < 4096; i++) {
+      struct stat st;
+      if (i != sink && !fstat(i, &st) && S_ISFIFO(st.st_mode)) close(i);
+    }
+    unsetenv("NEXTEST_RUN_ID");
+    setenv("LLVM_PROFILE_FILE", pipe_path, 1); execv(argv[1], argv + 1); _exit(127);
+  }
   close(sink);
   pthread_t thread; pthread_create(&thread, 0, reader, 0);
   int status;

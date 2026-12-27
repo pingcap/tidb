@@ -138,6 +138,14 @@ def record(args):
     env["TIA_OUT"] = scratch
     env["CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER"] = runner
     env.setdefault("GOMAXPROCS", "8")
+    # One small crate first: a recorder that reads nothing shows at once.
+    subprocess.run(["cargo", "nextest", "run", *base, "-E", "package(tidb-autoid)", "--no-fail-fast"],
+                   cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True)
+    tried = glob.glob(os.path.join(scratch, "*.hits"))
+    if not tried or any(open(p, "rb").readline().endswith(b"\t-1\n") for p in tried):
+        sys.exit(f"tia record: the profiles are unreadable; see {scratch}")
+    for path in tried:
+        os.remove(path)
     for kernel in ("classic", "nextgen"):
         run_env = dict(env, TIDB_TEST_KERNEL="nextgen") if kernel == "nextgen" else env
         only = ["-E", " | ".join(f"package({p})" for p in NEXTGEN)] if kernel == "nextgen" else []
