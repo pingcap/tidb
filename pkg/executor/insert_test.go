@@ -1176,6 +1176,15 @@ func TestGeometryBytes(t *testing.T) {
 	// String functions and casts.
 	tk.MustQuery("select hex(cast(g as binary)), hex(concat(g, x'')), hex(substring(g, 1, 4)) from g where id = 1").
 		Check(testkit.Rows(p + " " + p + " 00000000"))
+	// Mixed with another type, a function that can return its argument reads the bare value.
+	tk.MustQuery("select hex(if(id > 0, g, 'x')), hex(coalesce(g, 0x00)) from g where id = 1").Check(testkit.Rows(p + " " + p))
+	tk.MustQuery("select hex(group_concat(g)) from g where id = 1").Check(testkit.Rows(p))
+	tk.MustQuery("select hex(lag(g, 0, 'x') over ()) from g where id = 1").Check(testkit.Rows(p))
+	// A MASK function masks the bare value and returns bytes, which a geometry column checks.
+	tk.MustExec("create table ml (id int primary key, l linestring)")
+	tk.MustExec("insert into ml values (1, x'" + l + "')")
+	tk.MustQuery("select hex(mask_partial(l, 10, 0, 'X')) from ml").Check(testkit.Rows(l[:20] + strings.Repeat("58", 35)))
+	tk.MustGetErrCode("insert into ml select 2, mask_partial(l, 10, 0, 'X') from ml", errno.ErrCantCreateGeometryObject)
 
 	// Union scan: rows written in the open transaction.
 	tk.MustExec("begin")

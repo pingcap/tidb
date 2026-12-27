@@ -37,6 +37,11 @@ func IsGeometry(ctx EvalContext, e Expression) bool {
 	return tp != nil && tp.GetType() == mysql.TypeGeometry
 }
 
+// geometryPassThroughFuncs are the functions that can return a GEOMETRY argument.
+var geometryPassThroughFuncs = map[string]struct{}{
+	ast.If: {}, ast.Ifnull: {}, ast.Case: {}, ast.Coalesce: {}, ast.AnyValue: {}, ast.NameConst: {},
+}
+
 // WrapGeometryArgs wraps the GEOMETRY arguments in geometry_to_bare and reports whether any were.
 func WrapGeometryArgs(ctx BuildContext, funcName string, args []Expression) (bool, error) {
 	// IS NULL reads no byte.
