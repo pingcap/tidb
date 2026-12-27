@@ -497,10 +497,11 @@ fn a_projection_passes_the_count_through() {
 fn depth_costs_no_host_stack() {
     // The driver rides `fold_owned`; a chain that would overflow a recursive
     // walk must derive. Sorts adopt the child profile, so the root's answer
-    // is the source's, sixty thousand levels down.
+    // is the source's, twenty thousand levels down (a plan's schema is read
+    // through the sorts below it, so the cost grows with the square).
     let allocator = PlanIdAllocator::new();
     let mut plan = stated_source(&allocator, &[1], 42.0, &[(1, 7.0)]);
-    for _ in 0..60_000 {
+    for _ in 0..20_000 {
         let mut sort =
             LogicalPlan::Sort(Box::new(LogicalSort::new(base(&allocator, "Sort", None), Vec::new())));
         sort.set_children(vec![plan]);
@@ -510,7 +511,7 @@ fn depth_costs_no_host_stack() {
     let (stats, _) = derive(&mut plan).expect("depth alone must not fail");
     assert!((stats.row_count() - 42.0).abs() < f64::EPSILON);
 
-    // Owned drop of a 60k chain is itself recursive if left to `Drop`;
+    // Owned drop of a deep chain is itself recursive if left to `Drop`;
     // detach one level at a time so each drop is shallow.
     let mut cursor = plan;
     loop {
