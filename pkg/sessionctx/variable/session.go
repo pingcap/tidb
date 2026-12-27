@@ -1122,6 +1122,10 @@ type SessionVars struct {
 	// join keys might lead to suboptimal plans in some cases.
 	AlwaysKeepJoinKey bool
 
+	// HashJoinKeepOrder indicates whether the optimizer may use a hash join that keeps the
+	// order of its probe side under ORDER BY ... LIMIT.
+	HashJoinKeepOrder bool
+
 	// CartesianJoinOrderThreshold controls whether to allow do Cartesian Join first in Join Reorder.
 	// This variable is used as a penalty to trade off the risk and join order quality.
 	// When 0: never do Cartesian Join first.
@@ -2424,6 +2428,7 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		RiskScaleNDVSkewRatio:            vardef.DefOptRiskScaleNDVSkewRatio,
 		RiskGroupNDVSkewRatio:            vardef.DefOptRiskGroupNDVSkewRatio,
 		AlwaysKeepJoinKey:                vardef.DefOptAlwaysKeepJoinKey,
+		HashJoinKeepOrder:                vardef.DefOptHashJoinKeepOrder,
 		CartesianJoinOrderThreshold:      vardef.DefOptCartesianJoinOrderThreshold,
 		EnableOuterJoinReorder:           vardef.DefTiDBEnableOuterJoinReorder,
 		EnableNoDecorrelateInSelect:      vardef.DefOptEnableNoDecorrelateInSelect,

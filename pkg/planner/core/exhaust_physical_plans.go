@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
@@ -234,6 +235,39 @@ func getHashJoins(super base.LogicalPlan, prop *property.PhysicalProperty) (join
 // hash table, whose length is rounded up to a power of two (8 to 16 bytes).
 const hashJoinV2BuildRowOverhead = 48
 
+// keepProbeOrderMaxOutputFraction is the largest part of its estimated output that an
+// order-preserving hash join may be asked for. The join pays off by stopping early: when
+// most of its output is wanted, most of the probe side is read anyway, an ordered scan of
+// it is slower than an unordered one, and a hash join under a TopN is the better plan.
+const keepProbeOrderMaxOutputFraction = 0.5
+
+// semiJoinRowCountByKeyNDV estimates the output of a semi or anti semi join from the
+// number of distinct join key values on both sides, assuming that the keys of the side
+// with fewer values are contained in the other side's. It returns false when there is
+// nothing to base the estimate on.
+//
+// The row count of these joins in the logical plan is a fixed fraction of the left side
+// whatever the right side holds, which cannot tell an anti join that keeps most rows from
+// one that keeps none. That matters to an order-preserving join, which is only worth it
+// when enough rows come out for the parent to stop early.
+func semiJoinRowCountByKeyNDV(p *logicalop.LogicalJoin, leftStats, rightStats *property.StatsInfo,
+	leftSchema, rightSchema *expression.Schema) (float64, bool) {
+	leftKeys, rightKeys, _, _ := p.GetJoinKeys()
+	if len(leftKeys) == 0 || leftStats == nil || rightStats == nil {
+		return 0, false
+	}
+	leftNDV, _ := cardinality.EstimateColsNDVWithMatchedLen(p.SCtx(), leftKeys, leftSchema, leftStats)
+	rightNDV, _ := cardinality.EstimateColsNDVWithMatchedLen(p.SCtx(), rightKeys, rightSchema, rightStats)
+	if leftNDV <= 0 || rightNDV <= 0 {
+		return 0, false
+	}
+	matched := min(1, rightNDV/leftNDV)
+	if p.JoinType == base.AntiSemiJoin {
+		return leftStats.RowCount * (1 - matched), true
+	}
+	return leftStats.RowCount * matched, true
+}
+
 // canKeepProbeOrder reports whether an order-preserving hash join may be generated for
 // prop, and if so whether the probe side has to be the left child.
 //
@@ -269,12 +303,13 @@ const hashJoinV2BuildRowOverhead = 48
 // could serve the order more cheaply. Both alternatives are enumerated for the same prop
 // and the cost model picks between them.
 func canKeepProbeOrder(ge base.GroupExpression, super base.LogicalPlan, p *logicalop.LogicalJoin, prop *property.PhysicalProperty) (keep bool, probeIsLeft bool) {
-	if prop.ExpectedCnt >= p.StatsInfo().RowCount {
-		// The parent wants every row, so the probe side has to be read to the end either
-		// way and keeping its order buys nothing, while the join gives up spilling for it.
-		// The enforcer path enumerates an ordinary hash join under a Sort for this case.
-		// Only a parent that stops early, which is the same condition that shrinks the
-		// probe side's ExpectedCnt in adjustStatsAndGetJoin, makes the trade worthwhile.
+	if prop.ExpectedCnt > p.StatsInfo().RowCount*keepProbeOrderMaxOutputFraction {
+		// The parent wants most of the rows, so most of the probe side has to be read
+		// either way and keeping its order buys little, while the join gives up spilling
+		// for it. The enforcer path enumerates an ordinary hash join under a Sort for
+		// this case. Only a parent that stops early, which is the same condition that
+		// shrinks the probe side's ExpectedCnt in adjustStatsAndGetJoin, makes the trade
+		// worthwhile.
 		return false, false
 	}
 	sessVars := p.SCtx().GetSessionVars()
@@ -322,6 +357,20 @@ func canKeepProbeOrder(ge base.GroupExpression, super base.LogicalPlan, p *logic
 	}
 	if quota := sessVars.MemQuotaQuery; quota > 0 && buildStats != nil &&
 		buildStats.RowCount*(getAvgRowSize(buildStats, buildSchema.Columns)+hashJoinV2BuildRowOverhead) > float64(quota) {
+		return false, false
+	}
+	if p.JoinType == base.SemiJoin || p.JoinType == base.AntiSemiJoin {
+		// Apply the early-stop condition to the key-based estimate as well. An anti join
+		// whose build side holds every probe key returns nothing, so its parent never
+		// stops early and the whole probe side is read in order.
+		if rows, ok := semiJoinRowCountByKeyNDV(p, leftStats, rightStats, leftSchema, rightSchema); ok &&
+			prop.ExpectedCnt > rows*keepProbeOrderMaxOutputFraction {
+			return false, false
+		}
+	}
+	// Everything else allows the join here, so the switch is what decides.
+	sessVars.RecordRelevantOptVar(vardef.TiDBOptHashJoinKeepOrder)
+	if !sessVars.HashJoinKeepOrder {
 		return false, false
 	}
 	return true, fromLeft

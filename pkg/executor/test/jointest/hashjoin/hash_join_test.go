@@ -1424,6 +1424,23 @@ func TestOrderPreservingHashJoinRejected(t *testing.T) {
 			sql:  "select /*+ hash_join(p, build) */ p.a from (select a, b from probe order by a limit 5000) p join build on p.a = build.a order by p.a limit 10",
 		},
 		{
+			// The join is estimated to return 16000 rows. A limit above half of that
+			// leaves too little of the probe side unread to be worth an ordered scan.
+			name: "limit above half of the join's rows",
+			sql:  "select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a = build.a order by probe.b limit 9000",
+		},
+		{
+			// The build side holds every join key of the probe side, so the anti join
+			// is estimated to return nothing and the limit would never stop it early.
+			name: "anti join whose build side holds every probe key",
+			sql:  "select /*+ hash_join(probe) */ probe.b from probe where not exists (select 1 from probe p2 where p2.a = probe.a) order by probe.b limit 10",
+		},
+		{
+			name: "tidb_opt_hash_join_keep_order is off",
+			prep: "set @@tidb_opt_hash_join_keep_order = off",
+			sql:  "select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a = build.a order by probe.b limit 10",
+		},
+		{
 			// Without a limit the probe side is read to the end anyway, so there is
 			// nothing to gain from keeping its order.
 			name: "no limit",
@@ -1507,7 +1524,7 @@ func TestOrderPreservingHashJoinErrorPaths(t *testing.T) {
 	queries := []string{
 		"select /*+ hash_join(probe, build) */ probe.b, build.c from probe join build on probe.a = build.a order by probe.b limit 2000",
 		"select /*+ hash_join(probe, build) */ probe.b from probe where probe.a in (select a from build) order by probe.b limit 2000",
-		"select /*+ hash_join(probe, build) */ probe.b from probe where not exists (select 1 from build where build.a = probe.a) order by probe.b limit 2000",
+		"select /*+ hash_join(probe, build) */ probe.b from probe where not exists (select 1 from build where build.a = probe.a) order by probe.b limit 1500",
 	}
 	for _, q := range queries {
 		plan := tk.MustQuery("explain " + q).String()
