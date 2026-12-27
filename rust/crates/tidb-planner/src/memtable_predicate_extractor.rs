@@ -751,15 +751,7 @@ fn datum_to_unix_nanos(
     let Datum::Time(time) = converted.value else {
         return None;
     };
-    let core = time.core_time();
-    let naive =
-        NaiveDate::from_ymd_opt(core.year(), u32::from(core.month()), u32::from(core.day()))?
-            .and_hms_micro_opt(
-                u32::from(core.hour()),
-                u32::from(core.minute()),
-                u32::from(core.second()),
-                core.microsecond(),
-            )?;
+    let naive = time.core_time().naive_datetime().ok()?;
     let local = timezone.from_local_datetime(&naive);
     // Go `isUniqueLocalTime` under `conservativeTimeRange`: a nonexistent or
     // repeated wall-clock time can match records on either side of a zone
@@ -1631,20 +1623,7 @@ impl SlowQueryExtractor {
         };
         let time = tidb_datatype::Time::from_packed_uint(packed, tidb_datatype::TimeType::DateTime, 6)
             .map_err(|error| format!("{error:?}"))?;
-        let core = time.core_time();
-        let date = chrono::NaiveDate::from_ymd_opt(
-            core.year(),
-            u32::from(core.month()),
-            u32::from(core.day()),
-        );
-        let Some(datetime) = date.and_then(|date| {
-            date.and_hms_micro_opt(
-                u32::from(core.hour()),
-                u32::from(core.minute()),
-                u32::from(core.second()),
-                core.microsecond(),
-            )
-        }) else {
+        let Ok(datetime) = time.core_time().naive_datetime() else {
             return Ok(0);
         };
         Ok(datetime.and_utc().timestamp_nanos_opt().unwrap_or(0))

@@ -32,32 +32,6 @@ impl<T: Eq> KeyEq for T {
 impl KeyEq for &str {
     #[inline]
     fn key_eq(&self, other: &Self) -> bool {
-        if self.len() != other.len() {
-            return false;
-        }
-        if self.as_ptr() == other.as_ptr() {
-            return true;
-        }
-        if self.len() < 1024 {
-            return self == other;
-        }
-        equal_long_bytes(self.as_bytes(), other.as_bytes())
+        tidb_goruntime::go_bytes::equal(self.as_bytes(), other.as_bytes())
     }
-}
-
-#[inline(never)] // the long case of a short inlined check
-fn equal_long_bytes(left: &[u8], right: &[u8]) -> bool {
-    // Compare a block at a time so the compiler can vectorize the reduction.
-    let (left_blocks, left_tail) = left.as_chunks::<256>();
-    let (right_blocks, right_tail) = right.as_chunks::<256>();
-    for (a, b) in left_blocks.iter().zip(right_blocks) {
-        let mut diff = 0u128;
-        for (x, y) in a.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0) {
-            diff |= u128::from_ne_bytes(*x) ^ u128::from_ne_bytes(*y);
-        }
-        if diff != 0 {
-            return false;
-        }
-    }
-    left_tail == right_tail
 }

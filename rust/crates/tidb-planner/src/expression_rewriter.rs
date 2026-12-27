@@ -394,31 +394,8 @@ impl std::error::Error for RewriteError {}
 // ***** coreusage/correlated_misc.go *****
 
 pub use tidb_planner_core_operator_logicalop::correlated_misc::{
-    extract_cor_columns_by_schema_4_logical_plan, extract_correlated_cols_4_logical_plan,
+    extract_cor_columns_by_schema, extract_cor_columns_by_schema_4_logical_plan, extract_correlated_cols_4_logical_plan,
 };
-
-pub(crate) fn matching_cor_columns_by_schema(
-    cor_cols: &[CorrelatedColumn],
-    schema: &Schema,
-) -> Vec<CorrelatedColumn> {
-    let mut slots: Vec<Option<CorrelatedColumn>> = vec![None; schema.len()];
-    for correlated in cor_cols {
-        let index = schema.column_index(&correlated.column);
-        if index < 0 {
-            continue;
-        }
-        let index = usize::try_from(index).expect("column_index is non-negative here");
-        if slots[index].is_none() {
-            let mut column = schema.columns[index].clone();
-            column.index = i64::try_from(index).expect("schema length fits in i64");
-            slots[index] = Some(CorrelatedColumn {
-                column,
-                data: correlated.data.clone(),
-            });
-        }
-    }
-    slots.into_iter().flatten().collect()
-}
 
 // ***** small plan predicates *****
 

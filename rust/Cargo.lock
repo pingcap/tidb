@@ -6583,6 +6583,7 @@ dependencies = [
  "foldhash 0.2.0",
  "hashbrown 0.17.1",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "version_check",
 ]

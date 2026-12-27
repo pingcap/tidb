@@ -15,10 +15,18 @@
 //! Statements about the protocol and the status server whose answers differed from Go's
 //! (`testdata/fix_a16_go.txt`, each section run on Go master).
 
-use super::sql_kit::{answer, error, exec_all, session, Logged};
+use super::sql_kit::{answer, error, exec_all, go_answers, session, Logged};
 use super::*;
 use crate::domain::cluster_session_node::do_bootstrap_sql_file;
 use tidb_config::config_tree::config::{get_global_config, store_global_config, update_global};
+
+go_answers! { "fix_a16_go.txt":
+    /// Either side of a full outer join answers NULL for a column its table
+    /// declares NOT NULL, also after column pruning has rebuilt the schema.
+    a_full_outer_join_answers_null_for_not_null_columns,
+    /// A join above it derives `IS NOT NULL` for a key that side declares NOT NULL.
+    a_join_above_a_full_outer_join_filters_its_null_keys,
+}
 
 /// The configuration's `initialize-sql-file` over a file holding `text`; both
 /// go back when it is dropped, as in Go's tests.

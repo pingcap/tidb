@@ -448,7 +448,6 @@ name	cpu_quota_to_gomaxprocs	2
 name	create_table_args	2
 name	ctx_error	2
 name	datum_equals	2
-name	datum_go_bytes	2
 name	datum_i64	2
 name	datum_string	2
 name	datum_text	2
@@ -716,13 +715,8 @@ near	tidb-datatype::binary_collation_name tidb-expr::fix_string_type_for_max_len
 near	tidb-datatype::compare_with_context tidb-datatype::compare_with_error	70
 near	tidb-datatype::encode_sorted_object_views tidb-datatype::encode_view_array	107
 near	tidb-datatype::fmt tidb-datatype::to_number	109
-near	tidb-datatype::naive_datetime tidb-planner::datum_to_unix_nanos	66
-near	tidb-datatype::naive_datetime tidb-planner::decode_to_time	66
-near	tidb-datatype::naive_datetime tidb-timer-tablestore::result_datum	66
-near	tidb-datatype::naive_datetime tidb-ttl::sql_args	65
 near	tidb-ddl-build::build_partition_expression tidb-table::build_stored_expression	132
 near	tidb-ddl-build::list_columns_type_allowed tidb-ddl::is_col_type_allowed_as_partitioning_col	29
-near	tidb-ddl-build::partition_comment_text tidb-parser-format::output_format	71
 near	tidb-ddl-ingest::create_ingestor tidb-ddl-ingest::create_local_backend	127	Go CreateIngestor and CreateLocalBackend, written apart in Go too
 near	tidb-ddl::alter_placement_policy tidb-ddl::create_placement_policy	72
 near	tidb-ddl::best_effort_update_materialized_schedule_info_next_unix_seconds tidb-ddl::delete_materialized_view_refresh_alert	61
@@ -853,8 +847,6 @@ near	tidb-placement::parse_flow_mapping tidb-placement::parse_flow_sequence	105
 near	tidb-planner-core-joinorder::has_remaining_edges tidb-planner-core-joinorder::has_remaining_edges_in_subset	55
 near	tidb-planner-core-operator-logicalop::deep_clone tidb-planner-core-rule::collect_tree	91
 near	tidb-planner-core-operator-logicalop::join_type_name tidb-planner::join_type_text	39
-near	tidb-planner-core-operator-physicalop::build_physical_join_schema tidb-planner::apply_schema	218
-near	tidb-planner-core-operator-physicalop::extract_cor_columns_by_schema_4_physical_plan tidb-planner::matching_cor_columns_by_schema	109
 near	tidb-planner-core-operator-physicalop::find_best_task_4_logical_show tidb-planner-core-operator-physicalop::find_best_task_4_logical_show_ddl_jobs	77
 near	tidb-planner-core-operator-physicalop::find_best_task_4_logical_table_dual tidb-planner::empty_range_dual_task	61
 near	tidb-planner-core-operator-physicalop::to_pb tidb-planner-core-operator-physicalop::to_pb_v2	74
@@ -947,16 +939,12 @@ same	tidb-cdcutil::info_key tidb-cdcutil::status_key	40
 same	tidb-charset::hex_bytes@ascii_encoding.rs tidb-charset::hex_bytes@utf8_encoding.rs	41
 same	tidb-charset::utf8_peek@ascii_encoding.rs tidb-charset::utf8_peek@utf8_encoding.rs	69
 same	tidb-chunk::alias tidb-chunk::alias_snapshot	64
-same	tidb-chunk::fallback tidb-memory::get_fallback	53
 same	tidb-chunk::with_float64s_mut tidb-chunk::with_int64s_mut	45
 same	tidb-chunk::with_float64s_mut tidb-chunk::with_uint64s_mut	45
 same	tidb-chunk::with_int64s_mut tidb-chunk::with_uint64s_mut	45
 same	tidb-config::default tikv-client-rs::default	41
 same	tidb-datatype::as_i64 tidb-datatype::as_u64	36
 same	tidb-datatype::chinese_ci_compare tidb-datatype::general_ci_compare	195
-same	tidb-datatype::get_int64 tidb-rowcodec::datum_go_i64_bits	109
-same	tidb-datatype::get_int64 tidb-stats::datum_raw_i64	109
-same	tidb-datatype::truncate tidb-expr::go_truncate_float	64
 same	tidb-datatype::vec_compare_ii tidb-datatype::vec_compare_uu	73
 same	tidb-ddl-build::find_column_by_name tidb-model::find_column_by_name	30
 same	tidb-ddl-ingest::filter_processing_job_ids_sql tidb-unistore-cophandler::go_byte_slice	37
@@ -967,7 +955,6 @@ same	tidb-ddl::inject_mock_dml_execution tidb-ddl::inject_mock_dml_execution_mer
 same	tidb-ddl::lock_tables_args tidb-ddl::masking_policy_args	75
 same	tidb-ddl::policy_args tidb-ddl::table_partition_args	53
 same	tidb-ddl::read tidb-infoschema::read	34
-same	tidb-disjointset::equal_long_bytes tidb-goruntime::equal_blocks	131
 same	tidb-domain-core::drop@mod.rs tidb-domain-core::drop@mod.rs	55
 same	tidb-domain-core::drop@mod.rs tidb-domain-core::drop@ru_stats_writer.rs	55
 same	tidb-domain-core::drop@mod.rs tidb-domain-core::drop@telemetry.rs	55
@@ -1021,10 +1008,6 @@ same	tidb-expr::get_function@builtin_ilike.rs tidb-expr::get_function@builtin_li
 same	tidb-expr::get_function@builtin_math.rs tidb-expr::get_function@builtin_math.rs	67
 same	tidb-expr::memory_usage@grouping_sets.rs tidb-expr::memory_usage@grouping_sets.rs	33
 same	tidb-expr::period_add tidb-expr::period_diff	77
-same	tidb-expr::ret_type_mut tidb-planner::expression_type_mut	80
-same	tidb-expr::ret_type_mut@collation_derive.rs tidb-expr::ret_type_mut@expression.rs	80
-same	tidb-expr::ret_type_mut@collation_derive.rs tidb-expr::ret_type_mut@wrap_cast.rs	80
-same	tidb-expr::ret_type_mut@expression.rs tidb-expr::ret_type_mut@wrap_cast.rs	80
 same	tidb-expr::set_decimal_and_flen_for_datetime tidb-expr::set_decimal_and_flen_for_time	45
 same	tidb-expr::string_with_ctx@grouping_sets.rs tidb-expr::string_with_ctx@grouping_sets.rs	44
 same	tidb-expression-aggregation::lowercase_name tidb-variable::lowered_if_needed	37
@@ -1089,7 +1072,6 @@ same	tidb-privilege::clear_failed_login_count tidb-privilege::record_failed_logi
 same	tidb-protocol::read_header_or_eof@compression.rs tidb-protocol::read_header_or_eof@packet.rs	89
 same	tidb-ranger::resolve@go_cases.rs tidb-ranger::resolve@go_cases.rs	95
 same	tidb-ranger::resolve_column@go_cases.rs tidb-ranger::resolve_column@go_cases.rs	67
-same	tidb-rowcodec::datum_go_i64_bits tidb-stats::datum_raw_i64	109
 same	tidb-server::build_alter_user_password_audit_sql tidb-server::build_create_user_audit_sql	57
 same	tidb-server::drop@sql_node.rs tidb-server::drop@sql_node.rs	40
 same	tidb-session::distsql_scan_concurrency tidb-session::mem_quota_query	36
@@ -1762,7 +1744,6 @@ words	tidb-planner::view_invalid tidb-session::view_invalid	4
 words	tidb-planner::write_redact tidb-redact::write_redact	2
 words	tidb-privilege::export_attributes tidb-privilege::patch	14
 words	tidb-resourcemanager-scheduler::elapsed_nanos tidb-resourcemanager::elapsed_nanos	6
-words	tidb-rowcodec::datum_go_bytes tidb-stats::datum_go_bytes	7
 words	tidb-schemaver::never_channel@etcd_syncer.rs tidb-schemaver::never_channel@mem_syncer.rs	4
 words	tidb-server::poll_readable tidb-server::thread_io	17
 words	tidb-server::response tidb-server::write_data	4

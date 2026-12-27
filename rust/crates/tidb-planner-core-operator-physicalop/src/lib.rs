@@ -2710,66 +2710,13 @@ pub fn build_physical_join_schema(
     join_type: LogicalJoinType,
     join: &PhysicalPlan,
 ) -> Option<Schema> {
-    // Go indexes `join.Children()[0]` and `[1]` directly
-    // (`base_physical_join.go:191`/`:204`), nil-derefs `leftSchema` in
-    // `Clone()` and the outer-join `Len()` reads, and indexes its own
-    // trailing column unguarded.
-    let left_schema = join.children()[0].schema();
-    match join_type {
-        LogicalJoinType::Semi | LogicalJoinType::AntiSemi => Some(
-            left_schema
-                .cloned()
-                .expect("physical join schema nil-derefs the left child schema"),
-        ),
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi => {
-            let mut new_schema = left_schema
-                .cloned()
-                .expect("physical join schema nil-derefs the left child schema");
-            let own = join
-                .schema()
-                .expect("physical join schema needs the join's own schema");
-            new_schema.columns.push(
-                own.columns
-                    .last()
-                    .expect("physical join schema indexes its own trailing column")
-                    .clone(),
-            );
-            Some(new_schema)
-        }
-        LogicalJoinType::Inner
-        | LogicalJoinType::LeftOuter
-        | LogicalJoinType::RightOuter
-        | LogicalJoinType::FullOuter => {
-            let mut new_schema =
-                tidb_expr::schema::merge_schema(left_schema, join.children()[1].schema())?;
-            let total = new_schema.len();
-            match join_type {
-                LogicalJoinType::LeftOuter => {
-                    let left_len = left_schema
-                        .as_ref()
-                        .expect("physical join schema nil-derefs the left schema for outer joins")
-                        .len();
-                    tidb_planner_util::null_misc::reset_not_null_flag(
-                        &mut new_schema,
-                        left_len,
-                        total,
-                    );
-                }
-                LogicalJoinType::RightOuter => {
-                    let left_len = left_schema
-                        .as_ref()
-                        .expect("physical join schema nil-derefs the left schema for outer joins")
-                        .len();
-                    tidb_planner_util::null_misc::reset_not_null_flag(&mut new_schema, 0, left_len);
-                }
-                LogicalJoinType::FullOuter => {
-                    tidb_planner_util::null_misc::reset_not_null_flag(&mut new_schema, 0, total);
-                }
-                _ => {}
-            }
-            Some(new_schema)
-        }
-    }
+    let children = join.children();
+    tidb_planner_core_operator_logicalop::merge_join_schema(
+        join_type,
+        children[0].schema(),
+        || children[1].schema(),
+        || join.schema(),
+    )
 }
 
 /// Go `tipb.ExchangeType`: the data exchange shape an MPP fragment's
@@ -7014,32 +6961,11 @@ pub fn extract_cor_columns_by_schema_4_physical_plan(
     plan: &mut PhysicalPlan,
     schema: &Schema,
 ) -> Vec<CorrelatedColumn> {
-    let extracted = extract_correlated_cols_4_physical_plan(plan);
-    let mut slots: Vec<Option<CorrelatedColumn>> = vec![None; schema.len()];
-    let mut bindings = std::collections::BTreeMap::new();
-    for correlated in extracted {
-        let index = schema.column_index(&correlated.column);
-        if index < 0 {
-            continue;
-        }
-        let index = usize::try_from(index).expect("a schema position is non-negative");
-        if slots[index].is_none() {
-            let binding = CorrelatedColumn::binding();
-            let mut column = schema.columns[index].clone();
-            column.index = i64::try_from(index).expect("a schema length fits in i64");
-            bindings.insert(column.unique_id, binding.clone());
-            slots[index] = Some(CorrelatedColumn {
-                column,
-                data: Some(binding),
-            });
-        }
-    }
-    visit_physical_correlated_columns_mut(plan, &mut |correlated| {
-        if let Some(binding) = bindings.get(&correlated.column.unique_id) {
-            correlated.data = Some(binding.clone());
-        }
-    });
-    slots.into_iter().flatten().collect()
+    tidb_planner_core_operator_logicalop::correlated_misc::extract_cor_columns_by_schema(
+        |visitor| visit_physical_correlated_columns_mut(plan, &mut |column| visitor(column)),
+        schema,
+        true,
+    )
 }
 
 pub mod expand;

@@ -1190,22 +1190,7 @@ pub fn partition_comment_text(comment: &str) -> String {
     if comment.is_empty() {
         return String::new();
     }
-    // Go `format.OutputFormat` (`parser/format/format.go:48`) replaces
-    // exactly four runes: NUL -> `\0`, `'` -> `''`, LF -> `\n`, CR -> `\r`.
-    // A BACKSLASH is NOT among them -- doubling it turned a stored `a\b`
-    // into `a\\b`, and leaving a real newline unescaped broke the statement
-    // across lines.
-    let mut escaped = String::with_capacity(comment.len());
-    for character in comment.chars() {
-        match character {
-            '\0' => escaped.push_str("\\0"),
-            '\'' => escaped.push_str("''"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            other => escaped.push(other),
-        }
-    }
-    format!(" COMMENT '{escaped}'")
+    format!(" COMMENT '{}'", tidb_parser_format::output_format(comment))
 }
 
 /// Go `checkPartitionExprArgs` (`ddl/partition.go:4981`): the ARGUMENT types

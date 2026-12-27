@@ -46,7 +46,6 @@
 use std::cmp::Ordering;
 use std::ops::Deref;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Weak};
 use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::ThreadId;
@@ -54,7 +53,7 @@ use std::thread::ThreadId;
 use tidb_datatype::FieldType;
 use tidb_disk as disk;
 use tidb_memory::{
-    ActionOnExceed, ArcAction, Tracker, DEF_SPILL_PRIORITY, LABEL_FOR_ROW_CONTAINER,
+    ActionOnExceed, ArcAction, BaseOomAction, Tracker, DEF_SPILL_PRIORITY, LABEL_FOR_ROW_CONTAINER,
 };
 use tidb_spill_storage::SpillStorage;
 
@@ -218,16 +217,14 @@ impl Drop for FallbackLease<'_> {
 /// [`RowContainer`] registers on the statement's memory tracker.
 pub struct SpillDiskAction {
     shared: Weak<RowContainerShared>,
-    fallback: Mutex<Option<ArcAction>>,
-    finished: AtomicBool,
+    base: BaseOomAction,
 }
 
 impl SpillDiskAction {
     fn new(shared: Weak<RowContainerShared>) -> Self {
         SpillDiskAction {
             shared,
-            fallback: Mutex::new(None),
-            finished: AtomicBool::new(false),
+            base: BaseOomAction::default(),
         }
     }
 
@@ -252,24 +249,11 @@ impl SpillDiskAction {
         }
     }
 
-    fn fallback(&self) -> Option<ArcAction> {
-        let mut fallback = lock_unpoisoned(&self.fallback);
-        while let Some(action) = fallback.clone() {
-            if !action.is_finished() {
-                return Some(action);
-            }
-            *fallback = action.get_fallback();
-        }
-        None
-    }
-
     fn invoke_fallback_if_needed(&self, tracker: &Arc<Tracker>) {
         if !tracker.check_exceed() {
             return;
         }
-        if let Some(fallback) = self.fallback() {
-            fallback.action(tracker);
-        }
+        self.base.trigger_fall_back_action(tracker);
     }
 
     pub(crate) fn action_with_admission(&self, tracker: &Arc<Tracker>, admitted: bool) {
@@ -277,7 +261,7 @@ impl SpillDiskAction {
             self.action(tracker);
         } else {
             let Some(shared) = self.shared.upgrade() else {
-                self.finished.store(true, SeqCst);
+                self.base.set_finished();
                 return;
             };
             let thread_id = std::thread::current().id();
@@ -406,7 +390,7 @@ impl ActionOnExceed for SpillDiskAction {
     /// active work to settle and then may invoke the fallback.
     fn action(&self, t: &Arc<Tracker>) {
         let Some(shared) = self.shared.upgrade() else {
-            self.finished.store(true, SeqCst);
+            self.base.set_finished();
             return;
         };
         let thread_id = std::thread::current().id();
@@ -515,11 +499,11 @@ impl ActionOnExceed for SpillDiskAction {
     }
 
     fn set_fallback(&self, a: Option<ArcAction>) {
-        *lock_unpoisoned(&self.fallback) = a;
+        self.base.set_fallback(a);
     }
 
     fn get_fallback(&self) -> Option<ArcAction> {
-        self.fallback()
+        self.base.get_fallback()
     }
 
     fn get_priority(&self) -> i64 {
@@ -527,11 +511,11 @@ impl ActionOnExceed for SpillDiskAction {
     }
 
     fn set_finished(&self) {
-        self.finished.store(true, SeqCst);
+        self.base.set_finished();
     }
 
     fn is_finished(&self) -> bool {
-        self.finished.load(SeqCst)
+        self.base.is_finished()
     }
 }
 

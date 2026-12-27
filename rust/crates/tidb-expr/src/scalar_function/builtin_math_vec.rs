@@ -135,7 +135,7 @@ pub(super) fn eval(
                     CeilReal => result.map_float64_rows(|value| Some(value.ceil())),
                     FloorReal => result.map_float64_rows(|value| Some(value.floor())),
                     RoundReal => result.map_float64_rows(|value| {
-                        Some(crate::math_fn::go_round_float(value, 0))
+                        Some(tidb_datatype::round(value, 0))
                     }),
                     Sqrt => result.map_float64_rows(|value| {
                         if value < 0.0 {

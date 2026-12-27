@@ -221,21 +221,10 @@ fn result_datum(value: tidb_datatype::Datum) -> Result<Datum> {
         )),
         tidb_datatype::Datum::Bytes(value) => Ok(Datum::Bytes(value)),
         tidb_datatype::Datum::Time(value) => {
-            let core = value.core_time();
-            let date = chrono::NaiveDate::from_ymd_opt(
-                core.year(),
-                u32::from(core.month()),
-                u32::from(core.day()),
-            )
-            .and_then(|date| {
-                date.and_hms_micro_opt(
-                    u32::from(core.hour()),
-                    u32::from(core.minute()),
-                    u32::from(core.second()),
-                    core.microsecond(),
-                )
-            })
-            .ok_or_else(|| TimerError::message(format!("invalid timer result time: {value}")))?;
+            let date = value
+                .core_time()
+                .naive_datetime()
+                .map_err(|_| TimerError::message(format!("invalid timer result time: {value}")))?;
             Ok(Datum::Time(date))
         }
         tidb_datatype::Datum::Json(value) => Ok(Datum::Json(value.to_string())),

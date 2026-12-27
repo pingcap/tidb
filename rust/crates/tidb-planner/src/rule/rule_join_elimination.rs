@@ -26,7 +26,7 @@ use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::extract_columns;
 
 use crate::expression_rewriter::{
-    extract_correlated_cols_4_logical_plan, matching_cor_columns_by_schema,
+    extract_cor_columns_by_schema, extract_correlated_cols_4_logical_plan,
 };
 use tidb_planner_core_base::LogicalJoinType;
 
@@ -352,12 +352,10 @@ fn required_columns(
                     .cloned()
                     .collect();
                 let right = &apply.join.base.children()[1];
+                let mut cor_cols = extract_correlated_cols_4_logical_plan(right);
                 append_unique(
                     &mut columns,
-                    matching_cor_columns_by_schema(
-                        &extract_correlated_cols_4_logical_plan(right),
-                        left_schema,
-                    )
+                    extract_cor_columns_by_schema(|visitor| cor_cols.iter_mut().for_each(visitor), left_schema, true)
                     .into_iter()
                     .map(|column| column.column),
                 );

@@ -141,20 +141,31 @@ pub fn extract_cor_columns_by_schema_4_logical_plan(
     plan: &mut LogicalPlan,
     outer_schema: &Schema,
 ) -> Vec<CorrelatedColumn> {
-    let mut slots: Vec<Option<CorrelatedColumn>> = vec![None; outer_schema.len()];
-    visit_logical_correlated_columns_mut(plan, &mut |correlated| {
-        let index = outer_schema.column_index(&correlated.column);
-        if index < 0 {
+    extract_cor_columns_by_schema(|visitor| visit_logical_correlated_columns_mut(plan, &mut |column| visitor(column)), outer_schema, false)
+}
+
+/// Go `ExtractCorColumnsBySchema(corCols, schema, resolveIndex)`
+/// (`correlated_misc.go:64`): the correlated columns `schema` supplies, in its
+/// order, each with one new datum cell that every matching occurrence shares.
+/// `visit` passes each occurrence to its argument.
+pub fn extract_cor_columns_by_schema(
+    visit: impl FnOnce(&mut dyn FnMut(&mut CorrelatedColumn)),
+    schema: &Schema,
+    resolve_index: bool,
+) -> Vec<CorrelatedColumn> {
+    let mut slots: Vec<Option<CorrelatedColumn>> = vec![None; schema.len()];
+    visit(&mut |correlated| {
+        let Ok(index) = usize::try_from(schema.column_index(&correlated.column)) else {
             return;
-        }
-        let index = usize::try_from(index).expect("column_index is non-negative here");
-        if slots[index].is_none() {
-            slots[index] = Some(CorrelatedColumn {
-                column: outer_schema.columns[index].clone(),
-                data: Some(CorrelatedColumn::binding()),
-            });
-        }
-        correlated.data = slots[index].as_ref().and_then(|column| column.data.clone());
+        };
+        let slot = slots[index].get_or_insert_with(|| {
+            let mut column = schema.columns[index].clone();
+            if resolve_index {
+                column.index = i64::try_from(index).expect("a schema length fits in i64");
+            }
+            CorrelatedColumn { column, data: Some(CorrelatedColumn::binding()) }
+        });
+        correlated.data.clone_from(&slot.data);
     });
     slots.into_iter().flatten().collect()
 }

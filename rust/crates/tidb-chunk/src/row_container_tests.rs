@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::atomic::Ordering::SeqCst;
 use super::row_container_test_hooks::*;
 use super::*;
 use std::sync::atomic::AtomicUsize;

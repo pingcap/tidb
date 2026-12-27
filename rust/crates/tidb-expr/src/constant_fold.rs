@@ -159,7 +159,7 @@ fn fold_constant_in_mode_inner(
     let replacement = match replacement {
         // The charset and collation the fold keeps are the ones IFNULL took.
         Some(Folded::IfNullSecond(second, taken)) => {
-            if let (Some(ret_type), Some(taken)) = (crate::collation_derive::ret_type_mut(expr), taken) {
+            if let (Some(ret_type), Some(taken)) = (expr.ret_type_mut(), taken) {
                 ret_type.set_charset_name(taken.charset_name());
                 ret_type.set_collation_name(taken.collation_name());
             }

@@ -51,9 +51,11 @@ pub fn round_float(value: f64) -> f64 {
     value.round_ties_even()
 }
 
-/// Rounds `value` to `decimal` decimal places.
-pub fn round(value: f64, decimal: i32) -> f64 {
-    let shift = decimal_shift(decimal);
+/// Go `types.Round(f, dec)`: multiplies by `10^dec`, rounds to the nearest
+/// even integer and divides back. That is occasionally imprecise, and kept
+/// so. An infinite product leaves `value` alone; `0 * inf` answers `0.0`.
+pub fn round(value: f64, decimal: i64) -> f64 {
+    let shift = pow10(decimal);
     let shifted = value * shift;
     if shifted.is_infinite() {
         return value;
@@ -66,9 +68,10 @@ pub fn round(value: f64, decimal: i32) -> f64 {
     }
 }
 
-/// Truncates `value` to `decimal` decimal places.
-pub fn truncate(value: f64, decimal: i32) -> f64 {
-    let shift = decimal_shift(decimal);
+/// Go `types.Truncate(f, dec)`: [`round`]'s steps with a truncation. A shift
+/// that underflows to zero answers `0.0`.
+pub fn truncate(value: f64, decimal: i64) -> f64 {
+    let shift = pow10(decimal);
     let shifted = value * shift;
     if shifted.is_infinite() || shifted.is_nan() {
         return value;
@@ -81,7 +84,7 @@ pub fn truncate(value: f64, decimal: i32) -> f64 {
 
 /// Returns the largest magnitude admitted by a `(flen, decimal)` float.
 pub fn get_max_float(flen: i32, decimal: i32) -> f64 {
-    decimal_shift(flen - decimal) - decimal_shift(-decimal)
+    pow10(i64::from(flen - decimal)) - pow10(-i64::from(decimal))
 }
 
 /// Rounds and clamps a float to a MySQL `(flen, decimal)` domain.
@@ -95,7 +98,7 @@ pub fn truncate_float(
     }
     let maximum = get_max_float(flen, decimal);
     if !value.is_infinite() {
-        value = round(value, decimal);
+        value = round(value, i64::from(decimal));
     }
     if value > maximum {
         Err((maximum, FloatOverflow))
@@ -108,7 +111,7 @@ pub fn truncate_float(
 
 /// Truncates and renders without an exponent, matching Go format `'f', -1`.
 pub fn truncate_float_to_string(value: f64, decimal: i32) -> String {
-    fixed_shortest(truncate(value, decimal))
+    fixed_shortest(truncate(value, i64::from(decimal)))
 }
 
 /// Parses a signed integer in TiDB's best-effort mode.
@@ -189,13 +192,36 @@ pub const fn precision_to_length_no_truncation(mut length: i32, scale: i32, unsi
     length
 }
 
-fn decimal_shift(decimal: i32) -> f64 {
-    if decimal > 308 {
+/// Go's `math.Pow10(n)` (`src/math/pow10.go`) ported bit-for-bit: a
+/// table-lookup, NOT `10f64.powi(n)` — the two disagree by 1 ULP across most
+/// of the exponent range (confirmed by dumping both sides' bit patterns for
+/// every `n` in `-400..=400` and diffing, not assumed), since Go's table is
+/// a fast approximation rather than always the correctly-rounded result.
+/// `round`/`truncate` need this EXACT (occasionally
+/// imprecise) value, not a more accurate one, to reproduce the reference
+/// implementation's own rounding decisions bit-for-bit.
+fn pow10(n: i64) -> f64 {
+    const POW10_TAB: [f64; 32] = [
+        1e00, 1e01, 1e02, 1e03, 1e04, 1e05, 1e06, 1e07, 1e08, 1e09, 1e10, 1e11, 1e12, 1e13, 1e14,
+        1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29,
+        1e30, 1e31,
+    ];
+    const POW10_POSTAB32: [f64; 10] = [
+        1e00, 1e32, 1e64, 1e96, 1e128, 1e160, 1e192, 1e224, 1e256, 1e288,
+    ];
+    const POW10_NEGTAB32: [f64; 11] = [
+        1e-00, 1e-32, 1e-64, 1e-96, 1e-128, 1e-160, 1e-192, 1e-224, 1e-256, 1e-288, 1e-320,
+    ];
+    if (0..=308).contains(&n) {
+        let n = n as usize;
+        POW10_POSTAB32[n / 32] * POW10_TAB[n % 32]
+    } else if (-323..=0).contains(&n) {
+        let n = (-n) as usize;
+        POW10_NEGTAB32[n / 32] / POW10_TAB[n % 32]
+    } else if n > 0 {
         f64::INFINITY
-    } else if decimal < -323 {
-        0.0
     } else {
-        10_f64.powi(decimal)
+        0.0
     }
 }
 

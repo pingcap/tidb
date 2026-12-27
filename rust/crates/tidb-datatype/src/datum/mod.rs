@@ -702,6 +702,21 @@ impl Datum {
         }
     }
 
+    /// Go `Datum.GetUint64`: the same carrier, unsigned.
+    pub fn get_uint64(&self) -> u64 {
+        self.get_int64() as u64
+    }
+
+    /// Go `Datum.GetFloat64`: the same carrier read as the bits of a double.
+    pub fn get_float64(&self) -> f64 {
+        f64::from_bits(self.get_uint64())
+    }
+
+    /// Go `Datum.GetFloat32`.
+    pub fn get_float32(&self) -> f32 {
+        self.get_float64() as f32
+    }
+
     /// Returns the unsigned payload when this is [`Datum::UInt`].
     pub const fn as_uint(&self) -> Option<u64> {
         match self {
@@ -771,6 +786,16 @@ impl Datum {
             Self::Enum(value, _) => value.name().as_bytes(),
             Self::Set(value, _) => value.name().as_bytes(),
             _ => &[],
+        }
+    }
+
+    /// Go `Datum.GetBytes` of every kind: a JSON or vector datum holds its
+    /// value typed here, and answers the bytes Go keeps in `b`.
+    pub fn get_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        match self {
+            Self::Json(value) => std::borrow::Cow::Borrowed(value.value()),
+            Self::VectorFloat32(value) => std::borrow::Cow::Owned(value.serialize()),
+            _ => std::borrow::Cow::Borrowed(self.go_bytes()),
         }
     }
 

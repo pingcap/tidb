@@ -136,7 +136,7 @@ impl StorageClassInterval {
         if less_than.year() < 1 {
             return Err(out_of_range());
         }
-        let less_than = naive_from_core_time(less_than).ok_or_else(out_of_range)?;
+        let less_than = less_than.naive_datetime().map_err(|_| out_of_range())?;
         // Keep intervals within what a time.Duration measures, about 292 years.
         if now.signed_duration_since(less_than).num_seconds() > MAX_DURATION_SECONDS {
             return Err(out_of_range());
@@ -156,16 +156,6 @@ fn core_time_from_naive(time: NaiveDateTime) -> CoreTime {
         u8::try_from(time.second()).expect("a second fits in u8"),
         time.nanosecond() / 1_000,
     )
-}
-
-fn naive_from_core_time(time: CoreTime) -> Option<NaiveDateTime> {
-    chrono::NaiveDate::from_ymd_opt(i32::from(time.year()), u32::from(time.month()), u32::from(time.day()))?
-        .and_hms_micro_opt(
-            u32::from(time.hour()),
-            u32::from(time.minute()),
-            u32::from(time.second()),
-            time.microsecond(),
-        )
 }
 
 /// Go `storageClassIntervalNow`: the time interval selectors are evaluated

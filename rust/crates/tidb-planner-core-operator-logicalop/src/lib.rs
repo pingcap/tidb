@@ -417,6 +417,7 @@ pub use max_one_row::LogicalMaxOneRow;
 pub use mem_table::LogicalMemTable;
 pub use possible_properties::prepare_possible_properties;
 pub use projection::LogicalProjection;
+pub use rewrite::{build_logical_join_schema, merge_join_schema};
 pub use selection::LogicalSelection;
 pub use sequence::LogicalSequence;
 pub use show::{LogicalShow, ShowContents, ShowStatsMetaPredicateExtractor};

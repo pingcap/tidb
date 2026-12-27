@@ -98,17 +98,6 @@ pub(crate) fn collation_info_mut(expr: &mut Expression) -> &mut CollationInfo {
     }
 }
 
-/// The result type of any expression node, mutably.
-pub(crate) fn ret_type_mut(expr: &mut Expression) -> Option<&mut FieldType> {
-    match expr {
-        Expression::Column(c) => c.ret_type.as_deref_mut(),
-        Expression::Constant(c) => c.ret_type.as_deref_mut(),
-        Expression::CorrelatedColumn(c) => c.column.ret_type.as_deref_mut(),
-        Expression::ScalarFunction(f) => f.ret_type.as_deref_mut(),
-        Expression::ScalarSubQuery(s) => s.constant.ret_type.as_deref_mut(),
-    }
-}
-
 /// Go `Expression.Coercibility()`: the stored value once derived, otherwise
 /// the per-node-kind default (`deriveCoercibilityForConstant` /
 /// `deriveCoercibilityForColumn`).
@@ -821,7 +810,7 @@ pub fn apply_derived_collation(expr: &mut Expression, ec: &ExprCollation) {
     // ARRAY result carries the ELEMENT's charset (`CAST(j AS CHAR(2) ARRAY)`
     // counts characters), and a JSON result keeps the type its class built.
     let is_function = matches!(expr, Expression::ScalarFunction(_));
-    if let Some(ft) = ret_type_mut(expr).filter(|ft| !ft.is_array()) {
+    if let Some(ft) = expr.ret_type_mut().filter(|ft| !ft.is_array()) {
         match ft.eval_type() {
             EvalType::String => {
                 ft.set_charset_name(ec.charset.clone());
@@ -876,7 +865,7 @@ pub fn keep_collation_after_fold(original: &Expression, folded: &mut Expression)
     let repertoire = repertoire_of(original);
     let original_type = ret_type_of(original);
     let (charset, collation) = original_type.charset_and_collation();
-    if let Some(field_type) = ret_type_mut(folded) {
+    if let Some(field_type) = folded.ret_type_mut() {
         field_type.set_charset_name(charset);
         field_type.set_collation_name(collation);
     }
@@ -904,7 +893,7 @@ pub fn set_repertoire(expr: &mut Expression, repertoire: Repertoire) {
 /// `RetType` is shared plan metadata; here every node is owned by exactly one
 /// expression tree, so the write cannot alias.)
 pub fn set_explicit_collation(expr: &mut Expression, collation: Collation) {
-    if let Some(ft) = ret_type_mut(expr) {
+    if let Some(ft) = expr.ret_type_mut() {
         ft.set_collation(collation);
     }
     let info = collation_info_mut(expr);

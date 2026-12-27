@@ -19,7 +19,7 @@
 //! policy, and old-datum conversion so consumers never need an "almost
 //! rowcodec" adapter.
 
-use std::borrow::{Borrow, Cow};
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -1077,27 +1077,6 @@ fn binary_literal_bytes_to_uint(bytes: &[u8]) -> u64 {
         })
 }
 
-fn datum_go_i64_bits(datum: &Datum) -> i64 {
-    match datum {
-        Datum::Int(value) => *value,
-        Datum::UInt(value) => *value as i64,
-        Datum::Real(value) | Datum::Float32(value) => value.to_bits() as i64,
-        Datum::Duration(value) => value.nanoseconds(),
-        Datum::Enum(value, _) => value.value() as i64,
-        Datum::Set(value, _) => value.value() as i64,
-        Datum::Json(value) => i64::from(value.type_code()),
-        _ => 0,
-    }
-}
-
-fn datum_go_bytes(datum: &Datum) -> Cow<'_, [u8]> {
-    match datum {
-        Datum::Json(value) => Cow::Borrowed(value.value()),
-        Datum::VectorFloat32(value) => Cow::Owned(value.serialize()),
-        _ => Cow::Borrowed(datum.go_bytes()),
-    }
-}
-
 fn checksum_datum_type_error(
     datum: &Datum,
     field_type: FieldTypeCode,
@@ -1134,7 +1113,7 @@ fn append_datum_for_checksum(
         | FieldTypeCode::LongLong
         | FieldTypeCode::Int24
         | FieldTypeCode::Year => {
-            let value = datum_go_i64_bits(datum) as u64;
+            let value = datum.get_uint64();
             buffer.extend_from_slice(&value.to_le_bytes());
         }
         FieldTypeCode::Varchar
@@ -1143,7 +1122,7 @@ fn append_datum_for_checksum(
         | FieldTypeCode::TinyBlob
         | FieldTypeCode::MediumBlob
         | FieldTypeCode::LongBlob
-        | FieldTypeCode::Blob => append_length_value(buffer, &datum_go_bytes(datum)),
+        | FieldTypeCode::Blob => append_length_value(buffer, &datum.get_bytes()),
         FieldTypeCode::Timestamp
         | FieldTypeCode::Datetime
         | FieldTypeCode::Date
@@ -1164,12 +1143,12 @@ fn append_datum_for_checksum(
             let rendered = if let Datum::Duration(value) = datum {
                 value.to_string()
             } else {
-                MySqlDuration::from_raw_parts(datum_go_i64_bits(datum), 0).to_string()
+                MySqlDuration::from_raw_parts(datum.get_int64(), 0).to_string()
             };
             append_length_value(buffer, rendered.as_bytes());
         }
         FieldTypeCode::Float | FieldTypeCode::Double => {
-            let mut value = f64::from_bits(datum_go_i64_bits(datum) as u64);
+            let mut value = datum.get_float64();
             if !value.is_finite() {
                 value = 0.0;
             }
@@ -1186,14 +1165,14 @@ fn append_datum_for_checksum(
             append_length_value(buffer, value.to_string().as_bytes());
         }
         FieldTypeCode::Enum => {
-            buffer.extend_from_slice(&(datum_go_i64_bits(datum) as u64).to_le_bytes());
+            buffer.extend_from_slice(&datum.get_uint64().to_le_bytes());
         }
         FieldTypeCode::Set => {
-            buffer.extend_from_slice(&(datum_go_i64_bits(datum) as u64).to_le_bytes());
+            buffer.extend_from_slice(&datum.get_uint64().to_le_bytes());
         }
         FieldTypeCode::Bit => {
             buffer.extend_from_slice(
-                &binary_literal_bytes_to_uint(&datum_go_bytes(datum)).to_le_bytes(),
+                &binary_literal_bytes_to_uint(&datum.get_bytes()).to_le_bytes(),
             );
         }
         FieldTypeCode::Json => {
@@ -1202,8 +1181,8 @@ fn append_datum_for_checksum(
                 value
             } else {
                 temporary = BinaryJSON::from_encoded_parts(
-                    datum_go_i64_bits(datum) as u8,
-                    datum_go_bytes(datum).into_owned(),
+                    datum.get_int64() as u8,
+                    datum.get_bytes().into_owned(),
                 );
                 &temporary
             };
@@ -1214,7 +1193,7 @@ fn append_datum_for_checksum(
                 value.serialize_to(buffer);
             }
             _ => {
-                let bytes = datum_go_bytes(datum);
+                let bytes = datum.get_bytes();
                 let length = peek_vector_float32(&bytes).map_err(|error| {
                     RowPackageError::ChecksumDatumValue {
                         datum: datum.string(),

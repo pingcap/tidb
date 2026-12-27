@@ -251,20 +251,7 @@ fn sql_args(args: &[Datum]) -> Result<Vec<SqlArg<'_>>> {
             Datum::Real(value) => Ok(SqlArg::Float64(*value)),
             Datum::String(value) => Ok(SqlArg::String(value.bytes())),
             Datum::Bytes(value) => Ok(SqlArg::Bytes(Some(value))),
-            Datum::Time(value) => {
-                let core = value.core_time();
-                Ok(SqlArg::Time(
-                    chrono::NaiveDate::from_ymd_opt(core.year(), u32::from(core.month()), u32::from(core.day()))
-                        .and_then(|date| {
-                            date.and_hms_micro_opt(
-                                u32::from(core.hour()),
-                                u32::from(core.minute()),
-                                u32::from(core.second()),
-                                core.microsecond(),
-                            )
-                        }),
-                ))
-            }
+            Datum::Time(value) => Ok(SqlArg::Time(value.core_time().naive_datetime().ok())),
             other => Err(SessionError(format!("unsupported internal SQL argument: {:?}", other.kind()))),
         })
         .collect()

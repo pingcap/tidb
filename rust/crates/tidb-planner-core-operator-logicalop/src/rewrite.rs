@@ -71,50 +71,51 @@ fn child_schemas(node: &LogicalPlan) -> smallvec::SmallVec<[std::sync::Arc<Schem
     node.children().iter().map(effective_schema).collect()
 }
 
-/// Go `BuildLogicalJoinSchema` (`logical_join.go:2229`), the body of
-/// `LogicalJoin.MergeSchema`: a semi join outputs the left child's schema,
-/// while a left-outer-semi join appends the marker column the join already
-/// carries as its last output.
-fn build_logical_join_schema(
+/// Go `BuildLogicalJoinSchema(joinType, join)` (`logical_join.go:2243`): the
+/// schema a join exposes, from its children's.
+#[must_use]
+pub fn build_logical_join_schema(join_type: LogicalJoinType, join: &LogicalPlan) -> Option<Schema> {
+    let children = join.children();
+    merge_join_schema(join_type, children[0].schema(), || children[1].schema(), || join.schema())
+}
+
+/// The body Go writes in both `BuildLogicalJoinSchema` and
+/// `BuildPhysicalJoinSchema`: semi joins keep the left schema; the
+/// left-outer-semi pair appends the join's own trailing bool column;
+/// everything else is the merged pair, the null-supplying side made nullable
+/// whatever its tables declare. That is what lets a parent join derive
+/// `IS NOT NULL` for those columns, and a null-rejecting predicate turn the
+/// outer join into an inner one.
+///
+/// Go dereferences the left schema everywhere except in the inner merge,
+/// whose `MergeSchema` takes nil: `None` is two children without a schema.
+pub fn merge_join_schema<'a>(
     join_type: LogicalJoinType,
-    children: &[std::sync::Arc<Schema>],
-    own: Option<&Schema>,
-) -> Schema {
-    let left = children.first().map(|schema| (**schema).clone()).unwrap_or_default();
+    left: Option<&Schema>,
+    right: impl FnOnce() -> Option<&'a Schema>,
+    own: impl FnOnce() -> Option<&'a Schema>,
+) -> Option<Schema> {
+    let left_schema = || left.expect("the join's left child has a schema");
     match join_type {
-        LogicalJoinType::Semi | LogicalJoinType::AntiSemi => left,
+        LogicalJoinType::Semi | LogicalJoinType::AntiSemi => return Some(left_schema().clone()),
         LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi => {
-            let mut schema = left;
-            if let Some(last) = own.and_then(|schema| schema.columns.last()).cloned() {
-                schema.append([last]);
-            }
-            schema
+            let mut schema = left_schema().clone();
+            let marker = own().and_then(|own| own.columns.last()).expect("the join has its marker column");
+            schema.append([marker.clone()]);
+            return Some(schema);
         }
-        _ => {
-            let mut merged = Vec::new();
-            for schema in children {
-                merged.extend(schema.columns.iter().cloned());
-            }
-            let mut schema = Schema::new(merged);
-            // Go resets the NOT NULL flag of the null-supplying side: its
-            // columns can be NULL in the join's output whatever the table
-            // declares, which is what lets a parent join derive
-            // `IS NOT NULL` for them and a null-rejecting predicate turn
-            // the outer join into an inner one.
-            let left_len = left.columns.len();
-            let end = schema.columns.len();
-            match join_type {
-                LogicalJoinType::LeftOuter => {
-                    tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, left_len, end);
-                }
-                LogicalJoinType::RightOuter => {
-                    tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, 0, left_len);
-                }
-                _ => {}
-            }
-            schema
-        }
+        _ => {}
     }
+    let mut schema = tidb_expr::schema::merge_schema(left, right())?;
+    let total = schema.len();
+    let nullable = match join_type {
+        LogicalJoinType::LeftOuter => left_schema().len()..total,
+        LogicalJoinType::RightOuter => 0..left_schema().len(),
+        LogicalJoinType::FullOuter => 0..total,
+        _ => return Some(schema),
+    };
+    tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, nullable.start, nullable.end);
+    Some(schema)
 }
 
 /// The schema a child can resolve for column pruning.  A coalesced
@@ -1469,44 +1470,24 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                 // appended boolean alive after pruning. `LogicalApply`
                 // (`logical_apply.go:140`) stops at `MergeSchema`: its
                 // executor emits every column of both children.
-                let own_schema = node.base().base.schema().cloned();
-                if let LogicalPlan::Apply(op) = &node {
-                    let schema =
-                        build_logical_join_schema(op.join.join_type, &schemas, own_schema.as_ref());
+                let join_type = match &node {
+                    LogicalPlan::Join(op) => op.join_type,
+                    LogicalPlan::Apply(op) => op.join.join_type,
+                    _ => LogicalJoinType::Inner,
+                };
+                let mut schema = merge_join_schema(
+                    join_type,
+                    schemas.first().map(|schema| &**schema),
+                    || schemas.get(1).map(|schema| &**schema),
+                    || node.schema(),
+                )
+                .unwrap_or_default();
+                if matches!(node, LogicalPlan::Apply(_)) {
                     set_own_schema(&mut node, std::sync::Arc::new(schema));
                     return (node, ());
                 }
                 let mut parent_used_cols = parent_used_cols;
-                let mut schema = match &node {
-                    LogicalPlan::Join(op) => {
-                        build_logical_join_schema(op.join_type, &schemas, own_schema.as_ref())
-                    }
-                    LogicalPlan::Apply(op) => {
-                        build_logical_join_schema(op.join.join_type, &schemas, own_schema.as_ref())
-                    }
-                    _ => {
-                        let mut merged = Vec::new();
-                        for schema in &schemas {
-                            merged.extend(schema.columns.iter().cloned());
-                        }
-                        Schema::new(merged)
-                    }
-                };
-                if matches!(
-                    &node,
-                    LogicalPlan::Join(op)
-                        if matches!(
-                            op.join_type,
-                            LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi
-                        )
-                ) || matches!(
-                    &node,
-                    LogicalPlan::Apply(op)
-                        if matches!(
-                            op.join.join_type,
-                            LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi
-                        )
-                ) {
+                if matches!(join_type, LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi) {
                     if let Some(last) = schema.columns.last().cloned() {
                         parent_used_cols.push(last);
                     }
