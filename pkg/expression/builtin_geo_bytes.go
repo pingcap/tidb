@@ -40,7 +40,6 @@ func IsGeometry(ctx EvalContext, e Expression) bool {
 // geometryPassThroughFuncs are the functions that can return a GEOMETRY argument.
 var geometryPassThroughFuncs = map[string]struct{}{
 	ast.If: {}, ast.Ifnull: {}, ast.Case: {}, ast.Coalesce: {}, ast.AnyValue: {}, ast.NameConst: {},
-	ast.MaskFull: {}, ast.MaskNull: {}, ast.MaskPartial: {},
 }
 
 // WrapGeometryArgs wraps the GEOMETRY arguments in geometry_to_bare and reports whether any were.

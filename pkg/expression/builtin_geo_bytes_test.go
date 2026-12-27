@@ -88,5 +88,9 @@ func TestGeometryPassThroughFuncs(t *testing.T) {
 			}
 		}
 	}
+	// The MASK functions keep their argument's type but change its bytes, so they mask the bare value.
+	for _, name := range []string{ast.MaskFull, ast.MaskNull, ast.MaskPartial} {
+		delete(got, name)
+	}
 	require.Equal(t, geometryPassThroughFuncs, got)
 }
