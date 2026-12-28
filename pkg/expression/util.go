@@ -1130,6 +1130,10 @@ func pushNotAcrossExpr(ctx BuildContext, expr Expression, not bool) (_ Expressio
 	if f, ok := expr.(*ScalarFunction); ok {
 		switch f.FuncName.L {
 		case ast.UnaryNot:
+			// Pushing NOT through a full-text query can turn an excluded term into a scoring term.
+			if ContainsFullTextSearchFn(f) {
+				return expr, false
+			}
 			child, err := wrapWithIsTrue(ctx, true, f.GetArgs()[0], true)
 			if err != nil {
 				return expr, false

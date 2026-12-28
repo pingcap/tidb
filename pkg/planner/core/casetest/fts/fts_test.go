@@ -189,10 +189,11 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			{"(" + either + ") and (" + c + " or " + d + ")", "((A OR B) AND (C OR D))"},
 			{a + " and (" + b + " or not " + c + ")", "(A AND (B OR NOT(C)))"},
 			{"(" + both + ") or (" + c + " and not " + d + ")", "((A AND B) OR (C AND NOT(D)))"},
-			{a + " and " + a, "(A AND A)"},
-			{a + " or " + a, "(A OR A)"},
+			{a + " and " + a, "A"},
+			{a + " or " + a, "A"},
+			{a + " and (" + b + " or " + b + ")", "(A AND B)"},
 			{a + " and not (" + b + " and not " + c + ")", "(A AND NOT((B AND NOT(C))))"},
-			{"d = 'tenant' and " + both, "(A AND (B AND filter(tenant IN test.t_multi.d)))"},
+			{"d = 'tenant' and " + both, "(filter(tenant IN test.t_multi.d) AND (A AND B))"},
 		} {
 			t.Run(tc.predicate, func(t *testing.T) {
 				plan := strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery(
