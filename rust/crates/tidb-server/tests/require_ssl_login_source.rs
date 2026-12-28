@@ -37,7 +37,7 @@ use std::sync::Arc;
 use sha1::{Digest, Sha1};
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
-use tidb_server::command::COM_QUIT;
+use tidb_mysql::consts::ComQuit;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{serve_mysql_connection_with_tls, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, MysqlServerTls, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
 use tidb_terror::MysqlError;
@@ -77,6 +77,9 @@ impl QuerySession for Session {
         sql: &str,
         _stmt: &tidb_ast::Stmt,
     ) -> Result<Option<QueryResult<'a>>, MysqlError> {
+        if sql.starts_with("use ") {
+            return Err(MysqlError::new(1049, *b"42000", "Unknown database"));
+        }
         let seconds: u64 = sql
             .to_ascii_uppercase()
             .strip_prefix("SELECT SLEEP(")
@@ -275,7 +278,7 @@ fn login_over_tls(address: SocketAddr, cert_path: &Path, user: &str, password: &
         let mut stream = rustls::Stream::new(&mut connection, &mut socket);
         let mut framed = Vec::new();
         let mut writer = PacketWriter::with_sequence(&mut framed, 0);
-        writer.write_packet(&[COM_QUIT]).unwrap();
+        writer.write_packet(&[ComQuit]).unwrap();
         writer.flush().unwrap();
         let _ = stream.write_all(&framed);
         let _ = stream.flush();
@@ -339,7 +342,7 @@ fn statements_over_tls_are_answered_while_the_reader_waits() {
     for _ in 0..8 {
         let mut framed = Vec::new();
         let mut writer = PacketWriter::with_sequence(&mut framed, 0);
-        let mut query = vec![tidb_server::command::COM_QUERY];
+        let mut query = vec![tidb_mysql::consts::ComQuery];
         query.extend_from_slice(b"SELECT SLEEP(0)");
         writer.write_packet(&query).unwrap();
         writer.flush().unwrap();
@@ -354,7 +357,7 @@ fn statements_over_tls_are_answered_while_the_reader_waits() {
     }
     let mut framed = Vec::new();
     let mut writer = PacketWriter::with_sequence(&mut framed, 0);
-    writer.write_packet(&[COM_QUIT]).unwrap();
+    writer.write_packet(&[ComQuit]).unwrap();
     writer.flush().unwrap();
     stream.write_all(&framed).unwrap();
     stream.flush().unwrap();
@@ -375,7 +378,7 @@ fn a_tls_client_that_closes_mid_statement_interrupts_it() {
     let mut framed = Vec::new();
     {
         let mut writer = PacketWriter::with_sequence(&mut framed, 0);
-        let mut query = vec![tidb_server::command::COM_QUERY];
+        let mut query = vec![tidb_mysql::consts::ComQuery];
         query.extend_from_slice(b"SELECT SLEEP(5)");
         writer.write_packet(&query).unwrap();
         writer.flush().unwrap();

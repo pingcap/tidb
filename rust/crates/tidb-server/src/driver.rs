@@ -240,6 +240,11 @@ pub trait QuerySession {
         Ok(())
     }
 
+    /// Go `StmtCtx.TaskID`: another one once a statement has begun.
+    fn stmt_ctx_task_id(&self) -> u64 {
+        0
+    }
+
     /// Go `SessionVars.InMultiStmts` after [`Self::parse`]: the
     /// COM_QUERY text holds more than one statement.
     fn in_multi_stmts(&self) -> bool {
@@ -444,20 +449,6 @@ pub trait QuerySession {
     /// before they reach expression or storage semantics.
     fn input_charset(&self) -> Cow<'_, str> {
         Cow::Borrowed("utf8mb4")
-    }
-
-    /// Selects this session's current schema (Go `clientConn.useDB`).
-    ///
-    /// The handshake's initial database and `COM_INIT_DB` are the same
-    /// operation in Go, and they are the same operation here. Sessions that
-    /// have no schema concept fail closed rather than accept a name they will
-    /// then ignore: a connection that reports success and silently resolves
-    /// nothing is worse than one that refuses.
-    fn select_database(&mut self, name: &str) -> Result<(), MysqlError> {
-        Err(tidb_terror::MysqlError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[name.into()]),
-            ))
     }
 
     /// Selects NO schema, the state Go leaves a connection in whose handshake

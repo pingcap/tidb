@@ -346,24 +346,8 @@ impl QuerySession for Session {
     fn refuse_local_infile(&mut self, error: MysqlError) -> MysqlError {
         self.node_conn().refuse_local_infile(error)
     }
-    /// Go `clientConn.useDB`: the first statement of ``use `name` ``, run as
-    /// any other statement.
-    fn select_database(&mut self, name: &str) -> Result<(), MysqlError> {
-        let sql = format!("use `{name}`");
-        Session::finish_multi_statements(self);
-        let first = match self.parse_statements(&sql) {
-            Ok(statements) => match statements.into_iter().next() {
-                Some(first) => String::from_utf8_lossy(first.original_text()).into_owned(),
-                None => sql,
-            },
-            Err(error) => {
-                let error = MysqlError::from(error);
-                QuerySession::record_parse_failure(self, &error);
-                return Err(error);
-            }
-        };
-        let stmt = QuerySession::parse_statement(self, &first)?;
-        QuerySession::execute_stmt(self, &first, &stmt).map(drop)
+    fn stmt_ctx_task_id(&self) -> u64 {
+        Self::stmt_ctx_task_id(self)
     }
     fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
         let prepared = self.node_conn().prepare_general(sql)?;

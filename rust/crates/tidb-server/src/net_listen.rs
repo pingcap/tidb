@@ -130,17 +130,28 @@ mod tests {
     use super::*;
     use rustix::net::sockopt;
 
+    /// The peer that `listener` sees of a client at `address`, unless the
+    /// client reached another listener.
+    fn peer_of_client(listener: &TcpListener, address: &str) -> Option<String> {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        let _client = TcpStream::connect((address, listener.local_addr().unwrap().port())).unwrap();
+        let arrived = poll(&mut [PollFd::new(listener, PollFlags::IN)], Some(&Timespec { tv_sec: 1, tv_nsec: 0 })).unwrap();
+        (arrived > 0).then(|| canonical_peer(listener.accept().unwrap().1).ip().to_string())
+    }
+
     /// Go's `net.Listen("tcp", "0.0.0.0:p")` answers `127.0.0.1` and `::1`;
     /// `enable-tcp4-only` leaves IPv6 out.
     #[test]
     fn a_wildcard_host_accepts_ipv4_and_ipv6_clients() {
         for host in ["0.0.0.0", "::", ""] {
-            let listener = listen_tcp(host, 0, false).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let _v4 = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            assert_eq!(canonical_peer(listener.accept().unwrap().1).ip().to_string(), "127.0.0.1");
-            let _v6 = TcpStream::connect(("::1", port)).unwrap();
-            assert_eq!(canonical_peer(listener.accept().unwrap().1).ip().to_string(), "::1");
+            // macOS gives a wildcard listener a port that another process may
+            // hold on one address, whose clients then go to that process:
+            // such a port is no answer.
+            let peers = (0..10).find_map(|_| {
+                let listener = listen_tcp(host, 0, false).unwrap();
+                Some(["127.0.0.1", "::1"].map(|client| peer_of_client(&listener, client))).filter(|[v4, v6]| v4.is_some() && v6.is_some())
+            });
+            assert_eq!(peers, Some(["127.0.0.1", "::1"].map(|client| Some(client.to_owned()))), "{host}");
         }
         let listener = listen_tcp("0.0.0.0", 0, true).unwrap();
         assert!(listener.local_addr().unwrap().is_ipv4());

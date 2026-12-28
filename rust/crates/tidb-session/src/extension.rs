@@ -16,7 +16,6 @@
 use crate::Session;
 use tidb_ast::{SessionStmt, Stmt};
 use tidb_datatype::Datum;
-use tidb_executor::exec_stmt_observation::ExecStmtObservation as _;
 use tidb_extension::{ConnEventInfo, SessionExtensions, StmtEventInfo, StmtEventTp};
 use tidb_parser::auth::{RoleIdentity, UserIdentity};
 use tidb_stmtsummary::statement_summary::TableEntry;
@@ -271,23 +270,6 @@ impl Session {
                 }
             }
         }
-        // Go `clientConn.preparedStmt2String` and `errors.Annotate` at binary execution.
-        let error = error.map(|error| {
-            if binary.is_none() {
-                return error.to_owned();
-            }
-            let mut text = tidb_parser::normalize(sql, self.redact_mode());
-            if self.redact_log_mode() != "ON" && !params.is_empty() {
-                text.push_str(&tidb_redact::string_cow(
-                    &self.redact_log_mode(),
-                    format!(
-                        " [arguments: {}]",
-                        tidb_datatype::datums_to_str_no_err_smart(&params)
-                    ),
-                ));
-            }
-            format!("{text}: {error}")
-        });
         let info = StatementEventInfo {
             user: self.extension_user(),
             roles: self
@@ -318,7 +300,7 @@ impl Session {
                     .as_ref()
                     .map_or(self.affected_rows(), |f| f.affected_rows)
             },
-            error: error.clone(),
+            error: error.map(str::to_owned),
         };
         self.session_extensions.on_stmt_event(
             if error.is_some() {

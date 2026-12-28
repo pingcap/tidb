@@ -283,7 +283,7 @@ impl WriteTimer {
 
 /// Go `cc.alloc.AllocWithLen(4, 1024)`: the packet buffer a connection's
 /// thread keeps between results, unless a wide row grew it.
-fn with_payload_buffer<R>(write: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+pub(crate) fn with_payload_buffer<R>(write: impl FnOnce(&mut Vec<u8>) -> R) -> R {
     const KEPT_CAPACITY: usize = 64 * 1024;
     thread_local! {
         static PAYLOAD: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };

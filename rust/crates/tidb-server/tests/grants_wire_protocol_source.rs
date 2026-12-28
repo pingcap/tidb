@@ -15,7 +15,7 @@
 //! End-to-end over TCP: `CREATE USER` + `GRANT` from a root connection, a
 //! SECOND real connection authenticating as the newly granted user, and
 //! `SHOW GRANTS` / `SHOW PROCESSLIST` / `information_schema.PROCESSLIST` /
-//! `KILL` proved through the real handshake/auth/COM_QUERY wire path rather
+//! `KILL` proved through the real handshake/auth/ComQuery wire path rather
 //! than one in-process `Session`.
 //!
 //! This closes a specific gap: privilege-registry unit tests
@@ -48,7 +48,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
-use tidb_server::command::COM_QUERY;
+use tidb_mysql::consts::ComQuery;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{
     serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit,
@@ -282,11 +282,11 @@ fn read_text_value(packet: &mut &[u8]) -> String {
     String::from_utf8_lossy(&read_length_encoded_string(packet)).into_owned()
 }
 
-/// Sends one write/DDL COM_QUERY and returns the OK packet's affected-row
+/// Sends one write/DDL ComQuery and returns the OK packet's affected-row
 /// count, failing loudly (with the ERR payload) if the server answered an
 /// error instead.
 fn run_write(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str) -> u64 {
-    let mut command = vec![COM_QUERY];
+    let mut command = vec![ComQuery];
     command.extend_from_slice(sql.as_bytes());
     write_packet(client, 0, &command);
     reader.set_sequence(1);
@@ -298,7 +298,7 @@ fn run_write(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: 
     u64::from(packet[1])
 }
 
-/// Sends one COM_QUERY expected to fail, and returns
+/// Sends one ComQuery expected to fail, and returns
 /// `(error_code, SQLSTATE, message)` read straight off the ERR packet's wire
 /// bytes.
 fn run_query_expect_error(
@@ -306,7 +306,7 @@ fn run_query_expect_error(
     reader: &mut PacketReader<TcpStream>,
     sql: &str,
 ) -> (u16, String, String) {
-    let mut command = vec![COM_QUERY];
+    let mut command = vec![ComQuery];
     command.extend_from_slice(sql.as_bytes());
     write_packet(client, 0, &command);
     reader.set_sequence(1);
@@ -321,9 +321,9 @@ fn run_query_expect_error(
     (code, sql_state, message)
 }
 
-/// Sends one COM_QUERY and reads its (deprecate-EOF) text result set.
+/// Sends one ComQuery and reads its (deprecate-EOF) text result set.
 fn run_query(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str) -> Vec<Vec<String>> {
-    let mut command = vec![COM_QUERY];
+    let mut command = vec![ComQuery];
     command.extend_from_slice(sql.as_bytes());
     write_packet(client, 0, &command);
     reader.set_sequence(1);
@@ -1526,7 +1526,7 @@ fn query_metadata_and_rows(
     reader: &mut PacketReader<TcpStream>,
     sql: &str,
 ) -> (Vec<u16>, Vec<Vec<Vec<u8>>>) {
-    let mut command = vec![COM_QUERY];
+    let mut command = vec![ComQuery];
     command.extend_from_slice(sql.as_bytes());
     write_packet(client, 0, &command);
     reader.set_sequence(1);

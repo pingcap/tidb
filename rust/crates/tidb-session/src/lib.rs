@@ -3340,6 +3340,7 @@ impl Session {
             return Ok(());
         }
         self.mdl_tables_recorded_by_plan_cache = false;
+        self.vars.stmt_ctx_task_id += 1;
         // The new `StmtCtx` below starts with no warnings: any the stash
         // still holds belong to an earlier statement, maybe another session's.
         drop(tidb_context::fold_warnings::take_fold_warnings());
@@ -3381,6 +3382,12 @@ impl Session {
             self.use_chunk_alloc.swap(false, std::sync::atomic::Ordering::Relaxed);
         self.reset_chunk_allocator();
         Ok(())
+    }
+
+    /// Go `StmtCtx.TaskID`: another one once a statement has begun.
+    #[must_use]
+    pub const fn stmt_ctx_task_id(&self) -> u64 {
+        self.vars.stmt_ctx_task_id
     }
 
     /// Go `ResetContextOfStmt` promotes `FoundInPlanCache` and

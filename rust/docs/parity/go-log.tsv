@@ -562,20 +562,16 @@ pkg/privilege/privileges	privileges.go	Warn	global priv check ssl fail
 pkg/privilege/privileges	privileges.go	Warn	skip unsupported SAN type
 pkg/privilege/privileges	privileges.go	Warn	verify through extension auth plugin failed
 pkg/resourcegroup/runaway	checker.go	Debug	invalid switch resource group
-pkg/server	conn.go	Debug	Could not send handshake due to connection has be closed by client-side
 pkg/server	conn.go	Debug	close new context failed
 pkg/server	conn.go	Debug	close old context failed
 pkg/server	conn.go	Debug	could not close connection
 pkg/server	conn.go	Debug	flush response to client failed
 pkg/server	conn.go	Debug	unexpected compression algorithm value
-pkg/server	conn.go	Debug	write response to client failed
-pkg/server	conn.go	Debug	writeError failed
 pkg/server	conn.go	Error	Failed to get ServerInfo for uptime status
 pkg/server	conn.go	Error	authSM3 packet flush failed
 pkg/server	conn.go	Error	close pipe failed in `load data`
 pkg/server	conn.go	Error	drain connection failed in load data
 pkg/server	conn.go	Error	write query result panic
-pkg/server	conn.go	Fatal	critical error, stop the server
 pkg/server	conn.go	Warn	Failed to get authentication method for user
 pkg/server	conn.go	Warn	authSha packet flush failed
 pkg/server	conn.go	Warn	get character_set_client system variable failed
@@ -615,7 +611,6 @@ pkg/server	server.go	Error	Failed to get UNIX socket peer credentials
 pkg/server	server.go	Error	PROXY protocol failed
 pkg/server	server.go	Error	accept failed
 pkg/server	server.go	Error	get peer host failed
-pkg/server	server.go	Info	close connection directly when shutting down
 pkg/server	server.go	Info	do connection event failed
 pkg/server	server.go	Warn	do connection event failed
 pkg/server	server.go	Warn	error setting write deadline for kill.

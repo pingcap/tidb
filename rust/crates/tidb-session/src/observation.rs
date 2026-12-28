@@ -1239,10 +1239,7 @@ impl Session {
     /// `COM_STMT_PREPARE`).
     #[must_use]
     pub fn dispatch_failure_sql(&self, sql: &str) -> String {
-        tidb_variable::slow_log::format_sql(
-            &tidb_parser::normalize(sql, self.redact_mode()),
-            self.query_log_max_len(),
-        )
+        self.format_sql(&tidb_parser::normalize(sql, self.redact_mode()))
     }
 
     /// Go `getLastStmtInConn.PProfLabel`'s statement text: a query's
@@ -1252,16 +1249,22 @@ impl Session {
     /// statement's `executor.FormatSQL(text).String()`.
     #[must_use]
     pub fn pprof_label_sql(&self, sql: &str, prepared: bool) -> String {
-        let sql = tidb_variable::slow_log::format_sql(sql, self.query_log_max_len());
+        let sql = self.format_sql(sql);
         if prepared {
             return sql;
         }
         tidb_parser::normalize(&sql, tidb_parser::RedactMode::Enabled)
     }
 
-    /// Go `clientConn.preparedStmt2String` under `FormatSQL`: the prepared
-    /// text normalized, plus the execution's arguments unless redaction is
-    /// fully on.
+    /// Go `executor.FormatSQL`.
+    #[must_use]
+    pub fn format_sql(&self, sql: &str) -> String {
+        tidb_variable::slow_log::format_sql(sql, self.query_log_max_len())
+    }
+
+    /// The session's part of the connection's function of this name: the
+    /// prepared text normalized, plus the execution's arguments unless
+    /// redaction is fully on.
     #[must_use]
     pub fn prepared_stmt_2_string(&self, sql: &str) -> String {
         let mode = self.redact_log_mode();
@@ -1272,7 +1275,7 @@ impl Session {
                 self.plan_cache_params_string(),
             ));
         }
-        tidb_variable::slow_log::format_sql(&text, self.query_log_max_len())
+        text
     }
 
     /// Go `SessionVars.GetReadableTxnMode`: `@@tidb_txn_mode`, `OPTIMISTIC`

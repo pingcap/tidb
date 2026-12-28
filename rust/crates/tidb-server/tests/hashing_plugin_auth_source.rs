@@ -33,7 +33,7 @@ use tidb_goruntime::sync::Mutex;
 
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
-use tidb_server::command::COM_QUIT;
+use tidb_mysql::consts::ComQuit;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_parser::auth::hash_password_with_salt_bytes;
 use tidb_server::{serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
@@ -201,7 +201,7 @@ fn a_caching_sha2_account_authenticates_over_the_full_auth_exchange() {
         "the cleartext password matches the stored SHA-crypt envelope"
     );
 
-    write_packet(&mut wire.client, 0, &[COM_QUIT]);
+    write_packet(&mut wire.client, 0, &[ComQuit]);
     let report = worker.join().unwrap();
     assert_eq!(report.exit, ConnectionExit::Quit);
     let contexts = factory.contexts.lock().unwrap();
@@ -245,7 +245,7 @@ fn an_sm3_account_authenticates_through_the_same_exchange() {
     write_packet(&mut wire.client, 5, b"sm3-pass\0");
     wire.reader.set_sequence(6);
     assert_eq!(wire.reader.read_packet().unwrap()[0], 0);
-    write_packet(&mut wire.client, 0, &[COM_QUIT]);
+    write_packet(&mut wire.client, 0, &[ComQuit]);
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
 }
 
@@ -268,7 +268,7 @@ fn an_arbitrary_byte_password_authenticates_without_utf8_narrowing() {
     write_packet(&mut wire.client, 5, &cleartext);
     wire.reader.set_sequence(6);
     assert_eq!(wire.reader.read_packet().unwrap()[0], 0);
-    write_packet(&mut wire.client, 0, &[COM_QUIT]);
+    write_packet(&mut wire.client, 0, &[ComQuit]);
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
 }
 
@@ -308,7 +308,7 @@ fn a_passwordless_hashing_account_needs_no_switch() {
         0,
         "the empty response must reach the OK packet, with no auth switch",
     );
-    write_packet(&mut wire.client, 0, &[COM_QUIT]);
+    write_packet(&mut wire.client, 0, &[ComQuit]);
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
     assert_eq!(factory.contexts.lock().unwrap().len(), 1);
 }

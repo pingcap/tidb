@@ -23,16 +23,16 @@ use tidb_vardef::OomAction;
 use tidb_planner::transaction_control::{classify_transaction_control, TransactionControl};
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
-use tidb_server::command::COM_INIT_DB;
-use tidb_server::command::COM_PING;
-use tidb_server::command::COM_QUERY;
-use tidb_server::command::COM_QUIT;
-use tidb_server::command::COM_STMT_CLOSE;
-use tidb_server::command::COM_STMT_EXECUTE;
-use tidb_server::command::COM_STMT_FETCH;
-use tidb_server::command::COM_STMT_PREPARE;
-use tidb_server::command::COM_STMT_RESET;
-use tidb_server::command::COM_STMT_SEND_LONG_DATA;
+use tidb_mysql::consts::ComInitDB;
+use tidb_mysql::consts::ComPing;
+use tidb_mysql::consts::ComQuery;
+use tidb_mysql::consts::ComQuit;
+use tidb_mysql::consts::ComStmtClose;
+use tidb_mysql::consts::ComStmtExecute;
+use tidb_mysql::consts::ComStmtFetch;
+use tidb_mysql::consts::ComStmtPrepare;
+use tidb_mysql::consts::ComStmtReset;
+use tidb_mysql::consts::ComStmtSendLongData;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server_internal_column::TYPE_BLOB;
 use tidb_format_textrow::TYPE_LONGLONG;
@@ -155,6 +155,9 @@ impl QuerySession for Session {
         sql: &str,
         _stmt: &tidb_ast::Stmt,
     ) -> Result<Option<QueryResult<'a>>, MysqlError> {
+        if sql.starts_with("use ") {
+            return Err(MysqlError::unknown("the fixture has no database"));
+        }
         self.queries.lock().unwrap().push(sql.to_owned());
         Ok(Some(QueryResult::new(Box::new(Rows {
             rows: [
@@ -418,7 +421,7 @@ fn load_stats_uses_client_local_infile_packets() {
     reader.set_sequence(2);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
 
-    let mut query = vec![COM_QUERY];
+    let mut query = vec![ComQuery];
     query.extend_from_slice(b"LOAD STATS 'client/stats.json'");
     write_packet(&mut client, 0, &query);
     reader.set_sequence(1);
@@ -441,7 +444,7 @@ fn load_stats_uses_client_local_infile_packets() {
         br#"{"database_name":"test"}"#
     );
 
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     drop(client);
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
 }
@@ -477,14 +480,14 @@ fn load_stats_requires_client_local_files() {
     reader.set_sequence(2);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
 
-    let mut query = vec![COM_QUERY];
+    let mut query = vec![ComQuery];
     query.extend_from_slice(b"LOAD STATS 'client/stats.json'");
     write_packet(&mut client, 0, &query);
     reader.set_sequence(1);
     let error = reader.read_packet().unwrap();
     assert_mysql_error(&error, 1148, b"42000");
     // Go `preprocessLoadDataLocal` refuses LOAD DATA LOCAL before it runs.
-    let mut query = vec![COM_QUERY];
+    let mut query = vec![ComQuery];
     query.extend_from_slice(b"LOAD DATA LOCAL INFILE 'x' INTO TABLE missing");
     write_packet(&mut client, 0, &query);
     reader.set_sequence(1);
@@ -496,7 +499,7 @@ fn load_stats_requires_client_local_files() {
     );
     assert!(received.lock().unwrap().is_empty());
 
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     drop(client);
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
 }
@@ -574,9 +577,14 @@ impl Drop for PreparedRows {
 struct PreparedSession {
     executed_parameters: Arc<Mutex<Vec<i64>>>,
     lifecycle: Arc<Mutex<Lifecycle>>,
+    affected_rows: u64,
 }
 
 impl QuerySession for PreparedSession {
+    fn affected_rows(&self) -> u64 {
+        self.affected_rows
+    }
+
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
@@ -624,6 +632,7 @@ impl QuerySession for PreparedSession {
             .unwrap()
             .extend(integers.iter().copied());
         if statement.result_fields().is_empty() {
+            self.affected_rows = 1;
             return Ok(GeneralExecuteOutcome::Write(WriteOutcome {
                 affected_rows: 1,
                 last_insert_id: 0,
@@ -667,6 +676,7 @@ impl QuerySessionFactory for PreparedFactory {
         Ok(PreparedSession {
             executed_parameters: Arc::clone(&self.executed_parameters),
             lifecycle: Arc::clone(&self.lifecycle),
+            affected_rows: 0,
         })
     }
 }
@@ -806,7 +816,7 @@ fn cursor_fetch_encoding_error_resets_cursor_atomically() {
     reader.set_sequence(2);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
 
-    let mut prepare = vec![COM_STMT_PREPARE];
+    let mut prepare = vec![ComStmtPrepare];
     prepare.extend_from_slice(b"SELECT broken_cursor_value");
     write_packet(&mut client, 0, &prepare);
     reader.set_sequence(1);
@@ -817,7 +827,7 @@ fn cursor_fetch_encoding_error_resets_cursor_atomically() {
     let statement_id = u32::from_le_bytes(prepared[1..5].try_into().unwrap());
     assert_ne!(reader.read_packet().unwrap()[0], 0xff);
 
-    let mut execute = vec![COM_STMT_EXECUTE];
+    let mut execute = vec![ComStmtExecute];
     execute.extend_from_slice(&statement_id.to_le_bytes());
     execute.push(1); // CURSOR_TYPE_READ_ONLY
     execute.extend_from_slice(&1_u32.to_le_bytes());
@@ -827,7 +837,7 @@ fn cursor_fetch_encoding_error_resets_cursor_atomically() {
     assert_ne!(reader.read_packet().unwrap()[0], 0xff);
     assert_eq!(reader.read_packet().unwrap()[0], 0xfe);
 
-    let mut fetch = vec![COM_STMT_FETCH];
+    let mut fetch = vec![ComStmtFetch];
     fetch.extend_from_slice(&statement_id.to_le_bytes());
     fetch.extend_from_slice(&1_u32.to_le_bytes());
     write_packet(&mut client, 0, &fetch);
@@ -840,7 +850,7 @@ fn cursor_fetch_encoding_error_resets_cursor_atomically() {
     assert_eq!(lifecycle.lock().unwrap().finished, 1);
     assert_eq!(lifecycle.lock().unwrap().closed, 1);
 
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     drop(client);
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
 }
@@ -1048,7 +1058,7 @@ fn cursor_reader_error_is_reported_by_fetch_and_closes_cursor() {
     reader.set_sequence(2);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
 
-    let mut prepare = vec![COM_STMT_PREPARE];
+    let mut prepare = vec![ComStmtPrepare];
     prepare.extend_from_slice(b"SELECT broken_cursor_reader");
     write_packet(&mut client, 0, &prepare);
     reader.set_sequence(1);
@@ -1056,7 +1066,7 @@ fn cursor_reader_error_is_reported_by_fetch_and_closes_cursor() {
     let statement_id = u32::from_le_bytes(prepared[1..5].try_into().unwrap());
     assert_ne!(reader.read_packet().unwrap()[0], 0xff);
 
-    let mut execute = vec![COM_STMT_EXECUTE];
+    let mut execute = vec![ComStmtExecute];
     execute.extend_from_slice(&statement_id.to_le_bytes());
     execute.push(1); // CURSOR_TYPE_READ_ONLY
     execute.extend_from_slice(&1_u32.to_le_bytes());
@@ -1067,7 +1077,7 @@ fn cursor_reader_error_is_reported_by_fetch_and_closes_cursor() {
     assert_eq!(reader.read_packet().unwrap()[0], 0xfe);
     assert!(storage.global_tracker().bytes_consumed() > 0);
 
-    let mut fetch = vec![COM_STMT_FETCH];
+    let mut fetch = vec![ComStmtFetch];
     fetch.extend_from_slice(&statement_id.to_le_bytes());
     fetch.extend_from_slice(&1_u32.to_le_bytes());
     write_packet(&mut client, 0, &fetch);
@@ -1089,7 +1099,7 @@ fn cursor_reader_error_is_reported_by_fetch_and_closes_cursor() {
     assert_eq!(lifecycle.lock().unwrap().finished, 1);
     assert_eq!(lifecycle.lock().unwrap().closed, 1);
 
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     drop(client);
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
     drop(storage);
@@ -1105,7 +1115,7 @@ fn prepare_statement_with_eof_mode(
     reader: &mut PacketReader<TcpStream>,
     deprecate_eof: bool,
 ) -> u32 {
-    let mut command = vec![COM_STMT_PREPARE];
+    let mut command = vec![ComStmtPrepare];
     command.extend_from_slice(b"SELECT balance FROM campaign27.rows WHERE id = ?");
     write_packet(client, 0, &command);
     reader.set_sequence(1);
@@ -1121,7 +1131,7 @@ fn prepare_statement_with_eof_mode(
 }
 
 fn prepared_execute_command(statement_id: u32, new_types: bool, value: i64) -> Vec<u8> {
-    let mut command = vec![COM_STMT_EXECUTE];
+    let mut command = vec![ComStmtExecute];
     command.extend_from_slice(&statement_id.to_le_bytes());
     command.push(0);
     command.extend_from_slice(&1_u32.to_le_bytes());
@@ -1208,7 +1218,7 @@ fn a_prepared_write_answers_with_an_ok_packet_carrying_affected_rows() {
     reader.set_sequence(2);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
 
-    let mut command = vec![COM_STMT_PREPARE];
+    let mut command = vec![ComStmtPrepare];
     command.extend_from_slice(b"INSERT INTO campaign27.rows (id, balance) VALUES (?, ?)");
     write_packet(&mut client, 0, &command);
     reader.set_sequence(1);
@@ -1230,7 +1240,7 @@ fn a_prepared_write_answers_with_an_ok_packet_carrying_affected_rows() {
     assert_ne!(reader.read_packet().unwrap()[0], 0xff);
     assert_ne!(reader.read_packet().unwrap()[0], 0xff);
 
-    let mut execute = vec![COM_STMT_EXECUTE];
+    let mut execute = vec![ComStmtExecute];
     execute.extend_from_slice(&statement_id.to_le_bytes());
     execute.push(0);
     execute.extend_from_slice(&1_u32.to_le_bytes());
@@ -1251,7 +1261,7 @@ fn a_prepared_write_answers_with_an_ok_packet_carrying_affected_rows() {
     assert_eq!(ok[1], 1, "exactly one row was affected");
     assert_eq!(*executed.lock().unwrap(), vec![10, 100]);
 
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     let report = worker.join().unwrap();
     assert_eq!(report.exit, ConnectionExit::Quit);
     assert_eq!(
@@ -1302,17 +1312,17 @@ fn real_tcp_connection_runs_handshake_query_ping_quit_and_exact_cleanup() {
     // pkg/server/internal/parse.StmtFetchCmd returns the plain
     // mysql.ErrMalformPacket for every non-eight-byte payload. Go's writeError
     // therefore reports the generic 1105 boundary, not ErrWrongArguments.
-    write_packet(&mut client, 0, &[COM_STMT_FETCH]);
+    write_packet(&mut client, 0, &[ComStmtFetch]);
     reader.set_sequence(1);
     let malformed_fetch = reader.read_packet().unwrap();
     assert_mysql_error(&malformed_fetch, 1105, b"HY000");
     assert!(malformed_fetch.ends_with(b"malform packet error"));
 
-    write_packet(&mut client, 0, &[COM_INIT_DB, b'x']);
+    write_packet(&mut client, 0, &[ComInitDB, b'x']);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0xff);
 
-    let mut query = vec![COM_QUERY];
+    let mut query = vec![ComQuery];
     query.extend_from_slice(b"select balance as amount, id from campaign20.rows\0\0");
     write_packet(&mut client, 0, &query);
     reader.set_sequence(1);
@@ -1326,10 +1336,10 @@ fn real_tcp_connection_runs_handshake_query_ping_quit_and_exact_cleanup() {
     assert_eq!(payloads[4].as_slice(), b"\x0225\x018");
     assert_eq!(payloads[5][0], 0xfe);
 
-    write_packet(&mut client, 0, &[COM_PING]);
+    write_packet(&mut client, 0, &[ComPing]);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
 
     let report = worker.join().unwrap();
     assert_eq!(report.exit, ConnectionExit::Quit);
@@ -1502,17 +1512,17 @@ fn real_tcp_prepared_lifecycle_reports_exact_eight_binary_executes_and_type_reus
             // TiDBStatement.Reset clears the cursor and long-data buffers but
             // deliberately retains paramsType. The fifth execute keeps its
             // new-parameter-bound flag clear and must still decode as BIGINT.
-            let mut reset = vec![COM_STMT_RESET];
+            let mut reset = vec![ComStmtReset];
             reset.extend_from_slice(&statement_id.to_le_bytes());
             write_packet(&mut client, 0, &reset);
             reader.set_sequence(1);
             assert_eq!(reader.read_packet().unwrap()[0], 0);
         }
     }
-    let mut close = vec![COM_STMT_CLOSE];
+    let mut close = vec![ComStmtClose];
     close.extend_from_slice(&statement_id.to_le_bytes());
     write_packet(&mut client, 0, &close);
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
 
     let report = worker.join().unwrap();
     assert_eq!(report.exit, ConnectionExit::Quit);
@@ -1580,7 +1590,7 @@ fn assert_prepared_point_read_cursor_protocol(deprecate_eof: bool) {
         "replacement execute owns a fresh cursor"
     );
 
-    let mut fetch = vec![COM_STMT_FETCH];
+    let mut fetch = vec![ComStmtFetch];
     fetch.extend_from_slice(&statement_id.to_le_bytes());
     fetch.extend_from_slice(&1_u32.to_le_bytes());
     write_packet(&mut client, 0, &fetch);
@@ -1605,7 +1615,7 @@ fn assert_prepared_point_read_cursor_protocol(deprecate_eof: bool) {
         open_prepared_point_cursor(&mut client, &mut reader, statement_id, false, 9),
         0x0043,
     );
-    let mut malformed = vec![COM_STMT_EXECUTE];
+    let mut malformed = vec![ComStmtExecute];
     malformed.extend_from_slice(&statement_id.to_le_bytes());
     write_packet(&mut client, 0, &malformed);
     reader.set_sequence(1);
@@ -1623,7 +1633,7 @@ fn assert_prepared_point_read_cursor_protocol(deprecate_eof: bool) {
     assert_eq!(lifecycle.lock().unwrap().finished, 3);
     assert_eq!(lifecycle.lock().unwrap().closed, 3);
 
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     drop(client);
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
 }
@@ -1673,10 +1683,10 @@ fn cursor_execute_releases_snapshot_before_fetch_and_fetch_uses_only_materialize
         0x0043,
     );
 
-    // A PING roundtrip is the event-loop barrier after COM_STMT_EXECUTE: the
+    // A PING roundtrip is the event-loop barrier after ComStmtExecute: the
     // worker has returned past `drop(result)` and installed the cursor, while
     // no FETCH has run. The storage source and snapshot lease must be gone.
-    write_packet(&mut client, 0, &[COM_PING]);
+    write_packet(&mut client, 0, &[ComPing]);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
     let before_fetch = {
@@ -1695,7 +1705,7 @@ fn cursor_execute_releases_snapshot_before_fetch_and_fetch_uses_only_materialize
         )
     };
 
-    let mut fetch = vec![COM_STMT_FETCH];
+    let mut fetch = vec![ComStmtFetch];
     fetch.extend_from_slice(&statement_id.to_le_bytes());
     fetch.extend_from_slice(&1_u32.to_le_bytes());
     write_packet(&mut client, 0, &fetch);
@@ -1723,10 +1733,10 @@ fn cursor_execute_releases_snapshot_before_fetch_and_fetch_uses_only_materialize
     };
     assert_eq!(after_fetch, before_fetch, "FETCH must not revisit storage");
 
-    let mut close = vec![COM_STMT_CLOSE];
+    let mut close = vec![ComStmtClose];
     close.extend_from_slice(&statement_id.to_le_bytes());
     write_packet(&mut client, 0, &close);
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     drop(client);
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
     assert_eq!(executed_parameters.lock().unwrap().as_slice(), [7]);
@@ -1766,7 +1776,7 @@ fn real_tcp_malformed_prepared_execute_counts_command_without_success() {
     assert_eq!(reader.read_packet().unwrap()[0], 0);
 
     let statement_id = prepare_statement(&mut client, &mut reader);
-    let mut malformed = vec![COM_STMT_EXECUTE];
+    let mut malformed = vec![ComStmtExecute];
     malformed.extend_from_slice(&statement_id.to_le_bytes());
     write_packet(&mut client, 0, &malformed);
     reader.set_sequence(1);
@@ -1775,7 +1785,7 @@ fn real_tcp_malformed_prepared_execute_counts_command_without_success() {
     // Go's `len(data) < 9` malformed execute is `mysql.ErrMalformPacket`,
     // an uncoded error the wire renders as 1105.
     assert_eq!(u16::from_le_bytes([error[1], error[2]]), 1105);
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
 
     let report = worker.join().unwrap();
     assert_eq!(report.exit, ConnectionExit::Quit);
@@ -1852,7 +1862,7 @@ fn query_error_is_written_as_err_and_connection_remains_command_aligned() {
     reader.set_sequence(2);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
 
-    write_packet(&mut client, 0, &[COM_QUERY, b'x']);
+    write_packet(&mut client, 0, &[ComQuery, b'x']);
     reader.set_sequence(1);
     let error = reader.read_packet().unwrap();
     assert_eq!(error[0], 0xff);
@@ -1860,10 +1870,10 @@ fn query_error_is_written_as_err_and_connection_remains_command_aligned() {
     assert_eq!(&error[4..9], b"42000");
     assert!(error.ends_with(b"read denied"));
 
-    write_packet(&mut client, 0, &[COM_PING]);
+    write_packet(&mut client, 0, &[ComPing]);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
 
     let report = worker.join().unwrap();
     assert_eq!(report.exit, ConnectionExit::Quit);
@@ -2042,7 +2052,7 @@ fn a_write_inside_a_transaction_reports_the_open_transaction_on_its_own_ok_packe
     assert_eq!(read_ok_status_flags(&mut reader), SERVER_STATUS_AUTOCOMMIT);
 
     let query = |sql: &str| {
-        let mut command = vec![COM_QUERY];
+        let mut command = vec![ComQuery];
         command.extend_from_slice(sql.as_bytes());
         command
     };
@@ -2071,11 +2081,11 @@ fn a_write_inside_a_transaction_reports_the_open_transaction_on_its_own_ok_packe
         "the DML's OK packet must report the transaction Connector/J has to COMMIT"
     );
 
-    // COM_PING answers off the same live status rather than a constant, so the
+    // ComPing answers off the same live status rather than a constant, so the
     // client cannot be told mid-transaction that no transaction is open. Go's
     // `writeOK` also repeats the last statement's affected rows (the INSERT's
     // one row), as Go master over unistore does.
-    write_packet(&mut client, 0, &[COM_PING]);
+    write_packet(&mut client, 0, &[ComPing]);
     reader.set_sequence(1);
     assert_eq!(
         read_write_ok_status_flags(&mut reader, 1),
@@ -2086,7 +2096,7 @@ fn a_write_inside_a_transaction_reports_the_open_transaction_on_its_own_ok_packe
     reader.set_sequence(1);
     assert_eq!(read_ok_status_flags(&mut reader), SERVER_STATUS_AUTOCOMMIT);
 
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     let report = worker.join().unwrap();
     assert_eq!(report.exit, ConnectionExit::Quit);
     assert_eq!(tracker.failed(), 0);
@@ -2125,7 +2135,7 @@ fn begin_and_commit_dispatch_toggles_the_in_transaction_status_flag() {
     assert_eq!(reader.read_packet().unwrap()[0], 0);
 
     let query = |sql: &str| {
-        let mut command = vec![COM_QUERY];
+        let mut command = vec![ComQuery];
         command.extend_from_slice(sql.as_bytes());
         command
     };
@@ -2147,7 +2157,7 @@ fn begin_and_commit_dispatch_toggles_the_in_transaction_status_flag() {
     assert_eq!(
         reader.read_packet().unwrap()[0],
         0xff,
-        "text COM_QUERY inside a transaction is fail-closed, not a fake no-op"
+        "text ComQuery inside a transaction is fail-closed, not a fake no-op"
     );
 
     // COMMIT ends the transaction: IN_TRANS clears, autocommit remains.
@@ -2171,7 +2181,7 @@ fn begin_and_commit_dispatch_toggles_the_in_transaction_status_flag() {
     reader.set_sequence(1);
     assert_eq!(read_ok_status_flags(&mut reader), SERVER_STATUS_AUTOCOMMIT);
 
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     let report = worker.join().unwrap();
     assert_eq!(report.exit, ConnectionExit::Quit);
     // The four transaction-control statements each count as a query; the failed
@@ -2183,7 +2193,7 @@ fn begin_and_commit_dispatch_toggles_the_in_transaction_status_flag() {
 }
 
 // ---------------------------------------------------------------------------
-// COM_STMT_SEND_LONG_DATA (0x18): the silent command with a buffer.
+// ComStmtSendLongData (0x18): the silent command with a buffer.
 // ---------------------------------------------------------------------------
 
 /// One bound parameter as the long-data tests compare it: a string or blob
@@ -2217,6 +2227,10 @@ struct LongDataSession {
 }
 
 impl QuerySession for LongDataSession {
+    fn affected_rows(&self) -> u64 {
+        1
+    }
+
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
@@ -2302,7 +2316,7 @@ impl QuerySessionFactory for LongDataFactory {
 }
 
 fn send_long_data_command(statement_id: u32, parameter_id: u16, chunk: &[u8]) -> Vec<u8> {
-    let mut command = vec![COM_STMT_SEND_LONG_DATA];
+    let mut command = vec![ComStmtSendLongData];
     command.extend_from_slice(&statement_id.to_le_bytes());
     command.extend_from_slice(&parameter_id.to_le_bytes());
     command.extend_from_slice(chunk);
@@ -2311,7 +2325,7 @@ fn send_long_data_command(statement_id: u32, parameter_id: u16, chunk: &[u8]) ->
 
 /// Prepares the two-marker INSERT and consumes its three response packets.
 fn prepare_long_data_insert(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>) -> u32 {
-    let mut command = vec![COM_STMT_PREPARE];
+    let mut command = vec![ComStmtPrepare];
     command.extend_from_slice(b"INSERT INTO campaign187.notes (id, note) VALUES (?, ?)");
     write_packet(client, 0, &command);
     reader.set_sequence(1);
@@ -2407,7 +2421,7 @@ fn send_long_data_writes_no_packet_and_lands_as_the_concatenated_parameter() {
 
     // The execute carries the OTHER parameter only: the long-data parameter
     // occupies no bytes in the value section at all.
-    let mut execute = vec![COM_STMT_EXECUTE];
+    let mut execute = vec![ComStmtExecute];
     execute.extend_from_slice(&statement_id.to_le_bytes());
     execute.push(0);
     execute.extend_from_slice(&1_u32.to_le_bytes());
@@ -2438,7 +2452,7 @@ fn send_long_data_writes_no_packet_and_lands_as_the_concatenated_parameter() {
         "the two chunks land as one concatenated value, in chunk order"
     );
 
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     let report = worker.join().unwrap();
     assert_eq!(report.exit, ConnectionExit::Quit);
     assert_eq!(
@@ -2508,7 +2522,7 @@ fn long_data_quota_refuses_before_copy_and_releases_on_execute_and_close() {
 
     // EXECUTE has no long-data bytes in its value section. The sticky quota
     // verdict is returned before the configured write path is entered.
-    let mut execute = vec![COM_STMT_EXECUTE];
+    let mut execute = vec![ComStmtExecute];
     execute.extend_from_slice(&statement_id.to_le_bytes());
     execute.push(0);
     execute.extend_from_slice(&1_u32.to_le_bytes());
@@ -2540,10 +2554,10 @@ fn long_data_quota_refuses_before_copy_and_releases_on_execute_and_close() {
     );
     assert_no_pending_packet(&timeout_side, &mut reader, "after a post-reset chunk");
     assert_eq!(*consumed.lock().unwrap(), 1023);
-    let mut close = vec![COM_STMT_CLOSE];
+    let mut close = vec![ComStmtClose];
     close.extend_from_slice(&statement_id.to_le_bytes());
     write_packet(&mut client, 0, &close);
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     let report = worker.join().unwrap();
     assert_eq!(
         *consumed.lock().unwrap(),
@@ -2605,9 +2619,9 @@ fn stmt_reset_drops_the_long_data_buffer_before_the_next_execute() {
     );
     assert_no_pending_packet(&timeout_side, &mut reader, "after the long-data chunk");
 
-    // COM_STMT_RESET, unlike SEND_LONG_DATA, DOES answer: Go's
+    // ComStmtReset, unlike SEND_LONG_DATA, DOES answer: Go's
     // handleStmtReset ends in `cc.writeOK` on every path.
-    let mut reset = vec![COM_STMT_RESET];
+    let mut reset = vec![ComStmtReset];
     reset.extend_from_slice(&statement_id.to_le_bytes());
     write_packet(&mut client, 0, &reset);
     reader.set_sequence(1);
@@ -2616,7 +2630,7 @@ fn stmt_reset_drops_the_long_data_buffer_before_the_next_execute() {
     // Both parameters now arrive in the payload, the abandoned chunk having
     // been dropped. If the buffer survived the reset, parameter 1 would be
     // "abandoned" instead.
-    let mut execute = vec![COM_STMT_EXECUTE];
+    let mut execute = vec![ComStmtExecute];
     execute.extend_from_slice(&statement_id.to_le_bytes());
     execute.push(0);
     execute.extend_from_slice(&1_u32.to_le_bytes());
@@ -2640,7 +2654,7 @@ fn stmt_reset_drops_the_long_data_buffer_before_the_next_execute() {
         "the reset dropped the long-data buffer; the payload value is used"
     );
 
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     let report = worker.join().unwrap();
     assert_eq!(report.exit, ConnectionExit::Quit);
     assert_eq!(report.commands.stmt_reset_commands, 1);
@@ -2680,7 +2694,7 @@ fn a_multi_row_write_ok_packet_carries_the_records_message_as_info() {
     write_packet(
         &mut client,
         0,
-        &[&[COM_QUERY][..], b"REPLACE INTO m.rows VALUES (1), (2)"].concat(),
+        &[&[ComQuery][..], b"REPLACE INTO m.rows VALUES (1), (2)"].concat(),
     );
     reader.set_sequence(1);
     let ok = reader.read_packet().unwrap();
@@ -2698,7 +2712,7 @@ fn a_multi_row_write_ok_packet_carries_the_records_message_as_info() {
         "the OK packet carries Go's ErrInsertInfo info text"
     );
 
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     worker.join().unwrap();
 }
 
@@ -2807,7 +2821,7 @@ impl QuerySessionFactory for LastStatementFactory {
 
 /// Go `writeOK` (`writeOkWith`) reads the session's last affected rows,
 /// insert id and message: a query that parses to no statement, and a
-/// `COM_PING`, answer what the previous statement left. Go master over
+/// `ComPing`, answer what the previous statement left. Go master over
 /// unistore: after a three-row INSERT, `/* only a comment */` answers 3
 /// rows, insert id 1, `Records: 3  Duplicates: 0  Warnings: 0`.
 #[test]
@@ -2844,17 +2858,17 @@ fn a_bare_ok_reports_the_last_statements_rows_id_and_message() {
         assert_eq!(packet[7] as usize, info.len(), "{packet:?}");
         assert_eq!(&packet[8..], info, "{packet:?}");
     };
-    let mut query = vec![COM_QUERY];
+    let mut query = vec![ComQuery];
     query.extend_from_slice(b"/* only a comment */");
     write_packet(&mut client, 0, &query);
     reader.set_sequence(1);
     expect_ok(reader.read_packet().unwrap());
 
-    write_packet(&mut client, 0, &[COM_PING]);
+    write_packet(&mut client, 0, &[ComPing]);
     reader.set_sequence(1);
     expect_ok(reader.read_packet().unwrap());
 
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     drop(client);
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
 }
@@ -2911,7 +2925,7 @@ fn test_stmt_send_long_data_max_allowed_packet() {
     write_packet(&mut client, 0, &send_long_data_command(statement_id, 1, b"c"));
     assert_no_pending_packet(&timeout_side, &mut reader, "after the oversized chunk");
 
-    let mut execute = vec![COM_STMT_EXECUTE];
+    let mut execute = vec![ComStmtExecute];
     execute.extend_from_slice(&statement_id.to_le_bytes());
     execute.push(0);
     execute.extend_from_slice(&1_u32.to_le_bytes());
@@ -2944,7 +2958,7 @@ fn test_stmt_send_long_data_max_allowed_packet() {
     assert_eq!(error[0], 0xff, "EXECUTE must return an ERR packet");
     assert_eq!(u16::from_le_bytes([error[1], error[2]]), 1153);
     assert_eq!(bound.lock().unwrap().len(), 1, "the oversized parameter skips the write");
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     worker.join().unwrap();
 }
 
@@ -3039,7 +3053,7 @@ fn multi_statement_result_set_error_preserves_packet_sequence() {
     reader.set_sequence(2);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
 
-    let mut query = vec![COM_QUERY];
+    let mut query = vec![ComQuery];
     query.extend_from_slice(b"SET @a = 1; SET @b = 2; SELECT 1");
     write_packet(&mut client, 0, &query);
     reader.set_sequence(1);
@@ -3049,7 +3063,7 @@ fn multi_statement_result_set_error_preserves_packet_sequence() {
     assert_eq!(err[0], 0xff, "statement 3 ERR must carry seq 3");
     assert_eq!(u16::from_le_bytes([err[1], err[2]]), 1105);
 
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     drop(client);
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
 }
@@ -3143,7 +3157,7 @@ fn a_refused_command_is_answered_counted_and_logged_as_in_go() {
         assert!(line.contains("[\"command dispatched failed\"] [conn="), "{line}");
         assert!(line.contains(&answer), "{line}");
     }
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     worker.join().unwrap();
 }
 
@@ -3223,7 +3237,7 @@ fn a_connections_end_is_logged_and_counted_as_in_go() {
         let answer = reader.read_packet().unwrap();
         assert_eq!(answer[0] == 0, act != "a wrong password" && !refused, "{act}: {answer:?}");
         match act {
-            "a quit" => write_packet(&mut client, 0, &[COM_QUIT]),
+            "a quit" => write_packet(&mut client, 0, &[ComQuit]),
             "a hang-up" => {
                 drop(reader);
                 drop(client);

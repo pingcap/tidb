@@ -99,7 +99,6 @@ idle	tidb-br::update_pd_schedule_config	5
 idle	tidb-br::validate_targets	30
 idle	tidb-br::zap_ranges	8
 idle	tidb-cgroup::in_container	5
-idle	tidb-charset::get_collation_by_id	8
 idle	tidb-charset::get_supported_collations	6
 idle	tidb-chunk::append_cell_from_raw_data	44
 idle	tidb-chunk::append_rows_by_col_idxs	19	TopN appends one held row at a time through append_row_by_col_idxs
@@ -745,6 +744,7 @@ near	tidb-redact::gcs_fields tidb-redact::s3_fields	59
 near	tidb-resourcegroup-ruv2::ru_formula_values tidb-resourcegroup-ruv2::valid	68
 near	tidb-resourcemanager-pool-workerpool::release tidb-resourcemanager-pool-workerpool::wait	41
 near	tidb-schemacmp::compare tidb-schemacmp::join	79
+near	tidb-server::auth_sha tidb-server::auth_sm3	88	Go has both functions, which differ in their log lines and level
 near	tidb-server::flush tidb-server::read	41
 near	tidb-server::flush tidb-server::read_nonblocking	41
 near	tidb-server::flush tidb-server::write	41

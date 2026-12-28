@@ -111,10 +111,10 @@ func	pkg/resourcemanager	1
 func	pkg/resourcemanager/pool/spool	1
 func	pkg/resourcemanager/pool/workerpool	1
 func	pkg/resourcemanager/util	1
-func	pkg/server	26
+func	pkg/server	24
 func	pkg/server/handler/optimizor	2
 func	pkg/server/handler/tikvhandler	10
-func	pkg/server/internal/packetio	9
+func	pkg/server/internal/packetio	8
 func	pkg/server/internal/resultset	2
 func	pkg/server/internal/testserverclient	9
 func	pkg/server/internal/util	3

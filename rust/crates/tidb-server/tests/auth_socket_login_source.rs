@@ -27,7 +27,7 @@ use tidb_goruntime::sync::Mutex;
 
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
-use tidb_server::command::COM_QUIT;
+use tidb_mysql::consts::ComQuit;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionReport, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
 use tidb_terror::MysqlError;
@@ -123,7 +123,7 @@ fn login(users: ConfiguredUserStore, user: &str) -> (Vec<u8>, ConnectionReport, 
     reader.set_sequence(2);
     let reply = reader.read_packet().unwrap();
     if reply[0] == 0 {
-        write_packet(&mut client, 0, &[COM_QUIT]);
+        write_packet(&mut client, 0, &[ComQuit]);
     }
     let report = worker.join().unwrap();
     let sessions = factory.contexts.lock().unwrap().len();

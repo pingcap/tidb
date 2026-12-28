@@ -295,6 +295,8 @@ impl Session {
 
     fn open_parsed_statement(&mut self, sql: &str, stmt: &Stmt, parse_duration: std::time::Duration) -> Result<(), DriverError> {
         let previous = self.open_statement_boundary()?;
+        // A control statement never reaches `begin_statement_execution`.
+        self.vars.stmt_ctx_task_id += 1;
         self.record_observation_parse(sql, parse_duration);
         self.observe_statement_node(stmt, false);
         self.reset_text_prepared_params(stmt);

@@ -19,7 +19,7 @@
 //! statement runs; here the handler decodes, and the statement's liveness
 //! probe watches (`crate::buffered_read_conn`).
 
-use std::io;
+use std::io::{self, Write};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -27,9 +27,17 @@ use tidb_protocol::{CompressionAlgorithm, PacketError, PacketIoReader, PacketIoW
 use tikv_client::metrics::ShardedCounter;
 
 use crate::buffered_read_conn::{BufferedReadConn, ConnLiveness, SharedReadConn};
-use crate::conn::{ClientErrorRecordingOutput, MysqlConnectionError};
-use crate::connection_writers::write_payload;
 use crate::mysql_tls::ClientStream;
+use crate::resultset_writer::ResultSetSink;
+use tidb_terror::MysqlError;
+
+/// Buffered packets leave for the wire once this many bytes queue up, so a
+/// huge result set streams instead of accumulating without bound.
+const COALESCE_FLUSH_BYTES: usize = 256 * 1024;
+
+/// Go `PacketIO`'s `bufio.Writer` bypasses staging for frames larger than
+/// 16 KiB.
+const DIRECT_WRITE_PAYLOAD_LIMIT: usize = 16 * 1024 - 4;
 
 /// Go `server_metrics.InPacketBytes`.
 static IN_PACKET_BYTES: LazyLock<ShardedCounter> =
@@ -45,11 +53,6 @@ pub(crate) fn count_read(packet: Result<Vec<u8>, PacketError>) -> Result<Vec<u8>
         IN_PACKET_BYTES.inc_by(payload.len() as u64);
     }
     packet
-}
-
-/// Go `WritePacket` counts the payload and one header.
-pub(crate) fn count_written(bytes: usize) {
-    OUT_PACKET_BYTES.inc_by(bytes as u64);
 }
 
 /// Go `PacketIO`'s read half once `StartReadLoop` has run.
@@ -106,12 +109,61 @@ impl PacketReadLoop {
     }
 }
 
+/// Go `PacketIO`'s write half: the connection's packets, buffered until
+/// [`Self::flush`].
+pub(crate) struct PacketWriteHalf<W: Write> {
+    writer: PacketIoWriter<W>,
+    /// The packets' bytes, headers included, since the last flush.
+    pending_bytes: usize,
+}
+
+impl<W: Write> PacketWriteHalf<W> {
+    pub(crate) fn new(output: W, compression: CompressionAlgorithm) -> Result<Self, PacketError> {
+        Ok(Self { writer: PacketIoWriter::new(output, compression)?, pending_bytes: 0 })
+    }
+
+    /// Go `WritePacket`: one packet under the connection's next sequence.
+    pub(crate) fn write_packet(&mut self, payload: &[u8]) -> Result<(), PacketError> {
+        if payload.len() > DIRECT_WRITE_PAYLOAD_LIMIT {
+            self.writer.write_packet(payload)?;
+        } else {
+            self.writer.buffer_packet(payload)?;
+        }
+        self.pending_bytes += payload.len() + 4;
+        if self.pending_bytes >= COALESCE_FLUSH_BYTES {
+            // A compressed flush moves the packet sequence to the compressed
+            // one; the response goes on with its own.
+            let sequence = self.writer.sequence();
+            self.flush()?;
+            self.writer.set_sequence(sequence);
+        }
+        Ok(())
+    }
+
+    /// Go `Flush`.
+    pub(crate) fn flush(&mut self) -> Result<(), PacketError> {
+        // Go `WritePacket` counts the payload and one header.
+        OUT_PACKET_BYTES.inc_by(std::mem::take(&mut self.pending_bytes) as u64);
+        self.writer.flush()
+    }
+}
+
+impl<W: Write> ResultSetSink for PacketWriteHalf<W> {
+    fn write_payload(&mut self, payload: &[u8]) -> Result<(), MysqlError> {
+        Ok(self.write_packet(payload).map_err(|error| error.to_string())?)
+    }
+
+    fn flush(&mut self) -> Result<(), MysqlError> {
+        Ok(Self::flush(self).map_err(|error| error.to_string())?)
+    }
+}
+
 /// Go `packetio.PacketIO`: both directions of one connection and their one
 /// sequence. The writer's sequence is the connection's; a read takes it and
 /// gives it back.
 pub(crate) struct PacketIo {
     reader: ReadHalf,
-    pub(crate) writer: PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
+    pub(crate) output: PacketWriteHalf<ClientStream>,
     compression: CompressionAlgorithm,
     max_allowed_packet: usize,
 }
@@ -123,12 +175,11 @@ enum ReadHalf {
 }
 
 impl PacketIo {
-    /// Go `packetio.New`, for a client at `host`.
-    pub(crate) fn new(stream: ClientStream, host: String, max_allowed_packet: usize) -> Result<Self, PacketError> {
-        let output = ClientErrorRecordingOutput::new(stream.clone(), String::new(), host);
+    /// Go `packetio.New`.
+    pub(crate) fn new(stream: ClientStream, max_allowed_packet: usize) -> Result<Self, PacketError> {
         Ok(Self {
+            output: PacketWriteHalf::new(stream.clone(), CompressionAlgorithm::None)?,
             reader: ReadHalf::Handshake(PacketReader::with_max_allowed_packet(stream, max_allowed_packet)),
-            writer: PacketIoWriter::new(output, CompressionAlgorithm::None)?,
             compression: CompressionAlgorithm::None,
             max_allowed_packet,
         })
@@ -136,58 +187,80 @@ impl PacketIo {
 
     /// Go `SetCompressionAlgorithm`, before [`Self::start_read_loop`].
     pub(crate) fn set_compression_algorithm(&mut self, compression: CompressionAlgorithm) -> Result<(), PacketError> {
-        self.writer = PacketIoWriter::new(self.writer.get_ref().clone(), compression)?;
+        self.output = PacketWriteHalf::new(self.output.writer.get_ref().clone(), compression)?;
         self.compression = compression;
         Ok(())
+    }
+
+    /// Go `SetZstdLevel`.
+    pub(crate) fn set_zstd_level(&mut self, level: i32) {
+        self.output.writer.set_zstd_level(level);
     }
 
     /// Go `StartReadLoop`: the buffered command stream, once TLS can no longer
     /// consume raw bytes.
     pub(crate) fn start_read_loop(&mut self) -> io::Result<()> {
-        let mut reader = PacketReadLoop::start(self.writer.get_ref().inner.clone(), self.compression)?;
+        let mut reader = PacketReadLoop::start(self.output.writer.get_ref().clone(), self.compression)?;
         reader.set_max_allowed_packet(self.max_allowed_packet);
         self.reader = ReadHalf::Loop(reader);
         Ok(())
     }
 
-    /// Both halves of a connection past its handshake.
-    pub(crate) fn halves(
-        &mut self,
-    ) -> (&mut PacketReadLoop, &mut PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>) {
+    /// The read half of a connection past its handshake.
+    pub(crate) fn read_loop(&mut self) -> &mut PacketReadLoop {
         match &mut self.reader {
-            ReadHalf::Loop(reader) => (reader, &mut self.writer),
+            ReadHalf::Loop(reader) => reader,
             ReadHalf::Handshake(_) => unreachable!("the read loop starts before the first command"),
         }
     }
 
+    /// Go `SetMaxAllowedPacket`.
+    pub(crate) fn set_max_allowed_packet(&mut self, max_allowed_packet: usize) {
+        if self.max_allowed_packet != max_allowed_packet {
+            self.max_allowed_packet = max_allowed_packet;
+            self.read_loop().set_max_allowed_packet(max_allowed_packet);
+        }
+    }
+
+    /// Go `SetSequence(0)` and `SetCompressedSequence(0)`, after a command.
+    pub(crate) fn reset_sequences(&mut self) {
+        self.output.writer.set_sequence(0);
+        self.output.writer.set_compressed_sequence(0);
+    }
+
     /// Go `ReadPacket`.
     pub(crate) fn read_packet(&mut self) -> Result<Vec<u8>, PacketError> {
+        let writer = &mut self.output.writer;
         match &mut self.reader {
             ReadHalf::Handshake(reader) => {
-                reader.set_sequence(self.writer.sequence());
+                reader.set_sequence(writer.sequence());
                 let packet = count_read(reader.read_packet());
-                self.writer.set_sequence(reader.sequence());
+                writer.set_sequence(reader.sequence());
                 packet
             }
             ReadHalf::Loop(reader) => {
-                if let Some(sequence) = self.writer.compressed_sequence() {
+                if let Some(sequence) = writer.compressed_sequence() {
                     reader.set_compressed_sequence(sequence);
                 }
-                reader.set_sequence(self.writer.sequence());
+                reader.set_sequence(writer.sequence());
                 let packet = reader.read_packet();
                 if let Some(sequence) = reader.compressed_sequence() {
-                    self.writer.set_compressed_sequence(sequence);
+                    writer.set_compressed_sequence(sequence);
                 }
-                self.writer.set_sequence(reader.sequence());
+                writer.set_sequence(reader.sequence());
                 packet
             }
         }
     }
 
-    /// Go `clientConn.writePacket` with its `flush`.
-    pub(crate) fn write_packet(&mut self, payload: &[u8]) -> Result<(), MysqlConnectionError> {
-        let sequence = self.writer.sequence();
-        write_payload(&mut self.writer, sequence, payload)
+    /// Go `clientConn.writePacket`.
+    pub(crate) fn write_packet(&mut self, payload: &[u8]) -> Result<(), PacketError> {
+        self.output.write_packet(payload)
+    }
+
+    /// Go `clientConn.flush`'s `cc.pkt.Flush()`.
+    pub(crate) fn flush(&mut self) -> Result<(), PacketError> {
+        self.output.flush()
     }
 }
 
@@ -197,8 +270,7 @@ impl tidb_extension::AuthConn for PacketIo {
     fn write_auth_more_data(&mut self, data: &[u8]) -> Result<(), String> {
         let mut packet = vec![1];
         packet.extend_from_slice(data);
-        self.write_packet(&packet)
-            .map_err(|_| "authentication packet write failed".to_owned())
+        PacketIo::write_packet(self, &packet).map_err(|_| "authentication packet write failed".to_owned())
     }
 
     /// Go `AuthConn.ReadPacket`.
@@ -206,9 +278,9 @@ impl tidb_extension::AuthConn for PacketIo {
         PacketIo::read_packet(self).map_err(|_| "authentication packet read failed".to_owned())
     }
 
-    /// Go `AuthConn.Flush`: every written packet is already flushed.
+    /// Go `AuthConn.Flush`.
     fn flush(&mut self) -> Result<(), String> {
-        Ok(())
+        PacketIo::flush(self).map_err(|_| "authentication packet write failed".to_owned())
     }
 }
 
@@ -218,10 +290,62 @@ mod tests {
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::time::{Duration, Instant};
 
-    use tidb_protocol::{CompressionAlgorithm, PacketError, PacketWriter};
+    use tidb_protocol::{CompressionAlgorithm, PacketError, PacketIoReader, PacketWriter};
 
-    use super::PacketReadLoop;
+    use super::{PacketReadLoop, PacketWriteHalf, COALESCE_FLUSH_BYTES, DIRECT_WRITE_PAYLOAD_LIMIT};
     use crate::mysql_tls::ClientStream;
+
+    #[test]
+    fn wide_packets_stream_after_the_buffered_ones() {
+        let small = vec![b's'; DIRECT_WRITE_PAYLOAD_LIMIT];
+        let wide = vec![b'w'; DIRECT_WRITE_PAYLOAD_LIMIT + 1];
+        let mut output = PacketWriteHalf::new(Vec::new(), CompressionAlgorithm::None).unwrap();
+        output.writer.set_sequence(254);
+        output.write_packet(&small).unwrap();
+        assert!(output.writer.get_ref().is_empty());
+        output.write_packet(&wide).unwrap();
+        assert_eq!(output.writer.get_ref().len(), small.len() + wide.len() + 8);
+        assert_eq!(output.writer.sequence(), 0);
+        output.write_packet(b"terminal").unwrap();
+        output.flush().unwrap();
+
+        let bytes = output.writer.into_inner();
+        let mut reader = PacketIoReader::new(bytes.as_slice(), CompressionAlgorithm::None).unwrap();
+        reader.set_sequence(254);
+        for expected in [small.as_slice(), wide.as_slice(), b"terminal"] {
+            assert_eq!(reader.read_packet().unwrap(), expected);
+        }
+        assert_eq!(reader.sequence(), 1);
+    }
+
+    /// A bounded flush in the middle of a response keeps its packets'
+    /// sequence; the flush that ends it moves the sequence to the compressed
+    /// one, as Go's `Flush` does.
+    #[test]
+    fn sequences_continue_across_bounded_compressed_flushes() {
+        let large = vec![b'x'; COALESCE_FLUSH_BYTES];
+        for algorithm in [CompressionAlgorithm::None, CompressionAlgorithm::Zlib, CompressionAlgorithm::Zstd] {
+            let mut output = PacketWriteHalf::new(Vec::new(), algorithm).unwrap();
+            output.writer.set_sequence(254);
+            output.write_packet(b"metadata").unwrap();
+            assert!(output.writer.get_ref().is_empty());
+            output.write_packet(&large).unwrap();
+            assert!(!output.writer.get_ref().is_empty());
+            assert_eq!(output.writer.sequence(), 0);
+            output.write_packet(b"").unwrap();
+            output.write_packet(b"terminal").unwrap();
+            assert_eq!(output.writer.sequence(), 2);
+            output.flush().unwrap();
+            assert_eq!(output.writer.sequence(), output.writer.compressed_sequence().unwrap_or(2));
+            let bytes = output.writer.into_inner();
+            let mut reader = PacketIoReader::new(bytes.as_slice(), algorithm).unwrap();
+            reader.set_sequence(254);
+            for expected in [b"metadata".as_slice(), large.as_slice(), b"", b"terminal"] {
+                assert_eq!(reader.read_packet().unwrap(), expected);
+            }
+            assert_eq!(reader.sequence(), 2);
+        }
+    }
 
     fn connection() -> (PacketReadLoop, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

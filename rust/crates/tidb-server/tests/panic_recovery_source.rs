@@ -25,10 +25,10 @@ use tidb_protocol::PacketIoReader;
 use tidb_protocol::PacketIoWriter;
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
-use tidb_server::command::COM_PING;
-use tidb_server::command::COM_QUERY;
-use tidb_server::command::COM_QUIT;
-use tidb_server::command::COM_STMT_PREPARE;
+use tidb_mysql::consts::ComPing;
+use tidb_mysql::consts::ComQuery;
+use tidb_mysql::consts::ComQuit;
+use tidb_mysql::consts::ComStmtPrepare;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{ConcurrentSqlNode, ConfiguredUserStore, NodeConfig, PreparedGeneral, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
 use tidb_terror::MysqlError;
@@ -344,22 +344,22 @@ fn command(client: &mut Box<dyn Wire>, algorithm: CompressionAlgorithm, payload:
 
 #[test]
 fn panic_recovery_writes_error_before_close_and_server_keeps_serving() {
-    panic_matrix("panic", COM_QUERY);
+    panic_matrix("panic", ComQuery);
 }
 
 #[test]
 fn panic_recovery_preserves_partial_reply_sequence_and_buffered_bytes() {
-    panic_matrix("stream", COM_QUERY);
+    panic_matrix("stream", ComQuery);
 }
 
 #[test]
 fn panic_recovery_covers_prepared_dispatch() {
-    panic_matrix("SELECT 1", COM_STMT_PREPARE);
+    panic_matrix("SELECT 1", ComStmtPrepare);
 }
 
 #[test]
 fn panic_recovery_preserves_sequence_after_local_infile() {
-    panic_matrix("infile", COM_QUERY);
+    panic_matrix("infile", ComQuery);
 }
 
 #[test]
@@ -424,7 +424,7 @@ fn panic_case(sql: &str, opcode: u8, algorithm: CompressionAlgorithm, tls_enable
     let mut first = authenticate(address, algorithm, tls.as_ref());
     // A preceding successful command must not leave its response sequence in
     // the recovery writer. Every new command starts its own packet exchange.
-    let compressed = command(&mut first, algorithm, &[COM_PING]);
+    let compressed = command(&mut first, algorithm, &[ComPing]);
     let mut reader = PacketIoReader::new(&mut first, algorithm).unwrap();
     reader.set_sequence(1);
     reader.set_compressed_sequence(compressed);
@@ -470,13 +470,13 @@ fn panic_case(sql: &str, opcode: u8, algorithm: CompressionAlgorithm, tls_enable
 
     // The same owner must return the token on unwind and keep serving peers.
     let mut second = authenticate(address, algorithm, tls.as_ref());
-    let compressed = command(&mut second, algorithm, &[COM_PING]);
+    let compressed = command(&mut second, algorithm, &[ComPing]);
     let mut reader = PacketIoReader::new(&mut second, algorithm).unwrap();
     reader.set_sequence(1);
     reader.set_compressed_sequence(compressed);
     let ping = reader.read_packet();
     drop(reader);
-    command(&mut second, algorithm, &[COM_QUIT]);
+    command(&mut second, algorithm, &[ComQuit]);
     server.join().unwrap().unwrap();
 
     let packet = error_packet.expect("Go attempts ERR before closing a panicked command");

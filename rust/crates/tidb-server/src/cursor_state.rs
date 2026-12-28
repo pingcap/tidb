@@ -25,9 +25,9 @@ use tidb_memory::{
     ActionWithPriority, ArcAction, DEF_CURSOR_FETCH_SPILL_PRIORITY, LABEL_FOR_CURSOR_FETCH,
 };
 
-use crate::connection_writers::{write_eof_or_ok, write_packet_to, ConnectionPacketOutput};
-use crate::conn::MysqlConnectionError;
-use crate::resultset_writer::RowDumper;
+use tidb_format_textrow::result_encoder::ResultEncoder;
+
+use crate::resultset_writer::{ResultSetSink, RowDumper};
 use tidb_session::domain::resultset_source::ResultSetSource;
 use tidb_server_internal_column::ColumnInfo;
 use crate::sql_node::{CursorMaterializationAuthority, QueryResult};
@@ -47,16 +47,6 @@ pub(crate) struct CursorState {
     total_rows: usize,
 }
 
-pub(crate) enum CursorFetchError {
-    /// The rows could not be read or encoded: the answer after the packet
-    /// before `sequence`.
-    Execution {
-        error: tidb_terror::MysqlError,
-        sequence: u8,
-    },
-    Transport(MysqlConnectionError),
-}
-
 /// Go `resultset.CursorResultSet` as a statement stores it
 /// (`stmt.StoreResultSet`): the eager row-container cursor
 /// (`WrapWithRowContainerCursor`) or the lazy one over a detached record set
@@ -67,24 +57,25 @@ pub(crate) enum CursorResultSet {
 }
 
 impl CursorResultSet {
-    /// Go `writeChunksWithFetchSize`: sends up to `fetch_size` rows and the
-    /// terminating EOF, whose status is `exhausted` once the row iterator
-    /// reached its end (`serverStatus &^= CursorExists; |= LastRowSend`) and
-    /// `open` otherwise. Returns whether the iterator reached its end.
-    pub(crate) fn write_fetch<O: ConnectionPacketOutput + ?Sized>(
-        &mut self,
-        output: &mut O,
-        fetch_size: u32,
-        open: crate::resultset::ResultSetOptions,
-        exhausted: crate::resultset::ResultSetOptions,
-    ) -> Result<bool, CursorFetchError> {
+    /// Go `Columns`.
+    pub(crate) fn columns(&self) -> &[ColumnInfo] {
         match self {
-            Self::Eager(cursor) => {
-                let (row_count, end) = cursor.fetch_plan(fetch_size);
-                cursor.write_fetch(output, row_count, if end { exhausted } else { open })?;
-                Ok(end)
-            }
-            Self::Lazy(cursor) => cursor.write_fetch(output, fetch_size, open, exhausted),
+            Self::Eager(cursor) => &cursor.columns,
+            Self::Lazy(cursor) => &cursor.columns,
+        }
+    }
+
+    /// The rows of Go `writeChunksWithFetchSize`: sends up to `fetch_size` of
+    /// them, and returns whether the iterator reached its end.
+    pub(crate) fn write_fetch(
+        &mut self,
+        output: &mut impl ResultSetSink,
+        fetch_size: u32,
+        encoder: ResultEncoder,
+    ) -> Result<bool, MysqlError> {
+        match self {
+            Self::Eager(cursor) => cursor.write_fetch(output, fetch_size, encoder),
+            Self::Lazy(cursor) => cursor.write_fetch(output, fetch_size, encoder),
         }
     }
 }
@@ -127,10 +118,6 @@ impl LazyCursorState {
         })
     }
 
-    pub(crate) fn columns(&self) -> &[ColumnInfo] {
-        &self.columns
-    }
-
     /// Go `lazyRowIterator.Next`: advances, pulling the next chunk once the
     /// current one is used up. `false` is Go's `chunk.Row{}` (the end).
     fn next(&mut self) -> bool {
@@ -160,38 +147,24 @@ impl LazyCursorState {
         self.idx_in_chk < self.chk.num_rows()
     }
 
-    fn write_fetch<O: ConnectionPacketOutput + ?Sized>(
+    fn write_fetch(
         &mut self,
-        output: &mut O,
+        output: &mut impl ResultSetSink,
         fetch_size: u32,
-        open: crate::resultset::ResultSetOptions,
-        exhausted: crate::resultset::ResultSetOptions,
-    ) -> Result<bool, CursorFetchError> {
-        let mut rows = RowDumper::new(Arc::clone(&self.columns), open.result_encoder, true);
-        let mut sequence = 1_u8;
+        encoder: ResultEncoder,
+    ) -> Result<bool, MysqlError> {
+        let mut rows = RowDumper::new(Arc::clone(&self.columns), encoder, true);
         let mut packet = Vec::with_capacity(1024);
-        // Send the rows to the client according to fetchSize.
         let mut written = 0_u32;
         while written < fetch_size && self.current() {
-            rows.dump(self.chk.get_row(self.idx_in_chk), &mut packet)
-                .map_err(|error| CursorFetchError::Execution { error, sequence })?;
-            write_packet_to(output, sequence, &packet).map_err(CursorFetchError::Transport)?;
-            sequence = sequence.wrapping_add(1);
+            rows.dump(self.chk.get_row(self.idx_in_chk), &mut packet)?;
+            output.write_payload(&packet)?;
             written += 1;
             self.next();
         }
-        if let Some(error) = &self.err {
-            return Err(CursorFetchError::Execution {
-                error: error.clone(),
-                sequence,
-            });
-        }
-        // Tell the client COM_STMT_FETCH has finished by setting the proper
-        // status once the iterator reached its end.
+        // Before the first row, an error is known once a row is asked for.
         let end = !self.current();
-        write_eof_or_ok(output, sequence, if end { &exhausted } else { &open })
-            .map_err(CursorFetchError::Transport)?;
-        Ok(end)
+        self.err.clone().map_or(Ok(end), Err)
     }
 }
 
@@ -336,51 +309,30 @@ impl CursorState {
             .map_err(|error| error)
     }
 
-    pub(crate) fn columns(&self) -> &[ColumnInfo] {
-        &self.columns
-    }
-
-    pub(crate) fn fetch_plan(&self, fetch_size: u32) -> (usize, bool) {
-        let remaining = self.total_rows.saturating_sub(self.next_row);
-        let row_count = remaining.min(fetch_size as usize);
-        (row_count, row_count >= remaining)
-    }
-
-    pub(crate) fn write_fetch<O: ConnectionPacketOutput + ?Sized>(
+    fn write_fetch(
         &mut self,
-        output: &mut O,
-        row_count: usize,
-        options: crate::resultset::ResultSetOptions,
-    ) -> Result<(), CursorFetchError> {
-        let mut rows = RowDumper::new(Arc::clone(&self.columns), options.result_encoder, true);
-        let mut sequence = 1_u8;
+        output: &mut impl ResultSetSink,
+        fetch_size: u32,
+        encoder: ResultEncoder,
+    ) -> Result<bool, MysqlError> {
+        let mut rows = RowDumper::new(Arc::clone(&self.columns), encoder, true);
         let mut packet = Vec::with_capacity(1024);
-        let reader = self
-            .reader
-            .as_mut()
-            .expect("materialized cursor has a reader");
-        let failed = |message: &str, sequence| CursorFetchError::Execution {
-            error: message.into(),
-            sequence,
-        };
-        for _ in 0..row_count {
+        let reader = self.reader.as_mut().expect("materialized cursor has a reader");
+        let last_row = self.total_rows.min(self.next_row.saturating_add(fetch_size as usize));
+        while self.next_row < last_row {
             if let Some(error) = reader.error() {
-                return Err(failed(error, sequence));
+                return Err(error.into());
             }
-            let row = reader
-                .current()
-                .ok_or_else(|| failed("cursor ended before its retained row count", sequence))?;
-            rows.dump(row, &mut packet)
-                .map_err(|error| CursorFetchError::Execution { error, sequence })?;
-            write_packet_to(output, sequence, &packet).map_err(CursorFetchError::Transport)?;
-            sequence = sequence.wrapping_add(1);
+            let row = reader.current().ok_or("cursor ended before its retained row count")?;
+            rows.dump(row, &mut packet)?;
+            output.write_payload(&packet)?;
             reader.next_row();
             self.next_row += 1;
         }
-        if let Some(error) = reader.error() {
-            return Err(failed(error, sequence));
+        match reader.error() {
+            Some(error) => Err(error.into()),
+            None => Ok(self.next_row == self.total_rows),
         }
-        write_eof_or_ok(output, sequence, &options).map_err(CursorFetchError::Transport)
     }
 
     fn finish_materialization(&mut self) {
@@ -537,7 +489,7 @@ mod tests {
         .expect("cursor spill releases memory before CANCEL");
         assert!(tidb_kv::ACTIVE_START_TS.snapshot().contains(&765432109));
         assert!(cursor.rows.already_spilled());
-        assert_eq!(cursor.fetch_plan(u32::MAX), (64, true));
+        assert_eq!((cursor.next_row, cursor.total_rows), (0, 64));
         assert_eq!(session_tracker.bytes_consumed(), 0);
         assert!(disk_tracker.bytes_consumed() > 0);
         assert!(storage.global_tracker().bytes_consumed() > 0);

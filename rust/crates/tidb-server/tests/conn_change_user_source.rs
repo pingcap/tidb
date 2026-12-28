@@ -19,7 +19,7 @@ use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
 use tidb_privilege::{encode_password_for_plugin, PluginCredential};
 use tidb_protocol::{PacketReader, PacketWriter, DEFAULT_MAX_ALLOWED_PACKET};
-use tidb_server::command::COM_QUIT;
+use tidb_mysql::consts::ComQuit;
 use tidb_server::{
     serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation,
     ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext,
@@ -61,21 +61,29 @@ impl QuerySession for Session {
         sql: &str,
         _stmt: &tidb_ast::Stmt,
     ) -> Result<Option<QueryResult<'a>>, MysqlError> {
-        self.db = sql.strip_prefix("use ").expect("only USE is issued by these tests").to_owned();
-        Ok(None)
-    }
-
-    fn current_database(&self) -> &str {
-        &self.db
-    }
-
-    fn select_database(&mut self, name: &str) -> Result<(), MysqlError> {
+        match sql {
+            "undetermined" => return Err(MysqlError::from_terror(&tidb_terror::ERR_RESULT_UNDETERMINED)),
+            "duplicate" => {
+                return Err(MysqlError::new(1062, *b"23000", "Duplicate entry '1' for key 't.PRIMARY'")
+                    .with_identity(Some(tidb_kv::kv_errors::ERR_KEY_EXISTS.identity())))
+            }
+            "nowait" => {
+                return Err(MysqlError::new(3572, *b"HY000", "NOWAIT")
+                    .with_identity(Some(tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.identity())))
+            }
+            _ => {}
+        }
+        let name = sql.strip_prefix("use ").expect("only USE is issued by these tests").trim_matches('`');
         if self.shared.dropped.lock().unwrap().iter().any(|db| db == name) {
             return Err(MysqlError::unknown(format!("Unknown database '{name}'")));
         }
         self.db = name.to_owned();
         self.shared.log.lock().unwrap().push(format!("session {} on {name}", self.id));
-        Ok(())
+        Ok(None)
+    }
+
+    fn current_database(&self) -> &str {
+        &self.db
     }
 
     fn set_connection_attributes(&mut self, attributes: std::collections::BTreeMap<String, String>) {
@@ -254,7 +262,7 @@ fn change_user_packet(user: &str, auth: &[u8], plugin: Option<&str>) -> Vec<u8> 
 }
 
 fn quit(mut wire: Wire, worker: std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
-    write_packet(&mut wire.client, 0, &[COM_QUIT]);
+    write_packet(&mut wire.client, 0, &[ComQuit]);
     worker.join().unwrap().unwrap();
 }
 
@@ -507,6 +515,7 @@ fn a_reset_restores_the_connection() {
     assert_eq!(log(), begun(1, "first"));
 
     run(b"\x03use second");
+    assert_eq!(log(), ["session 1 on second"]);
     assert!(run(b"\x0e").ends_with("second"));
     assert!(run(b"\x1f").ends_with("first"), "a USE statement does not name the database to restore");
     assert_eq!(log(), begun(2, "first"));
@@ -591,4 +600,47 @@ fn a_login_cut_short_is_answered() {
     wire.client.shutdown(std::net::Shutdown::Write).unwrap();
     assert_eq!(wire.read(3), b"\xff\x51\x04#HY000EOF");
     assert!(worker.join().unwrap().is_err());
+}
+
+/// Go `handleDispatchError`: a commit whose outcome is unknown closes the
+/// connection without a word to the client.
+#[test]
+fn an_undetermined_result_closes_the_connection() {
+    let (mut wire, _factory, worker) = serve_low_priv(vec![account("low_priv", NATIVE, "")]);
+    write_packet(&mut wire.client, 0, b"\x03undetermined");
+    wire.reader.set_sequence(1);
+    assert!(matches!(wire.reader.read_packet(), Err(tidb_protocol::PacketError::EndOfStream)));
+    let error = worker.join().unwrap().unwrap_err();
+    assert!(error.contains("ResultUndetermined"), "{error}");
+}
+
+/// Go `handleDispatchError` warns `command dispatched failed` with
+/// `errStrForLog(err)`, the error's class included, and the statement that
+/// `getLastStmtInConn` renders; NOWAIT's expected refusal is a debug line.
+#[test]
+fn a_dispatch_failure_logs_the_error_text_go_prints() {
+    let sink = Arc::new(tidb_log::MemorySink::default());
+    let config = tidb_log::Config { level: "info".into(), disable_timestamp: true, ..tidb_log::Config::default() };
+    let (logger, _) = tidb_log::init_test_logger(sink.clone(), &config).unwrap();
+    let restore = tidb_log::replace_globals(logger);
+    let (mut wire, _factory, worker) = serve_low_priv(vec![account("low_priv", NATIVE, "")]);
+    for sql in ["nowait", "duplicate"] {
+        write_packet(&mut wire.client, 0, format!("\x03{sql}").as_bytes());
+        assert_eq!(wire.read(1)[0], 0xff);
+    }
+    quit(wire, worker);
+    let log = sink.string();
+    let lines: Vec<&str> = log.lines().filter(|line| line.contains("command dispatched failed")).collect();
+    let [line] = lines[..] else { panic!("{log}") };
+    for part in [
+        "[kv:1062]Duplicate entry '1' for key 't.PRIMARY'",
+        "[sql=duplicate]",
+        "addr:127.0.0.1:",
+        "user:low_priv",
+        "[command=Query]",
+        "[txn_mode=OPTIMISTIC]",
+    ] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    restore.restore();
 }

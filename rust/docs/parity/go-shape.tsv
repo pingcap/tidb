@@ -105,16 +105,10 @@ long	tidb-planner::try_batch_point_get_stmt	236
 long	tidb-planner::try_point_get	167
 long	tidb-privilege::load_tables	215
 long	tidb-server::cluster_session_stack	267
-long	tidb-server::handle_com_query	335
-long	tidb-server::handle_other_command	350
-long	tidb-server::handle_stmt_execute	324
 long	tidb-server::new_cluster_domain	367
 long	tidb-server::route_response_with_context	189
-long	tidb-server::run_connection_commands	220
-long	tidb-server::serve_connection_inner	550
 long	tidb-session::decode_states	151
 long	tidb-session::execute_general	393
-long	tidb-session::on_extension_stmt_end	166
 long	tidb-session::open_storage_session_over	276
 long	tidb-session::plan_with_executor	172
 long	tidb-session::unbootstrapped	244
@@ -154,9 +148,7 @@ merged	tidb-planner::physical_explain_operator	5
 merged	tidb-planner::rewrite_leaf_compound	6
 merged	tidb-planner::try_point_get	4
 merged	tidb-server::cluster_session_stack	5
-merged	tidb-server::handle_other_command	4
 merged	tidb-server::new_cluster_domain	4
-merged	tidb-server::serve_connection_inner	6
 merged	tidb-session::unistore_cluster_session_stack_from_for_keyspace	6
 merged	tidb-table::partition_spec_from_metadata	4
 twice	adaptivelimitsinglereadeligible	2

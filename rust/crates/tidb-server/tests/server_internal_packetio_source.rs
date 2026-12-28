@@ -23,10 +23,10 @@ use tidb_protocol::PacketIoReader;
 use tidb_protocol::PacketIoWriter;
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
-use tidb_server::command::COM_PING;
-use tidb_server::command::COM_QUERY;
-use tidb_server::command::COM_QUIT;
-use tidb_server::command::COM_REFRESH;
+use tidb_mysql::consts::ComPing;
+use tidb_mysql::consts::ComQuery;
+use tidb_mysql::consts::ComQuit;
+use tidb_mysql::consts::ComRefresh;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::handshake::CLIENT_ZSTD_COMPRESSION_ALGORITHM;
 use tidb_server::{
@@ -194,7 +194,7 @@ fn run_compressed_ping_pair(algorithm: CompressionAlgorithm, capability: u32) {
     let mut raw_reader = PacketReader::new(client.try_clone().unwrap());
     let server_capabilities = authenticate(&mut client, &mut raw_reader, capability, 3);
     if server_capabilities & capability == 0 {
-        write_raw_packet(&mut client, 0, &[COM_QUIT]);
+        write_raw_packet(&mut client, 0, &[ComQuit]);
         let report = worker.join().unwrap().unwrap();
         assert_eq!(report.queries, 0);
         panic!("server did not advertise negotiated compression capability 0x{capability:08x}");
@@ -206,15 +206,15 @@ fn run_compressed_ping_pair(algorithm: CompressionAlgorithm, capability: u32) {
     for _ in 0..2 {
         writer.set_sequence(0);
         writer.set_compressed_sequence(0);
-        writer.write_packet(&[COM_PING]).unwrap();
+        writer.write_packet(&[ComPing]).unwrap();
         writer.flush().unwrap();
         reader.set_sequence(1);
         reader.set_compressed_sequence(writer.compressed_sequence().unwrap());
         let response = reader.read_packet().unwrap();
-        assert_eq!(response[0], 0, "compressed COM_PING OK");
+        assert_eq!(response[0], 0, "compressed ComPing OK");
     }
 
-    let mut query = vec![COM_QUERY];
+    let mut query = vec![ComQuery];
     query.extend_from_slice(b"SELECT 1");
     writer.set_sequence(0);
     writer.set_compressed_sequence(0);
@@ -230,7 +230,7 @@ fn run_compressed_ping_pair(algorithm: CompressionAlgorithm, capability: u32) {
 
     writer.set_sequence(0);
     writer.set_compressed_sequence(0);
-    writer.write_packet(&[COM_QUIT]).unwrap();
+    writer.write_packet(&[ComQuit]).unwrap();
     writer.flush().unwrap();
     let report = worker.join().unwrap().unwrap();
     assert_eq!(report.queries, 1);
@@ -282,18 +282,18 @@ fn com_refresh_privileges_keeps_go_two_ok_response_shape() {
     // command response. Clients therefore see two consecutive OK packets;
     // consuming only one leaves the second packet queued for the next
     // command and desynchronizes the connection.
-    write_raw_packet(&mut client, 0, &[COM_REFRESH, 0x01]);
+    write_raw_packet(&mut client, 0, &[ComRefresh, 0x01]);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0, "flush query OK");
     assert_eq!(reader.read_packet().unwrap()[0], 0, "refresh command OK");
 
     // Other refresh targets are Go's successful no-op and emit only the
     // command-level OK.
-    write_raw_packet(&mut client, 0, &[COM_REFRESH, 0x02]);
+    write_raw_packet(&mut client, 0, &[ComRefresh, 0x02]);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0, "refresh no-op OK");
 
-    write_raw_packet(&mut client, 0, &[COM_QUIT]);
+    write_raw_packet(&mut client, 0, &[ComQuit]);
     let report = worker.join().unwrap().unwrap();
     assert_eq!(report.queries, 1, "FLUSH PRIVILEGES runs one SQL query");
 }
@@ -308,13 +308,13 @@ fn com_refresh_privileges_without_reload_is_refused_like_go() {
     let mut reader = PacketReader::new(client.try_clone().unwrap());
     authenticate(&mut client, &mut reader, 0, 0);
 
-    write_raw_packet(&mut client, 0, &[COM_REFRESH, 0x01]);
+    write_raw_packet(&mut client, 0, &[ComRefresh, 0x01]);
     reader.set_sequence(1);
     let packet = reader.read_packet().unwrap();
     assert_eq!(packet[0], 0xff, "ERR packet: {packet:?}");
     assert_eq!(u16::from_le_bytes([packet[1], packet[2]]), 1227);
 
-    write_raw_packet(&mut client, 0, &[COM_QUIT]);
+    write_raw_packet(&mut client, 0, &[ComQuit]);
     worker.join().unwrap().unwrap();
 }
 
@@ -325,7 +325,7 @@ fn session_wait_timeout_closes_the_next_idle_command_read() {
     let mut reader = PacketReader::new(client.try_clone().unwrap());
     authenticate(&mut client, &mut reader, 0, 0);
 
-    let mut command = vec![COM_QUERY];
+    let mut command = vec![ComQuery];
     command.extend_from_slice(b"SET @@wait_timeout = 1");
     write_raw_packet(&mut client, 0, &command);
     reader.set_sequence(1);
@@ -336,11 +336,11 @@ fn session_wait_timeout_closes_the_next_idle_command_read() {
     // this PING may already hit a closed socket, or it may land and the
     // read that follows return nothing. Both are the timeout doing its
     // job, so both count.
-    let write_failed = try_write_raw_packet(&mut client, 0, &[COM_PING]).is_err();
+    let write_failed = try_write_raw_packet(&mut client, 0, &[ComPing]).is_err();
     reader.set_sequence(1);
     let timed_out = write_failed || reader.read_packet().is_err();
     if !timed_out {
-        write_raw_packet(&mut client, 0, &[COM_QUIT]);
+        write_raw_packet(&mut client, 0, &[ComQuit]);
     }
     let _ = worker.join().unwrap();
     assert!(
@@ -359,7 +359,7 @@ fn idle_transaction_timeout_closes_an_idle_transaction() {
     authenticate(&mut client, &mut reader, 0, 0);
 
     for sql in ["SET tidb_idle_transaction_timeout = 1", "BEGIN"] {
-        let mut command = vec![COM_QUERY];
+        let mut command = vec![ComQuery];
         command.extend_from_slice(sql.as_bytes());
         write_raw_packet(&mut client, 0, &command);
         reader.set_sequence(1);
@@ -367,11 +367,11 @@ fn idle_transaction_timeout_closes_an_idle_transaction() {
     }
 
     tidb_goruntime::proc::sleep(Duration::from_millis(1_300));
-    let write_failed = try_write_raw_packet(&mut client, 0, &[COM_PING]).is_err();
+    let write_failed = try_write_raw_packet(&mut client, 0, &[ComPing]).is_err();
     reader.set_sequence(1);
     let timed_out = write_failed || reader.read_packet().is_err();
     if !timed_out {
-        write_raw_packet(&mut client, 0, &[COM_QUIT]);
+        write_raw_packet(&mut client, 0, &[ComQuit]);
     }
     let _ = worker.join().unwrap();
     assert!(timed_out, "an idle transaction must be closed");
@@ -384,17 +384,17 @@ fn idle_transaction_timeout_does_not_apply_outside_a_transaction() {
     let mut reader = PacketReader::new(client.try_clone().unwrap());
     authenticate(&mut client, &mut reader, 0, 0);
 
-    let mut command = vec![COM_QUERY];
+    let mut command = vec![ComQuery];
     command.extend_from_slice(b"SET tidb_idle_transaction_timeout = 1");
     write_raw_packet(&mut client, 0, &command);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0, "SET OK");
 
     tidb_goruntime::proc::sleep(Duration::from_millis(1_300));
-    write_raw_packet(&mut client, 0, &[COM_PING]);
+    write_raw_packet(&mut client, 0, &[ComPing]);
     reader.set_sequence(1);
-    assert_eq!(reader.read_packet().unwrap()[0], 0, "COM_PING remains live");
-    write_raw_packet(&mut client, 0, &[COM_QUIT]);
+    assert_eq!(reader.read_packet().unwrap()[0], 0, "ComPing remains live");
+    write_raw_packet(&mut client, 0, &[ComQuit]);
     assert!(worker.join().unwrap().is_ok());
 }
 
@@ -406,7 +406,7 @@ fn zero_wait_timeout_clears_the_previous_command_deadline() {
     authenticate(&mut client, &mut reader, 0, 0);
 
     for sql in ["SET @@wait_timeout = 1", "SET @@wait_timeout = 0"] {
-        let mut command = vec![COM_QUERY];
+        let mut command = vec![ComQuery];
         command.extend_from_slice(sql.as_bytes());
         write_raw_packet(&mut client, 0, &command);
         reader.set_sequence(1);
@@ -414,10 +414,10 @@ fn zero_wait_timeout_clears_the_previous_command_deadline() {
     }
 
     tidb_goruntime::proc::sleep(Duration::from_millis(1_300));
-    write_raw_packet(&mut client, 0, &[COM_PING]);
+    write_raw_packet(&mut client, 0, &[ComPing]);
     reader.set_sequence(1);
-    assert_eq!(reader.read_packet().unwrap()[0], 0, "COM_PING remains live");
-    write_raw_packet(&mut client, 0, &[COM_QUIT]);
+    assert_eq!(reader.read_packet().unwrap()[0], 0, "ComPing remains live");
+    write_raw_packet(&mut client, 0, &[ComQuit]);
     assert!(worker.join().unwrap().is_ok());
 }
 
@@ -433,7 +433,7 @@ fn compression_statuses(algorithm: CompressionAlgorithm, capability: u32) -> Vec
     writer.set_zstd_level(3);
     let mut reader = PacketIoReader::new(client.try_clone().unwrap(), algorithm).unwrap();
 
-    let mut query = vec![COM_QUERY];
+    let mut query = vec![ComQuery];
     query.extend_from_slice(b"SHOW STATUS LIKE 'Compression%'");
     writer.set_sequence(0);
     writer.set_compressed_sequence(0);
@@ -461,7 +461,7 @@ fn compression_statuses(algorithm: CompressionAlgorithm, capability: u32) -> Vec
 
     writer.set_sequence(0);
     writer.set_compressed_sequence(0);
-    writer.write_packet(&[COM_QUIT]).unwrap();
+    writer.write_packet(&[ComQuit]).unwrap();
     writer.flush().unwrap();
     worker.join().unwrap().unwrap();
     rows

@@ -52,7 +52,6 @@ pub mod binary_params;
 pub mod prepared_statement;
 mod proxy_protocol;
 pub mod error_packet;
-pub mod command;
 /// Result-set packets: column definitions, rows and EOF.
 pub mod resultset;
 pub mod server_errors;
@@ -80,6 +79,8 @@ mod keyspace_jobs;
 mod ddl_check_handler;
 pub mod main_flags;
 mod conn;
+mod conn_stmt;
+mod conn_stmt_retry;
 pub mod node_flags;
 mod mysql_tls;
 mod tls_conn;

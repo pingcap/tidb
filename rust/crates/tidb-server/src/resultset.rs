@@ -126,7 +126,7 @@ pub fn append_eof_packet(payload: &mut Vec<u8>, options: &ResultSetOptions) {
 }
 
 /// Go `writeOkWith`'s payload.
-fn append_ok_like(
+pub(crate) fn append_ok_like(
     payload: &mut Vec<u8>,
     header: u8,
     counts: [u64; 2],
