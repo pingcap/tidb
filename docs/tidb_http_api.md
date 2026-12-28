@@ -719,6 +719,7 @@ timezone.*
      Method: `GET`. `{filename}` is the file token that `PLAN REPLAYER DUMP` returns, or a `token` value in `mysql.plan_replayer_status`.
 
      The response is a ZIP file. Bundles omit statistics for tables with a masking policy enabled when the archive is created.
+     When enabling or changing a masking policy, review access to existing bundles and any external storage used for them.
      For cross-node downloads, the receiving node must accept the forwarding node's client certificate under `cluster-verify-cn`.
 
      The endpoint returns HTTP 404 if no node provides the bundle. If the endpoint returns HTTP 410, generate a new bundle and use its file token.
