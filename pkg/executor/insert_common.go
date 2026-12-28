@@ -1470,6 +1470,18 @@ func (e *InsertValues) removeRow(
 
 	if ph, ok := handle.(kv.PartitionHandle); ok {
 		err = e.Table.(table.PartitionedTable).GetPartition(ph.PartitionID).RemoveRecord(e.Ctx().GetTableCtx(), txn, ph.Handle, oldRow)
+	} else if pt, ok := e.Table.(table.PartitionedTable); ok && inReplace &&
+		pt.Meta().Partition != nil && pt.Meta().Partition.DDLState == model.StatePublic {
+		// A duplicate found through a local index carries a plain handle. During
+		// partition reorganization the same row exists in both physical
+		// partitions, so route the removal through the partitioned table to remove
+		// both copies.
+		physical, ok := r.t.(table.PhysicalTable)
+		if !ok {
+			err = r.t.RemoveRecord(e.Ctx().GetTableCtx(), txn, handle, oldRow)
+		} else {
+			err = pt.RemoveRecord(e.Ctx().GetTableCtx(), txn, kv.NewPartitionHandle(physical.GetPhysicalID(), handle), oldRow)
+		}
 	} else {
 		err = r.t.RemoveRecord(e.Ctx().GetTableCtx(), txn, handle, oldRow)
 	}

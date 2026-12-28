@@ -20,7 +20,9 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
@@ -1208,4 +1210,79 @@ func TestReorgPartitionGlobalIndexNonTouchedAfterDropped(t *testing.T) {
 	tk.MustQuery(`select group_concat(concat(a,":",b) order by b) from t use index(idx_b) where b >= 0`).Check(expected)
 	tk.MustQuery(`select group_concat(concat(a,":",b) order by b) from t ignore index(idx_b) where b >= 0`).Check(expected)
 	tk.MustContainErrMsg(`insert into t values (31,300)`, "Duplicate entry")
+}
+
+func TestReorgPartitionStatePublicDoubleWrite(t *testing.T) {
+	tests := []struct {
+		name       string
+		createSQL  string
+		initialSQL string
+	}{
+		{
+			name:       "clustered",
+			createSQL:  `create table t (a int primary key, b int) partition by range (a) (partition p0 values less than (5), partition p1 values less than (10), partition pMax values less than (maxvalue))`,
+			initialSQL: `insert into t values (1,10),(6,60),(12,120)`,
+		},
+		{
+			name:       "non_clustered",
+			createSQL:  `create table t (a int, b int, unique key uk_a (a)) partition by range (a) (partition p0 values less than (5), partition p1 values less than (10), partition pMax values less than (maxvalue))`,
+			initialSQL: `insert into t values (1,10),(6,60),(12,120)`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec(tt.createSQL)
+			tk.MustExec(tt.initialSQL)
+
+			enteredPublic := make(chan struct{})
+			releasePublic := make(chan struct{})
+			var once sync.Once
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releasePublic) }) }
+			t.Cleanup(release)
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/onJobUpdated", func(job *model.Job) {
+				if job.Type == model.ActionReorganizePartition && job.SchemaState == model.StatePublic {
+					once.Do(func() {
+						close(enteredPublic)
+						<-releasePublic
+					})
+				}
+			})
+
+			alterErr := make(chan error, 1)
+			go backgroundExec(store, "test", "alter table t reorganize partition p0, p1 into (partition p0a values less than (3), partition p0b values less than (10))", alterErr)
+			select {
+			case <-enteredPublic:
+			case <-time.After(10 * time.Second):
+				t.Fatal("REORGANIZE PARTITION did not reach StatePublic")
+			}
+
+			tk.MustExec(`insert into t values (4,40)`)
+			tk.MustExec(`update t set a = 2, b = 20 where a = 6`)
+			tk.MustExec(`insert into t values (2,22) on duplicate key update b = values(b)`)
+			if _, err := tk.Exec(`replace into t values (4,44)`); err != nil {
+				release()
+				t.Fatalf("replace during StatePublic: %v", err)
+			}
+
+			infoSchema := sessiontxn.GetTxnManager(tk.Session()).GetTxnInfoSchema()
+			tbl, err := infoSchema.TableByName(context.Background(), pmodel.NewCIStr("test"), pmodel.NewCIStr("t"))
+			require.NoError(t, err)
+			require.Len(t, tbl.Meta().Partition.DroppingDefinitions, 2)
+			expectedDroppingRows := 3
+			if !tbl.Meta().HasClusteredIndex() {
+				expectedDroppingRows = 4
+			}
+			require.Equal(t, expectedDroppingRows, getNumRowsFromPartitionDefs(t, tk, tbl, tbl.Meta().Partition.DroppingDefinitions))
+
+			release()
+			require.NoError(t, <-alterErr)
+			tk.MustExec(`admin check table t`)
+			tk.MustQuery(`select a, b from t order by a`).Check(testkit.Rows("1 10", "2 22", "4 44", "12 120"))
+		})
+	}
 }

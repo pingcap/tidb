@@ -865,7 +865,7 @@ func (t *TableCommon) addRecord(sctx table.MutateContext, txn kv.Transaction, r 
 	}
 	key := t.RecordKey(recordID)
 	var setPresume bool
-	if opt.DupKeyCheck() != table.DupKeyCheckSkip {
+	if !t.skipAssert && opt.DupKeyCheck() != table.DupKeyCheckSkip {
 		if t.meta.TempTableType != model.TempTableNone {
 			// Always check key for temporary table because it does not write to TiKV
 			_, err = txn.Get(ctx, key)
@@ -915,7 +915,9 @@ func (t *TableCommon) addRecord(sctx table.MutateContext, txn kv.Transaction, r 
 			}
 		}
 	})
-	if setPresume && !txn.IsPessimistic() {
+	if t.skipAssert {
+		txn.UpdateMemBufferFlags(key, kv.SetAssertUnknown)
+	} else if setPresume && !txn.IsPessimistic() {
 		err = txn.SetAssertion(key, kv.SetAssertUnknown)
 	} else {
 		err = txn.SetAssertion(key, kv.SetAssertNotExist)
