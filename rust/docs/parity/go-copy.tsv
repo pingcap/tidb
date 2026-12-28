@@ -881,6 +881,7 @@ same	tidb-planner::get_plan_cost_ver1_4_physical_index_scan tidb-planner::get_pl
 same	tidb-planner::has_cte_consumer_in_sub_plan tidb-planner::has_limit	56
 same	tidb-planner::is_cte@dml_targets.rs tidb-planner::is_cte@update_targets.rs	60
 same	tidb-planner::matches@memtable_predicate_extractor.rs tidb-planner::matches@memtable_predicate_extractor.rs	42
+same	tidb-planner::resolve_indices_itself@resolve_indices.rs tidb-planner::resolve_indices_itself@resolve_indices.rs	32	Go's BasePhysicalAgg.ResolveIndices serves both aggregates; the two Rust structs have no common base
 same	tidb-planner::with_optimizer_cost_env@stmt_ctx.rs tidb-planner::with_optimizer_cost_env@stmt_ctx.rs	44
 same	tidb-privilege::role_identities tikv-client-rs::group_ranges_modifications	41	both only map a list of pairs into a struct of two strings
 same	tidb-protocol::read_header_or_eof@compression.rs tidb-protocol::read_header_or_eof@packet.rs	89
@@ -962,7 +963,6 @@ text	cannot set RU mode and Raw mode options at the same time	2
 text	cannot set read timestamp to a future time, readTS	2
 text	cluster session factory is stopped	4
 text	column index is outside the input row	2
-text	correlated column has no result type	2
 text	cross keyspace runtime holderID must not be empty	2
 text	doesn't have related storage compressType	2
 text	encoding/hex: odd length hex string	2
@@ -1359,7 +1359,6 @@ words	tidb-executor::unix_nanos tidb-expr::unix_nanos	4
 words	tidb-executor::unix_nanos tidb-systimemon::unix_nanos	3
 words	tidb-executor::with_pruned_partitions@index_lookup.rs tidb-executor::with_pruned_partitions@index_reader.rs	15	Go writes the step in buildIndexReader and in buildIndexLookUpReader
 words	tidb-executor::zone_name tidb-timeutil::zone_name	4
-words	tidb-expr::decimal_binary tidb-expr::float_binary	35
 words	tidb-expr::err_regexp tidb-expr::get_function	8
 words	tidb-expr::err_regexp_wrapping_error tidb-expr::get_function	8
 words	tidb-expr::eval_int tidb-expr::eval_int_constant	6
@@ -1370,8 +1369,6 @@ words	tidb-expr::from_days tidb-expr::vitess_hash	13
 words	tidb-expr::gc_column_expr_is_tidb_shard tidb-planner-core-operator-logicalop::is_shard_column	5
 words	tidb-expr::hash_column@column.rs tidb-expr::hash_column@constant.rs	14
 words	tidb-expr::map_integer tidb-expr::vitess_hash	8
-words	tidb-expr::ordering_to_bool tidb-expr::real_compare	10
-words	tidb-expr::real_compare tidb-expr::string_compare	10
 words	tidb-expr::redaction_mode tidb-mysql::redaction_mode	3
 words	tidb-expr::remove_dup_exprs tidb-planner-core-operator-logicalop::remove_dup_exprs	6
 words	tidb-expr::set_bin_chs_cln_flag tidb-expr::set_binary_charset	5

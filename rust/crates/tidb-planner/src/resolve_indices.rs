@@ -410,7 +410,7 @@ impl ResolveIndicesItself for PhysicalProjection {
     fn resolve_indices_itself(&mut self) -> Result<(), PlanError> {
         bind_exprs(&mut self.exprs, child_schema(&self.base, 0)?)?;
         if let Some(PhysicalPlan::Projection(child_proj)) = self.base.children().first() {
-            refine_4_neighbour_proj(&mut self.exprs, child_proj);
+            refine_4_neighbour_proj(&mut self.exprs, &child_proj.exprs);
         }
         Ok(())
     }
@@ -418,10 +418,10 @@ impl ResolveIndicesItself for PhysicalProjection {
 
 /// Go `refine4NeighbourProj`: columns of the child projection that read one
 /// input column are one column to `exprs`, the projection above it.
-fn refine_4_neighbour_proj(exprs: &mut [Expression], child_proj: &PhysicalProjection) {
+pub(crate) fn refine_4_neighbour_proj(exprs: &mut [Expression], child_proj_exprs: &[Expression]) {
     let mut first_output = BTreeMap::new();
-    let mut child_schema_union_set = SimpleIntSet::new(child_proj.exprs.len() as isize);
-    for (index, expr) in child_proj.exprs.iter().enumerate() {
+    let mut child_schema_union_set = SimpleIntSet::new(child_proj_exprs.len() as isize);
+    for (index, expr) in child_proj_exprs.iter().enumerate() {
         if let Expression::Column(column) = expr {
             let first = *first_output.entry(column.index).or_insert(index);
             child_schema_union_set.union(first as isize, index as isize);

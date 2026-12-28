@@ -29,7 +29,6 @@ long	tidb-executor::write_slow_log	269
 long	tidb-expr::cast_to_time_value_in	203
 long	tidb-expr::derive_collation_with_arg_tps	187
 long	tidb-expr::eval	376
-long	tidb-expr::eval_binary_full	373
 long	tidb-expr::eval_borrowed_string	196
 long	tidb-expr::eval_numeric_cast_with_type	257
 long	tidb-expr::funcs	344
@@ -60,13 +59,11 @@ long	tidb-planner-core-operator-physicalop::convert_expanded_to_root_task	250
 long	tidb-planner-core-operator-physicalop::go_node_memory_usage	195
 long	tidb-planner::build_select_body	308
 long	tidb-planner::enumerate_physical_plans_4_task	166
-long	tidb-planner::extract_join_group	250
 long	tidb-planner::flatten_plan_children	163
 long	tidb-planner::lower_scalar_subqueries_below	326
 long	tidb-planner::optimize_apply	324
 long	tidb-planner::physical_dml_plan_and_scalar_subqueries_with_cache_mode	273
 long	tidb-planner::physical_optimize	195
-long	tidb-planner::resolve_indices_itself	308
 long	tidb-planner::rewrite_leaf_call	226
 long	tidb-planner::rewrite_leaf_literal	251
 long	tidb-privilege::load_tables	215
@@ -121,7 +118,6 @@ twice	newossstorage	2
 twice	persiststatsbysnapshot	2
 twice	pushdownflags	2
 twice	readlastlines	2
-twice	resolvetype4extremum	2
 twice	runinnewtxn	4
 twice	scheduletaskloop	2
 twice	settelemetryinfo	2

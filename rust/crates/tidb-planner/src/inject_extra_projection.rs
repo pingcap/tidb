@@ -28,16 +28,12 @@
 //!   becomes two pass-through projections;
 //! * a per-child cast projection below an MPP union (`injectProjBelowUnion`).
 //!
-//! `refine4NeighbourProj` (`pkg/planner/core/resolve_indices.go:56`) is
-//! ported beside them: neighbouring projections must not keep redundant
-//! pass-through columns, and the union-find over each column's output
-//! positions is what keeps the referenced `Index` fields consistent.
-//!
 //! # The TiFlash table plan
 //!
 //! Go's `projInjector.inject` recurses into a TiFlash `PhysicalTableReader`'s
 //! table plan too, where the MPP aggregates and unions live.
 
+use crate::resolve_indices::refine_4_neighbour_proj;
 use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
@@ -319,7 +315,7 @@ fn inject_proj_below_sort(ctx: &InjectContext<'_>, mut p: PhysicalPlan) -> Physi
 
     let bottom_proj = eval_order_by_items(ctx, block_offset, p.base_mut(), &mut order_by_items);
     // Go: refine4NeighbourProj(topProj, bottomProj).
-    refine_4_neighbour_proj_exprs(&mut top_proj.exprs, &bottom_proj.exprs);
+    refine_4_neighbour_proj(&mut top_proj.exprs, &bottom_proj.exprs);
     p.base_mut().set_children(vec![PhysicalPlan::Projection(PlanBox::new(bottom_proj))]);
     match &mut p {
         PhysicalPlan::Sort(sort) => sort.by_items = order_by_items,
@@ -351,7 +347,7 @@ fn turn_nominal_sort_into_proj(
     let stats = bottom_proj.base.base.stats_shared().cloned();
     let mut top_proj = init_projection(ctx, block_offset, stats, Some(child_prop), pass_through(&child_schema));
     // Go: refine4NeighbourProj(topProj, bottomProj).
-    refine_4_neighbour_proj_exprs(&mut top_proj.exprs, &bottom_proj.exprs);
+    refine_4_neighbour_proj(&mut top_proj.exprs, &bottom_proj.exprs);
     top_proj.base.base.set_schema(Some(child_schema));
     top_proj.base.set_children(vec![PhysicalPlan::Projection(PlanBox::new(bottom_proj))]);
     PhysicalPlan::Projection(PlanBox::new(top_proj))
@@ -429,7 +425,7 @@ fn eval_order_by_items(
     }
     // Go: refine4NeighbourProj(bottomProj, origChildProj).
     if let PhysicalPlan::Projection(orig_child_proj) = &child_plan {
-        refine_4_neighbour_proj_exprs(&mut exprs, &orig_child_proj.exprs);
+        refine_4_neighbour_proj(&mut exprs, &orig_child_proj.exprs);
     }
 
     let child_prop = sort.child_req_prop(0).cloned().unwrap_or_default();
@@ -440,81 +436,6 @@ fn eval_order_by_items(
     bottom_proj.base.base.set_schema(Some(schema));
     bottom_proj.base.set_children(vec![child_plan]);
     bottom_proj
-}
-
-/// Go `refine4NeighbourProj` (`resolve_indices.go:56`): given a projection's
-/// expressions and its child projection's expressions, rewrite the projection
-/// column references' `Index` through a union-find over the child's output
-/// positions, so duplicated pass-through columns stay consistent.
-fn refine_4_neighbour_proj_exprs(exprs: &mut [Expression], child_proj_exprs: &[Expression]) {
-    // map: child column Index -> the positions that output it.
-    let mut input_idx_to_output_idxes: std::collections::BTreeMap<i64, Vec<usize>> =
-        std::collections::BTreeMap::new();
-    for (i, expr) in child_proj_exprs.iter().enumerate() {
-        if let Expression::Column(col) = expr {
-            input_idx_to_output_idxes
-                .entry(col.index)
-                .or_default()
-                .push(i);
-        }
-    }
-    let mut union_set = DisjointSet::new(child_proj_exprs.len());
-    for output_idxes in input_idx_to_output_idxes.values() {
-        if output_idxes.len() <= 1 {
-            continue;
-        }
-        for i in 1..output_idxes.len() {
-            union_set.union(output_idxes[0], output_idxes[i]);
-        }
-    }
-    for expr in exprs.iter_mut() {
-        if let Expression::Column(col) = expr {
-            let index = col.index;
-            if index >= 0 && (index as usize) < union_set.len() {
-                col.index = union_set.find(index as usize) as i64;
-            }
-        }
-    }
-}
-
-/// Go `disjointset.IntSet` (`pkg/util/disjointset/int_set.go`), the small
-/// union-find `refine4NeighbourProj` needs.
-struct DisjointSet {
-    parent: Vec<usize>,
-}
-
-impl DisjointSet {
-    fn new(n: usize) -> Self {
-        Self {
-            parent: (0..n).collect(),
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.parent.len()
-    }
-
-    fn find(&mut self, x: usize) -> usize {
-        let mut root = x;
-        while self.parent[root] != root {
-            root = self.parent[root];
-        }
-        let mut cur = x;
-        while self.parent[cur] != root {
-            let next = self.parent[cur];
-            self.parent[cur] = root;
-            cur = next;
-        }
-        root
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let root_a = self.find(a);
-        let root_b = self.find(b);
-        if root_a != root_b {
-            self.parent[root_b] = root_a;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -842,7 +763,7 @@ mod tests {
                 Expression::Column(col)
             },
         ];
-        refine_4_neighbour_proj_exprs(&mut exprs, &child_proj_exprs);
+        refine_4_neighbour_proj(&mut exprs, &child_proj_exprs);
         // Position 2 belongs to the same group as position 0.
         let Expression::Column(col) = &exprs[0] else {
             panic!("expected a column");
